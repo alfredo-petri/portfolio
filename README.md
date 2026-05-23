@@ -358,4 +358,3 @@ Key indicators:
 - Critical behavior is tested
 - The project can be used as a technical case study
 - The development workflow shows disciplined AI-assisted engineering
->>>>>>> Stashed changes
