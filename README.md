@@ -46,6 +46,18 @@ The goal is to keep AI-assisted work disciplined, reviewable, and aligned with t
 
 - UI UX Pro Max
 
+### Design System
+
+- Pattern: Typographic Minimalism — dark-mode primary
+- Accent: cyan-500 (`#06b6d4`) / cyan-400 no dark
+- Background dark: zinc-950 (`#09090b`)
+- Foreground dark: zinc-50 (`#fafafa`)
+- Border dark: zinc-800 (`#27272a`)
+- Font: Geist Sans (corpo) + Geist Mono (código inline e blocos)
+- Dark mode: system preference via `next-themes`
+- Base palette: zinc (neutro), cyan (accent único)
+- Tokens: CSS custom properties seguindo convenção shadcn/ui (`--background`, `--foreground`, `--primary`, `--border`, `--muted`, `--card`)
+
 ## Stack
 
 ### Core
