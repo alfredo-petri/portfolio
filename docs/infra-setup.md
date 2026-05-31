@@ -67,12 +67,12 @@
 
 ### 3.2 Acesso público
 
-- [ ] URL de desenvolvimento público habilitada
-- [ ] URL pública anotada (`https://pub-xxxx.r2.dev`)
+- [x] URL de desenvolvimento público habilitada
+- [x] URL pública anotada
 
 ### 3.3 CORS
 
-- [ ] Política de CORS configurada:
+- [x] Política de CORS configurada:
 
 ```json
 [
@@ -107,14 +107,14 @@
 
 Vercel → projeto → Settings → Environment Variables (Production + Preview + Development):
 
-| Variável | Status |
-|----------|--------|
-| `CLOUDFLARE_ACCOUNT_ID` | - [ ] |
-| `R2_ACCESS_KEY_ID` | - [ ] |
-| `R2_SECRET_ACCESS_KEY` | - [ ] |
-| `R2_BUCKET_NAME` | - [ ] |
-| `R2_ENDPOINT` | - [ ] |
-| `R2_PUBLIC_URL` | - [ ] |
+| Variável | Production | Preview | Development |
+|----------|-----------|---------|-------------|
+| `CLOUDFLARE_ACCOUNT_ID` | [x] | [ ] | [ ] |
+| `R2_ACCESS_KEY_ID` | [x] | [ ] | [ ] |
+| `R2_SECRET_ACCESS_KEY` | [x] | [ ] | [ ] |
+| `R2_BUCKET_NAME` | [x] | [ ] | [ ] |
+| `R2_ENDPOINT` | [x] | [ ] | [ ] |
+| `R2_PUBLIC_URL` | [x] | [ ] | [ ] |
 
 ### 4.1b Alternativa: Vercel CLI
 
@@ -133,7 +133,7 @@ vercel env ls production
 
 ### 4.2 Criar `.env.local` para desenvolvimento
 
-- [ ] Arquivo `.env.local` criado localmente (nunca commitar)
+- [x] Arquivo `.env.local` criado via `vercel env pull` (preencher valores manualmente — pull não expõe vars encrypted)
 
 ```bash
 # .env.local
