@@ -44,7 +44,7 @@ The goal is to keep AI-assisted work disciplined, reviewable, and aligned with t
 
 ### Design
 
-- Open Design
+- UI UX Pro Max
 
 ## Stack
 
@@ -66,7 +66,10 @@ The goal is to keep AI-assisted work disciplined, reviewable, and aligned with t
 
 ### Blog Content
 
-- MDX
+- MDX for editorial text
+- Interfaces and adapters for content access and post rendering variations
+- S3-compatible object storage for images and media
+- Cloudflare R2 as the initial object storage adapter
 
 ### Quality
 
@@ -111,6 +114,11 @@ src/
 │
 ├── features/
 │   ├── blog/
+│   │   ├── content/
+│   │   ├── repositories/
+│   │   ├── renderers/
+│   │   ├── storage/
+│   │   └── components/
 │   ├── projects/
 │   └── contact/
 │
@@ -122,6 +130,123 @@ src/
 │
 └── types/
 ```
+
+### Interfaces and Adapters
+
+The project should use interfaces and adapters as a recurring architecture pattern across features, services, content, storage, and rendering.
+
+For the blog, this means the public UI should not depend directly on MDX files, database records, or a specific storage provider. The application should depend on stable contracts, while the implementation details live behind adapters.
+
+## Blog Architecture
+
+The blog uses a hybrid content architecture:
+
+- **MDX for editorial text**
+- **S3-compatible object storage for images and media**
+- **Interfaces/adapters for content access, rendering, and storage**
+
+The MVP uses MDX because it is simple, versioned in Git, fast, SEO-friendly, and easy to review through pull requests. Content access is isolated behind interfaces so the project can later migrate to a database plus object storage without changing the public blog UI.
+
+### Content Source
+
+MDX is the initial source for articles, but it must be hidden behind a repository interface.
+
+```ts
+interface PostRepository {
+  listPosts(): Promise<PostSummary[]>
+  getPostBySlug(slug: string): Promise<Post>
+}
+```
+
+Initial implementation:
+
+```txt
+MdxPostRepository
+```
+
+Possible future implementation:
+
+```txt
+DatabasePostRepository
+```
+
+This keeps the rendering layer stable even if the content source changes later.
+
+### Media Storage
+
+Post text is stored as MDX. Images and other media should be stored in S3-compatible object storage from the beginning.
+
+The first planned adapter is **Cloudflare R2**.
+
+```ts
+interface MediaStorage {
+  getPublicUrl(key: string): string
+  upload(file: File): Promise<{ key: string; url: string }>
+}
+```
+
+Initial implementation:
+
+```txt
+R2MediaStorage
+```
+
+The goal is to keep media out of the Git repository while preserving a clean content authoring workflow.
+
+### Post Images
+
+MDX posts can use controlled React components for images instead of raw Markdown image syntax.
+
+Example:
+
+```mdx
+<BlogImage
+  src="blog/react-architecture/diagram.webp"
+  alt="React architecture diagram"
+  caption="Separation between UI, state, and data"
+/>
+```
+
+The `src` value can be treated as a storage key resolved by `MediaStorage`, or as a public URL when the image is already hosted by the configured storage provider.
+
+`BlogImage` should be responsible for:
+
+- Image optimization
+- Accessible `alt` text
+- Optional captions
+- Consistent spacing
+- Semantic `figure` and `figcaption`
+
+### Post Renderers
+
+Posts should have a base renderer plus specific variations selected by `post.type`.
+
+Supported initial variations:
+
+- Article
+- Case study
+- Technical project
+- Short note
+
+Example:
+
+```ts
+type PostType = "article" | "case-study" | "technical-project" | "short-note"
+
+interface PostRendererAdapter {
+  type: PostType
+  render(post: Post): React.ReactNode
+}
+```
+
+The rendering flow should be:
+
+```txt
+PostBase
+└── PostRendererAdapter selected by post.type
+```
+
+This allows each post type to share the same content pipeline while using different layouts, metadata emphasis, and supporting components.
 
 ## Engineering Priorities
 
@@ -308,6 +433,7 @@ The blog should support technical articles that connect directly to the project'
 ### Frontend
 
 - React architecture
+- MDX vs CMS vs database-driven blog
 - Re-render behavior
 - Zustand vs Context
 - TanStack Query
