@@ -42,7 +42,7 @@
 
 - [x] registro.br → domínio `alfredopetri.dev.br` → DNS/Nameservers
 - [x] Nameservers substituídos pelos do Cloudflare
-- [ ] Propagação confirmada (até 24h — geralmente 1-2h)
+- [x] Propagação confirmada (até 24h — geralmente 1-2h)
 
 > ⚠️ Propagação de `.br` leva até 24h. Cloudflare detectou transição em andamento (~2h estimadas).
 
@@ -109,12 +109,12 @@ Vercel → projeto → Settings → Environment Variables (Production + Preview 
 
 | Variável | Production | Preview | Development |
 |----------|-----------|---------|-------------|
-| `CLOUDFLARE_ACCOUNT_ID` | [x] | [ ] | [ ] |
-| `R2_ACCESS_KEY_ID` | [x] | [ ] | [ ] |
-| `R2_SECRET_ACCESS_KEY` | [x] | [ ] | [ ] |
-| `R2_BUCKET_NAME` | [x] | [ ] | [ ] |
-| `R2_ENDPOINT` | [x] | [ ] | [ ] |
-| `R2_PUBLIC_URL` | [x] | [ ] | [ ] |
+| `CLOUDFLARE_ACCOUNT_ID` | [x] | [x] | [x] |
+| `R2_ACCESS_KEY_ID` | [x] | [x] | [x] |
+| `R2_SECRET_ACCESS_KEY` | [x] | [x] | [x] |
+| `R2_BUCKET_NAME` | [x] | [x] | [x] |
+| `R2_ENDPOINT` | [x] | [x] | [x] |
+| `R2_PUBLIC_URL` | [x] | [x] | [x] |
 
 ### 4.1b Alternativa: Vercel CLI
 
@@ -150,13 +150,13 @@ R2_PUBLIC_URL=https://pub-xxxx.r2.dev
 ## Fase 5 — Verificação final
 
 - [x] Vercel deploy verde (build sem erros)
-- [ ] `https://alfredopetri.dev.br` → exibe "Alfredo - Portfolio"
-- [ ] `https://www.alfredopetri.dev.br` → redireciona para apex
-- [ ] SSL válido (cadeado verde) em ambos
-- [ ] Cloudflare nameservers ativos (Status: Active no dashboard)
+- [x] `https://alfredopetri.dev.br` → exibe "Alfredo - Portfolio"
+- [x] `https://www.alfredopetri.dev.br` → redireciona para apex
+- [x] SSL válido (cadeado verde) em ambos
+- [x] Cloudflare nameservers ativos (Status: Active no dashboard)
 - [x] R2 bucket criado e acessível
-- [ ] Env vars configuradas na Vercel
-- [ ] `.env.local` criado localmente (não commitado)
+- [x] Env vars configuradas na Vercel
+- [x] `.env.local` criado localmente (não commitado)
 
 ---
 
@@ -168,6 +168,6 @@ R2_PUBLIC_URL=https://pub-xxxx.r2.dev
 4. [x] Registro.br: trocar nameservers → aguardando propagação
 5. [x] Cloudflare: adicionar registros DNS (A apex + A www)
 6. [x] Cloudflare R2: criar bucket + token + anotar credenciais
-7. [ ] Vercel: configurar env vars no dashboard
-8. [ ] Criar `.env.local` local
-9. [ ] Verificar checklist completo após propagação DNS
+7. [x] Vercel: configurar env vars no dashboard
+8. [x] Criar `.env.local` local
+9. [x] Verificar checklist completo após propagação DNS
