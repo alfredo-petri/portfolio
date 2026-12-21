@@ -1,13 +1,10 @@
 import { randomUUID } from "node:crypto"
 
-import type { FastifyInstance } from "fastify"
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"
 
-import { buildApp } from "../app.ts"
-import { createApiContext, type ApiContext } from "../context.ts"
-import { useTestDatabase } from "@portfolio/db/testing/vitest"
+import { useTestApp } from "../../test/use-test-app.ts"
 
 const validMessage = {
   name: "Example Person",
@@ -17,28 +14,10 @@ const validMessage = {
 }
 
 describe("POST /v1/contact-messages", () => {
-  const database = useTestDatabase()
-  let context: ApiContext
-  let app: FastifyInstance
-
-  beforeAll(async () => {
-    const organizationId = await database.createOrganization()
-    context = await createApiContext({
-      databaseUrl: database.url,
-      organizationId,
-      operationHashSecret: "test-operation-hash-secret",
-      serviceVersion: "0.0.0-test",
-    })
-    app = await buildApp(context)
-  })
-
-  afterAll(async () => {
-    await app?.close()
-    await context?.close()
-  })
+  const harness = useTestApp()
 
   it("accepts a valid contact message and stores the message, its event and its notify job in one transaction", async () => {
-    const response = await app.inject({
+    const response = await harness.app.inject({
       method: "POST",
       url: "/v1/contact-messages",
       headers: { "idempotency-key": randomUUID() },
@@ -50,13 +29,13 @@ describe("POST /v1/contact-messages", () => {
     const body = response.json<{ id: string; status: string }>()
     expect(body).toEqual({ id: expect.any(String), status: "received" })
 
-    const messages = await database.pool.query(
+    const messages = await harness.database.pool.query(
       "select organization_id, locale, name, email, message from app.contact_message where id = $1",
       [body.id]
     )
     expect(messages.rows).toEqual([
       {
-        organization_id: context.config.organizationId,
+        organization_id: harness.context.config.organizationId,
         locale: "en",
         name: validMessage.name,
         email: validMessage.email,
@@ -64,7 +43,7 @@ describe("POST /v1/contact-messages", () => {
       },
     ])
 
-    const events = await database.pool.query<{ id: string; payload: unknown }>(
+    const events = await harness.database.pool.query<{ id: string; payload: unknown }>(
       "select id, payload from app.domain_event where type = 'contact.message-received' and subject_id = $1",
       [body.id]
     )
@@ -72,11 +51,30 @@ describe("POST /v1/contact-messages", () => {
     const event = events.rows[0]!
     expect(event.payload).toEqual({ messageId: body.id, locale: "en" })
 
-    const jobs = await context.boss.findJobs<{ eventId: string; messageId: string }>(
+    const jobs = await harness.context.boss.findJobs<{ eventId: string; messageId: string }>(
       QUEUES.contactNotify,
       { where: { id: event.id } }
     )
     expect(jobs).toHaveLength(1)
     expect(jobs[0]?.data).toMatchObject({ eventId: event.id, messageId: body.id })
+  })
+  it.each([
+    { name: "ab", message: "m".repeat(10) },
+    { name: "a".repeat(100), message: "m".repeat(2000) },
+  ])("accepts names and messages at the inclusive limits after trimming (%#)", async (limits) => {
+    const response = await harness.app.inject({
+      method: "POST",
+      url: "/v1/contact-messages",
+      headers: { "idempotency-key": randomUUID() },
+      payload: { ...validMessage, name: `  ${limits.name}  `, message: ` ${limits.message} ` },
+    })
+
+    expect(response.statusCode).toBe(202)
+    const { id } = response.json<{ id: string }>()
+    const stored = await harness.database.pool.query(
+      "select name, message from app.contact_message where id = $1",
+      [id]
+    )
+    expect(stored.rows).toEqual([limits])
   })
 })
