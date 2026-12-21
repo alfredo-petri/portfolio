@@ -1,16 +1,15 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { evaluateChanges, parseChangeset, type ChangeInput } from "./changeset-check.mts"
 
-/** Git hooks export GIT_DIR and friends; drop them so commands target the given repository. */
-const gitEnv: NodeJS.ProcessEnv = Object.fromEntries(
-  Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))
-)
+/** Git hooks export GIT_DIR and friends; compute a clean environment for the given repository. */
+const isolatedEnv = (): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
 
 const NOTE = '---\n"@portfolio/web": patch\n---\n\nFix the language switcher label.\n'
 const EMPTY = "---\n---\n"
@@ -162,6 +161,89 @@ describe("changeset policy (CA-18)", () => {
     assert.equal(result.ok, false)
   })
 
+  const INVALID_CHANGESETS = {
+    "unknown package": '---\n"@portfolio/ghost": minor\n---\n\nGhost note.\n',
+    "empty bump": '---\n"@portfolio/web": none\n---\n\nNo bump.\n',
+    "invalid bump": '---\n"@portfolio/web": huge\n---\n\nHuge bump.\n',
+    "unquoted key": "---\n@portfolio/web: minor\n---\n\nUnquoted key.\n",
+    "unbalanced quote": '---\n"@portfolio/web: minor\n---\n\nUnbalanced quote.\n',
+    duplicate: '---\n"@portfolio/web": minor\n"@portfolio/web": patch\n---\n\nDuplicate.\n',
+    malformed: '---\n"@portfolio/web" minor\n---\n\nMalformed.\n',
+    "valid entry plus invalid secondary":
+      '---\n"@portfolio/web": minor\n"@portfolio/api": huge\n---\n\nMixed.\n',
+  } as const
+
+  for (const [name, content] of Object.entries(INVALID_CHANGESETS)) {
+    it(`rejects ${name} changeset even when only documentation changed`, () => {
+      const changeset = parseChangeset(".changeset/bad.md", content)
+      const result = evaluateChanges(
+        input({
+          files: [...modified("README.md"), { path: ".changeset/bad.md", status: "A" }],
+          addedChangesets: [changeset],
+          workspacePackages: ["@portfolio/web", "@portfolio/api"],
+        })
+      )
+      assert.equal(result.ok, false, `${name} was accepted`)
+    })
+
+    it(`rejects ${name} when an existing changeset was modified in a code change`, () => {
+      const changeset = parseChangeset(".changeset/existing.md", content)
+      const result = evaluateChanges(
+        input({
+          files: [...modified("README.md", "apps/web/src/x.ts", ".changeset/existing.md")],
+          addedChangesets: [changeset],
+          workspacePackages: ["@portfolio/web", "@portfolio/api"],
+        })
+      )
+      assert.equal(result.ok, false, `${name} was accepted`)
+    })
+  }
+
+  it("accepts documentation-only changes that carry a valid changeset", () => {
+    const valid = parseChangeset(
+      ".changeset/note.md",
+      '---\n"@portfolio/web": patch\n---\n\nDocumented behaviour.\n'
+    )
+    const result = evaluateChanges(
+      input({
+        files: [...modified("README.md"), { path: ".changeset/note.md", status: "A" }],
+        addedChangesets: [valid],
+      })
+    )
+    assert.equal(result.ok, true, result.reason)
+  })
+
+  it("accepts a code change that modifies an existing changeset to a valid entry", () => {
+    const valid = parseChangeset(
+      ".changeset/existing.md",
+      '---\n"@portfolio/web": minor\n---\n\nUpdated note.\n'
+    )
+    const result = evaluateChanges(
+      input({
+        files: modified("apps/web/src/x.ts", ".changeset/existing.md"),
+        addedChangesets: [valid],
+      })
+    )
+    assert.equal(result.ok, true, result.reason)
+  })
+
+  it("accepts single-quoted keys and rejects unquoted keys like Changesets", () => {
+    const single = parseChangeset(
+      ".changeset/single.md",
+      "---\n'@portfolio/web': patch\n---\n\nSingle quoted.\n"
+    )
+    const accepted = evaluateChanges(
+      input({ files: modified("apps/web/src/x.ts"), addedChangesets: [single] })
+    )
+    assert.equal(accepted.ok, true, accepted.reason)
+
+    const unquoted = parseChangeset(
+      ".changeset/unquoted.md",
+      "---\n@portfolio/web: patch\n---\n\nUnquoted.\n"
+    )
+    assert.notEqual(unquoted.malformed.length, 0)
+  })
+
   const release = (): ChangeInput =>
     input({
       files: [
@@ -200,9 +282,9 @@ describe("changeset-check CLI on a real Git history", () => {
     const git = (...args: string[]) =>
       execFileSync("git", ["-C", dir, ...args], {
         stdio: "pipe",
-        env: gitEnv,
+        env: isolatedEnv(),
         encoding: "utf8",
-      })
+      }).trim()
     const write = (path: string, content: string) => {
       mkdirSync(dirname(join(dir, path)), { recursive: true })
       writeFileSync(join(dir, path), content)
@@ -222,7 +304,11 @@ describe("changeset-check CLI on a real Git history", () => {
       git("commit", "--quiet", "-m", "change")
     }
     const check = (against = "main~1") =>
-      spawnSync("node", [script, "--base", against], { cwd: dir, encoding: "utf8", env: gitEnv })
+      spawnSync("node", [script, "--base", against], {
+        cwd: dir,
+        encoding: "utf8",
+        env: isolatedEnv(),
+      })
     return { dir, write, git, commit, check, base }
   }
 
@@ -281,4 +367,153 @@ describe("changeset-check CLI on a real Git history", () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it("rejects invalid additions and modifications in docs-only changes on real history", () => {
+    const { dir, write, commit, check, base, git } = repo()
+    try {
+      write("README.md", "Updated documentation.\n")
+      write(".changeset/bad.md", '---\n"@portfolio/ghost": minor\n---\n\nGhost.\n')
+      commit()
+      const added = check(base)
+      assert.equal(added.status, 1)
+      assert.match(added.stderr, /@portfolio\/ghost/)
+
+      // Existing changeset modified in place, with documentation only.
+      write(".changeset/bad.md", '---\n"@portfolio/web": minor\n---\n\nGood.\n')
+      commit()
+      write(".changeset/bad.md", "---\n@portfolio/web: minor\n---\n\nUnquoted key.\n")
+      commit()
+      const modified = check(base)
+      assert.equal(modified.status, 1)
+      assert.match(modified.stderr, /malformed|frontmatter|quote|YAML/i)
+
+      // Renamed changeset carrying invalid content.
+      git("mv", ".changeset/web.md", ".changeset/renamed.md")
+      write(".changeset/renamed.md", '---\n"@portfolio/web": minor\n---\n\nBroken "quote.\n')
+      write(".changeset/bad.md", '---\n"@portfolio/web": minor\n---\n\nGood.\n')
+      commit()
+      const renamed = check(base)
+      assert.equal(renamed.status, 1)
+      write(".changeset/renamed.md", '---\n"@portfolio/web": minor\n---\n\nValid note.\n')
+      commit()
+      const valid = check(base)
+      assert.equal(valid.status, 0, valid.stderr)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("keeps fixtures isolated when the parent checkout exports GIT_DIR and GIT_WORK_TREE", () => {
+    const checkout = realpathSync(resolve(import.meta.dirname, ".."))
+    const gitAt = (cwd: string, ...args: string[]) =>
+      execFileSync("git", ["-C", cwd, ...args], {
+        encoding: "utf8",
+        env: isolatedEnv(),
+      }).trim()
+    const headBefore = gitAt(checkout, "rev-parse", "HEAD")
+    const saved = {
+      GIT_DIR: process.env.GIT_DIR,
+      GIT_WORK_TREE: process.env.GIT_WORK_TREE,
+    }
+    process.env.GIT_DIR = join(checkout, ".git")
+    process.env.GIT_WORK_TREE = checkout
+    try {
+      const { dir, write, commit, check, base, git } = repo()
+      try {
+        assert.equal(realpathSync(git("rev-parse", "--show-toplevel")), realpathSync(dir))
+        write("apps/web/src/x.ts", "export const x = 1\n")
+        commit()
+        const result = check(base)
+        assert.equal(result.status, 1)
+        assert.match(result.stderr, /apps\/web\/src\/x\.ts/)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) Reflect.deleteProperty(process.env, key)
+        else process.env[key] = value
+      }
+    }
+    assert.equal(gitAt(checkout, "rev-parse", "HEAD"), headBefore)
+  })
+
+  it("runs this validation from the product CI workflow on pull requests", () => {
+    const workflow = readFileSync(
+      resolve(import.meta.dirname, "../.github/workflows/ci.yml"),
+      "utf8"
+    )
+    assert.match(
+      workflow,
+      /if: github\.event_name == 'pull_request'\s*\n\s*run: pnpm changeset:check origin\/\$\{\{ github\.base_ref \}\}/
+    )
+    const manifest = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, "../package.json"), "utf8")
+    ) as { scripts: Record<string, string> }
+    assert.match(manifest.scripts["changeset:check"] ?? "", /changeset-check\.mts --base/)
+  })
+})
+
+describe("parser parity with the real Changesets CLI", () => {
+  const cli = resolve(import.meta.dirname, "../node_modules/@changesets/cli/bin.js")
+  const realCliAccepts = (content: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "changeset-parity-"))
+    try {
+      const write = (path: string, body: string) => {
+        mkdirSync(dirname(join(dir, path)), { recursive: true })
+        writeFileSync(join(dir, path), body)
+      }
+      write("package.json", JSON.stringify({ name: "portfolio", version: "0.2.0", private: true }))
+      write("pnpm-workspace.yaml", "packages:\n  - apps/*\n")
+      write(
+        "apps/web/package.json",
+        JSON.stringify({ name: "@portfolio/web", version: "0.2.0", private: true })
+      )
+      write(
+        ".changeset/config.json",
+        JSON.stringify({
+          baseBranch: "main",
+          access: "restricted",
+          privatePackages: { version: true, tag: false },
+          changelog: "@changesets/cli/changelog",
+          commit: false,
+        })
+      )
+      write(".changeset/case.md", content)
+      const run = spawnSync(process.execPath, [cli, "version"], {
+        cwd: dir,
+        encoding: "utf8",
+        env: isolatedEnv(),
+      })
+      return run.status === 0
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+  const acceptedByPolicy = (content: string) =>
+    evaluateChanges({
+      files: [{ path: ".changeset/case.md", status: "A" }],
+      addedChangesets: [parseChangeset(".changeset/case.md", content)],
+      versionOnlyManifests: [],
+      workspacePackages: ["@portfolio/web"],
+    }).ok
+
+  const cases: ReadonlyArray<readonly [string, string, boolean]> = [
+    ["double-quoted key", '---\n"@portfolio/web": minor\n---\n\nNote.\n', true],
+    ["single-quoted key", "---\n'@portfolio/web': patch\n---\n\nNote.\n", true],
+    ["unquoted key", "---\n@portfolio/web: minor\n---\n\nNote.\n", false],
+    ["unbalanced quote", '---\n"@portfolio/web: minor\n---\n\nNote.\n', false],
+    [
+      "duplicate key",
+      '---\n"@portfolio/web": minor\n"@portfolio/web": patch\n---\n\nNote.\n',
+      false,
+    ],
+    ["malformed line", '---\n"@portfolio/web" minor\n---\n\nNote.\n', false],
+  ]
+  for (const [name, content, expected] of cases) {
+    it(`${name} matches the CLI (${expected ? "accept" : "reject"})`, () => {
+      assert.equal(realCliAccepts(content), expected)
+      assert.equal(acceptedByPolicy(content), expected)
+    })
+  }
 })
