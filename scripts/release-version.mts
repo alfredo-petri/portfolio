@@ -2,7 +2,7 @@
 // record (spec 002, Q10). `--check` only verifies that every @portfolio/* package shares the root
 // version, which the documentation MCP reports.
 import { execFileSync } from "node:child_process"
-import { readdirSync, readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -20,6 +20,7 @@ const workspacePackages = (root: string) =>
     })
     .map((dir) => ({ dir, manifest: readJson(join(dir, "package.json")) }))
     .filter(({ manifest }) => String(manifest.name).startsWith("@portfolio/"))
+    .sort((a, b) => String(a.manifest.name).localeCompare(String(b.manifest.name)))
 
 export const checkProductVersion = (root: string) => {
   const { version } = readJson(join(root, "package.json"))
@@ -33,32 +34,59 @@ export const checkProductVersion = (root: string) => {
   console.log(`product version ${version} matches ${workspacePackages(root).length} package(s)`)
 }
 
-/** Copies the newest package release section into the root CHANGELOG with its date. */
-const syncChangelog = (root: string, version: string, packageDir: string, date: string) => {
-  const packageLog = readFileSync(join(packageDir, "CHANGELOG.md"), "utf8")
-  const section = packageLog.split(/^## /m).find((part) => part.startsWith(`${version}\n`))
-  if (!section) throw new Error(`No ${version} section in ${packageDir}/CHANGELOG.md`)
-  const notes = section
-    .slice(version.length)
-    .replace(/^### .*$/gm, "")
-    .replace(/^- [0-9a-f]{7,}: /gm, "- ")
-    .trim()
+const PLACEHOLDERS = new Set(["No changes in this release.", "Updated dependencies."])
+
+/** Release note bullets for `version` in a package changelog, without headings or placeholders. */
+const packageNotes = (packageDir: string, version: string): string[] => {
+  const path = join(packageDir, "CHANGELOG.md")
+  if (!existsSync(path)) return []
+  const log = readFileSync(path, "utf8")
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const section = new RegExp(`(?:^|\\n)## ${escaped}\\r?\\n([\\s\\S]*?)(?=\\n## |$)`).exec(log)
+  if (!section?.[1]) return []
+  return section[1]
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"))
+    .map((line) => line.replace(/^- (?:[0-9a-f]{7,}: )?/, "").trim())
+    .filter((line) => line !== "" && !PLACEHOLDERS.has(line))
+}
+
+/** Inserts one release section for `version` after the root header, keeping earlier history. */
+const syncChangelog = (
+  root: string,
+  version: string,
+  packages: readonly string[],
+  date: string
+) => {
+  const notes = [...new Set(packages.flatMap((dir) => packageNotes(dir, version)))]
+  if (notes.length === 0) throw new Error(`No release notes found for ${version}`)
   const rootLog = readFileSync(join(root, "CHANGELOG.md"), "utf8")
-  const [title, ...rest] = rootLog.split(/\n(?=## )/)
-  writeFileSync(
-    join(root, "CHANGELOG.md"),
-    [title, `## ${version} — ${date}\n\n${notes}\n`, ...rest].join("\n")
-  )
+  const [preamble = "# Releases\n", ...sections] = rootLog.split(/\n(?=## )/)
+  const previous = sections
+    .filter((section) => !new RegExp(`^## ${version.replace(/\./g, "\\.")}(?:\\s|$)`).test(section))
+    .map((section) => section.trimEnd())
+  const release = `## ${version} — ${date}\n\n${notes.map((note) => `- ${note}`).join("\n")}`
+  const body = [preamble.trimEnd(), release, ...previous].join("\n\n")
+  writeFileSync(join(root, "CHANGELOG.md"), `${body}\n`)
 }
 
 export const syncRootRelease = (root: string, date = new Date().toISOString().slice(0, 10)) => {
-  const [product] = workspacePackages(root)
-  if (!product) throw new Error("No @portfolio/* package found")
-  const { version } = product.manifest
+  const packages = workspacePackages(root)
+  if (packages.length === 0) throw new Error("No @portfolio/* package found")
+  const versions = new Set(packages.map(({ manifest }) => manifest.version))
+  if (versions.size !== 1)
+    throw new Error(`Fixed packages have different versions: ${[...versions]}`)
+  const version = String(packages[0]?.manifest.version)
   const manifestPath = join(root, "package.json")
   const manifest = readJson(manifestPath)
   writeFileSync(manifestPath, `${JSON.stringify({ ...manifest, version }, null, 2)}\n`)
-  syncChangelog(root, version, product.dir, date)
+  syncChangelog(
+    root,
+    version,
+    packages.map(({ dir }) => dir),
+    date
+  )
   checkProductVersion(root)
 }
 
