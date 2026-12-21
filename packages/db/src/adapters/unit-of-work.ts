@@ -3,7 +3,12 @@ import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import { fromDrizzle, type PgBoss } from "pg-boss"
 
 import type { ContactTransactionPorts } from "@portfolio/contact"
-import { uuidv7, type OperationStore, type StoredResponse } from "@portfolio/shared-kernel"
+import {
+  uuidv7,
+  type JobScheduler,
+  type OperationStore,
+  type StoredResponse,
+} from "@portfolio/shared-kernel"
 
 import { contactMessage, domainEvent, operation } from "../schema/app.ts"
 
@@ -76,7 +81,23 @@ export const createOperationStore = (executor: Database | Transaction): Operatio
   },
 })
 
-const contactPorts = (tx: Transaction, boss: PgBoss): ContactTransactionPorts => ({
+export type UnitOfWorkOptions = {
+  // Test seam: wraps the transactional job scheduler, e.g. to force a failure.
+  decorateJobs?: (jobs: JobScheduler) => JobScheduler
+}
+
+const createJobScheduler = (tx: Transaction, boss: PgBoss): JobScheduler => ({
+  enqueue: async (queue, data, options) => {
+    const id = await boss.send(queue, data, { id: options.id, db: fromDrizzle(tx, sql) })
+    if (id === null) throw new Error(`Job ${options.id} was not accepted by queue ${queue}`)
+  },
+})
+
+const contactPorts = (
+  tx: Transaction,
+  boss: PgBoss,
+  options: UnitOfWorkOptions
+): ContactTransactionPorts => ({
   messages: {
     insert: async (message) => {
       await tx.insert(contactMessage).values(message)
@@ -101,15 +122,14 @@ const contactPorts = (tx: Transaction, boss: PgBoss): ContactTransactionPorts =>
       })
     },
   },
-  jobs: {
-    enqueue: async (queue, data, options) => {
-      const id = await boss.send(queue, data, { id: options.id, db: fromDrizzle(tx, sql) })
-      if (id === null) throw new Error(`Job ${options.id} was not accepted by queue ${queue}`)
-    },
-  },
+  jobs: (options.decorateJobs ?? ((jobs) => jobs))(createJobScheduler(tx, boss)),
 })
 
-export const createContactUnitOfWork = (db: Database, boss: PgBoss) => ({
+export const createContactUnitOfWork = (
+  db: Database,
+  boss: PgBoss,
+  options: UnitOfWorkOptions = {}
+) => ({
   run: <T>(work: (ports: ContactTransactionPorts) => Promise<T>): Promise<T> =>
-    db.transaction((tx) => work(contactPorts(tx, boss))),
+    db.transaction((tx) => work(contactPorts(tx, boss, options))),
 })

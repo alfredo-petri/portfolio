@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify"
 import { afterAll, beforeAll } from "vitest"
 
+import type { UnitOfWorkOptions } from "@portfolio/db"
 import { useTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
 
 import { buildApp } from "../src/app.ts"
@@ -21,18 +22,21 @@ const COUNTABLE = new Set([
 ])
 
 // Builds the API against a database cloned for the calling test file.
-export const useTestApp = (): TestApp => {
+export const useTestApp = (unitOfWork: UnitOfWorkOptions = {}): TestApp => {
   const database = useTestDatabase()
   const state = { database } as TestApp
 
   beforeAll(async () => {
     const organizationId = await database.createOrganization()
-    state.context = await createApiContext({
-      databaseUrl: database.url,
-      organizationId,
-      operationHashSecret: "test-operation-hash-secret",
-      serviceVersion: "0.0.0-test",
-    })
+    state.context = await createApiContext(
+      {
+        databaseUrl: database.url,
+        organizationId,
+        operationHashSecret: "test-operation-hash-secret",
+        serviceVersion: "0.0.0-test",
+      },
+      { unitOfWork }
+    )
     state.app = await buildApp(state.context)
     state.countRows = async (table) => {
       if (!COUNTABLE.has(table)) throw new Error(`Unexpected table ${table}`)

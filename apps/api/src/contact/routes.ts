@@ -9,7 +9,7 @@ import { sendError } from "../http/errors.ts"
 
 export const registerContactRoutes = (app: FastifyInstance, context: ApiContext): void => {
   const submit = submitContactMessage({
-    unitOfWork: createContactUnitOfWork(context.db, context.boss),
+    unitOfWork: createContactUnitOfWork(context.db, context.boss, context.unitOfWork),
     clock: context.clock,
     hasher: createRequestHasher(context.config.operationHashSecret),
   })
@@ -22,13 +22,18 @@ export const registerContactRoutes = (app: FastifyInstance, context: ApiContext)
       ])
     }
 
-    const result = await submit({
-      organizationId: context.config.organizationId,
-      actor: { type: "anonymous" },
-      idempotencyKey,
-      input: request.body,
-      traceparent: null,
-    })
+    let result: Awaited<ReturnType<typeof submit>>
+    try {
+      result = await submit({
+        organizationId: context.config.organizationId,
+        actor: { type: "anonymous" },
+        idempotencyKey,
+        input: request.body,
+        traceparent: null,
+      })
+    } catch {
+      return sendError(reply, 503, "unavailable")
+    }
 
     switch (result.kind) {
       case "invalid":

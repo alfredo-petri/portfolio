@@ -2,7 +2,7 @@ import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import pg from "pg"
 import { PgBoss } from "pg-boss"
 
-import { PGBOSS_SCHEMA } from "@portfolio/db"
+import { PGBOSS_SCHEMA, type UnitOfWorkOptions } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
 export type ApiConfig = {
@@ -18,14 +18,20 @@ export type ApiContext = {
   db: NodePgDatabase
   boss: PgBoss
   clock: Clock
+  unitOfWork: UnitOfWorkOptions
   close: () => Promise<void>
 }
 
 export const systemClock: Clock = { now: () => new Date() }
 
+export type ApiContextOptions = {
+  clock?: Clock
+  unitOfWork?: UnitOfWorkOptions
+}
+
 export const createApiContext = async (
   config: ApiConfig,
-  clock: Clock = systemClock
+  options: ApiContextOptions = {}
 ): Promise<ApiContext> => {
   const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10 })
   const boss = new PgBoss({
@@ -44,7 +50,8 @@ export const createApiContext = async (
     pool,
     db: drizzle({ client: pool }),
     boss,
-    clock,
+    clock: options.clock ?? systemClock,
+    unitOfWork: options.unitOfWork ?? {},
     close: async () => {
       await boss.stop({ graceful: false })
       await pool.end()
