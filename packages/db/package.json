@@ -7,12 +7,12 @@
     ".": "./src/index.ts",
     "./testing": "./src/testing/index.ts",
     "./testing/global-setup": "./src/testing/global-setup.ts",
-    "./testing/vitest": "./src/testing/use-test-database.ts"
+    "./testing/vitest": "./src/testing/test-database.ts"
   },
   "scripts": {
     "type-check": "tsc --noEmit -p .",
     "db:generate": "drizzle-kit generate",
-    "db:check": "sh scripts/check-migrations.sh",
+    "db:check": "drizzle-kit check && node src/cli/check-migrations.ts",
     "db:migrate": "node src/cli/migrate.ts",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration"

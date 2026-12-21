@@ -2,12 +2,12 @@ import { describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"
 
-import { useTestWorker } from "../../test/use-test-worker.ts"
+import { setupTestWorker } from "../../test/test-worker.ts"
 import { createNotifyHandler, type NotifyJobData } from "./notify-contact-message.ts"
 
 describe("contact.notify worker", () => {
   describe("delivery and redelivery (CA8)", () => {
-    const harness = useTestWorker()
+    const harness = setupTestWorker()
 
     const notificationRows = async (messageId: string) =>
       (
@@ -66,7 +66,7 @@ describe("contact.notify worker", () => {
 
   describe("failure between the notifier and the commit (CA8)", () => {
     const flags = { failCommit: true }
-    const harness = useTestWorker({
+    const harness = setupTestWorker({
       afterNotificationRecord: async () => {
         if (flags.failCommit) {
           flags.failCommit = false
@@ -99,7 +99,7 @@ describe("contact.notify worker", () => {
   })
 
   describe("erased message (CA8b)", () => {
-    const harness = useTestWorker()
+    const harness = setupTestWorker()
 
     it("completes the job without notifying or recording", async () => {
       const messageId = await harness.submitMessage()
@@ -124,6 +124,30 @@ describe("contact.notify worker", () => {
         where: { data: { messageId } },
       })
       expect(job?.state).toBe("completed")
+    })
+  })
+
+  describe("lapsed claim", () => {
+    const harness = setupTestWorker()
+
+    it("rolls the record back when another attempt holds the job", async () => {
+      const messageId = await harness.submitMessage()
+      const handler = createNotifyHandler(harness.context)
+      const [stale] = await harness.context.boss.fetch<NotifyJobData>(QUEUES.contactNotify)
+      await harness.context.boss.fail(QUEUES.contactNotify, stale!, new Error("claim expired"))
+      const [current] = await harness.context.boss.fetch<NotifyJobData>(QUEUES.contactNotify, {
+        ignoreStartAfter: true,
+      })
+      expect(current?.retryCount).toBe(1)
+
+      await expect(handler(stale!)).rejects.toThrow("is no longer held by this attempt")
+
+      const rows = await harness.database.pool.query(
+        "select count(*)::int as total from app.contact_notification where message_id = $1",
+        [messageId]
+      )
+      expect(rows.rows).toEqual([{ total: 0 }])
+      expect(await handler(current!)).toBe("notified")
     })
   })
 })

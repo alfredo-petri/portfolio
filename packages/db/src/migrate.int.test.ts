@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { runMigrations } from "./migrate.ts"
 import { PGBOSS_SCHEMA, QUEUES, type QueueName } from "./queues.ts"
-import { useTestDatabase } from "./testing/use-test-database.ts"
+import { setupTestDatabase } from "./testing/test-database.ts"
 
 const snapshot = async (boss: PgBoss, query: (sql: string) => Promise<unknown[]>) => ({
   migrations: await query("select hash, created_at from drizzle.__drizzle_migrations order by id"),
@@ -36,7 +36,7 @@ const snapshot = async (boss: PgBoss, query: (sql: string) => Promise<unknown[]>
 const NO_RETRY = { policy: "standard", retryDelay: 0, retryBackoff: false, deadLetter: null }
 
 describe("runMigrations (CA21)", () => {
-  const database = useTestDatabase()
+  const database = setupTestDatabase()
   let boss: PgBoss
 
   beforeAll(async () => {

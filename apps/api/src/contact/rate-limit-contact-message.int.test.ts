@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { describe, expect, it } from "vitest"
 
 import { CONTACT_RATE_LIMIT } from "../config.ts"
-import { useTestApp } from "../../test/use-test-app.ts"
+import { setupTestApp } from "../../test/test-app.ts"
 
 const valid = {
   name: "Example Person",
@@ -13,7 +13,7 @@ const valid = {
 }
 
 describe("POST /v1/contact-messages rate limit (CA7)", () => {
-  const harness = useTestApp({}, { contactRateLimit: CONTACT_RATE_LIMIT })
+  const harness = setupTestApp({}, { contactRateLimit: CONTACT_RATE_LIMIT })
 
   const submit = (remoteAddress: string, key: string = randomUUID()) =>
     harness.app.inject({

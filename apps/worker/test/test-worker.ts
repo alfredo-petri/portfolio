@@ -4,7 +4,7 @@ import { afterAll, beforeAll } from "vitest"
 
 import { submitContactMessage, type ContactNotifier } from "@portfolio/contact"
 import { createContactUnitOfWork, type QueueName } from "@portfolio/db"
-import { useTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
+import { setupTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
 import { createRequestHasher } from "@portfolio/shared-kernel"
 
 import { createWorkerContext, type WorkerContext, type WorkerOptions } from "../src/context.ts"
@@ -26,8 +26,8 @@ export type TestWorker = {
 
 // Drives a worker context against a cloned database; jobs are fetched and settled by hand,
 // the same way pg-boss `work()` settles them.
-export const useTestWorker = (options: Omit<WorkerOptions, "notifier"> = {}): TestWorker => {
-  const database = useTestDatabase()
+export const setupTestWorker = (options: Omit<WorkerOptions, "notifier"> = {}): TestWorker => {
+  const database = setupTestDatabase()
   const state = { database, notifierCalls: [] as NotifierCall[] } as TestWorker
   const flags = { failNext: false }
 

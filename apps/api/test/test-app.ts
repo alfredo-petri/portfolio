@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify"
 import { afterAll, beforeAll } from "vitest"
 
 import type { UnitOfWorkOptions } from "@portfolio/db"
-import { useTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
+import { setupTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
 
 import { buildApp } from "../src/app.ts"
 import { createApiContext, type ApiConfig, type ApiContext } from "../src/context.ts"
@@ -23,11 +23,11 @@ const COUNTABLE = new Set([
 
 // Builds the API against a database cloned for the calling test file.
 // Rate limiting is generous by default so that tests submitting many messages are not throttled.
-export const useTestApp = (
+export const setupTestApp = (
   unitOfWork: UnitOfWorkOptions = {},
   config: Partial<Pick<ApiConfig, "contactRateLimit">> = {}
 ): TestApp => {
-  const database = useTestDatabase()
+  const database = setupTestDatabase()
   const state = { database } as TestApp
 
   beforeAll(async () => {

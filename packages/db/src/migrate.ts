@@ -27,8 +27,9 @@ const installQueues = async (connectionString: string): Promise<void> => {
     for (const { name, ...options } of QUEUE_DEFINITIONS) {
       const existing = await boss.getQueue(name)
       if (existing) {
-        const { policy: _policy, partition: _partition, ...mutable } = options
-        await boss.updateQueue(name, mutable)
+        // policy and partition cannot change after creation.
+        const { retryLimit, retryDelay, retryBackoff, deadLetter } = options
+        await boss.updateQueue(name, { retryLimit, retryDelay, retryBackoff, deadLetter })
       } else {
         await boss.createQueue(name, options)
       }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 
 import { describe, expect, it } from "vitest"
 
-import { useTestApp } from "../../test/use-test-app.ts"
+import { setupTestApp } from "../../test/test-app.ts"
 
 const valid = {
   name: "Example Person",
@@ -12,7 +12,7 @@ const valid = {
 }
 
 describe("POST /v1/contact-messages idempotency", () => {
-  const harness = useTestApp()
+  const harness = setupTestApp()
 
   const submit = (key: string, payload: object) =>
     harness.app.inject({

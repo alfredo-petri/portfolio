@@ -31,7 +31,7 @@
 - **`trustProxy` do Fastify e IP real do cliente.** Na P2 fica desligado (sem proxy), e o limitador usa o endereço da conexão. Atrás do Nginx, a P3 define a lista de proxies confiáveis e só aceita `X-Forwarded-For` vindo deles; até lá o limite de envio por cliente ([decisão](#13-decisões-aprovadas)) não é válido em produção. O IP continua sem ser gravado ou registrado.
 - Domínio da API, `BETTER_AUTH_URL` público, cookies e CORS de produção.
 - **Pasta de migrations na imagem.** A prontidão lê os hashes das migrations empacotadas ao carregar `@portfolio/db`; a imagem de API e worker precisa conter `packages/db/migrations`, ou o processo falha ao iniciar. A P3 decide se mantém a leitura no carregamento ou passa a lê-la sob demanda.
-- **Costura de teste `decorateJobs`.** A opção do unit of work só é usada por testes e não é alimentada por configuração de ambiente. A P3 avalia se a remove do caminho de produção (por exemplo, construindo o unit of work de teste à parte).
+- **Costuras de teste no código de produção.** `decorateJobs` (unit of work da API) e `afterNotificationRecord` (transação de notificação do worker) só são usadas por testes e não são alimentadas por configuração de ambiente. A P3 avalia removê-las do caminho de produção, por exemplo montando as variantes de teste à parte.
 
 ## 2. Contexto DDD
 
@@ -382,7 +382,7 @@ docker --context "$PORTFOLIO_DOCKER_CONTEXT" port portfolio-p2-pg 5432   # porta
 
 ### CI
 
-Serviço `postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5` com `pg_isready` como health. Etapas: instalação congelada, lint, formato, tipos, testes de unidade, `pnpm db:migrate` (duas vezes, CA21), checagem de diff do Drizzle, testes de integração, ensaio de backup/restauração (CA22), verificação de Changeset. Sem segredos reais; `BETTER_AUTH_SECRET` e `OPERATION_HASH_SECRET` do job são gerados na execução. O job entra no workflow de produto da P1.
+Serviço `postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5` com `pg_isready` como health. Etapas: instalação congelada, lint, formato, tipos, testes de unidade, `pnpm db:migrate` (duas vezes, CA21), checagem de migrations pendentes (`pnpm --filter @portfolio/db db:check`: `drizzle-kit check` e comparação em memória do schema com o último snapshot via `drizzle-kit/api`, sem escrever arquivos nem abrir prompt; renomeações ambíguas exigem migration escrita à mão), testes de integração, ensaio de backup/restauração (CA22), verificação de Changeset. Sem segredos reais; `BETTER_AUTH_SECRET` e `OPERATION_HASH_SECRET` do job são gerados na execução. O job entra no workflow de produto da P1.
 
 ## 10. Fronteira com a P1 e integração
 
@@ -423,8 +423,8 @@ Serviço `postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf1
 4. [ ] Saúde, migração e filas: RF10–RF11, CA17, CA21, CA27.
 5. [ ] Worker, reentrega e retenção: RF4, RF12, CA8, CA8b, CA15, CA18, CA29.
 6. [ ] Acesso e Better Auth: RF5, RF8, RF9, CA9, CA10, CA14, CA16, CA28.
-7. [ ] Eliminação e revogação: RF6–RF7, CA4b, CA4c, CA11–CA13.
-8. [ ] Telemetria e privacidade: CA19, CA20, CA25, CA26.
+7. [ ] Eliminação e revogação: RF6–RF7, CA4b, CA4c, CA11–CA13; consumo de `contact.erase` no worker; configuração da API e do worker validada com Zod na inicialização.
+8. [ ] Telemetria e privacidade: CA19, CA20, CA25, CA26; eventos `error` do pg-boss na API e no worker passam a ser registrados e medidos sem PII, em vez de descartados, com teste.
 9. [ ] Backup/restauração e limites de import: CA22–CA24.
 10. [ ] Rebase sobre a P1, lockfile, CI, guias, índice e Changeset.
 

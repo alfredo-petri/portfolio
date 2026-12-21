@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"
 
-import { useTestApp } from "../../test/use-test-app.ts"
+import { setupTestApp } from "../../test/test-app.ts"
 
 const validMessage = {
   name: "Example Person",
@@ -14,7 +14,7 @@ const validMessage = {
 }
 
 describe("POST /v1/contact-messages", () => {
-  const harness = useTestApp()
+  const harness = setupTestApp()
 
   it("accepts a valid contact message and stores the message, its event and its notify job in one transaction", async () => {
     const response = await harness.app.inject({

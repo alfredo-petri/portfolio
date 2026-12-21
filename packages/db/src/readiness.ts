@@ -11,11 +11,28 @@ const EXPECTED_MIGRATIONS = readMigrationFiles({ migrationsFolder: MIGRATIONS_FO
   (migration) => migration.hash
 )
 
-const checkReadiness = async (pool: pg.Pool, boss: PgBoss): Promise<boolean> => {
-  const applied = await pool.query<{ hash: string }>(
-    "select hash from drizzle.__drizzle_migrations order by id"
-  )
-  const hashes = applied.rows.map((row) => row.hash)
+// The server cancels the readiness query at the deadline, so a blocked check does not linger.
+const appliedMigrations = async (pool: pg.Pool, timeoutMs: number): Promise<string[]> => {
+  const client = await pool.connect()
+  let broken = false
+  try {
+    await client.query("begin")
+    await client.query(`set local statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`)
+    const applied = await client.query<{ hash: string }>(
+      "select hash from drizzle.__drizzle_migrations order by id"
+    )
+    await client.query("commit")
+    return applied.rows.map((row) => row.hash)
+  } catch (error) {
+    broken = true
+    throw error
+  } finally {
+    client.release(broken)
+  }
+}
+
+const checkReadiness = async (pool: pg.Pool, boss: PgBoss, timeoutMs: number): Promise<boolean> => {
+  const hashes = await appliedMigrations(pool, timeoutMs)
   if (EXPECTED_MIGRATIONS.some((hash) => !hashes.includes(hash))) return false
 
   const queues = await boss.getQueues(QUEUE_DEFINITIONS.map((queue) => queue.name))
@@ -34,7 +51,7 @@ export const isDatabaseReady = async (
     timer = setTimeout(() => resolve(false), timeoutMs)
   })
   try {
-    return await Promise.race([checkReadiness(pool, boss).catch(() => false), deadline])
+    return await Promise.race([checkReadiness(pool, boss, timeoutMs).catch(() => false), deadline])
   } finally {
     clearTimeout(timer)
   }

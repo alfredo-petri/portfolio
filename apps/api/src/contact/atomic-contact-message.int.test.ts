@@ -2,11 +2,11 @@ import { randomUUID } from "node:crypto"
 
 import { describe, expect, it } from "vitest"
 
-import { useTestApp } from "../../test/use-test-app.ts"
+import { setupTestApp } from "../../test/test-app.ts"
 
 describe("POST /v1/contact-messages atomicity (CA6)", () => {
   // The real enqueue runs inside the transaction before the failure, so the job must roll back too.
-  const harness = useTestApp({
+  const harness = setupTestApp({
     decorateJobs: (jobs) => ({
       enqueue: async (...args) => {
         await jobs.enqueue(...args)

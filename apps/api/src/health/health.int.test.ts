@@ -2,13 +2,13 @@ import { describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"
 
-import { useTestApp } from "../../test/use-test-app.ts"
+import { setupTestApp } from "../../test/test-app.ts"
 
 const VERSION = "0.0.0-test"
 
 describe("health checks (CA17)", () => {
   describe("with database, migrations and queues up to date", () => {
-    const harness = useTestApp()
+    const harness = setupTestApp()
 
     it("reports liveness and readiness with the version only", async () => {
       const live = await harness.app.inject({ method: "GET", url: "/health/live" })
@@ -22,7 +22,7 @@ describe("health checks (CA17)", () => {
   })
 
   describe("with a pending migration", () => {
-    const harness = useTestApp()
+    const harness = setupTestApp()
 
     it("is not ready", async () => {
       await harness.database.pool.query(
@@ -37,7 +37,7 @@ describe("health checks (CA17)", () => {
   })
 
   describe("with a missing queue", () => {
-    const harness = useTestApp()
+    const harness = setupTestApp()
 
     it("is not ready", async () => {
       await harness.context.boss.deleteQueue(QUEUES.operationsPurge)
@@ -50,7 +50,7 @@ describe("health checks (CA17)", () => {
   })
 
   describe("with the database unavailable", () => {
-    const harness = useTestApp()
+    const harness = setupTestApp()
 
     it("stays live without touching the database but is not ready", async () => {
       await harness.context.pool.end()

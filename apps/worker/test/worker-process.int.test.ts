@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
-import { useTestWorker } from "./use-test-worker.ts"
+import { QUEUES } from "@portfolio/db"
+
+import { setupTestWorker } from "./test-worker.ts"
 
 const MAIN = fileURLToPath(new URL("../src/main.ts", import.meta.url))
 
@@ -31,9 +33,10 @@ const waitFor = async <T>(probe: () => Promise<T | undefined>, timeoutMs = 15_00
 }
 
 describe("worker process (CA18)", () => {
-  const harness = useTestWorker()
+  const harness = setupTestWorker()
   let child: ChildProcess
   let baseUrl: string
+  let stderr = ""
 
   beforeAll(async () => {
     const port = await freePort()
@@ -48,6 +51,10 @@ describe("worker process (CA18)", () => {
       },
       stdio: ["ignore", "ignore", "pipe"],
     })
+    child.stderr?.setEncoding("utf8")
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk
+    })
   })
 
   afterAll(async () => {
@@ -57,7 +64,7 @@ describe("worker process (CA18)", () => {
     }
   })
 
-  it("reports liveness and readiness, processes notify jobs and stops on SIGTERM", async () => {
+  it("reports health, processes notify jobs and finishes the running job on SIGTERM", async () => {
     const live = await waitFor(async () => {
       const response = await fetch(`${baseUrl}/health/live`)
       return response.ok ? response : undefined
@@ -80,8 +87,35 @@ describe("worker process (CA18)", () => {
       return rows.rows.length === 1 ? true : undefined
     })
 
+    // A job still running when SIGTERM arrives finishes before the process exits.
+    const locker = await harness.database.pool.connect()
+    await locker.query("begin")
+    await locker.query("lock table app.contact_notification in access exclusive mode")
+    const pendingMessage = await harness.submitMessage()
+    await waitFor(async () => {
+      const [job] = await harness.context.boss.findJobs(QUEUES.contactNotify, {
+        where: { data: { messageId: pendingMessage } },
+      })
+      return job?.state === "active" ? true : undefined
+    })
+
     child.kill("SIGTERM")
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    expect(child.exitCode).toBeNull()
+    await locker.query("rollback")
+    locker.release()
+
     const [code] = await once(child, "exit")
     expect(code).toBe(0)
+    const [job] = await harness.context.boss.findJobs(QUEUES.contactNotify, {
+      where: { data: { messageId: pendingMessage } },
+    })
+    expect(job?.state).toBe("completed")
+    const notified = await harness.database.pool.query(
+      "select count(*)::int as total from app.contact_notification where message_id = $1",
+      [pendingMessage]
+    )
+    expect(notified.rows).toEqual([{ total: 1 }])
+    expect(stderr).toBe("")
   })
 })

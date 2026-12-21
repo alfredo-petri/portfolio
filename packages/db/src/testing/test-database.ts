@@ -11,7 +11,7 @@ export type TestDatabase = {
 }
 
 // Clones the migrated template into a database owned by the calling test file.
-export const useTestDatabase = (): TestDatabase => {
+export const setupTestDatabase = (): TestDatabase => {
   const adminUrl = inject("adminDatabaseUrl")
   const template = inject("templateDatabase")
   const name = uniqueTestDatabaseName()

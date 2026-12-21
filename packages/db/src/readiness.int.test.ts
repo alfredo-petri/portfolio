@@ -6,10 +6,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { PGBOSS_SCHEMA } from "./queues.ts"
 import { isDatabaseReady } from "./readiness.ts"
-import { useTestDatabase } from "./testing/use-test-database.ts"
+import { setupTestDatabase } from "./testing/test-database.ts"
 
 describe("isDatabaseReady", () => {
-  const database = useTestDatabase()
+  const database = setupTestDatabase()
   let boss: PgBoss
   let silentServer: Server
   const sockets = new Set<Socket>()
@@ -61,5 +61,40 @@ describe("isDatabaseReady", () => {
     expect(performance.now() - started).toBeLessThan(2_000)
     for (const socket of sockets) socket.destroy()
     await hanging.end().catch(() => undefined)
+  })
+
+  it("uses a 2 second deadline by default", async () => {
+    const hanging = new pg.Pool({
+      connectionString: `postgres://example:example@127.0.0.1:${silentPort}/example`,
+      connectionTimeoutMillis: 60_000,
+    })
+    hanging.on("error", () => undefined)
+    const started = performance.now()
+
+    expect(await isDatabaseReady(hanging, boss)).toBe(false)
+
+    const elapsed = performance.now() - started
+    expect(elapsed).toBeGreaterThanOrEqual(1_900)
+    expect(elapsed).toBeLessThan(3_000)
+    for (const socket of sockets) socket.destroy()
+    await hanging.end().catch(() => undefined)
+  })
+
+  it("cancels a blocked readiness query on the server at the deadline", async () => {
+    const locker = await database.pool.connect()
+    await locker.query("begin")
+    await locker.query("lock table drizzle.__drizzle_migrations in access exclusive mode")
+    try {
+      expect(await isDatabaseReady(database.pool, boss, { timeoutMs: 300 })).toBe(false)
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      const waiting = await locker.query(
+        "select count(*)::int as total from pg_stat_activity where pid <> pg_backend_pid() and state = 'active' and query like '%__drizzle_migrations%'"
+      )
+      expect(waiting.rows).toEqual([{ total: 0 }])
+    } finally {
+      await locker.query("rollback")
+      locker.release()
+    }
+    expect(await isDatabaseReady(database.pool, boss)).toBe(true)
   })
 })

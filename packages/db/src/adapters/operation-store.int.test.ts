@@ -3,11 +3,11 @@ import { randomUUID } from "node:crypto"
 import { drizzle } from "drizzle-orm/node-postgres"
 import { beforeAll, describe, expect, it } from "vitest"
 
-import { useTestDatabase } from "../testing/use-test-database.ts"
+import { setupTestDatabase } from "../testing/test-database.ts"
 import { createOperationStore } from "./unit-of-work.ts"
 
 describe("OperationStore", () => {
-  const database = useTestDatabase()
+  const database = setupTestDatabase()
   let organizationId: string
 
   beforeAll(async () => {
