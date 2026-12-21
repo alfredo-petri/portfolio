@@ -243,7 +243,7 @@ O exemplo mostra só a primeira e a última das 7 regras e usa 307 para `S`. Nod
 - [x] T6 `ci.yml`, Changesets e `docs:setup`/pin (CA-17 a CA-19). Corrigir o guia de pnpm (R18).
 - [x] T7 Playwright em três viewports com axe (CA-09 a CA-12, CA-14). Orçamento de JS.
 - [x] T8 Paridade (CA-15), remoção do Next, do MDX e das dependências sem uso, e `vercel.json` (CA-16, R12).
-- [ ] T9 Atualizar documentação, registro de componentes e decisões, criar o changeset `minor` e validar pelo MCP (CA-21). Depois do merge, rodar o smoke CA-04 em produção e confirmar o CA-20, inclusive Root Directory `.` e o deploy de produção pela integração Git.
+- [x] T9 Atualizar documentação, registro de componentes e decisões, criar o changeset `minor` e validar pelo MCP (CA-21). Depois do merge, rodar o smoke CA-04 em produção e confirmar o CA-20, inclusive Root Directory `.` e o deploy de produção pela integração Git.
 
 ## TDD: primeiro teste a falhar
 
