@@ -96,6 +96,9 @@ export const createNotifyHandler = (context: WorkerContext) => {
               job.retryCount >=
               (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactNotify)?.retryLimit ??
                 0),
+            hasDeadLetter: Boolean(
+              QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactNotify)?.deadLetter
+            ),
           })
           logger.error(
             {

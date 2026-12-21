@@ -105,7 +105,7 @@ export const submitContactMessage =
         },
         { id: event.id }
       )
-      await operations.complete(command.organizationId, begin.id, "succeeded", { messageId })
+      await operations.complete(organizationId, begin.id, "succeeded", { messageId })
 
       return {
         kind: "accepted",

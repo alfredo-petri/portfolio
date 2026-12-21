@@ -99,6 +99,9 @@ export const createEraseHandler =
               job.retryCount >=
               (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactErase)?.retryLimit ??
                 0),
+            hasDeadLetter: Boolean(
+              QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactErase)?.deadLetter
+            ),
           })
           logger.error(
             {

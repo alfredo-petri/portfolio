@@ -119,6 +119,15 @@ describe("queue and job metrics", () => {
       durationMs: 5,
       retryCount: 5,
       definitive: true,
+      hasDeadLetter: true,
+    })
+    telemetry.recordJob({
+      queue: "operations.purge",
+      outcome: "error",
+      durationMs: 5,
+      retryCount: 1,
+      definitive: true,
+      hasDeadLetter: false,
     })
     telemetry.recordQueueDepth([
       { queue: "contact.notify", state: "queued", value: 3 },
@@ -133,6 +142,7 @@ describe("queue and job metrics", () => {
     expect(byName.has("portfolio.job.retries")).toBe(true)
     expect(byName.has("portfolio.job.failures")).toBe(true)
     expect(byName.has("portfolio.job.dead_letter")).toBe(true)
+    expect(byName.has("portfolio.job.definitive_failures")).toBe(true)
     expect(byName.has("portfolio.queue.depth")).toBe(true)
     const sample: { attributes: Record<string, unknown> }[] = []
     for (const metric of byName.values()) {
@@ -144,6 +154,7 @@ describe("queue and job metrics", () => {
     const json = JSON.stringify(sample.map((point) => point.attributes))
     expect(json).toContain("contact.notify")
     expect(json).toContain("contact.erase.dead")
+    expect(json).toContain("operations.purge")
     expect(json).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/i)
     await telemetry.shutdown()
   })

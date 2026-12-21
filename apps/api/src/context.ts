@@ -11,6 +11,7 @@ import { PGBOSS_SCHEMA, createDatabase, type Database, type UnitOfWorkOptions } 
 import type { Clock } from "@portfolio/shared-kernel"
 
 import { createAuth, type Auth } from "./auth/auth.ts"
+import { createAuthLogger } from "./auth/logger.ts"
 import type { ApiConfig } from "./config.ts"
 
 export type ApiContext = {
@@ -68,7 +69,7 @@ export const createApiContext = async (
     pool,
     db,
     boss,
-    auth: createAuth(db, config.auth),
+    auth: createAuth(db, config.auth, { logger: createAuthLogger(telemetry) }),
     clock: options.clock ?? systemClock,
     telemetry,
     unitOfWork: options.unitOfWork ?? {},

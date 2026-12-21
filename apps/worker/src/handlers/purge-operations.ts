@@ -49,6 +49,7 @@ export const createPurgeOperationsHandler = (context: WorkerContext) => {
               retryCount >=
               (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.operationsPurge)
                 ?.retryLimit ?? 0),
+            hasDeadLetter: false,
           })
           logger.error(
             {

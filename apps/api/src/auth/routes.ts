@@ -3,6 +3,9 @@ import type { FastifyInstance, FastifyRequest } from "fastify"
 
 import type { Actor } from "@portfolio/shared-kernel"
 
+import { getRequestTrace } from "../http/trace.ts"
+import { runWithAuthTrace } from "./logger.ts"
+
 import type { Auth } from "./auth.ts"
 
 export const registerAuthRoutes = (app: FastifyInstance, auth: Auth): void => {
@@ -11,13 +14,21 @@ export const registerAuthRoutes = (app: FastifyInstance, auth: Auth): void => {
     url: "/auth/*",
     handler: async (request, reply) => {
       const url = new URL(request.url, auth.options.baseURL)
-      const response = await auth.handler(
-        new Request(url, {
-          method: request.method,
-          headers: fromNodeHeaders(request.headers),
-          ...(request.body ? { body: JSON.stringify(request.body) } : {}),
-        })
-      )
+      const authRequest = new Request(url, {
+        method: request.method,
+        headers: fromNodeHeaders(request.headers),
+        ...(request.body ? { body: JSON.stringify(request.body) } : {}),
+      })
+      const trace = getRequestTrace(request)
+      const response = trace
+        ? await runWithAuthTrace(
+            {
+              trace_id: trace.span.spanContext().traceId,
+              span_id: trace.span.spanContext().spanId,
+            },
+            () => auth.handler(authRequest)
+          )
+        : await auth.handler(authRequest)
       reply.status(response.status)
       response.headers.forEach((value, key) => {
         if (key !== "set-cookie") reply.header(key, value)

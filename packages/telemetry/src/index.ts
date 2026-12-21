@@ -62,7 +62,9 @@ export type Telemetry = {
     durationMs: number
     retryCount?: number
     definitive?: boolean
+    hasDeadLetter?: boolean
   }) => void
+  runWithSpan: <T>(span: Span, fn: () => T) => T
   recordQueueDepth: (depths: readonly { queue: string; state: string; value: number }[]) => void
   forceFlush: () => Promise<void>
   shutdown: () => Promise<void>
@@ -263,8 +265,11 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
   const jobRetries = meter.createCounter("portfolio.job.retries", {
     description: "Job failures that will be retried",
   })
+  const jobDefinitive = meter.createCounter("portfolio.job.definitive_failures", {
+    description: "Definitive job failures",
+  })
   const jobDeadLetter = meter.createCounter("portfolio.job.dead_letter", {
-    description: "Definitive job failures (dead letter)",
+    description: "Definitive failures in queues with a dead letter queue",
   })
   const depths = new Map<string, { queue: string; state: string; value: number }>()
   const depthGauge = meter.createObservableGauge("portfolio.queue.depth", {
@@ -323,14 +328,17 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
         "http.response.status_code": statusCode,
       })
     },
-    recordJob: ({ queue, outcome, durationMs, definitive }) => {
+    recordJob: ({ queue, outcome, durationMs, definitive, hasDeadLetter }) => {
       jobDuration.record(durationMs, { "messaging.destination.name": queue, outcome })
       if (outcome === "error") {
         jobFailures.add(1, { "messaging.destination.name": queue })
-        if (definitive) jobDeadLetter.add(1, { "messaging.destination.name": queue })
-        else jobRetries.add(1, { "messaging.destination.name": queue })
+        if (definitive) {
+          jobDefinitive.add(1, { "messaging.destination.name": queue })
+          if (hasDeadLetter) jobDeadLetter.add(1, { "messaging.destination.name": queue })
+        } else jobRetries.add(1, { "messaging.destination.name": queue })
       }
     },
+    runWithSpan: (span, fn) => context.with(trace.setSpan(context.active(), span), fn),
     recordQueueDepth: (entries) => {
       for (const entry of entries) {
         depths.set(`${entry.queue}:${entry.state}`, entry)

@@ -31,6 +31,7 @@ export type WorkerContext = {
   clock: Clock
   notifier: ContactNotifier
   telemetry: Telemetry
+  stopQueueMetrics: (() => void) | null
   afterNotificationRecord: (tx: Transaction) => Promise<void>
   close: () => Promise<void>
 }
@@ -69,7 +70,7 @@ export const createWorkerContext = async (
     logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error")
   })
   await boss.start()
-  return {
+  const context: WorkerContext = {
     config,
     pool,
     db: createDatabase({ client: pool }),
@@ -77,11 +78,14 @@ export const createWorkerContext = async (
     clock: options.clock ?? systemClock,
     notifier: options.notifier ?? recordingNotifier,
     telemetry,
+    stopQueueMetrics: null,
     afterNotificationRecord: options.afterNotificationRecord ?? (async () => undefined),
     close: async () => {
+      context.stopQueueMetrics?.()
       await boss.stop({ graceful: true, timeout: 10_000 })
       if (!pool.ended) await pool.end()
       await telemetry.shutdown()
     },
   }
+  return context
 }

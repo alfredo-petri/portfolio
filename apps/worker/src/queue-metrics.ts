@@ -12,7 +12,7 @@ export const collectQueueDepths = async (context: WorkerContext): Promise<number
     const current = stats.at(-1)
     if (!current) continue
     entries.push(
-      { queue: definition.name, state: "queued", value: current.queuedCount },
+      { queue: definition.name, state: "ready", value: current.readyCount },
       { queue: definition.name, state: "active", value: current.activeCount },
       { queue: definition.name, state: "deferred", value: current.deferredCount },
       { queue: definition.name, state: "failed", value: current.failedCount }

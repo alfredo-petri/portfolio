@@ -20,5 +20,5 @@ export const startWorkers = async (context: WorkerContext): Promise<void> => {
   await context.boss.work(QUEUES.operationsPurge, { batchSize: 1 }, async ([job]) => {
     await purge(job)
   })
-  startQueueMetrics(context)
+  context.stopQueueMetrics = startQueueMetrics(context)
 }

@@ -11,7 +11,14 @@ export type AuthConfig = {
   testCredentials: boolean
 }
 
-export type AuthOptions = { plugins?: BetterAuthPlugin[] }
+export type AuthOptions = {
+  plugins?: BetterAuthPlugin[]
+  logger?: {
+    disabled?: boolean
+    level?: "debug" | "info" | "warn" | "error"
+    log?: (level: "debug" | "info" | "warn" | "error", message: string, ...args: unknown[]) => void
+  }
+}
 
 // Identity and sessions only. Sign-up is closed: GitHub signs in existing users, whose permissions
 // come from app.access_grant (Spec 003, approved decisions).
@@ -35,6 +42,7 @@ export const createAuth = (db: Database, config: AuthConfig, options: AuthOption
     }),
     emailAndPassword: { enabled: config.testCredentials },
     plugins: options.plugins ?? [],
+    ...(options.logger ? { logger: options.logger as never } : {}),
     socialProviders: config.github
       ? {
           github: {
