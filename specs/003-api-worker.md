@@ -286,6 +286,8 @@ interface Clock { now(): Date }
 
 `DenyReason`: `unauthenticated` | `no_grant` | `grant_revoked` | `grant_expired` | `locale_not_granted` | `organization_mismatch` | `not_owner` | `invalid_state`.
 
+**Múltiplas concessões (aprovado em 2026-12-21):** para ator com mais de uma concessão ativa, cada uma é avaliada isoladamente (`role` e `locales` da própria linha) e a decisão autoriza se alguma cobrir a ação e o idioma; nunca se combina o papel de uma com os idiomas de outra. Revogadas e expiradas são ignoradas. O `grantId` registrado na decisão é determinístico, independente da ordem das linhas: papel `owner` antes de `admin`, depois menor `id`. A ausência de `locale` em `contact-message.read` ou `contact-message.erase` nega com `locale_not_granted`.
+
 ### Matriz de política inicial
 
 | Ação | Quem | Organização | Idioma | Estado/recurso |
@@ -365,6 +367,7 @@ Nomes com escopo `@portfolio/*`, conforme a convenção da P1.
 - **Compatibilidade futura:** expandir → migrar dados → contrair, em releases distintos; nunca remover coluna que a versão anterior ainda lê.
 - **Backup antes de migrar:** `pg_dump -Fc` do banco alvo, com o binário da mesma major do servidor (container da imagem fixada). Nesta fatia o ensaio roda sobre o banco de teste (CA22); o agendamento em produção fica na P3.
 - **Restauração:** `pg_restore` em banco novo e vazio, aplicar checagens de contagem e de hash das migrations, só então apontar a aplicação.
+- **Bancos locais antigos:** durante a P2 a migration `0000_initial` foi regenerada antes de qualquer release (tabelas `auth`, coluna `operation.result`, índice parcial de auditoria e `FOR SHARE`); um banco local criado por commits anteriores da P2 não é atualizado por `pnpm db:migrate`, porque o hash da 0000 mudou. Recriar o banco local descartável ou aplicar o SQL manualmente conforme a necessidade; nenhum script apaga bancos automaticamente.
 - **Reversão:** esta é a primeira migration. Em ambiente sem dados, remover os schemas `app`, `auth` e `pgboss` e voltar ao commit anterior. Com dados, restaurar o backup anterior e reativar o commit anterior. Não há migrations "down"; a reversão de dados é sempre por restauração ensaiada.
 
 ## 9. Ambiente local e CI
@@ -448,6 +451,8 @@ Todas as recomendações foram aprovadas pelo proprietário em 2026-12-20. Regis
 | Erros | A API devolve só `code` estável em inglês; web e MCP localizam. |
 | Versão | Uma única versão de produto para web, API e worker, com o mecanismo de Changesets entregue pela P1. |
 | Eventos | Estado, `domain_event` e job pg-boss na mesma transação do efeito, sem relay. |
+| Bootstrap (2026-12-21) | `PORTFOLIO_ORGANIZATION_ID` é obrigatório e deve ser um UUID: o mesmo ID da API, validado antes de qualquer escrita (biblioteca e CLI). Repetir com o mesmo ID não duplica organização, usuário nem concessão. Concessão `owner` expirada ou revogada não conta como ativa e é substituída. |
+| Múltiplas concessões (2026-12-21) | Avaliar todas as concessões ativas do ator (ignorar revogadas e expiradas). Cada concessão autoriza sozinha a ação e o idioma; atributos nunca são cruzados entre concessões. Os idiomas autorizados são a união das concessões. Registrar de forma determinística qual autorizou: maior papel (`owner` antes de `admin`), depois menor `id` da concessão. Ação que exige idioma sem idioma no recurso é negada (`locale_not_granted`). |
 
 ## 14. Referências
 

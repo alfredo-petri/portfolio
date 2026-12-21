@@ -1,5 +1,10 @@
 # Decisões de engenharia
 
+## 2026-12-21 — Bootstrap e múltiplas concessões (Spec 003)
+
+- `PORTFOLIO_ORGANIZATION_ID` é obrigatório e validado (UUID) no bootstrap, o mesmo ID da API; falhar antes de gravar. Repetir o bootstrap com o mesmo ID é idempotente.
+- Várias concessões ativas: cada uma autoriza sozinha ação e idioma, sem cruzar atributos; revogadas e expiradas são ignoradas, os idiomas são a união e a concessão autora é escolhida deterministicamente (papel e depois id).
+
 ## 2026-12-20 — API, autorização e worker (Spec 003)
 
 Escolhas aprovadas para a primeira fatia da API, a partir do módulo de contato. Detalhes e critérios na [Spec 003](../specs/003-api-worker.md).
