@@ -5,6 +5,7 @@ import { QUEUES } from "@portfolio/db"
 import { setupTestWorker } from "../../test/test-worker.ts"
 import { eraseContactMessage } from "@portfolio/contact"
 import { createContactErasureUnitOfWork } from "@portfolio/db"
+import { startWorkers } from "../worker.ts"
 import { createEraseHandler, type EraseJobData } from "./erase-contact-message.ts"
 
 describe("contact.erase worker", () => {
@@ -209,6 +210,37 @@ describe("contact.erase worker", () => {
         [messageId, operationId]
       )
       expect(counts.rows).toEqual([{ events: 1, audits: 1, name: null }])
+    })
+  })
+
+  describe("real worker consumption", () => {
+    const harness = setupTestWorker()
+
+    it("consumes contact.erase through startWorkers", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId } = await harness.requestErasure(messageId)
+      await startWorkers(harness.context)
+
+      const deadline = Date.now() + 15_000
+      let state: string | undefined
+      while (Date.now() < deadline) {
+        const [operation] = (
+          await harness.database.pool.query<{ status: string }>(
+            "select status from app.operation where id = $1",
+            [operationId]
+          )
+        ).rows
+        state = operation?.status
+        if (state === "succeeded") break
+        await new Promise((resolve) => setTimeout(resolve, 200))
+      }
+
+      expect(state).toBe("succeeded")
+      const message = await harness.database.pool.query(
+        "select name, erased_at is not null as erased from app.contact_message where id = $1",
+        [messageId]
+      )
+      expect(message.rows).toEqual([{ name: null, erased: true }])
     })
   })
 })
