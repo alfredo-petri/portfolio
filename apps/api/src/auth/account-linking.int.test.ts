@@ -59,7 +59,7 @@ describe("GitHub account linking (R2)", () => {
       "delete from auth.account; delete from auth.session; delete from auth.user"
     )
     await bootstrapOwner(drizzle({ client: database.pool }), {
-      organizationId: null,
+      organizationId: "0190d5a0-0000-7000-8000-00000000a0a1",
       organizationName: "Example Portfolio",
       email: OWNER_EMAIL,
       name: "Example Owner",
