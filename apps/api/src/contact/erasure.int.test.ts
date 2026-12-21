@@ -252,4 +252,162 @@ describe("contact message erasure and operations", () => {
     })
     expect(noGrant.statusCode).toBe(403)
   })
+
+  it("returns the immutable 202 pending for a new key on an erased message while the operation is terminal succeeded (I5b, R5)", async () => {
+    const messageId = await submit()
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+    await requestErasure(messageId, user.cookie)
+    const { eraseContactMessage } = await import("@portfolio/contact")
+    const { createContactErasureUnitOfWork } = await import("@portfolio/db")
+    const [job] = await harness.context.boss.findJobs<{
+      operationId: string
+      messageId: string
+      requestedBy: string
+    }>(QUEUES.contactErase, { where: { data: { messageId } } })
+    await eraseContactMessage({
+      unitOfWork: createContactErasureUnitOfWork(
+        harness.context.db,
+        harness.context.boss,
+        harness.context.clock
+      ),
+      clock: harness.context.clock,
+    })({
+      organizationId: harness.context.config.organizationId,
+      operationId: job!.data.operationId,
+      messageId,
+      requestedBy: job!.data.requestedBy,
+    })
+    const before = await stateFor(messageId)
+    const key = randomUUID()
+
+    const response = await requestErasure(messageId, user.cookie, key)
+
+    expect(response.statusCode).toBe(202)
+    expect(response.headers["idempotent-replayed"]).toBeUndefined()
+    const body = response.json<{ operationId: string; status: string }>()
+    expect(body).toEqual({ operationId: expect.any(String), status: "pending" })
+    const operation = await harness.database.pool.query(
+      "select status, result, response, completed_at is not null as completed from app.operation where id = $1",
+      [body.operationId]
+    )
+    expect(operation.rows).toEqual([
+      {
+        status: "succeeded",
+        result: { outcome: "already-erased" },
+        response: { statusCode: 202, body },
+        completed: true,
+      },
+    ])
+    expect(await stateFor(messageId)).toEqual({ ...before, erasures: 2 })
+    const replay = await requestErasure(messageId, user.cookie, key)
+    expect(replay.statusCode).toBe(202)
+    expect(replay.headers["idempotent-replayed"]).toBe("true")
+    expect(replay.json()).toEqual(body)
+    const read = await harness.app.inject({
+      method: "GET",
+      url: `/v1/admin/operations/${body.operationId}`,
+      headers: { cookie: user.cookie },
+    })
+    expect(read.statusCode).toBe(200)
+    expect(read.json()).toMatchObject({ id: body.operationId, status: "succeeded" })
+  })
+
+  it("replays the original 202 pending after the erasure completed (D-020)", async () => {
+    const messageId = await submit()
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+    const key = randomUUID()
+    const created = await requestErasure(messageId, user.cookie, key)
+    const { operationId } = created.json<{ operationId: string }>()
+    const { eraseContactMessage } = await import("@portfolio/contact")
+    const { createContactErasureUnitOfWork } = await import("@portfolio/db")
+    const [job] = await harness.context.boss.findJobs<{
+      operationId: string
+      messageId: string
+      requestedBy: string
+    }>(QUEUES.contactErase, { where: { data: { messageId } } })
+    await eraseContactMessage({
+      unitOfWork: createContactErasureUnitOfWork(
+        harness.context.db,
+        harness.context.boss,
+        harness.context.clock
+      ),
+      clock: harness.context.clock,
+    })({
+      organizationId: harness.context.config.organizationId,
+      operationId: job!.data.operationId,
+      messageId,
+      requestedBy: job!.data.requestedBy,
+    })
+
+    const replay = await requestErasure(messageId, user.cookie, key)
+
+    expect(replay.statusCode).toBe(202)
+    expect(replay.headers["idempotent-replayed"]).toBe("true")
+    expect(replay.json()).toEqual({ operationId, status: "pending" })
+    const read = await harness.app.inject({
+      method: "GET",
+      url: `/v1/admin/operations/${operationId}`,
+      headers: { cookie: user.cookie },
+    })
+    expect(read.json()).toMatchObject({ id: operationId, status: "succeeded" })
+  })
+
+  it("allows only one operation for concurrent erasure requests with the same key", async () => {
+    const messageId = await submit()
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+    const key = randomUUID()
+
+    const responses = await Promise.all(
+      Array.from({ length: 10 }, () => requestErasure(messageId, user.cookie, key))
+    )
+
+    expect(responses.map((response) => response.statusCode)).toEqual(Array(10).fill(202))
+    const ids = new Set(
+      responses.map((response) => response.json<{ operationId: string }>().operationId)
+    )
+    expect(ids.size).toBe(1)
+    expect(
+      responses.filter((response) => response.headers["idempotent-replayed"] === undefined)
+    ).toHaveLength(1)
+    expect(
+      responses.filter((response) => response.headers["idempotent-replayed"] === "true")
+    ).toHaveLength(9)
+    expect(await stateFor(messageId)).toEqual({ erasures: 1, events: 1, jobs: 1 })
+  })
+
+  it("answers 404 for an operation of another organization and for another actor without any grant (CA28, R7)", async () => {
+    const messageId = await submit()
+    const owner = await harness.signIn()
+    await harness.grant(owner.userId, "owner", "all")
+    const { operationId } = (await requestErasure(messageId, owner.cookie)).json<{
+      operationId: string
+    }>()
+
+    const outsider = await harness.signIn()
+    const withoutGrant = await harness.app.inject({
+      method: "GET",
+      url: `/v1/admin/operations/${operationId}`,
+      headers: { cookie: outsider.cookie },
+    })
+    expect(withoutGrant.statusCode).toBe(404)
+    expect(withoutGrant.json()).toEqual({ error: { code: "not_found" } })
+
+    const otherOrganization = await harness.database.createOrganization()
+    const foreignOperation = randomUUID()
+    await harness.database.pool.query(
+      `insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id, idempotency_key, request_hash, status, response, created_at)
+       values ($1, $2, $3, 'contact-message.erase', 'contact-message', $4, $5, 'hash', 'pending', '{}', now())`,
+      [otherOrganization, foreignOperation, `user:${owner.userId}`, messageId, randomUUID()]
+    )
+    const foreign = await harness.app.inject({
+      method: "GET",
+      url: `/v1/admin/operations/${foreignOperation}`,
+      headers: { cookie: owner.cookie },
+    })
+    expect(foreign.statusCode).toBe(404)
+    expect(foreign.json()).toEqual({ error: { code: "not_found" } })
+  })
 })
