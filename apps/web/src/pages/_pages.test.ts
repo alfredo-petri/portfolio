@@ -115,7 +115,9 @@ describe.each([
     it("exposes the deployed version", async () => {
       vi.stubEnv("VERCEL_GIT_COMMIT_SHA", "4f2c9e1")
       const document = await renderPage(page, path)
-      expect(attr(document, 'meta[name="version"]', "content")).toMatch(/\+4f2c9e1$/)
+      const versions = document.querySelectorAll('meta[name="version"]')
+      expect(versions).toHaveLength(1)
+      expect(versions[0]?.getAttribute("content")).toMatch(/\+4f2c9e1$/)
     })
 
     it("is indexable only in Vercel production", async () => {
@@ -128,6 +130,14 @@ describe.each([
 )
 
 describe("not found page", () => {
+  it("exposes the deployed version in a single meta tag", async () => {
+    vi.stubEnv("VERCEL_GIT_COMMIT_SHA", "4f2c9e1")
+    const document = await renderPage(NotFound, "/missing")
+    const versions = document.querySelectorAll('meta[name="version"]')
+    expect(versions).toHaveLength(1)
+    expect(versions[0]?.getAttribute("content")).toMatch(/\+4f2c9e1$/)
+  })
+
   it("links to both home pages and is never indexed", async () => {
     const document = await renderPage(NotFound, "/missing")
     const links = [...document.querySelectorAll("main a")].map((anchor) => [

@@ -15,3 +15,12 @@ test("is not indexable outside Vercel production (CA-07)", async ({ request, pag
   await page.goto("/")
   await expect(page.locator('meta[name="robots"]')).toHaveAttribute("content", "noindex")
 })
+
+test("exposes exactly one version meta on the homes and the not-found page (R20)", async ({
+  page,
+}) => {
+  for (const path of ["/", "/pt-br", "/missing-page"]) {
+    await page.goto(path)
+    await expect(page.locator('meta[name="version"]'), path).toHaveCount(1)
+  }
+})
