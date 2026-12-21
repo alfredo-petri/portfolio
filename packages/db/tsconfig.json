@@ -1,0 +1,4 @@
+{
+  "extends": "../../tsconfig.node.json",
+  "include": ["src", "drizzle.config.ts", "vitest.config.ts"]
+}
