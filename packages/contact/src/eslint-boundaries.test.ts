@@ -73,6 +73,7 @@ describe("ESLint AST usage boundaries (CA24)", () => {
     ["query builder import", 'import { sql } from "drizzle-orm"'],
     ["driver import", 'import pg from "pg"'],
     ["SQL literal", 'export const q = "select * from app.contact_message"'],
+    ["quoted SQL", 'export const q = \'select * from "app"."contact_message"\''],
     ["SQL template", "export const q = `delete from auth.user where id = $1`"],
   ])("rejects %s in an API route", async (_name, code) => {
     const messages = await lint("apps/api", "apps/api/src/contact/routes.ts", code)

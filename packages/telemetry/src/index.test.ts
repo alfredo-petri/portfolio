@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest"
 
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base"
+
 import {
   createTelemetry,
+  logBackgroundError,
   normalizeMethod,
   normalizeRoute,
   parseTraceparent,
   scrubAttributes,
+  SpanStatusCode,
+  startServerSpan,
 } from "./index.ts"
 
 describe("telemetry helpers", () => {
@@ -65,5 +70,27 @@ describe("telemetry helpers", () => {
       otlpEndpoint: "http://127.0.0.1:1",
     })
     expect(remote.exporting).toEqual({ traces: true, metrics: true })
+  })
+})
+
+describe("span names and error status", () => {
+  it("uses the normalized method in server span names and marks background errors", async () => {
+    const exporter = new InMemorySpanExporter()
+    const telemetry = createTelemetry({
+      serviceName: "example",
+      serviceVersion: "0.0.0",
+      environment: "test",
+      logLevel: "silent",
+      spanExporter: exporter,
+    })
+    const span = startServerSpan(telemetry, "propfind", "/health/live", undefined)
+    span.end()
+    logBackgroundError(telemetry, "pgboss.error", new Error("synthetic secret"), "pg-boss error")
+    await telemetry.forceFlush()
+    const spans = exporter.getFinishedSpans()
+    expect(spans.find((item) => item.attributes["http.route"])?.name).toBe("HTTP OTHER")
+    const errorSpan = spans.find((item) => item.name === "pgboss.error")
+    expect(errorSpan?.status.code).toBe(SpanStatusCode.ERROR)
+    await telemetry.shutdown()
   })
 })

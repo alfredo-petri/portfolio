@@ -1,4 +1,7 @@
 import { spawnSync } from "node:child_process"
+import { mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { describe, expect, it } from "vitest"
@@ -8,12 +11,22 @@ const context = process.env.PORTFOLIO_DOCKER_CONTEXT
 
 describe.skipIf(!context)("CA22 backup and restore", () => {
   it("dumps migrated synthetic data and restores it into a new isolated database", () => {
-    const result = spawnSync("sh", [SCRIPT], {
-      encoding: "utf8",
-      env: { ...process.env, PORTFOLIO_DOCKER_CONTEXT: context },
-      timeout: 120_000,
-    })
+    const tempRoot = mkdtempSync(join(tmpdir(), "portfolio-backup-test-"))
+    let result: ReturnType<typeof spawnSync>
+    try {
+      result = spawnSync("sh", [SCRIPT], {
+        encoding: "utf8",
+        env: { ...process.env, PORTFOLIO_DOCKER_CONTEXT: context, TMPDIR: tempRoot },
+        timeout: 120_000,
+      })
+      expect(result.status).toBe(0)
+      expect(result.stderr).toBe("")
+      expect(readdirSync(tempRoot)).toEqual([])
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true })
+    }
 
+    if (result.status !== 0) return
     expect(result.status).toBe(0)
     expect(result.stderr).toBe("")
     expect(result.stdout).toMatch(/backup-restore: OK/)
@@ -41,12 +54,12 @@ describe.skipIf(!context)("CA22 backup and restore", () => {
     expect(leftovers.status).toBe(0)
     expect(leftovers.stdout.trim()).toBe("")
   })
+})
 
-  it("refuses to run without an explicit Docker context", () => {
-    const env = { ...process.env }
-    delete env.PORTFOLIO_DOCKER_CONTEXT
-    const result = spawnSync("sh", [SCRIPT], { encoding: "utf8", env })
-    expect(result.status).toBe(1)
-    expect(result.stderr).toContain("PORTFOLIO_DOCKER_CONTEXT")
-  })
+it("refuses to run without an explicit Docker context even when the integration suite is skipped", () => {
+  const env = { ...process.env }
+  delete env.PORTFOLIO_DOCKER_CONTEXT
+  const result = spawnSync("sh", [SCRIPT], { encoding: "utf8", env })
+  expect(result.status).toBe(1)
+  expect(result.stderr).toContain("PORTFOLIO_DOCKER_CONTEXT")
 })
