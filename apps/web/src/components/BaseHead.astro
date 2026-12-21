@@ -1,5 +1,6 @@
 ---
 import { FONT_FACES, PRELOADED_FONTS } from "@/styles/fonts"
+import { buildVersion } from "@/site/build-info"
 import { initTheme, THEME_STORAGE_KEY } from "@/theme/theme"
 
 // Must stay the first script: it applies the saved theme before the first paint.
@@ -10,6 +11,7 @@ const themeScript = `(${initTheme.toString()})(${JSON.stringify(THEME_STORAGE_KE
 <script is:inline set:html={themeScript} />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="icon" href="/favicon.ico" sizes="any" />
+<meta name="version" content={buildVersion()} />
 {PRELOADED_FONTS.map((href) => (
   <link rel="preload" href={href} as="font" type="font/woff2" crossorigin />
 ))}

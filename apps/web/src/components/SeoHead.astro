@@ -1,7 +1,7 @@
 ---
 import { t } from "@/i18n/messages"
 import { alternates, type Locale, localizePath, LOCALES, type RouteId } from "@/i18n/routes"
-import { buildVersion, isIndexable } from "@/site/build-info"
+import { isIndexable } from "@/site/build-info"
 
 interface Props {
   locale: Locale
@@ -30,7 +30,6 @@ const jsonLd = JSON.stringify({
   <link rel="alternate" hreflang={hreflang} href={href} />
 ))}
 {!isIndexable() && <meta name="robots" content="noindex" />}
-<meta name="version" content={buildVersion()} />
 <meta property="og:type" content="website" />
 <meta property="og:site_name" content={title} />
 <meta property="og:title" content={title} />
