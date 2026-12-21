@@ -5,17 +5,7 @@ import { PGBOSS_SCHEMA, createDatabase, type Database, type UnitOfWorkOptions } 
 import type { Clock } from "@portfolio/shared-kernel"
 
 import { createAuth, type Auth, type AuthConfig } from "./auth/auth.ts"
-import type { RateLimit } from "./config.ts"
-
-export type ApiConfig = {
-  databaseUrl: string
-  organizationId: string
-  operationHashSecret: string
-  serviceVersion: string
-  contactRateLimit: RateLimit
-  webOrigins: string[]
-  auth: AuthConfig
-}
+import type { ApiConfig } from "./config.ts"
 
 export type ApiContext = {
   config: ApiConfig

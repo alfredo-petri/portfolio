@@ -52,7 +52,14 @@ export const setupTestWorker = (options: Omit<WorkerOptions, "notifier"> = {}): 
   beforeAll(async () => {
     state.organizationId = await database.createOrganization()
     state.context = await createWorkerContext(
-      { databaseUrl: database.url, serviceVersion: "0.0.0-test", background: false },
+      {
+        databaseUrl: database.url,
+        serviceVersion: "0.0.0-test",
+        deploymentEnvironment: "test",
+        background: false,
+        healthPort: 0,
+        healthHost: "127.0.0.1",
+      },
       {
         ...options,
         notifier: {

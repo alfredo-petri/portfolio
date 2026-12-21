@@ -9,7 +9,8 @@ import { setupTestDatabase, type TestDatabase } from "@portfolio/db/testing/vite
 import type { Locale } from "@portfolio/shared-kernel"
 
 import { buildApp } from "../src/app.ts"
-import { createApiContext, type ApiConfig, type ApiContext } from "../src/context.ts"
+import type { ApiConfig } from "../src/config.ts"
+import { createApiContext, type ApiContext } from "../src/context.ts"
 
 export const WEB_ORIGIN = "https://web.example.com"
 export const API_ORIGIN = "http://api.example.com"
@@ -56,6 +57,9 @@ export const setupTestApp = (
         organizationId,
         operationHashSecret: "test-operation-hash-secret",
         serviceVersion: "0.0.0-test",
+        deploymentEnvironment: "test",
+        port: 0,
+        host: "127.0.0.1",
         contactRateLimit: { max: 10_000, windowMs: 60_000 },
         webOrigins: [WEB_ORIGIN],
         auth: {

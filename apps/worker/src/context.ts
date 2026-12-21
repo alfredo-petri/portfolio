@@ -5,12 +5,9 @@ import type { ContactNotifier } from "@portfolio/contact"
 import { PGBOSS_SCHEMA, createDatabase, type Database, type Transaction } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
-export type WorkerConfig = {
-  databaseUrl: string
-  serviceVersion: string
-  // Maintenance and cron run only in the long-lived process; tests drive jobs by hand.
-  background: boolean
-}
+import type { WorkerConfig as Config } from "./config.ts"
+
+export type WorkerConfig = Config
 
 export type WorkerOptions = {
   clock?: Clock
