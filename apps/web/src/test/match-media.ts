@@ -8,7 +8,7 @@ const DARK_QUERY = "(prefers-color-scheme: dark)"
  */
 export const mockSystemDark = (initial: boolean) => {
   let dark = initial
-  const listeners = new Set<(event: MediaQueryListEvent) => void>()
+  const listeners = new Set<EventListenerOrEventListenerObject>()
   const spy = vi.spyOn(window, "matchMedia").mockImplementation(
     (query: string): MediaQueryList => ({
       get matches() {
@@ -18,21 +18,21 @@ export const mockSystemDark = (initial: boolean) => {
       onchange: null,
       addListener: vi.fn(),
       removeListener: vi.fn(),
-      addEventListener: vi.fn((_type: string, listener: (event: MediaQueryListEvent) => void) => {
+      addEventListener: vi.fn((_type: string, listener: EventListenerOrEventListenerObject) => {
         listeners.add(listener)
       }),
-      removeEventListener: vi.fn(
-        (_type: string, listener: (event: MediaQueryListEvent) => void) => {
-          listeners.delete(listener)
-        }
-      ),
+      removeEventListener: vi.fn((_type: string, listener: EventListenerOrEventListenerObject) => {
+        listeners.delete(listener)
+      }),
       dispatchEvent: vi.fn(() => true),
     })
   )
   const setSystemDark = (next: boolean) => {
     dark = next
     const event = new window.MediaQueryListEvent("change", { matches: next, media: DARK_QUERY })
-    listeners.forEach((listener) => listener(event))
+    listeners.forEach((listener) =>
+      typeof listener === "function" ? listener(event) : listener.handleEvent(event)
+    )
   }
   return { spy, setSystemDark }
 }

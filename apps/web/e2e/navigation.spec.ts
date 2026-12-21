@@ -76,8 +76,9 @@ test.describe("without JavaScript", () => {
   })
 })
 
-// Home JavaScript budget (Q11): measured at T7, fixed with a 10% tolerance.
-const HOME_JS_BUDGET_GZIP_BYTES = Number.POSITIVE_INFINITY
+// Home JavaScript budget (Q11): 96,021 bytes gzip measured at T7 (React, the island runtime and
+// the theme menu), plus the approved 10% tolerance.
+const HOME_JS_BUDGET_GZIP_BYTES = 105_624
 
 test("hydrates only the theme menu and stays within the JS budget (CA-14)", async ({ page }) => {
   const scripts: string[] = []

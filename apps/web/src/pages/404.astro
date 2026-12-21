@@ -1,16 +1,15 @@
 ---
 import "@/styles/global.css"
 
+import BaseHead from "@/components/BaseHead.astro"
 import { t } from "@/i18n/messages"
 import { LOCALES, localizePath } from "@/i18n/routes"
 ---
 
 <html lang="en" class="h-full antialiased">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <BaseHead />
     <meta name="robots" content="noindex" />
-    <link rel="icon" href="/favicon.ico" sizes="any" />
     <title>{LOCALES.map((locale) => t(locale, "notFound.title")).join(" · ")}</title>
   </head>
   <body class="bg-background text-foreground flex min-h-full flex-col">
@@ -26,7 +25,7 @@ import { LOCALES, localizePath } from "@/i18n/routes"
           <p class="text-muted-foreground">{t(locale, "notFound.description")}</p>
           <a
             href={localizePath("home", locale)}
-            class="text-primary focus-visible:ring-ring w-fit rounded-md underline underline-offset-4 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none"
+            class="text-foreground decoration-primary focus-visible:ring-ring w-fit rounded-md underline underline-offset-4 focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none"
           >
             {t(locale, "notFound.backHome")}
           </a>
