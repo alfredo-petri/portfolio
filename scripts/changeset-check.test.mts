@@ -198,7 +198,11 @@ describe("changeset-check CLI on a real Git history", () => {
   const repo = () => {
     const dir = mkdtempSync(join(tmpdir(), "changeset-check-"))
     const git = (...args: string[]) =>
-      execFileSync("git", ["-C", dir, ...args], { stdio: "pipe", env: gitEnv })
+      execFileSync("git", ["-C", dir, ...args], {
+        stdio: "pipe",
+        env: gitEnv,
+        encoding: "utf8",
+      })
     const write = (path: string, content: string) => {
       mkdirSync(dirname(join(dir, path)), { recursive: true })
       writeFileSync(join(dir, path), content)
@@ -212,13 +216,14 @@ describe("changeset-check CLI on a real Git history", () => {
     write(".changeset/web.md", NOTE)
     git("add", ".")
     git("commit", "--quiet", "-m", "base")
+    const base = git("rev-parse", "HEAD").trim()
     const commit = () => {
       git("add", "-A")
       git("commit", "--quiet", "-m", "change")
     }
-    const check = () =>
-      spawnSync("node", [script, "--base", "main~1"], { cwd: dir, encoding: "utf8", env: gitEnv })
-    return { dir, write, git, commit, check }
+    const check = (against = "main~1") =>
+      spawnSync("node", [script, "--base", against], { cwd: dir, encoding: "utf8", env: gitEnv })
+    return { dir, write, git, commit, check, base }
   }
 
   it("accepts a real version commit and rejects one carrying extra code", () => {
@@ -243,12 +248,12 @@ describe("changeset-check CLI on a real Git history", () => {
   })
 
   it("rejects unknown packages and malformed entries in real history", () => {
-    const { dir, write, commit, check } = repo()
+    const { dir, write, commit, check, base } = repo()
     try {
       write("scripts/tool.mts", "export {}\n")
       write(".changeset/ghost.md", '---\n"@portfolio/ghost": minor\n---\n\nGhost note.\n')
       commit()
-      const ghost = check()
+      const ghost = check(base)
       assert.equal(ghost.status, 1)
       assert.match(ghost.stderr, /@portfolio\/ghost/)
 
@@ -257,7 +262,7 @@ describe("changeset-check CLI on a real Git history", () => {
         '---\n"@portfolio/web": minor\n"@portfolio/ghost": patch\n---\n\nMixed note.\n'
       )
       commit()
-      const mixed = check()
+      const mixed = check(base)
       assert.equal(mixed.status, 1)
       assert.match(mixed.stderr, /@portfolio\/ghost/)
     } finally {

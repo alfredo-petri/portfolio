@@ -3,7 +3,8 @@
 // diff against the base branch, never on the branch name.
 // Usage: node scripts/changeset-check.mts --base origin/main
 import { execFileSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
 export interface ChangedFile {
@@ -15,6 +16,8 @@ export interface Changeset {
   readonly path: string
   readonly releases: Readonly<Record<string, string>>
   readonly summary: string
+  /** Front matter lines that could not be parsed, including duplicate packages. */
+  readonly malformed: readonly string[]
 }
 
 export interface ChangeInput {
@@ -22,6 +25,8 @@ export interface ChangeInput {
   readonly addedChangesets: readonly Changeset[]
   /** Modified package.json files whose only difference is the `version` field. */
   readonly versionOnlyManifests: readonly string[]
+  /** Real `@portfolio/*` package names in the workspace. */
+  readonly workspacePackages: readonly string[]
 }
 
 export interface Verdict {
@@ -43,20 +48,43 @@ const isDocumentation = (path: string) =>
 export const parseChangeset = (path: string, content: string): Changeset => {
   const match = /^---\r?\n([\s\S]*?)\r?\n?---\r?\n?([\s\S]*)$/.exec(content)
   const releases: Record<string, string> = {}
-  for (const line of (match?.[1] ?? "").split(/\r?\n/)) {
-    const entry = /^\s*["']?([^"':]+)["']?\s*:\s*(\w+)\s*$/.exec(line)
-    if (entry?.[1] && entry[2]) releases[entry[1]] = entry[2]
+  const malformed: string[] = []
+  if (!match)
+    return { path, releases, summary: content.trim(), malformed: ["missing front matter"] }
+  for (const rawLine of (match[1] ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line === "" || line.startsWith("#")) continue
+    const entry = /^["']?([^"':]+?)["']?\s*:\s*([^\s#]+)$/.exec(line)
+    const name = entry?.[1]?.trim()
+    const bump = entry?.[2]?.trim()
+    if (!name || !bump) {
+      malformed.push(line)
+    } else if (name in releases) {
+      malformed.push(`duplicate package ${name}`)
+    } else {
+      releases[name] = bump
+    }
   }
-  return { path, releases, summary: (match?.[2] ?? "").trim() }
+  return { path, releases, summary: (match[2] ?? "").trim(), malformed }
 }
 
-const describeInvalid = ({ path, releases, summary }: Changeset): string | undefined => {
+const describeInvalid = (
+  { path, releases, summary, malformed }: Changeset,
+  workspacePackages: readonly string[]
+): string | undefined => {
+  if (malformed.length > 0) return `${path} has malformed entries: ${malformed.join("; ")}`
   const entries = Object.entries(releases)
   if (entries.length === 0) return `${path} is empty: it names no package`
-  const foreign = entries.filter(([name]) => !PRODUCT_PACKAGE.test(name)).map(([name]) => name)
-  if (foreign.length > 0) return `${path} names packages outside the product: ${foreign.join(", ")}`
-  if (!entries.some(([, bump]) => EFFECTIVE_BUMPS.has(bump)))
-    return `${path} has no effective bump (patch, minor or major)`
+  const unknown = entries
+    .filter(([name]) => !workspacePackages.includes(name))
+    .map(([name]) => name)
+  if (unknown.length > 0)
+    return `${path} names packages that are not in the workspace: ${unknown.join(", ")}`
+  const invalidBumps = entries
+    .filter(([, bump]) => !EFFECTIVE_BUMPS.has(bump))
+    .map(([name, bump]) => `${name}: ${bump}`)
+  if (invalidBumps.length > 0)
+    return `${path} has entries without an effective bump (patch, minor or major): ${invalidBumps.join(", ")}`
   if (summary === "") return `${path} has no release note`
   return undefined
 }
@@ -65,6 +93,7 @@ export const evaluateChanges = ({
   files,
   addedChangesets,
   versionOnlyManifests,
+  workspacePackages,
 }: ChangeInput): Verdict => {
   const versionOnly = new Set(versionOnlyManifests)
   const consumed = files.filter(({ path, status }) => isChangeset(path) && status === "D")
@@ -85,7 +114,9 @@ export const evaluateChanges = ({
     return { ok: true, reason: `version release consuming ${consumed.length} changeset(s)` }
   }
 
-  const problems = addedChangesets.map(describeInvalid).filter((problem) => problem !== undefined)
+  const problems = addedChangesets
+    .map((changeset) => describeInvalid(changeset, workspacePackages))
+    .filter((problem) => problem !== undefined)
   const valid = addedChangesets.length - problems.length
   if (valid > 0 && problems.length === 0) {
     return { ok: true, reason: `${valid} changeset(s) describe the change` }
@@ -108,6 +139,21 @@ const onlyVersionChanged = (before: string, after: string) => {
   return old.version !== current.version && rest(old) === rest(current)
 }
 
+/** Discovers the real `@portfolio/*` packages from `apps/*` and `packages/*`, sorted by name. */
+export const listWorkspacePackages = (root = process.cwd()): string[] =>
+  ["apps", "packages"]
+    .flatMap((group) => {
+      const dir = join(root, group)
+      if (!existsSync(dir)) return []
+      return readdirSync(dir)
+        .map((name) => join(dir, name, "package.json"))
+        .filter((manifest) => existsSync(manifest))
+        .map((manifest) => JSON.parse(readFileSync(manifest, "utf8")) as { name?: unknown })
+    })
+    .map(({ name }) => name)
+    .filter((name): name is string => typeof name === "string" && PRODUCT_PACKAGE.test(name))
+    .sort()
+
 export const collectChanges = (base: string): ChangeInput => {
   const files = git("diff", "--name-status", "--no-renames", `${base}...HEAD`)
     .split("\n")
@@ -126,7 +172,12 @@ export const collectChanges = (base: string): ChangeInput => {
       onlyVersionChanged(git("show", `${mergeBase}:${path}`), readFileSync(path, "utf8"))
     )
     .map(({ path }) => path)
-  return { files, addedChangesets, versionOnlyManifests }
+  return {
+    files,
+    addedChangesets,
+    versionOnlyManifests,
+    workspacePackages: listWorkspacePackages(process.cwd()),
+  }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
