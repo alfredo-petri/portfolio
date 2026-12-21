@@ -12,9 +12,13 @@
 | Movimento | Transições de cor e opacidade breves, respeitar `prefers-reduced-motion`. |
 | Tema | Preferência do sistema por padrão, seleção pessoal claro/escuro. Diferenciar da configuração da marca. |
 
-O protótipo usa [tokens CSS em OKLCH](../src/app/globals.css), [Geist via next/font](../src/app/layout.tsx) e [configuração shadcn](../components.json). São a fonte dos valores implementados. Migrar para [Morphic](integracoes/morphic.md) sem duplicar esses valores em componentes.
+A web usa [tokens CSS em OKLCH](../apps/web/src/styles/global.css), a Geist auto-hospedada ([faces e pré-carga](../apps/web/src/styles/fonts.ts), arquivos do Fontsource) e a [configuração shadcn](../apps/web/components.json). São a fonte dos valores implementados. Migrar para [Morphic](integracoes/morphic.md) sem duplicar esses valores em componentes. As faces usam `font-display: optional` com pré-carga da Latin: a fonte que não chega antes da primeira pintura não é trocada depois, o que mantém o CLS em 0.
 
-No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` nos cards, `bg-primary text-primary-foreground hover:bg-primary/90` nos botões e `focus-visible:ring-ring focus-visible:ring-offset-2` no foco. Reservar `prose` do `@tailwindcss/typography` para o corpo do artigo. O [layout localizado](../src/app/[locale]/layout.tsx) seleciona o tema por classe; os componentes consomem tokens sem condicionais por modo.
+No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` nos cards, `bg-primary text-primary-foreground hover:bg-primary/90` nos botões e `focus-visible:ring-ring focus-visible:ring-offset-2` no foco. Reservar `prose` do `@tailwindcss/typography` para o corpo do artigo. O [layout base](../apps/web/src/layouts/BaseLayout.astro) aplica o tema por classe em `<html>`; os componentes consomem tokens sem condicionais por modo.
+
+**Texto de link:** o `primary` (cyan-500 no claro) tem cerca de 2,4:1 sobre o fundo branco e não serve como cor de texto. Links de texto usam `text-foreground` com sublinhado `decoration-primary`, como na [página 404](../apps/web/src/pages/404.astro), sem alterar os tokens aprovados. Um token específico para texto (por exemplo cyan-700) depende de decisão de marca.
+
+**Movimento:** com `prefers-reduced-motion: reduce`, uma regra global reduz animações e transições, inclusive as dos menus do shadcn/ui. A troca de tema suspende transições até o próximo frame.
 
 ## Estados e acessibilidade
 
@@ -26,6 +30,14 @@ Toda listagem e operação assíncrona acima de 200 ms exige carregamento contex
 
 | Componente | Local e tipo | Responsabilidade e entradas |
 | --- | --- | --- |
-| ThemeProvider | [compartilhado](../src/components/theme-provider.tsx), cliente | Aplica `next-themes`; `children`, `attribute`, `defaultTheme`, `enableSystem` e demais props do provider |
+| BaseLayout | [layout](../apps/web/src/layouts/BaseLayout.astro), Astro | Página localizada: `locale`, `routeId`; `html[lang]`, cabeçalho, `main#main` e rodapé |
+| BaseHead | [componente](../apps/web/src/components/BaseHead.astro), Astro | Charset, script inline de tema (primeiro script, bloqueante), viewport, favicon e fontes. Usado também pela 404 |
+| SeoHead | [componente](../apps/web/src/components/SeoHead.astro), Astro | `locale`, `routeId`; título, descrição, canonical, `hreflang` com `x-default`, Open Graph, Twitter Card, JSON-LD `WebSite`, `noindex` fora de produção e `<meta name="version">` |
+| SkipLink | [componente](../apps/web/src/components/SkipLink.astro), Astro | `locale`; primeiro foco da página, leva a `main#main` |
+| SiteHeader | [componente](../apps/web/src/components/SiteHeader.astro), Astro | `locale`, `routeId`, slot `actions`; navegação principal e alternador de idioma |
+| LanguageSwitcher | [componente](../apps/web/src/components/LanguageSwitcher.astro), Astro, sem JS | `locale`, `routeId`; link para a mesma rota no outro idioma, com `hreflang` e `lang` |
+| HomeContent | [componente](../apps/web/src/components/HomeContent.astro), Astro | `locale`; conteúdo da Home |
+| ThemeToggle | [ilha](../apps/web/src/theme/ThemeToggle.tsx), React `client:load` | `labels` (`label`, `light`, `dark`, `system`); menu de rádio Radix com o [hook](../apps/web/src/theme/use-theme.ts) `useTheme` |
+| Button, DropdownMenu | [ui](../apps/web/src/components/ui/), shadcn/ui (Radix) | Primitivos gerados pelo CLI do shadcn; variantes `default`, `ghost` e tamanhos, entre outras |
 
-Registrar cada novo componente na mesma alteração, com tipo, caminho, função, entradas e variantes. Colocar componentes usados por mais de um módulo em `src/components/`; específicos em `src/features/<domínio>/components/` na aplicação correspondente. Layouts de rota permanecem na camada de apresentação.
+Registrar cada novo componente na mesma alteração, com tipo, caminho, função, entradas e variantes. Colocar componentes usados por mais de um módulo em `src/components/` da aplicação; específicos em `src/features/<domínio>/components/`. Layouts de rota permanecem na camada de apresentação.

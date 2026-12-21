@@ -9,7 +9,7 @@
 | `/projects` | `/pt-br/projetos` |
 | `/blog/software-architecture` | `/pt-br/blog/arquitetura-de-software` |
 
-**Transição:** a configuração [do protótipo](../src/i18n/routing.ts) ainda seleciona português como padrão, com [mensagens em inglês](../src/messages/en.json) e [português](../src/messages/pt-BR.json) limitadas a metadados e navegação. Não presumir o contrato futuro no roteador atual. Ao migrar para Astro, mapear URLs antigas, evitar loops e preservar o destino ao alternar idioma por ID, não por troca textual do slug.
+**Implementado (0.3.0):** o [registro de rotas](../apps/web/src/i18n/routes.ts) define `en` sem prefixo e `pt-BR` em `/pt-br`, troca de idioma por ID de rota e `alternates` absolutos com `x-default`. Os [catálogos](../apps/web/src/i18n/messages/en.json) em inglês e [português](../apps/web/src/i18n/messages/pt-BR.json) têm as mesmas chaves; o inglês define o tipo, e `t(locale, chave)` resolve as mensagens. O site não detecta idioma por `Accept-Language` nem lê o cookie `NEXT_LOCALE` do protótipo. As URLs antigas (`/en`, `/pt-BR`, com ou sem barra final) chegam ao destino em um salto pelas [regras ordenadas](../apps/web/src/i18n/legacy-redirects.ts) geradas no `vercel.json`; as cadeias aceitas estão na [spec 002](../specs/002-web-astro.md#redirecionamentos-antigos).
 
 ## Critérios para a web e o CMS
 

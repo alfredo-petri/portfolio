@@ -2,7 +2,7 @@
 
 ## Desenvolvimento atual
 
-Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. Para subir o protótipo, `pnpm dev`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. A instalação usa binários opcionais de plataforma em vez de builds locais dessas dependências. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
+Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. `pnpm dev` sobe a web em `http://localhost:4321`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. Em `allowBuilds`, `sharp` (dependência do serviço de imagens do Astro, ainda sem uso, com binários pré-compilados) e `msw` (transitiva do Vitest e do CLI do shadcn; o build só instala um service worker de mocks) ficam sem script de instalação. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
 
 ## Hospedagem transitória
 

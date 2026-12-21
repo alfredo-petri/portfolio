@@ -2,7 +2,7 @@
 
 ## Estado implementado
 
-O [manifesto](../package.json) e `src/app/` ainda são o protótipo Next.js 16 com React, layout localizado, tema e uma Home inicial. Os textos existentes cobrem metadados e navegação. A entrega documental adiciona leitura MCP local dos [guias públicos](../docs/INDEX.md). Os módulos abaixo descrevem o destino aprovado.
+O workspace pnpm tem um pacote, [`apps/web`](../apps/web/package.json): Astro com saída estática, uma ilha React (`ThemeToggle`), Tailwind v4 e shadcn/ui, em inglês (`/`) e português (`/pt-br`), com a Home e a 404 bilíngue. A raiz contém apenas ferramentas, governança e documentação; `apps/api` e `apps/worker` chegam na etapa seguinte. A publicação ainda passa pela Vercel até a P3 ([infraestrutura](infraestrutura.md)). A leitura MCP local cobre os [guias públicos](../docs/INDEX.md). Os módulos abaixo descrevem o destino aprovado.
 
 ## Topologia aprovada
 

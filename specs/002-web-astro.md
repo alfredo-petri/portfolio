@@ -1,10 +1,10 @@
 # 002 — Web em Astro no workspace
 
-**Aprovada em 2026-12-20** pelo proprietário, com as recomendações de Q1 a Q15 ([decisões](#decisões-aprovadas)). Implementação em andamento na branch `feat/web-astro`; o progresso está nas [tarefas](#tarefas). Migrar a web do protótipo Next.js para `apps/web` com Astro e ilhas React, aplicar o contrato de URLs aprovado e instalar a CI de produto e o Changesets. É a primeira implementação depois da [fundação](001-foundation.md). Base: `main` em `483c007`. A política de deploy definida aqui vale até a migração para a VPS.
+**Aprovada em 2026-12-20** pelo proprietário, com as recomendações de Q1 a Q15 ([decisões](#decisões-aprovadas)). Implementada na branch `feat/web-astro` (PR #2), aguardando revisão. Pendentes por desenho até depois do merge: CA-04 (smoke em produção) e CA-20 (deploy e reversão). Migrar a web do protótipo Next.js para `apps/web` com Astro e ilhas React, aplicar o contrato de URLs aprovado e instalar a CI de produto e o Changesets. É a primeira implementação depois da [fundação](001-foundation.md). Base: `main` em `483c007`. A política de deploy definida aqui vale até a migração para a VPS.
 
 ## Contexto
 
-- O [protótipo](../src/app/) usa Next 16, `next-intl` com `pt-BR` padrão e prefixo obrigatório (`/en`, `/pt-BR`), detecção de idioma por `Accept-Language` e cookie `NEXT_LOCALE`, `next-themes` com `disableTransitionOnChange` e Geist via `next/font`. Tem uma Home com o texto fixo “Alfredo - Portfolio” e [mensagens](../src/messages/en.json) de metadados e navegação. O `<html>` não declara `lang`.
+- O protótipo (removido na T8; histórico Git até `483c007`) usava Next 16, `next-intl` com `pt-BR` padrão e prefixo obrigatório (`/en`, `/pt-BR`), detecção de idioma por `Accept-Language` e cookie `NEXT_LOCALE`, `next-themes` com `disableTransitionOnChange` e Geist via `next/font`. Tinha uma Home com o texto fixo “Alfredo - Portfolio” e mensagens de metadados e navegação. O `<html>` não declarava `lang`.
 - A [arquitetura](../aicontext/arquitetura.md) e a [internacionalização](../aicontext/internacionalizacao.md) já aprovaram Astro + React, Tailwind v4, shadcn/ui, Radix, `en` em `/` e `pt-BR` em `/pt-br`.
 - A Vercel publica a `main` em produção automaticamente a partir da raiz, sem `vercel.json`. O projeto está no plano Hobby, e as prévias exigem login (Deployment Protection). Até a P3, a URL de verificação da produção é o alias público `https://portfolio-gules-omega-42.vercel.app`, identificado pelo SHA exposto no HTML (R20). O domínio canônico `https://alfredopetri.dev.br` (usado em `site`, canonical, `og:url`, `hreflang` e sitemap) aponta para a VPS, cujo Nginx faz proxy para esse alias até a P3 ([infraestrutura](../aicontext/infraestrutura.md)). A migração para VPS pertence às etapas P3 e P7.
 - O [workflow documental](../.github/workflows/docs.yml) obtém o Morphic pela tag `v0.1.0`. O `docs:mcp` e o `docs:check` executam `../morphic`, um checkout irmão que pode estar em outra branch. A tag `v0.1.0` aponta para `7194e76e11d771e7c57df5d3727bdee0f207452c`.
@@ -235,14 +235,14 @@ O exemplo mostra só a primeira e a última das 7 regras e usa 307 para `S`. Nod
 
 ## Tarefas
 
-- [ ] T1 Criar `apps/web` e mover a configuração de ESLint (flat, typescript-eslint, astro, jsx-a11y, react-hooks), Prettier (plugin astro) e TypeScript base. Scripts `pnpm -r`. Vitest em Happy DOM. Rodar a instalação e decidir cada pacote com build script (`esbuild`, `sharp` e o que mais o Astro exigir) em `allowBuilds`, com justificativa no guia de infraestrutura. Validar Q10 antes de configurar o Changesets.
-- [ ] T2 Escrever o primeiro teste (TDD abaixo) e implementar `legacy-redirects.ts`, o gerador e `followVercelChain` (CA-02). Depois, `routes.ts`, catálogos e `t()` (CA-05).
-- [ ] T3 Snapshot do schema, validação e teste de divergência do `vercel.json` (CA-03). Script `smoke:redirects`.
-- [ ] T4 Layout, componentes, Home e 404 com os testes de Container API (CA-06, CA-07, CA-13). `<meta name="version">`.
-- [ ] T5 `useTheme`, `ThemeToggle` e script inline (CA-08).
-- [ ] T6 `ci.yml`, Changesets e `docs:setup`/pin (CA-17 a CA-19). Corrigir o guia de pnpm (R18).
-- [ ] T7 Playwright em três viewports com axe (CA-09 a CA-12, CA-14). Orçamento de JS.
-- [ ] T8 Paridade (CA-15), remoção do Next, do MDX e das dependências sem uso, e `vercel.json` (CA-16, R12).
+- [x] T1 Criar `apps/web` e mover a configuração de ESLint (flat, typescript-eslint, astro, jsx-a11y, react-hooks), Prettier (plugin astro) e TypeScript base. Scripts `pnpm -r`. Vitest em Happy DOM. Rodar a instalação e decidir cada pacote com build script (`esbuild`, `sharp` e o que mais o Astro exigir) em `allowBuilds`, com justificativa no guia de infraestrutura. Validar Q10 antes de configurar o Changesets.
+- [x] T2 Escrever o primeiro teste (TDD abaixo) e implementar `legacy-redirects.ts`, o gerador e `followVercelChain` (CA-02). Depois, `routes.ts`, catálogos e `t()` (CA-05).
+- [x] T3 Snapshot do schema, validação e teste de divergência do `vercel.json` (CA-03). Script `smoke:redirects`.
+- [x] T4 Layout, componentes, Home e 404 com os testes de Container API (CA-06, CA-07, CA-13). `<meta name="version">`.
+- [x] T5 `useTheme`, `ThemeToggle` e script inline (CA-08).
+- [x] T6 `ci.yml`, Changesets e `docs:setup`/pin (CA-17 a CA-19). Corrigir o guia de pnpm (R18).
+- [x] T7 Playwright em três viewports com axe (CA-09 a CA-12, CA-14). Orçamento de JS.
+- [x] T8 Paridade (CA-15), remoção do Next, do MDX e das dependências sem uso, e `vercel.json` (CA-16, R12).
 - [ ] T9 Atualizar documentação, registro de componentes e decisões, criar o changeset `minor` e validar pelo MCP (CA-21). Depois do merge, rodar o smoke CA-04 em produção e confirmar o CA-20, inclusive Root Directory `.` e o deploy de produção pela integração Git.
 
 ## TDD: primeiro teste a falhar

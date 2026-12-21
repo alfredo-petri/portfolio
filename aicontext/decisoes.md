@@ -28,3 +28,14 @@ A [spec 002](../specs/002-web-astro.md) foi aprovada com todas as recomendaçõe
 | Web sem Web Vitals reais nem erros JS exportados; apenas versão e SHA no HTML e medição de laboratório | Constituição VII e [observabilidade](observabilidade.md) | Não há coletor antes da P3 | Exportação OTLP para o SigNoz |
 
 Os redirecionamentos antigos usam `redirects` do `vercel.json` sem `trailingSlash`, em regras ordenadas, com 307 no 0.3.0. A reversão de produção usa o Instant Rollback com os passos da spec, que incluem desfazer o rollback para reativar a publicação automática.
+
+### Ferramentas da web (0.3.0)
+
+| Escolha | Motivo |
+| --- | --- |
+| TypeScript `~6.0.3` em todo o workspace | `typescript-eslint` aceita até `<6.1.0` e `@astrojs/check` até a 6; a 7 fica para quando ambos a suportarem |
+| ESLint 10 com `eslint-plugin-astro` 3 e `eslint-plugin-jsx-a11y` 6.10 | O ESLint 9 saiu de suporte. O `jsx-a11y` ainda declara peer até a 9, mas o `eslint-plugin-astro` 3 o suporta oficialmente com o ESLint 10; o aviso de peer é aceito |
+| `exactOptionalPropertyTypes: false` sobre o preset `strictest` do Astro | Os componentes gerados pelo shadcn/ui não compilam com a opção; o restante do preset continua |
+| Geist auto-hospedada com `font-display: optional` e pré-carga | O protótipo declarava `--font-sans` circular e renderizava em fonte serifada; a troca tardia de fonte causava CLS acima de 0 |
+| Vitest com `--no-experimental-webstorage` | O `localStorage` global do Node 26 escondia o do Happy DOM |
+
