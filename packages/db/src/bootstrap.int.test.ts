@@ -1,39 +1,73 @@
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
+
 import { drizzle } from "drizzle-orm/node-postgres"
 import { describe, expect, it } from "vitest"
 
 import { bootstrapOwner } from "./bootstrap.ts"
 import { setupTestDatabase } from "./testing/test-database.ts"
 
-describe("bootstrapOwner (RF11)", () => {
+const CLI = fileURLToPath(new URL("./cli/bootstrap-owner.ts", import.meta.url))
+const ORGANIZATION_ID = "0190d5a0-0000-7000-8000-00000000a001"
+
+describe("bootstrapOwner (RF11, D-025)", () => {
   const database = setupTestDatabase()
 
-  it("creates the organization, the owner and one active owner grant, idempotently", async () => {
+  it("creates the organization, the owner and one active owner grant idempotently with the given id", async () => {
     const db = drizzle({ client: database.pool })
     const input = {
-      organizationId: null,
+      organizationId: ORGANIZATION_ID,
       organizationName: "Example Portfolio",
       email: " Owner@Example.com ",
       name: "Example Owner",
     }
 
     const first = await bootstrapOwner(db, input)
-    const second = await bootstrapOwner(db, { ...input, organizationId: first.organizationId })
+    const second = await bootstrapOwner(db, input)
 
-    expect(first.created).toBe(true)
+    expect(first).toEqual({
+      organizationId: ORGANIZATION_ID,
+      userId: expect.any(String),
+      grantId: expect.any(String),
+      created: true,
+    })
     expect(second).toEqual({ ...first, created: false })
+    const counts = await database.pool.query(
+      `select
+         (select count(*)::int from app.organization where id = $1) as organizations,
+         (select count(*)::int from auth.user where email = 'owner@example.com') as users,
+         (select count(*)::int from app.access_grant where organization_id = $1) as grants`,
+      [ORGANIZATION_ID]
+    )
+    expect(counts.rows).toEqual([{ organizations: 1, users: 1, grants: 1 }])
     const grants = await database.pool.query(
       "select role, locales, revoked_at from app.access_grant where organization_id = $1",
-      [first.organizationId]
+      [ORGANIZATION_ID]
     )
     expect(grants.rows).toEqual([{ role: "owner", locales: null, revoked_at: null }])
-    const users = await database.pool.query("select email from auth.user")
-    expect(users.rows).toEqual([{ email: "owner@example.com" }])
+  })
+
+  it("rejects a missing or invalid organization id before writing anything", async () => {
+    const db = drizzle({ client: database.pool })
+    const input = {
+      organizationId: "not-a-uuid",
+      organizationName: "Invalid Organization",
+      email: "invalid@example.com",
+      name: "Example Owner",
+    }
+
+    await expect(bootstrapOwner(db, input)).rejects.toThrow("organizationId must be a UUID")
+    const written = await database.pool.query(
+      "select count(*)::int as total from app.organization where name = $1",
+      [input.organizationName]
+    )
+    expect(written.rows).toEqual([{ total: 0 }])
   })
 
   it("replaces an expired or revoked owner grant instead of treating it as active", async () => {
     const db = drizzle({ client: database.pool })
     const input = {
-      organizationId: null,
+      organizationId: "0190d5a0-0000-7000-8000-00000000a002",
       organizationName: "Example Portfolio",
       email: "owner-expiry@example.com",
       name: "Example Owner",
@@ -43,7 +77,7 @@ describe("bootstrapOwner (RF11)", () => {
       "update app.access_grant set expires_at = now() - interval '1 minute' where organization_id = $1",
       [first.organizationId]
     )
-    const second = await bootstrapOwner(db, { ...input, organizationId: first.organizationId })
+    const second = await bootstrapOwner(db, input)
     expect(second.created).toBe(true)
     expect(second.grantId).not.toBe(first.grantId)
 
@@ -51,7 +85,7 @@ describe("bootstrapOwner (RF11)", () => {
       "update app.access_grant set revoked_at = now() where organization_id = $1",
       [first.organizationId]
     )
-    const third = await bootstrapOwner(db, { ...input, organizationId: first.organizationId })
+    const third = await bootstrapOwner(db, input)
     expect(third.created).toBe(true)
     const active = await database.pool.query(
       "select count(*)::int as total from app.access_grant where organization_id = $1 and revoked_at is null and (expires_at is null or expires_at > now())",
@@ -60,23 +94,30 @@ describe("bootstrapOwner (RF11)", () => {
     expect(active.rows).toEqual([{ total: 1 }])
   })
 
-  // Pending principal decision: should the CLI require PORTFOLIO_ORGANIZATION_ID?
-  it.skip("is idempotent when the organization id is omitted (awaits decision on CLI requirement)", async () => {
-    const db = drizzle({ client: database.pool })
-    const input = {
-      organizationId: null,
-      organizationName: "Example Portfolio Semantics",
-      email: "owner-omitted@example.com",
-      name: "Example Owner",
-    }
-    const first = await bootstrapOwner(db, input)
-    const second = await bootstrapOwner(db, input)
-    expect(second.organizationId).toBe(first.organizationId)
-    expect(second.created).toBe(false)
-    const organizations = await database.pool.query(
-      "select count(*)::int as total from app.organization where name = $1",
-      [input.organizationName]
+  it.each([
+    ["missing", undefined],
+    ["invalid", "not-a-uuid"],
+  ])("CLI fails before writing when PORTFOLIO_ORGANIZATION_ID is %s", (_label, organizationId) => {
+    const organizationName = `CLI Organization ${_label}`
+    const env = { ...process.env, DATABASE_URL: database.url }
+    if (organizationId === undefined) delete env.PORTFOLIO_ORGANIZATION_ID
+    else env.PORTFOLIO_ORGANIZATION_ID = organizationId
+
+    const result = spawnSync(
+      process.execPath,
+      [
+        CLI,
+        "--email",
+        `cli-${_label}@example.com`,
+        "--name",
+        "CLI Owner",
+        "--organization-name",
+        organizationName,
+      ],
+      { encoding: "utf8", env }
     )
-    expect(organizations.rows).toEqual([{ total: 1 }])
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain("PORTFOLIO_ORGANIZATION_ID")
   })
 })
