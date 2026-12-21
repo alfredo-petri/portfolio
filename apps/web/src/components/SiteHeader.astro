@@ -18,7 +18,7 @@ const { locale, routeId } = Astro.props
       <a
         href={localizePath("home", locale)}
         aria-current={routeId === "home" ? "page" : undefined}
-        class="focus-visible:ring-ring rounded-md px-2 py-1 font-medium focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-none"
+        class="rounded-md px-2 py-1 font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
       >
         {t(locale, "nav.home")}
       </a>
