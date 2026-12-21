@@ -214,10 +214,10 @@ Recusas viram auditoria, não evento de domínio. Alterar um payload exige nova 
 | Fila | Dados | `id` do job | Configuração |
 | --- | --- | --- | --- |
 | `contact.notify.dead` | Cópia do job falho | gerado | `standard`, sem retentativa |
-| `contact.notify` | `{ eventId, organizationId, messageId, traceparent }` | `eventId` | `standard`, 5 tentativas, backoff exponencial, `deadLetter: contact.notify.dead` |
+| `contact.notify` | `{ eventId, organizationId, messageId, traceparent }` | `eventId` | `standard`, 5 tentativas (`retryLimit: 4`), backoff exponencial, `deadLetter: contact.notify.dead` |
 | `contact.erase.dead` | Cópia do job falho | gerado | `standard`, sem retentativa |
-| `contact.erase` | `{ operationId, organizationId, messageId, requestedBy, traceparent }` | `operationId` | `standard`, 3 tentativas para erro técnico, `deadLetter: contact.erase.dead`; decisão `denied` conclui sem retentar |
-| `operations.purge` | `{}` | gerado | agendamento cron horário |
+| `contact.erase` | `{ operationId, organizationId, messageId, requestedBy, traceparent }` | `operationId` | `standard`, 3 tentativas para erro técnico (`retryLimit: 2`), `deadLetter: contact.erase.dead`; decisão `denied` conclui sem retentar |
+| `operations.purge` | `{}` | gerado | agendamento cron horário; 2 tentativas (`retryLimit: 1`), sem fila morta: a execução seguinte, uma hora depois, apaga o que ficou pendente |
 
 **Quem cria:** o comando `pnpm db:migrate`, nunca a API ou o worker. Pela [documentação oficial](https://github.com/timgit/pg-boss/blob/master/docs/api/queues.md), filas são criadas com `createQueue`, a fila morta precisa existir antes de ser referenciada em `deadLetter`, e `send()` rejeita com `Queue <name> does not exist` quando a fila não foi criada. Por isso o comando cria primeiro as filas mortas, depois as filas principais, e reconcilia opções existentes com `updateQueue` (policy não muda depois de criada). O agendamento usa `schedule`, que não se duplica ao ser gravado de novo ([agendamento](https://github.com/timgit/pg-boss/blob/master/docs/api/scheduling.md)). API e worker iniciam com `migrate: false`, que recusa schema ausente ou antigo ([construtor](https://github.com/timgit/pg-boss/blob/master/docs/api/constructor.md)); a prontidão também confirma com `getQueue` que cada fila acima existe.
 
@@ -255,7 +255,8 @@ interface AccessPolicy {
 
 interface OperationStore {
   // key = { organizationId, actorKey, action, idempotencyKey }; requestHash conforme I5 (inclui recurso)
-  begin(key: OperationKey, target: { resourceType: string; resourceId: string | null }, requestHash: string): Promise<
+  // respond(operationId) produz a resposta gravada junto com a operação e devolvida em replay (I5d)
+  begin(key: OperationKey, target: { resourceType: string; resourceId: string | null }, requestHash: string, respond: (operationId: string) => StoredResponse): Promise<
     | { kind: "new"; id: string }
     | { kind: "replay"; id: string; response: StoredResponse }
     | { kind: "conflict" }
@@ -275,6 +276,8 @@ interface UnitOfWork {
 interface SessionResolver { resolve(headers: Headers): Promise<Actor> } // Better Auth; anônimo quando ausente
 interface Clock { now(): Date }
 ```
+
+**Ajuste da implementação ao contrato aprovado de `OperationStore`.** `begin` recebe um quarto parâmetro, `respond`, porque o replay precisa devolver a resposta original (I5d) e, nas operações assíncronas, `complete` só ocorre no worker, depois do `202`. Sem esse parâmetro, a resposta original não teria onde ser gravada atomicamente com a operação. `complete` grava o desfecho em uma coluna `result` separada da resposta `response`, então o replay continua devolvendo o `202` original depois da conclusão. A data de criação vem do banco (`now()` da transação), não de parâmetro. No envio público, `target.resourceId` é o ID da mensagem gerado antes de `begin`; o hash continua usando `resourceId` nulo, como em I5. Pg-boss conta retentativas em `retryLimit`, por isso as tentativas totais da tabela de filas equivalem a `retryLimit + 1`.
 
 `DenyReason`: `unauthenticated` | `no_grant` | `grant_revoked` | `grant_expired` | `locale_not_granted` | `organization_mismatch` | `not_owner` | `invalid_state`.
 

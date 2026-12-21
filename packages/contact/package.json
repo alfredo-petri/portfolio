@@ -1,0 +1,21 @@
+{
+  "name": "@portfolio/contact",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "type-check": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@portfolio/shared-kernel": "workspace:*",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.7"
+  }
+}

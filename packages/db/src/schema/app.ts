@@ -102,6 +102,7 @@ export const operation = app.table(
     requestHash: text("request_hash").notNull(),
     status: text("status").notNull(),
     response: jsonb("response"),
+    result: jsonb("result"),
     createdAt: timestamptz("created_at").notNull(),
     completedAt: timestamptz("completed_at"),
   },

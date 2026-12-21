@@ -1,5 +1,5 @@
 {
-  "id": "26be2c92-a85f-4a68-a7e0-7e14f98e074c",
+  "id": "2c1113db-451b-4604-83e3-0e85fcfe111a",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -565,6 +565,12 @@
         },
         "response": {
           "name": "response",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "result": {
+          "name": "result",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false

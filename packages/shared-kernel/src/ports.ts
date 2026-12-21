@@ -1,11 +1,12 @@
 import type { DomainEvent } from "./events.ts"
+import type { QueueName } from "./queues.ts"
 
 export type Clock = { now: () => Date }
 
 export type EventOutbox = { append: (event: DomainEvent) => Promise<void> }
 
 export type JobScheduler = {
-  enqueue: (queue: string, data: object, options: { id: string }) => Promise<void>
+  enqueue: (queue: QueueName, data: object, options: { id: string }) => Promise<void>
 }
 
 export type AuditEntry = {
@@ -42,19 +43,23 @@ export type OperationBegin =
   | { kind: "conflict" }
 
 export type OperationStore = {
+  // `respond` builds the response replayed for this operation; it is stored with the operation (Spec 003, I5d).
   begin: (
     key: OperationKey,
     target: OperationTarget,
     requestHash: string,
-    createdAt: Date
+    respond: (operationId: string) => StoredResponse
   ) => Promise<OperationBegin>
-  saveResponse: (
+  complete: (
     organizationId: string,
     id: string,
-    response: StoredResponse,
-    resourceId: string | null
+    status: Exclude<OperationStatus, "pending">,
+    result: unknown
   ) => Promise<void>
+  purgeSubmissions: (olderThan: Date) => Promise<number>
 }
+
+export type RequestHasher = { hash: (value: unknown) => string }
 
 export type UnitOfWork<TPorts> = {
   run: <T>(work: (ports: TPorts) => Promise<T>) => Promise<T>

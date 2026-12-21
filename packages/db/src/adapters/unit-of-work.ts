@@ -1,0 +1,115 @@
+import { and, eq, lt, sql } from "drizzle-orm"
+import type { NodePgDatabase } from "drizzle-orm/node-postgres"
+import { fromDrizzle, type PgBoss } from "pg-boss"
+
+import type { ContactTransactionPorts } from "@portfolio/contact"
+import { uuidv7, type OperationStore, type StoredResponse } from "@portfolio/shared-kernel"
+
+import { contactMessage, domainEvent, operation } from "../schema/app.ts"
+
+type Database = NodePgDatabase
+type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
+
+const SUBMIT_ACTION = "contact-message.submit"
+
+export const createOperationStore = (executor: Database | Transaction): OperationStore => ({
+  begin: async (key, target, requestHash, respond) => {
+    const id = uuidv7()
+    const response = respond(id)
+    const inserted = await executor
+      .insert(operation)
+      .values({
+        organizationId: key.organizationId,
+        id,
+        actorKey: key.actorKey,
+        action: key.action,
+        resourceType: target.resourceType,
+        resourceId: target.resourceId,
+        idempotencyKey: key.idempotencyKey,
+        requestHash,
+        status: "pending",
+        response,
+        createdAt: sql`now()`,
+      })
+      .onConflictDoNothing({
+        target: [
+          operation.organizationId,
+          operation.actorKey,
+          operation.action,
+          operation.idempotencyKey,
+        ],
+      })
+      .returning({ id: operation.id })
+    if (inserted.length > 0) return { kind: "new", id }
+
+    const [existing] = await executor
+      .select({
+        id: operation.id,
+        requestHash: operation.requestHash,
+        response: operation.response,
+      })
+      .from(operation)
+      .where(
+        and(
+          eq(operation.organizationId, key.organizationId),
+          eq(operation.actorKey, key.actorKey),
+          eq(operation.action, key.action),
+          eq(operation.idempotencyKey, key.idempotencyKey)
+        )
+      )
+    if (!existing) throw new Error("Operation disappeared after an idempotency conflict")
+    if (existing.requestHash !== requestHash) return { kind: "conflict" }
+    return { kind: "replay", id: existing.id, response: existing.response as StoredResponse }
+  },
+  complete: async (organizationId, id, status, result) => {
+    await executor
+      .update(operation)
+      .set({ status, result, completedAt: sql`now()` })
+      .where(and(eq(operation.organizationId, organizationId), eq(operation.id, id)))
+  },
+  purgeSubmissions: async (olderThan) => {
+    const deleted = await executor
+      .delete(operation)
+      .where(and(eq(operation.action, SUBMIT_ACTION), lt(operation.createdAt, olderThan)))
+      .returning({ id: operation.id })
+    return deleted.length
+  },
+})
+
+const contactPorts = (tx: Transaction, boss: PgBoss): ContactTransactionPorts => ({
+  messages: {
+    insert: async (message) => {
+      await tx.insert(contactMessage).values(message)
+    },
+  },
+  operations: createOperationStore(tx),
+  outbox: {
+    append: async (event) => {
+      await tx.insert(domainEvent).values({
+        organizationId: event.organizationId,
+        id: event.id,
+        type: event.type,
+        version: event.version,
+        occurredAt: new Date(event.occurredAt),
+        actorType: event.actor.type,
+        actorId: event.actor.id,
+        subjectType: event.subject.type,
+        subjectId: event.subject.id,
+        operationId: event.operationId,
+        traceparent: event.traceparent,
+        payload: event.payload,
+      })
+    },
+  },
+  jobs: {
+    enqueue: async (queue, data, options) => {
+      const id = await boss.send(queue, data, { id: options.id, db: fromDrizzle(tx, sql) })
+      if (id === null) throw new Error(`Job ${options.id} was not accepted by queue ${queue}`)
+    },
+  },
+})
+
+export const createContactUnitOfWork = (db: Database, boss: PgBoss) => ({
+  run: <T>(work: (ports: ContactTransactionPorts) => Promise<T>): Promise<T> =>
+    db.transaction((tx) => work(contactPorts(tx, boss))),
+})

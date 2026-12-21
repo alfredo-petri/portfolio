@@ -7,9 +7,10 @@
     "dev": "node --watch src/server.ts",
     "start": "node src/server.ts",
     "type-check": "tsc --noEmit -p .",
-    "test:integration": "vitest run"
+    "test:integration": "vitest run --project integration"
   },
   "dependencies": {
+    "@portfolio/contact": "workspace:*",
     "@portfolio/db": "workspace:*",
     "@portfolio/shared-kernel": "workspace:*",
     "drizzle-orm": "^0.45.4",
@@ -19,6 +20,8 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "@types/pg": "^8.23.1"
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.7"
   }
 }

@@ -3,6 +3,7 @@ import pg from "pg"
 import { PgBoss } from "pg-boss"
 
 import { PGBOSS_SCHEMA } from "@portfolio/db"
+import type { Clock } from "@portfolio/shared-kernel"
 
 export type ApiConfig = {
   databaseUrl: string
@@ -16,10 +17,16 @@ export type ApiContext = {
   pool: pg.Pool
   db: NodePgDatabase
   boss: PgBoss
+  clock: Clock
   close: () => Promise<void>
 }
 
-export const createApiContext = async (config: ApiConfig): Promise<ApiContext> => {
+export const systemClock: Clock = { now: () => new Date() }
+
+export const createApiContext = async (
+  config: ApiConfig,
+  clock: Clock = systemClock
+): Promise<ApiContext> => {
   const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10 })
   const boss = new PgBoss({
     connectionString: config.databaseUrl,
@@ -37,6 +44,7 @@ export const createApiContext = async (config: ApiConfig): Promise<ApiContext> =
     pool,
     db: drizzle({ client: pool }),
     boss,
+    clock,
     close: async () => {
       await boss.stop({ graceful: false })
       await pool.end()

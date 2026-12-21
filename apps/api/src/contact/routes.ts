@@ -1,0 +1,43 @@
+import type { FastifyInstance } from "fastify"
+
+import { submitContactMessage, SUBMIT_ROUTE } from "@portfolio/contact"
+import { createContactUnitOfWork } from "@portfolio/db"
+import { createRequestHasher, isUuid } from "@portfolio/shared-kernel"
+
+import type { ApiContext } from "../context.ts"
+import { sendError } from "../http/errors.ts"
+
+export const registerContactRoutes = (app: FastifyInstance, context: ApiContext): void => {
+  const submit = submitContactMessage({
+    unitOfWork: createContactUnitOfWork(context.db, context.boss),
+    clock: context.clock,
+    hasher: createRequestHasher(context.config.operationHashSecret),
+  })
+
+  app.post(SUBMIT_ROUTE, { bodyLimit: 16 * 1024 }, async (request, reply) => {
+    const idempotencyKey = request.headers["idempotency-key"]
+    if (typeof idempotencyKey !== "string" || !isUuid(idempotencyKey)) {
+      return sendError(reply, 400, "validation_failed", [
+        { path: "Idempotency-Key", code: "invalid_header" },
+      ])
+    }
+
+    const result = await submit({
+      organizationId: context.config.organizationId,
+      actor: { type: "anonymous" },
+      idempotencyKey,
+      input: request.body,
+      traceparent: null,
+    })
+
+    switch (result.kind) {
+      case "invalid":
+        return sendError(reply, 400, "validation_failed", result.fields)
+      case "conflict":
+        return sendError(reply, 409, "idempotency_conflict")
+      case "accepted":
+        if (result.replayed) reply.header("idempotent-replayed", "true")
+        return reply.status(result.response.statusCode).send(result.response.body)
+    }
+  })
+}

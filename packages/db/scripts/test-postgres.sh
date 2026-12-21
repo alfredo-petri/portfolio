@@ -4,7 +4,9 @@
 set -eu
 
 IMAGE="postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
-CONTAINER="${PORTFOLIO_TEST_PG_CONTAINER:-portfolio-test-pg}"
+# The default name is derived from the checkout path so that parallel worktrees never share a container.
+CHECKOUT="$(cd "$(dirname "$0")/../../.." && pwd)"
+CONTAINER="${PORTFOLIO_TEST_PG_CONTAINER:-portfolio-test-pg-$(printf '%s' "$CHECKOUT" | cksum | cut -d ' ' -f 1)}"
 
 if [ -z "${PORTFOLIO_DOCKER_CONTEXT:-}" ]; then
   echo "Set PORTFOLIO_DOCKER_CONTEXT to the Docker context that may run the test database." >&2

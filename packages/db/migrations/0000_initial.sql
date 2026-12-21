@@ -79,6 +79,7 @@ CREATE TABLE "app"."operation" (
 	"request_hash" text NOT NULL,
 	"status" text NOT NULL,
 	"response" jsonb,
+	"result" jsonb,
 	"created_at" timestamp with time zone NOT NULL,
 	"completed_at" timestamp with time zone,
 	CONSTRAINT "operation_organization_id_id_pk" PRIMARY KEY("organization_id","id"),

@@ -17,7 +17,12 @@ export default async function setup(project: TestProject): Promise<() => Promise
     )
   }
   const template = `${uniqueTestDatabaseName()}_template`
-  await createTemplateDatabase(adminUrl, template)
+  try {
+    await createTemplateDatabase(adminUrl, template)
+  } catch (error) {
+    await dropDatabase(adminUrl, template)
+    throw error
+  }
   project.provide("adminDatabaseUrl", adminUrl)
   project.provide("templateDatabase", template)
   return async () => {
