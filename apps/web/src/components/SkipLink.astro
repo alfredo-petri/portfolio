@@ -1,0 +1,17 @@
+---
+import { t } from "@/i18n/messages"
+import type { Locale } from "@/i18n/routes"
+
+interface Props {
+  locale: Locale
+}
+
+const { locale } = Astro.props
+---
+
+<a
+  href="#main"
+  class="bg-background text-foreground focus-visible:ring-ring sr-only rounded-md px-4 py-2 focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus-visible:ring-2 focus-visible:ring-offset-2"
+>
+  {t(locale, "a11y.skipToContent")}
+</a>

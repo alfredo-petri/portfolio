@@ -1,0 +1,126 @@
+// The underscore keeps this file out of Astro routing.
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+import { type RenderedPage, renderPage } from "@/test/render"
+
+import NotFound from "./404.astro"
+import HomeEn from "./index.astro"
+import HomePtBr from "./pt-br/index.astro"
+
+const attr = (document: RenderedPage, selector: string, name: string) =>
+  document.querySelector(selector)?.getAttribute(name)
+
+const alternates = (document: RenderedPage) =>
+  [...document.querySelectorAll('link[rel="alternate"]')].map((link) => [
+    link.getAttribute("hreflang"),
+    link.getAttribute("href"),
+  ])
+
+const RECIPROCAL = [
+  ["en", "https://alfredopetri.dev.br/"],
+  ["pt-BR", "https://alfredopetri.dev.br/pt-br"],
+  ["x-default", "https://alfredopetri.dev.br/"],
+]
+
+afterEach(() => {
+  vi.unstubAllEnvs()
+})
+
+describe.each([
+  {
+    page: HomeEn,
+    path: "/",
+    lang: "en",
+    canonical: "https://alfredopetri.dev.br/",
+    description: "Personal technical portfolio",
+    ogLocale: "en_US",
+    ogAlternate: "pt_BR",
+    switchTo: ["/pt-br", "Português", "pt-BR"],
+    skip: "Skip to content",
+  },
+  {
+    page: HomePtBr,
+    path: "/pt-br",
+    lang: "pt-BR",
+    canonical: "https://alfredopetri.dev.br/pt-br",
+    description: "Portfolio técnico pessoal",
+    ogLocale: "pt_BR",
+    ogAlternate: "en_US",
+    switchTo: ["/", "English", "en"],
+    skip: "Pular para o conteúdo",
+  },
+])(
+  "home $path",
+  ({ page, path, lang, canonical, description, ogLocale, ogAlternate, switchTo, skip }) => {
+    it("declares language, title, description and canonical of its locale", async () => {
+      const document = await renderPage(page, path)
+      expect(document.documentElement.lang).toBe(lang)
+      expect(document.title).toBe("Alfredo Petri — Portfolio")
+      expect(attr(document, 'meta[name="description"]', "content")).toContain(description)
+      expect(attr(document, 'link[rel="canonical"]', "href")).toBe(canonical)
+    })
+
+    it("lists reciprocal hreflang alternates with x-default", async () => {
+      expect(alternates(await renderPage(page, path))).toEqual(RECIPROCAL)
+    })
+
+    it("describes the page for social cards and structured data", async () => {
+      const document = await renderPage(page, path)
+      expect(attr(document, 'meta[property="og:locale"]', "content")).toBe(ogLocale)
+      expect(attr(document, 'meta[property="og:locale:alternate"]', "content")).toBe(ogAlternate)
+      expect(attr(document, 'meta[property="og:url"]', "content")).toBe(canonical)
+      expect(attr(document, 'meta[name="twitter:card"]', "content")).toBe("summary")
+      const jsonLd = JSON.parse(
+        document.querySelector('script[type="application/ld+json"]')?.textContent ?? "{}"
+      )
+      expect(jsonLd).toMatchObject({ "@type": "WebSite", url: canonical, inLanguage: lang })
+    })
+
+    it("offers the other language as a link to the same route", async () => {
+      const document = await renderPage(page, path)
+      const [href, name, hreflang] = switchTo
+      const link = [...document.querySelectorAll("header a[hreflang]")].find(
+        (anchor) => anchor.textContent?.trim() === name
+      )
+      expect(link?.getAttribute("href")).toBe(href)
+      expect(link?.getAttribute("hreflang")).toBe(hreflang)
+      expect(link?.getAttribute("lang")).toBe(hreflang)
+    })
+
+    it("starts with a skip link to the main landmark", async () => {
+      const document = await renderPage(page, path)
+      const first = document.body.querySelector("a")
+      expect(first?.textContent?.trim()).toBe(skip)
+      expect(first?.getAttribute("href")).toBe("#main")
+      expect(document.querySelector("main#main")).not.toBeNull()
+    })
+
+    it("exposes the deployed version", async () => {
+      vi.stubEnv("VERCEL_GIT_COMMIT_SHA", "4f2c9e1")
+      const document = await renderPage(page, path)
+      expect(attr(document, 'meta[name="version"]', "content")).toMatch(/\+4f2c9e1$/)
+    })
+
+    it("is indexable only in Vercel production", async () => {
+      vi.stubEnv("VERCEL_ENV", "preview")
+      expect((await renderPage(page, path)).querySelector('meta[name="robots"]')).not.toBeNull()
+      vi.stubEnv("VERCEL_ENV", "production")
+      expect((await renderPage(page, path)).querySelector('meta[name="robots"]')).toBeNull()
+    })
+  }
+)
+
+describe("not found page", () => {
+  it("links to both home pages and is never indexed", async () => {
+    const document = await renderPage(NotFound, "/missing")
+    const links = [...document.querySelectorAll("main a")].map((anchor) => [
+      anchor.closest("[lang]")?.getAttribute("lang"),
+      anchor.getAttribute("href"),
+    ])
+    expect(links).toEqual([
+      ["en", "/"],
+      ["pt-BR", "/pt-br"],
+    ])
+    expect(attr(document, 'meta[name="robots"]', "content")).toBe("noindex")
+  })
+})

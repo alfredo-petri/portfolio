@@ -1,14 +1,8 @@
 ---
+import HomeContent from "@/components/HomeContent.astro"
+import BaseLayout from "@/layouts/BaseLayout.astro"
 ---
 
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <title>Alfredo Petri — Portfolio</title>
-  </head>
-  <body>
-    <main>
-      <h1>Alfredo - Portfolio</h1>
-    </main>
-  </body>
-</html>
+<BaseLayout locale="en" routeId="home">
+  <HomeContent locale="en" />
+</BaseLayout>
