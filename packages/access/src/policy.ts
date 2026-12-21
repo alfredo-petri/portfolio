@@ -54,20 +54,24 @@ const deny = (reason: DenyReason): AccessDecision => ({ allowed: false, reason }
 const isActive = (grant: AccessGrant, now: Date) =>
   grant.revokedAt === null && (grant.expiresAt === null || grant.expiresAt > now)
 
-// Picks the active grant, or explains why none is active.
-const activeGrant = (grants: AccessGrant[], now: Date): AccessGrant | DenyReason => {
-  const active = grants.find((grant) => isActive(grant, now))
-  if (active) return active
+const ROLE_RANK: Record<Role, number> = { owner: 2, admin: 1 }
+
+// Deterministic authorizer: higher role first, then grant id. Never depends on row order.
+const compareGrants = (left: AccessGrant, right: AccessGrant): number => {
+  const byRole = ROLE_RANK[right.role] - ROLE_RANK[left.role]
+  if (byRole !== 0) return byRole
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+}
+
+const noActiveReason = (grants: AccessGrant[]): DenyReason => {
   if (grants.some((grant) => grant.revokedAt !== null)) return "grant_revoked"
   if (grants.length > 0) return "grant_expired"
   return "no_grant"
 }
 
-const coversLocale = (grant: AccessGrant, locale: Locale | undefined) =>
-  grant.role === "owner" ||
-  grant.locales === "all" ||
-  locale === undefined ||
-  grant.locales.includes(locale)
+// Each grant authorizes on its own; attributes are never combined across grants.
+const grantCoversLocale = (grant: AccessGrant, locale: Locale): boolean =>
+  grant.role === "owner" || grant.locales === "all" || grant.locales.includes(locale)
 
 // Pure decision (Spec 003, policy matrix). Deny by default; membership alone grants nothing.
 export const decide = (
@@ -88,8 +92,8 @@ export const decide = (
   const ownGrants = grants.filter(
     (grant) => grant.organizationId === organizationId && grant.userId === actor.userId
   )
-  const grant = activeGrant(ownGrants, now)
-  if (typeof grant === "string") return deny(grant)
+  const active = ownGrants.filter((grant) => isActive(grant, now)).sort(compareGrants)
+  if (active.length === 0) return deny(noActiveReason(ownGrants))
 
   switch (action) {
     case "contact-message.read":
@@ -97,13 +101,16 @@ export const decide = (
       if (resource.type !== "contact-message") return deny("invalid_state")
       if (action === "contact-message.read" && resource.state === "erased")
         return deny("invalid_state")
-      if (!coversLocale(grant, resource.locale)) return deny("locale_not_granted")
-      return { allowed: true, grantId: grant.id }
+      const locale = resource.locale
+      if (locale === undefined) return deny("locale_not_granted")
+      const authorizer = active.find((grant) => grantCoversLocale(grant, locale))
+      if (!authorizer) return deny("locale_not_granted")
+      return { allowed: true, grantId: authorizer.id }
     }
     case "operation.read": {
       if (resource.type !== "operation") return deny("invalid_state")
       if (resource.actorKey !== actorKey(actor)) return deny("not_owner")
-      return { allowed: true, grantId: grant.id }
+      return { allowed: true, grantId: active[0]!.id }
     }
   }
 }
