@@ -1,0 +1,26 @@
+# Desenvolvimento e entrega
+
+## Antes de agir
+
+Verifique branch e diff, preserve alterações locais e confirme o domínio no [índice](INDEX.md). Sem dependência obrigatória de ferramenta de agente. Quando instalado, o RTK pode reduzir saída de terminal; comandos nativos são válidos. Não exponha dados privados em exemplos ou logs.
+
+Use Node 26 LTS e **somente pnpm** para dependências e scripts. A versão de pnpm vem do [manifesto](../package.json); o [lockfile](../pnpm-lock.yaml) é a fonte das versões resolvidas. `pnpm install --frozen-lockfile`, `pnpm add`, `pnpm add -D`, `pnpm remove`, `pnpm update`, `pnpm exec` e `pnpm dlx`. Evite lockfiles concorrentes. Antes de adicionar uma biblioteca, confira alternativas instaladas e justifique o custo e a compatibilidade no guia responsável.
+
+## DDD, SDD e TDD
+
+1. **DDD:** identifique contexto, vocabulário, ator, agregado, invariantes e efeitos. Separe regra de domínio, caso de uso e adapters. Use estrutura proporcional ao problema; não crie abstrações vazias.
+2. **SDD:** em uma única spec numerada registre objetivo, escopo, exclusões, requisitos, critérios de aceite, contratos, plano técnico, testes e tarefas. Ordem: specification → contracts → planning → tasks → implementação. Esclareça ambiguidades de arquitetura, contrato ou domínio antes de implementar. Exija spec e plano aprovados.
+3. **TDD:** reproduza o comportamento ausente ou bug com teste falhando pelo motivo esperado. Implemente o mínimo, confirme verde, refatore e rode os testes afetados. Cubra caminho principal e borda relevante. Consulte [testes](testes.md).
+4. Mantenha UI, API, MCP e worker sobre o mesmo caso de uso. Alterações em contratos, payloads, comportamento ou invariantes precisam de avaliação de impacto, consentimento e migração explícita.
+
+## Convenções
+
+- Código, nomes e Conventional Commits em inglês (`feat(blog): add revision comparison`). TypeScript strict; proibir `any`, `@ts-ignore` e coerções desnecessárias. Exceção indispensável exige comentário de motivo. `const`/`let`, igualdade estrita, preferir arrow functions.
+- Arquivos em kebab-case; componentes, tipos e interfaces em PascalCase; funções, variáveis e hooks em camelCase (hooks começam com `use`); constantes em UPPER_SNAKE_CASE. Imports externos → internos → relativos.
+- Componentes de apresentação sem regras de negócio. Evitar callbacks inline que causem renderizações desnecessárias e mutação manual do DOM controlado pelo framework. Co-localizar módulos e testes; compartilhar entre features só quando houver consumo real.
+
+## Antes de entregar
+
+- Conferir diff, contratos, comportamento e documentação. Registrar componentes no [design system](design-system.md), regras nos módulos, decisões confirmadas e exemplos públicos junto da implementação.
+- Atualizar notas e Changeset de toda implementação conforme [releases](releases.md). Informar comandos, resultados, pendências e guias alterados ou por que já estavam válidos.
+- Pre-commit: lint-staged, ESLint e Prettier em arquivos staged. Pre-push: tipos e testes unitários/de componentes. Build e E2E completos ficam na CI de produto. Alterações exclusivamente documentais usam o contrato de documentação.
