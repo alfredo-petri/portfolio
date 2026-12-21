@@ -106,16 +106,15 @@ for (const theme of THEMES) {
       await expect(menu).toBeVisible()
       const items = page.getByRole("menuitemradio")
       await expect(items).toHaveCount(3)
+      const focusedMenuItem = page.locator(':focus[role="menuitemradio"]')
+      await expect(focusedMenuItem).toHaveCount(1)
 
-      const seen = new Set<string>()
+      const checked = new Map<string, boolean>()
       for (let step = 0; step < 3; step++) {
         const focused = page.locator(":focus")
+        await expect(focused).toHaveAttribute("role", "menuitemradio")
         const label = (await focused.textContent())?.trim() ?? ""
-        seen.add(label)
-        await expect(focused, `${label} must sit inside the menu`).toHaveAttribute(
-          "role",
-          "menuitemradio"
-        )
+        checked.set(label, (await focused.getAttribute("aria-checked")) === "true")
         const indicators: IndicatorContrast[] = await focusIndicatorContrasts(focused)
         expect(
           indicators.filter(
@@ -127,17 +126,35 @@ for (const theme of THEMES) {
           `theme item ${label}: ${JSON.stringify(indicators)}`
         ).not.toEqual([])
         await expectVisibleIndicator(page, `theme item ${label}`, '[role="menu"]')
-        await page.keyboard.press("ArrowDown")
+        if (step < 2) {
+          await page.keyboard.press("ArrowDown")
+          await page.waitForFunction((previous) => {
+            const active = document.activeElement
+            return (
+              active?.getAttribute("role") === "menuitemradio" &&
+              active.textContent?.trim() !== previous
+            )
+          }, label)
+        }
       }
-      expect([...seen].sort()).toEqual(["Dark", "Light", "System"])
+      expect([...checked.keys()].sort()).toEqual(["Dark", "Light", "System"])
+      expect([...checked.values()].filter(Boolean)).toHaveLength(1)
 
       // Selection stays visible on the saved item while another item carries the focus indicator.
       const selected = page.locator('[role="menuitemradio"][aria-checked="true"]')
       await expect(selected).toHaveCount(1)
+      if ((await page.locator(":focus").getAttribute("aria-checked")) === "true") {
+        const previous = (await page.locator(":focus").textContent())?.trim()
+        await page.keyboard.press("ArrowDown")
+        await page.waitForFunction(
+          (label) => document.activeElement?.textContent?.trim() !== label,
+          previous
+        )
+      }
+      await expect(page.locator(":focus")).toHaveAttribute("aria-checked", "false")
       await expect(
         selected.locator("[data-slot='dropdown-menu-radio-item-indicator'] svg")
       ).toBeVisible()
-      await expect(page.locator(":focus")).not.toHaveAttribute("aria-checked", "true")
     })
   })
 }
