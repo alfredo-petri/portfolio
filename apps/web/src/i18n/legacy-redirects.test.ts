@@ -1,13 +1,12 @@
 import { describe, expect, it } from "vitest"
 
+import { buildVercelConfig } from "@/deploy/vercel-config"
 import { followVercelChain } from "@/test/vercel-chain"
 
+import { EXPECTED_CHAINS } from "./legacy-redirect-chains"
 import { LEGACY_REDIRECT_PERMANENT, REDIRECT_RULES, toVercelRedirects } from "./legacy-redirects"
 
-const chain = (url: string) =>
-  followVercelChain({ redirects: toVercelRedirects(REDIRECT_RULES) }, url)
-
-const hop = (location: string, status = 307) => ({ status, location })
+const chain = (url: string) => followVercelChain(buildVercelConfig(), url)
 
 describe("legacy redirects on Vercel", () => {
   it("keeps legacy redirects temporary (307) in 0.3.0", () => {
@@ -15,33 +14,11 @@ describe("legacy redirects on Vercel", () => {
   })
 
   it("sends /pt-BR/ to /pt-br in one temporary hop", () => {
-    expect(chain("/pt-BR/")).toEqual([hop("/pt-br")])
+    expect(chain("/pt-BR/")).toEqual([{ status: 307, location: "/pt-br" }])
   })
 
-  it.each([
-    ["/en", [hop("/")]],
-    ["/en/", [hop("/")]],
-    ["/en/x", [hop("/x")]],
-    ["/en/x/", [hop("/x")]],
-    ["/pt-BR", [hop("/pt-br")]],
-    ["/pt-BR/x", [hop("/pt-br/x")]],
-    ["/pt-BR/x/", [hop("/pt-br/x")]],
-    ["/pt-BR/a/b/", [hop("/pt-br/a/b")]],
-    ["/pt-br/", [hop("/pt-br", 308)]],
-    ["/x/", [hop("/x", 308)]],
-    ["/", []],
-    ["/pt-br", []],
-    ["/PT-BR", []],
-    ["/en/pt-BR", [hop("/pt-BR"), hop("/pt-br")]],
-    ["/en/pt-BR/", [hop("/pt-BR"), hop("/pt-br")]],
-    ["/en/en", [hop("/en"), hop("/")]],
-    ["/en/en/", [hop("/en"), hop("/")]],
-  ])("follows the declared chain for %s", (url, expected) => {
+  it.each(EXPECTED_CHAINS)("follows the declared chain for %s", (url, expected) => {
     expect(chain(url)).toEqual(expected)
-  })
-
-  it("keeps the query string", () => {
-    expect(chain("/pt-BR?ref=cv")).toEqual([hop("/pt-br?ref=cv")])
   })
 
   it("ends every chain within two hops", () => {

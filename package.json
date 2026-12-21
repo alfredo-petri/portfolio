@@ -19,7 +19,8 @@
     "test": "pnpm -r --if-present test",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
-    "prepare": "husky"
+    "prepare": "husky",
+    "smoke:redirects": "pnpm --filter @portfolio/web smoke:redirects"
   },
   "lint-staged": {
     "*.{ts,tsx}": [
