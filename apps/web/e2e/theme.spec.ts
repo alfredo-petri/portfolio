@@ -36,17 +36,26 @@ test("loads without layout shift (CA-09)", async ({ page }) => {
   await preferTheme(page, "dark")
   await page.goto("/")
   await page.waitForLoadState("networkidle")
-  const shift = await page.evaluate(
+  const shifts = await page.evaluate(
     () =>
-      new Promise<number>((resolve) => {
-        let total = 0
+      new Promise<{ value: number; sources: string[] }[]>((resolve) => {
+        const entries: { value: number; sources: string[] }[] = []
         new PerformanceObserver((list) => {
-          for (const entry of list.getEntries()) total += Reflect.get(entry, "value") as number
+          for (const entry of list.getEntries()) {
+            const sources = (Reflect.get(entry, "sources") as { node?: Node | null }[]).map(
+              ({ node }) =>
+                node instanceof Element
+                  ? `${node.tagName.toLowerCase()}.${node.className}`.slice(0, 80)
+                  : String(node?.nodeName)
+            )
+            entries.push({ value: Reflect.get(entry, "value") as number, sources })
+          }
         }).observe({ type: "layout-shift", buffered: true })
-        setTimeout(() => resolve(total), 500)
+        setTimeout(() => resolve(entries), 500)
       })
   )
-  expect(shift).toBe(0)
+  const total = shifts.reduce((sum, { value }) => sum + value, 0)
+  expect(total, JSON.stringify(shifts)).toBe(0)
 })
 
 test("keeps the chosen theme after a reload", async ({ page }) => {
