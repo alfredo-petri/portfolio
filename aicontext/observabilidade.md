@@ -1,6 +1,6 @@
 # Observabilidade desde o primeiro serviço
 
-**Destino:** OpenTelemetry via OTLP para SigNoz self-hosted. Pino estruturado em Fastify. Implementar junto aos processos, não apenas no lançamento. A fundação documental não instala coletores nem serviços na VPS.
+**Destino:** OpenTelemetry via OTLP para SigNoz self-hosted. Pino estruturado em Fastify. Implementar junto aos processos, não apenas no lançamento. A web tem [exceção até a P3](decisoes.md#2026-12-20--web-em-astro-e-exceções-transitórias-até-a-p3): versão e SHA no HTML e medição de laboratório. A fundação documental não instala coletores nem serviços na VPS.
 
 | Origem | Sinais necessários |
 | --- | --- |

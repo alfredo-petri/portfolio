@@ -4,7 +4,7 @@ A bilingual engineering portfolio and technical publishing project. The goal is 
 
 ## What works today
 
-- A Next.js 16 and React 19 prototype with a localized layout, metadata and system theme. The home page is still a placeholder.
+- An Astro site with React islands in `apps/web`: English at `/` and Brazilian Portuguese at `/pt-br`, per-language metadata and sitemap, a personal light and dark theme and a bilingual not-found page. The former `/en` and `/pt-BR` addresses redirect to the new ones.
 - A versioned [user manual](docs/INDEX.md), read-only MCP documentation access, a reading skill and a CI contract for the manual.
 
 ## Local development
@@ -16,13 +16,14 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-Open `http://localhost:3000/en` or `http://localhost:3000/pt-BR`. The current router still defaults to Brazilian Portuguese. The approved migration uses English at `/` and Portuguese at `/pt-br`.
+Open `http://localhost:4321/` or `http://localhost:4321/pt-br`.
 
 | Command | Purpose |
 | --- | --- |
-| `pnpm lint` / `pnpm type-check` | Lint and static checking |
-| `pnpm test` | Prototype Vitest command; no application test suite yet |
-| `pnpm build` / `pnpm start` | Build and serve the current prototype |
+| `pnpm lint` / `pnpm type-check` / `pnpm format:check` | Lint, static checking and formatting |
+| `pnpm test` | Tooling tests and the web unit, component and build tests |
+| `pnpm build` / `pnpm test:e2e` | Build the site and run the Playwright suite on it |
+| `pnpm changeset` | Describe a change for the next release |
 | `pnpm docs:check` | Verify the manual via MCP after [reader setup](docs/mcp.md) |
 | `pnpm --silent docs:mcp` | Serve the local manual over stdio |
 

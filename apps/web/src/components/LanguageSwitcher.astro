@@ -1,0 +1,21 @@
+---
+import { t } from "@/i18n/messages"
+import { type Locale, localizePath, LOCALES, type RouteId } from "@/i18n/routes"
+
+interface Props {
+  locale: Locale
+  routeId: RouteId
+}
+
+const { locale, routeId } = Astro.props
+const target = LOCALES.find((other) => other !== locale) ?? locale
+---
+
+<a
+  href={localizePath(routeId, target)}
+  hreflang={target}
+  lang={target}
+  class="text-muted-foreground hover:text-foreground rounded-md px-2 py-1 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+>
+  {t(locale, "language.switchTo")}
+</a>

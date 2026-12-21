@@ -2,7 +2,34 @@
 
 ## Desenvolvimento atual
 
-Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. Para subir o protótipo, `pnpm dev`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. A instalação usa binários opcionais de plataforma em vez de builds locais dessas dependências. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
+Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. `pnpm dev` sobe a web em `http://localhost:4321`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. Em `allowBuilds`, `sharp` (dependência do serviço de imagens do Astro, ainda sem uso, com binários pré-compilados) e `msw` (transitiva do Vitest e do CLI do shadcn; o build só instala um service worker de mocks) ficam sem script de instalação. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
+
+## Hospedagem transitória
+
+Até a P3/P7, a web é publicada pela Vercel (plano Hobby) a partir da `main`, com prévias protegidas por login. A configuração e a reversão estão na [spec 002](../specs/002-web-astro.md#deploy-na-vercel). Depois de um Instant Rollback, a publicação automática só volta ao desfazer o rollback. A URL de verificação da produção é o alias público `https://portfolio-gules-omega-42.vercel.app`, sem SSO; confirme o deploy pelo SHA em `<meta name="version">`. As demais URLs da Vercel exigem login. O endereço público canônico é `https://alfredopetri.dev.br`, servido pelo proxy interino descrito abaixo.
+
+### Domínio `alfredopetri.dev.br` (interino até a P3)
+
+O domínio aponta para a VPS, e o Nginx do host faz proxy reverso para o alias de produção da Vercel. Não há segredos nesta configuração.
+
+| Item | Configuração |
+| --- | --- |
+| DNS | Registros A do apex e de `www` para `189.24.7.73` (VPS), sem AAAA nem CAA |
+| Nginx | Instância compartilhada com outros sites. Vhost dedicado em `/etc/nginx/sites-available/alfredopetri.dev.br`, com symlink em `sites-enabled`, sem `default_server` |
+| Porta 80 | Desafio ACME servido de `/var/www/html`; o restante recebe 301 para HTTPS |
+| 443 `www` | 301 para o apex |
+| 443 apex | HTTP/2 e proxy para `https://portfolio-gules-omega-42.vercel.app` com SNI, verificação TLS, `Host` do alias, cabeçalhos `X-Forwarded-*`, `resolver` com nova resolução a cada 300 s e `proxy_redirect` para o domínio |
+| HSTS | Próprio, `max-age=31536000`, sem `includeSubDomains` nem `preload`. O HSTS da Vercel é ocultado para não afetar subdomínios |
+| Cache | Nenhum no proxy |
+| Logs | `/var/log/nginx/alfredopetri.dev.br.{access,error}.log` |
+| TLS | Certificado `alfredopetri.dev.br` (apex e `www`) emitido com `certbot certonly --nginx`. Renovação pelo `snap.certbot.renew.timer`, com `--dry-run` validado |
+| Backup anterior | `/var/backups/nginx-portfolio.tar.gz` |
+
+**Verificar:** `curl -s https://alfredopetri.dev.br/ | grep 'name="version"'` (GET do HTML) mostra o SHA esperado em `<meta name="version">`, ou use `pnpm smoke:redirects https://alfredopetri.dev.br --expect-sha <sha>`; e `https://www.alfredopetri.dev.br/` responde 301 para o apex. O smoke de redirecionamentos roda no alias e no domínio.
+
+**Reverter:** remover o symlink de `sites-enabled`, rodar `nginx -t` e recarregar. Opcionalmente, restaurar o backup e executar `certbot delete --cert-name alfredopetri.dev.br`. Não alterar os vhosts dos outros sites.
+
+**Na P3:** trocar o `proxy_pass` da Vercel pelo container local, mantendo o vhost e o certificado.
 
 ## Destino aprovado
 

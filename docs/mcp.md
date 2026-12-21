@@ -2,20 +2,21 @@
 
 ## Setup
 
-Use the public Morphic reader v0.1.0. From the parent of this checkout, prepare its sibling directory once. If you already have it, verify the version instead of cloning over your work.
+The reader is the public Morphic v0.1.0 tool, pinned by commit in `package.json` (`morphicReader`). From this checkout, run:
 
 ```sh
-git clone --branch v0.1.0 https://github.com/alfredo-petri/morphic.git
-pnpm --dir morphic install --frozen-lockfile
-pnpm --dir portfolio docs:check
+pnpm docs:setup
+pnpm docs:check
 ```
+
+`docs:setup` fetches that exact commit into `.cache/morphic` and installs it with its lockfile. It does not use or change other Morphic checkouts. To reuse your own checkout, set `MORPHIC_DIR`; the commands stop if its `HEAD` is not the pinned commit.
 
 Start `pnpm --silent docs:mcp` inside Portfolio or configure a local stdio client with your actual absolute paths:
 
 ```json
 {
   "command": "node",
-  "args": ["/work/morphic/tools/docs-mcp/server.ts", "/work/portfolio"]
+  "args": ["/work/portfolio/.cache/morphic/tools/docs-mcp/server.ts", "/work/portfolio"]
 }
 ```
 

@@ -1,0 +1,9 @@
+{
+  "$schema": "https://unpkg.com/@changesets/config@4.1.0/schema.json",
+  "baseBranch": "main",
+  "access": "restricted",
+  "fixed": [["@portfolio/*"]],
+  "privatePackages": { "version": true, "tag": false },
+  "changelog": "@changesets/cli/changelog",
+  "commit": false
+}

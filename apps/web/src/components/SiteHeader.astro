@@ -1,0 +1,31 @@
+---
+import { t } from "@/i18n/messages"
+import { type Locale, localizePath, type RouteId } from "@/i18n/routes"
+
+import LanguageSwitcher from "./LanguageSwitcher.astro"
+
+interface Props {
+  locale: Locale
+  routeId: RouteId
+}
+
+const { locale, routeId } = Astro.props
+---
+
+<header class="border-border border-b">
+  <div class="mx-auto flex h-14 max-w-5xl items-center justify-between gap-4 px-4 md:px-6">
+    <nav aria-label={t(locale, "nav.label")}>
+      <a
+        href={localizePath("home", locale)}
+        aria-current={routeId === "home" ? "page" : undefined}
+        class="rounded-md px-2 py-1 font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+      >
+        {t(locale, "nav.home")}
+      </a>
+    </nav>
+    <div class="flex h-8 items-center gap-2">
+      <LanguageSwitcher locale={locale} routeId={routeId} />
+      <slot name="actions" />
+    </div>
+  </div>
+</header>

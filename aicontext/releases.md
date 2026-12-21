@@ -2,7 +2,13 @@
 
 ## Estado atual
 
-Versão do checkout em [package.json](../package.json), notas em [CHANGELOG](../CHANGELOG.md). O [workflow documental](../.github/workflows/docs.yml) compara o manual com o MCP real em push e PR. Na fundação, o incremento local para `0.2.0` e as primeiras tags `v0.1.0` das bibliotecas foram preparados manualmente. Não reaplicar esses incrementos ao configurar Changesets. A automação completa abaixo ainda precisa ser implementada.
+A versão do produto fica no [manifesto da raiz](../package.json), que o leitor MCP informa, e as notas no [CHANGELOG](../CHANGELOG.md). Os pacotes `@portfolio/*` formam um grupo `fixed` do [Changesets](../.changeset/config.json).
+
+- **PR:** a [CI de produto](../.github/workflows/ci.yml) roda `release:check` (versão da raiz igual à dos pacotes) e `changeset:check` ([política](../scripts/changeset-check.mts)). Implementação na raiz ou em pacote precisa de changeset em que todas as entradas nomeiem pacotes `@portfolio/*` reais do workspace, com bump efetivo (`patch`, `minor` ou `major`) e nota não vazia; pacote inexistente, linha malformada, duplicata ou bump inválido recusam. A sintaxe é lida com `@changesets/parse` (a mesma do CLI) e todo changeset adicionado ou modificado é validado antes de dispensar mudanças só de documentação. Só documentação editorial dispensa changeset. Um PR de versão que apenas consome changesets é aceito; misturado com código sem nota, é recusado. A decisão usa o diff com a base, nunca o nome da branch.
+- **Versão:** em push na `main`, o [workflow de versão](../.github/workflows/release.yml) abre ou atualiza o PR “Version Packages” com `pnpm release:version` (`changeset version`, cópia da versão para a raiz e agregação determinística das notas de todos os pacotes do grupo `fixed` no `CHANGELOG.md` da raiz, em ordem de nome, sem duplicatas nem placeholders, preservando o histórico). Não há tag, GitHub Release, publicação, aprovação nem merge automáticos até a P3. O repositório permite que o GitHub Actions crie PRs (`can_approve_pull_request_reviews=true`) mantendo `default_workflow_permissions=read`; o workflow pede apenas `contents: write` e `pull-requests: write`. O merge do PR de versão exige revisão humana. Como PRs abertos pelo `GITHUB_TOKEN` não disparam outros workflows, feche e reabra o PR (ou envie um commit) para a CI rodar antes do merge.
+- O `0.2.0` não recebe tag retroativa. O [workflow documental](../.github/workflows/docs.yml) compara o manual com o MCP real em push e PR.
+
+Até a P3, valem as [exceções transitórias](decisoes.md#2026-12-20--web-em-astro-e-exceções-transitórias-até-a-p3): a Vercel publica a `main` reconstruindo o build, e a reversão segue a [spec 002](../specs/002-web-astro.md#migração-e-reversão).
 
 ## Contrato aprovado
 
