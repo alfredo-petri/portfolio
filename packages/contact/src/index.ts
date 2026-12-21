@@ -6,6 +6,9 @@ export {
 } from "./schema.ts"
 export type {
   ContactMessageRepository,
+  ContactMessageState,
+  ContactNotificationLog,
+  ContactNotifier,
   ContactTransactionPorts,
   ContactUnitOfWork,
   NewContactMessage,
@@ -19,3 +22,9 @@ export {
   type SubmitContactMessageDeps,
   type SubmitContactMessageResult,
 } from "./submit-contact-message.ts"
+export {
+  notifyContactMessage,
+  type NotifyContactMessageCommand,
+  type NotifyContactMessageDeps,
+  type NotifyContactMessageResult,
+} from "./notify-contact-message.ts"

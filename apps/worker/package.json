@@ -1,0 +1,26 @@
+{
+  "name": "@portfolio/worker",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/main.ts",
+    "start": "node src/main.ts",
+    "type-check": "tsc --noEmit -p .",
+    "test:integration": "vitest run --project integration"
+  },
+  "dependencies": {
+    "@portfolio/contact": "workspace:*",
+    "@portfolio/db": "workspace:*",
+    "@portfolio/shared-kernel": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "pg": "^8.23.1",
+    "pg-boss": "^12.43.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.7"
+  }
+}

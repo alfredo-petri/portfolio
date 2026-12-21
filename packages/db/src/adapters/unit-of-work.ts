@@ -2,7 +2,11 @@ import { and, eq, lt, sql } from "drizzle-orm"
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import { fromDrizzle, type PgBoss } from "pg-boss"
 
-import type { ContactTransactionPorts } from "@portfolio/contact"
+import type {
+  ContactMessageRepository,
+  ContactNotificationLog,
+  ContactTransactionPorts,
+} from "@portfolio/contact"
 import {
   uuidv7,
   type JobScheduler,
@@ -10,10 +14,10 @@ import {
   type StoredResponse,
 } from "@portfolio/shared-kernel"
 
-import { contactMessage, domainEvent, operation } from "../schema/app.ts"
+import { contactMessage, contactNotification, domainEvent, operation } from "../schema/app.ts"
 
-type Database = NodePgDatabase
-type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
+export type Database = NodePgDatabase
+export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
 
 const SUBMIT_ACTION = "contact-message.submit"
 
@@ -81,6 +85,55 @@ export const createOperationStore = (executor: Database | Transaction): Operatio
   },
 })
 
+export const createContactMessageRepository = (
+  executor: Database | Transaction
+): ContactMessageRepository => ({
+  insert: async (message) => {
+    await executor.insert(contactMessage).values(message)
+  },
+  findCurrent: async (organizationId, id) => {
+    const [row] = await executor
+      .select({
+        id: contactMessage.id,
+        locale: contactMessage.locale,
+        erasedAt: contactMessage.erasedAt,
+      })
+      .from(contactMessage)
+      .where(and(eq(contactMessage.organizationId, organizationId), eq(contactMessage.id, id)))
+    if (!row) return null
+    return {
+      id: row.id,
+      locale: row.locale === "pt-BR" ? "pt-BR" : "en",
+      state: row.erasedAt ? "erased" : "active",
+    }
+  },
+})
+
+export const createContactNotificationLog = (
+  executor: Database | Transaction
+): ContactNotificationLog => ({
+  recordOnce: async (organizationId, messageId, at) => {
+    const inserted = await executor
+      .insert(contactNotification)
+      .values({ organizationId, messageId, notifiedAt: at })
+      .onConflictDoNothing()
+      .returning({ messageId: contactNotification.messageId })
+    return inserted.length > 0 ? "recorded" : "already-recorded"
+  },
+  exists: async (organizationId, messageId) => {
+    const [row] = await executor
+      .select({ messageId: contactNotification.messageId })
+      .from(contactNotification)
+      .where(
+        and(
+          eq(contactNotification.organizationId, organizationId),
+          eq(contactNotification.messageId, messageId)
+        )
+      )
+    return row !== undefined
+  },
+})
+
 export type UnitOfWorkOptions = {
   // Test seam: wraps the transactional job scheduler, e.g. to force a failure.
   decorateJobs?: (jobs: JobScheduler) => JobScheduler
@@ -98,11 +151,7 @@ const contactPorts = (
   boss: PgBoss,
   options: UnitOfWorkOptions
 ): ContactTransactionPorts => ({
-  messages: {
-    insert: async (message) => {
-      await tx.insert(contactMessage).values(message)
-    },
-  },
+  messages: createContactMessageRepository(tx),
   operations: createOperationStore(tx),
   outbox: {
     append: async (event) => {

@@ -1,0 +1,129 @@
+import { describe, expect, it } from "vitest"
+
+import { QUEUES } from "@portfolio/db"
+
+import { useTestWorker } from "../../test/use-test-worker.ts"
+import { createNotifyHandler, type NotifyJobData } from "./notify-contact-message.ts"
+
+describe("contact.notify worker", () => {
+  describe("delivery and redelivery (CA8)", () => {
+    const harness = useTestWorker()
+
+    const notificationRows = async (messageId: string) =>
+      (
+        await harness.database.pool.query(
+          "select message_id from app.contact_notification where message_id = $1",
+          [messageId]
+        )
+      ).rows.length
+
+    const jobState = async (messageId: string) => {
+      const [job] = await harness.context.boss.findJobs<NotifyJobData>(QUEUES.contactNotify, {
+        where: { data: { messageId } },
+      })
+      return job?.state
+    }
+
+    it("notifies once with the stored locale and records the notification", async () => {
+      const messageId = await harness.submitMessage("pt-BR")
+      const handler = createNotifyHandler(harness.context)
+
+      const result = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
+
+      expect(result).toEqual({ outcome: "notified" })
+      expect(harness.notifierCalls).toEqual([
+        { organizationId: harness.organizationId, messageId, locale: "pt-BR" },
+      ])
+      expect(await notificationRows(messageId)).toBe(1)
+      expect(await jobState(messageId)).toBe("completed")
+
+      const [job] = await harness.context.boss.findJobs<NotifyJobData>(QUEUES.contactNotify, {
+        where: { data: { messageId } },
+      })
+      expect(await handler(job!)).toBe("already-notified")
+      expect(harness.notifierCalls).toHaveLength(1)
+      expect(await notificationRows(messageId)).toBe(1)
+    })
+
+    it("retries after a notifier failure without duplicating the record", async () => {
+      harness.notifierCalls.length = 0
+      const messageId = await harness.submitMessage()
+      const handler = createNotifyHandler(harness.context)
+      harness.failNextNotification()
+
+      const first = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
+      expect(first?.error).toBeInstanceOf(Error)
+      expect(await notificationRows(messageId)).toBe(0)
+      expect(await jobState(messageId)).toBe("retry")
+
+      const second = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
+      expect(second).toEqual({ outcome: "notified" })
+      expect(harness.notifierCalls).toHaveLength(2)
+      expect(await notificationRows(messageId)).toBe(1)
+      expect(await jobState(messageId)).toBe("completed")
+    })
+  })
+
+  describe("failure between the notifier and the commit (CA8)", () => {
+    const flags = { failCommit: true }
+    const harness = useTestWorker({
+      afterNotificationRecord: async () => {
+        if (flags.failCommit) {
+          flags.failCommit = false
+          throw new Error("crash before commit")
+        }
+      },
+    })
+
+    it("rolls back the record and the completion, then records once on the next attempt", async () => {
+      const messageId = await harness.submitMessage()
+      const handler = createNotifyHandler(harness.context)
+
+      const first = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
+      expect(first?.error).toBeInstanceOf(Error)
+      const afterFailure = await harness.database.pool.query(
+        "select count(*)::int as total from app.contact_notification where message_id = $1",
+        [messageId]
+      )
+      expect(afterFailure.rows).toEqual([{ total: 0 }])
+
+      const second = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
+      expect(second).toEqual({ outcome: "notified" })
+      expect(harness.notifierCalls.map((call) => call.messageId)).toEqual([messageId, messageId])
+      const afterRetry = await harness.database.pool.query(
+        "select count(*)::int as total from app.contact_notification where message_id = $1",
+        [messageId]
+      )
+      expect(afterRetry.rows).toEqual([{ total: 1 }])
+    })
+  })
+
+  describe("erased message (CA8b)", () => {
+    const harness = useTestWorker()
+
+    it("completes the job without notifying or recording", async () => {
+      const messageId = await harness.submitMessage()
+      await harness.database.pool.query(
+        "update app.contact_message set name = null, email = null, message = null, erased_at = now() where id = $1",
+        [messageId]
+      )
+
+      const result = await harness.runNext<NotifyJobData>(
+        QUEUES.contactNotify,
+        createNotifyHandler(harness.context)
+      )
+
+      expect(result).toEqual({ outcome: "skipped-erased" })
+      expect(harness.notifierCalls).toEqual([])
+      const rows = await harness.database.pool.query(
+        "select count(*)::int as total from app.contact_notification where message_id = $1",
+        [messageId]
+      )
+      expect(rows.rows).toEqual([{ total: 0 }])
+      const [job] = await harness.context.boss.findJobs(QUEUES.contactNotify, {
+        where: { data: { messageId } },
+      })
+      expect(job?.state).toBe("completed")
+    })
+  })
+})
