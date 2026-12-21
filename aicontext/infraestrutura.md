@@ -25,7 +25,7 @@ O domínio aponta para a VPS, e o Nginx do host faz proxy reverso para o alias d
 | TLS | Certificado `alfredopetri.dev.br` (apex e `www`) emitido com `certbot certonly --nginx`. Renovação pelo `snap.certbot.renew.timer`, com `--dry-run` validado |
 | Backup anterior | `/var/backups/nginx-portfolio.tar.gz` |
 
-**Verificar:** `curl -sI https://alfredopetri.dev.br/` responde pela Vercel, com o SHA esperado em `<meta name="version">`, e `https://www.alfredopetri.dev.br/` responde 301 para o apex. O smoke de redirecionamentos roda no alias e no domínio.
+**Verificar:** `curl -s https://alfredopetri.dev.br/ | grep 'name="version"'` (GET do HTML) mostra o SHA esperado em `<meta name="version">`, ou use `pnpm smoke:redirects https://alfredopetri.dev.br --expect-sha <sha>`; e `https://www.alfredopetri.dev.br/` responde 301 para o apex. O smoke de redirecionamentos roda no alias e no domínio.
 
 **Reverter:** remover o symlink de `sites-enabled`, rodar `nginx -t` e recarregar. Opcionalmente, restaurar o backup e executar `certbot delete --cert-name alfredopetri.dev.br`. Não alterar os vhosts dos outros sites.
 
