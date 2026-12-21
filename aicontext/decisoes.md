@@ -1,5 +1,23 @@
 # Decisões de engenharia
 
+## 2026-12-20 — API, autorização e worker (Spec 003)
+
+Escolhas aprovadas para a primeira fatia da API, a partir do módulo de contato. Detalhes e critérios na [Spec 003](../specs/003-api-worker.md).
+
+| Decisão | Alternativa avaliada | Impacto |
+| --- | --- | --- |
+| GitHub OAuth com cadastro fechado | E-mail e senha, link mágico, passkey | Sem envio de e-mail nem senhas; exige app OAuth e callback público na P3 |
+| Organização e concessões em tabelas próprias | Plugin `organization` do Better Auth | Pertencer não concede; adotar o plugin depois exige migração |
+| PostgreSQL 18 fixado por digest | PostgreSQL 17 | Uma major em local, CI, backup e VPS |
+| Contato sem provedor de notificação | Provedor transacional ou SMTP | Nenhuma PII em terceiros; mensagens lidas na administração |
+| Limite em memória: 5 envios/10 min por cliente | Contador no PostgreSQL ou captcha | Vale para uma instância; `trustProxy` definido na P3 |
+| Eliminação assíncrona com escopo por idioma; `locale`, `trim` e recusa de campo extra no contrato do contato | Arquivamento agendado ou adiar a prova de revogação | Prova revalidação e revogação na execução |
+| Operações de envio apagadas em 24 h e na eliminação | Sem prazo | Menos dados pessoais guardados; replay só dentro da janela |
+| Cinco pacotes por contexto (`@portfolio/*`) | Um pacote central | Regra de imports verificável entre domínio e infraestrutura |
+| Códigos de erro estáveis, localização no consumidor | Texto localizado na API | Um catálogo por interface |
+| Versão única de produto | Versão por app | Uma nota e um número por entrega |
+| Estado, evento e job na mesma transação, sem relay | Relay de outbox ou só job | Sem processo extra; o histórico persiste além da retenção da fila |
+
 ## 2026-12-20 — Emenda 2.0 e transição
 
 O portfólio passou a incluir CMS multilíngue, colaboradores, personalização, agentes e operação própria. A versão anterior da constituição descrevia apenas um site público. A emenda aprovada mantém contratos, tipagem, acessibilidade, privacidade e aprovações; substitui as escolhas abaixo. Para consultar o bootstrap original, use o histórico Git até `418fcaa`.

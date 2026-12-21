@@ -15,6 +15,8 @@
 
 Negar por padrão. Checar organização, ator, ação, proprietário do recurso, idioma e estado. Revalidar no momento de executar, inclusive após agendamento ou aprovação. Políticas de autoaprovação e duração de delegação precisam de definição na spec de identidade. Não conceder permissões pela simples inclusão em uma organização.
 
+**Aprovado na [Spec 003](../specs/003-api-worker.md):** login por GitHub OAuth com cadastro fechado (só entra quem tem concessão). Organização em tabela própria, com um registro inicial; concessões próprias em `access_grant` com papel, idiomas, expiração e revogação. Better Auth não decide permissões. A decisão é tomada na transação do efeito, e jobs reavaliam a concessão atual antes de agir. Idempotência por organização, ator, ação e chave, com hash do recurso e do corpo.
+
 ## MCP, agentes e privacidade
 
 - O MCP documental local recebe apenas `docs/`, a identidade da versão e a skill de leitura. Não incluir informações operacionais privadas no manual. Para servidores remotos, OAuth com recurso e escopos próprios. Filtrar descoberta e verificar novamente a chamada.

@@ -16,6 +16,7 @@ Até a P3, valem as [exceções transitórias](decisoes.md#2026-12-20--web-em-as
 2. CI de pull request: instalar com lockfile, lint, formato, tipos, testes, cobertura de documentação, build da imagem e E2E. Falhas bloqueiam promoção. Nenhum artefato de PR recebe acesso a produção.
 3. Em `main`, serializar a entrega, consumir Changesets uma vez e evitar recursão de commits automáticos. Gerar versão, changelog, notas localizadas e histórico estruturado para `/admin/releases`. Associar versão, SHA, data, release GitHub e digest imutável do GHCR.
 4. Testar a imagem versionada antes de promover. Publicar o mesmo digest, implantar automaticamente via Compose e validar healthcheck e smoke tests. Em falha, reativar o último digest saudável. Migrações de banco precisam de compatibilidade e plano de recuperação próprio.
-5. Bibliotecas públicas independentes são fixadas em tags Git via pnpm. Nunca sobrescrever uma tag. Atualizar dependências por revisão de compatibilidade e contrato do consumidor.
+5. Web, API e worker compartilham uma única versão de produto, na raiz.
+6. Bibliotecas públicas independentes são fixadas em tags Git via pnpm. Nunca sobrescrever uma tag. Atualizar dependências por revisão de compatibilidade e contrato do consumidor.
 
 Texto, configuração visual e instruções de agentes têm revisões independentes do SemVer do software. Restaurar cria nova revisão. Não exigir deploy para alterar um artigo ou escolher um preset existente.

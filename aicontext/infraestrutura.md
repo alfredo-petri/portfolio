@@ -31,6 +31,10 @@ O domínio aponta para a VPS, e o Nginx do host faz proxy reverso para o alias d
 
 **Na P3:** trocar o `proxy_pass` da Vercel pelo container local, mantendo o vhost e o certificado.
 
+## Banco de dados
+
+PostgreSQL 18 é a versão mínima suportada, com imagem fixada por digest em CI e produção ([Spec 003](../specs/003-api-worker.md)). Migrations são aplicadas só pelo comando explícito `pnpm db:migrate`; API e worker não migram ao iniciar. Localmente, scripts usam `docker --context "$PORTFOLIO_DOCKER_CONTEXT"`, porque `DOCKER_HOST` tem precedência sobre `DOCKER_CONTEXT`, e publicam a porta só em loopback.
+
 ## Destino aprovado
 
 Desenvolvimento nativo ou Docker Compose com hot reload, dependências isoladas e configuração local. Produção na VPS Linux com Docker Compose e Nginx do host como proxy HTTPS, Certbot, Cloudflare DNS e R2. Dockerfile multi-stage, Node LTS, instalação congelada, usuário sem privilégios, apenas dependências de runtime. API e web acessíveis pelo proxy; banco, fila, worker e coletores em rede interna. Configuração separada por ambiente, sem credenciais nas camadas da imagem.
