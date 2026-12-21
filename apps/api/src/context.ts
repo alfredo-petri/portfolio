@@ -1,7 +1,12 @@
 import pg from "pg"
 import { PgBoss } from "pg-boss"
 
-import { createTelemetry, type Telemetry, type TelemetryConfig } from "@portfolio/telemetry"
+import {
+  createTelemetry,
+  logBackgroundError,
+  type Telemetry,
+  type TelemetryConfig,
+} from "@portfolio/telemetry"
 import { PGBOSS_SCHEMA, createDatabase, type Database, type UnitOfWorkOptions } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
@@ -54,10 +59,7 @@ export const createApiContext = async (
     ...options.telemetry,
   })
   boss.on("error", (error) => {
-    telemetry.logger.error(
-      { event: "pgboss.error", error_name: error instanceof Error ? error.name : "unknown" },
-      "pg-boss error"
-    )
+    logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error")
   })
   await boss.start()
   const db = createDatabase({ client: pool })

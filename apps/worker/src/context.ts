@@ -4,7 +4,12 @@ import { PgBoss } from "pg-boss"
 import type { ContactNotifier } from "@portfolio/contact"
 import { PGBOSS_SCHEMA, createDatabase, type Database, type Transaction } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
-import { createTelemetry, type Telemetry, type TelemetryConfig } from "@portfolio/telemetry"
+import {
+  createTelemetry,
+  logBackgroundError,
+  type Telemetry,
+  type TelemetryConfig,
+} from "@portfolio/telemetry"
 
 import type { WorkerConfig as Config } from "./config.ts"
 
@@ -61,10 +66,7 @@ export const createWorkerContext = async (
     ...options.telemetry,
   })
   boss.on("error", (error) => {
-    telemetry.logger.error(
-      { event: "pgboss.error", error_name: error instanceof Error ? error.name : "unknown" },
-      "pg-boss error"
-    )
+    logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error")
   })
   await boss.start()
   return {

@@ -1,3 +1,5 @@
+import { isIP } from "node:net"
+
 import {
   context,
   SpanKind,
@@ -46,6 +48,7 @@ export type TelemetryConfig = {
 
 export type Telemetry = {
   logger: Logger
+  exporting: { traces: boolean; metrics: boolean }
   tracer: ReturnType<BasicTracerProvider["getTracer"]>
   recordHttpRequest: (input: {
     method: string
@@ -59,6 +62,17 @@ export type Telemetry = {
 }
 
 const IPV4 = /(?:\d{1,3}\.){3}\d{1,3}/
+const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+
+export const normalizeMethod = (method: string): string => {
+  const upper = method.toUpperCase()
+  return METHODS.has(upper) ? upper : "OTHER"
+}
+
+const containsIp = (value: string): boolean =>
+  IPV4.test(value) ||
+  isIP(value.replace(/^\[|\]$/g, "")) !== 0 ||
+  value.split(/[\s,;\[\]()]+/).some((token) => token.length > 0 && isIP(token) !== 0)
 const BLOCKED_KEYS = new Set([
   "client.address",
   "client.port",
@@ -82,7 +96,7 @@ export const scrubAttributes = (attributes: Attributes): Attributes => {
   for (const [key, value] of Object.entries(attributes)) {
     if (BLOCKED_KEYS.has(key)) continue
     const values = Array.isArray(value) ? value : [value]
-    if (values.some((entry) => typeof entry === "string" && IPV4.test(entry))) continue
+    if (values.some((entry) => typeof entry === "string" && containsIp(entry))) continue
     clean[key] = value as AttributeValue
   }
   return clean
@@ -174,7 +188,10 @@ export const startServerSpan = (
     `HTTP ${method}`,
     {
       kind: SpanKind.SERVER,
-      attributes: scrubAttributes({ "http.request.method": method, "http.route": route }),
+      attributes: scrubAttributes({
+        "http.request.method": normalizeMethod(method),
+        "http.route": route,
+      }),
     },
     parentContext(traceparentHeader)
   )
@@ -266,10 +283,14 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
 
   return {
     logger,
+    exporting: {
+      traces: Boolean(traceExporter),
+      metrics: Boolean(config.metricExporter || config.metricReader || config.otlpEndpoint),
+    },
     tracer: tracerProvider.getTracer("portfolio"),
     recordHttpRequest: ({ method, route, statusCode, durationMs }) => {
       httpDuration.record(durationMs, {
-        "http.request.method": method,
+        "http.request.method": normalizeMethod(method),
         "http.route": route,
         "http.response.status_code": statusCode,
       })
@@ -278,7 +299,7 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
       jobDuration.record(durationMs, { "messaging.destination.name": queue, outcome })
     },
     forceFlush: async () => {
-      await Promise.all([tracerProvider.forceFlush(), meterProvider.forceFlush()])
+      await Promise.allSettled([tracerProvider.forceFlush(), meterProvider.forceFlush()])
     },
     shutdown: async () => {
       await Promise.allSettled([tracerProvider.shutdown(), meterProvider.shutdown()])
@@ -288,3 +309,20 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
 
 // Converts Fastify's ":id" template into the "{id}" form used by the spec (CA26).
 export const normalizeRoute = (route: string): string => route.replace(/:([A-Za-z0-9_]+)/g, "{$1}")
+
+// Logs a background event with its own short span so trace_id/span_id are present but no
+// error message or request data reaches the log (RNF2, RNF3).
+export const logBackgroundError = (
+  telemetry: Telemetry,
+  event: string,
+  error: unknown,
+  message: string
+): void => {
+  const errorName = error instanceof Error ? error.name : "unknown"
+  const span = telemetry.tracer.startSpan(event, { attributes: { "error.type": errorName } })
+  const spanContext = span.spanContext()
+  telemetry.logger
+    .child({ trace_id: spanContext.traceId, span_id: spanContext.spanId })
+    .error({ event, error_name: errorName }, message)
+  span.end()
+}
