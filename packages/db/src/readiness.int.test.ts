@@ -107,4 +107,21 @@ describe("isDatabaseReady", () => {
     expect(await isDatabaseReady(database.pool, hangingBoss, { timeoutMs: 300 })).toBe(false)
     expect(performance.now() - started).toBeLessThan(2_000)
   })
+
+  it("cancels a blocked queue-existence query at the deadline so probes do not accumulate", async () => {
+    const locker = await database.pool.connect()
+    await locker.query("begin")
+    await locker.query("lock table pgboss.queue in access exclusive mode")
+    try {
+      expect(await isDatabaseReady(database.pool, boss, { timeoutMs: 300 })).toBe(false)
+      await new Promise((resolve) => setTimeout(resolve, 300))
+      const waiting = await database.pool.query(
+        "select count(*)::int as total from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database() and state = 'active' and query like '%queue%'"
+      )
+      expect(waiting.rows).toEqual([{ total: 0 }])
+    } finally {
+      await locker.query("rollback")
+      locker.release()
+    }
+  })
 })
