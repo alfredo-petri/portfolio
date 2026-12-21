@@ -5,13 +5,17 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./testing": "./src/testing/index.ts"
+    "./testing": "./src/testing/index.ts",
+    "./testing/global-setup": "./src/testing/global-setup.ts",
+    "./testing/vitest": "./src/testing/use-test-database.ts"
   },
   "scripts": {
     "type-check": "tsc --noEmit -p .",
     "db:generate": "drizzle-kit generate",
     "db:check": "drizzle-kit check",
-    "db:migrate": "node src/cli/migrate.ts"
+    "db:migrate": "node src/cli/migrate.ts",
+    "test": "vitest run --project unit",
+    "test:integration": "vitest run --project integration"
   },
   "dependencies": {
     "@portfolio/contact": "workspace:*",

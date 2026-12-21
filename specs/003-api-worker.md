@@ -56,7 +56,7 @@ Toda tabela de domínio com escopo organizacional (`contact_message`, `contact_n
 - I3. Eliminada (`erasedAt` preenchido) ⇒ `name`, `email` e `message` nulos; a eliminação é irreversível e idempotente; só gera um evento `contact.message-erased`.
 - I4. Uma mensagem eliminada não aparece em listagens nem é notificada. O worker de notificação lê estado e idioma atuais da mensagem no banco antes de notificar; não confia no payload do job.
 
-**`Operation`** (idempotência): `organizationId`, `id` (UUID), `actorKey`, `action`, `resourceType`, `resourceId`, `idempotencyKey`, `requestHash`, `status` (`pending` | `succeeded` | `denied` | `failed`), `response`, `createdAt`, `completedAt`.
+**`Operation`** (idempotência): `organizationId`, `id` (UUID), `actorKey`, `action`, `resourceType`, `resourceId`, `idempotencyKey`, `requestHash`, `status` (`pending` | `succeeded` | `denied` | `failed`), `response` (resposta HTTP original, gravada em `begin` e imutável), `result` (desfecho terminal gravado por `complete`), `createdAt` (do banco, `now()` da transação), `completedAt`.
 
 - I5. Única por (`organizationId`, `actorKey`, `action`, `idempotencyKey`) ([arquitetura](../aicontext/arquitetura.md#concorrência-e-publicação)).
   - `actorKey`: `user:<userId>` para sessão; `anonymous` para envio público. Todos os anônimos compartilham o escopo; a unicidade vem da `Idempotency-Key`, obrigatoriamente UUID (v4 ou v7, ao menos 122 bits aleatórios), o que torna colisão entre clientes desprezível. Não se usa IP nem impressão do cliente na chave (RNF2).
@@ -277,7 +277,10 @@ interface SessionResolver { resolve(headers: Headers): Promise<Actor> } // Bette
 interface Clock { now(): Date }
 ```
 
-**Ajuste da implementação ao contrato aprovado de `OperationStore`.** `begin` recebe um quarto parâmetro, `respond`, porque o replay precisa devolver a resposta original (I5d) e, nas operações assíncronas, `complete` só ocorre no worker, depois do `202`. Sem esse parâmetro, a resposta original não teria onde ser gravada atomicamente com a operação. `complete` grava o desfecho em uma coluna `result` separada da resposta `response`, então o replay continua devolvendo o `202` original depois da conclusão. A data de criação vem do banco (`now()` da transação), não de parâmetro. No envio público, `target.resourceId` é o ID da mensagem gerado antes de `begin`; o hash continua usando `resourceId` nulo, como em I5. Pg-boss conta retentativas em `retryLimit`, por isso as tentativas totais da tabela de filas equivalem a `retryLimit + 1`.
+**`OperationStore.begin` com `respond` (aprovado pelo proprietário em 2026-12-21).** `begin` recebe o quarto argumento `respond(operationId)`, cuja resposta é gravada em `response` na mesma inserção da operação e nunca muda. `complete` grava o desfecho terminal em `result`, separado. Assim, o replay devolve exatamente a resposta original, inclusive o `202 { operationId, status: "pending" }` de uma eliminação já concluída com outro resultado (I5d). A data de criação vem do banco, não de parâmetro. No envio público, `target.resourceId` é o ID da mensagem gerado antes de `begin`; o hash continua com `resourceId` nulo (I5). Pg-boss conta retentativas em `retryLimit`, por isso as tentativas totais da tabela de filas equivalem a `retryLimit + 1`.
+
+- **Consumidores:** `submitContactMessage` (`begin`, `complete`); `requestContactMessageErasure` (`begin`); worker `eraseContactMessage` (`complete`); job `operations.purge` (`purgeSubmissions`). Implementação única: `createOperationStore` em `packages/db`.
+- **Compatibilidade:** porta interna, sem consumidor publicado nem dado existente. A migration inicial já cria `response` e `result`; o contrato HTTP não muda.
 
 `DenyReason`: `unauthenticated` | `no_grant` | `grant_revoked` | `grant_expired` | `locale_not_granted` | `organization_mismatch` | `not_owner` | `invalid_state`.
 

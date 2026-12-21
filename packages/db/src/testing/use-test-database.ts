@@ -2,7 +2,7 @@ import pg from "pg"
 import { afterAll, beforeAll, inject } from "vitest"
 
 import { uuidv7 } from "@portfolio/shared-kernel"
-import { cloneDatabase, dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
+import { cloneDatabase, dropDatabase, uniqueTestDatabaseName } from "./index.ts"
 
 export type TestDatabase = {
   url: string

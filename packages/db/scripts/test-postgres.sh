@@ -6,7 +6,8 @@ set -eu
 IMAGE="postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 # The default name is derived from the checkout path so that parallel worktrees never share a container.
 CHECKOUT="$(cd "$(dirname "$0")/../../.." && pwd)"
-CONTAINER="${PORTFOLIO_TEST_PG_CONTAINER:-portfolio-test-pg-$(printf '%s' "$CHECKOUT" | cksum | cut -d ' ' -f 1)}"
+CHECKSUM="$(printf '%s' "$CHECKOUT" | cksum)"
+CONTAINER="${PORTFOLIO_TEST_PG_CONTAINER:-portfolio-test-pg-${CHECKSUM%% *}}"
 
 if [ -z "${PORTFOLIO_DOCKER_CONTEXT:-}" ]; then
   echo "Set PORTFOLIO_DOCKER_CONTEXT to the Docker context that may run the test database." >&2
@@ -17,9 +18,33 @@ docker_cmd() {
   docker --context "$PORTFOLIO_DOCKER_CONTEXT" "$@"
 }
 
+fail() {
+  echo "$1" >&2
+  exit 1
+}
+
+# Each Docker query runs on its own, without pipelines, so that a failure stops the script.
 url() {
-  port="$(docker_cmd port "$CONTAINER" 5432/tcp | head -n 1 | sed 's/.*://')"
-  password="$(docker_cmd inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" | sed -n 's/^POSTGRES_PASSWORD=//p')"
+  mapping="$(docker_cmd port "$CONTAINER" 5432/tcp)" || fail "Container $CONTAINER does not publish PostgreSQL."
+  mapping="${mapping%%
+*}"
+  port="${mapping##*:}"
+  case "$port" in
+    '' | *[!0-9]*) fail "Container $CONTAINER has no valid published port." ;;
+  esac
+
+  environment="$(docker_cmd inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER")" ||
+    fail "Container $CONTAINER could not be inspected."
+  password=""
+  while IFS= read -r line; do
+    case "$line" in
+      POSTGRES_PASSWORD=*) password="${line#POSTGRES_PASSWORD=}" ;;
+    esac
+  done <<EOF
+$environment
+EOF
+  [ -n "$password" ] || fail "Container $CONTAINER has no PostgreSQL password."
+
   echo "postgres://postgres:${password}@127.0.0.1:${port}/postgres"
 }
 
@@ -33,8 +58,7 @@ case "${1:-}" in
     until docker_cmd exec "$CONTAINER" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do
       attempts=$((attempts + 1))
       if [ "$attempts" -gt 60 ]; then
-        echo "PostgreSQL did not become ready." >&2
-        exit 1
+        fail "PostgreSQL did not become ready."
       fi
       sleep 1
     done

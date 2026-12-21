@@ -7,7 +7,7 @@ import { QUEUES } from "@portfolio/db"
 
 import { buildApp } from "../app.ts"
 import { createApiContext, type ApiContext } from "../context.ts"
-import { useTestDatabase } from "../../test/database.ts"
+import { useTestDatabase } from "@portfolio/db/testing/vitest"
 
 const validMessage = {
   name: "Example Person",
