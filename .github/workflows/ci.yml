@@ -18,12 +18,17 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          # Full history lets Changesets compare the branch with main.
+          fetch-depth: 0
       - uses: pnpm/action-setup@v6.1.1
       - uses: actions/setup-node@v5
         with:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm release:check
+      - if: github.event_name == 'pull_request'
+        run: pnpm exec changeset status --since=origin/${{ github.base_ref }}
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm type-check

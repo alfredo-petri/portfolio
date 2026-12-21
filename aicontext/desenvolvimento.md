@@ -4,7 +4,13 @@
 
 Verifique branch e diff, preserve alterações locais e confirme o domínio no [índice](INDEX.md). Sem dependência obrigatória de ferramenta de agente. Quando instalado, o RTK pode reduzir saída de terminal; comandos nativos são válidos. Não exponha dados privados em exemplos ou logs.
 
-Use Node 26 LTS e **somente pnpm** para dependências e scripts. A versão de pnpm vem do [manifesto](../package.json); o [lockfile](../pnpm-lock.yaml) é a fonte das versões resolvidas. `pnpm install --frozen-lockfile`, `pnpm add`, `pnpm add -D`, `pnpm remove`, `pnpm update`, `pnpm exec` e `pnpm dlx`. Evite lockfiles concorrentes. Antes de adicionar uma biblioteca, confira alternativas instaladas e justifique o custo e a compatibilidade no guia responsável.
+Use Node 26 LTS e **somente pnpm** para dependências e scripts. A versão de pnpm vem do [manifesto](../package.json); o [lockfile](../pnpm-lock.yaml) é a fonte das versões resolvidas. `pnpm install --frozen-lockfile`, `pnpm exec` e `pnpm dlx`. O repositório é um workspace: na raiz, `pnpm add` sem destino falha.
+
+- Dependência de um pacote: `pnpm --filter @portfolio/<pacote> add <dep>` (ou `add -D`, `remove`, `update`).
+- Ferramenta compartilhada da raiz (lint, formato, Changesets, hooks): `pnpm add -Dw <dep>`. Nunca instale dependência de app na raiz.
+- Um único `pnpm-lock.yaml`, na raiz, sem edição manual e sem lockfile de outro gerenciador. Manifesto e lockfile mudam no mesmo commit.
+- Conflito no lockfile durante um rebase: adote o `pnpm-lock.yaml` da `main`, rode `pnpm install` para reaplicar os manifestos da branch, confira com `pnpm install --frozen-lockfile` e revise o diff. Nunca resolva o lockfile linha a linha.
+- Cada entrada de `allowBuilds` em [`pnpm-workspace.yaml`](../pnpm-workspace.yaml) é justificada no guia de [infraestrutura](infraestrutura.md). Antes de adicionar uma biblioteca, confira alternativas instaladas e justifique o custo e a compatibilidade no guia responsável.
 
 ## DDD, SDD e TDD
 

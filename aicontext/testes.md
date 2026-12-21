@@ -2,8 +2,8 @@
 
 ## Disponível agora
 
-- `pnpm docs:check` usa o leitor de [Morphic v0.1.0](https://github.com/alfredo-petri/morphic/tree/v0.1.0/tools/docs-mcp). Preparar o checkout conforme [manual](../docs/mcp.md). Os testes usam cliente stdio real, listagem e leitura de Markdown por tool e recurso, uma seção, pesquisa, negação de acesso externo, integridade da skill e links dos guias.
-- `pnpm lint`, `pnpm type-check`, `pnpm test` e `pnpm build` validam o protótipo. [Vitest](../vitest.config.ts) atualmente usa JSDOM. `--passWithNoTests` sinaliza bootstrap, não cobertura. Remover ao incluir o primeiro teste funcional. Playwright está instalado, ainda sem suíte de produto.
+- `pnpm docs:setup` prepara em `.cache/morphic` o leitor de [Morphic v0.1.0](https://github.com/alfredo-petri/morphic/tree/v0.1.0/tools/docs-mcp) fixado pelo SHA em `morphicReader` do [manifesto](../package.json) e confere o `HEAD`. `pnpm docs:check` recusa outro SHA, inclusive em `MORPHIC_DIR`. Os testes usam cliente stdio real, listagem e leitura de Markdown por tool e recurso, uma seção, pesquisa, negação de acesso externo, integridade da skill e links dos guias.
+- `pnpm lint`, `pnpm format:check`, `pnpm type-check`, `pnpm test` e `pnpm -r build` rodam em cada pacote do workspace e na [CI de produto](../.github/workflows/ci.yml). Na web, o [Vitest](../apps/web/vitest.config.ts) usa Node para módulos puros e para a Container API do Astro (o HTML é analisado com Happy DOM dentro do teste) e Happy DOM com Testing Library nos componentes React. Não há `--passWithNoTests`: pacote sem teste falha. Node 26 tem `localStorage` global próprio, por isso os workers do Vitest rodam com `--no-experimental-webstorage`.
 
 ## Contrato de produto
 
