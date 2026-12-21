@@ -1,5 +1,5 @@
 import rateLimit from "@fastify/rate-limit"
-import Fastify, { type FastifyInstance } from "fastify"
+import Fastify, { LogController, type FastifyInstance } from "fastify"
 
 import { normalizeRoute, SpanStatusCode, startServerSpan } from "@portfolio/telemetry"
 
@@ -15,7 +15,7 @@ import { getRequestTrace, setRequestTrace } from "./http/trace.ts"
 export const buildApp = async (context: ApiContext): Promise<FastifyInstance> => {
   const app = Fastify({
     loggerInstance: context.telemetry.logger,
-    disableRequestLogging: true,
+    logController: new LogController({ disableRequestLogging: true }),
   }) as unknown as FastifyInstance
 
   app.addHook("onRequest", async (request) => {
