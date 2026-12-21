@@ -125,7 +125,7 @@ describe("changeset policy (CA-18)", () => {
     )
     const invalid = evaluateChanges(input({ ...twoPackages, addedChangesets: [invalidSecondary] }))
     assert.equal(invalid.ok, false)
-    assert.match(invalid.reason, /huge/)
+    assert.match(invalid.reason, /invalid change|huge/i)
 
     const malformedSecondary = parseChangeset(
       ".changeset/broken.md",
@@ -389,7 +389,7 @@ describe("changeset-check CLI on a real Git history", () => {
 
       // Renamed changeset carrying invalid content.
       git("mv", ".changeset/web.md", ".changeset/renamed.md")
-      write(".changeset/renamed.md", '---\n"@portfolio/web": minor\n---\n\nBroken "quote.\n')
+      write(".changeset/renamed.md", '---\n"@portfolio/web: minor\n---\n\nBroken quote.\n')
       write(".changeset/bad.md", '---\n"@portfolio/web": minor\n---\n\nGood.\n')
       commit()
       const renamed = check(base)

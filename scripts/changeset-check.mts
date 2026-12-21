@@ -2,6 +2,7 @@
 // including root tooling that `changeset status` does not track. The decision depends only on the
 // diff against the base branch, never on the branch name.
 // Usage: node scripts/changeset-check.mts --base origin/main
+import { parseChangesetFile } from "@changesets/parse"
 import { execFileSync } from "node:child_process"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
@@ -45,27 +46,26 @@ const isManifest = (path: string) => path === "package.json" || path.endsWith("/
 const isDocumentation = (path: string) =>
   path.endsWith(".md") && !isChangeset(path) && !isChangelog(path)
 
+/**
+ * Parses with the same package Changesets uses, so syntax accepted or rejected here matches the
+ * release CLI (quoted scoped keys, unique keys, valid bump names). A parse error is reported as a
+ * malformed changeset instead of throwing.
+ */
 export const parseChangeset = (path: string, content: string): Changeset => {
-  const match = /^---\r?\n([\s\S]*?)\r?\n?---\r?\n?([\s\S]*)$/.exec(content)
-  const releases: Record<string, string> = {}
-  const malformed: string[] = []
-  if (!match)
-    return { path, releases, summary: content.trim(), malformed: ["missing front matter"] }
-  for (const rawLine of (match[1] ?? "").split(/\r?\n/)) {
-    const line = rawLine.trim()
-    if (line === "" || line.startsWith("#")) continue
-    const entry = /^["']?([^"':]+?)["']?\s*:\s*([^\s#]+)$/.exec(line)
-    const name = entry?.[1]?.trim()
-    const bump = entry?.[2]?.trim()
-    if (!name || !bump) {
-      malformed.push(line)
-    } else if (name in releases) {
-      malformed.push(`duplicate package ${name}`)
-    } else {
-      releases[name] = bump
-    }
+  try {
+    const parsed = parseChangesetFile(content)
+    const releases: Record<string, string> = {}
+    for (const { name, type } of parsed.releases) releases[name] = type
+    return { path, releases, summary: parsed.summary, malformed: [] }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    const detail =
+      message
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line !== "") ?? "invalid changeset"
+    return { path, releases: {}, summary: content.trim(), malformed: [detail] }
   }
-  return { path, releases, summary: (match[2] ?? "").trim(), malformed }
 }
 
 const describeInvalid = (
@@ -103,6 +103,14 @@ export const evaluateChanges = ({
     .map(({ path }) => path)
     .filter((path) => !isDocumentation(path) && !isChangeset(path))
 
+  const problems = addedChangesets
+    .map((changeset) => describeInvalid(changeset, workspacePackages))
+    .filter((problem) => problem !== undefined)
+
+  if (problems.length > 0) {
+    return { ok: false, reason: `invalid changeset(s): ${problems.join("; ")}` }
+  }
+
   if (implementation.length === 0) return { ok: true, reason: "documentation only" }
 
   const isVersionRelease = consumed.length > 0 && versionOnlyManifests.length > 0
@@ -114,17 +122,15 @@ export const evaluateChanges = ({
     return { ok: true, reason: `version release consuming ${consumed.length} changeset(s)` }
   }
 
-  const problems = addedChangesets
-    .map((changeset) => describeInvalid(changeset, workspacePackages))
-    .filter((problem) => problem !== undefined)
-  const valid = addedChangesets.length - problems.length
-  if (valid > 0 && problems.length === 0) {
-    return { ok: true, reason: `${valid} changeset(s) describe the change` }
+  if (addedChangesets.length === 0) {
+    return {
+      ok: false,
+      reason: `implementation changes need a changeset with a note (no changeset was added): ${unexplained.join(", ")}`,
+    }
   }
-  const detail = problems.length > 0 ? problems.join("; ") : "no changeset was added"
   return {
-    ok: false,
-    reason: `implementation changes need a changeset with a note (${detail}): ${unexplained.join(", ")}`,
+    ok: true,
+    reason: `${addedChangesets.length} changeset(s) describe the change`,
   }
 }
 
