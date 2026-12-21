@@ -1,4 +1,4 @@
-import { betterAuth } from "better-auth"
+import { betterAuth, type BetterAuthPlugin } from "better-auth"
 import { drizzleAdapter } from "better-auth/adapters/drizzle"
 import { authSchema, type Database } from "@portfolio/db"
 
@@ -11,10 +11,15 @@ export type AuthConfig = {
   testCredentials: boolean
 }
 
+export type AuthOptions = { plugins?: BetterAuthPlugin[] }
+
 // Identity and sessions only. Sign-up is closed: GitHub signs in existing users, whose permissions
 // come from app.access_grant (Spec 003, approved decisions).
-export const createAuth = (db: Database, config: AuthConfig) =>
-  betterAuth({
+export const createAuth = (db: Database, config: AuthConfig, options: AuthOptions = {}) => {
+  if (config.testCredentials && process.env.NODE_ENV !== "test") {
+    throw new Error("Email and password credentials are only allowed in tests")
+  }
+  return betterAuth({
     secret: config.secret,
     baseURL: config.baseURL,
     basePath: "/auth",
@@ -29,6 +34,7 @@ export const createAuth = (db: Database, config: AuthConfig) =>
       },
     }),
     emailAndPassword: { enabled: config.testCredentials },
+    plugins: options.plugins ?? [],
     socialProviders: config.github
       ? {
           github: {
@@ -38,9 +44,18 @@ export const createAuth = (db: Database, config: AuthConfig) =>
           },
         }
       : {},
-    account: { accountLinking: { enabled: true, trustedProviders: ["github"] } },
+    // The owner is linked only by a provider-verified email; no trusted provider bypasses it.
+    account: {
+      accountLinking: {
+        enabled: true,
+        disableImplicitLinking: false,
+        requireLocalEmailVerified: true,
+        trustedProviders: [],
+      },
+    },
     advanced: { ipAddress: { disableIpTracking: true } },
     telemetry: { enabled: false },
   })
+}
 
 export type Auth = ReturnType<typeof createAuth>
