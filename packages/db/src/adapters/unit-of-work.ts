@@ -4,10 +4,12 @@ import { fromDrizzle, type PgBoss } from "pg-boss"
 
 import { createAccessPolicy } from "@portfolio/access"
 import type {
+  ContactErasurePorts,
   ContactMessageRepository,
   ContactNotificationLog,
   ContactReadPorts,
   ContactTransactionPorts,
+  OperationReader,
 } from "@portfolio/contact"
 import {
   uuidv7,
@@ -95,11 +97,18 @@ export const createOperationStore = (executor: Database | Transaction): Operatio
     }
     throw new Error("Operation kept disappearing after idempotency conflicts")
   },
+  // The first terminal outcome wins; completing an already completed operation changes nothing.
   complete: async (organizationId, id, status, result) => {
     await executor
       .update(operation)
       .set({ status, result, completedAt: sql`now()` })
-      .where(and(eq(operation.organizationId, organizationId), eq(operation.id, id)))
+      .where(
+        and(
+          eq(operation.organizationId, organizationId),
+          eq(operation.id, id),
+          eq(operation.status, "pending")
+        )
+      )
   },
   purgeSubmissions: async (olderThan) => {
     const deleted = await executor
@@ -131,6 +140,31 @@ export const createContactMessageRepository = (
       locale: row.locale === "pt-BR" ? "pt-BR" : "en",
       state: row.erasedAt ? "erased" : "active",
     }
+  },
+  erase: async (organizationId, id, at) => {
+    const erased = await executor
+      .update(contactMessage)
+      .set({ name: null, email: null, message: null, erasedAt: at })
+      .where(
+        and(
+          eq(contactMessage.organizationId, organizationId),
+          eq(contactMessage.id, id),
+          isNull(contactMessage.erasedAt)
+        )
+      )
+      .returning({ id: contactMessage.id })
+    if (erased.length === 0) return "already-erased"
+    // I5e: the submission idempotency record holds personal data and goes in the same transaction.
+    await executor
+      .delete(operation)
+      .where(
+        and(
+          eq(operation.organizationId, organizationId),
+          eq(operation.action, SUBMIT_ACTION),
+          eq(operation.resourceId, id)
+        )
+      )
+    return "erased"
   },
   listVisible: async (organizationId, locales, { limit, after }) => {
     if (locales.length === 0) return { items: [], next: null }
@@ -167,6 +201,27 @@ export const createContactMessageRepository = (
         receivedAt: row.receivedAt,
       })),
       next: rows.length > limit && last ? { receivedAt: last.receivedAt, id: last.id } : null,
+    }
+  },
+})
+
+export const createOperationReader = (executor: Database | Transaction): OperationReader => ({
+  find: async (organizationId, id) => {
+    const [row] = await executor
+      .select({
+        id: operation.id,
+        action: operation.action,
+        actorKey: operation.actorKey,
+        resourceId: operation.resourceId,
+        status: operation.status,
+        completedAt: operation.completedAt,
+      })
+      .from(operation)
+      .where(and(eq(operation.organizationId, organizationId), eq(operation.id, id)))
+    if (!row) return null
+    return {
+      ...row,
+      status: row.status as "pending" | "succeeded" | "denied" | "failed",
     }
   },
 })
@@ -250,6 +305,23 @@ export const createContactReadUnitOfWork = (db: Database, clock: Clock) => ({
     db.transaction((tx) =>
       work({
         messages: createContactMessageRepository(tx),
+        operations: createOperationReader(tx),
+        access: createAccessPolicy(createGrantReader(tx), clock),
+        audit: createAuditLog(tx),
+      })
+    ),
+})
+
+export const createContactErasureUnitOfWork = (
+  db: Database,
+  boss: PgBoss,
+  clock: Clock,
+  options: UnitOfWorkOptions = {}
+) => ({
+  run: <T>(work: (ports: ContactErasurePorts) => Promise<T>): Promise<T> =>
+    db.transaction((tx) =>
+      work({
+        ...contactPorts(tx, boss, options),
         access: createAccessPolicy(createGrantReader(tx), clock),
         audit: createAuditLog(tx),
       })

@@ -10,6 +10,7 @@ import {
   text,
   timestamp,
   unique,
+  uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core"
 
@@ -166,6 +167,10 @@ export const auditEntry = app.table(
   },
   (table) => [
     primaryKey({ columns: [table.organizationId, table.id] }),
+    // An operation is audited at most once per decision, so a redelivered job adds no entry.
+    uniqueIndex("audit_entry_operation_idx")
+      .on(table.organizationId, table.operationId, table.action, table.decision)
+      .where(sql`${table.operationId} is not null`),
     check("audit_entry_decision_check", sql`${table.decision} in ('allowed', 'denied')`),
   ]
 )

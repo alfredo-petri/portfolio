@@ -45,3 +45,31 @@ export {
   type ListContactMessagesQuery,
   type ListContactMessagesResult,
 } from "./list-contact-messages.ts"
+export type {
+  ContactErasurePorts,
+  ContactErasureUnitOfWork,
+  OperationReader,
+  OperationState,
+} from "./ports.ts"
+export {
+  ERASE_ACTION,
+  ERASE_ROUTE,
+  ERASURE_REQUESTED,
+  requestContactMessageErasure,
+  type ContactErasureInput,
+  type RequestContactMessageErasureCommand,
+  type RequestContactMessageErasureDeps,
+  type RequestContactMessageErasureResult,
+} from "./request-contact-message-erasure.ts"
+export {
+  ERASED_EVENT,
+  eraseContactMessage,
+  type EraseContactMessageCommand,
+  type EraseContactMessageResult,
+} from "./erase-contact-message.ts"
+export {
+  OPERATION_READ_ACTION,
+  readContactOperation,
+  type ReadContactOperationQuery,
+  type ReadContactOperationResult,
+} from "./read-contact-operation.ts"

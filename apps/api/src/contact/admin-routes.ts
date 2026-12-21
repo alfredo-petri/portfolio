@@ -5,9 +5,12 @@ import {
   DEFAULT_PAGE_SIZE,
   MAX_PAGE_SIZE,
   listContactMessages,
+  readContactOperation,
+  requestContactMessageErasure,
   type ListCursor,
 } from "@portfolio/contact"
-import { createContactReadUnitOfWork } from "@portfolio/db"
+import { createContactErasureUnitOfWork, createContactReadUnitOfWork } from "@portfolio/db"
+import { createRequestHasher, isUuid } from "@portfolio/shared-kernel"
 
 import { resolveActor } from "../auth/routes.ts"
 import type { ApiContext } from "../context.ts"
@@ -30,6 +33,9 @@ const decodeCursor = (value: string): ListCursor | null => {
     return null
   }
 }
+
+const erasureBodySchema = z.strictObject({ confirm: z.literal(true) })
+const idParamsSchema = z.object({ id: z.uuid() })
 
 const querySchema = z.strictObject({
   limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
@@ -63,6 +69,95 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
     return reply.send({
       items: result.items.map((item) => ({ ...item, receivedAt: item.receivedAt.toISOString() })),
       nextCursor: result.next ? encodeCursor(result.next) : null,
+    })
+  })
+
+  const requestErasure = requestContactMessageErasure({
+    unitOfWork: createContactErasureUnitOfWork(
+      context.db,
+      context.boss,
+      context.clock,
+      context.unitOfWork
+    ),
+    clock: context.clock,
+    hasher: createRequestHasher(context.config.operationHashSecret),
+  })
+  const readOperation = readContactOperation({
+    unitOfWork: createContactReadUnitOfWork(context.db, context.clock),
+    clock: context.clock,
+  })
+
+  app.post("/v1/admin/contact-messages/:id/erasure", async (request, reply) => {
+    const actor = await resolveActor(context.auth, request)
+    if (actor.type === "anonymous") return sendError(reply, 401, "unauthenticated")
+
+    const idempotencyKey = request.headers["idempotency-key"]
+    if (typeof idempotencyKey !== "string" || !isUuid(idempotencyKey)) {
+      return sendError(reply, 400, "validation_failed", [
+        { path: "Idempotency-Key", code: "invalid_header" },
+      ])
+    }
+    const params = idParamsSchema.safeParse(request.params)
+    if (!params.success) return sendError(reply, 404, "not_found")
+
+    const body = erasureBodySchema.safeParse(request.body)
+    if (!body.success) {
+      const fields = body.error.issues.map((issue) => ({
+        path: issue.path.join("."),
+        code: issue.code,
+      }))
+      const onlyConfirm = fields.every((field) => field.path === "confirm")
+      if (onlyConfirm) return sendError(reply, 400, "confirmation_required")
+      return sendError(reply, 400, "validation_failed", fields)
+    }
+
+    let result: Awaited<ReturnType<typeof requestErasure>>
+    try {
+      result = await requestErasure({
+        organizationId: context.config.organizationId,
+        actor,
+        idempotencyKey,
+        messageId: params.data.id,
+        input: body.data,
+        traceparent: null,
+      })
+    } catch {
+      return sendError(reply, 503, "unavailable")
+    }
+
+    switch (result.kind) {
+      case "not-found":
+        return sendError(reply, 404, "not_found")
+      case "denied":
+        return sendError(reply, 403, "forbidden")
+      case "conflict":
+        return sendError(reply, 409, "idempotency_conflict")
+      case "accepted":
+        if (result.replayed) reply.header("idempotent-replayed", "true")
+        return reply.status(result.statusCode).send(result.body)
+    }
+  })
+
+  app.get("/v1/admin/operations/:id", async (request, reply) => {
+    const actor = await resolveActor(context.auth, request)
+    if (actor.type === "anonymous") return sendError(reply, 401, "unauthenticated")
+
+    const params = idParamsSchema.safeParse(request.params)
+    if (!params.success) return sendError(reply, 404, "not_found")
+
+    const result = await readOperation({
+      organizationId: context.config.organizationId,
+      actor,
+      operationId: params.data.id,
+    })
+    if (result.kind === "not-found") return sendError(reply, 404, "not_found")
+    if (result.kind === "denied") return sendError(reply, 403, "forbidden")
+    const { operation } = result
+    return reply.send({
+      id: operation.id,
+      action: operation.action,
+      status: operation.status,
+      completedAt: operation.completedAt ? operation.completedAt.toISOString() : null,
     })
   })
 }

@@ -44,7 +44,7 @@ describe("contact message erasure and operations", () => {
       `select
          (select count(*)::int from app.operation where resource_id = $1 and action = 'contact-message.erase') as erasures,
          (select count(*)::int from app.domain_event where subject_id = $1 and type = 'contact.message-erasure-requested') as events,
-         (select count(*)::int from pgboss.job where name = $2 and data->>'messageId' = $1) as jobs`,
+         (select count(*)::int from pgboss.job where name = $2 and data->>'messageId' = $1::text) as jobs`,
       [messageId, QUEUES.contactErase]
     )
     return result.rows[0]

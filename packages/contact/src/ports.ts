@@ -31,9 +31,24 @@ export type ContactMessageView = {
 
 export type ListCursor = { receivedAt: Date; id: string }
 
+export type OperationState = {
+  id: string
+  action: string
+  actorKey: string
+  resourceId: string | null
+  status: "pending" | "succeeded" | "denied" | "failed"
+  completedAt: Date | null
+}
+
+export type OperationReader = {
+  find: (organizationId: string, id: string) => Promise<OperationState | null>
+}
+
 export type ContactMessageRepository = {
   insert: (message: NewContactMessage) => Promise<void>
   findCurrent: (organizationId: string, id: string) => Promise<ContactMessageState | null>
+  // Irreversible: personal fields become null. Removes the message's submission records (I5e).
+  erase: (organizationId: string, id: string, at: Date) => Promise<"erased" | "already-erased">
   // Newest first; erased messages are never listed (I4).
   listVisible: (
     organizationId: string,
@@ -63,10 +78,18 @@ export type ContactTransactionPorts = {
   jobs: JobScheduler
 }
 
+export type ContactErasurePorts = ContactTransactionPorts & {
+  access: AccessPolicy
+  audit: AuditLog
+}
+
+export type ContactErasureUnitOfWork = UnitOfWork<ContactErasurePorts>
+
 export type ContactUnitOfWork = UnitOfWork<ContactTransactionPorts>
 
 export type ContactReadPorts = {
   messages: ContactMessageRepository
+  operations: OperationReader
   access: AccessPolicy
   audit: AuditLog
 }

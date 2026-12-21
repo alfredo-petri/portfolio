@@ -1,5 +1,5 @@
 {
-  "id": "427656b6-eb1b-4544-89ed-fd84e99603be",
+  "id": "76825fda-e488-492f-9eff-451554eb605d",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -186,7 +186,42 @@
           "notNull": true
         }
       },
-      "indexes": {},
+      "indexes": {
+        "audit_entry_operation_idx": {
+          "name": "audit_entry_operation_idx",
+          "columns": [
+            {
+              "expression": "organization_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "operation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "action",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "decision",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"app\".\"audit_entry\".\"operation_id\" is not null",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
       "foreignKeys": {
         "audit_entry_organization_id_organization_id_fk": {
           "name": "audit_entry_organization_id_organization_id_fk",

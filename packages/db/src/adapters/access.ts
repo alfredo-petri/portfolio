@@ -33,7 +33,12 @@ export const createGrantReader = (executor: Database | Transaction): GrantReader
 
 export const createAuditLog = (executor: Database | Transaction): AuditLog => ({
   record: async (entry) => {
-    await executor.insert(auditEntry).values({ ...entry, id: uuidv7(entry.occurredAt.getTime()) })
+    const values = { ...entry, id: uuidv7(entry.occurredAt.getTime()) }
+    if (entry.operationId === null) {
+      await executor.insert(auditEntry).values(values)
+      return
+    }
+    await executor.insert(auditEntry).values(values).onConflictDoNothing()
   },
 })
 

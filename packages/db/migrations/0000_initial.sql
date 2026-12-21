@@ -152,6 +152,7 @@ ALTER TABLE "app"."operation" ADD CONSTRAINT "operation_organization_id_organiza
 ALTER TABLE "auth"."account" ADD CONSTRAINT "account_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "auth"."user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "auth"."session" ADD CONSTRAINT "session_user_id_user_id_fk" FOREIGN KEY ("user_id") REFERENCES "auth"."user"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE INDEX "access_grant_user_idx" ON "app"."access_grant" USING btree ("organization_id","user_id");--> statement-breakpoint
+CREATE UNIQUE INDEX "audit_entry_operation_idx" ON "app"."audit_entry" USING btree ("organization_id","operation_id","action","decision") WHERE "app"."audit_entry"."operation_id" is not null;--> statement-breakpoint
 CREATE INDEX "contact_message_listing_idx" ON "app"."contact_message" USING btree ("organization_id","received_at","id");--> statement-breakpoint
 CREATE INDEX "domain_event_subject_idx" ON "app"."domain_event" USING btree ("organization_id","subject_type","subject_id");--> statement-breakpoint
 CREATE INDEX "operation_resource_idx" ON "app"."operation" USING btree ("organization_id","resource_type","resource_id");--> statement-breakpoint
