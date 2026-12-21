@@ -41,9 +41,11 @@ Contato consome Acesso por porta (`AccessPolicy`); nenhum contexto lê tabelas d
 - I3. Eliminada (`erasedAt` preenchido) ⇒ `name`, `email` e `message` nulos; a eliminação é irreversível e idempotente; só gera um evento `ContactMessageErased`.
 - I4. Uma mensagem eliminada não aparece em listagens nem é notificada.
 
-**`Operation`** (idempotência): `organizationId`, `actorKey`, `action`, `idempotencyKey`, `requestHash`, `status` (`pending` | `succeeded` | `denied` | `failed`), `result`.
+**`Operation`** (idempotência): `organizationId`, `actorKey`, `action`, `resourceType`, `resourceId`, `idempotencyKey`, `requestHash`, `status` (`pending` | `succeeded` | `denied` | `failed`), `result`.
 
-- I5. Única por (`organizationId`, `actorKey`, `action`, `idempotencyKey`). Mesmo hash ⇒ reaproveita o resultado; hash diferente ⇒ conflito; nova intenção ⇒ nova chave ([arquitetura](../aicontext/arquitetura.md#concorrência-e-publicação)).
+- I5. Única por (`organizationId`, `actorKey`, `action`, `idempotencyKey`) ([arquitetura](../aicontext/arquitetura.md#concorrência-e-publicação)). `actorKey` é `user:<id>` para sessão e `anonymous` para envio público. `requestHash` é SHA-256 do JSON canônico (chaves ordenadas) de `{ method, route, resourceType, resourceId, body }`, em que `route` é o modelo normalizado (`/v1/admin/contact-messages/{id}/erasure`), `resourceId` é o recurso-alvo (nulo no envio público, cujo recurso ainda não existe) e `body` é o corpo já validado e normalizado pelo schema. Mesmo hash ⇒ reaproveita o resultado; hash diferente ⇒ `409 idempotency_conflict` sem criar operação, evento ou job; nova intenção ⇒ nova chave. Logo, a mesma chave aplicada a outro recurso nunca reaproveita o resultado anterior.
+- I5a. Dimensões da regra da arquitetura no Contato: **organização**, **ator**, **ação** e **recurso** compõem a chave e o hash. **Idioma** entra pelo recurso: no envio público, `locale` está no corpo; na eliminação, o idioma é atributo imutável da mensagem identificada por `resourceId`. **Revisão** não se aplica: mensagens de contato não têm revisões, só o estado `active` → `erased`. **Versão do agente** não se aplica: a P2 não tem agentes nem delegação (atores apenas `anonymous`, `user` e `system`); a spec que introduzir agentes deve acrescentá-la à chave.
+- I5b. Outra chave para um recurso já eliminado cria nova operação, concluída como `succeeded` com resultado `already-erased`, sem evento, job de efeito ou auditoria de efeito adicionais (I3).
 
 **`AccessGrant`**: `organizationId`, `userId`, `role`, `locales` (lista ou todos), `expiresAt`, `revokedAt`.
 
@@ -90,6 +92,7 @@ Todos verificados por teste automatizado, salvo indicação. "Banco real" = Post
 | CA2 | Limites inclusivos: `name` com 2 e 100, `message` com 10 e 2.000 aceitos; 1/101 e 9/2.001 recusados com `400` e o campo no erro; nada gravado | `inject()` + banco real |
 | CA3 | E-mail inválido, campo extra, `locale` fora de `en`/`pt-BR`, JSON malformado e corpo > 16 KiB recusados sem efeito | `inject()` |
 | CA4 | Mesmo `Idempotency-Key` e mesmo payload ⇒ mesma resposta, `Idempotent-Replayed: true`, uma mensagem; payload diferente ⇒ `409 idempotency_conflict` | `inject()` + banco real |
+| CA4b | Admin elimina X com `Idempotency-Key` K (`202`) e depois pede a eliminação de Y com a mesma K e corpo idêntico ⇒ `409 idempotency_conflict`, nunca o `operationId` de X; Y fica sem operação, evento ou job e com os dados intactos; X segue com uma única operação | `inject()` + banco real |
 | CA5 | Dez envios concorrentes com a mesma chave ⇒ exatamente uma mensagem, um evento, um job | banco real, concorrência |
 | CA6 | Falha forçada ao enfileirar o job após gravar a mensagem ⇒ rollback: nenhuma mensagem, evento ou job | banco real com adapter que falha |
 | CA7 | Acima do limite de envio ⇒ `429` com `Retry-After`; sem efeito | `inject()` |
@@ -199,7 +202,8 @@ interface AccessPolicy {
 }
 
 interface OperationStore {
-  begin(key: OperationKey, requestHash: string): Promise<{ kind: "new"; id: string } | { kind: "replay"; result: unknown } | { kind: "conflict" }>
+  // key = { organizationId, actorKey, action, idempotencyKey }; requestHash conforme I5 (inclui recurso)
+  begin(key: OperationKey, target: { resourceType: string; resourceId: string | null }, requestHash: string): Promise<{ kind: "new"; id: string } | { kind: "replay"; result: unknown } | { kind: "conflict" }>
   complete(id: string, status: "succeeded" | "denied" | "failed", result: unknown): Promise<void>
 }
 
@@ -282,7 +286,7 @@ Nomes e escopo npm (`@portfolio/*`) seguem a convenção que a P1 fixar para o w
 4. CA17 (saúde da API) e CA21 (migrate idempotente).
 5. CA8 e CA15 (reentrega no worker) → CA18.
 6. Unidade de `AccessPolicy` (todas as linhas de `DenyReason`) → CA9, CA10, CA14, CA16.
-7. CA11, CA12 → CA13 (revogação na execução).
+7. CA11, CA12 → CA4b (mesma chave em outro recurso) → CA13 (revogação na execução).
 8. CA19, CA20 (privacidade e correlação) → CA22 (backup) → CA23/CA24 (limites).
 
 ## 8. Migração, backup e reversão
@@ -349,7 +353,7 @@ Serviço `postgres:<versão-de-Q3>` com `pg_isready` como health. Etapas: instal
 4. [ ] Saúde e migração: RF10–RF11, CA17, CA21.
 5. [ ] Worker e reentrega: RF4, CA8, CA15, CA18.
 6. [ ] Acesso e Better Auth: RF5, RF9, CA9, CA10, CA14, CA16.
-7. [ ] Eliminação e revogação: RF6–RF8, CA11–CA13.
+7. [ ] Eliminação e revogação: RF6–RF8, CA4b, CA11–CA13.
 8. [ ] Telemetria e privacidade: CA19, CA20.
 9. [ ] Backup/restauração e limites de import: CA22–CA24.
 10. [ ] Rebase sobre a P1, lockfile, CI, guias, índice, Changeset e notas.
