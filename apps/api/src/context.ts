@@ -57,7 +57,7 @@ export const createApiContext = async (
     unitOfWork: options.unitOfWork ?? {},
     close: async () => {
       await boss.stop({ graceful: false })
-      await pool.end()
+      if (!pool.ended) await pool.end()
     },
   }
 }

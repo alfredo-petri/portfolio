@@ -3,6 +3,7 @@ import Fastify, { type FastifyInstance } from "fastify"
 
 import { registerContactRoutes } from "./contact/routes.ts"
 import type { ApiContext } from "./context.ts"
+import { registerHealthRoutes } from "./health/routes.ts"
 import { registerErrorHandling } from "./http/errors.ts"
 
 export const buildApp = async (context: ApiContext): Promise<FastifyInstance> => {
@@ -18,6 +19,7 @@ export const buildApp = async (context: ApiContext): Promise<FastifyInstance> =>
         code: "RATE_LIMITED",
       }),
   })
+  registerHealthRoutes(app, context)
   registerContactRoutes(app, context)
   return app
 }
