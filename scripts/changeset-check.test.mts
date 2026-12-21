@@ -19,6 +19,7 @@ const input = (overrides: Partial<ChangeInput>): ChangeInput => ({
   files: [],
   addedChangesets: [],
   versionOnlyManifests: [],
+  workspacePackages: ["@portfolio/web"],
   ...overrides,
 })
 
@@ -102,6 +103,65 @@ describe("changeset policy (CA-18)", () => {
     }
   })
 
+  it("rejects a changeset naming a package that does not exist in the workspace", () => {
+    const changeset = parseChangeset(
+      ".changeset/ghost.md",
+      '---\n"@portfolio/ghost": minor\n---\n\nGhost note.\n'
+    )
+    const result = evaluateChanges(
+      input({ files: modified("apps/web/src/x.ts"), addedChangesets: [changeset] })
+    )
+    assert.equal(result.ok, false)
+    assert.match(result.reason, /@portfolio\/ghost/)
+  })
+
+  it("validates every entry, not only one of them", () => {
+    const twoPackages = {
+      workspacePackages: ["@portfolio/web", "@portfolio/api"],
+      files: modified("apps/web/src/x.ts"),
+    }
+    const invalidSecondary = parseChangeset(
+      ".changeset/mixed.md",
+      '---\n"@portfolio/web": minor\n"@portfolio/api": huge\n---\n\nMixed note.\n'
+    )
+    const invalid = evaluateChanges(input({ ...twoPackages, addedChangesets: [invalidSecondary] }))
+    assert.equal(invalid.ok, false)
+    assert.match(invalid.reason, /huge/)
+
+    const malformedSecondary = parseChangeset(
+      ".changeset/broken.md",
+      '---\n"@portfolio/web": minor\n"@portfolio/api" minor\n---\n\nBroken note.\n'
+    )
+    assert.equal(
+      evaluateChanges(input({ ...twoPackages, addedChangesets: [malformedSecondary] })).ok,
+      false
+    )
+
+    const duplicate = parseChangeset(
+      ".changeset/duplicate.md",
+      '---\n"@portfolio/web": minor\n"@portfolio/web": patch\n---\n\nDuplicate note.\n'
+    )
+    assert.equal(evaluateChanges(input({ ...twoPackages, addedChangesets: [duplicate] })).ok, false)
+
+    const valid = parseChangeset(
+      ".changeset/valid.md",
+      '---\n"@portfolio/web": minor\n"@portfolio/api": patch\n---\n\nValid note.\n'
+    )
+    const accepted = evaluateChanges(input({ ...twoPackages, addedChangesets: [valid] }))
+    assert.equal(accepted.ok, true, accepted.reason)
+  })
+
+  it("rejects any entry without an effective bump", () => {
+    const changeset = parseChangeset(
+      ".changeset/no-bump.md",
+      '---\n"@portfolio/web": none\n---\n\nNo bump note.\n'
+    )
+    const result = evaluateChanges(
+      input({ files: modified("apps/web/src/x.ts"), addedChangesets: [changeset] })
+    )
+    assert.equal(result.ok, false)
+  })
+
   const release = (): ChangeInput =>
     input({
       files: [
@@ -177,6 +237,29 @@ describe("changeset-check CLI on a real Git history", () => {
       const rejected = check()
       assert.equal(rejected.status, 1)
       assert.match(rejected.stderr, /apps\/web\/src\/x\.ts/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("rejects unknown packages and malformed entries in real history", () => {
+    const { dir, write, commit, check } = repo()
+    try {
+      write("scripts/tool.mts", "export {}\n")
+      write(".changeset/ghost.md", '---\n"@portfolio/ghost": minor\n---\n\nGhost note.\n')
+      commit()
+      const ghost = check()
+      assert.equal(ghost.status, 1)
+      assert.match(ghost.stderr, /@portfolio\/ghost/)
+
+      write(
+        ".changeset/ghost.md",
+        '---\n"@portfolio/web": minor\n"@portfolio/ghost": patch\n---\n\nMixed note.\n'
+      )
+      commit()
+      const mixed = check()
+      assert.equal(mixed.status, 1)
+      assert.match(mixed.stderr, /@portfolio\/ghost/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
