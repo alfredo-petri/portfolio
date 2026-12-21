@@ -99,7 +99,7 @@ describe("bootstrapOwner (RF11, D-025)", () => {
     ["invalid", "not-a-uuid"],
   ])("CLI fails before writing when PORTFOLIO_ORGANIZATION_ID is %s", (_label, organizationId) => {
     const organizationName = `CLI Organization ${_label}`
-    const env = { ...process.env, DATABASE_URL: database.url }
+    const env: NodeJS.ProcessEnv = { ...process.env, DATABASE_URL: database.url }
     if (organizationId === undefined) delete env.PORTFOLIO_ORGANIZATION_ID
     else env.PORTFOLIO_ORGANIZATION_ID = organizationId
 

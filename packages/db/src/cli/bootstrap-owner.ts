@@ -3,6 +3,8 @@ import { parseArgs } from "node:util"
 import { drizzle } from "drizzle-orm/node-postgres"
 import pg from "pg"
 
+import { isUuid } from "@portfolio/shared-kernel"
+
 import { bootstrapOwner } from "../bootstrap.ts"
 
 const { values } = parseArgs({
@@ -16,15 +18,20 @@ const { values } = parseArgs({
 const connectionString = process.env.DATABASE_URL
 if (!connectionString || !values.email || !values.name || !values["organization-name"]) {
   process.stderr.write(
-    "Usage: DATABASE_URL=... [PORTFOLIO_ORGANIZATION_ID=...] bootstrap-owner --email <email> --name <name> --organization-name <name>\n"
+    "Usage: DATABASE_URL=... PORTFOLIO_ORGANIZATION_ID=<uuid> bootstrap-owner --email <email> --name <name> --organization-name <name>\n"
   )
+  process.exit(1)
+}
+const organizationId = process.env.PORTFOLIO_ORGANIZATION_ID
+if (!organizationId || !isUuid(organizationId)) {
+  process.stderr.write("PORTFOLIO_ORGANIZATION_ID is required and must be a UUID.\n")
   process.exit(1)
 }
 
 const pool = new pg.Pool({ connectionString })
 try {
   const result = await bootstrapOwner(drizzle({ client: pool }), {
-    organizationId: process.env.PORTFOLIO_ORGANIZATION_ID ?? null,
+    organizationId,
     organizationName: values["organization-name"],
     email: values.email,
     name: values.name,
