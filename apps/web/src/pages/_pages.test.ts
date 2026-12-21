@@ -95,6 +95,23 @@ describe.each([
       expect(document.querySelector("main#main")).not.toBeNull()
     })
 
+    it("applies the saved theme with the first, blocking script in the head", async () => {
+      const document = await renderPage(page, path)
+      const first = document.head.querySelector("script")
+      expect(first?.textContent).toContain('("theme")')
+      for (const name of ["src", "async", "defer", "type"]) {
+        expect(first?.hasAttribute(name), name).toBe(false)
+      }
+    })
+
+    it("renders the theme menu button as the only island", async () => {
+      const document = await renderPage(page, path)
+      expect(document.querySelectorAll("astro-island")).toHaveLength(1)
+      expect(document.querySelector("astro-island")?.getAttribute("component-export")).toBe(
+        "ThemeToggle"
+      )
+    })
+
     it("exposes the deployed version", async () => {
       vi.stubEnv("VERCEL_GIT_COMMIT_SHA", "4f2c9e1")
       const document = await renderPage(page, path)

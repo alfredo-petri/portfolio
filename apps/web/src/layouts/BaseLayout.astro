@@ -6,6 +6,8 @@ import SiteHeader from "@/components/SiteHeader.astro"
 import SkipLink from "@/components/SkipLink.astro"
 import { t } from "@/i18n/messages"
 import type { Locale, RouteId } from "@/i18n/routes"
+import { initTheme, THEME_STORAGE_KEY } from "@/theme/theme"
+import { ThemeToggle } from "@/theme/ThemeToggle"
 
 interface Props {
   locale: Locale
@@ -13,18 +15,28 @@ interface Props {
 }
 
 const { locale, routeId } = Astro.props
+const themeScript = `(${initTheme.toString()})(${JSON.stringify(THEME_STORAGE_KEY)})`
+const themeLabels = {
+  label: t(locale, "theme.label"),
+  light: t(locale, "theme.light"),
+  dark: t(locale, "theme.dark"),
+  system: t(locale, "theme.system"),
+}
 ---
 
 <html lang={locale} class="h-full antialiased">
   <head>
     <meta charset="utf-8" />
+    <script is:inline set:html={themeScript} />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <link rel="icon" href="/favicon.ico" sizes="any" />
     <SeoHead locale={locale} routeId={routeId} />
   </head>
   <body class="bg-background text-foreground flex min-h-full flex-col">
     <SkipLink locale={locale} />
-    <SiteHeader locale={locale} routeId={routeId} />
+    <SiteHeader locale={locale} routeId={routeId}>
+      <ThemeToggle slot="actions" client:load labels={themeLabels} />
+    </SiteHeader>
     <main
       id="main"
       tabindex="-1"
