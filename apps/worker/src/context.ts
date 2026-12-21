@@ -1,9 +1,8 @@
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import pg from "pg"
 import { PgBoss } from "pg-boss"
 
 import type { ContactNotifier } from "@portfolio/contact"
-import { PGBOSS_SCHEMA, type Transaction } from "@portfolio/db"
+import { PGBOSS_SCHEMA, createDatabase, type Database, type Transaction } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
 export type WorkerConfig = {
@@ -23,7 +22,7 @@ export type WorkerOptions = {
 export type WorkerContext = {
   config: WorkerConfig
   pool: pg.Pool
-  db: NodePgDatabase
+  db: Database
   boss: PgBoss
   clock: Clock
   notifier: ContactNotifier
@@ -59,7 +58,7 @@ export const createWorkerContext = async (
   return {
     config,
     pool,
-    db: drizzle({ client: pool }),
+    db: createDatabase({ client: pool }),
     boss,
     clock: options.clock ?? systemClock,
     notifier: options.notifier ?? recordingNotifier,

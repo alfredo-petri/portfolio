@@ -1,4 +1,6 @@
+import type { AccessPolicy } from "@portfolio/access"
 import type {
+  AuditLog,
   EventOutbox,
   JobScheduler,
   Locale,
@@ -18,9 +20,26 @@ export type NewContactMessage = {
 
 export type ContactMessageState = { id: string; locale: Locale; state: "active" | "erased" }
 
+export type ContactMessageView = {
+  id: string
+  locale: Locale
+  name: string
+  email: string
+  message: string
+  receivedAt: Date
+}
+
+export type ListCursor = { receivedAt: Date; id: string }
+
 export type ContactMessageRepository = {
   insert: (message: NewContactMessage) => Promise<void>
   findCurrent: (organizationId: string, id: string) => Promise<ContactMessageState | null>
+  // Newest first; erased messages are never listed (I4).
+  listVisible: (
+    organizationId: string,
+    locales: Locale[],
+    page: { limit: number; after: ListCursor | null }
+  ) => Promise<{ items: ContactMessageView[]; next: ListCursor | null }>
 }
 
 export type ContactNotificationLog = {
@@ -45,3 +64,11 @@ export type ContactTransactionPorts = {
 }
 
 export type ContactUnitOfWork = UnitOfWork<ContactTransactionPorts>
+
+export type ContactReadPorts = {
+  messages: ContactMessageRepository
+  access: AccessPolicy
+  audit: AuditLog
+}
+
+export type ContactReadUnitOfWork = UnitOfWork<ContactReadPorts>

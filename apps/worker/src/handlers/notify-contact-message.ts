@@ -1,8 +1,12 @@
-import { sql } from "drizzle-orm"
 import { fromDrizzle, type Job } from "pg-boss"
 
 import { notifyContactMessage, type NotifyContactMessageResult } from "@portfolio/contact"
-import { QUEUES, createContactMessageRepository, createContactNotificationLog } from "@portfolio/db"
+import {
+  QUEUES,
+  createContactMessageRepository,
+  createContactNotificationLog,
+  sql,
+} from "@portfolio/db"
 
 import type { WorkerContext } from "../context.ts"
 

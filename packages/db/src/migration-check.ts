@@ -24,6 +24,6 @@ export const pendingMigrationStatements = async (
   migrationsFolder: string
 ): Promise<string[]> => {
   const previous = latestSnapshot(migrationsFolder)
-  const current = generateDrizzleJson(schema, previous.id, ["app"])
+  const current = generateDrizzleJson(schema, previous.id, ["app", "auth"])
   return generateMigration(previous, current)
 }

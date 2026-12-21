@@ -3,7 +3,10 @@ import { describe, expect, it } from "vitest"
 
 import { MIGRATIONS_FOLDER } from "./migrate.ts"
 import { pendingMigrationStatements } from "./migration-check.ts"
-import * as schema from "./schema/app.ts"
+import * as appSchema from "./schema/app.ts"
+import * as authSchema from "./schema/auth.ts"
+
+const schema = { ...appSchema, ...authSchema }
 
 describe("pendingMigrationStatements", () => {
   it("finds nothing pending for the committed schema", async () => {
@@ -13,7 +16,10 @@ describe("pendingMigrationStatements", () => {
   it("reports the statements of a schema change without a migration", async () => {
     const changed = {
       ...schema,
-      example: schema.app.table("example", { id: uuid("id").primaryKey(), label: text("label") }),
+      example: appSchema.app.table("example", {
+        id: uuid("id").primaryKey(),
+        label: text("label"),
+      }),
     }
 
     const statements = await pendingMigrationStatements(changed, MIGRATIONS_FOLDER)

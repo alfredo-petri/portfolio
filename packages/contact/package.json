@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@portfolio/access": "workspace:*",
     "@portfolio/shared-kernel": "workspace:*",
     "zod": "^4.4.3"
   },

@@ -1,14 +1,17 @@
-import { and, eq, lt, sql } from "drizzle-orm"
+import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm"
 import type { NodePgDatabase } from "drizzle-orm/node-postgres"
 import { fromDrizzle, type PgBoss } from "pg-boss"
 
+import { createAccessPolicy } from "@portfolio/access"
 import type {
   ContactMessageRepository,
   ContactNotificationLog,
+  ContactReadPorts,
   ContactTransactionPorts,
 } from "@portfolio/contact"
 import {
   uuidv7,
+  type Clock,
   type JobScheduler,
   type OperationBegin,
   type OperationKey,
@@ -18,6 +21,7 @@ import {
 } from "@portfolio/shared-kernel"
 
 import { contactMessage, contactNotification, domainEvent, operation } from "../schema/app.ts"
+import { createAuditLog, createGrantReader } from "./access.ts"
 
 export type Database = NodePgDatabase
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
@@ -128,6 +132,43 @@ export const createContactMessageRepository = (
       state: row.erasedAt ? "erased" : "active",
     }
   },
+  listVisible: async (organizationId, locales, { limit, after }) => {
+    if (locales.length === 0) return { items: [], next: null }
+    const rows = await executor
+      .select()
+      .from(contactMessage)
+      .where(
+        and(
+          eq(contactMessage.organizationId, organizationId),
+          inArray(contactMessage.locale, locales),
+          isNull(contactMessage.erasedAt),
+          after
+            ? or(
+                lt(contactMessage.receivedAt, after.receivedAt),
+                and(
+                  eq(contactMessage.receivedAt, after.receivedAt),
+                  lt(contactMessage.id, after.id)
+                )
+              )
+            : undefined
+        )
+      )
+      .orderBy(desc(contactMessage.receivedAt), desc(contactMessage.id))
+      .limit(limit + 1)
+    const page = rows.slice(0, limit)
+    const last = page.at(-1)
+    return {
+      items: page.map((row) => ({
+        id: row.id,
+        locale: row.locale === "pt-BR" ? "pt-BR" : "en",
+        name: row.name ?? "",
+        email: row.email ?? "",
+        message: row.message ?? "",
+        receivedAt: row.receivedAt,
+      })),
+      next: rows.length > limit && last ? { receivedAt: last.receivedAt, id: last.id } : null,
+    }
+  },
 })
 
 export const createContactNotificationLog = (
@@ -202,4 +243,15 @@ export const createContactUnitOfWork = (
 ) => ({
   run: <T>(work: (ports: ContactTransactionPorts) => Promise<T>): Promise<T> =>
     db.transaction((tx) => work(contactPorts(tx, boss, options))),
+})
+
+export const createContactReadUnitOfWork = (db: Database, clock: Clock) => ({
+  run: <T>(work: (ports: ContactReadPorts) => Promise<T>): Promise<T> =>
+    db.transaction((tx) =>
+      work({
+        messages: createContactMessageRepository(tx),
+        access: createAccessPolicy(createGrantReader(tx), clock),
+        audit: createAuditLog(tx),
+      })
+    ),
 })

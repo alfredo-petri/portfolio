@@ -1,8 +1,12 @@
 import { MIGRATIONS_FOLDER } from "../migrate.ts"
 import { pendingMigrationStatements } from "../migration-check.ts"
-import * as schema from "../schema/app.ts"
+import * as appSchema from "../schema/app.ts"
+import * as authSchema from "../schema/auth.ts"
 
-const statements = await pendingMigrationStatements(schema, MIGRATIONS_FOLDER)
+const statements = await pendingMigrationStatements(
+  { ...appSchema, ...authSchema },
+  MIGRATIONS_FOLDER
+)
 if (statements.length > 0) {
   process.stderr.write(
     "The schema has changes without a committed migration. Run pnpm db:generate.\n"

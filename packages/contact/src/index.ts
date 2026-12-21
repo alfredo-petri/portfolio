@@ -5,6 +5,10 @@ export {
   type FieldIssue,
 } from "./schema.ts"
 export type {
+  ContactMessageView,
+  ContactReadPorts,
+  ContactReadUnitOfWork,
+  ListCursor,
   ContactMessageRepository,
   ContactMessageState,
   ContactNotificationLog,
@@ -33,3 +37,11 @@ export {
   purgeExpiredSubmissions,
   type PurgeExpiredSubmissionsDeps,
 } from "./purge-expired-submissions.ts"
+export {
+  DEFAULT_PAGE_SIZE,
+  MAX_PAGE_SIZE,
+  READ_ACTION,
+  listContactMessages,
+  type ListContactMessagesQuery,
+  type ListContactMessagesResult,
+} from "./list-contact-messages.ts"

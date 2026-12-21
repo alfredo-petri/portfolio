@@ -1,10 +1,10 @@
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres"
 import pg from "pg"
 import { PgBoss } from "pg-boss"
 
-import { PGBOSS_SCHEMA, type UnitOfWorkOptions } from "@portfolio/db"
+import { PGBOSS_SCHEMA, createDatabase, type Database, type UnitOfWorkOptions } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
+import { createAuth, type Auth, type AuthConfig } from "./auth/auth.ts"
 import type { RateLimit } from "./config.ts"
 
 export type ApiConfig = {
@@ -13,13 +13,16 @@ export type ApiConfig = {
   operationHashSecret: string
   serviceVersion: string
   contactRateLimit: RateLimit
+  webOrigins: string[]
+  auth: AuthConfig
 }
 
 export type ApiContext = {
   config: ApiConfig
   pool: pg.Pool
-  db: NodePgDatabase
+  db: Database
   boss: PgBoss
+  auth: Auth
   clock: Clock
   unitOfWork: UnitOfWorkOptions
   close: () => Promise<void>
@@ -52,11 +55,13 @@ export const createApiContext = async (
   })
   boss.on("error", () => undefined)
   await boss.start()
+  const db = createDatabase({ client: pool })
   return {
     config,
     pool,
-    db: drizzle({ client: pool }),
+    db,
     boss,
+    auth: createAuth(db, config.auth),
     clock: options.clock ?? systemClock,
     unitOfWork: options.unitOfWork ?? {},
     close: async () => {
