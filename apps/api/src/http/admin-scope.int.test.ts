@@ -97,4 +97,64 @@ describe("administrative guards apply to the registered route scope", () => {
     expect(response.statusCode).toBe(202)
     expect(response.headers["cache-control"]).not.toBe("no-store")
   })
+
+  it("sets no-store with an allowed origin across 401, 404 and 409 responses", async () => {
+    const x = await submit()
+    const y = await submit()
+    const key = randomUUID()
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+
+    const unauthorized = await harness.app.inject({
+      method: "GET",
+      url: "/v1/admin/contact-messages",
+    })
+    expect(unauthorized.statusCode).toBe(401)
+    expect(unauthorized.headers["cache-control"]).toBe("no-store")
+
+    const notFound = await harness.app.inject({
+      method: "POST",
+      url: `/v1/admin/contact-messages/${randomUUID()}/erasure`,
+      headers: { cookie: user.cookie, origin: WEB_ORIGIN, "idempotency-key": randomUUID() },
+      payload: { confirm: true },
+    })
+    expect(notFound.statusCode).toBe(404)
+    expect(notFound.headers["cache-control"]).toBe("no-store")
+
+    const missingOperation = await harness.app.inject({
+      method: "GET",
+      url: `/v1/admin/operations/${randomUUID()}`,
+      headers: { cookie: user.cookie },
+    })
+    expect(missingOperation.statusCode).toBe(404)
+    expect(missingOperation.headers["cache-control"]).toBe("no-store")
+
+    const accepted = await harness.app.inject({
+      method: "POST",
+      url: `/v1/admin/contact-messages/${x}/erasure`,
+      headers: { cookie: user.cookie, origin: WEB_ORIGIN, "idempotency-key": key },
+      payload: { confirm: true },
+    })
+    expect(accepted.statusCode).toBe(202)
+    expect(accepted.headers["cache-control"]).toBe("no-store")
+
+    const replay = await harness.app.inject({
+      method: "POST",
+      url: `/v1/admin/contact-messages/${x}/erasure`,
+      headers: { cookie: user.cookie, origin: WEB_ORIGIN, "idempotency-key": key },
+      payload: { confirm: true },
+    })
+    expect(replay.statusCode).toBe(202)
+    expect(replay.headers["idempotent-replayed"]).toBe("true")
+    expect(replay.headers["cache-control"]).toBe("no-store")
+
+    const conflict = await harness.app.inject({
+      method: "POST",
+      url: `/v1/admin/contact-messages/${y}/erasure`,
+      headers: { cookie: user.cookie, origin: WEB_ORIGIN, "idempotency-key": key },
+      payload: { confirm: true },
+    })
+    expect(conflict.statusCode).toBe(409)
+    expect(conflict.headers["cache-control"]).toBe("no-store")
+  })
 })
