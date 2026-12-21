@@ -60,7 +60,7 @@ const DOMAIN_PATTERNS = [
 ]
 const USAGE_PATTERNS = ["^drizzle-orm(/|$)", "^pg(/|$)"]
 const TABLE_SQL =
-  /\b(?:from|into|update|delete\s+from|truncate|join)\s+["'`]?(?:app|auth|pgboss)\s*\.\s*[a-z_]/i
+  /\b(?:from|into|update|delete\s+from|truncate|join)\s+["'`]?(?:app|auth|pgboss)["'`]?\s*\.\s*["'`]?[a-z_]/i
 
 export const plugin = {
   rules: {

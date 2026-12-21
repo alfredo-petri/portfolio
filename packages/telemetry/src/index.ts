@@ -185,7 +185,7 @@ export const startServerSpan = (
   traceparentHeader: string | undefined
 ) =>
   telemetry.tracer.startSpan(
-    `HTTP ${method}`,
+    `HTTP ${normalizeMethod(method)}`,
     {
       kind: SpanKind.SERVER,
       attributes: scrubAttributes({
@@ -320,6 +320,7 @@ export const logBackgroundError = (
 ): void => {
   const errorName = error instanceof Error ? error.name : "unknown"
   const span = telemetry.tracer.startSpan(event, { attributes: { "error.type": errorName } })
+  span.setStatus({ code: SpanStatusCode.ERROR })
   const spanContext = span.spanContext()
   telemetry.logger
     .child({ trace_id: spanContext.traceId, span_id: spanContext.spanId })
