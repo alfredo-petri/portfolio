@@ -157,4 +157,23 @@ describe("administrative guards apply to the registered route scope", () => {
     expect(conflict.statusCode).toBe(409)
     expect(conflict.headers["cache-control"]).toBe("no-store")
   })
+
+  it("returns no-store 404 not_found for unknown admin routes and encoded equivalents, leaving public 404 unchanged", async () => {
+    for (const url of [
+      "/v1/admin/unknown",
+      "/v1/%61dmin/unknown",
+      "/v1/admin/operations/example/extra",
+      "/v1/%61dmin/operations/example/extra",
+    ]) {
+      const response = await harness.app.inject({ method: "GET", url })
+      expect(response.statusCode).toBe(404)
+      expect(response.json()).toEqual({ error: { code: "not_found" } })
+      expect(response.headers["cache-control"]).toBe("no-store")
+    }
+
+    const publicUnknown = await harness.app.inject({ method: "GET", url: "/unknown" })
+    expect(publicUnknown.statusCode).toBe(404)
+    expect(publicUnknown.json()).toEqual({ error: { code: "not_found" } })
+    expect(publicUnknown.headers["cache-control"]).toBeUndefined()
+  })
 })
