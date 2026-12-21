@@ -134,24 +134,83 @@ describe("decide", () => {
   })
 })
 
-// Pending principal decision on multiple active grants (R4). These stay skipped until the
-// semantics are chosen: no row order dependence and no mixing a role from one grant with
-// locales from another.
-describe.skip("multiple active grants (R4 semantics pending)", () => {
+describe("multiple active grants (D-026 semantics)", () => {
   const owner = grant({ id: "owner", role: "owner", locales: "all" })
+  const ownerEmpty = grant({ id: "owner-empty", role: "owner", locales: [] })
   const adminPortuguese = grant({ id: "admin-pt", role: "admin", locales: ["pt-BR"] })
   const adminEnglish = grant({ id: "admin-en", role: "admin", locales: ["en"] })
 
-  it.each([["en"], ["pt-BR"]] as const)("is independent of grant row order for %s", (locale) => {
-    expect(decide(read({}, locale), [adminPortuguese, owner], NOW)).toEqual(
-      decide(read({}, locale), [owner, adminPortuguese], NOW)
-    )
-    expect(decide(read({}, locale), [adminEnglish, adminPortuguese], NOW)).toEqual(
-      decide(read({}, locale), [adminPortuguese, adminEnglish], NOW)
-    )
+  it.each([["en"], ["pt-BR"]] as const)(
+    "is independent of grant row order for %s and records a deterministic authorizer",
+    (locale) => {
+      const expected = locale === "en" ? "owner" : "owner"
+      expect(decide(read({}, locale), [adminPortuguese, owner], NOW)).toEqual(
+        decide(read({}, locale), [owner, adminPortuguese], NOW)
+      )
+      expect(decide(read({}, locale), [adminPortuguese, owner], NOW)).toEqual({
+        allowed: true,
+        grantId: expected,
+      })
+      expect(decide(read({}, locale), [adminEnglish, adminPortuguese], NOW)).toEqual(
+        decide(read({}, locale), [adminPortuguese, adminEnglish], NOW)
+      )
+      expect(decide(read({}, locale), [adminEnglish, adminPortuguese], NOW)).toEqual({
+        allowed: true,
+        grantId: locale === "en" ? "admin-en" : "admin-pt",
+      })
+    }
+  )
+
+  it("chooses the authorizing grant deterministically by role precedence and id", () => {
+    const second = grant({ id: "admin-b", role: "admin", locales: ["pt-BR"] })
+    const first = grant({ id: "admin-a", role: "admin", locales: ["pt-BR"] })
+    expect(decide(read({}, "pt-BR"), [second, first], NOW)).toEqual({
+      allowed: true,
+      grantId: "admin-a",
+    })
+    expect(decide(read({}, "pt-BR"), [first, second], NOW)).toEqual({
+      allowed: true,
+      grantId: "admin-a",
+    })
+    expect(decide(read({}, "pt-BR"), [owner, first], NOW)).toEqual({
+      allowed: true,
+      grantId: "owner",
+    })
   })
 
-  it.todo("never combines a role from one grant with locales from another")
+  it("never mixes the role of one grant with the locales of another", () => {
+    expect(decide(read({}, "en"), [adminPortuguese, ownerEmpty], NOW)).toEqual({
+      allowed: true,
+      grantId: "owner-empty",
+    })
+    expect(decide(read({}, "en"), [ownerEmpty, adminPortuguese], NOW)).toEqual({
+      allowed: true,
+      grantId: "owner-empty",
+    })
+  })
+
+  it("ignores revoked and expired grants when an active grant authorizes the locale", () => {
+    const revokedOwner = grant({
+      id: "revoked-owner",
+      role: "owner",
+      locales: "all",
+      revokedAt: new Date("2026-12-20T00:00:00Z"),
+    })
+    const expiredOwner = grant({
+      id: "expired-owner",
+      role: "owner",
+      locales: "all",
+      expiresAt: new Date("2026-12-20T00:00:00Z"),
+    })
+    expect(decide(read({}, "pt-BR"), [revokedOwner, expiredOwner, adminPortuguese], NOW)).toEqual({
+      allowed: true,
+      grantId: "admin-pt",
+    })
+    expect(decide(read({}, "en"), [revokedOwner, expiredOwner, adminPortuguese], NOW)).toEqual({
+      allowed: false,
+      reason: "locale_not_granted",
+    })
+  })
 
   it("denies by default when no active grant covers the required locale", () => {
     expect(decide(read({}, "en"), [grant({ locales: [] })], NOW)).toEqual({
@@ -160,7 +219,7 @@ describe.skip("multiple active grants (R4 semantics pending)", () => {
     })
   })
 
-  it.skip("denies an action that requires a locale when the resource has none", () => {
+  it("denies an action that requires a locale when the resource has none", () => {
     const withoutLocale: AccessRequest = {
       organizationId: ORG,
       actor: USER,
@@ -171,5 +230,16 @@ describe.skip("multiple active grants (R4 semantics pending)", () => {
       allowed: false,
       reason: "locale_not_granted",
     })
+    expect(
+      decide(
+        {
+          ...withoutLocale,
+          action: "contact-message.erase",
+          resource: { ...withoutLocale.resource },
+        },
+        [grant({ locales: "all" })],
+        NOW
+      )
+    ).toEqual({ allowed: false, reason: "locale_not_granted" })
   })
 })

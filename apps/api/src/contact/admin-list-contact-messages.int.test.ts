@@ -156,4 +156,22 @@ describe("GET /v1/admin/contact-messages", () => {
     )
     expect(sessions.rows).toEqual([{ total: 0 }])
   })
+
+  it("unions the locales of several active grants and ignores revoked ones (D-026)", async () => {
+    const portuguese = await submit("pt-BR")
+    const english = await submit("en")
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "admin", ["pt-BR"])
+    await harness.grant(user.userId, "admin", ["en"])
+    const revokedOwner = await harness.grant(user.userId, "owner", "all")
+    await harness.revoke(revokedOwner)
+
+    const response = await list(user.cookie, "?limit=50")
+
+    expect(response.statusCode).toBe(200)
+    const items = response.json<{ items: { id: string; locale: string }[] }>().items
+    const visible = new Map(items.map((item) => [item.id, item.locale]))
+    expect(visible.get(portuguese)).toBe("pt-BR")
+    expect(visible.get(english)).toBe("en")
+  })
 })
