@@ -45,9 +45,7 @@ describe("architecture boundaries (CA23, CA24)", () => {
     for (const file of [...apiFiles, ...workerFiles]) {
       const text = readFileSync(join(root, file), "utf8")
       expect(text).not.toMatch(/\b(?:from|into|update|delete from)\s+(?:app|auth|pgboss)\./i)
-      expect(text).not.toMatch(
-        /createContactUnitOfWork|createContactErasureUnitOfWork|createDatabase/
-      )
+      expect(text).not.toMatch(/drizzle-orm|pg-boss|\bpool\.query\b/)
     }
     const apiImports = apiFiles.flatMap((file) => importsOf(join(root, file)))
     expect(apiImports.filter((specifier) => specifier === "@portfolio/contact")).toHaveLength(2)
