@@ -12,13 +12,24 @@
 
 | Incluído | Excluído (spec futura) |
 | --- | --- |
-| `apps/api` com Fastify, Zod, Better Auth montado, rotas de contato e de saúde | Formulário de contato na web (P1 e páginas públicas) |
-| `apps/worker` com pg-boss, filas `contact.notify` e `contact.erase` | Provedor real de e-mail/notificação (ver [Q5](#q5-provedor-de-notificação-do-contato)) |
+| `apps/api` com Fastify, Zod, Better Auth montado, rotas de contato, de operações e de saúde | Formulário de contato na web (P1 e páginas públicas) |
+| `apps/worker` com pg-boss, filas `contact.notify`, `contact.erase`, suas filas mortas e a limpeza de operações | Provedor real de e-mail/notificação (ver [Q5](#q5-provedor-de-notificação-do-contato)) |
 | `packages/` com domínio, casos de uso, políticas, persistência e telemetria | MCP remoto do Portfolio; o caso de uso fica pronto para ele |
-| Migrations Drizzle explícitas, incluindo tabelas do Better Auth e schema do pg-boss | Gestão de concessões por UI/API (somente comando de bootstrap e repositório) |
+| Migrations Drizzle explícitas, incluindo tabelas do Better Auth, schema e filas do pg-boss | Gestão de concessões por UI/API (somente comando de bootstrap e repositório) |
 | OpenTelemetry + Pino com correlação e redação | Coletor/SigNoz, Dockerfile de produção, Compose da VPS e deploy (P3) |
 | Testes com Fastify `inject()` e PostgreSQL real; job de CI com serviço PostgreSQL | Agentes, delegação, Scriptum/Morphic além da v0.1.0 (P4–P6) |
 | Ensaio de backup/restauração do banco de teste | Política de backup agendado em produção (P3) |
+
+### Requisitos de entrega já definidos pelas fontes
+
+- **Sem produção na P2.** API e worker rodam só localmente e na CI. Containers, entrega, domínio, cookies entre subdomínios e CORS de produção ficam na P3, com VPS e Docker ([infraestrutura](../aicontext/infraestrutura.md#destino-aprovado), [sequência](001-foundation.md#sequência-após-a-entrega)). Rotas `/auth/*` e `/v1/*` não dependem de host.
+- **Changeset obrigatório** na implementação ([releases, item 1](../aicontext/releases.md#contrato-aprovado)). Se a P1 não entregar Changesets antes da integração da P2, a P2 instala e configura Changesets.
+- **Evento e job na transação do efeito** ([arquitetura](../aicontext/arquitetura.md#concorrência-e-publicação)): estado, `domain_event` e job pg-boss são gravados na mesma transação; sem relay.
+
+### Pendências registradas para a P3
+
+- **`trustProxy` do Fastify.** Na P2 fica desligado (sem proxy). Atrás do Nginx, a P3 define a lista de proxies confiáveis; até lá o limite de envio por cliente ([Q6](#q6-limite-de-envio-sem-redis)) não é válido em produção.
+- Domínio da API, `BETTER_AUTH_URL` público, cookies e CORS de produção.
 
 ## 2. Contexto DDD
 
@@ -32,25 +43,41 @@
 
 Contato consome Acesso por porta (`AccessPolicy`); nenhum contexto lê tabelas de outro. Identidade (quem é) e autorização (o que pode) são separadas: Better Auth só autentica; a decisão é do contexto Acesso.
 
+### Identidade de registros
+
+Toda tabela de domínio com escopo organizacional (`contact_message`, `contact_notification`, `operation`, `domain_event`, `audit_entry`, `access_grant`) tem chave primária composta (`organization_id`, `id`) e chaves estrangeiras que incluem `organization_id`. Isso permite o mesmo ID lógico em organizações diferentes (CA10) e impede referência entre organizações pelo banco. IDs são UUID v7 gerados pela aplicação.
+
 ### Agregados e invariantes
 
 **`ContactMessage`** (raiz): `id`, `organizationId`, `locale` (`en` | `pt-BR`), `name`, `email`, `message`, `receivedAt`, `erasedAt`.
 
-- I1. `name` 2–100, `email` válido, `message` 10–2.000 caracteres, após `trim`, limites inclusivos ([schema](../aicontext/modulos/contato.md)). Validação idêntica no cliente e no servidor por schema compartilhado.
+- I1. `name` 2–100, `email` válido, `message` 10–2.000 caracteres, após `trim`, limites inclusivos ([schema](../aicontext/modulos/contato.md)). Campos desconhecidos são recusados. Validação idêntica no cliente e no servidor por schema compartilhado. Ver [mudanças no contrato do Contato](#mudanças-no-contrato-documentado-do-contato).
 - I2. Uma mensagem pertence a exatamente uma organização; nenhuma leitura ou efeito cruza organizações, mesmo com IDs iguais.
-- I3. Eliminada (`erasedAt` preenchido) ⇒ `name`, `email` e `message` nulos; a eliminação é irreversível e idempotente; só gera um evento `ContactMessageErased`.
-- I4. Uma mensagem eliminada não aparece em listagens nem é notificada.
+- I3. Eliminada (`erasedAt` preenchido) ⇒ `name`, `email` e `message` nulos; a eliminação é irreversível e idempotente; só gera um evento `contact.message-erased`.
+- I4. Uma mensagem eliminada não aparece em listagens nem é notificada. O worker de notificação lê estado e idioma atuais da mensagem no banco antes de notificar; não confia no payload do job.
 
-**`Operation`** (idempotência): `organizationId`, `actorKey`, `action`, `resourceType`, `resourceId`, `idempotencyKey`, `requestHash`, `status` (`pending` | `succeeded` | `denied` | `failed`), `result`.
+**`Operation`** (idempotência): `organizationId`, `id` (UUID), `actorKey`, `action`, `resourceType`, `resourceId`, `idempotencyKey`, `requestHash`, `status` (`pending` | `succeeded` | `denied` | `failed`), `response`, `createdAt`, `completedAt`.
 
-- I5. Única por (`organizationId`, `actorKey`, `action`, `idempotencyKey`) ([arquitetura](../aicontext/arquitetura.md#concorrência-e-publicação)). `actorKey` é `user:<id>` para sessão e `anonymous` para envio público. `requestHash` é SHA-256 do JSON canônico (chaves ordenadas) de `{ method, route, resourceType, resourceId, body }`, em que `route` é o modelo normalizado (`/v1/admin/contact-messages/{id}/erasure`), `resourceId` é o recurso-alvo (nulo no envio público, cujo recurso ainda não existe) e `body` é o corpo já validado e normalizado pelo schema. Mesmo hash ⇒ reaproveita o resultado; hash diferente ⇒ `409 idempotency_conflict` sem criar operação, evento ou job; nova intenção ⇒ nova chave. Logo, a mesma chave aplicada a outro recurso nunca reaproveita o resultado anterior.
-- I5a. Dimensões da regra da arquitetura no Contato: **organização**, **ator**, **ação** e **recurso** compõem a chave e o hash. **Idioma** entra pelo recurso: no envio público, `locale` está no corpo; na eliminação, o idioma é atributo imutável da mensagem identificada por `resourceId`. **Revisão** não se aplica: mensagens de contato não têm revisões, só o estado `active` → `erased`. **Versão do agente** não se aplica: a P2 não tem agentes nem delegação (atores apenas `anonymous`, `user` e `system`); a spec que introduzir agentes deve acrescentá-la à chave.
+- I5. Única por (`organizationId`, `actorKey`, `action`, `idempotencyKey`) ([arquitetura](../aicontext/arquitetura.md#concorrência-e-publicação)).
+  - `actorKey`: `user:<userId>` para sessão; `anonymous` para envio público. Todos os anônimos compartilham o escopo; a unicidade vem da `Idempotency-Key`, obrigatoriamente UUID (v4 ou v7, ao menos 122 bits aleatórios), o que torna colisão entre clientes desprezível. Não se usa IP nem impressão do cliente na chave (RNF2).
+  - `requestHash`: HMAC-SHA-256, com segredo de servidor `OPERATION_HASH_SECRET`, do JSON canônico (chaves ordenadas) de `{ method, route, resourceType, resourceId, body }`. `route` é o modelo normalizado (`/v1/admin/contact-messages/{id}/erasure`), `resourceId` é o recurso-alvo (nulo no envio público, cujo recurso ainda não existe) e `body` é o corpo já validado e normalizado. HMAC evita que o hash de um payload com PII seja verificável por dicionário fora da aplicação.
+  - Mesmo hash ⇒ reaproveita a resposta gravada; hash diferente ⇒ `409 idempotency_conflict` sem criar operação, evento ou job; nova intenção ⇒ nova chave. A mesma chave aplicada a outro recurso nunca reaproveita o resultado anterior (CA4b).
+- I5a. Dimensões da regra da arquitetura no Contato: **organização**, **ator**, **ação** e **recurso** compõem a chave e o hash. **Idioma** entra pelo recurso: no envio público, `locale` está no corpo; na eliminação, é atributo imutável da mensagem identificada por `resourceId`. **Revisão** não se aplica: mensagens de contato não têm revisões, só o estado `active` → `erased`. **Versão do agente** não se aplica: a P2 não tem agentes nem delegação; a spec que os introduzir acrescenta essa dimensão à chave.
 - I5b. Outra chave para um recurso já eliminado cria nova operação, concluída como `succeeded` com resultado `already-erased`, sem evento, job de efeito ou auditoria de efeito adicionais (I3).
+- I5c. Ordem em toda requisição: autenticar → validar → autorizar com as concessões atuais → `begin`. Um replay passa pela mesma autorização; revogação antes do replay ⇒ `403`, nunca a resposta gravada (CA4c).
+- I5d. Resultados de `begin`, executado dentro da transação do efeito com `INSERT … ON CONFLICT DO NOTHING`:
+  - `new`: linha inserida; o efeito segue na mesma transação.
+  - `replay`: linha já confirmada com o mesmo hash; devolve a resposta gravada com `Idempotent-Replayed: true`. Para a eliminação, a resposta gravada é o `202 { operationId, status: "pending" }` original, mesmo que a operação já tenha terminado; o estado atual é lido em `GET /v1/admin/operations/{id}`.
+  - `conflict`: linha confirmada com hash diferente ⇒ `409`.
+  - Uma requisição concorrente com a mesma chave espera a transação da primeira (índice único). Se ela confirmar, recebe `replay` ou `conflict`; se desfizer, insere e vira `new`. Não existe resposta "em andamento" para o cliente: operações síncronas só ficam visíveis confirmadas, e operações assíncronas ficam `pending`, que é um estado confirmado.
+- I5e. Retenção: operações `contact-message.submit` guardam o ID da mensagem criada em `resourceId` após o efeito. São apagadas (i) na mesma transação da eliminação da mensagem e (ii) 24 horas após a criação, pelo job agendado `operations.purge`. Depois disso, a mesma chave cria nova mensagem. Operações administrativas não contêm PII (hash de `{ confirm: true }` e IDs) e seguem a retenção da auditoria ([Q8](#q8-retenção-de-dados-pessoais-e-operações)).
 
-**`AccessGrant`**: `organizationId`, `userId`, `role`, `locales` (lista ou todos), `expiresAt`, `revokedAt`.
+**`AccessGrant`**: `organizationId`, `id`, `userId`, `role`, `locales` (lista ou todos), `expiresAt`, `revokedAt`.
 
 - I6. Negar por padrão. Pertencer à organização não concede nada; só uma concessão ativa (não revogada, não expirada) concede ([segurança](../aicontext/seguranca.md#política-inicial)).
-- I7. A decisão é tomada no momento do efeito, na mesma transação que o grava, lendo a concessão com bloqueio compartilhado; uma revogação confirmada antes impede o efeito, e uma revogação concorrente espera o efeito terminar.
+- I7. A decisão é tomada no momento do efeito, na mesma transação que o grava, lendo a concessão com `FOR SHARE`; uma revogação confirmada antes impede o efeito, e uma revogação concorrente espera o efeito terminar.
+
+**`Actor`**: `{ type: "anonymous" }` | `{ type: "user"; userId }` | `{ type: "system"; name }`. **Futuro:** agentes e usuários delegados serão variantes próprias (ex.: `{ type: "delegated"; delegatorId; agentId; agentVersion; scopes }`), com permissão efetiva igual à interseção de delegante, organização, agente, ferramenta e escopos ([segurança](../aicontext/seguranca.md#mcp-agentes-e-privacidade)). Acrescentar uma variante é mudança de contrato: `AccessPolicy` e todos os `switch` exaustivos sobre `Actor` precisam ser revisados, e a nova variante começa negada.
 
 **Efeitos e eventos:** todo efeito de negócio grava, na mesma transação, o estado, o evento de domínio, o job correspondente e (para atores autenticados) a auditoria. Falha em qualquer parte desfaz tudo. Uma recusa não grava efeito; grava apenas auditoria da decisão.
 
@@ -58,63 +85,81 @@ Contato consome Acesso por porta (`AccessPolicy`); nenhum contexto lê tabelas d
 
 ### Funcionais
 
-- **RF1** Receber mensagem pública em `POST /v1/contact-messages`, validar com Zod, exigir `Idempotency-Key`, persistir mensagem + `ContactMessageReceived` + job `contact.notify` atomicamente e responder `202`.
-- **RF2** Reenvio equivalente com a mesma chave devolve o mesmo resultado sem nova mensagem; payload diferente com a mesma chave devolve `409`.
+- **RF1** Receber mensagem pública em `POST /v1/contact-messages`, validar com Zod, exigir `Idempotency-Key`, persistir mensagem + `contact.message-received` + job `contact.notify` atomicamente e responder `202`.
+- **RF2** Reenvio equivalente com a mesma chave devolve a mesma resposta sem nova mensagem; payload diferente com a mesma chave devolve `409`.
 - **RF3** Limitar envios por cliente conforme [Q6](#q6-limite-de-envio-sem-redis) e devolver `429` com `Retry-After`.
-- **RF4** O worker consome `contact.notify`, chama a porta `ContactNotifier` e registra a notificação uma única vez por mensagem; reentrega não duplica o registro.
+- **RF4** O worker consome `contact.notify`, lê a mensagem atual, ignora as eliminadas, chama a porta `ContactNotifier` com o idioma lido e registra a notificação uma única vez por mensagem; reentrega não duplica o registro.
 - **RF5** Listar mensagens em `GET /v1/admin/contact-messages`, somente para ator autenticado com concessão ativa, restrita à organização e aos idiomas concedidos (ver [Q7](#q7-ação-assíncrona-e-escopo-por-idioma)).
 - **RF6** Solicitar eliminação em `POST /v1/admin/contact-messages/{id}/erasure` com confirmação explícita; grava operação `pending`, evento e job `contact.erase` atomicamente; responde `202`.
 - **RF7** O worker executa `contact.erase` reavaliando a política com as concessões atuais; se revogada, expirada ou sem idioma, conclui a operação como `denied` sem eliminar.
-- **RF8** Consultar o estado de uma operação própria em `GET /v1/admin/operations/{id}`.
-- **RF9** Better Auth montado em `/auth/*` (caminho em [Q4](#q4-onde-a-api-roda-em-produção)); sessão revogada deixa de autenticar na requisição seguinte.
-- **RF10** Healthchecks de vida e prontidão em API e worker.
-- **RF11** Comando explícito para aplicar migrations (Drizzle + pg-boss) e comando de bootstrap da concessão `owner` (ver [Q2](#q2-organização-única-inicial)).
+- **RF8** Consultar o estado de uma operação própria em `GET /v1/admin/operations/{id}`, sujeito a `AccessPolicy` (`operation.read`).
+- **RF9** Better Auth montado em `/auth/*`; sessão revogada deixa de autenticar na requisição seguinte.
+- **RF10** Healthchecks de vida e prontidão em API e worker; prontidão verifica banco, versão das migrations e existência das filas.
+- **RF11** Comando explícito `pnpm db:migrate` que aplica migrations Drizzle, instala/migra o schema do pg-boss e cria/reconcilia filas e agendamentos; comando de bootstrap da concessão `owner` (ver [Q2](#q2-organização-única-inicial)).
+- **RF12** Job agendado `operations.purge` aplica a retenção de I5e.
 
 ### Não funcionais
 
 - **RNF1** Casos de uso em `packages/` sem import de Fastify, Drizzle, pg-boss, Better Auth ou SDK de telemetria; regra verificada por lint.
-- **RNF2** Nenhum nome, e-mail, conteúdo, cookie, cabeçalho `Authorization`, corpo de requisição ou IP bruto em logs, atributos de span ou métricas.
+- **RNF2** Nenhum nome, e-mail, conteúdo, cookie, cabeçalho `Authorization`, corpo de requisição ou endereço IP em logs, atributos de span ou atributos de métrica. Inclui `remoteAddress`/`remotePort` do serializador de requisição do Fastify e `client.address`, `network.peer.address` e equivalentes da instrumentação HTTP do OpenTelemetry, removidos antes da exportação.
 - **RNF3** Logs Pino estruturados com `trace_id`, `span_id`, `service.name`, `service.version` e `deployment.environment`; trace propagado de HTTP para job e worker.
-- **RNF4** Métricas sem alta cardinalidade: rota normalizada, nunca IDs, slugs ou URL bruta.
-- **RNF5** Falha do coletor OTLP não bloqueia requisições nem jobs; sem endpoint configurado, a exportação fica desligada.
-- **RNF6** API e worker não aplicam migrations ao iniciar; recusam prontidão se o banco estiver atrás da versão esperada.
+- **RNF4** Métricas sem alta cardinalidade: rota normalizada, nunca IDs, slugs, URL bruta ou IP.
+- **RNF5** Falha do coletor OTLP não bloqueia nem atrasa requisições e jobs além do limite do CA25; sem endpoint configurado, a exportação fica desligada.
+- **RNF6** API e worker não aplicam migrations nem criam filas ao iniciar; recusam prontidão se o banco estiver atrás da versão esperada ou faltar fila.
 - **RNF7** Sem Redis. Fila, idempotência e limites usam PostgreSQL ou memória do processo.
-- **RNF8** Corpo máximo de 16 KiB nas rotas de contato; `Cache-Control: no-store` em respostas administrativas.
+- **RNF8** Corpo máximo de 16 KiB nas rotas de contato; `Cache-Control: no-store` em toda resposta sob `/v1/admin/`, inclusive erros.
 - **RNF9** Requisições administrativas que alteram estado exigem `Origin` na lista permitida (proteção CSRF além de `SameSite`).
 
 ## 4. Critérios de aceite
 
-Todos verificados por teste automatizado, salvo indicação. "Banco real" = PostgreSQL do ambiente de teste, nunca mock.
+Todos verificados por teste automatizado, salvo indicação. "Banco real" = PostgreSQL do ambiente de teste, nunca mock. Cada teste HTTP confere status, cabeçalhos relevantes e corpo da resposta, além do estado no banco.
 
 | ID | Critério | Teste |
 | --- | --- | --- |
-| CA1 | Payload válido ⇒ `202`, uma linha em `contact_message`, um `domain_event` `contact.message-received` e um job `contact.notify` com o mesmo `eventId` | `inject()` + banco real |
-| CA2 | Limites inclusivos: `name` com 2 e 100, `message` com 10 e 2.000 aceitos; 1/101 e 9/2.001 recusados com `400` e o campo no erro; nada gravado | `inject()` + banco real |
-| CA3 | E-mail inválido, campo extra, `locale` fora de `en`/`pt-BR`, JSON malformado e corpo > 16 KiB recusados sem efeito | `inject()` |
-| CA4 | Mesmo `Idempotency-Key` e mesmo payload ⇒ mesma resposta, `Idempotent-Replayed: true`, uma mensagem; payload diferente ⇒ `409 idempotency_conflict` | `inject()` + banco real |
+| CA1 | Payload válido ⇒ `202 { id, status: "received" }` sem `Idempotent-Replayed`; uma linha em `contact_message` com esse `id`; um `domain_event` `contact.message-received`; um job `contact.notify` com `id` igual ao `eventId` | `inject()` + banco real |
+| CA2 | Limites inclusivos após `trim`: `name` com 2 e 100, `message` com 10 e 2.000 aceitos; 1/101 e 9/2.001 ⇒ `400 validation_failed` com o `path` do campo e sem o valor enviado; nada gravado | `inject()` + banco real |
+| CA3 | E-mail inválido, campo extra, `locale` fora de `en`/`pt-BR`, `Idempotency-Key` ausente ou não UUID, JSON malformado e corpo > 16 KiB ⇒ erro com `code` documentado; nenhum efeito | `inject()` + banco real |
+| CA4 | Mesma chave e mesmo payload ⇒ segunda resposta idêntica à primeira (status e corpo) com `Idempotent-Replayed: true`, uma mensagem; payload diferente ⇒ `409 idempotency_conflict` e nada novo | `inject()` + banco real |
 | CA4b | Admin elimina X com `Idempotency-Key` K (`202`) e depois pede a eliminação de Y com a mesma K e corpo idêntico ⇒ `409 idempotency_conflict`, nunca o `operationId` de X; Y fica sem operação, evento ou job e com os dados intactos; X segue com uma única operação | `inject()` + banco real |
-| CA5 | Dez envios concorrentes com a mesma chave ⇒ exatamente uma mensagem, um evento, um job | banco real, concorrência |
-| CA6 | Falha forçada ao enfileirar o job após gravar a mensagem ⇒ rollback: nenhuma mensagem, evento ou job | banco real com adapter que falha |
-| CA7 | Acima do limite de envio ⇒ `429` com `Retry-After`; sem efeito | `inject()` |
-| CA8 | Worker processa `contact.notify` ⇒ notificador chamado, uma linha em `contact_notification`; o mesmo job entregue de novo (incluindo após falha simulada entre o notificador e o commit) não cria segunda linha | banco real + pg-boss |
-| CA9 | Listagem sem sessão ⇒ `401`; com sessão e sem concessão ⇒ `403`; com concessão `admin` só em `pt-BR` ⇒ apenas mensagens `pt-BR` | `inject()` + Better Auth + banco real |
-| CA10 | Duas organizações com mensagens de mesmo ID lógico: o ator de A nunca lista nem elimina as de B; eliminar recurso de B ⇒ `404` | `inject()` + banco real |
-| CA11 | Eliminação sem `confirm: true` ⇒ `400 confirmation_required`, sem efeito | `inject()` |
-| CA12 | Eliminação autorizada ⇒ `202` com `operationId`; após o worker: campos pessoais nulos, `erasedAt` preenchido, um evento `contact.message-erased`, operação `succeeded` | banco real + pg-boss |
+| CA4c | Replay de eliminação: enquanto `pending` ⇒ `202` com o mesmo `operationId` e `Idempotent-Replayed: true`, sem novo job; após revogar a concessão do ator ⇒ `403`, nenhuma resposta gravada devolvida e nada alterado | `inject()` + banco real |
+| CA5 | Dez envios concorrentes com a mesma chave ⇒ dez `202` com o mesmo `id`, exatamente um sem `Idempotent-Replayed`; uma mensagem, um evento, um job | banco real, concorrência |
+| CA6 | Falha forçada ao enfileirar o job após gravar a mensagem ⇒ `503 unavailable` e rollback: nenhuma mensagem, operação, evento ou job | banco real com adapter que falha |
+| CA7 | Acima do limite de envio ⇒ `429 rate_limited` com `Retry-After`; sem efeito | `inject()` |
+| CA8 | Worker processa `contact.notify` ⇒ notificador chamado uma vez com o idioma da mensagem no banco, uma linha em `contact_notification`; o mesmo job entregue de novo (incluindo após falha simulada entre o notificador e o commit) não cria segunda linha | banco real + pg-boss |
+| CA8b | Mensagem eliminada antes de o `contact.notify` rodar ⇒ notificador não chamado, nenhuma linha em `contact_notification`, job concluído | banco real + pg-boss |
+| CA9 | Listagem sem sessão ⇒ `401 unauthenticated`; com sessão e sem concessão ⇒ `403 forbidden`; com concessão `admin` só em `pt-BR` ⇒ `200` só com itens `pt-BR` | `inject()` + Better Auth + banco real |
+| CA10 | Duas organizações com mensagens de mesmo `id` (PK composta): o ator de A lista só as de A; eliminar o `id` em B ⇒ `404 not_found`, sem efeito em B | `inject()` + banco real |
+| CA11 | Eliminação sem `confirm: true` ⇒ `400 confirmation_required`, sem efeito | `inject()` + banco real |
+| CA12 | Eliminação autorizada ⇒ `202 { operationId, status: "pending" }`; após o worker: campos pessoais nulos, `erasedAt` preenchido, um evento `contact.message-erased`, operação `succeeded`, operação de envio da mensagem apagada (I5e) | banco real + pg-boss |
 | CA13 | Concessão revogada entre o pedido (`202`) e a execução ⇒ operação `denied`, mensagem intacta, auditoria `denied` com motivo `grant_revoked`, job concluído sem retentativa | banco real + pg-boss |
 | CA14 | Sessão revogada no Better Auth ⇒ próxima requisição administrativa `401` | `inject()` + Better Auth |
 | CA15 | Reentrega de `contact.erase` já concluído ⇒ nenhum evento ou auditoria extra | banco real + pg-boss |
-| CA16 | `POST` administrativo com `Origin` não permitido ⇒ `403`, sem efeito | `inject()` |
-| CA17 | `/health/live` responde `200` sem tocar no banco; `/health/ready` `200` com banco e migrations em dia, `503` com banco indisponível ou migration pendente; corpo sem detalhes internos | `inject()` + banco real |
-| CA18 | Worker expõe vida/prontidão equivalentes (pg-boss iniciado e banco acessível) | teste de processo |
-| CA19 | Logs capturados de todos os testes de contato não contêm nome, e-mail nem mensagem fictícios usados; cookies e `authorization` redigidos | captura de log |
-| CA20 | Log da requisição e span exportado (exporter em memória) compartilham `trace_id`; o span do worker pertence ao mesmo trace do `POST`; recursos com `service.version` igual ao manifesto | exporter em memória |
-| CA21 | `pnpm db:migrate` em banco vazio cria todos os schemas; segunda execução não altera nada; `drizzle-kit check`/geração não produz diff | CI |
+| CA16 | `POST` administrativo com `Origin` não permitido ⇒ `403 origin_not_allowed`, sem efeito | `inject()` |
+| CA17 | `/health/live` responde `200` sem tocar no banco; `/health/ready` `200` com banco, migrations e filas em dia; `503` com banco indisponível, migration pendente ou fila ausente; corpo só `{ status, version }` | `inject()` + banco real |
+| CA18 | Worker expõe vida/prontidão equivalentes (pg-boss iniciado, banco acessível, filas presentes) | teste de processo |
+| CA19 | Logs capturados de todos os testes de contato e administração (sucesso e erro) não contêm nome, e-mail, mensagem nem o IP fictício injetado (`inject({ remoteAddress })`); não há `remoteAddress`/`remotePort`; cookies e `authorization` redigidos | captura de log |
+| CA20 | Log da requisição e span exportado (exporter em memória) compartilham `trace_id`; o span do worker pertence ao mesmo trace do `POST`; recursos com `service.version` igual ao manifesto; nenhum atributo de span ou de métrica contém o IP fictício, `client.address`, `network.peer.address`, nome, e-mail ou mensagem | exporters em memória |
+| CA21 | `pnpm db:migrate` em banco vazio cria schemas, filas (incluindo filas mortas, com `deadLetter` configurado) e agendamento; segunda execução não altera nada; geração do Drizzle não produz diff | CI |
 | CA22 | Ensaio de backup: dump do banco de teste migrado e populado, restauração em banco novo, mesmas contagens e mesmo hash de migrations | script em CI |
 | CA23 | Lint falha se `packages/contact` ou `packages/access` importarem framework, ORM, fila, Better Auth ou telemetria | lint |
 | CA24 | Os casos de uso de RF1 e RF6 são os mesmos chamados pela rota e pelo worker; nenhuma rota ou handler acessa tabelas diretamente | lint de imports + revisão |
+| CA25 | Com `OTEL_EXPORTER_OTLP_ENDPOINT` apontando para porta fechada em loopback: `POST` de contato continua `202` dentro do mesmo limite de tempo do teste sem coletor, o job é processado e não há rejeição não tratada; sem a variável, nenhum exporter de rede é criado | `inject()` + banco real |
+| CA26 | Após requisições a dez `id` distintos, as métricas HTTP têm `http.route` igual ao modelo (`/v1/admin/contact-messages/{id}/erasure`) e o número de séries não cresce com os IDs; nenhum atributo contém ID, URL bruta ou IP | exporter de métricas em memória |
+| CA27 | Toda resposta sob `/v1/admin/` (`200`, `202`, `400`, `401`, `403`, `404`, `409`) tem `Cache-Control: no-store` | `inject()` |
+| CA28 | `GET /v1/admin/operations/{id}`: dono com concessão ativa ⇒ `200 { id, action, status, completedAt }`; outro ator da mesma organização ou outra organização ⇒ `404`; dono com concessão revogada ⇒ `403` | `inject()` + banco real |
+| CA29 | `operations.purge` apaga operações de envio com mais de 24 h e mantém as recentes; após a remoção, a mesma chave cria nova mensagem | banco real + pg-boss, relógio controlado |
 
 ## 5. Contratos
+
+### Mudanças no contrato documentado do Contato
+
+O [schema do Contato](../aicontext/modulos/contato.md) tem três campos sem regra de normalização. Esta spec propõe, e só vale após aprovação:
+
+1. Campo obrigatório `locale` (`en` | `pt-BR`) ([Q7](#q7-ação-assíncrona-e-escopo-por-idioma)).
+2. `trim` antes de medir os limites.
+3. Recusa de campos desconhecidos (`strict`).
+
+Na entrega, o guia do Contato é atualizado junto.
 
 ### HTTP
 
@@ -128,14 +173,14 @@ Prefixo `/v1`. Erros sempre como:
 
 | Método e rota | Autenticação | Entrada | Respostas |
 | --- | --- | --- | --- |
-| `POST /v1/contact-messages` | Pública | Cabeçalho `Idempotency-Key` (UUID). Corpo `{ name, email, message, locale }` | `202 { id, status: "received" }`; `400 validation_failed`; `409 idempotency_conflict`; `413`; `415`; `429 rate_limited` + `Retry-After`; `503 unavailable` |
+| `POST /v1/contact-messages` | Pública | Cabeçalho `Idempotency-Key` (UUID). Corpo `{ name, email, message, locale }` | `202 { id, status: "received" }`; `400 validation_failed`; `409 idempotency_conflict`; `413 payload_too_large`; `415 unsupported_media_type`; `429 rate_limited` + `Retry-After`; `503 unavailable` |
 | `GET /v1/admin/contact-messages?limit&cursor` | Sessão | `limit` 1–50 (padrão 20); `cursor` opaco | `200 { items: [{ id, locale, name, email, message, receivedAt }], nextCursor }`; `401`; `403` |
 | `POST /v1/admin/contact-messages/{id}/erasure` | Sessão + `Origin` | `Idempotency-Key`; corpo `{ confirm: true }` | `202 { operationId, status: "pending" }`; `400 confirmation_required`; `401`; `403`; `404`; `409` |
-| `GET /v1/admin/operations/{id}` | Sessão | — | `200 { id, action, status, completedAt }`; `404` para operação de outro ator/organização |
+| `GET /v1/admin/operations/{id}` | Sessão | — | `200 { id, action, status, completedAt }`; `401`; `403`; `404` para operação de outro ator/organização |
 | `GET\|POST /auth/*` | Better Auth | Conforme Better Auth | Conforme Better Auth |
 | `GET /health/live`, `GET /health/ready` | Nenhuma; expor só na rede interna/proxy | — | `200 { status: "ok", version }`; `503 { status: "unavailable", version }` |
 
-O campo `locale` é uma extensão do schema documentado do Contato (três campos) e precisa de aprovação. Recurso de outra organização responde `404` (não revela existência); mesma organização sem permissão responde `403`.
+Respostas de replay incluem `Idempotent-Replayed: true`. Toda resposta sob `/v1/admin/` usa `Cache-Control: no-store`. Recurso de outra organização responde `404` (não revela existência); mesma organização sem permissão responde `403`.
 
 ### Eventos de domínio
 
@@ -150,7 +195,7 @@ type DomainEvent<TType extends string, TPayload> = {
   occurredAt: string    // ISO 8601 UTC
   actor: { type: "anonymous" | "user" | "system"; id: string | null }
   subject: { type: "contact-message"; id: string }
-  operationId: string | null
+  operationId: string | null // UUID
   traceparent: string | null
   payload: TPayload
 }
@@ -164,12 +209,19 @@ type DomainEvent<TType extends string, TPayload> = {
 
 Recusas viram auditoria, não evento de domínio. Alterar um payload exige nova `version` e compatibilidade com consumidores.
 
-### Jobs (pg-boss)
+### Filas (pg-boss)
 
-| Fila | Dados | Chave e política | Retentativa |
+`operationId` e `eventId` são UUID (v7), porque o `id` de job do pg-boss é UUID ([`send` → `id`](https://github.com/timgit/pg-boss/blob/master/docs/api/jobs.md)).
+
+| Fila | Dados | `id` do job | Configuração |
 | --- | --- | --- | --- |
-| `contact.notify` | `{ eventId, organizationId, messageId, traceparent }` | `id` do job = `eventId` | 5 tentativas, backoff exponencial; depois fila morta `contact.notify.dead` |
-| `contact.erase` | `{ operationId, organizationId, messageId, requestedBy, traceparent }` | `id` do job = `operationId` | 3 tentativas para erro técnico; decisão `denied` conclui sem retentar |
+| `contact.notify.dead` | Cópia do job falho | gerado | `standard`, sem retentativa |
+| `contact.notify` | `{ eventId, organizationId, messageId, traceparent }` | `eventId` | `standard`, 5 tentativas, backoff exponencial, `deadLetter: contact.notify.dead` |
+| `contact.erase.dead` | Cópia do job falho | gerado | `standard`, sem retentativa |
+| `contact.erase` | `{ operationId, organizationId, messageId, requestedBy, traceparent }` | `operationId` | `standard`, 3 tentativas para erro técnico, `deadLetter: contact.erase.dead`; decisão `denied` conclui sem retentar |
+| `operations.purge` | `{}` | gerado | agendamento cron horário |
+
+**Quem cria:** o comando `pnpm db:migrate`, nunca a API ou o worker. Pela [documentação oficial](https://github.com/timgit/pg-boss/blob/master/docs/api/queues.md), filas são criadas com `createQueue`, a fila morta precisa existir antes de ser referenciada em `deadLetter`, e `send()` rejeita com `Queue <name> does not exist` quando a fila não foi criada. Por isso o comando cria primeiro as filas mortas, depois as filas principais, e reconcilia opções existentes com `updateQueue` (policy não muda depois de criada). O agendamento usa `schedule`, que não se duplica ao ser gravado de novo ([agendamento](https://github.com/timgit/pg-boss/blob/master/docs/api/scheduling.md)). API e worker iniciam com `migrate: false`, que recusa schema ausente ou antigo ([construtor](https://github.com/timgit/pg-boss/blob/master/docs/api/constructor.md)); a prontidão também confirma com `getQueue` que cada fila acima existe.
 
 Jobs enviados com `db` da transação Drizzle ([adapter](https://github.com/timgit/pg-boss/blob/master/docs/api/adapters.md)). O efeito persistido do worker é protegido por restrição única ou condição no banco, não pelo estado do job.
 
@@ -178,7 +230,7 @@ Jobs enviados com `db` da transação Drizzle ([adapter](https://github.com/timg
 ```ts
 interface ContactMessageRepository {
   insert(message: NewContactMessage): Promise<void>
-  findForErasure(organizationId: string, id: string): Promise<ContactMessageRef | null>
+  findCurrent(organizationId: string, id: string): Promise<{ id: string; locale: Locale; state: "active" | "erased" } | null>
   listVisible(organizationId: string, locales: Locale[] | "all", page: Page): Promise<PageResult<ContactMessageView>>
   erase(organizationId: string, id: string, at: Date): Promise<"erased" | "already-erased">
 }
@@ -196,15 +248,22 @@ interface AccessPolicy {
   authorize(request: {
     organizationId: string
     actor: Actor
-    action: "contact-message.submit" | "contact-message.read" | "contact-message.erase"
-    resource: { type: "contact-message"; organizationId: string; id?: string; locale?: Locale; state?: "active" | "erased" }
+    action: "contact-message.submit" | "contact-message.read" | "contact-message.erase" | "operation.read"
+    resource:
+      | { type: "contact-message"; organizationId: string; id?: string; locale?: Locale; state?: "active" | "erased" }
+      | { type: "operation"; organizationId: string; id: string; actorKey: string }
   }): Promise<{ allowed: true; grantId: string | null } | { allowed: false; reason: DenyReason }>
 }
 
 interface OperationStore {
   // key = { organizationId, actorKey, action, idempotencyKey }; requestHash conforme I5 (inclui recurso)
-  begin(key: OperationKey, target: { resourceType: string; resourceId: string | null }, requestHash: string): Promise<{ kind: "new"; id: string } | { kind: "replay"; result: unknown } | { kind: "conflict" }>
-  complete(id: string, status: "succeeded" | "denied" | "failed", result: unknown): Promise<void>
+  begin(key: OperationKey, target: { resourceType: string; resourceId: string | null }, requestHash: string): Promise<
+    | { kind: "new"; id: string }
+    | { kind: "replay"; id: string; response: StoredResponse }
+    | { kind: "conflict" }
+  >
+  complete(organizationId: string, id: string, status: "succeeded" | "denied" | "failed", result: unknown): Promise<void>
+  purgeSubmissions(olderThan: Date): Promise<number>
 }
 
 interface EventOutbox { append(event: DomainEvent<string, unknown>): Promise<void> }
@@ -219,15 +278,16 @@ interface SessionResolver { resolve(headers: Headers): Promise<Actor> } // Bette
 interface Clock { now(): Date }
 ```
 
-`DenyReason`: `unauthenticated` | `no_grant` | `grant_revoked` | `grant_expired` | `locale_not_granted` | `organization_mismatch` | `invalid_state`.
+`DenyReason`: `unauthenticated` | `no_grant` | `grant_revoked` | `grant_expired` | `locale_not_granted` | `organization_mismatch` | `not_owner` | `invalid_state`.
 
 ### Matriz de política inicial (proposta)
 
-| Ação | Quem | Organização | Idioma | Estado |
+| Ação | Quem | Organização | Idioma | Estado/recurso |
 | --- | --- | --- | --- | --- |
 | `contact-message.submit` | Qualquer ator, inclusive anônimo | Organização configurada e ativa | `en` ou `pt-BR` | — |
 | `contact-message.read` | Concessão ativa `owner` ou `admin` | Igual à do recurso | `owner`: todos; `admin`: concedidos | `active` |
 | `contact-message.erase` | Concessão ativa `owner` ou `admin` | Igual à do recurso | `owner`: todos; `admin`: concedidos | `active` (eliminada ⇒ sucesso idempotente sem efeito) |
+| `operation.read` | Concessão ativa `owner` ou `admin` | Igual à da operação | — | Somente operações do próprio ator; alheias ⇒ `404` |
 
 ## 6. Plano técnico
 
@@ -238,9 +298,9 @@ interface Clock { now(): Date }
 | `packages/shared-kernel` | IDs, `Actor`, `Locale`, `DomainEvent`, erros, portas transversais (`UnitOfWork`, `Clock`, `EventOutbox`, `JobScheduler`, `AuditLog`, `OperationStore`) | Zod |
 | `packages/access` | `AccessPolicy` pura sobre `AccessGrant`, portas de concessão | shared-kernel |
 | `packages/contact` | Schema Zod compartilhado (exportado também para a web), agregado, casos de uso `submitContactMessage`, `listContactMessages`, `requestContactMessageErasure`, `eraseContactMessage`, `notifyContactMessage` | shared-kernel, access |
-| `packages/db` | Schema Drizzle (`app`, `auth`), migrations SQL, adapters das portas, `UnitOfWork`, comando de migração (Drizzle + pg-boss), bootstrap da concessão | drizzle-orm, pg, pg-boss |
-| `packages/telemetry` | Bootstrap OpenTelemetry Node (OTLP opcional), opções Pino com redação e mixin de trace/versão, propagação `traceparent` em jobs | OpenTelemetry, Pino |
-| `apps/api` | Fastify, plugins (CORS, limite, Origin, sessão), rotas finas que chamam casos de uso, Better Auth, saúde | todos os pacotes |
+| `packages/db` | Schema Drizzle (`app`, `auth`), migrations SQL, adapters das portas, `UnitOfWork`, comando de migração (Drizzle + pg-boss + filas + agendamento), bootstrap da concessão | drizzle-orm, pg, pg-boss |
+| `packages/telemetry` | Bootstrap OpenTelemetry Node (OTLP opcional), processador que remove atributos de endereço e PII, opções Pino com serializadores sem IP, redação e mixin de trace/versão, propagação `traceparent` em jobs | OpenTelemetry, Pino |
+| `apps/api` | Fastify, plugins (CORS, limite, Origin, sessão, `no-store`), rotas finas que chamam casos de uso, Better Auth, saúde | todos os pacotes |
 | `apps/worker` | pg-boss com `migrate: false`, handlers finos, servidor HTTP interno mínimo de saúde | todos os pacotes |
 
 Nomes e escopo npm (`@portfolio/*`) seguem a convenção que a P1 fixar para o workspace ([Q9](#q9-layout-e-nomes-dos-pacotes)).
@@ -248,27 +308,28 @@ Nomes e escopo npm (`@portfolio/*`) seguem a convenção que a P1 fixar para o w
 ### Escolhas técnicas propostas
 
 - Driver `pg` (node-postgres) com Drizzle `node-postgres`; um pool por processo. pg-boss usa o mesmo driver e aceita a transação via `fromDrizzle`.
-- Schemas PostgreSQL: `app` (domínio e operações), `auth` (Better Auth, via adapter Drizzle) e `pgboss` (fila). Tabelas: `organization`, `access_grant`, `contact_message`, `contact_notification` (único por mensagem), `operation`, `domain_event`, `audit_entry`.
-- Outbox: `domain_event` é o registro durável; o job pg-boss é gravado na mesma transação. Sem processo de relay nesta fatia ([Q13](#q13-outbox-e-transporte-de-eventos)).
-- Políticas: concessões próprias em `access_grant`; Better Auth apenas para usuário e sessão ([Q2](#q2-organização-única-inicial)).
+- Schemas PostgreSQL: `app` (domínio e operações), `auth` (Better Auth, via adapter Drizzle) e `pgboss` (fila). Tabelas: `organization`, `access_grant`, `contact_message`, `contact_notification` (única por mensagem), `operation`, `domain_event`, `audit_entry`, com PK composta (ver [identidade](#identidade-de-registros)).
+- Políticas: concessões próprias em `access_grant`; Better Auth para usuário e sessão ([Q2](#q2-organização-única-inicial)).
 - Revalidação: o caso de uso lê a concessão com `FOR SHARE` na transação do efeito (I7). O worker de eliminação usa transação própria e conclui o job com `db` da mesma transação.
-- Worker notificador: confere `contact_notification`; se ausente, chama `ContactNotifier` fora da transação e então grava `recordOnce` + conclusão do job na mesma transação. Chamada externa pode repetir; registro persistido não.
-- Telemetria: `@opentelemetry/sdk-node` com instrumentação HTTP, Fastify, `pg` e Pino; `traceparent` no payload do job; métricas de latência HTTP e de jobs (duração, retentativas, falhas definitivas, profundidade de fila via `getQueueStats`).
-- Configuração por variáveis validadas com Zod na inicialização: `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `WEB_ORIGINS`, `PORTFOLIO_ORGANIZATION_ID`, `OTEL_EXPORTER_OTLP_ENDPOINT` (opcional), `SERVICE_VERSION` (padrão: manifesto), `DEPLOYMENT_ENVIRONMENT`. Nada disso versionado.
+- Worker notificador: lê a mensagem atual (I4); eliminada ⇒ conclui sem notificar. Senão confere `contact_notification`; se ausente, chama `ContactNotifier` fora da transação com o idioma lido e então grava `recordOnce` + conclusão do job na mesma transação. Chamada externa pode repetir; registro persistido não.
+- Telemetria: `@opentelemetry/sdk-node` com instrumentação HTTP, Fastify, `pg` e Pino; `traceparent` no payload do job; métricas de latência HTTP e de jobs (duração, retentativas, falhas definitivas, profundidade de fila via `getQueueStats`). Exportação em lote assíncrona com tempo limite curto; erros de exportação só geram diagnóstico interno.
+- Configuração por variáveis validadas com Zod na inicialização: `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `OPERATION_HASH_SECRET`, `WEB_ORIGINS`, `PORTFOLIO_ORGANIZATION_ID`, `OTEL_EXPORTER_OTLP_ENDPOINT` (opcional), `SERVICE_VERSION` (padrão: manifesto), `DEPLOYMENT_ENVIRONMENT`. Nada disso versionado.
 
 ### Dependências a adicionar (após aprovação)
 
-`fastify`, `@fastify/cors`, `@fastify/rate-limit` (se [Q6](#q6-limite-de-envio-sem-redis) aprovar memória), `better-auth`, `drizzle-orm`, `drizzle-kit`, `pg`, `pg-boss`, `pino`, `@opentelemetry/sdk-node` e instrumentações, `zod` (já presente). Versões resolvidas pelo lockfile; justificativas registradas nos guias de cada tema na entrega.
+`fastify`, `@fastify/cors`, `@fastify/rate-limit` (se [Q6](#q6-limite-de-envio-sem-redis) aprovar memória), `better-auth`, `drizzle-orm`, `drizzle-kit`, `pg`, `pg-boss`, `pino`, `@opentelemetry/sdk-node` e instrumentações, `@changesets/cli` (se ausente após a P1), `zod` (já presente). Versões resolvidas pelo lockfile; justificativas registradas nos guias de cada tema na entrega.
 
 ## 7. Testes e TDD
 
 ### Ambiente
 
 - Vitest em ambiente Node para `packages/*`, `apps/api` e `apps/worker`; projetos separados de unidade (`*.test.ts`) e integração (`*.int.test.ts`).
-- Integração com PostgreSQL real: o setup global cria um banco exclusivo `portfolio_test_<execução>`, aplica migrations uma vez e usa-o como template; cada arquivo recebe `CREATE DATABASE … TEMPLATE …` próprio e o remove ao final. Nunca usar o banco de desenvolvimento.
-- API por `app.inject()`; worker com instância pg-boss real no banco do teste, `supervise` desligado e processamento acionado de forma determinística (`fetch` + handler, ou `work` com espera pelo estado).
+- Integração com PostgreSQL real:
+  - O setup global conecta pela URL administrativa `TEST_DATABASE_URL` e só cria, clona ou remove bancos cujo nome case com `^portfolio_test_[a-z0-9_]+$`; qualquer outro nome aborta a suíte antes de executar SQL. Nunca usar o banco de desenvolvimento.
+  - Cria `portfolio_test_<execução>_template`, executa `pnpm db:migrate` nele, fecha o pool e a instância pg-boss usados, encerra conexões remanescentes ao template (`pg_terminate_backend`) e o marca `ALLOW_CONNECTIONS false`. Só então cada arquivo de teste recebe `CREATE DATABASE portfolio_test_<execução>_<n> TEMPLATE …` próprio, removido ao final; o template é removido no teardown.
+- API por `app.inject()`; worker com instância pg-boss real no banco do teste, `supervise` desligado e processamento acionado de forma determinística (`fetch` + handler, ou `work` com espera pelo estado); relógio de teste do pg-boss para agendamento (CA29).
 - Better Auth real no banco de teste; criação de usuário e sessão por fixture conforme o provedor aprovado em [Q1](#q1-provedores-de-login-do-better-auth).
-- Adapters substituíveis: `ContactNotifier` em memória com modo de falha; `JobScheduler` com falha injetável (CA6); exporter de spans em memória e destino Pino capturável (CA19–CA20).
+- Adapters substituíveis: `ContactNotifier` em memória com modo de falha; `JobScheduler` com falha injetável (CA6); exporters de spans e métricas em memória e destino Pino capturável (CA19, CA20, CA26).
 
 ### Primeiro teste a falhar
 
@@ -276,43 +337,46 @@ Nomes e escopo npm (`@portfolio/*`) seguem a convenção que a P1 fixar para o w
 
 > "accepts a valid contact message and stores the message, its event and its notify job in one transaction"
 
-`inject({ method: "POST", url: "/v1/contact-messages", headers: { "idempotency-key": <uuid> }, payload: <dados fictícios> })` espera `202` e depois consulta o banco real esperando uma mensagem, um `domain_event` e um job `contact.notify` com `id` igual ao `eventId`. **Falha esperada:** `404` (rota inexistente), com o banco migrado e a aplicação montável. Para chegar a esse ponto, o esqueleto (fábrica do app, setup do banco de teste, migration inicial) é criado só o necessário para que a falha seja pela razão certa.
+`inject({ method: "POST", url: "/v1/contact-messages", headers: { "idempotency-key": <uuid> }, payload: <dados fictícios> })` espera `202 { id, status: "received" }` e depois consulta o banco real esperando a mensagem com esse `id`, um `domain_event` e um job `contact.notify` com `id` igual ao `eventId`. **Falha esperada:** `404` (rota inexistente), com o banco migrado e a aplicação montável. Para chegar a esse ponto, o esqueleto (fábrica do app, setup do banco de teste, migration inicial) é criado só o necessário para que a falha seja pela razão certa.
 
 ### Ordem TDD
 
 1. CA1 (acima) → caso de uso + adapters + rota mínimos.
 2. CA2/CA3 com teste de unidade do schema e de integração da rota.
 3. CA6 (atomicidade) → CA4/CA5 (idempotência e concorrência) → CA7.
-4. CA17 (saúde da API) e CA21 (migrate idempotente).
-5. CA8 e CA15 (reentrega no worker) → CA18.
-6. Unidade de `AccessPolicy` (todas as linhas de `DenyReason`) → CA9, CA10, CA14, CA16.
-7. CA11, CA12 → CA4b (mesma chave em outro recurso) → CA13 (revogação na execução).
-8. CA19, CA20 (privacidade e correlação) → CA22 (backup) → CA23/CA24 (limites).
+4. CA17, CA21 (saúde, migrate, filas) → CA27.
+5. CA8, CA8b, CA15 (worker e reentrega) → CA18 → CA29.
+6. Unidade de `AccessPolicy` (todas as linhas de `DenyReason`) → CA9, CA10, CA14, CA16, CA28.
+7. CA11, CA12 → CA4b, CA4c → CA13 (revogação na execução).
+8. CA19, CA20, CA25, CA26 (privacidade, correlação, coletor, cardinalidade) → CA22 (backup) → CA23/CA24 (limites).
 
 ## 8. Migração, backup e reversão
 
 - **Geração:** `drizzle-kit generate` produz SQL versionado em `packages/db/migrations`, revisado no PR. Sem `push`. Esquema do Better Auth gerado pela CLI dele para Drizzle e incluído no mesmo conjunto.
-- **Aplicação:** `pnpm db:migrate` (explícito, com advisory lock): migrations Drizzle e, em seguida, instalação/migração do schema `pgboss` por uma instância com `migrate: true` que é parada logo depois. API e worker iniciam com `migrate: false` e falham na prontidão se o banco estiver atrás do esperado.
+- **Aplicação:** `pnpm db:migrate` (explícito, com advisory lock): migrations Drizzle; instalação/migração do schema `pgboss` por uma instância com `migrate: true` parada logo depois; criação/reconciliação de filas e agendamento. API e worker iniciam com `migrate: false` e falham na prontidão se o banco estiver atrás do esperado ou faltar fila.
 - **Compatibilidade futura:** expandir → migrar dados → contrair, em releases distintos; nunca remover coluna que a versão anterior ainda lê.
 - **Backup antes de migrar:** `pg_dump -Fc` do banco alvo, com o binário da mesma major do servidor (container da imagem fixada). Nesta fatia o ensaio roda sobre o banco de teste (CA22); o agendamento em produção fica na P3.
 - **Restauração:** `pg_restore` em banco novo e vazio, aplicar checagens de contagem e de hash das migrations, só então apontar a aplicação.
-- **Reversão:** esta é a primeira migration. Em ambiente sem dados, remover os schemas `app`, `auth` e `pgboss` e voltar ao commit anterior. Com dados, restaurar o backup anterior e reativar a imagem/commit anterior. Não há migrations "down"; a reversão de dados é sempre por restauração ensaiada.
+- **Reversão:** esta é a primeira migration. Em ambiente sem dados, remover os schemas `app`, `auth` e `pgboss` e voltar ao commit anterior. Com dados, restaurar o backup anterior e reativar o commit anterior. Não há migrations "down"; a reversão de dados é sempre por restauração ensaiada.
 
 ## 9. Ambiente local e CI
 
 ### Local
 
+Os scripts recebem o contexto Docker por `PORTFOLIO_DOCKER_CONTEXT` e sempre o passam como `docker --context "$PORTFOLIO_DOCKER_CONTEXT"`. Não dependem de `DOCKER_CONTEXT`, porque `DOCKER_HOST` tem precedência sobre ele; a flag explícita tem precedência sobre ambos. Sem a variável, o script falha com instrução, em vez de usar o daemon padrão.
+
 ```sh
-docker --context rootless run -d --name portfolio-p2-pg \
+export PORTFOLIO_DOCKER_CONTEXT=rootless   # nesta máquina; o contexto padrão não tem acesso
+docker --context "$PORTFOLIO_DOCKER_CONTEXT" run -d --name portfolio-p2-pg \
   -e POSTGRES_PASSWORD=<local-secret> -p 127.0.0.1::5432 postgres:<versão-de-Q3>
-docker --context rootless port portfolio-p2-pg 5432   # porta efêmera atribuída
+docker --context "$PORTFOLIO_DOCKER_CONTEXT" port portfolio-p2-pg 5432   # porta efêmera atribuída
 ```
 
-`DATABASE_URL`/`TEST_DATABASE_URL` em `.env.local` (já ignorado). O contexto Docker não é fixado no código: scripts leem `DOCKER_CONTEXT`. A porta 5432 do host não é usada. `pnpm dev:api` e `pnpm dev:worker` com recarga; `pnpm db:migrate` sempre manual.
+`DATABASE_URL`/`TEST_DATABASE_URL` em `.env.local` (já ignorado). A porta 5432 do host não é usada; o banco publica só em loopback. `pnpm dev:api` e `pnpm dev:worker` com recarga; `pnpm db:migrate` sempre manual.
 
 ### CI
 
-Serviço `postgres:<versão-de-Q3>` com `pg_isready` como health. Etapas: instalação congelada, lint, formato, tipos, testes de unidade, `pnpm db:migrate` (duas vezes, CA21), checagem de diff do Drizzle, testes de integração, ensaio de backup/restauração (CA22). Sem segredos reais; o `BETTER_AUTH_SECRET` do job é gerado na execução. Onde o job fica está em [Q10](#q10-onde-fica-o-job-de-ci).
+Serviço `postgres:<versão-de-Q3>` com `pg_isready` como health. Etapas: instalação congelada, lint, formato, tipos, testes de unidade, `pnpm db:migrate` (duas vezes, CA21), checagem de diff do Drizzle, testes de integração, ensaio de backup/restauração (CA22), verificação de Changeset. Sem segredos reais; `BETTER_AUTH_SECRET` e `OPERATION_HASH_SECRET` do job são gerados na execução. Onde o job fica está em [Q10](#q10-onde-fica-o-job-de-ci).
 
 ## 10. Fronteira com a P1 e integração
 
@@ -324,12 +388,12 @@ Serviço `postgres:<versão-de-Q3>` com `pg_isready` como health. Etapas: instal
 | --- | --- |
 | `pnpm-lock.yaml` | Novas dependências. Nunca mesclar à mão: após rebase, regenerar com `pnpm install` |
 | `pnpm-workspace.yaml` | Só se alguma dependência exigir entrada em `allowBuilds`; `apps/*` e `packages/*` já estão reservados |
-| `package.json` (raiz) | Scripts `db:migrate`, `dev:api`, `dev:worker`, `test:integration` |
+| `package.json` (raiz) | Scripts `db:migrate`, `dev:api`, `dev:worker`, `test:integration`; Changesets se ausente |
 | Configuração raiz de Vitest, ESLint e TypeScript | Incluir os novos projetos e a regra de imports de CA23, sobre a base definida pela P1 |
 | Workflow de CI de produto | Job de integração com serviço PostgreSQL |
 | `aicontext/INDEX.md` | Linha da Spec 003 (agora) e guias atualizados na entrega |
 | `aicontext/{arquitetura,seguranca,testes,observabilidade,infraestrutura,releases}.md`, `aicontext/modulos/contato.md` | Estado implementado, comandos e decisões aprovadas |
-| `CHANGELOG.md`, `.changeset/` | Nota da versão |
+| `.changeset/`, `CHANGELOG.md` | Changeset da entrega; changelog gerado pela ferramenta |
 
 **Ordem de integração proposta:**
 
@@ -341,26 +405,26 @@ Serviço `postgres:<versão-de-Q3>` com `pg_isready` como health. Etapas: instal
 
 ## 11. SemVer e notas
 
-- Funcionalidade compatível ⇒ `minor`. Se a P1 integrar como `0.3.0`, a P2 gera `0.4.0`; o número final é o seguinte ao da `main` no momento do merge ([Q11](#q11-versionamento-e-changesets)).
+- Funcionalidade compatível ⇒ Changeset `minor` sobre a versão de produto da raiz ([releases](../aicontext/releases.md#contrato-aprovado)). Se a P1 integrar como `0.3.0`, a P2 gera `0.4.0`; o número final é o seguinte ao da `main` no momento do merge.
 - Nota prevista (inglês): "Added the API and background worker with the contact message flow, contextual access policies, idempotent operations, health checks and correlated telemetry. Requires `pnpm db:migrate` before starting the new services."
-- Migração do consumidor: nenhuma para a web; operação passa a exigir PostgreSQL e o comando de migração.
+- Migração do consumidor: nenhuma para a web; operação passa a exigir PostgreSQL, o comando de migração e os segredos `BETTER_AUTH_SECRET` e `OPERATION_HASH_SECRET`.
 
 ## 12. Tarefas
 
-1. [ ] Aprovar spec, contratos e respostas às dúvidas Q1–Q13.
+1. [ ] Aprovar spec, contratos, mudanças no contrato do Contato e respostas às dúvidas abertas.
 2. [ ] Esqueleto mínimo + primeiro teste falhando (seção 7).
 3. [ ] Contato público: RF1–RF3, CA1–CA7.
-4. [ ] Saúde e migração: RF10–RF11, CA17, CA21.
-5. [ ] Worker e reentrega: RF4, CA8, CA15, CA18.
-6. [ ] Acesso e Better Auth: RF5, RF9, CA9, CA10, CA14, CA16.
-7. [ ] Eliminação e revogação: RF6–RF8, CA4b, CA11–CA13.
-8. [ ] Telemetria e privacidade: CA19, CA20.
+4. [ ] Saúde, migração e filas: RF10–RF11, CA17, CA21, CA27.
+5. [ ] Worker, reentrega e retenção: RF4, RF12, CA8, CA8b, CA15, CA18, CA29.
+6. [ ] Acesso e Better Auth: RF5, RF8, RF9, CA9, CA10, CA14, CA16, CA28.
+7. [ ] Eliminação e revogação: RF6–RF7, CA4b, CA4c, CA11–CA13.
+8. [ ] Telemetria e privacidade: CA19, CA20, CA25, CA26.
 9. [ ] Backup/restauração e limites de import: CA22–CA24.
-10. [ ] Rebase sobre a P1, lockfile, CI, guias, índice, Changeset e notas.
+10. [ ] Rebase sobre a P1, lockfile, CI, guias, índice e Changeset.
 
 ## 13. Dúvidas para aprovação
 
-Nenhuma está decidida. Recomendações são propostas.
+Nenhuma está decidida. Recomendações são propostas. Q4, Q11 e Q13 foram resolvidas pelas fontes e estão em [requisitos de entrega](#requisitos-de-entrega-já-definidos-pelas-fontes).
 
 ### Q1. Provedores de login do Better Auth
 
@@ -368,15 +432,11 @@ Opções: (a) GitHub OAuth; (b) e-mail e senha; (c) link mágico/OTP por e-mail;
 
 ### Q2. Organização única inicial
 
-Opções: (a) tabela própria `organization` com um registro criado pelo bootstrap e `PORTFOLIO_ORGANIZATION_ID` para rotas públicas; (b) plugin `organization` do Better Auth como fonte de organizações e membros. **Impacto:** (b) acopla organização à biblioteca de identidade e mistura pertencimento com permissão, o que [segurança](../aicontext/seguranca.md) proíbe como concessão; (a) exige migrar se o plugin for adotado depois. **Recomendação:** (a), com `organization_id` em todas as tabelas de domínio desde já e concessões próprias.
+Opções: (a) tabela própria `organization` com um registro criado pelo bootstrap e `PORTFOLIO_ORGANIZATION_ID` para rotas públicas; (b) plugin `organization` do Better Auth como fonte de organizações e membros, com concessões próprias por cima. **Impacto:** [segurança](../aicontext/seguranca.md#política-inicial) não proíbe o plugin; proíbe conceder permissão pela simples inclusão na organização. Com (b), papéis e membros do plugin não podem autorizar nada sozinhos, e as políticas continuam em `access_grant`; o ganho é reaproveitar convites e membros quando houver colaboradores. Com (a), não há dependência do plugin agora, mas adotá-lo depois exige migrar organizações. **Recomendação:** (a) nesta fatia, com `organization_id` em todas as tabelas de domínio e concessões próprias; reavaliar (b) na spec de colaboração.
 
 ### Q3. Versão suportada do PostgreSQL
 
 Opções: 17 ou 18 (a imagem `postgres:18-alpine` já está disponível no Docker rootless local). **Impacto:** define imagem local, serviço de CI, binários de backup e futura VPS; pg-boss usa `transaction_timeout` a partir da 17. **Recomendação:** PostgreSQL 18, imagem fixada por digest em CI e produção; mínimo suportado declarado = 18.
-
-### Q4. Onde a API roda em produção
-
-Opções: (a) nenhuma produção na P2: só local e CI, deploy na P3 com a VPS; (b) API e worker na VPS já na P2, em subdomínio (ex.: `api.` do domínio), com a web ainda na Vercel; (c) API serverless junto à Vercel. **Impacto:** (b) antecipa Nginx, TLS, segredos, backup e telemetria de produção e exige CORS e cookies entre subdomínios; (c) contraria worker contínuo e pg-boss. D-001/D-004 não definem política de deploy futura. **Recomendação:** (a). Manter `/auth/*` e `/v1/*` independentes de host e decidir domínio, cookies e CORS na P3.
 
 ### Q5. Provedor de notificação do contato
 
@@ -384,15 +444,15 @@ Opções: (a) nenhum provedor na P2: adapter que só registra a notificação, s
 
 ### Q6. Limite de envio sem Redis
 
-Opções: (a) `@fastify/rate-limit` em memória por processo (ex.: 5 envios/10 min por cliente); (b) contador em PostgreSQL com chave HMAC do IP; (c) apenas honeypot/captcha. **Impacto:** (a) não vale entre réplicas e zera ao reiniciar; (b) adiciona escrita por requisição e retenção de hash; (c) depende de terceiro ou da UI. **Recomendação:** (a) enquanto houver uma única instância, sem guardar IP; registrar o limite em [Contato](../aicontext/modulos/contato.md). Valores exatos a aprovar.
+Opções: (a) `@fastify/rate-limit` em memória por processo (ex.: 5 envios/10 min por cliente); (b) contador em PostgreSQL com chave HMAC do IP; (c) apenas honeypot/captcha. **Impacto:** (a) não vale entre réplicas e zera ao reiniciar; (b) adiciona escrita por requisição e retenção de hash; (c) depende de terceiro ou da UI. Em todos os casos, identificar o cliente atrás do Nginx depende do `trustProxy` da P3. **Recomendação:** (a) enquanto houver uma única instância, sem guardar nem registrar IP; valores exatos a aprovar e registrar em [Contato](../aicontext/modulos/contato.md).
 
 ### Q7. Ação assíncrona e escopo por idioma
 
-A prova de revogação precisa de uma ação pedida por um ator e executada depois. Opções: (a) eliminação da mensagem (destrutiva, com confirmação; útil para privacidade); (b) arquivamento agendado; (c) adiar revogação para a spec editorial. Também: aplicar idioma concedido às mensagens de contato (`admin` só vê/elimina os idiomas concedidos) ou tratar contato como independente de idioma. **Impacto:** (c) deixa a P2 sem provar critério exigido; sem escopo por idioma, a dimensão de idioma da política não é testada. **Recomendação:** (a) para `owner` e `admin`, com escopo por idioma, e `locale` como campo obrigatório do envio (extensão do schema).
+A prova de revogação precisa de uma ação pedida por um ator e executada depois. Opções: (a) eliminação da mensagem (destrutiva, com confirmação; útil para privacidade); (b) arquivamento agendado; (c) adiar revogação para a spec editorial. Também: aplicar idioma concedido às mensagens de contato (`admin` só vê/elimina os idiomas concedidos) ou tratar contato como independente de idioma. **Impacto:** (c) deixa a P2 sem provar critério exigido; sem escopo por idioma, a dimensão de idioma da política não é testada. **Recomendação:** (a) para `owner` e `admin`, com escopo por idioma, e as [mudanças no contrato do Contato](#mudanças-no-contrato-documentado-do-contato).
 
-### Q8. Retenção de mensagens de contato
+### Q8. Retenção de dados pessoais e operações
 
-Opções: sem prazo; eliminação automática após N dias (ex.: 180) por job agendado; somente manual. **Impacto:** dados pessoais armazenados indefinidamente vs. mais um job. **Recomendação:** nesta fatia só eliminação manual (RF6); prazo automático em spec de privacidade, com o mesmo caso de uso.
+Opções para mensagens: sem prazo; eliminação automática após N dias (ex.: 180); somente manual. Para operações: janela de idempotência do envio público (proposta: 24 h, I5e) e retenção das operações administrativas e da auditoria. **Impacto:** dados pessoais e hashes de payload guardados por mais tempo que o necessário vs. replays aceitos por menos tempo. **Recomendação:** mensagens só com eliminação manual nesta fatia; operações de envio apagadas em 24 h e na eliminação; retenção da auditoria definida em spec de privacidade.
 
 ### Q9. Layout e nomes dos pacotes
 
@@ -402,18 +462,10 @@ Depende da convenção da P1. Opções: cinco pacotes por contexto (proposta) ou
 
 Opções: (a) job adicional no workflow de produto da P1; (b) workflow próprio para backend. **Impacto:** (a) gera conflito apenas no rebase e mantém uma única verificação obrigatória; (b) evita conflito mas divide os checks. **Recomendação:** (a), aplicado após a P1 integrar.
 
-### Q11. Versionamento e Changesets
-
-Opções: (a) uma versão de produto compartilhada por web, API e worker (grupo fixo); (b) versão independente por app. Também: quem configura Changesets (P1, P2 ou P3). **Impacto:** imagens, notas e `/admin/releases`. **Recomendação:** (a); se a P1 não configurar Changesets, a P2 atualiza `CHANGELOG.md` manualmente como na fundação e a automação fica na P3.
-
 ### Q12. Mensagens de erro localizadas
 
 Opções: (a) API devolve só `code` estável; web e MCP localizam; (b) API também devolve texto pelo `Accept-Language`. **Impacto:** (b) duplica catálogos no servidor. **Recomendação:** (a).
 
-### Q13. Outbox e transporte de eventos
-
-Opções: (a) `domain_event` + job pg-boss gravados na mesma transação (proposta); (b) somente job pg-boss; (c) `domain_event` + relay que publica jobs. **Impacto:** (b) perde o histórico quando a retenção do pg-boss apaga jobs; (c) adiciona processo e latência. **Recomendação:** (a).
-
 ## 14. Referências
 
-[Constituição](../constitution.md) · [Desenvolvimento](../aicontext/desenvolvimento.md) · [Arquitetura](../aicontext/arquitetura.md) · [Decisões](../aicontext/decisoes.md) · [Segurança](../aicontext/seguranca.md) · [Testes](../aicontext/testes.md) · [Observabilidade](../aicontext/observabilidade.md) · [Infraestrutura](../aicontext/infraestrutura.md) · [Releases](../aicontext/releases.md) · [Contato](../aicontext/modulos/contato.md) · [Administrativo](../aicontext/modulos/administrativo.md) · [Spec 001](001-foundation.md) · [Better Auth + Fastify](https://www.better-auth.com/docs/integrations/fastify) · [pg-boss: adapters de transação](https://github.com/timgit/pg-boss/blob/master/docs/api/adapters.md)
+[Constituição](../constitution.md) · [Desenvolvimento](../aicontext/desenvolvimento.md) · [Arquitetura](../aicontext/arquitetura.md) · [Decisões](../aicontext/decisoes.md) · [Segurança](../aicontext/seguranca.md) · [Testes](../aicontext/testes.md) · [Observabilidade](../aicontext/observabilidade.md) · [Infraestrutura](../aicontext/infraestrutura.md) · [Releases](../aicontext/releases.md) · [Contato](../aicontext/modulos/contato.md) · [Administrativo](../aicontext/modulos/administrativo.md) · [Spec 001](001-foundation.md) · [Better Auth + Fastify](https://www.better-auth.com/docs/integrations/fastify) · pg-boss: [filas](https://github.com/timgit/pg-boss/blob/master/docs/api/queues.md), [jobs](https://github.com/timgit/pg-boss/blob/master/docs/api/jobs.md), [construtor](https://github.com/timgit/pg-boss/blob/master/docs/api/constructor.md), [agendamento](https://github.com/timgit/pg-boss/blob/master/docs/api/scheduling.md), [adapters de transação](https://github.com/timgit/pg-boss/blob/master/docs/api/adapters.md)
