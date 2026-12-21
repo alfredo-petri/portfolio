@@ -134,4 +134,81 @@ describe("contact.erase worker", () => {
       expect(after.rows).toEqual(before.rows)
     })
   })
+
+  describe("terminal operations (GA3-R6)", () => {
+    const harness = setupTestWorker()
+
+    it("keeps a denied operation terminal after a new grant and a redelivered old job", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId, userId, grantId } = await harness.requestErasure(messageId)
+      await harness.revoke(grantId)
+      const handler = createEraseHandler(harness.context)
+      expect(await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)).toEqual({
+        outcome: { outcome: "denied", operationId, reason: "grant_revoked" },
+      })
+      const snapshot = async () =>
+        harness.database.pool.query(
+          `select
+             (select status from app.operation where id = $2) as status,
+             (select result from app.operation where id = $2) as result,
+             (select name from app.contact_message where id = $1) as name,
+             (select count(*)::int from app.audit_entry where operation_id = $2) as audits,
+             (select count(*)::int from app.domain_event where subject_id = $1) as events`,
+          [messageId, operationId]
+        )
+      const before = await snapshot()
+
+      await harness.grantOwner(userId)
+      await harness.database.pool.query(
+        "update pgboss.job set state = 'created', retry_count = 0, started_on = null, completed_on = null, keep_until = now() + interval '1 day' where id = $1",
+        [operationId]
+      )
+      const [job] = await harness.context.boss.fetch<EraseJobData>(QUEUES.contactErase, {
+        ignoreStartAfter: true,
+      })
+
+      const result = await handler(job as never)
+
+      expect(result).toEqual({ outcome: "denied", operationId, reason: "grant_revoked" })
+      const after = await snapshot()
+      expect(after.rows).toEqual(before.rows)
+      expect(after.rows[0]).toMatchObject({
+        status: "denied",
+        name: "Example Person",
+        audits: 1,
+        events: 1,
+      })
+    })
+
+    it("executes a pending operation's effect only once under concurrent attempts", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId } = await harness.requestErasure(messageId)
+      const execute = eraseContactMessage({
+        unitOfWork: createContactErasureUnitOfWork(
+          harness.context.db,
+          harness.context.boss,
+          harness.context.clock
+        ),
+        clock: harness.context.clock,
+      })
+      const command = {
+        organizationId: harness.organizationId,
+        operationId,
+        messageId,
+        requestedBy: "user:example-owner",
+      }
+
+      const first = await Promise.all([execute(command), execute(command)])
+
+      expect(first.map((result) => result.outcome).sort()).toEqual(["already-erased", "erased"])
+      const counts = await harness.database.pool.query(
+        `select
+           (select count(*)::int from app.domain_event where subject_id = $1 and type = 'contact.message-erased') as events,
+           (select count(*)::int from app.audit_entry where operation_id = $2) as audits,
+           (select name from app.contact_message where id = $1) as name`,
+        [messageId, operationId]
+      )
+      expect(counts.rows).toEqual([{ events: 1, audits: 1, name: null }])
+    })
+  })
 })
