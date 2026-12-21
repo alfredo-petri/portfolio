@@ -50,6 +50,11 @@ describe("loadApiConfig", () => {
     })
   })
 
+  it("canonicalizes the organization UUID to lowercase", () => {
+    const config = loadApiConfig({ ...valid, PORTFOLIO_ORGANIZATION_ID: ORG.toUpperCase() })
+    expect(config.organizationId).toBe(ORG)
+  })
+
   it("uses safe defaults for optional values", () => {
     const withoutGithub: NodeJS.ProcessEnv = { ...valid }
     delete withoutGithub.GITHUB_CLIENT_ID

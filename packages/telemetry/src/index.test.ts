@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 
+import { AggregationTemporality, InMemoryMetricExporter } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base"
 
 import {
@@ -91,6 +92,53 @@ describe("span names and error status", () => {
     expect(spans.find((item) => item.attributes["http.route"])?.name).toBe("HTTP OTHER")
     const errorSpan = spans.find((item) => item.name === "pgboss.error")
     expect(errorSpan?.status.code).toBe(SpanStatusCode.ERROR)
+    await telemetry.shutdown()
+  })
+})
+
+describe("queue and job metrics", () => {
+  it("records retries, definitive failures, dead letters and queue depth without IDs", async () => {
+    const metricExporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE)
+    const telemetry = createTelemetry({
+      serviceName: "example",
+      serviceVersion: "0.0.0",
+      environment: "test",
+      logLevel: "silent",
+      metricExporter,
+    })
+    telemetry.recordJob({
+      queue: "contact.notify",
+      outcome: "error",
+      durationMs: 5,
+      retryCount: 1,
+      definitive: false,
+    })
+    telemetry.recordJob({
+      queue: "contact.notify",
+      outcome: "error",
+      durationMs: 5,
+      retryCount: 5,
+      definitive: true,
+    })
+    telemetry.recordQueueDepth([
+      { queue: "contact.notify", state: "queued", value: 3 },
+      { queue: "contact.erase.dead", state: "failed", value: 1 },
+    ])
+    await telemetry.forceFlush()
+    const metrics = metricExporter
+      .getMetrics()
+      .flatMap((resource) => resource.scopeMetrics)
+      .flatMap((scope) => scope.metrics)
+    const byName = new Map(metrics.map((metric) => [metric.descriptor.name, metric]))
+    expect(byName.has("portfolio.job.retries")).toBe(true)
+    expect(byName.has("portfolio.job.failures")).toBe(true)
+    expect(byName.has("portfolio.job.dead_letter")).toBe(true)
+    expect(byName.has("portfolio.queue.depth")).toBe(true)
+    const sample = [...byName.values()].flatMap((metric) => metric.dataPoints)
+    const json = JSON.stringify(sample.map((point) => point.attributes))
+    expect(json).toContain("contact.notify")
+    expect(json).toContain("contact.erase.dead")
+    expect(json).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/i)
     await telemetry.shutdown()
   })
 })

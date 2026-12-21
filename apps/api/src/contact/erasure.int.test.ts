@@ -410,4 +410,42 @@ describe("contact message erasure and operations", () => {
     expect(foreign.statusCode).toBe(404)
     expect(foreign.json()).toEqual({ error: { code: "not_found" } })
   })
+
+  it("canonicalizes uppercase UUIDs in the path and replay key and lets the worker complete the erasure", async () => {
+    const messageId = await submit()
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+    const key = randomUUID()
+
+    const requested = await requestErasure(messageId.toUpperCase(), user.cookie, key.toUpperCase())
+    expect(requested.statusCode).toBe(202)
+    const body = requested.json<{ operationId: string; status: string }>()
+    const replay = await requestErasure(messageId, user.cookie, key)
+    expect(replay.statusCode).toBe(202)
+    expect(replay.headers["idempotent-replayed"]).toBe("true")
+    expect(replay.json()).toEqual(body)
+
+    const [job] = await harness.context.boss.findJobs<{
+      operationId: string
+      messageId: string
+      requestedBy: string
+    }>(QUEUES.contactErase, { where: { data: { messageId } } })
+    expect(job?.data.messageId).toBe(messageId)
+    const { eraseContactMessage } = await import("@portfolio/contact")
+    const { createContactErasureUnitOfWork } = await import("@portfolio/db")
+    const result = await eraseContactMessage({
+      unitOfWork: createContactErasureUnitOfWork(
+        harness.context.db,
+        harness.context.boss,
+        harness.context.clock
+      ),
+      clock: harness.context.clock,
+    })({
+      organizationId: harness.context.config.organizationId,
+      operationId: body.operationId,
+      messageId: job!.data.messageId,
+      requestedBy: job!.data.requestedBy,
+    })
+    expect(result).toEqual({ outcome: "erased", operationId: body.operationId })
+  })
 })

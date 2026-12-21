@@ -176,4 +176,23 @@ describe("administrative guards apply to the registered route scope", () => {
     expect(publicUnknown.json()).toEqual({ error: { code: "not_found" } })
     expect(publicUnknown.headers["cache-control"]).toBeUndefined()
   })
+
+  it("rejects an administrative erasure body over 16 KiB with 413 and no effect", async () => {
+    const messageId = await submit()
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+
+    const response = await harness.app.inject({
+      method: "POST",
+      url: `/v1/admin/contact-messages/${messageId}/erasure`,
+      headers: { cookie: user.cookie, origin: WEB_ORIGIN, "idempotency-key": randomUUID() },
+      payload: { confirm: true, padding: "x".repeat(17 * 1024) },
+    })
+
+    expect(response.statusCode).toBe(413)
+    expect(response.json()).toEqual({ error: { code: "payload_too_large" } })
+    expect(response.headers["cache-control"]).toBe("no-store")
+    expect(await harness.countRows("app.operation")).toBe(0)
+    expect(await harness.countRows("app.domain_event")).toBe(0)
+  })
 })

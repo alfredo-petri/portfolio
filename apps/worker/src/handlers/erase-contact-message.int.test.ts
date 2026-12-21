@@ -300,4 +300,34 @@ describe("contact.erase worker", () => {
       ])
     })
   })
+
+  describe("actor identity comes from the persisted operation", () => {
+    const harness = setupTestWorker()
+
+    it("ignores a tampered requestedBy payload and refuses after the stored owner grant is revoked", async () => {
+      const messageId = await harness.submitMessage()
+      const stored = await harness.requestErasure(messageId, "stored-owner")
+      const payloadOwner = await harness.grantOwner("payload-owner")
+      await harness.revoke(stored.grantId)
+      const handler = createEraseHandler(harness.context)
+      const [job] = await harness.context.boss.fetch<EraseJobData>(QUEUES.contactErase)
+      const tampered = {
+        ...job!,
+        data: { ...job!.data, requestedBy: `user:${payloadOwner.userId}` },
+      }
+
+      const result = await handler(tampered)
+
+      expect(result).toEqual({
+        outcome: "denied",
+        operationId: stored.operationId,
+        reason: "grant_revoked",
+      })
+      const message = await harness.database.pool.query(
+        "select name from app.contact_message where id = $1",
+        [messageId]
+      )
+      expect(message.rows).toEqual([{ name: "Example Person" }])
+    })
+  })
 })

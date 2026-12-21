@@ -47,6 +47,17 @@ describe("bootstrapOwner (RF11, D-025)", () => {
     expect(grants.rows).toEqual([{ role: "owner", locales: null, revoked_at: null }])
   })
 
+  it("canonicalizes an uppercase organization UUID at the boundary", async () => {
+    const upper = "0190d5a0-0000-7000-8000-00000000a0f1"
+    const result = await bootstrapOwner(drizzle({ client: database.pool }), {
+      organizationId: upper.toUpperCase(),
+      organizationName: "Canonical Organization",
+      email: "canonical@example.com",
+      name: "Canonical Owner",
+    })
+    expect(result.organizationId).toBe(upper)
+  })
+
   it("rejects a missing or invalid organization id before writing anything", async () => {
     const db = drizzle({ client: database.pool })
     const input = {

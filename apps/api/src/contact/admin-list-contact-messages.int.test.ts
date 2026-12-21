@@ -82,7 +82,17 @@ describe("GET /v1/admin/contact-messages", () => {
     const user = await harness.signIn()
     await harness.grant(user.userId, "owner", "all")
 
-    for (const query of ["?limit=0", "?limit=51", "?cursor=not-a-cursor", "?extra=1"]) {
+    for (const query of [
+      "?limit=0",
+      "?limit=51",
+      "?limit=2.0",
+      "?limit=0x10",
+      "?limit=1e1",
+      "?limit=+5",
+      "?limit=%205",
+      "?cursor=not-a-cursor",
+      "?extra=1",
+    ]) {
       const response = await list(user.cookie, query)
       expect(response.statusCode).toBe(400)
       expect(response.headers["cache-control"]).toBe("no-store")
