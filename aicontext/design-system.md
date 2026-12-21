@@ -31,8 +31,8 @@ Toda listagem e operação assíncrona acima de 200 ms exige carregamento contex
 | Componente | Local e tipo | Responsabilidade e entradas |
 | --- | --- | --- |
 | BaseLayout | [layout](../apps/web/src/layouts/BaseLayout.astro), Astro | Página localizada: `locale`, `routeId`; `html[lang]`, cabeçalho, `main#main` e rodapé |
-| BaseHead | [componente](../apps/web/src/components/BaseHead.astro), Astro | Charset, script inline de tema (primeiro script, bloqueante), viewport, favicon e fontes. Usado também pela 404 |
-| SeoHead | [componente](../apps/web/src/components/SeoHead.astro), Astro | `locale`, `routeId`; título, descrição, canonical, `hreflang` com `x-default`, Open Graph, Twitter Card, JSON-LD `WebSite`, `noindex` fora de produção e `<meta name="version">` |
+| BaseHead | [componente](../apps/web/src/components/BaseHead.astro), Astro | Charset, script inline de tema (primeiro script, bloqueante), viewport, favicon, fontes e `<meta name="version">` (R20) em toda página, inclusive a 404 |
+| SeoHead | [componente](../apps/web/src/components/SeoHead.astro), Astro | `locale`, `routeId`; título, descrição, canonical, `hreflang` com `x-default`, Open Graph, Twitter Card, JSON-LD `WebSite` e `noindex` fora de produção |
 | SkipLink | [componente](../apps/web/src/components/SkipLink.astro), Astro | `locale`; primeiro foco da página, leva a `main#main` |
 | SiteHeader | [componente](../apps/web/src/components/SiteHeader.astro), Astro | `locale`, `routeId`, slot `actions`; navegação principal e alternador de idioma |
 | LanguageSwitcher | [componente](../apps/web/src/components/LanguageSwitcher.astro), Astro, sem JS | `locale`, `routeId`; link para a mesma rota no outro idioma, com `hreflang` e `lang` |

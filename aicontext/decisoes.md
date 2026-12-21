@@ -48,3 +48,6 @@ Os redirecionamentos antigos usam `redirects` do `vercel.json` sem `trailingSlas
 - **Lighthouse (Q11):** medição local de laboratório sobre o build de produção com Lighthouse 12.8.2 e HeadlessChrome 161, 100 de desempenho e 100 de acessibilidade em `/` e `/pt-br`. Não substitui a revisão humana de CA-12 (leitor de tela e zoom de 200%).
 - **`jsdom` no lockfile:** não é dependência declarada nem usada; permanece como peer opcional resolvido pelo `pnpm` no lockfile gerado antes da limpeza. Não editar o lockfile à mão; uma regeneração completa com `pnpm` pode removê-lo junto com outras resoluções órfãs.
 
+- **Política de changesets (rodada 2):** o parser usa `@changesets/parse`, o mesmo do Changesets, então aceita e recusa a mesma sintaxe (chave com aspas simples ou dupla, aspas balanceadas, chaves únicas, tipos de bump reconhecidos). A política valida todo changeset adicionado ou modificado, inclusive renomeado, antes de dispensar mudanças só de documentação; documentação sem changeset continua aceita, e o fluxo de versão legítimo continua aceito. A validação roda na CI de produto em PR.
+- **R20:** o `<meta name="version">` passou para o cabeçalho compartilhado, garantindo exatamente uma tag por página, inclusive na 404.
+
