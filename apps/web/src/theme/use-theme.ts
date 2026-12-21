@@ -51,7 +51,10 @@ export const useTheme = () => {
   useEffect(() => {
     if (preference !== "system") return
     const media = window.matchMedia(DARK_QUERY)
-    const follow = () => applyTheme(document.documentElement, resolveTheme("system", media.matches))
+    const follow = () =>
+      withoutTransitions(() =>
+        applyTheme(document.documentElement, resolveTheme("system", media.matches))
+      )
     media.addEventListener("change", follow)
     return () => media.removeEventListener("change", follow)
   }, [preference])
