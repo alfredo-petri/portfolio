@@ -15,8 +15,9 @@ const command = process.argv[2]
 const log = (message: string) => process.stderr.write(`[docs-reader] ${message}\n`)
 
 // Git hooks export GIT_DIR and friends; drop them so commands target the reader checkout.
-const gitEnv = { ...process.env }
-for (const key of Object.keys(gitEnv)) if (key.startsWith("GIT_")) delete gitEnv[key]
+const gitEnv: NodeJS.ProcessEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))
+)
 
 const git = (...args: string[]) =>
   execFileSync("git", ["-C", dir, ...args], {

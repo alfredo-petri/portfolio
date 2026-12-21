@@ -2,10 +2,8 @@ packages:
   - apps/*
   - packages/*
 
-# Use the platform binaries distributed as optional packages.
+# Skip dependency build scripts; these packages work from prebuilt platform binaries or do not
+# need their install step here. Justification in aicontext/infraestrutura.md.
 allowBuilds:
-  "@parcel/watcher": false
-  "@swc/core": false
   msw: false
   sharp: false
-  unrs-resolver: false

@@ -8,8 +8,9 @@ import { describe, it } from "node:test"
 import { evaluateChanges, parseChangeset, type ChangeInput } from "./changeset-check.mts"
 
 /** Git hooks export GIT_DIR and friends; drop them so commands target the given repository. */
-const gitEnv = { ...process.env }
-for (const key of Object.keys(gitEnv)) if (key.startsWith("GIT_")) delete gitEnv[key]
+const gitEnv: NodeJS.ProcessEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))
+)
 
 const NOTE = '---\n"@portfolio/web": patch\n---\n\nFix the language switcher label.\n'
 const EMPTY = "---\n---\n"

@@ -1,0 +1,44 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "astro",
+  "installCommand": "pnpm install --frozen-lockfile",
+  "buildCommand": "pnpm --filter @portfolio/web build",
+  "outputDirectory": "apps/web/dist",
+  "redirects": [
+    {
+      "source": "/pt-BR",
+      "destination": "/pt-br",
+      "permanent": false
+    },
+    {
+      "source": "/pt-BR/",
+      "destination": "/pt-br",
+      "permanent": false
+    },
+    {
+      "source": "/pt-BR/:path+/",
+      "destination": "/pt-br/:path+",
+      "permanent": false
+    },
+    {
+      "source": "/pt-BR/:path+",
+      "destination": "/pt-br/:path+",
+      "permanent": false
+    },
+    {
+      "source": "/en/:path*/",
+      "destination": "/:path*",
+      "permanent": false
+    },
+    {
+      "source": "/en/:path*",
+      "destination": "/:path*",
+      "permanent": false
+    },
+    {
+      "source": "/:path+/",
+      "destination": "/:path+",
+      "permanent": true
+    }
+  ]
+}

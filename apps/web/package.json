@@ -12,7 +12,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "smoke:redirects": "node scripts/smoke-redirects.ts",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "vercel:config": "node scripts/vercel-config.ts"
   },
   "dependencies": {
     "@astrojs/react": "^7.1.10",

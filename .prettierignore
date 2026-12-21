@@ -1,6 +1,4 @@
-.next
 node_modules
-public
 *.md
 pnpm-lock.yaml
 .tmp

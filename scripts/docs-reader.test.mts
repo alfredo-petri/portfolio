@@ -10,8 +10,9 @@ const read = (path: string) => readFileSync(join(root, path), "utf8")
 const { morphicReader } = JSON.parse(read("package.json"))
 
 /** Git hooks export GIT_DIR and friends; drop them so commands target the given repository. */
-const gitEnv = { ...process.env }
-for (const key of Object.keys(gitEnv)) if (key.startsWith("GIT_")) delete gitEnv[key]
+const gitEnv: NodeJS.ProcessEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))
+)
 
 describe("pinned documentation reader (CA-19)", () => {
   it("pins Morphic v0.1.0 by full commit SHA in the manifest", () => {
