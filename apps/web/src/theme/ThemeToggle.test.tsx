@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { cleanup, render, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
@@ -21,6 +21,20 @@ afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
 })
+
+const transitionBlocker = () =>
+  [...document.head.querySelectorAll("style")].find((style) =>
+    style.textContent?.includes("transition:none")
+  )
+
+const captureFrames = () => {
+  const frames: FrameRequestCallback[] = []
+  vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+    frames.push(callback)
+    return frames.length
+  })
+  return { flush: () => frames.splice(0).forEach((frame) => frame(0)) }
+}
 
 const openWithKeyboard = async () => {
   const user = userEvent.setup()
@@ -71,6 +85,38 @@ describe("ThemeToggle", () => {
       "aria-checked",
       "true"
     )
+  })
+
+  it("follows a system change without CSS transitions until the next frame", async () => {
+    const system = mockSystemDark(false)
+    const frames = captureFrames()
+    render(<ThemeToggle labels={LABELS} />)
+    await waitFor(() => expect(window.matchMedia).toHaveBeenCalled())
+
+    act(() => system.setSystemDark(true))
+
+    expect(root()).toHaveClass("dark")
+    expect(transitionBlocker()).toBeDefined()
+    frames.flush()
+    expect(transitionBlocker()).toBeUndefined()
+  })
+
+  it("ignores system changes when a theme was chosen explicitly", async () => {
+    window.localStorage.setItem("theme", "light")
+    const system = mockSystemDark(false)
+    render(<ThemeToggle labels={LABELS} />)
+    await openWithKeyboard()
+    await waitFor(() =>
+      expect(screen.getByRole("menuitemradio", { name: "Light" })).toHaveAttribute(
+        "aria-checked",
+        "true"
+      )
+    )
+
+    act(() => system.setSystemDark(true))
+
+    expect(root()).not.toHaveClass("dark")
+    expect(transitionBlocker()).toBeUndefined()
   })
 
   it("suspends CSS transitions while switching", async () => {
