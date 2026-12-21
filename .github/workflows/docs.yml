@@ -1,0 +1,19 @@
+name: Documentation contract
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  manual:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - uses: pnpm/action-setup@v6.1.1
+      # Clones the Morphic reader at the SHA pinned in package.json (morphicReader) and verifies it.
+      - run: pnpm docs:setup
+      - run: pnpm docs:check

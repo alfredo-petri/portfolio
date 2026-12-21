@@ -1,0 +1,21 @@
+# Versões, CI e entrega
+
+## Estado atual
+
+A versão do produto fica no [manifesto da raiz](../package.json), que o leitor MCP informa, e as notas no [CHANGELOG](../CHANGELOG.md). Os pacotes `@portfolio/*` formam um grupo `fixed` do [Changesets](../.changeset/config.json).
+
+- **PR:** a [CI de produto](../.github/workflows/ci.yml) roda `release:check` (versão da raiz igual à dos pacotes) e `changeset:check` ([política](../scripts/changeset-check.mts)). Implementação na raiz ou em pacote precisa de changeset que nomeie um `@portfolio/*`, com bump efetivo e nota. Só documentação editorial dispensa changeset. Um PR de versão que apenas consome changesets é aceito; misturado com código sem nota, é recusado. A decisão usa o diff com a base, nunca o nome da branch.
+- **Versão:** em push na `main`, o [workflow de versão](../.github/workflows/release.yml) abre ou atualiza o PR “Version Packages” com `pnpm release:version` (`changeset version`, cópia da versão para a raiz e da seção nova para o `CHANGELOG.md` da raiz). Não há tag, GitHub Release, publicação, aprovação nem merge automáticos até a P3. O repositório permite que o GitHub Actions crie PRs (`can_approve_pull_request_reviews=true`) mantendo `default_workflow_permissions=read`; o workflow pede apenas `contents: write` e `pull-requests: write`. O merge do PR de versão exige revisão humana. Como PRs abertos pelo `GITHUB_TOKEN` não disparam outros workflows, feche e reabra o PR (ou envie um commit) para a CI rodar antes do merge.
+- O `0.2.0` não recebe tag retroativa. O [workflow documental](../.github/workflows/docs.yml) compara o manual com o MCP real em push e PR.
+
+Até a P3, valem as [exceções transitórias](decisoes.md#2026-12-20--web-em-astro-e-exceções-transitórias-até-a-p3): a Vercel publica a `main` reconstruindo o build, e a reversão segue a [spec 002](../specs/002-web-astro.md#migração-e-reversão).
+
+## Contrato aprovado
+
+1. Conventional Commits em inglês. Toda implementação para `main` exige Changeset com impacto e nota útil; dispensar somente alterações editoriais de documentação sem código. `patch` para correções, `minor` para funcionalidade compatível, `major` para quebra pública. Até `1.0.0`, documentar incompatibilidades e migrações mesmo no MVP.
+2. CI de pull request: instalar com lockfile, lint, formato, tipos, testes, cobertura de documentação, build da imagem e E2E. Falhas bloqueiam promoção. Nenhum artefato de PR recebe acesso a produção.
+3. Em `main`, serializar a entrega, consumir Changesets uma vez e evitar recursão de commits automáticos. Gerar versão, changelog, notas localizadas e histórico estruturado para `/admin/releases`. Associar versão, SHA, data, release GitHub e digest imutável do GHCR.
+4. Testar a imagem versionada antes de promover. Publicar o mesmo digest, implantar automaticamente via Compose e validar healthcheck e smoke tests. Em falha, reativar o último digest saudável. Migrações de banco precisam de compatibilidade e plano de recuperação próprio.
+5. Bibliotecas públicas independentes são fixadas em tags Git via pnpm. Nunca sobrescrever uma tag. Atualizar dependências por revisão de compatibilidade e contrato do consumidor.
+
+Texto, configuração visual e instruções de agentes têm revisões independentes do SemVer do software. Restaurar cria nova revisão. Não exigir deploy para alterar um artigo ou escolher um preset existente.

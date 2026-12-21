@@ -1,0 +1,11 @@
+.next
+node_modules
+public
+*.md
+pnpm-lock.yaml
+.tmp
+dist
+.astro
+apps/web/src/deploy/vercel.schema.json
+apps/web/playwright-report
+apps/web/test-results

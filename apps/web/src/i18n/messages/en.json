@@ -1,0 +1,35 @@
+{
+  "metadata": {
+    "title": "Alfredo Petri — Portfolio",
+    "description": "Personal technical portfolio — architecture, frontend engineering, accessibility and performance."
+  },
+  "nav": {
+    "label": "Main",
+    "home": "Home",
+    "blog": "Blog",
+    "projects": "Projects",
+    "about": "About",
+    "contact": "Contact"
+  },
+  "a11y": {
+    "skipToContent": "Skip to content"
+  },
+  "language": {
+    "label": "Language",
+    "switchTo": "Português"
+  },
+  "theme": {
+    "label": "Theme",
+    "light": "Light",
+    "dark": "Dark",
+    "system": "System"
+  },
+  "home": {
+    "heading": "Alfredo - Portfolio"
+  },
+  "notFound": {
+    "title": "Page not found",
+    "description": "The page you requested does not exist or has moved.",
+    "backHome": "Go to the home page"
+  }
+}
