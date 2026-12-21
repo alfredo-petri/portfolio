@@ -14,7 +14,15 @@ export interface VercelRedirect {
 export const LEGACY_REDIRECT_PERMANENT = false
 
 /** Order matters: Vercel applies the first matching rule. */
-export const REDIRECT_RULES: readonly RedirectRule[] = []
+export const REDIRECT_RULES: readonly RedirectRule[] = [
+  { source: "/pt-BR", destination: "/pt-br", kind: "legacy" },
+  { source: "/pt-BR/", destination: "/pt-br", kind: "legacy" },
+  { source: "/pt-BR/:path+/", destination: "/pt-br/:path+", kind: "legacy" },
+  { source: "/pt-BR/:path+", destination: "/pt-br/:path+", kind: "legacy" },
+  { source: "/en/:path*/", destination: "/:path*", kind: "legacy" },
+  { source: "/en/:path*", destination: "/:path*", kind: "legacy" },
+  { source: "/:path+/", destination: "/:path+", kind: "canonical" },
+]
 
 export const toVercelRedirects = (
   rules: readonly RedirectRule[],
