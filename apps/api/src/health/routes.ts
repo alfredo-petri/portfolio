@@ -10,7 +10,7 @@ export const registerHealthRoutes = (app: FastifyInstance, context: ApiContext):
   app.get("/health/live", async () => ({ status: "ok", version }))
 
   app.get("/health/ready", async (_request, reply) => {
-    const ready = await isDatabaseReady(context.pool, context.boss)
+    const ready = await isDatabaseReady(context.pool)
     return reply.status(ready ? 200 : 503).send({ status: ready ? "ok" : "unavailable", version })
   })
 }

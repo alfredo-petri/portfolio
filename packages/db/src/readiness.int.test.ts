@@ -44,7 +44,7 @@ describe("isDatabaseReady", () => {
   })
 
   it("is ready against a migrated database", async () => {
-    expect(await isDatabaseReady(database.pool, boss)).toBe(true)
+    expect(await isDatabaseReady(database.pool)).toBe(true)
   })
 
   it("gives up within the deadline when the database does not answer", async () => {
@@ -55,7 +55,7 @@ describe("isDatabaseReady", () => {
     hanging.on("error", () => undefined)
     const started = performance.now()
 
-    const ready = await isDatabaseReady(hanging, boss, { timeoutMs: 300 })
+    const ready = await isDatabaseReady(hanging, { timeoutMs: 300 })
 
     expect(ready).toBe(false)
     expect(performance.now() - started).toBeLessThan(2_000)
@@ -71,7 +71,7 @@ describe("isDatabaseReady", () => {
     hanging.on("error", () => undefined)
     const started = performance.now()
 
-    expect(await isDatabaseReady(hanging, boss)).toBe(false)
+    expect(await isDatabaseReady(hanging)).toBe(false)
 
     const elapsed = performance.now() - started
     expect(elapsed).toBeGreaterThanOrEqual(1_900)
@@ -85,7 +85,7 @@ describe("isDatabaseReady", () => {
     await locker.query("begin")
     await locker.query("lock table drizzle.__drizzle_migrations in access exclusive mode")
     try {
-      expect(await isDatabaseReady(database.pool, boss, { timeoutMs: 300 })).toBe(false)
+      expect(await isDatabaseReady(database.pool, { timeoutMs: 300 })).toBe(false)
       await new Promise((resolve) => setTimeout(resolve, 300))
       const waiting = await locker.query(
         "select count(*)::int as total from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database() and state = 'active' and query like '%__drizzle_migrations%'"
@@ -95,17 +95,7 @@ describe("isDatabaseReady", () => {
       await locker.query("rollback")
       locker.release()
     }
-    expect(await isDatabaseReady(database.pool, boss)).toBe(true)
-  })
-
-  it("gives up within the deadline when getQueues never answers", async () => {
-    const hangingBoss = {
-      getQueues: () => new Promise(() => undefined),
-    } as unknown as PgBoss
-    const started = performance.now()
-
-    expect(await isDatabaseReady(database.pool, hangingBoss, { timeoutMs: 300 })).toBe(false)
-    expect(performance.now() - started).toBeLessThan(2_000)
+    expect(await isDatabaseReady(database.pool)).toBe(true)
   })
 
   it("cancels a blocked queue-existence query at the deadline so probes do not accumulate", async () => {
@@ -113,7 +103,7 @@ describe("isDatabaseReady", () => {
     await locker.query("begin")
     await locker.query("lock table pgboss.queue in access exclusive mode")
     try {
-      expect(await isDatabaseReady(database.pool, boss, { timeoutMs: 300 })).toBe(false)
+      expect(await isDatabaseReady(database.pool, { timeoutMs: 300 })).toBe(false)
       await new Promise((resolve) => setTimeout(resolve, 300))
       const waiting = await database.pool.query(
         "select count(*)::int as total from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database() and state = 'active' and query like '%queue%'"

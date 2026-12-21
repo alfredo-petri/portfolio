@@ -18,7 +18,7 @@ export const createHealthServer = (context: WorkerContext, isRunning: () => bool
     if (request.url === "/health/live") return send(200, "ok")
     if (request.url === "/health/ready") {
       if (!isRunning()) return send(503, "unavailable")
-      void isDatabaseReady(context.pool, context.boss).then((ready) =>
+      void isDatabaseReady(context.pool).then((ready) =>
         send(ready ? 200 : 503, ready ? "ok" : "unavailable")
       )
       return
