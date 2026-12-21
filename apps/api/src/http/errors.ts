@@ -12,6 +12,7 @@ export const sendError = (
 // Maps framework errors to the stable error envelope without echoing request content.
 export const registerErrorHandling = (app: FastifyInstance): void => {
   app.setErrorHandler((error: FastifyError, _request, reply) => {
+    if (error.statusCode === 429) return sendError(reply, 429, "rate_limited")
     if (error.statusCode === 413) return sendError(reply, 413, "payload_too_large")
     if (error.statusCode === 415) return sendError(reply, 415, "unsupported_media_type")
     if (error.statusCode === 400 && error.code?.startsWith("FST_ERR_CTP_")) {

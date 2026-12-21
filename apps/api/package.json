@@ -10,6 +10,7 @@
     "test:integration": "vitest run --project integration"
   },
   "dependencies": {
+    "@fastify/rate-limit": "^11.3.0",
     "@portfolio/contact": "workspace:*",
     "@portfolio/db": "workspace:*",
     "@portfolio/shared-kernel": "workspace:*",

@@ -14,7 +14,10 @@ export const registerContactRoutes = (app: FastifyInstance, context: ApiContext)
     hasher: createRequestHasher(context.config.operationHashSecret),
   })
 
-  app.post(SUBMIT_ROUTE, { bodyLimit: 16 * 1024 }, async (request, reply) => {
+  const { max, windowMs } = context.config.contactRateLimit
+  const options = { bodyLimit: 16 * 1024, config: { rateLimit: { max, timeWindow: windowMs } } }
+
+  app.post(SUBMIT_ROUTE, options, async (request, reply) => {
     const idempotencyKey = request.headers["idempotency-key"]
     if (typeof idempotencyKey !== "string" || !isUuid(idempotencyKey)) {
       return sendError(reply, 400, "validation_failed", [

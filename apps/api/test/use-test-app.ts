@@ -5,7 +5,7 @@ import type { UnitOfWorkOptions } from "@portfolio/db"
 import { useTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
 
 import { buildApp } from "../src/app.ts"
-import { createApiContext, type ApiContext } from "../src/context.ts"
+import { createApiContext, type ApiConfig, type ApiContext } from "../src/context.ts"
 
 export type TestApp = {
   database: TestDatabase
@@ -22,7 +22,11 @@ const COUNTABLE = new Set([
 ])
 
 // Builds the API against a database cloned for the calling test file.
-export const useTestApp = (unitOfWork: UnitOfWorkOptions = {}): TestApp => {
+// Rate limiting is generous by default so that tests submitting many messages are not throttled.
+export const useTestApp = (
+  unitOfWork: UnitOfWorkOptions = {},
+  config: Partial<Pick<ApiConfig, "contactRateLimit">> = {}
+): TestApp => {
   const database = useTestDatabase()
   const state = { database } as TestApp
 
@@ -34,6 +38,8 @@ export const useTestApp = (unitOfWork: UnitOfWorkOptions = {}): TestApp => {
         organizationId,
         operationHashSecret: "test-operation-hash-secret",
         serviceVersion: "0.0.0-test",
+        contactRateLimit: { max: 10_000, windowMs: 60_000 },
+        ...config,
       },
       { unitOfWork }
     )

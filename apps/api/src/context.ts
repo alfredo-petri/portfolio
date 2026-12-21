@@ -5,11 +5,14 @@ import { PgBoss } from "pg-boss"
 import { PGBOSS_SCHEMA, type UnitOfWorkOptions } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
+import type { RateLimit } from "./config.ts"
+
 export type ApiConfig = {
   databaseUrl: string
   organizationId: string
   operationHashSecret: string
   serviceVersion: string
+  contactRateLimit: RateLimit
 }
 
 export type ApiContext = {
