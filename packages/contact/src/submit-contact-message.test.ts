@@ -4,11 +4,11 @@ import { submitContactMessage } from "./submit-contact-message.ts"
 
 describe("submitContactMessage canonical organization", () => {
   it("completes the operation with the canonical lowercase organization id for a direct uppercase caller", async () => {
-    const begin = vi.fn(async () => ({
+    const begin = vi.fn(async (..._args: unknown[]) => ({
       kind: "new" as const,
       id: "0190d5a0-0000-7000-8000-000000000099",
     }))
-    const complete = vi.fn(async () => undefined)
+    const complete = vi.fn(async (..._args: unknown[]) => undefined)
     const unitOfWork = {
       run: async <T>(work: (ports: never) => Promise<T>): Promise<T> =>
         work({
