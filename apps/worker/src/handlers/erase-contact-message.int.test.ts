@@ -243,4 +243,61 @@ describe("contact.erase worker", () => {
       expect(message.rows).toEqual([{ name: null, erased: true }])
     })
   })
+
+  describe("two pending operations on one message (RF7, CA13)", () => {
+    const harness = setupTestWorker()
+
+    it("revalidates the still pending operation after another erased the message", async () => {
+      const messageId = await harness.submitMessage()
+      const first = await harness.requestErasure(messageId, "first-owner")
+      const second = await harness.requestErasure(messageId, "second-owner")
+      await harness.revoke(second.grantId)
+      const execute = eraseContactMessage({
+        unitOfWork: createContactErasureUnitOfWork(
+          harness.context.db,
+          harness.context.boss,
+          harness.context.clock
+        ),
+        clock: harness.context.clock,
+      })
+
+      const erased = await execute({
+        organizationId: harness.organizationId,
+        operationId: first.operationId,
+        messageId,
+        requestedBy: `user:${first.userId}`,
+      })
+      const denied = await execute({
+        organizationId: harness.organizationId,
+        operationId: second.operationId,
+        messageId,
+        requestedBy: `user:${second.userId}`,
+      })
+
+      expect(erased).toEqual({ outcome: "erased", operationId: first.operationId })
+      expect(denied).toEqual({
+        outcome: "denied",
+        operationId: second.operationId,
+        reason: "grant_revoked",
+      })
+      const state = await harness.database.pool.query(
+        `select
+           (select status from app.operation where id = $1) as first_status,
+           (select status from app.operation where id = $2) as second_status,
+           (select result from app.operation where id = $2) as second_result,
+           (select count(*)::int from app.audit_entry where operation_id = $2 and decision = 'denied') as second_audits,
+           (select count(*)::int from app.domain_event where subject_id = $3 and type = 'contact.message-erased') as erased_events`,
+        [first.operationId, second.operationId, messageId]
+      )
+      expect(state.rows).toEqual([
+        {
+          first_status: "succeeded",
+          second_status: "denied",
+          second_result: { reason: "grant_revoked" },
+          second_audits: 1,
+          erased_events: 1,
+        },
+      ])
+    })
+  })
 })
