@@ -1,101 +1,31 @@
-# Design System
+# Design system e registro de componentes
 
-## Padrão Visual
+## Identidade aprovada
 
-**Typographic Minimalism — dark-mode primary**
+**Hybrid:** Product Engineering na Home e projetos, Technical Editorial em biografia e artigos. Uma identidade de marca com superfícies pública e administrativa independentes. Tipografia, hierarquia e conteúdo têm prioridade. Evitar múltiplos accents, cores locais hardcoded, sombras pesadas, glassmorphism, neumorphism e animação de rolagem intrusiva.
 
-Portfólio técnico voltado a engenheiros seniores e EMs. Credibilidade técnica transmitida por precisão tipográfica e densidade de informação controlada — não por efeitos visuais.
+| Elemento | Orientação inicial |
+| --- | --- |
+| Tipografia | Geist Sans para corpo e títulos; Geist Mono em código e metadados. Corpo base 16px. |
+| Cor | Zinc neutro, accent cyan-500 no claro e cyan-400 no escuro. Ajustar o token para texto conforme contraste, por exemplo cyan-700 no claro. |
+| Ritmo | Escala de 8px; cards com borda sutil e sem sombra pesada. Bento inicialmente restrito a projetos. |
+| Movimento | Transições de cor e opacidade breves, respeitar `prefers-reduced-motion`. |
+| Tema | Preferência do sistema por padrão, seleção pessoal claro/escuro. Diferenciar da configuração da marca. |
 
-## Tokens CSS (shadcn/ui convention)
+O protótipo usa [tokens CSS em OKLCH](../src/app/globals.css), [Geist via next/font](../src/app/layout.tsx) e [configuração shadcn](../components.json). São a fonte dos valores implementados. Migrar para [Morphic](integracoes/morphic.md) sem duplicar esses valores em componentes.
 
-```css
-/* Light mode */
---background: 0 0% 98%;           /* zinc-50  */
---foreground: 240 5.9% 10%;       /* zinc-900 */
---card: 0 0% 100%;
---card-foreground: 240 5.9% 10%;
---primary: 189 94% 43%;           /* cyan-500 */
---primary-foreground: 0 0% 100%;
---muted: 240 4.8% 95.9%;          /* zinc-100 */
---muted-foreground: 240 3.8% 46.1%;
---border: 240 5.9% 90%;           /* zinc-200 */
---ring: 189 94% 43%;              /* cyan-500 focus ring */
---radius: 0.5rem;
+No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` nos cards, `bg-primary text-primary-foreground hover:bg-primary/90` nos botões e `focus-visible:ring-ring focus-visible:ring-offset-2` no foco. Reservar `prose` do `@tailwindcss/typography` para o corpo do artigo. O [layout localizado](../src/app/[locale]/layout.tsx) seleciona o tema por classe; os componentes consomem tokens sem condicionais por modo.
 
-/* Dark mode */
---background: 240 10% 3.9%;       /* zinc-950 */
---foreground: 0 0% 98%;           /* zinc-50  */
---card: 240 10% 5%;
---card-foreground: 0 0% 98%;
---primary: 187 92% 69%;           /* cyan-400 */
---primary-foreground: 240 10% 3.9%;
---muted: 240 3.7% 15.9%;          /* zinc-800 */
---muted-foreground: 240 5% 64.9%; /* zinc-400 */
---border: 240 3.7% 15.9%;         /* zinc-800 */
---ring: 187 92% 69%;              /* cyan-400 focus ring */
-```
+## Estados e acessibilidade
 
-## Paleta de referência
+Usar HTML semântico (`header`, `nav`, `main`, `article`, `aside`, `footer`), teclado, foco visível com `focus-visible:ring-2` e token de anel, nomes acessíveis e `aria-label` só quando necessário. Verificar WCAG 2.2 AA, contraste nos dois temas, leitura em telas pequenas, leitor de tela e zoom. Mínimo 4,5:1 para texto normal e 3:1 para texto grande e indicadores essenciais. Usar `eslint-plugin-jsx-a11y` nas superfícies JSX.
 
-| Nome | Light | Dark | Uso |
-|------|-------|------|-----|
-| Background | zinc-50 `#fafafa` | zinc-950 `#09090b` | Fundo da página |
-| Foreground | zinc-900 `#18181b` | zinc-50 `#fafafa` | Texto principal |
-| Card | white `#ffffff` | zinc-900/50 | Cards, painéis |
-| Border | zinc-200 `#e4e4e7` | zinc-800 `#27272a` | Bordas e divisores |
-| Accent (primary) | cyan-500 `#06b6d4` | cyan-400 `#22d3ee` | Links, botões, focus |
-| Muted | zinc-100 `#f4f4f5` | zinc-800 `#27272a` | Fundos secundários |
-| Muted text | zinc-500 `#71717a` | zinc-400 `#a1a1aa` | Texto secundário |
+Toda listagem e operação assíncrona acima de 200 ms exige carregamento contextual, erro acionável, vazio descritivo e sucesso perceptível conforme aplicável. Reservar dimensões de imagens e skeletons; limitar hidratação, usar lazy loading fora da área crítica e medir Web Vitals.
 
-## Tipografia
+## Registro implementado
 
-| Fonte | Uso | next/font |
-|-------|-----|-----------|
-| Geist Sans | Corpo, headings, UI | `geist/font/sans` |
-| Geist Mono | Código inline, blocos, badges técnicos | `geist/font/mono` |
+| Componente | Local e tipo | Responsabilidade e entradas |
+| --- | --- | --- |
+| ThemeProvider | [compartilhado](../src/components/theme-provider.tsx), cliente | Aplica `next-themes`; `children`, `attribute`, `defaultTheme`, `enableSystem` e demais props do provider |
 
-Escala tipográfica base: 16px (1rem). Blog usa `@tailwindcss/typography` com `prose-zinc dark:prose-invert`.
-
-## Padrões de componentes
-
-**Cards**:
-```
-border border-border bg-card rounded-lg p-4 md:p-6
-```
-Sem shadow pesado — flat com borda sutil.
-
-**Botão primário**:
-```
-bg-primary text-primary-foreground hover:bg-primary/90
-focus-visible:ring-2 focus-visible:ring-ring
-```
-
-**Focus ring**: `focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2`
-
-**Espaçamento**: 8-point grid — `gap-2` (8px), `gap-4` (16px), `gap-8` (32px), `gap-16` (64px).
-
-**Animações**: `transition-colors duration-200`, `transition-opacity` — sutis, sem scroll-triggered pesados.
-
-## Dark mode
-
-- Provider: `next-themes` com `attribute="class"` e `defaultTheme="system"`
-- Root HTML: `<html class="dark">` ou `<html class="light">` por sistema operacional
-- Tokens CSS vars mudam automaticamente com a classe — sem condicionais no código
-
-## Regras de consistência
-
-- Accent único: `--primary` / `--ring` — nunca usar outras cores semânticas como accent
-- Nunca hardcodar cores — sempre via CSS vars (`text-foreground`, não `text-zinc-900`)
-- Cards sem shadow — apenas `border border-border`
-- Bento grid apenas na seção de projetos
-- Typography `prose` apenas em conteúdo MDX do blog
-
-## Padrões a evitar
-
-| Padrão | Motivo |
-|--------|--------|
-| Glassmorphism | Sinaliza superficialidade para audiência técnica sênior |
-| Neumorphism | Contraste ruim, falha em acessibilidade |
-| Shadows pesados (`shadow-xl`) | Incompatível com o padrão flat/minimal |
-| Cores hardcoded inline | Quebra o sistema de tokens e dark mode |
-| Múltiplos accents | Viola o princípio de accent único |
+Registrar cada novo componente na mesma alteração, com tipo, caminho, função, entradas e variantes. Colocar componentes usados por mais de um módulo em `src/components/`; específicos em `src/features/<domínio>/components/` na aplicação correspondente. Layouts de rota permanecem na camada de apresentação.

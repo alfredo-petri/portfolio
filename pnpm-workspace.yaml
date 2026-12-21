@@ -1,0 +1,11 @@
+packages:
+  - apps/*
+  - packages/*
+
+# Use the platform binaries distributed as optional packages.
+allowBuilds:
+  "@parcel/watcher": false
+  "@swc/core": false
+  msw: false
+  sharp: false
+  unrs-resolver: false
