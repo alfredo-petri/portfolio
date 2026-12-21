@@ -8,7 +8,8 @@
   },
   "scripts": {
     "type-check": "tsc --noEmit -p .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "lint": "eslint --max-warnings 0 src"
   },
   "dependencies": {
     "@portfolio/access": "workspace:*",
@@ -17,6 +18,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
+    "eslint": "^9.39.4",
     "typescript": "^5.9.3",
     "vitest": "^4.1.7"
   }
