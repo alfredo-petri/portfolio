@@ -1,0 +1,190 @@
+import assert from "node:assert/strict"
+import { execFileSync, spawnSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { describe, it } from "node:test"
+
+import { evaluateChanges, parseChangeset, type ChangeInput } from "./changeset-check.mts"
+
+const NOTE = '---\n"@portfolio/web": patch\n---\n\nFix the language switcher label.\n'
+const EMPTY = "---\n---\n"
+
+const input = (overrides: Partial<ChangeInput>): ChangeInput => ({
+  files: [],
+  addedChangesets: [],
+  versionOnlyManifests: [],
+  ...overrides,
+})
+
+const modified = (...paths: string[]) => paths.map((path) => ({ path, status: "M" as const }))
+
+describe("changeset policy (CA-18)", () => {
+  it("accepts documentation-only changes at the root", () => {
+    const result = evaluateChanges(
+      input({
+        files: modified(
+          "README.md",
+          "aicontext/testes.md",
+          "specs/002-web-astro.md",
+          "docs/mcp.md"
+        ),
+      })
+    )
+    assert.equal(result.ok, true, result.reason)
+  })
+
+  it("accepts documentation-only changes inside a package", () => {
+    assert.equal(evaluateChanges(input({ files: modified("apps/web/README.md") })).ok, true)
+  })
+
+  it("rejects root implementation without a changeset", () => {
+    const result = evaluateChanges(input({ files: modified("scripts/docs-reader.mts") }))
+    assert.equal(result.ok, false)
+    assert.match(result.reason, /scripts\/docs-reader\.mts/)
+  })
+
+  it("rejects web implementation without a changeset", () => {
+    assert.equal(
+      evaluateChanges(input({ files: modified("apps/web/src/i18n/routes.ts") })).ok,
+      false
+    )
+  })
+
+  it("rejects an empty changeset", () => {
+    const result = evaluateChanges(
+      input({
+        files: [
+          ...modified("scripts/docs-reader.mts"),
+          { path: ".changeset/empty.md", status: "A" },
+        ],
+        addedChangesets: [parseChangeset(".changeset/empty.md", EMPTY)],
+      })
+    )
+    assert.equal(result.ok, false)
+    assert.match(result.reason, /empty/i)
+  })
+
+  it("rejects a bump without a release note", () => {
+    const changeset = parseChangeset(".changeset/silent.md", '---\n"@portfolio/web": minor\n---\n')
+    const result = evaluateChanges(
+      input({ files: modified("apps/web/src/x.ts"), addedChangesets: [changeset] })
+    )
+    assert.equal(result.ok, false)
+  })
+
+  it("rejects a changeset for a package outside the product", () => {
+    const changeset = parseChangeset(".changeset/x.md", '---\n"left-pad": patch\n---\n\nNote.\n')
+    const result = evaluateChanges(
+      input({ files: modified("apps/web/src/x.ts"), addedChangesets: [changeset] })
+    )
+    assert.equal(result.ok, false)
+  })
+
+  it("accepts root or web implementation with a note and an effective bump", () => {
+    for (const path of [
+      "scripts/docs-reader.mts",
+      "apps/web/src/x.ts",
+      ".github/workflows/ci.yml",
+    ]) {
+      const result = evaluateChanges(
+        input({
+          files: [...modified(path), { path: ".changeset/note.md", status: "A" }],
+          addedChangesets: [parseChangeset(".changeset/note.md", NOTE)],
+        })
+      )
+      assert.equal(result.ok, true, `${path}: ${result.reason}`)
+    }
+  })
+
+  const release = (): ChangeInput =>
+    input({
+      files: [
+        { path: ".changeset/web-astro.md", status: "D" },
+        ...modified("CHANGELOG.md", "package.json", "apps/web/package.json"),
+        { path: "apps/web/CHANGELOG.md", status: "A" },
+      ],
+      versionOnlyManifests: ["package.json", "apps/web/package.json"],
+    })
+
+  it("accepts a version pull request that only consumes changesets", () => {
+    const result = evaluateChanges(release())
+    assert.equal(result.ok, true, result.reason)
+  })
+
+  it("rejects a version pull request mixed with unrelated code and no note", () => {
+    const mixed = release()
+    const result = evaluateChanges({
+      ...mixed,
+      files: [...mixed.files, ...modified("apps/web/src/x.ts")],
+    })
+    assert.equal(result.ok, false)
+    assert.match(result.reason, /apps\/web\/src\/x\.ts/)
+  })
+
+  it("rejects a version pull request that changes more than the version in a manifest", () => {
+    const result = evaluateChanges({ ...release(), versionOnlyManifests: ["package.json"] })
+    assert.equal(result.ok, false)
+  })
+})
+
+describe("changeset-check CLI on a real Git history", () => {
+  const script = resolve(import.meta.dirname, "changeset-check.mts")
+  const repo = () => {
+    const dir = mkdtempSync(join(tmpdir(), "changeset-check-"))
+    const git = (...args: string[]) => execFileSync("git", ["-C", dir, ...args], { stdio: "pipe" })
+    const write = (path: string, content: string) => {
+      mkdirSync(dirname(join(dir, path)), { recursive: true })
+      writeFileSync(join(dir, path), content)
+    }
+    git("init", "--quiet", "--initial-branch=main")
+    git("config", "user.email", "ci@example.com")
+    git("config", "user.name", "CI")
+    write("package.json", '{\n  "name": "portfolio",\n  "version": "0.2.0"\n}\n')
+    write("apps/web/package.json", '{\n  "name": "@portfolio/web",\n  "version": "0.2.0"\n}\n')
+    write("CHANGELOG.md", "# Releases\n")
+    write(".changeset/web.md", NOTE)
+    git("add", ".")
+    git("commit", "--quiet", "-m", "base")
+    const commit = () => {
+      git("add", "-A")
+      git("commit", "--quiet", "-m", "change")
+    }
+    const check = () =>
+      spawnSync("node", [script, "--base", "main~1"], { cwd: dir, encoding: "utf8" })
+    return { dir, write, git, commit, check }
+  }
+
+  it("accepts a real version commit and rejects one carrying extra code", () => {
+    const { dir, write, git, commit, check } = repo()
+    try {
+      git("rm", "--quiet", ".changeset/web.md")
+      write("package.json", '{\n  "name": "portfolio",\n  "version": "0.2.1"\n}\n')
+      write("apps/web/package.json", '{\n  "name": "@portfolio/web",\n  "version": "0.2.1"\n}\n')
+      write("apps/web/CHANGELOG.md", "# @portfolio/web\n\n## 0.2.1\n")
+      commit()
+      assert.equal(check().status, 0, check().stderr)
+
+      write("apps/web/src/x.ts", "export const x = 1\n")
+      git("add", "-A")
+      git("commit", "--quiet", "--amend", "--no-edit")
+      const rejected = check()
+      assert.equal(rejected.status, 1)
+      assert.match(rejected.stderr, /apps\/web\/src\/x\.ts/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it("reads a changeset added on the branch", () => {
+    const { dir, write, commit, check } = repo()
+    try {
+      write("scripts/tool.mts", "export {}\n")
+      write(".changeset/tool.md", NOTE)
+      commit()
+      assert.equal(check().status, 0, check().stderr)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
