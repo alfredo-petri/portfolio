@@ -12,6 +12,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Workspace packages own their lint configuration.
+    "apps/**",
+    "packages/**",
+    ".tmp/**",
   ]),
 ])
 
