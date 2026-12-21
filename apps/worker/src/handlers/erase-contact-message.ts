@@ -1,5 +1,7 @@
 import { fromDrizzle, type Job } from "pg-boss"
 
+import { SpanKind, runSpan } from "@portfolio/telemetry"
+
 import {
   eraseContactMessage,
   type ContactErasurePorts,
@@ -22,27 +24,81 @@ export type EraseJob = Pick<Job<EraseJobData>, "id" | "data" | "retryCount">
 export const createEraseHandler =
   (context: WorkerContext) =>
   async (job: EraseJob): Promise<EraseContactMessageResult> => {
-    const execute = eraseContactMessage({
-      clock: context.clock,
-      unitOfWork: {
-        run: <T>(work: (ports: ContactErasurePorts) => Promise<T>): Promise<T> =>
-          context.db.transaction(async (tx: Transaction) => {
-            // The job completion commits or rolls back together with the operation and its effects.
-            const result = await work(createContactErasurePorts(tx, context.boss, context.clock))
-            const completed = await context.boss.complete(QUEUES.contactErase, job, null, {
-              db: fromDrizzle(tx, sql),
-            })
-            if (completed.affected < 1) {
-              throw new Error(`Job ${job.id} is no longer held by this attempt`)
-            }
-            return result
-          }),
+    const started = performance.now()
+    return runSpan(
+      context.telemetry,
+      {
+        name: "contact.erase",
+        kind: SpanKind.CONSUMER,
+        traceparent: job.data.traceparent,
+        attributes: {
+          "messaging.destination.name": QUEUES.contactErase,
+          "messaging.operation": "process",
+        },
       },
-    })
-    return execute({
-      organizationId: job.data.organizationId,
-      operationId: job.data.operationId,
-      messageId: job.data.messageId,
-      requestedBy: job.data.requestedBy,
-    })
+      async (span) => {
+        const spanContext = span.spanContext()
+        const logger = context.telemetry.logger.child({
+          trace_id: spanContext.traceId,
+          span_id: spanContext.spanId,
+        })
+        const execute = eraseContactMessage({
+          clock: context.clock,
+          unitOfWork: {
+            run: <T>(work: (ports: ContactErasurePorts) => Promise<T>): Promise<T> =>
+              context.db.transaction(async (tx: Transaction) => {
+                // The job completion commits or rolls back together with the operation and its effects.
+                const result = await work(
+                  createContactErasurePorts(tx, context.boss, context.clock)
+                )
+                const completed = await context.boss.complete(QUEUES.contactErase, job, null, {
+                  db: fromDrizzle(tx, sql),
+                })
+                if (completed.affected < 1) {
+                  throw new Error(`Job ${job.id} is no longer held by this attempt`)
+                }
+                return result
+              }),
+          },
+        })
+        try {
+          const result = await execute({
+            organizationId: job.data.organizationId,
+            operationId: job.data.operationId,
+            messageId: job.data.messageId,
+            requestedBy: job.data.requestedBy,
+          })
+          context.telemetry.recordJob({
+            queue: QUEUES.contactErase,
+            outcome: result.outcome,
+            durationMs: performance.now() - started,
+          })
+          logger.info(
+            {
+              event: "job.completed",
+              queue: QUEUES.contactErase,
+              outcome: result.outcome,
+              duration_ms: Math.round(performance.now() - started),
+            },
+            "job completed"
+          )
+          return result
+        } catch (error) {
+          context.telemetry.recordJob({
+            queue: QUEUES.contactErase,
+            outcome: "error",
+            durationMs: performance.now() - started,
+          })
+          logger.error(
+            {
+              event: "job.failed",
+              queue: QUEUES.contactErase,
+              error_name: error instanceof Error ? error.name : "unknown",
+            },
+            "job failed"
+          )
+          throw error
+        }
+      }
+    )
   }

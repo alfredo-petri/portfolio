@@ -17,6 +17,7 @@ import {
 import { setupTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
 import { createRequestHasher, uuidv7 } from "@portfolio/shared-kernel"
 
+import type { WorkerConfig } from "../src/config.ts"
 import { createWorkerContext, type WorkerContext, type WorkerOptions } from "../src/context.ts"
 
 export type NotifierCall = Parameters<ContactNotifier["notify"]>[0]
@@ -27,7 +28,11 @@ export type TestWorker = {
   organizationId: string
   notifierCalls: NotifierCall[]
   failNextNotification: () => void
-  submitMessage: (locale?: "en" | "pt-BR", idempotencyKey?: string) => Promise<string>
+  submitMessage: (
+    locale?: "en" | "pt-BR",
+    idempotencyKey?: string,
+    traceparent?: string | null
+  ) => Promise<string>
   grantOwner: (userId?: string) => Promise<{ userId: string; grantId: string }>
   revoke: (grantId: string) => Promise<void>
   requestErasure: (
@@ -43,7 +48,12 @@ export type TestWorker = {
 
 // Drives a worker context against a cloned database; jobs are fetched and settled by hand,
 // the same way pg-boss `work()` settles them.
-export const setupTestWorker = (options: Omit<WorkerOptions, "notifier"> = {}): TestWorker => {
+export const setupTestWorker = (
+  options: Omit<WorkerOptions, "notifier" | "telemetry"> & {
+    telemetry?: WorkerOptions["telemetry"]
+  } = {},
+  config: Partial<WorkerConfig> = {}
+): TestWorker => {
   const database = setupTestDatabase()
   const grantIds = new Map<string, string>()
   const state = { database, notifierCalls: [] as NotifierCall[] } as TestWorker
@@ -59,9 +69,11 @@ export const setupTestWorker = (options: Omit<WorkerOptions, "notifier"> = {}): 
         background: false,
         healthPort: 0,
         healthHost: "127.0.0.1",
+        ...config,
       },
       {
         ...options,
+        telemetry: { logLevel: "silent", ...options.telemetry },
         notifier: {
           notify: async (input) => {
             state.notifierCalls.push(input)
@@ -82,7 +94,11 @@ export const setupTestWorker = (options: Omit<WorkerOptions, "notifier"> = {}): 
       clock: state.context.clock,
       hasher: createRequestHasher("test-operation-hash-secret"),
     })
-    state.submitMessage = async (locale = "en", idempotencyKey = randomUUID()) => {
+    state.submitMessage = async (
+      locale = "en",
+      idempotencyKey = randomUUID(),
+      traceparent: string | null = null
+    ) => {
       const result = await submit({
         organizationId: state.organizationId,
         actor: { type: "anonymous" },
@@ -93,7 +109,7 @@ export const setupTestWorker = (options: Omit<WorkerOptions, "notifier"> = {}): 
           message: "Hello, I would like to talk about a project.",
           locale,
         },
-        traceparent: null,
+        traceparent,
       })
       if (result.kind !== "accepted") throw new Error(`Unexpected submission result ${result.kind}`)
       return (result.response.body as { id: string }).id

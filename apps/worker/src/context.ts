@@ -4,6 +4,7 @@ import { PgBoss } from "pg-boss"
 import type { ContactNotifier } from "@portfolio/contact"
 import { PGBOSS_SCHEMA, createDatabase, type Database, type Transaction } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
+import { createTelemetry, type Telemetry, type TelemetryConfig } from "@portfolio/telemetry"
 
 import type { WorkerConfig as Config } from "./config.ts"
 
@@ -14,6 +15,7 @@ export type WorkerOptions = {
   notifier?: ContactNotifier
   // Test seam: runs inside the notification transaction after the record and job completion.
   afterNotificationRecord?: (tx: Transaction) => Promise<void>
+  telemetry?: Partial<TelemetryConfig>
 }
 
 export type WorkerContext = {
@@ -23,6 +25,7 @@ export type WorkerContext = {
   boss: PgBoss
   clock: Clock
   notifier: ContactNotifier
+  telemetry: Telemetry
   afterNotificationRecord: (tx: Transaction) => Promise<void>
   close: () => Promise<void>
 }
@@ -50,7 +53,19 @@ export const createWorkerContext = async (
     registerInstance: config.background,
     max: 6,
   })
-  boss.on("error", () => undefined)
+  const telemetry = createTelemetry({
+    serviceName: "portfolio-worker",
+    serviceVersion: config.serviceVersion,
+    environment: config.deploymentEnvironment,
+    ...(config.otelEndpoint ? { otlpEndpoint: config.otelEndpoint } : {}),
+    ...options.telemetry,
+  })
+  boss.on("error", (error) => {
+    telemetry.logger.error(
+      { event: "pgboss.error", error_name: error instanceof Error ? error.name : "unknown" },
+      "pg-boss error"
+    )
+  })
   await boss.start()
   return {
     config,
@@ -59,10 +74,12 @@ export const createWorkerContext = async (
     boss,
     clock: options.clock ?? systemClock,
     notifier: options.notifier ?? recordingNotifier,
+    telemetry,
     afterNotificationRecord: options.afterNotificationRecord ?? (async () => undefined),
     close: async () => {
       await boss.stop({ graceful: true, timeout: 10_000 })
       if (!pool.ended) await pool.end()
+      await telemetry.shutdown()
     },
   }
 }

@@ -6,6 +6,7 @@ import { createRequestHasher, isUuid } from "@portfolio/shared-kernel"
 
 import type { ApiContext } from "../context.ts"
 import { sendError } from "../http/errors.ts"
+import { requestTraceparent } from "../http/trace.ts"
 
 export const registerContactRoutes = (app: FastifyInstance, context: ApiContext): void => {
   const submit = submitContactMessage({
@@ -32,7 +33,7 @@ export const registerContactRoutes = (app: FastifyInstance, context: ApiContext)
         actor: { type: "anonymous" },
         idempotencyKey,
         input: request.body,
-        traceparent: null,
+        traceparent: requestTraceparent(request) ?? null,
       })
     } catch {
       return sendError(reply, 503, "unavailable")

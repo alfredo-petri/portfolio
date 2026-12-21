@@ -5,6 +5,7 @@ import { afterAll, beforeAll } from "vitest"
 
 import type { Role } from "@portfolio/access"
 import { createDatabase, insertGrant, revokeGrant, type UnitOfWorkOptions } from "@portfolio/db"
+import type { TelemetryConfig } from "@portfolio/telemetry"
 import { setupTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
 import type { Locale } from "@portfolio/shared-kernel"
 
@@ -44,7 +45,13 @@ const COUNTABLE = new Set([
 // Rate limiting is generous by default so that tests submitting many messages are not throttled.
 export const setupTestApp = (
   unitOfWork: UnitOfWorkOptions = {},
-  config: Partial<Pick<ApiConfig, "contactRateLimit">> = {}
+  config: Partial<
+    Pick<
+      ApiConfig,
+      "contactRateLimit" | "otelEndpoint" | "serviceVersion" | "deploymentEnvironment"
+    >
+  > = {},
+  telemetry: Partial<TelemetryConfig> = { logLevel: "silent" }
 ): TestApp => {
   const database = setupTestDatabase()
   const state = { database } as TestApp
@@ -71,7 +78,7 @@ export const setupTestApp = (
         },
         ...config,
       },
-      { unitOfWork }
+      { unitOfWork, telemetry }
     )
     state.app = await buildApp(state.context)
     const db = createDatabase({ client: database.pool })

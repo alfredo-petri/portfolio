@@ -15,6 +15,7 @@ import { createRequestHasher, isUuid } from "@portfolio/shared-kernel"
 import { resolveActor } from "../auth/routes.ts"
 import type { ApiContext } from "../context.ts"
 import { sendError } from "../http/errors.ts"
+import { requestTraceparent } from "../http/trace.ts"
 
 const cursorSchema = z.object({ r: z.iso.datetime(), i: z.uuid() })
 
@@ -119,7 +120,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
         idempotencyKey,
         messageId: params.data.id,
         input: body.data,
-        traceparent: null,
+        traceparent: requestTraceparent(request) ?? null,
       })
     } catch {
       return sendError(reply, 503, "unavailable")

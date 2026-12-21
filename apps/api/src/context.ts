@@ -1,10 +1,11 @@
 import pg from "pg"
 import { PgBoss } from "pg-boss"
 
+import { createTelemetry, type Telemetry, type TelemetryConfig } from "@portfolio/telemetry"
 import { PGBOSS_SCHEMA, createDatabase, type Database, type UnitOfWorkOptions } from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
-import { createAuth, type Auth, type AuthConfig } from "./auth/auth.ts"
+import { createAuth, type Auth } from "./auth/auth.ts"
 import type { ApiConfig } from "./config.ts"
 
 export type ApiContext = {
@@ -14,6 +15,7 @@ export type ApiContext = {
   boss: PgBoss
   auth: Auth
   clock: Clock
+  telemetry: Telemetry
   unitOfWork: UnitOfWorkOptions
   close: () => Promise<void>
 }
@@ -23,6 +25,7 @@ export const systemClock: Clock = { now: () => new Date() }
 export type ApiContextOptions = {
   clock?: Clock
   unitOfWork?: UnitOfWorkOptions
+  telemetry?: Partial<TelemetryConfig>
 }
 
 export const createApiContext = async (
@@ -43,7 +46,19 @@ export const createApiContext = async (
     registerInstance: false,
     max: 4,
   })
-  boss.on("error", () => undefined)
+  const telemetry = createTelemetry({
+    serviceName: "portfolio-api",
+    serviceVersion: config.serviceVersion,
+    environment: config.deploymentEnvironment,
+    ...(config.otelEndpoint ? { otlpEndpoint: config.otelEndpoint } : {}),
+    ...options.telemetry,
+  })
+  boss.on("error", (error) => {
+    telemetry.logger.error(
+      { event: "pgboss.error", error_name: error instanceof Error ? error.name : "unknown" },
+      "pg-boss error"
+    )
+  })
   await boss.start()
   const db = createDatabase({ client: pool })
   return {
@@ -53,10 +68,12 @@ export const createApiContext = async (
     boss,
     auth: createAuth(db, config.auth),
     clock: options.clock ?? systemClock,
+    telemetry,
     unitOfWork: options.unitOfWork ?? {},
     close: async () => {
       await boss.stop({ graceful: false })
       if (!pool.ended) await pool.end()
+      await telemetry.shutdown()
     },
   }
 }

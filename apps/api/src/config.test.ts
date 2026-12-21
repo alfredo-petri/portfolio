@@ -51,7 +51,9 @@ describe("loadApiConfig", () => {
   })
 
   it("uses safe defaults for optional values", () => {
-    const { GITHUB_CLIENT_ID: _id, GITHUB_CLIENT_SECRET: _secret, ...withoutGithub } = valid
+    const withoutGithub: NodeJS.ProcessEnv = { ...valid }
+    delete withoutGithub.GITHUB_CLIENT_ID
+    delete withoutGithub.GITHUB_CLIENT_SECRET
     const config = loadApiConfig(withoutGithub)
 
     expect(config.port).toBe(4000)
