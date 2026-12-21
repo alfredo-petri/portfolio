@@ -39,3 +39,12 @@ Os redirecionamentos antigos usam `redirects` do `vercel.json` sem `trailingSlas
 | Geist auto-hospedada com `font-display: optional` e pré-carga | O protótipo declarava `--font-sans` circular e renderizava em fonte serifada; a troca tardia de fonte causava CLS acima de 0 |
 | Vitest com `--no-experimental-webstorage` | O `localStorage` global do Node 26 escondia o do Happy DOM |
 
+## 2026-12-21 — Revisão da P1 na web
+
+- **Foco acessível:** controles e itens do menu de tema usam contorno de 2px em `--foreground` (`outline`, não anel ciano) porque `--ring` tem cerca de 2,4:1 no tema claro. Nenhum valor de token mudou. O item do menu usa contorno interno e mantém o ícone de seleção separado; o botão não anima o contorno. Coberto por teste de navegador que mede o contorno renderizado com Tab e setas nos dois temas.
+- **Preferências (D-029):** escolhas de idioma e tema e as preferências do sistema são preservadas; o contraste e o foco acessível valem em qualquer configuração. Sem preferência salva, tema segue o sistema e o idioma segue a URL.
+- **`smoke:redirects`:** argumentos são validados estritamente; `--expect-sha` sem valor, com SHA que não tenha 40 hexadecimais ou repetido encerra com erro, em vez de desligar a verificação do SHA em silêncio.
+- **Changesets:** a política valida cada entrada contra os nomes reais dos pacotes `@portfolio/*` do workspace e exige bump efetivo e nota em todas. `release:version` agrega as notas de todos os pacotes do grupo `fixed`, em ordem de nome, sem duplicatas, sem placeholders do Changesets e preservando o histórico do `CHANGELOG.md` da raiz.
+- **Lighthouse (Q11):** medição local de laboratório sobre o build de produção com Lighthouse 12.8.2 e HeadlessChrome 161, 100 de desempenho e 100 de acessibilidade em `/` e `/pt-br`. Não substitui a revisão humana de CA-12 (leitor de tela e zoom de 200%).
+- **`jsdom` no lockfile:** não é dependência declarada nem usada; permanece como peer opcional resolvido pelo `pnpm` no lockfile gerado antes da limpeza. Não editar o lockfile à mão; uma regeneração completa com `pnpm` pode removê-lo junto com outras resoluções órfãs.
+

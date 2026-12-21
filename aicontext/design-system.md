@@ -14,7 +14,7 @@
 
 A web usa [tokens CSS em OKLCH](../apps/web/src/styles/global.css), a Geist auto-hospedada ([faces e pré-carga](../apps/web/src/styles/fonts.ts), arquivos do Fontsource) e a [configuração shadcn](../apps/web/components.json). São a fonte dos valores implementados. Migrar para [Morphic](integracoes/morphic.md) sem duplicar esses valores em componentes. As faces usam `font-display: optional` com pré-carga da Latin: a fonte que não chega antes da primeira pintura não é trocada depois, o que mantém o CLS em 0.
 
-No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` nos cards, `bg-primary text-primary-foreground hover:bg-primary/90` nos botões e `focus-visible:ring-ring focus-visible:ring-offset-2` no foco. Reservar `prose` do `@tailwindcss/typography` para o corpo do artigo. O [layout base](../apps/web/src/layouts/BaseLayout.astro) aplica o tema por classe em `<html>`; os componentes consomem tokens sem condicionais por modo.
+No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` nos cards e `bg-primary text-primary-foreground hover:bg-primary/90` nos botões. O foco visível usa `focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground`: o anel `--ring` (ciano) tem cerca de 2,4:1 sobre branco no tema claro, abaixo dos 3:1 exigidos para indicador de foco (WCAG 2.2, 1.4.11); `--foreground` tem mais de 15:1 nos dois temas. O contorno não participa das transições do botão. Reservar `prose` do `@tailwindcss/typography` para o corpo do artigo. O [layout base](../apps/web/src/layouts/BaseLayout.astro) aplica o tema por classe em `<html>`; os componentes consomem tokens sem condicionais por modo.
 
 **Texto de link:** o `primary` (cyan-500 no claro) tem cerca de 2,4:1 sobre o fundo branco e não serve como cor de texto. Links de texto usam `text-foreground` com sublinhado `decoration-primary`, como na [página 404](../apps/web/src/pages/404.astro), sem alterar os tokens aprovados. Um token específico para texto (por exemplo cyan-700) depende de decisão de marca.
 
@@ -22,7 +22,7 @@ No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` no
 
 ## Estados e acessibilidade
 
-Usar HTML semântico (`header`, `nav`, `main`, `article`, `aside`, `footer`), teclado, foco visível com `focus-visible:ring-2` e token de anel, nomes acessíveis e `aria-label` só quando necessário. Verificar WCAG 2.2 AA, contraste nos dois temas, leitura em telas pequenas, leitor de tela e zoom. Mínimo 4,5:1 para texto normal e 3:1 para texto grande e indicadores essenciais. Usar `eslint-plugin-jsx-a11y` nas superfícies JSX.
+Usar HTML semântico (`header`, `nav`, `main`, `article`, `aside`, `footer`), teclado, foco visível com contorno `foreground` de 2px e contraste mínimo de 3:1 contra os fundos adjacentes nos dois temas, nomes acessíveis e `aria-label` só quando necessário. Itens de menu recebem o mesmo contorno, desenhado para dentro (`outline-offset: -2px`) para não ser recortado; a seleção é indicada pelo ícone de marca e pelo peso da fonte, separada do foco. O teste de navegador mede o contraste renderizado de cada controle e de todos os itens do menu de tema com Tab e setas nos dois temas. Verificar WCAG 2.2 AA, contraste nos dois temas, leitura em telas pequenas, leitor de tela e zoom. Mínimo 4,5:1 para texto normal e 3:1 para texto grande e indicadores essenciais. Usar `eslint-plugin-jsx-a11y` nas superfícies JSX.
 
 Toda listagem e operação assíncrona acima de 200 ms exige carregamento contextual, erro acionável, vazio descritivo e sucesso perceptível conforme aplicável. Reservar dimensões de imagens e skeletons; limitar hidratação, usar lazy loading fora da área crítica e medir Web Vitals.
 
@@ -38,6 +38,6 @@ Toda listagem e operação assíncrona acima de 200 ms exige carregamento contex
 | LanguageSwitcher | [componente](../apps/web/src/components/LanguageSwitcher.astro), Astro, sem JS | `locale`, `routeId`; link para a mesma rota no outro idioma, com `hreflang` e `lang` |
 | HomeContent | [componente](../apps/web/src/components/HomeContent.astro), Astro | `locale`; conteúdo da Home |
 | ThemeToggle | [ilha](../apps/web/src/theme/ThemeToggle.tsx), React `client:load` | `labels` (`label`, `light`, `dark`, `system`); menu de rádio Radix com o [hook](../apps/web/src/theme/use-theme.ts) `useTheme` |
-| Button, DropdownMenu | [ui](../apps/web/src/components/ui/), shadcn/ui (Radix) | Primitivos gerados pelo CLI do shadcn; variantes `default`, `ghost` e tamanhos, entre outras |
+| Button, DropdownMenu | [ui](../apps/web/src/components/ui/), shadcn/ui (Radix) | Primitivos gerados pelo CLI do shadcn; variantes `default`, `ghost` e tamanhos, entre outras. O foco usa `outline-foreground`; os itens do menu usam contorno interno e não animam o contorno |
 
 Registrar cada novo componente na mesma alteração, com tipo, caminho, função, entradas e variantes. Colocar componentes usados por mais de um módulo em `src/components/` da aplicação; específicos em `src/features/<domínio>/components/`. Layouts de rota permanecem na camada de apresentação.
