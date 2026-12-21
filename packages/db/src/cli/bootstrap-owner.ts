@@ -3,7 +3,7 @@ import { parseArgs } from "node:util"
 import { drizzle } from "drizzle-orm/node-postgres"
 import pg from "pg"
 
-import { isUuid } from "@portfolio/shared-kernel"
+import { canonicalUuid, isUuid } from "@portfolio/shared-kernel"
 
 import { bootstrapOwner } from "../bootstrap.ts"
 
@@ -22,8 +22,9 @@ if (!connectionString || !values.email || !values.name || !values["organization-
   )
   process.exit(1)
 }
-const organizationId = process.env.PORTFOLIO_ORGANIZATION_ID
-if (!organizationId || !isUuid(organizationId)) {
+const rawOrganizationId = process.env.PORTFOLIO_ORGANIZATION_ID
+const organizationId = canonicalUuid(rawOrganizationId)
+if (!rawOrganizationId || !isUuid(rawOrganizationId) || !organizationId) {
   process.stderr.write("PORTFOLIO_ORGANIZATION_ID is required and must be a UUID.\n")
   process.exit(1)
 }

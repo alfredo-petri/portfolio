@@ -56,7 +56,14 @@ export type Telemetry = {
     statusCode: number
     durationMs: number
   }) => void
-  recordJob: (input: { queue: string; outcome: string; durationMs: number }) => void
+  recordJob: (input: {
+    queue: string
+    outcome: string
+    durationMs: number
+    retryCount?: number
+    definitive?: boolean
+  }) => void
+  recordQueueDepth: (depths: readonly { queue: string; state: string; value: number }[]) => void
   forceFlush: () => Promise<void>
   shutdown: () => Promise<void>
 }
@@ -250,6 +257,27 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
     unit: "ms",
     description: "Worker job duration",
   })
+  const jobFailures = meter.createCounter("portfolio.job.failures", {
+    description: "Job execution failures",
+  })
+  const jobRetries = meter.createCounter("portfolio.job.retries", {
+    description: "Job failures that will be retried",
+  })
+  const jobDeadLetter = meter.createCounter("portfolio.job.dead_letter", {
+    description: "Definitive job failures (dead letter)",
+  })
+  const depths = new Map<string, { queue: string; state: string; value: number }>()
+  const depthGauge = meter.createObservableGauge("portfolio.queue.depth", {
+    description: "Jobs per queue and state",
+  })
+  depthGauge.addCallback((result) => {
+    for (const entry of depths.values()) {
+      result.observe(entry.value, {
+        "messaging.destination.name": entry.queue,
+        "queue.state": entry.state,
+      })
+    }
+  })
 
   const logger = pino(
     {
@@ -295,8 +323,18 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
         "http.response.status_code": statusCode,
       })
     },
-    recordJob: ({ queue, outcome, durationMs }) => {
+    recordJob: ({ queue, outcome, durationMs, definitive }) => {
       jobDuration.record(durationMs, { "messaging.destination.name": queue, outcome })
+      if (outcome === "error") {
+        jobFailures.add(1, { "messaging.destination.name": queue })
+        if (definitive) jobDeadLetter.add(1, { "messaging.destination.name": queue })
+        else jobRetries.add(1, { "messaging.destination.name": queue })
+      }
+    },
+    recordQueueDepth: (entries) => {
+      for (const entry of entries) {
+        depths.set(`${entry.queue}:${entry.state}`, entry)
+      }
     },
     forceFlush: async () => {
       await Promise.allSettled([tracerProvider.forceFlush(), meterProvider.forceFlush()])

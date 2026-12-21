@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 
 import { z } from "zod"
 
-import { isUuid } from "@portfolio/shared-kernel"
+import { canonicalUuid, isUuid } from "@portfolio/shared-kernel"
 
 import type { AuthConfig } from "./auth/auth.ts"
 
@@ -62,7 +62,10 @@ const origins = z
 const apiEnvSchema = z
   .object({
     DATABASE_URL: postgresUrl,
-    PORTFOLIO_ORGANIZATION_ID: z.string().refine(isUuid, "must be a UUID v4 or v7"),
+    PORTFOLIO_ORGANIZATION_ID: z
+      .string()
+      .refine(isUuid, "must be a UUID v4 or v7")
+      .transform((value) => canonicalUuid(value) ?? value),
     OPERATION_HASH_SECRET: secret,
     BETTER_AUTH_SECRET: secret,
     BETTER_AUTH_URL: z.url("must be a URL"),

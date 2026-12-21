@@ -182,6 +182,10 @@ describe("administrative guards apply to the registered route scope", () => {
     const user = await harness.signIn()
     await harness.grant(user.userId, "owner", "all")
 
+    const before = {
+      operations: await harness.countRows("app.operation"),
+      events: await harness.countRows("app.domain_event"),
+    }
     const response = await harness.app.inject({
       method: "POST",
       url: `/v1/admin/contact-messages/${messageId}/erasure`,
@@ -192,7 +196,9 @@ describe("administrative guards apply to the registered route scope", () => {
     expect(response.statusCode).toBe(413)
     expect(response.json()).toEqual({ error: { code: "payload_too_large" } })
     expect(response.headers["cache-control"]).toBe("no-store")
-    expect(await harness.countRows("app.operation")).toBe(0)
-    expect(await harness.countRows("app.domain_event")).toBe(0)
+    expect({
+      operations: await harness.countRows("app.operation"),
+      events: await harness.countRows("app.domain_event"),
+    }).toEqual(before)
   })
 })

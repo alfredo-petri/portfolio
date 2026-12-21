@@ -1,4 +1,4 @@
-import { actorKey, type Actor, type Locale } from "@portfolio/shared-kernel"
+import { actorKey, canonicalUuid, type Actor, type Locale } from "@portfolio/shared-kernel"
 
 export type Role = "owner" | "admin"
 
@@ -79,8 +79,10 @@ export const decide = (
   grants: AccessGrant[],
   now: Date
 ): AccessDecision => {
-  const { organizationId, actor, action, resource } = request
-  if (resource.organizationId !== organizationId) return deny("organization_mismatch")
+  const { actor, action, resource } = request
+  const organizationId = canonicalUuid(request.organizationId) ?? request.organizationId
+  const resourceOrganizationId = canonicalUuid(resource.organizationId) ?? resource.organizationId
+  if (resourceOrganizationId !== organizationId) return deny("organization_mismatch")
   if (action === "contact-message.submit") {
     return resource.type === "contact-message"
       ? { allowed: true, grantId: null }
@@ -90,7 +92,9 @@ export const decide = (
     return deny(actor.type === "anonymous" ? "unauthenticated" : "no_grant")
 
   const ownGrants = grants.filter(
-    (grant) => grant.organizationId === organizationId && grant.userId === actor.userId
+    (grant) =>
+      (canonicalUuid(grant.organizationId) ?? grant.organizationId) === organizationId &&
+      grant.userId === actor.userId
   )
   const active = ownGrants.filter((grant) => isActive(grant, now)).sort(compareGrants)
   if (active.length === 0) return deny(noActiveReason(ownGrants))

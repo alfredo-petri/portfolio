@@ -60,6 +60,9 @@ describe("API process entrypoint (P2)", () => {
       DEPLOYMENT_ENVIRONMENT: "test",
     }
     delete env.OTEL_EXPORTER_OTLP_ENDPOINT
+    delete env.GITHUB_CLIENT_ID
+    delete env.GITHUB_CLIENT_SECRET
+    delete env.BETTER_AUTH_TEST_CREDENTIALS
     child = spawn(process.execPath, [MAIN], { env, stdio: ["ignore", "ignore", "pipe"] })
     child.stderr?.setEncoding("utf8")
     child.stderr?.on("data", (chunk: string) => {

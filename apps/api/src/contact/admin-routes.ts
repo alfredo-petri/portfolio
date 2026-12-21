@@ -10,14 +10,14 @@ import {
   type ListCursor,
 } from "@portfolio/contact"
 import { createContactErasureUnitOfWork, createContactReadUnitOfWork } from "@portfolio/db"
-import { createRequestHasher, isUuid } from "@portfolio/shared-kernel"
+import { canonicalUuid, createRequestHasher, isUuid } from "@portfolio/shared-kernel"
 
 import { resolveActor } from "../auth/routes.ts"
 import type { ApiContext } from "../context.ts"
 import { sendError } from "../http/errors.ts"
 import { requestTraceparent } from "../http/trace.ts"
 
-const cursorSchema = z.object({ r: z.iso.datetime(), i: z.uuid() })
+const cursorSchema = z.object({ r: z.iso.datetime(), i: z.string().refine(isUuid) })
 
 const encodeCursor = (cursor: ListCursor): string =>
   Buffer.from(JSON.stringify({ r: cursor.receivedAt.toISOString(), i: cursor.id })).toString(
@@ -29,17 +29,33 @@ const decodeCursor = (value: string): ListCursor | null => {
     const parsed = cursorSchema.safeParse(
       JSON.parse(Buffer.from(value, "base64url").toString("utf8"))
     )
-    return parsed.success ? { receivedAt: new Date(parsed.data.r), id: parsed.data.i } : null
+    return parsed.success
+      ? {
+          receivedAt: new Date(parsed.data.r),
+          id: canonicalUuid(parsed.data.i) ?? parsed.data.i,
+        }
+      : null
   } catch {
     return null
   }
 }
 
 const erasureBodySchema = z.strictObject({ confirm: z.literal(true) })
-const idParamsSchema = z.object({ id: z.uuid() })
+const idParamsSchema = z.object({
+  id: z.uuid().transform((value) => canonicalUuid(value) ?? value),
+})
 
 const querySchema = z.strictObject({
-  limit: z.coerce.number().int().min(1).max(MAX_PAGE_SIZE).default(DEFAULT_PAGE_SIZE),
+  limit: z.preprocess(
+    (value) => (value === undefined ? String(DEFAULT_PAGE_SIZE) : value),
+    z
+      .string()
+      .regex(/^[0-9]+$/, "must be a decimal integer")
+      .transform(Number)
+      .refine((value) => Number.isInteger(value) && value >= 1 && value <= MAX_PAGE_SIZE, {
+        message: "must be between 1 and 50",
+      })
+  ),
   cursor: z.string().optional(),
 })
 
@@ -88,7 +104,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
     clock: context.clock,
   })
 
-  app.post("/contact-messages/:id/erasure", async (request, reply) => {
+  app.post("/contact-messages/:id/erasure", { bodyLimit: 16 * 1024 }, async (request, reply) => {
     const actor = await resolveActor(context.auth, request)
     if (actor.type === "anonymous") return sendError(reply, 401, "unauthenticated")
 
@@ -98,6 +114,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
         { path: "Idempotency-Key", code: "invalid_header" },
       ])
     }
+    const canonicalKey = canonicalUuid(idempotencyKey) ?? idempotencyKey
     const params = idParamsSchema.safeParse(request.params)
     if (!params.success) return sendError(reply, 404, "not_found")
 
@@ -117,7 +134,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
       result = await requestErasure({
         organizationId: context.config.organizationId,
         actor,
-        idempotencyKey,
+        idempotencyKey: canonicalKey,
         messageId: params.data.id,
         input: body.data,
         traceparent: requestTraceparent(request) ?? null,

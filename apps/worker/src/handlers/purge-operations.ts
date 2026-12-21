@@ -1,6 +1,6 @@
 import { SpanKind, runSpan } from "@portfolio/telemetry"
 import { purgeExpiredSubmissions } from "@portfolio/contact"
-import { QUEUES } from "@portfolio/db"
+import { QUEUES, QUEUE_DEFINITIONS } from "@portfolio/db"
 import { createOperationStore } from "@portfolio/db"
 
 import type { WorkerContext } from "../context.ts"
@@ -10,8 +10,9 @@ export const createPurgeOperationsHandler = (context: WorkerContext) => {
     operations: createOperationStore(context.db),
     clock: context.clock,
   })
-  return async (): Promise<number> => {
+  return async (job?: { retryCount?: number }): Promise<number> => {
     const started = performance.now()
+    const retryCount = job?.retryCount ?? 0
     return runSpan(
       context.telemetry,
       { name: "operations.purge", kind: SpanKind.INTERNAL },
@@ -43,6 +44,11 @@ export const createPurgeOperationsHandler = (context: WorkerContext) => {
             queue: QUEUES.operationsPurge,
             outcome: "error",
             durationMs: performance.now() - started,
+            retryCount,
+            definitive:
+              retryCount >=
+              (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.operationsPurge)
+                ?.retryLimit ?? 0),
           })
           logger.error(
             {

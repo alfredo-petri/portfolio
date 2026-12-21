@@ -16,3 +16,7 @@ export const uuidv7 = (now: number = Date.now()): string => {
   const hex = bytes.toString("hex")
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
+
+// Canonical UUID form used at every boundary; callers validate shape separately.
+export const canonicalUuid = (value: unknown): string | null =>
+  typeof value === "string" && isUuid(value.trim()) ? value.trim().toLowerCase() : null

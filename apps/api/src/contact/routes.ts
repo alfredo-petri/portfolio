@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify"
 
 import { submitContactMessage, SUBMIT_ROUTE } from "@portfolio/contact"
 import { createContactUnitOfWork } from "@portfolio/db"
-import { createRequestHasher, isUuid } from "@portfolio/shared-kernel"
+import { canonicalUuid, createRequestHasher, isUuid } from "@portfolio/shared-kernel"
 
 import type { ApiContext } from "../context.ts"
 import { sendError } from "../http/errors.ts"
@@ -25,13 +25,14 @@ export const registerContactRoutes = (app: FastifyInstance, context: ApiContext)
         { path: "Idempotency-Key", code: "invalid_header" },
       ])
     }
+    const canonicalKey = canonicalUuid(idempotencyKey) ?? idempotencyKey
 
     let result: Awaited<ReturnType<typeof submit>>
     try {
       result = await submit({
         organizationId: context.config.organizationId,
         actor: { type: "anonymous" },
-        idempotencyKey,
+        idempotencyKey: canonicalKey,
         input: request.body,
         traceparent: requestTraceparent(request) ?? null,
       })

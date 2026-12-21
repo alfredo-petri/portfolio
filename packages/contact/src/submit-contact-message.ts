@@ -1,6 +1,7 @@
 import {
   QUEUES,
   actorKey,
+  canonicalUuid,
   uuidv7,
   type Actor,
   type Clock,
@@ -42,6 +43,8 @@ export const submitContactMessage =
     if (!parsed.success) return { kind: "invalid", fields: toFieldIssues(parsed.error) }
     const input = parsed.data
 
+    const organizationId = canonicalUuid(command.organizationId) ?? command.organizationId
+    const idempotencyKey = canonicalUuid(command.idempotencyKey) ?? command.idempotencyKey
     const requestHash = hasher.hash({
       method: "POST",
       route: SUBMIT_ROUTE,
@@ -55,10 +58,10 @@ export const submitContactMessage =
       const messageId = uuidv7(now.getTime())
       const begin = await operations.begin(
         {
-          organizationId: command.organizationId,
+          organizationId,
           actorKey: actorKey(command.actor),
           action: SUBMIT_ACTION,
-          idempotencyKey: command.idempotencyKey,
+          idempotencyKey,
         },
         { resourceType: "contact-message", resourceId: messageId },
         requestHash,
@@ -70,7 +73,7 @@ export const submitContactMessage =
       }
 
       await messages.insert({
-        organizationId: command.organizationId,
+        organizationId,
         id: messageId,
         locale: input.locale,
         name: input.name,
@@ -83,7 +86,7 @@ export const submitContactMessage =
         id: uuidv7(now.getTime()),
         type: MESSAGE_RECEIVED,
         version: 1,
-        organizationId: command.organizationId,
+        organizationId,
         occurredAt: now.toISOString(),
         actor: { type: "anonymous", id: null },
         subject: { type: "contact-message", id: messageId },
@@ -96,7 +99,7 @@ export const submitContactMessage =
         QUEUES.contactNotify,
         {
           eventId: event.id,
-          organizationId: command.organizationId,
+          organizationId,
           messageId,
           traceparent: command.traceparent,
         },

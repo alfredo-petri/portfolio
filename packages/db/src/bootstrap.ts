@@ -1,6 +1,6 @@
 import { and, eq, gt, isNull, or, sql } from "drizzle-orm"
 
-import { isUuid, uuidv7 } from "@portfolio/shared-kernel"
+import { canonicalUuid, uuidv7 } from "@portfolio/shared-kernel"
 
 import { insertGrant } from "./adapters/access.ts"
 import type { Database } from "./adapters/unit-of-work.ts"
@@ -28,10 +28,10 @@ export const bootstrapOwner = (
   input: BootstrapOwnerInput
 ): Promise<BootstrapOwnerResult> => {
   // D-025: the organization id must come from configuration (same id as the API).
-  if (!isUuid(input.organizationId)) {
+  const organizationId = canonicalUuid(input.organizationId)
+  if (!organizationId) {
     return Promise.reject(new Error("organizationId must be a UUID (PORTFOLIO_ORGANIZATION_ID)"))
   }
-  const organizationId = input.organizationId
   return db.transaction(async (tx) => {
     await tx
       .insert(organization)

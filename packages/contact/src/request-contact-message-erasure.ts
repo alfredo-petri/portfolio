@@ -2,6 +2,7 @@ import type { DenyReason } from "@portfolio/access"
 import {
   QUEUES,
   actorKey,
+  canonicalUuid,
   uuidv7,
   type Actor,
   type Clock,
@@ -44,11 +45,14 @@ export const requestContactMessageErasure =
   async (
     command: RequestContactMessageErasureCommand
   ): Promise<RequestContactMessageErasureResult> => {
+    const organizationId = canonicalUuid(command.organizationId) ?? command.organizationId
+    const messageId = canonicalUuid(command.messageId) ?? command.messageId
+    const idempotencyKey = canonicalUuid(command.idempotencyKey) ?? command.idempotencyKey
     const requestHash = hasher.hash({
       method: "POST",
       route: ERASE_ROUTE,
       resourceType: "contact-message",
-      resourceId: command.messageId,
+      resourceId: messageId,
       body: command.input,
     })
 
@@ -56,11 +60,11 @@ export const requestContactMessageErasure =
       const now = clock.now()
       const recordAudit = (decision: "allowed" | "denied", reason: DenyReason | null) =>
         audit.record({
-          organizationId: command.organizationId,
+          organizationId,
           actorKey: actorKey(command.actor),
           action: ERASE_ACTION,
           resourceType: "contact-message",
-          resourceId: command.messageId,
+          resourceId: messageId,
           decision,
           reason,
           operationId: null,
@@ -68,16 +72,16 @@ export const requestContactMessageErasure =
           occurredAt: now,
         })
 
-      const current = await messages.findCurrent(command.organizationId, command.messageId)
+      const current = await messages.findCurrent(organizationId, messageId)
       if (!current) return { kind: "not-found" }
 
       const decision = await access.authorize({
-        organizationId: command.organizationId,
+        organizationId,
         actor: command.actor,
         action: ERASE_ACTION,
         resource: {
           type: "contact-message",
-          organizationId: command.organizationId,
+          organizationId,
           id: current.id,
           locale: current.locale,
           state: current.state,
@@ -90,12 +94,12 @@ export const requestContactMessageErasure =
 
       const begin = await operations.begin(
         {
-          organizationId: command.organizationId,
+          organizationId,
           actorKey: actorKey(command.actor),
           action: ERASE_ACTION,
-          idempotencyKey: command.idempotencyKey,
+          idempotencyKey,
         },
-        { resourceType: "contact-message", resourceId: command.messageId },
+        { resourceType: "contact-message", resourceId: messageId },
         requestHash,
         (operationId) => ({
           statusCode: 202,
@@ -117,7 +121,7 @@ export const requestContactMessageErasure =
       if (current.state === "erased") {
         // I5b: a new key for an erased message completes at once with no event or job.
         // The stored and returned response stays the original 202 pending (R5, D-020).
-        await operations.complete(command.organizationId, begin.id, "succeeded", {
+        await operations.complete(organizationId, begin.id, "succeeded", {
           outcome: "already-erased",
         })
         return {
@@ -132,24 +136,24 @@ export const requestContactMessageErasure =
         id: uuidv7(now.getTime()),
         type: ERASURE_REQUESTED,
         version: 1,
-        organizationId: command.organizationId,
+        organizationId,
         occurredAt: now.toISOString(),
         actor:
           command.actor.type === "user"
             ? { type: "user", id: command.actor.userId }
             : { type: "system", id: null },
-        subject: { type: "contact-message", id: command.messageId },
+        subject: { type: "contact-message", id: messageId },
         operationId: begin.id,
         traceparent: command.traceparent,
-        payload: { messageId: command.messageId },
+        payload: { messageId: messageId },
       }
       await outbox.append(event)
       await jobs.enqueue(
         QUEUES.contactErase,
         {
           operationId: begin.id,
-          organizationId: command.organizationId,
-          messageId: command.messageId,
+          organizationId,
+          messageId,
           requestedBy: actorKey(command.actor),
           traceparent: command.traceparent,
         },

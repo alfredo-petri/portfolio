@@ -31,6 +31,8 @@
     "changeset:check": "node scripts/changeset-check.mts --base",
     "release:version": "node scripts/release-version.mts",
     "release:check": "node scripts/release-version.mts --check",
+    "dev:api": "pnpm --filter @portfolio/api dev",
+    "dev:worker": "pnpm --filter @portfolio/worker dev",
     "prepare": "husky"
   },
   "lint-staged": {

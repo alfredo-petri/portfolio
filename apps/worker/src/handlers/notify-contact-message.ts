@@ -5,6 +5,7 @@ import { SpanKind, runSpan } from "@portfolio/telemetry"
 import { notifyContactMessage, type NotifyContactMessageResult } from "@portfolio/contact"
 import {
   QUEUES,
+  QUEUE_DEFINITIONS,
   createContactMessageRepository,
   createContactNotificationLog,
   sql,
@@ -90,6 +91,11 @@ export const createNotifyHandler = (context: WorkerContext) => {
             queue: QUEUES.contactNotify,
             outcome: "error",
             durationMs: performance.now() - started,
+            retryCount: job.retryCount,
+            definitive:
+              job.retryCount >=
+              (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactNotify)?.retryLimit ??
+                0),
           })
           logger.error(
             {

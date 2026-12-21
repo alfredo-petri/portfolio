@@ -134,7 +134,13 @@ describe("queue and job metrics", () => {
     expect(byName.has("portfolio.job.failures")).toBe(true)
     expect(byName.has("portfolio.job.dead_letter")).toBe(true)
     expect(byName.has("portfolio.queue.depth")).toBe(true)
-    const sample = [...byName.values()].flatMap((metric) => metric.dataPoints)
+    const sample: { attributes: Record<string, unknown> }[] = []
+    for (const metric of byName.values()) {
+      const points = (Array.isArray(metric.dataPoints)
+        ? metric.dataPoints
+        : [metric.dataPoints]) as unknown as { attributes: Record<string, unknown> }[]
+      sample.push(...points)
+    }
     const json = JSON.stringify(sample.map((point) => point.attributes))
     expect(json).toContain("contact.notify")
     expect(json).toContain("contact.erase.dead")

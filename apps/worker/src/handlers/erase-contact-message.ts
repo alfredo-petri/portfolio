@@ -7,7 +7,13 @@ import {
   type ContactErasurePorts,
   type EraseContactMessageResult,
 } from "@portfolio/contact"
-import { QUEUES, createContactErasurePorts, sql, type Transaction } from "@portfolio/db"
+import {
+  QUEUES,
+  QUEUE_DEFINITIONS,
+  createContactErasurePorts,
+  sql,
+  type Transaction,
+} from "@portfolio/db"
 
 import type { WorkerContext } from "../context.ts"
 
@@ -88,6 +94,11 @@ export const createEraseHandler =
             queue: QUEUES.contactErase,
             outcome: "error",
             durationMs: performance.now() - started,
+            retryCount: job.retryCount,
+            definitive:
+              job.retryCount >=
+              (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactErase)?.retryLimit ??
+                0),
           })
           logger.error(
             {

@@ -1,5 +1,5 @@
 import type { DenyReason } from "@portfolio/access"
-import { actorKey, type Actor, type Clock } from "@portfolio/shared-kernel"
+import { actorKey, canonicalUuid, type Actor, type Clock } from "@portfolio/shared-kernel"
 
 import type { ContactReadUnitOfWork, OperationState } from "./ports.ts"
 
@@ -21,18 +21,20 @@ export const readContactOperation =
   ({ unitOfWork, clock }: { unitOfWork: ContactReadUnitOfWork; clock: Clock }) =>
   async (query: ReadContactOperationQuery): Promise<ReadContactOperationResult> => {
     return unitOfWork.run(async ({ operations, access, audit }) => {
-      const operation = await operations.find(query.organizationId, query.operationId)
+      const organizationId = canonicalUuid(query.organizationId) ?? query.organizationId
+      const operationId = canonicalUuid(query.operationId) ?? query.operationId
+      const operation = await operations.find(organizationId, operationId)
       if (!operation) return { kind: "not-found" }
 
       const requestedBy = actorKey(query.actor)
       if (operation.actorKey !== requestedBy) {
         // Another actor, with or without grants, sees the same 404 as a missing operation (R7).
         await audit.record({
-          organizationId: query.organizationId,
+          organizationId: organizationId,
           actorKey: requestedBy,
           action: OPERATION_READ_ACTION,
           resourceType: "operation",
-          resourceId: query.operationId,
+          resourceId: operationId,
           decision: "denied",
           reason: "not_owner",
           operationId: null,
@@ -43,23 +45,23 @@ export const readContactOperation =
       }
 
       const decision = await access.authorize({
-        organizationId: query.organizationId,
+        organizationId: organizationId,
         actor: query.actor,
         action: OPERATION_READ_ACTION,
         resource: {
           type: "operation",
-          organizationId: query.organizationId,
-          id: query.operationId,
+          organizationId: organizationId,
+          id: operationId,
           actorKey: operation.actorKey,
         },
       })
       if (!decision.allowed) {
         await audit.record({
-          organizationId: query.organizationId,
+          organizationId: organizationId,
           actorKey: actorKey(query.actor),
           action: OPERATION_READ_ACTION,
           resourceType: "operation",
-          resourceId: query.operationId,
+          resourceId: operationId,
           decision: "denied",
           reason: decision.reason,
           operationId: null,
