@@ -8,6 +8,7 @@ export { isDatabaseReady } from "./readiness.ts"
 export { PGBOSS_SCHEMA, QUEUES, QUEUE_DEFINITIONS, SCHEDULES, type QueueName } from "./queues.ts"
 export {
   createContactMessageRepository,
+  createContactErasurePorts,
   createContactErasureUnitOfWork,
   createContactNotificationLog,
   createContactReadUnitOfWork,

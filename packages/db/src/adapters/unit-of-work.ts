@@ -312,6 +312,17 @@ export const createContactReadUnitOfWork = (db: Database, clock: Clock) => ({
     ),
 })
 
+export const createContactErasurePorts = (
+  tx: Transaction,
+  boss: PgBoss,
+  clock: Clock,
+  options: UnitOfWorkOptions = {}
+): ContactErasurePorts => ({
+  ...contactPorts(tx, boss, options),
+  access: createAccessPolicy(createGrantReader(tx), clock),
+  audit: createAuditLog(tx),
+})
+
 export const createContactErasureUnitOfWork = (
   db: Database,
   boss: PgBoss,
@@ -319,11 +330,5 @@ export const createContactErasureUnitOfWork = (
   options: UnitOfWorkOptions = {}
 ) => ({
   run: <T>(work: (ports: ContactErasurePorts) => Promise<T>): Promise<T> =>
-    db.transaction((tx) =>
-      work({
-        ...contactPorts(tx, boss, options),
-        access: createAccessPolicy(createGrantReader(tx), clock),
-        audit: createAuditLog(tx),
-      })
-    ),
+    db.transaction((tx) => work(createContactErasurePorts(tx, boss, clock, options))),
 })

@@ -5,7 +5,7 @@ import { QUEUES } from "@portfolio/db"
 import { setupTestWorker } from "../../test/test-worker.ts"
 import { eraseContactMessage } from "@portfolio/contact"
 import { createContactErasureUnitOfWork } from "@portfolio/db"
-import { createEraseHandler } from "./erase-contact-message.ts"
+import { createEraseHandler, type EraseJobData } from "./erase-contact-message.ts"
 
 describe("contact.erase worker", () => {
   describe("authorized erasure (CA12)", () => {
@@ -16,10 +16,7 @@ describe("contact.erase worker", () => {
       const { operationId } = await harness.requestErasure(messageId)
       const handler = createEraseHandler(harness.context)
 
-      const result = await harness.runNext<{ operationId: string; messageId: string }>(
-        QUEUES.contactErase,
-        handler
-      )
+      const result = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
 
       expect(result).toEqual({ outcome: { outcome: "erased", operationId } })
       const message = await harness.database.pool.query(
@@ -64,7 +61,7 @@ describe("contact.erase worker", () => {
       await harness.revoke(grantId)
       const handler = createEraseHandler(harness.context)
 
-      const result = await harness.runNext<{ operationId: string }>(QUEUES.contactErase, handler)
+      const result = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
 
       expect(result).toEqual({
         outcome: { outcome: "denied", operationId, reason: "grant_revoked" },
