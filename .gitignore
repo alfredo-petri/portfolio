@@ -40,8 +40,9 @@ yarn-error.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# local temporary files
+# local temporary files and pinned tool checkouts
 /.tmp/
+/.cache/
 
 # astro
 dist/

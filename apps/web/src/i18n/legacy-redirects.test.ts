@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import { followVercelChain } from "@/test/vercel-chain"
 
-import { REDIRECT_RULES, toVercelRedirects } from "./legacy-redirects"
+import { LEGACY_REDIRECT_PERMANENT, REDIRECT_RULES, toVercelRedirects } from "./legacy-redirects"
 
 const chain = (url: string) =>
   followVercelChain({ redirects: toVercelRedirects(REDIRECT_RULES) }, url)
@@ -10,6 +10,10 @@ const chain = (url: string) =>
 const hop = (location: string, status = 307) => ({ status, location })
 
 describe("legacy redirects on Vercel", () => {
+  it("keeps legacy redirects temporary (307) in 0.3.0", () => {
+    expect(LEGACY_REDIRECT_PERMANENT).toBe(false)
+  })
+
   it("sends /pt-BR/ to /pt-br in one temporary hop", () => {
     expect(chain("/pt-BR/")).toEqual([hop("/pt-br")])
   })

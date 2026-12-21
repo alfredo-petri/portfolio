@@ -72,7 +72,7 @@ const DEFAULT_LOCALE: Locale = "en"
 const LOCALE_PREFIX: Record<Locale, string> = { en: "", "pt-BR": "/pt-br" }
 type RouteId = "home" // novas páginas ampliam a união nas specs próprias
 localizePath(id: RouteId, locale: Locale): string // "/" | "/pt-br"
-alternates(id: RouteId): ReadonlyArray<{ locale: Locale; href: string }> // absolutos, inclui x-default
+alternates(id: RouteId, site: URL): ReadonlyArray<{ hreflang: Locale | "x-default"; href: string }> // absolutos
 ```
 
 ### Redirecionamentos antigos
@@ -256,7 +256,7 @@ it("sends /pt-BR/ to /pt-br in one hop on Vercel", () => {
 })
 ```
 
-O teste começa com `REDIRECT_RULES` vazio e falha pela asserção (cadeia vazia), não por import ausente. Ele cobre os riscos confirmados na simulação: `trailingSlash` aplicado antes de `redirects` e o destino `/pt-br/` gerado por parâmetro vazio. O status vem de Q3, e o teste usa a constante que o define.
+O teste começa com `REDIRECT_RULES` vazio e falha pela asserção (cadeia vazia), não por import ausente. Ele cobre os riscos confirmados na simulação: `trailingSlash` aplicado antes de `redirects` e o destino `/pt-br/` gerado por parâmetro vazio. O valor esperado (307) é escrito à mão, sem copiar a implementação, e outro teste verifica que `LEGACY_REDIRECT_PERMANENT` corresponde a ele (Q3).
 
 ## Migração e reversão
 
