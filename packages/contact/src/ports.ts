@@ -40,8 +40,12 @@ export type OperationState = {
   completedAt: Date | null
 }
 
+export type OperationForExecution = OperationState & { result: unknown }
+
 export type OperationReader = {
   find: (organizationId: string, id: string) => Promise<OperationState | null>
+  // Locks the operation row (FOR UPDATE) before any effect, grant or message lock is taken.
+  lockForExecution: (organizationId: string, id: string) => Promise<OperationForExecution | null>
 }
 
 export type ContactMessageRepository = {
@@ -81,6 +85,7 @@ export type ContactTransactionPorts = {
 export type ContactErasurePorts = ContactTransactionPorts & {
   access: AccessPolicy
   audit: AuditLog
+  operationReader: OperationReader
 }
 
 export type ContactErasureUnitOfWork = UnitOfWork<ContactErasurePorts>

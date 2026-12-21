@@ -176,7 +176,7 @@ describe("contact.erase worker", () => {
         status: "denied",
         name: "Example Person",
         audits: 1,
-        events: 1,
+        events: 2,
       })
     })
 

@@ -24,6 +24,24 @@ export const readContactOperation =
       const operation = await operations.find(query.organizationId, query.operationId)
       if (!operation) return { kind: "not-found" }
 
+      const requestedBy = actorKey(query.actor)
+      if (operation.actorKey !== requestedBy) {
+        // Another actor, with or without grants, sees the same 404 as a missing operation (R7).
+        await audit.record({
+          organizationId: query.organizationId,
+          actorKey: requestedBy,
+          action: OPERATION_READ_ACTION,
+          resourceType: "operation",
+          resourceId: query.operationId,
+          decision: "denied",
+          reason: "not_owner",
+          operationId: null,
+          traceId: null,
+          occurredAt: clock.now(),
+        })
+        return { kind: "not-found" }
+      }
+
       const decision = await access.authorize({
         organizationId: query.organizationId,
         actor: query.actor,

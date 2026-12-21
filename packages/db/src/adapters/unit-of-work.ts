@@ -205,24 +205,44 @@ export const createContactMessageRepository = (
   },
 })
 
+const operationRow = {
+  id: operation.id,
+  action: operation.action,
+  actorKey: operation.actorKey,
+  resourceId: operation.resourceId,
+  status: operation.status,
+  completedAt: operation.completedAt,
+  result: operation.result,
+}
+
+const toOperationState = (row: {
+  id: string
+  action: string
+  actorKey: string
+  resourceId: string | null
+  status: string
+  completedAt: Date | null
+  result: unknown
+}) => ({
+  ...row,
+  status: row.status as "pending" | "succeeded" | "denied" | "failed",
+})
+
 export const createOperationReader = (executor: Database | Transaction): OperationReader => ({
   find: async (organizationId, id) => {
     const [row] = await executor
-      .select({
-        id: operation.id,
-        action: operation.action,
-        actorKey: operation.actorKey,
-        resourceId: operation.resourceId,
-        status: operation.status,
-        completedAt: operation.completedAt,
-      })
+      .select(operationRow)
       .from(operation)
       .where(and(eq(operation.organizationId, organizationId), eq(operation.id, id)))
-    if (!row) return null
-    return {
-      ...row,
-      status: row.status as "pending" | "succeeded" | "denied" | "failed",
-    }
+    return row ? toOperationState(row) : null
+  },
+  lockForExecution: async (organizationId, id) => {
+    const [row] = await executor
+      .select(operationRow)
+      .from(operation)
+      .where(and(eq(operation.organizationId, organizationId), eq(operation.id, id)))
+      .for("update")
+    return row ? toOperationState(row) : null
   },
 })
 
@@ -321,6 +341,7 @@ export const createContactErasurePorts = (
   ...contactPorts(tx, boss, options),
   access: createAccessPolicy(createGrantReader(tx), clock),
   audit: createAuditLog(tx),
+  operationReader: createOperationReader(tx),
 })
 
 export const createContactErasureUnitOfWork = (

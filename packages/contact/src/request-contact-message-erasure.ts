@@ -99,7 +99,7 @@ export const requestContactMessageErasure =
         requestHash,
         (operationId) => ({
           statusCode: 202,
-          body: { operationId, status: current.state === "erased" ? "succeeded" : "pending" },
+          body: { operationId, status: "pending" },
         })
       )
       if (begin.kind === "conflict") return { kind: "conflict" }
@@ -116,13 +116,14 @@ export const requestContactMessageErasure =
 
       if (current.state === "erased") {
         // I5b: a new key for an erased message completes at once with no event or job.
+        // The stored and returned response stays the original 202 pending (R5, D-020).
         await operations.complete(command.organizationId, begin.id, "succeeded", {
           outcome: "already-erased",
         })
         return {
           kind: "accepted",
           statusCode: 202,
-          body: { operationId: begin.id, status: "succeeded" },
+          body: { operationId: begin.id, status: "pending" },
           replayed: false,
         }
       }
