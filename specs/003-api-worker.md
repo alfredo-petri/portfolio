@@ -413,6 +413,7 @@ Serviço `postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf1
 3. A P1 integra primeiro em `main` (layout, configuração raiz e CI de produto base).
 4. A P2 rebaseia sobre a nova `main`, descarta seu lockfile, roda `pnpm install`, reaplica scripts/configuração sobre a base da P1, executa toda a suíte e abre o PR.
 5. Se a P1 atrasar, a P2 não integra antes dela sem decisão explícita da sessão principal.
+6. Observação da revisão para o marco pós-integração: `scripts/release-version.mts` da P1 copia o changelog apenas do primeiro pacote. Na P2, validar com Changesets reais em vários pacotes que a versão é única e que as notas na raiz ficam completas e determinísticas.
 
 ## 11. SemVer e notas
 
@@ -453,6 +454,10 @@ Todas as recomendações foram aprovadas pelo proprietário em 2026-12-20. Regis
 | Eventos | Estado, `domain_event` e job pg-boss na mesma transação do efeito, sem relay. |
 | Bootstrap (2026-12-21) | `PORTFOLIO_ORGANIZATION_ID` é obrigatório e deve ser um UUID: o mesmo ID da API, validado antes de qualquer escrita (biblioteca e CLI). Repetir com o mesmo ID não duplica organização, usuário nem concessão. Concessão `owner` expirada ou revogada não conta como ativa e é substituída. |
 | Múltiplas concessões (2026-12-21) | Avaliar todas as concessões ativas do ator (ignorar revogadas e expiradas). Cada concessão autoriza sozinha a ação e o idioma; atributos nunca são cruzados entre concessões. Os idiomas autorizados são a união das concessões. Registrar de forma determinística qual autorizou: maior papel (`owner` antes de `admin`), depois menor `id` da concessão. Ação que exige idioma sem idioma no recurso é negada (`locale_not_granted`). |
+| Operação terminal (2026-12-21) | Antes de qualquer efeito, concessão ou auditoria, o worker bloqueia a operação (`FOR UPDATE`); operação terminal nunca executa o efeito de novo, inclusive após nova concessão e reentrega do job antigo. Tentativas concorrentes executam o efeito uma vez. Ordem de travas: operação → concessão (`FOR SHARE`) → mensagem; revogação concorrente espera a transação do efeito. |
+| Replay e I5b (2026-12-21) | A resposta gravada de eliminação é sempre o `202 { operationId, status: "pending" }` original, imutável em replay autorizado. Nova chave para mensagem já eliminada grava essa resposta, conclui a operação como `succeeded` com resultado `already-erased` na mesma transação e não cria job, evento ou auditoria de efeito extras; `GET /v1/admin/operations/{id}` reflete o estado terminal. |
+| CA28 e 404 administrativo (2026-12-21) | Sem sessão ⇒ `401`. Outro ator (mesmo sem concessão), outra organização ou operação ausente ⇒ `404 not_found` indistinguível. Só o próprio dono sem concessão ativa ⇒ `403`. Rota administrativa desconhecida, inclusive URL codificada equivalente, responde `404 not_found` com `Cache-Control: no-store` pelo escopo `/v1/admin`; rota pública desconhecida mantém o 404 raiz. |
+| Readiness (2026-12-21) | Migrations e existência das filas são verificadas na mesma transação com `statement_timeout`; consulta bloqueada é cancelada no servidor e não acumula. |
 
 ## 14. Referências
 
