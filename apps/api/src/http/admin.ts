@@ -11,21 +11,28 @@ export const registerAdminScope = (
   allowedOrigins: readonly string[],
   registerRoutes: (scope: FastifyInstance) => void
 ): void => {
-  void app.register(async (admin) => {
-    admin.addHook("onRequest", async (request, reply) => {
-      reply.header("cache-control", "no-store")
-      if (SAFE_METHODS.has(request.method)) return
-      const origin = request.headers.origin
-      if (typeof origin !== "string" || !allowedOrigins.includes(origin)) {
-        return sendError(reply, 403, "origin_not_allowed")
-      }
-    })
+  void app.register(
+    async (admin) => {
+      admin.setNotFoundHandler((_request, reply) => {
+        reply.header("cache-control", "no-store")
+        return sendError(reply, 404, "not_found")
+      })
+      admin.addHook("onRequest", async (request, reply) => {
+        reply.header("cache-control", "no-store")
+        if (SAFE_METHODS.has(request.method)) return
+        const origin = request.headers.origin
+        if (typeof origin !== "string" || !allowedOrigins.includes(origin)) {
+          return sendError(reply, 403, "origin_not_allowed")
+        }
+      })
 
-    admin.addHook("onSend", async (_request, reply, payload) => {
-      reply.header("cache-control", "no-store")
-      return payload
-    })
+      admin.addHook("onSend", async (_request, reply, payload) => {
+        reply.header("cache-control", "no-store")
+        return payload
+      })
 
-    registerRoutes(admin)
-  })
+      registerRoutes(admin)
+    },
+    { prefix: "/v1/admin" }
+  )
 }

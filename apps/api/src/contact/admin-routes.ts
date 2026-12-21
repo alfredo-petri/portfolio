@@ -48,7 +48,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
     clock: context.clock,
   })
 
-  app.get("/v1/admin/contact-messages", async (request, reply) => {
+  app.get("/contact-messages", async (request, reply) => {
     const actor = await resolveActor(context.auth, request)
     if (actor.type === "anonymous") return sendError(reply, 401, "unauthenticated")
 
@@ -87,7 +87,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
     clock: context.clock,
   })
 
-  app.post("/v1/admin/contact-messages/:id/erasure", async (request, reply) => {
+  app.post("/contact-messages/:id/erasure", async (request, reply) => {
     const actor = await resolveActor(context.auth, request)
     if (actor.type === "anonymous") return sendError(reply, 401, "unauthenticated")
 
@@ -138,7 +138,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
     }
   })
 
-  app.get("/v1/admin/operations/:id", async (request, reply) => {
+  app.get("/operations/:id", async (request, reply) => {
     const actor = await resolveActor(context.auth, request)
     if (actor.type === "anonymous") return sendError(reply, 401, "unauthenticated")
 
