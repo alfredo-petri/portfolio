@@ -17,3 +17,14 @@ O portfólio passou a incluir CMS multilíngue, colaboradores, personalização,
 | DDD + SDD + TDD e Changesets | Plano informal e notas apenas por commits | Aprovar contratos, validar comportamento e registrar versões. Build e E2E completos migram do pre-push para CI. |
 
 O novo guia de infraestrutura substitui o checklist histórico. Ele não atesta migração de DNS, emissão de certificados ou funcionamento em produção.
+
+## 2026-12-20 — Web em Astro e exceções transitórias até a P3
+
+A [spec 002](../specs/002-web-astro.md) foi aprovada com todas as recomendações. Enquanto a hospedagem continuar na Vercel (plano Hobby), duas exceções à constituição valem **somente até a entrega da P3** (containers, telemetria e entrega). A P3 precisa encerrá-las e atualizar este registro.
+
+| Exceção | Regra afetada | Motivo | Encerramento |
+| --- | --- | --- | --- |
+| E2E sobre `astro preview`; a Vercel reconstrói a `main` em vez de promover o artefato validado; bloqueio de merge por convenção e revisão, sem proteção de branch | Constituição VIII e [releases](releases.md), item 2 | Não há imagem de release antes da P3, e o repositório privado sem plano pago não tem proteção de branch | Imagem testada e promovida pelo digest, com CI bloqueando a promoção |
+| Web sem Web Vitals reais nem erros JS exportados; apenas versão e SHA no HTML e medição de laboratório | Constituição VII e [observabilidade](observabilidade.md) | Não há coletor antes da P3 | Exportação OTLP para o SigNoz |
+
+Os redirecionamentos antigos usam `redirects` do `vercel.json` sem `trailingSlash`, em regras ordenadas, com 307 no 0.3.0. A reversão de produção usa o Instant Rollback com os passos da spec, que incluem desfazer o rollback para reativar a publicação automática.

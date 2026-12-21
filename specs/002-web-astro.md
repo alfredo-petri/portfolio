@@ -1,12 +1,12 @@
 # 002 — Web em Astro no workspace
 
-**Proposta, aguardando aprovação.** Nada aqui está implementado. Migrar a web do protótipo Next.js para `apps/web` com Astro e ilhas React, aplicar o contrato de URLs aprovado e instalar a CI de produto e o Changesets. É a primeira implementação depois da [fundação](001-foundation.md). Base: `main` em `483c007`. A política de deploy definida aqui vale até a migração para a VPS.
+**Aprovada em 2026-12-20** pelo proprietário, com as recomendações de Q1 a Q15 ([decisões](#decisões-aprovadas)). Implementação em andamento na branch `feat/web-astro`; o progresso está nas [tarefas](#tarefas). Migrar a web do protótipo Next.js para `apps/web` com Astro e ilhas React, aplicar o contrato de URLs aprovado e instalar a CI de produto e o Changesets. É a primeira implementação depois da [fundação](001-foundation.md). Base: `main` em `483c007`. A política de deploy definida aqui vale até a migração para a VPS.
 
 ## Contexto
 
 - O [protótipo](../src/app/) usa Next 16, `next-intl` com `pt-BR` padrão e prefixo obrigatório (`/en`, `/pt-BR`), detecção de idioma por `Accept-Language` e cookie `NEXT_LOCALE`, `next-themes` com `disableTransitionOnChange` e Geist via `next/font`. Tem uma Home com o texto fixo “Alfredo - Portfolio” e [mensagens](../src/messages/en.json) de metadados e navegação. O `<html>` não declara `lang`.
 - A [arquitetura](../aicontext/arquitetura.md) e a [internacionalização](../aicontext/internacionalizacao.md) já aprovaram Astro + React, Tailwind v4, shadcn/ui, Radix, `en` em `/` e `pt-BR` em `/pt-br`.
-- A Vercel publica a `main` em produção automaticamente a partir da raiz, sem `vercel.json`. O plano da conta não está registrado nas fontes. A migração para VPS pertence às etapas P3 e P7.
+- A Vercel publica a `main` em produção automaticamente a partir da raiz, sem `vercel.json`. O projeto está no plano Hobby, e as prévias exigem login (Deployment Protection). A migração para VPS pertence às etapas P3 e P7.
 - O [workflow documental](../.github/workflows/docs.yml) obtém o Morphic pela tag `v0.1.0`. O `docs:mcp` e o `docs:check` executam `../morphic`, um checkout irmão que pode estar em outra branch. A tag `v0.1.0` aponta para `7194e76e11d771e7c57df5d3727bdee0f207452c`.
 - Não há CI de produto. `pnpm test` usa `--passWithNoTests` e JSDOM. O [guia de desenvolvimento](../aicontext/desenvolvimento.md) recomenda `pnpm add`, que falha na raiz de um workspace sem `-w` ou `--filter`.
 
@@ -19,7 +19,7 @@
 ## Invariantes
 
 1. Inglês é o padrão sem prefixo, e `pt-BR` usa o prefixo `/pt-br`. O identificador de idioma (`en`, `pt-BR`) não é o segmento de URL.
-2. Toda URL antiga que já foi pública (`/en`, `/pt-BR` e seus subcaminhos, com ou sem barra final) chega ao destino canônico pela cadeia declarada no [contrato](#redirecionamentos-antigos), que é de um salto na opção recomendada de Q1. Toda cadeia termina, sem loop. Composições que nunca existiram, como `/en/pt-BR`, têm a cadeia declarada no contrato. Na Vercel, o `source` de `redirects` diferencia maiúsculas, e o modelo de teste usa a mesma semântica.
+2. Toda URL antiga que já foi pública (`/en`, `/pt-BR` e seus subcaminhos, com ou sem barra final) chega ao destino canônico pela cadeia declarada no [contrato](#redirecionamentos-antigos), que é de um salto pela decisão Q1. Toda cadeia termina, sem loop. Composições que nunca existiram, como `/en/pt-BR`, têm a cadeia declarada no contrato. Na Vercel, o `source` de `redirects` diferencia maiúsculas, e o modelo de teste usa a mesma semântica.
 3. A troca de idioma usa o ID da rota, nunca substituição textual do caminho.
 4. Nenhuma string de interface fica fora dos catálogos. Os dois catálogos têm as mesmas chaves e nenhum valor vazio.
 5. Os valores dos tokens CSS (OKLCH), as fontes Geist e o seletor `.dark` permanecem iguais aos do protótipo. Mudança visual não faz parte desta spec.
@@ -84,7 +84,7 @@ alternates(id: RouteId): ReadonlyArray<{ locale: Locale; href: string }> // abso
 - O `getTransformedRoutes` coloca as rotas de `trailingSlash` antes de `redirects`. Com `trailingSlash: false`, há uma regra 308 `^/(.*)/$ → /$1`, que é aplicada primeiro.
 - Um destino com parâmetro vazio mantém a barra: `/pt-BR/:path*` leva `/pt-BR` para `/pt-br/`. Por isso, as regras exatas vêm antes das regras com curinga.
 
-**Regras propostas (opção recomendada de Q1),** em ordem, sem `trailingSlash` no `vercel.json`. `S` é o status de Q3, e `permanent` é `false` para 307 e `true` para 308:
+**Regras (Q1),** em ordem, sem `trailingSlash` no `vercel.json`. `S` é o status de Q3 (307 no 0.3.0), e `permanent` é `false` para 307 e `true` para 308:
 
 | # | `source` | `destination` | Status |
 | --- | --- | --- | --- |
@@ -109,7 +109,7 @@ alternates(id: RouteId): ReadonlyArray<{ locale: Locale; href: string }> // abso
 | `/en/pt-BR`, `/en/pt-BR/` | 2 | S → `/pt-BR` → S → `/pt-br` (ver Q4) |
 | `/en/en`, `/en/en/` | 2 | S → `/en` → S → `/` |
 
-**Alternativa de Q1 que mantém `trailingSlash: false`.** As regras 1, 4 e 6 continuam, e a regra 7 sai. Variantes com barra final passam a ter dois saltos com o primeiro permanente: `/pt-BR/` → 308 `/pt-BR` → S `/pt-br`, `/en/` → 308 `/en` → S `/`, `/en/x/` → 308 `/en/x` → S `/x`, `/pt-BR/x/` → 308 `/pt-BR/x` → S `/pt-br/x`. Nesse caso, o invariante 2 precisa ser restrito às URLs sem barra final.
+**Alternativa rejeitada em Q1 (`trailingSlash: false`).** As regras 1, 4 e 6 continuam, e a regra 7 sai. Variantes com barra final passam a ter dois saltos com o primeiro permanente: `/pt-BR/` → 308 `/pt-BR` → S `/pt-br`, `/en/` → 308 `/en` → S `/`, `/en/x/` → 308 `/en/x` → S `/x`, `/pt-BR/x/` → 308 `/pt-BR/x` → S `/pt-br/x`. Essa alternativa exigiria restringir o invariante 2 às URLs sem barra final.
 
 A query string é preservada. `/` deixa de redirecionar para `/pt-BR` e passa a servir o inglês (ver Q5). As regras não geram páginas de redirecionamento do Astro. Isso evita `dist/pt-BR` e `dist/pt-br` no mesmo build, que colidem em sistemas de arquivos sem distinção de maiúsculas.
 
@@ -193,7 +193,7 @@ O exemplo mostra só a primeira e a última das 7 regras e usa 307 para `S`. Nod
 
 **Bloqueio por CI.** Em repositório privado sem plano pago, o GitHub não oferece proteção de branch nem rulesets, e a Vercel constrói a `main` independentemente da CI. Na P1, o bloqueio é por convenção: só integrar PR com CI verde no SHA do topo do PR, e o revisor registra o link da execução na aprovação. Se a CI falhar na `main`, aplica-se a reversão abaixo. É uma exceção à Constituição VIII, listada em Q6.
 
-### Leitor MCP (proposta, ver Q8)
+### Leitor MCP (Q8)
 
 `pnpm docs:setup` prepara `.cache/morphic` (ignorado pelo Git) no SHA fixado, confere `git rev-parse HEAD` e instala com `--frozen-lockfile`. `docs:mcp` e `docs:check` usam esse diretório e aceitam `MORPHIC_DIR` como substituto explícito, que também tem o SHA conferido. O workflow usa `ref: 7194e76e11d771e7c57df5d3727bdee0f207452c # v0.1.0`. O SHA é definido em um único lugar lido pelo script, e um teste compara o workflow com ele.
 
@@ -204,7 +204,7 @@ O exemplo mostra só a primeira e a última das 7 regras e usa 307 para `S`. Nod
 | CA-01 | `pnpm install --frozen-lockfile` em clone limpo | Sucesso, com um só lockfile na raiz e sem `apps/api` ou `apps/worker` criados pela P1 |
 | CA-02 | Vitest: `followVercelChain` sobre o `vercel.json` gerado, para cada linha da tabela de cadeias | Número de saltos, status e `Location` iguais aos da tabela. Para uma amostra de caminhos com `/en`, `/pt-BR` e `/pt-br` combinados, com e sem barra final, a cadeia termina em até 2 saltos. Nenhum destino de regra `legacy` é reescrito por outra regra `legacy` |
 | CA-03 | Vitest: validade do `vercel.json` | É igual ao gerado. Valida contra uma cópia versionada do schema oficial (`https://openapi.vercel.sh/vercel.json`, com a data da cópia registrada), sem propriedades extras. `getTransformedRoutes` não retorna erro |
-| CA-04 | Smoke HTTP (`pnpm smoke:redirects <url>`, sem seguir redirecionamentos) | Cada linha da tabela de cadeias responde com os mesmos saltos, status e `Location`. `/`, `/pt-br` e `/sitemap-index.xml` respondem 200. Roda na prévia (ver Q7) e na produção logo após o merge |
+| CA-04 | Smoke HTTP (`pnpm smoke:redirects <url>`, sem seguir redirecionamentos) | Cada linha da tabela de cadeias responde com os mesmos saltos, status e `Location`. `/`, `/pt-br` e `/sitemap-index.xml` respondem 200. Roda em produção logo após o merge, porque as prévias exigem login (Q7). Falha aciona a reversão |
 | CA-05 | Vitest: catálogos | Mesmas chaves, sem valores vazios. Remover uma chave do `pt-BR` quebra `type-check` |
 | CA-06 | Container API: Home `en` e `pt-br` | `lang` (`en`/`pt-BR`), `title` e `description` do catálogo, canonical próprio, `hreflang` recíproco e `x-default`, `og:locale` e JSON-LD válido |
 | CA-07 | Build com e sem `VERCEL_ENV=production` | Produção: `robots.txt` permite e o sitemap lista `/` e `/pt-br` com alternates. Fora de produção: `Disallow: /` e `noindex` |
@@ -231,23 +231,23 @@ O exemplo mostra só a primeira e a última das 7 regras e usa 307 para `S`. Nod
 4. **Tema:** script inline, hook `useTheme` e ilha `ThemeToggle` (TDD).
 5. **CI, Changesets e leitor MCP:** `ci.yml`, `.changeset`, `docs:setup` e pin por SHA.
 6. **E2E e paridade:** suíte Playwright e checklist CA-15.
-7. **Corte:** remover Next, MDX e dependências sem uso, adicionar o `vercel.json` e atualizar a documentação e o changeset, no mesmo PR. Validar na prévia e fazer o merge.
+7. **Corte:** remover Next, MDX e dependências sem uso, adicionar o `vercel.json` e atualizar a documentação e o changeset, no mesmo PR. Conferir a prévia autenticada no navegador e integrar.
 
 ## Tarefas
 
 - [ ] T1 Criar `apps/web` e mover a configuração de ESLint (flat, typescript-eslint, astro, jsx-a11y, react-hooks), Prettier (plugin astro) e TypeScript base. Scripts `pnpm -r`. Vitest em Happy DOM. Rodar a instalação e decidir cada pacote com build script (`esbuild`, `sharp` e o que mais o Astro exigir) em `allowBuilds`, com justificativa no guia de infraestrutura. Validar Q10 antes de configurar o Changesets.
-- [ ] T2 Escrever o primeiro teste (TDD abaixo) e implementar `redirect-rules.ts`, o gerador e `followVercelChain` (CA-02). Depois, `routes.ts`, catálogos e `t()` (CA-05).
+- [ ] T2 Escrever o primeiro teste (TDD abaixo) e implementar `legacy-redirects.ts`, o gerador e `followVercelChain` (CA-02). Depois, `routes.ts`, catálogos e `t()` (CA-05).
 - [ ] T3 Snapshot do schema, validação e teste de divergência do `vercel.json` (CA-03). Script `smoke:redirects`.
 - [ ] T4 Layout, componentes, Home e 404 com os testes de Container API (CA-06, CA-07, CA-13). `<meta name="version">`.
 - [ ] T5 `useTheme`, `ThemeToggle` e script inline (CA-08).
 - [ ] T6 `ci.yml`, Changesets e `docs:setup`/pin (CA-17 a CA-19). Corrigir o guia de pnpm (R18).
 - [ ] T7 Playwright em três viewports com axe (CA-09 a CA-12, CA-14). Orçamento de JS.
 - [ ] T8 Paridade (CA-15), remoção do Next, do MDX e das dependências sem uso, e `vercel.json` (CA-16, R12).
-- [ ] T9 Atualizar documentação, registro de componentes e decisões, criar o changeset `minor` e validar pelo MCP (CA-21). Rodar o smoke CA-04 na prévia e, depois do merge, em produção (CA-20).
+- [ ] T9 Atualizar documentação, registro de componentes e decisões, criar o changeset `minor` e validar pelo MCP (CA-21). Depois do merge, rodar o smoke CA-04 em produção e confirmar o CA-20, inclusive Root Directory `.` e o deploy de produção pela integração Git.
 
 ## TDD: primeiro teste a falhar
 
-`apps/web/src/i18n/redirect-rules.test.ts`, ambiente Node:
+`apps/web/src/i18n/legacy-redirects.test.ts`, ambiente Node:
 
 ```ts
 it("sends /pt-BR/ to /pt-br in one hop on Vercel", () => {
@@ -272,33 +272,35 @@ O teste começa com `REDIRECT_RULES` vazio e falha pela asserção (cadeia vazia
 
 ## SemVer
 
-`minor`: **0.2.0 → 0.3.0**. Abaixo de 1.0.0, a mudança de URL entra como `minor` com migração documentada, conforme [releases](../aicontext/releases.md). Se a P2 for liberada no mesmo ciclo do Changesets, as duas mudanças compõem uma única versão. O número final é calculado pelo Changesets. O 0.2.0 ainda está como “Unreleased” no [CHANGELOG](../CHANGELOG.md) e sem tag (ver Q10).
+`minor`: **0.2.0 → 0.3.0**. Abaixo de 1.0.0, a mudança de URL entra como `minor` com migração documentada, conforme [releases](../aicontext/releases.md). Se a P2 for liberada no mesmo ciclo do Changesets, as duas mudanças compõem uma única versão. O número final é calculado pelo Changesets. O 0.2.0 está como “Unreleased” no [CHANGELOG](../CHANGELOG.md) e não recebe tag retroativa (Q10). O `changeset version` registra a data do 0.3.0.
 
-## Dependências novas propostas (Q9)
+## Dependências novas (Q9)
 
 Em `apps/web`: `astro`, `@astrojs/react`, `@astrojs/sitemap`, `@astrojs/check`, `react`, `react-dom`, `tailwindcss`, `@tailwindcss/vite`, `@tailwindcss/typography`, `tw-animate-css`, `shadcn`, `radix-ui`, `class-variance-authority`, `clsx`, `tailwind-merge`, `lucide-react` e Geist auto-hospedada (API de fontes do Astro, se estável na versão fixada, ou Fontsource). Para testes: `vitest`, `happy-dom`, Testing Library, `@playwright/test`, `@axe-core/playwright`, `@vercel/routing-utils` (modelo de cadeia) e `ajv` (validação do schema). Na raiz: `@changesets/cli`, ESLint e plugins (`typescript-eslint`, `eslint-plugin-astro`, `eslint-plugin-jsx-a11y`, `eslint-plugin-react-hooks`), `prettier`, `prettier-plugin-astro`, `prettier-plugin-tailwindcss`, `typescript`, `husky` e `lint-staged`. As versões são definidas pelo lockfile no momento da implementação.
 
-## Dúvidas para aprovação
+## Decisões aprovadas
 
-As dúvidas marcadas **Desvio** exigem exceção explícita a uma regra aprovada.
+Todas as recomendações foram aprovadas pelo proprietário em 2026-12-20. As alternativas avaliadas ficam no histórico Git deste arquivo.
 
-| ID | Questão | Opções e impacto | Recomendação |
-| --- | --- | --- | --- |
-| Q1 | Barra final nas URLs antigas | (a) Sem `trailingSlash` e com as 7 regras ordenadas: um salto para todas as URLs antigas, com o status de Q3. A barra final das demais rotas vira a regra 7, com 308. (b) `trailingSlash: false`: a plataforma aplica primeiro um 308 para o caminho antigo sem barra, e as variantes com barra ficam com dois saltos, o primeiro permanente e com `Location` não canônico. O invariante 2 teria de ser restrito. (c) `routes` ou middleware: controle total, mas perde a validação de `redirects` e acrescenta execução. | (a) |
-| Q2 | Modo de saída do Astro na P1 | (a) Estático sem adapter: mais simples, sem servidor. Redirecionamentos e 404 dependem da Vercel. (b) `@astrojs/vercel`: SSR disponível, acoplado à Vercel e trocado na P3. (c) `@astrojs/node`: alinhado à VPS, mas a Vercel não o executa. | (a). O adapter Node entra na P3 com o container |
-| Q3 | Status das regras legadas | 308 desde o início sinaliza a mudança definitiva aos buscadores, mas fica em cache e prejudica o rollback. 307 permite reverter, com consolidação de SEO mais lenta. | 307 no 0.3.0 e mudança para 308 em um `patch` após um período de estabilidade definido pelo proprietário |
-| Q4 | Composições que nunca existiram (`/en/pt-BR`, `/en/en`) | (a) Aceitar dois saltos, sem loop, verificado pelo CA-02. (b) Acrescentar 4 regras `/en/pt-BR…` antes das demais para um salto (validado na simulação). `/en/en` continua com dois saltos nas duas opções. | (a). Essas URLs nunca foram servidas pelo `next-intl` |
-| Q5 | Detecção de idioma em `/` | (a) Nenhuma: o cookie `NEXT_LOCALE` e o `Accept-Language` são ignorados. (b) Sugestão não intrusiva por script. (c) Redirecionamento por `Accept-Language`: exige servidor e prejudica cache e SEO. | (a). Quem prefere português chega por `/pt-br` ou pelo alternador |
-| Q6 | **Desvio** (Constituição VIII e [releases](../aicontext/releases.md) item 2): exceções transitórias de entrega até a P3 | (i) E2E sobre `astro preview`, sem imagem de release. (ii) A Vercel reconstrói na `main` em vez de promover o artefato validado. (iii) Sem proteção de branch, o bloqueio por CI é convenção mais revisão, e a Vercel publica a `main` mesmo com CI vermelha. Alternativa para (ii) e (iii): desligar o deploy Git e publicar `vercel deploy --prebuilt` do artefato da CI, com token em segredo, o que muda a política de deploy e exige credencial. | Aceitar (i) a (iii) como exceção registrada em decisões até a P3, mantendo o deploy Git |
-| Q7 | Smoke HTTP na prévia | A Vercel Deployment Protection pode exigir autenticação nas prévias e fazer o `curl` receber 401 ou redirecionamento de login. (a) Usar o *Protection Bypass for Automation* (cabeçalho `x-vercel-protection-bypass` com segredo local), se disponível no plano. (b) Desligar a proteção das prévias: expõe prévias. (c) Sem smoke na prévia: CA-04 só em produção logo após o merge, com reversão se falhar. Falta confirmar se as prévias de PR estão ativas. | (a) se disponível, senão (c). O proprietário informa o plano e o estado das prévias |
-| Q8 | Pin do leitor MCP | (a) `docs:setup` em `.cache/morphic` no SHA, reproduzível local e na CI. (b) Dependência Git via pnpm: inviável para o servidor, porque o Node não remove tipos de `.ts` em `node_modules`, e os testes do Morphic exigem as devDependencies dele. (c) Nova release do Morphic com JS e `bin`: depende de outro repositório. | (a) agora e (c) em uma release futura do Morphic |
-| Q9 | Lista de dependências novas | Lista na seção anterior. A remoção das dependências sem uso é o requisito R12 e não depende de escolha. | Aprovar a lista |
-| Q10 | Versão do produto com Changesets | O MCP lê a `version` da raiz. Em workspace, o Changesets normalmente versiona só os pacotes do workspace, não a raiz. (a) Grupo `fixed` dos apps mais um script que copia a versão para a raiz depois de `changeset version`, com teste de igualdade. (b) Confirmar na T1 se há suporte para a raiz e usá-lo. (c) Versão manual. Também é preciso decidir onde ficam as notas e se o 0.2.0 recebe data e a tag `v0.2.0` em `483c007`. | (a), mantendo o `CHANGELOG.md` da raiz como nota do produto. O proprietário decide sobre a tag `v0.2.0` |
-| Q11 | Orçamento de desempenho | As fontes não trazem números. Proposta: Lighthouse mobile de laboratório ≥ 95 em desempenho e acessibilidade, CLS 0 e teto de JS da Home medido na T7 com tolerância de 10% como regressão. | Aprovar os critérios. O número do teto é fixado na implementação e registrado no guia |
-| Q12 | **Desvio** (Constituição VII e [observabilidade](../aicontext/observabilidade.md)): observabilidade da web | A constituição pede instrumentação na primeira entrega executável, mas não há coletor até a P3. (a) Expor versão e SHA (R20) e medir no laboratório na CI, adiando Web Vitals reais e erros JS. (b) Coletar Web Vitals e erros para um endpoint temporário. | (a), como exceção registrada até a P3 |
-| Q13 | Automação de release na P1 | (a) Apenas checagem de changeset no PR e `changeset version` manual. (b) `changesets/action` abrindo o PR “Version Packages”, sem tag nem GitHub Release. (c) Fluxo completo com tag e Release (GHCR continua na P3). | (b), com tags e Releases na P3 |
-| Q14 | 404 e SEO mínimo | (a) 404 único bilíngue. (b) 404 por idioma: exige roteamento por prefixo na hospedagem. Sem imagem OG nem dados de `Person`/`sameAs` nas fontes. | (a), Twitter Card `summary` sem `og:image` e JSON-LD `WebSite`. `Person` fica para a etapa das páginas públicas |
-| Q15 | Navegação na P1 | (a) Home, idioma e tema, sem links para páginas ausentes. (b) Placeholders de Sobre, Projetos e Blog: páginas vazias indexáveis. | (a). As rotas ficam reservadas no contrato |
+| ID | Decisão |
+| --- | --- |
+| Q1 | Sem `trailingSlash` no `vercel.json`. As 7 regras ordenadas dão um salto a toda URL antiga |
+| Q2 | Saída estática sem adapter. O adapter Node entra na P3 com o container |
+| Q3 | Regras legadas com 307 no 0.3.0. A mudança para 308 virá em um `patch` depois de um período de estabilidade definido pelo proprietário |
+| Q4 | Composições que nunca existiram (`/en/pt-BR`, `/en/en`) ficam com dois saltos, sem loop, verificadas pelo CA-02 |
+| Q5 | Sem detecção de idioma em `/`. `NEXT_LOCALE` e `Accept-Language` são ignorados |
+| Q6 | **Exceção à Constituição VIII e ao item 2 de [releases](../aicontext/releases.md), válida só até a P3:** (i) E2E sobre `astro preview`, sem imagem de release; (ii) a Vercel reconstrói na `main` em vez de promover o artefato validado; (iii) o bloqueio por CI é convenção mais revisão, e a Vercel publica a `main` mesmo com CI vermelha. Registrada em [decisões](../aicontext/decisoes.md) |
+| Q7 | Plano Hobby com prévias protegidas por login. O smoke do CA-04 roda em produção logo após o merge, e uma falha aciona a reversão. A reversão usa Instant Rollback com os 4 passos de [Migração e reversão](#migração-e-reversão) |
+| Q8 | `docs:setup` em `.cache/morphic` no SHA fixado. Uma release futura do Morphic com JS e `bin` poderá substituí-lo |
+| Q9 | Lista de dependências novas aprovada |
+| Q10 | Grupo `fixed` dos apps mais um script que copia a versão para a raiz, com teste de igualdade. O `CHANGELOG.md` da raiz continua como nota do produto. Sem tag `v0.2.0` retroativa |
+| Q11 | Lighthouse mobile de laboratório ≥ 95 em desempenho e acessibilidade, CLS 0 e teto de JS da Home medido na T7, com 10% de tolerância |
+| Q12 | **Exceção à Constituição VII, válida só até a P3:** a web expõe versão e SHA (R20) e é medida em laboratório na CI. Web Vitals reais e erros JS ficam para a P3. Registrada em [decisões](../aicontext/decisoes.md) |
+| Q13 | `changesets/action` abre o PR “Version Packages”, sem tag nem GitHub Release até a P3 |
+| Q14 | 404 único bilíngue, Twitter Card `summary` sem `og:image` e JSON-LD `WebSite` |
+| Q15 | Navegação só com Home, idioma e tema. As demais rotas ficam reservadas |
+
+**Inferido e confirmado no primeiro deploy (CA-20):** o Root Directory é `.` e as prévias de PR estão ativas, conforme o deploy do PR #1.
 
 ## Notas
 

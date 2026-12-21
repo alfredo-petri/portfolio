@@ -2,7 +2,7 @@
 
 ## Estado atual
 
-Versão do checkout em [package.json](../package.json), notas em [CHANGELOG](../CHANGELOG.md). O [workflow documental](../.github/workflows/docs.yml) compara o manual com o MCP real em push e PR. Na fundação, o incremento local para `0.2.0` e as primeiras tags `v0.1.0` das bibliotecas foram preparados manualmente. Não reaplicar esses incrementos ao configurar Changesets. A automação completa abaixo ainda precisa ser implementada.
+Versão do checkout em [package.json](../package.json), notas em [CHANGELOG](../CHANGELOG.md). O [workflow documental](../.github/workflows/docs.yml) compara o manual com o MCP real em push e PR. Na fundação, o incremento local para `0.2.0` e as primeiras tags `v0.1.0` das bibliotecas foram preparados manualmente. Não reaplicar esses incrementos ao configurar Changesets. A automação completa abaixo ainda precisa ser implementada. Até a P3, valem as [exceções transitórias](decisoes.md#2026-12-20--web-em-astro-e-exceções-transitórias-até-a-p3): a Vercel publica a `main` reconstruindo o build, e a reversão segue a [spec 002](../specs/002-web-astro.md#migração-e-reversão).
 
 ## Contrato aprovado
 

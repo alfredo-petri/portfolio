@@ -4,6 +4,10 @@
 
 Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. Para subir o protótipo, `pnpm dev`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. A instalação usa binários opcionais de plataforma em vez de builds locais dessas dependências. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
 
+## Hospedagem transitória
+
+Até a P3/P7, a web é publicada pela Vercel (plano Hobby) a partir da `main`, com prévias protegidas por login. A configuração e a reversão estão na [spec 002](../specs/002-web-astro.md#deploy-na-vercel). Depois de um Instant Rollback, a publicação automática só volta ao desfazer o rollback.
+
 ## Destino aprovado
 
 Desenvolvimento nativo ou Docker Compose com hot reload, dependências isoladas e configuração local. Produção na VPS Linux com Docker Compose e Nginx do host como proxy HTTPS, Certbot, Cloudflare DNS e R2. Dockerfile multi-stage, Node LTS, instalação congelada, usuário sem privilégios, apenas dependências de runtime. API e web acessíveis pelo proxy; banco, fila, worker e coletores em rede interna. Configuração separada por ambiente, sem credenciais nas camadas da imagem.
