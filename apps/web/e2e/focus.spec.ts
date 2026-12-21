@@ -1,0 +1,143 @@
+import { expect, type Page, test } from "@playwright/test"
+
+import { focusIndicatorContrasts, type IndicatorContrast } from "./contrast"
+import { preferTheme, type Theme } from "./fixtures"
+
+const THEMES: Theme[] = ["light", "dark"]
+
+const expectVisibleIndicator = async (page: Page, name: string, container?: string) => {
+  const focused = page.locator(":focus")
+  await expect(focused, `${name} is focused`).toHaveCount(1)
+  const indicators = await focusIndicatorContrasts(focused)
+  const passing = indicators.filter(
+    (indicator) =>
+      indicator.width >= 2 && indicator.againstElement >= 3 && indicator.againstAncestor >= 3
+  )
+  expect(passing, `${name}: ${JSON.stringify(indicators)}`).not.toEqual([])
+
+  if (container) {
+    const bounds = await focused.evaluate((element, selector) => {
+      const indicator = getComputedStyle(element)
+      const width = parseFloat(indicator.outlineWidth) || 0
+      const offset = parseFloat(indicator.outlineOffset) || 0
+      const rect = element.getBoundingClientRect()
+      const parent = element.closest(selector)?.getBoundingClientRect()
+      return parent
+        ? {
+            left: rect.left - width - Math.max(0, offset),
+            right: rect.right + width + Math.max(0, offset),
+            top: rect.top - width - Math.max(0, offset),
+            bottom: rect.bottom + width + Math.max(0, offset),
+            parent: {
+              left: parent.left,
+              right: parent.right,
+              top: parent.top,
+              bottom: parent.bottom,
+            },
+          }
+        : null
+    }, container)
+    if (bounds) {
+      expect(bounds.left, `${name} indicator clipped on the left`).toBeGreaterThanOrEqual(
+        bounds.parent.left - 0.5
+      )
+      expect(bounds.right, `${name} indicator clipped on the right`).toBeLessThanOrEqual(
+        bounds.parent.right + 0.5
+      )
+      expect(bounds.top, `${name} indicator clipped on top`).toBeGreaterThanOrEqual(
+        bounds.parent.top - 0.5
+      )
+      expect(bounds.bottom, `${name} indicator clipped at the bottom`).toBeLessThanOrEqual(
+        bounds.parent.bottom + 0.5
+      )
+    }
+  }
+}
+
+for (const theme of THEMES) {
+  test.describe(`focus visibility in the ${theme} theme`, () => {
+    test("skip link, home, language and theme button show a 3:1 indicator", async ({ page }) => {
+      await preferTheme(page, theme)
+      await page.goto("/")
+      await page.evaluate(async () => {
+        await document.fonts.ready
+      })
+
+      await page.keyboard.press("Tab")
+      await expect(page.getByRole("link", { name: "Skip to content" })).toBeFocused()
+      await expectVisibleIndicator(page, "skip link")
+
+      await page.keyboard.press("Tab")
+      await expect(page.getByRole("link", { name: "Home" })).toBeFocused()
+      await expectVisibleIndicator(page, "home link")
+
+      await page.keyboard.press("Tab")
+      await expect(page.getByRole("link", { name: "Português" })).toBeFocused()
+      await expectVisibleIndicator(page, "language link")
+
+      await page.keyboard.press("Tab")
+      await expect(page.getByRole("button", { name: "Theme" })).toBeFocused()
+      await expectVisibleIndicator(page, "theme button")
+    })
+
+    test("both not-found links show a 3:1 indicator", async ({ page }) => {
+      await preferTheme(page, theme)
+      await page.goto("/missing-page")
+      for (const name of ["Go to the home page", "Ir para a página inicial"]) {
+        await page.keyboard.press("Tab")
+        await expect(page.getByRole("link", { name })).toBeFocused()
+        await expectVisibleIndicator(page, `not-found link ${name}`)
+      }
+    })
+
+    test("every theme menu item shows a 3:1 indicator distinct from the selection", async ({
+      page,
+    }) => {
+      await preferTheme(page, theme)
+      await page.goto("/")
+      await page.keyboard.press("Tab")
+      await page.keyboard.press("Tab")
+      await page.keyboard.press("Tab")
+      await page.keyboard.press("Tab")
+      await expect(page.getByRole("button", { name: "Theme" })).toBeFocused()
+      await page.keyboard.press("Enter")
+
+      const menu = page.getByRole("menu")
+      await expect(menu).toBeVisible()
+      const items = page.getByRole("menuitemradio")
+      await expect(items).toHaveCount(3)
+
+      const seen = new Set<string>()
+      for (let step = 0; step < 3; step++) {
+        const focused = page.locator(":focus")
+        const label = (await focused.textContent())?.trim() ?? ""
+        seen.add(label)
+        await expect(focused, `${label} must sit inside the menu`).toHaveAttribute(
+          "role",
+          "menuitemradio"
+        )
+        const indicators: IndicatorContrast[] = await focusIndicatorContrasts(focused)
+        expect(
+          indicators.filter(
+            (indicator) =>
+              indicator.width >= 2 &&
+              indicator.againstElement >= 3 &&
+              indicator.againstAncestor >= 3
+          ),
+          `theme item ${label}: ${JSON.stringify(indicators)}`
+        ).not.toEqual([])
+        await expectVisibleIndicator(page, `theme item ${label}`, '[role="menu"]')
+        await page.keyboard.press("ArrowDown")
+      }
+      expect([...seen].sort()).toEqual(["Dark", "Light", "System"])
+
+      // Selection stays visible on the saved item while another item carries the focus indicator.
+      const selected = page.locator('[role="menuitemradio"][aria-checked="true"]')
+      await expect(selected).toHaveCount(1)
+      await expect(
+        selected.locator("[data-slot='dropdown-menu-radio-item-indicator'] svg")
+      ).toBeVisible()
+      await expect(page.locator(":focus")).not.toHaveAttribute("aria-checked", "true")
+    })
+  })
+}
