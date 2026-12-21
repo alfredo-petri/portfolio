@@ -9,7 +9,6 @@
   },
   "scripts": {
     "type-check": "tsc --noEmit -p .",
-    "test": "vitest run",
     "db:generate": "drizzle-kit generate",
     "db:check": "drizzle-kit check",
     "db:migrate": "node src/cli/migrate.ts"

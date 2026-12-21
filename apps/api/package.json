@@ -7,7 +7,7 @@
     "dev": "node --watch src/server.ts",
     "start": "node src/server.ts",
     "type-check": "tsc --noEmit -p .",
-    "test": "vitest run"
+    "test:integration": "vitest run"
   },
   "dependencies": {
     "@portfolio/db": "workspace:*",

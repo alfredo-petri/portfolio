@@ -19,6 +19,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "node --test scripts/ && pnpm -r --if-present test",
+    "test:integration": "pnpm -r --if-present test:integration",
+    "db:migrate": "pnpm --filter @portfolio/db db:migrate",
     "test:e2e": "pnpm --filter @portfolio/web test:e2e",
     "smoke:redirects": "pnpm --filter @portfolio/web smoke:redirects",
     "vercel:config": "pnpm --filter @portfolio/web vercel:config",
