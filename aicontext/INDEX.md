@@ -28,6 +28,7 @@ Abra os guias **Geral** e apenas os assuntos pertinentes. Caminhos relativos a `
 | Verificar entregas do código | [Changelog](../CHANGELOG.md) | Notas por versão |
 | Validar migração e escopo inicial | [Spec 001](../specs/001-foundation.md) | Contratos, tarefas e aceite |
 | Migrar a web para Astro (aprovada, em revisão no PR #2) | [Spec 002](../specs/002-web-astro.md) | Rotas, redirecionamentos, workspace, CI, Changesets e deploy |
+| Avaliar API, autorização e worker | [Spec 003](../specs/003-api-worker.md) | Proposta pendente: contato, contratos, plano e dúvidas |
 | Registrar conhecimento | [Onde salvar](#onde-salvar) | Classificação |
 | Criar ou revisar textos | [Como documentar](#como-documentar) | Manutenção e cadastro |
 | Redigir a primeira entrada | [Modelo](#modelo-de-guia) e [exemplos](#exemplos) | Estrutura mínima |
