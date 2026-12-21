@@ -1,18 +1,20 @@
 // Usage: pnpm smoke:redirects <base-url> [--expect-sha <commit>]
 // Checks the declared redirect chains over HTTP without following redirects (spec 002, CA-04).
 // With --expect-sha, it first confirms that the HTML serves that commit in <meta name="version">.
+import { parseSmokeArgs } from "../src/deploy/smoke-args.ts"
 import { deployedVersion, followHttpChain } from "../src/deploy/smoke.ts"
 import { EXPECTED_CHAINS, type ExpectedHop } from "../src/i18n/legacy-redirect-chains.ts"
 
 const OK_PATHS = ["/", "/pt-br", "/sitemap-index.xml"]
 
-const [base] = process.argv.slice(2).filter((arg) => !arg.startsWith("--"))
-const shaIndex = process.argv.indexOf("--expect-sha")
-const expectedSha = shaIndex >= 0 ? process.argv[shaIndex + 1] : undefined
-if (!base) {
-  console.error("Usage: smoke-redirects <base-url> [--expect-sha <commit>]")
+let args
+try {
+  args = parseSmokeArgs(process.argv.slice(2))
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error))
   process.exit(2)
 }
+const { base, expectedSha } = args
 
 const fetcher = (input: URL) => fetch(input, { redirect: "manual" })
 
