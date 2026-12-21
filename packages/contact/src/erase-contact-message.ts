@@ -79,14 +79,6 @@ export const eraseContactMessage =
           })
           return { outcome: "denied", operationId: command.operationId, reason: "message_missing" }
         }
-        if (current.state === "erased") {
-          // A redelivery after completion changes no event or audit (CA15).
-          await operations.complete(command.organizationId, command.operationId, "succeeded", {
-            outcome: "already-erased",
-          })
-          return { outcome: "already-erased", operationId: command.operationId }
-        }
-
         const actor = actorFromKey(command.requestedBy)
         const decision = actor
           ? await access.authorize({
@@ -108,6 +100,14 @@ export const eraseContactMessage =
             reason: decision.reason,
           })
           return { outcome: "denied", operationId: command.operationId, reason: decision.reason }
+        }
+
+        if (current.state === "erased") {
+          // A pending operation is revalidated above before concluding already-erased (RF7).
+          await operations.complete(command.organizationId, command.operationId, "succeeded", {
+            outcome: "already-erased",
+          })
+          return { outcome: "already-erased", operationId: command.operationId }
         }
 
         const erased = await messages.erase(command.organizationId, command.messageId, now)
