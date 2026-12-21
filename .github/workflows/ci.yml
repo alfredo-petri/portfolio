@@ -27,8 +27,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm release:check
+      # Repository-wide policy: root tooling and packages need a changeset with a note; editorial
+      # docs and version pull requests that only consume changesets are exempt (CA-18).
       - if: github.event_name == 'pull_request'
-        run: pnpm exec changeset status --since=origin/${{ github.base_ref }}
+        run: pnpm changeset:check origin/${{ github.base_ref }}
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm type-check

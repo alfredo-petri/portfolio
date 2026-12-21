@@ -21,7 +21,7 @@
     "type-check": "tsc --noEmit && pnpm -r --if-present type-check",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "pnpm -r --if-present test",
+    "test": "node --test scripts/ && pnpm -r --if-present test",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "prepare": "husky",
@@ -29,7 +29,8 @@
     "docs:setup": "node scripts/docs-reader.mts setup",
     "changeset": "changeset",
     "release:version": "node scripts/release-version.mts",
-    "release:check": "node scripts/release-version.mts --check"
+    "release:check": "node scripts/release-version.mts --check",
+    "changeset:check": "node scripts/changeset-check.mts --base"
   },
   "lint-staged": {
     "*.{ts,tsx}": [
