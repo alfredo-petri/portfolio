@@ -1,9 +1,12 @@
+import { existsSync, readFileSync } from "node:fs"
+import { resolve } from "node:path"
+
 import { Ajv } from "ajv"
 import { getTransformedRoutes } from "@vercel/routing-utils"
 import { describe, expect, it } from "vitest"
 
 import vercelSchema from "./vercel.schema.json"
-import { buildVercelConfig } from "./vercel-config"
+import { buildVercelConfig, serializeVercelConfig } from "./vercel-config"
 
 // Snapshot of https://openapi.vercel.sh/vercel.json taken on 2026-12-21. It declares draft-04 but
 // uses draft-07 keywords (numeric exclusiveMinimum), so it is compiled as draft-07.
@@ -31,5 +34,13 @@ describe("generated vercel.json", () => {
 
   it("does not enable trailingSlash, which would run before the redirects", () => {
     expect(buildVercelConfig()).not.toHaveProperty("trailingSlash")
+  })
+})
+
+describe("versioned vercel.json", () => {
+  it("is the generated configuration (run `pnpm vercel:config` after changing the rules)", () => {
+    const path = resolve(import.meta.dirname, "../../../../vercel.json")
+    expect(existsSync(path), "vercel.json at the repository root").toBe(true)
+    expect(readFileSync(path, "utf8")).toBe(serializeVercelConfig(buildVercelConfig()))
   })
 })
