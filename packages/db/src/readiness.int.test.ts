@@ -88,7 +88,7 @@ describe("isDatabaseReady", () => {
       expect(await isDatabaseReady(database.pool, boss, { timeoutMs: 300 })).toBe(false)
       await new Promise((resolve) => setTimeout(resolve, 300))
       const waiting = await locker.query(
-        "select count(*)::int as total from pg_stat_activity where pid <> pg_backend_pid() and state = 'active' and query like '%__drizzle_migrations%'"
+        "select count(*)::int as total from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database() and state = 'active' and query like '%__drizzle_migrations%'"
       )
       expect(waiting.rows).toEqual([{ total: 0 }])
     } finally {
@@ -96,5 +96,15 @@ describe("isDatabaseReady", () => {
       locker.release()
     }
     expect(await isDatabaseReady(database.pool, boss)).toBe(true)
+  })
+
+  it("gives up within the deadline when getQueues never answers", async () => {
+    const hangingBoss = {
+      getQueues: () => new Promise(() => undefined),
+    } as unknown as PgBoss
+    const started = performance.now()
+
+    expect(await isDatabaseReady(database.pool, hangingBoss, { timeoutMs: 300 })).toBe(false)
+    expect(performance.now() - started).toBeLessThan(2_000)
   })
 })

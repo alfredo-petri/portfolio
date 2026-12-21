@@ -8,7 +8,7 @@ import { setupTestDatabase } from "./testing/test-database.ts"
 const snapshot = async (boss: PgBoss, query: (sql: string) => Promise<unknown[]>) => ({
   migrations: await query("select hash, created_at from drizzle.__drizzle_migrations order by id"),
   tables: await query(
-    "select table_schema, table_name from information_schema.tables where table_schema in ('app', 'pgboss') order by 1, 2"
+    "select table_schema, table_name from information_schema.tables where table_schema in ('app', 'auth', 'pgboss') order by 1, 2"
   ),
   queues: (await boss.getQueues()).map(
     ({ name, policy, retryLimit, retryDelay, retryBackoff, deadLetter }) => ({
@@ -62,6 +62,15 @@ describe("runMigrations (CA21)", () => {
   it("creates queues with dead letters, the purge schedule, and changes nothing on a second run", async () => {
     const before = await snapshot(boss, query)
 
+    const tables = before.tables as { table_schema: string; table_name: string }[]
+    expect(tables).toEqual(
+      expect.arrayContaining([
+        { table_schema: "auth", table_name: "user" },
+        { table_schema: "auth", table_name: "session" },
+        { table_schema: "auth", table_name: "account" },
+        { table_schema: "auth", table_name: "verification" },
+      ])
+    )
     expect(before.queues).toEqual(
       expect.arrayContaining([
         { ...NO_RETRY, name: QUEUES.contactNotifyDead, retryLimit: 0 },
