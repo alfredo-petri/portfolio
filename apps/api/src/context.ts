@@ -36,7 +36,11 @@ export const createApiContext = async (
   config: ApiConfig,
   options: ApiContextOptions = {}
 ): Promise<ApiContext> => {
-  const pool = new pg.Pool({ connectionString: config.databaseUrl, max: 10 })
+  const pool = new pg.Pool({
+    connectionString: config.databaseUrl,
+    max: 10,
+    connectionTimeoutMillis: 2_000,
+  })
   const boss = new PgBoss({
     connectionString: config.databaseUrl,
     schema: PGBOSS_SCHEMA,

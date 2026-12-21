@@ -12,7 +12,7 @@
   "scripts": {
     "type-check": "tsc --noEmit -p .",
     "db:generate": "drizzle-kit generate",
-    "db:check": "drizzle-kit check && drizzle-kit generate && git diff --exit-code -- migrations && test -z \"$(git status --porcelain -- migrations)\"",
+    "db:check": "sh scripts/check-migrations.sh",
     "db:migrate": "node src/cli/migrate.ts",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration"

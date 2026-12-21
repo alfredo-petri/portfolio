@@ -70,6 +70,7 @@ describe("POST /v1/contact-messages validation", () => {
   it.each([
     ["missing", undefined],
     ["not a UUID", "key-1"],
+    ["a UUID v1", "6ba7b810-9dad-11d1-80b4-00c04fd430c8"],
   ])("rejects an Idempotency-Key that is %s", async (_label, key) => {
     const response = await harness.app.inject({
       method: "POST",
@@ -108,5 +109,12 @@ describe("POST /v1/contact-messages validation", () => {
 
     expect(response.statusCode).toBe(415)
     expect(response.json()).toEqual({ error: { code: "unsupported_media_type" } })
+  })
+
+  it("answers unknown routes with not_found", async () => {
+    const response = await harness.app.inject({ method: "GET", url: "/v1/unknown" })
+
+    expect(response.statusCode).toBe(404)
+    expect(response.json()).toEqual({ error: { code: "not_found" } })
   })
 })

@@ -5,15 +5,17 @@ import { describe, expect, it } from "vitest"
 import { useTestApp } from "../../test/use-test-app.ts"
 
 describe("POST /v1/contact-messages atomicity (CA6)", () => {
+  // The real enqueue runs inside the transaction before the failure, so the job must roll back too.
   const harness = useTestApp({
-    decorateJobs: () => ({
-      enqueue: async () => {
-        throw new Error("queue unavailable")
+    decorateJobs: (jobs) => ({
+      enqueue: async (...args) => {
+        await jobs.enqueue(...args)
+        throw new Error("failure after enqueue")
       },
     }),
   })
 
-  it("rolls back the message, operation and event when the notify job cannot be enqueued", async () => {
+  it("rolls back the message, operation, event and the already enqueued job when the transaction fails", async () => {
     const response = await harness.app.inject({
       method: "POST",
       url: "/v1/contact-messages",

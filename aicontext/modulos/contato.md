@@ -13,7 +13,7 @@ Limites inclusivos. Campos desconhecidos são recusados. O schema é compartilha
 
 ## Envio e administração
 
-- `POST /v1/contact-messages` exige `Idempotency-Key` (UUID). Reenvio equivalente devolve a mesma resposta; payload diferente com a mesma chave devolve `409`. Limite de 5 envios a cada 10 minutos por cliente, em memória do processo, com `429` e `Retry-After`. O endereço do cliente não é gravado nem registrado.
+- `POST /v1/contact-messages` exige `Idempotency-Key` (UUID v4 ou v7). Reenvio equivalente devolve a mesma resposta; payload diferente com a mesma chave devolve `409`. Limite de 5 envios a cada 10 minutos por cliente, em memória do processo, com `429` e `Retry-After`; reenvios com a mesma chave também contam. O endereço do cliente não é gravado nem registrado.
 - Sem provedor externo de notificação: o worker só registra que a mensagem foi notificada. A mensagem fica disponível na listagem administrativa para `owner` e `admin`, filtrada pelos idiomas concedidos.
 - A eliminação é assíncrona, pedida com confirmação explícita e revalidada na execução. Remove nome, e-mail e mensagem de forma irreversível. Mensagens só são eliminadas manualmente; o registro de idempotência do envio é apagado em 24 horas ou na eliminação.
 - Erros devolvem `code` estável em inglês, sem refletir valores enviados; a interface localiza o texto.

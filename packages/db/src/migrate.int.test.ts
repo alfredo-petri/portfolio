@@ -10,18 +10,30 @@ const snapshot = async (boss: PgBoss, query: (sql: string) => Promise<unknown[]>
   tables: await query(
     "select table_schema, table_name from information_schema.tables where table_schema in ('app', 'pgboss') order by 1, 2"
   ),
-  queues: (await boss.getQueues()).map(({ name, policy, retryLimit, deadLetter }) => ({
-    name,
-    policy,
-    retryLimit,
-    deadLetter,
-  })),
-  schedules: (await boss.getSchedules()).map(({ name, cron, timezone }) => ({
-    name,
-    cron,
-    timezone,
-  })),
+  queues: (await boss.getQueues()).map(
+    ({ name, policy, retryLimit, retryDelay, retryBackoff, deadLetter }) => ({
+      name,
+      policy,
+      retryLimit,
+      retryDelay,
+      retryBackoff,
+      deadLetter,
+    })
+  ),
+  schedules: (await boss.getSchedules()).map(
+    ({ name, key, kind, cron, timezone, data, options }) => ({
+      name,
+      key,
+      kind,
+      cron,
+      timezone,
+      data,
+      options,
+    })
+  ),
 })
+
+const NO_RETRY = { policy: "standard", retryDelay: 0, retryBackoff: false, deadLetter: null }
 
 describe("runMigrations (CA21)", () => {
   const database = useTestDatabase()
@@ -52,25 +64,35 @@ describe("runMigrations (CA21)", () => {
 
     expect(before.queues).toEqual(
       expect.arrayContaining([
-        { name: QUEUES.contactNotifyDead, policy: "standard", retryLimit: 0, deadLetter: null },
+        { ...NO_RETRY, name: QUEUES.contactNotifyDead, retryLimit: 0 },
         {
           name: QUEUES.contactNotify,
           policy: "standard",
           retryLimit: 4,
+          retryDelay: 5,
+          retryBackoff: true,
           deadLetter: QUEUES.contactNotifyDead,
         },
-        { name: QUEUES.contactEraseDead, policy: "standard", retryLimit: 0, deadLetter: null },
+        { ...NO_RETRY, name: QUEUES.contactEraseDead, retryLimit: 0 },
         {
           name: QUEUES.contactErase,
           policy: "standard",
           retryLimit: 2,
+          retryDelay: 5,
+          retryBackoff: true,
           deadLetter: QUEUES.contactEraseDead,
         },
-        { name: QUEUES.operationsPurge, policy: "standard", retryLimit: 1, deadLetter: null },
+        { ...NO_RETRY, name: QUEUES.operationsPurge, retryLimit: 1 },
       ])
     )
     expect(before.schedules).toEqual([
-      { name: QUEUES.operationsPurge, cron: "0 * * * *", timezone: "UTC" },
+      expect.objectContaining({
+        name: QUEUES.operationsPurge,
+        kind: "cron",
+        cron: "0 * * * *",
+        timezone: "UTC",
+        data: {},
+      }),
     ])
 
     await runMigrations(database.url)

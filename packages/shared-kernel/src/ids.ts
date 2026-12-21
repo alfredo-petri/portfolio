@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto"
 
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+// Idempotency keys must be UUID v4 or v7 (Spec 003, I5): at least 122 random bits or a v7 timestamp.
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
 export const isUuid = (value: string): boolean => UUID_PATTERN.test(value)
 

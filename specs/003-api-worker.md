@@ -28,8 +28,10 @@
 
 ### Pendências registradas para a P3
 
-- **`trustProxy` do Fastify.** Na P2 fica desligado (sem proxy). Atrás do Nginx, a P3 define a lista de proxies confiáveis; até lá o limite de envio por cliente ([decisão](#13-decisões-aprovadas)) não é válido em produção.
+- **`trustProxy` do Fastify e IP real do cliente.** Na P2 fica desligado (sem proxy), e o limitador usa o endereço da conexão. Atrás do Nginx, a P3 define a lista de proxies confiáveis e só aceita `X-Forwarded-For` vindo deles; até lá o limite de envio por cliente ([decisão](#13-decisões-aprovadas)) não é válido em produção. O IP continua sem ser gravado ou registrado.
 - Domínio da API, `BETTER_AUTH_URL` público, cookies e CORS de produção.
+- **Pasta de migrations na imagem.** A prontidão lê os hashes das migrations empacotadas ao carregar `@portfolio/db`; a imagem de API e worker precisa conter `packages/db/migrations`, ou o processo falha ao iniciar. A P3 decide se mantém a leitura no carregamento ou passa a lê-la sob demanda.
+- **Costura de teste `decorateJobs`.** A opção do unit of work só é usada por testes e não é alimentada por configuração de ambiente. A P3 avalia se a remove do caminho de produção (por exemplo, construindo o unit of work de teste à parte).
 
 ## 2. Contexto DDD
 
@@ -87,7 +89,7 @@ Toda tabela de domínio com escopo organizacional (`contact_message`, `contact_n
 
 - **RF1** Receber mensagem pública em `POST /v1/contact-messages`, validar com Zod, exigir `Idempotency-Key`, persistir mensagem + `contact.message-received` + job `contact.notify` atomicamente e responder `202`.
 - **RF2** Reenvio equivalente com a mesma chave devolve a mesma resposta sem nova mensagem; payload diferente com a mesma chave devolve `409`.
-- **RF3** Limitar envios por cliente (5 envios a cada 10 minutos por cliente, [decisão](#13-decisões-aprovadas)) e devolver `429` com `Retry-After`.
+- **RF3** Limitar envios por cliente (5 envios a cada 10 minutos por cliente, [decisão](#13-decisões-aprovadas)) e devolver `429` com `Retry-After`. Reenvios idempotentes também contam no limite: o limitador atua antes da leitura da operação.
 - **RF4** O worker consome `contact.notify`, lê a mensagem atual, ignora as eliminadas, chama a porta `ContactNotifier` com o idioma lido e registra a notificação uma única vez por mensagem; reentrega não duplica o registro.
 - **RF5** Listar mensagens em `GET /v1/admin/contact-messages`, somente para ator autenticado com concessão ativa, restrita à organização e aos idiomas concedidos ([decisão](#13-decisões-aprovadas)).
 - **RF6** Solicitar eliminação em `POST /v1/admin/contact-messages/{id}/erasure` com confirmação explícita; grava operação `pending`, evento e job `contact.erase` atomicamente; responde `202`.
@@ -171,14 +173,14 @@ Prefixo `/v1`. Erros sempre como:
 
 | Método e rota | Autenticação | Entrada | Respostas |
 | --- | --- | --- | --- |
-| `POST /v1/contact-messages` | Pública | Cabeçalho `Idempotency-Key` (UUID). Corpo `{ name, email, message, locale }` | `202 { id, status: "received" }`; `400 validation_failed`; `409 idempotency_conflict`; `413 payload_too_large`; `415 unsupported_media_type`; `429 rate_limited` + `Retry-After`; `503 unavailable` |
+| `POST /v1/contact-messages` | Pública | Cabeçalho `Idempotency-Key` (UUID v4 ou v7). Corpo `{ name, email, message, locale }` | `202 { id, status: "received" }`; `400 validation_failed`; `409 idempotency_conflict`; `413 payload_too_large`; `415 unsupported_media_type`; `429 rate_limited` + `Retry-After`; `503 unavailable` |
 | `GET /v1/admin/contact-messages?limit&cursor` | Sessão | `limit` 1–50 (padrão 20); `cursor` opaco | `200 { items: [{ id, locale, name, email, message, receivedAt }], nextCursor }`; `401`; `403` |
 | `POST /v1/admin/contact-messages/{id}/erasure` | Sessão + `Origin` | `Idempotency-Key`; corpo `{ confirm: true }` | `202 { operationId, status: "pending" }`; `400 confirmation_required`; `401`; `403`; `404`; `409` |
 | `GET /v1/admin/operations/{id}` | Sessão | — | `200 { id, action, status, completedAt }`; `401`; `403`; `404` para operação de outro ator/organização |
 | `GET\|POST /auth/*` | Better Auth | Conforme Better Auth | Conforme Better Auth |
 | `GET /health/live`, `GET /health/ready` | Nenhuma; expor só na rede interna/proxy | — | `200 { status: "ok", version }`; `503 { status: "unavailable", version }` |
 
-Respostas de replay incluem `Idempotent-Replayed: true`. Toda resposta sob `/v1/admin/` usa `Cache-Control: no-store`. Recurso de outra organização responde `404` (não revela existência); mesma organização sem permissão responde `403`.
+Respostas de replay incluem `Idempotent-Replayed: true`. Erros gerais: JSON malformado ou corpo JSON vazio ⇒ `400 validation_failed` com o campo `{ path: "", code: "invalid_json" }`; rota desconhecida ⇒ `404 not_found`; outro erro 4xx do framework ⇒ o mesmo status com `bad_request`; falha inesperada ⇒ `500 internal_error`. A prontidão responde em até 2 s (prazo da verificação e `connectionTimeoutMillis` do pool). Toda resposta sob `/v1/admin/` usa `Cache-Control: no-store`. Recurso de outra organização responde `404` (não revela existência); mesma organização sem permissão responde `403`.
 
 ### Eventos de domínio
 
