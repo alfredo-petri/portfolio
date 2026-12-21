@@ -10,7 +10,10 @@ import type {
 import {
   uuidv7,
   type JobScheduler,
+  type OperationBegin,
+  type OperationKey,
   type OperationStore,
+  type OperationTarget,
   type StoredResponse,
 } from "@portfolio/shared-kernel"
 
@@ -21,54 +24,72 @@ export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
 
 const SUBMIT_ACTION = "contact-message.submit"
 
-export const createOperationStore = (executor: Database | Transaction): OperationStore => ({
-  begin: async (key, target, requestHash, respond) => {
-    const id = uuidv7()
-    const response = respond(id)
-    const inserted = await executor
-      .insert(operation)
-      .values({
-        organizationId: key.organizationId,
-        id,
-        actorKey: key.actorKey,
-        action: key.action,
-        resourceType: target.resourceType,
-        resourceId: target.resourceId,
-        idempotencyKey: key.idempotencyKey,
-        requestHash,
-        status: "pending",
-        response,
-        createdAt: sql`now()`,
-      })
-      .onConflictDoNothing({
-        target: [
-          operation.organizationId,
-          operation.actorKey,
-          operation.action,
-          operation.idempotencyKey,
-        ],
-      })
-      .returning({ id: operation.id })
-    if (inserted.length > 0) return { kind: "new", id }
+const BEGIN_ATTEMPTS = 3
 
-    const [existing] = await executor
-      .select({
-        id: operation.id,
-        requestHash: operation.requestHash,
-        response: operation.response,
-      })
-      .from(operation)
-      .where(
-        and(
-          eq(operation.organizationId, key.organizationId),
-          eq(operation.actorKey, key.actorKey),
-          eq(operation.action, key.action),
-          eq(operation.idempotencyKey, key.idempotencyKey)
-        )
+const tryBegin = async (
+  executor: Database | Transaction,
+  key: OperationKey,
+  target: OperationTarget,
+  requestHash: string,
+  respond: (operationId: string) => StoredResponse
+): Promise<OperationBegin | null> => {
+  const id = uuidv7()
+  const response = respond(id)
+  const inserted = await executor
+    .insert(operation)
+    .values({
+      organizationId: key.organizationId,
+      id,
+      actorKey: key.actorKey,
+      action: key.action,
+      resourceType: target.resourceType,
+      resourceId: target.resourceId,
+      idempotencyKey: key.idempotencyKey,
+      requestHash,
+      status: "pending",
+      response,
+      createdAt: sql`now()`,
+    })
+    .onConflictDoNothing({
+      target: [
+        operation.organizationId,
+        operation.actorKey,
+        operation.action,
+        operation.idempotencyKey,
+      ],
+    })
+    .returning({ id: operation.id })
+  if (inserted.length > 0) return { kind: "new", id }
+
+  const [existing] = await executor
+    .select({
+      id: operation.id,
+      requestHash: operation.requestHash,
+      response: operation.response,
+    })
+    .from(operation)
+    .where(
+      and(
+        eq(operation.organizationId, key.organizationId),
+        eq(operation.actorKey, key.actorKey),
+        eq(operation.action, key.action),
+        eq(operation.idempotencyKey, key.idempotencyKey)
       )
-    if (!existing) throw new Error("Operation disappeared after an idempotency conflict")
-    if (existing.requestHash !== requestHash) return { kind: "conflict" }
-    return { kind: "replay", id: existing.id, response: existing.response as StoredResponse }
+    )
+  if (!existing) return null
+  if (existing.requestHash !== requestHash) return { kind: "conflict" }
+  return { kind: "replay", id: existing.id, response: existing.response as StoredResponse }
+}
+
+export const createOperationStore = (executor: Database | Transaction): OperationStore => ({
+  // A conflicting operation can be purged between the insert and the read (retention, I5e);
+  // the insert is then retried, because the key is free again.
+  begin: async (key, target, requestHash, respond) => {
+    for (let attempt = 0; attempt < BEGIN_ATTEMPTS; attempt++) {
+      const outcome = await tryBegin(executor, key, target, requestHash, respond)
+      if (outcome) return outcome
+    }
+    throw new Error("Operation kept disappearing after idempotency conflicts")
   },
   complete: async (organizationId, id, status, result) => {
     await executor

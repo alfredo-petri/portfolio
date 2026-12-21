@@ -28,3 +28,8 @@ export {
   type NotifyContactMessageDeps,
   type NotifyContactMessageResult,
 } from "./notify-contact-message.ts"
+export {
+  SUBMISSION_RETENTION_MS,
+  purgeExpiredSubmissions,
+  type PurgeExpiredSubmissionsDeps,
+} from "./purge-expired-submissions.ts"

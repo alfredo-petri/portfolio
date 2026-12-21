@@ -17,7 +17,7 @@ export type TestWorker = {
   organizationId: string
   notifierCalls: NotifierCall[]
   failNextNotification: () => void
-  submitMessage: (locale?: "en" | "pt-BR") => Promise<string>
+  submitMessage: (locale?: "en" | "pt-BR", idempotencyKey?: string) => Promise<string>
   runNext: <T>(
     queue: QueueName,
     handler: (job: { id: string; data: T; retryCount: number }) => Promise<unknown>
@@ -57,11 +57,11 @@ export const useTestWorker = (options: Omit<WorkerOptions, "notifier"> = {}): Te
       clock: state.context.clock,
       hasher: createRequestHasher("test-operation-hash-secret"),
     })
-    state.submitMessage = async (locale = "en") => {
+    state.submitMessage = async (locale = "en", idempotencyKey = randomUUID()) => {
       const result = await submit({
         organizationId: state.organizationId,
         actor: { type: "anonymous" },
-        idempotencyKey: randomUUID(),
+        idempotencyKey,
         input: {
           name: "Example Person",
           email: "person@example.com",

@@ -80,4 +80,69 @@ describe("OperationStore", () => {
     expect(count.rows).toEqual([{ total: 1 }])
     expect(first.kind).toBe("new")
   })
+
+  it("starts a new operation when the conflicting one is purged before it can be read", async () => {
+    const key = erasureKey()
+    const respond = (operationId: string) => ({ statusCode: 202, body: { operationId } })
+    const original = await createOperationStore(drizzle({ client: database.pool })).begin(
+      key,
+      target,
+      "hash-a",
+      respond
+    )
+    expect(original.kind).toBe("new")
+
+    // Deletes the stored operation right after the conflicting insert, before the read.
+    const db = drizzle({ client: database.pool })
+    const purgeOnFirstRead = new Proxy(db, {
+      get(target_, property, receiver) {
+        if (property === "select" && !purged.done) {
+          return (...args: Parameters<typeof db.select>) => {
+            purged.done = true
+            const builder = target_.select(...args)
+            return new Proxy(builder, {
+              get(inner, innerProperty, innerReceiver) {
+                if (innerProperty === "from") {
+                  return (...fromArgs: Parameters<typeof builder.from>) => {
+                    const query = inner.from(...fromArgs)
+                    const where = query.where.bind(query)
+                    return Object.assign(query, {
+                      where: (...whereArgs: Parameters<typeof query.where>) => {
+                        const pending = database.pool
+                          .query("delete from app.operation where idempotency_key = $1", [
+                            key.idempotencyKey,
+                          ])
+                          .then(() => where(...whereArgs))
+                        return pending
+                      },
+                    })
+                  }
+                }
+                return Reflect.get(inner, innerProperty, innerReceiver)
+              },
+            })
+          }
+        }
+        return Reflect.get(target_, property, receiver)
+      },
+    })
+    const purged = { done: false }
+
+    const retried = await createOperationStore(purgeOnFirstRead).begin(
+      key,
+      target,
+      "hash-a",
+      respond
+    )
+
+    expect(purged.done).toBe(true)
+    expect(retried.kind).toBe("new")
+    if (retried.kind !== "new" || original.kind !== "new") return
+    expect(retried.id).not.toBe(original.id)
+    const stored = await database.pool.query(
+      "select id from app.operation where idempotency_key = $1",
+      [key.idempotencyKey]
+    )
+    expect(stored.rows).toEqual([{ id: retried.id }])
+  })
 })
