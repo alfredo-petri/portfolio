@@ -31,7 +31,6 @@
 - **`trustProxy` do Fastify e IP real do cliente.** Na P2 fica desligado (sem proxy), e o limitador usa o endereço da conexão. Atrás do Nginx, a P3 define a lista de proxies confiáveis e só aceita `X-Forwarded-For` vindo deles; até lá o limite de envio por cliente ([decisão](#13-decisões-aprovadas)) não é válido em produção. O IP continua sem ser gravado ou registrado.
 - Domínio da API, `BETTER_AUTH_URL` público, cookies e CORS de produção.
 - **Pasta de migrations na imagem.** A prontidão lê os hashes das migrations empacotadas ao carregar `@portfolio/db`; a imagem de API e worker precisa conter `packages/db/migrations`, ou o processo falha ao iniciar. A P3 decide se mantém a leitura no carregamento ou passa a lê-la sob demanda.
-- **Entrypoint da API.** `apps/api/src/server.ts` carrega a configuração Zod, sobe o Fastify e encerra em SIGTERM, mas não tem teste de processo equivalente ao CA18 do worker; validar em processo na P3 junto com a imagem/Compose.
 - **Costuras de teste no código de produção.** `decorateJobs` (unit of work da API) e `afterNotificationRecord` (transação de notificação do worker) só são usadas por testes e não são alimentadas por configuração de ambiente. A P3 avalia removê-las do caminho de produção, por exemplo montando as variantes de teste à parte.
 
 ## 2. Contexto DDD
@@ -459,6 +458,7 @@ Todas as recomendações foram aprovadas pelo proprietário em 2026-12-20. Regis
 | Replay e I5b (2026-12-21) | A resposta gravada de eliminação é sempre o `202 { operationId, status: "pending" }` original, imutável em replay autorizado. Nova chave para mensagem já eliminada grava essa resposta, conclui a operação como `succeeded` com resultado `already-erased` na mesma transação e não cria job, evento ou auditoria de efeito extras; `GET /v1/admin/operations/{id}` reflete o estado terminal. |
 | CA28 e 404 administrativo (2026-12-21) | Sem sessão ⇒ `401`. Outro ator (mesmo sem concessão), outra organização ou operação ausente ⇒ `404 not_found` indistinguível. Só o próprio dono sem concessão ativa ⇒ `403`. Rota administrativa desconhecida, inclusive URL codificada equivalente, responde `404 not_found` com `Cache-Control: no-store` pelo escopo `/v1/admin`; rota pública desconhecida mantém o 404 raiz. |
 | Readiness (2026-12-21) | Migrations e existência das filas são verificadas na mesma transação com `statement_timeout`; consulta bloqueada é cancelada no servidor e não acumula. |
+| Entrypoint da API (2026-12-21) | `apps/api/test/api-process.int.test.ts` sobe o processo real com configuração de teste, banco efêmero clonado, porta livre de loopback e sem OTLP; exige `/health/live` e `/health/ready` 200, persiste uma mensagem via HTTP e encerra com código 0, stderr vazio, em SIGTERM. O Fastify usa `LogController` com `disableRequestLogging`, sem aviso de depreciação. |
 
 ## 14. Referências
 
