@@ -28,7 +28,11 @@ describe("administrative guards apply to the registered route scope", () => {
     const messageId = await submit()
     const user = await harness.signIn()
     await harness.grant(user.userId, "owner", "all")
-    const before = await harness.countRows("app.operation")
+    const before = {
+      operations: await harness.countRows("app.operation"),
+      events: await harness.countRows("app.domain_event"),
+      jobs: await harness.countRows("pgboss.job"),
+    }
 
     const response = await harness.app.inject({
       method: "POST",
@@ -44,9 +48,11 @@ describe("administrative guards apply to the registered route scope", () => {
     expect(response.statusCode).toBe(403)
     expect(response.json()).toEqual({ error: { code: "origin_not_allowed" } })
     expect(response.headers["cache-control"]).toBe("no-store")
-    expect(await harness.countRows("app.operation")).toBe(before)
-    expect(await harness.countRows("app.domain_event")).toBe(0)
-    expect(await harness.countRows("pgboss.job")).toBe(0)
+    expect({
+      operations: await harness.countRows("app.operation"),
+      events: await harness.countRows("app.domain_event"),
+      jobs: await harness.countRows("pgboss.job"),
+    }).toEqual(before)
   })
 
   it("sets no-store on successful and failing admin responses with an encoded equivalent URL", async () => {

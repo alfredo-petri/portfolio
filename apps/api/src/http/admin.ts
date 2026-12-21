@@ -2,26 +2,30 @@ import type { FastifyInstance } from "fastify"
 
 import { sendError } from "./errors.ts"
 
-export const ADMIN_PREFIX = "/v1/admin/"
-
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"])
 
-// Administrative responses are never cached, and state changes require an allowed Origin (RNF8, RNF9).
-export const registerAdminGuards = (
+// Guards are attached to the plugin scope that registers administrative routes, so every
+// matching route, including equivalent URL spellings, gets them and public routes do not (RNF8, RNF9).
+export const registerAdminScope = (
   app: FastifyInstance,
-  allowedOrigins: readonly string[]
+  allowedOrigins: readonly string[],
+  registerRoutes: (scope: FastifyInstance) => void
 ): void => {
-  app.addHook("onRequest", async (request, reply) => {
-    if (!request.url.startsWith(ADMIN_PREFIX) || SAFE_METHODS.has(request.method)) return
-    const origin = request.headers.origin
-    if (typeof origin !== "string" || !allowedOrigins.includes(origin)) {
+  void app.register(async (admin) => {
+    admin.addHook("onRequest", async (request, reply) => {
       reply.header("cache-control", "no-store")
-      return sendError(reply, 403, "origin_not_allowed")
-    }
-  })
+      if (SAFE_METHODS.has(request.method)) return
+      const origin = request.headers.origin
+      if (typeof origin !== "string" || !allowedOrigins.includes(origin)) {
+        return sendError(reply, 403, "origin_not_allowed")
+      }
+    })
 
-  app.addHook("onSend", async (request, reply, payload) => {
-    if (request.url.startsWith(ADMIN_PREFIX)) reply.header("cache-control", "no-store")
-    return payload
+    admin.addHook("onSend", async (_request, reply, payload) => {
+      reply.header("cache-control", "no-store")
+      return payload
+    })
+
+    registerRoutes(admin)
   })
 }
