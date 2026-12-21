@@ -1,4 +1,4 @@
-import { and, eq, isNull } from "drizzle-orm"
+import { and, eq, gt, isNull, or, sql } from "drizzle-orm"
 
 import { uuidv7 } from "@portfolio/shared-kernel"
 
@@ -50,7 +50,8 @@ export const bootstrapOwner = (
           eq(accessGrant.organizationId, organizationId),
           eq(accessGrant.userId, owner.id),
           eq(accessGrant.role, "owner"),
-          isNull(accessGrant.revokedAt)
+          isNull(accessGrant.revokedAt),
+          or(isNull(accessGrant.expiresAt), gt(accessGrant.expiresAt, sql`now()`))
         )
       )
     if (active) return { organizationId, userId: owner.id, grantId: active.id, created: false }
