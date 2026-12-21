@@ -47,3 +47,7 @@ next-env.d.ts
 # astro
 dist/
 .astro/
+
+# playwright
+playwright-report/
+test-results/
