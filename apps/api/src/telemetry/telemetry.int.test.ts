@@ -64,6 +64,13 @@ describe("telemetry privacy and correlation (CA19, CA20, CA26)", () => {
 
     const user = await harness.signIn()
     await harness.grant(user.userId, "owner", "all")
+    harness.context.boss.emit("error", new Error("sensitive-boss-detail-123"))
+    harness.context.telemetry.recordHttpRequest({
+      method: "PROPFIND",
+      route: "/health/live",
+      statusCode: 200,
+      durationMs: 1,
+    })
     const ids = Array.from({ length: 10 }, () => randomUUID())
     for (const id of ids) {
       const response = await harness.app.inject({
@@ -114,6 +121,11 @@ describe("telemetry privacy and correlation (CA19, CA20, CA26)", () => {
       `00-${TRACE_ID}-${submittedSpan?.spanContext().spanId}-01`
     )
 
+    const pgBossLog = parsedLogs.find((entry) => entry.event === "pgboss.error")
+    expect(pgBossLog?.trace_id).toMatch(/^[0-9a-f]{32}$/)
+    expect(pgBossLog?.span_id).toMatch(/^[0-9a-f]{16}$/)
+    expect(logs.lines.join("\n")).not.toContain("sensitive-boss-detail-123")
+
     const traceLogs = parsedLogs.filter((entry) => entry.trace_id === TRACE_ID)
     expect(traceLogs.length).toBeGreaterThan(0)
     expect(logs.lines.join("\n")).not.toMatch(
@@ -153,6 +165,10 @@ describe("telemetry privacy and correlation (CA19, CA20, CA26)", () => {
     expect(metricJson).not.toContain(IP)
     for (const id of ids) expect(metricJson).not.toContain(id)
     expect(metricJson).not.toContain(messageId)
+    expect(points.every((point) => point.attributes["http.request.method"] !== "PROPFIND")).toBe(
+      true
+    )
+    expect(points.some((point) => point.attributes["http.request.method"] === "OTHER")).toBe(true)
   })
 })
 
@@ -182,5 +198,8 @@ describe("OTLP collector failure (CA25)", () => {
       [response.json<{ id: string }>().id]
     )
     expect(job.rows).toEqual([{ total: 1 }])
+    const flushStarted = performance.now()
+    await harness.context.telemetry.forceFlush()
+    expect(performance.now() - flushStarted).toBeLessThan(1_500)
   })
 })

@@ -7,6 +7,7 @@ import { QUEUES } from "@portfolio/db"
 
 import { setupTestWorker } from "../../test/test-worker.ts"
 import { createNotifyHandler, type NotifyJobData } from "./notify-contact-message.ts"
+import { createPurgeOperationsHandler } from "./purge-operations.ts"
 
 const manifestVersion = (
   JSON.parse(readFileSync(new URL("../../../../package.json", import.meta.url), "utf8")) as {
@@ -63,6 +64,44 @@ describe("worker telemetry (CA19, CA20)", () => {
       new RegExp(`Example Person|person@example\\.com|Hello, I would|${messageId}`)
     )
   })
+
+  it("correlates purge completion and failure logs with spans without leaking errors", async () => {
+    await harness.context.boss.send(QUEUES.operationsPurge, {})
+    const outcome = await harness.runNext<NotifyJobData>(
+      QUEUES.operationsPurge,
+      createPurgeOperationsHandler(harness.context)
+    )
+    expect(outcome).toEqual({ outcome: expect.any(Number) })
+    await harness.context.telemetry.forceFlush()
+    const purgeSpan = spanExporter
+      .getFinishedSpans()
+      .find((span) => span.name === "operations.purge")
+    expect(purgeSpan).toBeDefined()
+    const purgeLog = lines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .find((entry) => entry.event === "job.completed" && entry.queue === QUEUES.operationsPurge)
+    expect(purgeLog?.trace_id).toBe(purgeSpan?.spanContext().traceId)
+    expect(purgeLog?.span_id).toBe(purgeSpan?.spanContext().spanId)
+
+    const failing = {
+      telemetry: harness.context.telemetry,
+      clock: harness.context.clock,
+      db: {
+        delete: () => {
+          throw new Error("synthetic purge failure secret")
+        },
+      },
+    } as never
+    await expect(createPurgeOperationsHandler(failing)()).rejects.toThrow(
+      "synthetic purge failure secret"
+    )
+    const failedLog = lines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .find((entry) => entry.event === "job.failed" && entry.queue === QUEUES.operationsPurge)
+    expect(failedLog?.trace_id).toMatch(/^[0-9a-f]{32}$/)
+    expect(failedLog?.span_id).toMatch(/^[0-9a-f]{16}$/)
+    expect(lines.join("\n")).not.toContain("synthetic purge failure secret")
+  })
 })
 
 describe("worker with an unavailable OTLP collector (CA25)", () => {
@@ -82,7 +121,9 @@ describe("worker with an unavailable OTLP collector (CA25)", () => {
         createNotifyHandler(harness.context)
       )
       expect(result).toEqual({ outcome: "notified" })
-      await new Promise((resolve) => setTimeout(resolve, 300))
+      const flushStarted = performance.now()
+      await harness.context.telemetry.forceFlush()
+      expect(performance.now() - flushStarted).toBeLessThan(1_500)
       expect(unhandled).toEqual([])
     } finally {
       process.off("unhandledRejection", listener)
