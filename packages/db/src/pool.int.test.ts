@@ -3,7 +3,7 @@ import { describe, expect, it, inject } from "vitest"
 
 import { closePool, listenPoolErrors } from "./pool.ts"
 import { cloneDatabase, dropDatabase, uniqueTestDatabaseName } from "./testing/index.ts"
-import { setupTestDatabase } from "./testing/test-database.ts"
+import { closeTestDatabase, setupTestDatabase } from "./testing/test-database.ts"
 
 const waitFor = async <T>(probe: () => T | undefined, timeoutMs = 5_000): Promise<T> => {
   const deadline = Date.now() + timeoutMs
@@ -142,5 +142,29 @@ describe("pool error handling and teardown", () => {
     await pool.end()
     await new Promise((resolve) => setTimeout(resolve, 50))
     expect(await closePool(pool, { timeoutMs: 50 })).toBe(true)
+  })
+
+  it("refuses to drop a test database when closePool returns false", async () => {
+    const adminUrl = inject("adminDatabaseUrl")
+    const template = inject("templateDatabase")
+    const name = uniqueTestDatabaseName()
+    const url = await cloneDatabase(adminUrl, template, name)
+    const pool = new pg.Pool({ connectionString: url, max: 1 })
+    listenPoolErrors(pool, () => undefined)
+    const client = await pool.connect()
+    try {
+      await expect(closeTestDatabase(adminUrl, name, pool, { timeoutMs: 50 })).rejects.toThrow(
+        "Test database pool did not close in time"
+      )
+      const stillExists = await database.pool.query<{ total: number }>(
+        "select count(*)::int as total from pg_database where datname = $1",
+        [name]
+      )
+      expect(stillExists.rows).toEqual([{ total: 1 }])
+    } finally {
+      client.release(true)
+      await within(closePool(pool, { timeoutMs: 500 }), 800)
+      await dropDatabase(adminUrl, name)
+    }
   })
 })

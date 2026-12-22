@@ -11,6 +11,23 @@ export type TestDatabase = {
   createOrganization: (id?: string) => Promise<string>
 }
 
+// Closes the pool before dropping the database. Returns a rejection instead of ignoring a
+// closePool timeout, so teardown never drops a database while a client socket is still open.
+export const closeTestDatabase = async (
+  adminUrl: string,
+  name: string,
+  pool: pg.Pool | undefined,
+  options?: { timeoutMs?: number }
+): Promise<void> => {
+  if (pool) {
+    const drained = await closePool(pool, options)
+    if (!drained) {
+      throw new Error("Test database pool did not close in time; refusing to DROP DATABASE")
+    }
+  }
+  await dropDatabase(adminUrl, name)
+}
+
 // Clones the migrated template into a database owned by the calling test file.
 export const setupTestDatabase = (): TestDatabase => {
   const adminUrl = inject("adminDatabaseUrl")
@@ -33,8 +50,7 @@ export const setupTestDatabase = (): TestDatabase => {
   })
 
   afterAll(async () => {
-    if (state.pool) await closePool(state.pool)
-    await dropDatabase(adminUrl, name)
+    await closeTestDatabase(adminUrl, name, state.pool)
   })
 
   return state
