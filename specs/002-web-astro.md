@@ -311,3 +311,7 @@ Todas as recomendações foram aprovadas pelo proprietário em 2026-12-20. As al
 - A P2 cadastra a spec 003 no índice. Um conflito na tabela do índice se resolve mantendo as duas linhas.
 - **Lighthouse (Q11):** Lighthouse 12.8.2 mobile, HeadlessChrome 161, sobre o build local de produção servido por `astro preview`; 100 de desempenho e 100 de acessibilidade em `/` e `/pt-br`. É evidência de laboratório registrada no PR, não a revisão humana de CA-12.
 - **Lockfile:** `jsdom` não está nos manifestos e não é usado pelos testes; o lockfile ainda resolve o peer opcional do `vitest` a partir do estado anterior. Não editar o lockfile à mão; regenerá-lo com `pnpm` numa entrega que revise o diff completo.
+
+## Nota datada — 2026-12-22
+
+A [decisão D-040](../aicontext/decisoes.md#2026-12-22--d-040-biblioteca-morpheus) atualiza o leitor fixado desta entrega: o pin passa a ser o Morpheus v0.6.0 no commit `fa144648399f70d6c5de0fd4435c592c51547b8e`, lido de `morpheusReader`, com cache `.cache/morpheus` e substituição explícita em `MORPHEUS_DIR`. O restante desta spec permanece como o registro aprovado em 2026-12-20.

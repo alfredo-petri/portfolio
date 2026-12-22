@@ -33,6 +33,6 @@ Open `http://localhost:4321/` or `http://localhost:4321/pt-br`.
 
 ## Approved direction
 
-Astro pages and React islands, a Fastify API and a PostgreSQL-backed worker will run in Docker on a self-hosted VPS. [Morphic](https://github.com/alfredo-petri/morphic) owns visual patterns. [Scriptum](https://github.com/alfredo-petri/scriptum) owns editorial workflows and configurable AI agents. Their initial releases provide documentation tooling and contracts. The runtime integrations, admin UI and deployment pipeline are planned.
+Astro pages and React islands, a Fastify API and a PostgreSQL-backed worker will run in Docker on a self-hosted VPS. [Morpheus](https://github.com/alfredo-petri/morpheus) owns visual patterns. [Scriptum](https://github.com/alfredo-petri/scriptum) owns editorial workflows and configurable AI agents. Their initial releases provide documentation tooling and contracts. The runtime integrations, admin UI and deployment pipeline are planned.
 
 The engineering workflow combines DDD, approved specifications and test-first delivery. See the [maintainer index](aicontext/INDEX.md), [foundation specification](specs/001-foundation.md), [release notes](CHANGELOG.md) and [MIT license](LICENSE).

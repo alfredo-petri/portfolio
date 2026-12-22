@@ -1,5 +1,13 @@
 # Decisões de engenharia
 
+## 2026-12-22 — D-040: biblioteca Morpheus
+
+O proprietário aprovou a decisão D-040: a biblioteca de aparência passou a se chamar Morpheus, sem aliases nem período de coexistência. O [repositório](https://github.com/alfredo-petri/morpheus) está em `alfredo-petri/morpheus` (o endereço anterior só redireciona), a tag anotada `v0.6.0` aponta para o commit `fa144648399f70d6c5de0fd4435c592c51547b8e`, o pacote é `@alfredo-petri/morpheus`, o servidor documental é `morpheus-docs` e as URIs usam `morpheus://`.
+
+| Decisão | Alternativa avaliada | Impacto |
+| --- | --- | --- |
+| Adotar Morpheus sem aliases e fixar o leitor documental do Portfolio na v0.6.0 pelo SHA do commit | Manter o nome anterior ou aceitar aliases | Renomear `morpheusReader`, `MORPHEUS_DIR`, `.cache/morpheus`, mensagens e referências vigentes. O Portfolio consome apenas o leitor documental e a skill; `docs:check` passa a executar a suíte completa da v0.6.0. Registros históricos preservam os nomes e SHAs da época. |
+
 ## 2026-12-22 — Fechamento da P2 (Spec 003)
 
 - Eliminação administrativa: falha inesperada na transação responde `500 internal_error` (não `503`), com `Cache-Control: no-store` e sem efeito.

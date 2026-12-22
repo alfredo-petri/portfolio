@@ -1,14 +1,18 @@
-// Prepares and runs the pinned Morphic documentation reader (spec 002, Q8).
+// Prepares and runs the pinned Morpheus documentation reader (spec 002, Q8; decision D-040).
 // Usage: node scripts/docs-reader.mts setup | check | mcp
-// MORPHIC_DIR points to an explicit checkout; its HEAD must still match the pinned SHA.
+// MORPHEUS_DIR points to an explicit checkout; its HEAD must still match the pinned SHA.
 import { execFileSync, spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 
 const root = resolve(import.meta.dirname, "..")
-const { morphicReader } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
-const { repository, sha } = morphicReader as { repository: string; sha: string }
-const dir = resolve(process.env.MORPHIC_DIR ?? join(root, ".cache/morphic"))
+const { morpheusReader } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"))
+const { repository, sha, tag } = morpheusReader as {
+  repository: string
+  sha: string
+  tag: string
+}
+const dir = resolve(process.env.MORPHEUS_DIR ?? join(root, ".cache/morpheus"))
 const command = process.argv[2]
 
 // Diagnostics go to stderr: stdout belongs to the MCP stdio transport.
@@ -38,22 +42,22 @@ const verify = () => {
   }
   const head = git("rev-parse", "HEAD")
   if (head !== sha) {
-    log(`reader at ${dir} is ${head}, expected pinned ${sha} (v0.1.0)`)
+    log(`reader at ${dir} is ${head}, expected pinned ${sha} (${tag})`)
     process.exit(1)
   }
 }
 
 const setup = () => {
   if (!existsSync(join(dir, ".git"))) {
-    if (process.env.MORPHIC_DIR) {
-      log(`MORPHIC_DIR=${dir} is not a Git checkout`)
+    if (process.env.MORPHEUS_DIR) {
+      log(`MORPHEUS_DIR=${dir} is not a Git checkout`)
       process.exit(1)
     }
     mkdirSync(dir, { recursive: true })
     git("init", "--quiet")
     git("remote", "add", "origin", repository)
   }
-  if (!process.env.MORPHIC_DIR) {
+  if (!process.env.MORPHEUS_DIR) {
     git("fetch", "--quiet", "--depth", "1", "origin", sha)
     git("checkout", "--quiet", "--detach", sha)
   }

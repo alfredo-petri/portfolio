@@ -6,10 +6,10 @@
   "engines": {
     "node": ">=26"
   },
-  "morphicReader": {
-    "repository": "https://github.com/alfredo-petri/morphic.git",
-    "sha": "7194e76e11d771e7c57df5d3727bdee0f207452c",
-    "tag": "v0.1.0"
+  "morpheusReader": {
+    "repository": "https://github.com/alfredo-petri/morpheus.git",
+    "sha": "fa144648399f70d6c5de0fd4435c592c51547b8e",
+    "tag": "v0.6.0"
   },
   "scripts": {
     "dev": "pnpm --filter @portfolio/web dev",
