@@ -1,6 +1,6 @@
 {
   "name": "@portfolio/contact",
-  "version": "0.0.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -19,7 +19,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "eslint": "^9.39.4",
-    "typescript": "^5.9.3",
+    "typescript": "~6.0.3",
     "vitest": "^4.1.7"
   }
 }

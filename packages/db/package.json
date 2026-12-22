@@ -1,6 +1,6 @@
 {
   "name": "@portfolio/db",
-  "version": "0.0.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -30,7 +30,7 @@
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
     "drizzle-kit": "^0.31.11",
-    "typescript": "^5.9.3",
+    "typescript": "~6.0.3",
     "vitest": "^4.1.7"
   }
 }

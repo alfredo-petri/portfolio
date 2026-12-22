@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs"
 
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base"
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace"
 import { describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"

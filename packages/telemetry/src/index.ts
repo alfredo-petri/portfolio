@@ -21,12 +21,12 @@ import {
   type PushMetricExporter,
 } from "@opentelemetry/sdk-metrics"
 import {
-  BasicTracerProvider,
+  TracerProvider,
   BatchSpanProcessor,
   SimpleSpanProcessor,
   type ReadableSpan,
   type SpanExporter,
-} from "@opentelemetry/sdk-trace-base"
+} from "@opentelemetry/sdk-trace"
 import pino, { type DestinationStream, type Logger } from "pino"
 
 export { SpanKind, SpanStatusCode } from "@opentelemetry/api"
@@ -49,7 +49,7 @@ export type TelemetryConfig = {
 export type Telemetry = {
   logger: Logger
   exporting: { traces: boolean; metrics: boolean }
-  tracer: ReturnType<BasicTracerProvider["getTracer"]>
+  tracer: ReturnType<TracerProvider["getTracer"]>
   recordHttpRequest: (input: {
     method: string
     route: string
@@ -220,13 +220,14 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
           timeoutMillis: 200,
         })
       : undefined)
-  const tracerProvider = new BasicTracerProvider({
+  const tracerProvider = new TracerProvider({
     resource,
     spanProcessors: traceExporter
       ? [
           config.spanExporter
-            ? new SimpleSpanProcessor(new RedactingSpanExporter(traceExporter))
-            : new BatchSpanProcessor(new RedactingSpanExporter(traceExporter), {
+            ? new SimpleSpanProcessor({ exporter: new RedactingSpanExporter(traceExporter) })
+            : new BatchSpanProcessor({
+                exporter: new RedactingSpanExporter(traceExporter),
                 exportTimeoutMillis: 200,
                 scheduledDelayMillis: 1_000,
                 maxExportBatchSize: 64,

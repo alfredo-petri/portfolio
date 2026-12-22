@@ -1,6 +1,6 @@
 {
   "name": "@portfolio/api",
-  "version": "0.0.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -28,10 +28,10 @@
   },
   "devDependencies": {
     "@opentelemetry/sdk-metrics": "^3.2.0",
-    "@opentelemetry/sdk-trace-base": "^2.12.0",
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.7"
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.7",
+    "@opentelemetry/sdk-trace": "^3.2.0"
   }
 }

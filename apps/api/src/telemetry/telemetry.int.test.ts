@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
 
 import { AggregationTemporality, InMemoryMetricExporter } from "@opentelemetry/sdk-metrics"
-import { InMemorySpanExporter } from "@opentelemetry/sdk-trace-base"
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace"
 import { describe, expect, it } from "vitest"
 
 import { WEB_ORIGIN, setupTestApp } from "../../test/test-app.ts"
