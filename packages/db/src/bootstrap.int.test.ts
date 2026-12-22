@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
+import { once } from "node:events"
 import { fileURLToPath } from "node:url"
 
 import { drizzle } from "drizzle-orm/node-postgres"
@@ -9,6 +10,16 @@ import { setupTestDatabase } from "./testing/test-database.ts"
 
 const CLI = fileURLToPath(new URL("./cli/bootstrap-owner.ts", import.meta.url))
 const ORGANIZATION_ID = "0190d5a0-0000-7000-8000-00000000a001"
+
+const waitFor = async <T>(probe: () => Promise<T | undefined>, timeoutMs = 5_000): Promise<T> => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await probe().catch(() => undefined)
+    if (value !== undefined) return value
+    if (Date.now() > deadline) throw new Error("Condition not met in time")
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+}
 
 describe("bootstrapOwner (RF11, D-025)", () => {
   const database = setupTestDatabase()
@@ -173,5 +184,107 @@ describe("bootstrapOwner (RF11, D-025)", () => {
 
     expect(result.status).toBe(1)
     expect(result.stderr).toContain("PORTFOLIO_ORGANIZATION_ID")
+  })
+
+  it("prints a clear error, exits 1 and redacts the connection URL when the database is unreachable", () => {
+    const password = "example-secret-password"
+    const result = spawnSync(
+      process.execPath,
+      [
+        CLI,
+        "--email",
+        "cli-error@example.com",
+        "--name",
+        "CLI Owner",
+        "--organization-name",
+        "CLI Organization Error",
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          DATABASE_URL: `postgres://postgres:${password}@127.0.0.1:1/postgres`,
+          PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,
+        },
+      }
+    )
+
+    expect(result.status).toBe(1)
+    expect(result.stdout).toBe("")
+    expect(result.stderr).toContain("bootstrap-owner failed")
+    expect(result.stderr).not.toContain(password)
+    expect(result.stderr).not.toContain("postgres://")
+    expect(result.stderr).not.toContain("Unhandled")
+  })
+
+  it("fails cleanly without an unhandled exception when its connection is terminated", async () => {
+    const organizationId = "0190d5a0-0000-7000-8000-00000000a0c1"
+    const locker = await database.pool.connect()
+    await locker.query("begin")
+    try {
+      await bootstrapOwner(drizzle({ client: database.pool }), {
+        organizationId,
+        organizationName: "Terminated CLI Organization",
+        email: "terminated-cli@example.com",
+        name: "CLI Owner",
+      })
+      await locker.query("select 1 from app.organization where id = $1 for update", [
+        organizationId,
+      ])
+      const lockerPid = await locker.query<{ pid: number }>("select pg_backend_pid() as pid")
+
+      const child = spawn(
+        process.execPath,
+        [
+          CLI,
+          "--email",
+          "terminated-cli@example.com",
+          "--name",
+          "CLI Owner",
+          "--organization-name",
+          "Terminated CLI Organization",
+        ],
+        {
+          env: {
+            ...process.env,
+            DATABASE_URL: database.url,
+            PORTFOLIO_ORGANIZATION_ID: organizationId,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        }
+      )
+      let stdout = ""
+      let stderr = ""
+      child.stdout?.setEncoding("utf8")
+      child.stderr?.setEncoding("utf8")
+      child.stdout?.on("data", (chunk: string) => {
+        stdout += chunk
+      })
+      child.stderr?.on("data", (chunk: string) => {
+        stderr += chunk
+      })
+
+      const pid = await waitFor(async () => {
+        const result = await database.pool.query<{ pid: number }>(
+          `select pid from pg_stat_activity
+            where datname = current_database()
+              and pid <> pg_backend_pid()
+              and pid <> $1
+              and state = 'active'
+              and query like '%organization%'`,
+          [lockerPid.rows[0]!.pid]
+        )
+        return result.rows[0]?.pid
+      })
+      await database.pool.query("select pg_terminate_backend($1)", [pid])
+      const [code] = await once(child, "exit")
+      expect(code).toBe(1)
+      expect(stdout).toBe("")
+      expect(stderr).toContain("bootstrap-owner failed")
+      expect(stderr).not.toContain("Unhandled")
+    } finally {
+      await locker.query("rollback")
+      locker.release()
+    }
   })
 })

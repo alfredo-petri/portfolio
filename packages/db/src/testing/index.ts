@@ -28,6 +28,8 @@ const withAdmin = async <T>(
   work: (client: pg.Client) => Promise<T>
 ): Promise<T> => {
   const client = new pg.Client({ connectionString: adminUrl })
+  // A lost connection emits "error" on the dedicated client; the admin query still rejects.
+  client.on("error", () => undefined)
   await client.connect()
   try {
     return await work(client)

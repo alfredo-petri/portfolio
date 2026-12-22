@@ -2,7 +2,14 @@ import pg from "pg"
 import { PgBoss } from "pg-boss"
 
 import type { ContactNotifier } from "@portfolio/contact"
-import { PGBOSS_SCHEMA, createDatabase, type Database, type Transaction } from "@portfolio/db"
+import {
+  PGBOSS_SCHEMA,
+  closePool,
+  createDatabase,
+  listenPoolErrors,
+  type Database,
+  type Transaction,
+} from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 import {
   createTelemetry,
@@ -69,6 +76,9 @@ export const createWorkerContext = async (
   boss.on("error", (error) => {
     logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error")
   })
+  const stopPoolErrors = listenPoolErrors(pool, (error) => {
+    logBackgroundError(telemetry, "pgpool.error", error, "database pool error")
+  })
   await boss.start()
   const context: WorkerContext = {
     config,
@@ -83,7 +93,8 @@ export const createWorkerContext = async (
     close: async () => {
       context.stopQueueMetrics?.()
       await boss.stop({ graceful: true, timeout: 10_000 })
-      if (!pool.ended) await pool.end()
+      const drained = await closePool(pool)
+      if (drained) stopPoolErrors()
       await telemetry.shutdown()
     },
   }

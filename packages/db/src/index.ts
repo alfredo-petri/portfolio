@@ -4,6 +4,7 @@ export { drizzle as createDatabase } from "drizzle-orm/node-postgres"
 export * as schema from "./schema/app.ts"
 export * as authSchema from "./schema/auth.ts"
 export { runMigrations, MIGRATIONS_FOLDER } from "./migrate.ts"
+export { closePool, listenPoolErrors } from "./pool.ts"
 export { isDatabaseReady } from "./readiness.ts"
 export { PGBOSS_SCHEMA, QUEUES, QUEUE_DEFINITIONS, SCHEDULES, type QueueName } from "./queues.ts"
 export {

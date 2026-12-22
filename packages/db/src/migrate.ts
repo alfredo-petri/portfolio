@@ -44,6 +44,8 @@ const installQueues = async (connectionString: string): Promise<void> => {
 
 export const runMigrations = async (connectionString: string): Promise<void> => {
   const client = new pg.Client({ connectionString })
+  // A lost connection emits "error" on the dedicated client; pending or next queries still reject.
+  client.on("error", () => undefined)
   await client.connect()
   try {
     await client.query("select pg_advisory_lock($1)", [MIGRATION_LOCK_ID])

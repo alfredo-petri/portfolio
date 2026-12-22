@@ -7,7 +7,14 @@ import {
   type Telemetry,
   type TelemetryConfig,
 } from "@portfolio/telemetry"
-import { PGBOSS_SCHEMA, createDatabase, type Database, type UnitOfWorkOptions } from "@portfolio/db"
+import {
+  PGBOSS_SCHEMA,
+  closePool,
+  createDatabase,
+  listenPoolErrors,
+  type Database,
+  type UnitOfWorkOptions,
+} from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
 import { createAuth, type Auth } from "./auth/auth.ts"
@@ -62,6 +69,9 @@ export const createApiContext = async (
   boss.on("error", (error) => {
     logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error")
   })
+  const stopPoolErrors = listenPoolErrors(pool, (error) => {
+    logBackgroundError(telemetry, "pgpool.error", error, "database pool error")
+  })
   await boss.start()
   const db = createDatabase({ client: pool })
   return {
@@ -75,7 +85,8 @@ export const createApiContext = async (
     unitOfWork: options.unitOfWork ?? {},
     close: async () => {
       await boss.stop({ graceful: false })
-      if (!pool.ended) await pool.end()
+      const drained = await closePool(pool)
+      if (drained) stopPoolErrors()
       await telemetry.shutdown()
     },
   }
