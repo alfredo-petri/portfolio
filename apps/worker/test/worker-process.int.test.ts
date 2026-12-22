@@ -32,6 +32,20 @@ const waitFor = async <T>(probe: () => Promise<T | undefined>, timeoutMs = 15_00
   }
 }
 
+const within = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T | "timeout"> => {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), timeoutMs)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 describe("worker process (CA18)", () => {
   const harness = setupTestWorker()
   let child: ChildProcess
@@ -117,5 +131,60 @@ describe("worker process (CA18)", () => {
     )
     expect(notified.rows).toEqual([{ total: 1 }])
     expect(stderr).toBe("")
+  })
+})
+
+describe("worker process shutdown with a stuck job", () => {
+  const harness = setupTestWorker()
+  let child: ChildProcess
+
+  beforeAll(async () => {
+    const port = await freePort()
+    child = spawn(process.execPath, [MAIN], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        NODE_DISABLE_COMPILE_CACHE: "1",
+        DATABASE_URL: harness.database.url,
+        WORKER_HEALTH_PORT: String(port),
+        SERVICE_VERSION: "0.0.0-stuck",
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    })
+    const readyUrl = `http://127.0.0.1:${port}/health/ready`
+    await waitFor(async () => {
+      const response = await fetch(readyUrl)
+      return response.status === 200 ? response : undefined
+    })
+  })
+
+  afterAll(async () => {
+    if (child.exitCode === null) {
+      child.kill("SIGKILL")
+      await once(child, "exit")
+    }
+  })
+
+  it("exits on SIGTERM within a bounded time when a job holds a checked-out pool client", async () => {
+    const locker = await harness.database.pool.connect()
+    await locker.query("begin")
+    try {
+      await locker.query("lock table app.contact_notification in access exclusive mode")
+      const pendingMessage = await harness.submitMessage()
+      await waitFor(async () => {
+        const [job] = await harness.context.boss.findJobs(QUEUES.contactNotify, {
+          where: { data: { messageId: pendingMessage } },
+        })
+        return job?.state === "active" ? true : undefined
+      })
+
+      const exited = once(child, "exit")
+      child.kill("SIGTERM")
+      const result = await within(exited, 20_000)
+      expect(result).not.toBe("timeout")
+      if (result !== "timeout") expect(result[0]).toBe(0)
+    } finally {
+      await locker.query("rollback").catch(() => undefined)
+      locker.release()
+    }
   })
 })

@@ -94,6 +94,31 @@ describe("span names and error status", () => {
     expect(errorSpan?.status.code).toBe(SpanStatusCode.ERROR)
     await telemetry.shutdown()
   })
+
+  it("logs only the error name and safe code for background errors", async () => {
+    const lines: string[] = []
+    const telemetry = createTelemetry({
+      serviceName: "example",
+      serviceVersion: "0.0.0",
+      environment: "test",
+      logLevel: "info",
+      logDestination: { write: (line: string) => void lines.push(line) },
+    })
+    logBackgroundError(
+      telemetry,
+      "pgpool.error",
+      new Error("sensitive host and password"),
+      "database pool error",
+      "57P01"
+    )
+    const entry = JSON.parse(lines.join("\n")) as Record<string, unknown>
+    expect(entry.event).toBe("pgpool.error")
+    expect(entry.msg).toBe("database pool error")
+    expect(entry.error_name).toBe("Error")
+    expect(entry.error_code).toBe("57P01")
+    expect(lines.join("\n")).not.toContain("sensitive host and password")
+    await telemetry.shutdown()
+  })
 })
 
 describe("queue and job metrics", () => {

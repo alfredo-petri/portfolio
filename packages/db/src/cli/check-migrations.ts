@@ -1,17 +1,23 @@
 import { MIGRATIONS_FOLDER } from "../migrate.ts"
 import { pendingMigrationStatements } from "../migration-check.ts"
+import { describeCliError } from "../safe-error.ts"
 import * as appSchema from "../schema/app.ts"
 import * as authSchema from "../schema/auth.ts"
 
-const statements = await pendingMigrationStatements(
-  { ...appSchema, ...authSchema },
-  MIGRATIONS_FOLDER
-)
-if (statements.length > 0) {
-  process.stderr.write(
-    "The schema has changes without a committed migration. Run pnpm db:generate.\n"
+try {
+  const statements = await pendingMigrationStatements(
+    { ...appSchema, ...authSchema },
+    MIGRATIONS_FOLDER
   )
-  process.stderr.write(`${statements.join("\n")}\n`)
-  process.exit(1)
+  if (statements.length > 0) {
+    process.stderr.write(
+      "The schema has changes without a committed migration. Run pnpm db:generate.\n"
+    )
+    process.stderr.write(`${statements.join("\n")}\n`)
+    process.exit(1)
+  }
+  process.stdout.write("Migrations match the schema.\n")
+} catch (error) {
+  process.stderr.write(`migration check failed: ${describeCliError(error)}\n`)
+  process.exitCode = 1
 }
-process.stdout.write("Migrations match the schema.\n")

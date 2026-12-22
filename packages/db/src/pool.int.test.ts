@@ -15,6 +15,33 @@ const waitFor = async <T>(probe: () => T | undefined, timeoutMs = 5_000): Promis
   }
 }
 
+const within = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T | "timeout"> => {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), timeoutMs)
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+const delayClientEnds = (pool: pg.Pool, delayMs: number): void => {
+  pool.on("connect", (client) => {
+    const originalEnd = client.end.bind(client)
+    client.end = ((...args: unknown[]) => {
+      const callback = typeof args[0] === "function" ? (args[0] as () => void) : undefined
+      setTimeout(() => {
+        if (callback) callback()
+        else void originalEnd()
+      }, delayMs)
+    }) as unknown as pg.PoolClient["end"]
+  })
+}
+
 describe("pool error handling and teardown", () => {
   const database = setupTestDatabase()
 
@@ -72,5 +99,48 @@ describe("pool error handling and teardown", () => {
     await dropDatabase(adminUrl, name)
     await new Promise((resolve) => setTimeout(resolve, 100))
     expect(errors).toEqual([])
+  })
+
+  it("resolves false within timeout when a checked-out client is never returned", async () => {
+    const pool = new pg.Pool({ connectionString: database.url, max: 1 })
+    listenPoolErrors(pool, () => undefined)
+    const client = await pool.connect()
+    try {
+      await client.query("select 1")
+      const started = performance.now()
+      const result = await within(closePool(pool, { timeoutMs: 100 }), 800)
+      expect(result).toBe(false)
+      expect(performance.now() - started).toBeLessThan(800)
+    } finally {
+      client.release()
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
+  })
+
+  it("tracks clients already being removed instead of trusting totalCount", async () => {
+    const pool = new pg.Pool({ connectionString: database.url, max: 1 })
+    listenPoolErrors(pool, () => undefined)
+    delayClientEnds(pool, 300)
+    await pool.query("select 1")
+    const ending = pool.end()
+    expect(pool.totalCount).toBe(0)
+    try {
+      expect(await within(closePool(pool, { timeoutMs: 30 }), 500)).toBe(false)
+      await ending
+      expect(await within(closePool(pool, { timeoutMs: 20 }), 500)).toBe(false)
+    } finally {
+      await ending
+      await new Promise((resolve) => setTimeout(resolve, 350))
+    }
+    expect(await closePool(pool, { timeoutMs: 500 })).toBe(true)
+  })
+
+  it("returns true for a pool that is already ended with no remaining clients", async () => {
+    const pool = new pg.Pool({ connectionString: database.url, max: 1 })
+    listenPoolErrors(pool, () => undefined)
+    await pool.query("select 1")
+    await pool.end()
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(await closePool(pool, { timeoutMs: 50 })).toBe(true)
   })
 })

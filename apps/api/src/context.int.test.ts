@@ -36,7 +36,6 @@ const sensitiveValues = (databaseUrl: string) => {
     decodeURIComponent(url.password),
     `${url.hostname}:${url.port}`,
     "terminating connection due to administrator command",
-    "57P01",
     "sensitive-sql-marker",
   ]
 }
@@ -71,6 +70,7 @@ describe("API pool errors on idle connections", () => {
     expect(entry.trace_id).toMatch(/^[0-9a-f]{32}$/)
     expect(entry.span_id).toMatch(/^[0-9a-f]{16}$/)
     expect(entry.error_name).toBe("error")
+    expect(entry.error_code).toBe("57P01")
 
     const allLines = logs.lines.join("\n")
     for (const sensitive of sensitiveValues(harness.database.url)) {
@@ -110,6 +110,7 @@ describe("API pool errors on checked-out connections", () => {
 
       const entry = await waitForPoolError(logs.lines)
       expect(entry.msg).toBe("database pool error")
+      expect(entry.error_code).toBe("57P01")
       expect(parsedLogs(logs.lines).filter((item) => item.event === "pgpool.error")).toHaveLength(1)
     } finally {
       connection.release(true)
@@ -117,5 +118,35 @@ describe("API pool errors on checked-out connections", () => {
 
     const next = await harness.context.pool.query<{ ok: number }>("select 1 as ok")
     expect(next.rows).toEqual([{ ok: 1 }])
+  })
+})
+
+describe("API context shutdown with a checked-out client", () => {
+  const logs = capture()
+  const harness = setupTestApp(
+    {},
+    {},
+    {
+      logLevel: "info",
+      logDestination: logs.destination,
+    }
+  )
+
+  it("returns false within the pool timeout, keeps the listener active and can close after release", async () => {
+    const connection = await harness.context.pool.connect()
+    const pid = await connection.query<{ pid: number }>("select pg_backend_pid() as pid")
+    try {
+      const started = performance.now()
+      expect(await harness.context.close()).toBe(false)
+      expect(performance.now() - started).toBeLessThan(3_000)
+
+      await harness.database.pool.query("select pg_terminate_backend($1)", [pid.rows[0]!.pid])
+      const entry = await waitForPoolError(logs.lines)
+      expect(entry.msg).toBe("database pool error")
+      expect(entry.error_code).toBe("57P01")
+    } finally {
+      connection.release(true)
+    }
+    expect(await harness.context.close()).toBe(true)
   })
 })

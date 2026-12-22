@@ -7,6 +7,7 @@ import {
   closePool,
   createDatabase,
   listenPoolErrors,
+  safeErrorCode,
   type Database,
   type Transaction,
 } from "@portfolio/db"
@@ -40,7 +41,7 @@ export type WorkerContext = {
   telemetry: Telemetry
   stopQueueMetrics: (() => void) | null
   afterNotificationRecord: (tx: Transaction) => Promise<void>
-  close: () => Promise<void>
+  close: () => Promise<boolean>
 }
 
 const systemClock: Clock = { now: () => new Date() }
@@ -74,12 +75,20 @@ export const createWorkerContext = async (
     ...options.telemetry,
   })
   boss.on("error", (error) => {
-    logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error")
+    logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error", safeErrorCode(error))
   })
   const stopPoolErrors = listenPoolErrors(pool, (error) => {
-    logBackgroundError(telemetry, "pgpool.error", error, "database pool error")
+    logBackgroundError(
+      telemetry,
+      "pgpool.error",
+      error,
+      "database pool error",
+      safeErrorCode(error)
+    )
   })
   await boss.start()
+  let bossStopped = false
+  let finished = false
   const context: WorkerContext = {
     config,
     pool,
@@ -91,11 +100,18 @@ export const createWorkerContext = async (
     stopQueueMetrics: null,
     afterNotificationRecord: options.afterNotificationRecord ?? (async () => undefined),
     close: async () => {
+      if (finished) return true
       context.stopQueueMetrics?.()
-      await boss.stop({ graceful: true, timeout: 10_000 })
+      if (!bossStopped) {
+        await boss.stop({ graceful: true, timeout: 10_000 })
+        bossStopped = true
+      }
       const drained = await closePool(pool)
-      if (drained) stopPoolErrors()
+      if (!drained) return false
+      stopPoolErrors()
       await telemetry.shutdown()
+      finished = true
+      return true
     },
   }
   return context

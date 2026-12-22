@@ -358,19 +358,25 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
 export const normalizeRoute = (route: string): string => route.replace(/:([A-Za-z0-9_]+)/g, "{$1}")
 
 // Logs a background event with its own short span so trace_id/span_id are present but no
-// error message or request data reaches the log (RNF2, RNF3).
+// error message or request data reaches the log (RNF2, RNF3). Callers pass only an allowlisted
+// safe error code; the raw error object is never serialized.
 export const logBackgroundError = (
   telemetry: Telemetry,
   event: string,
   error: unknown,
-  message: string
+  message: string,
+  errorCode?: string
 ): void => {
   const errorName = error instanceof Error ? error.name : "unknown"
-  const span = telemetry.tracer.startSpan(event, { attributes: { "error.type": errorName } })
+  const attributes: Attributes = { "error.type": errorName }
+  if (errorCode) attributes["error.code"] = errorCode
+  const span = telemetry.tracer.startSpan(event, { attributes })
   span.setStatus({ code: SpanStatusCode.ERROR })
   const spanContext = span.spanContext()
+  const payload: Record<string, unknown> = { event, error_name: errorName }
+  if (errorCode) payload.error_code = errorCode
   telemetry.logger
     .child({ trace_id: spanContext.traceId, span_id: spanContext.spanId })
-    .error({ event, error_name: errorName }, message)
+    .error(payload, message)
   span.end()
 }

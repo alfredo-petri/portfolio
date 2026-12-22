@@ -32,7 +32,6 @@ const sensitiveValues = (databaseUrl: string) => {
     decodeURIComponent(url.password),
     `${url.hostname}:${url.port}`,
     "terminating connection due to administrator command",
-    "57P01",
     "sensitive-sql-marker",
   ]
 }
@@ -65,6 +64,7 @@ describe("worker pool errors on idle connections", () => {
     expect(entry.trace_id).toMatch(/^[0-9a-f]{32}$/)
     expect(entry.span_id).toMatch(/^[0-9a-f]{16}$/)
     expect(entry.error_name).toBe("error")
+    expect(entry.error_code).toBe("57P01")
 
     const allLines = logs.lines.join("\n")
     for (const sensitive of sensitiveValues(harness.database.url)) {
@@ -75,6 +75,36 @@ describe("worker pool errors on idle connections", () => {
     await harness.context.telemetry.forceFlush()
     const span = spanExporter.getFinishedSpans().find((item) => item.name === "pgpool.error")
     expect(span).toBeDefined()
+
+    const next = await harness.context.pool.query<{ ok: number }>("select 1 as ok")
+    expect(next.rows).toEqual([{ ok: 1 }])
+  })
+})
+
+describe("worker pool errors on checked-out connections", () => {
+  const logs = capture()
+  const harness = setupTestWorker({
+    telemetry: {
+      logLevel: "info",
+      logDestination: logs.destination,
+    },
+  })
+
+  it("logs one background error and survives terminating an idle transaction", async () => {
+    const connection = await harness.context.pool.connect()
+    try {
+      const pid = await connection.query<{ pid: number }>("select pg_backend_pid() as pid")
+      await connection.query("begin")
+
+      await harness.database.pool.query("select pg_terminate_backend($1)", [pid.rows[0]!.pid])
+
+      const entry = await waitForPoolError(logs.lines)
+      expect(entry.msg).toBe("database pool error")
+      expect(entry.error_code).toBe("57P01")
+      expect(parsedLogs(logs.lines).filter((item) => item.event === "pgpool.error")).toHaveLength(1)
+    } finally {
+      connection.release(true)
+    }
 
     const next = await harness.context.pool.query<{ ok: number }>("select 1 as ok")
     expect(next.rows).toEqual([{ ok: 1 }])

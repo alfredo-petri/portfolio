@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { once } from "node:events"
+import { createServer } from "node:net"
 import { fileURLToPath } from "node:url"
 
 import { drizzle } from "drizzle-orm/node-postgres"
@@ -20,6 +22,27 @@ const waitFor = async <T>(probe: () => Promise<T | undefined>, timeoutMs = 5_000
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
 }
+
+const freePort = (): Promise<number> =>
+  new Promise((resolve, reject) => {
+    const server = createServer()
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address()
+      const port = typeof address === "object" && address ? address.port : 0
+      server.close(() => resolve(port))
+    })
+  })
+
+const cliArgs = (name: string, email: string, organizationName: string) => [
+  CLI,
+  "--email",
+  email,
+  "--name",
+  name,
+  "--organization-name",
+  organizationName,
+]
 
 describe("bootstrapOwner (RF11, D-025)", () => {
   const database = setupTestDatabase()
@@ -186,35 +209,132 @@ describe("bootstrapOwner (RF11, D-025)", () => {
     expect(result.stderr).toContain("PORTFOLIO_ORGANIZATION_ID")
   })
 
-  it("prints a clear error, exits 1 and redacts the connection URL when the database is unreachable", () => {
-    const password = "example-secret-password"
-    const result = spawnSync(
-      process.execPath,
-      [
-        CLI,
-        "--email",
-        "cli-error@example.com",
-        "--name",
-        "CLI Owner",
-        "--organization-name",
-        "CLI Organization Error",
-      ],
-      {
-        encoding: "utf8",
-        env: {
-          ...process.env,
-          DATABASE_URL: `postgres://postgres:${password}@127.0.0.1:1/postgres`,
-          PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,
-        },
-      }
-    )
+  it("prints only a fixed category and safe code when a connection is refused", async () => {
+    const port = await freePort()
+    const username = `cli_refused_user_${randomUUID()}`
+    const password = `cli-refused-password-${randomUUID()}`
+    const name = `CLI Refused Name ${randomUUID()}`
+    const email = `cli-refused-${randomUUID()}@example.com`
+    const organizationName = `CLI Refused Org ${randomUUID()}`
+    const result = spawnSync(process.execPath, cliArgs(name, email, organizationName), {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        DATABASE_URL: `postgres://${username}:${password}@127.0.0.1:${port}/postgres`,
+        PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,
+      },
+    })
 
     expect(result.status).toBe(1)
     expect(result.stdout).toBe("")
-    expect(result.stderr).toContain("bootstrap-owner failed")
-    expect(result.stderr).not.toContain(password)
-    expect(result.stderr).not.toContain("postgres://")
-    expect(result.stderr).not.toContain("Unhandled")
+    expect(result.stderr).toBe(
+      "bootstrap-owner failed: could not connect to the database (ECONNREFUSED)\n"
+    )
+    for (const leak of [
+      "127.0.0.1",
+      String(port),
+      username,
+      password,
+      "postgres://",
+      name,
+      email,
+      organizationName,
+      "Unhandled",
+      "at ",
+    ]) {
+      expect(result.stderr).not.toContain(leak)
+    }
+  })
+
+  it("prints only a fixed category and safe code when authentication fails", () => {
+    const url = new URL(database.url)
+    const username = `cli_auth_user_${randomUUID()}`.slice(0, 50)
+    const password = `cli-auth-password-${randomUUID()}`
+    url.username = username
+    url.password = password
+    const name = `CLI Auth Name ${randomUUID()}`
+    const email = `cli-auth-${randomUUID()}@example.com`
+    const organizationName = `CLI Auth Org ${randomUUID()}`
+    const result = spawnSync(process.execPath, cliArgs(name, email, organizationName), {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        DATABASE_URL: url.toString(),
+        PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,
+      },
+    })
+
+    expect(result.status).toBe(1)
+    expect(result.stdout).toBe("")
+    expect(result.stderr).toBe("bootstrap-owner failed: database authentication failed (28P01)\n")
+    for (const leak of [
+      url.hostname,
+      url.port,
+      username,
+      password,
+      url.toString(),
+      "postgres://",
+      name,
+      email,
+      organizationName,
+      "Unhandled",
+      "at ",
+    ]) {
+      expect(result.stderr).not.toContain(leak)
+    }
+  })
+
+  it("prints only a fixed category and safe code when a query fails after connecting", async () => {
+    const marker = `query-marker-${randomUUID()}`
+    const name = `CLI Query Name ${randomUUID()}`
+    const email = `cli-query-${randomUUID()}@example.com`
+    const organizationName = `CLI Query Org ${randomUUID()}`
+    await database.pool.query(`
+      create or replace function app.test_cli_fail_user() returns trigger
+      language plpgsql as $$
+      begin
+        raise exception '${marker}';
+      end $$;
+      create trigger test_cli_fail_user before insert on auth.user
+      for each row execute function app.test_cli_fail_user();
+    `)
+    try {
+      const result = spawnSync(process.execPath, cliArgs(name, email, organizationName), {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          DATABASE_URL: database.url,
+          PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,
+        },
+      })
+      const url = new URL(database.url)
+
+      expect(result.status).toBe(1)
+      expect(result.stdout).toBe("")
+      expect(result.stderr).toBe("bootstrap-owner failed: database operation failed (P0001)\n")
+      for (const leak of [
+        marker,
+        name,
+        email,
+        organizationName,
+        "insert into",
+        "params:",
+        url.hostname,
+        url.port,
+        decodeURIComponent(url.username),
+        decodeURIComponent(url.password),
+        database.url,
+        "postgres://",
+        "Unhandled",
+        "at ",
+      ]) {
+        expect(result.stderr).not.toContain(leak)
+      }
+    } finally {
+      await database.pool.query(
+        "drop trigger if exists test_cli_fail_user on auth.user; drop function if exists app.test_cli_fail_user();"
+      )
+    }
   })
 
   it("fails cleanly without an unhandled exception when its connection is terminated", async () => {
@@ -263,6 +383,7 @@ describe("bootstrapOwner (RF11, D-025)", () => {
       child.stderr?.on("data", (chunk: string) => {
         stderr += chunk
       })
+      const exited = once(child, "exit")
 
       const pid = await waitFor(async () => {
         const result = await database.pool.query<{ pid: number }>(
@@ -277,7 +398,7 @@ describe("bootstrapOwner (RF11, D-025)", () => {
         return result.rows[0]?.pid
       })
       await database.pool.query("select pg_terminate_backend($1)", [pid])
-      const [code] = await once(child, "exit")
+      const [code] = await exited
       expect(code).toBe(1)
       expect(stdout).toBe("")
       expect(stderr).toContain("bootstrap-owner failed")
