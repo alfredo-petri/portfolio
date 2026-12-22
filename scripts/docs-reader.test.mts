@@ -7,33 +7,81 @@ import { describe, it } from "node:test"
 
 const root = resolve(import.meta.dirname, "..")
 const read = (path: string) => readFileSync(join(root, path), "utf8")
-const { morphicReader } = JSON.parse(read("package.json"))
+const { morpheusReader } = JSON.parse(read("package.json"))
 
 /** Git hooks export GIT_DIR and friends; drop them so commands target the given repository. */
 const gitEnv: NodeJS.ProcessEnv = Object.fromEntries(
   Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))
 )
 
+/** The former library name, assembled so this guard does not match its own source. */
+const LEGACY_NAME = ["mor", "phic"].join("")
+const legacyName = new RegExp(LEGACY_NAME, "i")
+
+/** Historical records keep the names used by the releases they document. */
+const HISTORICAL_FILES = new Set([
+  "CHANGELOG.md",
+  "aicontext/decisoes.md",
+  "specs/001-foundation.md",
+  "specs/002-web-astro.md",
+  "specs/003-api-worker.md",
+])
+
+/** Release notes up to 0.3.0 describe the former library; later text in the manual is current. */
+const historicalReleaseNotes = (text: string) =>
+  text
+    .split(/\n(?=## )/)
+    .filter((block) => !/^## 0\.[23]\.0\b/.test(block))
+    .join("\n")
+
+const currentFiles = () =>
+  execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: root,
+    encoding: "utf8",
+    env: gitEnv,
+  })
+    .split("\0")
+    .filter((path) => path !== "")
+
 describe("pinned documentation reader (CA-19)", () => {
-  it("pins Morphic v0.1.0 by full commit SHA in the manifest", () => {
-    assert.match(morphicReader.sha, /^[0-9a-f]{40}$/)
-    assert.equal(morphicReader.tag, "v0.1.0")
+  it("pins Morpheus v0.6.0 by commit SHA in the manifest", () => {
+    assert.match(morpheusReader.sha, /^[0-9a-f]{40}$/)
+    assert.equal(morpheusReader.sha, "fa144648399f70d6c5de0fd4435c592c51547b8e")
+    assert.equal(morpheusReader.tag, "v0.6.0")
+    assert.equal(morpheusReader.repository, "https://github.com/alfredo-petri/morpheus.git")
   })
 
   it("keeps the manifest as the only source of the SHA used by the workflow", () => {
     const workflow = read(".github/workflows/docs.yml")
     assert.match(workflow, /pnpm docs:setup/)
     assert.match(workflow, /pnpm docs:check/)
-    assert.doesNotMatch(workflow, /alfredo-petri\/morphic/)
+    assert.doesNotMatch(workflow, new RegExp(["alfredo-petri", LEGACY_NAME].join("/")))
     assert.doesNotMatch(workflow, /\b[0-9a-f]{40}\b/)
   })
 
-  it("matches the SHA recorded in spec 002", () => {
-    assert.ok(read("specs/002-web-astro.md").includes(morphicReader.sha))
+  it("matches the SHA recorded in the current MCP guide", () => {
+    assert.ok(read("docs/mcp.md").includes(morpheusReader.sha))
+  })
+
+  it("uses the Morpheus cache, environment variable and reader names", () => {
+    const script = read("scripts/docs-reader.mts")
+    assert.match(script, /MORPHEUS_DIR/)
+    assert.match(script, /\.cache\/morpheus/)
+    assert.match(script, /morpheusReader/)
+    assert.doesNotMatch(script, legacyName)
+  })
+
+  it("rejects the former library name in current files except historical records", () => {
+    for (const path of currentFiles()) {
+      assert.doesNotMatch(path, legacyName, `historical name in path: ${path}`)
+      if (HISTORICAL_FILES.has(path)) continue
+      const text = path === "docs/releases.md" ? historicalReleaseNotes(read(path)) : read(path)
+      assert.doesNotMatch(text, legacyName, `historical name in current file: ${path}`)
+    }
   })
 
   it("refuses a reader checkout at another commit", () => {
-    const dir = mkdtempSync(join(tmpdir(), "morphic-"))
+    const dir = mkdtempSync(join(tmpdir(), "morpheus-"))
     try {
       const git = (...args: string[]) =>
         execFileSync("git", ["-C", dir, ...args], { stdio: "pipe", env: gitEnv })
@@ -42,11 +90,11 @@ describe("pinned documentation reader (CA-19)", () => {
       git("add", ".")
       git("-c", "user.email=ci@example.com", "-c", "user.name=CI", "commit", "--quiet", "-m", "x")
       const result = spawnSync("node", [join(root, "scripts/docs-reader.mts"), "check"], {
-        env: { ...gitEnv, MORPHIC_DIR: dir },
+        env: { ...gitEnv, MORPHEUS_DIR: dir },
         encoding: "utf8",
       })
       assert.equal(result.status, 1)
-      assert.match(result.stderr, new RegExp(`expected pinned ${morphicReader.sha}`))
+      assert.match(result.stderr, new RegExp(`expected pinned ${morpheusReader.sha}`))
       assert.equal(result.stdout, "")
     } finally {
       rmSync(dir, { recursive: true, force: true })
