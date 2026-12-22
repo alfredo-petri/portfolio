@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { QUEUES } from "@portfolio/db"
+import { closePool, QUEUES } from "@portfolio/db"
 
 import { setupTestApp } from "../../test/test-app.ts"
 
@@ -53,7 +53,7 @@ describe("health checks (CA17)", () => {
     const harness = setupTestApp()
 
     it("stays live without touching the database but is not ready", async () => {
-      await harness.context.pool.end()
+      await closePool(harness.context.pool)
 
       const live = await harness.app.inject({ method: "GET", url: "/health/live" })
       const ready = await harness.app.inject({ method: "GET", url: "/health/ready" })
@@ -61,6 +61,28 @@ describe("health checks (CA17)", () => {
       expect(live.statusCode).toBe(200)
       expect(ready.statusCode).toBe(503)
       expect(ready.json()).toEqual({ status: "unavailable", version: VERSION })
+    })
+  })
+
+  describe("when a readiness query stops answering and later recovers", () => {
+    const harness = setupTestApp()
+
+    it("returns 503 while blocked and 200 again after the database responds", async () => {
+      const locker = await harness.database.pool.connect()
+      await locker.query("begin")
+      await locker.query("lock table drizzle.__drizzle_migrations in access exclusive mode")
+      try {
+        const unavailable = await harness.app.inject({ method: "GET", url: "/health/ready" })
+        expect(unavailable.statusCode).toBe(503)
+        expect(unavailable.json()).toEqual({ status: "unavailable", version: VERSION })
+      } finally {
+        await locker.query("rollback")
+        locker.release()
+      }
+
+      const recovered = await harness.app.inject({ method: "GET", url: "/health/ready" })
+      expect(recovered.statusCode).toBe(200)
+      expect(recovered.json()).toEqual({ status: "ok", version: VERSION })
     })
   })
 })

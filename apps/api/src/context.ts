@@ -7,7 +7,15 @@ import {
   type Telemetry,
   type TelemetryConfig,
 } from "@portfolio/telemetry"
-import { PGBOSS_SCHEMA, createDatabase, type Database, type UnitOfWorkOptions } from "@portfolio/db"
+import {
+  PGBOSS_SCHEMA,
+  closePool,
+  createDatabase,
+  listenPoolErrors,
+  safeErrorCode,
+  type Database,
+  type UnitOfWorkOptions,
+} from "@portfolio/db"
 import type { Clock } from "@portfolio/shared-kernel"
 
 import { createAuth, type Auth } from "./auth/auth.ts"
@@ -23,7 +31,7 @@ export type ApiContext = {
   clock: Clock
   telemetry: Telemetry
   unitOfWork: UnitOfWorkOptions
-  close: () => Promise<void>
+  close: () => Promise<boolean>
 }
 
 export const systemClock: Clock = { now: () => new Date() }
@@ -60,10 +68,21 @@ export const createApiContext = async (
     ...options.telemetry,
   })
   boss.on("error", (error) => {
-    logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error")
+    logBackgroundError(telemetry, "pgboss.error", error, "pg-boss error", safeErrorCode(error))
+  })
+  const stopPoolErrors = listenPoolErrors(pool, (error) => {
+    logBackgroundError(
+      telemetry,
+      "pgpool.error",
+      error,
+      "database pool error",
+      safeErrorCode(error)
+    )
   })
   await boss.start()
   const db = createDatabase({ client: pool })
+  let bossStopped = false
+  let finished = false
   return {
     config,
     pool,
@@ -74,9 +93,17 @@ export const createApiContext = async (
     telemetry,
     unitOfWork: options.unitOfWork ?? {},
     close: async () => {
-      await boss.stop({ graceful: false })
-      if (!pool.ended) await pool.end()
+      if (finished) return true
+      if (!bossStopped) {
+        await boss.stop({ graceful: false })
+        bossStopped = true
+      }
+      const drained = await closePool(pool)
+      if (!drained) return false
+      stopPoolErrors()
       await telemetry.shutdown()
+      finished = true
+      return true
     },
   }
 }
