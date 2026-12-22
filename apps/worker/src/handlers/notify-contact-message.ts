@@ -61,11 +61,7 @@ export const createNotifyHandler = (context: WorkerContext) => {
                 ? ("skipped-missing" as const)
                 : current.state === "erased"
                   ? ("skipped-erased" as const)
-                  : await createContactNotificationLog(tx).recordOnce(
-                      organizationId,
-                      messageId,
-                      at
-                    )
+                  : await createContactNotificationLog(tx).recordOnce(organizationId, messageId, at)
               const completed = await context.boss.complete(QUEUES.contactNotify, job, null, {
                 db: fromDrizzle(tx, sql),
               })

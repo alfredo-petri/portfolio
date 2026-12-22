@@ -69,7 +69,9 @@ export const plugin = {
     "no-direct-table-access": {
       meta: {
         type: "problem",
-        docs: { description: "Rejects direct SQL access to app/auth/pgboss tables in routes and handlers" },
+        docs: {
+          description: "Rejects direct SQL access to app/auth/pgboss tables in routes and handlers",
+        },
         schema: [],
         messages: { table: "Direct table access is not allowed in routes or handlers." },
       },
