@@ -1,5 +1,14 @@
 # Releases
 
+## 0.4.1 — 2026-12-22
+
+- @portfolio/shared-kernel@0.4.1
+- @portfolio/access@0.4.1
+- @portfolio/contact@0.4.1
+- @portfolio/db@0.4.1
+- @portfolio/telemetry@0.4.1
+- Switch the documentation reader tooling to Morpheus v0.6.0, pinned by commit, and rename its manifest key, cache directory and environment variable to Morpheus, with no aliases. Run `pnpm docs:setup` again to populate `.cache/morpheus`; local scripts using the previous environment variable must adopt `MORPHEUS_DIR`.
+
 ## 0.4.0 — 2026-12-22
 
 - Added the API and background worker with the contact message flow, contextual access policies, idempotent operations, health checks and correlated telemetry. Requires `pnpm db:migrate` before starting the new services.
