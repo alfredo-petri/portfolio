@@ -18,7 +18,7 @@ Abra os guias **Geral** e apenas os assuntos pertinentes. Caminhos relativos a `
 | Preparar máquina, container, domínio e deploy | [Infraestrutura](infraestrutura.md) | VPS, DNS, TLS, Docker e recuperação |
 | Instrumentar e investigar produção | [Observabilidade](observabilidade.md) | SigNoz, logs, métricas e traces |
 | Alterar versões, CI/CD ou notas | [Releases](releases.md) | Changesets, GitHub, GHCR e rollback |
-| Integrar editor de aparência | [Morphic](integracoes/morphic.md) | Contrato visual, revisões e MCP |
+| Integrar editor de aparência | [Morpheus](integracoes/morpheus.md) | Contrato visual, revisões e MCP |
 | Integrar conteúdo e IA | [Scriptum](integracoes/scriptum.md) | Contratos editoriais, automação e MCP |
 | Configurar mídia ou envio de arquivo | [Storage](integracoes/storage.md) | Cloudflare R2, variáveis e CORS |
 | Alterar apresentação, projetos ou blog | [Portfólio](modulos/portfolio.md) | Composição e regras públicas |

@@ -6,7 +6,7 @@
 | --- | --- |
 | Conteúdo | Posts, projetos, experiências, blocos, mídia, categorias, tags, revisão, agendamento, traduções e SEO |
 | Comunidade | Contribuidores, comentários, moderação e histórico de decisões |
-| Aparência | Configurar, comparar, publicar e restaurar em [Morphic](../integracoes/morphic.md) |
+| Aparência | Configurar, comparar, publicar e restaurar em [Morpheus](../integracoes/morpheus.md) |
 | IA | Configurar agentes, modelos, skills, MCPs, memória, orçamentos e execuções em [Scriptum](../integracoes/scriptum.md) |
 | Releases | Consultar versão em execução e histórico, data, notas por categoria e idioma, commit, release e implantação. Filtrar por versão. Não confundir a tag mais nova com o digest ativo. |
 | Operação | Métricas e custos agregados autorizados, sem segredos ou prompts |

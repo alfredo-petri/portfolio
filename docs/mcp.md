@@ -2,21 +2,21 @@
 
 ## Setup
 
-The reader is the public Morphic v0.1.0 tool, pinned by commit in `package.json` (`morphicReader`). From this checkout, run:
+The reader is the public Morpheus v0.6.0 tool, pinned by commit `fa144648399f70d6c5de0fd4435c592c51547b8e` in `package.json` (`morpheusReader`). From this checkout, run:
 
 ```sh
 pnpm docs:setup
 pnpm docs:check
 ```
 
-`docs:setup` fetches that exact commit into `.cache/morphic` and installs it with its lockfile. It does not use or change other Morphic checkouts. To reuse your own checkout, set `MORPHIC_DIR`; the commands stop if its `HEAD` is not the pinned commit.
+`docs:setup` fetches that exact commit into `.cache/morpheus` and installs it with its lockfile. It does not use or change other Morpheus checkouts. To reuse your own checkout, set `MORPHEUS_DIR`; the commands stop if its `HEAD` is not the pinned commit.
 
 Start `pnpm --silent docs:mcp` inside Portfolio or configure a local stdio client with your actual absolute paths:
 
 ```json
 {
   "command": "node",
-  "args": ["/work/portfolio/.cache/morphic/tools/docs-mcp/server.ts", "/work/portfolio"]
+  "args": ["/work/portfolio/.cache/morpheus/tools/docs-mcp/server.ts", "/work/portfolio"]
 }
 ```
 
@@ -28,4 +28,4 @@ The resource `portfolio://docs/usage` returns the original Markdown. Use the `po
 
 ## Troubleshooting
 
-If a document is missing, refresh the index and check spelling. If the client identifies the server as Morphic, set the second argument to the Portfolio checkout. Restart after updating the manual. A running stdio server waits for the client.
+If a document is missing, refresh the index and check spelling. If the client identifies the server as `morpheus-docs` instead of `portfolio-docs`, set the second argument to the Portfolio checkout. Restart after updating the manual. A running stdio server waits for the client.

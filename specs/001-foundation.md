@@ -4,7 +4,7 @@
 
 ## Contratos
 
-- [Morphic](../aicontext/integracoes/morphic.md): aparência, restrições e revisões.
+- [Morphic](../aicontext/integracoes/morpheus.md): aparência, restrições e revisões.
 - [Scriptum](../aicontext/integracoes/scriptum.md): publicação, traduções e agentes.
 - [Mídia](../aicontext/integracoes/storage.md): chaves e URLs via adapter.
 - [Documentação MCP](../docs/mcp.md): descoberta, busca e leitura somente do conteúdo de uso. Controle por caso de uso para os futuros servidores remotos.

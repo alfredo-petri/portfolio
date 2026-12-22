@@ -17,7 +17,7 @@ Um monorepo pnpm com três processos Node 26 LTS. Um banco PostgreSQL com migrat
 
 ## Mapa de contexto
 
-O Portfolio possui apresentação, projetos, contato, políticas de acesso, administração e composição. [Scriptum](integracoes/scriptum.md) define conteúdo, comunidade e automação editorial. [Morphic](integracoes/morphic.md) define identidade, composição e revisões visuais. O host injeta identidade, autorização, persistência, [mídia](integracoes/storage.md) e observabilidade. A aplicação usa uma organização inicialmente; as bibliotecas exigem organização explícita.
+O Portfolio possui apresentação, projetos, contato, políticas de acesso, administração e composição. [Scriptum](integracoes/scriptum.md) define conteúdo, comunidade e automação editorial. [Morpheus](integracoes/morpheus.md) define identidade, composição e revisões visuais. O host injeta identidade, autorização, persistência, [mídia](integracoes/storage.md) e observabilidade. A aplicação usa uma organização inicialmente; as bibliotecas exigem organização explícita.
 
 Dentro de cada domínio, co-localize UI e testes por feature. Regra pura → serviço de aplicação → porta injetada → adapter de infraestrutura. O domínio não importa framework, ORM ou SDK de provedor. UI, worker e MCP não acessam tabelas nem importam adapters concretos. Para estado remoto interativo, avaliar TanStack Query apenas quando a estratégia de cache do servidor for insuficiente.
 
@@ -29,4 +29,4 @@ Salvar proposta e evento na mesma transação. Chave de operação estável por 
 
 ## MCP
 
-O leitor atual só oferece documentação explícita. Os servidores remotos planejados em `/mcp/morphic` e `/mcp/scriptum` usam HTTP, OAuth, contratos versionados e políticas de domínio. O MCP próprio do Portfolio agrega operações locais, incluindo projetos, experiência, contato, versões e métricas autorizadas. Registrar para cada operação: schema, efeitos, escopo, risco, confirmação, resposta, teste e skill aplicável. Não transformar leitura de instruções em permissão.
+O leitor atual só oferece documentação explícita. Os servidores remotos planejados em `/mcp/morpheus` e `/mcp/scriptum` usam HTTP, OAuth, contratos versionados e políticas de domínio. O MCP próprio do Portfolio agrega operações locais, incluindo projetos, experiência, contato, versões e métricas autorizadas. Registrar para cada operação: schema, efeitos, escopo, risco, confirmação, resposta, teste e skill aplicável. Não transformar leitura de instruções em permissão.

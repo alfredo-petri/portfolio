@@ -16,8 +16,8 @@ Use Node 26 LTS, Git and pnpm 11.8.0. In your authorized checkout, run `pnpm ins
 
 The site will offer an introduction, experience, filterable projects, a technical blog and a contact form. Switching languages will use published translations associated with the same item.
 
-The planned administration area separates appearance, content and software releases. Theme changes will use Morphic. Editing a translation, reviewing a generated suggestion and publishing it will be distinct Scriptum actions. These workflows are not available in the prototype.
+The planned administration area separates appearance, content and software releases. Theme changes will use Morpheus. Editing a translation, reviewing a generated suggestion and publishing it will be distinct Scriptum actions. These workflows are not available in the prototype.
 
 ## Third-party references
 
-See the [Morphic manual](https://github.com/alfredo-petri/morphic/blob/v0.1.0/docs/INDEX.md) and [Scriptum manual](https://github.com/alfredo-petri/scriptum/blob/v0.1.0/docs/INDEX.md) for the exact public contracts of the first documentation releases.
+See the [Morpheus manual](https://github.com/alfredo-petri/morpheus/blob/v0.6.0/docs/INDEX.md) and [Scriptum manual](https://github.com/alfredo-petri/scriptum/blob/v0.1.0/docs/INDEX.md) for the exact public contracts of their documentation releases.
