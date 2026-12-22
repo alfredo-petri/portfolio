@@ -2,7 +2,9 @@
 
 ## Desenvolvimento atual
 
-Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. `pnpm dev` sobe a web em `http://localhost:4321`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. Em `allowBuilds`, `sharp` (dependência do serviço de imagens do Astro, ainda sem uso, com binários pré-compilados) e `msw` (transitiva do Vitest e do CLI do shadcn; o build só instala um service worker de mocks) ficam sem script de instalação. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
+Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. `pnpm dev` sobe a web em `http://localhost:4321`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. Em `allowBuilds`, `sharp` (dependência do serviço de imagens do Astro, ainda sem uso, com binários pré-compilados), `esbuild` (transitivo do Vite/tsx, usa binário de plataforma já instalado) e `msw` (transitiva do Vitest e do CLI do shadcn; o build só instala um service worker de mocks) ficam sem script de instalação. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
+
+Para API e worker, `PORTFOLIO_DOCKER_CONTEXT=rootless packages/db/scripts/test-postgres.sh start` sobe o PostgreSQL 18 descartável e imprime a URL administrativa; configure `DATABASE_URL` e `TEST_DATABASE_URL` em `.env.local` (ignorado pelo Git). `pnpm db:migrate` aplica migrations e filas manualmente; `pnpm dev:api` e `pnpm dev:worker` iniciam os processos com recarga; `pnpm test:integration` exige `TEST_DATABASE_URL` e, para o CA22, Docker no contexto explícito. O bootstrap da concessão `owner` é `pnpm --filter @portfolio/db bootstrap-owner` com `PORTFOLIO_ORGANIZATION_ID`. A CI de produto roda lint, formato, tipos, unitários, build e E2E no job `verify`, e migrations, `db:check`, integração e backup/restauração em PostgreSQL 18 no job `integration`.
 
 ## Hospedagem transitória
 
@@ -31,9 +33,15 @@ O domínio aponta para a VPS, e o Nginx do host faz proxy reverso para o alias d
 
 **Na P3:** trocar o `proxy_pass` da Vercel pelo container local, mantendo o vhost e o certificado.
 
+## Banco de dados
+
+PostgreSQL 18 é a versão mínima suportada, com imagem fixada por digest em CI e produção ([Spec 003](../specs/003-api-worker.md)). Migrations são aplicadas só pelo comando explícito `pnpm db:migrate`; API e worker não migram ao iniciar. Localmente, scripts usam `docker --context "$PORTFOLIO_DOCKER_CONTEXT"`, porque `DOCKER_HOST` tem precedência sobre `DOCKER_CONTEXT`, e publicam a porta só em loopback. O bootstrap exige `PORTFOLIO_ORGANIZATION_ID` (UUID) igual ao da API. Bancos locais criados antes da regeneração da migration inicial da P2 não são migrados automaticamente: recriar o banco descartável ou aplicar o SQL manualmente; nada é apagado por script.
+
 ## Destino aprovado
 
 Desenvolvimento nativo ou Docker Compose com hot reload, dependências isoladas e configuração local. Produção na VPS Linux com Docker Compose e Nginx do host como proxy HTTPS, Certbot, Cloudflare DNS e R2. Dockerfile multi-stage, Node LTS, instalação congelada, usuário sem privilégios, apenas dependências de runtime. API e web acessíveis pelo proxy; banco, fila, worker e coletores em rede interna. Configuração separada por ambiente, sem credenciais nas camadas da imagem.
+
+O ensaio de backup/restauração (`packages/db/scripts/backup-restore.sh`) sobe um container PostgreSQL 18 descartável próprio, da imagem fixada por digest e em porta loopback efêmera, e usa `pg_dump`/`pg_restore` de dentro dessa imagem, sem binários no host, dados reais ou remoção de outros recursos; exige `PORTFOLIO_DOCKER_CONTEXT` explícito.
 
 O checklist histórico de DNS e storage documentou provisionamento anterior, não a disponibilidade atual. Não há stack Docker do portfólio implantada por esta entrega.
 

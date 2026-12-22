@@ -1,0 +1,37 @@
+{
+  "name": "@portfolio/api",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/server.ts",
+    "start": "node src/server.ts",
+    "type-check": "tsc --noEmit -p .",
+    "test:integration": "vitest run --project integration",
+    "lint": "eslint --max-warnings 0 src",
+    "test": "vitest run --project unit"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "^11.3.0",
+    "@portfolio/access": "workspace:*",
+    "@portfolio/contact": "workspace:*",
+    "@portfolio/db": "workspace:*",
+    "@portfolio/shared-kernel": "workspace:*",
+    "@portfolio/telemetry": "workspace:*",
+    "better-auth": "^1.7.31",
+    "drizzle-orm": "^0.45.4",
+    "fastify": "^5.12.10",
+    "pg": "^8.23.1",
+    "pg-boss": "^12.43.0",
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@opentelemetry/sdk-metrics": "^3.2.0",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.7",
+    "@opentelemetry/sdk-trace": "^3.2.0"
+  }
+}

@@ -1,0 +1,18 @@
+{
+  "name": "@portfolio/shared-kernel",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "type-check": "tsc --noEmit -p .",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.7"
+  }
+}

@@ -5,5 +5,6 @@ packages:
 # Skip dependency build scripts; these packages work from prebuilt platform binaries or do not
 # need their install step here. Justification in aicontext/infraestrutura.md.
 allowBuilds:
+  esbuild: false
   msw: false
   sharp: false

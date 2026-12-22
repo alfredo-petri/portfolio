@@ -19,6 +19,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "node --test scripts/ && pnpm -r --if-present test",
+    "test:integration": "pnpm -r --if-present test:integration",
+    "db:migrate": "pnpm --filter @portfolio/db db:migrate",
     "test:e2e": "pnpm --filter @portfolio/web test:e2e",
     "smoke:redirects": "pnpm --filter @portfolio/web smoke:redirects",
     "vercel:config": "pnpm --filter @portfolio/web vercel:config",
@@ -29,6 +31,8 @@
     "changeset:check": "node scripts/changeset-check.mts --base",
     "release:version": "node scripts/release-version.mts",
     "release:check": "node scripts/release-version.mts --check",
+    "dev:api": "pnpm --filter @portfolio/api dev",
+    "dev:worker": "pnpm --filter @portfolio/worker dev",
     "prepare": "husky"
   },
   "lint-staged": {
@@ -56,6 +60,7 @@
     "prettier-plugin-astro": "^1.1.2",
     "prettier-plugin-tailwindcss": "^0.8.0",
     "typescript": "~6.0.3",
-    "typescript-eslint": "^8.76.0"
+    "typescript-eslint": "^8.76.0",
+    "@typescript-eslint/parser": "^8.76.0"
   }
 }

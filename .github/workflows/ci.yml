@@ -45,3 +45,40 @@ jobs:
           name: playwright-report
           path: apps/web/test-results
           retention-days: 7
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        env:
+          POSTGRES_PASSWORD: portfolio-test
+          POSTGRES_DB: portfolio
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d portfolio"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      DATABASE_URL: "postgres://postgres:portfolio-test@127.0.0.1:5432/portfolio"
+      TEST_DATABASE_URL: "postgres://postgres:portfolio-test@127.0.0.1:5432/portfolio"
+      # The runner's Docker daemon lets the CA22 backup/restore test run without skipping.
+      PORTFOLIO_DOCKER_CONTEXT: default
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # CA21: the second execution changes nothing.
+      - run: pnpm db:migrate
+      - run: pnpm db:migrate
+      - run: pnpm --filter @portfolio/db db:check
+      # Integration tests use PostgreSQL 18; CA22 runs its disposable backup/restore container.
+      - run: pnpm test:integration
