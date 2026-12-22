@@ -50,7 +50,11 @@ export type OperationReader = {
 
 export type ContactMessageRepository = {
   insert: (message: NewContactMessage) => Promise<void>
-  findCurrent: (organizationId: string, id: string) => Promise<ContactMessageState | null>
+  findCurrent: (
+    organizationId: string,
+    id: string,
+    options?: { lock?: "share" }
+  ) => Promise<ContactMessageState | null>
   // Irreversible: personal fields become null. Removes the message's submission records (I5e).
   erase: (organizationId: string, id: string, at: Date) => Promise<"erased" | "already-erased">
   // Newest first; erased messages are never listed (I4).

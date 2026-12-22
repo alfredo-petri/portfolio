@@ -12,7 +12,10 @@ const setup = (state: ContactMessageState | null, alreadyNotified = false) => {
     messages: { findCurrent: vi.fn(async () => state) },
     notifications: { exists: vi.fn(async () => alreadyNotified) },
     notifier: { notify: vi.fn(async () => undefined) },
-    record: vi.fn(async () => "recorded" as const),
+    record: vi.fn(
+      async (): Promise<"recorded" | "already-recorded" | "skipped-erased" | "skipped-missing"> =>
+        "recorded"
+    ),
     clock: { now: () => NOW },
   } satisfies NotifyContactMessageDeps
   return { deps, notify: notifyContactMessage(deps) }
@@ -53,6 +56,16 @@ describe("notifyContactMessage", () => {
       "already-notified"
     )
     expect(deps.notifier.notify).not.toHaveBeenCalled()
+  })
+
+  it("returns skipped-erased when revalidation at record time finds the message erased", async () => {
+    const { deps, notify } = setup({ id: MESSAGE, locale: "en", state: "active" })
+    deps.record.mockResolvedValueOnce("skipped-erased")
+
+    expect(await notify({ organizationId: ORGANIZATION, messageId: MESSAGE })).toBe(
+      "skipped-erased"
+    )
+    expect(deps.record).toHaveBeenCalledOnce()
   })
 
   it("records nothing when the notifier fails, so the job can retry", async () => {

@@ -50,11 +50,22 @@ export const createNotifyHandler = (context: WorkerContext) => {
           // The record and the job completion commit together (Spec 003, plan).
           record: (organizationId, messageId, at) =>
             context.db.transaction(async (tx) => {
-              const outcome = await createContactNotificationLog(tx).recordOnce(
+              // Revalidates under FOR SHARE so an erasure commits either before this check or after
+              // the record and job completion, never between an active read and the stored record.
+              const current = await createContactMessageRepository(tx).findCurrent(
                 organizationId,
                 messageId,
-                at
+                { lock: "share" }
               )
+              const outcome = !current
+                ? ("skipped-missing" as const)
+                : current.state === "erased"
+                  ? ("skipped-erased" as const)
+                  : await createContactNotificationLog(tx).recordOnce(
+                      organizationId,
+                      messageId,
+                      at
+                    )
               const completed = await context.boss.complete(QUEUES.contactNotify, job, null, {
                 db: fromDrizzle(tx, sql),
               })

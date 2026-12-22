@@ -9,7 +9,11 @@ export const collectQueueDepths = async (context: WorkerContext): Promise<number
   const entries: { queue: string; state: string; value: number }[] = []
   for (const definition of QUEUE_DEFINITIONS) {
     const stats = await context.boss.getQueueStats(definition.name, { force: true })
-    const current = stats.at(-1)
+    let current: (typeof stats)[number] | undefined
+    for (const snapshot of stats) {
+      // pg-boss returns history newest first, but select by capturedOn so ordering cannot matter.
+      if (!current || snapshot.capturedOn > current.capturedOn) current = snapshot
+    }
     if (!current) continue
     entries.push(
       { queue: definition.name, state: "ready", value: current.readyCount },

@@ -125,8 +125,8 @@ export const createContactMessageRepository = (
   insert: async (message) => {
     await executor.insert(contactMessage).values(message)
   },
-  findCurrent: async (organizationId, id) => {
-    const [row] = await executor
+  findCurrent: async (organizationId, id, options) => {
+    const query = executor
       .select({
         id: contactMessage.id,
         locale: contactMessage.locale,
@@ -134,6 +134,7 @@ export const createContactMessageRepository = (
       })
       .from(contactMessage)
       .where(and(eq(contactMessage.organizationId, organizationId), eq(contactMessage.id, id)))
+    const [row] = await (options?.lock === "share" ? query.for("share") : query)
     if (!row) return null
     return {
       id: row.id,

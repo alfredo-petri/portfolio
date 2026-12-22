@@ -140,7 +140,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
         traceparent: requestTraceparent(request) ?? null,
       })
     } catch {
-      return sendError(reply, 503, "unavailable")
+      return sendError(reply, 500, "internal_error")
     }
 
     switch (result.kind) {

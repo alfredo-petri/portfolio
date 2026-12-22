@@ -37,6 +37,12 @@ export const bootstrapOwner = (
       .insert(organization)
       .values({ id: organizationId, name: input.organizationName })
       .onConflictDoNothing()
+    // Serializes concurrent bootstrap runs for the same organization before checking the grant.
+    await tx
+      .select({ id: organization.id })
+      .from(organization)
+      .where(eq(organization.id, organizationId))
+      .for("update")
 
     const email = input.email.trim().toLowerCase()
     await tx

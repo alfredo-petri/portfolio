@@ -15,11 +15,12 @@ export type NotifyContactMessageDeps = {
   notifications: Pick<ContactNotificationLog, "exists">
   notifier: ContactNotifier
   // Persists the notification record; the worker binds it to the job completion transaction.
+  // Revalidates the message state under a row lock and may skip recording an erased/missing message.
   record: (
     organizationId: string,
     messageId: string,
     at: Date
-  ) => Promise<"recorded" | "already-recorded">
+  ) => Promise<"recorded" | "already-recorded" | "skipped-erased" | "skipped-missing">
   clock: Clock
 }
 
@@ -37,5 +38,7 @@ export const notifyContactMessage =
 
     await notifier.notify({ organizationId, messageId, locale: current.locale })
     const recorded = await record(organizationId, messageId, clock.now())
-    return recorded === "recorded" ? "notified" : "already-notified"
+    if (recorded === "recorded") return "notified"
+    if (recorded === "already-recorded") return "already-notified"
+    return recorded
   }
