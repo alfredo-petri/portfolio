@@ -18,7 +18,8 @@
     "@portfolio/telemetry": "workspace:*",
     "pg": "^8.23.1",
     "pg-boss": "^12.43.0",
-    "pino": "^10.4.0"
+    "pino": "^10.4.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
