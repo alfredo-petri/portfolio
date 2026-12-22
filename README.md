@@ -5,6 +5,7 @@ A bilingual engineering portfolio and technical publishing project. The goal is 
 ## What works today
 
 - An Astro site with React islands in `apps/web`: English at `/` and Brazilian Portuguese at `/pt-br`, per-language metadata and sitemap, a personal light and dark theme and a bilingual not-found page. The former `/en` and `/pt-BR` addresses redirect to the new ones.
+- A Fastify API in `apps/api` with Better Auth, contact message submission, administration and erasure routes, operation status and health checks, plus a pg-boss worker in `apps/worker` for notification, erasure and retention. They use PostgreSQL 18 with Drizzle migrations, contextual access policies, idempotent operations and OpenTelemetry/Pino telemetry.
 - A versioned [user manual](docs/INDEX.md), read-only MCP documentation access, a reading skill and a CI contract for the manual.
 
 ## Local development
@@ -23,6 +24,9 @@ Open `http://localhost:4321/` or `http://localhost:4321/pt-br`.
 | `pnpm lint` / `pnpm type-check` / `pnpm format:check` | Lint, static checking and formatting |
 | `pnpm test` | Tooling tests and the web unit, component and build tests |
 | `pnpm build` / `pnpm test:e2e` | Build the site and run the Playwright suite on it |
+| `pnpm dev:api` / `pnpm dev:worker` | Run the API or worker with reload after `pnpm db:migrate` |
+| `pnpm db:migrate` | Apply Drizzle migrations and reconcile pg-boss queues and schedules |
+| `pnpm test:integration` | Integration suites against real PostgreSQL 18 and Docker (CA22) |
 | `pnpm changeset` | Describe a change for the next release |
 | `pnpm docs:check` | Verify the manual via MCP after [reader setup](docs/mcp.md) |
 | `pnpm --silent docs:mcp` | Serve the local manual over stdio |

@@ -1,6 +1,6 @@
 # 003 — API, autorização e worker
 
-**Aprovada em 2026-12-20, em implementação.** Ela não autoriza deploy, troca de DNS nem merge antes da integração da P1. Etapa P2 da [sequência da fundação](001-foundation.md#sequência-após-a-entrega); o número 002 pertence à migração da web (P1).
+**Aprovada em 2026-12-20; implementada na P2 (PR #3, em revisão).** Ela não autoriza deploy, troca de DNS nem merge antes da integração da P1. Etapa P2 da [sequência da fundação](001-foundation.md#sequência-após-a-entrega); o número 002 pertence à migração da web (P1).
 
 **Motivo:** a [arquitetura aprovada](../aicontext/arquitetura.md#topologia-aprovada) prevê `apps/api` (Fastify, Better Auth, políticas, Zod, casos de uso) e `apps/worker` (pg-boss), sobre um PostgreSQL com migrations Drizzle e sem Redis ([decisões](../aicontext/decisoes.md)). Esta fatia cria essa base com um único fluxo de negócio completo e verificável.
 
@@ -31,7 +31,6 @@
 - **`trustProxy` do Fastify e IP real do cliente.** Na P2 fica desligado (sem proxy), e o limitador usa o endereço da conexão. Atrás do Nginx, a P3 define a lista de proxies confiáveis e só aceita `X-Forwarded-For` vindo deles; até lá o limite de envio por cliente ([decisão](#13-decisões-aprovadas)) não é válido em produção. O IP continua sem ser gravado ou registrado.
 - Domínio da API, `BETTER_AUTH_URL` público, cookies e CORS de produção.
 - **Pasta de migrations na imagem.** A prontidão lê os hashes das migrations empacotadas ao carregar `@portfolio/db`; a imagem de API e worker precisa conter `packages/db/migrations`, ou o processo falha ao iniciar. A P3 decide se mantém a leitura no carregamento ou passa a lê-la sob demanda.
-- **Peers OpenTelemetry.** A árvore atual combina `@opentelemetry/sdk-trace-base@2.12.0` (peer `api >=1.3.0 <1.10.0`) com `@opentelemetry/api@1.10.0`, `sdk-metrics@3.2.0`, `resources@3.2.0` e exporters `0.303.0` (peer `api >=1.10.0 <1.11.0`). Alinhar a uma linha compatível e regenerar o lockfile após a P1; até lá a combinação é documentada como pendência de dependências.
 - **Costuras de teste no código de produção.** `decorateJobs` (unit of work da API) e `afterNotificationRecord` (transação de notificação do worker) só são usadas por testes e não são alimentadas por configuração de ambiente. A P3 avalia removê-las do caminho de produção, por exemplo montando as variantes de teste à parte.
 
 ## 2. Contexto DDD
@@ -322,8 +321,8 @@ Nomes com escopo `@portfolio/*`, conforme a convenção da P1.
 - Better Auth: `basePath` `/auth`, schema `auth` no mesmo conjunto de migrations, GitHub com `disableSignUp` e vínculo de conta por e-mail ao usuário criado pelo bootstrap, rastreamento de IP desligado (a coluna `ip_address` da sessão fica vazia), telemetria da biblioteca desligada. E-mail e senha só existem com `testCredentials` nos testes. `pnpm --filter @portfolio/db bootstrap-owner` cria a organização, o usuário dono e uma única concessão `owner` ativa, sem efeito em nova execução.
 - Listagem administrativa: a política é avaliada por idioma (`en`, `pt-BR`) sem mudar o contrato de `AccessPolicy`; os idiomas permitidos filtram a consulta, paginada por `(receivedAt, id)` decrescente com cursor opaco. Leituras permitidas e negadas são auditadas.
 - Revalidação: o caso de uso lê a concessão com `FOR SHARE` na transação do efeito (I7). O worker de eliminação usa transação própria e conclui o job com `db` da mesma transação.
-- Worker notificador: lê a mensagem atual (I4); eliminada ⇒ conclui sem notificar. Senão confere `contact_notification`; se ausente, chama `ContactNotifier` fora da transação com o idioma lido e então grava `recordOnce` + conclusão do job na mesma transação. Chamada externa pode repetir; registro persistido não.
-- Telemetria: `@opentelemetry/sdk-node` com instrumentação HTTP, Fastify, `pg` e Pino; `traceparent` no payload do job; métricas de latência HTTP e de jobs (duração, retentativas, falhas definitivas, profundidade de fila via `getQueueStats`). Exportação em lote assíncrona com tempo limite curto; erros de exportação só geram diagnóstico interno.
+- Worker notificador: lê a mensagem atual (I4); eliminada ⇒ conclui sem notificar. Senão confere `contact_notification`; se ausente, chama `ContactNotifier` fora da transação com o idioma lido e então grava `recordOnce` + conclusão do job na mesma transação; nessa transação relê a mensagem com `FOR SHARE` e, se eliminada ou ausente, conclui o job sem gravar a notificação. Chamada externa pode repetir; registro persistido não.
+- Telemetria: API OpenTelemetry diretamente (tracer, providers, exporters e instrumentos próprios), sem SDK Node nem auto-instrumentação; `traceparent` no payload do job; métricas de latência HTTP e de jobs (duração, retentativas, falhas definitivas, profundidade de fila via `getQueueStats`, escolhendo o snapshot mais recente por `capturedOn`). Exportação em lote assíncrona com tempo limite curto; erros de exportação só geram diagnóstico interno.
 - Configuração por variáveis validadas com Zod na inicialização: `DATABASE_URL`, `BETTER_AUTH_SECRET`, `BETTER_AUTH_URL`, `OPERATION_HASH_SECRET`, `WEB_ORIGINS`, `PORTFOLIO_ORGANIZATION_ID`, `OTEL_EXPORTER_OTLP_ENDPOINT` (opcional), `SERVICE_VERSION` (padrão: manifesto), `DEPLOYMENT_ENVIRONMENT`. Nada disso versionado.
 
 ### Dependências a adicionar (após aprovação)
@@ -433,7 +432,7 @@ Serviço `postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf1
 7. [x] Eliminação e revogação: RF6–RF7, CA4b, CA4c, CA11–CA13; consumo de `contact.erase` no worker; configuração da API e do worker validada com Zod na inicialização.
 8. [x] Telemetria e privacidade: CA19, CA20, CA25, CA26; eventos `error` do pg-boss na API e no worker passam a ser registrados e medidos sem PII, em vez de descartados, com teste.
 9. [x] Backup/restauração e limites de import: CA22–CA24.
-10. [ ] Rebase sobre a P1, lockfile, CI, guias, índice e Changeset.
+10. [x] Rebase sobre a P1, lockfile, CI, guias, índice e Changeset.
 
 ## 13. Decisões aprovadas
 

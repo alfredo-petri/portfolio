@@ -2,7 +2,9 @@
 
 ## Desenvolvimento atual
 
-Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. `pnpm dev` sobe a web em `http://localhost:4321`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. Em `allowBuilds`, `sharp` (dependência do serviço de imagens do Astro, ainda sem uso, com binários pré-compilados) e `msw` (transitiva do Vitest e do CLI do shadcn; o build só instala um service worker de mocks) ficam sem script de instalação. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
+Usar Node 26 LTS, pnpm do manifesto e `pnpm install --frozen-lockfile`. `pnpm dev` sobe a web em `http://localhost:4321`. O [workspace](../pnpm-workspace.yaml) reserva `apps/*` e `packages/*`. Em `allowBuilds`, `sharp` (dependência do serviço de imagens do Astro, ainda sem uso, com binários pré-compilados), `esbuild` (transitivo do Vite/tsx, usa binário de plataforma já instalado) e `msw` (transitiva do Vitest e do CLI do shadcn; o build só instala um service worker de mocks) ficam sem script de instalação. Reavaliar ao trocar plataforma ou versão. O leitor local requer a [ferramenta compartilhada](../docs/mcp.md).
+
+Para API e worker, `PORTFOLIO_DOCKER_CONTEXT=rootless packages/db/scripts/test-postgres.sh start` sobe o PostgreSQL 18 descartável e imprime a URL administrativa; configure `DATABASE_URL` e `TEST_DATABASE_URL` em `.env.local` (ignorado pelo Git). `pnpm db:migrate` aplica migrations e filas manualmente; `pnpm dev:api` e `pnpm dev:worker` iniciam os processos com recarga; `pnpm test:integration` exige `TEST_DATABASE_URL` e, para o CA22, Docker no contexto explícito. O bootstrap da concessão `owner` é `pnpm --filter @portfolio/db bootstrap-owner` com `PORTFOLIO_ORGANIZATION_ID`. A CI de produto roda lint, formato, tipos, unitários, build e E2E no job `verify`, e migrations, `db:check`, integração e backup/restauração em PostgreSQL 18 no job `integration`.
 
 ## Hospedagem transitória
 

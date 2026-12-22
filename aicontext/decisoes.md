@@ -1,5 +1,13 @@
 # Decisões de engenharia
 
+## 2026-12-22 — Fechamento da P2 (Spec 003)
+
+- Eliminação administrativa: falha inesperada na transação responde `500 internal_error` (não `503`), com `Cache-Control: no-store` e sem efeito.
+- Bootstrap concorrente: a linha da organização é travada com `FOR UPDATE` antes de procurar concessão ativa, mantendo uma única concessão `owner` ativa.
+- Notificação concorrente com eliminação: a transação que registra a notificação e conclui o job relê a mensagem com `FOR SHARE`; eliminada ou ausente, conclui o job sem gravar `contact_notification`.
+- Métricas de fila: escolher o snapshot mais recente de `getQueueStats` por `capturedOn`, sem assumir `stats.at(-1)` como o mais novo.
+- Dependências: uma versão de produto e um TypeScript em todo o workspace; OpenTelemetry em `@opentelemetry/sdk-trace@3.2.0` com `api@1.10.0` e peers alinhados.
+
 ## 2026-12-21 — Bootstrap e múltiplas concessões (Spec 003)
 
 - `PORTFOLIO_ORGANIZATION_ID` é obrigatório e validado (UUID) no bootstrap, o mesmo ID da API; falhar antes de gravar. Repetir o bootstrap com o mesmo ID é idempotente.
