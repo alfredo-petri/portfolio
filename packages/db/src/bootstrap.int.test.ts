@@ -105,6 +105,49 @@ describe("bootstrapOwner (RF11, D-025)", () => {
     expect(active.rows).toEqual([{ total: 1 }])
   })
 
+  it("keeps a single active owner grant when bootstrap runs concurrently", async () => {
+    const db = drizzle({ client: database.pool })
+    const input = {
+      organizationId: "0190d5a0-0000-7000-8000-00000000a003",
+      organizationName: "Concurrent Portfolio",
+      email: "concurrent@example.com",
+      name: "Concurrent Owner",
+    }
+    const first = await bootstrapOwner(db, input)
+    await database.pool.query(
+      "update app.access_grant set revoked_at = now() where organization_id = $1",
+      [first.organizationId]
+    )
+    await database.pool.query(`
+      create or replace function app.test_slow_grant_insert() returns trigger
+      language plpgsql as $$
+      begin
+        perform pg_sleep(0.2);
+        return new;
+      end $$;
+      create trigger test_slow_grant_insert before insert on app.access_grant
+      for each row execute function app.test_slow_grant_insert();
+    `)
+    try {
+      const [left, right] = await Promise.all([
+        bootstrapOwner(drizzle({ client: database.pool }), input),
+        bootstrapOwner(drizzle({ client: database.pool }), input),
+      ])
+
+      expect([left.created, right.created].sort()).toEqual([false, true])
+      expect(left.grantId).toBe(right.grantId)
+      const active = await database.pool.query(
+        "select count(*)::int as total from app.access_grant where organization_id = $1 and revoked_at is null and (expires_at is null or expires_at > now())",
+        [first.organizationId]
+      )
+      expect(active.rows).toEqual([{ total: 1 }])
+    } finally {
+      await database.pool.query(
+        "drop trigger if exists test_slow_grant_insert on app.access_grant; drop function if exists app.test_slow_grant_insert();"
+      )
+    }
+  })
+
   it.each([
     ["missing", undefined],
     ["invalid", "not-a-uuid"],

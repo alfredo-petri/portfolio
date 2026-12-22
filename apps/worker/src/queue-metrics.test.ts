@@ -2,17 +2,27 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { collectQueueDepths, startQueueMetrics } from "./queue-metrics.ts"
 
-const fakeContext = () => {
-  const recordQueueDepth = vi.fn()
-  const getQueueStats = vi.fn(async () => [
+const fakeContext = (
+  stats: readonly {
+    capturedOn: Date
+    queuedCount: number
+    readyCount: number
+    activeCount: number
+    deferredCount: number
+    failedCount: number
+  }[] = [
     {
+      capturedOn: new Date("2026-12-21T12:00:00Z"),
       queuedCount: 5,
       readyCount: 2,
       activeCount: 1,
       deferredCount: 3,
       failedCount: 4,
     },
-  ])
+  ]
+) => {
+  const recordQueueDepth = vi.fn()
+  const getQueueStats = vi.fn(async () => stats)
   return {
     recordQueueDepth,
     getQueueStats,
@@ -34,6 +44,35 @@ describe("queue metrics", () => {
     expect(entries).toContainEqual({ queue: "contact.notify", state: "ready", value: 2 })
     expect(entries).toContainEqual({ queue: "contact.notify", state: "deferred", value: 3 })
     expect(entries.some((entry) => entry.state === "queued")).toBe(false)
+  })
+
+  it("uses the newest snapshot when pg-boss returns history newest first", async () => {
+    const { context, recordQueueDepth } = fakeContext([
+      {
+        capturedOn: new Date("2026-12-21T12:02:00Z"),
+        queuedCount: 9,
+        readyCount: 7,
+        activeCount: 2,
+        deferredCount: 5,
+        failedCount: 3,
+      },
+      {
+        capturedOn: new Date("2026-12-21T12:01:00Z"),
+        queuedCount: 1,
+        readyCount: 1,
+        activeCount: 0,
+        deferredCount: 0,
+        failedCount: 0,
+      },
+    ])
+
+    await collectQueueDepths(context)
+
+    const entries = recordQueueDepth.mock.calls[0]?.[0] as { state: string; value: number }[]
+    expect(entries).toContainEqual({ queue: "contact.notify", state: "ready", value: 7 })
+    expect(entries).toContainEqual({ queue: "contact.notify", state: "deferred", value: 5 })
+    expect(entries).toContainEqual({ queue: "contact.notify", state: "active", value: 2 })
+    expect(entries).toContainEqual({ queue: "contact.notify", state: "failed", value: 3 })
   })
 
   it("returns a stop function that stops the periodic collector", async () => {

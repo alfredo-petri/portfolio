@@ -127,6 +127,56 @@ describe("contact.notify worker", () => {
     })
   })
 
+  describe("concurrent erasure after the active read (I4)", () => {
+    const harness = setupTestWorker()
+
+    it("does not record a notification when the message is erased before the record commits", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId } = await harness.requestErasure(messageId)
+      const { eraseContactMessage } = await import("@portfolio/contact")
+      const { createContactErasureUnitOfWork } = await import("@portfolio/db")
+      const handler = createNotifyHandler({
+        ...harness.context,
+        notifier: {
+          notify: async (input) => {
+            harness.notifierCalls.push(input)
+            await eraseContactMessage({
+              unitOfWork: createContactErasureUnitOfWork(
+                harness.context.db,
+                harness.context.boss,
+                harness.context.clock
+              ),
+              clock: harness.context.clock,
+            })({
+              organizationId: harness.organizationId,
+              operationId,
+              messageId,
+              requestedBy: "user:example-owner",
+            })
+          },
+        },
+      })
+
+      const result = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
+
+      expect(result).toEqual({ outcome: "skipped-erased" })
+      const rows = await harness.database.pool.query(
+        "select count(*)::int as total from app.contact_notification where message_id = $1",
+        [messageId]
+      )
+      expect(rows.rows).toEqual([{ total: 0 }])
+      const message = await harness.database.pool.query(
+        "select erased_at is not null as erased from app.contact_message where id = $1",
+        [messageId]
+      )
+      expect(message.rows).toEqual([{ erased: true }])
+      const [job] = await harness.context.boss.findJobs<NotifyJobData>(QUEUES.contactNotify, {
+        where: { data: { messageId } },
+      })
+      expect(job?.state).toBe("completed")
+    })
+  })
+
   describe("lapsed claim", () => {
     const harness = setupTestWorker()
 

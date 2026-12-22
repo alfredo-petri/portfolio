@@ -449,3 +449,53 @@ describe("contact message erasure and operations", () => {
     expect(result).toEqual({ outcome: "erased", operationId: body.operationId })
   })
 })
+
+describe("contact message erasure unexpected failure", () => {
+  const harness = setupTestApp({
+    decorateJobs: (jobs) => ({
+      enqueue: async (...args) => {
+        await jobs.enqueue(...args)
+        if (args[0] === "contact.erase") throw new Error("failure after enqueue")
+      },
+    }),
+  })
+
+  it("answers 500 internal_error with no-store when the transaction fails unexpectedly", async () => {
+    const submitted = await harness.app.inject({
+      method: "POST",
+      url: "/v1/contact-messages",
+      headers: { "idempotency-key": randomUUID() },
+      payload: {
+        name: "Example Person",
+        email: "person@example.com",
+        message: "Hello, I would like to talk about a project.",
+        locale: "en",
+      },
+    })
+    expect(submitted.statusCode).toBe(202)
+    const messageId = submitted.json<{ id: string }>().id
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+    const before = {
+      operations: await harness.countRows("app.operation"),
+      events: await harness.countRows("app.domain_event"),
+      jobs: await harness.countRows("pgboss.job"),
+    }
+
+    const response = await harness.app.inject({
+      method: "POST",
+      url: `/v1/admin/contact-messages/${messageId}/erasure`,
+      headers: { cookie: user.cookie, origin: WEB_ORIGIN, "idempotency-key": randomUUID() },
+      payload: { confirm: true },
+    })
+
+    expect(response.statusCode).toBe(500)
+    expect(response.json()).toEqual({ error: { code: "internal_error" } })
+    expect(response.headers["cache-control"]).toBe("no-store")
+    expect({
+      operations: await harness.countRows("app.operation"),
+      events: await harness.countRows("app.domain_event"),
+      jobs: await harness.countRows("pgboss.job"),
+    }).toEqual(before)
+  })
+})
