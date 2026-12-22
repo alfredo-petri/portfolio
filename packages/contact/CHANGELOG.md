@@ -1,5 +1,12 @@
 # @portfolio/contact
 
+## 0.4.2
+
+### Patch Changes
+
+- @portfolio/access@0.4.2
+  - @portfolio/shared-kernel@0.4.2
+
 ## 0.4.1
 
 ### Patch Changes
