@@ -9,6 +9,8 @@ export type TestDatabase = {
   url: string
   pool: pg.Pool
   createOrganization: (id?: string) => Promise<string>
+  // Barrier: resolves only when exactly `count` sessions of this database wait for a lock.
+  waitForBlocked: (count: number) => Promise<void>
 }
 
 // Closes the pool before dropping the database. Returns a rejection instead of ignoring a
@@ -46,6 +48,18 @@ export const setupTestDatabase = (): TestDatabase => {
         "Example organization",
       ])
       return id
+    }
+    state.waitForBlocked = async (count) => {
+      const deadline = Date.now() + 10_000
+      for (;;) {
+        const { rows } = await state.pool.query<{ total: number }>(
+          `select count(*)::int as total from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'`
+        )
+        if (rows[0]?.total === count) return
+        if (Date.now() > deadline) throw new Error(`Expected ${count} blocked sessions`)
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
     }
   })
 

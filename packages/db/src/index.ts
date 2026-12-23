@@ -28,4 +28,15 @@ export {
   revokeGrant,
   type NewGrant,
 } from "./adapters/access.ts"
-export { bootstrapOwner, type BootstrapOwnerInput, type BootstrapOwnerResult } from "./bootstrap.ts"
+export {
+  ActiveOwnerError,
+  bootstrapOwner,
+  type BootstrapOwnerInput,
+  type BootstrapOwnerResult,
+} from "./bootstrap.ts"
+export {
+  REVOKE_GRANT_ACTION,
+  revokeAccessGrant,
+  type RevokeAccessGrantInput,
+  type RevokeAccessGrantResult,
+} from "./revoke-grant.ts"

@@ -22,10 +22,18 @@ O proprietário aprovou a decisão D-040: a biblioteca de aparência passou a se
 | --- | --- | --- |
 | Adotar Morpheus sem aliases e fixar o leitor documental do Portfolio na v0.6.0 pelo SHA do commit | Manter o nome anterior ou aceitar aliases | Renomear `morpheusReader`, `MORPHEUS_DIR`, `.cache/morpheus`, mensagens e referências vigentes. O Portfolio consome apenas o leitor documental e a skill; `docs:check` passa a executar a suíte completa da v0.6.0. Registros históricos preservam os nomes e SHAs da época. |
 
+## 2026-12-22 — Travas do owner único (Spec 004, P2-OP-02)
+
+A coordenação substituiu o `FOR UPDATE` na organização por `FOR NO KEY UPDATE` no bootstrap e na revogação. O modo anterior conflita com o `FOR KEY SHARE` das chaves estrangeiras: uma autorização com a concessão travada que ainda grava auditoria entrava em deadlock com a revogação, reproduzido em teste.
+
+| Decisão | Alternativa avaliada | Impacto |
+| --- | --- | --- |
+| `FOR NO KEY UPDATE` no bootstrap e na revogação | Manter `FOR UPDATE` e travar a organização com `FOR KEY SHARE` antes de cada autorização | Bootstrap e revogação continuam serializados entre si, sem consulta extra por autorização nem `UPDATE` em `app.organization` para o papel que só autoriza. Exige respeitar o [limite das travas](seguranca.md). |
+
 ## 2026-12-22 — Fechamento da P2 (Spec 003)
 
 - Eliminação administrativa: falha inesperada na transação responde `500 internal_error` (não `503`), com `Cache-Control: no-store` e sem efeito.
-- Bootstrap concorrente: a linha da organização é travada com `FOR UPDATE` antes de procurar concessão ativa, mantendo uma única concessão `owner` ativa.
+- Bootstrap concorrente: a linha da organização é travada com `FOR UPDATE` antes de procurar concessão ativa, mantendo uma única concessão `owner` ativa. O modo passou a `FOR NO KEY UPDATE` na [P3](#2026-12-22--travas-do-owner-único-spec-004-p2-op-02).
 - Notificação concorrente com eliminação: a transação que registra a notificação e conclui o job relê a mensagem com `FOR SHARE`; eliminada ou ausente, conclui o job sem gravar `contact_notification`.
 - Métricas de fila: escolher o snapshot mais recente de `getQueueStats` por `capturedOn`, sem assumir `stats.at(-1)` como o mais novo.
 - Dependências: uma versão de produto e um TypeScript em todo o workspace; OpenTelemetry em `@opentelemetry/sdk-trace@3.2.0` com `api@1.10.0` e peers alinhados.

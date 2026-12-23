@@ -152,6 +152,8 @@ describe("contact.notify worker", () => {
               operationId,
               messageId,
               requestedBy: "user:example-owner",
+              traceparent: null,
+              traceId: null,
             })
           },
         },

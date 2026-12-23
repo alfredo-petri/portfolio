@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url"
 import { drizzle } from "drizzle-orm/node-postgres"
 import { describe, expect, it } from "vitest"
 
+import { insertGrant } from "./adapters/access.ts"
 import { bootstrapOwner } from "./bootstrap.ts"
 import { setupTestDatabase } from "./testing/test-database.ts"
 
@@ -193,6 +194,56 @@ describe("bootstrapOwner (RF11, D-025)", () => {
       [first.organizationId]
     )
     expect(active.rows).toEqual([{ total: 1 }])
+  })
+
+  it("fails closed for another email while an owner grant is active (P2-OP-02)", async () => {
+    const db = drizzle({ client: database.pool })
+    const input = {
+      organizationId: "0190d5a0-0000-7000-8000-00000000a004",
+      organizationName: "Single Owner Portfolio",
+      email: "first-owner@example.com",
+      name: "First Owner",
+    }
+    const first = await bootstrapOwner(db, input)
+
+    await expect(
+      bootstrapOwner(db, { ...input, email: "second-owner@example.com", name: "Second Owner" })
+    ).rejects.toThrow("Another owner grant is active")
+
+    const state = await database.pool.query(
+      `select
+         (select count(*)::int from auth.user where email = 'second-owner@example.com') as second_users,
+         (select json_agg(json_build_object('id', id, 'user', user_id, 'revoked', revoked_at))
+            from app.access_grant where organization_id = $1) as grants`,
+      [input.organizationId]
+    )
+    expect(state.rows).toEqual([
+      { second_users: 0, grants: [{ id: first.grantId, user: first.userId, revoked: null }] },
+    ])
+    expect(await bootstrapOwner(db, input)).toEqual({ ...first, created: false })
+  })
+
+  it("refuses both emails when two owner grants are already active, naming the other grant", async () => {
+    const db = drizzle({ client: database.pool })
+    const input = {
+      organizationId: "0190d5a0-0000-7000-8000-00000000a005",
+      organizationName: "Duplicated Owner Portfolio",
+      email: "legacy-first@example.com",
+      name: "Legacy Owner",
+    }
+    const first = await bootstrapOwner(db, input)
+    const secondGrant = await insertGrant(db, {
+      organizationId: input.organizationId,
+      userId: "legacy-second",
+      role: "owner",
+      locales: "all",
+      grantedBy: "bootstrap",
+    })
+
+    await expect(bootstrapOwner(db, input)).rejects.toMatchObject({ grantIds: [secondGrant] })
+    await expect(
+      bootstrapOwner(db, { ...input, email: "legacy-third@example.com" })
+    ).rejects.toMatchObject({ grantIds: [first.grantId, secondGrant] })
   })
 
   it("keeps a single active owner grant when bootstrap runs concurrently", async () => {
@@ -394,7 +445,7 @@ describe("bootstrapOwner (RF11, D-025)", () => {
         env: {
           ...process.env,
           DATABASE_URL: database.url,
-          PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,
+          PORTFOLIO_ORGANIZATION_ID: "0190d5a0-0000-7000-8000-00000000a0b1",
         },
       })
       const url = new URL(database.url)

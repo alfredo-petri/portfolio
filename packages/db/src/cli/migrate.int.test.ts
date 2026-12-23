@@ -163,7 +163,7 @@ describe("migrate CLI errors", () => {
       if (result === "timeout") return
       expect(result[0]).toBe(1)
       expect(stdout).toBe("")
-      expect(stderr).toBe("migrate failed: database operation failed\n")
+      expect(stderr).toBe("migrate failed: could not connect to the database\n")
       for (const leak of [
         "127.0.0.1",
         String(port),

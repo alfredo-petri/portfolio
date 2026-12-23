@@ -1,17 +1,17 @@
 import { parseArgs } from "node:util"
 
-import pg from "pg"
-
 import { canonicalUuid, isUuid } from "@portfolio/shared-kernel"
 
-import { bootstrapOwner } from "../bootstrap.ts"
-import { createDatabase } from "../database.ts"
-import { closePool, listenPoolErrors } from "../pool.ts"
-import { describeCliError } from "../safe-error.ts"
-import { exitAfterWriting, writeToStream } from "./exit.ts"
+import { ActiveOwnerError, bootstrapOwner } from "../bootstrap.ts"
+import {
+  CONNECT_TIMEOUT_MESSAGE,
+  parseConnectTimeout,
+  runDatabaseCommand,
+} from "./database-command.ts"
+import { exitAfterWriting } from "./exit.ts"
 
 const USAGE =
-  "Usage: DATABASE_URL=... PORTFOLIO_ORGANIZATION_ID=<uuid> bootstrap-owner --email <email> --name <name> --organization-name <name>\n"
+  "Usage: DATABASE_URL=... PORTFOLIO_ORGANIZATION_ID=<uuid> bootstrap-owner --email <email> --name <name> --organization-name <name> [--connect-timeout-ms <ms>]\n"
 const INVALID_ARGUMENTS =
   "bootstrap-owner: invalid arguments. Use --email, --name and --organization-name.\n"
 
@@ -20,6 +20,7 @@ const main = async (): Promise<void> => {
     email?: string | null
     name?: string | null
     "organization-name"?: string | null
+    "connect-timeout-ms"?: string
   } = {}
   try {
     values = parseArgs({
@@ -27,6 +28,7 @@ const main = async (): Promise<void> => {
         email: { type: "string" },
         name: { type: "string" },
         "organization-name": { type: "string" },
+        "connect-timeout-ms": { type: "string" },
       },
     }).values
   } catch {
@@ -50,46 +52,36 @@ const main = async (): Promise<void> => {
     return
   }
 
-  const pool = new pg.Pool({ connectionString })
-  listenPoolErrors(pool, (error) => {
-    process.stderr.write(`bootstrap-owner database pool error: ${describeCliError(error)}\n`)
+  const connectTimeoutMs = parseConnectTimeout(values["connect-timeout-ms"])
+  if (connectTimeoutMs === null) {
+    await exitAfterWriting(process.stderr, `bootstrap-owner: ${CONNECT_TIMEOUT_MESSAGE}`, 1)
+    return
+  }
+
+  const input = {
+    organizationId,
+    organizationName: values["organization-name"],
+    email: values.email,
+    name: values.name,
+  }
+  await runDatabaseCommand({
+    name: "bootstrap-owner",
+    connectionString,
+    connectTimeoutMs,
+    run: async (db) => {
+      try {
+        const result = await bootstrapOwner(db, input)
+        const state = result.created ? "created" : "already active"
+        return { ok: true, message: `organization ${result.organizationId}: owner grant ${state}` }
+      } catch (error) {
+        if (!(error instanceof ActiveOwnerError)) throw error
+        return {
+          ok: false,
+          message: `another owner grant is active (${error.grantIds.join(", ")}). Revoke it with revoke-grant first.`,
+        }
+      }
+    },
   })
-
-  let completed = false
-  let failureMessage: string | undefined
-  try {
-    const result = await bootstrapOwner(createDatabase({ client: pool }), {
-      organizationId,
-      organizationName: values["organization-name"],
-      email: values.email,
-      name: values.name,
-    })
-    completed = true
-    await writeToStream(
-      process.stdout,
-      `organization ${result.organizationId}: owner grant ${result.created ? "created" : "already active"}\n`
-    )
-  } catch (error) {
-    failureMessage = `bootstrap-owner failed: ${describeCliError(error)}\n`
-  }
-
-  let drained = true
-  try {
-    drained = await closePool(pool)
-  } catch (error) {
-    failureMessage = `${failureMessage ?? ""}bootstrap-owner failed: ${describeCliError(error)}\n`
-  }
-
-  if (!drained) {
-    const timeoutMessage = completed
-      ? "bootstrap-owner completed, but the database pool did not close in time\n"
-      : "bootstrap-owner did not complete, and the database pool did not close in time\n"
-    failureMessage = `${failureMessage ?? ""}${timeoutMessage}`
-  }
-
-  if (failureMessage) {
-    await exitAfterWriting(process.stderr, failureMessage, 1)
-  }
 }
 
 await main()

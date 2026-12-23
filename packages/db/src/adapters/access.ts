@@ -3,11 +3,27 @@ import { and, eq } from "drizzle-orm"
 import type { AccessGrant, GrantReader, Role } from "@portfolio/access"
 import { isLocale, uuidv7, type AuditLog, type Locale } from "@portfolio/shared-kernel"
 
-import { accessGrant, auditEntry } from "../schema/app.ts"
+import { accessGrant, auditEntry, organization } from "../schema/app.ts"
 import type { Database, Transaction } from "./unit-of-work.ts"
 
 const toLocales = (locales: string[] | null): Locale[] | "all" =>
   locales === null ? "all" : locales.filter(isLocale)
+
+// Serializes owner changes (bootstrap and revocation) for one organization, before any grant lock.
+// The mode must stay compatible with the key share lock of foreign keys: an authorization holds a
+// grant and then writes audit and events, so a stronger lock here would deadlock with it. Returns
+// false when the organization does not exist.
+export const lockOrganization = async (
+  tx: Transaction,
+  organizationId: string
+): Promise<boolean> => {
+  const rows = await tx
+    .select({ id: organization.id })
+    .from(organization)
+    .where(eq(organization.id, organizationId))
+    .for("no key update")
+  return rows.length > 0
+}
 
 // Locks the actor's grants for the rest of the transaction, so a concurrent revocation waits (I7).
 export const createGrantReader = (executor: Database | Transaction): GrantReader => ({

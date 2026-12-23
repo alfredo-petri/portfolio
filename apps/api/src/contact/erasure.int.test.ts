@@ -277,6 +277,8 @@ describe("contact message erasure and operations", () => {
       operationId: job!.data.operationId,
       messageId,
       requestedBy: job!.data.requestedBy,
+      traceparent: null,
+      traceId: null,
     })
     const before = await stateFor(messageId)
     const key = randomUUID()
@@ -339,6 +341,8 @@ describe("contact message erasure and operations", () => {
       operationId: job!.data.operationId,
       messageId,
       requestedBy: job!.data.requestedBy,
+      traceparent: null,
+      traceId: null,
     })
 
     const replay = await requestErasure(messageId, user.cookie, key)
@@ -445,8 +449,242 @@ describe("contact message erasure and operations", () => {
       operationId: body.operationId,
       messageId: job!.data.messageId,
       requestedBy: job!.data.requestedBy,
+      traceparent: null,
+      traceId: null,
     })
     expect(result).toEqual({ outcome: "erased", operationId: body.operationId })
+  })
+})
+
+describe("trace and audit of administrative decisions (P2-OP-05, P2-OP-06)", () => {
+  const harness = setupTestApp()
+  const TRACE_ID = "a1".repeat(16)
+  const TRACEPARENT = `00-${TRACE_ID}-${"b2".repeat(8)}-01`
+
+  const submit = async () => {
+    const response = await harness.app.inject({
+      method: "POST",
+      url: "/v1/contact-messages",
+      headers: { "idempotency-key": randomUUID() },
+      payload: submitPayload(),
+    })
+    return response.json<{ id: string }>().id
+  }
+
+  const call = (method: "GET" | "POST", path: string, cookie: string, traceparent?: string) =>
+    harness.app.inject({
+      method,
+      url: `/v1/admin${path}`,
+      headers: {
+        cookie,
+        origin: WEB_ORIGIN,
+        "idempotency-key": randomUUID(),
+        ...(traceparent ? { traceparent } : {}),
+      },
+      ...(method === "POST" ? { payload: { confirm: true } } : {}),
+    })
+
+  const auditOf = async (userId: string) => {
+    const { rows } = await harness.database.pool.query(
+      `select action, resource_type, resource_id, decision, reason, operation_id, trace_id
+         from app.audit_entry where actor_key = $1 order by occurred_at, id`,
+      [`user:${userId}`]
+    )
+    return rows
+  }
+
+  it("records the request trace in allowed and denied decisions and in the event", async () => {
+    const messageId = await submit()
+    const denied = await harness.signIn()
+    const owner = await harness.signIn()
+    const grantId = await harness.grant(owner.userId, "owner", "all")
+
+    expect((await call("GET", "/contact-messages", denied.cookie, TRACEPARENT)).statusCode).toBe(
+      403
+    )
+    const erasurePath = `/contact-messages/${messageId}/erasure`
+    expect((await call("POST", erasurePath, denied.cookie, TRACEPARENT)).statusCode).toBe(403)
+
+    expect((await call("GET", "/contact-messages", owner.cookie, TRACEPARENT)).statusCode).toBe(200)
+    const erasure = await call("POST", erasurePath, owner.cookie, TRACEPARENT)
+    expect(erasure.statusCode).toBe(202)
+    const { operationId } = erasure.json<{ operationId: string }>()
+    const operationPath = `/operations/${operationId}`
+    expect((await call("GET", operationPath, denied.cookie, TRACEPARENT)).statusCode).toBe(404)
+    await harness.revoke(grantId)
+    expect((await call("GET", operationPath, owner.cookie, TRACEPARENT)).statusCode).toBe(403)
+
+    const entry = (
+      action: string,
+      resourceId: string | null,
+      decision: string,
+      reason: string | null
+    ) => ({
+      action,
+      resource_type: action === "operation.read" ? "operation" : "contact-message",
+      resource_id: resourceId,
+      decision,
+      reason,
+      operation_id: null,
+      trace_id: TRACE_ID,
+    })
+    expect(await auditOf(denied.userId)).toEqual([
+      entry("contact-message.read", null, "denied", "no_grant"),
+      entry("contact-message.erase", messageId, "denied", "no_grant"),
+      entry("operation.read", operationId, "denied", "not_owner"),
+    ])
+    expect(await auditOf(owner.userId)).toEqual([
+      entry("contact-message.read", null, "allowed", null),
+      entry("contact-message.erase", messageId, "allowed", null),
+      entry("operation.read", operationId, "denied", "grant_revoked"),
+    ])
+
+    const events = await harness.database.pool.query<{ traceparent: string }>(
+      "select traceparent from app.domain_event where operation_id = $1",
+      [operationId]
+    )
+    expect(events.rows).toEqual([
+      { traceparent: expect.stringMatching(new RegExp(`^00-${TRACE_ID}-[0-9a-f]{16}-01$`)) },
+    ])
+  })
+
+  it("starts a new trace for a missing or malformed header instead of storing it", async () => {
+    const user = await harness.signIn()
+    await call("GET", "/contact-messages", user.cookie)
+    await call("GET", "/contact-messages", user.cookie, "person@example.com")
+
+    const traces = (await auditOf(user.userId)).map((row) => row.trace_id)
+    expect(traces).toEqual([
+      expect.stringMatching(/^[0-9a-f]{32}$/),
+      expect.stringMatching(/^[0-9a-f]{32}$/),
+    ])
+    expect(new Set(traces).size).toBe(2)
+  })
+
+  it("answers 404 without an audit entry when the operation does not exist (P2-OP-06)", async () => {
+    const owner = await harness.signIn()
+    await harness.grant(owner.userId, "owner", "all")
+    const before = await harness.countRows("app.audit_entry")
+
+    const response = await call("GET", `/operations/${randomUUID()}`, owner.cookie, TRACEPARENT)
+
+    expect(response.statusCode).toBe(404)
+    expect(response.json()).toEqual({ error: { code: "not_found" } })
+    expect(response.headers["cache-control"]).toBe("no-store")
+    expect(await harness.countRows("app.audit_entry")).toBe(before)
+  })
+
+  it("audits every authorized operation read without changing the response", async () => {
+    const messageId = await submit()
+    const owner = await harness.signIn()
+    await harness.grant(owner.userId, "owner", "all")
+    const erasure = await call("POST", `/contact-messages/${messageId}/erasure`, owner.cookie)
+    const { operationId } = erasure.json<{ operationId: string }>()
+    const read = () => call("GET", `/operations/${operationId}`, owner.cookie, TRACEPARENT)
+    const reads = async () =>
+      (await auditOf(owner.userId)).filter((row) => row.action === "operation.read")
+
+    const first = await read()
+
+    expect(first.statusCode).toBe(200)
+    expect(first.headers["cache-control"]).toBe("no-store")
+    expect(first.json()).toEqual({
+      id: operationId,
+      action: "contact-message.erase",
+      status: "pending",
+      completedAt: null,
+    })
+    const allowed = {
+      action: "operation.read",
+      resource_type: "operation",
+      resource_id: operationId,
+      decision: "allowed",
+      reason: null,
+      operation_id: null,
+      trace_id: TRACE_ID,
+    }
+    expect(await reads()).toEqual([allowed])
+
+    const repeated = await Promise.all([read(), read()])
+    expect(repeated.map((response) => response.statusCode)).toEqual([200, 200])
+    expect(repeated.map((response) => response.body)).toEqual([first.body, first.body])
+    expect(await reads()).toEqual([allowed, allowed, allowed])
+  })
+})
+
+describe("erasure of the same message id in two organizations (P2-OP-09)", () => {
+  const harness = setupTestApp()
+
+  const insertMessage = (organizationId: string, id: string) =>
+    harness.database.pool.query(
+      `insert into app.contact_message (organization_id, id, locale, name, email, message, received_at)
+       values ($1, $2, 'en', 'Example Person', 'person@example.com', 'Homonymous message', now())`,
+      [organizationId, id]
+    )
+
+  const requestErasure = (messageId: string, cookie: string) =>
+    harness.app.inject({
+      method: "POST",
+      url: `/v1/admin/contact-messages/${messageId}/erasure`,
+      headers: { cookie, origin: WEB_ORIGIN, "idempotency-key": randomUUID() },
+      payload: { confirm: true },
+    })
+
+  const stateOf = async (organizationId: string, messageId: string) => {
+    const { rows } = await harness.database.pool.query(
+      `select
+         (select row_to_json(m) from app.contact_message m
+           where organization_id = $1 and id = $2) as message,
+         (select count(*)::int from app.operation
+           where organization_id = $1 and resource_id = $2) as operations,
+         (select count(*)::int from app.domain_event
+           where organization_id = $1 and subject_id = $2) as events,
+         (select count(*)::int from app.audit_entry
+           where organization_id = $1 and resource_id = $2) as audits,
+         (select count(*)::int from pgboss.job
+           where data->>'organizationId' = $1::text and data->>'messageId' = $2::text) as jobs`,
+      [organizationId, messageId]
+    )
+    return rows[0]
+  }
+
+  it("requests the erasure only in the caller's organization", async () => {
+    const own = harness.context.config.organizationId
+    const other = await harness.database.createOrganization()
+    const messageId = randomUUID()
+    await insertMessage(own, messageId)
+    await insertMessage(other, messageId)
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+    await harness.grant(user.userId, "owner", "all", other)
+    const untouched = await stateOf(other, messageId)
+
+    expect((await requestErasure(messageId, user.cookie)).statusCode).toBe(202)
+
+    expect(await stateOf(own, messageId)).toMatchObject({
+      operations: 1,
+      events: 1,
+      audits: 1,
+      jobs: 1,
+    })
+    expect(await stateOf(other, messageId)).toEqual(untouched)
+    expect(untouched).toMatchObject({ operations: 0, events: 0, audits: 0, jobs: 0 })
+  })
+
+  it("answers 404 when the id exists only in the other organization", async () => {
+    const other = await harness.database.createOrganization()
+    const messageId = randomUUID()
+    await insertMessage(other, messageId)
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+    await harness.grant(user.userId, "owner", "all", other)
+    const untouched = await stateOf(other, messageId)
+
+    const response = await requestErasure(messageId, user.cookie)
+
+    expect(response.statusCode).toBe(404)
+    expect(response.json()).toEqual({ error: { code: "not_found" } })
+    expect(await stateOf(other, messageId)).toEqual(untouched)
   })
 })
 
