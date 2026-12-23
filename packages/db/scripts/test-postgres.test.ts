@@ -19,13 +19,19 @@ case "$FAKE_DOCKER_MODE:$command" in
   running:port) echo "127.0.0.1:41234"; echo "[::1]:41234" ;;
   bad-port:port) echo "127.0.0.1:" ;;
   no-password:port) echo "127.0.0.1:41234" ;;
-  running:inspect) printf 'PATH=/usr/bin\\nPOSTGRES_PASSWORD=${PASSWORD}\\nPGDATA=/data\\n' ;;
+  taken-once:run) [ "$(grep -c ' run ' "$FAKE_DOCKER_LOG")" -gt 1 ] || {
+    echo "listen tcp4 127.0.0.1:33290: bind: address already in use" >&2; exit 125; } ;;
+  taken:run) echo "listen tcp4 127.0.0.1:33290: bind: address already in use" >&2; exit 125 ;;
+  conflict:run) echo "Conflict. The container name is already in use by container 0123" >&2; exit 125 ;;
+  taken-once:exec | *:rm) ;;
+  taken-once:port) echo "127.0.0.1:41234" ;;
+  running:inspect | taken-once:inspect) printf 'PATH=/usr/bin\\nPOSTGRES_PASSWORD=${PASSWORD}\\nPGDATA=/data\\n' ;;
   no-password:inspect) printf 'PATH=/usr/bin\\n' ;;
   *) echo "unexpected call" >&2; exit 99 ;;
 esac
 `
 
-describe("test-postgres.sh url", () => {
+describe("test-postgres.sh", () => {
   let directory: string
   let log: string
 
@@ -42,8 +48,8 @@ describe("test-postgres.sh url", () => {
     rmSync(directory, { recursive: true, force: true })
   })
 
-  const run = (mode: string) =>
-    spawnSync("sh", [SCRIPT, "url"], {
+  const run = (mode: string, command = "url") =>
+    spawnSync("sh", [SCRIPT, command], {
       encoding: "utf8",
       env: {
         PATH: `${directory}:${process.env.PATH ?? ""}`,
@@ -89,5 +95,37 @@ describe("test-postgres.sh url", () => {
     expect(result.stdout).toBe("")
     expect(result.stderr).toContain("has no PostgreSQL password")
     expect(result.stderr).not.toContain(PASSWORD)
+  })
+  const calls = () =>
+    readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((call) => call.split(" ")[2])
+
+  it("starts on another port when the chosen one is taken", () => {
+    const result = run("taken-once", "start")
+
+    expect(result).toMatchObject({
+      status: 0,
+      stdout: `postgres://postgres:${PASSWORD}@127.0.0.1:41234/postgres\n`,
+      stderr: "",
+    })
+    expect(calls()).toEqual(["run", "rm", "run", "exec", "port", "inspect"])
+  })
+
+  it("gives up after five taken ports and shows the reason", () => {
+    const result = run("taken", "start")
+
+    expect(result).toMatchObject({ status: 1, stdout: "" })
+    expect(result.stderr).toContain("address already in use")
+    expect(calls().filter((call) => call === "run")).toHaveLength(5)
+  })
+
+  it("does not retry, or remove a container, on any other failure", () => {
+    const result = run("conflict", "start")
+
+    expect(result).toMatchObject({ status: 1, stdout: "" })
+    expect(result.stderr).toContain("The container name is already in use")
+    expect(calls()).toEqual(["run"])
   })
 })
