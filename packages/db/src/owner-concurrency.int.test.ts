@@ -170,6 +170,27 @@ describe("single owner under concurrency (P2-OP-02)", () => {
     expect(await activeOwners(organizationId)).toEqual([])
   })
 
+  it("locks the organization before the grant, so authorizations go on meanwhile", async () => {
+    const db = createDatabase({ client: database.pool })
+    const organizationId = await database.createOrganization()
+    const owner = await bootstrapOwner(db, ownerInput(organizationId, "first"))
+    let revoking!: Promise<unknown>
+
+    await behindOrganizationLock(organizationId, async () => {
+      revoking = revokeAccessGrant(db, { organizationId, grantId: owner.grantId })
+      revoking.catch(() => undefined)
+      await database.waitForBlocked(1)
+      // NOWAIT fails at once if the waiting revocation already holds the grant.
+      const grant = await database.pool.query(
+        "select id from app.access_grant where organization_id = $1 and id = $2 for share nowait",
+        [organizationId, owner.grantId]
+      )
+      expect(grant.rows).toEqual([{ id: owner.grantId }])
+    })
+
+    expect(await revoking).toBe("revoked")
+  })
+
   it("authorizes and audits with one grant query while the organization is locked", async () => {
     const organizationId = await database.createOrganization()
     const owner = await bootstrapOwner(
