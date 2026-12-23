@@ -64,8 +64,8 @@ export type TelemetryConfig = {
   metricReader?: MetricReader
 }
 
-// What is left of the shortest SHUTDOWN_TIMEOUT_MS of the worker, 12.5 s, after the 10 s of the queue
-// and the 2 s of the pool.
+// Limit of a flush, including the last one: it fits what the shortest SHUTDOWN_TIMEOUT_MS of the
+// worker, 12.5 s, leaves after the 10 s of the queue and the 2 s of the pool.
 export const FLUSH_TIMEOUT_MS = 400
 
 const EXPORT_TIMEOUT_MS = 200
@@ -96,6 +96,11 @@ export type Telemetry = {
     retryCount?: number
     definitive?: boolean
     hasDeadLetter?: boolean
+  }) => void
+  recordDiscardedJob: (input: {
+    queue: string
+    definitive: boolean
+    hasDeadLetter: boolean
   }) => void
   runWithSpan: <T>(span: Span, fn: () => T) => T
   recordQueueDepth: (depths: readonly { queue: string; state: string; value: number }[]) => void
@@ -370,10 +375,10 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
     description: "Worker job duration",
   })
   const jobFailures = meter.createCounter("portfolio.job.failures", {
-    description: "Job execution failures",
+    description: "Job failures, including jobs discarded before they ran",
   })
   const jobDiscarded = meter.createCounter("portfolio.job.discarded", {
-    description: "Jobs that lost their claim while waiting for a slot, without running",
+    description: "Jobs discarded while waiting for a slot, without running",
   })
   const jobRetries = meter.createCounter("portfolio.job.retries", {
     description: "Job failures that will be retried",
@@ -384,6 +389,15 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
   const jobDeadLetter = meter.createCounter("portfolio.job.dead_letter", {
     description: "Definitive failures in queues with a dead letter queue",
   })
+  const countFailure: Telemetry["recordDiscardedJob"] = ({ queue, definitive, hasDeadLetter }) => {
+    const byQueue = exportedAttributes({ "messaging.destination.name": queue })
+    jobFailures.add(1, byQueue)
+    if (!definitive) jobRetries.add(1, byQueue)
+    else {
+      jobDefinitive.add(1, byQueue)
+      if (hasDeadLetter) jobDeadLetter.add(1, byQueue)
+    }
+  }
   const depths = new Map<string, { queue: string; state: string; value: number }>()
   const depthGauge = meter.createObservableGauge("portfolio.queue.depth", {
     description: "Jobs per queue and state",
@@ -449,18 +463,16 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
         })
       )
     },
-    recordJob: ({ queue, outcome, durationMs, definitive, hasDeadLetter }) => {
-      const byQueue = exportedAttributes({ "messaging.destination.name": queue })
-      const discarded = outcome === "discarded"
-      if (discarded) jobDiscarded.add(1, byQueue)
-      else jobDuration.record(durationMs, { ...byQueue, ...exportedAttributes({ outcome }) })
-      if (outcome === "error" || discarded) {
-        jobFailures.add(1, byQueue)
-        if (definitive) {
-          jobDefinitive.add(1, byQueue)
-          if (hasDeadLetter) jobDeadLetter.add(1, byQueue)
-        } else jobRetries.add(1, byQueue)
-      }
+    recordJob: ({ queue, outcome, durationMs, definitive = false, hasDeadLetter = false }) => {
+      jobDuration.record(
+        durationMs,
+        exportedAttributes({ "messaging.destination.name": queue, outcome })
+      )
+      if (outcome === "error") countFailure({ queue, definitive, hasDeadLetter })
+    },
+    recordDiscardedJob: (job) => {
+      jobDiscarded.add(1, exportedAttributes({ "messaging.destination.name": job.queue }))
+      countFailure(job)
     },
     runWithSpan: (span, fn) => context.with(trace.setSpan(context.active(), span), fn),
     recordQueueDepth: (entries) => {

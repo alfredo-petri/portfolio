@@ -346,9 +346,9 @@ describe("queue and job metrics", () => {
       logLevel: "silent",
       metricExporter,
     })
-    const discarded = { queue: "contact.erase", outcome: "discarded", durationMs: 5 }
-    telemetry.recordJob({ ...discarded, definitive: false, hasDeadLetter: true })
-    telemetry.recordJob({ ...discarded, definitive: true, hasDeadLetter: true })
+    const discarded = { queue: "contact.erase", hasDeadLetter: true }
+    telemetry.recordDiscardedJob({ ...discarded, definitive: false })
+    telemetry.recordDiscardedJob({ ...discarded, definitive: true })
     await telemetry.forceFlush()
     const totals = Object.fromEntries(
       metricsOf(metricExporter).map(({ descriptor, dataPoints }) => [

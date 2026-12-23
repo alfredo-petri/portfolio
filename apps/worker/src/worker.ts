@@ -7,6 +7,7 @@ import { startQueueMetrics } from "./queue-metrics.ts"
 import { createLimiter } from "./concurrency.ts"
 import { startErasureRecovery } from "./erasure-recovery.ts"
 import type { WorkerContext } from "./context.ts"
+import { reportDiscardedJob } from "./discarded-job.ts"
 import { createNotifyHandler, type NotifyJobData } from "./handlers/notify-contact-message.ts"
 import { createEraseHandler, type EraseJobData } from "./handlers/erase-contact-message.ts"
 import { createPurgeOperationsHandler } from "./handlers/purge-operations.ts"
@@ -21,7 +22,20 @@ export const startWorkers = async (context: WorkerContext): Promise<void> => {
       queue,
       { batchSize: 1, localConcurrency: concurrency },
       async ([job]: Job<T>[]) => {
-        if (job) await limit(job.signal, () => handle(job))
+        if (!job) return
+        const claimedAt = performance.now()
+        let started = false
+        try {
+          await limit(job.signal, () => {
+            started = true
+            return handle(job)
+          })
+        } catch (error) {
+          if (!started) {
+            await reportDiscardedJob(context.telemetry, queue, job, performance.now() - claimedAt)
+          }
+          throw error
+        }
       }
     )
 
