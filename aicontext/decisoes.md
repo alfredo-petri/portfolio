@@ -25,6 +25,13 @@
 - **Socket Unix comum:** a remoção de socket órfão, o `bind` sem sobrescrever socket vivo e o `chmod 0660` saíram da API para [`@portfolio/unix-socket`](../packages/unix-socket/src/index.ts), pacote sem dependências usado pela API e pela web (e depois pelo gateway RUM). `@portfolio/runtime-config` ficou restrito à validação de ambiente, sem operação de filesystem/rede nem dependência de Fastify ou da web; a API mantém o mesmo comportamento e as mensagens citam a variável do serviço.
 - **Teto e sinais da web:** `SHUTDOWN_TIMEOUT_MS` da web fica entre 3000 e 4000 ms (padrão 4000), e `SIGTERM`/`SIGINT` repetidos não reabrem a drenagem.
 
+## 2026-12-23 — Registro de eliminações (Spec 004, P3e)
+
+- **Gatilho adiado em vez de porta no caso de uso:** o registro reflete o estado da operação, sem regra de negócio nova. O gatilho alcança todo escritor de `app.operation`, inclusive a versão anterior durante a sobreposição de slots ou depois de um rollback, quando o backfill já não roda. Também é a forma de tomar a trava depois da conclusão do job, no commit. O custo é uma regra fora do TypeScript: o Drizzle não a conhece, e quem a protege são os testes de integração.
+- **Permissões (P3f):** a função do gatilho roda com o papel de quem grava. API e worker precisarão de `SELECT`, `INSERT` e `UPDATE` no registro e de `USAGE` na sequência, ou a função passa a `SECURITY DEFINER`.
+- **Recuperar em vez de impedir:** o pg-boss conclui o job quando a devolução falha no fim da drenagem, e isso não é configurável. O worker recupera os pedidos `pending` sem job. O mesmo defeito em `contact.notify` só perde o registro da notificação; a mensagem continua na listagem.
+- **Dead-letter de eliminação por 10 anos:** sem ela, um pedido esgotado seria igual a um que perdeu o job e ganharia novas tentativas depois de 14 dias, contra a regra de 8.1. O payload não tem nome, e-mail nem mensagem.
+
 ## 2026-12-23 — Limite de envios compartilhado (Spec 004, D-032, P3d)
 
 - **Incremento em um comando:** `insert ... on conflict do update` conta e devolve o total. Ler e depois gravar deixaria envios simultâneos passarem do limite, como o teste com barreira demonstra.
