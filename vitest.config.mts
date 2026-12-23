@@ -44,6 +44,10 @@ export default {
         "apps/worker/src/**/*.test.ts",
         "apps/worker/test/**/*.test.ts",
       ]),
+      packageUnit("rum-gateway-unit", "apps/rum-gateway", [
+        "apps/rum-gateway/src/**/*.test.ts",
+        "apps/rum-gateway/test/**/*.test.ts",
+      ]),
       integration(
         "worker-integration",
         ["apps/worker/src/**/*.int.test.ts", "apps/worker/test/**/*.int.test.ts"],
