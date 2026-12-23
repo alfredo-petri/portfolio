@@ -20,7 +20,7 @@
     "format:check": "prettier --check .",
     "test": "node --test scripts/ && pnpm -r --if-present test",
     "test:integration": "pnpm -r --if-present test:integration",
-    "test:coverage": "pnpm -r exec vitest run --coverage",
+    "test:coverage": "node apps/api/node_modules/vitest/vitest.mjs run --config vitest.config.mts --coverage",
     "db:migrate": "pnpm --filter @portfolio/db db:migrate",
     "test:e2e": "pnpm --filter @portfolio/web test:e2e",
     "smoke:redirects": "pnpm --filter @portfolio/web smoke:redirects",
