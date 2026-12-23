@@ -87,6 +87,20 @@ describe("log export (T09, D-044)", () => {
     ])
   })
 
+  it("exports the counts of erasure recovery without IDs", async () => {
+    const { telemetry, exported } = setup()
+    telemetry.logger.warn({ event: "contact.erase-requeued", requeued: 2 }, "requeued")
+    telemetry.logger.error({ event: "contact.erase-exhausted", exhausted: 1 }, "exhausted")
+    const records = (await exported()).map(({ eventName, attributes }) => ({
+      eventName,
+      attributes,
+    }))
+    expect(records).toEqual([
+      { eventName: "contact.erase-requeued", attributes: { requeued: 2 } },
+      { eventName: "contact.erase-exhausted", attributes: { exhausted: 1 } },
+    ])
+  })
+
   it("keeps the message in the local copy", () => {
     const { telemetry, lines } = setup()
     telemetry.logger.info({ event: "http.request" }, "request completed")

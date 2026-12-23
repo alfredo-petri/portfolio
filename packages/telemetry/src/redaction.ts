@@ -90,9 +90,13 @@ const EXPORTED = new Map<string, RegExp | "number" | "boolean">([
   ["definitive", "boolean"],
   ["dead_letter", "boolean"],
   ["auth_level", IDENTIFIER],
+  ["requeued", "number"],
+  ["exhausted", "number"],
   ["error_name", ERROR_NAME],
   ["error_code", ERROR_NAME],
 ])
+
+export const exportedAttributeKeys: ReadonlySet<string> = new Set(EXPORTED.keys())
 
 export const exportedAttributes = (attributes: Attributes): Attributes =>
   Object.fromEntries(
