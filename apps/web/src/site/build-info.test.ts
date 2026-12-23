@@ -22,4 +22,26 @@ describe("build info", () => {
     )
     expect(robotsTxt(SITE, false)).toBe("User-agent: *\nDisallow: /\n")
   })
+
+  it("keeps Node adapter builds indexable in HTML and uses explicit release metadata", () => {
+    expect(isIndexable({ WEB_ADAPTER: "node", VERCEL_ENV: "preview" })).toBe(true)
+    const sha = "a".repeat(40)
+    expect(
+      buildVersion({
+        WEB_ADAPTER: "node",
+        SERVICE_VERSION: "1.2.3",
+        SERVICE_COMMIT_SHA: sha,
+        VERCEL_GIT_COMMIT_SHA: "b".repeat(40),
+      })
+    ).toBe(`1.2.3+${sha}`)
+    expect(() =>
+      buildVersion({ WEB_ADAPTER: "node", SERVICE_VERSION: "1.2.3+local", SERVICE_COMMIT_SHA: sha })
+    ).toThrow(/SERVICE_VERSION/)
+    expect(() =>
+      buildVersion({ WEB_ADAPTER: "node", SERVICE_VERSION: "1.2.3", SERVICE_COMMIT_SHA: "abc" })
+    ).toThrow(/SERVICE_COMMIT_SHA/)
+    expect(() => buildVersion({ WEB_ADAPTER: "node", SERVICE_VERSION: "1.2.3" })).toThrow(
+      /SERVICE_COMMIT_SHA/
+    )
+  })
 })
