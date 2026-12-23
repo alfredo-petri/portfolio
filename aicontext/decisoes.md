@@ -41,6 +41,13 @@
 - **Resposta `503`:** é o código que o contrato do envio já prevê para indisponibilidade. Vale também para o envio sem endereço de cliente, que é falha do proxy, não do cliente.
 - **`preview` exige o segredo:** a D-032 permite memória só em `development` e `isolated`.
 
+## 2026-12-23 — Telemetria dos servidores (Spec 004, D-044, P3g)
+
+- **Lista do que sai, não do que é proibido:** bloquear chaves conhecidas deixaria passar qualquer campo novo. A lista única vale para spans, métricas e logs.
+- **Corpo do log exportado é o evento:** padrões reconhecem IP e e-mail, mas não um nome próprio. A mensagem, que é texto livre, fica só no stdout.
+- **Amostragem decidida pela API:** seguir a flag ou o trace ID do cliente deixaria um anônimo forçar ou impedir a exportação.
+- **Prazo próprio no envio final:** o exporter OTLP só interrompe conexão ociosa. Um coletor que responde aos poucos prendia o encerramento até o temporizador forçado.
+
 ## 2026-12-22 — D-040: biblioteca Morpheus
 
 O proprietário aprovou a decisão D-040: a biblioteca de aparência passou a se chamar Morpheus, sem aliases nem período de coexistência. O [repositório](https://github.com/alfredo-petri/morpheus) está em `alfredo-petri/morpheus` (o endereço anterior só redireciona), a tag anotada `v0.6.0` aponta para o commit `fa144648399f70d6c5de0fd4435c592c51547b8e`, o pacote é `@alfredo-petri/morpheus`, o servidor documental é `morpheus-docs` e as URIs usam `morpheus://`.
