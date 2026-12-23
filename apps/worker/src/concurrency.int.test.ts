@@ -148,6 +148,10 @@ describe("job that expires while it waits for a slot (T38)", () => {
     expect(erasures()).toEqual([])
     expect(await operationStatus(harness, operationId)).toBe("pending")
 
+    // The second attempt must not expire on a slow machine.
+    await harness.database.pool.query("update pgboss.job set expire_seconds = 60 where name = $1", [
+      QUEUES.contactErase,
+    ])
     gate.open()
     await waitFor(async () => (await jobStates(harness, QUEUES.contactErase))[0] === "completed")
     expect(await operationStatus(harness, operationId)).toBe("succeeded")

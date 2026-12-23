@@ -46,6 +46,7 @@ describe.skipIf(skipsBackupDrill(process.env))("CA22 backup and restore", () => 
       for (const count of [
         "app.organization=1",
         "app.contact_message=3",
+        "app.erasure_registry=1",
         "auth.user=1",
         "pgboss.job=1",
         "pgboss.queue=5",

@@ -172,6 +172,44 @@ describe("contact rate limit shared by two API instances (D-032, T15, T32)", () 
   })
 })
 
+describe("contact rate limit cleanup that fails (D-032)", () => {
+  const logs: string[] = []
+  const harness = setupTestApp(
+    { contactRateLimit: CONTACT_RATE_LIMIT, contactRateLimitSecret: SECRET },
+    { logLevel: "info", logDestination: { write: (line) => void logs.push(line) } }
+  )
+  const failures = () =>
+    logs
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === "contact.rate-limit-cleanup-failed")
+
+  it("reports the failure without data and deletes the counts on the next run", async () => {
+    const { pool } = harness.database
+    await addCounts(pool, "e", 1, "-1 second")
+    await pool.query("alter table app.contact_rate_limit rename to unavailable")
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    try {
+      await harness.app.ready()
+      await waitFor(async () => (failures().length > 0 ? true : undefined), 5_000)
+      await pool.query("alter table app.unavailable rename to contact_rate_limit")
+      expect(await remainingCounts(pool)).toEqual({ e: 1 })
+
+      vi.advanceTimersByTime(20_000)
+      await waitForCounts(pool, {})
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(failures()).toEqual([
+      expect.objectContaining({
+        error_code: "42P01",
+        trace_id: expect.stringMatching(/^[0-9a-f]{32}$/),
+        msg: "expired rate limit counts were not deleted",
+      }),
+    ])
+    expect(logs.join("")).not.toMatch(/delete from|e0{20}/)
+  })
+})
+
 describe("contact rate limit cleanup (D-032)", () => {
   const harness = setupTestApp({
     contactRateLimit: CONTACT_RATE_LIMIT,

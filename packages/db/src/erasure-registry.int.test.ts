@@ -93,6 +93,8 @@ describe("erasure registry (Spec 004, 8.1)", () => {
         await early.query("begin")
         const first = await insertOperation(early, organizationId)
         await late.query("begin")
+        // Fails instead of hanging if writing the operation already took the registry lock.
+        await late.query("set local lock_timeout = '5s'")
         const second = await insertOperation(late, organizationId)
         await late.query("commit")
         await early.query("commit")
@@ -102,8 +104,8 @@ describe("erasure registry (Spec 004, 8.1)", () => {
           first,
         ])
       } finally {
-        early.release()
-        late.release()
+        early.release(true)
+        late.release(true)
       }
     })
   })

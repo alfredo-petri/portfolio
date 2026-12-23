@@ -107,6 +107,32 @@ describe("contact rate limit store (D-032)", () => {
     }
   })
 
+  it("includes the wait for a connection in the 2 s deadline", async () => {
+    const pool = new pg.Pool({ connectionString: database.url, max: 1 })
+    const key = "f".repeat(64)
+    const holder = await database.pool.connect()
+    try {
+      await holder.query("begin")
+      await holder.query("lock table app.contact_rate_limit in access exclusive mode")
+      const busy = await pool.connect()
+      setTimeout(() => busy.release(), 1_500)
+      const started = performance.now()
+
+      await expect(createRateLimitStore(pool).hit(key, WINDOW_MS)).rejects.toMatchObject({
+        code: "57014",
+      })
+
+      // A deadline counted from the connection would end at about 3.5 s.
+      const elapsed = performance.now() - started
+      expect(elapsed).toBeGreaterThan(1_900)
+      expect(elapsed).toBeLessThan(2_900)
+    } finally {
+      await holder.query("rollback")
+      holder.release()
+      await closePool(pool)
+    }
+  })
+
   it("refuses to store anything that is not a derived key", async () => {
     const store = createRateLimitStore(database.pool)
     await expect(store.hit("192.0.2.10", WINDOW_MS)).rejects.toMatchObject({ code: "23514" })

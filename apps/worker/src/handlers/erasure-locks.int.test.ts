@@ -87,4 +87,30 @@ describe("lock order with the erasure registry (Spec 004, 8.1)", () => {
       ])
     )
   })
+
+  it("takes the registry lock only at the commit, after the job is completed", async () => {
+    const { context, database } = harness
+    const { operationId } = await harness.requestErasure(await harness.submitMessage())
+    const jobs = await context.boss.fetch<EraseJobData>(QUEUES.contactErase, { batchSize: 5 })
+    const job = jobs.find((candidate) => candidate.data.operationId === operationId)!
+    let erasing!: Promise<unknown>
+
+    const holder = await database.pool.connect()
+    try {
+      await holder.query("begin")
+      await holder.query("lock table pgboss.job in exclusive mode")
+      erasing = createEraseHandler(context)(job)
+      await database.waitForBlocked(1)
+      const free = await database.pool.query("select pg_try_advisory_xact_lock($1) as free", [
+        REGISTRY_LOCK,
+      ])
+      expect(free.rows).toEqual([{ free: true }])
+      await holder.query("commit")
+    } finally {
+      await holder.query("rollback")
+      holder.release()
+    }
+
+    expect(await erasing).toEqual({ outcome: "erased", operationId })
+  })
 })
