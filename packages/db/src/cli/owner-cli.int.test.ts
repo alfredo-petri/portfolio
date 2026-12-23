@@ -231,7 +231,7 @@ describe("owner CLIs against a server that accepts TCP and never answers (P2-OP-
       DATABASE_URL: `postgres://silent_user:silent-password@127.0.0.1:${port}/silent_database`,
       PORTFOLIO_ORGANIZATION_ID: uuidv7(),
     }
-    const stderr = `${name} failed: database operation failed\n`
+    const stderr = `${name} failed: could not connect to the database\n`
 
     const standard = await runCli(name, args, env)
     expect(standard).toMatchObject({ code: 1, stdout: "", stderr })

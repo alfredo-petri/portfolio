@@ -51,6 +51,22 @@ export const safeErrorCode = (error: unknown): string | undefined => {
   return undefined
 }
 
+// pg and pg-pool report their own connection timeouts with these fixed messages and no code.
+const CONNECTION_TIMEOUT_MESSAGES = new Set([
+  "timeout expired",
+  "timeout exceeded when trying to connect",
+  "Connection terminated due to connection timeout",
+])
+
+const isConnectionTimeout = (error: unknown): boolean => {
+  let current: unknown = error
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current instanceof Error; depth++) {
+    if (CONNECTION_TIMEOUT_MESSAGES.has(current.message)) return true
+    current = current.cause
+  }
+  return false
+}
+
 const isConnectionCode = (code: string): boolean =>
   NODE_ERROR_CODES.has(code) || code.startsWith("08")
 
@@ -60,7 +76,9 @@ export const describeCliError = (error: unknown): string => {
   const code = safeErrorCode(error)
   const message =
     code === undefined
-      ? "database operation failed"
+      ? isConnectionTimeout(error)
+        ? "could not connect to the database"
+        : "database operation failed"
       : code.startsWith("28")
         ? "database authentication failed"
         : isConnectionCode(code)
