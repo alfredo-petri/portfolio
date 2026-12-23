@@ -7,6 +7,7 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
+    "start": "node src/server/main.ts",
     "lint": "eslint",
     "type-check": "astro check",
     "test": "vitest run",
@@ -16,10 +17,13 @@
     "vercel:config": "node scripts/vercel-config.ts"
   },
   "dependencies": {
+    "@astrojs/node": "11.2.2",
     "@astrojs/react": "^7.1.10",
     "@astrojs/sitemap": "^3.7.8",
     "@fontsource-variable/geist": "^5.3.1",
     "@fontsource-variable/geist-mono": "^5.3.1",
+    "@portfolio/runtime-config": "workspace:*",
+    "@portfolio/unix-socket": "workspace:*",
     "@tailwindcss/typography": "^0.5.19",
     "@tailwindcss/vite": "^4.3.5",
     "astro": "^7.5.2",
@@ -32,7 +36,8 @@
     "shadcn": "^4.9.0",
     "tailwind-merge": "^3.6.0",
     "tailwindcss": "^4.3.0",
-    "tw-animate-css": "^1.5.0"
+    "tw-animate-css": "^1.5.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@astrojs/check": "^0.9.12",

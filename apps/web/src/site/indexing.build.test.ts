@@ -14,7 +14,7 @@ const OUT = mkdtempSync(join(CACHE, "web-indexing-"))
 const build = (name: string, env: Record<string, string>) => {
   const outDir = join(OUT, name)
   const base = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => key !== "VERCEL_ENV")
+    Object.entries(process.env).filter(([key]) => key !== "VERCEL_ENV" && key !== "NODE_ENV")
   )
   execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
     cwd: APP,

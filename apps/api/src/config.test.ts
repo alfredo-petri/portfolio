@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+
 import { describe, expect, it, vi } from "vitest"
 
 import { CONTACT_RATE_LIMIT, loadApiConfig } from "./config.ts"
@@ -341,6 +343,15 @@ describe("loadApiConfig service version", () => {
     expect(loadApiConfig(valid, { readManifestVersion: () => "9.9.9" }).serviceVersion).toBe(
       "9.9.9"
     )
+  })
+
+  it("reads the real product manifest when SERVICE_VERSION is absent", () => {
+    const expected = (
+      JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as {
+        version: string
+      }
+    ).version
+    expect(loadApiConfig(valid).serviceVersion).toBe(expected)
   })
 
   it("asks for SERVICE_VERSION when the manifest cannot be read", () => {

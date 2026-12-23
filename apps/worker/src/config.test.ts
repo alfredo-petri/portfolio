@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+
 import { describe, expect, it, vi } from "vitest"
 
 import { loadWorkerConfig } from "./config.ts"
@@ -99,6 +101,15 @@ describe("loadWorkerConfig environment", () => {
         HOST: "read-by-the-api-only",
       })
     ).toEqual(loadWorkerConfig(valid))
+  })
+
+  it("reads the real product manifest when SERVICE_VERSION is absent", () => {
+    const expected = (
+      JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")) as {
+        version: string
+      }
+    ).version
+    expect(loadWorkerConfig(valid).serviceVersion).toBe(expected)
   })
 
   it("does not read package.json when SERVICE_VERSION is set", () => {

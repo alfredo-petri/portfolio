@@ -74,6 +74,14 @@ describe("ESLint AST boundaries (CA23)", () => {
       'import "pg"'
     )
   })
+
+  it("fails the real unix-socket lint command for a forbidden fixture", () => {
+    cliFails(
+      "packages/unix-socket",
+      "packages/unix-socket/src/__eslint_fixture__.ts",
+      'import "fastify"'
+    )
+  })
 })
 
 describe("ESLint AST usage boundaries (CA24)", () => {
