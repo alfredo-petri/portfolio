@@ -22,6 +22,14 @@ O proprietário aprovou a decisão D-040: a biblioteca de aparência passou a se
 | --- | --- | --- |
 | Adotar Morpheus sem aliases e fixar o leitor documental do Portfolio na v0.6.0 pelo SHA do commit | Manter o nome anterior ou aceitar aliases | Renomear `morpheusReader`, `MORPHEUS_DIR`, `.cache/morpheus`, mensagens e referências vigentes. O Portfolio consome apenas o leitor documental e a skill; `docs:check` passa a executar a suíte completa da v0.6.0. Registros históricos preservam os nomes e SHAs da época. |
 
+## 2026-12-22 — Travas do owner único (Spec 004, P2-OP-02)
+
+A spec exige `FOR UPDATE` na organização para bootstrap e revogação. Esse modo conflita com o `FOR KEY SHARE` das chaves estrangeiras: uma autorização que já travou a concessão e ainda grava auditoria entrava em deadlock com a revogação, reproduzido em teste.
+
+| Decisão | Alternativa avaliada | Impacto |
+| --- | --- | --- |
+| Autorizações travam a organização com `FOR KEY SHARE` antes da concessão | `FOR NO KEY UPDATE` no bootstrap e na revogação, sem mudar as autorizações | Cumpre o texto da spec ao custo de uma consulta por autorização. O papel PostgreSQL que autoriza precisa de `UPDATE` em alguma coluna de `app.organization`, além de `app.access_grant`. |
+
 ## 2026-12-22 — Fechamento da P2 (Spec 003)
 
 - Eliminação administrativa: falha inesperada na transação responde `500 internal_error` (não `503`), com `Cache-Control: no-store` e sem efeito.
