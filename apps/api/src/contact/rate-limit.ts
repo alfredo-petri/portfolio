@@ -19,9 +19,13 @@ const CLEANUP_INTERVAL_MS = 20_000
 const scheduleCleanup = (app: FastifyInstance, store: RateLimitStore, telemetry: Telemetry) => {
   let timer: NodeJS.Timeout | undefined
   let running: Promise<void> | undefined
+  let closing = false
+  const deleteAll = async () => {
+    let more = true
+    while (more && !closing) ({ more } = await store.deleteExpired())
+  }
   const run = () => {
-    running ??= store
-      .deleteExpired()
+    running ??= deleteAll()
       .catch((error: unknown) => {
         logBackgroundError(
           telemetry,
@@ -40,6 +44,7 @@ const scheduleCleanup = (app: FastifyInstance, store: RateLimitStore, telemetry:
     timer = setInterval(run, CLEANUP_INTERVAL_MS)
   })
   app.addHook("onClose", async () => {
+    closing = true
     clearInterval(timer)
     await running
   })

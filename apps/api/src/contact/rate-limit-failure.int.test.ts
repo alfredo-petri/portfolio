@@ -62,22 +62,38 @@ describe("contact submission while the shared rate limit is unavailable (D-032)"
     expect(logs.join("")).not.toMatch(/insert into|unavailable rename/)
   })
 
-  it("answers 503 within the time limit when the store does not respond", async () => {
-    const holder = await harness.database.pool.connect()
+  it("refuses in about 2 s while the table is locked and leaves nothing waiting or counted", async () => {
+    const { pool } = harness.database
+    const waiting = async () => {
+      const { rows } = await pool.query<{ total: number }>(
+        `select count(*)::int as total from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'`
+      )
+      return rows[0]?.total
+    }
+    expect((await submit()).statusCode).toBe(202)
+    const accepted = await effects()
+
+    const holder = await pool.connect()
     try {
       await holder.query("begin")
       await holder.query("lock table app.contact_rate_limit in access exclusive mode")
       const started = performance.now()
 
-      const response = await submit()
+      // More submissions than connections in the pool: the last ones also wait for a connection.
+      const responses = await Promise.all(Array.from({ length: 15 }, submit))
 
-      expect(response.statusCode).toBe(503)
-      expect(performance.now() - started).toBeLessThan(4_000)
-      expect(await effects()).toEqual(NOTHING)
+      expect(responses.map((response) => response.statusCode)).toEqual(Array(15).fill(503))
+      expect(performance.now() - started).toBeLessThan(3_500)
+      expect(await waiting()).toBe(0)
+      expect(await effects()).toEqual(accepted)
     } finally {
       await holder.query("rollback")
       holder.release()
     }
+
     expect((await submit()).statusCode).toBe(202)
+    const counted = await pool.query("select hits from app.contact_rate_limit")
+    expect(counted.rows).toEqual([{ hits: 2 }])
   })
 })

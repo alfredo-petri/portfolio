@@ -1,5 +1,7 @@
+import pg from "pg"
 import { describe, expect, it } from "vitest"
 
+import { closePool } from "../pool.ts"
 import { setupTestDatabase } from "../testing/test-database.ts"
 import { createRateLimitStore } from "./rate-limit.ts"
 
@@ -73,6 +75,36 @@ describe("contact rate limit store (D-032)", () => {
 
     await store.deleteExpired()
     expect(await keys()).toEqual([live])
+  })
+
+  it("deletes in batches, each one kept, and tells when there may be more", async () => {
+    const store = createRateLimitStore(database.pool)
+    await database.pool.query("delete from app.contact_rate_limit")
+    await database.pool.query(
+      `insert into app.contact_rate_limit
+        select encode(sha256(n::text::bytea), 'hex'), 1, now() - interval '1 second'
+          from generate_series(1, 1500) n`
+    )
+
+    expect(await store.deleteExpired()).toEqual({ more: true })
+    const left = await database.pool.query(
+      "select count(*)::int as total from app.contact_rate_limit"
+    )
+    expect(left.rows).toEqual([{ total: 500 }])
+    expect(await store.deleteExpired()).toEqual({ more: false })
+  })
+
+  it("limits only its own statements, not the connection it returns to the pool", async () => {
+    const pool = new pg.Pool({ connectionString: database.url, max: 1 })
+    try {
+      await createRateLimitStore(pool).hit("e".repeat(64), WINDOW_MS)
+      expect(pool.totalCount).toBe(1)
+      expect((await pool.query("show statement_timeout")).rows).toEqual([
+        { statement_timeout: "0" },
+      ])
+    } finally {
+      await closePool(pool)
+    }
   })
 
   it("refuses to store anything that is not a derived key", async () => {

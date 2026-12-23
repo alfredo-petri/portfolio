@@ -1,6 +1,8 @@
 import { createHmac, randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 
 import type { FastifyInstance } from "fastify"
+import type pg from "pg"
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
 import { buildApp } from "../app.ts"
@@ -27,6 +29,29 @@ const submitTo = (app: FastifyInstance, remoteAddress: string) =>
     payload: valid,
   })
 
+const addCounts = (pool: pg.Pool, prefix: string, total: number, expiresIn: string) =>
+  pool.query(
+    `insert into app.contact_rate_limit (client_key, hits, expires_at)
+      select $1 || lpad(n::text, 63, '0'), 5, now() + $3::interval from generate_series(1, $2) n`,
+    [prefix, total, expiresIn]
+  )
+
+// How many of the counts added with each prefix are still there, such as { a: 1 }.
+const remainingCounts = async (pool: pg.Pool): Promise<Record<string, number>> => {
+  const { rows } = await pool.query<{ prefix: string; total: number }>(
+    `select left(client_key, 1) as prefix, count(*)::int as total from app.contact_rate_limit
+      where client_key ~ '^[a-f]0{50}' group by 1`
+  )
+  return Object.fromEntries(rows.map(({ prefix, total }) => [prefix, total]))
+}
+
+// vi.waitFor would advance the fake interval on every attempt.
+const waitForCounts = (pool: pg.Pool, expected: Record<string, number>) =>
+  waitFor(
+    async () => (isDeepStrictEqual(await remainingCounts(pool), expected) ? true : undefined),
+    5_000
+  )
+
 describe("contact rate limit shared by two API instances (D-032, T15, T32)", () => {
   const harness = setupTestApp({
     contactRateLimit: CONTACT_RATE_LIMIT,
@@ -40,6 +65,19 @@ describe("contact rate limit shared by two API instances (D-032, T15, T32)", () 
       telemetry: { logLevel: "silent" },
     })
     other = await buildApp(otherContext)
+
+    // The barrier below counts blocked sessions, so no cleanup may run during the tests: the first
+    // one of each instance ends here, and its interval belongs to fake timers that never advance.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
+    try {
+      for (const app of [harness.app, other]) {
+        await addCounts(harness.database.pool, "a", 1, "-1 second")
+        await app.ready()
+        await waitForCounts(harness.database.pool, {})
+      }
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   afterAll(async () => {
@@ -48,6 +86,7 @@ describe("contact rate limit shared by two API instances (D-032, T15, T32)", () 
   })
 
   it("refuses the 6th submission of a client whichever instance receives it", async () => {
+    const before = await harness.countRows("app.contact_message")
     const statuses: number[] = []
     for (let index = 0; index < 6; index++) {
       const app = index % 2 === 0 ? harness.app : other
@@ -55,7 +94,7 @@ describe("contact rate limit shared by two API instances (D-032, T15, T32)", () 
     }
 
     expect(statuses).toEqual([202, 202, 202, 202, 202, 429])
-    expect(await harness.countRows("app.contact_message")).toBe(5)
+    expect(await harness.countRows("app.contact_message")).toBe(before + 5)
   })
 
   // The lock lets reads through and stops every write, so all submissions reach the count together.
@@ -131,52 +170,38 @@ describe("contact rate limit shared by two API instances (D-032, T15, T32)", () 
       await context.close()
     }
   })
+})
 
-  it("deletes expired counts at startup and every 20 seconds without traffic", async () => {
-    const { pool } = harness.database
-    const addCount = (digit: string, expiresIn: string) =>
-      pool.query(
-        `insert into app.contact_rate_limit (client_key, hits, expires_at)
-          values ($1, 5, now() + $2::interval)`,
-        [digit.repeat(64), expiresIn]
-      )
-    const remaining = async () => {
-      const { rows } = await pool.query<{ digit: string }>(
-        `select left(client_key, 1) as digit from app.contact_rate_limit
-          where client_key ~ '^(.)\\1{63}$' order by 1`
-      )
-      return rows.map((row) => row.digit).join("")
-    }
-    // vi.waitFor would advance the fake interval on every attempt.
-    const waitForRemaining = (digits: string) =>
-      waitFor(async () => ((await remaining()) === digits ? true : undefined), 5_000)
+describe("contact rate limit cleanup (D-032)", () => {
+  const harness = setupTestApp({
+    contactRateLimit: CONTACT_RATE_LIMIT,
+    contactRateLimitSecret: SECRET,
+  })
 
+  it("deletes every expired count at startup and every 20 seconds without traffic", async () => {
+    const { app, context, database } = harness
+    const { pool } = database
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
-    const context = await createApiContext(harness.context.config, {
-      telemetry: { logLevel: "silent" },
-    })
-    const app = await buildApp(context)
     try {
-      await addCount("a", "-1 second")
-      await addCount("b", "10 minutes")
+      // More than one batch.
+      await addCounts(pool, "a", 2_500, "-1 second")
+      await addCounts(pool, "b", 1, "10 minutes")
       await app.ready()
-      await waitForRemaining("b")
+      await waitForCounts(pool, { b: 1 })
 
-      await addCount("c", "-1 second")
+      await addCounts(pool, "c", 1, "-1 second")
       vi.advanceTimersByTime(19_999)
-      expect(await remaining()).toBe("bc")
+      expect(await remainingCounts(pool)).toEqual({ b: 1, c: 1 })
       vi.advanceTimersByTime(1)
-      await waitForRemaining("b")
+      await waitForCounts(pool, { b: 1 })
 
       await app.close()
-      await addCount("d", "-1 second")
+      await addCounts(pool, "d", 1, "-1 second")
       vi.advanceTimersByTime(60_000)
       expect(await context.close()).toBe(true)
-      expect(await remaining()).toBe("bd")
+      expect(await remainingCounts(pool)).toEqual({ b: 1, d: 1 })
     } finally {
-      await app.close()
       vi.useRealTimers()
-      await context.close()
     }
   })
 })
