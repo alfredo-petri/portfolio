@@ -5,6 +5,8 @@ import { QUEUES, type QueueName } from "@portfolio/shared-kernel"
 export { QUEUES, type QueueName }
 
 export const PGBOSS_SCHEMA = "pgboss"
+// Internal pg-boss scheduling queue. The migration installs it; workers may only reuse it.
+export const PGBOSS_SEND_IT_QUEUE = "__pgboss__send-it"
 
 type QueueDefinition = Omit<Queue, "name"> & { name: QueueName }
 

@@ -98,7 +98,7 @@ describe("missingErasureObjects", () => {
   })
 
   it.each<[string, (sql: string) => string, string[]]>([
-    ["is commented out", (sql) => sql.replace(/^/gm, "-- "), [FUNCTION, TRIGGER, BACKFILL]],
+    ["is commented out", (sql) => sql.replace(/^/gm, "-- "), [TRIGGER, BACKFILL]],
     [
       "is no longer deferred",
       (sql) => sql.replace("DEFERRABLE INITIALLY DEFERRED", "NOT DEFERRABLE"),
@@ -109,11 +109,7 @@ describe("missingErasureObjects", () => {
       append('select 1;\nDROP TRIGGER IF EXISTS "register_erasure" ON "app"."operation";'),
       [TRIGGER],
     ],
-    [
-      "goes with its function",
-      append("drop function app.register_erasure() cascade;"),
-      [FUNCTION, TRIGGER],
-    ],
+    ["goes with its function", append("drop function app.register_erasure() cascade;"), [TRIGGER]],
     ["goes with its table", append('DROP TABLE "app"."operation" CASCADE;'), [TRIGGER]],
     [
       "is disabled",
@@ -148,10 +144,22 @@ describe("missingErasureObjects", () => {
       "loses the failed reason",
       replace("CASE WHEN o.status IN ('denied', 'failed') THEN o.status END", "NULL"),
     ],
+    ["runs as whoever fires the trigger", replace(" SECURITY DEFINER", "")],
+    [
+      "becomes SECURITY INVOKER later",
+      append('ALTER FUNCTION "app"."register_erasure"() SECURITY INVOKER;'),
+    ],
   ])("reports the function body when it %s", (_case, edit) => {
-    expect(withMigration("0002_erasure_registry.sql", edit, missingErasureObjects)).toEqual([
+    expect(withMigration("0003_erasure_trigger_owner.sql", edit, missingErasureObjects)).toEqual([
       FUNCTION_BODY,
     ])
+  })
+
+  it("judges the function by its last definition", () => {
+    const withoutLock = replace("PERFORM pg_advisory_xact_lock(7303004);", "")
+    expect(withMigration("0002_erasure_registry.sql", withoutLock, missingErasureObjects)).toEqual(
+      []
+    )
   })
 
   it.each<[string, (sql: string) => string]>([

@@ -1,6 +1,7 @@
 import type {} from "vitest"
 import type { TestProject } from "vitest/node"
 
+import { provisionDatabaseRoles, testRolePasswords } from "../roles.ts"
 import { createTemplateDatabase, dropDatabase, uniqueTestDatabaseName } from "./index.ts"
 
 declare module "vitest" {
@@ -19,6 +20,7 @@ export default async function setup(project: TestProject): Promise<() => Promise
   }
   const template = `${uniqueTestDatabaseName()}_template`
   try {
+    await provisionDatabaseRoles(adminUrl, testRolePasswords(adminUrl))
     await createTemplateDatabase(adminUrl, template)
   } catch (error) {
     await dropDatabase(adminUrl, template)

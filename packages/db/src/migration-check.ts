@@ -61,7 +61,10 @@ const ERASURE_BACKFILL = "erasure registry backfill"
 const FUNCTION_CREATE = /(^|; )create (or replace )?function app\.register_erasure\b/
 const TRIGGER_CREATE =
   /(^|; )create constraint trigger register_erasure after insert or update of status on app\.operation deferrable initially deferred /
+// The last definition is the one that runs. Without SECURITY DEFINER, the API and the worker could not
+// register erasures, because neither has access to the registry (Spec 004, 6.4).
 const FUNCTION_BODY = [
+  "security definer",
   "set search_path = ''",
   "perform pg_advisory_xact_lock(7303004);",
   "insert into app.erasure_registry as registered (organization_id, operation_id, message_id, state, state_version, reason, occurred_at, sequence)",
@@ -121,6 +124,10 @@ export const missingErasureObjects = (migrationsFolder: string): string[] => {
         triggerCallsValid = statement.includes(TRIGGER_CALLS)
       } else if (BACKFILL_INSERT.test(statement)) {
         backfillValid = includesAll(statement, BACKFILL)
+      }
+
+      if (/(^|; )alter function app\.register_erasure\b[^;]*\bsecurity invoker\b/.test(statement)) {
+        functionBodyValid = false
       }
 
       const removed: string[] = []

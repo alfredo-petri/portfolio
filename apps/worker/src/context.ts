@@ -63,6 +63,8 @@ export const createWorkerContext = async (
     supervise: config.background,
     schedule: config.background,
     registerInstance: config.background,
+    // Only the owner of an index can rebuild it, and the worker owns nothing (aicontext/infraestrutura.md).
+    reindex: false,
     max: 6,
   })
   const telemetry = createTelemetry({

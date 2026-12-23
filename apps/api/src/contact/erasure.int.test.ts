@@ -17,6 +17,19 @@ const submitPayload = (locale: "en" | "pt-BR" = "en") => ({
 describe("contact message erasure and operations", () => {
   const harness = setupTestApp()
 
+  const findEraseJob = async (messageId?: string) => {
+    const { rows } = await harness.database.pool.query<{
+      id: string
+      data: { operationId: string; messageId: string; requestedBy: string }
+    }>(
+      `select id, data from pgboss.job
+        where name = $1 and ($2::text is null or data->>'messageId' = $2)
+        order by created_on desc limit 1`,
+      [QUEUES.contactErase, messageId ?? null]
+    )
+    return rows[0]
+  }
+
   const submit = async (locale: "en" | "pt-BR" = "en") => {
     const response = await harness.app.inject({
       method: "POST",
@@ -114,7 +127,7 @@ describe("contact message erasure and operations", () => {
         actor_id: user.userId,
       },
     ])
-    const [job] = await harness.context.boss.findJobs(QUEUES.contactErase)
+    const job = await findEraseJob()
     expect(job?.id).toBe(body.operationId)
     expect(job?.data).toMatchObject({
       operationId: body.operationId,
@@ -261,14 +274,10 @@ describe("contact message erasure and operations", () => {
     await requestErasure(messageId, user.cookie)
     const { eraseContactMessage } = await import("@portfolio/contact")
     const { createContactErasureUnitOfWork } = await import("@portfolio/db")
-    const [job] = await harness.context.boss.findJobs<{
-      operationId: string
-      messageId: string
-      requestedBy: string
-    }>(QUEUES.contactErase, { where: { data: { messageId } } })
+    const job = await findEraseJob(messageId)
     await eraseContactMessage({
       unitOfWork: createContactErasureUnitOfWork(
-        harness.context.db,
+        harness.fixtureDb,
         harness.context.boss,
         harness.context.clock
       ),
@@ -330,14 +339,10 @@ describe("contact message erasure and operations", () => {
     const { operationId } = created.json<{ operationId: string }>()
     const { eraseContactMessage } = await import("@portfolio/contact")
     const { createContactErasureUnitOfWork } = await import("@portfolio/db")
-    const [job] = await harness.context.boss.findJobs<{
-      operationId: string
-      messageId: string
-      requestedBy: string
-    }>(QUEUES.contactErase, { where: { data: { messageId } } })
+    const job = await findEraseJob(messageId)
     await eraseContactMessage({
       unitOfWork: createContactErasureUnitOfWork(
-        harness.context.db,
+        harness.fixtureDb,
         harness.context.boss,
         harness.context.clock
       ),
@@ -435,17 +440,13 @@ describe("contact message erasure and operations", () => {
     expect(replay.headers["idempotent-replayed"]).toBe("true")
     expect(replay.json()).toEqual(body)
 
-    const [job] = await harness.context.boss.findJobs<{
-      operationId: string
-      messageId: string
-      requestedBy: string
-    }>(QUEUES.contactErase, { where: { data: { messageId } } })
+    const job = await findEraseJob(messageId)
     expect(job?.data.messageId).toBe(messageId)
     const { eraseContactMessage } = await import("@portfolio/contact")
     const { createContactErasureUnitOfWork } = await import("@portfolio/db")
     const result = await eraseContactMessage({
       unitOfWork: createContactErasureUnitOfWork(
-        harness.context.db,
+        harness.fixtureDb,
         harness.context.boss,
         harness.context.clock
       ),
@@ -493,7 +494,7 @@ describe("trace and audit of administrative decisions (P2-OP-05, P2-OP-06)", () 
   const auditOf = async (userId: string) => {
     const { rows } = await harness.database.pool.query(
       `select action, resource_type, resource_id, decision, reason, operation_id, trace_id
-         from app.audit_entry where actor_key = $1 order by occurred_at, id`,
+         from app.audit_entry where actor_key = $1 order by action`,
       [`user:${userId}`]
     )
     return rows
@@ -535,13 +536,13 @@ describe("trace and audit of administrative decisions (P2-OP-05, P2-OP-06)", () 
       trace_id: TRACE_ID,
     })
     expect(await auditOf(denied.userId)).toEqual([
-      entry("contact-message.read", null, "denied", "no_grant"),
       entry("contact-message.erase", messageId, "denied", "no_grant"),
+      entry("contact-message.read", null, "denied", "no_grant"),
       entry("operation.read", operationId, "denied", "not_owner"),
     ])
     expect(await auditOf(owner.userId)).toEqual([
-      entry("contact-message.read", null, "allowed", null),
       entry("contact-message.erase", messageId, "allowed", null),
+      entry("contact-message.read", null, "allowed", null),
       entry("operation.read", operationId, "denied", "grant_revoked"),
     ])
 

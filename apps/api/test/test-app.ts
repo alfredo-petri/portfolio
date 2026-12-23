@@ -4,7 +4,7 @@ import type { FastifyInstance, InjectOptions } from "fastify"
 import { afterAll, beforeAll } from "vitest"
 
 import type { Role } from "@portfolio/access"
-import { createDatabase, insertGrant, revokeGrant } from "@portfolio/db"
+import { createDatabase, insertGrant, revokeGrant, type Database } from "@portfolio/db"
 import type { TelemetryConfig } from "@portfolio/telemetry"
 import { setupTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
 import type { Locale } from "@portfolio/shared-kernel"
@@ -30,6 +30,7 @@ export type TestApp = {
   database: TestDatabase
   context: ApiContext
   app: FastifyInstance
+  fixtureDb: Database
   countRows: (table: string) => Promise<number>
   signIn: () => Promise<SignedInUser>
   grant: (
@@ -76,7 +77,7 @@ export const setupTestApp = (
     const organizationId = await database.createOrganization()
     state.context = await createApiContext(
       {
-        databaseUrl: database.url,
+        databaseUrl: database.apiUrl,
         organizationId,
         operationHashSecret: "test-operation-hash-secret",
         serviceVersion: "0.0.0-test",
@@ -108,6 +109,7 @@ export const setupTestApp = (
         headers: { ...SYNTHETIC_CLIENT.headers, ...options.headers },
       })) as typeof state.app.inject
     const db = createDatabase({ client: database.pool })
+    state.fixtureDb = db
 
     state.countRows = async (table) => {
       if (!COUNTABLE.has(table)) throw new Error(`Unexpected table ${table}`)

@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest"
 
-import { QUEUES, bootstrapOwner, createRateLimitStore, revokeAccessGrant } from "@portfolio/db"
+import {
+  QUEUES,
+  bootstrapOwner,
+  createDatabase,
+  createRateLimitStore,
+  revokeAccessGrant,
+} from "@portfolio/db"
 
 import { setupTestWorker } from "../../test/test-worker.ts"
 import { createEraseHandler, type EraseJobData } from "./erase-contact-message.ts"
@@ -20,7 +26,7 @@ describe("lock order with the erasure registry (Spec 004, 8.1)", () => {
       email: "owner@example.com",
       name: "Example Owner",
     }
-    const { userId } = await bootstrapOwner(context.db, ownerInput)
+    const { userId } = await bootstrapOwner(createDatabase({ client: database.pool }), ownerInput)
     const [erasedMessage, deniedMessage, requestedMessage] = [
       await harness.submitMessage(),
       await harness.submitMessage(),
@@ -49,14 +55,21 @@ describe("lock order with the erasure registry (Spec 004, 8.1)", () => {
 
       // The registry does not stop anyone else.
       await harness.submitMessage()
-      expect(await bootstrapOwner(context.db, ownerInput)).toMatchObject({ created: false })
-      await createRateLimitStore(context.pool).deleteExpired()
+      expect(
+        await bootstrapOwner(createDatabase({ client: database.pool }), ownerInput)
+      ).toMatchObject({ created: false })
+      await createRateLimitStore(database.pool).deleteExpired()
 
       // These wait for rows that the transactions above hold, and the revocation also holds the
       // organization, which the registry entries reference.
       waiting.push(createPurgeOperationsHandler(context)())
       await database.waitForBlocked(4)
-      waiting.push(revokeAccessGrant(context.db, { organizationId, grantId: erased.grantId }))
+      waiting.push(
+        revokeAccessGrant(createDatabase({ client: database.pool }), {
+          organizationId,
+          grantId: erased.grantId,
+        })
+      )
       await database.waitForBlocked(5)
       await holder.query("commit")
     } finally {

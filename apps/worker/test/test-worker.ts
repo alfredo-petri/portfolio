@@ -8,6 +8,8 @@ import {
   type ContactNotifier,
 } from "@portfolio/contact"
 import {
+  createDatabase,
+  type Database,
   createContactErasureUnitOfWork,
   createContactUnitOfWork,
   insertGrant,
@@ -24,6 +26,7 @@ export type NotifierCall = Parameters<ContactNotifier["notify"]>[0]
 
 export type TestWorker = {
   database: TestDatabase
+  fixtureDb: Database
   context: WorkerContext
   organizationId: string
   notifierCalls: NotifierCall[]
@@ -63,7 +66,7 @@ export const setupTestWorker = (
     state.organizationId = await database.createOrganization()
     state.context = await createWorkerContext(
       {
-        databaseUrl: database.url,
+        databaseUrl: database.workerUrl,
         serviceVersion: "0.0.0-test",
         runtimeEnv: "development",
         deploymentEnvironment: "test",
@@ -93,8 +96,10 @@ export const setupTestWorker = (
       flags.failNext = true
     }
 
+    const fixtureDb = createDatabase({ client: database.pool })
+    state.fixtureDb = fixtureDb
     const submit = submitContactMessage({
-      unitOfWork: createContactUnitOfWork(state.context.db, state.context.boss),
+      unitOfWork: createContactUnitOfWork(fixtureDb, state.context.boss),
       clock: state.context.clock,
       hasher: createRequestHasher("test-operation-hash-secret"),
     })
@@ -121,7 +126,7 @@ export const setupTestWorker = (
 
     const hashSecret = "test-operation-hash-secret"
     state.grantOwner = async (userId = "example-owner") => {
-      const grantId = await insertGrant(state.context.db, {
+      const grantId = await insertGrant(fixtureDb, {
         organizationId: state.organizationId,
         userId,
         role: "owner",
@@ -131,7 +136,7 @@ export const setupTestWorker = (
       return { userId, grantId }
     }
     state.revoke = (grantId) =>
-      revokeGrant(state.context.db, state.organizationId, grantId, state.context.clock.now())
+      revokeGrant(fixtureDb, state.organizationId, grantId, state.context.clock.now())
     state.requestErasure = async (messageId, userId, idempotencyKey = uuidv7()) => {
       const actorUserId = userId ?? "example-owner"
       if (!grantIds.has(actorUserId)) {
@@ -141,7 +146,7 @@ export const setupTestWorker = (
       const grantId = grantIds.get(actorUserId)!
       const request = requestContactMessageErasure({
         unitOfWork: createContactErasureUnitOfWork(
-          state.context.db,
+          fixtureDb,
           state.context.boss,
           state.context.clock
         ),

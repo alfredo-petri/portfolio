@@ -31,7 +31,7 @@
 - **Recuperar em vez de impedir:** o pg-boss conclui o job quando a devolução falha no fim da drenagem, e isso não é configurável. O worker recupera os pedidos `pending` sem job. `contact.notify` ficou para a P3g, que resolveu o caso com `perJobResults` (D-044).
 - **Esgotamento marcado em `app.operation.exhausted_at`:** a alternativa era guardar a dead-letter por 10 anos, mas a regra dependeria da retenção de uma fila, e concluir ou apagar a cópia faria o pedido voltar sozinho. A coluna não é um estado novo: 8.1 mantém `pending`, que a restauração aplica. Quem marca é a reconciliação, porque a expiração e a queda do processo também esgotam o job, sem passar pelo handler.
 - **Migration com `lock_timeout` de 3 s:** a 0002 altera `app.operation`, e os envios entram na fila atrás dela. Falhar e repetir custa menos que parar os envios por uma transação presa.
-- **Pendências para a P3f e a P3r:** em 6.4 da [spec 004](../specs/004-infraestrutura.md) (a da P3g está concluída).
+- **Pendência para a P3r:** em 6.4 da [spec 004](../specs/004-infraestrutura.md) (as da P3f e da P3g estão concluídas).
 
 ## 2026-12-23 — Limite de envios compartilhado (Spec 004, D-032, P3d)
 

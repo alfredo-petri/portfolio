@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest"
 
-import { QUEUES } from "@portfolio/db"
+import { DATABASE_ROLE_NAMES, QUEUES } from "@portfolio/db"
 
 import { setupTestWorker, type TestWorker } from "../test/test-worker.ts"
 import { createWorkerContext } from "./context.ts"
@@ -50,9 +50,15 @@ const withNextWorker = async (harness: TestWorker, work: () => Promise<void>) =>
   }
 }
 
-// Only the first attempt to give the job back fails: a sequence is not rolled back.
-const failFirstReturn = (harness: TestWorker, queue: string) =>
-  harness.database.pool.query(`
+// Only the first attempt to give the job back fails: a sequence is not rolled back. The function runs
+// as the worker, which has no access to public: without these grants every attempt would fail, and for
+// lack of permission. The result tells what pg-boss reported and how many attempts there were.
+const failFirstReturn = async (harness: TestWorker, queue: string) => {
+  const errors: { message: string; code: unknown }[] = []
+  harness.context.boss.on("error", (error) => {
+    errors.push({ message: error.message, code: "code" in error ? error.code : undefined })
+  })
+  await harness.database.pool.query(`
     create sequence public.returned_jobs;
     create function public.fail_first_return() returns trigger language plpgsql as $$
     begin
@@ -62,7 +68,21 @@ const failFirstReturn = (harness: TestWorker, queue: string) =>
     create trigger fail_first_return before insert on pgboss.job
       for each row when (new.name = '${queue}' and new.state = 'retry')
       execute function public.fail_first_return();
+    grant usage on sequence public.returned_jobs to ${DATABASE_ROLE_NAMES.worker};
   `)
+  // The migration role cannot pass on its own access to public: PostgreSQL would only warn.
+  await harness.database.adminPool.query(
+    `grant usage on schema public to ${DATABASE_ROLE_NAMES.worker}`
+  )
+  return async () => {
+    const { rows } = await harness.database.pool.query<{ attempts: number }>(
+      "select last_value::int as attempts from public.returned_jobs"
+    )
+    return { errors, attempts: rows[0]?.attempts }
+  }
+}
+
+const failedOnce = { errors: [{ message: "transient failure", code: "P0001" }], attempts: 2 }
 
 describe("drain that ends with an erasure waiting for a slot (T27, T38)", () => {
   let finishNotification = () => {}
@@ -114,9 +134,10 @@ describe("drain that ends with an erasure waiting for a slot (T27, T38)", () => 
       { timeout: TIMEOUT_MS },
       async () => {
         const operationId = await leaveErasureWaiting(harness)
-        await failFirstReturn(harness, QUEUES.contactErase)
+        const returns = await failFirstReturn(harness, QUEUES.contactErase)
 
         expect(await harness.context.close()).toBe(true)
+        expect(await returns()).toEqual(failedOnce)
         expect(await erasureState(harness, operationId)).toEqual({
           ...untouched,
           jobs: ["retry"],
@@ -166,9 +187,10 @@ describe("drain that ends with a notification running (Spec 004, 6.4)", () => {
       const messageId = await harness.submitMessage()
       await startWorkers(harness.context)
       await waitFor(async () => notifying)
-      await failFirstReturn(harness, QUEUES.contactNotify)
+      const returns = await failFirstReturn(harness, QUEUES.contactNotify)
 
       expect(await harness.context.close()).toBe(true)
+      expect(await returns()).toEqual(failedOnce)
       expect(await notificationState(messageId)).toEqual({ recorded: 0, jobs: ["retry"] })
 
       await withNextWorker(harness, () =>

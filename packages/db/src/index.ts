@@ -6,8 +6,26 @@ export * as authSchema from "./schema/auth.ts"
 export { runMigrations, MIGRATIONS_FOLDER } from "./migrate.ts"
 export { closePool, listenPoolErrors } from "./pool.ts"
 export { describeCliError, safeErrorCode } from "./safe-error.ts"
+export {
+  DATABASE_ROLE_NAMES,
+  LOGIN_ROLES,
+  ROLE_PASSWORD_ENV,
+  configureDatabaseAccess,
+  provisionDatabaseRoles,
+  readRolePasswords,
+  type DatabaseRole,
+  type LoginRole,
+  type RolePasswords,
+} from "./roles.ts"
 export { isDatabaseReady } from "./readiness.ts"
-export { PGBOSS_SCHEMA, QUEUES, QUEUE_DEFINITIONS, SCHEDULES, type QueueName } from "./queues.ts"
+export {
+  PGBOSS_SCHEMA,
+  PGBOSS_SEND_IT_QUEUE,
+  QUEUES,
+  QUEUE_DEFINITIONS,
+  SCHEDULES,
+  type QueueName,
+} from "./queues.ts"
 export {
   createContactMessageRepository,
   createContactErasurePorts,

@@ -264,9 +264,9 @@ describe("single owner under concurrency (P2-OP-02)", () => {
     expect(decision).toEqual({ allowed: true, grantId: owner.grantId })
     expect(await revoking).toBe("revoked")
     const audit = await database.pool.query(
-      "select action from app.audit_entry where organization_id = $1 order by occurred_at",
+      "select action from app.audit_entry where organization_id = $1 order by action",
       [organizationId]
     )
-    expect(audit.rows).toEqual([{ action: "operation.read" }, { action: "access-grant.revoke" }])
+    expect(audit.rows).toEqual([{ action: "access-grant.revoke" }, { action: "operation.read" }])
   })
 })

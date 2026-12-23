@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto"
 import pg from "pg"
 
 import { runMigrations } from "../migrate.ts"
+import { configureTestDatabaseAccess, testDatabaseUrlForRole } from "../roles.ts"
 
 export { failAtCommit } from "./fail-at-commit.ts"
 
@@ -48,7 +49,8 @@ const identifier = (name: string): string => {
 export const createEmptyDatabase = async (adminUrl: string, name: string): Promise<string> => {
   const quoted = identifier(name)
   await withAdmin(adminUrl, (client) => client.query(`create database ${quoted}`))
-  return databaseUrl(adminUrl, name)
+  await configureTestDatabaseAccess(adminUrl, name)
+  return testDatabaseUrlForRole(adminUrl, name, "migration")
 }
 
 export const createTemplateDatabase = async (adminUrl: string, name: string): Promise<void> => {
@@ -73,7 +75,8 @@ export const cloneDatabase = async (
   await withAdmin(adminUrl, (client) =>
     client.query(`create database ${target} template ${source}`)
   )
-  return databaseUrl(adminUrl, name)
+  await configureTestDatabaseAccess(adminUrl, name)
+  return testDatabaseUrlForRole(adminUrl, name, "migration")
 }
 
 export const dropDatabase = async (adminUrl: string, name: string): Promise<void> => {

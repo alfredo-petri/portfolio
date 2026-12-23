@@ -46,7 +46,7 @@ describe("worker process (CA18)", () => {
       env: {
         PATH: process.env.PATH ?? "",
         NODE_DISABLE_COMPILE_CACHE: "1",
-        DATABASE_URL: harness.database.url,
+        DATABASE_URL: harness.database.workerUrl,
         WORKER_HEALTH_PORT: String(port),
         SERVICE_VERSION: "0.0.0-process",
       },
@@ -138,7 +138,7 @@ describe("worker process shutdown with a stuck job or collector", () => {
       env: {
         PATH: process.env.PATH ?? "",
         NODE_DISABLE_COMPILE_CACHE: "1",
-        DATABASE_URL: harness.database.url,
+        DATABASE_URL: harness.database.workerUrl,
         WORKER_HEALTH_PORT: String(port),
         SERVICE_VERSION: "0.0.0-stuck",
         ...env,
@@ -239,7 +239,7 @@ describe("worker process stopped while it starts", () => {
       env: {
         PATH: process.env.PATH ?? "",
         NODE_DISABLE_COMPILE_CACHE: "1",
-        DATABASE_URL: harness.database.url,
+        DATABASE_URL: harness.database.workerUrl,
         WORKER_HEALTH_PORT: String(await freePort()),
         SERVICE_VERSION: "0.0.0-starting",
       },
@@ -251,7 +251,7 @@ describe("worker process stopped while it starts", () => {
     const exited = once(child, "close")
     try {
       await waitFor(async () => {
-        const { rows } = await harness.database.pool.query(
+        const { rows } = await harness.database.adminPool.query(
           `select 1 from pg_stat_activity where datname = current_database()
             and wait_event_type = 'Lock' and query ilike $1`,
           [query]

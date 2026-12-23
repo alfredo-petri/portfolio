@@ -352,7 +352,7 @@ describe("contact.erase worker", () => {
       )
       const ownRequest = await harness.requestErasure(messageId)
       const userId = "other-owner"
-      await insertGrant(harness.context.db, {
+      await insertGrant(harness.fixtureDb, {
         organizationId: other,
         userId,
         role: "owner",
@@ -361,7 +361,7 @@ describe("contact.erase worker", () => {
       })
       const accepted = await requestContactMessageErasure({
         unitOfWork: createContactErasureUnitOfWork(
-          harness.context.db,
+          harness.fixtureDb,
           harness.context.boss,
           harness.context.clock
         ),
@@ -446,7 +446,7 @@ describe("contact.erase worker", () => {
         operationId,
         erase: () => createEraseHandler(harness.context)(job!),
         revoke: () =>
-          revokeAccessGrant(harness.context.db, {
+          revokeAccessGrant(harness.fixtureDb, {
             organizationId: harness.organizationId,
             grantId,
           }),
@@ -553,7 +553,7 @@ describe("contact.erase worker", () => {
 
       const redelivered = await eraseContactMessage({
         unitOfWork: createContactErasureUnitOfWork(
-          harness.context.db,
+          harness.fixtureDb,
           harness.context.boss,
           harness.context.clock
         ),
@@ -629,7 +629,7 @@ describe("contact.erase worker", () => {
       const { operationId } = await harness.requestErasure(messageId)
       const execute = eraseContactMessage({
         unitOfWork: createContactErasureUnitOfWork(
-          harness.context.db,
+          harness.fixtureDb,
           harness.context.boss,
           harness.context.clock
         ),
@@ -699,7 +699,7 @@ describe("contact.erase worker", () => {
       await harness.revoke(second.grantId)
       const execute = eraseContactMessage({
         unitOfWork: createContactErasureUnitOfWork(
-          harness.context.db,
+          harness.fixtureDb,
           harness.context.boss,
           harness.context.clock
         ),

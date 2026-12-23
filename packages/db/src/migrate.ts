@@ -5,7 +5,8 @@ import { migrate } from "drizzle-orm/node-postgres/migrator"
 import pg from "pg"
 import { PgBoss } from "pg-boss"
 
-import { PGBOSS_SCHEMA, QUEUE_DEFINITIONS, SCHEDULES } from "./queues.ts"
+import { applyDatabasePrivileges } from "./roles.ts"
+import { PGBOSS_SCHEMA, PGBOSS_SEND_IT_QUEUE, QUEUE_DEFINITIONS, SCHEDULES } from "./queues.ts"
 
 export const MIGRATIONS_FOLDER = fileURLToPath(new URL("../migrations", import.meta.url))
 
@@ -40,6 +41,9 @@ const installQueues = async (connectionString: string): Promise<void> => {
     for (const { name, cron } of SCHEDULES) {
       await boss.schedule(name, cron, {}, { tz: "UTC" })
     }
+    // pg-boss scheduling keeps this internal compatibility queue alive for its cron pass. Creating
+    // it here lets a worker with migrate:false and least privilege start without creating queues.
+    await boss.createQueue(PGBOSS_SEND_IT_QUEUE)
   } finally {
     await boss.stop({ graceful: false })
   }
@@ -77,6 +81,7 @@ export const runMigrations = async (connectionString: string): Promise<void> => 
     try {
       await migrate(drizzle({ client }), { migrationsFolder: MIGRATIONS_FOLDER })
       await installQueues(connectionString)
+      await applyDatabasePrivileges(client)
     } finally {
       await client.query("select pg_advisory_unlock($1)", [MIGRATION_LOCK_ID])
     }
