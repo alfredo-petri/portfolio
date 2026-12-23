@@ -29,6 +29,7 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/pg": "^8.23.1",
+    "@vitest/coverage-v8": "4.1.7",
     "drizzle-kit": "^0.31.11",
     "typescript": "~6.0.3",
     "vitest": "^4.1.7"

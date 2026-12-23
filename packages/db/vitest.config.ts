@@ -1,7 +1,9 @@
 import { defineConfig } from "vitest/config"
+import { coverage } from "../../coverage.config.mts"
 
 export default defineConfig({
   test: {
+    coverage,
     projects: [
       {
         test: {
