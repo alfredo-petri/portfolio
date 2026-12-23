@@ -1,19 +1,15 @@
 import { randomUUID } from "node:crypto"
 
-import { describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it } from "vitest"
 
+import { failAfterEnqueue } from "../../test/fail-after-enqueue.ts"
 import { setupTestApp } from "../../test/test-app.ts"
 
 describe("POST /v1/contact-messages atomicity (CA6)", () => {
   // The real enqueue runs inside the transaction before the failure, so the job must roll back too.
-  const harness = setupTestApp({
-    decorateJobs: (jobs) => ({
-      enqueue: async (...args) => {
-        await jobs.enqueue(...args)
-        throw new Error("failure after enqueue")
-      },
-    }),
-  })
+  const harness = setupTestApp()
+
+  beforeAll(() => failAfterEnqueue(harness.database, "contact.notify"))
 
   it("rolls back the message, operation, event and the already enqueued job when the transaction fails", async () => {
     const response = await harness.app.inject({

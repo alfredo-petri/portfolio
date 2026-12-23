@@ -9,7 +9,6 @@ import {
   listenPoolErrors,
   safeErrorCode,
   type Database,
-  type Transaction,
 } from "@portfolio/db"
 import { telemetryEnvironment } from "@portfolio/runtime-config"
 import type { Clock } from "@portfolio/shared-kernel"
@@ -27,8 +26,6 @@ export type WorkerConfig = Config
 export type WorkerOptions = {
   clock?: Clock
   notifier?: ContactNotifier
-  // Test seam: runs inside the notification transaction after the record and job completion.
-  afterNotificationRecord?: (tx: Transaction) => Promise<void>
   telemetry?: Partial<TelemetryConfig>
 }
 
@@ -41,7 +38,6 @@ export type WorkerContext = {
   notifier: ContactNotifier
   telemetry: Telemetry
   stopQueueMetrics: (() => void) | null
-  afterNotificationRecord: (tx: Transaction) => Promise<void>
   close: () => Promise<boolean>
 }
 
@@ -99,7 +95,6 @@ export const createWorkerContext = async (
     notifier: options.notifier ?? recordingNotifier,
     telemetry,
     stopQueueMetrics: null,
-    afterNotificationRecord: options.afterNotificationRecord ?? (async () => undefined),
     close: async () => {
       if (finished) return true
       context.stopQueueMetrics?.()

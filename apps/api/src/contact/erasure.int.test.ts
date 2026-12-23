@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 
-import { describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"
 
+import { failAfterEnqueue } from "../../test/fail-after-enqueue.ts"
 import { WEB_ORIGIN, setupTestApp } from "../../test/test-app.ts"
 
 const submitPayload = (locale: "en" | "pt-BR" = "en") => ({
@@ -689,14 +690,9 @@ describe("erasure of the same message id in two organizations (P2-OP-09)", () =>
 })
 
 describe("contact message erasure unexpected failure", () => {
-  const harness = setupTestApp({
-    decorateJobs: (jobs) => ({
-      enqueue: async (...args) => {
-        await jobs.enqueue(...args)
-        if (args[0] === "contact.erase") throw new Error("failure after enqueue")
-      },
-    }),
-  })
+  const harness = setupTestApp()
+
+  beforeAll(() => failAfterEnqueue(harness.database, "contact.erase"))
 
   it("answers 500 internal_error with no-store when the transaction fails unexpectedly", async () => {
     const submitted = await harness.app.inject({

@@ -49,7 +49,7 @@ const postTimes = async (times: number, forwardedFor: (index: number) => string)
 
 describe("client address behind the Unix socket", () => {
   const listen = { kind: "socket", path: socketPath } as const
-  const harness = setupTestApp({}, { contactRateLimit: CONTACT_RATE_LIMIT, listen })
+  const harness = setupTestApp({ contactRateLimit: CONTACT_RATE_LIMIT, listen })
 
   beforeAll(async () => {
     await harness.app.listen({ path: listen.path })
@@ -70,7 +70,7 @@ describe("client address behind the Unix socket", () => {
 })
 
 describe("client address from a TCP peer that is not the local proxy", () => {
-  const harness = setupTestApp({}, { contactRateLimit: CONTACT_RATE_LIMIT })
+  const harness = setupTestApp({ contactRateLimit: CONTACT_RATE_LIMIT })
 
   it("counts the peer and ignores X-Forwarded-For", async () => {
     const statuses: number[] = []

@@ -68,7 +68,6 @@ export const createNotifyHandler = (context: WorkerContext) => {
               // A lapsed claim means another attempt owns the job: roll the record back with it.
               if (completed.affected < 1)
                 throw new Error(`Job ${job.id} is no longer held by this attempt`)
-              await context.afterNotificationRecord(tx)
               return outcome
             }),
         })

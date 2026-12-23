@@ -90,12 +90,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
   })
 
   const requestErasure = requestContactMessageErasure({
-    unitOfWork: createContactErasureUnitOfWork(
-      context.db,
-      context.boss,
-      context.clock,
-      context.unitOfWork
-    ),
+    unitOfWork: createContactErasureUnitOfWork(context.db, context.boss, context.clock),
     clock: context.clock,
     hasher: createRequestHasher(context.config.operationHashSecret),
   })
