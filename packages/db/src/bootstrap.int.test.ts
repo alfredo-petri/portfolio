@@ -241,9 +241,10 @@ describe("bootstrapOwner (RF11, D-025)", () => {
     })
 
     await expect(bootstrapOwner(db, input)).rejects.toMatchObject({ grantIds: [secondGrant] })
+    // The error lists the grants by id, and ids of the same millisecond have no creation order.
     await expect(
       bootstrapOwner(db, { ...input, email: "legacy-third@example.com" })
-    ).rejects.toMatchObject({ grantIds: [first.grantId, secondGrant] })
+    ).rejects.toMatchObject({ grantIds: [first.grantId, secondGrant].sort() })
   })
 
   it("keeps a single active owner grant when bootstrap runs concurrently", async () => {

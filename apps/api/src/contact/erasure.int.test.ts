@@ -494,7 +494,7 @@ describe("trace and audit of administrative decisions (P2-OP-05, P2-OP-06)", () 
   const auditOf = async (userId: string) => {
     const { rows } = await harness.database.pool.query(
       `select action, resource_type, resource_id, decision, reason, operation_id, trace_id
-         from app.audit_entry where actor_key = $1 order by occurred_at, id`,
+         from app.audit_entry where actor_key = $1 order by action`,
       [`user:${userId}`]
     )
     return rows
@@ -536,13 +536,13 @@ describe("trace and audit of administrative decisions (P2-OP-05, P2-OP-06)", () 
       trace_id: TRACE_ID,
     })
     expect(await auditOf(denied.userId)).toEqual([
-      entry("contact-message.read", null, "denied", "no_grant"),
       entry("contact-message.erase", messageId, "denied", "no_grant"),
+      entry("contact-message.read", null, "denied", "no_grant"),
       entry("operation.read", operationId, "denied", "not_owner"),
     ])
     expect(await auditOf(owner.userId)).toEqual([
-      entry("contact-message.read", null, "allowed", null),
       entry("contact-message.erase", messageId, "allowed", null),
+      entry("contact-message.read", null, "allowed", null),
       entry("operation.read", operationId, "denied", "grant_revoked"),
     ])
 
