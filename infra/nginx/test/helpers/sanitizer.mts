@@ -1,20 +1,48 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, lstatSync } from "node:fs"
 
 /** Sends one datagram to a Unix socket. Node dgram has no AF_UNIX datagram support. */
 export const sendUnixDatagram = (socketPath: string, payload: string): void => {
+  sendUnixDatagramBytes(socketPath, Buffer.from(payload, "utf8"))
+}
+
+export const sendUnixDatagramBytes = (socketPath: string, payload: Buffer): void => {
   const result = spawnSync(
     "python3",
     [
       "-c",
-      "import socket, sys\ns = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)\ns.sendto(sys.argv[2].encode('utf-8', 'replace'), sys.argv[1])\ns.close()\n",
+      "import socket, sys\ns = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)\ns.sendto(sys.stdin.buffer.read(), sys.argv[1])\ns.close()\n",
       socketPath,
-      payload,
     ],
-    { encoding: "utf8" }
+    { input: payload }
   )
   if (result.status !== 0) {
-    throw new Error(`sendUnixDatagram failed: ${result.stderr || result.error?.message}`)
+    throw new Error(
+      `sendUnixDatagram failed: ${result.stderr?.toString() || result.error?.message}`
+    )
+  }
+}
+
+export const sendUnixDatagrams = (socketPath: string, payloads: readonly Buffer[]): void => {
+  const chunks: Buffer[] = []
+  for (const payload of payloads) {
+    const length = Buffer.alloc(4)
+    length.writeUInt32BE(payload.length, 0)
+    chunks.push(length, payload)
+  }
+  const result = spawnSync(
+    "python3",
+    [
+      "-c",
+      "import socket, struct, sys\ndata = sys.stdin.buffer.read()\ns = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)\noffset = 0\nwhile offset + 4 <= len(data):\n    size = struct.unpack('>I', data[offset:offset+4])[0]\n    offset += 4\n    s.sendto(data[offset:offset+size], sys.argv[1])\n    offset += size\ns.close()\n",
+      socketPath,
+    ],
+    { input: Buffer.concat(chunks), maxBuffer: 16 * 1024 * 1024 }
+  )
+  if (result.status !== 0) {
+    throw new Error(
+      `sendUnixDatagrams failed: ${result.stderr?.toString() || result.error?.message}`
+    )
   }
 }
 
@@ -40,7 +68,17 @@ export const waitFor = async <T,>(
 }
 
 const waitForSocket = (path: string) =>
-  waitFor(() => existsSync(path), { message: `socket ${path}` })
+  waitFor(
+    () => {
+      if (!existsSync(path)) return undefined
+      try {
+        return lstatSync(path).isSocket() ? true : undefined
+      } catch {
+        return undefined
+      }
+    },
+    { message: `socket ${path}` }
+  )
 
 export const startSanitizer = async ({
   socketPath,
@@ -48,12 +86,16 @@ export const startSanitizer = async ({
   auditPath,
   maxBytes = 10 * 1024 * 1024,
   keep = 5,
+  maxTotalBytes,
+  flushIntervalMs,
 }: {
   socketPath: string
   outputPath: string
   auditPath: string
   maxBytes?: number
   keep?: number
+  maxTotalBytes?: number
+  flushIntervalMs?: number
 }): Promise<StartedSanitizer> => {
   const child = spawn(
     "python3",
@@ -69,6 +111,8 @@ export const startSanitizer = async ({
       String(maxBytes),
       "--keep",
       String(keep),
+      ...(maxTotalBytes === undefined ? [] : ["--max-total-bytes", String(maxTotalBytes)]),
+      ...(flushIntervalMs === undefined ? [] : ["--flush-interval-ms", String(flushIntervalMs)]),
     ],
     { stdio: ["ignore", "pipe", "pipe"] }
   )
@@ -87,10 +131,15 @@ export const startSanitizer = async ({
     child.once("exit", (code) => fail(new Error(`sanitizer exited early with ${code}: ${stderr}`)))
     void waitForSocket(socketPath)
       .then(() => {
-        if (!settled) {
+        setTimeout(() => {
+          if (settled) return
+          if (child.exitCode !== null || child.signalCode !== null) {
+            fail(new Error(`sanitizer exited early with ${child.exitCode}: ${stderr}`))
+            return
+          }
           settled = true
           resolve()
-        }
+        }, 100)
       })
       .catch(fail)
   })
@@ -100,10 +149,17 @@ export const startSanitizer = async ({
     outputPath,
     auditPath,
     stop: async () => {
-      if (child.exitCode !== null) return child.exitCode
+      if (child.exitCode !== null || child.signalCode !== null) return child.exitCode
       child.kill("SIGTERM")
-      const code = await new Promise<number | null>((resolve) => child.once("exit", resolve))
-      return code
+      const exited = await Promise.race([
+        new Promise<number | null>((resolve) => child.once("exit", resolve)),
+        new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 2_000)),
+      ])
+      if (exited === "timeout") {
+        child.kill("SIGKILL")
+        return new Promise<number | null>((resolve) => child.once("exit", resolve))
+      }
+      return exited
     },
   }
 }

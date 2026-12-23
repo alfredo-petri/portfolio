@@ -17,6 +17,7 @@ import net from "node:net"
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { randomBytes } from "node:crypto"
 
 import { startSanitizer, type StartedSanitizer } from "./sanitizer.mts"
 
@@ -31,7 +32,10 @@ export const resolveNginxImage = (env: NodeJS.ProcessEnv = process.env): string 
   return override
 }
 export const NGINX_IMAGE = resolveNginxImage()
-export const CONTAINER_NAME = "portfolio-nginx-p3n"
+let containerSequence = 0
+export const newContainerName = (): string =>
+  `${CONTAINER_PREFIX}-${process.pid}-${Date.now()}-${++containerSequence}-${randomBytes(4).toString("hex")}`
+export const CONTAINER_PREFIX = "portfolio-nginx-p3n"
 
 const here = fileURLToPath(new URL("..", import.meta.url))
 const nginxSource = resolve(here, "..")
@@ -91,6 +95,33 @@ export const defaultApiHandler = (
 ): void => {
   if (request.url.startsWith("/v1/trigger-error")) {
     response.socket?.destroy()
+    return
+  }
+  if (request.url.startsWith("/v1/slow")) {
+    setTimeout(() => {
+      if (response.writableEnded || response.destroyed) return
+      response.writeHead(200, { "content-type": "text/plain" })
+      response.end("slow")
+    }, 3_000)
+    return
+  }
+  if (request.url.startsWith("/v1/stream")) {
+    response.writeHead(200, { "content-type": "application/octet-stream" })
+    let sent = 0
+    const total = 12 * 1024
+    const pump = () => {
+      if (response.destroyed) return
+      if (sent < total) {
+        sent++
+        response.write(Buffer.from("x"))
+        setImmediate(pump)
+        return
+      }
+      setTimeout(() => {
+        if (!response.destroyed) response.end()
+      }, 300)
+    }
+    pump()
     return
   }
   if (request.url.startsWith("/health/ready")) {
@@ -309,10 +340,13 @@ export const filesContaining = (dir: string, needle: string): string[] => {
 
 export interface NginxCluster {
   readonly root: string
+  readonly containerName: string
   readonly confDir: string
   readonly runDir: string
   readonly logDir: string
   readonly bodyDir: string
+  readonly proxyDir: string
+  readonly globalErrorLogPath: string
   readonly sanitizedPath: string
   readonly auditPath: string
   readonly httpPort: number
@@ -335,11 +369,19 @@ export const startCluster = async ({
   overrides = {},
   withSanitizer = true,
   includeOtherSite = false,
+  rumEnabled = true,
+  useProductionExternalTarget = false,
+  caFile,
+  globalErrorLog = false,
 }: {
   config?: "edge" | "contingency" | "interim"
   overrides?: Record<string, string>
   withSanitizer?: boolean
   includeOtherSite?: boolean
+  rumEnabled?: boolean
+  useProductionExternalTarget?: boolean
+  caFile?: string
+  globalErrorLog?: boolean
 }): Promise<NginxCluster> => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-nginx-"))
   chmodSync(root, 0o755)
@@ -351,7 +393,7 @@ export const startCluster = async ({
   for (const [path, content] of Object.entries(overrides)) {
     writeFileSync(join(confDir, path), content)
   }
-  if (!overrides["external-target.conf"]) {
+  if (!overrides["external-target.conf"] && !useProductionExternalTarget) {
     writeFileSync(
       join(confDir, "external-target.conf"),
       `resolver 127.0.0.53 valid=300s ipv6=off;
@@ -441,7 +483,13 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
 
   const web = await startFakeUpstream(join(runDir, "web", "a.sock"), defaultWebHandler)
   const api = await startFakeUpstream(join(runDir, "api", "a.sock"), defaultApiHandler)
-  const rum = await startFakeUpstream(join(runDir, "rum", "a.sock"), defaultRumHandler)
+  const rum = rumEnabled
+    ? await startFakeUpstream(join(runDir, "rum", "a.sock"), defaultRumHandler)
+    : {
+        path: join(runDir, "rum", "a.sock"),
+        requests: [] as CapturedRequest[],
+        close: async () => {},
+      }
   const external = await startFakeUpstream(join(runDir, "external.sock"), defaultExternalHandler)
   const sanitizedPath = join(sanitizedDir, "error.log")
   const auditPath = join(sanitizedDir, "audit.jsonl")
@@ -452,6 +500,7 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
       socketPath: join(logDir, "nginx-error.sock"),
       outputPath: sanitizedPath,
       auditPath,
+      flushIntervalMs: 50,
     })
     // Production grants the Nginx worker group through the ACL (socket mode 0660); the disposable
     // container maps the worker to another host UID, so the test opens only this Unix socket.
@@ -463,7 +512,7 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
     mainConfigPath,
     `worker_processes 1;
 pid /tmp/nginx.pid;
-error_log /dev/stderr warn;
+error_log ${globalErrorLog ? "/run/portfolio/log/global-error.log info" : "/dev/stderr warn"};
 events { worker_connections 1024; }
 http {
   include /etc/nginx/mime.types;
@@ -478,12 +527,13 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
 
   const httpPort = await freePort()
   const httpsPort = await freePort()
+  const containerName = newContainerName()
   const dockerArgs = [
     "run",
     "-d",
     "--rm",
     "--name",
-    CONTAINER_NAME,
+    containerName,
     "-p",
     `127.0.0.1:${httpPort}:80`,
     "-p",
@@ -493,7 +543,7 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
     "-v",
     `${confDir}:/etc/nginx/portfolio:ro`,
     "-v",
-    `${runDir}:/run/portfolio:ro`,
+    `${runDir}:/run/portfolio:rw`,
     "-v",
     `${certDir}:/etc/letsencrypt/live/alfredopetri.dev.br:ro`,
     "-v",
@@ -502,18 +552,19 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
     `${bodyDir}:/var/lib/nginx/body`,
     "-v",
     `${proxyDir}:/var/lib/nginx/proxy`,
+    ...(caFile ? ["-v", `${caFile}:/etc/ssl/certs/ca-certificates.crt:ro`] : []),
     NGINX_IMAGE,
   ]
   let started = false
   const cleanup = async () => {
     if (started) {
-      runDocker(["rm", "-f", CONTAINER_NAME], true)
+      runDocker(["rm", "-f", containerName], true)
       started = false
       // Rootless Docker can release the container name just after rm returns.
       const deadline = Date.now() + 5_000
       while (Date.now() < deadline) {
         const list = runDocker(
-          ["ps", "-a", "--filter", `name=^/${CONTAINER_NAME}$`, "--format", "{{.ID}}"],
+          ["ps", "-a", "--filter", `name=^/${containerName}$`, "--format", "{{.ID}}"],
           true
         )
         if (list.stdout.trim() === "") break
@@ -538,24 +589,22 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
     let lastError = "no response"
     while (Date.now() < deadline) {
       try {
-        await new Promise<void>((resolve, reject) => {
-          const socket = net.connect(httpsPort, "127.0.0.1")
-          socket.once("connect", () => {
-            socket.destroy()
-            resolve()
-          })
-          socket.once("error", reject)
+        const response = await request({
+          port: httpsPort,
+          path: "/health/live",
+          hostHeader: "alfredopetri.dev.br",
         })
-        await new Promise((resolve) => setTimeout(resolve, 100))
-        ready = true
-        break
+        if (response.status < 600) {
+          ready = true
+          break
+        }
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error)
-        await new Promise((resolve) => setTimeout(resolve, 100))
       }
+      await new Promise((resolve) => setTimeout(resolve, 100))
     }
     if (!ready) {
-      const logs = runDocker(["logs", CONTAINER_NAME], true)
+      const logs = runDocker(["logs", containerName], true)
       throw new Error(`Nginx container was not ready: ${lastError}\n${logs.stderr}${logs.stdout}`)
     }
   } catch (error) {
@@ -565,10 +614,13 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
 
   return {
     root,
+    containerName,
     confDir,
     runDir,
     logDir,
     bodyDir,
+    proxyDir,
+    globalErrorLogPath: join(logDir, "global-error.log"),
     sanitizedPath,
     auditPath,
     httpPort,
@@ -581,11 +633,11 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
       external: external.requests,
     },
     nginxConfigTest: () => {
-      const exec = runDocker(["exec", CONTAINER_NAME, "nginx", "-t"])
+      const exec = runDocker(["exec", containerName, "nginx", "-t"])
       return `${exec.stdout}${exec.stderr}`
     },
     nginxDumpConfiguration: () => {
-      const exec = runDocker(["exec", CONTAINER_NAME, "nginx", "-T"])
+      const exec = runDocker(["exec", containerName, "nginx", "-T"])
       return `${exec.stdout}${exec.stderr}`
     },
     stopSanitizer: async () => {

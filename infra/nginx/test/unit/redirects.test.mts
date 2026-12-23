@@ -18,7 +18,7 @@ import { renderRedirects, sourceToRegex } from "../../generate-redirects.mts"
 const checkedIn = readFileSync(new URL("../../snippets/redirects.conf", import.meta.url), "utf8")
 
 const entries = (output: string, variable: string): Array<[string, string]> => {
-  const map = new RegExp(`map \\$uri \\$${variable} \\{\\n([\\s\\S]*?)\\n\\}`).exec(output)
+  const map = new RegExp(`map \\$request_uri \\$${variable} \\{\\n([\\s\\S]*?)\\n\\}`).exec(output)
   assert.ok(map, `missing map ${variable}`)
   return at(map, 1)
     .split("\n")
@@ -77,7 +77,7 @@ describe("Nginx redirect generator (legacy-redirects.ts source of truth)", () =>
       const capture = match?.groups?.portfolio_path
       return [
         match !== null,
-        location.replace("$portfolio_path", capture ?? ""),
+        location.replace("$portfolio_path", capture ?? "").replace("$portfolio_query", ""),
         new RegExp(pattern.slice(1)).test("/v1.0/(x)"),
       ] as const
     })
@@ -100,11 +100,11 @@ describe("Nginx redirect generator (legacy-redirects.ts source of truth)", () =>
   })
 
   it("escapes regex metacharacters in literal sources and destinations", () => {
-    const { pattern, location } = sourceToRegex("/a.b+c/(d)?", "/next/$1")
-    assert.equal(pattern, "^/a\\.b\\+c/\\(d\\)\\?$")
-    assert.equal(location, "/next/$1")
-    assert.ok(new RegExp(pattern).test("/a.b+c/(d)?"))
-    assert.equal(new RegExp(pattern).test("/axb+c/(d)?"), false)
+    const { pattern, location } = sourceToRegex("/a.b+c/(d)", "/next/$1")
+    assert.equal(pattern, "^/a\\.b\\+c/\\(d\\)(?<portfolio_query>\\?.*)?$")
+    assert.equal(location, "/next/$1$portfolio_query")
+    assert.ok(new RegExp(pattern).test("/a.b+c/(d)"))
+    assert.equal(new RegExp(pattern).test("/axb+c/(d)"), false)
   })
 
   it("rejects wildcard forms it cannot translate instead of emitting a weaker rule", () => {

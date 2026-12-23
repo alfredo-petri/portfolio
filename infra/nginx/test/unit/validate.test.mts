@@ -55,6 +55,27 @@ describe("Nginx duplicate-listen validation (T05/T25)", () => {
     assert.match(at(conflicts, 0), /default_server.*443/)
   })
 
+  it("normalizes 443, 0.0.0.0:443 and *:443 to the same listen", () => {
+    const config = `
+      ${server("listen 443 ssl;", "alfredopetri.dev.br")}
+      ${server("listen 0.0.0.0:443 ssl default_server;", "alfredopetri.dev.br")}
+      ${server("listen *:443 ssl default_server;", "other.example")}
+    `
+    const conflicts = findDuplicateConflicts(config)
+    assert.equal(conflicts.filter((item) => /server_name/.test(item)).length, 1)
+    assert.equal(conflicts.filter((item) => /default_server/.test(item)).length, 1)
+  })
+
+  it("treats a server block without listen as the default port 80 listen", () => {
+    const config = `
+      server { server_name alfredopetri.dev.br; location / { return 200 "a"; } }
+      ${server("listen 80;", "alfredopetri.dev.br")}
+    `
+    const conflicts = findDuplicateConflicts(config)
+    assert.equal(conflicts.length, 1)
+    assert.match(at(conflicts, 0), /server_name.*alfredopetri\.dev\.br.*80/)
+  })
+
   it("ignores comments and quoted server names", () => {
     const config = `
       # server { listen 443 ssl; server_name alfredopetri.dev.br; }

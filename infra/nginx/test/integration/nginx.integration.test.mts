@@ -422,7 +422,10 @@ describe("real Nginx edge and contingency (P3n)", () => {
       },
       localAddress: "127.0.0.50",
     })
-    assert.equal(failure.status, 502)
+    assert.equal(failure.status, 503)
+    const failedApiRequest = at(cluster.requests.api, -1)
+    const receivedClient = String(failedApiRequest.headers["x-forwarded-for"])
+    assert.match(receivedClient, /^\d{1,3}(?:\.\d{1,3}){3}$/)
 
     await request({
       port: cluster.httpsPort,
@@ -446,7 +449,7 @@ describe("real Nginx edge and contingency (P3n)", () => {
       cookieSentinel,
       authSentinel,
       "FORWARDED_SENTINEL",
-      "127.0.0.50",
+      receivedClient,
       "/v1/trigger-error",
       "secret=",
       "cookie",
@@ -455,9 +458,15 @@ describe("real Nginx edge and contingency (P3n)", () => {
       assert.equal(sanitized.includes(forbidden), false, `${forbidden} leaked in sanitized log`)
     }
     assert.match(sanitized, /\[error\]|upstream|failed/)
-    assert.equal(existsSync(cluster.auditPath), true)
-    const auditText = readFileSync(cluster.auditPath, "utf8")
-    for (const forbidden of [querySentinel, cookieSentinel, authSentinel, "127.0.0.50"]) {
+    const auditText = await waitFor(
+      () => {
+        if (!existsSync(cluster.auditPath)) return undefined
+        const content = readFileSync(cluster.auditPath, "utf8")
+        return content.trim() !== "" ? content : undefined
+      },
+      { timeoutMs: 2_000, message: "sanitizer audit" }
+    )
+    for (const forbidden of [querySentinel, cookieSentinel, authSentinel, receivedClient]) {
       assert.equal(auditText.includes(forbidden), false, `${forbidden} leaked into audit`)
     }
 
@@ -469,7 +478,7 @@ describe("real Nginx edge and contingency (P3n)", () => {
       headers: { Cookie: `session=${afterDrop}` },
       localAddress: "127.0.0.52",
     })
-    assert.equal(stillServing.status, 502)
+    assert.equal(stillServing.status, 503)
     await new Promise((resolve) => setTimeout(resolve, 300))
     assert.deepEqual(filesContaining(cluster.root, afterDrop), [])
     const home = await request({ port: cluster.httpsPort, path: "/" })

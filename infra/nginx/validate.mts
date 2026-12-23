@@ -70,7 +70,8 @@ const normalizeListen = (directive: string): ListenSpec | undefined => {
   if (!address || address.startsWith("unix:")) return undefined
   const defaultServer = parts.includes("default_server") || parts.includes("default")
   let key: string
-  if (/^\d+$/.test(address)) key = `*:${address}`
+  if (/^\d+$/.test(address)) key = `0.0.0.0:${address}`
+  else if (address.startsWith("*:") && /^\*:\d+$/.test(address)) key = `0.0.0.0:${address.slice(2)}`
   else if (/^.*:\d+$/.test(address)) key = address
   else key = `${address}:80`
   return { key, defaultServer }
@@ -103,6 +104,7 @@ const serverBlocks = (text: string): ServerBlock[] => {
       const spec = normalizeListen(directive[1] ?? "")
       if (spec) listen.push(spec)
     }
+    if (listen.length === 0) listen.push({ key: "0.0.0.0:80", defaultServer: false })
     const names: string[] = []
     for (const directive of body.matchAll(/\bserver_name\s+([^;]+);/g)) {
       names.push(...tokens(directive[1] ?? "").map((name) => name.toLowerCase()))
