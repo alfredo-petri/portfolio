@@ -1,4 +1,4 @@
-import { isIP } from "node:net"
+import { randomBytes } from "node:crypto"
 
 import {
   context,
@@ -7,13 +7,20 @@ import {
   trace,
   TraceFlags,
   type Attributes,
-  type AttributeValue,
   type Span,
+  type SpanContext,
 } from "@opentelemetry/api"
-import type { ExportResult } from "@opentelemetry/core"
+import { ExportResultCode, type ExportResult } from "@opentelemetry/core"
+import { OTLPLogExporter } from "@opentelemetry/exporter-logs-otlp-http"
 import { OTLPMetricExporter } from "@opentelemetry/exporter-metrics-otlp-http"
 import { OTLPTraceExporter } from "@opentelemetry/exporter-trace-otlp-http"
 import { resourceFromAttributes } from "@opentelemetry/resources"
+import {
+  BatchLogRecordProcessor,
+  LoggerProvider,
+  SimpleLogRecordProcessor,
+  type LogRecordExporter,
+} from "@opentelemetry/sdk-logs"
 import {
   MeterProvider,
   PeriodicExportingMetricReader,
@@ -23,32 +30,58 @@ import {
 import {
   TracerProvider,
   BatchSpanProcessor,
+  ParentBasedSampler,
+  SamplingDecision,
   SimpleSpanProcessor,
   type ReadableSpan,
+  type Sampler,
   type SpanExporter,
 } from "@opentelemetry/sdk-trace"
 import pino, { type DestinationStream, type Logger } from "pino"
 
+import { exportLogs } from "./logs.ts"
+import { exportedAttributes, exportedName, normalizeMethod, scrubAttributes } from "./redaction.ts"
+
 export { SpanKind, SpanStatusCode } from "@opentelemetry/api"
 export type { Span } from "@opentelemetry/api"
 export type { DestinationStream, Logger }
+export { normalizeMethod, scrubAttributes }
 
 export type TelemetryConfig = {
   serviceName: string
   serviceVersion: string
+  serviceCommitSha?: string
   environment: string
   otlpEndpoint?: string
+  // Share of the traces exported, from 0 to 1. Defaults to all.
+  sampleRatio?: number
   logLevel?: string
   logDestination?: DestinationStream
   // Test seams: custom exporters/reader instead of the OTLP ones.
   spanExporter?: SpanExporter
+  logExporter?: LogRecordExporter
   metricExporter?: PushMetricExporter
   metricReader?: MetricReader
 }
 
+// What is left of the shortest SHUTDOWN_TIMEOUT_MS of the worker, 12.5 s, after the 10 s of the queue
+// and the 2 s of the pool.
+export const FLUSH_TIMEOUT_MS = 400
+
+const EXPORT_TIMEOUT_MS = 200
+
+// A full queue drops the newest entries. It leaves in 4 batches, below the 30 simultaneous exports
+// that the OTLP exporters accept.
+const BATCH = {
+  maxQueueSize: 2_048,
+  maxExportBatchSize: 512,
+  scheduledDelayMillis: 1_000,
+  exportTimeoutMillis: EXPORT_TIMEOUT_MS,
+}
+
 export type Telemetry = {
   logger: Logger
-  exporting: { traces: boolean; metrics: boolean }
+  exporting: { traces: boolean; metrics: boolean; logs: boolean }
   tracer: ReturnType<TracerProvider["getTracer"]>
   recordHttpRequest: (input: {
     method: string
@@ -70,45 +103,32 @@ export type Telemetry = {
   shutdown: () => Promise<void>
 }
 
-const IPV4 = /(?:\d{1,3}\.){3}\d{1,3}/
-const METHODS = new Set(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])
+// Without the trace state, which other systems fill freely.
+const exportedContext = (spanContext: SpanContext): SpanContext => ({
+  traceId: spanContext.traceId,
+  spanId: spanContext.spanId,
+  traceFlags: spanContext.traceFlags,
+  ...(spanContext.isRemote === undefined ? {} : { isRemote: spanContext.isRemote }),
+})
 
-export const normalizeMethod = (method: string): string => {
-  const upper = method.toUpperCase()
-  return METHODS.has(upper) ? upper : "OTHER"
-}
-
-const containsIp = (value: string): boolean =>
-  IPV4.test(value) ||
-  isIP(value.replace(/^\[|\]$/g, "")) !== 0 ||
-  value.split(/[\s,;\[\]()]+/).some((token) => token.length > 0 && isIP(token) !== 0)
-const BLOCKED_KEYS = new Set([
-  "client.address",
-  "client.port",
-  "network.peer.address",
-  "network.peer.port",
-  "network.local.address",
-  "network.local.port",
-  "server.address",
-  "server.port",
-  "http.client_ip",
-  "http.url",
-  "url.full",
-  "url.path",
-  "remoteAddress",
-  "remotePort",
-])
-
-// Removes addresses, raw URLs and anything that looks like an IP before export (RNF2).
-export const scrubAttributes = (attributes: Attributes): Attributes => {
-  const clean: Attributes = {}
-  for (const [key, value] of Object.entries(attributes)) {
-    if (BLOCKED_KEYS.has(key)) continue
-    const values = Array.isArray(value) ? value : [value]
-    if (values.some((entry) => typeof entry === "string" && containsIp(entry))) continue
-    clean[key] = value as AttributeValue
-  }
-  return clean
+const exportedSpan = (span: ReadableSpan): ReadableSpan => {
+  const spanContext = exportedContext(span.spanContext())
+  return Object.assign(Object.create(Object.getPrototypeOf(span)) as ReadableSpan, span, {
+    name: exportedName(span.name),
+    spanContext: () => spanContext,
+    status: { code: span.status.code },
+    attributes: exportedAttributes(span.attributes),
+    events: span.events.map((event) => ({
+      ...event,
+      name: exportedName(event.name),
+      attributes: exportedAttributes(event.attributes ?? {}),
+    })),
+    links: span.links.map((link) => ({
+      ...link,
+      context: exportedContext(link.context),
+      attributes: exportedAttributes(link.attributes ?? {}),
+    })),
+  })
 }
 
 class RedactingSpanExporter implements SpanExporter {
@@ -118,12 +138,7 @@ class RedactingSpanExporter implements SpanExporter {
   }
 
   export(spans: ReadableSpan[], resultCallback: (result: ExportResult) => void): void {
-    const clean = spans.map((span) =>
-      Object.assign(Object.create(Object.getPrototypeOf(span)) as ReadableSpan, span, {
-        attributes: scrubAttributes(span.attributes),
-      })
-    )
-    this.inner.export(clean, resultCallback)
+    this.inner.export(spans.map(exportedSpan), resultCallback)
   }
 
   shutdown(): Promise<void> {
@@ -133,16 +148,21 @@ class RedactingSpanExporter implements SpanExporter {
 
 export const parseTraceparent = (
   value: string | undefined | null
-): { traceId: string; spanId: string } | null => {
+): { traceId: string; spanId: string; sampled: boolean } | null => {
   if (!value) return null
   const match = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/.exec(value.trim())
   if (!match || match[1] === "0".repeat(32) || match[2] === "0".repeat(16)) return null
-  return { traceId: match[1]!, spanId: match[2]! }
+  return {
+    traceId: match[1]!,
+    spanId: match[2]!,
+    sampled: (parseInt(match[3]!, 16) & TraceFlags.SAMPLED) !== 0,
+  }
 }
 
 export const formatTraceparent = (span: Span): string => {
   const spanContext = span.spanContext()
-  return `00-${spanContext.traceId}-${spanContext.spanId}-01`
+  const flags = String(spanContext.traceFlags & TraceFlags.SAMPLED).padStart(2, "0")
+  return `00-${spanContext.traceId}-${spanContext.spanId}-${flags}`
 }
 
 const parentContext = (traceparent: string | null | undefined) => {
@@ -151,9 +171,34 @@ const parentContext = (traceparent: string | null | undefined) => {
   return trace.setSpanContext(context.active(), {
     traceId: parsed.traceId,
     spanId: parsed.spanId,
-    traceFlags: TraceFlags.SAMPLED,
+    traceFlags: parsed.sampled ? TraceFlags.SAMPLED : TraceFlags.NONE,
     isRemote: true,
   })
+}
+
+// Jobs and inner spans follow the decision already taken for their trace. A request always gets a new
+// one, which depends on neither its flag nor its trace ID: both come from an anonymous client.
+const createSampler = (ratio: number): Sampler => {
+  const byRatio: Sampler = {
+    shouldSample: () => ({
+      decision:
+        Math.random() < ratio ? SamplingDecision.RECORD_AND_SAMPLED : SamplingDecision.NOT_RECORD,
+    }),
+    toString: () => `Ratio{${ratio}}`,
+  }
+  const byParent = new ParentBasedSampler({ root: byRatio })
+  return {
+    shouldSample: (parent, traceId, name, kind, attributes, links) =>
+      (kind === SpanKind.SERVER ? byRatio : byParent).shouldSample(
+        parent,
+        traceId,
+        name,
+        kind,
+        attributes,
+        links
+      ),
+    toString: () => `Portfolio{${ratio}}`,
+  }
 }
 
 // Starts a span, optionally parented to a job's traceparent, and runs fn inside it.
@@ -171,7 +216,7 @@ export const runSpan = async <T>(
     options.name,
     {
       kind: options.kind ?? SpanKind.INTERNAL,
-      attributes: scrubAttributes(options.attributes ?? {}),
+      attributes: options.attributes ?? {},
     },
     parentContext(options.traceparent)
   )
@@ -197,40 +242,101 @@ export const startServerSpan = (
     `HTTP ${normalizeMethod(method)}`,
     {
       kind: SpanKind.SERVER,
-      attributes: scrubAttributes({
+      attributes: {
         "http.request.method": normalizeMethod(method),
         "http.route": route,
-      }),
+      },
     },
     parentContext(traceparentHeader)
   )
+
+type Exporter<T> = { export: (items: T, done: (result: ExportResult) => void) => void }
+
+// Reports the first failure of a series. The cause stays out: it can carry the collector address.
+const reportFailures = <T, E extends Exporter<T>>(
+  exporter: E & Exporter<T>,
+  onFailure: () => void
+): E => {
+  const send = exporter.export.bind(exporter)
+  let failing = false
+  exporter.export = (items, done) =>
+    send(items, (result) => {
+      const failed = result.code !== ExportResultCode.SUCCESS
+      if (failed && !failing) onFailure()
+      failing = failed
+      done(result)
+    })
+  return exporter
+}
+
+// The exporters only time out an idle connection: a collector that answers slowly could hold them
+// without a limit.
+const settleWithin = async (timeoutMs: number, work: Promise<unknown>[]): Promise<void> => {
+  const { promise: expired, resolve } = Promise.withResolvers<void>()
+  const timer = setTimeout(resolve, timeoutMs)
+  await Promise.race([Promise.allSettled(work), expired])
+  clearTimeout(timer)
+}
 
 export const createTelemetry = (config: TelemetryConfig): Telemetry => {
   const resource = resourceFromAttributes({
     "service.name": config.serviceName,
     "service.version": config.serviceVersion,
+    ...(config.serviceCommitSha ? { "vcs.revision": config.serviceCommitSha } : {}),
+    // Keeps apart the counters of two slots, and of a process and its restart.
+    "service.instance.id": randomBytes(16).toString("hex"),
     "deployment.environment": config.environment,
   })
+
+  const logExportFailure = (signal: string) =>
+    logger.warn({ event: "telemetry.export-failed", signal }, "telemetry was not exported")
 
   const traceExporter =
     config.spanExporter ??
     (config.otlpEndpoint
-      ? new OTLPTraceExporter({
-          url: `${config.otlpEndpoint}/v1/traces`,
-          timeoutMillis: 200,
-        })
+      ? reportFailures(
+          new OTLPTraceExporter({
+            url: `${config.otlpEndpoint}/v1/traces`,
+            timeoutMillis: EXPORT_TIMEOUT_MS,
+          }),
+          () => logExportFailure("traces")
+        )
       : undefined)
   const tracerProvider = new TracerProvider({
     resource,
+    sampler: createSampler(config.sampleRatio ?? 1),
     spanProcessors: traceExporter
       ? [
           config.spanExporter
             ? new SimpleSpanProcessor({ exporter: new RedactingSpanExporter(traceExporter) })
             : new BatchSpanProcessor({
                 exporter: new RedactingSpanExporter(traceExporter),
-                exportTimeoutMillis: 200,
-                scheduledDelayMillis: 1_000,
-                maxExportBatchSize: 64,
+                ...BATCH,
+              }),
+        ]
+      : [],
+  })
+
+  const logExporter =
+    config.logExporter ??
+    (config.otlpEndpoint
+      ? reportFailures(
+          new OTLPLogExporter({
+            url: `${config.otlpEndpoint}/v1/logs`,
+            timeoutMillis: EXPORT_TIMEOUT_MS,
+          }),
+          () => logExportFailure("logs")
+        )
+      : undefined)
+  const loggerProvider = new LoggerProvider({
+    resource,
+    processors: logExporter
+      ? [
+          config.logExporter
+            ? new SimpleLogRecordProcessor({ exporter: logExporter })
+            : new BatchLogRecordProcessor({
+                exporter: logExporter,
+                ...BATCH,
               }),
         ]
       : [],
@@ -242,12 +348,15 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
       ? new PeriodicExportingMetricReader({
           exporter:
             config.metricExporter ??
-            new OTLPMetricExporter({
-              url: `${config.otlpEndpoint}/v1/metrics`,
-              timeoutMillis: 200,
-            }),
+            reportFailures(
+              new OTLPMetricExporter({
+                url: `${config.otlpEndpoint}/v1/metrics`,
+                timeoutMillis: EXPORT_TIMEOUT_MS,
+              }),
+              () => logExportFailure("metrics")
+            ),
           exportIntervalMillis: 60_000,
-          exportTimeoutMillis: 200,
+          exportTimeoutMillis: EXPORT_TIMEOUT_MS,
         })
       : undefined)
   const meterProvider = new MeterProvider({ resource, readers: metricReader ? [metricReader] : [] })
@@ -262,6 +371,9 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
   })
   const jobFailures = meter.createCounter("portfolio.job.failures", {
     description: "Job execution failures",
+  })
+  const jobDiscarded = meter.createCounter("portfolio.job.discarded", {
+    description: "Jobs that lost their claim while waiting for a slot, without running",
   })
   const jobRetries = meter.createCounter("portfolio.job.retries", {
     description: "Job failures that will be retried",
@@ -278,13 +390,17 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
   })
   depthGauge.addCallback((result) => {
     for (const entry of depths.values()) {
-      result.observe(entry.value, {
-        "messaging.destination.name": entry.queue,
-        "queue.state": entry.state,
-      })
+      result.observe(
+        entry.value,
+        exportedAttributes({
+          "messaging.destination.name": entry.queue,
+          "queue.state": entry.state,
+        })
+      )
     }
   })
 
+  const localLogs = config.logDestination ?? pino.destination(1)
   const logger = pino(
     {
       level: config.logLevel ?? "info",
@@ -312,7 +428,7 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
         return { trace_id: spanContext.traceId, span_id: spanContext.spanId }
       },
     },
-    config.logDestination
+    logExporter ? exportLogs(localLogs, loggerProvider.getLogger("portfolio")) : localLogs
   )
 
   return {
@@ -320,23 +436,30 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
     exporting: {
       traces: Boolean(traceExporter),
       metrics: Boolean(config.metricExporter || config.metricReader || config.otlpEndpoint),
+      logs: Boolean(logExporter),
     },
     tracer: tracerProvider.getTracer("portfolio"),
     recordHttpRequest: ({ method, route, statusCode, durationMs }) => {
-      httpDuration.record(durationMs, {
-        "http.request.method": normalizeMethod(method),
-        "http.route": route,
-        "http.response.status_code": statusCode,
-      })
+      httpDuration.record(
+        durationMs,
+        exportedAttributes({
+          "http.request.method": normalizeMethod(method),
+          "http.route": route,
+          "http.response.status_code": statusCode,
+        })
+      )
     },
     recordJob: ({ queue, outcome, durationMs, definitive, hasDeadLetter }) => {
-      jobDuration.record(durationMs, { "messaging.destination.name": queue, outcome })
-      if (outcome === "error") {
-        jobFailures.add(1, { "messaging.destination.name": queue })
+      const byQueue = exportedAttributes({ "messaging.destination.name": queue })
+      const discarded = outcome === "discarded"
+      if (discarded) jobDiscarded.add(1, byQueue)
+      else jobDuration.record(durationMs, { ...byQueue, ...exportedAttributes({ outcome }) })
+      if (outcome === "error" || discarded) {
+        jobFailures.add(1, byQueue)
         if (definitive) {
-          jobDefinitive.add(1, { "messaging.destination.name": queue })
-          if (hasDeadLetter) jobDeadLetter.add(1, { "messaging.destination.name": queue })
-        } else jobRetries.add(1, { "messaging.destination.name": queue })
+          jobDefinitive.add(1, byQueue)
+          if (hasDeadLetter) jobDeadLetter.add(1, byQueue)
+        } else jobRetries.add(1, byQueue)
       }
     },
     runWithSpan: (span, fn) => context.with(trace.setSpan(context.active(), span), fn),
@@ -346,10 +469,18 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
       }
     },
     forceFlush: async () => {
-      await Promise.allSettled([tracerProvider.forceFlush(), meterProvider.forceFlush()])
+      await settleWithin(FLUSH_TIMEOUT_MS, [
+        tracerProvider.forceFlush(),
+        meterProvider.forceFlush(),
+        loggerProvider.forceFlush(),
+      ])
     },
     shutdown: async () => {
-      await Promise.allSettled([tracerProvider.shutdown(), meterProvider.shutdown()])
+      await settleWithin(FLUSH_TIMEOUT_MS, [
+        tracerProvider.shutdown(),
+        meterProvider.shutdown(),
+        loggerProvider.shutdown(),
+      ])
     },
   }
 }
