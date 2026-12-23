@@ -49,40 +49,60 @@ export const loggedByMistake = (migrationsFolder: string): string[] => {
   return UNLOGGED_TABLES.filter((table) => !unlogged.has(table))
 }
 
-// Drizzle does not know about functions and triggers either. Without these two, erasures would no
-// longer be registered (Spec 004, 8.1).
+// Drizzle does not know about functions, triggers or backfills either. Without these, erasures would
+// no longer be registered in commit order (Spec 004, 8.1).
 const ERASURE_FUNCTION = "function app.register_erasure"
 const ERASURE_TRIGGER = "trigger register_erasure on app.operation"
+const ERASURE_FUNCTION_BODY = "function app.register_erasure body"
+const ERASURE_TRIGGER_WHEN = "trigger register_erasure WHEN clause"
+const ERASURE_TRIGGER_CALLS = "trigger register_erasure calls app.register_erasure"
+const ERASURE_BACKFILL = "erasure registry backfill"
 
-const ERASURE_CHANGES: readonly { pattern: RegExp; adds?: string; removes?: string[] }[] = [
-  {
-    pattern: /(^|; )create (or replace )?function app\.register_erasure\b/,
-    adds: ERASURE_FUNCTION,
-  },
-  {
-    pattern:
-      /(^|; )create constraint trigger register_erasure after insert or update of status on app\.operation deferrable initially deferred /,
-    adds: ERASURE_TRIGGER,
-  },
-  {
-    pattern: /(^|; )drop function (if exists )?app\.register_erasure\b/,
-    removes: [ERASURE_FUNCTION, ERASURE_TRIGGER],
-  },
-  {
-    pattern: /(^|; )drop trigger (if exists )?register_erasure on app\.operation\b/,
-    removes: [ERASURE_TRIGGER],
-  },
-  { pattern: /(^|; )drop table (if exists )?app\.operation\b/, removes: [ERASURE_TRIGGER] },
-  {
-    pattern:
-      /(^|; )alter table (only )?app\.operation disable trigger (register_erasure|all|user)\b/,
-    removes: [ERASURE_TRIGGER],
-  },
+const FUNCTION_CREATE = /(^|; )create (or replace )?function app\.register_erasure\b/
+const TRIGGER_CREATE =
+  /(^|; )create constraint trigger register_erasure after insert or update of status on app\.operation deferrable initially deferred /
+const FUNCTION_BODY = [
+  "set search_path = ''",
+  "perform pg_advisory_xact_lock(7303004);",
+  "insert into app.erasure_registry as registered (organization_id, operation_id, message_id, state, state_version, reason, occurred_at, sequence)",
+  "case o.status when 'pending' then 'pending' when 'succeeded' then 'done' else 'denied' end",
+  "case o.status when 'pending' then 1 else 2 end",
+  "case when o.status in ('denied', 'failed') then o.status end",
+  "coalesce(o.completed_at, o.created_at)",
+  "from app.operation o where o.organization_id = new.organization_id and o.id = new.id",
+  "on conflict (organization_id, operation_id) do update set state = excluded.state, state_version = excluded.state_version, reason = excluded.reason, occurred_at = excluded.occurred_at, sequence = excluded.sequence where registered.state_version < excluded.state_version;",
+]
+const TRIGGER_WHEN = "for each row when (new.action = 'contact-message.erase')"
+const TRIGGER_CALLS = "execute function app.register_erasure()"
+const BACKFILL_INSERT = /^insert into app\.erasure_registry \(/
+const BACKFILL = [
+  "insert into app.erasure_registry (organization_id, operation_id, message_id, state, state_version, reason, occurred_at, sequence)",
+  "nextval('app.erasure_registry_sequence')",
+  "select distinct on (organization_id, operation_id) *",
+  "case status when 'pending' then 'pending' when 'succeeded' then 'done' else 'denied' end as state",
+  "case when status in ('denied', 'failed') then status end as reason",
+  "coalesce(completed_at, created_at) as occurred_at",
+  "case status when 'pending' then 3 else 0 end as precedence",
+  "from app.operation where action = 'contact-message.erase'",
+  "union all",
+  "case type when 'contact.message-erased' then 'done' else 'pending' end",
+  "from app.domain_event where type in ('contact.message-erased', 'contact.message-erasure-requested')",
+  "order by organization_id, operation_id, precedence, occurred_at desc",
+  "order by occurred_at, organization_id, operation_id",
 ]
 
-// Follows the migrations in order and returns what is missing at the end.
+const includesAll = (statement: string, parts: readonly string[]): boolean =>
+  parts.every((part) => statement.includes(part))
+
+// Follows the migrations in order and returns what is missing or altered at the end.
 export const missingErasureObjects = (migrationsFolder: string): string[] => {
-  const present = new Set<string>()
+  let functionPresent = false
+  let functionBodyValid = false
+  let triggerPresent = false
+  let triggerWhenValid = false
+  let triggerCallsValid = false
+  let backfillValid = false
+
   for (const { tag } of readJournal(migrationsFolder).entries) {
     const sql = readFileSync(join(migrationsFolder, `${tag}.sql`), "utf8")
     for (const block of sql.split("--> statement-breakpoint")) {
@@ -92,12 +112,54 @@ export const missingErasureObjects = (migrationsFolder: string): string[] => {
         .replace(/\s+/g, " ")
         .trim()
         .toLowerCase()
-      for (const { pattern, adds, removes = [] } of ERASURE_CHANGES) {
-        if (!pattern.test(statement)) continue
-        if (adds) present.add(adds)
-        for (const name of removes) present.delete(name)
+      if (FUNCTION_CREATE.test(statement)) {
+        functionPresent = true
+        functionBodyValid = includesAll(statement, FUNCTION_BODY)
+      } else if (TRIGGER_CREATE.test(statement)) {
+        triggerPresent = true
+        triggerWhenValid = statement.includes(TRIGGER_WHEN)
+        triggerCallsValid = statement.includes(TRIGGER_CALLS)
+      } else if (BACKFILL_INSERT.test(statement)) {
+        backfillValid = includesAll(statement, BACKFILL)
+      }
+
+      const removed: string[] = []
+      if (/(^|; )drop function (if exists )?app\.register_erasure\b/.test(statement)) {
+        removed.push("function", "trigger")
+      }
+      if (/(^|; )drop trigger (if exists )?register_erasure on app\.operation\b/.test(statement)) {
+        removed.push("trigger")
+      }
+      if (/(^|; )drop table (if exists )?app\.operation\b/.test(statement)) {
+        removed.push("trigger")
+      }
+      if (
+        /(^|; )alter table (only )?app\.operation disable trigger (register_erasure|all|user)\b/.test(
+          statement
+        )
+      ) {
+        removed.push("trigger")
+      }
+      if (removed.includes("function")) {
+        functionPresent = false
+        functionBodyValid = false
+      }
+      if (removed.includes("trigger")) {
+        triggerPresent = false
+        triggerWhenValid = false
+        triggerCallsValid = false
       }
     }
   }
-  return [ERASURE_FUNCTION, ERASURE_TRIGGER].filter((name) => !present.has(name))
+
+  const missing: string[] = []
+  if (!functionPresent) missing.push(ERASURE_FUNCTION)
+  else if (!functionBodyValid) missing.push(ERASURE_FUNCTION_BODY)
+  if (!triggerPresent) missing.push(ERASURE_TRIGGER)
+  else {
+    if (!triggerWhenValid) missing.push(ERASURE_TRIGGER_WHEN)
+    if (!triggerCallsValid) missing.push(ERASURE_TRIGGER_CALLS)
+  }
+  if (!backfillValid) missing.push(ERASURE_BACKFILL)
+  return missing
 }

@@ -230,6 +230,67 @@ describe("recoverStalledErasures with a snapshot older than the lock", () => {
   })
 })
 
+describe("two instances marking the same exhausted erasure (Spec 004, 8.1)", () => {
+  const harness = setupTestWorker()
+
+  it("marks it once when both saw it before the lock", async () => {
+    const { context, database } = harness
+    const messageId = await harness.submitMessage()
+    const { operationId } = await harness.requestErasure(messageId)
+    await database.pool.query(
+      "update pgboss.job set state = 'active', retry_count = retry_limit where id = $1",
+      [operationId]
+    )
+    await context.boss.fail(QUEUES.contactErase, operationId, new Error("forced failure"))
+
+    await database.pool.query(`
+      create function public.pause() returns boolean language plpgsql volatile as $$
+      begin
+        if current_setting('test.pause', true) = 'on' then
+          perform pg_advisory_xact_lock(1);
+        end if;
+        return true;
+      end $$;
+      alter table app.operation rename to operation_rows;
+      create view app.operation as select * from app.operation_rows where public.pause();
+    `)
+    const pool = new pg.Pool({ connectionString: database.url, options: "-c test.pause=on" })
+    const slowRecover = recoverStalledErasures({
+      unitOfWork: createContactErasureRecoveryUnitOfWork(
+        createDatabase({ client: pool }),
+        context.boss
+      ),
+    })
+    const recover = recoverStalledErasures({
+      unitOfWork: createContactErasureRecoveryUnitOfWork(context.db, context.boss),
+    })
+
+    const holder = await database.pool.connect()
+    let slow!: ReturnType<typeof slowRecover>
+    try {
+      await holder.query("begin")
+      await holder.query("select pg_advisory_xact_lock(1)")
+      slow = slowRecover()
+      await database.waitForBlocked(1)
+      expect(await recover()).toMatchObject({ exhausted: 1, exhaustedPending: 1 })
+      await holder.query("commit")
+      expect(await slow).toMatchObject({ exhausted: 0, exhaustedPending: 1 })
+    } finally {
+      await holder.query("rollback")
+      holder.release()
+      await slow.catch(() => undefined)
+      await closePool(pool)
+    }
+
+    const { rows } = await database.pool.query(
+      `select o.exhausted_at is not null as exhausted, count(*) over ()::int as total
+        from app.operation_rows o where o.id = $1`,
+      [operationId]
+    )
+    expect(rows).toEqual([{ exhausted: true, total: 1 }])
+  })
+})
+
 describe("erasure recovery in the worker (Spec 004, 8.1)", () => {
   const logs: string[] = []
   const harness = setupTestWorker(
