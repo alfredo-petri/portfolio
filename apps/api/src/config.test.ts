@@ -157,6 +157,16 @@ describe("loadApiConfig in production", () => {
     expect(message).toContain(name)
     expect(message).not.toContain(production[other])
   })
+
+  it("refuses repeated secrets in preview too, naming the variables", () => {
+    const preview = { ...production, PORTFOLIO_RUNTIME_ENV: "preview" }
+    expect(loadApiConfig(preview).runtimeEnv).toBe("preview")
+    expect(failure({ ...preview, CONTACT_RATE_LIMIT_SECRET: secret })).toBe(
+      "Invalid configuration: " +
+        "OPERATION_HASH_SECRET: must differ from the other secrets; " +
+        "CONTACT_RATE_LIMIT_SECRET: must differ from the other secrets"
+    )
+  })
 })
 
 describe("loadApiConfig runtime environments", () => {

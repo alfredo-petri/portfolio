@@ -101,12 +101,16 @@ const apiEnvSchema = z.strictObject(apiShape).superRefine((env, context) => {
   checkOriginProtocol(runtimeEnv, "BETTER_AUTH_URL", [env.BETTER_AUTH_URL], report)
   checkOriginProtocol(runtimeEnv, "WEB_ORIGINS", env.WEB_ORIGINS, report)
 
-  // Without it the submissions are counted in process memory (Spec 004, D-032).
-  if (
-    (runtimeEnv === "production" || runtimeEnv === "preview") &&
-    env.CONTACT_RATE_LIMIT_SECRET === undefined
-  ) {
-    report("CONTACT_RATE_LIMIT_SECRET", `is required in ${runtimeEnv}`)
+  if (runtimeEnv === "production" || runtimeEnv === "preview") {
+    // Without it the submissions are counted in process memory (Spec 004, D-032).
+    if (env.CONTACT_RATE_LIMIT_SECRET === undefined) {
+      report("CONTACT_RATE_LIMIT_SECRET", `is required in ${runtimeEnv}`)
+    }
+    for (const name of SECRET_NAMES) {
+      if (env[name] && SECRET_NAMES.some((other) => other !== name && env[other] === env[name])) {
+        report(name, "must differ from the other secrets")
+      }
+    }
   }
 
   if (runtimeEnv !== "production") return
@@ -123,11 +127,6 @@ const apiEnvSchema = z.strictObject(apiShape).superRefine((env, context) => {
   if (!env.GITHUB_CLIENT_ID && !env.GITHUB_CLIENT_SECRET) {
     report("GITHUB_CLIENT_ID", "is required in production")
     report("GITHUB_CLIENT_SECRET", "is required in production")
-  }
-  for (const name of SECRET_NAMES) {
-    if (env[name] && SECRET_NAMES.some((other) => other !== name && env[other] === env[name])) {
-      report(name, "must differ from the other secrets")
-    }
   }
 })
 
