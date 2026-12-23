@@ -28,10 +28,10 @@
 ## 2026-12-23 — Registro de eliminações (Spec 004, P3e)
 
 - **Gatilho adiado em vez de porta no caso de uso:** o registro reflete o estado da operação, sem regra de negócio nova. O gatilho alcança todo escritor de `app.operation`, inclusive a versão anterior durante a sobreposição de slots ou depois de um rollback, quando o backfill já não roda. Também é a forma de tomar a trava depois da conclusão do job, no commit. O custo é uma regra fora do TypeScript: o Drizzle não a conhece, e quem a protege são o `db:check`, o CA22 e os testes de integração.
-- **Recuperar em vez de impedir:** o pg-boss conclui o job quando a devolução falha no fim da drenagem, e isso não é configurável. O worker recupera os pedidos `pending` sem job. `contact.notify` ficou para a P3g.
+- **Recuperar em vez de impedir:** o pg-boss conclui o job quando a devolução falha no fim da drenagem, e isso não é configurável. O worker recupera os pedidos `pending` sem job. `contact.notify` ficou para a P3g, que resolveu o caso com `perJobResults` (D-044).
 - **Esgotamento marcado em `app.operation.exhausted_at`:** a alternativa era guardar a dead-letter por 10 anos, mas a regra dependeria da retenção de uma fila, e concluir ou apagar a cópia faria o pedido voltar sozinho. A coluna não é um estado novo: 8.1 mantém `pending`, que a restauração aplica. Quem marca é a reconciliação, porque a expiração e a queda do processo também esgotam o job, sem passar pelo handler.
 - **Migration com `lock_timeout` de 3 s:** a 0002 altera `app.operation`, e os envios entram na fila atrás dela. Falhar e repetir custa menos que parar os envios por uma transação presa.
-- **Pendências para a P3f, a P3g e a P3r:** em 6.4 da [spec 004](../specs/004-infraestrutura.md).
+- **Pendências para a P3f e a P3r:** em 6.4 da [spec 004](../specs/004-infraestrutura.md) (a da P3g está concluída).
 
 ## 2026-12-23 — Limite de envios compartilhado (Spec 004, D-032, P3d)
 
@@ -47,6 +47,8 @@
 - **Corpo do log exportado é o evento:** padrões reconhecem IP e e-mail, mas não um nome próprio. A mensagem, que é texto livre, fica só no stdout.
 - **Amostragem decidida pela API:** seguir a flag ou o trace ID do cliente deixaria um anônimo forçar ou impedir a exportação.
 - **Prazo próprio no envio final:** o exporter OTLP só interrompe conexão ociosa. Um coletor que responde aos poucos prendia o encerramento até o temporizador forçado.
+- **`perJobResults` para não perder jobs na drenagem:** uma rotina de recuperação própria resolveria `contact.notify`, mas faria o mesmo esforço e deixaria o mesmo risco em `operations.purge`; com `perJobResults`, a falha de devolução vira retentativa no pg-boss em qualquer fila. A recuperação de eliminações continua para os jobs que a versão anterior já concluiu sem executar.
+- **Esgotamento medido no ciclo de recuperação:** a gauge `portfolio.erasure.exhausted_pending` é atualizada na mesma transação que marca e conta os pedidos, sem IDs, para o alerta não depender de consultar operações no SigNoz.
 
 ## 2026-12-22 — D-040: biblioteca Morpheus
 
