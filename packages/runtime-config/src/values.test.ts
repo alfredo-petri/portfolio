@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest"
 
-import { integerBetween, isExactOrigin, originList, ratioBetween, socketPath } from "./values.ts"
+import {
+  integerBetween,
+  isExactOrigin,
+  optionalOtlpEndpoint,
+  originList,
+  ratioBetween,
+  socketPath,
+} from "./values.ts"
 
 describe("isExactOrigin", () => {
   it.each(["https://example.com", "https://example.com:8443", "http://127.0.0.1:4000"])(
@@ -70,5 +77,44 @@ describe("socketPath", () => {
     expect(schema.safeParse("/run/portfolio/rum/b.sock").success).toBe(true)
     expect(schema.safeParse("/run/portfolio/api/a.sock").success).toBe(false)
     expect(schema.safeParse("/run/portfolio/rum/a.sock/").success).toBe(false)
+  })
+})
+
+describe("optionalOtlpEndpoint", () => {
+  it.each(["http://otel-collector:4318", "https://otel.example.com/base", "http://[::1]:4318"])(
+    "accepts %s",
+    (value) => {
+      expect(optionalOtlpEndpoint.parse(value)).toBe(value)
+    }
+  )
+
+  it.each([
+    ["http://otel-collector:4318/", "http://otel-collector:4318"],
+    ["https://otel.example.com/base//", "https://otel.example.com/base"],
+  ])("removes the trailing slash of %s", (value, expected) => {
+    expect(optionalOtlpEndpoint.parse(value)).toBe(expected)
+  })
+
+  it("treats an empty value as missing", () => {
+    expect(optionalOtlpEndpoint.parse("")).toBeUndefined()
+  })
+
+  it.each([
+    "http://user:password@otel-collector:4318",
+    "http://user@otel-collector:4318",
+    "http://:password@otel-collector:4318",
+    "http://otel-collector:4318?token=value",
+    "http://otel-collector:4318?",
+    "http://otel-collector:4318#fragment",
+    "http://otel-collector:4318#",
+    "grpc://otel-collector:4317",
+    "ftp://otel-collector",
+    "file:///tmp/traces",
+    "otel-collector:4318",
+    "not-a-url",
+  ])("refuses %s without echoing it", (value) => {
+    const result = optionalOtlpEndpoint.safeParse(value)
+    expect(result.success).toBe(false)
+    expect(result.error?.message).not.toContain(value)
   })
 })

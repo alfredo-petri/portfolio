@@ -45,7 +45,6 @@ describe("API pool errors on idle connections", () => {
   const spanExporter = new InMemorySpanExporter()
   const harness = setupTestApp(
     {},
-    {},
     {
       logLevel: "info",
       logDestination: logs.destination,
@@ -93,7 +92,6 @@ describe("API pool errors on checked-out connections", () => {
   const logs = capture()
   const harness = setupTestApp(
     {},
-    {},
     {
       logLevel: "info",
       logDestination: logs.destination,
@@ -125,7 +123,6 @@ describe("API context shutdown with a checked-out client", () => {
   const logs = capture()
   const harness = setupTestApp(
     {},
-    {},
     {
       logLevel: "info",
       logDestination: logs.destination,
@@ -154,7 +151,6 @@ describe("API context shutdown with a checked-out client", () => {
 describe("API telemetry environment", () => {
   const logs = capture()
   const harness = setupTestApp(
-    {},
     { runtimeEnv: "preview", deploymentEnvironment: "production" },
     { logLevel: "info", logDestination: logs.destination }
   )

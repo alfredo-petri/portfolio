@@ -19,7 +19,6 @@ export {
   createOperationStore,
   type Database,
   type Transaction,
-  type UnitOfWorkOptions,
 } from "./adapters/unit-of-work.ts"
 export {
   createAuditLog,

@@ -13,7 +13,7 @@ const valid = {
 }
 
 describe("POST /v1/contact-messages rate limit (CA7)", () => {
-  const harness = setupTestApp({}, { contactRateLimit: CONTACT_RATE_LIMIT })
+  const harness = setupTestApp({ contactRateLimit: CONTACT_RATE_LIMIT })
 
   const submit = (remoteAddress: string, key: string = randomUUID()) =>
     harness.app.inject({

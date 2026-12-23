@@ -272,11 +272,6 @@ export const createContactNotificationLog = (
   },
 })
 
-export type UnitOfWorkOptions = {
-  // Test seam: wraps the transactional job scheduler, e.g. to force a failure.
-  decorateJobs?: (jobs: JobScheduler) => JobScheduler
-}
-
 const createJobScheduler = (tx: Transaction, boss: PgBoss): JobScheduler => ({
   enqueue: async (queue, data, options) => {
     const id = await boss.send(queue, data, { id: options.id, db: fromDrizzle(tx, sql) })
@@ -284,11 +279,7 @@ const createJobScheduler = (tx: Transaction, boss: PgBoss): JobScheduler => ({
   },
 })
 
-const contactPorts = (
-  tx: Transaction,
-  boss: PgBoss,
-  options: UnitOfWorkOptions
-): ContactTransactionPorts => ({
+const contactPorts = (tx: Transaction, boss: PgBoss): ContactTransactionPorts => ({
   messages: createContactMessageRepository(tx),
   operations: createOperationStore(tx),
   outbox: {
@@ -309,16 +300,12 @@ const contactPorts = (
       })
     },
   },
-  jobs: (options.decorateJobs ?? ((jobs) => jobs))(createJobScheduler(tx, boss)),
+  jobs: createJobScheduler(tx, boss),
 })
 
-export const createContactUnitOfWork = (
-  db: Database,
-  boss: PgBoss,
-  options: UnitOfWorkOptions = {}
-) => ({
+export const createContactUnitOfWork = (db: Database, boss: PgBoss) => ({
   run: <T>(work: (ports: ContactTransactionPorts) => Promise<T>): Promise<T> =>
-    db.transaction((tx) => work(contactPorts(tx, boss, options))),
+    db.transaction((tx) => work(contactPorts(tx, boss))),
 })
 
 export const createContactReadUnitOfWork = (db: Database, clock: Clock) => ({
@@ -336,21 +323,15 @@ export const createContactReadUnitOfWork = (db: Database, clock: Clock) => ({
 export const createContactErasurePorts = (
   tx: Transaction,
   boss: PgBoss,
-  clock: Clock,
-  options: UnitOfWorkOptions = {}
+  clock: Clock
 ): ContactErasurePorts => ({
-  ...contactPorts(tx, boss, options),
+  ...contactPorts(tx, boss),
   access: createAccessPolicy(createGrantReader(tx), clock),
   audit: createAuditLog(tx),
   operationReader: createOperationReader(tx),
 })
 
-export const createContactErasureUnitOfWork = (
-  db: Database,
-  boss: PgBoss,
-  clock: Clock,
-  options: UnitOfWorkOptions = {}
-) => ({
+export const createContactErasureUnitOfWork = (db: Database, boss: PgBoss, clock: Clock) => ({
   run: <T>(work: (ports: ContactErasurePorts) => Promise<T>): Promise<T> =>
-    db.transaction((tx) => work(createContactErasurePorts(tx, boss, clock, options))),
+    db.transaction((tx) => work(createContactErasurePorts(tx, boss, clock))),
 })

@@ -6,7 +6,7 @@ import {
   isExactOrigin,
   isLoopbackHttpOrigin,
   isReleaseVersion,
-  optionalHttpUrl,
+  optionalOtlpEndpoint,
   postgresUrl,
   ratioBetween,
 } from "./values.ts"
@@ -72,16 +72,24 @@ const KNOWN_KEYS = new Set<string>([...APPLICATION_KEYS, ...TOOL_KEYS])
 
 export type EnvironmentShape = Partial<Record<ApplicationKey, z.ZodType>>
 
+export type ParseOptions = {
+  // Variables that a dependency reads by itself, bypassing the validated configuration.
+  refusedInProduction?: (name: string) => boolean
+}
+
 // Validates only the variables a service declares, plus the PORTFOLIO_ namespace. Error messages
 // name variables and never echo values.
 export const parseEnvironment = <Output>(
   env: NodeJS.ProcessEnv,
   shape: EnvironmentShape,
-  schema: z.ZodType<Output>
+  schema: z.ZodType<Output>,
+  { refusedInProduction = () => false }: ParseOptions = {}
 ): Output => {
   const unknown = Object.keys(env).filter(
     (name) => name.startsWith("PORTFOLIO_") && !KNOWN_KEYS.has(name)
   )
+  const refused =
+    env.PORTFOLIO_RUNTIME_ENV === "production" ? Object.keys(env).filter(refusedInProduction) : []
   const selected = Object.fromEntries(
     Object.keys(shape)
       .filter((name) => env[name] !== undefined)
@@ -90,6 +98,7 @@ export const parseEnvironment = <Output>(
   const result = schema.safeParse(selected)
   const problems = [
     ...unknown.map((name) => `${name}: is not a known variable`),
+    ...refused.map((name) => `${name}: must not be set in production`),
     ...(result.error?.issues ?? []).map(
       (issue) => `${issue.path.join(".") || "env"}: ${issue.message}`
     ),
@@ -112,7 +121,7 @@ export const runtimeShape = {
 export const databaseServiceShape = {
   ...runtimeShape,
   DATABASE_URL: postgresUrl,
-  OTEL_EXPORTER_OTLP_ENDPOINT: optionalHttpUrl,
+  OTEL_EXPORTER_OTLP_ENDPOINT: optionalOtlpEndpoint,
   TRACE_SAMPLE_RATIO: ratioBetween(0.01, 1).default(1),
 } satisfies EnvironmentShape
 

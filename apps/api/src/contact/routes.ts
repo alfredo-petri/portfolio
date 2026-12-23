@@ -10,7 +10,7 @@ import { requestTraceparent } from "../http/trace.ts"
 
 export const registerContactRoutes = (app: FastifyInstance, context: ApiContext): void => {
   const submit = submitContactMessage({
-    unitOfWork: createContactUnitOfWork(context.db, context.boss, context.unitOfWork),
+    unitOfWork: createContactUnitOfWork(context.db, context.boss),
     clock: context.clock,
     hasher: createRequestHasher(context.config.operationHashSecret),
   })

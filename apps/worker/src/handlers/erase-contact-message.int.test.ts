@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"
+import { failAtCommit } from "@portfolio/db/testing"
 
 import { setupTestWorker } from "../../test/test-worker.ts"
 import { eraseContactMessage, requestContactMessageErasure } from "@portfolio/contact"
@@ -51,6 +52,50 @@ describe("contact.erase worker", () => {
       expect(audit.rows).toEqual([{ decision: "allowed", reason: null }])
       const [job] = await harness.context.boss.findJobs(QUEUES.contactErase)
       expect(job?.state).toBe("completed")
+    })
+  })
+
+  describe("failure at commit", () => {
+    const harness = setupTestWorker()
+    let stopFailing: () => Promise<void>
+
+    beforeAll(async () => {
+      stopFailing = await failAtCommit(
+        harness.database.pool,
+        "app.domain_event",
+        "new.type = 'contact.message-erased'"
+      )
+    })
+
+    it("rolls back the erasure and the completion, then erases once on the next attempt", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId } = await harness.requestErasure(messageId)
+      const handler = createEraseHandler(harness.context)
+      const state = async () => {
+        const { rows } = await harness.database.pool.query(
+          `select m.erased_at is not null as erased, o.status,
+              (select count(*)::int from app.domain_event e
+                where e.subject_id = m.id and e.type = 'contact.message-erased') as events
+            from app.contact_message m, app.operation o where m.id = $1 and o.id = $2`,
+          [messageId, operationId]
+        )
+        const [job] = await harness.context.boss.findJobs(QUEUES.contactErase)
+        return { ...rows[0], job: job?.state }
+      }
+
+      const first = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
+      expect(first?.error).toMatchObject({ cause: { message: "failure at commit" } })
+      expect(await state()).toEqual({ erased: false, status: "pending", events: 0, job: "retry" })
+
+      await stopFailing()
+      const second = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
+      expect(second).toEqual({ outcome: { outcome: "erased", operationId } })
+      expect(await state()).toEqual({
+        erased: true,
+        status: "succeeded",
+        events: 1,
+        job: "completed",
+      })
     })
   })
 

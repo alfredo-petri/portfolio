@@ -14,6 +14,12 @@
 - **Gate único:** só `PORTFOLIO_RUNTIME_ENV=production` ativa as regras de produção. A ausência é recusada quando `NODE_ENV` ou `DEPLOYMENT_ENVIRONMENT` é `production`, para que esquecer a variável não desligue os gates.
 - **Proxy confiável:** só o peer imediato conta (`hop === 0`): o socket Unix, ou loopback exato em TCP de desenvolvimento. Lista de redes e contagem de saltos foram descartadas por permitirem IP forjado.
 
+## 2026-12-23 — Ciclo de vida da API e do worker (Spec 004, P3b)
+
+- **Socket órfão:** só a conexão recusada prova abandono. O arquivo é movido e testado de novo antes de ser apagado, porque conferir e apagar em dois passos poderia remover o socket de outra instância que iniciasse no intervalo. A proteção reduz esse risco, mas supõe um processo por slot: o Node não oferece trava de arquivo, e inícios simultâneos no mesmo slot não são suportados.
+- **Concorrência global:** um limitador no processo envolve os handlers do pg-boss, que só limita por fila. Buscar jobs por conta própria evitaria que um job adquirido esperasse vaga, mas exigiria refazer a drenagem e a expiração que a biblioteca já oferece.
+- **Host do coletor:** a configuração não valida o host de `OTEL_EXPORTER_OTLP_ENDPOINT`. O nome interno é definido pelo Compose, e quem restringe o destino é a rede.
+
 ## 2026-12-22 — D-040: biblioteca Morpheus
 
 O proprietário aprovou a decisão D-040: a biblioteca de aparência passou a se chamar Morpheus, sem aliases nem período de coexistência. O [repositório](https://github.com/alfredo-petri/morpheus) está em `alfredo-petri/morpheus` (o endereço anterior só redireciona), a tag anotada `v0.6.0` aponta para o commit `fa144648399f70d6c5de0fd4435c592c51547b8e`, o pacote é `@alfredo-petri/morpheus`, o servidor documental é `morpheus-docs` e as URIs usam `morpheus://`.

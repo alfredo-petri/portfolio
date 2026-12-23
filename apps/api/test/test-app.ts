@@ -4,7 +4,7 @@ import type { FastifyInstance } from "fastify"
 import { afterAll, beforeAll } from "vitest"
 
 import type { Role } from "@portfolio/access"
-import { createDatabase, insertGrant, revokeGrant, type UnitOfWorkOptions } from "@portfolio/db"
+import { createDatabase, insertGrant, revokeGrant } from "@portfolio/db"
 import type { TelemetryConfig } from "@portfolio/telemetry"
 import { setupTestDatabase, type TestDatabase } from "@portfolio/db/testing/vitest"
 import type { Locale } from "@portfolio/shared-kernel"
@@ -44,7 +44,6 @@ const COUNTABLE = new Set([
 // Builds the API against a database cloned for the calling test file.
 // Rate limiting is generous by default so that tests submitting many messages are not throttled.
 export const setupTestApp = (
-  unitOfWork: UnitOfWorkOptions = {},
   config: Partial<
     Pick<
       ApiConfig,
@@ -85,7 +84,7 @@ export const setupTestApp = (
         },
         ...config,
       },
-      { unitOfWork, telemetry }
+      { telemetry }
     )
     state.app = await buildApp(state.context)
     const db = createDatabase({ client: database.pool })

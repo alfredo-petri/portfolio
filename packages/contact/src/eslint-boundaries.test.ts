@@ -66,6 +66,14 @@ describe("ESLint AST boundaries (CA23)", () => {
   it("fails the real access lint command for a forbidden fixture", () => {
     cliFails("packages/access", "packages/access/src/__eslint_fixture__.ts", 'import "drizzle-orm"')
   })
+
+  it("fails the real runtime-config lint command for a forbidden fixture", () => {
+    cliFails(
+      "packages/runtime-config",
+      "packages/runtime-config/src/__eslint_fixture__.ts",
+      'import "pg"'
+    )
+  })
 })
 
 describe("ESLint AST usage boundaries (CA24)", () => {

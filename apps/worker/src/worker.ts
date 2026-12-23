@@ -1,24 +1,31 @@
-import { QUEUES } from "@portfolio/db"
+import type { Job } from "pg-boss"
+
+import { QUEUES, type QueueName } from "@portfolio/db"
 
 import { startQueueMetrics } from "./queue-metrics.ts"
 
+import { createLimiter } from "./concurrency.ts"
 import type { WorkerContext } from "./context.ts"
 import { createNotifyHandler, type NotifyJobData } from "./handlers/notify-contact-message.ts"
 import { createEraseHandler, type EraseJobData } from "./handlers/erase-contact-message.ts"
 import { createPurgeOperationsHandler } from "./handlers/purge-operations.ts"
 
 export const startWorkers = async (context: WorkerContext): Promise<void> => {
-  const notify = createNotifyHandler(context)
-  await context.boss.work<NotifyJobData>(QUEUES.contactNotify, { batchSize: 1 }, async ([job]) => {
-    if (job) await notify(job)
-  })
-  const erase = createEraseHandler(context)
-  await context.boss.work<EraseJobData>(QUEUES.contactErase, { batchSize: 1 }, async ([job]) => {
-    if (job) await erase(job)
-  })
-  const purge = createPurgeOperationsHandler(context)
-  await context.boss.work(QUEUES.operationsPurge, { batchSize: 1 }, async ([job]) => {
-    await purge(job)
-  })
+  // pg-boss limits each queue on its own. Any queue may use the whole WORKER_CONCURRENCY, and the
+  // limiter keeps the sum within it; a job claimed without a free slot waits here (Spec 004, 6.1).
+  const { concurrency } = context.config
+  const limit = createLimiter(concurrency)
+  const consume = <T extends object>(queue: QueueName, handle: (job: Job<T>) => Promise<unknown>) =>
+    context.boss.work<T>(
+      queue,
+      { batchSize: 1, localConcurrency: concurrency },
+      async ([job]: Job<T>[]) => {
+        if (job) await limit(job.signal, () => handle(job))
+      }
+    )
+
+  await consume<NotifyJobData>(QUEUES.contactNotify, createNotifyHandler(context))
+  await consume<EraseJobData>(QUEUES.contactErase, createEraseHandler(context))
+  await consume(QUEUES.operationsPurge, createPurgeOperationsHandler(context))
   context.stopQueueMetrics = startQueueMetrics(context)
 }

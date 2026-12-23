@@ -31,7 +31,7 @@
 - **`trustProxy` do Fastify e IP real do cliente.** Na P2 fica desligado (sem proxy), e o limitador usa o endereço da conexão. Atrás do Nginx, a P3 define a lista de proxies confiáveis e só aceita `X-Forwarded-For` vindo deles; até lá o limite de envio por cliente ([decisão](#13-decisões-aprovadas)) não é válido em produção. O IP continua sem ser gravado ou registrado.
 - Domínio da API, `BETTER_AUTH_URL` público, cookies e CORS de produção.
 - **Pasta de migrations na imagem.** A prontidão lê os hashes das migrations empacotadas ao carregar `@portfolio/db`; a imagem de API e worker precisa conter `packages/db/migrations`, ou o processo falha ao iniciar. A P3 decide se mantém a leitura no carregamento ou passa a lê-la sob demanda.
-- **Costuras de teste no código de produção.** `decorateJobs` (unit of work da API) e `afterNotificationRecord` (transação de notificação do worker) só são usadas por testes e não são alimentadas por configuração de ambiente. A P3 avalia removê-las do caminho de produção, por exemplo montando as variantes de teste à parte.
+- **Costuras de teste no código de produção.** `decorateJobs` (unit of work da API) e `afterNotificationRecord` (transação de notificação do worker) só são usadas por testes e não são alimentadas por configuração de ambiente. **Resolvido na P3b (2026-12-23):** as duas saíram do código, e os testes provocam a falha com um gatilho no banco descartável.
 
 ## 2. Contexto DDD
 

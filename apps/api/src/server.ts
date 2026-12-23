@@ -1,6 +1,7 @@
 import { loadApiConfig } from "./config.ts"
 import { buildApp } from "./app.ts"
 import { createApiContext } from "./context.ts"
+import { listenOn } from "./http/listen.ts"
 
 const config = loadApiConfig(process.env)
 const context = await createApiContext(config)
@@ -28,10 +29,13 @@ const shutdown = async () => {
   clearTimeout(force)
   process.exit(0)
 }
-process.once("SIGTERM", () => void shutdown())
-process.once("SIGINT", () => void shutdown())
+// The listeners stay for the whole drain: without one, a repeated signal kills the process.
+process.on("SIGTERM", () => void shutdown())
+process.on("SIGINT", () => void shutdown())
 
-const { listen } = config
-await app.listen(
-  listen.kind === "socket" ? { path: listen.path } : { port: listen.port, host: listen.host }
-)
+try {
+  await listenOn(app, config.listen)
+} catch (error) {
+  // A signal during startup closes the app under the listener; the shutdown above ends the process.
+  if (!shuttingDown) throw error
+}

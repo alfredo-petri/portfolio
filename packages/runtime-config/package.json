@@ -8,7 +8,8 @@
   },
   "scripts": {
     "type-check": "tsc --noEmit -p .",
-    "test": "vitest run"
+    "test": "vitest run",
+    "lint": "eslint --max-warnings 0 src"
   },
   "dependencies": {
     "zod": "^4.6.7"

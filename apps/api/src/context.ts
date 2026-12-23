@@ -14,7 +14,6 @@ import {
   listenPoolErrors,
   safeErrorCode,
   type Database,
-  type UnitOfWorkOptions,
 } from "@portfolio/db"
 import { telemetryEnvironment } from "@portfolio/runtime-config"
 import type { Clock } from "@portfolio/shared-kernel"
@@ -31,7 +30,6 @@ export type ApiContext = {
   auth: Auth
   clock: Clock
   telemetry: Telemetry
-  unitOfWork: UnitOfWorkOptions
   close: () => Promise<boolean>
 }
 
@@ -39,7 +37,6 @@ export const systemClock: Clock = { now: () => new Date() }
 
 export type ApiContextOptions = {
   clock?: Clock
-  unitOfWork?: UnitOfWorkOptions
   telemetry?: Partial<TelemetryConfig>
 }
 
@@ -92,7 +89,6 @@ export const createApiContext = async (
     auth: createAuth(db, config.auth, { logger: createAuthLogger(telemetry) }),
     clock: options.clock ?? systemClock,
     telemetry,
-    unitOfWork: options.unitOfWork ?? {},
     close: async () => {
       if (finished) return true
       if (!bossStopped) {

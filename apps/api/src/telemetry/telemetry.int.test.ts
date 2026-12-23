@@ -32,7 +32,6 @@ describe("telemetry privacy and correlation (CA19, CA20, CA26)", () => {
   const metricExporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE)
   const logs = capture()
   const harness = setupTestApp(
-    {},
     { serviceVersion: manifestVersion },
     {
       spanExporter,
@@ -173,13 +172,10 @@ describe("telemetry privacy and correlation (CA19, CA20, CA26)", () => {
 })
 
 describe("OTLP collector failure (CA25)", () => {
-  const harness = setupTestApp(
-    {},
-    {
-      serviceVersion: manifestVersion,
-      otelEndpoint: "http://127.0.0.1:1",
-    }
-  )
+  const harness = setupTestApp({
+    serviceVersion: manifestVersion,
+    otelEndpoint: "http://127.0.0.1:1",
+  })
 
   it("accepts the submission without waiting for the collector and stores the job", async () => {
     const started = performance.now()
