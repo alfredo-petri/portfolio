@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto"
 import { beforeAll, describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"
+import { failAtCommit } from "@portfolio/db/testing"
 
-import { failAfterEnqueue } from "../../test/fail-after-enqueue.ts"
 import { WEB_ORIGIN, setupTestApp } from "../../test/test-app.ts"
 
 const submitPayload = (locale: "en" | "pt-BR" = "en") => ({
@@ -692,7 +692,13 @@ describe("erasure of the same message id in two organizations (P2-OP-09)", () =>
 describe("contact message erasure unexpected failure", () => {
   const harness = setupTestApp()
 
-  beforeAll(() => failAfterEnqueue(harness.database, "contact.erase"))
+  beforeAll(async () => {
+    await failAtCommit(
+      harness.database.pool,
+      "app.operation",
+      "new.action = 'contact-message.erase'"
+    )
+  })
 
   it("answers 500 internal_error with no-store when the transaction fails unexpectedly", async () => {
     const submitted = await harness.app.inject({

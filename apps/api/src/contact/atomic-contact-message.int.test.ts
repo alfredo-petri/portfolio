@@ -2,14 +2,21 @@ import { randomUUID } from "node:crypto"
 
 import { beforeAll, describe, expect, it } from "vitest"
 
-import { failAfterEnqueue } from "../../test/fail-after-enqueue.ts"
 import { setupTestApp } from "../../test/test-app.ts"
 
 describe("POST /v1/contact-messages atomicity (CA6)", () => {
-  // The real enqueue runs inside the transaction before the failure, so the job must roll back too.
   const harness = setupTestApp()
 
-  beforeAll(() => failAfterEnqueue(harness.database, "contact.notify"))
+  // Completing the operation is the last write, after the job was stored. The failure happens there,
+  // on the main transaction, so a job sent through another connection would survive it.
+  beforeAll(async () => {
+    await harness.database.pool.query(`
+      create function public.fail_completion() returns trigger language plpgsql as
+      $$ begin raise exception 'failure after enqueue'; end $$;
+      create trigger fail_completion after update on app.operation
+        for each row when (new.status = 'succeeded') execute function public.fail_completion();
+    `)
+  })
 
   it("rolls back the message, operation, event and the already enqueued job when the transaction fails", async () => {
     const response = await harness.app.inject({

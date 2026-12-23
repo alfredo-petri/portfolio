@@ -1,6 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest"
 
 import { QUEUES } from "@portfolio/db"
+import { failAtCommit } from "@portfolio/db/testing"
 
 import { setupTestWorker } from "../../test/test-worker.ts"
 import { createNotifyHandler, type NotifyJobData } from "./notify-contact-message.ts"
@@ -67,14 +68,10 @@ describe("contact.notify worker", () => {
   describe("failure between the notifier and the commit (CA8)", () => {
     const harness = setupTestWorker()
 
-    // The completion is the last write of the transaction, after the notification record.
+    let stopFailing: () => Promise<void>
+
     beforeAll(async () => {
-      await harness.database.pool.query(`
-        create function public.fail_completion() returns trigger language plpgsql as
-        $$ begin raise exception 'crash before commit'; end $$;
-        create trigger fail_completion after update on pgboss.job
-          for each row when (new.state = 'completed') execute function public.fail_completion();
-      `)
+      stopFailing = await failAtCommit(harness.database.pool, "app.contact_notification")
     })
 
     it("rolls back the record and the completion, then records once on the next attempt", async () => {
@@ -82,13 +79,16 @@ describe("contact.notify worker", () => {
       const handler = createNotifyHandler(harness.context)
 
       const first = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
-      expect(first?.error).toMatchObject({ cause: { message: "crash before commit" } })
+      expect(first?.error).toMatchObject({ cause: { message: "failure at commit" } })
       const afterFailure = await harness.database.pool.query(
         "select count(*)::int as total from app.contact_notification where message_id = $1",
         [messageId]
       )
       expect(afterFailure.rows).toEqual([{ total: 0 }])
-      await harness.database.pool.query("drop trigger fail_completion on pgboss.job")
+      const jobState = async () =>
+        (await harness.context.boss.findJobs(QUEUES.contactNotify))[0]?.state
+      expect(await jobState()).toBe("retry")
+      await stopFailing()
 
       const second = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
       expect(second).toEqual({ outcome: "notified" })
@@ -98,6 +98,7 @@ describe("contact.notify worker", () => {
         [messageId]
       )
       expect(afterRetry.rows).toEqual([{ total: 1 }])
+      expect(await jobState()).toBe("completed")
     })
   })
 

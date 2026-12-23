@@ -4,6 +4,8 @@ import pg from "pg"
 
 import { runMigrations } from "../migrate.ts"
 
+export { failAtCommit } from "./fail-at-commit.ts"
+
 const TEST_DATABASE_PATTERN = /^portfolio_test_[a-z0-9_]+$/
 
 export const assertTestDatabaseName = (name: string): void => {
