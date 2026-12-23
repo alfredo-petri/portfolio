@@ -199,7 +199,7 @@ describe("listenUnixSocket", () => {
       expect(readdirSync(directory)).toEqual(["a.sock"])
     } finally {
       rename.before = () => {}
-      other.close()
+      await closeServer(other)
     }
   })
 
@@ -222,8 +222,7 @@ describe("listenUnixSocket", () => {
       } finally {
         rename.before = () => {}
         rename.after = () => {}
-        other.close()
-        third.close()
+        await Promise.all([closeServer(other), closeServer(third)])
       }
     }
   )

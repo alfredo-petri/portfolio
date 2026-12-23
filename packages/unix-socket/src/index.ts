@@ -24,7 +24,10 @@ const isAbandoned = (path: string): Promise<boolean> =>
       probe.destroy()
       resolve(false)
     })
-    probe.once("error", (error: NodeJS.ErrnoException) => resolve(error.code === "ECONNREFUSED"))
+    probe.once("error", (error: NodeJS.ErrnoException) => {
+      probe.destroy()
+      resolve(error.code === "ECONNREFUSED")
+    })
   })
 
 // A killed process leaves its socket file behind, and binding to it fails. The file is moved aside

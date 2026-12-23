@@ -1,6 +1,7 @@
 import { createReadStream, readFileSync, statSync } from "node:fs"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import { extname, resolve, sep } from "node:path"
+import { pipeline } from "node:stream"
 
 import { CANONICAL_ORIGIN } from "@portfolio/runtime-config"
 
@@ -100,7 +101,9 @@ const parsePath = (url: string): ParsedPath => {
     return { malformed: true }
   }
   if (decoded.includes("\0") || decoded.includes("\\")) return { malformed: true }
-  if (decoded.split("/").some((segment) => segment === "..")) return { traversal: true }
+  if (decoded.split("/").some((segment) => segment === "." || segment === "..")) {
+    return { traversal: true }
+  }
   return { pathname: decoded }
 }
 
@@ -227,6 +230,16 @@ export const createWebHandler = ({
         )
         return
       }
+      if (!indexable) {
+        send(
+          res,
+          404,
+          { "content-type": "text/html; charset=utf-8", "cache-control": SHORT_CACHE },
+          notFoundHtml(),
+          method
+        )
+        return
+      }
       send(
         res,
         200,
@@ -255,6 +268,7 @@ export const createWebHandler = ({
 
     const file = resolveStaticFile(root, pathname)
     if (file && isRead) {
+      if (req.destroyed || req.socket.destroyed || res.destroyed) return
       const headers: Record<string, string> = {
         "content-type": MIME_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream",
         "cache-control": pathname.startsWith("/_astro/") ? ASSET_CACHE : HTML_CACHE,
@@ -263,16 +277,29 @@ export const createWebHandler = ({
         const stats = statSync(file)
         headers["content-length"] = String(stats.size)
         headers["last-modified"] = stats.mtime.toUTCString()
+      } catch {
+        send(
+          res,
+          404,
+          { "content-type": "text/html; charset=utf-8", "cache-control": SHORT_CACHE },
+          notFoundHtml(),
+          method
+        )
+        return
+      }
+      if (method === "HEAD") {
         res.writeHead(200, headers)
-        if (method === "HEAD") {
-          res.end()
+        res.end()
+        return
+      }
+      const stream = createReadStream(file)
+      let opened = false
+      const handleReadError = () => {
+        if (req.destroyed || req.socket.destroyed) {
+          if (!res.destroyed) res.destroy()
           return
         }
-        const stream = createReadStream(file)
-        stream.on("error", () => res.destroy())
-        stream.pipe(res)
-      } catch {
-        if (!res.headersSent) {
+        if (!res.headersSent && !res.destroyed) {
           send(
             res,
             404,
@@ -280,10 +307,26 @@ export const createWebHandler = ({
             notFoundHtml(),
             method
           )
-        } else {
+        } else if (!res.destroyed) {
           res.destroy()
         }
       }
+      stream.once("error", () => {
+        if (opened) return
+        stream.destroy()
+        handleReadError()
+      })
+      stream.once("open", () => {
+        opened = true
+        if (req.destroyed || req.socket.destroyed || res.destroyed || res.writableEnded) {
+          stream.destroy()
+          return
+        }
+        res.writeHead(200, headers)
+        pipeline(stream, res, (error) => {
+          if (error) handleReadError()
+        })
+      })
       return
     }
 

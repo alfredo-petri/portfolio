@@ -33,6 +33,7 @@ const BUILD_KEYS = [
   "SERVICE_VERSION",
   "SERVICE_COMMIT_SHA",
   "PUBLIC_ORIGIN",
+  "NODE_ENV",
 ]
 
 const buildEnv = (extraEnv: Record<string, string>): NodeJS.ProcessEnv => {
@@ -161,9 +162,13 @@ describe("web build with WEB_ADAPTER=node", () => {
       },
       /Invalid PUBLIC_ORIGIN/,
     ],
-  ])("refuses %s", (name, env, expected) => {
-    expect(buildFailure(name.replaceAll(" ", "-"), env)).toMatch(expected)
-  })
+  ])(
+    "refuses %s",
+    (name, env, expected) => {
+      expect(buildFailure(name.replaceAll(" ", "-"), env)).toMatch(expected)
+    },
+    30_000
+  )
 
   it("leaves the static mode unchanged even with an invalid PUBLIC_ORIGIN", () => {
     const other = build("static-invalid-origin", {
@@ -177,7 +182,7 @@ describe("web build with WEB_ADAPTER=node", () => {
     }
     expect(existsSync(join(other, "client"))).toBe(false)
     expect(existsSync(join(other, "server"))).toBe(false)
-  })
+  }, 30_000)
 
   it("uses only the explicit version and commit metadata in Docker builds", () => {
     const pages = ["index.html", "pt-br/index.html", "404.html"]

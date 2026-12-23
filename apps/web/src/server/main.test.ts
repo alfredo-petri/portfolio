@@ -9,9 +9,9 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 const APP = resolve(import.meta.dirname, "../..")
 const ROOT = resolve(APP, "../..")
 const CACHE = join(APP, "node_modules/.cache")
-const DIST = join(APP, "dist")
 mkdirSync(CACHE, { recursive: true })
 const TMP = mkdtempSync(join(CACHE, "web-main-"))
+const OUT = join(TMP, "node")
 const SOCKETS = join(TMP, "sockets")
 mkdirSync(SOCKETS, { recursive: true })
 const MAIN = resolve(import.meta.dirname, "main.ts")
@@ -29,6 +29,7 @@ const BUILD_KEYS = [
   "SERVICE_VERSION",
   "SERVICE_COMMIT_SHA",
   "PUBLIC_ORIGIN",
+  "NODE_ENV",
 ]
 
 type Response = {
@@ -60,11 +61,10 @@ const request = (socket: string, path: string): Promise<Response> =>
 let child: ChildProcess | undefined
 
 beforeAll(() => {
-  rmSync(DIST, { recursive: true, force: true })
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
   )
-  execFileSync("pnpm", ["exec", "astro", "build"], {
+  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", OUT], {
     cwd: APP,
     env: {
       ...base,
@@ -78,10 +78,13 @@ beforeAll(() => {
   })
 }, 180_000)
 
-afterAll(() => {
-  if (child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+afterAll(async () => {
+  if (child && child.exitCode === null && child.signalCode === null) {
+    const processToStop = child
+    processToStop.kill("SIGKILL")
+    await new Promise<void>((resolveExit) => processToStop.once("exit", () => resolveExit()))
+  }
   rmSync(TMP, { recursive: true, force: true })
-  rmSync(DIST, { recursive: true, force: true })
 })
 
 const launchMain = (socket: string, extraEnv: Record<string, string> = {}) => {
@@ -98,6 +101,8 @@ const launchMain = (socket: string, extraEnv: Record<string, string> = {}) => {
       PUBLIC_ORIGIN: ORIGIN,
       WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
       TEST_WEB_SOCKET: socket,
+      TEST_WEB_ENTRY_URL: pathToFileURL(join(OUT, "server", "entry.mjs")).href,
+      TEST_WEB_SERVER_DIR: join(OUT, "server"),
       ...extraEnv,
     },
     stdio: ["ignore", "ignore", "pipe"],
@@ -164,11 +169,11 @@ describe("web process entrypoint src/server/main.ts", () => {
 
       const home = await request(socket, "/")
       expect(home.status).toBe(200)
-      expect(home.body.equals(readFileSync(join(DIST, "client", "index.html")))).toBe(true)
+      expect(home.body.equals(readFileSync(join(OUT, "client", "index.html")))).toBe(true)
 
       const ptBr = await request(socket, "/pt-br")
       expect(ptBr.status).toBe(200)
-      expect(ptBr.body.equals(readFileSync(join(DIST, "client", "pt-br", "index.html")))).toBe(true)
+      expect(ptBr.body.equals(readFileSync(join(OUT, "client", "pt-br", "index.html")))).toBe(true)
 
       main.kill("SIGTERM")
       expect(await exited).toEqual({ code: 0, signal: null })
@@ -186,6 +191,31 @@ describe("web process entrypoint src/server/main.ts", () => {
     const { child: main, stderr } = launchMain(socket, {
       TEST_WEB_LISTEN_MARKER: marker,
       TEST_WEB_LISTEN_DELAY_MS: "10000",
+    })
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) =>
+        main.once("exit", (code, signal) => resolveExit({ code, signal: signal ?? null }))
+    )
+    try {
+      await waitForFile(marker, main, stderr)
+      const started = Date.now()
+      main.kill("SIGTERM")
+      expect(await exited).toEqual({ code: 0, signal: null })
+      expect(Date.now() - started).toBeLessThan(2_000)
+      expect(stderr()).toBe("")
+      expect(existsSync(socket)).toBe(false)
+    } finally {
+      if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+      rmSync(socket, { force: true })
+    }
+  }, 20_000)
+
+  it("exits 0 when SIGTERM arrives while the entry module is still loading", async () => {
+    const socket = join(SOCKETS, "entry.sock")
+    const marker = join(SOCKETS, "entry.marker")
+    const { child: main, stderr } = launchMain(socket, {
+      TEST_WEB_ENTRY_MARKER: marker,
+      TEST_WEB_ENTRY_DELAY_MS: "10000",
     })
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolveExit) =>
