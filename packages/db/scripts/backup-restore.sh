@@ -68,9 +68,19 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-docker_cmd run -d --rm --name "$CONTAINER" \
+# Rootless Docker picks the published port without seeing the ones in use on the host, so a taken
+# port is worth another attempt. Any other failure is not.
+starts=0
+until docker_cmd run -d --rm --name "$CONTAINER" \
   -e "POSTGRES_PASSWORD=$password" \
-  -p 127.0.0.1::5432 "$IMAGE" >/dev/null || fail "could not start isolated PostgreSQL container"
+  -p 127.0.0.1::5432 "$IMAGE" >/dev/null 2>"$WORKDIR/start.log"; do
+  starts=$((starts + 1))
+  if [ "$starts" -ge 5 ] || ! grep -q "address already in use" "$WORKDIR/start.log"; then
+    cat "$WORKDIR/start.log" >&2
+    fail "could not start isolated PostgreSQL container"
+  fi
+  docker_cmd rm -f "$CONTAINER" >/dev/null 2>&1 || true
+done
 
 attempts=0
 until docker_cmd exec "$CONTAINER" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do

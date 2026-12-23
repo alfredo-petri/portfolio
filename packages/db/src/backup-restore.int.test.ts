@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readdirSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -14,12 +14,12 @@ const DRILL_TIMEOUT_MS = 120_000
 const TEST_TIMEOUT_MS = DRILL_TIMEOUT_MS + 30_000
 
 // `tamper` is SQL that the script runs on the restored database before comparing it.
-const runDrill = (tamper?: string) => {
+const runDrill = (tamper?: string, env: NodeJS.ProcessEnv = {}) => {
   const tempRoot = mkdtempSync(join(tmpdir(), "portfolio-backup-test-"))
   try {
     const result = spawnSync("sh", tamper ? [SCRIPT, tamper] : [SCRIPT], {
       encoding: "utf8",
-      env: { ...process.env, TMPDIR: tempRoot },
+      env: { ...process.env, ...env, TMPDIR: tempRoot },
       timeout: DRILL_TIMEOUT_MS,
     })
     return {
@@ -78,6 +78,33 @@ describe.skipIf(skipsBackupDrill(process.env))("CA22 backup and restore", () => 
       expect(leftovers.stdout.trim()).toBe("")
     }
   )
+
+  // Rootless Docker picks the published port without seeing the ones in use on the host.
+  it("tries another port when the chosen one is taken", { timeout: TEST_TIMEOUT_MS }, () => {
+    const bin = mkdtempSync(join(tmpdir(), "portfolio-docker-shim-"))
+    const refused = join(bin, "refused")
+    writeFileSync(
+      join(bin, "docker"),
+      `#!/bin/sh
+PATH="\${PATH#*:}"
+if [ "$3 $4" = "run -d" ] && [ ! -e "${refused}" ]; then
+  : >"${refused}"
+  echo "listen tcp4 127.0.0.1:33290: bind: address already in use" >&2
+  exit 125
+fi
+exec docker "$@"
+`,
+      { mode: 0o755 }
+    )
+    try {
+      const result = runDrill(undefined, { PATH: `${bin}:${process.env.PATH}` })
+
+      expect(existsSync(refused)).toBe(true)
+      expect(result).toMatchObject({ status: 0, stderr: "", leftovers: [] })
+    } finally {
+      rmSync(bin, { recursive: true, force: true })
+    }
+  })
 
   it.each([
     [
