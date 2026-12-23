@@ -30,7 +30,7 @@ try {
   const missing = missingErasureObjects(MIGRATIONS_FOLDER)
   if (missing.length > 0) {
     process.stderr.write(
-      `The migrations must end with these objects of the erasure registry: ${missing.join(", ")}\n`
+      `The migrations must keep these parts of the erasure registry: ${missing.join(", ")}\n`
     )
     process.exit(1)
   }

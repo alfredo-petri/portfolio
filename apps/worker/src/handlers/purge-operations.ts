@@ -1,9 +1,10 @@
 import { SpanKind, runSpan } from "@portfolio/telemetry"
 import { purgeExpiredSubmissions } from "@portfolio/contact"
-import { QUEUES, QUEUE_DEFINITIONS } from "@portfolio/db"
+import { QUEUES } from "@portfolio/db"
 import { createOperationStore } from "@portfolio/db"
 
 import type { WorkerContext } from "../context.ts"
+import { reportFailedJob } from "./failed-job.ts"
 
 export const createPurgeOperationsHandler = (context: WorkerContext) => {
   const purge = purgeExpiredSubmissions({
@@ -40,26 +41,16 @@ export const createPurgeOperationsHandler = (context: WorkerContext) => {
           )
           return outcome
         } catch (error) {
-          context.telemetry.recordJob({
-            queue: QUEUES.operationsPurge,
-            outcome: "error",
-            durationMs: performance.now() - started,
-            retryCount,
-            definitive:
-              retryCount >=
-              (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.operationsPurge)
-                ?.retryLimit ?? 0),
-            hasDeadLetter: false,
-          })
-          logger.error(
+          throw reportFailedJob(
+            context.telemetry,
+            logger,
             {
-              event: "job.failed",
               queue: QUEUES.operationsPurge,
-              error_name: error instanceof Error ? error.name : "unknown",
+              retryCount,
+              durationMs: performance.now() - started,
             },
-            "job failed"
+            error
           )
-          throw error
         }
       }
     )

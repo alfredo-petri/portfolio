@@ -4,7 +4,11 @@ import type { ContactErasureRecoveryUnitOfWork } from "./ports.ts"
 
 const BATCH_SIZE = 100
 
-export type RecoverStalledErasuresResult = { requeued: number; exhausted: number }
+export type RecoverStalledErasuresResult = {
+  requeued: number
+  exhausted: number
+  exhaustedPending: number
+}
 
 // The queue may finish a job that never ran, which would leave a confirmed erasure waiting forever
 // (Spec 004, 8.1). The new job revalidates everything, so a repeated one has no further effect. An
@@ -29,5 +33,5 @@ export const recoverStalledErasures =
         )
         result.requeued++
       }
-      return result
+      return { ...result, exhaustedPending: await stalledErasures.countPendingExhausted() }
     })

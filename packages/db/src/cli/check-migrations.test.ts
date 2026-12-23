@@ -58,7 +58,7 @@ describe("check-migrations", () => {
       status: 1,
       stdout: "",
       stderr:
-        "The migrations must end with these objects of the erasure registry: function app.register_erasure, trigger register_erasure on app.operation\n",
+        "The migrations must keep these parts of the erasure registry: function app.register_erasure, trigger register_erasure on app.operation, erasure registry backfill\n",
     })
   })
 })

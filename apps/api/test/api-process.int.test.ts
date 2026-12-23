@@ -1,3 +1,7 @@
+import { once } from "node:events"
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
+
 import { beforeAll, describe, expect, it } from "vitest"
 
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
@@ -62,6 +66,37 @@ describe("API process entrypoint (P2)", () => {
     expect(await api.exited).toEqual({ code: 0, signal: null })
     expect(await storedMessages("Draining Person")).toBe(1)
     expect(api.stderr()).toBe("")
+  })
+
+  it("serves requests and leaves in time when the collector never finishes an answer (T19)", async () => {
+    // Each byte restarts the idle timeout of the exporter.
+    const collector = createServer((request, response) => {
+      request.resume()
+      response.writeHead(200)
+      const timer = setInterval(() => response.write(" "), 50)
+      response.on("close", () => clearInterval(timer))
+    })
+    collector.listen(0, "127.0.0.1")
+    await once(collector, "listening")
+    try {
+      const { port } = collector.address() as AddressInfo
+      const api = await processes.startOnTcp({
+        OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${port}`,
+        SHUTDOWN_TIMEOUT_MS: "3000",
+      })
+      const startedAt = performance.now()
+      expect((await submitMessage(api.address, "Slow Collector Person")).status).toBe(202)
+      expect(performance.now() - startedAt).toBeLessThan(2_000)
+
+      const signaledAt = performance.now()
+      api.signal("SIGTERM")
+      expect(await api.exited).toEqual({ code: 0, signal: null })
+      expect(performance.now() - signaledAt).toBeLessThan(2_000)
+      expect(api.stderr()).toBe("")
+    } finally {
+      collector.closeAllConnections()
+      collector.close()
+    }
   })
 
   it("leaves at SHUTDOWN_TIMEOUT_MS when a request holds a database client", async () => {

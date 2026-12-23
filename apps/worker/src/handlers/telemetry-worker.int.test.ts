@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs"
 
+import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs"
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace"
 import { describe, expect, it } from "vitest"
 
@@ -20,11 +21,13 @@ const IP = "203.0.113.9"
 
 describe("worker telemetry (CA19, CA20)", () => {
   const spanExporter = new InMemorySpanExporter()
+  const logExporter = new InMemoryLogRecordExporter()
   const lines: string[] = []
   const harness = setupTestWorker(
     {
       telemetry: {
         spanExporter,
+        logExporter,
         logDestination: { write: (line: string) => void lines.push(line) },
         logLevel: "info",
       },
@@ -63,6 +66,13 @@ describe("worker telemetry (CA19, CA20)", () => {
     expect(lines.join("\n")).not.toMatch(
       new RegExp(`Example Person|person@example\\.com|Hello, I would|${messageId}`)
     )
+    const [exportedLog] = logExporter.getFinishedLogRecords()
+    expect(exportedLog).toMatchObject({
+      eventName: "job.completed",
+      attributes: { queue: QUEUES.contactNotify, outcome: "notified" },
+      spanContext: { traceId: TRACE_ID, spanId: workerSpan?.spanContext().spanId },
+    })
+    expect(exportedLog?.resource.attributes["service.version"]).toBe(manifestVersion)
   })
 
   it("correlates purge completion and failure logs with spans without leaking errors", async () => {
@@ -92,9 +102,10 @@ describe("worker telemetry (CA19, CA20)", () => {
         },
       },
     } as never
-    await expect(createPurgeOperationsHandler(failing)()).rejects.toThrow(
-      "synthetic purge failure secret"
-    )
+    await expect(createPurgeOperationsHandler(failing)()).rejects.toMatchObject({
+      name: "Error",
+      message: "job failed",
+    })
     const failedLog = lines
       .map((line) => JSON.parse(line) as Record<string, unknown>)
       .find((entry) => entry.event === "job.failed" && entry.queue === QUEUES.operationsPurge)

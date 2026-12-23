@@ -79,7 +79,9 @@ describe("contact.notify worker", () => {
       const handler = createNotifyHandler(harness.context)
 
       const first = await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
-      expect(first?.error).toMatchObject({ cause: { message: "failure at commit" } })
+      expect(first?.error).toMatchObject({ name: "Error", message: "job failed (P0001)" })
+      expect(first?.error).not.toHaveProperty("cause")
+      expect(first?.error).not.toHaveProperty("stack")
       const afterFailure = await harness.database.pool.query(
         "select count(*)::int as total from app.contact_notification where message_id = $1",
         [messageId]
@@ -99,6 +101,38 @@ describe("contact.notify worker", () => {
       )
       expect(afterRetry.rows).toEqual([{ total: 1 }])
       expect(await jobState()).toBe("completed")
+    })
+  })
+
+  describe("error stored by the queue", () => {
+    const harness = setupTestWorker()
+
+    it("keeps only the error name and safe code in the queue and the dead letter", async () => {
+      harness.context.notifier = {
+        notify: async () => {
+          throw Object.assign(new Error("provider secret for person@example.com"), {
+            code: "08006",
+            detail: "select * from app.contact_message",
+          })
+        },
+      }
+      const messageId = await harness.submitMessage()
+      const handler = createNotifyHandler(harness.context)
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        await harness.runNext<NotifyJobData>(QUEUES.contactNotify, handler)
+      }
+
+      const { rows } = await harness.database.pool.query(
+        `select name, output, source_output from pgboss.job
+          where data->>'messageId' = $1 order by name`,
+        [messageId]
+      )
+      const stored = { name: "Error", message: "job failed (08006)" }
+      expect(rows).toEqual([
+        { name: QUEUES.contactNotify, output: stored, source_output: null },
+        { name: QUEUES.contactNotifyDead, output: null, source_output: stored },
+      ])
+      expect(JSON.stringify(rows)).not.toContain("provider secret")
     })
   })
 
@@ -196,7 +230,7 @@ describe("contact.notify worker", () => {
       })
       expect(current?.retryCount).toBe(1)
 
-      await expect(handler(stale!)).rejects.toThrow("is no longer held by this attempt")
+      await expect(handler(stale!)).rejects.toMatchObject({ name: "Error", message: "job failed" })
 
       const rows = await harness.database.pool.query(
         "select count(*)::int as total from app.contact_notification where message_id = $1",

@@ -5,13 +5,13 @@ import { SpanKind, runSpan } from "@portfolio/telemetry"
 import { notifyContactMessage, type NotifyContactMessageResult } from "@portfolio/contact"
 import {
   QUEUES,
-  QUEUE_DEFINITIONS,
   createContactMessageRepository,
   createContactNotificationLog,
   sql,
 } from "@portfolio/db"
 
 import type { WorkerContext } from "../context.ts"
+import { reportFailedJob } from "./failed-job.ts"
 
 export type NotifyJobData = {
   eventId: string
@@ -93,28 +93,16 @@ export const createNotifyHandler = (context: WorkerContext) => {
           )
           return outcome
         } catch (error) {
-          context.telemetry.recordJob({
-            queue: QUEUES.contactNotify,
-            outcome: "error",
-            durationMs: performance.now() - started,
-            retryCount: job.retryCount,
-            definitive:
-              job.retryCount >=
-              (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactNotify)?.retryLimit ??
-                0),
-            hasDeadLetter: Boolean(
-              QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactNotify)?.deadLetter
-            ),
-          })
-          logger.error(
+          throw reportFailedJob(
+            context.telemetry,
+            logger,
             {
-              event: "job.failed",
               queue: QUEUES.contactNotify,
-              error_name: error instanceof Error ? error.name : "unknown",
+              retryCount: job.retryCount,
+              durationMs: performance.now() - started,
             },
-            "job failed"
+            error
           )
-          throw error
         }
       }
     )

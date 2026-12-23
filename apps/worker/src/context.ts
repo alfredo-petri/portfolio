@@ -68,7 +68,9 @@ export const createWorkerContext = async (
   const telemetry = createTelemetry({
     serviceName: "portfolio-worker",
     serviceVersion: config.serviceVersion,
+    ...(config.serviceCommitSha ? { serviceCommitSha: config.serviceCommitSha } : {}),
     environment: telemetryEnvironment(config),
+    sampleRatio: config.traceSampleRatio,
     ...(config.otelEndpoint ? { otlpEndpoint: config.otelEndpoint } : {}),
     ...options.telemetry,
   })

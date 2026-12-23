@@ -109,6 +109,8 @@ export type StalledErasures = {
   lock: (limit: number) => Promise<StalledErasure[]>
   // The operation stays pending and is never returned by `lock` again.
   markExhausted: (organizationId: string, operationId: string) => Promise<void>
+  // Exhausted operations still pending, including those marked in earlier runs.
+  countPendingExhausted: () => Promise<number>
 }
 
 export type ContactErasureRecoveryUnitOfWork = UnitOfWork<{

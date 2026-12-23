@@ -85,15 +85,20 @@ CREATE TABLE IF NOT EXISTS app.contact_rate_limit ("client_key" text);`,
 describe("missingErasureObjects", () => {
   const FUNCTION = "function app.register_erasure"
   const TRIGGER = "trigger register_erasure on app.operation"
+  const FUNCTION_BODY = "function app.register_erasure body"
+  const TRIGGER_WHEN = "trigger register_erasure WHEN clause"
+  const TRIGGER_CALLS = "trigger register_erasure calls app.register_erasure"
+  const BACKFILL = "erasure registry backfill"
   const append = (statement: string) => (sql: string) =>
     `${sql}--> statement-breakpoint\n${statement}`
+  const replace = (from: string | RegExp, to: string) => (sql: string) => sql.replace(from, to)
 
   it("accepts the committed migrations", () => {
     expect(missingErasureObjects(MIGRATIONS_FOLDER)).toEqual([])
   })
 
   it.each<[string, (sql: string) => string, string[]]>([
-    ["is commented out", (sql) => sql.replace(/^/gm, "-- "), [FUNCTION, TRIGGER]],
+    ["is commented out", (sql) => sql.replace(/^/gm, "-- "), [FUNCTION, TRIGGER, BACKFILL]],
     [
       "is no longer deferred",
       (sql) => sql.replace("DEFERRABLE INITIALLY DEFERRED", "NOT DEFERRABLE"),
@@ -116,7 +121,59 @@ describe("missingErasureObjects", () => {
       [TRIGGER],
     ],
     ["is disabled with all", append("alter table app.operation disable trigger all;"), [TRIGGER]],
+    [
+      "no longer filters by action",
+      replace("NEW.\"action\" = 'contact-message.erase'", "NEW.\"action\" <> ''"),
+      [TRIGGER_WHEN],
+    ],
+    [
+      "calls another function",
+      replace('EXECUTE FUNCTION "app"."register_erasure"()', 'EXECUTE FUNCTION "app"."other"()'),
+      [TRIGGER_CALLS],
+    ],
   ])("reports the trigger when it %s", (_case, edit, missing) => {
     expect(withMigration("0002_erasure_registry.sql", edit, missingErasureObjects)).toEqual(missing)
+  })
+
+  it.each<[string, (sql: string) => string]>([
+    [
+      "drops the lock that orders the sequence",
+      replace(/PERFORM pg_advisory_xact_lock\(7303004\);/, ""),
+    ],
+    [
+      "overwrites a terminal state",
+      replace("WHERE registered.state_version < excluded.state_version;", ";"),
+    ],
+    [
+      "loses the failed reason",
+      replace("CASE WHEN o.status IN ('denied', 'failed') THEN o.status END", "NULL"),
+    ],
+  ])("reports the function body when it %s", (_case, edit) => {
+    expect(withMigration("0002_erasure_registry.sql", edit, missingErasureObjects)).toEqual([
+      FUNCTION_BODY,
+    ])
+  })
+
+  it.each<[string, (sql: string) => string]>([
+    [
+      "is removed",
+      replace(
+        /INSERT INTO "app"\."erasure_registry"\n  \("organization_id"[\s\S]*$/,
+        "select 1;\n"
+      ),
+    ],
+    ["stops filtering erasures", replace("WHERE action = 'contact-message.erase'", "")],
+    [
+      "loses the operation precedence",
+      replace("CASE status WHEN 'pending' THEN 3 ELSE 0 END AS precedence", "0 AS precedence"),
+    ],
+    [
+      "stops deduplicating by organization and operation",
+      replace("SELECT DISTINCT ON (organization_id, operation_id) *", "SELECT *"),
+    ],
+  ])("reports the backfill when it %s", (_case, edit) => {
+    expect(withMigration("0002_erasure_registry.sql", edit, missingErasureObjects)).toEqual([
+      BACKFILL,
+    ])
   })
 })

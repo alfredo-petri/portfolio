@@ -284,22 +284,22 @@ describe("erasures already exhausted in a 0.4.2 database (Spec 004, 8.1)", () =>
       const recover = recoverStalledErasures({
         unitOfWork: createContactErasureRecoveryUnitOfWork(createDatabase({ client: pool }), boss),
       })
-      expect(await recover()).toEqual({ requeued: 1, exhausted: 2 })
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await recover()).toEqual({ requeued: 1, exhausted: 2, exhaustedPending: 2 })
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 0, exhaustedPending: 2 })
 
       const { rows } = await pool.query(
         `select o.id, o.exhausted_at is not null as exhausted, o.status,
             (select count(*)::int from pgboss.job j where j.name = $1 and j.state = 'created'
               and j.data->>'operationId' = o.id::text) as queued
-          from app.operation o order by o.id`,
+          from app.operation o`,
         [QUEUES.contactErase]
       )
-      expect(rows).toEqual([
-        { id: withFailedJob, exhausted: true, status: "pending", queued: 0 },
-        { id: withDeadLetter, exhausted: true, status: "pending", queued: 0 },
-        { id: withoutTrace, exhausted: false, status: "pending", queued: 1 },
-        { id: waiting, exhausted: false, status: "pending", queued: 1 },
-      ])
+      expect(Object.fromEntries(rows.map((row) => [row.id, row]))).toEqual({
+        [withFailedJob]: { id: withFailedJob, exhausted: true, status: "pending", queued: 0 },
+        [withDeadLetter]: { id: withDeadLetter, exhausted: true, status: "pending", queued: 0 },
+        [withoutTrace]: { id: withoutTrace, exhausted: false, status: "pending", queued: 1 },
+        [waiting]: { id: waiting, exhausted: false, status: "pending", queued: 1 },
+      })
     } finally {
       await boss.stop({ graceful: false })
     }

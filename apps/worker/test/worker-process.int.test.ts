@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { once } from "node:events"
-import { createServer } from "node:net"
+import { createServer as createHttpServer } from "node:http"
+import { createServer, type AddressInfo } from "node:net"
 import { fileURLToPath } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
@@ -128,7 +129,7 @@ describe("worker process (CA18)", () => {
   })
 })
 
-describe("worker process shutdown with a stuck job", () => {
+describe("worker process shutdown with a stuck job or collector", () => {
   const harness = setupTestWorker()
 
   const startWorker = async (env: NodeJS.ProcessEnv = {}): Promise<ChildProcess> => {
@@ -177,6 +178,38 @@ describe("worker process shutdown with a stuck job", () => {
       child.kill("SIGKILL")
     }
   }
+
+  it("runs jobs and leaves in time when the collector never finishes an answer (T19)", async () => {
+    // Each byte restarts the idle timeout of the exporter.
+    const collector = createHttpServer((request, response) => {
+      request.resume()
+      response.writeHead(200)
+      const timer = setInterval(() => response.write(" "), 50)
+      response.on("close", () => clearInterval(timer))
+    })
+    collector.listen(0, "127.0.0.1")
+    await once(collector, "listening")
+    const { port } = collector.address() as AddressInfo
+    const child = await startWorker({ OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${port}` })
+    try {
+      const messageId = await harness.submitMessage()
+      await waitFor(async () => {
+        const [job] = await harness.context.boss.findJobs(QUEUES.contactNotify, {
+          where: { data: { messageId } },
+        })
+        return job?.state === "completed" ? true : undefined
+      })
+      const exited = once(child, "exit")
+      const signaledAt = performance.now()
+      child.kill("SIGTERM")
+      expect(await exited).toEqual([0, null])
+      expect(performance.now() - signaledAt).toBeLessThan(5_000)
+    } finally {
+      child.kill("SIGKILL")
+      collector.closeAllConnections()
+      collector.close()
+    }
+  })
 
   it("leaves without waiting for the timer when a job holds a database client", async () => {
     expect(await drainStuckJob(await startWorker())).toBeLessThan(12_900)
