@@ -28,6 +28,8 @@ As rotas administrativas ficam no escopo `/v1/admin`, com `Cache-Control: no-sto
 - Toda leitura de uma operação existente é auditada, permitida ou negada, com uma entrada por leitura. A operação lida fica em `resource_id`; `operation_id` permanece nulo, porque seu índice único aceita uma entrada por decisão. ID inexistente responde `404` sem auditoria.
 - Auditoria e eventos guardam o trace real da requisição ou do job. O worker grava o `traceparent` do job; se ele faltar ou for inválido, usa o do próprio span. `trace_id` fica nulo somente sem contexto de trace, como nos CLIs. Cabeçalho `traceparent` inválido nunca é gravado.
 
+**Variáveis lidas por dependências:** o Better Auth lê parte da configuração direto do ambiente, sem passar pela validação. Em produção, a API recusa `TEST`, que desliga a checagem de origem, e qualquer `BETTER_AUTH_*` fora do inventário, citando só o nome. Ao atualizar o Better Auth, confira se há novas variáveis sem esse prefixo.
+
 ## MCP, agentes e privacidade
 
 - O MCP documental local recebe apenas `docs/`, a identidade da versão e a skill de leitura. Não incluir informações operacionais privadas no manual. Para servidores remotos, OAuth com recurso e escopos próprios. Filtrar descoberta e verificar novamente a chamada.
