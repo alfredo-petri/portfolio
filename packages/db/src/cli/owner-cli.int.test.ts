@@ -11,7 +11,8 @@ import { uuidv7 } from "@portfolio/shared-kernel"
 
 import { bootstrapOwner } from "../bootstrap.ts"
 import { createDatabase } from "../database.ts"
-import { databaseUrl, dropDatabase, uniqueTestDatabaseName } from "../testing/index.ts"
+import { testDatabaseUrlForRole } from "../roles.ts"
+import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "../testing/index.ts"
 import { setupTestDatabase } from "../testing/test-database.ts"
 
 type CliResult = { code: number | null; stdout: string; stderr: string; elapsedMs: number }
@@ -49,7 +50,7 @@ const ownerArgs = (email: string, name: string) => [
 describe("owner CLIs from an empty database (T34, P2-OP-02)", () => {
   const adminUrl = inject("adminDatabaseUrl")
   const databaseName = uniqueTestDatabaseName()
-  const url = databaseUrl(adminUrl, databaseName)
+  const url = testDatabaseUrlForRole(adminUrl, databaseName, "migration")
   const organizationId = uuidv7()
   const env = { DATABASE_URL: url, PORTFOLIO_ORGANIZATION_ID: organizationId }
   const first = { email: `first-${randomUUID()}@example.com`, name: "First Person" }
@@ -80,7 +81,7 @@ describe("owner CLIs from an empty database (T34, P2-OP-02)", () => {
   }
 
   beforeAll(async () => {
-    await query(adminUrl, `create database "${databaseName}"`)
+    await createEmptyDatabase(adminUrl, databaseName)
   })
 
   afterAll(async () => {

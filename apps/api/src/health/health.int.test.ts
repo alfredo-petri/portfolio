@@ -40,7 +40,7 @@ describe("health checks (CA17)", () => {
     const harness = setupTestApp()
 
     it("is not ready", async () => {
-      await harness.context.boss.deleteQueue(QUEUES.operationsPurge)
+      await harness.database.pool.query("select pgboss.delete_queue($1)", [QUEUES.operationsPurge])
 
       const ready = await harness.app.inject({ method: "GET", url: "/health/ready" })
 

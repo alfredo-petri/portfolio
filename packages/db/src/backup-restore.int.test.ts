@@ -49,7 +49,7 @@ describe.skipIf(skipsBackupDrill(process.env))("CA22 backup and restore", () => 
         "app.erasure_registry=1",
         "auth.user=1",
         "pgboss.job=1",
-        "pgboss.queue=5",
+        "pgboss.queue=6",
         "pgboss.schedule=1",
       ]) {
         expect(stdout).toContain(count)

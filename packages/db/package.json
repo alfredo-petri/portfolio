@@ -17,6 +17,7 @@
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
     "bootstrap-owner": "node src/cli/bootstrap-owner.ts",
+    "provision-roles": "node src/cli/provision-roles.ts",
     "revoke-grant": "node src/cli/revoke-grant.ts"
   },
   "dependencies": {

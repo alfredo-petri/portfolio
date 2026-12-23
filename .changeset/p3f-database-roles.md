@@ -1,0 +1,7 @@
+---
+"@portfolio/db": minor
+"@portfolio/api": minor
+"@portfolio/worker": minor
+---
+
+Run the API, worker, migrations, operator CLIs and backup with separate least-privilege PostgreSQL logins. The new `pnpm db:provision-roles` command creates `portfolio_migration`, `portfolio_api`, `portfolio_worker`, `portfolio_backup` and the NOLOGIN `portfolio_erasure_trigger` owner from `DATABASE_ADMIN_URL` and the `PORTFOLIO_*_PASSWORD` environment variables, adopts managed schemas of existing databases for the migration role, and never stores passwords in SQL, logs or command arguments. The erasure trigger now runs as `SECURITY DEFINER` under its own owner, so the API and worker write operations without direct privileges on `app.erasure_registry` or its sequence. `db:migrate` grants the reviewed privileges after Drizzle and pg-boss, leaves `PUBLIC` without managed privileges, denies unreviewed future objects by default, and installs the internal `__pgboss__send-it` queue while limiting the worker to passing through that existing queue instead of creating queues. Migration: provision the roles first, give the migration login to `db:migrate`, `bootstrap-owner`, `revoke-grant` and the one-shot restoration, give the API and worker their own logins, and use the read-only backup login for dumps and erasure exports (it cannot read `app.contact_rate_limit`). The integration suites now run API and worker against those real roles and verify the role matrix.

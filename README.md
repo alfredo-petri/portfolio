@@ -25,7 +25,8 @@ Open `http://localhost:4321/` or `http://localhost:4321/pt-br`.
 | `pnpm test` | Tooling tests and the web unit, component and build tests |
 | `pnpm build` / `pnpm test:e2e` | Build the site and run the Playwright suite on it |
 | `pnpm dev:api` / `pnpm dev:worker` | Run the API or worker with reload after `pnpm db:migrate` |
-| `pnpm db:migrate` | Apply Drizzle migrations and reconcile pg-boss queues and schedules |
+| `pnpm db:provision-roles` | Provision the least-privilege PostgreSQL roles and managed object ownership (secret passwords stay in environment variables) |
+| `pnpm db:migrate` | Apply Drizzle migrations, reconcile pg-boss queues and schedules, and grant the reviewed role privileges |
 | `pnpm test:integration` | Integration suites against real PostgreSQL 18 and Docker (CA22) |
 | `pnpm changeset` | Describe a change for the next release |
 | `pnpm docs:check` | Verify the manual via MCP after [reader setup](docs/mcp.md) |

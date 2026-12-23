@@ -58,6 +58,10 @@ WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/portfolio-backup-restore.XXXXXX")" || fail
 chmod 700 "$WORKDIR"
 DUMP="$WORKDIR/portfolio.dump"
 password="portfolio-backup-password-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+migration_password="portfolio-migration-password-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+api_password="portfolio-api-password-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+worker_password="portfolio-worker-password-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
+backup_password="portfolio-backup-role-password-$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')"
 
 cleanup() {
   code=$?
@@ -103,13 +107,28 @@ run_psql() {
     psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 "$@"
 }
 
+run_migration_psql() {
+  database="$1"
+  shift
+  PGPASSWORD="$migration_password" docker_cmd exec -i -e PGPASSWORD "$CONTAINER" \
+    psql -h 127.0.0.1 -U portfolio_migration -d "$database" -v ON_ERROR_STOP=1 "$@"
+}
+
 run_psql postgres -c "create database \"$SOURCE\"" >/dev/null || fail "could not create source database"
 
-DATABASE_URL="postgres://postgres:${password}@127.0.0.1:${port}/${SOURCE}" \
+DATABASE_ADMIN_URL="postgres://postgres:${password}@127.0.0.1:${port}/${SOURCE}" \
+  PORTFOLIO_MIGRATION_PASSWORD="$migration_password" \
+  PORTFOLIO_API_PASSWORD="$api_password" \
+  PORTFOLIO_WORKER_PASSWORD="$worker_password" \
+  PORTFOLIO_BACKUP_PASSWORD="$backup_password" \
+  NODE_DISABLE_COMPILE_CACHE=1 "$NODE_BIN" "$DB_DIR/src/cli/provision-roles.ts" >/dev/null ||
+  fail "role provisioning of the source database failed"
+
+DATABASE_URL="postgres://portfolio_migration:${migration_password}@127.0.0.1:${port}/${SOURCE}" \
   NODE_DISABLE_COMPILE_CACHE=1 "$NODE_BIN" "$DB_DIR/src/cli/migrate.ts" >/dev/null ||
   fail "migration of the source database failed"
 
-run_psql "$SOURCE" >/dev/null <<'SQL'
+run_migration_psql "$SOURCE" >/dev/null <<'SQL'
 insert into app.organization (id, name) values
   ('0190d5a0-0000-7000-8000-00000000b301', 'Synthetic Backup Organization');
 
@@ -196,7 +215,7 @@ diff -U0 "$WORKDIR/source.counts" "$WORKDIR/target.counts" >&2 || fail "restored
 previous="$(run_psql "$TARGET" -Atc "select max(sequence) from app.erasure_registry;")" ||
   fail "could not read the restored erasure registry"
 [ "${previous:-0}" -gt 0 ] || fail "the restored erasure registry is empty"
-run_psql "$TARGET" >/dev/null <<'SQL' || fail "could not write an erasure to the restored database"
+run_migration_psql "$TARGET" >/dev/null <<'SQL' || fail "could not write an erasure to the restored database"
 insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id, idempotency_key, request_hash, status, created_at) values
   ('0190d5a0-0000-7000-8000-00000000b301', '0190d5a0-0000-7000-8000-00000000b324', 'user:synthetic-owner', 'contact-message.erase', 'contact-message', '0190d5a0-0000-7000-8000-00000000b310', '0190d5a0-0000-7000-8000-00000000b325', 'synthetic-hash-3', 'pending', now());
 SQL

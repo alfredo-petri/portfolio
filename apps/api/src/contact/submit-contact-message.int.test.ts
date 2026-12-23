@@ -51,10 +51,12 @@ describe("POST /v1/contact-messages", () => {
     const event = events.rows[0]!
     expect(event.payload).toEqual({ messageId: body.id, locale: "en" })
 
-    const jobs = await harness.context.boss.findJobs<{ eventId: string; messageId: string }>(
-      QUEUES.contactNotify,
-      { where: { id: event.id } }
-    )
+    const jobs = (
+      await harness.database.pool.query<{ data: { eventId: string; messageId: string } }>(
+        "select data from pgboss.job where name = $1 and id = $2",
+        [QUEUES.contactNotify, event.id]
+      )
+    ).rows
     expect(jobs).toHaveLength(1)
     expect(jobs[0]?.data).toMatchObject({ eventId: event.id, messageId: body.id })
   })

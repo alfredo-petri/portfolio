@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { recoverStalledErasures } from "@portfolio/contact"
 import {
+  DATABASE_ROLE_NAMES,
   QUEUES,
   closePool,
   createContactErasureRecoveryUnitOfWork,
@@ -197,8 +198,10 @@ describe("recoverStalledErasures with a snapshot older than the lock", () => {
       end $$;
       alter table app.operation rename to operation_rows;
       create view app.operation as select * from app.operation_rows where public.pause();
+      grant select, update on app.operation to ${DATABASE_ROLE_NAMES.worker};
+      grant execute on function public.pause() to ${DATABASE_ROLE_NAMES.worker};
     `)
-    const pool = new pg.Pool({ connectionString: database.url, options: "-c test.pause=on" })
+    const pool = new pg.Pool({ connectionString: database.workerUrl, options: "-c test.pause=on" })
     const slowRecover = recoverStalledErasures({
       unitOfWork: createContactErasureRecoveryUnitOfWork(
         createDatabase({ client: pool }),

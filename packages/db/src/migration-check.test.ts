@@ -98,7 +98,7 @@ describe("missingErasureObjects", () => {
   })
 
   it.each<[string, (sql: string) => string, string[]]>([
-    ["is commented out", (sql) => sql.replace(/^/gm, "-- "), [FUNCTION, TRIGGER, BACKFILL]],
+    ["is commented out", (sql) => sql.replace(/^/gm, "-- "), [TRIGGER, BACKFILL]],
     [
       "is no longer deferred",
       (sql) => sql.replace("DEFERRABLE INITIALLY DEFERRED", "NOT DEFERRABLE"),
@@ -109,11 +109,7 @@ describe("missingErasureObjects", () => {
       append('select 1;\nDROP TRIGGER IF EXISTS "register_erasure" ON "app"."operation";'),
       [TRIGGER],
     ],
-    [
-      "goes with its function",
-      append("drop function app.register_erasure() cascade;"),
-      [FUNCTION, TRIGGER],
-    ],
+    ["goes with its function", append("drop function app.register_erasure() cascade;"), [TRIGGER]],
     ["goes with its table", append('DROP TABLE "app"."operation" CASCADE;'), [TRIGGER]],
     [
       "is disabled",

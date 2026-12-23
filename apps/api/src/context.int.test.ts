@@ -58,7 +58,7 @@ describe("API pool errors on idle connections", () => {
     await connection.query("select 'sensitive-sql-marker'")
     connection.release()
 
-    const terminated = await harness.database.pool.query<{ terminated: boolean }>(
+    const terminated = await harness.database.adminPool.query<{ terminated: boolean }>(
       "select pg_terminate_backend($1) as terminated",
       [pid.rows[0]!.pid]
     )
@@ -104,7 +104,7 @@ describe("API pool errors on checked-out connections", () => {
       const pid = await connection.query<{ pid: number }>("select pg_backend_pid() as pid")
       await connection.query("begin")
 
-      await harness.database.pool.query("select pg_terminate_backend($1)", [pid.rows[0]!.pid])
+      await harness.database.adminPool.query("select pg_terminate_backend($1)", [pid.rows[0]!.pid])
 
       const entry = await waitForPoolError(logs.lines)
       expect(entry.msg).toBe("database pool error")
@@ -137,7 +137,7 @@ describe("API context shutdown with a checked-out client", () => {
       expect(await harness.context.close()).toBe(false)
       expect(performance.now() - started).toBeLessThan(3_000)
 
-      await harness.database.pool.query("select pg_terminate_backend($1)", [pid.rows[0]!.pid])
+      await harness.database.adminPool.query("select pg_terminate_backend($1)", [pid.rows[0]!.pid])
       const entry = await waitForPoolError(logs.lines)
       expect(entry.msg).toBe("database pool error")
       expect(entry.error_code).toBe("57P01")

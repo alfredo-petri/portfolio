@@ -115,7 +115,7 @@ export const setupApiProcesses = (database: TestDatabase) => {
       env: {
         PATH: process.env.PATH ?? "",
         NODE_DISABLE_COMPILE_CACHE: "1",
-        DATABASE_URL: database.url,
+        DATABASE_URL: database.apiUrl,
         PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,
         OPERATION_HASH_SECRET: SECRET,
         SERVICE_VERSION,
@@ -189,7 +189,7 @@ export const holdContactWrites = async (database: TestDatabase) => {
   return {
     waitForBlockedRequest: () =>
       waitFor(async () => {
-        const blocked = await database.pool.query(
+        const blocked = await database.adminPool.query(
           `select pid from pg_stat_activity
             where datname = current_database() and pid <> $1 and wait_event_type = 'Lock'
               and query like '%contact_message%'`,
