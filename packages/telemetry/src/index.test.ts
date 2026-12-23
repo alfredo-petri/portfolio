@@ -402,6 +402,7 @@ describe("queue and job metrics", () => {
       { queue: "contact.notify", state: "queued", value: 3 },
       { queue: "contact.erase.dead", state: "failed", value: 1 },
     ])
+    telemetry.recordExhaustedPending(3)
     await telemetry.forceFlush()
     const metrics = metricExporter
       .getMetrics()
@@ -413,6 +414,9 @@ describe("queue and job metrics", () => {
     expect(byName.has("portfolio.job.dead_letter")).toBe(true)
     expect(byName.has("portfolio.job.definitive_failures")).toBe(true)
     expect(byName.has("portfolio.queue.depth")).toBe(true)
+    expect(byName.get("portfolio.erasure.exhausted_pending")?.dataPoints).toMatchObject([
+      { attributes: {}, value: 3 },
+    ])
     const sample: { attributes: Record<string, unknown> }[] = []
     for (const metric of byName.values()) {
       const points = (Array.isArray(metric.dataPoints)

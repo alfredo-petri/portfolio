@@ -1,3 +1,4 @@
+import { AggregationTemporality, InMemoryMetricExporter } from "@opentelemetry/sdk-metrics"
 import pg from "pg"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
@@ -53,28 +54,28 @@ describe("recoverStalledErasures (Spec 004, 8.1)", () => {
       await holder.query("lock table pgboss.job in exclusive mode")
       first = recover()
       await harness.database.waitForBlocked(1)
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await recover()).toMatchObject({ requeued: 0, exhausted: 0 })
       await holder.query("commit")
     } finally {
       await holder.query("rollback")
       holder.release()
     }
-    expect(await first).toEqual({ requeued: 1, exhausted: 0 })
-    expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+    expect(await first).toMatchObject({ requeued: 1, exhausted: 0 })
+    expect(await recover()).toMatchObject({ requeued: 0, exhausted: 0 })
     expect(await jobStates(harness, operationId)).toEqual(["completed", "created"])
 
     const handler = createEraseHandler(harness.context)
     expect(await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)).toEqual({
       outcome: { outcome: "erased", operationId },
     })
-    expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+    expect(await recover()).toMatchObject({ requeued: 0, exhausted: 0 })
   })
 
   it("queues an erasure whose job was deleted", async () => {
     const operationId = await requestErasure(harness)
     await harness.database.pool.query("delete from pgboss.job where id = $1", [operationId])
 
-    expect(await recover()).toEqual({ requeued: 1, exhausted: 0 })
+    expect(await recover()).toMatchObject({ requeued: 1, exhausted: 0 })
     expect(await jobStates(harness, operationId)).toEqual(["created"])
   })
 
@@ -87,7 +88,7 @@ describe("recoverStalledErasures (Spec 004, 8.1)", () => {
         [operationId, state]
       )
 
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await recover()).toMatchObject({ requeued: 0, exhausted: 0 })
       expect(await jobStates(harness, operationId)).toEqual([state])
     }
   )
@@ -131,27 +132,27 @@ describe("recoverStalledErasures (Spec 004, 8.1)", () => {
       await exhaust(operationId)
       await leaveOnly(operationId)
 
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 1 })
+      expect(await recover()).toMatchObject({ requeued: 0, exhausted: 1 })
 
       expect(before).toMatchObject({ status: "pending", exhausted: false, registered: "pending" })
       expect(await operation(operationId)).toEqual({ ...before, exhausted: true })
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await recover()).toMatchObject({ requeued: 0, exhausted: 0 })
     })
 
     it("never queues a marked request again, with its dead letter completed or gone", async () => {
       const operationId = await requestErasure(harness)
       await exhaust(operationId)
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 1 })
+      expect(await recover()).toMatchObject({ requeued: 0, exhausted: 1 })
 
       await deleteFailedJob(operationId)
       await harness.database.pool.query(
         "update pgboss.job set state = 'completed' where name = $1 and data->>'operationId' = $2",
         [QUEUES.contactEraseDead, operationId]
       )
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await recover()).toMatchObject({ requeued: 0, exhausted: 0 })
 
       await deleteDeadLetter(operationId)
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await recover()).toMatchObject({ requeued: 0, exhausted: 0 })
       expect(await jobStates(harness, operationId)).toEqual([])
     })
 
@@ -215,9 +216,9 @@ describe("recoverStalledErasures with a snapshot older than the lock", () => {
       await holder.query("select pg_advisory_xact_lock($1)", [PAUSE_LOCK])
       slow = slowRecover()
       await database.waitForBlocked(1)
-      expect(await recover()).toEqual({ requeued: 1, exhausted: 0 })
+      expect(await recover()).toMatchObject({ requeued: 1, exhausted: 0 })
       await holder.query("commit")
-      expect(await slow).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await slow).toMatchObject({ requeued: 0, exhausted: 0 })
     } finally {
       await holder.query("rollback")
       holder.release()
@@ -265,5 +266,62 @@ describe("erasure recovery in the worker (Spec 004, 8.1)", () => {
     await completeWithoutRunning(harness, operationId)
     vi.advanceTimersByTime(ERASURE_RECOVERY_INTERVAL_MS)
     expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe("erasure recovery metrics (Spec 004, 6.4)", () => {
+  const metricExporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE)
+  const harness = setupTestWorker(
+    { telemetry: { logLevel: "silent", metricExporter } },
+    { background: true }
+  )
+
+  const metricPoints = () => {
+    const metrics = metricExporter
+      .getMetrics()
+      .flatMap((resource) => resource.scopeMetrics)
+      .flatMap((scope) => scope.metrics)
+      .filter((metric) => metric.descriptor.name === "portfolio.erasure.exhausted_pending")
+    return metrics.flatMap((metric) =>
+      (Array.isArray(metric.dataPoints) ? metric.dataPoints : [metric.dataPoints]).map((point) => ({
+        value: point.value,
+        attributes: point.attributes,
+      }))
+    )
+  }
+
+  it("reports how many exhausted requests are still pending, without IDs", async () => {
+    const alreadyMarkedMessage = await harness.submitMessage()
+    const alreadyMarked = (await harness.requestErasure(alreadyMarkedMessage)).operationId
+    await harness.database.pool.query(
+      "update app.operation set exhausted_at = now() where id = $1",
+      [alreadyMarked]
+    )
+    const messageId = await harness.submitMessage()
+    const exhausted = (await harness.requestErasure(messageId)).operationId
+    await harness.database.pool.query(
+      "update pgboss.job set state = 'active', retry_count = retry_limit where id = $1",
+      [exhausted]
+    )
+    await harness.context.boss.fail(QUEUES.contactErase, exhausted, new Error("forced failure"))
+    const toRequeue = (await harness.requestErasure(await harness.submitMessage())).operationId
+    await harness.database.pool.query("delete from pgboss.job where id = $1", [toRequeue])
+
+    const stop = startErasureRecovery(harness.context)!
+    try {
+      await expect
+        .poll(
+          async () => {
+            await harness.context.telemetry.forceFlush()
+            return metricPoints()
+          },
+          { timeout: 5_000 }
+        )
+        .toEqual([{ value: 2, attributes: {} }])
+      const serialized = JSON.stringify(metricExporter.getMetrics())
+      for (const id of [alreadyMarked, exhausted, toRequeue]) expect(serialized).not.toContain(id)
+    } finally {
+      stop()
+    }
   })
 })

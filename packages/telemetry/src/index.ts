@@ -104,6 +104,7 @@ export type Telemetry = {
   }) => void
   runWithSpan: <T>(span: Span, fn: () => T) => T
   recordQueueDepth: (depths: readonly { queue: string; state: string; value: number }[]) => void
+  recordExhaustedPending: (count: number) => void
   forceFlush: () => Promise<void>
   shutdown: () => Promise<void>
 }
@@ -413,6 +414,13 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
       )
     }
   })
+  let exhaustedPending: number | undefined
+  const exhaustedGauge = meter.createObservableGauge("portfolio.erasure.exhausted_pending", {
+    description: "Pending erasure operations that used up their attempts",
+  })
+  exhaustedGauge.addCallback((result) => {
+    if (exhaustedPending !== undefined) result.observe(exhaustedPending)
+  })
 
   const localLogs = config.logDestination ?? pino.destination(1)
   const logger = pino(
@@ -479,6 +487,9 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
       for (const entry of entries) {
         depths.set(`${entry.queue}:${entry.state}`, entry)
       }
+    },
+    recordExhaustedPending: (count) => {
+      exhaustedPending = count
     },
     forceFlush: async () => {
       await settleWithin(FLUSH_TIMEOUT_MS, [

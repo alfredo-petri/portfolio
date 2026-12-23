@@ -21,7 +21,8 @@ export const startErasureRecovery = (context: WorkerContext): (() => void) | nul
     if (running) return
     running = true
     try {
-      const { requeued, exhausted } = await recover()
+      const { requeued, exhausted, exhaustedPending } = await recover()
+      context.telemetry.recordExhaustedPending(exhaustedPending)
       if (requeued > 0) {
         context.telemetry.logger.warn(
           { event: "contact.erase-requeued", requeued },

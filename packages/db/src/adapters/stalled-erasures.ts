@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, or, sql } from "drizzle-orm"
+import { and, asc, eq, isNotNull, isNull, or, sql } from "drizzle-orm"
 
 import type { StalledErasures } from "@portfolio/contact"
 import { QUEUES } from "@portfolio/shared-kernel"
@@ -65,5 +65,18 @@ export const createStalledErasures = (tx: Transaction): StalledErasures => ({
       .update(operation)
       .set({ exhaustedAt: sql`now()` })
       .where(and(eq(operation.organizationId, organizationId), eq(operation.id, operationId)))
+  },
+  countPendingExhausted: async () => {
+    const [row] = await tx
+      .select({ total: sql<number>`count(*)::int` })
+      .from(operation)
+      .where(
+        and(
+          eq(operation.action, "contact-message.erase"),
+          eq(operation.status, "pending"),
+          isNotNull(operation.exhaustedAt)
+        )
+      )
+    return row?.total ?? 0
   },
 })

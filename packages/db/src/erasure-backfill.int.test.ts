@@ -284,8 +284,8 @@ describe("erasures already exhausted in a 0.4.2 database (Spec 004, 8.1)", () =>
       const recover = recoverStalledErasures({
         unitOfWork: createContactErasureRecoveryUnitOfWork(createDatabase({ client: pool }), boss),
       })
-      expect(await recover()).toEqual({ requeued: 1, exhausted: 2 })
-      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await recover()).toEqual({ requeued: 1, exhausted: 2, exhaustedPending: 2 })
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 0, exhaustedPending: 2 })
 
       const { rows } = await pool.query(
         `select o.id, o.exhausted_at is not null as exhausted, o.status,
