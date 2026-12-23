@@ -3,8 +3,6 @@ import { createWorkerContext } from "./context.ts"
 import { createHealthServer } from "./health.ts"
 import { startWorkers } from "./worker.ts"
 
-const SHUTDOWN_TIMEOUT_MS = 13_000
-
 const config = loadWorkerConfig(process.env)
 
 const context = await createWorkerContext(config)
@@ -20,7 +18,7 @@ let shuttingDown = false
 const shutdown = async () => {
   if (shuttingDown) return
   shuttingDown = true
-  const force = setTimeout(() => process.exit(0), SHUTDOWN_TIMEOUT_MS)
+  const force = setTimeout(() => process.exit(0), config.shutdownTimeoutMs)
   try {
     running = false
     health.close()

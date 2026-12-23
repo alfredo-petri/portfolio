@@ -11,6 +11,7 @@ import {
   type Database,
   type Transaction,
 } from "@portfolio/db"
+import { telemetryEnvironment } from "@portfolio/runtime-config"
 import type { Clock } from "@portfolio/shared-kernel"
 import {
   createTelemetry,
@@ -70,7 +71,7 @@ export const createWorkerContext = async (
   const telemetry = createTelemetry({
     serviceName: "portfolio-worker",
     serviceVersion: config.serviceVersion,
-    environment: config.deploymentEnvironment,
+    environment: telemetryEnvironment(config),
     ...(config.otelEndpoint ? { otlpEndpoint: config.otelEndpoint } : {}),
     ...options.telemetry,
   })

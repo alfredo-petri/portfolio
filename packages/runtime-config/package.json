@@ -1,0 +1,22 @@
+{
+  "name": "@portfolio/runtime-config",
+  "version": "0.4.2",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "type-check": "tsc --noEmit -p .",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@vitest/coverage-v8": "4.1.7",
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.7"
+  }
+}

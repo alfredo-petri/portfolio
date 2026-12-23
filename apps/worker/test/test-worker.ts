@@ -65,10 +65,14 @@ export const setupTestWorker = (
       {
         databaseUrl: database.url,
         serviceVersion: "0.0.0-test",
+        runtimeEnv: "development",
         deploymentEnvironment: "test",
         background: false,
+        concurrency: 2,
         healthPort: 0,
         healthHost: "127.0.0.1",
+        shutdownTimeoutMs: 13_000,
+        traceSampleRatio: 1,
         ...config,
       },
       {

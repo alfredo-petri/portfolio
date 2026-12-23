@@ -16,6 +16,7 @@
     "@portfolio/access": "workspace:*",
     "@portfolio/contact": "workspace:*",
     "@portfolio/db": "workspace:*",
+    "@portfolio/runtime-config": "workspace:*",
     "@portfolio/shared-kernel": "workspace:*",
     "@portfolio/telemetry": "workspace:*",
     "better-auth": "^1.7.31",

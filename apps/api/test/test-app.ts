@@ -48,7 +48,12 @@ export const setupTestApp = (
   config: Partial<
     Pick<
       ApiConfig,
-      "contactRateLimit" | "otelEndpoint" | "serviceVersion" | "deploymentEnvironment"
+      | "contactRateLimit"
+      | "otelEndpoint"
+      | "serviceVersion"
+      | "runtimeEnv"
+      | "deploymentEnvironment"
+      | "listen"
     >
   > = {},
   telemetry: Partial<TelemetryConfig> = { logLevel: "silent" }
@@ -65,8 +70,10 @@ export const setupTestApp = (
         operationHashSecret: "test-operation-hash-secret",
         serviceVersion: "0.0.0-test",
         deploymentEnvironment: "test",
-        port: 0,
-        host: "127.0.0.1",
+        runtimeEnv: "development",
+        listen: { kind: "tcp", host: "127.0.0.1", port: 0 },
+        shutdownTimeoutMs: 4_000,
+        traceSampleRatio: 1,
         contactRateLimit: { max: 10_000, windowMs: 60_000 },
         webOrigins: [WEB_ORIGIN],
         auth: {

@@ -150,3 +150,17 @@ describe("API context shutdown with a checked-out client", () => {
     expect(await harness.context.close()).toBe(true)
   })
 })
+
+describe("API telemetry environment", () => {
+  const logs = capture()
+  const harness = setupTestApp(
+    {},
+    { runtimeEnv: "preview", deploymentEnvironment: "production" },
+    { logLevel: "info", logDestination: logs.destination }
+  )
+
+  it("labels a preview of the production digest as preview", () => {
+    harness.context.telemetry.logger.info("ready")
+    expect(parsedLogs(logs.lines).at(-1)?.["deployment.environment"]).toBe("preview")
+  })
+})
