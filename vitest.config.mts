@@ -61,6 +61,9 @@ export default {
       packageUnit("access-unit", "packages/access", ["packages/access/src/**/*.test.ts"]),
       packageUnit("contact-unit", "packages/contact", ["packages/contact/src/**/*.test.ts"]),
       packageUnit("telemetry-unit", "packages/telemetry", ["packages/telemetry/src/**/*.test.ts"]),
+      packageUnit("runtime-config-unit", "packages/runtime-config", [
+        "packages/runtime-config/src/**/*.test.ts",
+      ]),
       packageUnit("shared-kernel-unit", "packages/shared-kernel", [
         "packages/shared-kernel/src/**/*.test.ts",
       ]),

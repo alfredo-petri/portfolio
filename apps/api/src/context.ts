@@ -16,6 +16,7 @@ import {
   type Database,
   type UnitOfWorkOptions,
 } from "@portfolio/db"
+import { telemetryEnvironment } from "@portfolio/runtime-config"
 import type { Clock } from "@portfolio/shared-kernel"
 
 import { createAuth, type Auth } from "./auth/auth.ts"
@@ -63,7 +64,7 @@ export const createApiContext = async (
   const telemetry = createTelemetry({
     serviceName: "portfolio-api",
     serviceVersion: config.serviceVersion,
-    environment: config.deploymentEnvironment,
+    environment: telemetryEnvironment(config),
     ...(config.otelEndpoint ? { otlpEndpoint: config.otelEndpoint } : {}),
     ...options.telemetry,
   })

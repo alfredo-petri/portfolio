@@ -11,10 +11,12 @@ import { registerHealthRoutes } from "./health/routes.ts"
 import { registerAdminScope } from "./http/admin.ts"
 import { registerErrorHandling } from "./http/errors.ts"
 import { getRequestTrace, setRequestTrace } from "./http/trace.ts"
+import { createTrustProxy } from "./http/trust-proxy.ts"
 
 export const buildApp = async (context: ApiContext): Promise<FastifyInstance> => {
   const app = Fastify({
     loggerInstance: context.telemetry.logger,
+    trustProxy: createTrustProxy(context.config.listen, context.config.runtimeEnv),
     logController: new LogController({ disableRequestLogging: true }),
   }) as unknown as FastifyInstance
 

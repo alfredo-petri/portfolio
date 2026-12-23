@@ -110,3 +110,16 @@ describe("worker pool errors on checked-out connections", () => {
     expect(next.rows).toEqual([{ ok: 1 }])
   })
 })
+
+describe("worker telemetry environment", () => {
+  const logs = capture()
+  const harness = setupTestWorker(
+    { telemetry: { logLevel: "info", logDestination: logs.destination } },
+    { runtimeEnv: "isolated", deploymentEnvironment: "production" }
+  )
+
+  it("labels an isolated run of the production digest as isolated", () => {
+    harness.context.telemetry.logger.info("ready")
+    expect(parsedLogs(logs.lines).at(-1)?.["deployment.environment"]).toBe("isolated")
+  })
+})
