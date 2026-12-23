@@ -7,13 +7,15 @@ import { fileURLToPath } from "node:url"
 
 import { afterEach } from "vitest"
 
+import { CANONICAL_ORIGIN } from "@portfolio/runtime-config"
 import type { TestDatabase } from "@portfolio/db/testing/vitest"
 
 const MAIN = fileURLToPath(new URL("../src/server.ts", import.meta.url))
+const REDIRECT_SOCKET = new URL("./fixtures/redirect-socket.ts", import.meta.url).href
 const SECRET = "test-secret-with-at-least-32-characters-long"
 
 export const ORGANIZATION_ID = "0190d5a0-0000-7000-8000-00000000e001"
-export const SERVICE_VERSION = "0.0.0-api-process"
+export const SERVICE_VERSION = "0.0.0"
 
 export type Address = { host: string; port: number } | { socketPath: string }
 
@@ -153,6 +155,28 @@ export const setupApiProcesses = (database: TestDatabase) => {
       await waitFor(() => isReady(api.address))
       return api
     },
+    // Runs with the full production configuration; only the socket path is redirected.
+    launchOnSocket: (socketPath: string): ApiProcess =>
+      launch(
+        { socketPath },
+        {
+          NODE_ENV: "production",
+          PORTFOLIO_RUNTIME_ENV: "production",
+          DEPLOYMENT_ENVIRONMENT: "production",
+          SERVICE_COMMIT_SHA: "0123456789abcdef0123456789abcdef01234567",
+          PUBLIC_ORIGIN: CANONICAL_ORIGIN,
+          BETTER_AUTH_URL: CANONICAL_ORIGIN,
+          WEB_ORIGINS: CANONICAL_ORIGIN,
+          BETTER_AUTH_SECRET: `auth-${SECRET}`,
+          CONTACT_RATE_LIMIT_SECRET: `rate-limit-${SECRET}`,
+          GITHUB_CLIENT_ID: "github-client",
+          GITHUB_CLIENT_SECRET: "github-secret",
+          OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9",
+          API_SOCKET_PATH: "/run/portfolio/api/a.sock",
+          TEST_API_SOCKET: socketPath,
+        },
+        ["--import", REDIRECT_SOCKET]
+      ),
   }
 }
 
