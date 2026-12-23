@@ -16,7 +16,8 @@
     "db:migrate": "node src/cli/migrate.ts",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
-    "bootstrap-owner": "node src/cli/bootstrap-owner.ts"
+    "bootstrap-owner": "node src/cli/bootstrap-owner.ts",
+    "revoke-grant": "node src/cli/revoke-grant.ts"
   },
   "dependencies": {
     "@portfolio/access": "workspace:*",
