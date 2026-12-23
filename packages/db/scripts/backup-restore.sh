@@ -3,7 +3,13 @@
 # Everything runs inside a disposable PostgreSQL 18 container started from the pinned image: the
 # pg_dump/pg_restore binaries come from that same image. No host binaries, real data or shared
 # databases are used. The Docker context is explicit because DOCKER_HOST overrides DOCKER_CONTEXT.
+#
+# Usage: backup-restore.sh [sql]
+# The optional SQL runs on the restored database before the comparison, so that tests can prove that
+# a wrong restoration is refused.
 set -eu
+
+TAMPER_SQL="${1:-}"
 
 IMAGE="${PORTFOLIO_BACKUP_POSTGRES_IMAGE:-postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5}"
 NODE_BIN="${NODE_BIN:-node}"
@@ -62,9 +68,19 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-docker_cmd run -d --rm --name "$CONTAINER" \
+# Rootless Docker picks the published port without seeing the ones in use on the host, so a taken
+# port is worth another attempt. Any other failure is not.
+starts=0
+until docker_cmd run -d --rm --name "$CONTAINER" \
   -e "POSTGRES_PASSWORD=$password" \
-  -p 127.0.0.1::5432 "$IMAGE" >/dev/null || fail "could not start isolated PostgreSQL container"
+  -p 127.0.0.1::5432 "$IMAGE" >/dev/null 2>"$WORKDIR/start.log"; do
+  starts=$((starts + 1))
+  if [ "$starts" -ge 5 ] || ! grep -q "address already in use" "$WORKDIR/start.log"; then
+    cat "$WORKDIR/start.log" >&2
+    fail "could not start isolated PostgreSQL container"
+  fi
+  docker_cmd rm -f "$CONTAINER" >/dev/null 2>&1 || true
+done
 
 attempts=0
 until docker_cmd exec "$CONTAINER" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do
@@ -127,17 +143,35 @@ insert into auth.account (id, account_id, provider_id, user_id) values
   ('synthetic-account', 'synthetic-0001', 'github', 'synthetic-owner');
 insert into auth.verification (id, identifier, value, expires_at) values
   ('synthetic-verification', 'synthetic-identifier', 'synthetic-value', '2027-01-21T10:00:00Z');
+
+insert into pgboss.job (name, data) values
+  ('contact.erase', '{"operationId":"0190d5a0-0000-7000-8000-00000000b322"}'::jsonb);
+
+insert into app.contact_rate_limit (client_key, hits, expires_at) values
+  (repeat('a', 64), 3, now() + interval '10 minutes');
 SQL
 
-counts_sql="select 'organizations=' || (select count(*) from app.organization) || ',grants=' || (select count(*) from app.access_grant) || ',messages=' || (select count(*) from app.contact_message) || ',notifications=' || (select count(*) from app.contact_notification) || ',operations=' || (select count(*) from app.operation) || ',events=' || (select count(*) from app.domain_event) || ',audits=' || (select count(*) from app.audit_entry) || ',users=' || (select count(*) from auth.user) || ',sessions=' || (select count(*) from auth.session) || ',accounts=' || (select count(*) from auth.account) || ',verifications=' || (select count(*) from auth.verification);"
+# One "schema.table=rows" line per table. The rate limit is left out: its rows never enter a backup.
+table_counts() {
+  run_psql "$1" -At <<'SQL'
+select format('select %L || count(*) from %I.%I', schemaname || '.' || tablename || '=', schemaname, tablename)
+  from pg_tables
+  where schemaname in ('app', 'auth', 'pgboss')
+    and (schemaname, tablename) <> ('app', 'contact_rate_limit')
+  order by schemaname, tablename \gexec
+SQL
+}
+rate_limit_sql="select relpersistence::text || ',' || (select count(*) from app.contact_rate_limit) from pg_class where oid = 'app.contact_rate_limit'::regclass;"
 hash_sql="select md5(string_agg(hash, ',' order by id)) from drizzle.__drizzle_migrations;"
 
-source_counts="$(run_psql "$SOURCE" -Atc "$counts_sql")" || fail "could not read source counts"
+table_counts "$SOURCE" >"$WORKDIR/source.counts" || fail "could not read source counts"
+[ "$(run_psql "$SOURCE" -Atc "$rate_limit_sql")" = "u,1" ] || fail "the source rate limit table is not ready"
 source_hash="$(run_psql "$SOURCE" -Atc "$hash_sql")" || fail "could not read source migration hash"
 [ -n "$source_hash" ] || fail "empty source migration hash"
 
 PGPASSWORD="$password" docker_cmd run --rm --network "container:$CONTAINER" -e PGPASSWORD "$IMAGE" \
-  pg_dump -h 127.0.0.1 -U postgres -d "$SOURCE" -Fc >"$DUMP" || fail "pg_dump failed"
+  pg_dump -h 127.0.0.1 -U postgres -d "$SOURCE" -Fc \
+  --exclude-table-data=app.contact_rate_limit >"$DUMP" || fail "pg_dump failed"
 dump_bytes="$(wc -c <"$DUMP" | tr -d ' ')"
 [ "$dump_bytes" -gt 0 ] || fail "pg_dump produced an empty file"
 
@@ -146,10 +180,17 @@ PGPASSWORD="$password" docker_cmd run --rm -i --network "container:$CONTAINER" -
   pg_restore -h 127.0.0.1 -U postgres -d "$TARGET" --exit-on-error <"$DUMP" >/dev/null ||
   fail "pg_restore failed"
 
-target_counts="$(run_psql "$TARGET" -Atc "$counts_sql")" || fail "could not read target counts"
+if [ -n "$TAMPER_SQL" ]; then
+  run_psql "$TARGET" -c "$TAMPER_SQL" >/dev/null || fail "could not change the restored database"
+fi
+
+table_counts "$TARGET" >"$WORKDIR/target.counts" || fail "could not read target counts"
 target_hash="$(run_psql "$TARGET" -Atc "$hash_sql")" || fail "could not read target migration hash"
+target_rate_limit="$(run_psql "$TARGET" -Atc "$rate_limit_sql")" || fail "the restored rate limit table is missing"
 
-[ "$source_counts" = "$target_counts" ] || fail "restored counts differ from the source"
+diff -U0 "$WORKDIR/source.counts" "$WORKDIR/target.counts" >&2 || fail "restored counts differ from the source"
 [ "$source_hash" = "$target_hash" ] || fail "restored migration hash differs from the source"
+[ "$target_rate_limit" = "u,0" ] || fail "the restored rate limit table must be unlogged and empty"
 
-echo "backup-restore: OK tables=$source_counts migrations_hash=$source_hash dump_bytes=$dump_bytes source=$SOURCE target=$TARGET"
+tables="$(tr '\n' ',' <"$WORKDIR/source.counts")"
+echo "backup-restore: OK tables=${tables%,} rate_limit=unlogged,empty migrations_hash=$source_hash dump_bytes=$dump_bytes source=$SOURCE target=$TARGET"

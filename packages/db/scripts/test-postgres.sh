@@ -51,9 +51,19 @@ EOF
 case "${1:-}" in
   start)
     password="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-    docker_cmd run -d --rm --name "$CONTAINER" \
+    # Rootless Docker picks the published port without seeing the ones in use on the host, so only a
+    # taken port is worth another attempt. The container of a failed attempt is ours to remove.
+    starts=0
+    until error="$(docker_cmd run -d --rm --name "$CONTAINER" \
       -e POSTGRES_PASSWORD="$password" \
-      -p 127.0.0.1::5432 "$IMAGE" >/dev/null
+      -p 127.0.0.1::5432 "$IMAGE" 2>&1 >/dev/null)"; do
+      starts=$((starts + 1))
+      case "$error" in
+        *"address already in use"*) [ "$starts" -lt 5 ] || fail "$error" ;;
+        *) fail "$error" ;;
+      esac
+      docker_cmd rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    done
     attempts=0
     until docker_cmd exec "$CONTAINER" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1; do
       attempts=$((attempts + 1))

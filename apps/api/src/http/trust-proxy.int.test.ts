@@ -12,7 +12,7 @@ import { setupTestApp } from "../../test/test-app.ts"
 const directory = mkdtempSync(join(tmpdir(), "api-socket-"))
 const socketPath = join(directory, "a.sock")
 
-const post = (forwardedFor: string): Promise<number> =>
+const post = (forwardedFor?: string): Promise<number> =>
   new Promise((resolve, reject) => {
     const outgoing = request(
       {
@@ -22,7 +22,7 @@ const post = (forwardedFor: string): Promise<number> =>
         headers: {
           "content-type": "application/json",
           "idempotency-key": randomUUID(),
-          "x-forwarded-for": forwardedFor,
+          ...(forwardedFor === undefined ? {} : { "x-forwarded-for": forwardedFor }),
         },
       },
       (response) => {
@@ -49,7 +49,11 @@ const postTimes = async (times: number, forwardedFor: (index: number) => string)
 
 describe("client address behind the Unix socket", () => {
   const listen = { kind: "socket", path: socketPath } as const
-  const harness = setupTestApp({ contactRateLimit: CONTACT_RATE_LIMIT, listen })
+  const harness = setupTestApp({
+    contactRateLimit: CONTACT_RATE_LIMIT,
+    contactRateLimitSecret: "test-rate-limit-secret-with-32-characters",
+    listen,
+  })
 
   beforeAll(async () => {
     await harness.app.listen({ path: listen.path })
@@ -66,6 +70,28 @@ describe("client address behind the Unix socket", () => {
     expect(await postTimes(6, (index) => `198.51.100.${index}, 192.0.2.30`)).toEqual([
       202, 202, 202, 202, 202, 429,
     ])
+  })
+
+  it.each([
+    ["is missing", undefined],
+    ["is empty", ""],
+    ["is not an address", "unknown"],
+  ])("refuses the submission when X-Forwarded-For %s", async (_case, forwardedFor) => {
+    const stored = async () => ({
+      messages: await harness.countRows("app.contact_message"),
+      operations: await harness.countRows("app.operation"),
+      events: await harness.countRows("app.domain_event"),
+      jobs: await harness.countRows("pgboss.job"),
+      limits: (await harness.database.pool.query("select * from app.contact_rate_limit")).rows,
+    })
+    const before = await stored()
+
+    // A shared key would answer 429 from the 6th request on.
+    expect(await Promise.all(Array.from({ length: 7 }, () => post(forwardedFor)))).toEqual(
+      Array(7).fill(503)
+    )
+
+    expect(await stored()).toEqual(before)
   })
 })
 

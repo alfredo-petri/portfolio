@@ -1,10 +1,10 @@
-import rateLimit from "@fastify/rate-limit"
 import Fastify, { LogController, type FastifyInstance } from "fastify"
 
 import { normalizeRoute, SpanStatusCode, startServerSpan } from "@portfolio/telemetry"
 
 import { registerAuthRoutes } from "./auth/routes.ts"
 import { registerContactAdminRoutes } from "./contact/admin-routes.ts"
+import { registerContactRateLimit } from "./contact/rate-limit.ts"
 import { registerContactRoutes } from "./contact/routes.ts"
 import type { ApiContext } from "./context.ts"
 import { registerHealthRoutes } from "./health/routes.ts"
@@ -70,14 +70,7 @@ export const buildApp = async (context: ApiContext): Promise<FastifyInstance> =>
 
   app.removeContentTypeParser("text/plain")
   registerErrorHandling(app)
-  await app.register(rateLimit, {
-    global: false,
-    errorResponseBuilder: (_request, ctx) =>
-      Object.assign(new Error("rate limited"), {
-        statusCode: ctx.statusCode,
-        code: "RATE_LIMITED",
-      }),
-  })
+  await registerContactRateLimit(app, context)
   registerAdminScope(app, context.config.webOrigins, (scope) => {
     registerContactAdminRoutes(scope, context)
   })

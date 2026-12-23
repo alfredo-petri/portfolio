@@ -48,6 +48,7 @@ export const setupTestApp = (
     Pick<
       ApiConfig,
       | "contactRateLimit"
+      | "contactRateLimitSecret"
       | "otelEndpoint"
       | "serviceVersion"
       | "runtimeEnv"

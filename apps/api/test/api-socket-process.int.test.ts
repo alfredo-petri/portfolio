@@ -39,6 +39,8 @@ describe("API process on a Unix socket in production (T07, T27)", () => {
     })
     const headers = { "x-forwarded-for": "192.0.2.10" }
     expect((await submitMessage(api.address, "Socket Person", headers)).status).toBe(202)
+    const counted = await database.pool.query("select hits from app.contact_rate_limit")
+    expect(counted.rows).toEqual([{ hits: 1 }])
 
     api.signal("SIGTERM")
     expect(await api.exited).toEqual({ code: 0, signal: null })

@@ -9,7 +9,10 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest"
 
 import { uuidv7 } from "@portfolio/shared-kernel"
 
+import { bootstrapOwner } from "../bootstrap.ts"
+import { createDatabase } from "../database.ts"
 import { databaseUrl, dropDatabase, uniqueTestDatabaseName } from "../testing/index.ts"
+import { setupTestDatabase } from "../testing/test-database.ts"
 
 type CliResult = { code: number | null; stdout: string; stderr: string; elapsedMs: number }
 
@@ -152,27 +155,6 @@ describe("owner CLIs from an empty database (T34, P2-OP-02)", () => {
       expect(printed).not.toContain(leak)
   })
 
-  it("fails without effect for a grant that is missing or belongs to another organization", async () => {
-    const before = await grants()
-    const active = before.find((grant) => grant.active)!
-
-    for (const [id, organization] of [
-      [randomUUID(), organizationId],
-      [active.id, uuidv7()],
-    ] as const) {
-      const result = await run("revoke-grant", ["--grant-id", id, "--confirm"], {
-        ...env,
-        PORTFOLIO_ORGANIZATION_ID: organization,
-      })
-      expect(result).toMatchObject({
-        code: 1,
-        stdout: "",
-        stderr: "revoke-grant failed: the grant does not exist in this organization\n",
-      })
-    }
-    expect(await grants()).toEqual(before)
-  })
-
   it("rejects invalid input with fixed messages that never echo the value", async () => {
     const marker = `marker-${randomUUID()}`
     const invalidArguments = "revoke-grant: invalid arguments. Use --grant-id and --confirm.\n"
@@ -199,6 +181,42 @@ describe("owner CLIs from an empty database (T34, P2-OP-02)", () => {
     const usage = await run("revoke-grant", ["--confirm"], env)
     expect(usage).toMatchObject({ code: 1, stdout: "" })
     expect(usage.stderr).toMatch(/^Usage: /)
+  })
+})
+
+describe("revoke-grant for a grant outside the organization (P2-OP-02)", () => {
+  const database = setupTestDatabase()
+
+  it("fails without effect for a grant that is missing or belongs to another organization", async () => {
+    const owner = await bootstrapOwner(createDatabase({ client: database.pool }), {
+      organizationId: uuidv7(),
+      organizationName: "Example Portfolio",
+      email: `owner-${randomUUID()}@example.com`,
+      name: "Example Owner",
+    })
+    const otherOrganizationId = await database.createOrganization()
+    const state = async () => ({
+      grants: (await database.pool.query("select * from app.access_grant")).rows,
+      audit: (await database.pool.query("select * from app.audit_entry")).rows,
+    })
+    const before = await state()
+    expect(before.grants).toMatchObject([{ id: owner.grantId, revoked_at: null }])
+
+    for (const [id, organizationId] of [
+      [randomUUID(), owner.organizationId],
+      [owner.grantId, otherOrganizationId],
+    ] as const) {
+      const result = await runCli("revoke-grant", ["--grant-id", id, "--confirm"], {
+        DATABASE_URL: database.url,
+        PORTFOLIO_ORGANIZATION_ID: organizationId,
+      })
+      expect(result).toMatchObject({
+        code: 1,
+        stdout: "",
+        stderr: "revoke-grant failed: the grant does not exist in this organization\n",
+      })
+    }
+    expect(await state()).toEqual(before)
   })
 })
 
