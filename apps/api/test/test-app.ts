@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 
-import type { FastifyInstance } from "fastify"
+import type { FastifyInstance, InjectOptions } from "fastify"
 import { afterAll, beforeAll } from "vitest"
 
 import type { Role } from "@portfolio/access"
@@ -12,9 +12,17 @@ import type { Locale } from "@portfolio/shared-kernel"
 import { buildApp } from "../src/app.ts"
 import type { ApiConfig } from "../src/config.ts"
 import { createApiContext, type ApiContext } from "../src/context.ts"
+import { createLogAudit } from "./log-privacy.ts"
 
 export const WEB_ORIGIN = "https://web.example.com"
 export const API_ORIGIN = "http://api.example.com"
+
+// Sent with every injected request that does not set its own, so that each suite proves that no
+// address or credential reaches the logs (CA19).
+const SYNTHETIC_CLIENT = {
+  remoteAddress: "198.51.100.42",
+  headers: { authorization: "Bearer synthetic-token", cookie: "session=synthetic-cookie" },
+}
 
 export type SignedInUser = { userId: string; cookie: string }
 
@@ -54,11 +62,14 @@ export const setupTestApp = (
       | "runtimeEnv"
       | "deploymentEnvironment"
       | "listen"
+      | "traceSampleRatio"
+      | "serviceCommitSha"
     >
   > = {},
-  telemetry: Partial<TelemetryConfig> = { logLevel: "silent" }
+  telemetry: Partial<TelemetryConfig> = {}
 ): TestApp => {
   const database = setupTestDatabase()
+  const audit = createLogAudit(telemetry.logDestination)
   const state = { database } as TestApp
 
   beforeAll(async () => {
@@ -85,9 +96,17 @@ export const setupTestApp = (
         },
         ...config,
       },
-      { telemetry }
+      { telemetry: { ...telemetry, logDestination: audit.destination } }
     )
     state.app = await buildApp(state.context)
+    audit.watch(state.app)
+    const inject = state.app.inject.bind(state.app) as (options: InjectOptions) => Promise<unknown>
+    state.app.inject = ((options: InjectOptions) =>
+      inject({
+        ...SYNTHETIC_CLIENT,
+        ...options,
+        headers: { ...SYNTHETIC_CLIENT.headers, ...options.headers },
+      })) as typeof state.app.inject
     const db = createDatabase({ client: database.pool })
 
     state.countRows = async (table) => {
@@ -128,6 +147,7 @@ export const setupTestApp = (
   afterAll(async () => {
     await state.app?.close()
     await state.context?.close()
+    audit.assertPrivate()
   })
 
   return state

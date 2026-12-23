@@ -42,14 +42,19 @@ describe("OTLP endpoint from the environment to the collector", () => {
       serviceName: "portfolio-api",
       serviceVersion: config.serviceVersion,
       environment: "test",
-      logLevel: "silent",
+      logDestination: { write: () => {} },
       ...(config.otelEndpoint ? { otlpEndpoint: config.otelEndpoint } : {}),
     })
     telemetry.tracer.startSpan("example").end()
+    telemetry.logger.info({ event: "http.request" }, "request completed")
     telemetry.recordJob({ queue: "contact.notify", outcome: "notified", durationMs: 1 })
     await telemetry.shutdown()
 
     const base = suffix === "/base/" ? "/base" : ""
-    expect([...new Set(paths)].sort()).toEqual([`${base}/v1/metrics`, `${base}/v1/traces`])
+    expect([...new Set(paths)].sort()).toEqual([
+      `${base}/v1/logs`,
+      `${base}/v1/metrics`,
+      `${base}/v1/traces`,
+    ])
   })
 })

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
 
+import { InMemoryLogRecordExporter } from "@opentelemetry/sdk-logs"
 import { AggregationTemporality, InMemoryMetricExporter } from "@opentelemetry/sdk-metrics"
 import { InMemorySpanExporter } from "@opentelemetry/sdk-trace"
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { WEB_ORIGIN, setupTestApp } from "../../test/test-app.ts"
 
@@ -168,6 +169,60 @@ describe("telemetry privacy and correlation (CA19, CA20, CA26)", () => {
       true
     )
     expect(points.some((point) => point.attributes["http.request.method"] === "OTHER")).toBe(true)
+  })
+})
+
+describe("trace sampling and client context (TRACE_SAMPLE_RATIO, D-044)", () => {
+  const spanExporter = new InMemorySpanExporter()
+  const logExporter = new InMemoryLogRecordExporter()
+  const harness = setupTestApp(
+    { traceSampleRatio: 0.5, serviceCommitSha: "0123456789abcdef0123456789abcdef01234567" },
+    { spanExporter, logExporter }
+  )
+
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each([
+    [0.6, "00"],
+    [0.4, "01"],
+  ])("hands the decision to the job and always exports the log (%d)", async (value, flags) => {
+    spanExporter.reset()
+    logExporter.reset()
+    vi.spyOn(Math, "random").mockReturnValue(value)
+    const response = await harness.app.inject({
+      method: "POST",
+      url: "/v1/contact-messages",
+      headers: {
+        "idempotency-key": randomUUID(),
+        traceparent: TRACEPARENT,
+        tracestate: "vendor=zelda",
+        baggage: `user=zelda,address=${IP}`,
+      },
+      payload: person,
+    })
+    expect(response.statusCode).toBe(202)
+
+    const { rows } = await harness.database.pool.query<{ data: { traceparent: string } }>(
+      "select data from pgboss.job where data->>'messageId' = $1",
+      [response.json<{ id: string }>().id]
+    )
+    expect(rows[0]?.data.traceparent).toMatch(new RegExp(`^00-${TRACE_ID}-[0-9a-f]{16}-${flags}$`))
+    await harness.context.telemetry.forceFlush()
+    const spans = spanExporter.getFinishedSpans()
+    expect(spans).toHaveLength(flags === "01" ? 1 : 0)
+    const [log] = logExporter.getFinishedLogRecords()
+    expect(log).toMatchObject({
+      eventName: "http.request",
+      attributes: { http_route: "/v1/contact-messages", status_code: 202 },
+      spanContext: { traceId: TRACE_ID },
+    })
+    expect(log?.resource.attributes["vcs.revision"]).toBe(harness.context.config.serviceCommitSha)
+    const exported = JSON.stringify([
+      rows[0],
+      log?.attributes,
+      spans.map(({ name, attributes, events, links }) => [name, attributes, events, links]),
+    ])
+    expect(exported).not.toMatch(new RegExp(`zelda|${IP}`, "i"))
   })
 })
 
