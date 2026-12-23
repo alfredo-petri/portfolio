@@ -15,7 +15,7 @@ import { canonicalUuid, createRequestHasher, isUuid } from "@portfolio/shared-ke
 import { resolveActor } from "../auth/routes.ts"
 import type { ApiContext } from "../context.ts"
 import { sendError } from "../http/errors.ts"
-import { requestTraceparent } from "../http/trace.ts"
+import { requestTraceId, requestTraceparent } from "../http/trace.ts"
 
 const cursorSchema = z.object({ r: z.iso.datetime(), i: z.string().refine(isUuid) })
 
@@ -80,7 +80,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
       actor,
       limit: query.data.limit,
       after,
-      traceId: null,
+      traceId: requestTraceId(request),
     })
     if (result.kind === "denied") return sendError(reply, 403, "forbidden")
     return reply.send({
@@ -138,6 +138,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
         messageId: params.data.id,
         input: body.data,
         traceparent: requestTraceparent(request) ?? null,
+        traceId: requestTraceId(request),
       })
     } catch {
       return sendError(reply, 500, "internal_error")
@@ -167,6 +168,7 @@ export const registerContactAdminRoutes = (app: FastifyInstance, context: ApiCon
       organizationId: context.config.organizationId,
       actor,
       operationId: params.data.id,
+      traceId: requestTraceId(request),
     })
     if (result.kind === "not-found") return sendError(reply, 404, "not_found")
     if (result.kind === "denied") return sendError(reply, 403, "forbidden")

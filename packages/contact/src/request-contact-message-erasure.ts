@@ -25,6 +25,7 @@ export type RequestContactMessageErasureCommand = {
   messageId: string
   input: ContactErasureInput
   traceparent: string | null
+  traceId: string | null
 }
 
 export type RequestContactMessageErasureResult =
@@ -68,7 +69,7 @@ export const requestContactMessageErasure =
           decision,
           reason,
           operationId: null,
-          traceId: null,
+          traceId: command.traceId,
           occurredAt: now,
         })
 

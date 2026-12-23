@@ -155,6 +155,7 @@ export const setupTestWorker = (
         messageId,
         input: { confirm: true },
         traceparent: null,
+        traceId: null,
       })
       if (result.kind !== "accepted") throw new Error(`Erase request failed: ${result.kind}`)
       return {

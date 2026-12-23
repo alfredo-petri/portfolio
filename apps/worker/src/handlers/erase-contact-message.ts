@@ -1,6 +1,6 @@
 import { fromDrizzle, type Job } from "pg-boss"
 
-import { SpanKind, runSpan } from "@portfolio/telemetry"
+import { SpanKind, formatTraceparent, parseTraceparent, runSpan } from "@portfolio/telemetry"
 
 import {
   eraseContactMessage,
@@ -73,6 +73,11 @@ export const createEraseHandler =
             operationId: job.data.operationId,
             messageId: job.data.messageId,
             requestedBy: job.data.requestedBy,
+            // Without a valid job trace, the span above started a new one.
+            traceparent: parseTraceparent(job.data.traceparent)
+              ? job.data.traceparent
+              : formatTraceparent(span),
+            traceId: spanContext.traceId,
           })
           context.telemetry.recordJob({
             queue: QUEUES.contactErase,

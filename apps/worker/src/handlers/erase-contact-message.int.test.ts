@@ -3,8 +3,9 @@ import { describe, expect, it } from "vitest"
 import { QUEUES } from "@portfolio/db"
 
 import { setupTestWorker } from "../../test/test-worker.ts"
-import { eraseContactMessage } from "@portfolio/contact"
-import { createContactErasureUnitOfWork } from "@portfolio/db"
+import { eraseContactMessage, requestContactMessageErasure } from "@portfolio/contact"
+import { createContactErasureUnitOfWork, insertGrant } from "@portfolio/db"
+import { createRequestHasher, uuidv7 } from "@portfolio/shared-kernel"
 import { startWorkers } from "../worker.ts"
 import { createEraseHandler, type EraseJobData } from "./erase-contact-message.ts"
 
@@ -92,6 +93,182 @@ describe("contact.erase worker", () => {
     })
   })
 
+  describe("trace propagation (P2-OP-05)", () => {
+    const harness = setupTestWorker()
+    const TRACE_ID = "e5".repeat(16)
+    const TRACEPARENT = `00-${TRACE_ID}-${"f6".repeat(8)}-01`
+
+    const traceOf = async (operationId: string) => {
+      const audit = await harness.database.pool.query(
+        "select decision, trace_id from app.audit_entry where operation_id = $1",
+        [operationId]
+      )
+      const events = await harness.database.pool.query<{ traceparent: string }>(
+        "select traceparent from app.domain_event where operation_id = $1 and type = 'contact.message-erased'",
+        [operationId]
+      )
+      return { audit: audit.rows, events: events.rows }
+    }
+
+    const jobTrace = (operationId: string, traceparent: string | null) =>
+      harness.database.pool.query(
+        "update pgboss.job set data = data || jsonb_build_object('traceparent', $2::text) where id = $1",
+        [operationId, traceparent]
+      )
+
+    it("stores the job trace in the event and audit, including after a retry", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId } = await harness.requestErasure(messageId)
+      await jobTrace(operationId, TRACEPARENT)
+      const handler = createEraseHandler(harness.context)
+      await harness.database.pool.query(`
+        create function app.test_fail_audit() returns trigger language plpgsql as $$
+        begin raise exception 'synthetic failure'; end $$;
+        create trigger test_fail_audit before insert on app.audit_entry
+        for each row execute function app.test_fail_audit();
+      `)
+      const failed = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
+      await harness.database.pool.query(
+        "drop trigger test_fail_audit on app.audit_entry; drop function app.test_fail_audit();"
+      )
+      expect(failed?.error).toBeDefined()
+      expect(await traceOf(operationId)).toEqual({ audit: [], events: [] })
+
+      const retried = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
+
+      expect(retried).toEqual({ outcome: { outcome: "erased", operationId } })
+      const [job] = await harness.context.boss.findJobs(QUEUES.contactErase, { id: operationId })
+      expect(job?.retryCount).toBe(1)
+      expect(await traceOf(operationId)).toEqual({
+        audit: [{ decision: "allowed", trace_id: TRACE_ID }],
+        events: [{ traceparent: TRACEPARENT }],
+      })
+    })
+
+    it("stores the job trace when the execution is denied", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId, grantId } = await harness.requestErasure(messageId, "denied-owner")
+      await jobTrace(operationId, TRACEPARENT)
+      await harness.revoke(grantId)
+
+      await harness.runNext<EraseJobData>(QUEUES.contactErase, createEraseHandler(harness.context))
+
+      expect(await traceOf(operationId)).toEqual({
+        audit: [{ decision: "denied", trace_id: TRACE_ID }],
+        events: [],
+      })
+    })
+
+    it.each([
+      ["missing", null],
+      ["malformed", "person@example.com"],
+    ])("uses the worker span when the job trace is %s", async (_label, traceparent) => {
+      const messageId = await harness.submitMessage()
+      const { operationId } = await harness.requestErasure(messageId)
+      await jobTrace(operationId, traceparent)
+
+      await harness.runNext<EraseJobData>(QUEUES.contactErase, createEraseHandler(harness.context))
+
+      const { audit, events } = await traceOf(operationId)
+      const [entry] = audit
+      expect(entry?.trace_id).toMatch(/^[0-9a-f]{32}$/)
+      expect(events).toEqual([
+        {
+          traceparent: expect.stringMatching(new RegExp(`^00-${entry?.trace_id}-[0-9a-f]{16}-01$`)),
+        },
+      ])
+    })
+  })
+
+  describe("same message id in two organizations (P2-OP-09)", () => {
+    const harness = setupTestWorker()
+
+    it("erases only the message of the organization that owns the job", async () => {
+      const messageId = await harness.submitMessage()
+      const own = harness.organizationId
+      const other = await harness.database.createOrganization()
+      // The other organization gets the same message id, submission record and pending erasure.
+      await harness.database.pool.query(
+        `insert into app.contact_message (organization_id, id, locale, name, email, message, received_at)
+         select $1, id, locale, name, email, message, received_at from app.contact_message where id = $2`,
+        [other, messageId]
+      )
+      await harness.database.pool.query(
+        `insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id, idempotency_key, request_hash, status, response, created_at)
+         select $1, id, actor_key, action, resource_type, resource_id, idempotency_key, request_hash, status, response, created_at
+           from app.operation where resource_id = $2`,
+        [other, messageId]
+      )
+      const ownRequest = await harness.requestErasure(messageId)
+      const userId = "other-owner"
+      await insertGrant(harness.context.db, {
+        organizationId: other,
+        userId,
+        role: "owner",
+        locales: "all",
+        grantedBy: null,
+      })
+      const accepted = await requestContactMessageErasure({
+        unitOfWork: createContactErasureUnitOfWork(
+          harness.context.db,
+          harness.context.boss,
+          harness.context.clock
+        ),
+        clock: harness.context.clock,
+        hasher: createRequestHasher("test-operation-hash-secret"),
+      })({
+        organizationId: other,
+        actor: { type: "user", userId },
+        idempotencyKey: uuidv7(),
+        messageId,
+        input: { confirm: true },
+        traceparent: null,
+        traceId: null,
+      })
+      if (accepted.kind !== "accepted") throw new Error(`Unexpected ${accepted.kind}`)
+      const { operationId } = accepted.body as { operationId: string }
+
+      const stateOf = async (organizationId: string) => {
+        const { rows } = await harness.database.pool.query(
+          `select
+             (select name from app.contact_message where organization_id = $1 and id = $2) as name,
+             (select erased_at is not null from app.contact_message
+               where organization_id = $1 and id = $2) as erased,
+             (select json_object_agg(action, status) from app.operation
+               where organization_id = $1 and resource_id = $2) as operations,
+             (select count(*)::int from app.domain_event where organization_id = $1
+               and subject_id = $2 and type = 'contact.message-erased') as erased_events,
+             (select count(*)::int from app.audit_entry
+               where organization_id = $1 and operation_id is not null) as execution_audits`,
+          [organizationId, messageId]
+        )
+        return rows[0]
+      }
+      const before = await stateOf(own)
+      expect(before).toMatchObject({ name: "Example Person", erased: false })
+
+      const jobs = await harness.context.boss.fetch<EraseJobData>(QUEUES.contactErase, {
+        batchSize: 2,
+      })
+      const job = jobs.find((candidate) => candidate.data.organizationId === other)
+      const result = await createEraseHandler(harness.context)(job!)
+
+      expect(result).toEqual({ outcome: "erased", operationId })
+      expect(await stateOf(other)).toEqual({
+        name: null,
+        erased: true,
+        operations: { "contact-message.erase": "succeeded" },
+        erased_events: 1,
+        execution_audits: 1,
+      })
+      expect(await stateOf(own)).toEqual(before)
+      const [pending] = await harness.context.boss.findJobs(QUEUES.contactErase, {
+        id: ownRequest.operationId,
+      })
+      expect(pending?.state).toBe("active")
+    })
+  })
+
   describe("redelivery (CA15)", () => {
     const harness = setupTestWorker()
 
@@ -122,6 +299,8 @@ describe("contact.erase worker", () => {
         operationId,
         messageId,
         requestedBy: `user:example-owner`,
+        traceparent: null,
+        traceId: null,
       })
 
       expect(redelivered).toEqual({ outcome: "already-erased", operationId })
@@ -197,6 +376,8 @@ describe("contact.erase worker", () => {
         operationId,
         messageId,
         requestedBy: "user:example-owner",
+        traceparent: null,
+        traceId: null,
       }
 
       const first = await Promise.all([execute(command), execute(command)])
@@ -266,12 +447,16 @@ describe("contact.erase worker", () => {
         operationId: first.operationId,
         messageId,
         requestedBy: `user:${first.userId}`,
+        traceparent: null,
+        traceId: null,
       })
       const denied = await execute({
         organizationId: harness.organizationId,
         operationId: second.operationId,
         messageId,
         requestedBy: `user:${second.userId}`,
+        traceparent: null,
+        traceId: null,
       })
 
       expect(erased).toEqual({ outcome: "erased", operationId: first.operationId })

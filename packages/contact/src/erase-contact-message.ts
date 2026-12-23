@@ -16,6 +16,9 @@ export type EraseContactMessageCommand = {
   messageId: string
   // Ignored for decisions; the persisted operation actor is authoritative.
   requestedBy?: string
+  // Trace context of the job: stored in the event and in the audit entry.
+  traceparent: string | null
+  traceId: string | null
 }
 
 export type EraseContactMessageResult =
@@ -76,7 +79,7 @@ export const eraseContactMessage =
             decision,
             reason,
             operationId: operationId,
-            traceId: null,
+            traceId: command.traceId,
             occurredAt: now,
           })
 
@@ -139,7 +142,7 @@ export const eraseContactMessage =
           actor: actorIdentity,
           subject: { type: "contact-message", id: messageId },
           operationId: operationId,
-          traceparent: null,
+          traceparent: command.traceparent,
           payload: { messageId: messageId },
         }
         await outbox.append(event)

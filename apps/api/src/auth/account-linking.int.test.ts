@@ -56,7 +56,7 @@ describe("GitHub account linking (R2)", () => {
 
   beforeEach(async () => {
     await database.pool.query(
-      "delete from auth.account; delete from auth.session; delete from auth.user"
+      "delete from app.access_grant; delete from auth.account; delete from auth.session; delete from auth.user"
     )
     await bootstrapOwner(drizzle({ client: database.pool }), {
       organizationId: "0190d5a0-0000-7000-8000-00000000a0a1",
