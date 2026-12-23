@@ -97,3 +97,19 @@ jobs:
       # Integration tests use PostgreSQL 18 with the real least-privilege roles; CA22 runs its
       # disposable backup/restore container.
       - run: pnpm test:integration
+  nginx:
+    runs-on: ubuntu-latest
+    env:
+      # Explicit context; the test harness drops any inherited DOCKER_HOST and runs only its own
+      # container on high loopback ports with a pinned Nginx digest.
+      PORTFOLIO_DOCKER_CONTEXT: default
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: pnpm test:nginx

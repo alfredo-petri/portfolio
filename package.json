@@ -18,7 +18,7 @@
     "type-check": "tsc --noEmit && pnpm -r --if-present type-check",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "node --test scripts/ && pnpm -r --if-present test",
+    "test": "node --test scripts/ infra/nginx/test/unit/ && pnpm -r --if-present test",
     "test:integration": "pnpm -r --if-present test:integration",
     "test:coverage": "node apps/api/node_modules/vitest/vitest.mjs run --config vitest.config.mts --coverage",
     "db:migrate": "pnpm --filter @portfolio/db db:migrate",
@@ -35,7 +35,9 @@
     "release:check": "node scripts/release-version.mts --check",
     "dev:api": "pnpm --filter @portfolio/api dev",
     "dev:worker": "pnpm --filter @portfolio/worker dev",
-    "prepare": "husky"
+    "prepare": "husky",
+    "nginx:redirects": "node infra/nginx/generate-redirects.mts",
+    "test:nginx": "node --test --test-concurrency=1 infra/nginx/test/integration/*.test.mts"
   },
   "lint-staged": {
     "*.{mts,mjs}": [
