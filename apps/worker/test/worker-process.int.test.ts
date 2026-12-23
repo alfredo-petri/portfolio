@@ -192,3 +192,64 @@ describe("worker process shutdown with a stuck job", () => {
     expect(elapsed).toBeLessThan(13_000)
   })
 })
+
+describe("worker process stopped while it starts", () => {
+  const harness = setupTestWorker()
+
+  // Holds the table that the given step needs, stops the worker there and then lets it go on.
+  const stopWhileWaitingFor = async (table: string, query: string) => {
+    await harness.submitMessage()
+    const locker = await harness.database.pool.connect()
+    await locker.query("begin")
+    await locker.query(`lock table ${table} in access exclusive mode`)
+    const child = spawn(process.execPath, [MAIN], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        NODE_DISABLE_COMPILE_CACHE: "1",
+        DATABASE_URL: harness.database.url,
+        WORKER_HEALTH_PORT: String(await freePort()),
+        SERVICE_VERSION: "0.0.0-starting",
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    })
+    let stderr = ""
+    child.stderr.setEncoding("utf8")
+    child.stderr.on("data", (chunk: string) => (stderr += chunk))
+    const exited = once(child, "close")
+    try {
+      await waitFor(async () => {
+        const { rows } = await harness.database.pool.query(
+          `select 1 from pg_stat_activity where datname = current_database()
+            and wait_event_type = 'Lock' and query ilike $1`,
+          [query]
+        )
+        return rows.length > 0 ? true : undefined
+      })
+      child.kill("SIGTERM")
+      await new Promise((resolve) => setTimeout(resolve, 300))
+    } finally {
+      await locker.query("rollback")
+      locker.release()
+    }
+    const [code, signal] = await exited
+    const jobs = await harness.context.boss.findJobs(QUEUES.contactNotify)
+    return { exit: { code, signal, stderr }, jobStates: jobs.map((job) => job.state) }
+  }
+
+  // pg-boss fetches its internal queue earlier, while the context is still being created.
+  const FETCH_QUERY = "%j.name = 'contact.notify'%order by j.priority%"
+  const cleanExit = { code: 0, signal: null, stderr: "" }
+
+  it("leaves with code 0 and claims no job before the queues start", async () => {
+    const { exit, jobStates } = await stopWhileWaitingFor("pgboss.version", "%version%")
+    expect(exit).toEqual(cleanExit)
+    expect(jobStates).toEqual(["created"])
+  })
+
+  it("leaves with code 0 and finishes what the first fetch claimed", async () => {
+    const { exit, jobStates } = await stopWhileWaitingFor("pgboss.job", FETCH_QUERY)
+    expect(exit).toEqual(cleanExit)
+    expect(jobStates).toContain("completed")
+    expect(jobStates).not.toContain("active")
+  })
+})
