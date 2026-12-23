@@ -30,6 +30,19 @@ export const closeTestDatabase = async (
   await dropDatabase(adminUrl, name)
 }
 
+export const waitForBlocked = async (pool: pg.Pool, count: number): Promise<void> => {
+  const deadline = Date.now() + 10_000
+  for (;;) {
+    const { rows } = await pool.query<{ total: number }>(
+      `select count(*)::int as total from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'`
+    )
+    if (rows[0]?.total === count) return
+    if (Date.now() > deadline) throw new Error(`Expected ${count} blocked sessions`)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+}
+
 // Clones the migrated template into a database owned by the calling test file.
 export const setupTestDatabase = (): TestDatabase => {
   const adminUrl = inject("adminDatabaseUrl")
@@ -49,18 +62,7 @@ export const setupTestDatabase = (): TestDatabase => {
       ])
       return id
     }
-    state.waitForBlocked = async (count) => {
-      const deadline = Date.now() + 10_000
-      for (;;) {
-        const { rows } = await state.pool.query<{ total: number }>(
-          `select count(*)::int as total from pg_stat_activity
-            where datname = current_database() and wait_event_type = 'Lock'`
-        )
-        if (rows[0]?.total === count) return
-        if (Date.now() > deadline) throw new Error(`Expected ${count} blocked sessions`)
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      }
-    }
+    state.waitForBlocked = (count) => waitForBlocked(state.pool, count)
   })
 
   afterAll(async () => {

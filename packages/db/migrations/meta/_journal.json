@@ -15,6 +15,13 @@
       "when": 1798010757912,
       "tag": "0001_contact_rate_limit",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798028853824,
+      "tag": "0002_erasure_registry",
+      "breakpoints": true
     }
   ]
 }
