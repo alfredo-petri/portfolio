@@ -25,7 +25,7 @@ import type { AuthConfig } from "./auth/auth.ts"
 
 export type RateLimit = { max: number; windowMs: number }
 
-// Approved in Spec 003: 5 submissions every 10 minutes per client, kept in process memory.
+// Approved in Spec 003: 5 submissions every 10 minutes per client.
 export const CONTACT_RATE_LIMIT: RateLimit = { max: 5, windowMs: 10 * 60 * 1000 }
 
 export type Listen = { kind: "tcp"; host: string; port: number } | { kind: "socket"; path: string }
@@ -101,6 +101,14 @@ const apiEnvSchema = z.strictObject(apiShape).superRefine((env, context) => {
   checkOriginProtocol(runtimeEnv, "BETTER_AUTH_URL", [env.BETTER_AUTH_URL], report)
   checkOriginProtocol(runtimeEnv, "WEB_ORIGINS", env.WEB_ORIGINS, report)
 
+  // Without it the submissions are counted in process memory (Spec 004, D-032).
+  if (
+    (runtimeEnv === "production" || runtimeEnv === "preview") &&
+    env.CONTACT_RATE_LIMIT_SECRET === undefined
+  ) {
+    report("CONTACT_RATE_LIMIT_SECRET", `is required in ${runtimeEnv}`)
+  }
+
   if (runtimeEnv !== "production") return
   if (!env.API_SOCKET_PATH) report("API_SOCKET_PATH", "is required in production")
   if (env.PUBLIC_ORIGIN !== CANONICAL_ORIGIN) {
@@ -115,9 +123,6 @@ const apiEnvSchema = z.strictObject(apiShape).superRefine((env, context) => {
   if (!env.GITHUB_CLIENT_ID && !env.GITHUB_CLIENT_SECRET) {
     report("GITHUB_CLIENT_ID", "is required in production")
     report("GITHUB_CLIENT_SECRET", "is required in production")
-  }
-  if (!env.CONTACT_RATE_LIMIT_SECRET) {
-    report("CONTACT_RATE_LIMIT_SECRET", "is required in production")
   }
   for (const name of SECRET_NAMES) {
     if (env[name] && SECRET_NAMES.some((other) => other !== name && env[other] === env[name])) {

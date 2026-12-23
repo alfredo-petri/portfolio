@@ -174,3 +174,18 @@ export const auditEntry = app.table(
     check("audit_entry_decision_check", sql`${table.decision} in ('allowed', 'denied')`),
   ]
 )
+
+// Shared by every API instance (Spec 004, D-032). UNLOGGED is not expressible in Drizzle: the
+// generated migration is edited by hand, and db:check refuses the table when it is logged.
+export const contactRateLimit = app.table(
+  "contact_rate_limit",
+  {
+    clientKey: text("client_key").primaryKey(),
+    hits: integer("hits").notNull(),
+    expiresAt: timestamptz("expires_at").notNull(),
+  },
+  (table) => [
+    // Only the HMAC-SHA-256 of the client address fits, never the address itself.
+    check("contact_rate_limit_key_check", sql`${table.clientKey} ~ '^[0-9a-f]{64}$'`),
+  ]
+)

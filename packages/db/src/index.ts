@@ -28,6 +28,11 @@ export {
   type NewGrant,
 } from "./adapters/access.ts"
 export {
+  createRateLimitStore,
+  type RateLimitHit,
+  type RateLimitStore,
+} from "./adapters/rate-limit.ts"
+export {
   ActiveOwnerError,
   bootstrapOwner,
   type BootstrapOwnerInput,

@@ -165,6 +165,7 @@ describe("loadApiConfig runtime environments", () => {
     (runtimeEnv) => {
       const config = loadApiConfig({
         ...valid,
+        CONTACT_RATE_LIMIT_SECRET: production.CONTACT_RATE_LIMIT_SECRET,
         PORTFOLIO_RUNTIME_ENV: runtimeEnv,
         DEPLOYMENT_ENVIRONMENT: "production",
         PUBLIC_ORIGIN: CANONICAL_ORIGIN,
@@ -173,8 +174,21 @@ describe("loadApiConfig runtime environments", () => {
       })
       expect(config).toMatchObject({ runtimeEnv, deploymentEnvironment: "production" })
       expect(config.webOrigins).toEqual([CANONICAL_ORIGIN, "https://test-host.example.com"])
+      expect(config.contactRateLimitSecret).toBe(production.CONTACT_RATE_LIMIT_SECRET)
     }
   )
+
+  it("counts submissions in memory only in development and isolated", () => {
+    const env = { ...valid, BETTER_AUTH_URL: CANONICAL_ORIGIN }
+    for (const runtimeEnv of ["development", "isolated"]) {
+      expect(
+        loadApiConfig({ ...env, PORTFOLIO_RUNTIME_ENV: runtimeEnv }).contactRateLimitSecret
+      ).toBeUndefined()
+    }
+    expect(failure({ ...env, PORTFOLIO_RUNTIME_ENV: "preview" })).toBe(
+      "Invalid configuration: CONTACT_RATE_LIMIT_SECRET: is required in preview"
+    )
+  })
 
   it.each(["preview", "isolated"])("refuses plain HTTP origins in %s", (runtimeEnv) => {
     const env = { ...valid, PORTFOLIO_RUNTIME_ENV: runtimeEnv, BETTER_AUTH_URL: CANONICAL_ORIGIN }
