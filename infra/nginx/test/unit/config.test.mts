@@ -2,7 +2,34 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { describe, it } from "node:test"
 
+import { REFERENCE_NGINX_IMAGE, resolveNginxImage } from "../helpers/nginx.mts"
+
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")
+
+describe("Nginx test image pinning (production 1.28.3 reference)", () => {
+  it("uses the host production version and digest as the default reference", () => {
+    assert.equal(
+      REFERENCE_NGINX_IMAGE,
+      "nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+    )
+    assert.equal(resolveNginxImage({}), REFERENCE_NGINX_IMAGE)
+    assert.equal(
+      resolveNginxImage({
+        PORTFOLIO_NGINX_IMAGE:
+          "nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de",
+      }),
+      "nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de"
+    )
+  })
+
+  it("refuses an unpinned override instead of silently using a floating tag", () => {
+    assert.throws(() => resolveNginxImage({ PORTFOLIO_NGINX_IMAGE: "nginx:1.28-alpine" }), /sha256/)
+    assert.throws(
+      () => resolveNginxImage({ PORTFOLIO_NGINX_IMAGE: "nginx:1.28-alpine@sha256:abc" }),
+      /sha256/
+    )
+  })
+})
 
 describe("versioned Nginx configuration invariants (P3n)", () => {
   const edge = read("edge.conf")

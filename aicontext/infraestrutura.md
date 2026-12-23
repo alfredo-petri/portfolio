@@ -60,7 +60,7 @@ A configuração de borda e contingência fica em [`infra/nginx`](../infra/nginx
 - **Sanitizador de `error_log`:** o vhost envia o log por syslog Unix para `/run/portfolio/log/nginx-error.sock` (`access_log off`). [`infra/nginx/sanitizer.py`](../infra/nginx/sanitizer.py) é um processo local em Python 3 stdlib (Node `dgram` não suporta `AF_UNIX`/`SOCK_DGRAM` no Node 26), com `--socket`, `--output`, `--audit`, `--max-bytes` (padrão 10 MiB) e `--keep` (padrão 5). Ele remove cliente, requisição/URL/query, host, referrer, cookies, cabeçalhos, IPs e tokens antes de gravar a linha local rotacionada; registra auditoria JSONL local (instante, severidade, desfecho, nomes dos campos removidos, nunca conteúdo) e descarta mensagens malformadas ou quando o destino falha. Sem o processo, o Nginx não grava arquivo bruto e as mensagens são descartadas. O sanitizador não envia nada ao SigNoz.
 - **Duplicidade:** [`infra/nginx/validate.mts`](../infra/nginx/validate.mts) exporta `findDuplicateConflicts`: recusa apenas `server_name` repetido no mesmo listen e `default_server` duplicado no mesmo listen; outro vhost no mesmo `listen:443` é aceito e preservado. O `edge.conf` não usa `default_server`.
 
-**Verificar:** `pnpm test:nginx` exige `PORTFOLIO_DOCKER_CONTEXT` explícito (localmente `rootless`; na CI `default`), ignora `DOCKER_HOST`, usa `nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de`, portas altas em loopback e um contêiner próprio `portfolio-nginx-p3n` removido ao final; nunca toca o Nginx do host. Os testes unitários (`infra/nginx/test/unit`) rodam em `pnpm test`.
+**Verificar:** `pnpm test:nginx` exige `PORTFOLIO_DOCKER_CONTEXT` explícito (localmente `rootless`; na CI `default`), ignora `DOCKER_HOST`, usa `nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236` (mesma versão 1.28.3 de produção; a CI também roda a suíte na 1.29-alpine fixada por digest), portas altas em loopback e um contêiner próprio `portfolio-nginx-p3n` removido ao final; nunca toca o Nginx do host. Os testes unitários (`infra/nginx/test/unit`) rodam em `pnpm test`.
 
 ## Web com adapter Node
 
@@ -86,7 +86,7 @@ O domínio aponta para a VPS, e o Nginx do host faz proxy reverso para o alias d
 
 | Item | Configuração |
 | --- | --- |
-| DNS | Registros A do apex e de `www` para `189.24.7.73` (VPS), sem AAAA nem CAA |
+| DNS | Registros A do apex e de `www` para `203.0.113.73` (exemplo fictício de VPS), sem AAAA nem CAA |
 | Nginx | Instância compartilhada com outros sites. Vhost dedicado em `/etc/nginx/sites-available/alfredopetri.dev.br`, com symlink em `sites-enabled`, sem `default_server` |
 | Porta 80 | Desafio ACME servido de `/var/www/html`; o restante recebe 301 para HTTPS |
 | 443 `www` | 301 para o apex |

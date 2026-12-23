@@ -20,8 +20,17 @@ import { fileURLToPath } from "node:url"
 
 import { startSanitizer, type StartedSanitizer } from "./sanitizer.mts"
 
-export const NGINX_IMAGE =
-  "nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de"
+export const REFERENCE_NGINX_IMAGE =
+  "nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+export const resolveNginxImage = (env: NodeJS.ProcessEnv = process.env): string => {
+  const override = env.PORTFOLIO_NGINX_IMAGE?.trim()
+  if (!override) return REFERENCE_NGINX_IMAGE
+  if (!/^nginx:[^@\s]+@sha256:[0-9a-f]{64}$/.test(override)) {
+    throw new Error("PORTFOLIO_NGINX_IMAGE must pin nginx by an @sha256 digest")
+  }
+  return override
+}
+export const NGINX_IMAGE = resolveNginxImage()
 export const CONTAINER_NAME = "portfolio-nginx-p3n"
 
 const here = fileURLToPath(new URL("..", import.meta.url))

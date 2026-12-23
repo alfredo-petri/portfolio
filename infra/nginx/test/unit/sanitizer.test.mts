@@ -60,7 +60,7 @@ describe("error_log sanitizer (T40, A3/DP-01)", () => {
       'client: 203.0.113.9, server: alfredopetri.dev.br, request: "GET /v1/fail?secret=QUERY_SENTINEL&email=secret%40example.com HTTP/1.1", ' +
       'host: "alfredopetri.dev.br", referrer: "https://ref.example/REF_SENTINEL", cookie: "session=COOKIE_SENTINEL", ' +
       'authorization: "Bearer AUTH_SENTINEL", x-forwarded-for: "XFF_SENTINEL", x-api-key: "APIKEY_SENTINEL", ' +
-      'upstream: "http://10.0.0.7:8080/UPSTREAM_SENTINEL", upstream_status: 502'
+      'upstream: "http://192.0.2.7:8080/UPSTREAM_SENTINEL", upstream_status: 502'
     sendUnixDatagram(sanitizer.socketPath, raw)
 
     const output = await waitFor(
@@ -75,7 +75,7 @@ describe("error_log sanitizer (T40, A3/DP-01)", () => {
       "test-hostname",
       "203.0.113.9",
       "127.0.0.1",
-      "10.0.0.7",
+      "192.0.2.7",
       "alfredopetri.dev.br",
       "QUERY_SENTINEL",
       "secret%40example.com",
