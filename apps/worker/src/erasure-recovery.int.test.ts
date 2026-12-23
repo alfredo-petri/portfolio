@@ -1,7 +1,13 @@
+import pg from "pg"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { requeueLostErasures } from "@portfolio/contact"
-import { QUEUES, createContactErasureRecoveryUnitOfWork } from "@portfolio/db"
+import { recoverStalledErasures } from "@portfolio/contact"
+import {
+  QUEUES,
+  closePool,
+  createContactErasureRecoveryUnitOfWork,
+  createDatabase,
+} from "@portfolio/db"
 
 import { setupTestWorker, type TestWorker } from "../test/test-worker.ts"
 import { ERASURE_RECOVERY_INTERVAL_MS, startErasureRecovery } from "./erasure-recovery.ts"
@@ -28,10 +34,10 @@ const jobStates = async (harness: TestWorker, operationId: string): Promise<stri
   return rows.map((row) => row.state)
 }
 
-describe("requeueLostErasures (Spec 004, 8.1)", () => {
+describe("recoverStalledErasures (Spec 004, 8.1)", () => {
   const harness = setupTestWorker()
-  const requeue = () =>
-    requeueLostErasures({
+  const recover = () =>
+    recoverStalledErasures({
       unitOfWork: createContactErasureRecoveryUnitOfWork(harness.context.db, harness.context.boss),
     })()
 
@@ -41,34 +47,34 @@ describe("requeueLostErasures (Spec 004, 8.1)", () => {
 
     // Reads go on and inserts wait, so the first worker stops with the operation locked.
     const holder = await harness.database.pool.connect()
-    let first!: Promise<number>
+    let first!: ReturnType<typeof recover>
     try {
       await holder.query("begin")
       await holder.query("lock table pgboss.job in exclusive mode")
-      first = requeue()
+      first = recover()
       await harness.database.waitForBlocked(1)
-      expect(await requeue()).toBe(0)
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
       await holder.query("commit")
     } finally {
       await holder.query("rollback")
       holder.release()
     }
-    expect(await first).toBe(1)
-    expect(await requeue()).toBe(0)
+    expect(await first).toEqual({ requeued: 1, exhausted: 0 })
+    expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
     expect(await jobStates(harness, operationId)).toEqual(["completed", "created"])
 
     const handler = createEraseHandler(harness.context)
     expect(await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)).toEqual({
       outcome: { outcome: "erased", operationId },
     })
-    expect(await requeue()).toBe(0)
+    expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
   })
 
   it("queues an erasure whose job was deleted", async () => {
     const operationId = await requestErasure(harness)
     await harness.database.pool.query("delete from pgboss.job where id = $1", [operationId])
 
-    expect(await requeue()).toBe(1)
+    expect(await recover()).toEqual({ requeued: 1, exhausted: 0 })
     expect(await jobStates(harness, operationId)).toEqual(["created"])
   })
 
@@ -81,25 +87,145 @@ describe("requeueLostErasures (Spec 004, 8.1)", () => {
         [operationId, state]
       )
 
-      expect(await requeue()).toBe(0)
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
       expect(await jobStates(harness, operationId)).toEqual([state])
     }
   )
 
-  it("does not give new attempts to an exhausted erasure while its dead letter exists", async () => {
-    const operationId = await requestErasure(harness)
-    await harness.database.pool.query(
-      "update pgboss.job set state = 'active', retry_count = retry_limit where id = $1",
-      [operationId]
-    )
-    await harness.context.boss.fail(QUEUES.contactErase, operationId, new Error("forced failure"))
-    expect(await jobStates(harness, operationId)).toEqual(["failed"])
-    expect(await requeue()).toBe(0)
+  describe("exhausted attempts", () => {
+    const exhaust = async (operationId: string) => {
+      await harness.database.pool.query(
+        "update pgboss.job set state = 'active', retry_count = retry_limit where id = $1",
+        [operationId]
+      )
+      await harness.context.boss.fail(QUEUES.contactErase, operationId, new Error("forced failure"))
+      expect(await jobStates(harness, operationId)).toEqual(["failed"])
+    }
 
-    // pg-boss deletes the failed job before the dead letter.
-    await harness.database.pool.query("delete from pgboss.job where id = $1", [operationId])
-    expect(await requeue()).toBe(0)
-    expect(await jobStates(harness, operationId)).toEqual([])
+    const deleteFailedJob = (operationId: string) =>
+      harness.database.pool.query("delete from pgboss.job where id = $1", [operationId])
+
+    const deleteDeadLetter = (operationId: string) =>
+      harness.database.pool.query(
+        "delete from pgboss.job where name = $1 and data->>'operationId' = $2",
+        [QUEUES.contactEraseDead, operationId]
+      )
+
+    const operation = async (operationId: string) => {
+      const { rows } = await harness.database.pool.query(
+        `select o.status, o.exhausted_at is not null as exhausted, r.state as registered,
+            r.sequence::int
+          from app.operation o join app.erasure_registry r on r.operation_id = o.id
+          where o.id = $1`,
+        [operationId]
+      )
+      return rows[0]
+    }
+
+    it.each([
+      ["the failed job", deleteDeadLetter],
+      ["the dead letter", deleteFailedJob],
+    ])("marks the request when only %s is left, without ending it", async (_label, leaveOnly) => {
+      const operationId = await requestErasure(harness)
+      const before = await operation(operationId)
+      await exhaust(operationId)
+      await leaveOnly(operationId)
+
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 1 })
+
+      expect(before).toMatchObject({ status: "pending", exhausted: false, registered: "pending" })
+      expect(await operation(operationId)).toEqual({ ...before, exhausted: true })
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+    })
+
+    it("never queues a marked request again, with its dead letter completed or gone", async () => {
+      const operationId = await requestErasure(harness)
+      await exhaust(operationId)
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 1 })
+
+      await deleteFailedJob(operationId)
+      await harness.database.pool.query(
+        "update pgboss.job set state = 'completed' where name = $1 and data->>'operationId' = $2",
+        [QUEUES.contactEraseDead, operationId]
+      )
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+
+      await deleteDeadLetter(operationId)
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+      expect(await jobStates(harness, operationId)).toEqual([])
+    })
+
+    it("erases with a new confirmed request, the way to try again", async () => {
+      const messageId = await harness.submitMessage()
+      const first = await harness.requestErasure(messageId)
+      await exhaust(first.operationId)
+      await recover()
+
+      await harness.database.pool.query("delete from pgboss.job")
+      const second = await harness.requestErasure(messageId)
+
+      const handler = createEraseHandler(harness.context)
+      expect(await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)).toEqual({
+        outcome: { outcome: "erased", operationId: second.operationId },
+      })
+      expect(await operation(first.operationId)).toMatchObject({
+        status: "pending",
+        exhausted: true,
+      })
+    })
+  })
+})
+
+describe("recoverStalledErasures with a snapshot older than the lock", () => {
+  const harness = setupTestWorker()
+  const PAUSE_LOCK = 1
+
+  it("queues a single job when another worker commits in between", async () => {
+    const { context, database } = harness
+    const operationId = await requestErasure(harness)
+    await completeWithoutRunning(harness, operationId)
+    // Sessions with test.pause stop while they scan the operations: after the snapshot of the
+    // statement and before the row lock.
+    await database.pool.query(`
+      create function public.pause() returns boolean language plpgsql volatile as $$
+      begin
+        if current_setting('test.pause', true) = 'on' then
+          perform pg_advisory_xact_lock(${PAUSE_LOCK});
+        end if;
+        return true;
+      end $$;
+      alter table app.operation rename to operation_rows;
+      create view app.operation as select * from app.operation_rows where public.pause();
+    `)
+    const pool = new pg.Pool({ connectionString: database.url, options: "-c test.pause=on" })
+    const slowRecover = recoverStalledErasures({
+      unitOfWork: createContactErasureRecoveryUnitOfWork(
+        createDatabase({ client: pool }),
+        context.boss
+      ),
+    })
+    const recover = recoverStalledErasures({
+      unitOfWork: createContactErasureRecoveryUnitOfWork(context.db, context.boss),
+    })
+
+    const holder = await database.pool.connect()
+    let slow!: ReturnType<typeof slowRecover>
+    try {
+      await holder.query("begin")
+      await holder.query("select pg_advisory_xact_lock($1)", [PAUSE_LOCK])
+      slow = slowRecover()
+      await database.waitForBlocked(1)
+      expect(await recover()).toEqual({ requeued: 1, exhausted: 0 })
+      await holder.query("commit")
+      expect(await slow).toEqual({ requeued: 0, exhausted: 0 })
+    } finally {
+      await holder.query("rollback")
+      holder.release()
+      await slow.catch(() => undefined)
+      await closePool(pool)
+    }
+
+    expect(await jobStates(harness, operationId)).toEqual(["completed", "created"])
   })
 })
 
@@ -121,7 +247,7 @@ describe("erasure recovery in the worker (Spec 004, 8.1)", () => {
 
     const stop = startErasureRecovery(harness.context)!
     await expect
-      .poll(events)
+      .poll(events, { timeout: 5_000 })
       .toContainEqual(
         expect.objectContaining({ event: "contact.erase-recovery-failed", error_code: "42P01" })
       )
@@ -130,7 +256,7 @@ describe("erasure recovery in the worker (Spec 004, 8.1)", () => {
 
     vi.advanceTimersByTime(ERASURE_RECOVERY_INTERVAL_MS)
     await expect
-      .poll(events)
+      .poll(events, { timeout: 5_000 })
       .toContainEqual(expect.objectContaining({ event: "contact.erase-requeued", requeued: 1 }))
     expect(await jobStates(harness, operationId)).toEqual(["completed", "created"])
     expect(logs.join("")).not.toContain(operationId)

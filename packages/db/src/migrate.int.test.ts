@@ -109,17 +109,6 @@ describe("runMigrations (CA21)", () => {
     expect(await snapshot(boss, query)).toEqual(before)
   })
 
-  // The dead letter tells an exhausted erasure from one that lost its job (Spec 004, 8.1).
-  it("keeps the erasure dead letters, also in a queue created with the default retention", async () => {
-    const TEN_YEARS = 10 * 365 * 24 * 60 * 60
-    await boss.updateQueue(QUEUES.contactEraseDead, { retentionSeconds: 14 * 24 * 60 * 60 })
-
-    await runMigrations(database.url)
-
-    const queue = await boss.getQueue(QUEUES.contactEraseDead)
-    expect(queue?.retentionSeconds).toBe(TEN_YEARS)
-  })
-
   // pg-boss `retryLimit` counts retries; the spec counts attempts (runs).
   it.each([
     [QUEUES.contactNotify, QUEUES.contactNotifyDead, 5],

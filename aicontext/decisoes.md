@@ -27,10 +27,11 @@
 
 ## 2026-12-23 — Registro de eliminações (Spec 004, P3e)
 
-- **Gatilho adiado em vez de porta no caso de uso:** o registro reflete o estado da operação, sem regra de negócio nova. O gatilho alcança todo escritor de `app.operation`, inclusive a versão anterior durante a sobreposição de slots ou depois de um rollback, quando o backfill já não roda. Também é a forma de tomar a trava depois da conclusão do job, no commit. O custo é uma regra fora do TypeScript: o Drizzle não a conhece, e quem a protege são os testes de integração.
-- **Permissões (P3f):** a função do gatilho roda com o papel de quem grava. API e worker precisarão de `SELECT`, `INSERT` e `UPDATE` no registro e de `USAGE` na sequência, ou a função passa a `SECURITY DEFINER`.
-- **Recuperar em vez de impedir:** o pg-boss conclui o job quando a devolução falha no fim da drenagem, e isso não é configurável. O worker recupera os pedidos `pending` sem job. O mesmo defeito em `contact.notify` só perde o registro da notificação; a mensagem continua na listagem.
-- **Dead-letter de eliminação por 10 anos:** sem ela, um pedido esgotado seria igual a um que perdeu o job e ganharia novas tentativas depois de 14 dias, contra a regra de 8.1. O payload não tem nome, e-mail nem mensagem.
+- **Gatilho adiado em vez de porta no caso de uso:** o registro reflete o estado da operação, sem regra de negócio nova. O gatilho alcança todo escritor de `app.operation`, inclusive a versão anterior durante a sobreposição de slots ou depois de um rollback, quando o backfill já não roda. Também é a forma de tomar a trava depois da conclusão do job, no commit. O custo é uma regra fora do TypeScript: o Drizzle não a conhece, e quem a protege são o `db:check`, o CA22 e os testes de integração.
+- **Recuperar em vez de impedir:** o pg-boss conclui o job quando a devolução falha no fim da drenagem, e isso não é configurável. O worker recupera os pedidos `pending` sem job. `contact.notify` ficou para a P3g.
+- **Esgotamento marcado em `app.operation.exhausted_at`:** a alternativa era guardar a dead-letter por 10 anos, mas a regra dependeria da retenção de uma fila, e concluir ou apagar a cópia faria o pedido voltar sozinho. A coluna não é um estado novo: 8.1 mantém `pending`, que a restauração aplica. Quem marca é a reconciliação, porque a expiração e a queda do processo também esgotam o job, sem passar pelo handler.
+- **Migration com `lock_timeout` de 3 s:** a 0002 altera `app.operation`, e os envios entram na fila atrás dela. Falhar e repetir custa menos que parar os envios por uma transação presa.
+- **Pendências para a P3f, a P3g e a P3r:** em 6.4 da [spec 004](../specs/004-infraestrutura.md).
 
 ## 2026-12-23 — Limite de envios compartilhado (Spec 004, D-032, P3d)
 

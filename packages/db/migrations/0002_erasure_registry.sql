@@ -1,3 +1,6 @@
+-- A stuck transaction must not hold the submissions that would queue behind this migration: it gives
+-- up without effect and can be repeated.
+SET LOCAL lock_timeout = '3s';--> statement-breakpoint
 CREATE SEQUENCE "app"."erasure_registry_sequence" INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 START WITH 1 CACHE 1;--> statement-breakpoint
 CREATE TABLE "app"."erasure_registry" (
 	"organization_id" uuid NOT NULL,
@@ -17,6 +20,7 @@ CREATE TABLE "app"."erasure_registry" (
         else false end)
 );
 --> statement-breakpoint
+ALTER TABLE "app"."operation" ADD COLUMN "exhausted_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "app"."erasure_registry" ADD CONSTRAINT "erasure_registry_organization_id_organization_id_fk" FOREIGN KEY ("organization_id") REFERENCES "app"."organization"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
 CREATE FUNCTION "app"."register_erasure"() RETURNS trigger LANGUAGE plpgsql SET search_path = '' AS $$
 BEGIN
@@ -45,8 +49,8 @@ CREATE CONSTRAINT TRIGGER "register_erasure" AFTER INSERT OR UPDATE OF "status" 
   FOR EACH ROW WHEN (NEW."action" = 'contact-message.erase')
   EXECUTE FUNCTION "app"."register_erasure"();
 --> statement-breakpoint
--- Backfill (Spec 004, 8.1). The trigger comes first: creating it waits for the transactions that
--- are writing operations and holds new ones until this migration commits, so none is missed.
+-- Backfill (Spec 004, 8.1). The changes to app.operation come first: they wait for the transactions
+-- that are writing operations and hold new ones until this migration commits, so none is missed.
 INSERT INTO "app"."erasure_registry"
   ("organization_id", "operation_id", "message_id", "state", "state_version", "reason", "occurred_at", "sequence")
 SELECT organization_id, operation_id, message_id, state,

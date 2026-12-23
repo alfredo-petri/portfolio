@@ -1,4 +1,4 @@
-import { requeueLostErasures } from "@portfolio/contact"
+import { recoverStalledErasures } from "@portfolio/contact"
 import { createContactErasureRecoveryUnitOfWork, safeErrorCode } from "@portfolio/db"
 import { logBackgroundError } from "@portfolio/telemetry"
 
@@ -6,12 +6,13 @@ import type { WorkerContext } from "./context.ts"
 
 export const ERASURE_RECOVERY_INTERVAL_MS = 60_000
 
-// Queues again the confirmed erasures left without a job, at startup and then periodically. Nothing
+// Queues again the confirmed erasures left without a job and marks the ones that used up their
+// attempts, at startup and then periodically. Nothing
 // waits for a run in progress when the worker stops: it is one transaction, which commits before
 // the pool closes or has no effect.
 export const startErasureRecovery = (context: WorkerContext): (() => void) | null => {
   if (!context.config.background) return null
-  const requeue = requeueLostErasures({
+  const recover = recoverStalledErasures({
     unitOfWork: createContactErasureRecoveryUnitOfWork(context.db, context.boss),
   })
   let stopped = false
@@ -20,11 +21,17 @@ export const startErasureRecovery = (context: WorkerContext): (() => void) | nul
     if (running) return
     running = true
     try {
-      const requeued = await requeue()
+      const { requeued, exhausted } = await recover()
       if (requeued > 0) {
         context.telemetry.logger.warn(
           { event: "contact.erase-requeued", requeued },
           "erasures without a job were queued again"
+        )
+      }
+      if (exhausted > 0) {
+        context.telemetry.logger.error(
+          { event: "contact.erase-exhausted", exhausted },
+          "erasures used up their attempts and wait for a decision"
         )
       }
     } catch (error) {

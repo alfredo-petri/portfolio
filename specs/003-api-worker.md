@@ -217,7 +217,7 @@ Recusas viram auditoria, não evento de domínio. Alterar um payload exige nova 
 | --- | --- | --- | --- |
 | `contact.notify.dead` | Cópia do job falho | gerado | `standard`, sem retentativa |
 | `contact.notify` | `{ eventId, organizationId, messageId, traceparent }` | `eventId` | `standard`, 5 tentativas (`retryLimit: 4`), backoff exponencial, `deadLetter: contact.notify.dead` |
-| `contact.erase.dead` | Cópia do job falho | gerado | `standard`, sem retentativa; guardada por 10 anos ([Spec 004](004-infraestrutura.md), 8.1) |
+| `contact.erase.dead` | Cópia do job falho | gerado | `standard`, sem retentativa |
 | `contact.erase` | `{ operationId, organizationId, messageId, requestedBy, traceparent }` | `operationId`; gerado quando o worker enfileira de novo um pedido que perdeu o job ([Spec 004](004-infraestrutura.md), 8.1) | `standard`, 3 tentativas para erro técnico (`retryLimit: 2`), `deadLetter: contact.erase.dead`; decisão `denied` conclui sem retentar |
 | `operations.purge` | `{}` | gerado | agendamento cron horário; 2 tentativas (`retryLimit: 1`), sem fila morta: a execução seguinte, uma hora depois, apaga o que ficou pendente |
 

@@ -107,6 +107,8 @@ export const operation = app.table(
     result: jsonb("result"),
     createdAt: timestamptz("created_at").notNull(),
     completedAt: timestamptz("completed_at"),
+    // The queue gave up on the operation, which stays pending until a person decides (Spec 004, 8.1).
+    exhaustedAt: timestamptz("exhausted_at"),
   },
   (table) => [
     primaryKey({ columns: [table.organizationId, table.id] }),

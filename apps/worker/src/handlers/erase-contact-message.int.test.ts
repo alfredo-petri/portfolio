@@ -96,7 +96,7 @@ describe("contact.erase worker", () => {
       }
 
       const first = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
-      expect(first?.error).toMatchObject({ cause: { message: "failure at commit" } })
+      expect(first?.error).toMatchObject({ message: "job failed (P0001)" })
       expect(await state()).toEqual({
         erased: false,
         status: "pending",
@@ -193,6 +193,35 @@ describe("contact.erase worker", () => {
       expect(rows).toEqual([{ name: "Example Person", status: "pending" }])
       expect(await registered(harness, operationId)).toEqual([
         { state: "pending", version: 1, reason: null },
+      ])
+    })
+  })
+
+  describe("error stored by the queue", () => {
+    const harness = setupTestWorker()
+
+    it("keeps only the error name and code, without SQL or sender data", async () => {
+      await harness.database.pool.query(`
+        create function public.fail_erasure() returns trigger language plpgsql as
+        $$ begin raise exception 'cannot erase % (%)', old.name, old.email; end $$;
+        create trigger fail_erasure before update on app.contact_message
+          for each row execute function public.fail_erasure();
+      `)
+      const { operationId } = await harness.requestErasure(await harness.submitMessage())
+      const handler = createEraseHandler(harness.context)
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
+      }
+
+      const { rows } = await harness.database.pool.query(
+        `select name, output, source_output from pgboss.job
+          where data->>'operationId' = $1 order by name`,
+        [operationId]
+      )
+      const stored = { name: "Error", message: "job failed (P0001)" }
+      expect(rows).toEqual([
+        { name: QUEUES.contactErase, output: stored, source_output: null },
+        { name: QUEUES.contactEraseDead, output: null, source_output: stored },
       ])
     })
   })

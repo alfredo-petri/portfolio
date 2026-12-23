@@ -1,17 +1,25 @@
+import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { once } from "node:events"
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import { drizzle } from "drizzle-orm/node-postgres"
 import { migrate } from "drizzle-orm/node-postgres/migrator"
 import pg from "pg"
+import { PgBoss } from "pg-boss"
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest"
 
+import { recoverStalledErasures } from "@portfolio/contact"
 import { uuidv7 } from "@portfolio/shared-kernel"
 
+import { createContactErasureRecoveryUnitOfWork } from "./adapters/unit-of-work.ts"
+import { createDatabase } from "./database.ts"
 import { MIGRATIONS_FOLDER, runMigrations } from "./migrate.ts"
 import { listenPoolErrors } from "./pool.ts"
+import { PGBOSS_SCHEMA, QUEUES, QUEUE_DEFINITIONS } from "./queues.ts"
 import { createEmptyDatabase, uniqueTestDatabaseName } from "./testing/index.ts"
 import { closeTestDatabase, waitForBlocked } from "./testing/test-database.ts"
 
@@ -217,5 +225,153 @@ describe("requests in progress while a 0.4.2 database is migrated (Spec 004, 8.1
       { ...early, state: "pending", sequence: 1 },
       { ...late, state: "pending", sequence: 2 },
     ])
+  })
+})
+
+describe("erasures already exhausted in a 0.4.2 database (Spec 004, 8.1)", () => {
+  const database = setup042Database()
+
+  it("marks the ones with a trace in the first cycle and gives the others a new job", async () => {
+    const { pool, url } = database
+    const organizationId = await insertOrganization(pool)
+    const boss = new PgBoss({
+      connectionString: url,
+      schema: PGBOSS_SCHEMA,
+      migrate: true,
+      supervise: false,
+      schedule: false,
+      registerInstance: false,
+      max: 2,
+    })
+    boss.on("error", () => undefined)
+    await boss.start()
+    try {
+      for (const { name, ...options } of QUEUE_DEFINITIONS) await boss.createQueue(name, options)
+      const request = async (): Promise<string> => {
+        const target = { organizationId, operationId: uuidv7(), messageId: uuidv7() }
+        await insertOperation(pool, target, "pending", at(0))
+        await boss.send(QUEUES.contactErase, target, { id: target.operationId })
+        return target.operationId
+      }
+      const exhaust = async (id: string) => {
+        await pool.query(
+          "update pgboss.job set state = 'active', retry_count = retry_limit where id = $1",
+          [id]
+        )
+        await boss.fail(QUEUES.contactErase, id, new Error("forced failure"))
+      }
+      const deleteFailedJob = (id: string) =>
+        pool.query("delete from pgboss.job where id = $1", [id])
+      const deleteDeadLetter = (id: string) =>
+        pool.query("delete from pgboss.job where name = $1 and data->>'operationId' = $2", [
+          QUEUES.contactEraseDead,
+          id,
+        ])
+
+      const withFailedJob = await request()
+      await exhaust(withFailedJob)
+      await deleteDeadLetter(withFailedJob)
+      const withDeadLetter = await request()
+      await exhaust(withDeadLetter)
+      await deleteFailedJob(withDeadLetter)
+      const withoutTrace = await request()
+      await exhaust(withoutTrace)
+      await deleteFailedJob(withoutTrace)
+      await deleteDeadLetter(withoutTrace)
+      const waiting = await request()
+
+      await runMigrations(url)
+      const recover = recoverStalledErasures({
+        unitOfWork: createContactErasureRecoveryUnitOfWork(createDatabase({ client: pool }), boss),
+      })
+      expect(await recover()).toEqual({ requeued: 1, exhausted: 2 })
+      expect(await recover()).toEqual({ requeued: 0, exhausted: 0 })
+
+      const { rows } = await pool.query(
+        `select o.id, o.exhausted_at is not null as exhausted, o.status,
+            (select count(*)::int from pgboss.job j where j.name = $1 and j.state = 'created'
+              and j.data->>'operationId' = o.id::text) as queued
+          from app.operation o order by o.id`,
+        [QUEUES.contactErase]
+      )
+      expect(rows).toEqual([
+        { id: withFailedJob, exhausted: true, status: "pending", queued: 0 },
+        { id: withDeadLetter, exhausted: true, status: "pending", queued: 0 },
+        { id: withoutTrace, exhausted: false, status: "pending", queued: 1 },
+        { id: waiting, exhausted: false, status: "pending", queued: 1 },
+      ])
+    } finally {
+      await boss.stop({ graceful: false })
+    }
+  })
+})
+
+describe("migration of a 0.4.2 database behind a stuck transaction (Spec 004, 6.2)", () => {
+  const database = setup042Database()
+
+  const runCli = async () => {
+    const cli = fileURLToPath(new URL("./cli/migrate.ts", import.meta.url))
+    const child = spawn(process.execPath, [cli], {
+      env: { ...process.env, DATABASE_URL: database.url },
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    const output = { stdout: "", stderr: "" }
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (output.stdout += chunk))
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (output.stderr += chunk))
+    const kill = setTimeout(() => child.kill("SIGKILL"), 12_000)
+    const [code] = (await once(child, "close")) as [number | null]
+    clearTimeout(kill)
+    return { code, ...output }
+  }
+
+  it("gives up without effect, lets submissions go on and works when repeated", async () => {
+    const { pool } = database
+    const organizationId = await insertOrganization(pool)
+    const target = () => ({ organizationId, operationId: uuidv7(), messageId: uuidv7() })
+    const state = async () => {
+      const { rows } = await pool.query(
+        `select to_regclass('app.erasure_registry')::text as registry,
+            to_regclass('app.contact_rate_limit')::text as "rateLimit",
+            (select count(*)::int from information_schema.columns
+              where table_schema = 'app' and column_name = 'exhausted_at') as columns,
+            (select count(*)::int from drizzle.__drizzle_migrations) as migrations`
+      )
+      return rows[0]
+    }
+    const before = await state()
+    expect(before).toEqual({ registry: null, rateLimit: null, columns: 0, migrations: 1 })
+
+    const stuck = await pool.connect()
+    try {
+      await stuck.query("begin")
+      await insertOperation(stuck, target(), "pending", at(0))
+      const migrating = runCli()
+      await waitForBlocked(pool, 1)
+      const submission = target()
+      const submitting = insertOperation(
+        pool,
+        submission,
+        "succeeded",
+        at(1),
+        at(1),
+        "contact-message.submit"
+      )
+      await waitForBlocked(pool, 2)
+
+      expect(await migrating).toEqual({
+        code: 1,
+        stdout: "",
+        stderr: "migrate failed: database operation failed (55P03)\n",
+      })
+      // The stuck transaction is still open.
+      await submitting
+      expect(await state()).toEqual(before)
+      await stuck.query("commit")
+    } finally {
+      stuck.release(true)
+    }
+
+    expect(await runCli()).toEqual({ code: 0, stdout: "Migrations applied.\n", stderr: "" })
+    expect(await registry(pool)).toMatchObject([{ state: "pending", sequence: 1 }])
   })
 })

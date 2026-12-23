@@ -48,4 +48,17 @@ describe("check-migrations", () => {
       stderr: "The migrations must create these tables as UNLOGGED: app.contact_rate_limit\n",
     })
   })
+
+  it("exits with code 1 when a migration generated again loses the erasure trigger", () => {
+    const migration = join(copy, "migrations/0002_erasure_registry.sql")
+    const sql = readFileSync(migration, "utf8")
+    writeFileSync(migration, sql.slice(0, sql.indexOf("CREATE FUNCTION")))
+
+    expect(run()).toEqual({
+      status: 1,
+      stdout: "",
+      stderr:
+        "The migrations must end with these objects of the erasure registry: function app.register_erasure, trigger register_erasure on app.operation\n",
+    })
+  })
 })

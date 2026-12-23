@@ -37,7 +37,18 @@ Com `CONTACT_RATE_LIMIT_SECRET`, a API conta os envios em `app.contact_rate_limi
 - **Socket Unix (API e web):** a regra única fica em [`@portfolio/unix-socket`](../packages/unix-socket/src/index.ts), pacote pequeno sem dependências usado pela API e pela web (o gateway RUM a usará depois); não foi para `@portfolio/runtime-config` porque aquele pacote é o schema de configuração importado no build da web e não deve carregar operação de filesystem/rede. O modo é `0660` depois do `bind`. Um socket deixado por queda é removido no início seguinte. Se houver processo vivo no caminho, ou algo que não seja socket, o serviço sai com código 1 e uma mensagem com a variável do serviço (`API_SOCKET_PATH` ou `WEB_SOCKET_PATH`), sem apagar nada: confira se outra instância usa o mesmo slot. Rode um processo por slot; inícios simultâneos no mesmo slot não são suportados.
 - **Encerramento:** depois do primeiro `SIGTERM` ou `SIGINT`, API, worker e web recusam trabalho novo e concluem o que está em andamento. Sinais repetidos são ignorados. `SHUTDOWN_TIMEOUT_MS` é o teto (API e web 3000–4000 ms, padrão 4000; worker 12500–13000 ms, padrão 13000); só `SIGKILL` interrompe antes.
 - **Concorrência do worker:** `WORKER_CONCURRENCY` (padrão 2) limita os jobs simultâneos somando todas as filas. Um job `active` no pg-boss pode estar esperando vaga; a espera conta no prazo do job, e quem expira nela volta à fila sem ter executado.
-- **Eliminação sem job:** se o pg-boss concluir um job que não executou, o worker enfileira o pedido de novo ao iniciar e a cada 60 s, e registra `contact.erase-requeued` com a quantidade. Um pedido que esgotou as três tentativas não volta sozinho: fica `pending`, com cópia em `contact.erase.dead`. Não apague essa cópia, ou o worker tratará o pedido como perdido e fará novas tentativas.
+- **Eliminação sem job:** se o pg-boss concluir um job que não executou, o worker enfileira o pedido de novo ao iniciar e a cada 60 s, e registra `contact.erase-requeued` com a quantidade.
+
+### Eliminações esgotadas
+
+Depois de três tentativas sem sucesso, o worker marca `exhausted_at` na operação, em até 60 s, e registra `contact.erase-exhausted` com a quantidade. O pedido continua `pending`, a mensagem não é eliminada e nada tenta de novo sozinho.
+
+1. Liste os pedidos (sem dado pessoal): `select organization_id, id, resource_id as message_id, exhausted_at from app.operation where status = 'pending' and exhausted_at is not null order by exhausted_at;`.
+2. Corrija a causa. O código do erro está em `contact.erase.dead` (`source_output`), guardada por 14 dias, e nos logs `job.failed`.
+3. Confira se a mensagem já não foi eliminada por outro pedido (`erased_at` em `app.contact_message`).
+4. Se a decisão for eliminar, uma pessoa com concessão ativa envia um novo pedido confirmado para a mesma mensagem, com outra `Idempotency-Key`: `POST /v1/admin/contact-messages/{id}/erasure`. Repetir a chave antiga só devolve a resposta original.
+
+O pedido antigo continua `pending` e marcado. Não limpe `exhausted_at` nem reenvie o job pela fila: a decisão precisa passar pela autorização e pela auditoria do novo pedido.
 
 ## Web com adapter Node
 

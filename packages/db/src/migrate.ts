@@ -31,14 +31,8 @@ const installQueues = async (connectionString: string): Promise<void> => {
       const existing = await boss.getQueue(name)
       if (existing) {
         // policy and partition cannot change after creation.
-        const { retryLimit, retryDelay, retryBackoff, deadLetter, retentionSeconds } = options
-        await boss.updateQueue(name, {
-          retryLimit,
-          retryDelay,
-          retryBackoff,
-          deadLetter,
-          ...(retentionSeconds ? { retentionSeconds } : {}),
-        })
+        const { retryLimit, retryDelay, retryBackoff, deadLetter } = options
+        await boss.updateQueue(name, { retryLimit, retryDelay, retryBackoff, deadLetter })
       } else {
         await boss.createQueue(name, options)
       }

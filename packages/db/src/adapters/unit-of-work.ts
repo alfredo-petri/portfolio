@@ -25,7 +25,7 @@ import {
 
 import { contactMessage, contactNotification, domainEvent, operation } from "../schema/app.ts"
 import { createAuditLog, createGrantReader } from "./access.ts"
-import { createLostErasures } from "./lost-erasures.ts"
+import { createStalledErasures } from "./stalled-erasures.ts"
 
 export type Database = NodePgDatabase
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
@@ -344,6 +344,6 @@ export const createContactErasureRecoveryUnitOfWork = (
 ): ContactErasureRecoveryUnitOfWork => ({
   run: (work) =>
     db.transaction((tx) =>
-      work({ lostErasures: createLostErasures(tx), jobs: createJobScheduler(tx, boss) })
+      work({ stalledErasures: createStalledErasures(tx), jobs: createJobScheduler(tx, boss) })
     ),
 })

@@ -1,5 +1,5 @@
 {
-  "id": "dc585e22-96fc-4928-b06a-67712e87f8e2",
+  "id": "93f9b0c9-d1be-491c-997f-c4be683a6ff7",
   "prevId": "4d1920da-7dfb-4543-8594-6df37be5b5d5",
   "version": "7",
   "dialect": "postgresql",
@@ -742,6 +742,12 @@
         },
         "completed_at": {
           "name": "completed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "exhausted_at": {
+          "name": "exhausted_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": false

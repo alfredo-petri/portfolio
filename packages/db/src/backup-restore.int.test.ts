@@ -129,6 +129,16 @@ exec docker "$@"
       /the restored rate limit table must be unlogged and empty/,
     ],
     [
+      "the erasure trigger is missing",
+      "drop trigger register_erasure on app.operation",
+      /the restored database did not register a new erasure after the previous ones/,
+    ],
+    [
+      "the erasure sequence starts over",
+      "alter sequence app.erasure_registry_sequence restart",
+      /erasure_registry_sequence_unique[^]*could not write an erasure to the restored database/,
+    ],
+    [
       "the rate limit table is logged",
       "alter table app.contact_rate_limit set logged",
       /the restored rate limit table must be unlogged and empty/,
