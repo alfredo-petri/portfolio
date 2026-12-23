@@ -16,7 +16,7 @@ A API e o worker validam o ambiente antes de escutar, pelas regras de [`@portfol
 | Escuta da API | `HOST`/`PORT` ou `API_SOCKET_PATH`, nunca ambos; o socket exige `PORTFOLIO_RUNTIME_ENV` | Só `/run/portfolio/api/a.sock` ou `b.sock` |
 | Escuta da web | Só `WEB_SOCKET_PATH` em `/run/portfolio/web/{a|b}.sock`, sem TCP, e o socket exige `PORTFOLIO_RUNTIME_ENV` | Só `/run/portfolio/web/a.sock` ou `b.sock`; `PUBLIC_ORIGIN` canônico; `SERVICE_VERSION` e `SERVICE_COMMIT_SHA` |
 | Origens | Exatas, sem barra final nem caminho; HTTP só em `development` e em loopback | Somente `https://alfredopetri.dev.br` |
-| Segredos da API | 32 caracteres ou mais; `CONTACT_RATE_LIMIT_SECRET` obrigatório também em `preview` | Os três presentes e distintos, mais o par GitHub; recusa `TEST` e `BETTER_AUTH_*` fora do inventário |
+| Segredos da API | 32 caracteres ou mais; em `preview`, `CONTACT_RATE_LIMIT_SECRET` também é obrigatório e os segredos não se repetem | Os três presentes e distintos, mais o par GitHub; recusa `TEST` e `BETTER_AUTH_*` fora do inventário |
 | Banco e telemetria | URL PostgreSQL; OTLP opcional, só HTTP(S), sem credenciais, query ou fragmento; barra final é removida | Usuário e senha na URL; OTLP obrigatório |
 | Versão | `SERVICE_VERSION` ou a versão da raiz | SemVer sem sufixo e `SERVICE_COMMIT_SHA` com 40 hexadecimais |
 | Worker | Saúde só em `127.0.0.1` ou `::1`; `WORKER_CONCURRENCY` de 1 a 4 | `WORKER_BACKGROUND=true` |
@@ -30,7 +30,7 @@ Com `CONTACT_RATE_LIMIT_SECRET`, a API conta os envios em `app.contact_rate_limi
 
 - **Migration:** a tabela é `UNLOGGED`, o que o Drizzle não gera. Se uma migration recriar a tabela, edite o SQL para `CREATE UNLOGGED TABLE`; `pnpm --filter @portfolio/db db:check` recusa a tabela com log. Uma queda do PostgreSQL a esvazia, e as contagens recomeçam.
 - **Rotação do segredo:** troque o valor e reinicie a API. As contagens recomeçam, e as antigas somem até 60 s depois da própria janela. Enquanto dois slots usarem segredos diferentes, cada um conta separado.
-- **Diagnóstico de `503` no envio:** procure o evento `contact.rate-limit-unavailable`. `store_failed` indica falha do banco, com `error_code` quando houver; `client_address_missing` indica proxy sem `X-Forwarded-For`.
+- **Diagnóstico de `503` no envio:** procure o evento `contact.rate-limit-unavailable`. `store_failed` indica falha do banco, com `error_code` quando houver (`57014`: o banco não respondeu em 2 s, por exemplo por uma trava na tabela); `client_address_missing` indica proxy sem `X-Forwarded-For`.
 
 ### Ciclo de vida dos processos
 
