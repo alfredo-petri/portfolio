@@ -3,8 +3,10 @@ import { afterAll, beforeAll, describe, expect, inject, it } from "vitest"
 
 import { uuidv7 } from "@portfolio/shared-kernel"
 
+import { runMigrations } from "./migrate.ts"
 import { provisionDatabaseRoles, testRolePasswords } from "./roles.ts"
 import { dropDatabase, uniqueTestDatabaseName } from "./testing/index.ts"
+import { REVIEWED_COLUMNS } from "./testing/reviewed-columns.ts"
 import { setupTestDatabase, type TestDatabase } from "./testing/test-database.ts"
 
 const ROLES = {
@@ -28,7 +30,8 @@ type TablePrivilege =
   | "TRUNCATE"
   | "REFERENCES"
   | "TRIGGER"
-type ColumnPrivilege = "SELECT" | "INSERT" | "UPDATE"
+  | "MAINTAIN"
+type ColumnPrivilege = "SELECT" | "INSERT" | "UPDATE" | "REFERENCES"
 
 type ExpectedAccess = {
   table?: Partial<Record<TablePrivilege, boolean>>
@@ -43,88 +46,11 @@ const ALL_TABLE_PRIVILEGES: readonly TablePrivilege[] = [
   "TRUNCATE",
   "REFERENCES",
   "TRIGGER",
+  "MAINTAIN",
 ]
-const COLUMN_PRIVILEGES: readonly ColumnPrivilege[] = ["SELECT", "INSERT", "UPDATE"]
+const COLUMN_PRIVILEGES: readonly ColumnPrivilege[] = ["SELECT", "INSERT", "UPDATE", "REFERENCES"]
 
-const APP_TABLES = {
-  access_grant: [
-    "organization_id",
-    "id",
-    "user_id",
-    "role",
-    "locales",
-    "granted_by",
-    "created_at",
-    "expires_at",
-    "revoked_at",
-  ],
-  audit_entry: [
-    "organization_id",
-    "id",
-    "actor_key",
-    "action",
-    "resource_type",
-    "resource_id",
-    "decision",
-    "reason",
-    "operation_id",
-    "trace_id",
-    "occurred_at",
-  ],
-  contact_message: [
-    "organization_id",
-    "id",
-    "locale",
-    "name",
-    "email",
-    "message",
-    "received_at",
-    "erased_at",
-  ],
-  contact_notification: ["organization_id", "message_id", "notified_at"],
-  contact_rate_limit: ["client_key", "hits", "expires_at"],
-  domain_event: [
-    "organization_id",
-    "id",
-    "type",
-    "version",
-    "occurred_at",
-    "actor_type",
-    "actor_id",
-    "subject_type",
-    "subject_id",
-    "operation_id",
-    "traceparent",
-    "payload",
-  ],
-  operation: [
-    "organization_id",
-    "id",
-    "actor_key",
-    "action",
-    "resource_type",
-    "resource_id",
-    "idempotency_key",
-    "request_hash",
-    "status",
-    "response",
-    "result",
-    "created_at",
-    "completed_at",
-    "exhausted_at",
-  ],
-  organization: ["id", "name", "created_at"],
-  erasure_registry: [
-    "organization_id",
-    "operation_id",
-    "message_id",
-    "state",
-    "state_version",
-    "reason",
-    "occurred_at",
-    "sequence",
-  ],
-} as const
+const columnsOf = (table: string): readonly string[] => REVIEWED_COLUMNS[table] ?? []
 
 const JOB_INSERT_COLUMNS = [
   "id",
@@ -181,35 +107,31 @@ const QUEUE_UPDATE_COLUMNS = [
 const EXPECTED: Record<ManagedRole, Record<string, ExpectedAccess>> = {
   portfolio_api: {
     "app.access_grant": {
-      columns: { SELECT: APP_TABLES.access_grant, UPDATE: ["created_at"] },
+      columns: { SELECT: columnsOf("app.access_grant"), UPDATE: ["created_at"] },
     },
-    "app.audit_entry": { columns: { INSERT: APP_TABLES.audit_entry } },
+    "app.audit_entry": { columns: { INSERT: columnsOf("app.audit_entry") } },
     "app.contact_message": {
       columns: {
-        SELECT: APP_TABLES.contact_message,
-        INSERT: APP_TABLES.contact_message,
-        UPDATE: ["name", "email", "message", "erased_at"],
-      },
-    },
-    "app.contact_notification": {
-      columns: {
-        SELECT: ["organization_id", "message_id"],
-        INSERT: APP_TABLES.contact_notification,
+        SELECT: columnsOf("app.contact_message"),
+        INSERT: columnsOf("app.contact_message"),
       },
     },
     "app.contact_rate_limit": {
       table: { DELETE: true },
       columns: {
-        SELECT: APP_TABLES.contact_rate_limit,
-        INSERT: APP_TABLES.contact_rate_limit,
+        SELECT: columnsOf("app.contact_rate_limit"),
+        INSERT: columnsOf("app.contact_rate_limit"),
         UPDATE: ["hits", "expires_at"],
       },
     },
-    "app.domain_event": { columns: { INSERT: APP_TABLES.domain_event } },
+    "app.domain_event": { columns: { INSERT: columnsOf("app.domain_event") } },
     "app.operation": {
       columns: {
-        SELECT: APP_TABLES.operation,
-        INSERT: APP_TABLES.operation,
+        SELECT: [
+          ...["organization_id", "id", "actor_key", "action", "resource_id", "idempotency_key"],
+          ...["request_hash", "status", "response", "result", "completed_at"],
+        ],
+        INSERT: columnsOf("app.operation"),
         UPDATE: ["status", "result", "completed_at"],
       },
     },
@@ -226,26 +148,29 @@ const EXPECTED: Record<ManagedRole, Record<string, ExpectedAccess>> = {
   },
   portfolio_worker: {
     "app.access_grant": {
-      columns: { SELECT: APP_TABLES.access_grant, UPDATE: ["created_at"] },
+      columns: { SELECT: columnsOf("app.access_grant"), UPDATE: ["created_at"] },
     },
-    "app.audit_entry": { columns: { INSERT: APP_TABLES.audit_entry } },
+    "app.audit_entry": { columns: { INSERT: columnsOf("app.audit_entry") } },
     "app.contact_message": {
       columns: {
-        SELECT: APP_TABLES.contact_message,
+        SELECT: ["organization_id", "id", "locale", "erased_at"],
         UPDATE: ["name", "email", "message", "erased_at"],
       },
     },
     "app.contact_notification": {
       columns: {
         SELECT: ["organization_id", "message_id"],
-        INSERT: APP_TABLES.contact_notification,
+        INSERT: columnsOf("app.contact_notification"),
       },
     },
-    "app.domain_event": { columns: { INSERT: APP_TABLES.domain_event } },
+    "app.domain_event": { columns: { INSERT: columnsOf("app.domain_event") } },
     "app.operation": {
       table: { DELETE: true },
       columns: {
-        SELECT: APP_TABLES.operation,
+        SELECT: [
+          ...["organization_id", "id", "actor_key", "action", "resource_id", "status", "result"],
+          ...["created_at", "completed_at", "exhausted_at"],
+        ],
         UPDATE: ["status", "result", "completed_at", "exhausted_at"],
       },
     },
@@ -256,7 +181,7 @@ const EXPECTED: Record<ManagedRole, Record<string, ExpectedAccess>> = {
     },
     "pgboss.version": {
       table: { SELECT: true },
-      columns: { UPDATE: ["cron_on", "flow_on", "monitor_backoff_on", "reindex_on"] },
+      columns: { UPDATE: ["cron_on", "flow_on", "monitor_backoff_on"] },
     },
     "pgboss.schedule": {
       table: { SELECT: true },
@@ -271,21 +196,14 @@ const EXPECTED: Record<ManagedRole, Record<string, ExpectedAccess>> = {
     },
     "pgboss.job_dependency": { table: { SELECT: true, DELETE: true } },
   },
-  portfolio_backup: {
-    "app.organization": { columns: { SELECT: APP_TABLES.organization } },
-    "app.access_grant": { columns: { SELECT: APP_TABLES.access_grant } },
-    "app.audit_entry": { columns: { SELECT: APP_TABLES.audit_entry } },
-    "app.contact_message": { columns: { SELECT: APP_TABLES.contact_message } },
-    "app.contact_notification": { columns: { SELECT: APP_TABLES.contact_notification } },
-    "app.domain_event": { columns: { SELECT: APP_TABLES.domain_event } },
-    "app.erasure_registry": { columns: { SELECT: APP_TABLES.erasure_registry } },
-    "app.operation": { columns: { SELECT: APP_TABLES.operation } },
-    "auth.user": { table: { SELECT: true } },
-    "auth.session": { table: { SELECT: true } },
-    "auth.account": { table: { SELECT: true } },
-    "auth.verification": { table: { SELECT: true } },
-    "drizzle.__drizzle_migrations": { columns: { SELECT: ["id", "hash", "created_at"] } },
-  },
+  // pg_dump locks and reads whole tables. The rate limit goes only as a definition: MAINTAIN is the
+  // one privilege that allows the lock without reading or writing the keys (Spec 004, 8.1).
+  portfolio_backup: Object.fromEntries(
+    Object.keys(REVIEWED_COLUMNS).map((table) => [
+      table,
+      { table: table === "app.contact_rate_limit" ? { MAINTAIN: true } : { SELECT: true } },
+    ])
+  ),
   portfolio_erasure_trigger: {
     "app.operation": {
       columns: {
@@ -295,7 +213,7 @@ const EXPECTED: Record<ManagedRole, Record<string, ExpectedAccess>> = {
     "app.erasure_registry": {
       table: { SELECT: true },
       columns: {
-        INSERT: APP_TABLES.erasure_registry,
+        INSERT: columnsOf("app.erasure_registry"),
         UPDATE: ["state", "state_version", "reason", "occurred_at", "sequence"],
       },
     },
@@ -313,26 +231,30 @@ const SCHEMA_EXPECTED: Record<
 }
 
 const FUNCTION_EXPECTED: Record<ManagedRole, readonly string[]> = {
-  portfolio_api: ["app.register_erasure", "pgboss.job_now"],
-  portfolio_worker: ["app.register_erasure", "pgboss.job_now", "pgboss.create_queue"],
+  portfolio_api: ["pgboss.job_now"],
+  portfolio_worker: ["pgboss.job_now", "pgboss.create_queue"],
   portfolio_backup: [],
   portfolio_erasure_trigger: ["app.register_erasure"],
 }
 
 const MANAGES_SCHEMAS = ["app", "auth", "pgboss", "drizzle"] as const
-const PUBLIC_TABLE_SCHEMA = [
-  "job",
-  "job_common",
-  "queue",
-  "version",
-  "schedule",
-  "subscription",
-  "bam",
-  "warning",
-  "queue_stats",
-  "instance",
-  "job_dependency",
-] as const
+const QUEUE_STATS_PARTITION = /^pgboss\.queue_stats_\d{8}$/
+// pg-boss names these partitions by day; they follow the reviewed parent.
+const reviewedName = (table: string) =>
+  QUEUE_STATS_PARTITION.test(table) ? "pgboss.queue_stats" : table
+
+// "+table.column" exists without review and "-table.column" was reviewed but does not exist.
+const columnChanges = (actual: Record<string, readonly string[]>): string[] => {
+  const names = (tables: Record<string, readonly string[]>) =>
+    Object.entries(tables).flatMap(([table, columns]) =>
+      columns.map((column) => `${table}.${column}`)
+    )
+  const [found, reviewed] = [new Set(names(actual)), new Set(names(REVIEWED_COLUMNS))]
+  return [
+    ...[...found].filter((name) => !reviewed.has(name)).map((name) => `+${name}`),
+    ...[...reviewed].filter((name) => !found.has(name)).map((name) => `-${name}`),
+  ].sort()
+}
 
 const catalog = (database: TestDatabase) => {
   const query = async <T extends pg.QueryResultRow>(text: string, values?: unknown[]) =>
@@ -577,22 +499,45 @@ describe("PostgreSQL roles and privileges", () => {
     }
   })
 
-  it("covers every managed object with the reviewed matrix", async () => {
-    const tables = await catalogHelpers.tables()
-    const names = tables.map(({ schema, table }) => `${schema}.${table}`)
-    const fixed = [
-      ...Object.keys(APP_TABLES).map((table) => `app.${table}`),
-      ...["account", "session", "user", "verification"].map((table) => `auth.${table}`),
-      "drizzle.__drizzle_migrations",
-      ...PUBLIC_TABLE_SCHEMA.map((table) => `pgboss.${table}`),
-    ]
-    for (const name of names) {
-      if (fixed.includes(name)) continue
-      expect(name, `unreviewed managed table ${name}`).toMatch(/^pgboss\.queue_stats_\d{8}$/)
+  const reviewedCatalog = async () => {
+    const tables: Record<string, readonly string[]> = {}
+    for (const { schema, table } of await catalogHelpers.tables()) {
+      const columns = await catalogHelpers.columns(schema, table)
+      tables[reviewedName(`${schema}.${table}`)] = columns.map(({ column }) => column)
     }
-    expect(names.filter((name) => /^pgboss\.queue_stats_\d{8}$/.test(name)).length).toBeGreaterThan(
-      0
-    )
+    return tables
+  }
+
+  it("reports every new or missing column and table, whoever could already use it", async () => {
+    await database.pool.query(`
+      alter table app.organization add column unreviewed text;
+      alter table auth.user add column unreviewed text;
+      alter table pgboss.queue add column unreviewed text;
+      alter table app.audit_entry rename column trace_id to renamed;
+      create table app.unreviewed (id integer);
+    `)
+    try {
+      expect(columnChanges(await reviewedCatalog())).toEqual([
+        "+app.audit_entry.renamed",
+        "+app.organization.unreviewed",
+        "+app.unreviewed.id",
+        "+auth.user.unreviewed",
+        "+pgboss.queue.unreviewed",
+        "-app.audit_entry.trace_id",
+      ])
+    } finally {
+      await database.pool.query(`
+        alter table app.organization drop column unreviewed;
+        alter table auth.user drop column unreviewed;
+        alter table pgboss.queue drop column unreviewed;
+        alter table app.audit_entry rename column renamed to trace_id;
+        drop table app.unreviewed;
+      `)
+    }
+  })
+
+  it("covers every managed object with the reviewed matrix", async () => {
+    expect(columnChanges(await reviewedCatalog())).toEqual([])
 
     const sequences = await database.pool.query<{ name: string }>(
       `select n.nspname || '.' || c.relname as name
@@ -650,12 +595,7 @@ describe("PostgreSQL roles and privileges", () => {
     for (const role of Object.keys(EXPECTED) as ManagedRole[]) {
       for (const { schema, table } of tables) {
         const qualified = `${schema}.${table}`
-        const expected: ExpectedAccess =
-          schema === "pgboss" && role === ROLES.backup
-            ? { table: { SELECT: true } }
-            : schema === "pgboss" && /^queue_stats_\d{8}$/.test(table)
-              ? {}
-              : (EXPECTED[role][qualified] ?? {})
+        const expected: ExpectedAccess = EXPECTED[role][reviewedName(qualified)] ?? {}
         const columns = (await catalogHelpers.columns(schema, table)).map((column) => column.column)
         for (const privilege of ALL_TABLE_PRIVILEGES) {
           const expectedTable = expected.table?.[privilege] ?? false
@@ -817,6 +757,57 @@ describe("PostgreSQL roles and privileges", () => {
     expect(entries.rows).toEqual([{ state: "done", sequence: expect.any(String) }])
   })
 
+  it("keeps sender data from the worker and leaves erasing and notifying to it", async () => {
+    const denied = { code: "42501" }
+    for (const column of ["name", "email", "message"]) {
+      await expect(worker.query(`select ${column} from app.contact_message`)).rejects.toMatchObject(
+        denied
+      )
+    }
+    for (const column of ["response", "request_hash", "idempotency_key"]) {
+      await expect(worker.query(`select ${column} from app.operation`)).rejects.toMatchObject(
+        denied
+      )
+    }
+    for (const column of ["name", "email", "message", "erased_at"]) {
+      await expect(
+        api.query(`update app.contact_message set ${column} = null`)
+      ).rejects.toMatchObject(denied)
+    }
+    await expect(api.query("select 1 from app.contact_notification")).rejects.toMatchObject(denied)
+    await expect(
+      api.query("insert into app.contact_notification values ($1, $2, now())", [
+        organizationId,
+        uuidv7(),
+      ])
+    ).rejects.toMatchObject(denied)
+  })
+
+  it("runs the function of a newer pg-boss instead of the one wrapped before", async () => {
+    // What an upgrade does: the schema migration of pg-boss defines the function again.
+    await database.pool.query(`
+      create table public.created_queues (name text);
+      create or replace function pgboss.create_queue(queue_name text, options jsonb)
+        returns void language plpgsql as $$
+        begin
+          insert into public.created_queues values (queue_name);
+        end $$;
+    `)
+
+    await runMigrations(database.url)
+    await runMigrations(database.url)
+
+    await database.pool.query("select pgboss.create_queue('example', '{}')")
+    const { rows } = await database.pool.query("select distinct name from public.created_queues")
+    expect(rows.map((row) => row.name).sort()).toEqual(["__pgboss__send-it", "example"])
+    await expect(
+      worker.query("select pgboss.create_queue('example', '{}'::jsonb)")
+    ).rejects.toMatchObject({ code: "42501" })
+    await expect(
+      worker.query("select pgboss.create_queue('__pgboss__send-it', '{}'::jsonb)")
+    ).resolves.toBeDefined()
+  })
+
   it("allows the worker only to pass through the pre-created internal pg-boss queue", async () => {
     await expect(
       worker.query("select pgboss.create_queue('forbidden_queue', '{}'::jsonb)")
@@ -845,9 +836,17 @@ describe("PostgreSQL roles and privileges", () => {
     await expect(backup.query("select count(*) from app.operation")).resolves.toBeDefined()
     await expect(backup.query("select count(*) from pgboss.queue")).resolves.toBeDefined()
     await expect(backup.query("select count(*) from auth.user")).resolves.toBeDefined()
-    await expect(backup.query("select * from app.contact_rate_limit")).rejects.toMatchObject({
-      code: "42501",
-    })
+    for (const statement of [
+      "select client_key from app.contact_rate_limit",
+      "select count(*) from app.contact_rate_limit",
+      "copy app.contact_rate_limit to stdout",
+      "insert into app.contact_rate_limit values (repeat('a', 64), 1, now())",
+      "update app.contact_rate_limit set hits = 0",
+      "delete from app.contact_rate_limit",
+      "truncate app.contact_rate_limit",
+    ]) {
+      await expect(backup.query(statement), statement).rejects.toMatchObject({ code: "42501" })
+    }
     await expect(
       backup.query("insert into app.organization (id, name) values ($1, 'Forbidden')", [uuidv7()])
     ).rejects.toMatchObject({ code: "42501" })

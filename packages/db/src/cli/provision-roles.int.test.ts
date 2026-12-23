@@ -23,6 +23,26 @@ describe("provision-roles CLI", () => {
     expect(USAGE).toContain(ROLE_PASSWORD_ENV.api)
   })
 
+  it("refuses a password that clients could normalize differently, without echoing it", () => {
+    const result = spawnSync(process.execPath, [CLI], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        DATABASE_ADMIN_URL: "postgres://nobody@127.0.0.1:1/none",
+        [ROLE_PASSWORD_ENV.migration]: "fine",
+        [ROLE_PASSWORD_ENV.api]: "senha-não-ascii",
+        [ROLE_PASSWORD_ENV.worker]: "fine",
+        [ROLE_PASSWORD_ENV.backup]: "line\nbreak",
+      },
+    })
+    expect(result).toMatchObject({
+      status: 1,
+      stdout: "",
+      stderr:
+        "provision-roles: PORTFOLIO_API_PASSWORD, PORTFOLIO_BACKUP_PASSWORD must be printable ASCII text.\n",
+    })
+  })
+
   it("provisions idempotently without printing credentials", () => {
     const adminUrl = inject("adminDatabaseUrl")
     const passwords = testRolePasswords(adminUrl)

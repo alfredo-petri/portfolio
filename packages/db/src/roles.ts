@@ -1,6 +1,7 @@
+import { createHash, createHmac, pbkdf2, randomBytes } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { createHash } from "node:crypto"
 import { fileURLToPath } from "node:url"
+import { promisify } from "node:util"
 
 import pg from "pg"
 
@@ -34,23 +35,34 @@ const sql = (name: string): string =>
 
 const quoteIdentifier = (name: string): string => `"${name.replaceAll('"', '""')}"`
 
-const validatePasswords = (passwords: RolePasswords): void => {
-  for (const role of LOGIN_ROLES) {
-    if (typeof passwords[role] !== "string" || passwords[role].length === 0) {
-      throw new Error(`${ROLE_PASSWORD_ENV[role]} must not be empty`)
-    }
-  }
-}
+// Clients normalize other characters in different ways (SASLprep) before they authenticate, so a
+// verifier calculated here could refuse the right password.
+const PASSWORD_PATTERN = /^[\x20-\x7e]+$/
 
-export const readRolePasswords = (env: NodeJS.ProcessEnv): RolePasswords => {
-  const passwords = {} as RolePasswords
-  for (const role of LOGIN_ROLES) {
-    const name = ROLE_PASSWORD_ENV[role]
-    const value = env[name]
-    if (!value) throw new Error(`${name} is required to provision database roles`)
-    passwords[role] = value
-  }
-  return passwords
+// Names the variables whose value cannot be a password, never the values.
+export const invalidPasswordVariables = (passwords: RolePasswords): string[] =>
+  LOGIN_ROLES.filter((role) => !PASSWORD_PATTERN.test(passwords[role])).map(
+    (role) => ROLE_PASSWORD_ENV[role]
+  )
+
+export const readRolePasswords = (env: NodeJS.ProcessEnv): RolePasswords => ({
+  migration: env[ROLE_PASSWORD_ENV.migration] ?? "",
+  api: env[ROLE_PASSWORD_ENV.api] ?? "",
+  worker: env[ROLE_PASSWORD_ENV.worker] ?? "",
+  backup: env[ROLE_PASSWORD_ENV.backup] ?? "",
+})
+
+const SCRAM_ITERATIONS = 4096
+
+// What PostgreSQL stores for a password (RFC 5803). Sending it instead of the password keeps the
+// password out of the server log, whatever the log settings and the outcome of the statement.
+const scramVerifier = async (password: string): Promise<string> => {
+  const salt = randomBytes(16)
+  const salted = await promisify(pbkdf2)(password, salt, SCRAM_ITERATIONS, 32, "sha256")
+  const hmac = (text: string) => createHmac("sha256", salted).update(text).digest()
+  const storedKey = createHash("sha256").update(hmac("Client Key")).digest("base64")
+  const serverKey = hmac("Server Key").toString("base64")
+  return `SCRAM-SHA-256$${SCRAM_ITERATIONS}:${salt.toString("base64")}$${storedKey}:${serverKey}`
 }
 
 // Database-level and public-schema ACL shared by provisioning and every disposable test database.
@@ -92,42 +104,42 @@ const withClient = async <T>(
   }
 }
 
+// Every server has this database. Advisory locks belong to one database while roles belong to the
+// whole server, so provisioning runs of different databases meet here.
+const LOCK_DATABASE = "postgres"
+
 // Creates the five cluster roles and configures the current database. All logins are least
-// privilege; the trigger owner is NOLOGIN and migration may only SET ROLE into it. Passwords are
-// passed as bind parameters to ALTER ROLE, never embedded in SQL or reported in errors.
+// privilege; the trigger owner is NOLOGIN and migration may only SET ROLE into it.
 export const provisionDatabaseRoles = async (
   adminConnectionString: string,
   passwords: RolePasswords,
   { connectTimeoutMs = PROVISION_CONNECT_TIMEOUT_MS }: { connectTimeoutMs?: number } = {}
 ): Promise<void> => {
-  validatePasswords(passwords)
-  await withClient(adminConnectionString, connectTimeoutMs, async (client) => {
-    await client.query("SELECT pg_advisory_lock($1)", [ROLE_PROVISION_LOCK])
-    await client.query("BEGIN")
-    try {
-      await client.query(sql("roles.sql"))
-      for (const role of LOGIN_ROLES) {
-        await client.query("SELECT pg_catalog.set_config('portfolio.role_password', $1, true)", [
-          passwords[role],
-        ])
-        await client.query(
-          `DO $$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', '${DATABASE_ROLE_NAMES[role]}', current_setting('portfolio.role_password')); END $$`
-        )
+  const invalid = invalidPasswordVariables(passwords)
+  if (invalid.length > 0) throw new Error(`${invalid.join(", ")} must be printable ASCII text`)
+  const lockUrl = new URL(adminConnectionString)
+  lockUrl.pathname = `/${LOCK_DATABASE}`
+  await withClient(lockUrl.toString(), connectTimeoutMs, async (lock) => {
+    // Released with this connection, after the transaction below ends.
+    await lock.query("SELECT pg_advisory_lock($1)", [ROLE_PROVISION_LOCK])
+    await withClient(adminConnectionString, connectTimeoutMs, async (client) => {
+      await client.query("BEGIN")
+      try {
+        await client.query(sql("roles.sql"))
+        for (const role of LOGIN_ROLES) {
+          const verifier = client.escapeLiteral(await scramVerifier(passwords[role]))
+          await client.query(`ALTER ROLE ${DATABASE_ROLE_NAMES[role]} PASSWORD ${verifier}`)
+        }
+        const { rows } = await client.query<{ name: string }>("SELECT current_database() AS name")
+        const databaseName = rows[0]?.name
+        if (!databaseName) throw new Error("the provisioned database name is unavailable")
+        await configureDatabaseAccess(client, databaseName)
+        await client.query("COMMIT")
+      } catch (error) {
+        await client.query("ROLLBACK").catch(() => undefined)
+        throw error
       }
-      await client.query("SELECT pg_catalog.set_config('portfolio.role_password', '', true)")
-      const { rows } = await client.query<{ name: string }>("SELECT current_database() AS name")
-      const databaseName = rows[0]?.name
-      if (!databaseName) throw new Error("the provisioned database name is unavailable")
-      await configureDatabaseAccess(client, databaseName)
-      await client.query("COMMIT")
-    } catch (error) {
-      await client.query("ROLLBACK").catch(() => undefined)
-      throw error
-    } finally {
-      await client
-        .query("SELECT pg_advisory_unlock($1)", [ROLE_PROVISION_LOCK])
-        .catch(() => undefined)
-    }
+    })
   })
 }
 

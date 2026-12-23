@@ -1,4 +1,9 @@
-import { ROLE_PASSWORD_ENV, provisionDatabaseRoles, readRolePasswords } from "../roles.ts"
+import {
+  ROLE_PASSWORD_ENV,
+  invalidPasswordVariables,
+  provisionDatabaseRoles,
+  readRolePasswords,
+} from "../roles.ts"
 import { describeCliError } from "../safe-error.ts"
 import { exitAfterWriting } from "./exit.ts"
 
@@ -12,15 +17,22 @@ const main = async (): Promise<void> => {
     return
   }
   const connectionString = process.env.DATABASE_ADMIN_URL
-  const missingPasswords = Object.values(ROLE_PASSWORD_ENV).some(
-    (name) => !process.env[name] || process.env[name]?.length === 0
-  )
-  if (!connectionString || missingPasswords) {
+  if (!connectionString || Object.values(ROLE_PASSWORD_ENV).some((name) => !process.env[name])) {
     await exitAfterWriting(process.stderr, USAGE, 1)
     return
   }
+  const passwords = readRolePasswords(process.env)
+  const invalid = invalidPasswordVariables(passwords)
+  if (invalid.length > 0) {
+    await exitAfterWriting(
+      process.stderr,
+      `provision-roles: ${invalid.join(", ")} must be printable ASCII text.\n`,
+      1
+    )
+    return
+  }
   try {
-    await provisionDatabaseRoles(connectionString, readRolePasswords(process.env))
+    await provisionDatabaseRoles(connectionString, passwords)
     await exitAfterWriting(process.stdout, "PostgreSQL roles provisioned.\n", 0)
   } catch (error) {
     await exitAfterWriting(

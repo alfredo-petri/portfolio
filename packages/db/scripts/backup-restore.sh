@@ -4,6 +4,9 @@
 # pg_dump/pg_restore binaries come from that same image. No host binaries, real data or shared
 # databases are used. The Docker context is explicit because DOCKER_HOST overrides DOCKER_CONTEXT.
 #
+# Nothing here depends on the superuser after the roles are provisioned: the backup login takes the
+# snapshot and the dump of Spec 004, 8.1, and the migration login restores it (8.2).
+#
 # Usage: backup-restore.sh [sql]
 # The optional SQL runs on the restored database before the comparison, so that tests can prove that
 # a wrong restoration is refused.
@@ -107,28 +110,36 @@ run_psql() {
     psql -h 127.0.0.1 -U postgres -d "$database" -v ON_ERROR_STOP=1 "$@"
 }
 
-run_migration_psql() {
-  database="$1"
-  shift
-  PGPASSWORD="$migration_password" docker_cmd exec -i -e PGPASSWORD "$CONTAINER" \
-    psql -h 127.0.0.1 -U portfolio_migration -d "$database" -v ON_ERROR_STOP=1 "$@"
+# Usage: run_role_psql <login> <password> <database> [psql arguments]
+run_role_psql() {
+  role="$1"
+  role_password="$2"
+  database="$3"
+  shift 3
+  PGPASSWORD="$role_password" docker_cmd exec -i -e PGPASSWORD "$CONTAINER" \
+    psql -h 127.0.0.1 -U "$role" -d "$database" -v ON_ERROR_STOP=1 "$@"
 }
 
-run_psql postgres -c "create database \"$SOURCE\"" >/dev/null || fail "could not create source database"
+# Creates an empty database, ready for the migration login to fill.
+create_database() {
+  run_psql postgres -c "create database \"$1\"" >/dev/null || return 1
+  DATABASE_ADMIN_URL="postgres://postgres:${password}@127.0.0.1:${port}/$1" \
+    PORTFOLIO_MIGRATION_PASSWORD="$migration_password" \
+    PORTFOLIO_API_PASSWORD="$api_password" \
+    PORTFOLIO_WORKER_PASSWORD="$worker_password" \
+    PORTFOLIO_BACKUP_PASSWORD="$backup_password" \
+    NODE_DISABLE_COMPILE_CACHE=1 "$NODE_BIN" "$DB_DIR/src/cli/provision-roles.ts" >/dev/null
+}
 
-DATABASE_ADMIN_URL="postgres://postgres:${password}@127.0.0.1:${port}/${SOURCE}" \
-  PORTFOLIO_MIGRATION_PASSWORD="$migration_password" \
-  PORTFOLIO_API_PASSWORD="$api_password" \
-  PORTFOLIO_WORKER_PASSWORD="$worker_password" \
-  PORTFOLIO_BACKUP_PASSWORD="$backup_password" \
-  NODE_DISABLE_COMPILE_CACHE=1 "$NODE_BIN" "$DB_DIR/src/cli/provision-roles.ts" >/dev/null ||
-  fail "role provisioning of the source database failed"
+migrate() {
+  DATABASE_URL="postgres://portfolio_migration:${migration_password}@127.0.0.1:${port}/$1" \
+    NODE_DISABLE_COMPILE_CACHE=1 "$NODE_BIN" "$DB_DIR/src/cli/migrate.ts" >/dev/null
+}
 
-DATABASE_URL="postgres://portfolio_migration:${migration_password}@127.0.0.1:${port}/${SOURCE}" \
-  NODE_DISABLE_COMPILE_CACHE=1 "$NODE_BIN" "$DB_DIR/src/cli/migrate.ts" >/dev/null ||
-  fail "migration of the source database failed"
+create_database "$SOURCE" || fail "could not create and provision the source database"
+migrate "$SOURCE" || fail "migration of the source database failed"
 
-run_migration_psql "$SOURCE" >/dev/null <<'SQL'
+run_role_psql portfolio_migration "$migration_password" "$SOURCE" >/dev/null <<'SQL'
 insert into app.organization (id, name) values
   ('0190d5a0-0000-7000-8000-00000000b301', 'Synthetic Backup Organization');
 
@@ -171,39 +182,75 @@ insert into app.contact_rate_limit (client_key, hits, expires_at) values
 SQL
 
 # One "schema.table=rows" line per table. The rate limit is left out: its rows never enter a backup.
-table_counts() {
-  run_psql "$1" -At <<'SQL'
+counts_sql="$(
+  cat <<'SQL'
 select format('select %L || count(*) from %I.%I', schemaname || '.' || tablename || '=', schemaname, tablename)
   from pg_tables
   where schemaname in ('app', 'auth', 'pgboss')
     and (schemaname, tablename) <> ('app', 'contact_rate_limit')
   order by schemaname, tablename \gexec
 SQL
-}
+)"
 rate_limit_sql="select relpersistence::text || ',' || (select count(*) from app.contact_rate_limit) from pg_class where oid = 'app.contact_rate_limit'::regclass;"
 hash_sql="select md5(string_agg(hash, ',' order by id)) from drizzle.__drizzle_migrations;"
 
-table_counts "$SOURCE" >"$WORKDIR/source.counts" || fail "could not read source counts"
 [ "$(run_psql "$SOURCE" -Atc "$rate_limit_sql")" = "u,1" ] || fail "the source rate limit table is not ready"
-source_hash="$(run_psql "$SOURCE" -Atc "$hash_sql")" || fail "could not read source migration hash"
-[ -n "$source_hash" ] || fail "empty source migration hash"
 
-PGPASSWORD="$password" docker_cmd run --rm --network "container:$CONTAINER" -e PGPASSWORD "$IMAGE" \
-  pg_dump -h 127.0.0.1 -U postgres -d "$SOURCE" -Fc \
+# One transaction of the backup login exports the snapshot, reads the counts in it and stays open for
+# as long as pg_dump uses it. The session ends when descriptor 3 closes.
+mkfifo -m 600 "$WORKDIR/snapshot.in"
+run_role_psql portfolio_backup "$backup_password" "$SOURCE" -At \
+  <"$WORKDIR/snapshot.in" >"$WORKDIR/snapshot.out" 2>"$WORKDIR/snapshot.err" &
+snapshot_session=$!
+exec 3>"$WORKDIR/snapshot.in"
+cat >&3 <<SQL
+\\set QUIET on
+begin transaction isolation level repeatable read read only;
+select 'snapshot=' || pg_export_snapshot();
+$counts_sql
+$hash_sql
+\\echo ready
+SQL
+attempts=0
+until grep -qx ready "$WORKDIR/snapshot.out"; do
+  attempts=$((attempts + 1))
+  if [ "$attempts" -gt 30 ] || ! kill -0 "$snapshot_session" 2>/dev/null; then
+    cat "$WORKDIR/snapshot.err" >&2
+    fail "the backup login could not read the source snapshot"
+  fi
+  sleep 1
+done
+snapshot="$(sed -n 's/^snapshot=//p' "$WORKDIR/snapshot.out")"
+[ -n "$snapshot" ] || fail "empty snapshot identifier"
+grep '^[a-z]*\..*=' "$WORKDIR/snapshot.out" >"$WORKDIR/source.counts" || fail "could not read source counts"
+source_hash="$(grep -Ex '[0-9a-f]{32}' "$WORKDIR/snapshot.out")" || fail "empty source migration hash"
+
+# Written after the snapshot, so neither the counts nor the dump may have it.
+run_role_psql portfolio_migration "$migration_password" "$SOURCE" -c "insert into app.organization (id, name)
+  values ('0190d5a0-0000-7000-8000-00000000b3ff', 'After the snapshot')" >/dev/null ||
+  fail "could not write to the source after the snapshot"
+
+PGPASSWORD="$backup_password" docker_cmd run --rm --network "container:$CONTAINER" -e PGPASSWORD "$IMAGE" \
+  pg_dump -h 127.0.0.1 -U portfolio_backup -d "$SOURCE" -Fc --snapshot="$snapshot" \
   --exclude-table-data=app.contact_rate_limit >"$DUMP" || fail "pg_dump failed"
+echo "commit;" >&3
+exec 3>&-
+wait "$snapshot_session" || fail "the snapshot session of the backup login failed"
 dump_bytes="$(wc -c <"$DUMP" | tr -d ' ')"
 [ "$dump_bytes" -gt 0 ] || fail "pg_dump produced an empty file"
 
-run_psql postgres -c "create database \"$TARGET\"" >/dev/null || fail "could not create target database"
-PGPASSWORD="$password" docker_cmd run --rm -i --network "container:$CONTAINER" -e PGPASSWORD "$IMAGE" \
-  pg_restore -h 127.0.0.1 -U postgres -d "$TARGET" --exit-on-error <"$DUMP" >/dev/null ||
-  fail "pg_restore failed"
+# Owners and grants stay out: the migration login cannot give objects to the owner of the erasure
+# trigger, which has no CREATE on the schema. The migration below puts both back.
+create_database "$TARGET" || fail "could not create and provision the target database"
+PGPASSWORD="$migration_password" docker_cmd run --rm -i --network "container:$CONTAINER" -e PGPASSWORD "$IMAGE" \
+  pg_restore -h 127.0.0.1 -U portfolio_migration -d "$TARGET" --no-owner --no-acl --exit-on-error \
+  <"$DUMP" >/dev/null || fail "pg_restore failed"
 
 if [ -n "$TAMPER_SQL" ]; then
   run_psql "$TARGET" -c "$TAMPER_SQL" >/dev/null || fail "could not change the restored database"
 fi
 
-table_counts "$TARGET" >"$WORKDIR/target.counts" || fail "could not read target counts"
+printf '%s\n' "$counts_sql" | run_psql "$TARGET" -At >"$WORKDIR/target.counts" || fail "could not read target counts"
 target_hash="$(run_psql "$TARGET" -Atc "$hash_sql")" || fail "could not read target migration hash"
 target_rate_limit="$(run_psql "$TARGET" -Atc "$rate_limit_sql")" || fail "the restored rate limit table is missing"
 
@@ -211,11 +258,16 @@ diff -U0 "$WORKDIR/source.counts" "$WORKDIR/target.counts" >&2 || fail "restored
 [ "$source_hash" = "$target_hash" ] || fail "restored migration hash differs from the source"
 [ "$target_rate_limit" = "u,0" ] || fail "the restored rate limit table must be unlogged and empty"
 
+migrate "$TARGET" || fail "migration of the restored database failed"
+trigger_owner="$(run_psql "$TARGET" -Atc "select proowner::regrole from pg_proc
+  where oid = 'app.register_erasure()'::regprocedure;")" || fail "could not read the trigger owner"
+[ "$trigger_owner" = "portfolio_erasure_trigger" ] || fail "the restored erasure trigger has the wrong owner"
+
 # The restored database must go on registering erasures, after the ones that came in the backup.
 previous="$(run_psql "$TARGET" -Atc "select max(sequence) from app.erasure_registry;")" ||
   fail "could not read the restored erasure registry"
 [ "${previous:-0}" -gt 0 ] || fail "the restored erasure registry is empty"
-run_migration_psql "$TARGET" >/dev/null <<'SQL' || fail "could not write an erasure to the restored database"
+run_role_psql portfolio_api "$api_password" "$TARGET" >/dev/null <<'SQL' || fail "could not write an erasure to the restored database"
 insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id, idempotency_key, request_hash, status, created_at) values
   ('0190d5a0-0000-7000-8000-00000000b301', '0190d5a0-0000-7000-8000-00000000b324', 'user:synthetic-owner', 'contact-message.erase', 'contact-message', '0190d5a0-0000-7000-8000-00000000b310', '0190d5a0-0000-7000-8000-00000000b325', 'synthetic-hash-3', 'pending', now());
 SQL

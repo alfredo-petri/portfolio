@@ -1,6 +1,5 @@
 -- Cluster-wide PostgreSQL roles for the Portfolio database (Spec 004, 6.1, 6.4 and T02).
--- Passwords are never stored here: the provisioning command sets them separately from the runtime
--- environment, without putting them in SQL text, logs or command arguments.
+-- Passwords are never stored here: the provisioning command sends only their SCRAM verifiers.
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'portfolio_migration') THEN
@@ -38,6 +37,8 @@ GRANT portfolio_erasure_trigger TO portfolio_migration WITH INHERIT FALSE, SET T
 
 -- Existing databases migrated by an earlier administrative login adopt the migration role as owner
 -- of the managed schemas and their objects, so DDL, grants and pg-boss migrations run as that role.
+-- The erasure trigger is the exception since migration 0003 made it SECURITY DEFINER: it always goes
+-- (back) to its own owner, or it would run with every right of the migration role.
 DO $$
 DECLARE
   managed constant text[] := ARRAY['app', 'auth', 'pgboss', 'drizzle'];
@@ -92,6 +93,7 @@ BEGIN
       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
      WHERE n.nspname = ANY(managed)
        AND p.prokind IN ('f', 'p')
+       AND NOT (n.nspname = 'app' AND p.proname = 'register_erasure' AND p.prosecdef)
        AND pg_catalog.pg_get_userbyid(p.proowner) <> 'portfolio_migration'
      ORDER BY n.nspname, p.proname, args
   LOOP
@@ -101,5 +103,14 @@ BEGIN
       EXECUTE format('ALTER FUNCTION %I.%I(%s) OWNER TO portfolio_migration', item.nspname, item.proname, item.args);
     END IF;
   END LOOP;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('app.register_erasure()')
+       AND p.prosecdef
+       AND pg_catalog.pg_get_userbyid(p.proowner) <> 'portfolio_erasure_trigger'
+  ) THEN
+    ALTER FUNCTION app.register_erasure() OWNER TO portfolio_erasure_trigger;
+  END IF;
 END
 $$;
