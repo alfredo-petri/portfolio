@@ -198,7 +198,13 @@ describe("contact.erase worker", () => {
   })
 
   describe("error stored by the queue", () => {
-    const harness = setupTestWorker()
+    const logs: string[] = []
+    const harness = setupTestWorker({
+      telemetry: {
+        logLevel: "info",
+        logDestination: { write: (line) => void logs.push(line) },
+      },
+    })
 
     it("keeps only the error name and code, without SQL or sender data", async () => {
       await harness.database.pool.query(`
@@ -223,6 +229,18 @@ describe("contact.erase worker", () => {
         { name: QUEUES.contactErase, output: stored, source_output: null },
         { name: QUEUES.contactEraseDead, output: null, source_output: stored },
       ])
+      const failedLog = logs
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+        .find((entry) => entry.event === "job.failed" && entry.queue === QUEUES.contactErase)
+      expect(failedLog).toMatchObject({
+        event: "job.failed",
+        queue: QUEUES.contactErase,
+        error_name: "Error",
+        error_code: "P0001",
+      })
+      expect(failedLog?.trace_id).toMatch(/^[0-9a-f]{32}$/)
+      expect(failedLog?.span_id).toMatch(/^[0-9a-f]{16}$/)
+      expect(logs.join("\n")).not.toMatch(/Example Person|person@example\.com/)
     })
   })
 

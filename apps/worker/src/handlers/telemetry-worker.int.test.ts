@@ -102,9 +102,10 @@ describe("worker telemetry (CA19, CA20)", () => {
         },
       },
     } as never
-    await expect(createPurgeOperationsHandler(failing)()).rejects.toThrow(
-      "synthetic purge failure secret"
-    )
+    await expect(createPurgeOperationsHandler(failing)()).rejects.toMatchObject({
+      name: "Error",
+      message: "job failed",
+    })
     const failedLog = lines
       .map((line) => JSON.parse(line) as Record<string, unknown>)
       .find((entry) => entry.event === "job.failed" && entry.queue === QUEUES.operationsPurge)

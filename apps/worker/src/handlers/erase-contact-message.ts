@@ -7,16 +7,10 @@ import {
   type ContactErasurePorts,
   type EraseContactMessageResult,
 } from "@portfolio/contact"
-import {
-  QUEUES,
-  QUEUE_DEFINITIONS,
-  createContactErasurePorts,
-  sql,
-  type Transaction,
-} from "@portfolio/db"
+import { QUEUES, createContactErasurePorts, sql, type Transaction } from "@portfolio/db"
 
 import type { WorkerContext } from "../context.ts"
-import { safeJobError } from "./safe-job-error.ts"
+import { reportFailedJob } from "./failed-job.ts"
 
 export type EraseJobData = {
   operationId: string
@@ -96,28 +90,16 @@ export const createEraseHandler =
           )
           return result
         } catch (error) {
-          context.telemetry.recordJob({
-            queue: QUEUES.contactErase,
-            outcome: "error",
-            durationMs: performance.now() - started,
-            retryCount: job.retryCount,
-            definitive:
-              job.retryCount >=
-              (QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactErase)?.retryLimit ??
-                0),
-            hasDeadLetter: Boolean(
-              QUEUE_DEFINITIONS.find((queue) => queue.name === QUEUES.contactErase)?.deadLetter
-            ),
-          })
-          logger.error(
+          throw reportFailedJob(
+            context.telemetry,
+            logger,
             {
-              event: "job.failed",
               queue: QUEUES.contactErase,
-              error_name: error instanceof Error ? error.name : "unknown",
+              retryCount: job.retryCount,
+              durationMs: performance.now() - started,
             },
-            "job failed"
+            error
           )
-          throw safeJobError(error)
         }
       }
     )

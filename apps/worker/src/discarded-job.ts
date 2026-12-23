@@ -1,7 +1,9 @@
 import type { Job } from "pg-boss"
 
-import { QUEUE_DEFINITIONS, type QueueName } from "@portfolio/db"
+import type { QueueName } from "@portfolio/db"
 import { SpanKind, SpanStatusCode, runSpan, type Telemetry } from "@portfolio/telemetry"
+
+import { failureOf } from "./handlers/failed-job.ts"
 
 // Reports a job that lost its claim while it waited for a slot, because its own deadline or that of
 // the drain ended. No handler saw it, so nothing else would tell. pg-boss retries it or, on the last
@@ -12,9 +14,7 @@ export const reportDiscardedJob = async (
   job: Job<object>,
   waitedMs: number
 ): Promise<void> => {
-  const { retryLimit = 0, deadLetter } = QUEUE_DEFINITIONS.find(({ name }) => name === queue) ?? {}
-  const definitive = job.retryCount >= retryLimit
-  const hasDeadLetter = Boolean(deadLetter)
+  const { definitive, hasDeadLetter } = failureOf(queue, job.retryCount)
   // The data of a scheduled job is null.
   const { traceparent } = (job.data ?? {}) as { traceparent?: string | null }
   await runSpan(

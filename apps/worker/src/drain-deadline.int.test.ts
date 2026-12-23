@@ -50,6 +50,20 @@ const withNextWorker = async (harness: TestWorker, work: () => Promise<void>) =>
   }
 }
 
+// Only the first attempt to give the job back fails: a sequence is not rolled back.
+const failFirstReturn = (harness: TestWorker, queue: string) =>
+  harness.database.pool.query(`
+    create sequence public.returned_jobs;
+    create function public.fail_first_return() returns trigger language plpgsql as $$
+    begin
+      if nextval('public.returned_jobs') = 1 then raise exception 'transient failure'; end if;
+      return new;
+    end $$;
+    create trigger fail_first_return before insert on pgboss.job
+      for each row when (new.name = '${queue}' and new.state = 'retry')
+      execute function public.fail_first_return();
+  `)
+
 describe("drain that ends with an erasure waiting for a slot (T27, T38)", () => {
   let finishNotification = () => {}
   afterEach(() => finishNotification())
@@ -96,27 +110,16 @@ describe("drain that ends with an erasure waiting for a slot (T27, T38)", () => 
     const harness = setupTestWorker({}, { concurrency: 1 })
 
     it(
-      "does not lose the erasure that pg-boss completes without running",
+      "gives it back again and runs it once in the next worker",
       { timeout: TIMEOUT_MS },
       async () => {
         const operationId = await leaveErasureWaiting(harness)
-        // Only the first attempt to give the job back fails: a sequence is not rolled back.
-        await harness.database.pool.query(`
-        create sequence public.returned_jobs;
-        create function public.fail_first_return() returns trigger language plpgsql as $$
-        begin
-          if nextval('public.returned_jobs') = 1 then raise exception 'transient failure'; end if;
-          return new;
-        end $$;
-        create trigger fail_first_return before insert on pgboss.job
-          for each row when (new.name = '${QUEUES.contactErase}' and new.state = 'retry')
-          execute function public.fail_first_return();
-      `)
+        await failFirstReturn(harness, QUEUES.contactErase)
 
         expect(await harness.context.close()).toBe(true)
         expect(await erasureState(harness, operationId)).toEqual({
           ...untouched,
-          jobs: ["completed"],
+          jobs: ["retry"],
         })
 
         await withNextWorker(harness, () =>
@@ -124,9 +127,54 @@ describe("drain that ends with an erasure waiting for a slot (T27, T38)", () => 
         )
         expect(await erasureState(harness, operationId)).toEqual({
           ...erasedOnce,
-          jobs: ["completed", "completed"],
+          jobs: ["completed"],
         })
       }
     )
   })
+})
+
+describe("drain that ends with a notification running (Spec 004, 6.4)", () => {
+  const harness = setupTestWorker({}, { concurrency: 1 })
+  let finishNotification = () => {}
+  afterEach(() => finishNotification())
+
+  const notificationState = async (messageId: string) => {
+    const { rows } = await harness.database.pool.query(
+      `select
+          (select count(*)::int from app.contact_notification where message_id = $1) as recorded,
+          (select array_agg(state::text) from pgboss.job
+            where name = 'contact.notify' and data->>'messageId' = $1::text) as jobs`,
+      [messageId]
+    )
+    return rows[0]
+  }
+
+  it(
+    "records it once in the next worker when the queue fails to take the job back",
+    { timeout: TIMEOUT_MS },
+    async () => {
+      const { promise: finished, resolve } = Promise.withResolvers<void>()
+      finishNotification = resolve
+      let notifying = false
+      harness.context.notifier = {
+        notify: () => {
+          notifying = true
+          return finished
+        },
+      }
+      const messageId = await harness.submitMessage()
+      await startWorkers(harness.context)
+      await waitFor(async () => notifying)
+      await failFirstReturn(harness, QUEUES.contactNotify)
+
+      expect(await harness.context.close()).toBe(true)
+      expect(await notificationState(messageId)).toEqual({ recorded: 0, jobs: ["retry"] })
+
+      await withNextWorker(harness, () =>
+        waitFor(async () => (await notificationState(messageId)).recorded === 1)
+      )
+      expect(await notificationState(messageId)).toEqual({ recorded: 1, jobs: ["completed"] })
+    }
+  )
 })

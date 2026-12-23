@@ -66,6 +66,33 @@ describe("operations.purge (RF12, CA29)", () => {
     })
   })
 
+  describe("error stored by the queue", () => {
+    const harness = setupTestWorker()
+
+    it("keeps only the error name and safe code, without SQL or sender data", async () => {
+      await harness.submitMessage()
+      await harness.database.pool.query(
+        "update app.operation set created_at = now() - interval '25 hours' where action = 'contact-message.submit'"
+      )
+      await harness.database.pool.query(`
+        create function public.fail_purge() returns trigger language plpgsql as
+        $$ begin raise exception 'cannot purge synthetic purge failure secret (%)', old.id; end $$;
+        create trigger fail_purge before delete on app.operation
+          for each row execute function public.fail_purge();
+      `)
+      await harness.context.boss.send(QUEUES.operationsPurge, {})
+      const handler = createPurgeOperationsHandler(harness.context)
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        await harness.runNext(QUEUES.operationsPurge, handler)
+      }
+
+      const [job] = await harness.context.boss.findJobs(QUEUES.operationsPurge)
+      expect(job?.state).toBe("failed")
+      expect(job?.output).toEqual({ name: "Error", message: "job failed (P0001)" })
+      expect(JSON.stringify(job)).not.toContain("synthetic purge failure secret")
+    })
+  })
+
   describe("registration", () => {
     const registered = setupTestWorker()
 
