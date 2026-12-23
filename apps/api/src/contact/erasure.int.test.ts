@@ -303,6 +303,11 @@ describe("contact message erasure and operations", () => {
       },
     ])
     expect(await stateFor(messageId)).toEqual({ ...before, erasures: 2 })
+    const registered = await harness.database.pool.query(
+      "select state, state_version, reason from app.erasure_registry where operation_id = $1",
+      [body.operationId]
+    )
+    expect(registered.rows).toEqual([{ state: "done", state_version: 2, reason: null }])
     const replay = await requestErasure(messageId, user.cookie, key)
     expect(replay.statusCode).toBe(202)
     expect(replay.headers["idempotent-replayed"]).toBe("true")
@@ -686,6 +691,45 @@ describe("erasure of the same message id in two organizations (P2-OP-09)", () =>
     expect(response.statusCode).toBe(404)
     expect(response.json()).toEqual({ error: { code: "not_found" } })
     expect(await stateOf(other, messageId)).toEqual(untouched)
+  })
+})
+
+describe("erasure registry of the requests (Spec 004, 8.1)", () => {
+  const harness = setupTestApp()
+
+  it("registers a confirmed request as pending with its first sequence", async () => {
+    const submitted = await harness.app.inject({
+      method: "POST",
+      url: "/v1/contact-messages",
+      headers: { "idempotency-key": randomUUID() },
+      payload: submitPayload(),
+    })
+    const messageId = submitted.json<{ id: string }>().id
+    const user = await harness.signIn()
+    await harness.grant(user.userId, "owner", "all")
+
+    const response = await harness.app.inject({
+      method: "POST",
+      url: `/v1/admin/contact-messages/${messageId}/erasure`,
+      headers: { cookie: user.cookie, origin: WEB_ORIGIN, "idempotency-key": randomUUID() },
+      payload: { confirm: true },
+    })
+
+    expect(response.statusCode).toBe(202)
+    const { operationId } = response.json<{ operationId: string }>()
+    const { rows } = await harness.database.pool.query("select * from app.erasure_registry")
+    expect(rows).toEqual([
+      {
+        organization_id: harness.context.config.organizationId,
+        operation_id: operationId,
+        message_id: messageId,
+        state: "pending",
+        state_version: 1,
+        reason: null,
+        occurred_at: expect.any(Date),
+        sequence: "1",
+      },
+    ])
   })
 })
 

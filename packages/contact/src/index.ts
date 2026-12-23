@@ -47,7 +47,10 @@ export {
 } from "./list-contact-messages.ts"
 export type {
   ContactErasurePorts,
+  ContactErasureRecoveryUnitOfWork,
   ContactErasureUnitOfWork,
+  StalledErasure,
+  StalledErasures,
   OperationReader,
   OperationState,
 } from "./ports.ts"
@@ -67,6 +70,10 @@ export {
   type EraseContactMessageCommand,
   type EraseContactMessageResult,
 } from "./erase-contact-message.ts"
+export {
+  recoverStalledErasures,
+  type RecoverStalledErasuresResult,
+} from "./recover-stalled-erasures.ts"
 export {
   OPERATION_READ_ACTION,
   readContactOperation,

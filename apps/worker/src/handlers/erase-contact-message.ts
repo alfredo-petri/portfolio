@@ -16,6 +16,7 @@ import {
 } from "@portfolio/db"
 
 import type { WorkerContext } from "../context.ts"
+import { safeJobError } from "./safe-job-error.ts"
 
 export type EraseJobData = {
   operationId: string
@@ -116,7 +117,7 @@ export const createEraseHandler =
             },
             "job failed"
           )
-          throw error
+          throw safeJobError(error)
         }
       }
     )

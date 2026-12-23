@@ -3,12 +3,20 @@ import { beforeAll, describe, expect, it } from "vitest"
 import { QUEUES } from "@portfolio/db"
 import { failAtCommit } from "@portfolio/db/testing"
 
-import { setupTestWorker } from "../../test/test-worker.ts"
+import { setupTestWorker, type TestWorker } from "../../test/test-worker.ts"
 import { eraseContactMessage, requestContactMessageErasure } from "@portfolio/contact"
 import { createContactErasureUnitOfWork, insertGrant, revokeAccessGrant } from "@portfolio/db"
 import { createRequestHasher, uuidv7 } from "@portfolio/shared-kernel"
 import { startWorkers } from "../worker.ts"
 import { createEraseHandler, type EraseJobData } from "./erase-contact-message.ts"
+
+const registered = async (harness: TestWorker, operationId: string) => {
+  const { rows } = await harness.database.pool.query(
+    "select state, state_version as version, reason from app.erasure_registry where operation_id = $1",
+    [operationId]
+  )
+  return rows
+}
 
 describe("contact.erase worker", () => {
   describe("authorized erasure (CA12)", () => {
@@ -50,6 +58,9 @@ describe("contact.erase worker", () => {
         [operationId]
       )
       expect(audit.rows).toEqual([{ decision: "allowed", reason: null }])
+      expect(await registered(harness, operationId)).toEqual([
+        { state: "done", version: 2, reason: null },
+      ])
       const [job] = await harness.context.boss.findJobs(QUEUES.contactErase)
       expect(job?.state).toBe("completed")
     })
@@ -74,6 +85,7 @@ describe("contact.erase worker", () => {
       const state = async () => {
         const { rows } = await harness.database.pool.query(
           `select m.erased_at is not null as erased, o.status,
+              (select r.state from app.erasure_registry r where r.operation_id = o.id) as registered,
               (select count(*)::int from app.domain_event e
                 where e.subject_id = m.id and e.type = 'contact.message-erased') as events
             from app.contact_message m, app.operation o where m.id = $1 and o.id = $2`,
@@ -84,8 +96,14 @@ describe("contact.erase worker", () => {
       }
 
       const first = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
-      expect(first?.error).toMatchObject({ cause: { message: "failure at commit" } })
-      expect(await state()).toEqual({ erased: false, status: "pending", events: 0, job: "retry" })
+      expect(first?.error).toMatchObject({ message: "job failed (P0001)" })
+      expect(await state()).toEqual({
+        erased: false,
+        status: "pending",
+        registered: "pending",
+        events: 0,
+        job: "retry",
+      })
 
       await stopFailing()
       const second = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
@@ -93,6 +111,7 @@ describe("contact.erase worker", () => {
       expect(await state()).toEqual({
         erased: true,
         status: "succeeded",
+        registered: "done",
         events: 1,
         job: "completed",
       })
@@ -128,6 +147,9 @@ describe("contact.erase worker", () => {
         [operationId]
       )
       expect(audit.rows).toEqual([{ decision: "denied", reason: "grant_revoked" }])
+      expect(await registered(harness, operationId)).toEqual([
+        { state: "denied", version: 2, reason: "denied" },
+      ])
       const [job] = await harness.context.boss.findJobs(QUEUES.contactErase)
       expect(job?.state).toBe("completed")
       expect(job?.retryCount).toBe(0)
@@ -135,6 +157,72 @@ describe("contact.erase worker", () => {
         "select count(*)::int as total from app.domain_event where type = 'contact.message-erased'"
       )
       expect(erasedEvents.rows).toEqual([{ total: 0 }])
+    })
+  })
+
+  describe("exhausted attempts (Spec 004, 8.1)", () => {
+    const harness = setupTestWorker()
+
+    it("leaves operation and registry pending, the message intact and a dead letter", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId } = await harness.requestErasure(messageId)
+      const handler = createEraseHandler(harness.context)
+      await failAtCommit(
+        harness.database.pool,
+        "app.domain_event",
+        "new.type = 'contact.message-erased'"
+      )
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const run = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
+        expect(run?.error).toBeDefined()
+      }
+
+      expect(await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)).toBeNull()
+      const [job] = await harness.context.boss.findJobs(QUEUES.contactErase)
+      expect(job?.state).toBe("failed")
+      const dead = await harness.context.boss.findJobs(QUEUES.contactEraseDead, {
+        where: { data: { operationId } },
+      })
+      expect(dead).toHaveLength(1)
+      const { rows } = await harness.database.pool.query(
+        `select (select name from app.contact_message where id = $1) as name,
+                (select status from app.operation where id = $2) as status`,
+        [messageId, operationId]
+      )
+      expect(rows).toEqual([{ name: "Example Person", status: "pending" }])
+      expect(await registered(harness, operationId)).toEqual([
+        { state: "pending", version: 1, reason: null },
+      ])
+    })
+  })
+
+  describe("error stored by the queue", () => {
+    const harness = setupTestWorker()
+
+    it("keeps only the error name and code, without SQL or sender data", async () => {
+      await harness.database.pool.query(`
+        create function public.fail_erasure() returns trigger language plpgsql as
+        $$ begin raise exception 'cannot erase % (%)', old.name, old.email; end $$;
+        create trigger fail_erasure before update on app.contact_message
+          for each row execute function public.fail_erasure();
+      `)
+      const { operationId } = await harness.requestErasure(await harness.submitMessage())
+      const handler = createEraseHandler(harness.context)
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
+      }
+
+      const { rows } = await harness.database.pool.query(
+        `select name, output, source_output from pgboss.job
+          where data->>'operationId' = $1 order by name`,
+        [operationId]
+      )
+      const stored = { name: "Error", message: "job failed (P0001)" }
+      expect(rows).toEqual([
+        { name: QUEUES.contactErase, output: stored, source_output: null },
+        { name: QUEUES.contactEraseDead, output: null, source_output: stored },
+      ])
     })
   })
 

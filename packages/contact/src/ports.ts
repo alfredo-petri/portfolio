@@ -94,6 +94,28 @@ export type ContactErasurePorts = ContactTransactionPorts & {
 
 export type ContactErasureUnitOfWork = UnitOfWork<ContactErasurePorts>
 
+export type StalledErasure = {
+  organizationId: string
+  operationId: string
+  messageId: string
+  actorKey: string
+  // Used up its attempts, instead of having lost its job.
+  exhausted: boolean
+}
+
+export type StalledErasures = {
+  // Pending erasures without a queued or running job and not marked as exhausted yet. The rows stay
+  // locked, and those in use are skipped.
+  lock: (limit: number) => Promise<StalledErasure[]>
+  // The operation stays pending and is never returned by `lock` again.
+  markExhausted: (organizationId: string, operationId: string) => Promise<void>
+}
+
+export type ContactErasureRecoveryUnitOfWork = UnitOfWork<{
+  stalledErasures: StalledErasures
+  jobs: JobScheduler
+}>
+
 export type ContactUnitOfWork = UnitOfWork<ContactTransactionPorts>
 
 export type ContactReadPorts = {

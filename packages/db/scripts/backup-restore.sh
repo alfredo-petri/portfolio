@@ -192,5 +192,18 @@ diff -U0 "$WORKDIR/source.counts" "$WORKDIR/target.counts" >&2 || fail "restored
 [ "$source_hash" = "$target_hash" ] || fail "restored migration hash differs from the source"
 [ "$target_rate_limit" = "u,0" ] || fail "the restored rate limit table must be unlogged and empty"
 
+# The restored database must go on registering erasures, after the ones that came in the backup.
+previous="$(run_psql "$TARGET" -Atc "select max(sequence) from app.erasure_registry;")" ||
+  fail "could not read the restored erasure registry"
+[ "${previous:-0}" -gt 0 ] || fail "the restored erasure registry is empty"
+run_psql "$TARGET" >/dev/null <<'SQL' || fail "could not write an erasure to the restored database"
+insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id, idempotency_key, request_hash, status, created_at) values
+  ('0190d5a0-0000-7000-8000-00000000b301', '0190d5a0-0000-7000-8000-00000000b324', 'user:synthetic-owner', 'contact-message.erase', 'contact-message', '0190d5a0-0000-7000-8000-00000000b310', '0190d5a0-0000-7000-8000-00000000b325', 'synthetic-hash-3', 'pending', now());
+SQL
+registered="$(run_psql "$TARGET" -Atc "select count(*) from app.erasure_registry
+  where operation_id = '0190d5a0-0000-7000-8000-00000000b324' and state = 'pending' and sequence > $previous;")" ||
+  fail "could not read the restored erasure registry"
+[ "$registered" = "1" ] || fail "the restored database did not register a new erasure after the previous ones"
+
 tables="$(tr '\n' ',' <"$WORKDIR/source.counts")"
 echo "backup-restore: OK tables=${tables%,} rate_limit=unlogged,empty migrations_hash=$source_hash dump_bytes=$dump_bytes source=$SOURCE target=$TARGET"

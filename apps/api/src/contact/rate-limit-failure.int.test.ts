@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
 
-import { describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it } from "vitest"
 
 import { CONTACT_RATE_LIMIT } from "../config.ts"
 import { setupTestApp } from "../../test/test-app.ts"
@@ -38,16 +38,20 @@ describe("contact submission while the shared rate limit is unavailable (D-032)"
     jobs: await harness.countRows("pgboss.job"),
   })
 
-  const NOTHING = { messages: 0, operations: 0, events: 0, jobs: 0 }
+  beforeEach(async () => {
+    logs.length = 0
+    await harness.database.pool.query("delete from app.contact_rate_limit")
+  })
 
   it("answers 503 without any effect when the store fails", async () => {
+    const before = await effects()
     await harness.database.pool.query("alter table app.contact_rate_limit rename to unavailable")
     try {
       const response = await submit()
 
       expect(response.statusCode).toBe(503)
       expect(response.json()).toEqual({ error: { code: "unavailable" } })
-      expect(await effects()).toEqual(NOTHING)
+      expect(await effects()).toEqual(before)
     } finally {
       await harness.database.pool.query("alter table app.unavailable rename to contact_rate_limit")
     }

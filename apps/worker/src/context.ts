@@ -38,6 +38,7 @@ export type WorkerContext = {
   notifier: ContactNotifier
   telemetry: Telemetry
   stopQueueMetrics: (() => void) | null
+  stopErasureRecovery: (() => void) | null
   close: () => Promise<boolean>
 }
 
@@ -95,9 +96,11 @@ export const createWorkerContext = async (
     notifier: options.notifier ?? recordingNotifier,
     telemetry,
     stopQueueMetrics: null,
+    stopErasureRecovery: null,
     close: async () => {
       if (finished) return true
       context.stopQueueMetrics?.()
+      context.stopErasureRecovery?.()
       if (!bossStopped) {
         await boss.stop({ graceful: true, timeout: 10_000 })
         bossStopped = true

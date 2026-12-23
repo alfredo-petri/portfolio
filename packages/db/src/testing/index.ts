@@ -45,10 +45,15 @@ const identifier = (name: string): string => {
   return `"${name}"`
 }
 
-export const createTemplateDatabase = async (adminUrl: string, name: string): Promise<void> => {
+export const createEmptyDatabase = async (adminUrl: string, name: string): Promise<string> => {
   const quoted = identifier(name)
   await withAdmin(adminUrl, (client) => client.query(`create database ${quoted}`))
-  await runMigrations(databaseUrl(adminUrl, name))
+  return databaseUrl(adminUrl, name)
+}
+
+export const createTemplateDatabase = async (adminUrl: string, name: string): Promise<void> => {
+  const quoted = identifier(name)
+  await runMigrations(await createEmptyDatabase(adminUrl, name))
   await withAdmin(adminUrl, async (client) => {
     await client.query(`alter database ${quoted} with allow_connections false`)
     await client.query(

@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm"
 import {
+  bigint,
   check,
   foreignKey,
   index,
@@ -106,6 +107,8 @@ export const operation = app.table(
     result: jsonb("result"),
     createdAt: timestamptz("created_at").notNull(),
     completedAt: timestamptz("completed_at"),
+    // The queue gave up on the operation, which stays pending until a person decides (Spec 004, 8.1).
+    exhaustedAt: timestamptz("exhausted_at"),
   },
   (table) => [
     primaryKey({ columns: [table.organizationId, table.id] }),
@@ -172,6 +175,39 @@ export const auditEntry = app.table(
       .on(table.organizationId, table.operationId, table.action, table.decision)
       .where(sql`${table.operationId} is not null`),
     check("audit_entry_decision_check", sql`${table.decision} in ('allowed', 'denied')`),
+  ]
+)
+
+export const erasureRegistrySequence = app.sequence("erasure_registry_sequence")
+
+// One row per erasure operation, without personal data; backups and restorations read it (Spec 004,
+// 8.1). Triggers of app.operation write it, and Drizzle knows nothing about them: their SQL is in
+// migration 0002. The operation has no foreign key because a restoration may register an erasure
+// whose operation was lost.
+export const erasureRegistry = app.table(
+  "erasure_registry",
+  {
+    organizationId: uuid("organization_id")
+      .notNull()
+      .references(() => organization.id),
+    operationId: uuid("operation_id").notNull(),
+    messageId: uuid("message_id").notNull(),
+    state: text("state").notNull(),
+    stateVersion: integer("state_version").notNull(),
+    reason: text("reason"),
+    occurredAt: timestamptz("occurred_at").notNull(),
+    sequence: bigint("sequence", { mode: "bigint" }).notNull().unique(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.organizationId, table.operationId] }),
+    check(
+      "erasure_registry_state_check",
+      sql`case ${table.state}
+        when 'pending' then ${table.stateVersion} = 1 and ${table.reason} is null
+        when 'done' then ${table.stateVersion} = 2 and ${table.reason} is null
+        when 'denied' then ${table.stateVersion} = 2 and coalesce(${table.reason} in ('denied', 'failed'), false)
+        else false end`
+    ),
   ]
 )
 

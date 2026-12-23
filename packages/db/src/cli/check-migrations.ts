@@ -1,5 +1,9 @@
 import { MIGRATIONS_FOLDER } from "../migrate.ts"
-import { loggedByMistake, pendingMigrationStatements } from "../migration-check.ts"
+import {
+  loggedByMistake,
+  missingErasureObjects,
+  pendingMigrationStatements,
+} from "../migration-check.ts"
 import { describeCliError } from "../safe-error.ts"
 import * as appSchema from "../schema/app.ts"
 import * as authSchema from "../schema/auth.ts"
@@ -20,6 +24,13 @@ try {
   if (logged.length > 0) {
     process.stderr.write(
       `The migrations must create these tables as UNLOGGED: ${logged.join(", ")}\n`
+    )
+    process.exit(1)
+  }
+  const missing = missingErasureObjects(MIGRATIONS_FOLDER)
+  if (missing.length > 0) {
+    process.stderr.write(
+      `The migrations must end with these objects of the erasure registry: ${missing.join(", ")}\n`
     )
     process.exit(1)
   }
