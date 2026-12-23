@@ -75,3 +75,27 @@ describe("workspace after the Astro cut (R1, R11, R12, CA-16)", () => {
     assert.equal(versions.size, 1, [...versions].join(", "))
   })
 })
+
+describe("OpenTelemetry line (T39)", () => {
+  it("resolves one version of each package, without the Node SDK", () => {
+    const lockfile = readFileSync(join(root, "pnpm-lock.yaml"), "utf8")
+    const resolved = [...lockfile.matchAll(/^ {2}'(@opentelemetry\/[^@]+)@([^'(]+)':$/gm)]
+    const versions = Object.fromEntries(resolved.map(([, name, version]) => [name, version]))
+    assert.equal(resolved.length, Object.keys(versions).length)
+    assert.equal(versions["@opentelemetry/sdk-logs"], "3.2.0")
+    assert.equal(versions["@opentelemetry/exporter-logs-otlp-http"], "0.303.0")
+    assert.equal(versions["@opentelemetry/sdk-node"], undefined)
+  })
+
+  it("keeps exporters out of the web and behind the telemetry package", () => {
+    const exporting = manifests().filter((path) =>
+      Object.keys(manifest(path).dependencies ?? {}).some((name) => name.includes("/exporter-"))
+    )
+    assert.deepEqual(exporting, ["packages/telemetry/package.json"])
+    const { dependencies = {} } = manifest("apps/web/package.json")
+    assert.deepEqual(
+      Object.keys(dependencies).filter((name) => /@opentelemetry|telemetry$/.test(name)),
+      []
+    )
+  })
+})
