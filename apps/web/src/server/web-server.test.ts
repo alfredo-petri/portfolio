@@ -315,7 +315,7 @@ describe("web server on a Unix socket", () => {
         middlewareHandler: entry.handler,
         installSignals: false,
       })
-    ).rejects.toThrow(/already in use/)
+    ).rejects.toThrow("WEB_SOCKET_PATH is in use by another process")
     await new Promise<void>((resolveClose) => active.close(() => resolveClose()))
     try {
       unlinkSync(socket)
@@ -397,7 +397,7 @@ describe("web process shutdown", () => {
     throw new Error(`web child did not become ready: ${stderr()}`)
   }
 
-  const spawnProcess = (socket: string, handlerMode: string) => {
+  const spawnProcess = (socket: string, handlerMode: string, timeoutMs = 3_000) => {
     let stderr = ""
     const entryUrl = pathToFileURL(join(OUT, "node", "server", "entry.mjs")).href
     const processUrl = pathToFileURL(resolve(import.meta.dirname, "process.ts")).href
@@ -418,7 +418,12 @@ describe("web process shutdown", () => {
             }
             return entry.handler(req, res)
           }
-        : entry.handler
+        : handlerMode === "hang"
+          ? (req, res) => {
+              if (req.url === "/hang") return
+              return entry.handler(req, res)
+            }
+          : entry.handler
       await serveWeb({ config: effective, clientDir: ${JSON.stringify(clientDir)}, middlewareHandler: handler })
     `
     const child = spawn(process.execPath, ["--input-type=module", "-e", code], {
@@ -433,7 +438,7 @@ describe("web process shutdown", () => {
         SERVICE_COMMIT_SHA: COMMIT,
         PUBLIC_ORIGIN: ORIGIN,
         WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
-        SHUTDOWN_TIMEOUT_MS: "3000",
+        SHUTDOWN_TIMEOUT_MS: String(timeoutMs),
       },
       stdio: ["ignore", "pipe", "pipe"],
     })
@@ -466,6 +471,32 @@ describe("web process shutdown", () => {
         unlinkSync(socket)
       } catch {
         // The child removed the socket during graceful shutdown.
+      }
+    }
+  }, 20_000)
+
+  it("enforces the configured shutdown timeout for a request that never finishes", async () => {
+    const socket = join(TMP, "hang.sock")
+    const { child, stderr } = spawnProcess(socket, "hang", 3_000)
+    const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit))
+    try {
+      await waitForHealth(socket, child, stderr)
+      const hanging = request(socket, "/hang").catch(() => undefined)
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+      const started = Date.now()
+      child.kill("SIGTERM")
+      const exitCode = await exited
+      const elapsed = Date.now() - started
+      await hanging
+      expect(exitCode, stderr()).toBe(0)
+      expect(elapsed).toBeGreaterThanOrEqual(2_800)
+      expect(elapsed).toBeLessThan(3_600)
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL")
+      try {
+        unlinkSync(socket)
+      } catch {
+        // The child may have left no socket after the forced exit.
       }
     }
   }, 20_000)

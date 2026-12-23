@@ -39,6 +39,9 @@ const webEnvSchema = z.strictObject(webShape).superRefine((env, context) => {
   const report = reportTo(context)
   const runtimeEnv = runtimeEnvOf(env)
   checkRuntime(env, report)
+  if (env.WEB_SOCKET_PATH !== undefined && env.PORTFOLIO_RUNTIME_ENV === undefined) {
+    report("PORTFOLIO_RUNTIME_ENV", "is required when WEB_SOCKET_PATH is set")
+  }
   if (env.PUBLIC_ORIGIN) {
     checkOriginProtocol(runtimeEnv, "PUBLIC_ORIGIN", [env.PUBLIC_ORIGIN], report)
   }

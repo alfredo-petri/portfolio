@@ -64,6 +64,9 @@ export default {
       packageUnit("runtime-config-unit", "packages/runtime-config", [
         "packages/runtime-config/src/**/*.test.ts",
       ]),
+      packageUnit("unix-socket-unit", "packages/unix-socket", [
+        "packages/unix-socket/src/**/*.test.ts",
+      ]),
       packageUnit("shared-kernel-unit", "packages/shared-kernel", [
         "packages/shared-kernel/src/**/*.test.ts",
       ]),

@@ -40,6 +40,21 @@ describe("loadWebConfig", () => {
     })
   })
 
+  it("refuses a web socket when PORTFOLIO_RUNTIME_ENV is not declared", () => {
+    const env = {
+      DEPLOYMENT_ENVIRONMENT: "development",
+      WEB_SOCKET_PATH: SOCKET,
+    }
+    expectConfigError(
+      env,
+      /^Invalid configuration: PORTFOLIO_RUNTIME_ENV: is required when WEB_SOCKET_PATH is set$/
+    )
+    expect(load({ ...env, PORTFOLIO_RUNTIME_ENV: "development" }).listen).toEqual({
+      kind: "socket",
+      path: SOCKET,
+    })
+  })
+
   it("accepts the four runtime modes with the canonical digest origin", () => {
     for (const mode of ["preview", "isolated", "development"] as const) {
       const config = load(
