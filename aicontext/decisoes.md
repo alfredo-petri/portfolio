@@ -1,5 +1,19 @@
 # Decisões de engenharia
 
+## 2026-12-22 — D-048: a VPS busca a release
+
+| Decisão | Alternativa avaliada | Impacto |
+| --- | --- | --- |
+| A VPS busca no GitHub a release aprovada, com credencial só de leitura; o GitHub não acessa o servidor | Actions entrar por SSH ou runner próprio na VPS | Nenhuma credencial de produção no GitHub nem acesso de entrada. O deploy é manual até haver automação |
+
+**Pendentes do proprietário:** quem assina a release e qual token de leitura a VPS usa. Nenhuma opção está aprovada; detalhes em 11.2 da [spec 004](../specs/004-infraestrutura.md).
+
+## 2026-12-22 — Contrato de configuração de produção (Spec 004, P3a)
+
+- **Pacote próprio:** as regras de ambiente ficam em `@portfolio/runtime-config`, porque API, worker, web e gateway RUM precisam do mesmo resultado. Duplicá-las por app deixaria os gates divergirem.
+- **Gate único:** só `PORTFOLIO_RUNTIME_ENV=production` ativa as regras de produção. A ausência é recusada quando `NODE_ENV` ou `DEPLOYMENT_ENVIRONMENT` é `production`, para que esquecer a variável não desligue os gates.
+- **Proxy confiável:** só o peer imediato conta (`hop === 0`): o socket Unix, ou loopback exato em TCP de desenvolvimento. Lista de redes e contagem de saltos foram descartadas por permitirem IP forjado.
+
 ## 2026-12-22 — D-040: biblioteca Morpheus
 
 O proprietário aprovou a decisão D-040: a biblioteca de aparência passou a se chamar Morpheus, sem aliases nem período de coexistência. O [repositório](https://github.com/alfredo-petri/morpheus) está em `alfredo-petri/morpheus` (o endereço anterior só redireciona), a tag anotada `v0.6.0` aponta para o commit `fa144648399f70d6c5de0fd4435c592c51547b8e`, o pacote é `@alfredo-petri/morpheus`, o servidor documental é `morpheus-docs` e as URIs usam `morpheus://`.
