@@ -24,16 +24,16 @@ O proprietário aprovou a decisão D-040: a biblioteca de aparência passou a se
 
 ## 2026-12-22 — Travas do owner único (Spec 004, P2-OP-02)
 
-A spec exige `FOR UPDATE` na organização para bootstrap e revogação. Esse modo conflita com o `FOR KEY SHARE` das chaves estrangeiras: uma autorização que já travou a concessão e ainda grava auditoria entrava em deadlock com a revogação, reproduzido em teste.
+A coordenação substituiu o `FOR UPDATE` na organização por `FOR NO KEY UPDATE` no bootstrap e na revogação. O modo anterior conflita com o `FOR KEY SHARE` das chaves estrangeiras: uma autorização com a concessão travada que ainda grava auditoria entrava em deadlock com a revogação, reproduzido em teste.
 
 | Decisão | Alternativa avaliada | Impacto |
 | --- | --- | --- |
-| Autorizações travam a organização com `FOR KEY SHARE` antes da concessão | `FOR NO KEY UPDATE` no bootstrap e na revogação, sem mudar as autorizações | Cumpre o texto da spec ao custo de uma consulta por autorização. O papel PostgreSQL que autoriza precisa de `UPDATE` em alguma coluna de `app.organization`, além de `app.access_grant`. |
+| `FOR NO KEY UPDATE` no bootstrap e na revogação | Manter `FOR UPDATE` e travar a organização com `FOR KEY SHARE` antes de cada autorização | Bootstrap e revogação continuam serializados entre si, sem consulta extra por autorização nem `UPDATE` em `app.organization` para o papel que só autoriza. Exige respeitar o [limite das travas](seguranca.md). |
 
 ## 2026-12-22 — Fechamento da P2 (Spec 003)
 
 - Eliminação administrativa: falha inesperada na transação responde `500 internal_error` (não `503`), com `Cache-Control: no-store` e sem efeito.
-- Bootstrap concorrente: a linha da organização é travada com `FOR UPDATE` antes de procurar concessão ativa, mantendo uma única concessão `owner` ativa.
+- Bootstrap concorrente: a linha da organização é travada com `FOR UPDATE` antes de procurar concessão ativa, mantendo uma única concessão `owner` ativa. O modo passou a `FOR NO KEY UPDATE` na [P3](#2026-12-22--travas-do-owner-único-spec-004-p2-op-02).
 - Notificação concorrente com eliminação: a transação que registra a notificação e conclui o job relê a mensagem com `FOR SHARE`; eliminada ou ausente, conclui o job sem gravar `contact_notification`.
 - Métricas de fila: escolher o snapshot mais recente de `getQueueStats` por `capturedOn`, sem assumir `stats.at(-1)` como o mais novo.
 - Dependências: uma versão de produto e um TypeScript em todo o workspace; OpenTelemetry em `@opentelemetry/sdk-trace@3.2.0` com `api@1.10.0` e peers alinhados.
