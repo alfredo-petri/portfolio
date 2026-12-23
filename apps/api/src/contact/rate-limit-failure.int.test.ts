@@ -61,6 +61,7 @@ describe("contact submission while the shared rate limit is unavailable (D-032)"
     expect(logs.join("")).not.toContain(CLIENT)
     expect(logs.join("")).not.toMatch(/insert into|unavailable rename/)
   })
+
   it("answers 503 within the time limit when the store does not respond", async () => {
     const holder = await harness.database.pool.connect()
     try {

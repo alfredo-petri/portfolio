@@ -23,6 +23,7 @@ describe("contact rate limit store (D-032)", () => {
     )
     expect(rows).toEqual([{ relname: "contact_rate_limit", relpersistence: "u" }])
   })
+
   it("keeps the first window until it ends and then ignores the expired count", async () => {
     const store = createRateLimitStore(database.pool)
     const key = "a".repeat(64)
@@ -38,6 +39,7 @@ describe("contact rate limit store (D-032)", () => {
     expect(await store.hit(key, WINDOW_MS)).toEqual({ hits: 1, ttlMs: WINDOW_MS })
     expect((await store.hit(key, WINDOW_MS)).hits).toBe(2)
   })
+
   it("deletes only expired counts and does not wait for a row in use", async () => {
     const store = createRateLimitStore(database.pool)
     const [expired, inUse, live] = ["b", "c", "d"].map((digit) => digit.repeat(64)) as [

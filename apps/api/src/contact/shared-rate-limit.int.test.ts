@@ -84,7 +84,15 @@ describe("contact rate limit shared by two API instances (D-032, T15, T32)", () 
 
     expect(await submitTogether("192.0.2.20", 3)).toEqual(Array(6).fill(429))
     expect(await harness.countRows("app.contact_message")).toBe(before + 5)
+
+    // The same race when the window has ended and its row is still there.
+    await harness.database.pool.query(
+      "update app.contact_rate_limit set expires_at = now() - interval '1 second'"
+    )
+    expect(await submitTogether("192.0.2.20", 6)).toEqual(firstWindow)
+    expect(await harness.countRows("app.contact_message")).toBe(before + 10)
   })
+
   it("stores only the derived key and groups IPv6 clients by /64", async () => {
     const derive = (client: string) => createHmac("sha256", SECRET).update(client).digest("hex")
     const hits = async (client: string) => {
