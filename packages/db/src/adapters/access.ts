@@ -9,8 +9,10 @@ import type { Database, Transaction } from "./unit-of-work.ts"
 const toLocales = (locales: string[] | null): Locale[] | "all" =>
   locales === null ? "all" : locales.filter(isLocale)
 
-// Serializes owner changes (bootstrap and revocation) for one organization; always the first lock
-// of the transaction. Returns false when the organization does not exist.
+// Serializes owner changes (bootstrap and revocation) for one organization, before any grant lock.
+// The mode must stay compatible with the key share lock of foreign keys: an authorization holds a
+// grant and then writes audit and events, so a stronger lock here would deadlock with it. Returns
+// false when the organization does not exist.
 export const lockOrganization = async (
   tx: Transaction,
   organizationId: string
@@ -19,20 +21,13 @@ export const lockOrganization = async (
     .select({ id: organization.id })
     .from(organization)
     .where(eq(organization.id, organizationId))
-    .for("update")
+    .for("no key update")
   return rows.length > 0
 }
 
 // Locks the actor's grants for the rest of the transaction, so a concurrent revocation waits (I7).
-// The organization comes first, in the key share mode that the audit and event foreign keys take
-// later anyway: revocation locks organization then grant, and the reverse order would deadlock.
 export const createGrantReader = (executor: Database | Transaction): GrantReader => ({
   findForUser: async (organizationId, userId) => {
-    await executor
-      .select({ id: organization.id })
-      .from(organization)
-      .where(eq(organization.id, organizationId))
-      .for("key share")
     const rows = await executor
       .select()
       .from(accessGrant)

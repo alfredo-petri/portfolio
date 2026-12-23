@@ -561,6 +561,19 @@ describe("trace and audit of administrative decisions (P2-OP-05, P2-OP-06)", () 
     expect(new Set(traces).size).toBe(2)
   })
 
+  it("answers 404 without an audit entry when the operation does not exist (P2-OP-06)", async () => {
+    const owner = await harness.signIn()
+    await harness.grant(owner.userId, "owner", "all")
+    const before = await harness.countRows("app.audit_entry")
+
+    const response = await call("GET", `/operations/${randomUUID()}`, owner.cookie, TRACEPARENT)
+
+    expect(response.statusCode).toBe(404)
+    expect(response.json()).toEqual({ error: { code: "not_found" } })
+    expect(response.headers["cache-control"]).toBe("no-store")
+    expect(await harness.countRows("app.audit_entry")).toBe(before)
+  })
+
   it("audits every authorized operation read without changing the response", async () => {
     const messageId = await submit()
     const owner = await harness.signIn()

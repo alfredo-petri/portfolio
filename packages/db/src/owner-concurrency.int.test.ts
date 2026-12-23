@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
 
+import { drizzle } from "drizzle-orm/node-postgres"
 import type pg from "pg"
 import { describe, expect, it } from "vitest"
 
@@ -24,21 +25,8 @@ describe("single owner under concurrency (P2-OP-02)", () => {
     name: `Example ${label}`,
   })
 
-  // Barrier: resolves only when exactly `count` other sessions of this database wait for a lock.
-  const waitForBlocked = async (count: number) => {
-    const deadline = Date.now() + 10_000
-    for (;;) {
-      const { rows } = await database.pool.query<{ total: number }>(
-        `select count(*)::int as total from pg_stat_activity
-          where datname = current_database() and wait_event_type = 'Lock'`
-      )
-      if (rows[0]?.total === count) return
-      if (Date.now() > deadline) throw new Error(`Expected ${count} blocked sessions`)
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    }
-  }
-
-  // Runs `work` while another session holds the organization row, then releases it.
+  // Runs `work` while another session holds the organization row, then releases it. The mode lets
+  // foreign keys through (key share), so only an explicit organization lock waits behind it.
   const behindOrganizationLock = async (
     organizationId: string,
     work: (holder: pg.PoolClient) => Promise<void>
@@ -46,7 +34,7 @@ describe("single owner under concurrency (P2-OP-02)", () => {
     const holder = await database.pool.connect()
     try {
       await holder.query("begin")
-      await holder.query("select 1 from app.organization where id = $1 for update", [
+      await holder.query("select 1 from app.organization where id = $1 for no key update", [
         organizationId,
       ])
       await work(holder)
@@ -76,7 +64,7 @@ describe("single owner under concurrency (P2-OP-02)", () => {
 
     await behindOrganizationLock(organizationId, async () => {
       runs = Promise.allSettled([bootstrapOwner(db, left), bootstrapOwner(db, right)])
-      await waitForBlocked(2)
+      await database.waitForBlocked(2)
     })
     const results = await runs
 
@@ -106,7 +94,7 @@ describe("single owner under concurrency (P2-OP-02)", () => {
         bootstrapOwner(db, ownerInput(organizationId, "left")),
         bootstrapOwner(db, ownerInput(organizationId, "right")),
       ])
-      await waitForBlocked(2)
+      await database.waitForBlocked(2)
     } finally {
       await holder.query("rollback")
       holder.release()
@@ -127,9 +115,9 @@ describe("single owner under concurrency (P2-OP-02)", () => {
 
     await behindOrganizationLock(organizationId, async () => {
       revoking = revokeAccessGrant(db, { organizationId, grantId: first.grantId })
-      await waitForBlocked(1)
+      await database.waitForBlocked(1)
       bootstrapping = bootstrapOwner(db, next)
-      await waitForBlocked(2)
+      await database.waitForBlocked(2)
     })
 
     expect(await revoking).toBe("revoked")
@@ -147,9 +135,9 @@ describe("single owner under concurrency (P2-OP-02)", () => {
 
     await behindOrganizationLock(organizationId, async () => {
       bootstrapping = Promise.allSettled([bootstrapOwner(db, next)])
-      await waitForBlocked(1)
+      await database.waitForBlocked(1)
       revoking = revokeAccessGrant(db, { organizationId, grantId: first.grantId })
-      await waitForBlocked(2)
+      await database.waitForBlocked(2)
     })
 
     const [refused] = await bootstrapping
@@ -158,6 +146,60 @@ describe("single owner under concurrency (P2-OP-02)", () => {
     expect(await activeOwners(organizationId)).toEqual([])
     expect(await bootstrapOwner(db, next)).toMatchObject({ created: true })
     expect(await activeOwners(organizationId)).toEqual([next.email])
+  })
+
+  it("keeps the revocation waiting for the organization lock without any effect", async () => {
+    const db = createDatabase({ client: database.pool })
+    const organizationId = await database.createOrganization()
+    const owner = await bootstrapOwner(db, ownerInput(organizationId, "first"))
+    let revoking!: Promise<unknown>
+
+    await behindOrganizationLock(organizationId, async () => {
+      revoking = revokeAccessGrant(db, { organizationId, grantId: owner.grantId })
+      await database.waitForBlocked(1)
+      const state = await database.pool.query(
+        `select revoked_at,
+                (select count(*)::int from app.audit_entry where organization_id = $1) as audits
+           from app.access_grant where organization_id = $1`,
+        [organizationId]
+      )
+      expect(state.rows).toEqual([{ revoked_at: null, audits: 0 }])
+    })
+
+    expect(await revoking).toBe("revoked")
+    expect(await activeOwners(organizationId)).toEqual([])
+  })
+
+  it("authorizes and audits with one grant query while the organization is locked", async () => {
+    const organizationId = await database.createOrganization()
+    const owner = await bootstrapOwner(
+      createDatabase({ client: database.pool }),
+      ownerInput(organizationId, "first")
+    )
+    const queries: string[] = []
+    const db = drizzle({
+      client: database.pool,
+      logger: { logQuery: (query) => void queries.push(query) },
+    })
+
+    await behindOrganizationLock(organizationId, async () => {
+      const grants = await createGrantReader(db).findForUser(organizationId, owner.userId)
+      expect(grants.map((grant) => grant.id)).toEqual([owner.grantId])
+      expect(queries).toHaveLength(1)
+      expect(queries[0]).toMatch(/from "app"\."access_grant".* for share$/)
+      await createAuditLog(db).record({
+        organizationId,
+        actorKey: `user:${owner.userId}`,
+        action: "operation.read",
+        resourceType: "operation",
+        resourceId: randomUUID(),
+        decision: "allowed",
+        reason: null,
+        operationId: null,
+        traceId: null,
+        occurredAt: clock.now(),
+      })
+    })
   })
 
   it("does not deadlock with an authorization that audits after locking the grant", async () => {
@@ -181,7 +223,7 @@ describe("single owner under concurrency (P2-OP-02)", () => {
       })
       revoking = revokeAccessGrant(db, { organizationId, grantId: owner.grantId })
       revoking.catch(() => undefined)
-      await waitForBlocked(1)
+      await database.waitForBlocked(1)
       // The audit foreign key needs the organization row while the revocation is waiting.
       await createAuditLog(tx).record({
         organizationId,

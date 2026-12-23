@@ -4,7 +4,7 @@ import { QUEUES } from "@portfolio/db"
 
 import { setupTestWorker } from "../../test/test-worker.ts"
 import { eraseContactMessage, requestContactMessageErasure } from "@portfolio/contact"
-import { createContactErasureUnitOfWork, insertGrant } from "@portfolio/db"
+import { createContactErasureUnitOfWork, insertGrant, revokeAccessGrant } from "@portfolio/db"
 import { createRequestHasher, uuidv7 } from "@portfolio/shared-kernel"
 import { startWorkers } from "../worker.ts"
 import { createEraseHandler, type EraseJobData } from "./erase-contact-message.ts"
@@ -266,6 +266,119 @@ describe("contact.erase worker", () => {
         id: ownRequest.operationId,
       })
       expect(pending?.state).toBe("active")
+    })
+  })
+
+  describe("concurrent revocation (P2-OP-02)", () => {
+    const harness = setupTestWorker()
+
+    // Another session runs `lock` to pause the first transaction midway, then releases it.
+    const behindLock = async (lock: string, work: () => Promise<void>) => {
+      const holder = await harness.database.pool.connect()
+      try {
+        await holder.query("begin")
+        await holder.query(lock)
+        await work()
+        await holder.query("commit")
+      } finally {
+        await holder.query("rollback").catch(() => undefined)
+        holder.release()
+      }
+    }
+
+    const prepare = async (userId: string) => {
+      const messageId = await harness.submitMessage()
+      const { operationId, grantId } = await harness.requestErasure(messageId, userId)
+      const [job] = await harness.context.boss.fetch<EraseJobData>(QUEUES.contactErase)
+      return {
+        messageId,
+        operationId,
+        erase: () => createEraseHandler(harness.context)(job!),
+        revoke: () =>
+          revokeAccessGrant(harness.context.db, {
+            organizationId: harness.organizationId,
+            grantId,
+          }),
+        state: async () => {
+          const { rows } = await harness.database.pool.query(
+            `select
+               (select name from app.contact_message where id = $1) as name,
+               (select status from app.operation where id = $2) as status,
+               (select result from app.operation where id = $2) as result,
+               (select json_agg(json_build_array(decision, reason)) from app.audit_entry
+                 where operation_id = $2) as execution_audits,
+               (select count(*)::int from app.domain_event
+                 where operation_id = $2 and type = 'contact.message-erased') as erased_events,
+               (select revoked_at is not null from app.access_grant where id = $3) as revoked,
+               (select count(*)::int from app.audit_entry
+                 where resource_id = $3 and action = 'access-grant.revoke') as revocation_audits,
+               (select state::text from pgboss.job where id = $2) as job`,
+            [messageId, operationId, grantId]
+          )
+          return rows[0]
+        },
+      }
+    }
+
+    it("erases when the worker locked the grant before the revocation", async () => {
+      const { messageId, operationId, erase, revoke, state } = await prepare("erased-owner")
+      let erasing!: Promise<unknown>
+      let revoking!: Promise<unknown>
+
+      // The worker stops at the message update: grant locked, event and audit still to be written.
+      await behindLock(
+        `select 1 from app.contact_message where id = '${messageId}' for update`,
+        async () => {
+          erasing = erase()
+          await harness.database.waitForBlocked(1)
+          revoking = revoke()
+          await harness.database.waitForBlocked(2)
+        }
+      )
+
+      expect(await Promise.all([erasing, revoking])).toEqual([
+        { outcome: "erased", operationId },
+        "revoked",
+      ])
+      expect(await state()).toEqual({
+        name: null,
+        status: "succeeded",
+        result: { outcome: "erased" },
+        execution_audits: [["allowed", null]],
+        erased_events: 1,
+        revoked: true,
+        revocation_audits: 1,
+        job: "completed",
+      })
+    })
+
+    it("denies when the revocation locked the grant before the worker", async () => {
+      const { operationId, erase, revoke, state } = await prepare("denied-owner")
+      let erasing!: Promise<unknown>
+      let revoking!: Promise<unknown>
+
+      // The revocation stops at its audit entry: organization and grant locked, not committed.
+      await behindLock("lock table app.audit_entry in share mode", async () => {
+        revoking = revoke()
+        await harness.database.waitForBlocked(1)
+        erasing = erase()
+        await harness.database.waitForBlocked(2)
+      })
+
+      expect(await Promise.all([erasing, revoking])).toEqual([
+        { outcome: "denied", operationId, reason: "grant_revoked" },
+        "revoked",
+      ])
+      expect(await state()).toEqual({
+        name: "Example Person",
+        status: "denied",
+        result: { reason: "grant_revoked" },
+        execution_audits: [["denied", "grant_revoked"]],
+        erased_events: 0,
+        revoked: true,
+        revocation_audits: 1,
+        job: "completed",
+      })
     })
   })
 
