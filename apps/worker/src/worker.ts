@@ -5,6 +5,7 @@ import { QUEUES, type QueueName } from "@portfolio/db"
 import { startQueueMetrics } from "./queue-metrics.ts"
 
 import { createLimiter } from "./concurrency.ts"
+import { startErasureRecovery } from "./erasure-recovery.ts"
 import type { WorkerContext } from "./context.ts"
 import { createNotifyHandler, type NotifyJobData } from "./handlers/notify-contact-message.ts"
 import { createEraseHandler, type EraseJobData } from "./handlers/erase-contact-message.ts"
@@ -28,4 +29,5 @@ export const startWorkers = async (context: WorkerContext): Promise<void> => {
   await consume<EraseJobData>(QUEUES.contactErase, createEraseHandler(context))
   await consume(QUEUES.operationsPurge, createPurgeOperationsHandler(context))
   context.stopQueueMetrics = startQueueMetrics(context)
+  context.stopErasureRecovery = startErasureRecovery(context)
 }

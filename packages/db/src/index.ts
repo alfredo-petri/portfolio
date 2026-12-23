@@ -11,6 +11,7 @@ export { PGBOSS_SCHEMA, QUEUES, QUEUE_DEFINITIONS, SCHEDULES, type QueueName } f
 export {
   createContactMessageRepository,
   createContactErasurePorts,
+  createContactErasureRecoveryUnitOfWork,
   createContactErasureUnitOfWork,
   createContactNotificationLog,
   createContactReadUnitOfWork,

@@ -5,6 +5,7 @@ import { fromDrizzle, type PgBoss } from "pg-boss"
 import { createAccessPolicy } from "@portfolio/access"
 import type {
   ContactErasurePorts,
+  ContactErasureRecoveryUnitOfWork,
   ContactMessageRepository,
   ContactNotificationLog,
   ContactReadPorts,
@@ -24,6 +25,7 @@ import {
 
 import { contactMessage, contactNotification, domainEvent, operation } from "../schema/app.ts"
 import { createAuditLog, createGrantReader } from "./access.ts"
+import { createLostErasures } from "./lost-erasures.ts"
 
 export type Database = NodePgDatabase
 export type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0]
@@ -334,4 +336,14 @@ export const createContactErasurePorts = (
 export const createContactErasureUnitOfWork = (db: Database, boss: PgBoss, clock: Clock) => ({
   run: <T>(work: (ports: ContactErasurePorts) => Promise<T>): Promise<T> =>
     db.transaction((tx) => work(createContactErasurePorts(tx, boss, clock))),
+})
+
+export const createContactErasureRecoveryUnitOfWork = (
+  db: Database,
+  boss: PgBoss
+): ContactErasureRecoveryUnitOfWork => ({
+  run: (work) =>
+    db.transaction((tx) =>
+      work({ lostErasures: createLostErasures(tx), jobs: createJobScheduler(tx, boss) })
+    ),
 })

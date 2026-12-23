@@ -8,6 +8,10 @@ export const PGBOSS_SCHEMA = "pgboss"
 
 type QueueDefinition = Omit<Queue, "name"> & { name: QueueName }
 
+// The dead letter is what tells an exhausted erasure, which waits for a decision, from one that lost
+// its job, which is queued again. The default retention of 14 days would erase that difference.
+const ERASURE_DEAD_LETTER_RETENTION_SECONDS = 10 * 365 * 24 * 60 * 60
+
 // Dead letter queues come first: pg-boss requires them to exist before they are referenced.
 // pg-boss `retryLimit` counts retries, so the total number of runs is `retryLimit + 1` (Spec 003).
 export const QUEUE_DEFINITIONS: readonly QueueDefinition[] = [
@@ -20,7 +24,12 @@ export const QUEUE_DEFINITIONS: readonly QueueDefinition[] = [
     retryBackoff: true,
     deadLetter: QUEUES.contactNotifyDead,
   },
-  { name: QUEUES.contactEraseDead, policy: "standard", retryLimit: 0 },
+  {
+    name: QUEUES.contactEraseDead,
+    policy: "standard",
+    retryLimit: 0,
+    retentionSeconds: ERASURE_DEAD_LETTER_RETENTION_SECONDS,
+  },
   {
     name: QUEUES.contactErase,
     policy: "standard",

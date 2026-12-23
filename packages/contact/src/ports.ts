@@ -94,6 +94,24 @@ export type ContactErasurePorts = ContactTransactionPorts & {
 
 export type ContactErasureUnitOfWork = UnitOfWork<ContactErasurePorts>
 
+export type LostErasure = {
+  organizationId: string
+  operationId: string
+  messageId: string
+  actorKey: string
+}
+
+export type LostErasures = {
+  // Pending erasures whose job is gone or finished. One that used up its attempts is not lost: its
+  // dead letter waits for a decision. The rows stay locked, and those in use are skipped.
+  lock: (limit: number) => Promise<LostErasure[]>
+}
+
+export type ContactErasureRecoveryUnitOfWork = UnitOfWork<{
+  lostErasures: LostErasures
+  jobs: JobScheduler
+}>
+
 export type ContactUnitOfWork = UnitOfWork<ContactTransactionPorts>
 
 export type ContactReadPorts = {
