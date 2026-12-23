@@ -99,6 +99,18 @@ describe("loadApiConfig in production", () => {
     expect(() => loadApiConfig(env)).toThrow(name)
   })
 
+  it.each([
+    ["BETTER_AUTH_TRUSTED_ORIGINS", "https://foreign.example.com"],
+    ["BETTER_AUTH_SECRETS", "2:another-secret-with-32-characters-or-more"],
+    ["BETTER_AUTH_TELEMETRY", "1"],
+    ["BETTER_AUTH_TEST_CREDENTIALS", "true"],
+    ["TEST", "enabled-value"],
+    ["TEST", ""],
+  ])("refuses %s, which Better Auth reads outside this inventory", (name, value) => {
+    const message = failure({ ...production, [name]: value })
+    expect(message).toBe(`Invalid configuration: ${name}: must not be set in production`)
+  })
+
   it("requires the GitHub credentials even when both are missing", () => {
     const env: NodeJS.ProcessEnv = { ...production }
     delete env.GITHUB_CLIENT_ID
@@ -170,6 +182,9 @@ describe("loadApiConfig runtime environments", () => {
     expect(() => loadApiConfig({ ...env, BETTER_AUTH_URL: "http://127.0.0.1:4000" })).toThrow(
       "BETTER_AUTH_URL"
     )
+    expect(() => loadApiConfig({ ...env, PUBLIC_ORIGIN: "http://127.0.0.1:4321" })).toThrow(
+      "PUBLIC_ORIGIN"
+    )
   })
 
   it("accepts HTTP only for loopback origins in development", () => {
@@ -202,8 +217,24 @@ describe("loadApiConfig runtime environments", () => {
 
   it("refuses a socket combined with a TCP listener in any environment", () => {
     expect(() =>
-      loadApiConfig({ ...valid, API_SOCKET_PATH: "/run/portfolio/api/a.sock", PORT: "4000" })
-    ).toThrow("PORT")
+      loadApiConfig({
+        ...valid,
+        PORTFOLIO_RUNTIME_ENV: "development",
+        API_SOCKET_PATH: "/run/portfolio/api/a.sock",
+        PORT: "4000",
+      })
+    ).toThrow(/: PORT: [^;]*$/)
+  })
+
+  it("refuses a socket when the runtime environment is not declared", () => {
+    const env = { ...valid, API_SOCKET_PATH: "/run/portfolio/api/a.sock" }
+    expect(failure(env)).toBe(
+      "Invalid configuration: PORTFOLIO_RUNTIME_ENV: is required when API_SOCKET_PATH is set"
+    )
+    expect(loadApiConfig({ ...env, PORTFOLIO_RUNTIME_ENV: "development" }).listen).toEqual({
+      kind: "socket",
+      path: "/run/portfolio/api/a.sock",
+    })
   })
 })
 

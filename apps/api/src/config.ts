@@ -87,6 +87,9 @@ const apiEnvSchema = z.strictObject(apiShape).superRefine((env, context) => {
       "GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET are required together"
     )
   }
+  if (env.API_SOCKET_PATH !== undefined && env.PORTFOLIO_RUNTIME_ENV === undefined) {
+    report("PORTFOLIO_RUNTIME_ENV", "is required when API_SOCKET_PATH is set")
+  }
   if (env.API_SOCKET_PATH !== undefined || runtimeEnv === "production") {
     for (const name of ["HOST", "PORT"] as const) {
       if (env[name] !== undefined) report(name, "must not be set when the API uses a Unix socket")
@@ -123,6 +126,11 @@ const apiEnvSchema = z.strictObject(apiShape).superRefine((env, context) => {
   }
 })
 
+// Better Auth reads these from process.env: extra trusted origins, other secrets, telemetry and
+// TEST, which turns its origin check off.
+const isUnlistedAuthVariable = (name: string): boolean =>
+  name === "TEST" || (name.startsWith("BETTER_AUTH_") && !(name in apiShape))
+
 const defaults = {
   readManifestVersion: manifestVersionReader(new URL("../../../package.json", import.meta.url)),
 }
@@ -132,7 +140,9 @@ export const loadApiConfig = (
   env: NodeJS.ProcessEnv = process.env,
   { readManifestVersion } = defaults
 ): ApiConfig => {
-  const parsed = parseEnvironment(env, apiShape, apiEnvSchema)
+  const parsed = parseEnvironment(env, apiShape, apiEnvSchema, {
+    refusedInProduction: isUnlistedAuthVariable,
+  })
   const webOrigins = parsed.WEB_ORIGINS
   return {
     databaseUrl: parsed.DATABASE_URL,
