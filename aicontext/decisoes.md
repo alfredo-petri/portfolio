@@ -25,6 +25,14 @@
 - **Socket Unix comum:** a remoção de socket órfão, o `bind` sem sobrescrever socket vivo e o `chmod 0660` saíram da API para [`@portfolio/unix-socket`](../packages/unix-socket/src/index.ts), pacote sem dependências usado pela API e pela web (e depois pelo gateway RUM). `@portfolio/runtime-config` ficou restrito à validação de ambiente, sem operação de filesystem/rede nem dependência de Fastify ou da web; a API mantém o mesmo comportamento e as mensagens citam a variável do serviço.
 - **Teto e sinais da web:** `SHUTDOWN_TIMEOUT_MS` da web fica entre 3000 e 4000 ms (padrão 4000), e `SIGTERM`/`SIGINT` repetidos não reabrem a drenagem.
 
+## 2026-12-23 — Limite de envios compartilhado (Spec 004, D-032, P3d)
+
+- **Incremento em um comando:** `insert ... on conflict do update` conta e devolve o total. Ler e depois gravar deixaria envios simultâneos passarem do limite, como o teste com barreira demonstra.
+- **Relógio do banco:** a janela usa `now()` do PostgreSQL, o único relógio comum aos slots.
+- **Limpeza na API:** só ela usa a tabela. No worker, a limpeza daria a outro processo acesso à tabela e dependeria do agendamento por minuto do pg-boss.
+- **Resposta `503`:** é o código que o contrato do envio já prevê para indisponibilidade. Vale também para o envio sem endereço de cliente, que é falha do proxy, não do cliente.
+- **`preview` exige o segredo:** a D-032 permite memória só em `development` e `isolated`.
+
 ## 2026-12-22 — D-040: biblioteca Morpheus
 
 O proprietário aprovou a decisão D-040: a biblioteca de aparência passou a se chamar Morpheus, sem aliases nem período de coexistência. O [repositório](https://github.com/alfredo-petri/morpheus) está em `alfredo-petri/morpheus` (o endereço anterior só redireciona), a tag anotada `v0.6.0` aponta para o commit `fa144648399f70d6c5de0fd4435c592c51547b8e`, o pacote é `@alfredo-petri/morpheus`, o servidor documental é `morpheus-docs` e as URIs usam `morpheus://`.
@@ -64,7 +72,7 @@ Escolhas aprovadas para a primeira fatia da API, a partir do módulo de contato.
 | Organização e concessões em tabelas próprias | Plugin `organization` do Better Auth | Pertencer não concede; adotar o plugin depois exige migração |
 | PostgreSQL 18 fixado por digest | PostgreSQL 17 | Uma major em local, CI, backup e VPS |
 | Contato sem provedor de notificação | Provedor transacional ou SMTP | Nenhuma PII em terceiros; mensagens lidas na administração |
-| Limite em memória: 5 envios/10 min por cliente | Contador no PostgreSQL ou captcha | Vale para uma instância; `trustProxy` definido na P3 |
+| Limite em memória: 5 envios/10 min por cliente | Contador no PostgreSQL ou captcha | Vale para uma instância; `trustProxy` definido na P3. Substituído pelo [limite compartilhado](#2026-12-23--limite-de-envios-compartilhado-spec-004-d-032-p3d) |
 | Eliminação assíncrona com escopo por idioma; `locale`, `trim` e recusa de campo extra no contrato do contato | Arquivamento agendado ou adiar a prova de revogação | Prova revalidação e revogação na execução |
 | Operações de envio apagadas em 24 h e na eliminação | Sem prazo | Menos dados pessoais guardados; replay só dentro da janela |
 | Cinco pacotes por contexto (`@portfolio/*`) | Um pacote central | Regra de imports verificável entre domínio e infraestrutura |

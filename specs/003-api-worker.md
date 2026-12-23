@@ -28,7 +28,7 @@
 
 ### Pendências registradas para a P3
 
-- **`trustProxy` do Fastify e IP real do cliente.** Na P2 fica desligado (sem proxy), e o limitador usa o endereço da conexão. Atrás do Nginx, a P3 define a lista de proxies confiáveis e só aceita `X-Forwarded-For` vindo deles; até lá o limite de envio por cliente ([decisão](#13-decisões-aprovadas)) não é válido em produção. O IP continua sem ser gravado ou registrado.
+- **`trustProxy` do Fastify e IP real do cliente.** Na P2 fica desligado (sem proxy), e o limitador usa o endereço da conexão. Atrás do Nginx, a P3 define a lista de proxies confiáveis e só aceita `X-Forwarded-For` vindo deles; até lá o limite de envio por cliente ([decisão](#13-decisões-aprovadas)) não é válido em produção. O IP continua sem ser gravado ou registrado. **Resolvido na P3a e na P3d (2026-12-23):** só o peer imediato é confiável, e envio sem endereço de cliente válido é recusado ([spec 004](004-infraestrutura.md), 3.2 e 6.2).
 - Domínio da API, `BETTER_AUTH_URL` público, cookies e CORS de produção.
 - **Pasta de migrations na imagem.** A prontidão lê os hashes das migrations empacotadas ao carregar `@portfolio/db`; a imagem de API e worker precisa conter `packages/db/migrations`, ou o processo falha ao iniciar. A P3 decide se mantém a leitura no carregamento ou passa a lê-la sob demanda.
 - **Costuras de teste no código de produção.** `decorateJobs` (unit of work da API) e `afterNotificationRecord` (transação de notificação do worker) só são usadas por testes e não são alimentadas por configuração de ambiente. **Resolvido na P3b (2026-12-23):** as duas saíram do código, e os testes provocam a falha com um gatilho no banco descartável.
@@ -444,7 +444,7 @@ Todas as recomendações foram aprovadas pelo proprietário em 2026-12-20. Regis
 | Organização | Tabela própria `organization`, um registro criado pelo bootstrap, `PORTFOLIO_ORGANIZATION_ID` nas rotas públicas e concessões próprias em `access_grant`. Plugin `organization` do Better Auth não adotado nesta fatia; reavaliar na spec de colaboração. |
 | PostgreSQL | Versão 18, mínimo suportado; imagem fixada por digest em CI e produção. |
 | Notificação | Sem provedor externo: o adapter só registra a notificação, sem PII. |
-| Limite de envio | `@fastify/rate-limit` em memória por processo: **5 envios a cada 10 minutos por cliente** em `POST /v1/contact-messages`. O endereço do cliente só existe na memória do limitador; não é gravado nem registrado. `trustProxy` desligado até a P3. |
+| Limite de envio | `@fastify/rate-limit` em memória por processo: **5 envios a cada 10 minutos por cliente** em `POST /v1/contact-messages`. O endereço do cliente só existe na memória do limitador; não é gravado nem registrado. `trustProxy` desligado até a P3. **Na P3d (2026-12-23):** a contagem passou ao PostgreSQL, compartilhada entre instâncias, sob uma chave derivada do endereço; a memória ficou para `development` e `isolated` sem segredo ([spec 004](004-infraestrutura.md), 6.2). |
 | Ação assíncrona e idioma | Eliminação de mensagem por `owner` e `admin`, com escopo por idioma. Contrato do Contato alterado: `locale` obrigatório, `trim` e recusa de campo desconhecido. |
 | Retenção | Mensagens só com eliminação manual nesta fatia; operações de envio apagadas em 24 h e na eliminação; retenção da auditoria em spec de privacidade. |
 | Pacotes | Cinco pacotes por contexto com escopo `@portfolio/*`: `shared-kernel`, `access`, `contact`, `db`, `telemetry`. |
