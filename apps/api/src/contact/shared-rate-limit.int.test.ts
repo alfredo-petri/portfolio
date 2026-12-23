@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { buildApp } from "../app.ts"
 import { CONTACT_RATE_LIMIT } from "../config.ts"
 import { createApiContext, type ApiContext } from "../context.ts"
+import { waitFor } from "../../test/api-process.ts"
 import { setupTestApp } from "../../test/test-app.ts"
 
 const SECRET = "test-rate-limit-secret-with-32-characters"
@@ -146,8 +147,9 @@ describe("contact rate limit shared by two API instances (D-032, T15, T32)", () 
       )
       return rows.map((row) => row.digit).join("")
     }
+    // vi.waitFor would advance the fake interval on every attempt.
     const waitForRemaining = (digits: string) =>
-      vi.waitFor(async () => expect(await remaining()).toBe(digits), 5_000)
+      waitFor(async () => ((await remaining()) === digits ? true : undefined), 5_000)
 
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] })
     const context = await createApiContext(harness.context.config, {
