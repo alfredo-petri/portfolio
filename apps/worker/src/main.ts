@@ -37,5 +37,6 @@ const shutdown = async () => {
   clearTimeout(force)
   process.exit(0)
 }
-process.once("SIGTERM", () => void shutdown())
-process.once("SIGINT", () => void shutdown())
+// The listeners stay for the whole drain: without one, a repeated signal kills the process.
+process.on("SIGTERM", () => void shutdown())
+process.on("SIGINT", () => void shutdown())

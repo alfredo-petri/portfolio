@@ -32,20 +32,6 @@ const waitFor = async <T>(probe: () => Promise<T | undefined>, timeoutMs = 15_00
   }
 }
 
-const within = async <T>(promise: Promise<T>, timeoutMs: number): Promise<T | "timeout"> => {
-  let timer: NodeJS.Timeout | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), timeoutMs)
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 describe("worker process (CA18)", () => {
   const harness = setupTestWorker()
   let child: ChildProcess
@@ -72,13 +58,13 @@ describe("worker process (CA18)", () => {
   })
 
   afterAll(async () => {
-    if (child.exitCode === null) {
+    if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL")
       await once(child, "exit")
     }
   })
 
-  it("reports health, processes notify jobs and finishes the running job on SIGTERM", async () => {
+  it("reports health, processes notify jobs and finishes the running job when signals repeat", async () => {
     const live = await waitFor(async () => {
       const response = await fetch(`${baseUrl}/health/live`)
       return response.ok ? response : undefined
@@ -113,14 +99,22 @@ describe("worker process (CA18)", () => {
       return job?.state === "active" ? true : undefined
     })
 
-    child.kill("SIGTERM")
-    await new Promise((resolve) => setTimeout(resolve, 500))
-    expect(child.exitCode).toBeNull()
-    await locker.query("rollback")
-    locker.release()
+    const exited = once(child, "exit")
+    try {
+      for (const signal of ["SIGTERM", "SIGTERM", "SIGINT", "SIGINT"] as const) {
+        child.kill(signal)
+        await new Promise((resolve) => setTimeout(resolve, 150))
+      }
+      expect({ code: child.exitCode, signal: child.signalCode }).toEqual({
+        code: null,
+        signal: null,
+      })
+    } finally {
+      await locker.query("rollback")
+      locker.release()
+    }
 
-    const [code] = await once(child, "exit")
-    expect(code).toBe(0)
+    expect(await exited).toEqual([0, null])
     const [job] = await harness.context.boss.findJobs(QUEUES.contactNotify, {
       where: { data: { messageId: pendingMessage } },
     })
@@ -136,35 +130,29 @@ describe("worker process (CA18)", () => {
 
 describe("worker process shutdown with a stuck job", () => {
   const harness = setupTestWorker()
-  let child: ChildProcess
 
-  beforeAll(async () => {
+  const startWorker = async (env: NodeJS.ProcessEnv = {}): Promise<ChildProcess> => {
     const port = await freePort()
-    child = spawn(process.execPath, [MAIN], {
+    const child = spawn(process.execPath, [MAIN], {
       env: {
         PATH: process.env.PATH ?? "",
         NODE_DISABLE_COMPILE_CACHE: "1",
         DATABASE_URL: harness.database.url,
         WORKER_HEALTH_PORT: String(port),
         SERVICE_VERSION: "0.0.0-stuck",
+        ...env,
       },
       stdio: ["ignore", "ignore", "pipe"],
     })
-    const readyUrl = `http://127.0.0.1:${port}/health/ready`
     await waitFor(async () => {
-      const response = await fetch(readyUrl)
+      const response = await fetch(`http://127.0.0.1:${port}/health/ready`)
       return response.status === 200 ? response : undefined
     })
-  })
+    return child
+  }
 
-  afterAll(async () => {
-    if (child.exitCode === null) {
-      child.kill("SIGKILL")
-      await once(child, "exit")
-    }
-  })
-
-  it("exits on SIGTERM within a bounded time when a job holds a checked-out pool client", async () => {
+  // Sends SIGTERM while a job waits for a lock and returns how long the process took to leave.
+  const drainStuckJob = async (child: ChildProcess, alsoLock?: string): Promise<number> => {
     const locker = await harness.database.pool.connect()
     await locker.query("begin")
     try {
@@ -176,15 +164,31 @@ describe("worker process shutdown with a stuck job", () => {
         })
         return job?.state === "active" ? true : undefined
       })
+      if (alsoLock) await locker.query(`lock table ${alsoLock} in access exclusive mode`)
 
       const exited = once(child, "exit")
+      const signaledAt = performance.now()
       child.kill("SIGTERM")
-      const result = await within(exited, 20_000)
-      expect(result).not.toBe("timeout")
-      if (result !== "timeout") expect(result[0]).toBe(0)
+      expect(await exited).toEqual([0, null])
+      return performance.now() - signaledAt
     } finally {
       await locker.query("rollback").catch(() => undefined)
       locker.release()
+      child.kill("SIGKILL")
     }
+  }
+
+  it("leaves without waiting for the timer when a job holds a database client", async () => {
+    expect(await drainStuckJob(await startWorker())).toBeLessThan(12_900)
+  })
+
+  it("leaves at SHUTDOWN_TIMEOUT_MS when the queue cannot be drained either", async () => {
+    // Failing the job after the drain waits for the queue table, so only the timer ends the process.
+    const elapsed = await drainStuckJob(
+      await startWorker({ SHUTDOWN_TIMEOUT_MS: "12500" }),
+      "pgboss.job"
+    )
+    expect(elapsed).toBeGreaterThan(12_400)
+    expect(elapsed).toBeLessThan(13_000)
   })
 })
