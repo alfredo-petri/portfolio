@@ -16,7 +16,7 @@ A API e o worker validam o ambiente antes de escutar, pelas regras de [`@portfol
 | Escuta da API | `HOST`/`PORT` ou `API_SOCKET_PATH`, nunca ambos; o socket exige `PORTFOLIO_RUNTIME_ENV` | Só `/run/portfolio/api/a.sock` ou `b.sock` |
 | Origens | Exatas, sem barra final nem caminho; HTTP só em `development` e em loopback | Somente `https://alfredopetri.dev.br` |
 | Segredos da API | 32 caracteres ou mais | Os três presentes e distintos, mais o par GitHub; recusa `TEST` e `BETTER_AUTH_*` fora do inventário |
-| Banco e telemetria | URL PostgreSQL; OTLP opcional, só HTTP(S), sem credenciais, query ou fragmento | Usuário e senha na URL; OTLP obrigatório |
+| Banco e telemetria | URL PostgreSQL; OTLP opcional, só HTTP(S), sem credenciais, query ou fragmento; barra final é removida | Usuário e senha na URL; OTLP obrigatório |
 | Versão | `SERVICE_VERSION` ou a versão da raiz | SemVer sem sufixo e `SERVICE_COMMIT_SHA` com 40 hexadecimais |
 | Worker | Saúde só em `127.0.0.1` ou `::1`; `WORKER_CONCURRENCY` de 1 a 4 | `WORKER_BACKGROUND=true` |
 | Encerramento | API de 3000 a 4000 ms; worker de 12500 a 13000 ms | Igual |
@@ -25,9 +25,9 @@ Variável `PORTFOLIO_*` desconhecida impede o início. `PORTFOLIO_DOCKER_CONTEXT
 
 ### Ciclo de vida dos processos
 
-- **Socket da API:** o modo é `0660` depois do `bind`. Um socket deixado por queda é removido no início seguinte. Se houver processo vivo no caminho, ou algo que não seja socket, a API sai com código 1 e uma mensagem com `API_SOCKET_PATH`, sem apagar nada: confira se outra instância usa o mesmo slot.
+- **Socket da API:** o modo é `0660` depois do `bind`. Um socket deixado por queda é removido no início seguinte. Se houver processo vivo no caminho, ou algo que não seja socket, a API sai com código 1 e uma mensagem com `API_SOCKET_PATH`, sem apagar nada: confira se outra instância usa o mesmo slot. Rode um processo por slot; inícios simultâneos no mesmo slot não são suportados.
 - **Encerramento:** depois do primeiro `SIGTERM` ou `SIGINT`, API e worker recusam trabalho novo e concluem o que está em andamento. Sinais repetidos são ignorados. `SHUTDOWN_TIMEOUT_MS` é o teto; só `SIGKILL` interrompe antes.
-- **Concorrência do worker:** `WORKER_CONCURRENCY` (padrão 2) limita os jobs simultâneos somando todas as filas. Um job `active` no pg-boss pode estar esperando vaga.
+- **Concorrência do worker:** `WORKER_CONCURRENCY` (padrão 2) limita os jobs simultâneos somando todas as filas. Um job `active` no pg-boss pode estar esperando vaga; a espera conta no prazo do job, e quem expira nela volta à fila sem ter executado.
 
 ## Hospedagem transitória
 
