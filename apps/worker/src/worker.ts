@@ -1,4 +1,6 @@
-import { QUEUES } from "@portfolio/db"
+import type { Job } from "pg-boss"
+
+import { QUEUES, type QueueName } from "@portfolio/db"
 
 import { startQueueMetrics } from "./queue-metrics.ts"
 
@@ -13,19 +15,17 @@ export const startWorkers = async (context: WorkerContext): Promise<void> => {
   // limiter keeps the sum within it; a job claimed without a free slot waits here (Spec 004, 6.1).
   const { concurrency } = context.config
   const limit = createLimiter(concurrency)
-  const options = { batchSize: 1, localConcurrency: concurrency }
+  const consume = <T extends object>(queue: QueueName, handle: (job: Job<T>) => Promise<unknown>) =>
+    context.boss.work<T>(
+      queue,
+      { batchSize: 1, localConcurrency: concurrency },
+      async ([job]: Job<T>[]) => {
+        if (job) await limit(job.signal, () => handle(job))
+      }
+    )
 
-  const notify = createNotifyHandler(context)
-  await context.boss.work<NotifyJobData>(QUEUES.contactNotify, options, async ([job]) => {
-    if (job) await limit(() => notify(job))
-  })
-  const erase = createEraseHandler(context)
-  await context.boss.work<EraseJobData>(QUEUES.contactErase, options, async ([job]) => {
-    if (job) await limit(() => erase(job))
-  })
-  const purge = createPurgeOperationsHandler(context)
-  await context.boss.work(QUEUES.operationsPurge, options, async ([job]) => {
-    await limit(() => purge(job))
-  })
+  await consume<NotifyJobData>(QUEUES.contactNotify, createNotifyHandler(context))
+  await consume<EraseJobData>(QUEUES.contactErase, createEraseHandler(context))
+  await consume(QUEUES.operationsPurge, createPurgeOperationsHandler(context))
   context.stopQueueMetrics = startQueueMetrics(context)
 }
