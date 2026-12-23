@@ -51,7 +51,7 @@ const webEnvSchema = z.strictObject(webShape).superRefine((env, context) => {
 })
 
 const defaults = {
-  readManifestVersion: manifestVersionReader(new URL("../../../package.json", import.meta.url)),
+  readManifestVersion: manifestVersionReader(new URL("../../../../package.json", import.meta.url)),
 }
 
 // Validates the environment before listening; error messages name variables and never echo values.

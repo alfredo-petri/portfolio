@@ -23,6 +23,8 @@ const VERSION = (
   JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }
 ).version
 const ORIGIN = "https://alfredopetri.dev.br"
+// Served by the Node wrapper at runtime from the same computed origin; static builds emit them.
+const RUNTIME_GENERATED_FILES = ["robots.txt", "sitemap-0.xml", "sitemap-index.xml"] as const
 const BUILD_KEYS = [
   "WEB_ADAPTER",
   "VERCEL_ENV",
@@ -33,17 +35,36 @@ const BUILD_KEYS = [
   "PUBLIC_ORIGIN",
 ]
 
-const build = (name: string, extraEnv: Record<string, string>): string => {
-  const outDir = join(OUT, name)
+const buildEnv = (extraEnv: Record<string, string>): NodeJS.ProcessEnv => {
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
   )
+  return { ...base, ASTRO_TELEMETRY_DISABLED: "1", ...extraEnv }
+}
+
+const build = (name: string, extraEnv: Record<string, string>): string => {
+  const outDir = join(OUT, name)
   execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
     cwd: APP,
-    env: { ...base, ASTRO_TELEMETRY_DISABLED: "1", ...extraEnv },
+    env: buildEnv(extraEnv),
     stdio: "pipe",
   })
   return outDir
+}
+
+const buildFailure = (name: string, extraEnv: Record<string, string>): string => {
+  try {
+    execFileSync("pnpm", ["exec", "astro", "build", "--outDir", join(OUT, name)], {
+      cwd: APP,
+      env: buildEnv(extraEnv),
+      stdio: "pipe",
+    })
+  } catch (error) {
+    const failure = error as { status?: number; stderr?: Buffer | string }
+    expect(failure.status).not.toBe(0)
+    return String(failure.stderr ?? "")
+  }
+  throw new Error("Expected the build to fail")
 }
 
 const walk = (root: string): string[] => {
@@ -90,15 +111,72 @@ describe("web build with WEB_ADAPTER=node", () => {
     expect(existsSync(join(staticOut, "server"))).toBe(false)
   })
 
-  it("renders equivalent HTML and hashed assets to the static production build", () => {
+  it("matches the complete file list and bytes of the static production build", () => {
     const client = join(nodeOut, "client")
-    const staticFiles = walk(staticOut).filter(
-      (file) => file.endsWith(".html") || file.startsWith("_astro/") || file === "favicon.ico"
-    )
-
+    const staticFiles = walk(staticOut)
+    expect(walk(client)).toEqual(staticFiles)
+    expect(staticFiles).toEqual(expect.arrayContaining([...RUNTIME_GENERATED_FILES]))
     for (const file of staticFiles) {
-      expect(readFileSync(join(client, file))).toEqual(readFileSync(join(staticOut, file)))
+      expect(readFileSync(join(client, file)), file).toEqual(readFileSync(join(staticOut, file)))
     }
+  })
+
+  it.each([
+    [
+      "a WEB_ADAPTER other than node",
+      {
+        WEB_ADAPTER: "standalone",
+        PUBLIC_ORIGIN: ORIGIN,
+        SERVICE_VERSION: VERSION,
+        SERVICE_COMMIT_SHA: COMMIT,
+      },
+      /Invalid WEB_ADAPTER/,
+    ],
+    [
+      "a missing PUBLIC_ORIGIN in node mode",
+      {
+        WEB_ADAPTER: "node",
+        SERVICE_VERSION: VERSION,
+        SERVICE_COMMIT_SHA: COMMIT,
+      },
+      /Invalid PUBLIC_ORIGIN/,
+    ],
+    [
+      "an invalid PUBLIC_ORIGIN in node mode",
+      {
+        WEB_ADAPTER: "node",
+        PUBLIC_ORIGIN: "not-an-origin",
+        SERVICE_VERSION: VERSION,
+        SERVICE_COMMIT_SHA: COMMIT,
+      },
+      /Invalid PUBLIC_ORIGIN/,
+    ],
+    [
+      "a non-canonical PUBLIC_ORIGIN in node mode",
+      {
+        WEB_ADAPTER: "node",
+        PUBLIC_ORIGIN: "https://example.com",
+        SERVICE_VERSION: VERSION,
+        SERVICE_COMMIT_SHA: COMMIT,
+      },
+      /Invalid PUBLIC_ORIGIN/,
+    ],
+  ])("refuses %s", (name, env, expected) => {
+    expect(buildFailure(name.replaceAll(" ", "-"), env)).toMatch(expected)
+  })
+
+  it("leaves the static mode unchanged even with an invalid PUBLIC_ORIGIN", () => {
+    const other = build("static-invalid-origin", {
+      VERCEL_ENV: "production",
+      VERCEL_GIT_COMMIT_SHA: COMMIT,
+      PUBLIC_ORIGIN: "not-an-origin",
+    })
+    expect(walk(other)).toEqual(walk(staticOut))
+    for (const file of walk(staticOut)) {
+      expect(readFileSync(join(other, file)), file).toEqual(readFileSync(join(staticOut, file)))
+    }
+    expect(existsSync(join(other, "client"))).toBe(false)
+    expect(existsSync(join(other, "server"))).toBe(false)
   })
 
   it("uses only the explicit version and commit metadata in Docker builds", () => {

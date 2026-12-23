@@ -17,7 +17,7 @@ import { pathToFileURL } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
-import type { MiddlewareHandler } from "./app.ts"
+import { createWebHandler, type MiddlewareHandler } from "./app.ts"
 import { loadWebConfig, type WebConfig } from "./config.ts"
 import { serveWeb } from "./process.ts"
 
@@ -281,6 +281,39 @@ describe("web server on a Unix socket", () => {
     })
   })
 
+  it("keeps live 200 and reports ready 503 while draining", async () => {
+    const socket = join(TMP, "drain-health.sock")
+    const config = configFor("production", socket)
+    const server = http.createServer(
+      createWebHandler({
+        config,
+        clientDir,
+        middlewareHandler: entry.handler,
+        isReady: () => false,
+      })
+    )
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen)
+      server.listen(socket, () => resolveListen())
+    })
+    try {
+      const live = await request(socket, "/health/live")
+      expect(live.status).toBe(200)
+      expect(JSON.parse(live.text)).toEqual({ status: "ok", version: VERSION })
+      const ready = await request(socket, "/health/ready")
+      expect(ready.status).toBe(503)
+      expect(ready.headers["content-type"]).toBe("application/json")
+      expect(JSON.parse(ready.text)).toEqual({ status: "unavailable", version: VERSION })
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+      try {
+        unlinkSync(socket)
+      } catch {
+        // Node removes the Unix socket when the server closes.
+      }
+    }
+  })
+
   it("binds the configured Unix socket with 0660 permissions and cleans stale sockets", async () => {
     const socket = join(TMP, "perm.sock")
     const config = configFor("production", socket)
@@ -448,9 +481,9 @@ describe("web process shutdown", () => {
     return { child, stderr: () => stderr }
   }
 
-  it("finishes an in-flight request and exits cleanly on repeated SIGTERM", async () => {
+  it("finishes an in-flight request and exits cleanly on repeated SIGTERM before the timer", async () => {
     const socket = join(TMP, "stop.sock")
-    const { child, stderr } = spawnProcess(socket, "slow")
+    const { child, stderr } = spawnProcess(socket, "slow", 4_000)
     const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit))
     try {
       await waitForHealth(socket, child, stderr)
@@ -459,12 +492,20 @@ describe("web process shutdown", () => {
       const started = Date.now()
       child.kill("SIGTERM")
       child.kill("SIGINT")
+      await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+      const refused = await request(socket, "/health/live").catch(
+        (error: NodeJS.ErrnoException) => error
+      )
+      expect(refused).toBeInstanceOf(Error)
+      expect(["ECONNREFUSED", "ENOENT"]).toContain((refused as NodeJS.ErrnoException).code)
       const response = await pending
       expect(response.status, stderr()).toBe(200)
       expect(response.text).toBe("done")
       const exitCode = await exited
+      const elapsed = Date.now() - started
       expect(exitCode, stderr()).toBe(0)
-      expect(Date.now() - started).toBeLessThan(3_500)
+      expect(elapsed).toBeGreaterThanOrEqual(200)
+      expect(elapsed).toBeLessThan(2_000)
     } finally {
       if (child.exitCode === null) child.kill("SIGKILL")
       try {
@@ -474,6 +515,45 @@ describe("web process shutdown", () => {
       }
     }
   }, 20_000)
+
+  it("writes a constant message and exits with code 1 when closing fails", async () => {
+    const socket = join(TMP, "fail.sock")
+    const config = configFor("production", socket)
+    let exitCode: number | undefined
+    let stderr = ""
+    const processRef = {
+      on: () => {},
+      exit: (code: number) => {
+        exitCode = code
+      },
+      stderr: {
+        write: (chunk: string) => {
+          stderr += chunk
+        },
+      },
+    }
+    const started = await serveWeb({
+      config,
+      clientDir,
+      middlewareHandler: entry.handler,
+      installSignals: false,
+      processRef,
+    })
+    const originalClose = started.server.close.bind(started.server)
+    try {
+      started.server.close = ((callback?: (error?: Error) => void) => {
+        callback?.(new Error("close failed"))
+        return started.server
+      }) as typeof started.server.close
+      await started.shutdown()
+      expect(exitCode).toBe(1)
+      expect(stderr).toBe("Web shutdown failed.\n")
+    } finally {
+      started.server.close = originalClose
+      await new Promise<void>((resolveClose) => originalClose(() => resolveClose()))
+      rmSync(socket, { force: true })
+    }
+  })
 
   it("enforces the configured shutdown timeout for a request that never finishes", async () => {
     const socket = join(TMP, "hang.sock")

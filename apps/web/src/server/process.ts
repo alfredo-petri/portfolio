@@ -46,19 +46,21 @@ export const serveWeb = async ({
   installSignals = true,
   processRef = process,
 }: ServeWebOptions): Promise<RunningWeb> => {
-  let ready = true
+  let ready = false
   const server = createHttpServer(
     createWebHandler({ config, clientDir, middlewareHandler, isReady: () => ready })
   )
-  await listenUnixSocket({
-    path: config.listen.path,
-    variableName: "WEB_SOCKET_PATH",
-    listen: (path) => listen(server, path),
+  let draining = false
+  server.on("request", (_request, response) => {
+    response.on("finish", () => {
+      if (draining) setImmediate(() => server.closeIdleConnections())
+    })
   })
 
   let closing: Promise<void> | undefined
   const shutdown = (): Promise<void> => {
     if (closing) return closing
+    draining = true
     ready = false
     closing = new Promise<void>((resolve) => {
       let settled = false
@@ -71,6 +73,11 @@ export const serveWeb = async ({
         resolve()
       }
       const force = setTimeout(() => finish(0), config.shutdownTimeoutMs)
+      if (!server.listening) {
+        // A signal arrived before the socket was bound: there is nothing to drain.
+        finish(0)
+        return
+      }
       try {
         server.close((error) => finish(error ? 1 : 0))
         server.closeIdleConnections()
@@ -81,10 +88,24 @@ export const serveWeb = async ({
     return closing
   }
 
+  // The listeners stay for the whole drain, and exist before binding so a startup signal still
+  // exits cleanly (Spec 004, 6.2).
   if (installSignals) {
     processRef.on("SIGTERM", () => void shutdown())
     processRef.on("SIGINT", () => void shutdown())
   }
 
+  try {
+    await listenUnixSocket({
+      path: config.listen.path,
+      variableName: "WEB_SOCKET_PATH",
+      listen: (path) => listen(server, path),
+    })
+  } catch (error) {
+    if (!closing) throw error
+    await closing
+    return { server, shutdown }
+  }
+  if (!closing) ready = true
   return { server, shutdown }
 }

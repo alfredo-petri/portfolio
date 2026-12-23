@@ -1,0 +1,207 @@
+import { execFileSync, spawn, type ChildProcess } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import http from "node:http"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
+
+const APP = resolve(import.meta.dirname, "../..")
+const ROOT = resolve(APP, "../..")
+const CACHE = join(APP, "node_modules/.cache")
+const DIST = join(APP, "dist")
+mkdirSync(CACHE, { recursive: true })
+const TMP = mkdtempSync(join(CACHE, "web-main-"))
+const SOCKETS = join(TMP, "sockets")
+mkdirSync(SOCKETS, { recursive: true })
+const MAIN = resolve(import.meta.dirname, "main.ts")
+const REDIRECT_SOCKET = pathToFileURL(resolve(APP, "test/fixtures/redirect-socket.ts")).href
+const COMMIT = "a".repeat(40)
+const VERSION = (
+  JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }
+).version
+const ORIGIN = "https://alfredopetri.dev.br"
+const BUILD_KEYS = [
+  "WEB_ADAPTER",
+  "VERCEL_ENV",
+  "VERCEL_GIT_COMMIT_SHA",
+  "GITHUB_SHA",
+  "SERVICE_VERSION",
+  "SERVICE_COMMIT_SHA",
+  "PUBLIC_ORIGIN",
+]
+
+type Response = {
+  status: number
+  headers: http.IncomingHttpHeaders
+  body: Buffer
+  text: string
+}
+
+const request = (socket: string, path: string): Promise<Response> =>
+  new Promise((resolveRequest, reject) => {
+    const req = http.request({ socketPath: socket, path }, (res) => {
+      const chunks: Buffer[] = []
+      res.on("data", (chunk: Buffer) => chunks.push(chunk))
+      res.on("end", () => {
+        const body = Buffer.concat(chunks)
+        resolveRequest({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body,
+          text: body.toString("utf8"),
+        })
+      })
+    })
+    req.on("error", reject)
+    req.end()
+  })
+
+let child: ChildProcess | undefined
+
+beforeAll(() => {
+  rmSync(DIST, { recursive: true, force: true })
+  const base = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
+  )
+  execFileSync("pnpm", ["exec", "astro", "build"], {
+    cwd: APP,
+    env: {
+      ...base,
+      ASTRO_TELEMETRY_DISABLED: "1",
+      WEB_ADAPTER: "node",
+      PUBLIC_ORIGIN: ORIGIN,
+      SERVICE_VERSION: VERSION,
+      SERVICE_COMMIT_SHA: COMMIT,
+    },
+    stdio: "pipe",
+  })
+}, 180_000)
+
+afterAll(() => {
+  if (child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+  rmSync(TMP, { recursive: true, force: true })
+  rmSync(DIST, { recursive: true, force: true })
+})
+
+const launchMain = (socket: string, extraEnv: Record<string, string> = {}) => {
+  let stderr = ""
+  const main = spawn(process.execPath, ["--import", REDIRECT_SOCKET, MAIN], {
+    cwd: APP,
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: process.env.HOME ?? "",
+      TMPDIR: process.env.TMPDIR ?? "",
+      NODE_DISABLE_COMPILE_CACHE: "1",
+      PORTFOLIO_RUNTIME_ENV: "development",
+      DEPLOYMENT_ENVIRONMENT: "development",
+      PUBLIC_ORIGIN: ORIGIN,
+      WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
+      TEST_WEB_SOCKET: socket,
+      ...extraEnv,
+    },
+    stdio: ["ignore", "ignore", "pipe"],
+  })
+  main.stderr?.setEncoding("utf8")
+  main.stderr?.on("data", (chunk: string) => (stderr += chunk))
+  child = main
+  return { child: main, stderr: () => stderr }
+}
+
+const waitForHealth = async (
+  socket: string,
+  main: ChildProcess,
+  stderr: () => string,
+  timeoutMs = 10_000
+): Promise<Response> => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    if (main.exitCode !== null || main.signalCode !== null) {
+      throw new Error(
+        `child exited early code=${main.exitCode} signal=${main.signalCode}: ${stderr()}`
+      )
+    }
+    try {
+      const response = await request(socket, "/health/ready")
+      if (response.status === 200) return response
+    } catch {
+      // The socket may not be ready yet.
+    }
+    if (Date.now() > deadline) throw new Error(`web child did not become ready: ${stderr()}`)
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+  }
+}
+
+const waitForFile = async (
+  path: string,
+  main: ChildProcess,
+  stderr: () => string,
+  timeoutMs = 10_000
+): Promise<void> => {
+  const deadline = Date.now() + timeoutMs
+  while (!existsSync(path)) {
+    if (main.exitCode !== null || main.signalCode !== null) {
+      throw new Error(
+        `child exited early code=${main.exitCode} signal=${main.signalCode}: ${stderr()}`
+      )
+    }
+    if (Date.now() > deadline) throw new Error(`file never appeared: ${stderr()}`)
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+  }
+}
+
+describe("web process entrypoint src/server/main.ts", () => {
+  it("serves the default Node build without SERVICE_VERSION and exits cleanly on SIGTERM", async () => {
+    const socket = join(SOCKETS, "main.sock")
+    const { child: main, stderr } = launchMain(socket)
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) =>
+        main.once("exit", (code, signal) => resolveExit({ code, signal: signal ?? null }))
+    )
+    try {
+      const health = await waitForHealth(socket, main, stderr)
+      expect(JSON.parse(health.text)).toEqual({ status: "ok", version: VERSION })
+
+      const home = await request(socket, "/")
+      expect(home.status).toBe(200)
+      expect(home.body.equals(readFileSync(join(DIST, "client", "index.html")))).toBe(true)
+
+      const ptBr = await request(socket, "/pt-br")
+      expect(ptBr.status).toBe(200)
+      expect(ptBr.body.equals(readFileSync(join(DIST, "client", "pt-br", "index.html")))).toBe(true)
+
+      main.kill("SIGTERM")
+      expect(await exited).toEqual({ code: 0, signal: null })
+      expect(stderr()).toBe("")
+      expect(existsSync(socket)).toBe(false)
+    } finally {
+      if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+      rmSync(socket, { force: true })
+    }
+  }, 20_000)
+
+  it("exits 0 when SIGTERM arrives while the socket bind is still starting", async () => {
+    const socket = join(SOCKETS, "starting.sock")
+    const marker = join(SOCKETS, "starting.marker")
+    const { child: main, stderr } = launchMain(socket, {
+      TEST_WEB_LISTEN_MARKER: marker,
+      TEST_WEB_LISTEN_DELAY_MS: "10000",
+    })
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) =>
+        main.once("exit", (code, signal) => resolveExit({ code, signal: signal ?? null }))
+    )
+    try {
+      await waitForFile(marker, main, stderr)
+      const started = Date.now()
+      main.kill("SIGTERM")
+      expect(await exited).toEqual({ code: 0, signal: null })
+      expect(Date.now() - started).toBeLessThan(2_000)
+      expect(stderr()).toBe("")
+      expect(existsSync(socket)).toBe(false)
+    } finally {
+      if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+      rmSync(socket, { force: true })
+    }
+  }, 20_000)
+})

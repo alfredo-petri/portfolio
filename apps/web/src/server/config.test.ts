@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs"
+
 import { describe, expect, it, vi } from "vitest"
 
 import { loadWebConfig } from "./config.ts"
@@ -6,6 +8,11 @@ const VERSION = "1.2.3"
 const COMMIT = "a".repeat(40)
 const SOCKET = "/run/portfolio/web/a.sock"
 const ORIGIN = "https://alfredopetri.dev.br"
+const PRODUCT_VERSION = (
+  JSON.parse(readFileSync(new URL("../../../../package.json", import.meta.url), "utf8")) as {
+    version: string
+  }
+).version
 
 const production = (extra: Record<string, string | undefined> = {}) => ({
   PORTFOLIO_RUNTIME_ENV: "production",
@@ -119,6 +126,17 @@ describe("loadWebConfig", () => {
     )
   })
 
+  it("requires PORTFOLIO_RUNTIME_ENV when only NODE_ENV is production", () => {
+    expectConfigError(
+      production({
+        PORTFOLIO_RUNTIME_ENV: undefined,
+        DEPLOYMENT_ENVIRONMENT: "development",
+        NODE_ENV: "production",
+      }),
+      /PORTFOLIO_RUNTIME_ENV: is required when NODE_ENV or DEPLOYMENT_ENVIRONMENT is production/
+    )
+  })
+
   it("validates the shutdown ceiling", () => {
     expect(load(production({ SHUTDOWN_TIMEOUT_MS: "3000" })).shutdownTimeoutMs).toBe(3_000)
     expect(load(production({ SHUTDOWN_TIMEOUT_MS: "3500" })).shutdownTimeoutMs).toBe(3_500)
@@ -172,5 +190,20 @@ describe("loadWebConfig", () => {
     readManifestVersion.mockClear()
     load(production(), readManifestVersion)
     expect(readManifestVersion).not.toHaveBeenCalled()
+  })
+
+  it("falls back to the real product manifest without SERVICE_VERSION outside production", () => {
+    for (const mode of ["development", "preview", "isolated"] as const) {
+      const env: NodeJS.ProcessEnv = {
+        PORTFOLIO_RUNTIME_ENV: mode,
+        DEPLOYMENT_ENVIRONMENT: mode === "development" ? "development" : "production",
+        PUBLIC_ORIGIN: mode === "development" ? "http://127.0.0.1:4321" : ORIGIN,
+        WEB_SOCKET_PATH: SOCKET,
+      }
+      expect(loadWebConfig(env).serviceVersion, mode).toBe(PRODUCT_VERSION)
+    }
+    const missingInProduction: NodeJS.ProcessEnv = { ...production() }
+    delete missingInProduction.SERVICE_VERSION
+    expect(() => loadWebConfig(missingInProduction)).toThrow("SERVICE_VERSION")
   })
 })

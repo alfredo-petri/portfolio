@@ -203,27 +203,30 @@ describe("listenUnixSocket", () => {
     }
   })
 
-  it("reports a path taken while a live socket was aside and leaves no extra file", async () => {
-    await leaveOrphan()
-    const [other, third] = [createServer(() => {}), createServer(() => {})]
-    rename.before = () => {
-      rmSync(path)
-      other.listen(path)
+  it.each(["API_SOCKET_PATH", "WEB_SOCKET_PATH"])(
+    "reports a path taken while a live socket was aside and leaves no extra file (%s)",
+    async (variableName) => {
+      await leaveOrphan()
+      const [other, third] = [createServer(() => {}), createServer(() => {})]
+      rename.before = () => {
+        rmSync(path)
+        other.listen(path)
+      }
+      rename.after = () => void third.listen(path)
+      try {
+        await expect(start(variableName)).rejects.toThrow(
+          `${variableName} was taken by another process during startup; run one process per slot`
+        )
+        expect(await reach()).toBe("connected")
+        expect(readdirSync(directory)).toEqual(["a.sock"])
+      } finally {
+        rename.before = () => {}
+        rename.after = () => {}
+        other.close()
+        third.close()
+      }
     }
-    rename.after = () => void third.listen(path)
-    try {
-      await expect(start()).rejects.toThrow(
-        "API_SOCKET_PATH was taken by another process during startup; run one process per slot"
-      )
-      expect(await reach()).toBe("connected")
-      expect(readdirSync(directory)).toEqual(["a.sock"])
-    } finally {
-      rename.before = () => {}
-      rename.after = () => {}
-      other.close()
-      third.close()
-    }
-  })
+  )
 
   it("removes the socket on close", async () => {
     const server = await start()
