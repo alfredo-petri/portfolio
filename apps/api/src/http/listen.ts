@@ -31,9 +31,10 @@ const isAbandoned = (path: string): Promise<boolean> =>
     probe.once("error", (error: NodeJS.ErrnoException) => resolve(error.code === "ECONNREFUSED"))
   })
 
-// A killed process leaves its socket file behind, and binding to it fails. Another instance may
-// replace that file at any moment, so the file is first moved aside and probed again: what gets
-// deleted is exactly what was proven abandoned, never a live socket.
+// A killed process leaves its socket file behind, and binding to it fails. The file is moved aside
+// and probed again before it is deleted, so that a socket which replaced it meanwhile is given back.
+// This relies on one process per slot: if two start at once in the same slot, one of them may still
+// lose its path while its socket is aside.
 const removeAbandonedSocket = async (path: string): Promise<void> => {
   const found = identifySocket(path)
   if (found === null) return
@@ -42,8 +43,15 @@ const removeAbandonedSocket = async (path: string): Promise<void> => {
   const aside = `${path}.${randomBytes(4).toString("hex")}`
   renameSync(path, aside)
   if (!(await isAbandoned(aside))) {
-    linkSync(aside, path)
-    unlinkSync(aside)
+    try {
+      linkSync(aside, path)
+    } catch {
+      throw new Error(
+        "API_SOCKET_PATH was taken by another process during startup; run one process per slot"
+      )
+    } finally {
+      unlinkSync(aside)
+    }
     throw inUse()
   }
   unlinkSync(aside)

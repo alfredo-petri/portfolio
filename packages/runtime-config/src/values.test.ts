@@ -88,6 +88,13 @@ describe("optionalOtlpEndpoint", () => {
     }
   )
 
+  it.each([
+    ["http://otel-collector:4318/", "http://otel-collector:4318"],
+    ["https://otel.example.com/base//", "https://otel.example.com/base"],
+  ])("removes the trailing slash of %s", (value, expected) => {
+    expect(optionalOtlpEndpoint.parse(value)).toBe(expected)
+  })
+
   it("treats an empty value as missing", () => {
     expect(optionalOtlpEndpoint.parse("")).toBeUndefined()
   })

@@ -19,15 +19,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { listenOn } from "./listen.ts"
 
-const beforeRename = vi.hoisted(() => ({ run: () => {} }))
+const rename = vi.hoisted(() => ({ before: () => {}, after: () => {} }))
 
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>()
   return {
     ...fs,
     renameSync: (...args: Parameters<typeof fs.renameSync>) => {
-      beforeRename.run()
+      rename.before()
       fs.renameSync(...args)
+      rename.after()
     },
   }
 })
@@ -151,7 +152,7 @@ describe("listenOn a Unix socket", () => {
   it("restores a live socket that replaced the orphan just before it was moved aside", async () => {
     await leaveOrphan()
     const other = createServer(() => {})
-    beforeRename.run = () => {
+    rename.before = () => {
       rmSync(path)
       other.listen(path)
     }
@@ -160,8 +161,30 @@ describe("listenOn a Unix socket", () => {
       expect(await reach()).toBe("connected")
       expect(readdirSync(directory)).toEqual(["a.sock"])
     } finally {
-      beforeRename.run = () => {}
+      rename.before = () => {}
       other.close()
+    }
+  })
+
+  it("reports a path taken while a live socket was aside and leaves no extra file", async () => {
+    await leaveOrphan()
+    const [other, third] = [createServer(() => {}), createServer(() => {})]
+    rename.before = () => {
+      rmSync(path)
+      other.listen(path)
+    }
+    rename.after = () => void third.listen(path)
+    try {
+      await expect(start()).rejects.toThrow(
+        "API_SOCKET_PATH was taken by another process during startup; run one process per slot"
+      )
+      expect(await reach()).toBe("connected")
+      expect(readdirSync(directory)).toEqual(["a.sock"])
+    } finally {
+      rename.before = () => {}
+      rename.after = () => {}
+      other.close()
+      third.close()
     }
   })
 

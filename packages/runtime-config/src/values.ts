@@ -59,12 +59,14 @@ const hasOnlyAddressAndPath = (value: string): boolean => {
   return username === "" && password === "" && !/[?#]/.test(value)
 }
 
-// Any host is accepted: the network decides which collector is reachable (Spec 004, 6.1).
+// Any host is accepted: the network decides which collector is reachable (Spec 004, 6.1). The
+// signal path, such as /v1/traces, is appended to the result, so it never ends with a slash.
 export const optionalOtlpEndpoint = z.preprocess(
   (value) => (value === "" ? undefined : value),
   z
     .url({ protocol: /^https?$/, error: "must be an HTTP URL", abort: true })
     .refine(hasOnlyAddressAndPath, "must not have credentials, a query or a fragment")
+    .transform((value) => value.replace(/\/+$/, ""))
     .optional()
 )
 
