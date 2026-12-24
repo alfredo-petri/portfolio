@@ -22,10 +22,34 @@ import {
 } from "./release-descriptor.mts"
 
 const COMMIT = "a".repeat(40)
+const PRODUCT_VERSION = (
+  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+    version: string
+  }
+).version
+
+const versionParts = (version: string): [number, number, number] => {
+  const match = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(version)
+  if (!match) throw new Error(`invalid product version ${version}`)
+  return [Number(match[1]), Number(match[2]), Number(match[3])]
+}
+
+const nextPatchVersion = (version: string): string => {
+  const [major, minor, patch] = versionParts(version)
+  return `${major}.${minor}.${patch + 1}`
+}
+
+const nextMinorVersion = (version: string): string => {
+  const [major, minor] = versionParts(version)
+  return `${major}.${minor + 1}.0`
+}
+
+const DIVERGENT_VERSION = nextPatchVersion(PRODUCT_VERSION)
+const ELEVATED_VERSION = nextMinorVersion(PRODUCT_VERSION)
 
 const descriptor = () =>
   createReleaseDescriptor({
-    version: "0.4.2",
+    version: PRODUCT_VERSION,
     commit: COMMIT,
     publicOrigin: "https://alfredopetri.dev.br",
     deploymentEnvironment: "production",
@@ -37,8 +61,8 @@ const descriptor = () =>
 describe("immutable release descriptor (T01/T33)", () => {
   it("accepts only release metadata without suffixes, short SHAs, secrets or extra fields", () => {
     for (const override of [
-      { version: "0.4.2+local" },
-      { version: "0.4.2-dirty" },
+      { version: `${PRODUCT_VERSION}+local` },
+      { version: `${PRODUCT_VERSION}-dirty` },
       { version: "local" },
       { commit: "abc123" },
       { commit: COMMIT.toUpperCase() },
@@ -71,7 +95,7 @@ describe("immutable release descriptor (T01/T33)", () => {
       assert.equal(readReleaseDescriptor(path).digest, written.digest)
 
       const mutated = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>
-      mutated.version = "0.4.3"
+      mutated.version = DIVERGENT_VERSION
       writeFileSync(path, `${JSON.stringify(mutated, null, 2)}\n`)
       assert.notEqual(readReleaseDescriptor(path).digest, written.digest)
     } finally {
@@ -82,7 +106,7 @@ describe("immutable release descriptor (T01/T33)", () => {
   it("derives the build arguments from the descriptor and refuses a divergent product version", () => {
     const args = buildArgsFromDescriptor(descriptor())
     assert.deepEqual(args, {
-      version: "0.4.2",
+      version: PRODUCT_VERSION,
       commit: COMMIT,
       publicOrigin: "https://alfredopetri.dev.br",
       deploymentEnvironment: "production",
@@ -111,17 +135,25 @@ describe("immutable release descriptor (T01/T33)", () => {
         descriptorSha256: written.digest,
       }
       const options = { descriptorPath, migrationsFolder }
-      assert.doesNotThrow(() => validateBuildMetadata(metadata, "0.4.2", options))
+      assert.doesNotThrow(() => validateBuildMetadata(metadata, PRODUCT_VERSION, options))
       assert.throws(
-        () => validateBuildMetadata({ ...metadata, version: "0.4.2+local" }, "0.4.2", options),
+        () =>
+          validateBuildMetadata(
+            { ...metadata, version: `${PRODUCT_VERSION}+local` },
+            PRODUCT_VERSION,
+            options
+          ),
         /release version/
       )
-      assert.throws(() => validateBuildMetadata(metadata, "0.4.3", options), /product version/)
+      assert.throws(
+        () => validateBuildMetadata(metadata, DIVERGENT_VERSION, options),
+        /product version/
+      )
       assert.throws(
         () =>
           validateBuildMetadata(
             { ...metadata, publicOrigin: "https://example.com" },
-            "0.4.2",
+            PRODUCT_VERSION,
             options
           ),
         /canonical origin/
@@ -130,21 +162,25 @@ describe("immutable release descriptor (T01/T33)", () => {
         () =>
           validateBuildMetadata(
             { ...metadata, descriptorSha256: `sha256:${"d".repeat(64)}` },
-            "0.4.2",
+            PRODUCT_VERSION,
             options
           ),
         /descriptor digest/
       )
       assert.throws(
         () =>
-          validateBuildMetadata({ ...metadata, migrationsHash: "c".repeat(32) }, "0.4.2", options),
+          validateBuildMetadata(
+            { ...metadata, migrationsHash: "c".repeat(32) },
+            PRODUCT_VERSION,
+            options
+          ),
         /migrationsHash/
       )
       assert.throws(
         () =>
           validateBuildMetadata(
             { ...metadata, ciRunRef: "github-actions:other:1:attempt-1" },
-            "0.4.2",
+            PRODUCT_VERSION,
             options
           ),
         /ciRunRef/
@@ -155,7 +191,7 @@ describe("immutable release descriptor (T01/T33)", () => {
       mutated.ciRunRef = "github-actions:other:1:attempt-1"
       writeFileSync(descriptorPath, `${JSON.stringify(mutated, null, 2)}\n`)
       assert.throws(
-        () => validateBuildMetadata(metadata, "0.4.2", options),
+        () => validateBuildMetadata(metadata, PRODUCT_VERSION, options),
         /descriptor digest|ciRunRef/
       )
 
@@ -181,7 +217,7 @@ describe("immutable release descriptor (T01/T33)", () => {
               ciRunRef: divergentArgs.ciRunRef,
               descriptorSha256: divergentWritten.digest,
             },
-            "0.4.2",
+            PRODUCT_VERSION,
             { descriptorPath: divergentPath, migrationsFolder }
           ),
         /migrationsHash/
@@ -263,13 +299,13 @@ describe("immutable release descriptor (T01/T33)", () => {
   })
 
   it("derives the web meta version from the descriptor and supports an elevated version", () => {
-    const elevated = createReleaseDescriptor({ ...descriptor(), version: "0.5.0" })
-    assert.equal(webMetaVersion(elevated), `0.5.0+${COMMIT}`)
+    const elevated = createReleaseDescriptor({ ...descriptor(), version: ELEVATED_VERSION })
+    assert.equal(webMetaVersion(elevated), `${ELEVATED_VERSION}+${COMMIT}`)
     const pattern = new RegExp(
       `<meta name="version" content="${escapeRegExp(webMetaVersion(elevated))}"`
     )
-    assert.match(`<meta name="version" content="0.5.0+${COMMIT}">`, pattern)
-    assert.doesNotMatch(`<meta name="version" content="0.4.2+${COMMIT}">`, pattern)
+    assert.match(`<meta name="version" content="${ELEVATED_VERSION}+${COMMIT}">`, pattern)
+    assert.doesNotMatch(`<meta name="version" content="${PRODUCT_VERSION}+${COMMIT}">`, pattern)
   })
 
   it("computes the migration hash from the journal files (matches Drizzle hashes)", () => {

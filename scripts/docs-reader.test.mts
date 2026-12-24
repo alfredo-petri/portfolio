@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, it } from "node:test"
@@ -34,14 +34,14 @@ const historicalReleaseNotes = (text: string) =>
     .filter((block) => !/^## 0\.[23]\.0\b/.test(block))
     .join("\n")
 
-const currentFiles = () =>
+const currentFiles = (directory = root) =>
   execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-    cwd: root,
+    cwd: directory,
     encoding: "utf8",
     env: gitEnv,
   })
     .split("\0")
-    .filter((path) => path !== "")
+    .filter((path) => path !== "" && existsSync(join(directory, path)))
 
 describe("pinned documentation reader (CA-19)", () => {
   it("pins Morpheus v0.6.0 by commit SHA in the manifest", () => {
@@ -77,6 +77,23 @@ describe("pinned documentation reader (CA-19)", () => {
       if (HISTORICAL_FILES.has(path)) continue
       const text = path === "docs/releases.md" ? historicalReleaseNotes(read(path)) : read(path)
       assert.doesNotMatch(text, legacyName, `historical name in current file: ${path}`)
+    }
+  })
+
+  it("ignores tracked files removed from the working tree by release:version", () => {
+    const dir = mkdtempSync(join(tmpdir(), "docs-reader-files-"))
+    try {
+      const git = (...args: string[]) =>
+        execFileSync("git", ["-C", dir, ...args], { stdio: "pipe", env: gitEnv })
+      git("init", "--quiet")
+      writeFileSync(join(dir, "kept.md"), "current\n")
+      writeFileSync(join(dir, "consumed.md"), "changeset\n")
+      git("add", ".")
+      git("-c", "user.email=ci@example.com", "-c", "user.name=CI", "commit", "--quiet", "-m", "x")
+      rmSync(join(dir, "consumed.md"))
+      assert.deepEqual(currentFiles(dir), ["kept.md"])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 
