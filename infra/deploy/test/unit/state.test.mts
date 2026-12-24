@@ -8,6 +8,8 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { hostname, tmpdir } from "node:os"
@@ -18,6 +20,7 @@ import { afterEach, describe, it } from "node:test"
 import {
   activeSlotOf,
   assertPromotionAllowed,
+  DEPLOYMENT_LOCK_UNAVAILABLE,
   DEPLOYMENT_LOCKED,
   OrchestratorError,
   PROMOTION_BLOCKED_BY_DRAINING,
@@ -28,6 +31,7 @@ import {
   StateStore,
   type ServiceState,
 } from "../../state.mts"
+import { stressLock } from "../helpers/lock-stress.mts"
 
 const directories: string[] = []
 afterEach(() => {
@@ -460,7 +464,7 @@ describe("atomic state writes and abandoned deployment locks (round 2 items 5-7)
     assert.equal(existsSync(lockPath), false)
   })
 
-  it("rejects B with DEPLOYMENT_LOCKED when A recovers and acquires between B's stale check and B's removal", async () => {
+  it("rejects B with DEPLOYMENT_LOCKED when A recovers and acquires after B opened the lock and before B locks it", async () => {
     const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
     directories.push(directory)
     const lockPath = join(directory, ".deploy.lock")
@@ -480,7 +484,7 @@ describe("atomic state writes and abandoned deployment locks (round 2 items 5-7)
     const storeA = new StateStore({ directory })
     const storeB = new StateStore({
       directory,
-      afterStaleLockDetected: async () => {
+      afterLockOpen: async () => {
         entered.resolve(undefined)
         await gate.promise
       },
@@ -502,6 +506,175 @@ describe("atomic state writes and abandoned deployment locks (round 2 items 5-7)
     )
     await releaseA()
     assert.equal(existsSync(lockPath), false)
+  })
+
+  it("lets only C win when A releases and C acquires while B is between opening and locking, and B never removes C's lock", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const lockPath = join(directory, ".deploy.lock")
+    const entered = Promise.withResolvers<undefined>()
+    const gate = Promise.withResolvers<undefined>()
+    const store = new StateStore({ directory })
+    const storeB = new StateStore({
+      directory,
+      afterLockOpen: async () => {
+        entered.resolve(undefined)
+        await gate.promise
+      },
+    })
+    const releaseA = await store.acquireLock("a")
+    const bAttempt = storeB.acquireLock("b")
+    await entered.promise
+    // A leaves, so there is no owner record (the old ENOENT window); C acquires before B goes on.
+    await releaseA()
+    assert.equal(existsSync(lockPath), false)
+    const releaseC = await store.acquireLock("c")
+    const ownerC = readFileSync(lockPath, "utf8")
+    gate.resolve(undefined)
+    await assert.rejects(
+      () => bAttempt,
+      (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+    )
+    assert.equal(readFileSync(lockPath, "utf8"), ownerC, "B must not touch C's lock")
+    await assert.rejects(
+      () => store.acquireLock("d"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+    )
+    await releaseC()
+    await (
+      await store.acquireLock("e")
+    )()
+  })
+
+  it("stays exclusive while a release is in progress and makes a repeated release harmless", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const lockPath = join(directory, ".deploy.lock")
+    const other = new StateStore({ directory })
+    let refused: unknown
+    const store = new StateStore({
+      directory,
+      beforeLockClose: async () => {
+        assert.equal(existsSync(lockPath), false, "the record leaves before the lock is freed")
+        refused = await other.acquireLock("during-release").then(
+          () => undefined,
+          (error: unknown) => error
+        )
+      },
+    })
+    const release = await store.acquireLock("a")
+    await release()
+    assert.ok(refused instanceof OrchestratorError && refused.code === DEPLOYMENT_LOCKED)
+    const releaseNext = await other.acquireLock("next")
+    // The first owner's descriptor number is free again and may belong to the next owner now.
+    await release()
+    await assert.rejects(
+      () => other.acquireLock("third"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+    )
+    await releaseNext()
+  })
+
+  it("refuses a live owner whose record is missing or corrupt and never fails a release because of the record", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const lockPath = join(directory, ".deploy.lock")
+    const store = new StateStore({ directory })
+    const release = await store.acquireLock("a")
+    for (const tamper of [
+      () => rmSync(lockPath),
+      () => writeFileSync(lockPath, "{corrupt"),
+      () => writeFileSync(lockPath, JSON.stringify({ pid: 999999, host: hostname() })),
+    ]) {
+      tamper()
+      await assert.rejects(
+        () => store.acquireLock("b"),
+        (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+      )
+    }
+    chmodSync(directory, 0o500)
+    try {
+      await release()
+    } finally {
+      chmodSync(directory, 0o700)
+    }
+    await (
+      await store.acquireLock("c")
+    )()
+  })
+
+  it("keeps the lock file private, refuses a symlink in its place and fails closed without flock", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const store = new StateStore({ directory })
+    const lockFile = join(directory, ".deploy.flock")
+    writeFileSync(lockFile, "")
+    chmodSync(lockFile, 0o644)
+    await (
+      await store.acquireLock("a")
+    )()
+    assert.equal(statSync(lockFile).mode & 0o777, 0o600, "another user must not be able to open it")
+    const path = process.env.PATH
+    process.env.PATH = directory
+    try {
+      await assert.rejects(
+        () => store.acquireLock("b"),
+        (error: unknown) =>
+          error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCK_UNAVAILABLE
+      )
+    } finally {
+      process.env.PATH = path
+    }
+    rmSync(lockFile)
+    symlinkSync(join(directory, "elsewhere"), lockFile)
+    await assert.rejects(() => store.acquireLock("c"), /ELOOP/)
+    assert.equal(existsSync(join(directory, "elsewhere")), false)
+  })
+
+  it("frees the lock when the owner dies by SIGKILL, even while a child it started is still alive", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const moduleUrl = pathToFileURL(join(import.meta.dirname, "../../state.mts")).href
+    const script = join(directory, "owner.mts")
+    writeFileSync(
+      script,
+      `import { spawn } from "node:child_process"
+import { StateStore } from "${moduleUrl}"
+await new StateStore({ directory: process.argv[2] }).acquireLock("owner")
+const child = spawn("sleep", ["30"], { stdio: "ignore", detached: true })
+child.unref()
+console.log(child.pid)
+setInterval(() => {}, 1000)
+`
+    )
+    const owner = spawn(process.execPath, [script, directory], {
+      stdio: ["ignore", "pipe", "inherit"],
+    })
+    const [chunk] = (await once(owner.stdout, "data")) as [Buffer]
+    const orphan = Number(chunk.toString("utf8").trim())
+    const store = new StateStore({ directory })
+    try {
+      await assert.rejects(
+        () => store.acquireLock("while-alive"),
+        (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+      )
+      owner.kill("SIGKILL")
+      await once(owner, "close")
+      process.kill(orphan, 0)
+      assert.equal(existsSync(join(directory, ".deploy.lock")), true)
+      await (
+        await store.acquireLock("after-death")
+      )()
+    } finally {
+      owner.kill("SIGKILL")
+      process.kill(orphan, "SIGKILL")
+    }
+  })
+
+  it("never overlaps owners while processes acquire and release continuously", async () => {
+    const result = await stressLock({ processes: 4, acquisitions: 500 })
+    assert.equal(result.overlaps, 0, JSON.stringify(result))
+    assert.equal(result.acquisitions, 2_000)
   })
 
   it("keeps at most one owner across separate processes over stale locks and recovers if the recoverer dies", async () => {
@@ -629,8 +802,9 @@ import { StateStore } from "${moduleUrl}"
 const [dir, marker] = process.argv.slice(2)
 const store = new StateStore({
   directory: dir,
-  beforeStaleLockRemoval: () => {
+  whileLockHeld: () => {
     writeFileSync(marker, "1")
+    setInterval(() => {}, 1000)
     return new Promise(() => {})
   },
 })
@@ -644,7 +818,8 @@ await store.acquireLock("recover")
       await new Promise<void>((resolveWait) => setTimeout(resolveWait, 1))
     }
     recoverer.kill("SIGKILL")
-    await once(recoverer, "close")
+    const [, recovererSignal] = (await once(recoverer, "close")) as [number | null, string | null]
+    assert.equal(recovererSignal, "SIGKILL")
     const store = new StateStore({ directory: recoveryDir })
     const release = await store.acquireLock("after-recoverer-death")
     await release()
