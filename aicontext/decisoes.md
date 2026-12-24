@@ -1,5 +1,13 @@
 # Decisões de engenharia
 
+## 2026-12-24 — Empacotamento em JavaScript (Spec 004, T26, P3k)
+
+- **Exports condicionais:** os pacotes mantêm `types`, `development` e `production` apontando para `src/*.ts`, com `default` para `dist/*.js`. Node no runtime empacotado usa `default`; Vite/Vitest e o build da web continuam lendo o source sem build prévio; os scripts de processo direto declaram `--conditions=development`. A alternativa de trocar `exports` para `dist` e compilar antes de todo teste tornaria o desenvolvimento e os testes dependentes de um `dist` possivelmente velho.
+- **`--legacy` em vez de `injectWorkspacePackages`:** o deploy usa `--prod --legacy --no-optional --ignore-scripts` a partir de um workspace descartável. Isso evita alterar o lockfile, gravar dependências `file:` absolutas e deixar o estado do workspace do checkout alterado; o custo é limpar depois o `.ts` de terceiros e o link simbólico do próprio pacote no `node_modules` empacotado.
+- **`files` e limpeza do runtime:** como `dist/` está no `.gitignore`, cada manifesto lista `files`; o stage de runtime remove todo `*.ts`/`*.mts`/`*.cts` de `node_modules` (inclusive fontes/declarações de terceiros como `zod` e `@better-auth/core`) e links que apontem para fora do pacote. O pacote empacotado contém só JavaScript, `package.json`, migrations/SQL do `db` e dependências de produção, sem `devDependencies`.
+- **`check-migrations` fora do runtime:** `cli/check-migrations` e `migration-check` dependem de `drizzle-kit` (devDependency) e ficam fora do `dist`; o runtime executa `migrate`, `bootstrap-owner`, `revoke-grant` e `provision-roles` por `node dist/cli/*.js`.
+- **Web:** o build Astro da P3h permanece como está (estático por padrão e adapter Node por flag); o empacotamento da imagem da web e o wrapper compilado ficam na P3l.
+
 ## 2026-12-22 — D-048: a VPS busca a release
 
 | Decisão | Alternativa avaliada | Impacto |
