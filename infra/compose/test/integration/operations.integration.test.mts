@@ -138,7 +138,6 @@ describe(
       buildOperationsImage(image)
       const project = uniqueName("backup")
       const directory = sandbox("backup-service")
-      const minioData = sandbox("minio-data")
       const containerUser = bindMountUser()
       const generated = keys(image)
       const tree = privateTree()
@@ -235,7 +234,7 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
                 MINIO_ROOT_USER: MINIO_USER,
                 MINIO_ROOT_PASSWORD: MINIO_PASSWORD,
               },
-              volumes: [`${minioData}:/data`],
+              tmpfs: ["/data:rw,mode=1777,size=512m"],
               networks: { "net-egress-r2": {} },
             },
             backup: {
@@ -476,7 +475,6 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
         })
         docker(["rmi", "-f", image], { allowFailure: true })
         removeDirectory(tree)
-        removeDirectory(minioData)
         removeDirectory(directory)
       }
     })

@@ -1,9 +1,5 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, rmSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
-
 import { sendSignedS3Request } from "../s3.ts"
 
 // Disposable S3-compatible MinIO container for integration tests. It only uses the explicit Docker
@@ -44,7 +40,6 @@ export const startTestS3 = async (): Promise<TestS3> => {
   const accessKeyId = `testaccess${process.pid}`
   const secretAccessKey = `testsecret${process.pid}x`
   const name = `portfolio-p3q-minio-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
-  const data = mkdtempSync(join(tmpdir(), "portfolio-p3q-minio-data-"))
   let run = docker([
     "run",
     "-d",
@@ -56,8 +51,6 @@ export const startTestS3 = async (): Promise<TestS3> => {
     `MINIO_ROOT_USER=${accessKeyId}`,
     "-e",
     `MINIO_ROOT_PASSWORD=${secretAccessKey}`,
-    "-v",
-    `${data}:/data`,
     MINIO_IMAGE,
     "server",
     "/data",
@@ -83,8 +76,6 @@ export const startTestS3 = async (): Promise<TestS3> => {
       `MINIO_ROOT_USER=${accessKeyId}`,
       "-e",
       `MINIO_ROOT_PASSWORD=${secretAccessKey}`,
-      "-v",
-      `${data}:/data`,
       MINIO_IMAGE,
       "server",
       "/data",
@@ -95,12 +86,10 @@ export const startTestS3 = async (): Promise<TestS3> => {
     ])
   }
   if (run.status !== 0) {
-    rmSync(data, { recursive: true, force: true })
     throw new Error(`MinIO startup failed: ${run.stderr}`)
   }
   const cleanup = () => {
     docker(["rm", "-f", name], 60_000)
-    rmSync(data, { recursive: true, force: true })
   }
   try {
     const portResult = docker(["port", name, "9000/tcp"], 30_000)
