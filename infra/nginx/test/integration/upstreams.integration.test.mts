@@ -275,20 +275,20 @@ describe("upstream bodies, deadlines, buffering and log level", () => {
     }
 
     const rumConfig = readSnippet("rum-proxy.conf")
-    const mutation = rumConfig.replace("proxy_http_version 1.1;\n", "")
+    const mutation = rumConfig.replace("proxy_http_version 1.1;", "proxy_http_version 1.0;")
     assert.notEqual(mutation, rumConfig)
-    const mutated = await startCluster({
+    const downgraded = await startCluster({
       config: "edge",
       withSanitizer: false,
       overrides: { "snippets/rum-proxy.conf": mutation },
       handlers: { rum: http11OnlyRum },
     })
     try {
-      const response = await post(mutated.httpsPort)
+      const response = await post(downgraded.httpsPort)
       assert.equal(response.status, 400)
-      assert.equal(mutated.requests.rum.at(-1)?.httpVersion, "1.0")
+      assert.equal(downgraded.requests.rum.at(-1)?.httpVersion, "1.0")
     } finally {
-      await mutated.stop()
+      await downgraded.stop()
     }
   })
 
