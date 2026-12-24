@@ -221,6 +221,7 @@ describe("production Compose hardening additions (review round 1)", () => {
       "local-retention",
       "backup",
       "erasure-export",
+      "config-upload",
       "backup-verify",
       "heartbeat",
     ]) {
@@ -329,29 +330,88 @@ describe("production Compose hardening additions (review round 1)", () => {
 })
 
 describe("production Compose hardening additions (review round 2)", () => {
-  it("pins the daily backup service to a manual local backup and refuses other kinds", () => {
+  it("pins the daily backup service to the external R2 CLI and keeps the job private", () => {
     const config = productionCompose()
     const backup = service(config, "backup")
+    assert.ok(
+      Array.isArray(backup.command) &&
+        backup.command.some((part) => String(part).includes("external-backup")),
+      "the rendered backup service must run the external backup CLI"
+    )
+    assert.equal(backup.environment?.["PORTFOLIO_BACKUP_KIND"], undefined)
     assert.equal(
-      backup.environment?.["PORTFOLIO_BACKUP_KIND"],
-      "manual",
-      "the rendered backup service must use the expiring manual backup kind"
+      backup.environment?.["PORTFOLIO_TEMP_DIRECTORY"],
+      "/var/lib/portfolio/backups/.tmp"
     )
-    const missing = clone(productionCompose())
-    delete environment(service(missing, "backup"))["PORTFOLIO_BACKUP_KIND"]
+    const wrongCommand = clone(productionCompose())
+    service(wrongCommand, "backup").command = ["dist/cli/local-backup.js"]
     assert.ok(
-      productionComposeErrors(missing).some((error) =>
-        /backup.*PORTFOLIO_BACKUP_KIND.*manual/i.test(error)
-      ),
-      "a backup service without PORTFOLIO_BACKUP_KIND must fail validation"
+      productionComposeErrors(wrongCommand).some((error) => /backup.*external-backup/.test(error)),
+      "a local backup command must fail validation"
     )
-    const preMigration = clone(productionCompose())
-    environment(service(preMigration, "backup"))["PORTFOLIO_BACKUP_KIND"] = "pre-migration"
+    const wrongTemp = clone(productionCompose())
+    environment(service(wrongTemp, "backup"))["PORTFOLIO_TEMP_DIRECTORY"] = "/tmp"
     assert.ok(
-      productionComposeErrors(preMigration).some((error) =>
-        /backup.*PORTFOLIO_BACKUP_KIND.*manual/i.test(error)
+      productionComposeErrors(wrongTemp).some((error) => /backup.*temporary/.test(error)),
+      "a public temporary directory must fail validation"
+    )
+    const wrongLock = clone(productionCompose())
+    delete environment(service(wrongLock, "backup"))["PORTFOLIO_BACKUP_DIRECTORY"]
+    assert.ok(
+      productionComposeErrors(wrongLock).some((error) => /backup.*shared lock/.test(error)),
+      "a backup without the shared local retention lock directory must fail validation"
+    )
+    const localKind = clone(productionCompose())
+    environment(service(localKind, "backup"))["PORTFOLIO_BACKUP_KIND"] = "manual"
+    assert.ok(
+      productionComposeErrors(localKind).some((error) =>
+        /backup.*PORTFOLIO_BACKUP_KIND/.test(error)
       ),
-      "the daily backup service must refuse the protected pre-migration kind"
+      "the external backup service must not keep the local backup kind"
+    )
+  })
+
+  it("requires the erasure export and config upload job CLIs with confined mounts", () => {
+    const config = productionCompose()
+    const erasure = service(config, "erasure-export")
+    assert.ok(
+      Array.isArray(erasure.command) &&
+        erasure.command.some((part) => String(part).includes("erasure-export"))
+    )
+    const upload = service(config, "config-upload")
+    assert.ok(
+      Array.isArray(upload.command) &&
+        upload.command.some((part) => String(part).includes("upload-config"))
+    )
+    assert.equal(
+      upload.environment?.["PORTFOLIO_CONFIG_PAYLOAD_FILE"],
+      "/run/portfolio-config/config-payload.json"
+    )
+    const wrongUpload = clone(productionCompose())
+    service(wrongUpload, "config-upload").command = ["dist/cli/local-backup.js"]
+    assert.ok(
+      productionComposeErrors(wrongUpload).some((error) =>
+        /config-upload.*upload-config/.test(error)
+      )
+    )
+    const writable = clone(productionCompose())
+    service(writable, "config-upload").volumes = [
+      {
+        type: "bind",
+        source: "/etc/portfolio/config-payload.json",
+        target: "/run/portfolio-config/config-payload.json",
+        read_only: false,
+      },
+    ]
+    assert.ok(
+      productionComposeErrors(writable).some((error) => /config-upload.*read-only/.test(error))
+    )
+    const retention = clone(productionCompose())
+    delete environment(service(retention, "local-retention"))[
+      "PORTFOLIO_ERASURE_DESTINATION_DIRECTORY"
+    ]
+    assert.ok(
+      productionComposeErrors(retention).some((error) => /local-retention.*erasures/.test(error))
     )
   })
 

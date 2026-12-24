@@ -79,6 +79,7 @@ const SERVICE_NETWORKS: Record<string, string[]> = {
   "local-retention": ["net-migration-pg"],
   backup: ["net-migration-pg", "net-egress-r2"],
   "erasure-export": ["net-migration-pg", "net-egress-r2"],
+  "config-upload": ["net-egress-r2"],
   "backup-verify": ["net-migration-pg", "net-egress-r2"],
   heartbeat: ["net-egress-heartbeat"],
   alerts: ["net-egress-alerts"],
@@ -93,6 +94,7 @@ const JOB_SERVICES = [
   "local-retention",
   "backup",
   "erasure-export",
+  "config-upload",
   "backup-verify",
   "heartbeat",
   "alerts",
@@ -114,6 +116,7 @@ const SERVICE_USERS: Record<string, string> = {
   "local-retention": "10005:10005",
   backup: "10005:10005",
   "erasure-export": "10005:10005",
+  "config-upload": "10005:10005",
   "backup-verify": "10005:10005",
   heartbeat: "10005:10005",
   alerts: "10005:10005",
@@ -284,10 +287,18 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
 
   const backup = services["backup"]
   if (backup) {
-    if (envString(backup, "PORTFOLIO_BACKUP_KIND") !== "manual") {
-      add(
-        "service backup must set PORTFOLIO_BACKUP_KIND=manual so daily backups expire under local-retention"
-      )
+    const command = backup.command
+    if (!Array.isArray(command) || !command.some((part) => part.includes("external-backup"))) {
+      add("backup must execute the compiled external-backup CLI")
+    }
+    if (envString(backup, "PORTFOLIO_BACKUP_DIRECTORY") !== "/var/lib/portfolio/backups") {
+      add("backup must use /var/lib/portfolio/backups as the shared lock directory")
+    }
+    if (envString(backup, "PORTFOLIO_TEMP_DIRECTORY") !== "/var/lib/portfolio/backups/.tmp") {
+      add("backup must use /var/lib/portfolio/backups/.tmp as its private temporary root")
+    }
+    if (envString(backup, "PORTFOLIO_BACKUP_KIND") !== undefined) {
+      add("backup must not set PORTFOLIO_BACKUP_KIND for the external R2 job")
     }
   }
 
@@ -483,6 +494,53 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (envString(retention, "PORTFOLIO_BACKUP_DIRECTORY") !== "/var/lib/portfolio/backups") {
       add("local-retention must use /var/lib/portfolio/backups as its backup directory")
     }
+    if (
+      envString(retention, "PORTFOLIO_ERASURE_DESTINATION_DIRECTORY") !==
+      "/var/lib/portfolio/erasures"
+    ) {
+      add("local-retention must use /var/lib/portfolio/erasures as its erasure directory")
+    }
+  }
+
+  const erasureExport = services["erasure-export"]
+  if (erasureExport) {
+    const command = erasureExport.command
+    if (!Array.isArray(command) || !command.some((part) => part.includes("erasure-export"))) {
+      add("erasure-export must execute the compiled erasure-export CLI")
+    }
+  }
+
+  const configUpload = services["config-upload"]
+  if (configUpload) {
+    const command = configUpload.command
+    if (!Array.isArray(command) || !command.some((part) => part.includes("upload-config"))) {
+      add("config-upload must execute the compiled upload-config CLI")
+    }
+    if (
+      envString(configUpload, "PORTFOLIO_CONFIG_PAYLOAD_FILE") !==
+      "/run/portfolio-config/config-payload.json"
+    ) {
+      add("config-upload must point PORTFOLIO_CONFIG_PAYLOAD_FILE at the read-only payload mount")
+    }
+    const mounts = Array.isArray(configUpload.volumes)
+      ? (configUpload.volumes as {
+          type?: string
+          source?: string
+          target?: string
+          read_only?: boolean
+        }[])
+      : []
+    const mount = mounts.find(
+      (entry) => entry.target === "/run/portfolio-config/config-payload.json"
+    )
+    if (
+      !mount ||
+      mount.type !== "bind" ||
+      mount.source !== "/etc/portfolio/config-payload.json" ||
+      mount.read_only !== true
+    ) {
+      add("config-upload must mount /etc/portfolio/config-payload.json read-only")
+    }
   }
 
   // Logging rotation defaults: json-file 10 MB x 5.
@@ -566,6 +624,7 @@ export const productionSourceErrors = (source: string): string[] => {
     "/etc/portfolio/local-retention.env",
     "/etc/portfolio/backup.env",
     "/etc/portfolio/erasure-export.env",
+    "/etc/portfolio/config-upload.env",
     "/etc/portfolio/backup-verify.env",
     "/etc/portfolio/heartbeat.env",
     "/etc/portfolio/alerts.env",

@@ -49,6 +49,7 @@ export type CreateLocalBackupOptions = {
   pgDumpBinary?: string
   pgRestoreBinary?: string
   erasureDestination: ErasureDestination
+  remoteErasureDestination?: ErasureDestination
   durability?: Durability
   connectTimeoutMs?: number
   signal?: AbortSignal
@@ -103,6 +104,13 @@ export const createLocalBackup = async (
   ) {
     throw new Error("a durable erasure destination is required")
   }
+  if (
+    options.remoteErasureDestination !== undefined &&
+    (typeof options.remoteErasureDestination.write !== "function" ||
+      typeof options.remoteErasureDestination.read !== "function")
+  ) {
+    throw new Error("a durable erasure destination is required")
+  }
   if (!Number.isInteger(options.configVersion) || options.configVersion <= 0) {
     throw new Error("config version must be a positive integer")
   }
@@ -147,6 +155,18 @@ export const createLocalBackup = async (
             throw new Error("persisted erasure batch differs from the exported one")
           }
           throwIfAborted(options.signal)
+          if (options.remoteErasureDestination) {
+            const remoteStored = await options.remoteErasureDestination.write(erasureBatch)
+            const remoteEnvelope = await verifyStoredErasureBatch({
+              destination: options.remoteErasureDestination,
+              key: remoteStored.key,
+              signingPublicKey,
+            })
+            if (canonicalJson(remoteEnvelope) !== canonicalJson(erasureBatch.envelope)) {
+              throw new Error("persisted erasure batch differs from the exported one")
+            }
+            throwIfAborted(options.signal)
+          }
 
           // (1) Clear dump verified, baseline draft produced.
           const clearDumpPath = join(tempDirectory, "database.dump")

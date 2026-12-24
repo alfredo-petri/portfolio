@@ -17,7 +17,8 @@ import { afterEach, describe, expect, it } from "vitest"
 
 import { ManualClock } from "./clock.ts"
 import { generateEd25519KeyPair, signJson } from "./crypto.ts"
-import { parseBackupManifest } from "./formats.ts"
+import { createLocalErasureDestination } from "./erasure-destination.ts"
+import { parseBackupManifest, type ErasureEnvelope } from "./formats.ts"
 import {
   DEFAULT_LOCAL_RETENTION_DAYS,
   markDeployValidated,
@@ -466,5 +467,50 @@ describe("local backup retention (Spec 004, 8.1)", () => {
     )
     expect(existsSync(trashed[0]!)).toBe(false)
     expect(existsSync(join(base, ".tmp")) ? readdirSync(join(base, ".tmp")) : []).toEqual([])
+  })
+
+  it("removes expired local erasure batches and keeps invalid or fresh ones", async () => {
+    const root = makeRoot()
+    const backups = join(root, "backups")
+    const erasures = join(root, "erasures")
+    mkdirSync(backups, { mode: 0o700 })
+    const pair = generateEd25519KeyPair()
+    const makeBatch = (coverageAt: string) => {
+      const ciphertext = new TextEncoder().encode(`synthetic ciphertext ${coverageAt}`)
+      const envelope = signJson(
+        {
+          version: 1 as const,
+          sequence: "1",
+          coverageAt,
+          ciphertextSha256: sha(ciphertext),
+          ciphertextSize: String(ciphertext.byteLength),
+          keyRef: "host-ed25519:test-1",
+        },
+        pair.privateKey
+      ) as ErasureEnvelope
+      return { envelope, ciphertext }
+    }
+    const destination = createLocalErasureDestination(erasures)
+    const expiredKey = (await destination.write(makeBatch("2026-12-10T00:00:00.000Z"))).key
+    const freshKey = (await destination.write(makeBatch("2026-12-23T00:00:00.000Z"))).key
+    const invalidKey = (await destination.write(makeBatch("2026-12-09T00:00:00.000Z"))).key
+    writeFileSync(join(erasures, invalidKey, "ciphertext.age"), "tampered", { mode: 0o600 })
+    const alerts: Array<{ code: string; backupId?: string }> = []
+    const result = await pruneLocalBackups({
+      directory: backups,
+      erasureDirectory: erasures,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      alert: (event) => alerts.push(event),
+    })
+    expect(result.erasureBatchesRemoved).toEqual([expiredKey])
+    expect(result.erasureBatchesKept).toEqual([freshKey, invalidKey].sort())
+    expect(alerts).toContainEqual(
+      expect.objectContaining({ code: "local-erasure-batch-invalid", backupId: invalidKey })
+    )
+    expect(existsSync(join(erasures, expiredKey))).toBe(false)
+    expect(existsSync(join(erasures, freshKey))).toBe(true)
+    expect(existsSync(join(erasures, invalidKey))).toBe(true)
+    expect(await destination.list!()).toEqual([freshKey, invalidKey].sort())
   })
 })

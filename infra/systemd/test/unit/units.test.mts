@@ -178,11 +178,7 @@ describe("systemd review round 1 invariants", () => {
   })
 
   it("leaves timers whose CLIs are not shipped yet explicitly disabled", () => {
-    for (const timer of [
-      "portfolio-erasure-export.timer",
-      "portfolio-backup-verify.timer",
-      "portfolio-heartbeat.timer",
-    ]) {
+    for (const timer of ["portfolio-heartbeat.timer"]) {
       const text = must(files[timer])
       assert.doesNotMatch(text, /^WantedBy=timers\.target$/m, `${timer} must not be enabled`)
       assert.doesNotMatch(text, /^\[Install\]$/m, `${timer} must not be installed yet`)
@@ -198,8 +194,25 @@ describe("systemd review round 1 invariants", () => {
       )
       assert.match(text, /P3q|P3s|disabled/i, `${timer} must document why it is disabled`)
     }
-    for (const timer of ["portfolio-backup.timer", "portfolio-local-retention.timer"]) {
+    for (const timer of [
+      "portfolio-backup.timer",
+      "portfolio-erasure-export.timer",
+      "portfolio-backup-verify.timer",
+      "portfolio-local-retention.timer",
+    ]) {
       assert.match(must(files[timer]), /^WantedBy=timers\.target$/m)
+    }
+    for (const timer of ["portfolio-erasure-export.timer", "portfolio-backup-verify.timer"]) {
+      const disabled = {
+        ...files,
+        [timer]: must(files[timer]).replace(/\n\[Install\]\nWantedBy=timers\.target\n/, "\n"),
+      }
+      assert.ok(
+        systemdInventoryErrors(disabled).some((error) =>
+          new RegExp(`${timer.replace(".", "\\.")}`).test(error)
+        ),
+        `disabling the shipped ${timer} must fail`
+      )
     }
   })
 
@@ -258,25 +271,49 @@ describe("systemd review round 2 invariants", () => {
     }
   })
 
-  it("describes the daily backup as local until R2 delivery exists in P3q", () => {
+  it("describes the daily backup as an external R2 backup", () => {
     const timerText = must(files["portfolio-backup.timer"])
     const serviceText = must(files["portfolio-backup.service"])
-    assert.match(timerText, /Description=.*\blocal\b.*P3q/i)
-    assert.match(serviceText, /Description=.*\blocal\b.*P3q/i)
-    assert.doesNotMatch(timerText, /Description=.*external/i)
-    assert.doesNotMatch(serviceText, /Description=.*external/i)
+    assert.match(timerText, /Description=.*\bexternal\b.*R2/i)
+    assert.match(serviceText, /Description=.*\bexternal\b.*R2/i)
+    assert.doesNotMatch(timerText, /Description=.*\blocal\b/i)
+    assert.doesNotMatch(serviceText, /Description=.*\blocal\b/i)
     for (const unit of ["portfolio-backup.timer", "portfolio-backup.service"]) {
       const mutated = {
         ...files,
         [unit]: must(files[unit]).replace(
           /^Description=.*$/m,
-          "Description=Daily external Portfolio backup at 03:00 UTC"
+          "Description=Daily local Portfolio backup at 03:00 UTC"
         ),
       }
       assert.ok(
-        systemdInventoryErrors(mutated).some((error) => /local backup|external|P3q/i.test(error)),
-        `${unit} with an external description must fail`
+        systemdInventoryErrors(mutated).some((error) => /external R2 backup|local/i.test(error)),
+        `${unit} with a local description must fail`
       )
     }
+  })
+
+  it("retries a failed daily backup automatically within the same UTC day", () => {
+    const serviceText = must(files["portfolio-backup.service"])
+    assert.match(serviceText, /^Restart=on-failure$/m)
+    assert.match(serviceText, /^RestartSec=15min$/m)
+    const withoutRestart = {
+      ...files,
+      "portfolio-backup.service": serviceText.replace(/^Restart=on-failure\n/m, ""),
+    }
+    assert.ok(
+      systemdInventoryErrors(withoutRestart).some((error) => /backup.*Restart|retry/i.test(error)),
+      "the validator must refuse the daily backup unit without a retry policy"
+    )
+    const permanentRestart = {
+      ...files,
+      "portfolio-backup.service": serviceText.replace(/^Restart=on-failure$/m, "Restart=always"),
+    }
+    assert.ok(
+      systemdInventoryErrors(permanentRestart).some((error) =>
+        /backup.*Restart=on-failure/i.test(error)
+      ),
+      "the backup unit must use Restart=on-failure, not a restart loop on success"
+    )
   })
 })

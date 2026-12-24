@@ -34,19 +34,30 @@ describe("production deployment of the operations package", () => {
       await deployIntoTemporaryWorkspace(sandbox, [["@portfolio/operations", target]])
       expect(existsSync(join(target, "node_modules", "@portfolio", "db"))).toBe(false)
       expect(existsSync(join(target, "src"))).toBe(false)
-      const cli = join(target, "dist", "cli", "local-backup.js")
-      expect(existsSync(cli)).toBe(true)
-      const result = spawnSync(process.execPath, [cli], {
-        cwd: "/",
-        encoding: "utf8",
-        env: { PATH: process.env.PATH, HOME: process.env.HOME },
-        timeout: 15_000,
-      })
-      expect(result.status).toBe(1)
-      expect(result.stdout).toBe("")
-      expect(result.stderr).toContain("PORTFOLIO_ERASURE_DESTINATION_DIRECTORY")
-      expect(result.stderr).not.toContain("ERR_MODULE_NOT_FOUND")
-      expect(result.stderr).not.toContain("ERR_UNSUPPORTED")
+      const entrypoints = [
+        ["local-backup.js", "PORTFOLIO_ERASURE_DESTINATION_DIRECTORY"],
+        ["prune-local-backups.js", "PORTFOLIO_BACKUP_DIRECTORY"],
+        ["external-backup.js", "PORTFOLIO_R2_ENDPOINT"],
+        ["erasure-export.js", "PORTFOLIO_R2_ENDPOINT"],
+        ["upload-config.js", "PORTFOLIO_CONFIG_PAYLOAD_FILE"],
+        ["verify-backups.js", "PORTFOLIO_SIGNING_PUBLIC_KEYS"],
+        ["mark-pre-migration.js", "PORTFOLIO_BACKUP_DIRECTORY"],
+      ] as const
+      for (const [file, expectedEnv] of entrypoints) {
+        const cli = join(target, "dist", "cli", file)
+        expect(existsSync(cli), `${file} must be packaged`).toBe(true)
+        const result = spawnSync(process.execPath, [cli], {
+          cwd: "/",
+          encoding: "utf8",
+          env: { PATH: process.env.PATH, HOME: process.env.HOME },
+          timeout: 15_000,
+        })
+        expect(result.status).toBe(1)
+        expect(result.stdout).toBe("")
+        expect(result.stderr).toContain(expectedEnv)
+        expect(result.stderr).not.toContain("ERR_MODULE_NOT_FOUND")
+        expect(result.stderr).not.toContain("ERR_UNSUPPORTED")
+      }
       const missing = spawnSync(
         process.execPath,
         [join(target, "dist", "cli", "missing-entrypoint.js")],

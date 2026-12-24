@@ -229,11 +229,7 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     }
   }
 
-  const DISABLED_TIMERS = new Set([
-    "portfolio-erasure-export.timer",
-    "portfolio-backup-verify.timer",
-    "portfolio-heartbeat.timer",
-  ])
+  const DISABLED_TIMERS = new Set(["portfolio-heartbeat.timer"])
   for (const { timer, service, job, calendar } of TIMERS) {
     const timerUnit = files[timer]
     const serviceUnit = files[service]
@@ -259,8 +255,8 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       }
       if (timer === "portfolio-backup.timer") {
         const description = values(timerUnit, "[Unit]", "Description").join(" ")
-        if (!/\blocal\b.*P3q/i.test(description) || /\bexternal\b/i.test(description)) {
-          add("portfolio-backup.timer must describe the local daily backup until P3q remote upload")
+        if (!/\bexternal\b.*R2/i.test(description) || /\blocal\b/i.test(description)) {
+          add("portfolio-backup.timer must describe the daily external R2 backup")
         }
       }
       if (DISABLED_TIMERS.has(timer)) {
@@ -312,8 +308,16 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       }
       if (service === "portfolio-backup.service") {
         const description = values(serviceUnit, "[Unit]", "Description").join(" ")
-        if (!/\blocal\b.*P3q/i.test(description) || /\bexternal\b/i.test(description)) {
-          add(`${service} must describe the local daily backup until P3q remote upload`)
+        if (!/\bexternal\b/i.test(description) || /\blocal\b/i.test(description)) {
+          add(`${service} must describe the external R2 backup`)
+        }
+        const restart = values(serviceUnit, "[Service]", "Restart")
+        const restartSec = values(serviceUnit, "[Service]", "RestartSec")
+        if (!restart.includes("on-failure")) {
+          add(`${service} must set Restart=on-failure to retry a failed daily backup`)
+        }
+        if (restartSec.length === 0 || restartSec.includes("0") || restartSec.includes("0s")) {
+          add(`${service} must set a positive RestartSec retry delay`)
         }
       }
       if (
