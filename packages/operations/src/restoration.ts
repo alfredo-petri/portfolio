@@ -1,0 +1,993 @@
+import { randomUUID, createHash } from "node:crypto"
+import { chmodSync, lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import pg from "pg"
+
+import { toUtcTimestamp, type Clock } from "./clock.ts"
+import { canonicalJson, decryptAge } from "./crypto.ts"
+import type { ErasureDestination, StoredErasureBatch } from "./erasure-destination.ts"
+import { decryptErasureBatch, type ErasureBatch } from "./erasure-export.ts"
+import { mergeErasureRegistry, type FailedErasureRequest } from "./erasure-merge.ts"
+import {
+  erasureEntrySchema,
+  parseBaseline,
+  parseErasureEnvelope,
+  utcTimestampSchema,
+  type BackupManifest,
+  type Baseline,
+  type ErasureEntry,
+  type ErasureEnvelope,
+} from "./formats.ts"
+import { verifyLocalBackup, type SigningPublicKeys } from "./local-retention.ts"
+import { runPgRestore, verifyDump } from "./pg-tools.ts"
+import {
+  validateConfigForRestoration,
+  type ActiveRestoredConfig,
+  type ConfigRestorationOptions,
+} from "./restoration-config.ts"
+import { readMigrationsHash, readTableCounts } from "./snapshot.ts"
+import { withTempDirectory } from "./temp.ts"
+
+export type RestorationSource =
+  | {
+      kind: "available"
+      // Runs in the elimination job that owns the host signing key. The restoration never receives
+      // the Ed25519 private key (Spec 004, 8.1/T31).
+      exportFinal: () => Promise<ErasureBatch>
+      destination: ErasureDestination
+      stoppedAt: Date
+    }
+  | {
+      kind: "total-loss"
+      lossAt?: Date
+      confirmation?: TotalLossConfirmation
+    }
+
+export type TotalLossAuditRecord = {
+  kind: "total-loss"
+  owner: string
+  reason: string
+  confirmedAt: string
+  uncoveredFrom: string
+  uncoveredTo: string
+  exception: string
+}
+
+export type TotalLossConfirmation = {
+  kind: "total-loss"
+  owner: string
+  reason: string
+  confirmedAt: string
+  audit: (record: TotalLossAuditRecord) => void | Promise<void>
+}
+
+export type RestorationAuthorization = {
+  ownerConfirmation: {
+    kind: "restoration"
+    owner: string
+    backupId: string
+    confirmedAt: string
+  }
+  window: { from: string; to: string }
+}
+
+export type ValidatedErasureBatch = {
+  source: "erasures" | "hold" | "final"
+  key: string
+  envelope: ErasureEnvelope
+  entries: ErasureEntry[]
+}
+
+export type RestorationCoverage = {
+  latestSequence: string | null
+  latestCoverageAt: string | null
+  residualWindowMs: number
+  totalLossException: boolean
+}
+
+export type ValidatedRestorationBundle = {
+  manifest: BackupManifest
+  baseline: Baseline
+  dumpCiphertext: Uint8Array
+  batches: ValidatedErasureBatch[]
+  activeConfig: ActiveRestoredConfig
+  coverage: RestorationCoverage
+}
+
+export type RestorationBundleOptions = {
+  backupDirectory: string
+  signingPublicKeys: SigningPublicKeys
+  ageIdentity: string
+  clock: Clock
+  config: ConfigRestorationOptions
+  erasureSources: readonly {
+    kind: "erasures" | "hold"
+    destination: ErasureDestination
+  }[]
+  maxCoverageGapMs: number
+  source: RestorationSource
+  authorization: RestorationAuthorization
+  preserveCurrentState?: () => Promise<void>
+}
+
+export type RestorationMergeReport = {
+  mergedEntries: number
+  erasedMessages: number
+  completedOperations: number
+  discardedJobs: number
+  failedRequests: FailedErasureRequest[]
+  maxSequence: string
+}
+
+export type SanitizedAuthResult = {
+  deletedSessions: number
+  deletedVerifications: number
+  clearedOauthAccounts: number
+  revokedGrants: number
+}
+
+export type RestorationTargetOptions = {
+  // Migration login of a new, empty and already provisioned database (Spec 004, 8.2).
+  connectionString: string
+  expectedMigrationsHash: string
+  migrate: (connectionString: string) => Promise<void>
+  bootstrapOwner?: () => Promise<void>
+  pgRestoreBinary?: string
+  tempRoot?: string
+  sanitize?: boolean
+  signal?: AbortSignal
+}
+
+export type GithubRevocationEvidence = {
+  confirmed: boolean
+  evidence: string
+}
+
+export type RestoreIsolatedDatabaseOptions = {
+  bundle: RestorationBundleOptions
+  target: RestorationTargetOptions
+  incident?: GithubRevocationEvidence
+}
+
+export type IsolatedRestoreResult = {
+  manifestId: string
+  activeConfig: ActiveRestoredConfig
+  coverage: RestorationCoverage
+  merge: RestorationMergeReport
+  sanitized: SanitizedAuthResult | null
+  bootstrapRan: boolean
+}
+
+const parseInstant = (value: string, label: string): Date => {
+  utcTimestampSchema.parse(value)
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) throw new Error(`${label} is invalid`)
+  return date
+}
+
+const requireNonEmpty = (value: unknown, label: string): string => {
+  if (typeof value !== "string" || value.trim() === "") throw new Error(`${label} is required`)
+  return value.trim()
+}
+
+const assertRestorationAuthorization = async (
+  authorization: RestorationAuthorization,
+  manifest: BackupManifest,
+  clock: Clock
+): Promise<void> => {
+  const confirmation = authorization?.ownerConfirmation
+  if (!confirmation || confirmation.kind !== "restoration") {
+    throw new Error("explicit owner confirmation of the restoration is required")
+  }
+  requireNonEmpty(confirmation.owner, "restoration owner")
+  if (confirmation.backupId !== manifest.id) {
+    throw new Error("restoration confirmation does not name the backup being restored")
+  }
+  const confirmedAt = parseInstant(confirmation.confirmedAt, "restoration confirmation instant")
+  const from = parseInstant(authorization.window?.from, "authorized window start")
+  const to = parseInstant(authorization.window?.to, "authorized window end")
+  if (from.getTime() > to.getTime()) throw new Error("authorized window is invalid")
+  const now = await clock.now()
+  if (now.getTime() < from.getTime() || now.getTime() > to.getTime()) {
+    throw new Error("restoration is outside the authorized window")
+  }
+  if (confirmedAt.getTime() > now.getTime()) {
+    throw new Error("restoration confirmation is in the future")
+  }
+}
+
+const keyRefOfEnvelope = (raw: unknown): string => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("erasure envelope is not an object")
+  }
+  const keyRef = (raw as Record<string, unknown>).keyRef
+  if (typeof keyRef !== "string") throw new Error("erasure envelope has no key reference")
+  return keyRef
+}
+
+const publicKeyFor = (raw: unknown, signingPublicKeys: SigningPublicKeys): string => {
+  const keyRef = keyRefOfEnvelope(raw)
+  if (!Object.hasOwn(signingPublicKeys, keyRef)) {
+    throw new Error("erasure envelope signing key is unknown")
+  }
+  const key = signingPublicKeys[keyRef]
+  if (typeof key !== "string" || !key) throw new Error("erasure envelope signing key is unknown")
+  return key
+}
+
+const validateEntriesAgainstEnvelope = (
+  entries: ErasureEntry[],
+  envelope: ErasureEnvelope
+): void => {
+  const envelopeSequence = BigInt(envelope.sequence)
+  for (const entry of entries) {
+    if (BigInt(entry.sequence) > envelopeSequence) {
+      throw new Error("erasure batch entry sequence exceeds its envelope")
+    }
+  }
+  if (entries.length === 0) {
+    // An empty batch is valid and distinct from an absent batch; it only comes from an empty registry.
+    if (envelope.sequence !== "0") throw new Error("empty erasure batch has a non-zero sequence")
+    return
+  }
+  const maxEntry = entries.reduce(
+    (max, entry) => (BigInt(entry.sequence) > BigInt(max) ? entry.sequence : max),
+    "0"
+  )
+  if (maxEntry !== envelope.sequence) {
+    throw new Error("erasure batch envelope sequence differs from its entries")
+  }
+}
+
+const parseStoredBatch = async ({
+  stored,
+  signingPublicKeys,
+  ageIdentity,
+  label,
+}: {
+  stored: StoredErasureBatch
+  signingPublicKeys: SigningPublicKeys
+  ageIdentity: string
+  label: string
+}): Promise<{ envelope: ErasureEnvelope; entries: ErasureEntry[] }> => {
+  let publicKey: string
+  let envelope: ErasureEnvelope
+  let entries: ErasureEntry[]
+  try {
+    publicKey = publicKeyFor(stored.envelope, signingPublicKeys)
+    envelope = parseErasureEnvelope(stored.envelope, publicKey, stored.ciphertext)
+    entries = await decryptErasureBatch({
+      envelope,
+      ciphertext: stored.ciphertext,
+      ageIdentity,
+      signingPublicKey: publicKey,
+    })
+    validateEntriesAgainstEnvelope(entries, envelope)
+  } catch {
+    throw new Error(`${label} is invalid`)
+  }
+  return { envelope, entries }
+}
+
+const compareBatchCoverage = (
+  left: { envelope: ErasureEnvelope },
+  right: { envelope: ErasureEnvelope }
+): number => {
+  const sequence = BigInt(left.envelope.sequence) - BigInt(right.envelope.sequence)
+  if (sequence !== 0n) return sequence > 0n ? 1 : -1
+  return Date.parse(left.envelope.coverageAt) - Date.parse(right.envelope.coverageAt)
+}
+
+const loadExistingBatches = async ({
+  sources,
+  signingPublicKeys,
+  ageIdentity,
+}: {
+  sources: RestorationBundleOptions["erasureSources"]
+  signingPublicKeys: SigningPublicKeys
+  ageIdentity: string
+}): Promise<ValidatedErasureBatch[]> => {
+  const batches: ValidatedErasureBatch[] = []
+  for (const source of sources) {
+    if (typeof source.destination.list !== "function") {
+      throw new Error("erasure destination cannot list batches")
+    }
+    const keys = await source.destination.list()
+    for (const key of keys) {
+      const stored = await source.destination.read(key)
+      const parsed = await parseStoredBatch({
+        stored,
+        signingPublicKeys,
+        ageIdentity,
+        label: `erasure batch ${key}`,
+      })
+      batches.push({ source: source.kind, key, ...parsed })
+    }
+  }
+  return batches
+}
+
+const validateCoverage = async ({
+  manifest,
+  clock,
+  maxCoverageGapMs,
+  source,
+  batches,
+}: {
+  manifest: BackupManifest
+  clock: Clock
+  maxCoverageGapMs: number
+  source: RestorationSource
+  batches: ValidatedErasureBatch[]
+}): Promise<RestorationCoverage> => {
+  if (!Number.isFinite(maxCoverageGapMs) || maxCoverageGapMs < 0) {
+    throw new Error("maximum coverage gap must be a non-negative number")
+  }
+  const snapshotAt = parseInstant(manifest.snapshotAt, "backup snapshot instant")
+  const latest = [...batches].sort(compareBatchCoverage).at(-1)
+  let endpoint: Date
+  if (source.kind === "available") {
+    endpoint = source.stoppedAt
+    if (Number.isNaN(endpoint.getTime())) throw new Error("write stop instant is invalid")
+  } else {
+    endpoint = source.lossAt ?? (await clock.now())
+    if (Number.isNaN(endpoint.getTime())) throw new Error("loss instant is invalid")
+  }
+  const failures: string[] = []
+  if (!latest) {
+    failures.push("erasure batch is missing")
+  } else {
+    if (BigInt(latest.envelope.sequence) < BigInt(manifest.erasureSequence)) {
+      failures.push("erasure batch sequence is older than the backup")
+    }
+    if (Date.parse(latest.envelope.coverageAt) < snapshotAt.getTime()) {
+      failures.push("erasure batch coverage precedes the backup snapshot")
+    }
+  }
+  if (endpoint.getTime() < snapshotAt.getTime()) {
+    failures.push("coverage end precedes the backup snapshot")
+  }
+  const latestCoverage = latest ? Date.parse(latest.envelope.coverageAt) : snapshotAt.getTime()
+  const residualWindowMs = Math.max(0, endpoint.getTime() - latestCoverage)
+  if (failures.length === 0 && residualWindowMs > maxCoverageGapMs) {
+    failures.push("erasure coverage gap exceeds the configured limit")
+  }
+  if (source.kind === "available" && failures.length > 0) {
+    // With the original database accessible there is no exception: even an owner confirmation
+    // cannot bypass missing/older coverage or a failed final export.
+    throw new Error(`restoration coverage is invalid: ${failures.join("; ")}`)
+  }
+  if (failures.length > 0) {
+    const confirmation = source.kind === "total-loss" ? source.confirmation : undefined
+    const valid =
+      confirmation?.kind === "total-loss" &&
+      typeof confirmation.owner === "string" &&
+      confirmation.owner.trim() !== "" &&
+      typeof confirmation.reason === "string" &&
+      confirmation.reason.trim() !== "" &&
+      typeof confirmation.confirmedAt === "string" &&
+      !Number.isNaN(Date.parse(confirmation.confirmedAt)) &&
+      typeof confirmation.audit === "function"
+    if (!valid) {
+      throw new Error(`restoration coverage is invalid: ${failures.join("; ")}`)
+    }
+    await confirmation!.audit({
+      kind: "total-loss",
+      owner: confirmation!.owner.trim(),
+      reason: confirmation!.reason.trim(),
+      confirmedAt: confirmation!.confirmedAt,
+      uncoveredFrom: latest?.envelope.coverageAt ?? manifest.snapshotAt,
+      uncoveredTo: toUtcTimestamp(endpoint),
+      exception: failures.join("; "),
+    })
+    return {
+      latestSequence: latest?.envelope.sequence ?? null,
+      latestCoverageAt: latest?.envelope.coverageAt ?? null,
+      residualWindowMs,
+      totalLossException: true,
+    }
+  }
+  return {
+    latestSequence: latest?.envelope.sequence ?? null,
+    latestCoverageAt: latest?.envelope.coverageAt ?? null,
+    residualWindowMs,
+    totalLossException: false,
+  }
+}
+
+const validateBaseline = async ({
+  manifest,
+  backupDirectory,
+  ageIdentity,
+}: {
+  manifest: BackupManifest
+  backupDirectory: string
+  ageIdentity: string
+}): Promise<Baseline> => {
+  let baseline: Baseline
+  try {
+    const ciphertext = new Uint8Array(
+      readFileSync(join(backupDirectory, manifest.files.baseline.name))
+    )
+    const clear = await decryptAge(ciphertext, ageIdentity)
+    baseline = parseBaseline(JSON.parse(new TextDecoder().decode(clear)))
+  } catch {
+    throw new Error("baseline is invalid or could not be decrypted")
+  }
+  if (
+    baseline.snapshotAt !== manifest.snapshotAt ||
+    baseline.erasureSequence !== manifest.erasureSequence ||
+    baseline.dump.sha256 !== manifest.files.dump.sha256 ||
+    baseline.dump.size !== manifest.files.dump.size
+  ) {
+    throw new Error("baseline does not match the signed manifest")
+  }
+  return baseline
+}
+
+const readDumpCiphertext = (manifest: BackupManifest, backupDirectory: string): Uint8Array => {
+  const bytes = new Uint8Array(readFileSync(join(backupDirectory, manifest.files.dump.name)))
+  const digest = createHash("sha256").update(bytes).digest("hex")
+  if (
+    String(bytes.byteLength) !== manifest.files.dump.size ||
+    digest !== manifest.files.dump.sha256
+  ) {
+    throw new Error("dump does not match the signed manifest")
+  }
+  return bytes
+}
+
+const persistFinalExport = async ({
+  source,
+  signingPublicKeys,
+  ageIdentity,
+}: {
+  source: Extract<RestorationSource, { kind: "available" }>
+  signingPublicKeys: SigningPublicKeys
+  ageIdentity: string
+}): Promise<ValidatedErasureBatch> => {
+  let batch: ErasureBatch
+  try {
+    batch = await source.exportFinal()
+  } catch (error) {
+    throw new Error("final erasure export from the original database failed", { cause: error })
+  }
+  const parsed = await parseStoredBatch({
+    stored: { envelope: batch.envelope, ciphertext: batch.ciphertext },
+    signingPublicKeys,
+    ageIdentity,
+    label: "final erasure batch",
+  })
+  if (Date.parse(parsed.envelope.coverageAt) < source.stoppedAt.getTime()) {
+    throw new Error("final erasure export coverage precedes the write stop")
+  }
+  let storedKey: string
+  try {
+    storedKey = (await source.destination.write(batch)).key
+  } catch (error) {
+    throw new Error("final erasure export could not be persisted", { cause: error })
+  }
+  const stored = await source.destination.read(storedKey)
+  const verified = await parseStoredBatch({
+    stored,
+    signingPublicKeys,
+    ageIdentity,
+    label: "persisted final erasure batch",
+  })
+  if (canonicalJson(verified.envelope) !== canonicalJson(parsed.envelope)) {
+    throw new Error("persisted final erasure batch differs from the exported one")
+  }
+  if (Buffer.compare(Buffer.from(stored.ciphertext), Buffer.from(batch.ciphertext)) !== 0) {
+    throw new Error("persisted final erasure batch ciphertext differs")
+  }
+  return { source: "final", key: storedKey, ...verified }
+}
+
+// Validates the signed manifest, baseline, dump, historical config integrity, owner inventory,
+// erasure batches, final export from an accessible original database, coverage and owner
+// authorization. It does not touch the restore target (Spec 004, 8.1/8.2, T31/T41).
+export const validateRestorationBundle = async (
+  options: RestorationBundleOptions
+): Promise<ValidatedRestorationBundle> => {
+  const manifest = await verifyLocalBackup({
+    directory: options.backupDirectory,
+    signingPublicKeys: options.signingPublicKeys,
+  })
+  await assertRestorationAuthorization(options.authorization, manifest, options.clock)
+  const baseline = await validateBaseline({
+    manifest,
+    backupDirectory: options.backupDirectory,
+    ageIdentity: options.ageIdentity,
+  })
+  const dumpCiphertext = readDumpCiphertext(manifest, options.backupDirectory)
+  const activeConfig = await validateConfigForRestoration({
+    manifest,
+    config: options.config,
+    ageIdentity: options.ageIdentity,
+  })
+  const batches = await loadExistingBatches({
+    sources: options.erasureSources,
+    signingPublicKeys: options.signingPublicKeys,
+    ageIdentity: options.ageIdentity,
+  })
+  if (options.source.kind === "available") {
+    if (options.preserveCurrentState) await options.preserveCurrentState()
+    batches.push(
+      await persistFinalExport({
+        source: options.source,
+        signingPublicKeys: options.signingPublicKeys,
+        ageIdentity: options.ageIdentity,
+      })
+    )
+  }
+  const coverage = await validateCoverage({
+    manifest,
+    clock: options.clock,
+    maxCoverageGapMs: options.maxCoverageGapMs,
+    source: options.source,
+    batches,
+  })
+  return { manifest, baseline, dumpCiphertext, batches, activeConfig, coverage }
+}
+
+const connectClient = async (connectionString: string): Promise<pg.Client> => {
+  const client = new pg.Client({ connectionString, connectionTimeoutMillis: 5_000 })
+  client.on("error", () => undefined)
+  await client.connect()
+  return client
+}
+
+const targetIsEmpty = async (client: pg.Client): Promise<boolean> => {
+  const { rows } = await client.query<{ relations: string; functions: string }>(
+    `select
+       (select count(*)::text
+          from pg_catalog.pg_class c
+          join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+         where n.nspname in ('app', 'auth', 'pgboss', 'public')
+           and c.relkind in ('r', 'p', 'v', 'm', 'S', 'f')) as relations,
+       (select count(*)::text
+          from pg_catalog.pg_proc p
+          join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+         where n.nspname in ('app', 'auth', 'pgboss', 'public')) as functions`
+  )
+  return rows[0]?.relations === "0" && rows[0]?.functions === "0"
+}
+
+const checkRateLimitTable = async (client: pg.Client): Promise<"missing" | "ready"> => {
+  const { rows: existsRows } = await client.query<{ exists: boolean }>(
+    "select to_regclass('app.contact_rate_limit') is not null as exists"
+  )
+  if (existsRows[0]?.exists !== true) return "missing"
+  const { rows } = await client.query<{ persistence: string; total: number | string }>(
+    `select relpersistence::text as persistence,
+            (select count(*)::int from app.contact_rate_limit) as total
+       from pg_catalog.pg_class where oid = 'app.contact_rate_limit'::regclass`
+  )
+  if (rows[0]?.persistence !== "u" || Number(rows[0]?.total) !== 0) {
+    throw new Error("the restored rate-limit table must be unlogged and empty")
+  }
+  return "ready"
+}
+
+const compareBaselineCounts = (
+  actual: Record<string, string>,
+  expected: Record<string, string>
+): void => {
+  const actualKeys = Object.keys(actual).sort()
+  const expectedKeys = Object.keys(expected).sort()
+  if (actualKeys.length !== expectedKeys.length) {
+    throw new Error("restored table counts differ from the backup baseline")
+  }
+  for (let index = 0; index < actualKeys.length; index += 1) {
+    const key = actualKeys[index]!
+    if (key !== expectedKeys[index] || actual[key] !== expected[key]) {
+      throw new Error("restored table counts differ from the backup baseline")
+    }
+  }
+}
+
+const verifyTriggerOwner = async (client: pg.Client): Promise<void> => {
+  const { rows } = await client.query<{ owner: string | null }>(
+    `select pg_catalog.pg_get_userbyid(p.proowner) as owner
+       from pg_catalog.pg_proc p
+      where p.oid = to_regprocedure('app.register_erasure()')`
+  )
+  if (rows[0]?.owner !== "portfolio_erasure_trigger") {
+    throw new Error("the restored erasure trigger has the wrong owner")
+  }
+}
+
+const readRegistryEntries = async (client: pg.Client): Promise<ErasureEntry[]> => {
+  const { rows } = await client.query<{
+    organization_id: string
+    operation_id: string
+    message_id: string
+    occurred_at: Date | string
+    state: string
+    state_version: number | string
+    reason: string | null
+    sequence: string
+  }>(
+    `select organization_id::text as organization_id, operation_id::text as operation_id,
+            message_id::text as message_id, occurred_at, state, state_version, reason,
+            sequence::text as sequence
+       from app.erasure_registry
+      order by sequence, organization_id, operation_id`
+  )
+  return rows.map((row) =>
+    erasureEntrySchema.parse({
+      organizationId: row.organization_id,
+      operationId: row.operation_id,
+      messageId: row.message_id,
+      occurredAt: toUtcTimestamp(new Date(row.occurred_at)),
+      state: row.state,
+      stateVersion: Number(row.state_version),
+      reason: row.reason,
+      sequence: row.sequence,
+    })
+  )
+}
+
+const applyRestorationMerge = async (
+  client: pg.Client,
+  bundle: ValidatedRestorationBundle,
+  clock: Clock
+): Promise<RestorationMergeReport> => {
+  const now = await clock.now()
+  const nowTimestamp = toUtcTimestamp(now)
+  await client.query("begin")
+  try {
+    await client.query("lock table app.erasure_registry in exclusive mode")
+    const snapshotEntries = await readRegistryEntries(client)
+    const merged = mergeErasureRegistry(
+      snapshotEntries,
+      bundle.batches.map((batch) => ({
+        entries: batch.entries,
+        sequence: batch.envelope.sequence,
+        coverageAt: batch.envelope.coverageAt,
+      }))
+    )
+    const externalMax = bundle.batches.reduce(
+      (max, batch) =>
+        BigInt(batch.envelope.sequence) > BigInt(max) ? batch.envelope.sequence : max,
+      bundle.manifest.erasureSequence
+    )
+    if (
+      BigInt(merged.maxSequence) < BigInt(bundle.manifest.erasureSequence) ||
+      BigInt(externalMax) < BigInt(bundle.manifest.erasureSequence)
+    ) {
+      throw new Error("erasure registry regressed below the backup sequence")
+    }
+    const organizations = [...new Set(merged.entries.map((entry) => entry.organizationId))]
+    if (organizations.length > 0) {
+      const { rows } = await client.query<{ id: string }>(
+        "select id::text as id from app.organization where id = any($1::uuid[])",
+        [organizations]
+      )
+      if (rows.length !== organizations.length) {
+        throw new Error("erasure registry references an organization missing from the restore")
+      }
+    }
+
+    // A sequence is never reused or reduced. Legacy batches carry placeholder 0; collisions are
+    // reassigned above every observed maximum before the generator is advanced.
+    let baseMax = BigInt(externalMax)
+    let next = baseMax + 1n
+    const used = new Set<string>()
+    const rowsToInsert = merged.entries.map((entry) => {
+      let sequence = BigInt(entry.sequence)
+      if (baseMax < sequence) baseMax = sequence
+      let text = sequence.toString()
+      if (used.has(text)) {
+        sequence = next
+        next += 1n
+        text = sequence.toString()
+      }
+      used.add(text)
+      if (sequence > baseMax) baseMax = sequence
+      return { ...entry, sequence: text }
+    })
+    let maxUsed = baseMax
+    for (const row of rowsToInsert) {
+      const sequence = BigInt(row.sequence)
+      if (sequence > maxUsed) maxUsed = sequence
+    }
+
+    await client.query("delete from app.erasure_registry")
+    for (const row of rowsToInsert) {
+      await client.query(
+        `insert into app.erasure_registry
+           (organization_id, operation_id, message_id, state, state_version, reason, occurred_at, sequence)
+         values ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::bigint)`,
+        [
+          row.organizationId,
+          row.operationId,
+          row.messageId,
+          row.state,
+          row.stateVersion,
+          row.reason,
+          new Date(row.occurredAt),
+          row.sequence,
+        ]
+      )
+    }
+    if (maxUsed > 0n) {
+      await client.query("select setval('app.erasure_registry_sequence', $1::bigint, true)", [
+        maxUsed.toString(),
+      ])
+    } else {
+      await client.query("select setval('app.erasure_registry_sequence', 1, false)")
+    }
+
+    const erasedMessages = new Set<string>()
+    let completedOperations = 0
+    let discardedJobs = 0
+    for (const entry of rowsToInsert) {
+      const { rows: operations } = await client.query<{
+        actor_key: string
+        status: string
+        resource_id: string | null
+      }>(
+        `select actor_key, status, resource_id::text as resource_id
+           from app.operation
+          where organization_id = $1::uuid and id = $2::uuid and action = 'contact-message.erase'
+            for update`,
+        [entry.organizationId, entry.operationId]
+      )
+      const operation = operations[0]
+      if (operation?.resource_id && operation.resource_id !== entry.messageId) {
+        throw new Error("operation and erasure registry disagree on the message")
+      }
+      const erasesMessage = entry.state === "done" || entry.state === "pending"
+      if (erasesMessage) {
+        const updated = await client.query(
+          `update app.contact_message
+              set name = null, email = null, message = null,
+                  erased_at = coalesce(erased_at, $3)
+            where organization_id = $1::uuid and id = $2::uuid
+            returning id`,
+          [entry.organizationId, entry.messageId, now]
+        )
+        if (updated.rowCount && updated.rowCount > 0) {
+          erasedMessages.add(`${entry.organizationId}:${entry.messageId}`)
+        }
+        // messages.erase also removes the submission idempotency record with personal data.
+        await client.query(
+          `delete from app.operation
+            where organization_id = $1::uuid and action = 'contact-message.submit'
+              and resource_id = $2::uuid`,
+          [entry.organizationId, entry.messageId]
+        )
+      }
+
+      if (entry.state === "denied") {
+        if (operation?.status === "pending") {
+          const status = entry.reason === "failed" ? "failed" : "denied"
+          await client.query(
+            `update app.operation
+                set status = $3, result = $4::jsonb, completed_at = $5
+              where organization_id = $1::uuid and id = $2::uuid and status = 'pending'`,
+            [
+              entry.organizationId,
+              entry.operationId,
+              status,
+              JSON.stringify({ reason: entry.reason ?? "denied" }),
+              now,
+            ]
+          )
+          completedOperations += 1
+        }
+      } else if (operation?.status === "pending") {
+        await client.query(
+          `update app.operation
+              set status = 'succeeded', result = $3::jsonb, completed_at = $4
+            where organization_id = $1::uuid and id = $2::uuid and status = 'pending'`,
+          [entry.organizationId, entry.operationId, JSON.stringify({ outcome: "erased" }), now]
+        )
+        completedOperations += 1
+      } else if (!operation && entry.state === "pending") {
+        await client.query(
+          `update app.erasure_registry
+              set state = 'done', state_version = 2, reason = null,
+                  occurred_at = $3, sequence = nextval('app.erasure_registry_sequence')
+            where organization_id = $1::uuid and operation_id = $2::uuid`,
+          [entry.organizationId, entry.operationId, now]
+        )
+      }
+
+      const decision = entry.state === "denied" ? "denied" : "allowed"
+      const reason = entry.state === "denied" ? (entry.reason ?? "denied") : null
+      await client.query(
+        `insert into app.audit_entry
+           (organization_id, id, actor_key, action, resource_type, resource_id, decision, reason,
+            operation_id, trace_id, occurred_at)
+         values ($1::uuid, $2::uuid, $3, 'contact-message.erase', 'contact-message', $4::uuid,
+                 $5, $6, $7::uuid, null, $8)
+         on conflict do nothing`,
+        [
+          entry.organizationId,
+          randomUUID(),
+          operation?.actor_key ?? "system:restoration",
+          entry.messageId,
+          decision,
+          reason,
+          entry.operationId,
+          now,
+        ]
+      )
+
+      const discarded = await client.query(
+        `delete from pgboss.job
+          where name = any($3::text[])
+            and data->>'organizationId' = $1
+            and data->>'operationId' = $2`,
+        [entry.organizationId, entry.operationId, ["contact.erase", "contact.erase.dead"]]
+      )
+      discardedJobs += discarded.rowCount ?? 0
+    }
+    await client.query("commit")
+    return {
+      mergedEntries: rowsToInsert.length,
+      erasedMessages: erasedMessages.size,
+      completedOperations,
+      discardedJobs,
+      failedRequests: merged.failedRequests,
+      maxSequence: maxUsed.toString(),
+    }
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined)
+    throw error
+  }
+}
+
+// Deletes every session, verification and OAuth token of auth.account and revokes all grants
+// (Spec 004, 8.2). The owner only returns through an explicit bootstrap after this step.
+export const sanitizeRestoredAuth = async (
+  client: pg.Client,
+  now: Date
+): Promise<SanitizedAuthResult> => {
+  await client.query("begin")
+  try {
+    const sessions = await client.query("delete from auth.session")
+    const verifications = await client.query("delete from auth.verification")
+    const accounts = await client.query(
+      `update auth.account
+          set access_token = null, refresh_token = null, id_token = null,
+              access_token_expires_at = null, refresh_token_expires_at = null,
+              scope = null, password = null, updated_at = $1`,
+      [now]
+    )
+    const grants = await client.query(
+      `update app.access_grant
+          set revoked_at = coalesce(revoked_at, $1)`,
+      [now]
+    )
+    await client.query("commit")
+    return {
+      deletedSessions: sessions.rowCount ?? 0,
+      deletedVerifications: verifications.rowCount ?? 0,
+      clearedOauthAccounts: accounts.rowCount ?? 0,
+      revokedGrants: grants.rowCount ?? 0,
+    }
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined)
+    throw error
+  }
+}
+
+const writeClearDump = (path: string, bytes: Uint8Array): void => {
+  writeFileSync(path, bytes, { mode: 0o600, flag: "wx" })
+  chmodSync(path, 0o600)
+  const stat = lstatSync(path)
+  if (!stat.isFile() || (stat.mode & 0o077) !== 0) {
+    throw new Error("restoration temporary dump is not private")
+  }
+}
+
+// Restores a validated local backup into a new, empty, already provisioned database through the
+// migration login, runs the destination release migrations, then the 8.1 fusion and sanitization
+// (Spec 004, 8.2). Any failure stops before traffic and never touches the active database.
+export const restoreIsolatedDatabase = async (
+  options: RestoreIsolatedDatabaseOptions
+): Promise<IsolatedRestoreResult> => {
+  if (options.incident) {
+    if (
+      !options.incident.confirmed ||
+      requireNonEmpty(options.incident.evidence, "revocation evidence") === ""
+    ) {
+      throw new Error(
+        "GitHub application revocation evidence is required before restoring an incident"
+      )
+    }
+  }
+  const bundle = await validateRestorationBundle(options.bundle)
+  const target = options.target
+  const emptyClient = await connectClient(target.connectionString)
+  try {
+    if (!(await targetIsEmpty(emptyClient))) {
+      throw new Error("restore target database is not empty")
+    }
+  } finally {
+    await emptyClient.end().catch(() => undefined)
+  }
+  const tempRoot = target.tempRoot ?? join(tmpdir(), "portfolio-restoration")
+  return withTempDirectory(
+    { root: tempRoot, prefix: "portfolio-restore-" },
+    async (tempDirectory) => {
+      if (target.signal?.aborted) throw new Error("restore aborted")
+      const clearDump = await decryptAge(bundle.dumpCiphertext, options.bundle.ageIdentity)
+      const clearDumpPath = join(tempDirectory, "database.dump")
+      writeClearDump(clearDumpPath, clearDump)
+      try {
+        await verifyDump({ path: clearDumpPath, binary: target.pgRestoreBinary })
+        if (target.signal?.aborted) throw new Error("restore aborted")
+        await runPgRestore({
+          connectionString: target.connectionString,
+          inputPath: clearDumpPath,
+          binary: target.pgRestoreBinary,
+          signal: target.signal,
+        })
+      } finally {
+        rmSync(clearDumpPath, { force: true })
+      }
+      if (target.signal?.aborted) throw new Error("restore aborted")
+
+      const verifyClient = await connectClient(target.connectionString)
+      try {
+        const counts = await readTableCounts(verifyClient)
+        compareBaselineCounts(counts, bundle.baseline.counts)
+        const migrationsHash = await readMigrationsHash(verifyClient)
+        if (migrationsHash !== bundle.baseline.migrationsHash) {
+          throw new Error("restored migration hash differs from the backup baseline")
+        }
+        await checkRateLimitTable(verifyClient)
+        if (bundle.baseline.counts["app.contact_rate_limit"] !== undefined) {
+          throw new Error("the rate-limit table never enters the backup baseline")
+        }
+      } finally {
+        await verifyClient.end().catch(() => undefined)
+      }
+      if (target.signal?.aborted) throw new Error("restore aborted")
+      await target.migrate(target.connectionString)
+      let report: RestorationMergeReport
+      const migrated = await connectClient(target.connectionString)
+      try {
+        const migratedHash = await readMigrationsHash(migrated)
+        if (migratedHash !== target.expectedMigrationsHash) {
+          throw new Error("migrations did not reach the expected hash")
+        }
+        if ((await checkRateLimitTable(migrated)) !== "ready") {
+          throw new Error("the restored rate-limit table is missing after migrations")
+        }
+        await verifyTriggerOwner(migrated)
+        report = await applyRestorationMerge(migrated, bundle, options.bundle.clock)
+      } finally {
+        await migrated.end().catch(() => undefined)
+      }
+      let sanitized: SanitizedAuthResult | null = null
+      if (target.sanitize !== false) {
+        const sanitizeClient = await connectClient(target.connectionString)
+        try {
+          sanitized = await sanitizeRestoredAuth(sanitizeClient, await options.bundle.clock.now())
+        } finally {
+          await sanitizeClient.end().catch(() => undefined)
+        }
+      }
+      let bootstrapRan = false
+      if (target.bootstrapOwner) {
+        await target.bootstrapOwner()
+        bootstrapRan = true
+      }
+      return {
+        manifestId: bundle.manifest.id,
+        activeConfig: bundle.activeConfig,
+        coverage: bundle.coverage,
+        merge: report,
+        sanitized,
+        bootstrapRan,
+      }
+    }
+  )
+}
