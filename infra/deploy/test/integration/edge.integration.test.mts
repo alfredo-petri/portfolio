@@ -486,19 +486,14 @@ const contactBody = JSON.stringify({
 const clientRequestScript = (
   nginxIp: string,
   count: number,
-  options: { spacingMs?: number; markerFile?: string } = {}
+  options: { markerFile?: string } = {}
 ): string => `
 import https from "node:https";
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 const payload = ${JSON.stringify(contactBody)};
-let markerWritten = false;
-const one = (index) => new Promise((resolve) => {
+const one = () => new Promise((resolve) => {
   const startedAt = Date.now();
-  if (${JSON.stringify(options.markerFile ?? null)} && !markerWritten && index === 0) {
-    markerWritten = true;
-    writeFileSync(${JSON.stringify(options.markerFile ?? "")}, String(startedAt));
-  }
   const req = https.request({
     host: ${JSON.stringify(nginxIp)},
     port: 443,
@@ -520,17 +515,61 @@ const one = (index) => new Promise((resolve) => {
   req.on("error", (error) => resolve({ status: 0, body: String(error), startedAt, finishedAt: Date.now() }));
   req.end(payload);
 });
-const tasks = Array.from({ length: ${count} }, async (_, index) => {
-  if (${options.spacingMs ?? 0} > 0 && index > 0) {
-    await new Promise((resolve) => setTimeout(resolve, index * ${options.spacingMs ?? 0}));
-  }
-  return one(index);
-});
+const tasks = Array.from({ length: ${count} }, () => one());
+if (${JSON.stringify(options.markerFile ?? null)}) {
+  writeFileSync(${JSON.stringify(options.markerFile ?? "")}, String(Date.now()));
+}
 const results = await Promise.all(tasks);
 const startedAt = Math.min(...results.map((entry) => entry.startedAt));
 const finishedAt = Math.max(...results.map((entry) => entry.finishedAt));
 console.log(JSON.stringify({ startedAt, finishedAt, results }));
 `
+
+const holdRateLimitRow = async (
+  postgres: DisposablePostgres,
+  clientKey: string
+): Promise<{ release(): Promise<void> }> => {
+  const child = spawn(
+    "docker",
+    [
+      "--context",
+      dockerContext(),
+      "exec",
+      "-i",
+      postgres.container,
+      "psql",
+      "-U",
+      "postgres",
+      "-d",
+      "portfolio",
+      "-At",
+    ],
+    { stdio: ["pipe", "pipe", "pipe"] }
+  )
+  let output = ""
+  child.stdout?.setEncoding("utf8")
+  child.stdout?.on("data", (chunk: string) => {
+    output += chunk
+  })
+  if (!child.stdin) throw new Error("psql stdin unavailable")
+  child.stdin.write(
+    `begin;\nselect 1 from app.contact_rate_limit where client_key = '${clientKey}' for update;\nselect 'LOCKED';\n`
+  )
+  await waitFor(() => (output.includes("LOCKED") ? true : undefined), 5_000, "rate-limit row lock")
+  let released = false
+  return {
+    release: async () => {
+      if (released) return
+      released = true
+      const exited = new Promise<void>((resolveExit) => {
+        child.once("exit", () => resolveExit())
+      })
+      if (!child.stdin?.destroyed) child.stdin?.end("commit;\n\\q\n")
+      await Promise.race([exited, sleep(5_000)])
+      if (child.exitCode === null) child.kill("SIGKILL")
+    },
+  }
+}
 
 const runDockerAsync = (
   args: readonly string[]
@@ -1315,6 +1354,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
     const messagesBefore = Number(postgres.psql("select count(*)::int from app.contact_message"))
     let client1: ReturnType<typeof startAuxClient> | undefined
     let client2: ReturnType<typeof startAuxClient> | undefined
+    let rateLimitLock: { release(): Promise<void> } | undefined
     const coordDir = mkdtempSync(join(tmpdir(), "portfolio-p3o-burst-"))
     chmodSync(coordDir, 0o777)
     try {
@@ -1350,6 +1390,15 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       const nginxIp = nginxContainerIp(fixture)
       client1 = startAuxClient(network, coordDir)
       client2 = startAuxClient(network, coordDir)
+      const client1Key = createHmac("sha256", CONTACT_RATE_LIMIT_SECRET)
+        .update(client1.ip)
+        .digest("hex")
+      postgres.psql(
+        `insert into app.contact_rate_limit (client_key, hits, expires_at)
+         values ('${client1Key}', 0, now() + interval '10 minutes')
+         on conflict (client_key) do update set hits = 0, expires_at = excluded.expires_at`
+      )
+      rateLimitLock = await holdRateLimitRow(postgres, client1Key)
       const burstCount = 12
       const markerFile = join(coordDir, "burst-started")
       let burstSettled = false
@@ -1359,15 +1408,24 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         "node",
         "--input-type=module",
         "-e",
-        clientRequestScript(nginxIp, burstCount, {
-          spacingMs: 180,
-          markerFile: "/coord/burst-started",
-        }),
+        clientRequestScript(nginxIp, burstCount, { markerFile: "/coord/burst-started" }),
       ])
       void burstPromise.then(() => {
         burstSettled = true
       })
       await waitFor(() => (existsSync(markerFile) ? true : undefined), 10_000, "burst start marker")
+      await waitFor(
+        () =>
+          Number(
+            postgres.psql(
+              "select count(*)::int from pg_stat_activity where wait_event_type = 'Lock'"
+            )
+          ) > 0
+            ? true
+            : undefined,
+        10_000,
+        "burst requests pending on the rate-limit row"
+      )
       const readinessAt = Date.now()
       const readiness = await requestUnix(join(fixture.runDir, "api", "a.sock"), "/health/ready")
       assert.equal(readiness.status, 200, "internal API readiness stays 200 during the burst")
@@ -1381,6 +1439,14 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         clientRequestScript(nginxIp, 1),
       ])
       assert.equal(burstSettled, false, "another client must send while the burst is still active")
+      assert.ok(
+        Number(
+          postgres.psql("select count(*)::int from pg_stat_activity where wait_event_type = 'Lock'")
+        ) > 0,
+        "burst requests must still be pending when the other client finishes"
+      )
+      await rateLimitLock.release()
+      rateLimitLock = undefined
       assert.equal(other.status, 0, other.stderr)
       const otherParsed = JSON.parse(other.stdout.trim()) as {
         startedAt: number
@@ -1419,9 +1485,6 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       )
       assert.ok(statuses.filter((status) => status === 429).length >= 1)
 
-      const client1Key = createHmac("sha256", CONTACT_RATE_LIMIT_SECRET)
-        .update(client1.ip)
-        .digest("hex")
       const client2Key = createHmac("sha256", CONTACT_RATE_LIMIT_SECRET)
         .update(client2.ip)
         .digest("hex")
@@ -1444,6 +1507,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       assert.equal(dump.includes(client2.ip), false)
       assert.equal(dump.includes("Example Person"), false)
     } finally {
+      await rateLimitLock?.release()
       client1?.stop()
       client2?.stop()
       await cleanup()
