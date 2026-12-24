@@ -66,6 +66,42 @@ describe("erasure registry merge (Spec 004, 8.1, P3r)", () => {
     ])
   })
 
+  it("sorts batches by sequence and coverageAt regardless of input order", () => {
+    const lowerSequence = batch(
+      [entry({ state: "done", stateVersion: 2, reason: null, sequence: "4" })],
+      { sequence: "4", coverageAt: "2026-12-23T12:00:00.000Z" }
+    )
+    const higherSequence = batch(
+      [entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" })],
+      { sequence: "9", coverageAt: "2026-12-23T10:00:00.000Z" }
+    )
+    for (const order of [
+      [lowerSequence, higherSequence],
+      [higherSequence, lowerSequence],
+    ]) {
+      expect(mergeErasureRegistry([entry()], order).entries).toEqual([
+        entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" }),
+      ])
+    }
+
+    const earlierCoverage = batch(
+      [entry({ state: "done", stateVersion: 2, reason: null, sequence: "9" })],
+      { sequence: "9", coverageAt: "2026-12-23T09:00:00.000Z" }
+    )
+    const laterCoverage = batch(
+      [entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" })],
+      { sequence: "9", coverageAt: "2026-12-23T12:00:00.000Z" }
+    )
+    for (const order of [
+      [earlierCoverage, laterCoverage],
+      [laterCoverage, earlierCoverage],
+    ]) {
+      expect(mergeErasureRegistry([entry()], order).entries).toEqual([
+        entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" }),
+      ])
+    }
+  })
+
   it("reports failed denials separately without personal data", () => {
     const result = mergeErasureRegistry(
       [entry()],

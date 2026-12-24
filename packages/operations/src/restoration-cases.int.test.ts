@@ -877,6 +877,76 @@ describe("restoration cases (b) to (g) and union precedence", () => {
   })
 })
 
+describe("restoration reconciles pending registry entries over terminal operations (Spec 004, 8.1, P3r)", () => {
+  const database = setupTestDatabase()
+
+  it("turns pending over a succeeded operation into done and fails closed over a terminal denial", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    const succeeded = await insertMessageAndOperation(database.pool, organizationId, {
+      status: "succeeded",
+      result: { outcome: "erased" },
+    })
+    await database.pool.query(
+      `update app.erasure_registry
+          set state = 'pending', state_version = 1, reason = null
+        where organization_id = $1 and operation_id = $2`,
+      [organizationId, succeeded.operationId]
+    )
+    const backup = await takeBackup(world, database.backupUrl)
+    const restored = await restoreIntoNewDatabase(
+      world,
+      database,
+      buildBundle(world, database, backup, {
+        source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+      }),
+      { bootstrap: false }
+    )
+    try {
+      await withTargetPool(restored.adminUrl, restored.name, async (pool) => {
+        const { rows } = await pool.query(
+          `select
+             (select erased_at is not null from app.contact_message where id = $2) as erased,
+             (select status from app.operation where id = $1) as status,
+             (select state from app.erasure_registry where operation_id = $1) as registered,
+             (select state_version from app.erasure_registry where operation_id = $1) as version,
+             (select count(*)::int from app.audit_entry
+                where operation_id = $1 and decision = 'allowed') as audits`,
+          [succeeded.operationId, succeeded.messageId]
+        )
+        expect(rows).toEqual([
+          { erased: true, status: "succeeded", registered: "done", version: 2, audits: 1 },
+        ])
+      })
+    } finally {
+      await dropDatabase(restored.adminUrl, restored.name)
+    }
+
+    const denied = await insertMessageAndOperation(database.pool, organizationId, {
+      status: "denied",
+      result: { reason: "denied" },
+    })
+    await database.pool.query(
+      `update app.erasure_registry
+          set state = 'pending', state_version = 1, reason = null
+        where organization_id = $1 and operation_id = $2`,
+      [organizationId, denied.operationId]
+    )
+    const conflictWorld = await createWorld("2026-12-24T10:20:00.000Z")
+    const conflictBackup = await takeBackup(conflictWorld, database.backupUrl)
+    await expect(
+      restoreIntoNewDatabase(
+        conflictWorld,
+        database,
+        buildBundle(conflictWorld, database, conflictBackup, {
+          source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:30:00.000Z") },
+        }),
+        { bootstrap: false }
+      )
+    ).rejects.toThrow(/pending erasure registry entry conflicts/)
+  })
+})
+
 describe("restoration configuration rotation (Spec 004, 8.1, T31)", () => {
   const database = setupTestDatabase()
 
@@ -1697,6 +1767,7 @@ sleep 30
   })
 
   it.each([
+    ["SIGHUP", 129],
     ["SIGTERM", 143],
     ["SIGINT", 130],
   ] as const)(
@@ -1801,6 +1872,130 @@ sleep 30
           : []
         expect(leftovers).toEqual([])
         expect(stdout).not.toContain("completed")
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+        if (pid > 0) {
+          try {
+            process.kill(-pid, "SIGKILL")
+          } catch {
+            try {
+              process.kill(pid, "SIGKILL")
+            } catch {
+              // already gone
+            }
+          }
+        }
+        await dropDatabase(adminUrl, name)
+      }
+    }
+  )
+
+  it.each([
+    ["SIGHUP", 129],
+    ["SIGTERM", 143],
+    ["SIGINT", 130],
+  ] as const)(
+    "kills a hanging pg_restore --list and exits on a real %s during verifyDump",
+    { timeout: 30_000 },
+    async (signal, expectedCode) => {
+      const world = await createWorld()
+      const organizationId = await database.createOrganization()
+      await insertMessageAndOperation(database.pool, organizationId)
+      const backup = await takeBackup(world, database.backupUrl)
+      const marker = join(world.root, "list-started")
+      const pidFile = join(world.root, "list-pid")
+      const hangingList = join(world.root, "pg_restore-list-hanging.sh")
+      writeFileSync(
+        hangingList,
+        `#!/bin/sh
+echo $$ > "${pidFile}"
+touch "${marker}"
+sleep 30
+`,
+        { mode: 0o700 }
+      )
+      const adminUrl = inject("adminDatabaseUrl")
+      const name = uniqueTestDatabaseName(`portfolio_test_list_${signal.toLowerCase()}`)
+      const targetUrl = await createEmptyDatabase(adminUrl, name)
+      const tempRoot = join(world.root, `tmp-list-${signal.toLowerCase()}`)
+      const bundle = buildBundle(world, database, backup, {
+        source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+      })
+      const fixturePath = join(world.root, `list-fixture-${signal}.json`)
+      writeFileSync(
+        fixturePath,
+        JSON.stringify({
+          now: "2026-12-24T10:10:00.000Z",
+          bundle: {
+            backupDirectory: bundle.backupDirectory,
+            signingPublicKeys: bundle.signingPublicKeys,
+            ageIdentity: bundle.ageIdentity,
+            config: bundle.config,
+            erasureSources: [{ kind: "erasures", directory: world.erasures }],
+            maxCoverageGapMs: bundle.maxCoverageGapMs,
+            source: { kind: "total-loss", lossAt: "2026-12-24T10:10:00.000Z" },
+            authorization: bundle.authorization,
+          },
+          target: {
+            connectionString: targetUrl,
+            expectedMigrationsHash: await latestMigrationsHash(database.pool),
+            pgRestoreBinary: hangingList,
+            tempRoot,
+          },
+        })
+      )
+      const childScript = fileURLToPath(new URL("./testing/restore-child.ts", import.meta.url))
+      const child = spawn(process.execPath, [childScript, fixturePath], {
+        env: {
+          ...process.env,
+          NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let stdout = ""
+      let stderr = ""
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      let pid = 0
+      try {
+        const deadline = Date.now() + 10_000
+        const clearDumpDirectory = () => {
+          if (!existsSync(tempRoot)) return undefined
+          const entry = readdirSync(tempRoot).find((candidate) =>
+            existsSync(join(tempRoot, candidate, "database.dump"))
+          )
+          return entry ? join(tempRoot, entry) : undefined
+        }
+        let dumpDirectory: string | undefined
+        while (!existsSync(marker) || (dumpDirectory = clearDumpDirectory()) === undefined) {
+          if (Date.now() > deadline) {
+            throw new Error(`restore child did not reach pg_restore --list (${stderr})`)
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        const clearDumpPath = join(dumpDirectory, "database.dump")
+        expect(existsSync(clearDumpPath)).toBe(true)
+        pid = Number(readFileSync(pidFile, "utf8"))
+        const started = Date.now()
+        child.kill(signal)
+        const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>
+        const [code, childSignal] = await Promise.race([
+          closed,
+          new Promise<never>((_, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error("restore child did not exit after signal")),
+              8_000
+            )
+            timer.unref()
+          }),
+        ])
+        expect({ code, signal: childSignal }).toEqual({ code: expectedCode, signal: null })
+        expect(Date.now() - started).toBeLessThan(8_000)
+        expect(stdout).toBe("")
+        expect(() => process.kill(pid, 0)).toThrow()
+        expect(existsSync(`/proc/${pid}`)).toBe(false)
+        expect(existsSync(clearDumpPath)).toBe(false)
+        expect(existsSync(tempRoot) ? readdirSync(tempRoot) : []).toEqual([])
       } finally {
         if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
         if (pid > 0) {

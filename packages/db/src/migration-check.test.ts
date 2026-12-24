@@ -181,6 +181,25 @@ describe("missingErasureObjects", () => {
       append('DROP FUNCTION "app"."erasure_registry_state"(uuid, uuid);'),
       [STATE_FUNCTION],
     ],
+    [
+      "changes search_path to a quoted schema later",
+      append(
+        'ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) SET search_path = \'public\';'
+      ),
+      [STATE_FUNCTION_BODY],
+    ],
+    [
+      "changes search_path with TO later",
+      append(
+        'ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) SET search_path TO public;'
+      ),
+      [STATE_FUNCTION_BODY],
+    ],
+    [
+      "resets all later",
+      append('ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) RESET ALL;'),
+      [STATE_FUNCTION_BODY],
+    ],
   ])("reports the registry state function when it %s", (_case, edit, missing) => {
     expect(withMigration("0004_erasure_registry_state.sql", edit, missingErasureObjects)).toEqual(
       missing

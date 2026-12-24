@@ -799,6 +799,14 @@ const applyRestorationMerge = async (
         )
       }
 
+      if (
+        entry.state === "pending" &&
+        operation &&
+        operation.status !== "pending" &&
+        operation.status !== "succeeded"
+      ) {
+        throw new Error("pending erasure registry entry conflicts with a terminal operation")
+      }
       if (entry.state === "denied") {
         if (operation?.status === "pending") {
           const status = entry.reason === "failed" ? "failed" : "denied"
@@ -824,7 +832,9 @@ const applyRestorationMerge = async (
           [entry.organizationId, entry.operationId, JSON.stringify({ outcome: "erased" }), now]
         )
         completedOperations += 1
-      } else if (!operation && entry.state === "pending") {
+      } else if (entry.state === "pending") {
+        // No operation (post-snapshot request) or a terminal succeeded operation: the deferred
+        // trigger will not fire, so the applied pending entry becomes done here.
         await client.query(
           `update app.erasure_registry
               set state = 'done', state_version = 2, reason = null,
@@ -1001,7 +1011,11 @@ export const restoreIsolatedDatabase = async (
         const clearDumpPath = join(tempDirectory, "database.dump")
         writeClearDump(clearDumpPath, clearDump)
         try {
-          await verifyDump({ path: clearDumpPath, binary: target.pgRestoreBinary })
+          await verifyDump({
+            path: clearDumpPath,
+            binary: target.pgRestoreBinary,
+            signal: operationSignal,
+          })
           abortIfRequested()
           await runPgRestore({
             connectionString: target.connectionString,

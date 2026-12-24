@@ -114,6 +114,25 @@ const pathsOverlap = (left: string, right: string): boolean => {
   return containsPath(canonicalLeft, canonicalRight) || containsPath(canonicalRight, canonicalLeft)
 }
 
+const pathPresent = (path: string): boolean => {
+  try {
+    lstatSync(path)
+    return true
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw error
+  }
+}
+
+const isSymlink = (path: string): boolean => {
+  try {
+    return lstatSync(path).isSymbolicLink()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
+    throw error
+  }
+}
+
 const ensurePrivateDirectory = (directory: string): void => {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   chmodSync(directory, 0o700)
@@ -296,20 +315,27 @@ export const discardIsolatedOrigin = async ({
   }
   const active = resolve(activeTargetPath)
   const target = resolve(state.targetPath)
+  const canonicalTarget = canonicalPath(target)
   if (pathsOverlap(active, target)) {
     return deny("target_is_active_database", { confirmedAt: confirmation.confirmedAt })
   }
   if (
     target === sep ||
     target === resolve(directory) ||
-    resolve(directory).startsWith(`${target}${sep}`)
+    resolve(directory).startsWith(`${target}${sep}`) ||
+    canonicalTarget === sep ||
+    canonicalTarget === canonicalPath(directory) ||
+    canonicalPath(directory).startsWith(`${canonicalTarget}${sep}`)
   ) {
     return deny("target_invalid", { confirmedAt: confirmation.confirmedAt })
   }
   try {
+    if (isSymlink(target)) {
+      return deny("target_is_symlink", { confirmedAt: confirmation.confirmedAt })
+    }
     if (removeOrigin) removeOrigin(target)
     else rmSync(target, { recursive: true, force: true })
-    if (existsSync(target)) {
+    if (pathPresent(target) || pathPresent(canonicalTarget)) {
       return deny("removal_unverified", {
         confirmedAt: confirmation.confirmedAt,
         result: "failed",

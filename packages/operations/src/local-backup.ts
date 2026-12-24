@@ -158,7 +158,11 @@ export const createLocalBackup = async (
             signal: options.signal,
           })
           throwIfAborted(options.signal)
-          await verifyDump({ path: clearDumpPath, binary: options.pgRestoreBinary })
+          await verifyDump({
+            path: clearDumpPath,
+            binary: options.pgRestoreBinary,
+            signal: options.signal,
+          })
           throwIfAborted(options.signal)
           const baselineDraft = {
             snapshotAt: toUtcTimestamp(snapshot.snapshotAt),

@@ -146,18 +146,17 @@ export const missingErasureObjects = (migrationsFolder: string): string[] => {
       if (/(^|; )alter function app\.register_erasure\b[^;]*\bsecurity invoker\b/.test(statement)) {
         functionBodyValid = false
       }
-      if (
-        /(^|; )alter function app\.erasure_registry_state\b[^;]*\bsecurity invoker\b/.test(
-          statement
-        ) ||
-        /(^|; )alter function app\.erasure_registry_state\b[^;]*\breset search_path\b/.test(
-          statement
-        ) ||
-        /(^|; )alter function app\.erasure_registry_state\b[^;]*\bset search_path = [^']/.test(
-          statement
-        )
-      ) {
-        stateFunctionBodyValid = false
+      const stateAlter = /(^|; )alter function app\.erasure_registry_state\b([^;]*)/.exec(statement)
+      if (stateAlter) {
+        const action = (stateAlter[2] ?? "").replace(/;\s*$/, "").trim()
+        const emptySearchPath = /\bset\s+search_path\s+(=|to)\s*''$/.test(action)
+        if (
+          /\bsecurity invoker\b/.test(action) ||
+          /\breset\s+(all|search_path)\b/.test(action) ||
+          (/\bset\s+search_path\b/.test(action) && !emptySearchPath)
+        ) {
+          stateFunctionBodyValid = false
+        }
       }
 
       const removed: string[] = []
