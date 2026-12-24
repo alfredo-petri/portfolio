@@ -93,7 +93,7 @@ BEGIN
       JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
      WHERE n.nspname = ANY(managed)
        AND p.prokind IN ('f', 'p')
-       AND NOT (n.nspname = 'app' AND p.proname = 'register_erasure' AND p.prosecdef)
+       AND NOT (n.nspname = 'app' AND p.proname IN ('register_erasure', 'erasure_registry_state') AND p.prosecdef)
        AND pg_catalog.pg_get_userbyid(p.proowner) <> 'portfolio_migration'
      ORDER BY n.nspname, p.proname, args
   LOOP
@@ -111,6 +111,15 @@ BEGIN
        AND pg_catalog.pg_get_userbyid(p.proowner) <> 'portfolio_erasure_trigger'
   ) THEN
     ALTER FUNCTION app.register_erasure() OWNER TO portfolio_erasure_trigger;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('app.erasure_registry_state(uuid,uuid)')
+       AND p.prosecdef
+       AND pg_catalog.pg_get_userbyid(p.proowner) <> 'portfolio_erasure_trigger'
+  ) THEN
+    ALTER FUNCTION app.erasure_registry_state(uuid, uuid) OWNER TO portfolio_erasure_trigger;
   END IF;
 END
 $$;

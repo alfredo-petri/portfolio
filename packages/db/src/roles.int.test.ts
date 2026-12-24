@@ -232,9 +232,9 @@ const SCHEMA_EXPECTED: Record<
 
 const FUNCTION_EXPECTED: Record<ManagedRole, readonly string[]> = {
   portfolio_api: ["pgboss.job_now"],
-  portfolio_worker: ["pgboss.job_now", "pgboss.create_queue"],
+  portfolio_worker: ["pgboss.job_now", "pgboss.create_queue", "app.erasure_registry_state"],
   portfolio_backup: [],
-  portfolio_erasure_trigger: ["app.register_erasure"],
+  portfolio_erasure_trigger: ["app.register_erasure", "app.erasure_registry_state"],
 }
 
 const MANAGES_SCHEMAS = ["app", "auth", "pgboss", "drizzle"] as const
@@ -559,6 +559,7 @@ describe("PostgreSQL roles and privileges", () => {
     )
     expect(functions.rows.map((row) => row.signature)).toEqual(
       [
+        "app.erasure_registry_state(uuid,uuid)",
         "app.register_erasure()",
         "pgboss.create_queue(text,jsonb)",
         "pgboss.create_queue_unchecked(text,jsonb)",
@@ -584,8 +585,12 @@ describe("PostgreSQL roles and privileges", () => {
       [MANAGES_SCHEMAS]
     )
     for (const { object, owner } of owners.rows) {
-      const expectedOwner =
-        object === "function app.register_erasure" ? ROLES.trigger : ROLES.migration
+      const expectedOwner = [
+        "function app.register_erasure",
+        "function app.erasure_registry_state",
+      ].includes(object)
+        ? ROLES.trigger
+        : ROLES.migration
       expect(owner, `${object} owner`).toBe(expectedOwner)
     }
   })
@@ -649,6 +654,7 @@ describe("PostgreSQL roles and privileges", () => {
         }
       }
       const functionNames = [
+        "app.erasure_registry_state",
         "app.register_erasure",
         "pgboss.create_queue",
         "pgboss.create_queue_unchecked",

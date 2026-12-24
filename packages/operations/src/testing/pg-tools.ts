@@ -39,7 +39,19 @@ if [ "$1" = "--list" ] && [ -f "$2" ]; then
   file="$(basename "$2")"
   exec docker --context "$PORTFOLIO_DOCKER_CONTEXT" run --rm -v "$directory:/work:ro" "${image}" pg_restore --list "/work/$file"
 fi
-exec docker --context "$PORTFOLIO_DOCKER_CONTEXT" run --rm "${image}" pg_restore "$@"`
+last=""
+for arg do last="$arg"; done
+directory="$(dirname "$last")"
+file="$(basename "$last")"
+rest=""
+while [ "$#" -gt 1 ]; do
+  rest="$rest \"$1\""
+  shift
+done
+if [ -n "\${PGSSLMODE:-}" ]; then
+  eval 'exec docker --context "$PORTFOLIO_DOCKER_CONTEXT" run --rm --network host -v "$directory:/work:ro" -e PGPASSWORD -e PGSSLMODE "'"${image}"'" pg_restore '"$rest"' "/work/$file"'
+fi
+eval 'exec docker --context "$PORTFOLIO_DOCKER_CONTEXT" run --rm --network host -v "$directory:/work:ro" -e PGPASSWORD "'"${image}"'" pg_restore '"$rest"' "/work/$file"'`
   )
   return {
     directory,

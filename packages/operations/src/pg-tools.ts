@@ -90,37 +90,210 @@ export const pgDumpInvocation = ({
   }
 }
 
-const runSimple = (
+const runSimple = async (
   binary: string,
   args: string[],
   env: NodeJS.ProcessEnv,
-  errorMessage: string
-): Promise<void> =>
-  new Promise((resolve, reject) => {
+  errorMessage: string,
+  signal?: AbortSignal
+): Promise<void> => {
+  if (signal?.aborted) throw new Error(errorMessage)
+  await new Promise<void>((resolve, reject) => {
     let settled = false
-    const fail = () => {
-      if (settled) return
-      settled = true
-      reject(new Error(errorMessage))
+    let childClosed = false
+    let exitCode: number | null = null
+    let failure: Error | null = null
+    let terminating = false
+    let forceTimer: NodeJS.Timeout | undefined
+    const stopTimer = () => {
+      if (forceTimer) clearTimeout(forceTimer)
+      forceTimer = undefined
     }
-    const child = spawn(binary, args, { env, stdio: ["ignore", "ignore", "ignore"] })
-    child.on("error", fail)
-    child.on("close", (code) => {
+    const settle = () => {
       if (settled) return
+      if (failure) {
+        if (!childClosed) return
+        settled = true
+        stopTimer()
+        signal?.removeEventListener("abort", onAbort)
+        reject(failure)
+        return
+      }
+      if (!childClosed) return
       settled = true
-      if (code === 0) resolve()
+      stopTimer()
+      signal?.removeEventListener("abort", onAbort)
+      if (exitCode === 0) resolve()
       else reject(new Error(errorMessage))
+    }
+    const child = spawn(binary, args, {
+      env,
+      stdio: ["ignore", "ignore", "ignore"],
+      detached: true,
     })
+    const killGroup = (killSignal: NodeJS.Signals) => {
+      if (child.pid === undefined) return
+      try {
+        process.kill(-child.pid, killSignal)
+      } catch {
+        try {
+          child.kill(killSignal)
+        } catch {
+          // The process already ended.
+        }
+      }
+    }
+    const terminate = (error: Error) => {
+      if (settled) return
+      if (!failure) failure = error
+      if (!terminating && !childClosed) {
+        terminating = true
+        killGroup("SIGTERM")
+        forceTimer = setTimeout(() => {
+          killGroup("SIGKILL")
+          forceTimer = undefined
+        }, 1_000)
+      }
+      settle()
+    }
+    const onAbort = () => terminate(new Error(errorMessage))
+    child.on("error", () => {
+      childClosed = true
+      exitCode = -1
+      terminate(new Error(errorMessage))
+    })
+    child.on("close", (code) => {
+      childClosed = true
+      exitCode = code
+      settle()
+    })
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener("abort", onAbort, { once: true })
   })
+}
+
+export const pgRestoreInvocation = ({
+  connectionString,
+}: {
+  connectionString: string
+}): PgDumpInvocation => {
+  const { host, port, database, username, password, sslmode } = parseConnection(connectionString)
+  const env: Record<string, string> = { PGPASSWORD: password }
+  if (sslmode) env.PGSSLMODE = sslmode
+  return {
+    args: [
+      "--no-owner",
+      "--no-acl",
+      "--exit-on-error",
+      "--host",
+      host,
+      "--port",
+      port,
+      "--username",
+      username,
+      "--dbname",
+      database,
+      "--no-password",
+    ],
+    env,
+  }
+}
 
 export const verifyDump = async ({
   path,
   binary = "pg_restore",
+  signal,
 }: {
   path: string
   binary?: string
+  signal?: AbortSignal
 }): Promise<void> => {
-  await runSimple(binary, ["--list", path], toolEnvironment(), "dump verification failed")
+  await runSimple(binary, ["--list", path], toolEnvironment(), "dump verification failed", signal)
+}
+
+export const runPgRestore = async ({
+  connectionString,
+  inputPath,
+  binary = "pg_restore",
+  signal,
+}: {
+  connectionString: string
+  inputPath: string
+  binary?: string
+  signal?: AbortSignal
+}): Promise<void> => {
+  if (signal?.aborted) throw new Error("pg_restore aborted")
+  const invocation = pgRestoreInvocation({ connectionString })
+  const env = toolEnvironment(invocation.env)
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    let childClosed = false
+    let exitCode: number | null = null
+    let failure: Error | null = null
+    let terminating = false
+    let forceTimer: NodeJS.Timeout | undefined
+    const stopTimer = () => {
+      if (forceTimer) clearTimeout(forceTimer)
+      forceTimer = undefined
+    }
+    const settle = () => {
+      if (settled) return
+      if (failure) {
+        if (!childClosed) return
+        settled = true
+        stopTimer()
+        signal?.removeEventListener("abort", onAbort)
+        reject(failure)
+        return
+      }
+      if (!childClosed) return
+      settled = true
+      stopTimer()
+      signal?.removeEventListener("abort", onAbort)
+      if (exitCode === 0) resolve()
+      else reject(new Error("pg_restore failed"))
+    }
+    const child = spawn(binary, [...invocation.args, inputPath], {
+      env,
+      stdio: ["ignore", "ignore", "ignore"],
+      detached: true,
+    })
+    const killGroup = (killSignal: NodeJS.Signals) => {
+      if (child.pid === undefined) return
+      try {
+        process.kill(-child.pid, killSignal)
+      } catch {
+        try {
+          child.kill(killSignal)
+        } catch {
+          // already gone
+        }
+      }
+    }
+    const terminate = (error: Error) => {
+      if (settled) return
+      if (!failure) failure = error
+      if (!terminating && !childClosed) {
+        terminating = true
+        killGroup("SIGTERM")
+        forceTimer = setTimeout(() => killGroup("SIGKILL"), 1_000)
+      }
+      settle()
+    }
+    const onAbort = () => terminate(new Error("pg_restore aborted"))
+    child.on("error", () => {
+      childClosed = true
+      exitCode = -1
+      terminate(new Error("pg_restore failed"))
+    })
+    child.on("close", (code) => {
+      childClosed = true
+      exitCode = code
+      settle()
+    })
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener("abort", onAbort, { once: true })
+  })
 }
 
 export const runPgDump = async ({

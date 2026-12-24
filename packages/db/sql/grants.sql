@@ -5,8 +5,9 @@
 -- objects, and the integration matrix fails when a new object has no approved entry.
 
 -- A database restored without owners leaves the erasure trigger with the migration role, and its
--- migration 0003 does not run again. CREATE is only needed to receive the function; the revocations
--- below take it back in this same transaction.
+-- migration 0003/0004 does not run again. CREATE is only needed to receive the functions; the
+-- revocations below take it back in this same transaction. Both SECURITY DEFINER functions must
+-- change owner before the SET ROLE block below, or its REVOKE/GRANT would have no effect.
 DO $$
 BEGIN
   IF EXISTS (
@@ -16,6 +17,14 @@ BEGIN
   ) THEN
     GRANT USAGE, CREATE ON SCHEMA app TO portfolio_erasure_trigger;
     ALTER FUNCTION app.register_erasure() OWNER TO portfolio_erasure_trigger;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+     WHERE p.oid = to_regprocedure('app.erasure_registry_state(uuid,uuid)')
+       AND pg_catalog.pg_get_userbyid(p.proowner) = 'portfolio_migration'
+  ) THEN
+    GRANT USAGE, CREATE ON SCHEMA app TO portfolio_erasure_trigger;
+    ALTER FUNCTION app.erasure_registry_state(uuid, uuid) OWNER TO portfolio_erasure_trigger;
   END IF;
 END
 $$;
@@ -209,4 +218,7 @@ GRANT EXECUTE ON FUNCTION pgboss.job_now() TO portfolio_api, portfolio_worker;
 SET ROLE portfolio_erasure_trigger;
 REVOKE ALL ON FUNCTION app.register_erasure() FROM
   PUBLIC, portfolio_migration, portfolio_api, portfolio_worker, portfolio_backup;
+REVOKE ALL ON FUNCTION app.erasure_registry_state(uuid, uuid) FROM
+  PUBLIC, portfolio_migration, portfolio_api, portfolio_worker, portfolio_backup;
+GRANT EXECUTE ON FUNCTION app.erasure_registry_state(uuid, uuid) TO portfolio_worker, portfolio_migration;
 RESET ROLE;

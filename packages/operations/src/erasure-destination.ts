@@ -1,5 +1,13 @@
 import { randomBytes } from "node:crypto"
-import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { dirname, join } from "node:path"
 
 import { fsDurability, type Durability } from "./durability.ts"
@@ -24,6 +32,9 @@ export type StoredErasureBatch = {
 export type ErasureDestination = {
   write(batch: ErasureBatch): Promise<{ key: string }>
   read(key: string): Promise<StoredErasureBatch>
+  // Optional listing for local restoration and verification jobs; the R2 adapter implements the
+  // same contract over a prefix. Keys are opaque object identifiers.
+  list?(): Promise<string[]>
 }
 
 const ensurePrivateDirectory = (directory: string): void => {
@@ -94,6 +105,12 @@ export const createLocalErasureDestination = (
       const envelope = JSON.parse(readPrivateFile(join(target, ENVELOPE_FILE)).toString("utf8"))
       const ciphertext = new Uint8Array(readPrivateFile(join(target, CIPHERTEXT_FILE)))
       return { envelope, ciphertext }
+    },
+    list: async () => {
+      ensurePrivateDirectory(directory)
+      return readdirSync(directory)
+        .filter((entry) => !entry.startsWith("."))
+        .sort()
     },
   }
 }

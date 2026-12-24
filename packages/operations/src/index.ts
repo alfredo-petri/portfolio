@@ -2,6 +2,12 @@ export * from "./clock.ts"
 export * from "./crypto.ts"
 export * from "./durability.ts"
 export {
+  mergeErasureRegistry,
+  type ErasureMergeBatch,
+  type ErasureMergeResult,
+  type FailedErasureRequest,
+} from "./erasure-merge.ts"
+export {
   createLocalErasureDestination,
   verifyStoredErasureBatch,
   type ErasureDestination,
@@ -19,7 +25,10 @@ export {
 export * from "./formats.ts"
 export * from "./local-backup.ts"
 export * from "./local-retention.ts"
+export * from "./origin-isolation.ts"
 export * from "./pg-tools.ts"
 export * from "./pre-migration.ts"
+export * from "./restoration-config.ts"
+export * from "./restoration.ts"
 export * from "./snapshot.ts"
 export * from "./temp.ts"

@@ -89,6 +89,8 @@ describe("missingErasureObjects", () => {
   const TRIGGER_WHEN = "trigger register_erasure WHEN clause"
   const TRIGGER_CALLS = "trigger register_erasure calls app.register_erasure"
   const BACKFILL = "erasure registry backfill"
+  const STATE_FUNCTION = "function app.erasure_registry_state"
+  const STATE_FUNCTION_BODY = "function app.erasure_registry_state body"
   const append = (statement: string) => (sql: string) =>
     `${sql}--> statement-breakpoint\n${statement}`
   const replace = (from: string | RegExp, to: string) => (sql: string) => sql.replace(from, to)
@@ -159,6 +161,55 @@ describe("missingErasureObjects", () => {
     const withoutLock = replace("PERFORM pg_advisory_xact_lock(7303004);", "")
     expect(withMigration("0002_erasure_registry.sql", withoutLock, missingErasureObjects)).toEqual(
       []
+    )
+  })
+
+  it.each<[string, (sql: string) => string, string[]]>([
+    [
+      "becomes SECURITY INVOKER",
+      replace("LANGUAGE sql STABLE SECURITY DEFINER", "LANGUAGE sql STABLE SECURITY INVOKER"),
+      [STATE_FUNCTION_BODY],
+    ],
+    ["loses the empty search_path", replace("SET search_path = ''", ""), [STATE_FUNCTION_BODY]],
+    [
+      "becomes SECURITY INVOKER later",
+      append('ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) SECURITY INVOKER;'),
+      [STATE_FUNCTION_BODY],
+    ],
+    [
+      "is dropped later",
+      append('DROP FUNCTION "app"."erasure_registry_state"(uuid, uuid);'),
+      [STATE_FUNCTION],
+    ],
+    [
+      "changes search_path to a quoted schema later",
+      append(
+        'ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) SET search_path = \'public\';'
+      ),
+      [STATE_FUNCTION_BODY],
+    ],
+    [
+      "changes search_path with TO later",
+      append(
+        'ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) SET search_path TO public;'
+      ),
+      [STATE_FUNCTION_BODY],
+    ],
+    [
+      "resets all later",
+      append('ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) RESET ALL;'),
+      [STATE_FUNCTION_BODY],
+    ],
+    [
+      "has an unsafe second ALTER in the same block",
+      append(
+        'ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) OWNER TO portfolio_erasure_trigger; ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) SECURITY INVOKER;'
+      ),
+      [STATE_FUNCTION_BODY],
+    ],
+  ])("reports the registry state function when it %s", (_case, edit, missing) => {
+    expect(withMigration("0004_erasure_registry_state.sql", edit, missingErasureObjects)).toEqual(
+      missing
     )
   })
 
