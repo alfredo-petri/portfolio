@@ -4,6 +4,7 @@ import {
   buildOtlpPayload,
   canTrackLcp,
   clampRumSpanTimes,
+  isLcpEntryAllowed,
   createClsTracker,
   recordLayoutShift,
   errorFingerprintInput,
@@ -16,6 +17,7 @@ import {
   RUM_ENDPOINT,
   RUM_SCOPE,
   sha256Hex,
+  supportsEntryType,
   type RumSpanSpec,
 } from "./contract.ts"
 
@@ -259,6 +261,22 @@ describe("browser RUM contract", () => {
     expect(bothOld.startMs).toBeGreaterThanOrEqual(now - day)
     expect(bothOld.endMs).toBeGreaterThanOrEqual(bothOld.startMs)
     expect(bothOld.endMs).toBeLessThanOrEqual(now)
+  })
+
+  it("discards LCP entries whose start time is after the first hidden", () => {
+    expect(isLcpEntryAllowed(50, undefined)).toBe(true)
+    expect(isLcpEntryAllowed(50, 100)).toBe(true)
+    expect(isLcpEntryAllowed(100, 100)).toBe(true)
+    expect(isLcpEntryAllowed(100_000, 100)).toBe(false)
+  })
+
+  it("checks PerformanceObserver.supportedEntryTypes before using an entry type", () => {
+    expect(supportsEntryType(["layout-shift", "largest-contentful-paint"], "layout-shift")).toBe(
+      true
+    )
+    expect(supportsEntryType(["largest-contentful-paint"], "layout-shift")).toBe(false)
+    expect(supportsEntryType(undefined, "layout-shift")).toBe(false)
+    expect(supportsEntryType([], "layout-shift")).toBe(false)
   })
 
   it("tracks LCP only on a page that started and remains visible", () => {

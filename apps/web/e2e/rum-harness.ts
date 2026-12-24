@@ -290,13 +290,15 @@ export const installOriginProxy = async (
     webSocket,
     gatewaySocket,
     posts,
+    origin = ORIGIN,
   }: {
     webSocket: string
     gatewaySocket?: string
     posts: BrowserPost[]
+    origin?: string
   }
 ): Promise<void> => {
-  await context.route(`${ORIGIN}/**`, async (route) => {
+  await context.route(`${origin}/**`, async (route) => {
     const request = route.request()
     const url = new URL(request.url())
     const isRum = url.pathname === "/rum/v1/traces" && request.method() === "POST"

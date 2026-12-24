@@ -4,6 +4,7 @@ import {
   clampRumSpanTimes,
   createClsTracker,
   errorFingerprintInput,
+  isLcpEntryAllowed,
   normalizeAssetPath,
   normalizeVitalValue,
   parseBuildMeta,
@@ -12,6 +13,7 @@ import {
   routeForPath,
   RUM_ENDPOINT,
   sha256Hex,
+  supportsEntryType,
   type ErrorType,
   type RumSpanSpec,
 } from "./contract.ts"
@@ -117,9 +119,11 @@ const startBrowserRum = (): void => {
     }
 
     let lcp: { value: number; startMs: number } | undefined
+    let firstHiddenAt: number | undefined
     const processLcp = (entries: readonly PerformanceEntry[]): void => {
       if (!canTrackLcp(startedHidden, document.visibilityState)) return
       for (const entry of entries) {
+        if (!isLcpEntryAllowed(entry.startTime, firstHiddenAt)) continue
         lcp = { value: entry.startTime, startMs: timeOrigin + entry.startTime }
       }
     }
@@ -131,6 +135,11 @@ const startBrowserRum = (): void => {
       // Unsupported observers simply omit that vital.
     }
 
+    const supportedEntryTypes =
+      typeof PerformanceObserver === "undefined"
+        ? undefined
+        : PerformanceObserver.supportedEntryTypes
+    const layoutShiftSupported = supportsEntryType(supportedEntryTypes, "layout-shift")
     let clsTracker = createClsTracker(timeOrigin)
     const processCls = (entries: readonly PerformanceEntry[]): void => {
       for (const entry of entries) {
@@ -147,11 +156,13 @@ const startBrowserRum = (): void => {
       }
     }
     let clsObserver: PerformanceObserver | undefined
-    try {
-      clsObserver = new PerformanceObserver((list) => processCls(list.getEntries()))
-      clsObserver.observe({ type: "layout-shift", buffered: true })
-    } catch {
-      // Layout shifts are optional in older browsers.
+    if (layoutShiftSupported) {
+      try {
+        clsObserver = new PerformanceObserver((list) => processCls(list.getEntries()))
+        clsObserver.observe({ type: "layout-shift", buffered: true })
+      } catch {
+        // Layout shifts are optional in older browsers.
+      }
     }
 
     let inp: InteractionEntry | undefined
@@ -206,7 +217,9 @@ const startBrowserRum = (): void => {
           lastSentLcpValue = value
         }
       }
-      const clsValue = normalizeVitalValue("CLS", clsTracker.maxValue)
+      const clsValue = layoutShiftSupported
+        ? normalizeVitalValue("CLS", clsTracker.maxValue)
+        : undefined
       if (clsValue !== undefined && clsValue !== lastSentClsValue) {
         pending.push({
           kind: "web_vitals",
@@ -267,7 +280,10 @@ const startBrowserRum = (): void => {
       void recordError("unhandledrejection", "document", 0, 0)
     })
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") flushVitals()
+      if (document.visibilityState === "hidden") {
+        if (firstHiddenAt === undefined) firstHiddenAt = performance.now()
+        flushVitals()
+      }
     })
     window.addEventListener("pagehide", flushVitals)
   }

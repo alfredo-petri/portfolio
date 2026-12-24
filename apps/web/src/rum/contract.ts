@@ -139,8 +139,16 @@ export const clampRumSpanTimes = (
   return { startMs: start, endMs: Math.max(start, end) }
 }
 
+export const supportsEntryType = (
+  supported: readonly string[] | undefined,
+  type: string
+): boolean => Array.isArray(supported) && supported.includes(type)
+
 export const canTrackLcp = (startedHidden: boolean, visibilityState: string): boolean =>
   !startedHidden && visibilityState === "visible"
+
+export const isLcpEntryAllowed = (startTime: number, firstHiddenAt: number | undefined): boolean =>
+  firstHiddenAt === undefined || startTime <= firstHiddenAt
 
 export const parseBuildMeta = (content: string | null | undefined): RumBuildMeta | undefined => {
   if (!content) return undefined

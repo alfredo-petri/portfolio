@@ -12,10 +12,14 @@ import {
 
 type AttrValue = { stringValue?: string; doubleValue?: number }
 type Attr = { key: string; value: AttrValue }
+type Span = {
+  name: "web_vitals" | "js_error"
+  attributes: Attr[]
+}
 type Payload = {
   resourceSpans: {
     resource: { attributes: Attr[] }
-    scopeSpans: { spans: unknown[] }[]
+    scopeSpans: { spans: Span[] }[]
   }[]
 }
 
@@ -73,6 +77,16 @@ test("sends the RUM POST with the real page Origin and without cookie or referer
     ])
     await page.goto(`${server.origin}/`)
     await page.waitForLoadState("networkidle")
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new ErrorEvent("error", {
+          filename: `${location.origin}/app.js`,
+          lineno: 1,
+          colno: 1,
+        })
+      )
+    })
+    await page.waitForTimeout(50)
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
     await expect.poll(() => server.requests.length, { timeout: 5_000 }).toBeGreaterThan(0)
     const request = server.requests[0]
@@ -88,7 +102,14 @@ test("sends the RUM POST with the real page Origin and without cookie or referer
     expect(JSON.stringify(payload)).not.toContain("deployment.environment")
     const resourceAttrs = payload.resourceSpans[0]?.resource.attributes ?? []
     expect(attrString(resourceAttrs, "service.name")).toBe("portfolio-web")
-    expect(payload.resourceSpans[0]?.scopeSpans[0]?.spans.length).toBeGreaterThan(0)
+    const spans = payload.resourceSpans[0]?.scopeSpans[0]?.spans ?? []
+    expect(spans.some((span) => span.name === "js_error")).toBe(true)
+    expect(
+      spans.some(
+        (span) =>
+          span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "CLS"
+      )
+    ).toBe(false)
   } finally {
     await context.close()
     await gateway.stop()

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import {
   mkdirSync,
   mkdtempSync,
@@ -122,6 +123,15 @@ describe("web build with WEB_ADAPTER=node", () => {
     for (const file of staticFiles) {
       expect(readFileSync(join(client, file)), file).toEqual(readFileSync(join(staticOut, file)))
     }
+  })
+
+  it("keeps the default Vercel CSS asset unchanged", () => {
+    const cssFiles = walk(staticOut).filter((file) => file.endsWith(".css"))
+    expect(cssFiles).toEqual(["_astro/routes.COx0WSVl.css"])
+    const hash = createHash("sha256")
+      .update(readFileSync(join(staticOut, "_astro/routes.COx0WSVl.css")))
+      .digest("hex")
+    expect(hash).toBe("dc21f9455ae75454c4629adc78b2511d751edd7a720aba88baa7ea79c1126b81")
   })
 
   it("keeps browser RUM off in the default static build and enables it only with WEB_RUM", () => {

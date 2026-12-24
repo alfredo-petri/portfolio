@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext } from "@playwright/test"
+import { expect, test, type BrowserContext, type Page } from "@playwright/test"
 import { gzipSync } from "node:zlib"
 
 import {
@@ -191,13 +191,19 @@ const expectNoSensitiveContent = (
   }
 }
 
-const expectGatewayResponse = (post: BrowserPost): void => {
-  expect(post.url).toBe(`${ORIGIN}/rum/v1/traces`)
+const MODE_ORIGINS: Readonly<Record<(typeof RUM_MODES)[number], string>> = {
+  production: ORIGIN,
+  preview: "https://preview.example.test",
+  isolated: "https://isolated.example.test",
+}
+
+const expectGatewayResponse = (post: BrowserPost, origin = ORIGIN): void => {
+  expect(post.url).toBe(`${origin}/rum/v1/traces`)
   expect(post.headers["content-type"]).toBe("application/json")
   expect(post.headers.cookie).toBeUndefined()
   expect(post.headers.authorization).toBeUndefined()
   expect(post.headers.referer).toBeUndefined()
-  expect(post.headers.origin).toBe(ORIGIN)
+  expect(post.headers.origin).toBe(origin)
   expect(post.responseStatus).toBe(200)
   expect(post.responseHeaders["access-control-allow-origin"]).toBeUndefined()
   expect(post.responseHeaders["set-cookie"]).toBeUndefined()
@@ -207,7 +213,8 @@ const expectGatewayResponse = (post: BrowserPost): void => {
 
 const startRumEnvironment = async (
   mode: (typeof RUM_MODES)[number],
-  build: WebBuild
+  build: WebBuild,
+  pageOrigin = ORIGIN
 ): Promise<{
   web: StartedProcess
   gateway: StartedProcess
@@ -224,6 +231,7 @@ const startRumEnvironment = async (
     mode,
     socket: gatewayTemp.socket,
     collectorUrl: collector.url,
+    webOrigins: mode === "production" ? [ORIGIN] : [ORIGIN, pageOrigin],
   })
   return {
     web,
@@ -273,6 +281,7 @@ const installFakePerformance = async (
       callback: (list: { getEntries: () => unknown[] }) => void
     }[] = []
     class FakePerformanceObserver {
+      static supportedEntryTypes = ["largest-contentful-paint", "layout-shift", "event"]
       constructor(private readonly callback: (list: { getEntries: () => unknown[] }) => void) {}
       observe(init: { type?: string; entryTypes?: string[] }): void {
         const type = init.type ?? init.entryTypes?.[0] ?? ""
@@ -315,11 +324,7 @@ const installFakePerformance = async (
   }, options)
 }
 
-const emitRumEntry = async (
-  page: import("@playwright/test").Page,
-  type: string,
-  entry: unknown
-): Promise<void> => {
+const emitRumEntry = async (page: Page, type: string, entry: unknown): Promise<void> => {
   await page.evaluate(
     ({ entryType, payload }) => {
       const emit = Reflect.get(window, "__rumEmit") as
@@ -331,15 +336,30 @@ const emitRumEntry = async (
   )
 }
 
-const setVisibility = async (
-  page: import("@playwright/test").Page,
-  next: string
-): Promise<void> => {
+const setVisibility = async (page: Page, next: string): Promise<void> => {
   await page.evaluate((state) => {
     const set = Reflect.get(window, "__setVisibility") as ((state: string) => void) | undefined
     set?.(state)
   }, next)
 }
+
+const dispatchErrorEvent = async (page: Page, line: number): Promise<void> => {
+  await page.evaluate((lineno) => {
+    window.dispatchEvent(
+      new ErrorEvent("error", {
+        filename: `${location.origin}/_astro/app.js`,
+        lineno,
+        colno: 1,
+      })
+    )
+  }, line)
+}
+
+const readRumFetchBodies = (page: Page): Promise<string[]> =>
+  page.evaluate(() => {
+    const fetches = Reflect.get(window, "__rumFetches") as { body?: string | null }[] | undefined
+    return (fetches ?? []).map((call) => call.body ?? "")
+  })
 
 test.describe.configure({ mode: "serial" })
 
@@ -362,7 +382,8 @@ test.describe("browser RUM", () => {
     test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
     test.setTimeout(60_000)
     for (const mode of RUM_MODES) {
-      const environment = await startRumEnvironment(mode, requireBuild())
+      const pageOrigin = MODE_ORIGINS[mode]
+      const environment = await startRumEnvironment(mode, requireBuild(), pageOrigin)
       const context = await browser.newContext()
       const page = await context.newPage()
       const posts: BrowserPost[] = []
@@ -372,7 +393,7 @@ test.describe("browser RUM", () => {
         {
           name: "session",
           value: "secret-cookie",
-          domain: "alfredopetri.dev.br",
+          domain: new URL(pageOrigin).hostname,
           path: "/",
           secure: true,
           httpOnly: true,
@@ -382,9 +403,10 @@ test.describe("browser RUM", () => {
         webSocket: environment.webTemp.socket,
         gatewaySocket: environment.gatewayTemp.socket,
         posts,
+        origin: pageOrigin,
       })
       try {
-        const response = await page.goto(`${ORIGIN}/`)
+        const response = await page.goto(`${pageOrigin}/`)
         expect(response?.status()).toBe(200)
         await page.waitForLoadState("networkidle")
         await page.evaluate(() => {
@@ -437,7 +459,7 @@ test.describe("browser RUM", () => {
         const homeSpans = posts.flatMap((post) => {
           const payload = parsePayload(post.body)
           expectClosedPayload(payload, "home_en")
-          expectGatewayResponse(post)
+          expectGatewayResponse(post, pageOrigin)
           expectNoSensitiveContent(post.body)
           return spansOf(payload)
         })
@@ -483,7 +505,7 @@ test.describe("browser RUM", () => {
           expect(attrString(attrs, "deployment.environment")).toBe(stamped)
           expectNoSensitiveContent(request.text, { allowStampedEnvironment: true })
         }
-        expect(requestedUrls.every((url) => url.startsWith(`${ORIGIN}/`))).toBe(true)
+        expect(requestedUrls.every((url) => url.startsWith(`${pageOrigin}/`))).toBe(true)
       } finally {
         await context.close()
         await environment.close()
@@ -762,7 +784,69 @@ test.describe("browser RUM", () => {
     }
   })
 
-  test("bounds error sends under a storm of 1000 errors", async ({ context, page }) => {
+  test("sends exactly three batches for four distinct errors spaced beyond the delay", async ({
+    context,
+    page,
+  }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context, { fakeFetch: true })
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      for (let line = 1; line <= 4; line++) {
+        await dispatchErrorEvent(page, line)
+        await page.waitForTimeout(350)
+      }
+      const calls = await readRumFetchBodies(page)
+      expect(calls).toHaveLength(3)
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("deduplicates identical errors into one span and one send", async ({ context, page }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context, { fakeFetch: true })
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await dispatchErrorEvent(page, 42)
+      await page.waitForTimeout(350)
+      await dispatchErrorEvent(page, 42)
+      await page.waitForTimeout(350)
+      const calls = await readRumFetchBodies(page)
+      expect(calls).toHaveLength(1)
+      const errorSpans = calls.flatMap((body) =>
+        spansOf(parsePayload(body)).filter((span) => span.name === "js_error")
+      )
+      expect(errorSpans).toHaveLength(1)
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("bounds error sends under a storm of 1000 errors to exactly 20 spans", async ({
+    context,
+    page,
+  }) => {
     test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
     test.setTimeout(60_000)
     const environment = await startRumEnvironment("production", requireBuild())
@@ -788,17 +872,74 @@ test.describe("browser RUM", () => {
         }
       })
       await page.waitForTimeout(800)
-      const calls = await page.evaluate(() => {
-        const fetches = Reflect.get(window, "__rumFetches") as
-          | { body?: string | null }[]
-          | undefined
-        return (fetches ?? []).map((call) => call.body ?? "")
-      })
-      expect(calls.length).toBeLessThanOrEqual(2)
+      const calls = await readRumFetchBodies(page)
+      expect(calls.length).toBeGreaterThan(0)
       const errorSpans = calls.flatMap((body) =>
         spansOf(parsePayload(body)).filter((span) => span.name === "js_error")
       )
-      expect(errorSpans.length).toBeLessThanOrEqual(20)
+      expect(errorSpans).toHaveLength(20)
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("discards LCP entries observed after the first hidden", async ({ context, page }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context)
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await emitRumEntry(page, "largest-contentful-paint", { startTime: 50 })
+      await setVisibility(page, "hidden")
+      await waitForPost(posts, (body) =>
+        spansOf(body).some(
+          (span) =>
+            span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "LCP"
+        )
+      )
+      await setVisibility(page, "visible")
+      await emitRumEntry(page, "largest-contentful-paint", { startTime: 100_000 })
+      await setVisibility(page, "hidden")
+      await page.waitForTimeout(300)
+      const lcpSpans = posts
+        .flatMap((post) => spansOf(parsePayload(post.body)))
+        .filter(
+          (span) =>
+            span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "LCP"
+        )
+      expect(lcpSpans).toHaveLength(1)
+      expect(
+        lcpSpans[0]?.attributes.find((attr) => attr.key === "web_vital.value")?.value.doubleValue
+      ).toBeCloseTo(50)
+
+      const secondPage = await context.newPage()
+      await secondPage.goto(`${ORIGIN}/`)
+      await secondPage.waitForLoadState("networkidle")
+      await setVisibility(secondPage, "hidden")
+      await secondPage.waitForTimeout(100)
+      await setVisibility(secondPage, "visible")
+      await emitRumEntry(secondPage, "largest-contentful-paint", { startTime: 100_000 })
+      await setVisibility(secondPage, "hidden")
+      await secondPage.waitForTimeout(300)
+      const allLcpSpans = posts
+        .flatMap((post) => spansOf(parsePayload(post.body)))
+        .filter(
+          (span) =>
+            span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "LCP"
+        )
+      expect(allLcpSpans).toHaveLength(1)
+      expect(
+        allLcpSpans[0]?.attributes.find((attr) => attr.key === "web_vital.value")?.value.doubleValue
+      ).toBeCloseTo(50)
     } finally {
       await context.unroute(`${ORIGIN}/**`)
       await environment.close()

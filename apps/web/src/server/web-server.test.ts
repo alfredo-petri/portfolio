@@ -307,9 +307,16 @@ describe("web server on a Unix socket", () => {
   it("rejects raw fragment markers in the request target without redirecting", async () => {
     for (const mode of MODES) {
       await withServer(mode, async (socket) => {
-        for (const path of ["/pt-br/#", "/foo/#a", "/x/%2e#a"]) {
+        for (const path of [
+          "/pt-br/#",
+          "/foo/#a",
+          "/x/%2e#a",
+          "/pt-br/%23",
+          "/foo/%23a",
+          "/x/%2e%23a",
+        ]) {
           const response = await request(socket, path)
-          expect([400, 404], `${mode} ${path}`).toContain(response.status)
+          expect(response.status, `${mode} ${path}`).toBe(400)
           expect(response.headers.location, `${mode} ${path}`).toBeUndefined()
           expect(response.text, `${mode} ${path}`).not.toContain("Allow: /")
           expect(response.text, `${mode} ${path}`).not.toContain("pt-br/")
