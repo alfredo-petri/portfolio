@@ -134,6 +134,7 @@ export const provisionDatabaseRoles = async (
         const databaseName = rows[0]?.name
         if (!databaseName) throw new Error("the provisioned database name is unavailable")
         await configureDatabaseAccess(client, databaseName)
+        await grantBackupPreMigrationAccess(client)
         await client.query("COMMIT")
       } catch (error) {
         await client.query("ROLLBACK").catch(() => undefined)
@@ -190,4 +191,10 @@ export const configureTestDatabaseAccess = async (
 // their objects. The SQL file is static and contains no credentials.
 export const applyDatabasePrivileges = async (client: pg.Client): Promise<void> => {
   await client.query(sql("grants.sql"))
+}
+
+// Existing databases need the backup read path before db:migrate can run (Spec 004, 6.1/6.2/8.1).
+// Called by provisioning after adopting existing objects; future objects still wait for grants.sql.
+export const grantBackupPreMigrationAccess = async (client: pg.Client): Promise<void> => {
+  await client.query(sql("backup-access.sql"))
 }

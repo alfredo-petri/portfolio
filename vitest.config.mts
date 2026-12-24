@@ -71,6 +71,14 @@ export default {
       packageUnit("unix-socket-unit", "packages/unix-socket", [
         "packages/unix-socket/src/**/*.test.ts",
       ]),
+      packageUnit("operations-unit", "packages/operations", [
+        "packages/operations/src/**/*.test.ts",
+      ]),
+      integration(
+        "operations-integration",
+        ["packages/operations/src/**/*.int.test.ts"],
+        "./packages/db/src/testing/global-setup.ts"
+      ),
       packageUnit("shared-kernel-unit", "packages/shared-kernel", [
         "packages/shared-kernel/src/**/*.test.ts",
       ]),

@@ -113,6 +113,7 @@ const RUNTIME_PACKAGES = [
   "packages/access",
   "packages/contact",
   "packages/db",
+  "packages/operations",
   "packages/runtime-config",
   "packages/shared-kernel",
   "packages/telemetry",
