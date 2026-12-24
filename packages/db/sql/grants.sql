@@ -211,5 +211,5 @@ REVOKE ALL ON FUNCTION app.register_erasure() FROM
   PUBLIC, portfolio_migration, portfolio_api, portfolio_worker, portfolio_backup;
 REVOKE ALL ON FUNCTION app.erasure_registry_state(uuid, uuid) FROM
   PUBLIC, portfolio_migration, portfolio_api, portfolio_worker, portfolio_backup;
-GRANT EXECUTE ON FUNCTION app.erasure_registry_state(uuid, uuid) TO portfolio_worker;
+GRANT EXECUTE ON FUNCTION app.erasure_registry_state(uuid, uuid) TO portfolio_worker, portfolio_migration;
 RESET ROLE;

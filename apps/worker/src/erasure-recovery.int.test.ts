@@ -80,6 +80,21 @@ describe("recoverStalledErasures (Spec 004, 8.1)", () => {
     expect(await jobStates(harness, operationId)).toEqual(["created"])
   })
 
+  it("does not requeue a pending operation whose registry is already closed (P3r)", async () => {
+    const operationId = await requestErasure(harness)
+    await harness.database.pool.query("delete from pgboss.job where id = $1", [operationId])
+    await harness.database.pool.query(
+      `update app.erasure_registry
+          set state = 'denied', state_version = 2, reason = 'denied',
+              sequence = nextval('app.erasure_registry_sequence')
+        where operation_id = $1`,
+      [operationId]
+    )
+
+    expect(await recover()).toMatchObject({ requeued: 0, exhausted: 0 })
+    expect(await jobStates(harness, operationId)).toEqual([])
+  })
+
   it.each(["created", "retry", "active"])(
     "leaves an erasure with a job %s alone",
     async (state) => {

@@ -20,10 +20,15 @@ const isLive = sql`j.name = ${QUEUES.contactErase} and j.state in ('created', 'r
 const isExhausted = sql`j.name = ${QUEUES.contactEraseDead}
   or (j.name = ${QUEUES.contactErase} and j.state = 'failed')`
 
+const registryPending = sql`coalesce(
+  app.erasure_registry_state(${operation.organizationId}, ${operation.id}), 'pending'
+) = 'pending'`
+
 const stalled = and(
   eq(operation.action, "contact-message.erase"),
   eq(operation.status, "pending"),
   isNull(operation.exhaustedAt),
+  registryPending,
   sql`not ${hasJob(isLive)}`
 )
 

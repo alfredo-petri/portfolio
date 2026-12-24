@@ -10,6 +10,6 @@ GRANT USAGE, CREATE ON SCHEMA "app" TO "portfolio_erasure_trigger";--> statement
 ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) OWNER TO "portfolio_erasure_trigger";--> statement-breakpoint
 SET ROLE "portfolio_erasure_trigger";--> statement-breakpoint
 REVOKE ALL ON FUNCTION "app"."erasure_registry_state"(uuid, uuid) FROM PUBLIC;--> statement-breakpoint
-GRANT EXECUTE ON FUNCTION "app"."erasure_registry_state"(uuid, uuid) TO "portfolio_worker";--> statement-breakpoint
+GRANT EXECUTE ON FUNCTION "app"."erasure_registry_state"(uuid, uuid) TO "portfolio_worker", "portfolio_migration";--> statement-breakpoint
 RESET ROLE;--> statement-breakpoint
 REVOKE CREATE ON SCHEMA "app" FROM "portfolio_erasure_trigger";

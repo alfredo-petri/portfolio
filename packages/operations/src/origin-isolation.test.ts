@@ -70,6 +70,76 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
     expect(existsSync(originDirectory)).toBe(true)
   })
 
+  it("rejects a restoration authorization, an early attempt, the active target and a failed removal while auditing every attempt", async () => {
+    const { stateDirectory, originDirectory, activeDirectory, clock } = await setup()
+    clock.advance(7 * 24 * 60 * 60 * 1000)
+    const audit: unknown[] = []
+    const base = {
+      directory: stateDirectory,
+      originId: "origin-2026-12-24",
+      clock,
+      activeTargetPath: activeDirectory,
+      audit: (entry: unknown) => audit.push(entry),
+    }
+    const restorationAuthorization = {
+      kind: "restoration",
+      owner: "Synthetic Owner",
+      backupId: "backup-1",
+      confirmedAt: "2026-12-31T10:00:00.000Z",
+    }
+    const wrongKind = await discardIsolatedOrigin({
+      ...base,
+      confirmation: restorationAuthorization as never,
+    })
+    expect(wrongKind).toEqual({ discarded: false, reason: "confirmation_kind_invalid" })
+
+    const early = await discardIsolatedOrigin({
+      ...base,
+      clock: new ManualClock("2026-12-30T10:00:00.000Z"),
+      confirmation: {
+        kind: "origin-discard",
+        originId: "origin-2026-12-24",
+        owner: "Synthetic Owner",
+        confirmedAt: "2026-12-30T09:59:00.000Z",
+      },
+    })
+    expect(early).toEqual({ discarded: false, reason: "retention_period_not_elapsed" })
+
+    const active = await discardIsolatedOrigin({
+      ...base,
+      activeTargetPath: originDirectory,
+      confirmation: {
+        kind: "origin-discard",
+        originId: "origin-2026-12-24",
+        owner: "Synthetic Owner",
+        confirmedAt: "2026-12-31T10:00:00.000Z",
+      },
+    })
+    expect(active).toEqual({ discarded: false, reason: "target_is_active_database" })
+
+    const failing = await discardIsolatedOrigin({
+      ...base,
+      confirmation: {
+        kind: "origin-discard",
+        originId: "origin-2026-12-24",
+        owner: "Synthetic Owner",
+        confirmedAt: "2026-12-31T10:00:00.000Z",
+      },
+      removeOrigin: () => {
+        throw new Error("volume busy")
+      },
+    })
+    expect(failing).toEqual({ discarded: false, reason: "removal_failed" })
+    expect(existsSync(originDirectory)).toBe(true)
+    expect(existsSync(activeDirectory)).toBe(true)
+    expect(audit).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "confirmation_kind_invalid" }),
+      expect.objectContaining({ decision: "denied", reason: "retention_period_not_elapsed" }),
+      expect.objectContaining({ decision: "denied", reason: "target_is_active_database" }),
+      expect.objectContaining({ decision: "denied", reason: "removal_failed", result: "failed" }),
+    ])
+  })
+
   it("refuses discard without specific owner confirmation even after the deadline and audits both attempts", async () => {
     const { stateDirectory, originDirectory, activeDirectory, clock } = await setup()
     clock.advance(7 * 24 * 60 * 60 * 1000 + 1)

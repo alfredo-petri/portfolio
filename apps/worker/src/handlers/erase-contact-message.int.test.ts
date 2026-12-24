@@ -784,6 +784,37 @@ describe("contact.erase worker", () => {
       const [job] = await harness.context.boss.findJobs(QUEUES.contactErase)
       expect(job?.state).toBe("completed")
     })
+
+    it("refuses a pending operation whose registry is already done as well", async () => {
+      const messageId = await harness.submitMessage()
+      const { operationId } = await harness.requestErasure(messageId)
+      await harness.database.pool.query(
+        `update app.erasure_registry
+            set state = 'done', state_version = 2, reason = null,
+                sequence = nextval('app.erasure_registry_sequence')
+          where operation_id = $1`,
+        [operationId]
+      )
+      const handler = createEraseHandler(harness.context)
+
+      const result = await harness.runNext<EraseJobData>(QUEUES.contactErase, handler)
+
+      expect(result).toEqual({
+        outcome: { outcome: "refused", operationId, reason: "registry_closed" },
+      })
+      const state = await harness.database.pool.query(
+        `select
+           (select name from app.contact_message where id = $1) as name,
+           (select status from app.operation where id = $2) as status,
+           (select state from app.erasure_registry where operation_id = $2) as registered,
+           (select count(*)::int from app.domain_event where subject_id = $1 and type = 'contact.message-erased') as events,
+           (select count(*)::int from app.audit_entry where operation_id = $2) as audits`,
+        [messageId, operationId]
+      )
+      expect(state.rows).toEqual([
+        { name: "Example Person", status: "pending", registered: "done", events: 0, audits: 0 },
+      ])
+    })
   })
 
   describe("actor identity comes from the persisted operation", () => {
