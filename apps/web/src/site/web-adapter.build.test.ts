@@ -27,6 +27,7 @@ const ORIGIN = "https://alfredopetri.dev.br"
 const RUNTIME_GENERATED_FILES = ["robots.txt", "sitemap-0.xml", "sitemap-index.xml"] as const
 const BUILD_KEYS = [
   "WEB_ADAPTER",
+  "WEB_RUM",
   "VERCEL_ENV",
   "VERCEL_GIT_COMMIT_SHA",
   "GITHUB_SHA",
@@ -43,12 +44,13 @@ const buildEnv = (extraEnv: Record<string, string>): NodeJS.ProcessEnv => {
   return { ...base, ASTRO_TELEMETRY_DISABLED: "1", ...extraEnv }
 }
 
-const build = (name: string, extraEnv: Record<string, string>): string => {
+const build = (name: string, extraEnv: Record<string, string>, timeout = 30_000): string => {
   const outDir = join(OUT, name)
   execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
     cwd: APP,
     env: buildEnv(extraEnv),
     stdio: "pipe",
+    timeout,
   })
   return outDir
 }
@@ -121,6 +123,68 @@ describe("web build with WEB_ADAPTER=node", () => {
       expect(readFileSync(join(client, file)), file).toEqual(readFileSync(join(staticOut, file)))
     }
   })
+
+  it("keeps browser RUM off in the default static build and enables it only with WEB_RUM", () => {
+    const scriptText = (root: string): string => {
+      const html = readFileSync(join(root, "index.html"), "utf8")
+      if (html.includes("rum/v1/traces")) return html
+      return walk(root)
+        .filter((file) => file.endsWith(".js"))
+        .map((file) => readFileSync(join(root, file), "utf8"))
+        .join("\n")
+    }
+    for (const root of [staticOut, join(nodeOut, "client")]) {
+      for (const page of ["index.html", "pt-br/index.html", "404.html"]) {
+        expect(readFileSync(join(root, page), "utf8"), page).not.toContain("rum/v1/traces")
+      }
+      expect(scriptText(root)).not.toContain("rum/v1/traces")
+      expect(walk(root).some((file) => file.includes("rum-client"))).toBe(false)
+    }
+
+    const staticRum = build(
+      "static-rum",
+      {
+        WEB_RUM: "true",
+        VERCEL_ENV: "production",
+        VERCEL_GIT_COMMIT_SHA: COMMIT,
+      },
+      60_000
+    )
+    const nodeRum = build(
+      "node-rum",
+      {
+        WEB_ADAPTER: "node",
+        WEB_RUM: "true",
+        PUBLIC_ORIGIN: ORIGIN,
+        SERVICE_VERSION: VERSION,
+        SERVICE_COMMIT_SHA: COMMIT,
+      },
+      60_000
+    )
+    const nodeRumClient = join(nodeRum, "client")
+    for (const root of [staticRum, nodeRumClient]) {
+      for (const page of ["index.html", "pt-br/index.html", "404.html"]) {
+        expect(readFileSync(join(root, page), "utf8"), page).toContain("module")
+      }
+      expect(scriptText(root)).toContain("rum/v1/traces")
+    }
+    expect(walk(staticRum)).toEqual(walk(nodeRumClient))
+    for (const file of walk(staticRum)) {
+      expect(readFileSync(join(staticRum, file)), file).toEqual(
+        readFileSync(join(nodeRumClient, file))
+      )
+    }
+    expect(readFileSync(join(staticRum, "index.html"))).not.toEqual(
+      readFileSync(join(staticOut, "index.html"))
+    )
+    expect(
+      buildFailure("invalid-rum-flag", {
+        WEB_RUM: "on",
+        VERCEL_ENV: "production",
+        VERCEL_GIT_COMMIT_SHA: COMMIT,
+      })
+    ).toMatch(/Invalid WEB_RUM/)
+  }, 120_000)
 
   it.each([
     [

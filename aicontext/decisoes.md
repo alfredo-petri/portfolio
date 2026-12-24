@@ -8,6 +8,12 @@
 - **`check-migrations` fora do runtime:** `cli/check-migrations` e `migration-check` dependem de `drizzle-kit` (devDependency) e ficam fora do `dist`; o runtime executa `migrate`, `bootstrap-owner`, `revoke-grant` e `provision-roles` por `node dist/cli/*.js`.
 - **Web:** o build Astro da P3h permanece como está (estático por padrão e adapter Node por flag); o empacotamento da imagem da web e o wrapper compilado ficam na P3l.
 
+## 2026-12-24 — RUM no navegador e endurecimento do wrapper web (Spec 004, P3j)
+
+- **Flag de build `WEB_RUM=true`:** o script RUM não é uma tag fixa no template. A integração Astro só emite o asset com hash e injeta a tag module quando a flag é `true`; ausente (padrão da Vercel) não muda o HTML, os assets nem o CSS, que exclui `src/rum` da varredura do Tailwind. Com a flag ligada, os builds estático e Node continuam equivalentes e o mesmo digest serve os três modos de runtime.
+- **Script próprio sem dependência:** lê `service.version` sem `+sha` e `vcs.revision` 40 hex do `<meta name="version">`, gera `service.instance.id` por carregamento e envia o envelope OTLP mínimo fechado por `fetch` keepalive same-origin, `credentials: "omit"` e `no-referrer`, sem `deployment.environment` (campo carimbado pelo gateway), sem cookie/referrer/PII, sem CORS e sem retry. Web Vitals saem em `visibilitychange`/`pagehide`; erros saem com fingerprint SHA-256 de tipo+asset relativo+linha/coluna, sem mensagem/stack. O teste Playwright roteia a origem apex para os sockets Unix reais do wrapper e do gateway nos modos `production`/`preview`/`isolated`, além do teto de 105.624 B gzip (101.844 B com RUM).
+- **Revisão da P3h aplicada na P3j:** só arquivo ausente responde 404; outros erros de abertura/leitura respondem 500 com `no-store`; `#` cru/decodificado no alvo responde 400 sem `Location`; `/_server-islands/*` responde o 404 bilíngue para GET e POST; a drenagem é dirigida por eventos; descritores são consultados até zero com prazo e com arquivo maior que o buffer; sockets de teste ficam em `tmpdir()`.
+
 ## 2026-12-22 — D-048: a VPS busca a release
 
 | Decisão | Alternativa avaliada | Impacto |
