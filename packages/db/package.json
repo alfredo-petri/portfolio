@@ -13,8 +13,7 @@
     "./testing": {
       "types": "./src/testing/index.ts",
       "development": "./src/testing/index.ts",
-      "production": "./src/testing/index.ts",
-      "default": "./dist/testing/index.js"
+      "production": "./src/testing/index.ts"
     },
     "./testing/global-setup": {
       "types": "./src/testing/global-setup.ts",

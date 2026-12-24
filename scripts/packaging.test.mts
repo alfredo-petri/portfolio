@@ -1,63 +1,25 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { join, relative, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
 import { after, before, describe, it } from "node:test"
 
-const ROOT = resolve(import.meta.dirname, "..")
-const PNPM_ENV = {
-  ...process.env,
-  // Deploy applies --prod/--no-optional to the workspace state; never let a later pnpm command
-  // react by reinstalling dependencies in the checkout.
-  npm_config_verify_deps_before_run: "false",
-  pnpm_config_verify_deps_before_run: "false",
-}
-
-const run = (
-  command: string,
-  args: string[],
-  options: { cwd?: string; env?: NodeJS.ProcessEnv } = {}
-) => {
-  const result = spawnSync(command, args, {
-    cwd: options.cwd ?? ROOT,
-    env: options.env ?? PNPM_ENV,
-    encoding: "utf8",
-  })
-  if (result.error) throw result.error
-  assert.equal(
-    result.status,
-    0,
-    `${command} ${args.join(" ")} failed (exit ${result.status}):\n${result.stdout}\n${result.stderr}`
-  )
-  return result
-}
-
-const buildRuntime = () => {
-  run("pnpm", [
-    "-r",
-    "--if-present",
-    "--filter",
-    "./packages/*",
-    "--filter",
-    "@portfolio/api",
-    "--filter",
-    "@portfolio/worker",
-    "--filter",
-    "@portfolio/rum-gateway",
-    "run",
-    "build",
-  ])
-}
-
-const deploy = (name: string, target: string) => {
-  run("pnpm", ["--filter", name, "deploy", "--prod", "--legacy", "--no-optional", target])
-}
+import { buildRuntime, deployIntoTemporaryWorkspace, walk } from "./packaging-runtime.mts"
 
 const ORG_ID = "0190d5a0-0000-7000-8000-00000000e001"
 const COMMIT = "a".repeat(40)
+const WORKER_PORT = 9464
 
 const productionEnv = (databaseUrl: string): NodeJS.ProcessEnv => ({
   PATH: process.env.PATH ?? "",
@@ -80,38 +42,240 @@ const productionEnv = (databaseUrl: string): NodeJS.ProcessEnv => ({
   OTEL_EXPORTER_OTLP_ENDPOINT: "https://otel.example.com",
 })
 
+const workerProductionEnv = (databaseUrl: string): NodeJS.ProcessEnv => ({
+  PATH: process.env.PATH ?? "",
+  NODE_DISABLE_COMPILE_CACHE: "1",
+  PORTFOLIO_RUNTIME_ENV: "production",
+  DEPLOYMENT_ENVIRONMENT: "production",
+  SERVICE_VERSION: "0.4.2",
+  SERVICE_COMMIT_SHA: COMMIT,
+  DATABASE_URL: databaseUrl,
+  WORKER_HEALTH_PORT: String(WORKER_PORT),
+  OTEL_EXPORTER_OTLP_ENDPOINT: "https://otel.example.com",
+})
+
+const developmentEnv = (databaseUrl: string): NodeJS.ProcessEnv => ({
+  PATH: process.env.PATH ?? "",
+  NODE_DISABLE_COMPILE_CACHE: "1",
+  DATABASE_URL: databaseUrl,
+  PORTFOLIO_ORGANIZATION_ID: ORG_ID,
+  BETTER_AUTH_URL: "http://127.0.0.1:4000",
+  WEB_ORIGINS: "http://127.0.0.1:4321",
+  OPERATION_HASH_SECRET: "operation-hash-secret-with-at-least-32-chars",
+  BETTER_AUTH_SECRET: "better-auth-secret-with-at-least-32-characters",
+})
+
+const probeModule = (
+  cwd: string,
+  file: string,
+  env: NodeJS.ProcessEnv,
+  body: string
+): ReturnType<typeof spawnSync> =>
+  spawnSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      body.replace("FILE", JSON.stringify(pathToFileURL(join(cwd, file)).href)),
+    ],
+    { cwd, env, encoding: "utf8" }
+  )
+
 describe("packaged runtime (T26)", () => {
   const sandbox = mkdtempSync(join(tmpdir(), "portfolio-packaging-"))
+  const api = join(sandbox, "apps/api")
+  const worker = join(sandbox, "apps/worker")
+  const db = join(sandbox, "packages/db")
 
-  before(() => {
+  before(async () => {
     buildRuntime()
+    await deployIntoTemporaryWorkspace(sandbox, [
+      ["@portfolio/api", api],
+      ["@portfolio/worker", worker],
+      ["@portfolio/db", db],
+    ])
   })
 
   after(() => {
     rmSync(sandbox, { recursive: true, force: true })
-    // A deploy with --prod/--no-optional records those settings in the checkout workspace state.
-    run("pnpm", ["install", "--frozen-lockfile"], { env: { ...PNPM_ENV, CI: "true" } })
   })
 
-  it("loads the API production configuration from a package deployed outside the checkout", () => {
-    const api = join(sandbox, "apps/api")
-    deploy("@portfolio/api", api)
+  it("loads the API and worker production configuration from a package deployed outside the checkout", () => {
     assert.equal(existsSync(join(api, "dist/server.js")), true, "API dist/server.js is missing")
+    assert.equal(existsSync(join(worker, "dist/main.js")), true, "worker dist/main.js is missing")
 
     // The fallback reader points three levels above dist/config.js; it must not be consulted.
     writeFileSync(join(sandbox, "package.json"), "{ this is not valid JSON")
 
-    const probe = [
-      `const { loadApiConfig } = await import(${JSON.stringify(pathToFileURL(join(api, "dist/config.js")).href)})`,
-      "const config = loadApiConfig(process.env)",
-      "process.stdout.write(config.serviceVersion)",
-    ].join("\n")
-    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe], {
-      cwd: api,
-      env: productionEnv("postgres://api:api-password@127.0.0.1:1/portfolio"),
-      encoding: "utf8",
+    for (const [cwd, file, load, env, expected] of [
+      [
+        api,
+        "dist/config.js",
+        "loadApiConfig",
+        productionEnv("postgres://api:api-password@127.0.0.1:1/portfolio"),
+        "0.4.2",
+      ],
+      [
+        worker,
+        "dist/config.js",
+        "loadWorkerConfig",
+        workerProductionEnv("postgres://worker:worker-password@127.0.0.1:1/portfolio"),
+        "0.4.2",
+      ],
+    ] as const) {
+      const result = probeModule(
+        cwd,
+        file,
+        env,
+        `const { ${load} } = await import(FILE)\nconst config = ${load}(process.env)\nprocess.stdout.write(config.serviceVersion)`
+      )
+      assert.equal(result.status, 0, String(result.stderr))
+      assert.equal(result.stdout, expected)
+    }
+  })
+
+  it("refuses a release configuration without SERVICE_VERSION when package.json is unavailable", () => {
+    rmSync(join(sandbox, "package.json"), { force: true })
+    const result = probeModule(
+      api,
+      "dist/config.js",
+      developmentEnv("postgres://api:api-password@127.0.0.1:1/portfolio"),
+      `const { loadApiConfig } = await import(FILE)\ntry {\n  loadApiConfig(process.env)\n  process.stdout.write("loaded")\n} catch (error) {\n  process.stderr.write(error instanceof Error ? error.message : String(error))\n  process.exitCode = 1\n}`
+    )
+    assert.notEqual(result.status, 0)
+    assert.equal(result.stdout, "")
+    assert.match(String(result.stderr), /SERVICE_VERSION/)
+    assert.doesNotMatch(String(result.stderr), /ENOENT|at /)
+  })
+
+  it("deploys only compiled JavaScript, runtime files, migrations and runtime dependencies", () => {
+    for (const directory of [api, worker, db]) {
+      const files = walk(directory)
+      for (const path of files) {
+        const relativePath = relative(directory, path)
+        const stats = lstatSync(path)
+        if (stats.isSymbolicLink()) {
+          const target = realpathSync(path)
+          assert.equal(
+            target.startsWith(realpathSync(directory)),
+            true,
+            `${relativePath} points outside the package: ${target}`
+          )
+          continue
+        }
+        if (!stats.isFile()) continue
+        assert.doesNotMatch(relativePath, /^src\//, `${relativePath} should not ship source files`)
+        assert.doesNotMatch(
+          relativePath,
+          /\.ts$/,
+          `${relativePath} is an executable TypeScript file`
+        )
+        if (relativePath.startsWith("node_modules/") && relativePath.endsWith("package.json")) {
+          const manifest = JSON.parse(readFileSync(path, "utf8")) as { name?: string }
+          const name = manifest.name ?? ""
+          assert.equal(
+            /^(typescript|vitest|drizzle-kit|@vitest\/|@types\/)/.test(name),
+            false,
+            `${relativePath} installs dev dependency ${name}`
+          )
+        }
+      }
+      for (const required of [
+        "package.json",
+        ...(directory === db
+          ? [
+              "dist/cli/migrate.js",
+              "dist/cli/bootstrap-owner.js",
+              "migrations/meta/_journal.json",
+              "sql/roles.sql",
+              "sql/grants.sql",
+            ]
+          : [directory === api ? "dist/server.js" : "dist/main.js"]),
+      ]) {
+        assert.equal(
+          existsSync(join(directory, required)),
+          true,
+          `${relative(directory, join(directory, required))} is missing`
+        )
+      }
+    }
+
+    assert.equal(existsSync(join(db, "dist/testing")), false, "test helpers must not ship")
+    assert.equal(
+      existsSync(join(db, "dist/migration-check.js")),
+      false,
+      "dev-only checker must not ship"
+    )
+
+    const workspacePackages = walk(join(api, "node_modules"))
+      .filter((path) => path.endsWith("package.json"))
+      .map((path) => ({
+        path,
+        manifest: JSON.parse(readFileSync(path, "utf8")) as {
+          name?: string
+          exports?: Record<string, unknown>
+        },
+      }))
+      .filter(({ manifest }) => manifest.name?.startsWith("@portfolio/"))
+    for (const { path, manifest } of workspacePackages) {
+      const directory = resolve(path, "..")
+      assert.equal(existsSync(join(directory, "src")), false, `${manifest.name} ships src`)
+      const entry = (
+        manifest.exports as Record<string, Record<string, string> | string> | undefined
+      )?.["."]
+      const target = typeof entry === "string" ? entry : entry?.default
+      assert.match(target ?? "", /^\.\/dist\/.*\.js$/)
+      assert.equal(
+        existsSync(join(directory, target ?? "")),
+        true,
+        `${manifest.name} missing ${target}`
+      )
+    }
+    assert.equal(workspacePackages.length > 0, true)
+  })
+
+  it("runs the packaged database CLIs with Node alone and refuses missing configuration", () => {
+    const env = { PATH: process.env.PATH ?? "", NODE_DISABLE_COMPILE_CACHE: "1" }
+    const runCli = (entry: string, environment: NodeJS.ProcessEnv = env, args: string[] = []) =>
+      spawnSync(process.execPath, [join(db, entry), ...args], {
+        cwd: db,
+        env: environment,
+        encoding: "utf8",
+        timeout: 10_000,
+      })
+
+    const migrateMissing = runCli("dist/cli/migrate.js")
+    assert.equal(migrateMissing.status, 1)
+    assert.equal(migrateMissing.stdout, "")
+    assert.equal(migrateMissing.stderr, "DATABASE_URL is required to run migrations.\n")
+
+    const migrateUnreachable = runCli("dist/cli/migrate.js", {
+      ...env,
+      DATABASE_URL: "postgres://user:password@127.0.0.1:1/portfolio",
     })
-    assert.equal(result.status, 0, result.stderr)
-    assert.equal(result.stdout, "0.4.2")
+    assert.equal(migrateUnreachable.status, 1)
+    assert.equal(migrateUnreachable.stdout, "")
+    assert.equal(
+      migrateUnreachable.stderr,
+      "migrate failed: could not connect to the database (ECONNREFUSED)\n"
+    )
+
+    const bootstrap = runCli("dist/cli/bootstrap-owner.js")
+    assert.equal(bootstrap.status, 1)
+    assert.match(String(bootstrap.stderr), /^Usage: DATABASE_URL=/)
+
+    const revoke = runCli("dist/cli/revoke-grant.js")
+    assert.equal(revoke.status, 1)
+    assert.match(String(revoke.stderr), /^Usage: DATABASE_URL=/)
+
+    const provision = runCli("dist/cli/provision-roles.js")
+    assert.equal(provision.status, 1)
+    assert.match(String(provision.stderr), /^provision-roles: DATABASE_ADMIN_URL/)
+    assert.doesNotMatch(
+      [migrateMissing, migrateUnreachable, bootstrap, revoke, provision]
+        .map((result) => String(result.stderr))
+        .join("\n"),
+      /ERR_MODULE_NOT_FOUND|ERR_UNSUPPORTED|Cannot find (module|package)|at /
+    )
   })
 })
