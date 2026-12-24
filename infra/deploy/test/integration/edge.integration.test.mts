@@ -2136,13 +2136,17 @@ await orchestrator.rollback("web")
         // The late generation comes into force while the restore reload is still being read.
         blockNextCycle("second.fifo")
         finishCycle("first.fifo")
+        // The previous workers still accept connections for a moment after the new ones appear.
         await waitFor(
-          async () =>
-            (await realController.workers()).activeWorkerPids?.some((pid) => !earlier.includes(pid))
+          async () => {
+            const { activeWorkerPids = [] } = await realController.workers()
+            return activeWorkerPids.length > 0 &&
+              !activeWorkerPids.some((pid) => earlier.includes(pid))
               ? true
-              : undefined,
+              : undefined
+          },
           5_000,
-          "late generation in force"
+          "only the late generation in force"
         )
         runtimeBase.slowGate = { onStarted: () => undefined, release: lateStreams.promise }
         const slow = Array.from({ length: 8 }, () =>

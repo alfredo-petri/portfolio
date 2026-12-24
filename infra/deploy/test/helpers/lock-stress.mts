@@ -1,7 +1,7 @@
 // Continuous acquire/release stress for the deployment lock with real processes. Each owner creates
 // an exclusive marker while it holds the lock, so a second simultaneous owner is always counted.
 // Long run: node infra/deploy/test/helpers/lock-stress.mts <processes> <acquisitions per process>
-import { spawn } from "node:child_process"
+import { spawn, type ChildProcess } from "node:child_process"
 import { closeSync, mkdtempSync, openSync, rmSync, unlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -49,6 +49,7 @@ export const stressLock = async (options: {
   readonly acquisitions: number
 }): Promise<LockStressResult> => {
   const directory = mkdtempSync(join(tmpdir(), "portfolio-lock-stress-"))
+  const children: ChildProcess[] = []
   try {
     const results = await Promise.all(
       Array.from(
@@ -60,6 +61,7 @@ export const stressLock = async (options: {
               [import.meta.filename, "--contend", directory, String(options.acquisitions)],
               { stdio: ["ignore", "pipe", "pipe"] }
             )
+            children.push(child)
             let stdout = ""
             let stderr = ""
             child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
@@ -78,6 +80,7 @@ export const stressLock = async (options: {
       overlaps: total.overlaps + entry.overlaps,
     }))
   } finally {
+    for (const child of children) child.kill("SIGKILL")
     rmSync(directory, { recursive: true, force: true })
   }
 }
