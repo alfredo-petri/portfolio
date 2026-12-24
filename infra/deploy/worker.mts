@@ -670,14 +670,22 @@ export class WorkerOrchestrator {
             if (record.state === "draining") {
               const alerted = this.emitSlotAlert(slot, record, now)
               if (alerted.alert) alertNow = true
-              return [
-                slot,
-                {
-                  ...alerted.record,
-                  updatedAt: this.clock.now().toISOString(),
-                  retireAttempts: record.retireAttempts + 1,
-                },
-              ]
+              const remainingHistory = alertHistory(
+                (record.drainingProcesses ?? []).filter(
+                  (entry) => !exitedIds.has(entry.containerId)
+                )
+              )
+              const next: SlotRecord = {
+                ...alerted.record,
+                updatedAt: this.clock.now().toISOString(),
+                retireAttempts: record.retireAttempts + 1,
+              }
+              if (remainingHistory.length > 0) {
+                next.drainingProcesses = remainingHistory
+              } else {
+                Reflect.deleteProperty(next, "drainingProcesses")
+              }
+              return [slot, next]
             }
             const remainingHistory = alertHistory(
               (record.drainingProcesses ?? []).filter((entry) => !exitedIds.has(entry.containerId))
@@ -783,14 +791,17 @@ export class WorkerOrchestrator {
                   attempt: record.retireAttempts + 1,
                   alert: alerted.alert,
                 })
-                return [
-                  slot,
-                  {
-                    ...alerted.record,
-                    updatedAt: now.toISOString(),
-                    retireAttempts: record.retireAttempts + 1,
-                  },
-                ]
+                const next: SlotRecord = {
+                  ...alerted.record,
+                  updatedAt: now.toISOString(),
+                  retireAttempts: record.retireAttempts + 1,
+                }
+                if (aliveHistory.length > 0) {
+                  next.drainingProcesses = aliveHistory
+                } else {
+                  Reflect.deleteProperty(next, "drainingProcesses")
+                }
+                return [slot, next]
               }
               if (aliveHistory.length === 0 && record.drainingProcesses === undefined) {
                 return [slot, record]

@@ -690,6 +690,87 @@ describe(
       } finally {
         rmSync(parent, { recursive: true, force: true })
       }
+
+      it("refuses a worker promotion while an orphan container already holds the target slot", async () => {
+        const recorder = createWorkerRuntime(postgres)
+        const stateDirectory = mkdtempSync(join(tmpdir(), "portfolio-p3o-worker-orphan-"))
+        const store = new StateStore({ directory: stateDirectory })
+        const orchestrator = new WorkerOrchestrator({
+          store,
+          runtime: recorder.runtime,
+          timing: { startupTimeoutMs: 5_000, drainTimeoutMs: 5_000 },
+          pollIntervalMs: 100,
+        })
+        try {
+          const workerA = await recorder.runtime.start({
+            slot: "a",
+            digest: "sha256:previous",
+            generation: 3,
+          })
+          await setupWorkerState(store, workerA)
+          const orphan = await recorder.raw.start({
+            slot: "b",
+            digest: "sha256:orphan",
+            generation: 4,
+          })
+          const containersBefore = [...recorder.raw.containers]
+          await assert.rejects(
+            () => orchestrator.promote("sha256:next"),
+            (error: unknown) =>
+              error instanceof OrchestratorError && error.code === "orphan_slot_container"
+          )
+          assert.deepEqual(recorder.raw.containers, containersBefore, "no second target is created")
+          assert.equal(recorder.signals.length, 0)
+          assert.equal(await recorder.raw.isAlive(orphan), true)
+          const state = await store.readService("worker")
+          assert.equal(state.slots.a.state, "active")
+          assert.equal(state.slots.b.state, "retired")
+        } finally {
+          await recorder.cleanup()
+          rmSync(stateDirectory, { recursive: true, force: true })
+        }
+      })
+
+      it("removes the container when docker run fails after creating it", async () => {
+        const runtime = new DockerWorkerRuntime({
+          context: dockerContext(),
+          runSpec: (input) => {
+            const base = workerRunSpec({
+              postgres,
+              containerName: input.containerName,
+              slot: input.slot,
+              digest: input.digest,
+              generation: input.generation,
+            })
+            return { ...base, entrypoint: "/definitely-missing-worker-entrypoint" }
+          },
+          pollIntervalMs: 100,
+        })
+        const filterBefore = docker([
+          "ps",
+          "-aq",
+          "--filter",
+          "label=io.portfolio.p3o.service=worker",
+          "--filter",
+          "label=io.portfolio.p3o.slot=b",
+        ]).stdout.trim()
+        assert.equal(filterBefore, "")
+        const error = await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 }).then(
+          () => undefined,
+          (caught: unknown) => caught
+        )
+        assert.ok(error instanceof Error)
+        assert.equal(error.message.includes(postgres.workerPassword), false)
+        const filterAfter = docker([
+          "ps",
+          "-aq",
+          "--filter",
+          "label=io.portfolio.p3o.service=worker",
+          "--filter",
+          "label=io.portfolio.p3o.slot=b",
+        ]).stdout.trim()
+        assert.equal(filterAfter, "", "failed start must not leave a container with secrets")
+      })
     })
   }
 )

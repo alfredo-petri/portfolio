@@ -522,4 +522,79 @@ describe("worker second-limit alert after signal failure (round 2 item 4)", () =
     const state = await f.store.readService("worker")
     assert.equal(typeof state.slots.a.alertedAt, "string")
   })
+
+  it("emits one second-limit alert per draining history container across repeated retire calls", async () => {
+    const nowMs = Date.parse("2026-12-24T12:10:00.000Z")
+    const f = fixture({ now: () => new Date(nowMs) })
+    await f.initialize("a")
+    const base = await f.store.readService("worker")
+    const historyEntry = (containerId: string, generation: number) => ({
+      containerId,
+      digest: "sha256:older",
+      generation,
+      signaledAt: "2026-12-24T11:00:00.000Z",
+      drainingSince: "2026-12-24T11:00:00.000Z",
+      firstDeadlineAt: "2026-12-24T11:01:00.000Z",
+      secondDeadlineAt: "2026-12-24T11:02:00.000Z",
+      alertedAt: null,
+      retireAttempts: 0,
+    })
+    await f.store.saveService({
+      service: "worker",
+      slots: {
+        a: {
+          ...base.slots.a,
+          state: "active",
+          digest: "sha256:next",
+          generation: 4,
+          containerId: "worker-a-active",
+          updatedAt: "2026-12-24T11:00:00.000Z",
+          retireAttempts: 0,
+        },
+        b: {
+          ...base.slots.b,
+          state: "draining",
+          digest: "sha256:previous",
+          generation: 3,
+          containerId: "worker-b-drain",
+          updatedAt: "2026-12-24T11:00:00.000Z",
+          drainingSince: "2026-12-24T11:00:00.000Z",
+          firstDeadlineAt: "2026-12-24T11:01:00.000Z",
+          secondDeadlineAt: "2026-12-25T11:00:00.000Z",
+          alertedAt: null,
+          retireAttempts: 0,
+          terminationSentAt: "2026-12-24T11:00:00.000Z",
+          drainingProcesses: [historyEntry("worker-b-old-1", 2), historyEntry("worker-b-old-2", 1)],
+        },
+      },
+    })
+    const fake = fakeWorkerRuntime()
+    const alerts: unknown[] = []
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100, alertAfterMs: 30_000 },
+      pollIntervalMs: 5,
+      onAlert: (alert: unknown) => alerts.push(alert),
+    })
+    const first = await orchestrator.retire()
+    assert.equal(first.retired, false)
+    assert.equal(first.alert, true)
+    assert.equal(alerts.length, 2, "one alert per history container")
+    const alertedIds = alerts.map((alert) => (alert as { containerId?: string }).containerId)
+    assert.deepEqual(alertedIds.sort(), ["worker-b-old-1", "worker-b-old-2"])
+    let stored = await f.store.readService("worker")
+    assert.equal(stored.slots.b.drainingProcesses?.length, 2)
+    assert.ok(
+      stored.slots.b.drainingProcesses?.every((entry) => typeof entry.alertedAt === "string")
+    )
+    const second = await orchestrator.retire()
+    assert.equal(second.alert, false)
+    assert.equal(alerts.length, 2, "history alertedAt must prevent a repeated alert")
+    const third = await orchestrator.retire()
+    assert.equal(third.alert, false)
+    assert.equal(alerts.length, 2)
+    stored = await f.store.readService("worker")
+    assert.equal(stored.slots.b.drainingProcesses?.length, 2)
+  })
 })

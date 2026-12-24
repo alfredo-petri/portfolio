@@ -289,10 +289,54 @@ export class DockerWorkerRuntime implements WorkerRuntime {
       "portfolio-p3o",
       `worker-${input.slot}-g${input.generation}`
     )
-    const spec = this.options.runSpec({ ...input, containerName })
+    const baseSpec = this.options.runSpec({ ...input, containerName })
+    const spec: DockerRunSpec = {
+      ...baseSpec,
+      labels: {
+        ...baseSpec.labels,
+        "io.portfolio.p3o.service": "worker",
+        "io.portfolio.p3o.slot": input.slot,
+        "io.portfolio.p3o.digest": input.digest,
+        "io.portfolio.p3o.generation": String(input.generation),
+      },
+    }
     const secrets = envSecrets(spec.env)
+    const orphans = runDocker(
+      this.options.context,
+      [
+        "ps",
+        "-q",
+        "--filter",
+        "label=io.portfolio.p3o.service=worker",
+        "--filter",
+        `label=io.portfolio.p3o.slot=${input.slot}`,
+      ],
+      { secrets }
+    )
+      .stdout.split(/\s+/)
+      .filter(Boolean)
+    if (orphans.length > 0) {
+      throw new OrchestratorError(
+        ORPHAN_SLOT_CONTAINER,
+        `refusing to start worker slot ${input.slot}: live container(s) already hold the slot`,
+        { service: "worker", slot: input.slot, containerIds: orphans }
+      )
+    }
     this.secretValues.set(containerName, secrets)
-    runContainerSpec(this.options.context, containerName, spec)
+    try {
+      runContainerSpec(this.options.context, containerName, spec)
+    } catch (error) {
+      try {
+        runDocker(this.options.context, ["rm", "-f", "-v", containerName], {
+          allowFailure: true,
+          secrets,
+        })
+      } catch {
+        // keep the original start failure
+      }
+      this.secretValues.delete(containerName)
+      throw error
+    }
     this.containers.push(containerName)
     return {
       service: "worker",
@@ -474,7 +518,21 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
       )
     }
     this.secretValues.set(containerName, secrets)
-    runContainerSpec(this.options.context, containerName, spec)
+    try {
+      runContainerSpec(this.options.context, containerName, spec)
+    } catch (error) {
+      try {
+        runDocker(this.options.context, ["rm", "-f", "-v", containerName], {
+          allowFailure: true,
+          secrets,
+        })
+      } catch {
+        // keep the original start failure
+      }
+      this.secretValues.delete(containerName)
+      this.readyCommands.delete(containerName)
+      throw error
+    }
     this.containers.push(containerName)
     if (spec.readyCommand) this.readyCommands.set(containerName, spec.readyCommand)
     return { ...input, containerId: containerName }

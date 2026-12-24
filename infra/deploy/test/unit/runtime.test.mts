@@ -16,6 +16,7 @@ import { NginxEdgeOrchestrator } from "../../nginx.mts"
 import { DockerEdgeSlotRuntime, DockerWorkerRuntime } from "../../runtime.mts"
 import { OrchestratorError, StateStore } from "../../state.mts"
 import { WorkerOrchestrator } from "../../worker.mts"
+import { fakeNginxController } from "../helpers/fakes.mts"
 
 const tempDirectories: string[] = []
 const originalPath = process.env.PATH
@@ -52,10 +53,17 @@ if [ "$3" = "ps" ]; then
   fi
   exit 0
 fi
+if [ "$FAKE_DOCKER_MODE" = "runfail" ]; then
+  case "$3" in
+    run) echo "Error response from daemon: No such image: portfolio-missing:sentinel" >&2; exit 1;;
+    rm) exit 0;;
+  esac
+fi
 if [ "$FAKE_DOCKER_MODE" = "terminate" ]; then
   case "$3" in
     run) exit 0;;
     inspect) echo running; exit 0;;
+    exec) exit 0;;
     kill) echo "Error response from daemon: sentinel SENTINEL_TOKEN_VALUE_123456" >&2; exit 1;;
   esac
 fi
@@ -293,5 +301,129 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
       `${edgeError.message}\n${JSON.stringify(edgeError.details)}\n${String(edgeError.cause)}`,
       "edge orchestrator"
     )
+  })
+
+  it("refuses to start a worker container while an orphan from the same slot is alive", async () => {
+    const { logPath } = setupFakeDocker()
+    process.env.FAKE_DOCKER_PS_IDS = "orphan-worker-123"
+    const runtime = new DockerWorkerRuntime({
+      context: "rootless",
+      runSpec: () => workerRunSpec,
+    })
+    const error = await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 }).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    assert.ok(error instanceof OrchestratorError)
+    assert.equal(error.code, "orphan_slot_container")
+    assertNoSentinels(error.message, "worker orphan refusal")
+    const log = readFileSync(logPath, "utf8")
+    assert.match(log, /CALL:.* ps -q /)
+    assert.doesNotMatch(log, /CALL:run /)
+    assert.doesNotMatch(log, /ENV_FILE:/)
+  })
+
+  it("removes a container created by a failed docker run for both worker and edge starts", async () => {
+    for (const kind of ["worker", "edge"] as const) {
+      const { logPath } = setupFakeDocker()
+      process.env.FAKE_DOCKER_MODE = "runfail"
+      const runtime =
+        kind === "worker"
+          ? new DockerWorkerRuntime({ context: "rootless", runSpec: () => workerRunSpec })
+          : new DockerEdgeSlotRuntime({ context: "rootless", runSpec: () => edgeRunSpec })
+      const error =
+        kind === "worker"
+          ? await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 }).then(
+              () => undefined,
+              (caught: unknown) => caught
+            )
+          : await (runtime as DockerEdgeSlotRuntime)
+              .start({ service: "api", slot: "b", digest: "sha256:next", generation: 4 })
+              .then(
+                () => undefined,
+                (caught: unknown) => caught
+              )
+      assert.ok(error instanceof Error)
+      assertNoSentinels(error.message, `${kind} start error`)
+      const log = readFileSync(logPath, "utf8")
+      const name = /CALL:.* run -d --name (\S+)/.exec(log)?.[1]
+      assert.ok(name, log)
+      assert.match(log, new RegExp(`CALL:.* rm -f -v ${name}`))
+      if (kind === "worker") {
+        assert.match(log, /--label io\.portfolio\.p3o\.service=worker/)
+        assert.match(log, /--label io\.portfolio\.p3o\.slot=b/)
+      }
+    }
+  })
+
+  it("logs the redacted terminate failure cause through the edge orchestrator onLog", async () => {
+    setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "terminate"
+    const root = mkdtempSync(join(tmpdir(), "portfolio-runtime-terminate-log-"))
+    tempDirectories.push(root)
+    const store = new StateStore({ directory: join(root, "state") })
+    const edgeRuntime = new DockerEdgeSlotRuntime({
+      context: "rootless",
+      runSpec: () => edgeRunSpec,
+    })
+    const oldApi = await edgeRuntime.start({
+      service: "api",
+      slot: "a",
+      digest: "sha256:previous",
+      generation: 3,
+    })
+    for (const service of ["web", "api", "rum"] as const) {
+      await store.ensureService(service, {
+        activeSlot: "a",
+        activeDigest: "sha256:previous",
+        activeContainerId: service === "api" ? oldApi.containerId : `${service}-a-real`,
+        generation: 3,
+      })
+    }
+    const portfolioDir = join(root, "portfolio")
+    const candidateDir = join(root, "candidate")
+    mkdirSync(portfolioDir, { recursive: true })
+    mkdirSync(candidateDir, { recursive: true })
+    const upstreams = `upstream portfolio_web { server unix:/run/portfolio/web/a.sock; }
+upstream portfolio_api { server unix:/run/portfolio/api/a.sock; }
+upstream portfolio_rum { server unix:/run/portfolio/rum/a.sock; }
+`
+    writeFileSync(join(portfolioDir, "upstreams.conf"), upstreams)
+    const mainConfigPath = join(root, "nginx.conf")
+    writeFileSync(
+      mainConfigPath,
+      "events {}\nhttp {\n  include /etc/nginx/portfolio/upstreams.conf;\n}\n"
+    )
+    const logs: Record<string, unknown>[] = []
+    const fakeNginx = fakeNginxController()
+    const edge = new NginxEdgeOrchestrator({
+      store,
+      paths: {
+        portfolioDir,
+        portfolioVirtualDir: "/etc/nginx/portfolio",
+        activeIncludeName: "upstreams.conf",
+        mainConfigPath,
+        candidateDir,
+        candidateVirtualDir: "/etc/nginx/candidate",
+      },
+      runtime: edgeRuntime,
+      controller: fakeNginx.controller,
+      timing: {
+        startupTimeoutMs: 120,
+        reloadTimeoutMs: 120,
+        generationTimeoutMs: 120,
+        retireTimeoutMs: 120,
+        alertAfterMs: 120,
+      },
+      pollIntervalMs: 5,
+      onLog: (entry: Record<string, unknown>) => logs.push(entry),
+    })
+    const result = await edge.promote("api", "sha256:next")
+    assert.equal(result.retired, false)
+    const failedLog = logs.find((entry) => entry["event"] === "deploy.nginx.terminate-failed")
+    assert.ok(failedLog, JSON.stringify(logs))
+    const logged = String(failedLog["error"])
+    assert.match(logged, /\[redacted\]/)
+    assertNoSentinels(logged, "terminate onLog")
   })
 })
