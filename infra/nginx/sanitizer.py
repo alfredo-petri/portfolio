@@ -4,17 +4,18 @@
 Nginx writes the vhost error_log as syslog datagrams to a dedicated Unix socket. This daemon never
 applies a regular expression to client content. It parses the syslog envelope linearly, discards
 everything from the first `", client:"` context field, and persists only a closed catalogue of
-known Nginx messages (with extracted numbers); unknown messages become a generic category. Invalid
-UTF-8, NUL bytes and malformed envelopes are dropped fail-closed. Output and audit are rotated and
-share one configurable total byte cap; burst audit is aggregated by count. When unavailable, Nginx
-has no file destination and messages are discarded. A local JSONL audit records only counts,
-severity and outcome - never message content or values.
+known Nginx messages (with known errno values); unknown messages become a generic category. Invalid
+UTF-8, NUL bytes, malformed envelopes and any tag but the vhost's are dropped fail-closed. Output
+and audit are rotated and share one configurable total byte cap; burst audit is aggregated by count.
+When unavailable, Nginx has no file destination and messages are discarded. A local JSONL audit
+records only counts, severity and outcome - never message content or values.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import json
 import os
 import signal
@@ -25,6 +26,7 @@ import time
 
 SEVERITIES = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"]
 LEVELS = {"emerg", "alert", "crit", "err", "error", "warning", "warn", "notice", "info", "debug"}
+TAG = "portfolio"
 MONTHS = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
 
 
@@ -32,7 +34,7 @@ def _ascii_digits(value: str) -> bool:
     return bool(value) and value.isascii() and value.isdigit()
 
 
-def _parse_envelope(data: bytes) -> tuple[int, str, str, str] | None:
+def _parse_envelope(data: bytes) -> tuple[int, str, str] | None:
     if not data or b"\x00" in data:
         return None
     try:
@@ -74,14 +76,11 @@ def _parse_envelope(data: bytes) -> tuple[int, str, str, str] | None:
     if any(character in " \t\r\n" for character in host):
         return None
     rest = rest[space + 1 :]
-    colon = rest.find(": ")
-    if colon <= 0:
+    prefix = f"{TAG}: "
+    if not rest.startswith(prefix):
         return None
-    tag = rest[:colon]
-    if not tag or any(character in " \t\r\n" for character in tag):
-        return None
-    message = rest[colon + 2 :].replace("\r", " ").replace("\n", " ")
-    return priority, date, tag, message
+    message = rest[len(prefix) :].replace("\r", " ").replace("\n", " ")
+    return priority, date, message
 
 
 def _description(message: str) -> str:
@@ -116,15 +115,19 @@ def _level(message: str, priority: int) -> str:
     return SEVERITIES[priority & 7]
 
 
-def _number_after(description: str, marker: str) -> str | None:
-    position = description.find(marker)
+def _errno(description: str, marker: str) -> str:
+    """Returns " number=N" for the errno Nginx appends after the last marker, or an empty string.
+
+    A path or header can imitate the marker, so only values known to the operating system count.
+    """
+    position = description.rfind(marker)
     if position < 0:
-        return None
+        return ""
     start = position + len(marker)
-    end = start
-    while end < len(description) and (description[end].isascii() and description[end].isdigit()):
-        end += 1
-    return description[start:end] if end > start else None
+    digits, separator, _ = description[start : start + 5].partition(":")
+    if not separator or not _ascii_digits(digits) or int(digits) not in errno.errorcode:
+        return ""
+    return f" number={int(digits)}"
 
 
 def categorize(description: str) -> str:
@@ -139,26 +142,20 @@ def categorize(description: str) -> str:
     ):
         return "upstream prematurely closed connection while reading response body from upstream"
     if stripped.startswith("upstream timed out"):
-        number = _number_after(stripped, "upstream timed out (")
-        return f"upstream timed out number={number}" if number else "upstream timed out"
+        return "upstream timed out" + _errno(stripped, "upstream timed out (")
     if stripped.startswith("connect() to "):
-        number = _number_after(stripped, " failed (")
-        return f"connect to upstream failed number={number}" if number else "connect to upstream failed"
+        return "connect to upstream failed" + _errno(stripped, " failed (")
     if stripped.startswith("recv() failed"):
-        number = _number_after(stripped, "recv() failed (")
-        return f"recv failed number={number}" if number else "recv failed"
+        return "recv failed" + _errno(stripped, " failed (")
     if stripped.startswith("send() failed"):
-        number = _number_after(stripped, "send() failed (")
-        return f"send failed number={number}" if number else "send failed"
+        return "send failed" + _errno(stripped, " failed (")
     if stripped.startswith("open() "):
-        number = _number_after(stripped, " failed (")
-        return f"open failed number={number}" if number else "open failed"
+        return "open failed" + _errno(stripped, " failed (")
     if stripped.startswith("client intended to send too large body"):
-        number = _number_after(stripped, "client intended to send too large body: ")
-        return f"client intended to send too large body number={number}" if number else "client intended to send too large body"
+        # The size comes from the client's Content-Length, so it is not persisted.
+        return "client intended to send too large body"
     if stripped.startswith("limiting requests, excess:"):
-        number = _number_after(stripped, "limiting requests, excess: ")
-        return f"limiting requests number={number}" if number else "limiting requests"
+        return "limiting requests"
     if stripped.startswith("an upstream response is buffered to a temporary file"):
         return "upstream response is buffered to a temporary file"
     if stripped.startswith("a client request body is buffered to a temporary file"):
@@ -192,14 +189,14 @@ def sanitize_datagram(data: bytes) -> tuple[str, str, str] | None:
     parsed = _parse_envelope(data)
     if parsed is None:
         return None
-    priority, date, tag, message = parsed
+    priority, date, message = parsed
     marker = message.find(", client:")
     core = message[:marker] if marker >= 0 else message
     description = _description(core)
     level = _level(core, priority)
     category = categorize(description)
     severity = SEVERITIES[priority & 7]
-    line = f"{date} - {tag}: [{level}] {category}"
+    line = f"{date} - {TAG}: [{level}] {category}"
     return line, severity, level
 
 
@@ -224,9 +221,9 @@ class AuditCounters:
     def empty(self) -> bool:
         return not self.outcomes
 
-    def take_record(self) -> dict:
+    def record(self) -> dict:
         elapsed = max(0.001, round(time.monotonic() - self.window_start, 3))
-        record = {
+        return {
             "time": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
             "window_seconds": elapsed,
             "outcome": dict(self.outcomes),
@@ -234,8 +231,6 @@ class AuditCounters:
             "drop_reason": dict(self.drop_reasons),
             "context_truncated": self.context_truncated,
         }
-        self.__init__()
-        return record
 
 
 def _rotation_files(base: str, keep: int) -> list[str]:
@@ -298,9 +293,23 @@ def append_rotating(
                     os.replace(source, f"{path}.{index + 1}")
             if os.path.exists(path):
                 os.replace(path, f"{path}.1")
-    with open(path, "ab") as handle:
-        handle.write(data)
-    _enforce_total_cap(stores, max_total_bytes)
+    descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o666)
+    try:
+        start = os.fstat(descriptor).st_size
+        try:
+            if os.write(descriptor, data) != len(data):
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        except OSError:
+            # A full disk can take part of the line; without this the next one would be glued to it.
+            os.ftruncate(descriptor, start)
+            raise
+    finally:
+        os.close(descriptor)
+    try:
+        _enforce_total_cap(stores, max_total_bytes)
+    except OSError:
+        # The line is already on disk; the cap is enforced again on the next write.
+        pass
 
 
 def _unlink_own_socket(path: str, identity: tuple[int, int] | None) -> None:
@@ -358,30 +367,30 @@ def serve(socket_path: str, output: str, audit: str, max_bytes: int, keep: int, 
     server, own_identity = _bind_own_socket(socket_path)
     server.settimeout(min(0.2, max(0.01, flush_interval)))
     counters = AuditCounters()
+    next_flush = time.monotonic() + flush_interval
     stores = [(output, keep), (audit, keep)]
 
-    def flush() -> None:
+    def flush(final: bool = False) -> None:
+        """Counts are cleared only after they are on disk, so a full disk delays but keeps them."""
+        nonlocal counters, next_flush
+        next_flush = time.monotonic() + flush_interval
         if counters.empty():
             return
-        record = counters.take_record()
+        line = json.dumps(counters.record(), sort_keys=True, separators=(",", ":"))
         try:
-            append_rotating(
-                audit,
-                json.dumps(record, sort_keys=True, separators=(",", ":")),
-                max_bytes,
-                keep,
-                stores,
-                max_total_bytes,
-            )
+            append_rotating(audit, line, max_bytes, keep, stores, max_total_bytes)
         except OSError:
-            pass
+            if final:
+                print(f"sanitizer: audit not written: {line}", file=sys.stderr, flush=True)
+            return
+        counters = AuditCounters()
 
     try:
         while running:
             try:
                 payload, _ = server.recvfrom(65535)
             except socket.timeout:
-                if time.monotonic() - counters.window_start >= flush_interval:
+                if time.monotonic() >= next_flush:
                     flush()
                 continue
             except InterruptedError:
@@ -396,9 +405,9 @@ def serve(socket_path: str, output: str, audit: str, max_bytes: int, keep: int, 
                     counters.persisted(severity, ", client:" in payload.decode("utf-8", "ignore"))
                 except OSError:
                     counters.dropped("write_failed")
-            if time.monotonic() - counters.window_start >= flush_interval:
+            if time.monotonic() >= next_flush:
                 flush()
-        flush()
+        flush(final=True)
     finally:
         server.close()
         _unlink_own_socket(socket_path, own_identity)

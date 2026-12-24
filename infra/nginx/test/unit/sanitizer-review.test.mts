@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import {
   existsSync,
@@ -170,7 +171,8 @@ describe("sanitizer review blocks B2/B3", () => {
     }
     const output = readFileSync(sanitizer.outputPath, "utf8")
     assert.match(output, /upstream prematurely closed connection/)
-    assert.match(output, /client intended to send too large body number=123456/)
+    assert.match(output, /client intended to send too large body$/m)
+    assert.equal(output.includes("123456"), false)
     assert.match(output, /open failed number=2/)
   })
 
@@ -271,6 +273,109 @@ describe("sanitizer review blocks B2/B3", () => {
     const dropped = entries.filter((entry) => entry.outcome && typeof entry.outcome === "object")
     assert.ok(dropped.length >= 1)
     assert.equal(allText(dir).includes("DROP_SENTINEL"), false)
+  })
+
+  it("only accepts the fixed tag and never persists digits chosen by the client", async () => {
+    const { dir, sanitizer } = await start({ flushIntervalMs: 50 })
+    const envelope = (tag: string, message: string) =>
+      Buffer.from(
+        `<131>Dec 23 14:00:00 host ${tag}: 2026/12/23 14:00:00 [error] 1#0: *1 ${message}`
+      )
+    const missing = (path: string) =>
+      `open() "/var/www/html/${path}" failed (2: No such file or directory)`
+    sendUnixDatagrams(sanitizer.socketPath, [
+      envelope("maria@example.com", "no live upstreams"),
+      envelope("portfolio2", "no live upstreams"),
+      envelope("portfolio", missing("a")),
+      envelope("portfolio", missing("x failed (5511987654321: y")),
+      envelope("portfolio", missing("x failed (13: y")),
+      envelope(
+        "portfolio",
+        `open() "/var/www/html/x failed (5511987654321: y), client: z" failed (2: No)`
+      ),
+      envelope("portfolio", "connect() to unix:/run/x failed (98765: y) while connecting"),
+      envelope("portfolio", "recv() failed (104: Connection reset by peer) while reading"),
+      envelope("portfolio", "client intended to send too large body: 5511987654321 bytes"),
+    ])
+    await waitFor(() => (auditTotal(readAuditAll(dir)) >= 9 ? true : undefined), {
+      timeoutMs: 2_000,
+      message: "nine audited datagrams",
+    })
+    const categories = readFileSync(sanitizer.outputPath, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.replace(/^Dec 23 14:00:00 - portfolio: \[error\] /, ""))
+    assert.deepEqual(categories, [
+      "open failed number=2",
+      "open failed number=2",
+      "open failed number=2",
+      "open failed",
+      "connect to upstream failed",
+      "recv failed number=104",
+      "client intended to send too large body",
+    ])
+    assert.doesNotMatch(allText(dir), /5511987654321|maria|98765/)
+    assert.deepEqual(
+      readAuditAll(dir).reduce<number>(
+        (sum, entry) => sum + ((entry.drop_reason as Record<string, number>).invalid_syslog ?? 0),
+        0
+      ),
+      2
+    )
+  })
+
+  it("keeps the drop counts while the disk is full and writes them once there is space", async () => {
+    const { dir, sanitizer } = await start({ flushIntervalMs: 50 })
+    // A file size limit fails writes midway through a line, like a disk that fills up.
+    const limitFileSize = (soft: string) => {
+      const result = spawnSync("prlimit", [
+        `--pid=${sanitizer.process.pid}`,
+        `--fsize=${soft}:unlimited`,
+      ])
+      assert.equal(result.status, 0, result.stderr?.toString() ?? result.error?.message)
+    }
+    limitFileSize("10")
+    const good = Buffer.from(raw("no live upstreams"))
+    const invalid = Buffer.from("not syslog")
+    for (let round = 0; round < 3; round++) {
+      sendUnixDatagrams(sanitizer.socketPath, [good, good, invalid])
+      await new Promise((resolve) => setTimeout(resolve, 150))
+    }
+    assert.equal(allText(dir).trim(), "", "a partial line was left behind")
+
+    limitFileSize("unlimited")
+    sendUnixDatagrams(sanitizer.socketPath, [good])
+    await waitFor(() => (auditTotal(readAuditAll(dir)) >= 10 ? true : undefined), {
+      timeoutMs: 2_000,
+      message: "counts kept while the disk was full",
+    })
+    const totals = { persisted: 0, write_failed: 0, invalid_syslog: 0 }
+    for (const entry of readAuditAll(dir)) {
+      const outcome = entry.outcome as Record<string, number>
+      const reasons = entry.drop_reason as Record<string, number>
+      totals.persisted += outcome.persisted ?? 0
+      totals.write_failed += reasons.write_failed ?? 0
+      totals.invalid_syslog += reasons.invalid_syslog ?? 0
+    }
+    assert.deepEqual(totals, { persisted: 1, write_failed: 6, invalid_syslog: 3 })
+    assert.equal(
+      readFileSync(sanitizer.outputPath, "utf8"),
+      "Dec 23 14:00:00 - portfolio: [error] no live upstreams\n"
+    )
+  })
+
+  it("reports the pending counts on stderr when it stops with the disk still full", async () => {
+    const { sanitizer } = await start({ flushIntervalMs: 50 })
+    let stderr = ""
+    sanitizer.process.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString()
+    })
+    spawnSync("prlimit", [`--pid=${sanitizer.process.pid}`, "--fsize=10:unlimited"])
+    sendUnixDatagrams(sanitizer.socketPath, [Buffer.from("not syslog SENTINEL")])
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.equal(await sanitizer.stop(), 0)
+    assert.match(stderr, /"invalid_syslog":1/)
+    assert.equal(stderr.includes("SENTINEL"), false)
   })
 
   it("only owns and deletes its own socket path, refuses a non-socket and stays active on conflict", async () => {
