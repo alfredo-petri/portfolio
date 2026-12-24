@@ -28,8 +28,9 @@ const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
 const SAFE_CODE_PATTERN = /^[A-Za-z0-9._-]{1,80}$/
 
 const encodeComponent = (value: string): string =>
-  encodeURIComponent(value).replace(/[!'()*]/g, (character) =>
-    `%${character.charCodeAt(0).toString(16).toUpperCase()}`
+  encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`
   )
 
 const encodePath = (value: string): string =>
@@ -128,7 +129,8 @@ const validateBase = (options: S3StorageOptions) => {
     throw new Error("S3 endpoint is invalid")
   }
   if (!BUCKET_PATTERN.test(options.bucket)) throw new Error("S3 bucket is invalid")
-  if (!options.accessKeyId || !options.secretAccessKey) throw new Error("S3 credentials are missing")
+  if (!options.accessKeyId || !options.secretAccessKey)
+    throw new Error("S3 credentials are missing")
   const region = options.region ?? "auto"
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(region)) throw new Error("S3 region is invalid")
   const checksum = options.checksum ?? "content-md5"
@@ -148,7 +150,10 @@ export const sendSignedS3Request = async (
   const body = request.body ?? new Uint8Array()
   const payloadHash = body.byteLength === 0 ? SHA256_EMPTY : sha256Hex(body)
   const now = new Date()
-  const amzDate = `${now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z")}`
+  const amzDate = `${now
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d{3}Z$/, "Z")}`
   const date = amzDate.slice(0, 8)
   const headers: Record<string, string> = {
     ...request.headers,
@@ -160,7 +165,7 @@ export const sendSignedS3Request = async (
     Object.entries(request.query ?? {}).sort(([left], [right]) => left.localeCompare(right))
   ).toString()
   const canonicalHeaders = Object.entries({ host, ...headers })
-    .map(([key, value]) => [key.toLowerCase(), value.trim().replace(/\s+/g, " ")])
+    .map(([key, value]): [string, string] => [key.toLowerCase(), value.trim().replace(/\s+/g, " ")])
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([key, value]) => `${key}:${value}\n`)
     .join("")
@@ -177,12 +182,7 @@ export const sendSignedS3Request = async (
     payloadHash,
   ].join("\n")
   const scope = `${date}/${region}/s3/aws4_request`
-  const stringToSign = [
-    "AWS4-HMAC-SHA256",
-    amzDate,
-    scope,
-    sha256Hex(canonicalRequest),
-  ].join("\n")
+  const stringToSign = ["AWS4-HMAC-SHA256", amzDate, scope, sha256Hex(canonicalRequest)].join("\n")
   const signingKey = hmac(
     hmac(hmac(hmac(`AWS4${options.secretAccessKey}`, date), region), "s3"),
     "aws4_request"
@@ -263,7 +263,9 @@ export class S3Storage implements S3ObjectStorage {
         query,
       })
       const text = new TextDecoder().decode(response.body)
-      for (const match of text.matchAll(/<Contents>[\s\S]*?<Key>([\s\S]*?)<\/Key>[\s\S]*?<\/Contents>/g)) {
+      for (const match of text.matchAll(
+        /<Contents>[\s\S]*?<Key>([\s\S]*?)<\/Key>[\s\S]*?<\/Contents>/g
+      )) {
         keys.push(decodeXml(match[1] ?? ""))
       }
       if (!/<IsTruncated>true<\/IsTruncated>/.test(text)) break
@@ -280,10 +282,7 @@ export const randomObjectKey = (timestamp: string): string => {
   return `${compact}-${randomBytes(8).toString("hex")}`
 }
 
-export const s3StorageFromEnv = (
-  env: NodeJS.ProcessEnv,
-  prefix = "PORTFOLIO_R2_"
-): S3Storage => {
+export const s3StorageFromEnv = (env: NodeJS.ProcessEnv, prefix = "PORTFOLIO_R2_"): S3Storage => {
   const endpoint = env[`${prefix}ENDPOINT`]
   const bucket = env[`${prefix}BUCKET`]
   const accessKeyId = env[`${prefix}ACCESS_KEY_ID`]

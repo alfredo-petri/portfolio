@@ -45,7 +45,7 @@ export const startTestS3 = async (): Promise<TestS3> => {
   const secretAccessKey = `testsecret${process.pid}x`
   const name = `portfolio-p3q-minio-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
   const data = mkdtempSync(join(tmpdir(), "portfolio-p3q-minio-data-"))
-  const run = docker([
+  let run = docker([
     "run",
     "-d",
     "--name",
@@ -66,6 +66,34 @@ export const startTestS3 = async (): Promise<TestS3> => {
     "--console-address",
     ":9001",
   ])
+  for (
+    let attempt = 1;
+    run.status !== 0 && run.stderr.includes("address already in use") && attempt < 5;
+    attempt += 1
+  ) {
+    docker(["rm", "-f", name], 30_000)
+    run = docker([
+      "run",
+      "-d",
+      "--name",
+      name,
+      "-p",
+      "127.0.0.1::9000",
+      "-e",
+      `MINIO_ROOT_USER=${accessKeyId}`,
+      "-e",
+      `MINIO_ROOT_PASSWORD=${secretAccessKey}`,
+      "-v",
+      `${data}:/data`,
+      MINIO_IMAGE,
+      "server",
+      "/data",
+      "--address",
+      ":9000",
+      "--console-address",
+      ":9001",
+    ])
+  }
   if (run.status !== 0) {
     rmSync(data, { recursive: true, force: true })
     throw new Error(`MinIO startup failed: ${run.stderr}`)
