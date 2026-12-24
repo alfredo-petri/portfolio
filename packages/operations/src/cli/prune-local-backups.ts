@@ -47,13 +47,16 @@ const main = async (): Promise<void> => {
     await client.connect()
     const result = await pruneLocalBackups({
       directory: env.PORTFOLIO_BACKUP_DIRECTORY,
+      ...(env.PORTFOLIO_ERASURE_DESTINATION_DIRECTORY
+        ? { erasureDirectory: env.PORTFOLIO_ERASURE_DESTINATION_DIRECTORY }
+        : {}),
       clock: new PostgresClock(client),
       signingPublicKeys,
       ...(retentionDays !== undefined ? { retentionDays } : {}),
     })
     await write(
       process.stdout,
-      `local backups pruned: removed=${result.removed.length} kept=${result.kept.length} residues=${result.residues}\n`
+      `local backups pruned: removed=${result.removed.length} kept=${result.kept.length} residues=${result.residues} erasures-removed=${result.erasureBatchesRemoved.length} erasures-kept=${result.erasureBatchesKept.length}\n`
     )
     if (retentionFailed(result.alerts)) {
       await write(process.stderr, "local backup retention failed\n")

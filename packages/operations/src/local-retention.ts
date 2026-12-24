@@ -15,7 +15,13 @@ import { basename, dirname, join } from "node:path"
 import { z } from "zod"
 
 import type { Clock } from "./clock.ts"
-import { backupManifestSchema, parseBackupManifest, type BackupManifest } from "./formats.ts"
+import {
+  backupManifestSchema,
+  erasureEnvelopeSchema,
+  parseBackupManifest,
+  parseErasureEnvelope,
+  type BackupManifest,
+} from "./formats.ts"
 import { acquireOperationLock } from "./lock.ts"
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
 
@@ -37,6 +43,9 @@ export type RetentionAlertCode =
   | "local-backup-invalid"
   | "local-backup-prune-failed"
   | "local-backup-residue-removed"
+  | "local-erasure-batch-invalid"
+  | "local-erasure-batch-prune-failed"
+  | "local-erasure-residue-removed"
   | "pre-migration-backup-protected"
 
 export type RetentionAlert = {
@@ -181,6 +190,7 @@ export const markObservationClosed = (directory: string): PreMigrationState => {
 
 export type PruneLocalBackupsOptions = {
   directory: string
+  erasureDirectory?: string
   clock: Clock
   signingPublicKeys: SigningPublicKeys
   retentionDays?: number
@@ -193,6 +203,8 @@ export type PruneLocalBackupsResult = {
   removed: string[]
   kept: string[]
   residues: number
+  erasureBatchesRemoved: string[]
+  erasureBatchesKept: string[]
   alerts: RetentionAlert[]
 }
 
@@ -202,8 +214,131 @@ const defaultAlert = (alert: RetentionAlert): void => {
 
 export const retentionFailed = (alerts: readonly RetentionAlert[]): boolean =>
   alerts.some(
-    (alert) => alert.code === "local-backup-prune-failed" || alert.code === "local-backup-invalid"
+    (alert) =>
+      alert.code === "local-backup-prune-failed" ||
+      alert.code === "local-backup-invalid" ||
+      alert.code === "local-erasure-batch-prune-failed" ||
+      alert.code === "local-erasure-batch-invalid"
   )
+
+const BATCH_KEY_PATTERN = /^[A-Za-z0-9._-]{1,160}$/
+const BATCH_FILES = ["ciphertext.age", "envelope.json"]
+
+const verifyLocalErasureBatch = async ({
+  directory,
+  key,
+  signingPublicKeys,
+}: {
+  directory: string
+  key: string
+  signingPublicKeys: SigningPublicKeys
+}): Promise<{ coverageAt: string }> => {
+  if (!BATCH_KEY_PATTERN.test(key) || key.includes("..")) {
+    throw new Error("local erasure batch key is invalid")
+  }
+  const batchDirectory = join(directory, key)
+  const directoryStat = lstatSync(batchDirectory)
+  if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
+    throw new Error("local erasure batch is not a directory")
+  }
+  if ((directoryStat.mode & 0o077) !== 0) {
+    throw new Error("local erasure batch directory is not private")
+  }
+  if (readdirSync(batchDirectory).sort().join(",") !== BATCH_FILES.join(",")) {
+    throw new Error("local erasure batch has unexpected files")
+  }
+  const rawEnvelope = JSON.parse(readPrivateFile(join(batchDirectory, "envelope.json")).toString("utf8"))
+  const parsedEnvelope = erasureEnvelopeSchema.parse(rawEnvelope)
+  const publicKey = resolveSigningPublicKey({
+    signingPublicKeys,
+    keyRef: parsedEnvelope.keyRef,
+    issuedAt: Date.parse(parsedEnvelope.coverageAt),
+    purpose: "erasure envelope",
+  })
+  const ciphertext = new Uint8Array(readPrivateFile(join(batchDirectory, "ciphertext.age")))
+  parseErasureEnvelope(rawEnvelope, publicKey, ciphertext)
+  return { coverageAt: parsedEnvelope.coverageAt }
+}
+
+const pruneLocalErasureBatches = async ({
+  directory,
+  clock,
+  signingPublicKeys,
+  retentionMs,
+  alert,
+}: {
+  directory: string
+  clock: Clock
+  signingPublicKeys: SigningPublicKeys
+  retentionMs: number
+  alert: (event: RetentionAlert) => void
+}): Promise<{ removed: string[]; kept: string[] }> => {
+  const removed: string[] = []
+  const kept: string[] = []
+  ensurePrivateDirectory(directory)
+  const tempRoot = join(directory, ".tmp")
+  if (existsSync(tempRoot)) {
+    const tempStat = lstatSync(tempRoot)
+    if (!tempStat.isDirectory() || tempStat.isSymbolicLink()) {
+      alert({ code: "local-erasure-batch-invalid", backupId: ".tmp" })
+    } else {
+      for (const entry of readdirSync(tempRoot)) {
+        try {
+          rmSync(join(tempRoot, entry), { recursive: true, force: true })
+          alert({ code: "local-erasure-residue-removed", backupId: entry })
+        } catch {
+          alert({ code: "local-erasure-batch-prune-failed", backupId: entry })
+        }
+      }
+    }
+  }
+  const now = await clock.now()
+  const entries = readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  )
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue
+    if (entry.isSymbolicLink() || !entry.isDirectory()) {
+      alert({ code: "local-erasure-batch-invalid", backupId: entry.name })
+      kept.push(entry.name)
+      continue
+    }
+    const batchDirectory = join(directory, entry.name)
+    let coverageAt: string
+    try {
+      coverageAt = (await verifyLocalErasureBatch({
+        directory,
+        key: entry.name,
+        signingPublicKeys,
+      })).coverageAt
+    } catch {
+      alert({ code: "local-erasure-batch-invalid", backupId: entry.name })
+      kept.push(entry.name)
+      continue
+    }
+    const expired = now.getTime() - Date.parse(coverageAt) >= retentionMs
+    if (!expired) {
+      kept.push(entry.name)
+      continue
+    }
+    try {
+      ensurePrivateDirectory(tempRoot)
+      const trash = join(tempRoot, `removing-${entry.name}-${randomBytes(6).toString("hex")}`)
+      renameSync(batchDirectory, trash)
+      try {
+        rmSync(trash, { recursive: true, force: true })
+        removed.push(entry.name)
+      } catch {
+        alert({ code: "local-erasure-batch-prune-failed", backupId: entry.name })
+        removed.push(entry.name)
+      }
+    } catch {
+      alert({ code: "local-erasure-batch-prune-failed", backupId: entry.name })
+      kept.push(entry.name)
+    }
+  }
+  return { removed, kept }
+}
 
 export const pruneLocalBackups = async (
   options: PruneLocalBackupsOptions
@@ -225,6 +360,8 @@ export const pruneLocalBackups = async (
   const removed: string[] = []
   const kept: string[] = []
   let residues = 0
+  let erasureRemoved: string[] = []
+  let erasureKept: string[] = []
   try {
     const tempRoot = join(options.directory, ".tmp")
     if (existsSync(tempRoot)) {
@@ -314,8 +451,26 @@ export const pruneLocalBackups = async (
         kept.push(entry.name)
       }
     }
+    if (options.erasureDirectory) {
+      const erasure = await pruneLocalErasureBatches({
+        directory: options.erasureDirectory,
+        clock: options.clock,
+        signingPublicKeys: options.signingPublicKeys,
+        retentionMs,
+        alert,
+      })
+      erasureRemoved = erasure.removed
+      erasureKept = erasure.kept
+    }
   } finally {
     lock.release()
   }
-  return { removed, kept, residues, alerts: collectedAlerts }
+  return {
+    removed,
+    kept,
+    residues,
+    erasureBatchesRemoved: erasureRemoved,
+    erasureBatchesKept: erasureKept,
+    alerts: collectedAlerts,
+  }
 }
