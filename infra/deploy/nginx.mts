@@ -11,6 +11,7 @@
 // idle master again with all active workers replaced. Whatever was in the list, or is leaving, may
 // hold older bytes. Every active worker loaded the bytes on disk.
 import {
+  chmodSync,
   closeSync,
   existsSync,
   fsyncSync,
@@ -90,6 +91,8 @@ export interface EdgeSlotRuntime {
   liveInSlot(input: { service: EdgeService; slot: Slot }): Promise<EdgeSlotInstance[]>
   // Signals SIGTERM once and waits until the process/container is gone, up to timeoutMs.
   terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean>
+  // Removes an already retired container, treating an absent container as already removed.
+  removeContainer(containerId: string): Promise<void>
 }
 
 export type StagedConfigDir = {
@@ -128,6 +131,7 @@ export type DeployStage =
   | "after-wait-workers"
   | "before-terminate"
   | "after-terminate"
+  | "after-retired"
 
 export type DeployTiming = {
   readonly startupTimeoutMs: number
@@ -200,6 +204,10 @@ const failure = (stage: string, error: unknown, details: Record<string, unknown>
   )
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+// Runtime readiness diagnostics run after the readiness deadline; the outer safety timeout must
+// leave room for them to finish before it wins with a generic error.
+const READINESS_DIAGNOSTIC_ALLOWANCE_MS = 30_000
 
 const withTimeout = async <T,>(
   promise: Promise<T>,
@@ -340,7 +348,8 @@ const copyTreeRewritten = (
   skip: string | undefined,
   rewrites: readonly PathRewrite[]
 ): void => {
-  mkdirSync(destination, { recursive: true })
+  mkdirSync(destination, { recursive: true, mode: 0o700 })
+  chmodSync(destination, 0o700)
   for (const entry of readdirSync(source)) {
     const sourcePath = join(source, entry)
     const destinationPath = join(destination, entry)
@@ -349,14 +358,17 @@ const copyTreeRewritten = (
     if (stats.isDirectory()) {
       copyTreeRewritten(sourcePath, destinationPath, skip, rewrites)
     } else if (stats.isFile()) {
+      const mode = stats.mode & 0o777
       const content = readFileSync(sourcePath)
       if (!content.includes(0)) {
         writeFileSync(destinationPath, rewriteVirtualPaths(content.toString("utf8"), rewrites), {
-          mode: 0o644,
+          mode,
         })
       } else {
-        writeFileSync(destinationPath, content)
+        writeFileSync(destinationPath, content, { mode })
       }
+      // writeFileSync's mode is filtered by umask; restore the exact source permissions.
+      chmodSync(destinationPath, mode)
     }
   }
 }
@@ -493,9 +505,22 @@ export class NginxEdgeOrchestrator {
 
   private emptyCandidateDirectory(): void {
     const { candidateDir } = this.options.paths
-    mkdirSync(candidateDir, { recursive: true })
+    mkdirSync(candidateDir, { recursive: true, mode: 0o700 })
+    chmodSync(candidateDir, 0o700)
     for (const entry of readdirSync(candidateDir)) {
       rmSync(join(candidateDir, entry), { recursive: true, force: true })
+    }
+  }
+
+  private safeClearCandidate(context: Readonly<Record<string, unknown>> = {}): void {
+    try {
+      this.emptyCandidateDirectory()
+    } catch (error) {
+      this.options.onLog?.({
+        event: "deploy.nginx.candidate-cleanup-failed",
+        ...context,
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
 
@@ -876,7 +901,7 @@ export class NginxEdgeOrchestrator {
           ready = await step("readiness", () =>
             withTimeout(
               this.options.runtime.waitReady(targetInstance, this.options.timing.startupTimeoutMs),
-              this.options.timing.startupTimeoutMs,
+              this.options.timing.startupTimeoutMs + READINESS_DIAGNOSTIC_ALLOWANCE_MS,
               "slot readiness"
             )
           )
@@ -1084,7 +1109,7 @@ export class NginxEdgeOrchestrator {
       if (committed) {
         // The active include already points to the new live slot and the state was persisted
         // atomically. Never restore the include to the old slot or terminate the loaded new slot.
-        this.clearCandidate()
+        this.safeClearCandidate({ service, mode: request.mode, stage: currentStage })
         if (error instanceof OrchestratorError && error.code === "deployment_failed") throw error
         throw failure(currentStage, error, {
           service,
@@ -1105,7 +1130,7 @@ export class NginxEdgeOrchestrator {
               retiring,
             })
           : { kind: "unexposed" }
-      this.clearCandidate()
+      this.safeClearCandidate({ service, mode: request.mode, stage: currentStage })
       if (request.startNew) {
         if (createdTarget) await this.stopFailedTarget(createdTarget, request.mode, outcome)
       } else if (workersBefore) {
@@ -1139,6 +1164,7 @@ export class NginxEdgeOrchestrator {
   }> {
     return this.withLock("retire", async () => {
       const state = await this.ensureServiceCoherent(service)
+      await this.cleanupRetiredSlots(state)
       const draining = (["a", "b"] as const).filter(
         (slot) => state.slots[slot].state === "draining"
       )
@@ -1208,6 +1234,12 @@ export class NginxEdgeOrchestrator {
   // Repairs what a killed operation left behind, using the persisted state as the only authority:
   // rewrites the include from it when they differ, proves which workers may hold anything else and
   // stops containers that no state records. A draining slot is left ready for retire().
+  //
+  // Interrupted rollback exception: when the include already points the draining slot (the rollback
+  // renamed it before dying) and the persisted active slot is dead, the draining slot is the only
+  // healthy recorded process. If it is alive, unsignalled and ready, the interrupted rollback is
+  // completed: that slot becomes active and the dead one retired. Any other dead active slot is
+  // refused before rewriting or signalling anything.
   async recover(): Promise<EdgeRecoveryResult> {
     return this.withLock("recover", async () => {
       const states = {} as Record<EdgeService, ServiceState>
@@ -1217,40 +1249,136 @@ export class NginxEdgeOrchestrator {
       const include = existsSync(this.activeIncludePath)
         ? readFileSync(this.activeIncludePath, "utf8")
         : ""
-      const diverged = (["web", "api", "rum"] as const).filter((service) => {
+      let includeNeedsWrite = false
+      const checkedAlive = new Set<EdgeService>()
+      for (const service of ["web", "api", "rum"] as const) {
+        const state = states[service]
+        const activeSlot = activeSlotOf(state)
+        const activeRecord = state.slots[activeSlot]
+        const otherSlot = otherSlotOf(activeSlot)
+        let includeSlot: Slot | undefined
         try {
-          return parseActiveSlotFromUpstreams(include, service) !== activeSlotOf(states[service])
+          includeSlot = include ? parseActiveSlotFromUpstreams(include, service) : undefined
         } catch {
-          return true
+          includeSlot = undefined
         }
-      })
-      for (const service of diverged) {
-        const record = states[service].slots[activeSlotOf(states[service])]
-        const alive =
-          record.containerId !== null &&
-          (await this.options.runtime.isAlive(this.instanceFromRecord(service, record)))
-        if (!alive) {
+        const recordedActiveAlive = async (): Promise<boolean> =>
+          activeRecord.containerId !== null &&
+          this.options.runtime
+            .isAlive(this.instanceFromRecord(service, activeRecord))
+            .catch(() => false)
+        if (includeSlot === activeSlot) {
+          continue
+        }
+        const candidateRecord = includeSlot === otherSlot ? state.slots[otherSlot] : undefined
+        if (
+          candidateRecord &&
+          candidateRecord.state === "draining" &&
+          candidateRecord.containerId &&
+          candidateRecord.digest &&
+          !candidateRecord.terminationSentAt &&
+          !(await recordedActiveAlive())
+        ) {
+          const candidate = this.instanceFromRecord(service, candidateRecord)
+          const candidateAlive = await this.options.runtime.isAlive(candidate).catch(() => false)
+          let candidateReady = false
+          if (candidateAlive) {
+            candidateReady = await withTimeout(
+              this.options.runtime.waitReady(candidate, this.options.timing.startupTimeoutMs),
+              this.options.timing.startupTimeoutMs + READINESS_DIAGNOSTIC_ALLOWANCE_MS,
+              "recovery readiness"
+            ).catch(() => false)
+          }
+          if (candidateReady) {
+            const now = this.clock.now().toISOString()
+            const adoptedActive: SlotRecord = {
+              service,
+              slot: otherSlot,
+              state: "active",
+              digest: candidateRecord.digest,
+              generation: candidateRecord.generation,
+              containerId: candidateRecord.containerId,
+              updatedAt: now,
+              retireAttempts: 0,
+            }
+            const retiredPrevious: SlotRecord = {
+              service,
+              slot: activeSlot,
+              state: "retired",
+              digest: activeRecord.digest,
+              generation: activeRecord.generation,
+              containerId: activeRecord.containerId,
+              updatedAt: now,
+              retireAttempts: activeRecord.retireAttempts + 1,
+              ...(activeRecord.terminationSentAt
+                ? { terminationSentAt: activeRecord.terminationSentAt }
+                : {}),
+            }
+            const adopted: ServiceState = {
+              service,
+              slots: {
+                ...state.slots,
+                [otherSlot]: adoptedActive,
+                [activeSlot]: retiredPrevious,
+              } as Record<Slot, SlotRecord>,
+            }
+            await this.options.store.saveService(adopted)
+            states[service] = adopted
+            checkedAlive.add(service)
+            this.options.onLog?.({
+              event: "deploy.nginx.recovered-rollback",
+              service,
+              active_slot: otherSlot,
+              retired_slot: activeSlot,
+              container_id: candidate.containerId,
+            })
+            continue
+          }
+        }
+        if (!(await recordedActiveAlive())) {
           throw new OrchestratorError(
             RECOVERY_SLOT_NOT_ALIVE,
-            `cannot route ${service} back to slot ${record.slot}: start its recorded container first`,
-            { service, slot: record.slot, containerId: record.containerId }
+            `cannot route ${service} back to slot ${activeSlot}: start its recorded container first`,
+            { service, slot: activeSlot, containerId: activeRecord.containerId }
           )
         }
-        const other = states[service].slots[otherSlotOf(record.slot)]
+        checkedAlive.add(service)
+        const other = state.slots[otherSlot]
         if (other.state === "draining" && !other.terminationSentAt) {
           await this.options.store.saveSlot({
             ...other,
             retirementBlockedAt: other.retirementBlockedAt ?? this.clock.now().toISOString(),
           })
+          states[service] = await this.options.store.readService(service)
+        }
+        includeNeedsWrite = true
+      }
+      for (const service of ["web", "api", "rum"] as const) {
+        if (checkedAlive.has(service)) continue
+        const state = states[service]
+        const activeSlot = activeSlotOf(state)
+        const activeRecord = state.slots[activeSlot]
+        const alive =
+          activeRecord.containerId !== null &&
+          (await this.options.runtime
+            .isAlive(this.instanceFromRecord(service, activeRecord))
+            .catch(() => false))
+        if (!alive) {
+          throw new OrchestratorError(
+            RECOVERY_SLOT_NOT_ALIVE,
+            `cannot route ${service} back to slot ${activeSlot}: start its recorded container first`,
+            { service, slot: activeSlot, containerId: activeRecord.containerId }
+          )
         }
       }
-      if (diverged.length > 0) {
+      if (includeNeedsWrite) {
         writeAtomicBytes(
           this.activeIncludePath,
           Buffer.from(renderUpstreams(states), "utf8"),
           this.options.atomicWriteHook
         )
       }
+      this.safeClearCandidate({ stage: "recover" })
       const test = await this.command("active nginx -t", (timeoutMs) =>
         this.options.controller.testActive(timeoutMs)
       )
@@ -1288,10 +1416,21 @@ export class NginxEdgeOrchestrator {
           (await this.options.runtime
             .terminate(orphan, this.terminationTimeout())
             .catch(() => false))
+        if (terminated) {
+          await this.options.runtime.removeContainer(orphan.containerId).catch((error) => {
+            this.options.onLog?.({
+              event: "deploy.nginx.container-remove-failed",
+              service: orphan.service,
+              slot: orphan.slot,
+              container_id: orphan.containerId,
+              error: error instanceof Error ? error.message : String(error),
+            })
+          })
+        }
         handled.push({ ...orphan, terminated })
       }
       const result: EdgeRecoveryResult = {
-        includeRestored: diverged.length > 0,
+        includeRestored: includeNeedsWrite,
         orphans: handled,
       }
       this.options.onLog?.({
@@ -1443,6 +1582,53 @@ export class NginxEdgeOrchestrator {
     }
   }
 
+  private async removeRetiredContainer(
+    service: EdgeService,
+    slot: Slot,
+    record: SlotRecord
+  ): Promise<void> {
+    if (!record.containerId) return
+    const instance = this.instanceFromRecord(service, record)
+    try {
+      await this.options.runtime.removeContainer(instance.containerId)
+      this.options.onLog?.({
+        event: "deploy.nginx.container-removed",
+        service,
+        slot,
+        container_id: instance.containerId,
+      })
+    } catch (error) {
+      this.options.onLog?.({
+        event: "deploy.nginx.container-remove-failed",
+        service,
+        slot,
+        container_id: instance.containerId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  private async cleanupRetiredSlots(state: ServiceState): Promise<void> {
+    const service = state.service as EdgeService
+    for (const slot of ["a", "b"] as const) {
+      const record = state.slots[slot]
+      if (record.state === "retired") {
+        await this.removeRetiredContainer(service, slot, record)
+      }
+    }
+  }
+
+  private async afterRetired(service: EdgeService, slot: Slot, record: SlotRecord): Promise<void> {
+    try {
+      await this.stage("after-retired")
+    } catch (error) {
+      throw failure("after-retired", error, { service, slot })
+    }
+    // Removal happens after the retired state is durable. A failure is logged and retried by a
+    // later retire() or promote() cleanup; it never reverts the retired state.
+    await this.removeRetiredContainer(service, slot, record)
+  }
+
   private async retireOldSlot(
     service: EdgeService,
     slot: Slot,
@@ -1472,8 +1658,10 @@ export class NginxEdgeOrchestrator {
       }
       try {
         const retired = await this.markRetired(service, slot, initialRecord)
+        if (retired) await this.afterRetired(service, slot, initialRecord)
         return { retired, alert: false }
       } catch (error) {
+        if (error instanceof OrchestratorError && error.code === "deployment_failed") throw error
         throw failure("retired-state-save", error, { service, slot })
       }
     }
@@ -1544,6 +1732,7 @@ export class NginxEdgeOrchestrator {
     } catch (error) {
       throw failure("retired-state-save", error, { service, slot })
     }
+    if (retired) await this.afterRetired(service, slot, marked)
     if (afterTerminateError) {
       throw failure("after-terminate", afterTerminateError, { service, slot, retired })
     }

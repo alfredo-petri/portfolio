@@ -25,6 +25,7 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
   const calls: FakeRuntimeCall[] = []
   const started: EdgeSlotInstance[] = []
   const terminated: EdgeSlotInstance[] = []
+  const removed: string[] = []
   const instances = new Map<string, EdgeSlotInstance>()
   const flags = {
     ready: options.ready ?? true,
@@ -80,8 +81,12 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
       instances.delete(instance.containerId)
       return flags.terminateExits
     },
+    removeContainer: async (containerId) => {
+      removed.push(containerId)
+      instances.delete(containerId)
+    },
   }
-  return { runtime, calls, started, terminated, instances, flags }
+  return { runtime, calls, started, terminated, removed, instances, flags }
 }
 
 export type FakeNginxOptions = {
@@ -110,6 +115,7 @@ export const fakeWorkerRuntime = (
   const started: WorkerInstance[] = []
   const signals: WorkerInstance[] = []
   const discarded: WorkerInstance[] = []
+  const removed: string[] = []
   const instances = new Map<string, WorkerInstance>()
   const exited = new Set<string>()
   const keepAlive = new Set<string>()
@@ -166,6 +172,10 @@ export const fakeWorkerRuntime = (
       discarded.push(instance)
       exited.add(instance.containerId)
     },
+    removeContainer: async (containerId) => {
+      removed.push(containerId)
+      exited.add(containerId)
+    },
   }
   return {
     runtime,
@@ -173,6 +183,7 @@ export const fakeWorkerRuntime = (
     started,
     signals,
     discarded,
+    removed,
     instances,
     flags,
     keepAlive: (containerId: string) => keepAlive.add(containerId),

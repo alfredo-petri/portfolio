@@ -1,5 +1,14 @@
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
@@ -49,6 +58,14 @@ const fixture = (clock?: { now: () => Date }) => {
   const candidateDir = join(root, "candidate")
   mkdirSync(join(portfolioDir, "snippets"), { recursive: true })
   mkdirSync(candidateDir, { recursive: true })
+  const sitesEnabled = join(root, "sites-enabled")
+  const sitesAvailable = join(root, "sites-available")
+  mkdirSync(sitesEnabled, { recursive: true })
+  mkdirSync(sitesAvailable, { recursive: true })
+  const privateSite = join(sitesEnabled, "vhost.conf")
+  writeFileSync(privateSite, "include /etc/nginx/sites-available/portfolio;\n")
+  chmodSync(privateSite, 0o600)
+  writeFileSync(join(sitesAvailable, "portfolio"), "server { listen 443; }\n", { mode: 0o640 })
   writeFileSync(join(portfolioDir, "upstreams.conf"), INITIAL_UPSTREAMS)
   writeFileSync(
     join(portfolioDir, "snippets/http-common.conf"),
@@ -78,6 +95,18 @@ const fixture = (clock?: { now: () => Date }) => {
     mainConfigPath,
     candidateDir,
     candidateVirtualDir: "/etc/nginx/candidate",
+    stagedDirs: [
+      {
+        hostDir: sitesEnabled,
+        virtualDir: "/etc/nginx/sites-enabled",
+        candidateVirtualDir: "/etc/nginx/candidate/sites-enabled",
+      },
+      {
+        hostDir: sitesAvailable,
+        virtualDir: "/etc/nginx/sites-available",
+        candidateVirtualDir: "/etc/nginx/candidate/sites-available",
+      },
+    ],
   }
   const initialize = async (service: EdgeService, activeSlot: Slot = "a") => {
     await store.ensureService(service, {
@@ -301,6 +330,53 @@ describe("edge slot failure injection (T32)", () => {
     assert.equal(state.slots.b.state, "retired")
   })
 
+  it("removes a retired container after saving retired, keeps the state on removal failure and retries later", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    let failRemoval = true
+    const runtime: EdgeSlotRuntime = {
+      ...fakeRuntime.runtime,
+      removeContainer: async (containerId) => {
+        if (failRemoval && containerId === "api-a-live") {
+          failRemoval = false
+          throw new Error("injected remove failure")
+        }
+        return fakeRuntime.runtime.removeContainer(containerId)
+      },
+    }
+    const fakeNginx = fakeNginxController()
+    const logs: Record<string, unknown>[] = []
+    const orchestrator = new NginxEdgeOrchestrator({
+      store: f.store,
+      paths: f.paths,
+      runtime,
+      controller: fakeNginx.controller,
+      pollIntervalMs: 5,
+      timing: {
+        startupTimeoutMs: 120,
+        reloadTimeoutMs: 120,
+        generationTimeoutMs: 120,
+        retireTimeoutMs: 120,
+        alertAfterMs: 120,
+      },
+      onLog: (entry) => logs.push(entry),
+    })
+    const promoted = await orchestrator.promote("api", "sha256:next")
+    assert.equal(promoted.retired, true)
+    assert.deepEqual(fakeRuntime.removed, [])
+    const state = await f.store.readService("api")
+    assert.equal(state.slots.b.state, "active")
+    assert.equal(state.slots.a.state, "retired")
+    const failed = logs.find((entry) => entry["event"] === "deploy.nginx.container-remove-failed")
+    assert.equal(failed?.["container_id"], "api-a-live")
+    const retried = await orchestrator.retire("api")
+    assert.equal(retried.retired, true)
+    assert.deepEqual(fakeRuntime.removed, ["api-a-live"])
+    assert.equal((await f.store.readService("api")).slots.a.state, "retired")
+    assert.equal((await f.store.readService("api")).slots.b.state, "active")
+  })
+
   it("does not confirm a generation with only one new PID when two workers existed; restores and terminates only after a full new generation", async () => {
     const f = fixture()
     for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
@@ -443,6 +519,91 @@ describe("edge slot failure injection (T32)", () => {
     })
     await orchestrator.promote("api", "sha256:next")
     assert.deepEqual(activeAtCandidateTest, before)
+  })
+
+  it("preserves copied config modes and keeps the candidate tree private", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    let observed:
+      | { fileMode: number; sourceMode: number; rootMode: number; dirMode: number }
+      | undefined
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx, {}, (stage) => {
+      if (stage !== "before-candidate-test") return
+      observed = {
+        fileMode: statSync(join(f.paths.candidateDir, "sites-enabled", "vhost.conf")).mode & 0o777,
+        sourceMode: statSync(join(f.root, "sites-enabled", "vhost.conf")).mode & 0o777,
+        rootMode: statSync(f.paths.candidateDir).mode & 0o777,
+        dirMode: statSync(join(f.paths.candidateDir, "sites-enabled")).mode & 0o777,
+      }
+    })
+    await orchestrator.promote("api", "sha256:next")
+    assert.ok(observed)
+    assert.equal(observed.sourceMode, 0o600)
+    assert.equal(observed.fileMode, 0o600, "a private sites file must keep its mode")
+    assert.equal(observed.rootMode, 0o700, "the candidate directory must stay private")
+    assert.equal(observed.dirMode, 0o700, "copied candidate directories must stay private")
+    assert.equal(readdirSync(f.paths.candidateDir).length, 0)
+  })
+
+  it("preserves the original failure and handles the failed target when candidate cleanup fails", async () => {
+    for (const scenario of [
+      { label: "proven", fakeOptions: {}, stage: "before-active-test", expectTerminated: true },
+      {
+        label: "unproven",
+        fakeOptions: { reload: false },
+        stage: "after-reload",
+        expectTerminated: false,
+      },
+    ] as const) {
+      const f = fixture()
+      for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+      const fakeRuntime = fakeEdgeRuntime()
+      const fakeNginx = fakeNginxController(scenario.fakeOptions)
+      const logs: Record<string, unknown>[] = []
+      const alerts: unknown[] = []
+      const orchestrator = buildOrchestrator(
+        f,
+        fakeRuntime,
+        fakeNginx,
+        {
+          onLog: (entry: Record<string, unknown>) => logs.push(entry),
+          onAlert: (alert: unknown) => alerts.push(alert),
+        },
+        (hookStage) => {
+          if (hookStage !== scenario.stage) return
+          rmSync(f.paths.candidateDir, { recursive: true, force: true })
+          writeFileSync(f.paths.candidateDir, "blocked")
+          throw new Error("original injected failure")
+        }
+      )
+      await assert.rejects(
+        () => orchestrator.promote("api", "sha256:next"),
+        (error: unknown) =>
+          error instanceof OrchestratorError &&
+          error.details["cause"] === "original injected failure"
+      )
+      assert.ok(
+        logs.some((entry) => entry["event"] === "deploy.nginx.candidate-cleanup-failed"),
+        scenario.label
+      )
+      if (scenario.expectTerminated) {
+        assert.deepEqual(
+          fakeRuntime.terminated.map((entry) => entry.slot),
+          ["b"],
+          "the failed target must still be stopped with proof"
+        )
+      } else {
+        const alert = alerts.find(
+          (entry): entry is { kind: string; containerId: string } =>
+            typeof entry === "object" &&
+            entry !== null &&
+            (entry as { kind?: string }).kind === "failed-target-left-running"
+        )
+        assert.equal(alert?.containerId, "api-b-g4-fake", "the alert must name the target ID")
+      }
+    }
   })
 })
 

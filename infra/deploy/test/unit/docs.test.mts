@@ -37,5 +37,22 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     }
     assert.match(section, /docker kill --signal SIGTERM/)
     assert.match(section, /`nginx -T` lê os arquivos do disco/)
+    assert.match(section, /repita `rollback\(\)` antes de `retire\(\)`/)
+  })
+
+  it("registers the mandatory P3o pendings before the CLI and production use", () => {
+    const guide = readFileSync(GUIDE, "utf8")
+    const start = guide.indexOf(
+      "### Pendências obrigatórias antes da CLI e do uso em produção (P3o)"
+    )
+    assert.ok(start >= 0)
+    const section = guide.slice(start, guide.indexOf("\n**Troca borda", start))
+    assert.match(section, /CLI para `promote`, `rollback`, `retire` e `recover`/)
+    assert.match(section, /restart policy, limites/)
+    assert.match(section, /rotação de log/)
+    assert.match(section, /múltiplas redes/)
+    assert.match(section, /`api-a`\/`api-b`.*rótulos/)
+    assert.match(section, /Adaptador do Nginx do host/)
+    assert.match(section, /título `nginx: worker process`/)
   })
 })

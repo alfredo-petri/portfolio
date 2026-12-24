@@ -45,6 +45,8 @@ export interface WorkerRuntime {
   isAlive(instance: WorkerInstance): Promise<boolean>
   // Stops a newly started container that failed readiness before it ever received traffic.
   discard(instance: WorkerInstance): Promise<void>
+  // Removes an already retired container, treating an absent container as already removed.
+  removeContainer(containerId: string): Promise<void>
 }
 
 export type WorkerTiming = {
@@ -111,6 +113,10 @@ const withTimeout = async <T,>(
     if (timer) clearTimeout(timer)
   }
 }
+
+// Runtime readiness diagnostics run after the readiness deadline; the outer safety timeout must
+// leave room for them to finish before it wins with a generic error.
+const READINESS_DIAGNOSTIC_ALLOWANCE_MS = 30_000
 
 const stripDraining = (record: SlotRecord): SlotRecord => {
   if (record.drainingProcesses === undefined) return record
@@ -235,6 +241,86 @@ export class WorkerOrchestrator {
       return await run()
     } finally {
       await release()
+    }
+  }
+
+  // Removes retired containers and records failed removals in pendingRemovals so a later retire()
+  // or promote() retries them. Removal failure never reverts a retired state.
+  private async cleanupRetiredContainers(
+    state: ServiceState,
+    candidates: readonly { readonly slot: Slot; readonly containerId: string }[]
+  ): Promise<void> {
+    const targets = new Map<string, { readonly slot: Slot; readonly containerId: string }>()
+    for (const slot of ["a", "b"] as const) {
+      const record = state.slots[slot]
+      if (record.state === "retired" && record.containerId) {
+        targets.set(`${slot}:${record.containerId}`, { slot, containerId: record.containerId })
+      }
+      for (const containerId of record.pendingRemovals ?? []) {
+        targets.set(`${slot}:${containerId}`, { slot, containerId })
+      }
+    }
+    for (const candidate of candidates) {
+      if (candidate.containerId)
+        targets.set(`${candidate.slot}:${candidate.containerId}`, candidate)
+    }
+    if (targets.size === 0) return
+    const pending: Record<Slot, Set<string>> = {
+      a: new Set(state.slots.a.pendingRemovals ?? []),
+      b: new Set(state.slots.b.pendingRemovals ?? []),
+    }
+    let changed = false
+    for (const target of targets.values()) {
+      try {
+        await this.options.runtime.removeContainer(target.containerId)
+        this.options.onLog?.({
+          event: "deploy.worker.container-removed",
+          slot: target.slot,
+          container_id: target.containerId,
+        })
+        if (pending[target.slot].delete(target.containerId)) changed = true
+      } catch (error) {
+        this.options.onLog?.({
+          event: "deploy.worker.container-remove-failed",
+          slot: target.slot,
+          container_id: target.containerId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        if (!pending[target.slot].has(target.containerId)) {
+          pending[target.slot].add(target.containerId)
+          changed = true
+        }
+      }
+    }
+    if (
+      !changed &&
+      state.slots.a.pendingRemovals === undefined &&
+      state.slots.b.pendingRemovals === undefined
+    ) {
+      return
+    }
+    const nextSlots = { ...state.slots } as Record<Slot, SlotRecord>
+    let pendingChanged = false
+    for (const slot of ["a", "b"] as const) {
+      const current = state.slots[slot].pendingRemovals ?? []
+      const next = [...pending[slot]]
+      const same =
+        current.length === next.length && current.every((id, index) => next[index] === id)
+      if (same) continue
+      pendingChanged = true
+      const copy = { ...state.slots[slot] }
+      if (next.length > 0) copy.pendingRemovals = next
+      else Reflect.deleteProperty(copy, "pendingRemovals")
+      nextSlots[slot] = copy
+    }
+    if (!pendingChanged) return
+    try {
+      await this.options.store.saveService({ service: "worker", slots: nextSlots })
+    } catch (error) {
+      this.options.onLog?.({
+        event: "deploy.worker.remove-pending-save-failed",
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
 
@@ -428,7 +514,7 @@ export class WorkerOrchestrator {
       ready = await this.step("readiness", () =>
         withTimeout(
           this.options.runtime.waitReady(newInstance, this.options.timing.startupTimeoutMs),
-          this.options.timing.startupTimeoutMs,
+          this.options.timing.startupTimeoutMs + READINESS_DIAGNOSTIC_ALLOWANCE_MS,
           "worker readiness"
         )
       )
@@ -631,10 +717,12 @@ export class WorkerOrchestrator {
       })
     )
     const exitedIds = new Set<string>()
+    const retiredContainers: { readonly slot: Slot; readonly containerId: string }[] = []
     pending.forEach((entry, index) => {
       const exit = exits[index] ?? { exited: false, code: null, signal: null }
       if (exit.exited) {
         exitedIds.add(entry.containerId)
+        retiredContainers.push({ slot: entry.slot, containerId: entry.containerId })
         if (exit.code !== 0 && exit.code !== null) failures++
         this.options.onLog?.({
           event: "deploy.worker.retired",
@@ -687,6 +775,7 @@ export class WorkerOrchestrator {
                   ? { terminationSentAt: record.terminationSentAt }
                   : {}),
                 ...(remainingHistory.length > 0 ? { drainingProcesses: remainingHistory } : {}),
+                ...(record.pendingRemovals ? { pendingRemovals: record.pendingRemovals } : {}),
               }
               return [slot, retired]
             }
@@ -728,6 +817,7 @@ export class WorkerOrchestrator {
       } as Record<Slot, SlotRecord>,
     }
     await this.options.store.saveService(updated)
+    await this.cleanupRetiredContainers(updated, retiredContainers)
     void activeSlot
     return { failures, alert: alertNow }
   }
@@ -743,18 +833,25 @@ export class WorkerOrchestrator {
       const activeSlot = activeSlotOf(state)
       const now = this.clock.now()
       const exitedIds = new Set<string>()
+      const retiredContainers: { readonly slot: Slot; readonly containerId: string }[] = []
       let alertNow = false
       for (const slot of ["a", "b"] as const) {
         const record = state.slots[slot]
         if (record.state === "draining") {
           const instance = this.instanceFromRecord(record)
           const alive = await this.options.runtime.isAlive(instance).catch(() => true)
-          if (!alive) exitedIds.add(instance.containerId)
+          if (!alive) {
+            exitedIds.add(instance.containerId)
+            retiredContainers.push({ slot, containerId: instance.containerId })
+          }
         }
         for (const process of record.drainingProcesses ?? []) {
           const instance = this.instanceFromProcess(slot, process)
           const alive = await this.options.runtime.isAlive(instance).catch(() => true)
-          if (!alive) exitedIds.add(process.containerId)
+          if (!alive) {
+            exitedIds.add(process.containerId)
+            retiredContainers.push({ slot, containerId: process.containerId })
+          }
         }
       }
       const updated: ServiceState = {
@@ -791,6 +888,7 @@ export class WorkerOrchestrator {
                     ? { terminationSentAt: record.terminationSentAt }
                     : {}),
                   ...(aliveHistory.length > 0 ? { drainingProcesses: aliveHistory } : {}),
+                  ...(record.pendingRemovals ? { pendingRemovals: record.pendingRemovals } : {}),
                 }
                 this.options.onLog?.({
                   event: "deploy.worker.retired",
@@ -843,6 +941,7 @@ export class WorkerOrchestrator {
         } as Record<Slot, SlotRecord>,
       }
       await this.options.store.saveService(updated)
+      await this.cleanupRetiredContainers(updated, retiredContainers)
       void activeSlot
       const drainingSlots = this.drainingSlotsOf(updated)
       if (drainingSlots.length === 0) {

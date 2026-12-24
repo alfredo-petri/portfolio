@@ -5,7 +5,7 @@ import { StateStore } from "../../state.mts"
 import { NginxModel } from "./nginx-model.mts"
 
 export type CrashRequest = {
-  readonly operation: "promote" | "rollback" | "recover"
+  readonly operation: "promote" | "rollback" | "recover" | "retire"
   readonly stage: string
   readonly stateDirectory: string
   readonly modelFile: string
@@ -17,7 +17,7 @@ export type CrashRequest = {
 const request = JSON.parse(process.argv[2] ?? "{}") as CrashRequest
 const die = () => process.kill(process.pid, "SIGKILL")
 const model = new NginxModel({ includePath: request.includePath, file: request.modelFile })
-model.keepStreams = request.stage !== "marker-saved"
+model.keepStreams = request.stage !== "marker-saved" && request.operation !== "retire"
 let reloads = 0
 const orchestrator = new NginxEdgeOrchestrator({
   store: new StateStore({ directory: request.stateDirectory }),
@@ -52,4 +52,5 @@ const orchestrator = new NginxEdgeOrchestrator({
 })
 if (request.operation === "recover") await orchestrator.recover()
 else if (request.operation === "promote") await orchestrator.promote("api", "sha256:next")
+else if (request.operation === "retire") await orchestrator.retire("api")
 else await orchestrator.rollback("api")

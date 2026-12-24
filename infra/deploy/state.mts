@@ -57,6 +57,8 @@ export type SlotRecord = {
   // Worker rollback while an older process is still draining can keep that process attached to
   // the same slot record without reusing or signaling it again.
   readonly drainingProcesses?: readonly DrainingProcessRecord[]
+  // Retired containers whose removal failed; a later retire()/promote cleanup retries them.
+  readonly pendingRemovals?: readonly string[]
 }
 
 export type DrainingProcessRecord = {
@@ -270,6 +272,20 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
     }
     retiringWorkerPids = [...(retiringWorkerPidsRaw as number[])]
   }
+  const pendingRemovalsRaw = record["pendingRemovals"]
+  let pendingRemovals: string[] | undefined
+  if (pendingRemovalsRaw !== undefined) {
+    if (
+      !Array.isArray(pendingRemovalsRaw) ||
+      !pendingRemovalsRaw.every((entry) => typeof entry === "string" && entry !== "")
+    ) {
+      throw new OrchestratorError(
+        STATE_CORRUPT,
+        "pendingRemovals must be a list of non-empty container IDs"
+      )
+    }
+    pendingRemovals = [...new Set(pendingRemovalsRaw as string[])]
+  }
   return {
     service,
     slot,
@@ -297,6 +313,7 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
       ? { terminationSentAt: String(record["terminationSentAt"]) }
       : {}),
     ...(processes ? { drainingProcesses: processes } : {}),
+    ...(pendingRemovals && pendingRemovals.length > 0 ? { pendingRemovals } : {}),
   }
 }
 

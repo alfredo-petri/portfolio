@@ -178,6 +178,13 @@ const setupStates = async (
     otherDigest: "sha256:older",
   })
   for (const service of ["api", "rum"] as const) {
+    runtime.registerFixtureInstance({
+      service,
+      slot: "a",
+      digest: "sha256:previous",
+      generation: 3,
+      containerId: `${service}-a-fixture`,
+    })
     await store.ensureService(service, {
       activeSlot: "a",
       activeDigest: "sha256:previous",
@@ -972,6 +979,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
               isAlive: (instance) => real.isAlive(instance),
               liveInSlot: (input) => real.liveInSlot(input),
               terminate: (instance, timeoutMs) => real.terminate(instance, timeoutMs),
+              removeContainer: (containerId) => real.removeContainer(containerId),
             }
           },
         },
@@ -1117,6 +1125,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
     postgres.psql("truncate table app.contact_rate_limit")
     postgres.psql("delete from app.contact_message")
     const workerRuntime = new DockerWorkerRuntime({
+      environmentId: "integration",
       context: dockerContext(),
       runSpec: (input) =>
         workerRunSpec({

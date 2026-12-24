@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
@@ -9,14 +9,18 @@ import {
   NginxEdgeOrchestrator,
   type DeployStage,
   type DeployTiming,
+  type EdgeSlotInstance,
   type NginxAlert,
 } from "../../nginx.mts"
 import {
+  activeSlotOf,
   OrchestratorError,
+  otherSlotOf,
   RECOVERY_SLOT_NOT_ALIVE,
   STATE_CORRUPT,
   StateStore,
   renderUpstreams,
+  type Slot,
 } from "../../state.mts"
 import type { CrashRequest } from "../helpers/crash-child.mts"
 import { NginxModel, type NginxModelOptions } from "../helpers/nginx-model.mts"
@@ -554,6 +558,16 @@ describe("recovery after a killed operation (round 4 items 3, 4 and 5)", () => {
     assert.deepEqual(model.signals, [])
   })
 
+  it("removes candidate residue left by a killed switch during recover()", async () => {
+    const f = await fixture()
+    crash(f, { operation: "promote", stage: "after-rename" })
+    assert.ok(readdirSync(f.paths.candidateDir).length > 0, "SIGKILL leaves the candidate tree")
+    const model = f.reopen()
+    const orchestrator = f.build(undefined, model)
+    await orchestrator.recover()
+    assert.deepEqual(readdirSync(f.paths.candidateDir), [])
+  })
+
   it("rebuilds a missing or unreadable include from the state", async () => {
     for (const damage of [
       (path: string) => rmSync(path),
@@ -683,5 +697,393 @@ describe("recovery after a killed operation (round 4 items 3, 4 and 5)", () => {
     f.model.finishStreams()
     assert.equal((await orchestrator.retire("api")).retired, true)
     assertUninterrupted(f)
+  })
+
+  it("completes an interrupted rollback to the draining slot when the persisted active slot is dead or removed", async () => {
+    for (const killAt of ["after-rename", "after-generation"] as const) {
+      for (const mode of ["dead", "removed"] as const) {
+        const f = await fixture()
+        f.model.keepStreams = true
+        await f.build().promote("api", "sha256:next")
+        const { b } = await f.api()
+        const previousActiveId = b.containerId
+        assert.ok(previousActiveId)
+        crash(f, { operation: "rollback", stage: killAt })
+        const includeBefore = readFileSync(f.includePath)
+        assert.match(includeBefore.toString("utf8"), /api\/a\.sock/)
+        const model = f.reopen()
+        if (mode === "dead") model.failContainer(previousActiveId)
+        else await model.runtime.removeContainer(previousActiveId)
+        const orchestrator = f.build(undefined, model)
+        const recovered = await orchestrator.recover()
+        assert.equal(recovered.includeRestored, false, `${killAt}/${mode}`)
+        const state = await f.api()
+        assert.equal(state.a.state, "active", `${killAt}/${mode}`)
+        assert.equal(state.b.state, "retired", `${killAt}/${mode}`)
+        assert.equal(model.routedTo("api"), "a", `${killAt}/${mode}`)
+        assert.deepEqual(model.signals, [], `${killAt}/${mode}: recovery must not signal slot a`)
+        model.keepStreams = false
+        model.finishStreams()
+        assert.equal((await orchestrator.retire("api")).retired, true, `${killAt}/${mode}`)
+        const next = await orchestrator.promote("api", "sha256:after")
+        assert.equal(next.activeSlot, "b", `${killAt}/${mode}`)
+        assert.equal(next.retired, true, `${killAt}/${mode}`)
+        assert.deepEqual(model.violations, [], `${killAt}/${mode}`)
+      }
+    }
+  })
+
+  it("refuses to adopt the draining slot unless it has a registered identity, is alive, unsignalled and ready", async () => {
+    for (const variant of ["dead", "not-ready", "signalled", "missing-identity"] as const) {
+      const f = await fixture()
+      f.model.keepStreams = true
+      await f.build().promote("api", "sha256:next")
+      const { b } = await f.api()
+      assert.ok(b.containerId)
+      crash(f, { operation: "rollback", stage: "after-rename" })
+      const model = f.reopen()
+      model.failContainer(b.containerId)
+      if (variant === "signalled") {
+        const { a } = await f.api()
+        await f.store.saveSlot({ ...a, terminationSentAt: new Date().toISOString() })
+      }
+      if (variant === "missing-identity") {
+        const { a } = await f.api()
+        await f.store.saveSlot({ ...a, containerId: null, digest: null })
+      }
+      if (variant === "dead") {
+        const { a } = await f.api()
+        assert.ok(a.containerId)
+        model.failContainer(a.containerId)
+      }
+      const runtime = {
+        ...model.runtime,
+        ...(variant === "not-ready"
+          ? { waitReady: async (instance: EdgeSlotInstance) => instance.slot !== "a" }
+          : {}),
+      }
+      const includeBefore = readFileSync(f.includePath)
+      const orchestrator = f.build(undefined, { controller: model.controller, runtime })
+      await assert.rejects(
+        () => orchestrator.recover(),
+        (error: unknown) =>
+          error instanceof OrchestratorError && error.code === RECOVERY_SLOT_NOT_ALIVE
+      )
+      assert.deepEqual(readFileSync(f.includePath), includeBefore, variant)
+      assert.deepEqual(model.signals, [], `${variant}: nothing may be signalled`)
+      const state = await f.api()
+      assert.equal(state.b.state, "active", variant)
+      assert.equal(state.a.state, "draining", variant)
+    }
+  })
+
+  it("documents repeating rollback() before retire() after an interrupted rollback with the active slot alive", async () => {
+    const f = await fixture()
+    f.model.keepStreams = true
+    await f.build().promote("api", "sha256:next")
+    crash(f, { operation: "rollback", stage: "after-reload" })
+    const model = f.reopen()
+    const orchestrator = f.build(undefined, model)
+    await orchestrator.recover()
+    assert.equal(
+      model.routedTo("api"),
+      "b",
+      "recover() restores the still-alive persisted active slot"
+    )
+    const rolled = await orchestrator.rollback("api")
+    assert.equal(rolled.activeSlot, "a")
+    assert.equal((await f.api()).a.digest, "sha256:previous")
+    assert.equal(model.routedTo("api"), "a")
+    assert.equal(
+      model.signals.includes("api-a-g3"),
+      false,
+      "the reactivated slot is never signalled"
+    )
+    model.finishStreams()
+    assert.equal((await orchestrator.retire("api")).retired, true)
+    const next = await orchestrator.promote("api", "sha256:after")
+    assert.equal(next.activeSlot, "b")
+    assert.equal(next.retired, true)
+    assert.deepEqual(model.violations, [])
+  })
+})
+
+describe("crash-point matrix across promote, rollback, retire and recover", () => {
+  const crashNow = (
+    f: Awaited<ReturnType<typeof fixture>>,
+    request: Pick<CrashRequest, "operation" | "stage">
+  ) => {
+    const child = spawnSync(
+      process.execPath,
+      [
+        join(import.meta.dirname, "../helpers/crash-child.mts"),
+        JSON.stringify({
+          ...request,
+          stateDirectory: f.stateDirectory,
+          modelFile: f.modelFile,
+          includePath: f.includePath,
+          paths: f.paths,
+        } satisfies CrashRequest),
+      ],
+      { encoding: "utf8" }
+    )
+    assert.equal(child.signal, "SIGKILL", `${request.operation}/${request.stage}: ${child.stderr}`)
+  }
+
+  const containerId = (slot: Slot): string => `api-${slot}-g${slot === "a" ? 3 : 4}`
+
+  const prepare = async (
+    operation: "promote" | "rollback" | "retire",
+    stage: string
+  ): Promise<Awaited<ReturnType<typeof fixture>>> => {
+    const f = await fixture()
+    if (operation === "rollback") {
+      f.model.keepStreams = true
+      await f.build().promote("api", "sha256:next")
+    } else if (operation === "retire") {
+      f.model.addContainer({
+        service: "api",
+        slot: "b",
+        digest: "sha256:next",
+        generation: 4,
+        containerId: "api-b-g4",
+      })
+      const state = await f.store.readService("api")
+      await f.store.saveService({
+        service: "api",
+        slots: {
+          a: state.slots.a,
+          b: {
+            service: "api",
+            slot: "b",
+            state: "draining",
+            digest: "sha256:next",
+            generation: 4,
+            containerId: "api-b-g4",
+            updatedAt: "2026-12-24T12:00:00.000Z",
+            drainingSince: "2026-12-24T12:00:00.000Z",
+            firstDeadlineAt: "2026-12-24T12:00:01.000Z",
+            secondDeadlineAt: "2026-12-24T12:00:02.000Z",
+            alertedAt: null,
+            retireAttempts: 0,
+          },
+        },
+      })
+    }
+    crashNow(f, { operation, stage })
+    return f
+  }
+
+  type Exit = "recover" | "adopt" | "rollback" | "retire-promote" | "manual-retire" | "refuse"
+
+  const rows: {
+    readonly operation: "promote" | "rollback" | "retire"
+    readonly stage: string
+    readonly activeAlive: boolean
+    readonly otherAlive: boolean
+    readonly exit: Exit
+  }[] = []
+  for (const stage of ["before-rename", "after-generation", "before-wait-workers"] as const) {
+    for (const activeAlive of [true, false]) {
+      for (const otherAlive of [true, false]) {
+        rows.push({
+          operation: "promote",
+          stage,
+          activeAlive,
+          otherAlive,
+          exit: activeAlive ? "recover" : "refuse",
+        })
+      }
+    }
+  }
+  for (const stage of ["before-rename", "after-generation", "before-wait-workers"] as const) {
+    for (const activeAlive of [true, false]) {
+      for (const otherAlive of [true, false]) {
+        const exit: Exit = activeAlive
+          ? "recover"
+          : stage === "after-generation"
+            ? otherAlive
+              ? "adopt"
+              : "refuse"
+            : otherAlive
+              ? "rollback"
+              : "refuse"
+        rows.push({ operation: "rollback", stage, activeAlive, otherAlive, exit })
+      }
+    }
+  }
+  for (const stage of [
+    "before-terminate",
+    "marker-saved",
+    "after-terminate",
+    "after-retired",
+  ] as const) {
+    for (const activeAlive of [true, false]) {
+      for (const otherAlive of [true, false]) {
+        let exit: Exit
+        if (activeAlive) exit = "recover"
+        else if (stage === "before-terminate") exit = otherAlive ? "rollback" : "retire-promote"
+        else if (stage === "marker-saved") exit = otherAlive ? "manual-retire" : "retire-promote"
+        else exit = "retire-promote"
+        rows.push({ operation: "retire", stage, activeAlive, otherAlive, exit })
+      }
+    }
+  }
+
+  for (const row of rows) {
+    const label = `${row.operation}/${row.stage} active=${row.activeAlive ? "alive" : "dead"} other=${row.otherAlive ? "alive" : "dead"}`
+    it(`${label} -> ${row.exit}`, async () => {
+      const f = await prepare(row.operation, row.stage)
+      const stateBefore = await f.store.readService("api")
+      const activeSlot = activeSlotOf(stateBefore)
+      const otherSlot = otherSlotOf(activeSlot)
+      const activeId = containerId(activeSlot)
+      const otherId = containerId(otherSlot)
+      const model = f.reopen()
+      if (!row.activeAlive) model.failContainer(activeId)
+      if (!row.otherAlive) model.failContainer(otherId)
+      const orchestrator = f.build(undefined, model)
+      model.keepStreams = false
+      model.finishStreams()
+
+      const promoteAfter = async () => {
+        const current = await f.store.readService("api")
+        const target = otherSlotOf(activeSlotOf(current))
+        const next = await orchestrator.promote("api", "sha256:after")
+        assert.equal(next.activeSlot, target, label)
+        assert.equal(next.retired, true, label)
+        assert.deepEqual(model.violations, [], label)
+      }
+      const retireAndPromote = async () => {
+        assert.equal((await orchestrator.retire("api")).retired, true, label)
+        const current = await f.store.readService("api")
+        const currentActiveId = containerId(activeSlotOf(current))
+        assert.equal(
+          model.signals.includes(currentActiveId),
+          false,
+          `${label}: active slot ${currentActiveId} signalled before the next promotion`
+        )
+        await promoteAfter()
+      }
+
+      if (row.exit === "recover") {
+        await orchestrator.recover()
+        assert.equal(model.routedTo("api"), activeSlot, label)
+        const state = await f.store.readService("api")
+        const other = state.slots[otherSlot]
+        if (other.state === "draining" && other.terminationSentAt) {
+          // A signalled draining container needs the documented manual signal once.
+          const deferred = await orchestrator.retire("api")
+          if (!deferred.retired) {
+            assert.equal(model.signals.includes(otherId), false, label)
+            model.signal(otherId)
+          }
+        }
+        await retireAndPromote()
+        return
+      }
+      if (row.exit === "adopt") {
+        await orchestrator.recover()
+        assert.equal(model.routedTo("api"), otherSlot, label)
+        const state = await f.store.readService("api")
+        assert.equal(state.slots[otherSlot].state, "active", label)
+        assert.equal(state.slots[activeSlot].state, "retired", label)
+        assert.equal(model.signals.includes(otherId), false, `${label}: adopted slot signalled`)
+        await retireAndPromote()
+        return
+      }
+      if (row.exit === "refuse") {
+        const includeBefore = readFileSync(f.includePath)
+        await assert.rejects(
+          () => orchestrator.recover(),
+          (error: unknown) =>
+            error instanceof OrchestratorError && error.code === RECOVERY_SLOT_NOT_ALIVE,
+          label
+        )
+        assert.deepEqual(readFileSync(f.includePath), includeBefore, label)
+        assert.deepEqual(model.signals, [], label)
+        return
+      }
+      // Every remaining documented exit starts with recover() refusing the dead active slot.
+      const signalsBeforeRecover = [...model.signals]
+      await assert.rejects(
+        () => orchestrator.recover(),
+        (error: unknown) =>
+          error instanceof OrchestratorError && error.code === RECOVERY_SLOT_NOT_ALIVE,
+        label
+      )
+      assert.deepEqual(model.signals, signalsBeforeRecover, label)
+      if (row.exit === "rollback") {
+        const rolled = await orchestrator.rollback("api")
+        assert.equal(rolled.activeSlot, otherSlot, label)
+        assert.equal(model.routedTo("api"), otherSlot, label)
+        assert.equal(model.signals.includes(otherId), false, label)
+        await retireAndPromote()
+        return
+      }
+      if (row.exit === "manual-retire") {
+        model.signal(otherId)
+        await retireAndPromote()
+        return
+      }
+      await retireAndPromote()
+    })
+  }
+
+  it("re-running recover() after an interruption at either active slot state finishes the repair", async () => {
+    for (const activeAlive of [true, false]) {
+      for (const otherAlive of [true, false]) {
+        const label = `recover interrupted active=${activeAlive ? "alive" : "dead"} other=${otherAlive ? "alive" : "dead"}`
+        const f = await fixture()
+        f.model.keepStreams = true
+        await f.build().promote("api", "sha256:next")
+        const { a, b } = await f.api()
+        assert.ok(a.containerId)
+        assert.ok(b.containerId)
+        crashNow(f, { operation: "rollback", stage: "after-generation" })
+        const model = f.reopen()
+        if (!activeAlive) model.failContainer(b.containerId)
+        if (!otherAlive) model.failContainer(a.containerId)
+        let failingReload = true
+        const realReload = model.controller.reload
+        const controller = {
+          ...model.controller,
+          reload: async () => {
+            if (failingReload) {
+              failingReload = false
+              throw new Error("killed during recover reload")
+            }
+            return realReload()
+          },
+        }
+        const orchestrator = f.build(undefined, { controller, runtime: model.runtime })
+        if (!activeAlive && !otherAlive) {
+          await assert.rejects(
+            () => orchestrator.recover(),
+            (error: unknown) =>
+              error instanceof OrchestratorError && error.code === RECOVERY_SLOT_NOT_ALIVE,
+            label
+          )
+          assert.deepEqual(model.signals, [], label)
+          continue
+        }
+        await assert.rejects(() => orchestrator.recover(), label)
+        assert.deepEqual(model.signals, [], label)
+        if (activeAlive) {
+          assert.equal((await f.store.readService("api")).slots.b.state, "active", label)
+        } else {
+          const state = await f.store.readService("api")
+          assert.equal(state.slots.a.state, "active", label)
+          assert.equal(state.slots.b.state, "retired", label)
+        }
+        await orchestrator.recover()
+        assert.equal(model.routedTo("api"), activeAlive ? "b" : "a", label)
+        model.finishStreams()
+        await orchestrator.retire("api")
+        const next = await orchestrator.promote("api", "sha256:after")
+        assert.equal(next.retired, true, label)
+        assert.deepEqual(model.violations, [], label)
+      }
+    }
   })
 })

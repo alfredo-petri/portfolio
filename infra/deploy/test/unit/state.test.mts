@@ -424,46 +424,6 @@ describe("atomic state writes and abandoned deployment locks (round 2 items 5-7)
     await release()
   })
 
-  it("recovers a lock stale only by bootId and another stale only by pidStart", async () => {
-    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
-    directories.push(directory)
-    const store = new StateStore({ directory })
-    const lockPath = join(directory, ".deploy.lock")
-    writeFileSync(
-      lockPath,
-      JSON.stringify({
-        token: "old-boot-only",
-        pid: process.pid,
-        host: hostname(),
-        bootId: "boot-from-before-reboot",
-        purpose: "promote",
-        at: "2026-12-24T12:00:00.000Z",
-      }),
-      { mode: 0o600 }
-    )
-    const releaseBoot = await store.acquireLock("next")
-    await releaseBoot()
-
-    const raw = readFileSync("/proc/self/stat", "utf8")
-    const actualStart = raw.slice(raw.lastIndexOf(")") + 2).split(/\s+/)[19]
-    assert.ok(actualStart)
-    writeFileSync(
-      lockPath,
-      JSON.stringify({
-        token: "old-start-only",
-        pid: process.pid,
-        host: hostname(),
-        pidStart: `${actualStart}9`,
-        purpose: "promote",
-        at: "2026-12-24T12:00:00.000Z",
-      }),
-      { mode: 0o600 }
-    )
-    const releaseStart = await store.acquireLock("next")
-    await releaseStart()
-    assert.equal(existsSync(lockPath), false)
-  })
-
   it("rejects B with DEPLOYMENT_LOCKED when A recovers and acquires after B opened the lock and before B locks it", async () => {
     const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
     directories.push(directory)

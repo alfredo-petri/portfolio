@@ -61,6 +61,31 @@ const setupFakeDocker = () => {
     `#!/bin/sh
 LOG="$FAKE_DOCKER_LOG"
 printf 'CALL:%s\\n' "$*" >> "$LOG"
+if [ "$FAKE_DOCKER_MODE" = "readiness" ]; then
+  case "$3" in
+    ps) exit 0;;
+    run) exit 0;;
+    inspect)
+      if [ -f "$LOG.killed" ]; then
+        echo exited
+        exit 0
+      fi
+      case "$*" in
+        *status=*) echo "status=running exit=0 oom=false restarts=0";;
+        *) echo running;;
+      esac
+      exit 0;;
+    exec)
+      sleep 0.2
+      exit 1;;
+    logs)
+      sleep 0.3
+      echo "readiness diagnostic SENTINEL_TOKEN_VALUE_123456" >&2
+      exit 0;;
+    kill) touch "$LOG.killed"; exit 0;;
+    rm) exit 0;;
+  esac
+fi
 if [ "$FAKE_DOCKER_MODE" = "slow" ]; then
   exec sleep 5
 fi
@@ -146,6 +171,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
   it("worker start passes env through a temporary 0600 env-file and redacts argv/daemon errors", async () => {
     const { logPath } = setupFakeDocker()
     const runtime = new DockerWorkerRuntime({
+      environmentId: "test-env",
       context: "rootless",
       runSpec: () => workerRunSpec,
     })
@@ -168,6 +194,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
   it("edge start passes env through a temporary 0600 env-file and redacts argv/daemon errors", async () => {
     const { logPath } = setupFakeDocker()
     const runtime = new DockerEdgeSlotRuntime({
+      environmentId: "test-env",
       context: "rootless",
       runSpec: () => edgeRunSpec,
     })
@@ -195,6 +222,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     const { logPath } = setupFakeDocker()
     process.env.FAKE_DOCKER_PS_IDS = "orphan-container-123"
     const runtime = new DockerEdgeSlotRuntime({
+      environmentId: "test-env",
       context: "rootless",
       runSpec: () => edgeRunSpec,
     })
@@ -218,10 +246,41 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     assert.doesNotMatch(log, /ENV_FILE:/)
   })
 
+  it("refuses an edge run spec without a readiness command before creating a container", async () => {
+    for (const readyCommand of [undefined, [] as const]) {
+      const { logPath } = setupFakeDocker()
+      const runtime = new DockerEdgeSlotRuntime({
+        environmentId: "test-env",
+        context: "rootless",
+        runSpec: () => {
+          const { readyCommand: _ignored, ...withoutReady } = edgeRunSpec
+          void _ignored
+          return readyCommand === undefined
+            ? { ...withoutReady }
+            : { ...withoutReady, readyCommand }
+        },
+      })
+      await assert.rejects(
+        () =>
+          runtime.start({
+            service: "api",
+            slot: "b",
+            digest: "sha256:next",
+            generation: 4,
+          }),
+        /readyCommand/
+      )
+      const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : ""
+      assert.doesNotMatch(log, /CALL:.* run /)
+      assert.doesNotMatch(log, /ENV_FILE:/)
+    }
+  })
+
   it("fails terminate with redacted diagnostics when docker kill fails while the edge container stays running", async () => {
     setupFakeDocker()
     process.env.FAKE_DOCKER_MODE = "terminate"
     const runtime = new DockerEdgeSlotRuntime({
+      environmentId: "test-env",
       context: "rootless",
       runSpec: () => edgeRunSpec,
     })
@@ -252,6 +311,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
       generation: 3,
     })
     const workerRuntime = new DockerWorkerRuntime({
+      environmentId: "test-env",
       context: "rootless",
       runSpec: () => workerRunSpec,
     })
@@ -287,6 +347,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
       "upstream portfolio_web { server unix:/run/portfolio/web/a.sock; }\nupstream portfolio_api { server unix:/run/portfolio/api/a.sock; }\nupstream portfolio_rum { server unix:/run/portfolio/rum/a.sock; }\n"
     )
     const edgeRuntime = new DockerEdgeSlotRuntime({
+      environmentId: "test-env",
       context: "rootless",
       runSpec: () => edgeRunSpec,
     })
@@ -331,6 +392,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     const { logPath } = setupFakeDocker()
     process.env.FAKE_DOCKER_PS_IDS = "orphan-worker-123"
     const runtime = new DockerWorkerRuntime({
+      environmentId: "test-env",
       context: "rootless",
       runSpec: () => workerRunSpec,
     })
@@ -354,6 +416,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
       const error =
         kind === "worker"
           ? await new DockerWorkerRuntime({
+              environmentId: "test-env",
               context: "rootless",
               runSpec: () => workerRunSpec,
             })
@@ -362,7 +425,11 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
                 () => undefined,
                 (caught: unknown) => caught
               )
-          : await new DockerEdgeSlotRuntime({ context: "rootless", runSpec: () => edgeRunSpec })
+          : await new DockerEdgeSlotRuntime({
+              environmentId: "test-env",
+              context: "rootless",
+              runSpec: () => edgeRunSpec,
+            })
               .start({ service: "api", slot: "b", digest: "sha256:next", generation: 4 })
               .then(
                 () => undefined,
@@ -388,6 +455,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     tempDirectories.push(root)
     const store = new StateStore({ directory: join(root, "state") })
     const edgeRuntime = new DockerEdgeSlotRuntime({
+      environmentId: "test-env",
       context: "rootless",
       runSpec: () => edgeRunSpec,
     })
@@ -544,6 +612,115 @@ describe("Nginx commands respect the configured limits (round 4 item 6)", () => 
     )
   })
 
+  it("edge readiness timeout collects redacted status and logs before the outer limit", async () => {
+    setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "readiness"
+    const root = mkdtempSync(join(tmpdir(), "portfolio-runtime-edge-ready-"))
+    tempDirectories.push(root)
+    const store = new StateStore({ directory: join(root, "state") })
+    for (const service of ["web", "api", "rum"] as const) {
+      await store.ensureService(service, {
+        activeSlot: "a",
+        activeDigest: "sha256:previous",
+        activeContainerId: `${service}-a-real`,
+        generation: 3,
+      })
+    }
+    mkdirSync(join(root, "portfolio"))
+    writeFileSync(
+      join(root, "portfolio", "upstreams.conf"),
+      ["web", "api", "rum"]
+        .map(
+          (service) =>
+            `upstream portfolio_${service} { server unix:/run/portfolio/${service}/a.sock; }\n`
+        )
+        .join("")
+    )
+    writeFileSync(join(root, "nginx.conf"), "")
+    const runtime = new DockerEdgeSlotRuntime({
+      environmentId: "test-env",
+      context: "rootless",
+      runSpec: () => edgeRunSpec,
+      pollIntervalMs: 10,
+    })
+    const orchestrator = new NginxEdgeOrchestrator({
+      store,
+      paths: {
+        portfolioDir: join(root, "portfolio"),
+        portfolioVirtualDir: "/etc/nginx/portfolio",
+        activeIncludeName: "upstreams.conf",
+        mainConfigPath: join(root, "nginx.conf"),
+        candidateDir: join(root, "candidate"),
+        candidateVirtualDir: "/etc/nginx/candidate",
+      },
+      runtime,
+      controller: fakeNginxController().controller,
+      pollIntervalMs: 5,
+      timing: {
+        startupTimeoutMs: 80,
+        reloadTimeoutMs: 300,
+        generationTimeoutMs: 300,
+        retireTimeoutMs: 300,
+        alertAfterMs: 300,
+        terminationTimeoutMs: 1_000,
+      },
+    })
+    const startedAt = Date.now()
+    const error = await orchestrator.promote("api", "sha256:next").then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    assert.ok(Date.now() - startedAt < 5_000, "the outer readiness safety timeout must not win")
+    assert.ok(error instanceof OrchestratorError)
+    assert.equal(error.code, "deployment_failed")
+    assert.equal(error.details["stage"], "readiness")
+    const text = `${error.message}\n${JSON.stringify(error.details)}\n${String(error.cause)}`
+    assert.match(text, /status=running/)
+    assert.match(text, /readiness diagnostic/)
+    assert.match(text, /\[redacted\]/)
+    assertNoSentinels(text, "edge readiness diagnostics")
+  })
+
+  it("worker readiness timeout collects redacted status and logs before the outer limit", async () => {
+    setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "readiness"
+    const root = mkdtempSync(join(tmpdir(), "portfolio-runtime-worker-ready-"))
+    tempDirectories.push(root)
+    const store = new StateStore({ directory: join(root, "state") })
+    await store.ensureService("worker", {
+      activeSlot: "a",
+      activeDigest: "sha256:previous",
+      activeContainerId: "worker-a-real",
+      generation: 3,
+    })
+    const runtime = new DockerWorkerRuntime({
+      environmentId: "test-env",
+      context: "rootless",
+      runSpec: () => workerRunSpec,
+      pollIntervalMs: 10,
+    })
+    const orchestrator = new WorkerOrchestrator({
+      store,
+      runtime,
+      timing: { startupTimeoutMs: 80, drainTimeoutMs: 80 },
+      pollIntervalMs: 5,
+    })
+    const startedAt = Date.now()
+    const error = await orchestrator.promote("sha256:next").then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    assert.ok(Date.now() - startedAt < 5_000, "the outer readiness safety timeout must not win")
+    assert.ok(error instanceof OrchestratorError)
+    assert.equal(error.code, "deployment_failed")
+    assert.equal(error.details["stage"], "readiness")
+    const text = `${error.message}\n${JSON.stringify(error.details)}\n${String(error.cause)}`
+    assert.match(text, /status=running/)
+    assert.match(text, /readiness diagnostic/)
+    assert.match(text, /\[redacted\]/)
+    assertNoSentinels(text, "worker readiness diagnostics")
+  })
+
   it("reads the master state exactly and never loses a worker because its master is gone", async () => {
     const { directory } = setupFakeDocker()
     process.env.FAKE_DOCKER_MODE = "workers"
@@ -616,6 +793,7 @@ describe("env-files abandoned by a killed process (round 4 item 7)", () => {
       script,
       `import { DockerWorkerRuntime } from ${JSON.stringify(moduleUrl)}
 const runtime = new DockerWorkerRuntime({
+  environmentId: "test-env",
   context: "rootless",
   runSpec: () => (${JSON.stringify(workerRunSpec)}),
 })
@@ -660,7 +838,11 @@ await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 })
       const startAnother = async () => {
         process.env.FAKE_DOCKER_MODE = "runfail"
         await assert.rejects(() =>
-          new DockerEdgeSlotRuntime({ context: "rootless", runSpec: () => edgeRunSpec }).start({
+          new DockerEdgeSlotRuntime({
+            environmentId: "test-env",
+            context: "rootless",
+            runSpec: () => edgeRunSpec,
+          }).start({
             service: "api",
             slot: "b",
             digest: "sha256:next",

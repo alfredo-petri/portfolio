@@ -130,6 +130,12 @@ export class NginxModel {
     this.save()
   }
 
+  failContainer(containerId: string): void {
+    const container = this.state.containers.find((entry) => entry.containerId === containerId)
+    if (container) container.alive = false
+    this.save()
+  }
+
   signal(containerId: string): void {
     const container = this.state.containers.find((entry) => entry.containerId === containerId)
     if (!container) throw new Error(`unknown container ${containerId}`)
@@ -214,8 +220,15 @@ export class NginxModel {
           generation,
         })),
     terminate: async ({ containerId }) => {
-      this.signal(containerId)
+      const container = this.state.containers.find((entry) => entry.containerId === containerId)
+      if (container?.alive) this.signal(containerId)
       return true
+    },
+    removeContainer: async (containerId) => {
+      this.state.containers = this.state.containers.filter(
+        (entry) => entry.containerId !== containerId
+      )
+      this.save()
     },
   }
 }

@@ -27,6 +27,7 @@ const createWorkerRuntime = (postgres: DisposablePostgres) => {
   let badNextStart = false
   let badFlag = false
   const raw = new DockerWorkerRuntime({
+    environmentId: "integration",
     context: dockerContext(),
     runSpec: (input) => {
       const spec = workerRunSpec({
@@ -71,6 +72,7 @@ const createWorkerRuntime = (postgres: DisposablePostgres) => {
     waitExited: async (instance, timeoutMs) => raw.waitExited(instance, timeoutMs),
     isAlive: async (instance) => raw.isAlive(instance),
     discard: async (instance) => raw.discard(instance),
+    removeContainer: async (containerId) => raw.removeContainer(containerId),
   }
   return {
     runtime,
@@ -314,17 +316,13 @@ describe(
         assert.ok(signalAt !== undefined)
         const exitedAt = Date.now()
         assert.ok(exitedAt - signalAt < 13_000, `old worker drained in ${exitedAt - signalAt} ms`)
-        assert.equal(
+        assert.notEqual(
           docker(["inspect", "--format", "{{.State.Status}}", workerA.containerId], {
             allowFailure: true,
           }).status,
-          0
+          0,
+          "the retired old worker container must be removed after the retired state"
         )
-        const inspect = JSON.parse(
-          docker(["inspect", "--format", "{{json .State}}", workerA.containerId]).stdout
-        ) as { Status: string; ExitCode: number }
-        assert.equal(inspect.Status, "exited")
-        assert.equal(inspect.ExitCode, 0)
 
         await submitter
         const bState = JSON.parse(
@@ -452,7 +450,8 @@ describe(
         )
         assert.equal(recorder.signals.filter((entry) => entry.containerId === workerBId).length, 1)
 
-        // Wait for both old processes to finish their drains and retire the remaining history.
+        // Wait for both old processes to finish their drains (or be removed already when the
+        // rollback's wait observed the exit).
         await waitFor(
           () => {
             const oldA = docker(["inspect", "--format", "{{.State.Status}}", workerA.containerId], {
@@ -461,9 +460,9 @@ describe(
             const oldB = docker(["inspect", "--format", "{{.State.Status}}", workerBId], {
               allowFailure: true,
             })
-            return oldA.stdout.trim() === "exited" && oldB.stdout.trim() === "exited"
-              ? true
-              : undefined
+            const finished = (result: { status: number | null; stdout: string }) =>
+              result.status !== 0 || result.stdout.trim() === "exited"
+            return finished(oldA) && finished(oldB) ? true : undefined
           },
           20_000,
           "old workers exit"
@@ -478,6 +477,14 @@ describe(
         const retired = await orchestrator.retire()
         assert.equal(retired.retired, true)
         assert.deepEqual(retired.drainingSlots, [])
+        for (const oldId of [workerA.containerId, workerBId]) {
+          assert.notEqual(
+            docker(["inspect", "--format", "{{.State.Status}}", oldId], { allowFailure: true })
+              .status,
+            0,
+            "retired old worker container must be removed"
+          )
+        }
         const finalState = await store.readService("worker")
         assert.equal(finalState.slots.a.state, "active")
         assert.equal(finalState.slots.a.containerId, newC.containerId)
@@ -735,6 +742,7 @@ describe(
     it("removes the container when docker run fails after creating it", async () => {
       const testLabel = uniqueContainerName("test", "runfail")
       const runtime = new DockerWorkerRuntime({
+        environmentId: "integration",
         context: dockerContext(),
         runSpec: (input) => {
           const base = workerRunSpec({

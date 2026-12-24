@@ -824,9 +824,11 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
   private readonly postgres: DisposablePostgres
   private readonly nginx: NginxFixture
   private readonly instances = new Map<string, EdgeSlotInstance>()
+  private readonly fixtures = new Set<string>()
   private readonly fakes = new Map<string, FakeUpstream>()
   private readonly containers = new Set<string>()
   private readonly servers = new Map<string, { server: http.Server; socketPath: string }>()
+  private readonly staticFixtures = new Set<string>()
   readonly terminateCalls: EdgeSlotInstance[] = []
   readonly startCalls: EdgeSlotInstance[] = []
   slowGate: { onStarted: () => void; release: Promise<void> } | undefined
@@ -835,6 +837,13 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     this.context = context
     this.postgres = postgres
     this.nginx = nginx
+  }
+
+  // Synthetic active records used by tests that do not need the real service socket; they are
+  // treated as live until terminated or removed, like fixture containers of the other services.
+  registerFixtureInstance(instance: EdgeSlotInstance): void {
+    this.instances.set(instance.containerId, instance)
+    this.staticFixtures.add(instance.containerId)
   }
 
   private makeContainerName(service: EdgeService, slot: Slot, generation: number): string {
@@ -989,6 +998,7 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
   }
 
   async isAlive(instance: EdgeSlotInstance): Promise<boolean> {
+    if (this.staticFixtures.has(instance.containerId)) return true
     const local = this.servers.get(instance.containerId)
     if (local) return local.server.listening
     const result = docker(["inspect", "--format", "{{.State.Status}}", instance.containerId], {
@@ -998,8 +1008,33 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     return result.stdout.trim() === "running"
   }
 
+  async removeContainer(containerId: string): Promise<void> {
+    if (this.staticFixtures.delete(containerId)) {
+      this.instances.delete(containerId)
+      return
+    }
+    const local = this.fakes.get(containerId)
+    if (local) {
+      await local.close()
+      this.fakes.delete(containerId)
+      this.servers.delete(containerId)
+      this.instances.delete(containerId)
+      return
+    }
+    const result = docker(["rm", "-f", "-v", containerId], { allowFailure: true })
+    if (result.status !== 0 && !/No such container|No such object/i.test(result.stderr)) {
+      throw new Error(`docker rm -f -v ${containerId} failed: ${result.stderr}`)
+    }
+    this.containers.delete(containerId)
+    this.instances.delete(containerId)
+  }
+
   async terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
     this.terminateCalls.push(instance)
+    if (this.staticFixtures.delete(instance.containerId)) {
+      this.instances.delete(instance.containerId)
+      return true
+    }
     const local = this.fakes.get(instance.containerId)
     if (local) {
       await local.close()
@@ -1032,6 +1067,7 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
       docker(["rm", "-f", "-v", container], { allowFailure: true })
     }
     this.containers.clear()
+    this.staticFixtures.clear()
     this.instances.clear()
   }
 }

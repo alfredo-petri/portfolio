@@ -85,6 +85,52 @@ describe("worker promotion/rollback protocol (T43)", () => {
     assert.equal(state.slots.a.containerId, "worker-a-live")
   })
 
+  it("removes a retired worker after saving retired, keeps the state on removal failure and retries later", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    let failRemoval = true
+    const logs: Record<string, unknown>[] = []
+    const runtime: typeof fake.runtime = {
+      ...fake.runtime,
+      removeContainer: async (containerId) => {
+        if (failRemoval && containerId === "worker-a-live") {
+          failRemoval = false
+          throw new Error("injected remove failure")
+        }
+        return fake.runtime.removeContainer(containerId)
+      },
+    }
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+      onLog: (entry) => logs.push(entry),
+    })
+    const promoted = await orchestrator.promote("sha256:next")
+    assert.equal(promoted.retired, true)
+    assert.deepEqual(fake.removed, [])
+    let state = await f.store.readService("worker")
+    assert.equal(state.slots.b.state, "active")
+    assert.equal(state.slots.a.state, "retired")
+    assert.deepEqual(state.slots.a.pendingRemovals, ["worker-a-live"])
+    const failed = logs.find((entry) => entry["event"] === "deploy.worker.container-remove-failed")
+    assert.equal(failed?.["container_id"], "worker-a-live")
+    const retried = await orchestrator.retire()
+    assert.equal(retried.retired, true)
+    assert.deepEqual(fake.removed, ["worker-a-live"])
+    state = await f.store.readService("worker")
+    assert.equal(state.slots.a.pendingRemovals, undefined)
+    assert.equal(state.slots.a.state, "retired")
+    assert.equal(state.slots.b.state, "active")
+    assert.equal(
+      fake.signals.filter((entry) => entry.containerId === "worker-a-live").length,
+      1,
+      "retrying removal never sends another SIGTERM"
+    )
+  })
+
   it("gracefully stops the new worker when it is not ready and never signals the old one", async () => {
     const f = fixture()
     await f.initialize("a")
