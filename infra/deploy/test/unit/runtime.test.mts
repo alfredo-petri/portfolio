@@ -318,8 +318,8 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     assert.equal(error.code, "orphan_slot_container")
     assertNoSentinels(error.message, "worker orphan refusal")
     const log = readFileSync(logPath, "utf8")
-    assert.match(log, /CALL:.* ps -q /)
-    assert.doesNotMatch(log, /CALL:run /)
+    assert.match(log, /CALL:.* ps --format /)
+    assert.doesNotMatch(log, /CALL:.* run /)
     assert.doesNotMatch(log, /ENV_FILE:/)
   })
 
@@ -327,17 +327,18 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     for (const kind of ["worker", "edge"] as const) {
       const { logPath } = setupFakeDocker()
       process.env.FAKE_DOCKER_MODE = "runfail"
-      const runtime =
-        kind === "worker"
-          ? new DockerWorkerRuntime({ context: "rootless", runSpec: () => workerRunSpec })
-          : new DockerEdgeSlotRuntime({ context: "rootless", runSpec: () => edgeRunSpec })
       const error =
         kind === "worker"
-          ? await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 }).then(
-              () => undefined,
-              (caught: unknown) => caught
-            )
-          : await (runtime as DockerEdgeSlotRuntime)
+          ? await new DockerWorkerRuntime({
+              context: "rootless",
+              runSpec: () => workerRunSpec,
+            })
+              .start({ slot: "b", digest: "sha256:next", generation: 4 })
+              .then(
+                () => undefined,
+                (caught: unknown) => caught
+              )
+          : await new DockerEdgeSlotRuntime({ context: "rootless", runSpec: () => edgeRunSpec })
               .start({ service: "api", slot: "b", digest: "sha256:next", generation: 4 })
               .then(
                 () => undefined,

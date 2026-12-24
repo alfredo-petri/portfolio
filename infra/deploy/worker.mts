@@ -8,6 +8,7 @@ import {
   assertPromotionAllowed,
   otherSlotOf,
   OrchestratorError,
+  ORPHAN_SLOT_CONTAINER,
   STATE_MISSING,
   type DrainingProcessRecord,
   type ServiceState,
@@ -31,7 +32,12 @@ export type WorkerExit = {
 }
 
 export interface WorkerRuntime {
-  start(input: { slot: Slot; digest: string; generation: number }): Promise<WorkerInstance>
+  start(input: {
+    slot: Slot
+    digest: string
+    generation: number
+    knownContainerIds?: readonly string[]
+  }): Promise<WorkerInstance>
   waitReady(instance: WorkerInstance, timeoutMs: number): Promise<boolean>
   // Sends SIGTERM once. The orchestrator guarantees it is never called twice for one container.
   signalTerm(instance: WorkerInstance): Promise<void>
@@ -372,7 +378,12 @@ export class WorkerOrchestrator {
     try {
       return await run()
     } catch (error) {
-      if (error instanceof OrchestratorError && error.code === "deployment_failed") throw error
+      if (
+        error instanceof OrchestratorError &&
+        (error.code === "deployment_failed" || error.code === ORPHAN_SLOT_CONTAINER)
+      ) {
+        throw error
+      }
       throw failure(stage, error)
     }
   }
@@ -396,8 +407,20 @@ export class WorkerOrchestrator {
     const now = this.clock.now()
 
     await this.step("startup", () => this.options.hook?.("before-start"))
+    const knownContainerIds =
+      priorTargetRecord.state === "draining"
+        ? [
+            ...(priorTargetRecord.containerId ? [priorTargetRecord.containerId] : []),
+            ...(priorTargetRecord.drainingProcesses ?? []).map((entry) => entry.containerId),
+          ]
+        : []
     const newInstance = await this.step("startup", () =>
-      this.options.runtime.start({ slot: targetSlot, digest, generation })
+      this.options.runtime.start({
+        slot: targetSlot,
+        digest,
+        generation,
+        ...(knownContainerIds.length > 0 ? { knownContainerIds } : {}),
+      })
     )
     let ready: boolean
     let readinessError: unknown
@@ -679,10 +702,9 @@ export class WorkerOrchestrator {
                 ...alerted.record,
                 updatedAt: this.clock.now().toISOString(),
                 retireAttempts: record.retireAttempts + 1,
+                ...(remainingHistory.length > 0 ? { drainingProcesses: remainingHistory } : {}),
               }
-              if (remainingHistory.length > 0) {
-                next.drainingProcesses = remainingHistory
-              } else {
+              if (remainingHistory.length === 0) {
                 Reflect.deleteProperty(next, "drainingProcesses")
               }
               return [slot, next]
@@ -795,10 +817,9 @@ export class WorkerOrchestrator {
                   ...alerted.record,
                   updatedAt: now.toISOString(),
                   retireAttempts: record.retireAttempts + 1,
+                  ...(aliveHistory.length > 0 ? { drainingProcesses: aliveHistory } : {}),
                 }
-                if (aliveHistory.length > 0) {
-                  next.drainingProcesses = aliveHistory
-                } else {
+                if (aliveHistory.length === 0) {
                   Reflect.deleteProperty(next, "drainingProcesses")
                 }
                 return [slot, next]

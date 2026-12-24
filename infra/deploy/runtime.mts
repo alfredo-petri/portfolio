@@ -284,6 +284,7 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     slot: "a" | "b"
     digest: string
     generation: number
+    knownContainerIds?: readonly string[]
   }): Promise<WorkerInstance> {
     const containerName = uniqueContainerName(
       "portfolio-p3o",
@@ -301,11 +302,13 @@ export class DockerWorkerRuntime implements WorkerRuntime {
       },
     }
     const secrets = envSecrets(spec.env)
-    const orphans = runDocker(
+    const known = new Set(input.knownContainerIds ?? [])
+    const orphanLines = runDocker(
       this.options.context,
       [
         "ps",
-        "-q",
+        "--format",
+        "{{.ID}}|{{.Names}}",
         "--filter",
         "label=io.portfolio.p3o.service=worker",
         "--filter",
@@ -313,8 +316,16 @@ export class DockerWorkerRuntime implements WorkerRuntime {
       ],
       { secrets }
     )
-      .stdout.split(/\s+/)
+      .stdout.split(/\r?\n/)
+      .map((line) => line.trim())
       .filter(Boolean)
+    const orphans = orphanLines
+      .map((line) => {
+        const [id = line, name = line] = line.split("|")
+        return { id, name }
+      })
+      .filter((entry) => !known.has(entry.id) && !known.has(entry.name))
+      .map((entry) => entry.id)
     if (orphans.length > 0) {
       throw new OrchestratorError(
         ORPHAN_SLOT_CONTAINER,
