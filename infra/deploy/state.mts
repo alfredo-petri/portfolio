@@ -5,15 +5,19 @@
 // clock (D-059 style) so deadlines and alerts are deterministic in tests.
 import {
   closeSync,
+  existsSync,
   fsyncSync,
+  linkSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeSync,
 } from "node:fs"
 import { randomBytes } from "node:crypto"
+import { hostname } from "node:os"
 import { join } from "node:path"
 
 export const SERVICES = ["web", "api", "rum", "worker"] as const
@@ -321,17 +325,45 @@ export type StateStoreOptions = {
   readonly clock?: Clock
   /** Test hook called before each atomic file write; throwing leaves the previous file intact. */
   readonly beforeWrite?: (path: string) => void
+  /** Test hook called after the temporary file is durable and before it replaces the target. */
+  readonly beforeRename?: (path: string) => void
+  /** Test hook called after the atomic rename and before the directory fsync. */
+  readonly afterRename?: (path: string) => void
+}
+
+const currentBootId = (): string | undefined => {
+  try {
+    return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
+  } catch {
+    return undefined
+  }
+}
+
+const processStartTime = (pid: number): string | undefined => {
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, "utf8")
+    const end = raw.lastIndexOf(")")
+    if (end < 0) return undefined
+    const fields = raw.slice(end + 2).split(/\s+/)
+    return fields[19]
+  } catch {
+    return undefined
+  }
 }
 
 export class StateStore {
   readonly directory: string
   readonly clock: Clock
   private readonly beforeWrite: ((path: string) => void) | undefined
+  private readonly beforeRename: ((path: string) => void) | undefined
+  private readonly afterRename: ((path: string) => void) | undefined
 
-  constructor({ directory, clock, beforeWrite }: StateStoreOptions) {
+  constructor({ directory, clock, beforeWrite, beforeRename, afterRename }: StateStoreOptions) {
     this.directory = directory
     this.clock = clock ?? { now: () => new Date() }
     this.beforeWrite = beforeWrite
+    this.beforeRename = beforeRename
+    this.afterRename = afterRename
   }
 
   private serviceFile(service: Service): string {
@@ -342,9 +374,7 @@ export class StateStore {
     return join(this.directory, ".deploy.lock")
   }
 
-  private writeAtomic(path: string, content: string): void {
-    mkdirSync(this.directory, { recursive: true })
-    this.beforeWrite?.(path)
+  private writeBytesAtomicRaw(path: string, content: string): void {
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     try {
       const descriptor = openSync(temporary, "wx", 0o644)
@@ -363,6 +393,56 @@ export class StateStore {
       }
     } catch (error) {
       rmSync(temporary, { force: true })
+      throw error
+    }
+  }
+
+  private writeAtomic(path: string, content: string): void {
+    mkdirSync(this.directory, { recursive: true })
+    this.beforeWrite?.(path)
+    const previous = existsSync(path) ? readFileSync(path, "utf8") : undefined
+    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    let renamed = false
+    try {
+      const descriptor = openSync(temporary, "wx", 0o644)
+      try {
+        writeSync(descriptor, content)
+        fsyncSync(descriptor)
+      } finally {
+        closeSync(descriptor)
+      }
+      this.beforeRename?.(path)
+      renameSync(temporary, path)
+      renamed = true
+      this.afterRename?.(path)
+      const directoryDescriptor = openSync(this.directory, "r")
+      try {
+        fsyncSync(directoryDescriptor)
+      } finally {
+        closeSync(directoryDescriptor)
+      }
+    } catch (error) {
+      if (!renamed) {
+        rmSync(temporary, { force: true })
+        throw error
+      }
+      try {
+        if (previous === undefined) {
+          rmSync(path, { force: true })
+          const directoryDescriptor = openSync(this.directory, "r")
+          try {
+            fsyncSync(directoryDescriptor)
+          } finally {
+            closeSync(directoryDescriptor)
+          }
+        } else {
+          this.writeBytesAtomicRaw(path, previous)
+        }
+      } catch {
+        // The new state file is already visible and authoritative. Reporting an uncommitted
+        // failure here would make callers restore an include that no longer matches it.
+        return
+      }
       throw error
     }
   }
@@ -406,46 +486,141 @@ export class StateStore {
     })
   }
 
+  private async lockStale(path: string): Promise<boolean> {
+    let raw: string
+    try {
+      raw = readFileSync(path, "utf8")
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return true
+      return false
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      return true
+    }
+    if (typeof parsed !== "object" || parsed === null) return true
+    const owner = parsed as Record<string, unknown>
+    const pid = owner["pid"]
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return true
+    const lockHost = owner["host"]
+    const currentHost = hostname()
+    if (typeof lockHost === "string" && lockHost !== currentHost) return false
+    const lockBoot = owner["bootId"]
+    const boot = currentBootId()
+    if (typeof lockBoot === "string" && boot !== undefined && lockBoot !== boot) return true
+    const recordedStart = owner["pidStart"]
+    if (typeof recordedStart === "string") {
+      const start = processStartTime(pid)
+      if (start !== undefined && start !== recordedStart) return true
+    }
+    try {
+      process.kill(pid, 0)
+      return false
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ESRCH"
+    }
+  }
+
+  private removeStaleLock(path: string): void {
+    let rawBefore: string
+    let statBefore: { ino: bigint; dev: bigint }
+    try {
+      rawBefore = readFileSync(path, "utf8")
+      const stats = statSync(path, { bigint: true })
+      statBefore = { ino: stats.ino, dev: stats.dev }
+    } catch {
+      return
+    }
+    const stalePath = `${this.lockFile()}.stale.${process.pid}.${randomBytes(6).toString("hex")}`
+    try {
+      const rawNow = readFileSync(path, "utf8")
+      const statsNow = statSync(path, { bigint: true })
+      if (
+        rawNow !== rawBefore ||
+        statsNow.ino !== statBefore.ino ||
+        statsNow.dev !== statBefore.dev
+      ) {
+        return
+      }
+      renameSync(path, stalePath)
+      const moved = statSync(stalePath, { bigint: true })
+      if (moved.ino !== statBefore.ino || moved.dev !== statBefore.dev) {
+        renameSync(stalePath, path)
+        return
+      }
+      rmSync(stalePath, { force: true })
+    } catch {
+      rmSync(stalePath, { force: true })
+    }
+  }
+
   async acquireLock(purpose: string): Promise<() => Promise<void>> {
     mkdirSync(this.directory, { recursive: true })
     const path = this.lockFile()
     const token = randomBytes(8).toString("hex")
+    const bootId = currentBootId()
+    const pidStart = processStartTime(process.pid)
     const content = JSON.stringify({
       token,
       pid: process.pid,
+      host: hostname(),
+      ...(bootId ? { bootId } : {}),
+      ...(pidStart ? { pidStart } : {}),
       purpose,
       at: this.clock.now().toISOString(),
     })
-    let descriptor: number
-    try {
-      descriptor = openSync(path, "wx", 0o600)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-        throw new OrchestratorError(
-          DEPLOYMENT_LOCKED,
-          `another deployment operation is already running (${path})`,
-          { path }
-        )
-      }
-      throw error
-    }
-    try {
-      writeSync(descriptor, content)
-      fsyncSync(descriptor)
-    } finally {
-      closeSync(descriptor)
-    }
-    return async () => {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const temporary = join(
+        this.directory,
+        `.deploy.lock.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
+      )
       try {
-        const raw = readFileSync(path, "utf8")
-        const owner = JSON.parse(raw) as { token?: unknown }
-        if (owner.token === token) rmSync(path, { force: true })
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          // A corrupt lock is safer to leave for operator recovery than to remove blindly.
+        const descriptor = openSync(temporary, "wx", 0o600)
+        try {
+          writeSync(descriptor, content)
+          fsyncSync(descriptor)
+        } finally {
+          closeSync(descriptor)
         }
+        try {
+          linkSync(temporary, path)
+          rmSync(temporary, { force: true })
+          return async () => {
+            try {
+              const raw = readFileSync(path, "utf8")
+              const owner = JSON.parse(raw) as { token?: unknown }
+              if (owner.token === token) rmSync(path, { force: true })
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                // A corrupt lock is safer to leave for operator recovery than to remove blindly.
+              }
+            }
+          }
+        } catch (error) {
+          rmSync(temporary, { force: true })
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+        }
+      } catch (error) {
+        rmSync(temporary, { force: true })
+        throw error
       }
+      if (await this.lockStale(path)) {
+        this.removeStaleLock(path)
+        continue
+      }
+      throw new OrchestratorError(
+        DEPLOYMENT_LOCKED,
+        `another deployment operation is already running (${path})`,
+        { path }
+      )
     }
+    throw new OrchestratorError(
+      DEPLOYMENT_LOCKED,
+      `could not acquire deployment lock after stale-lock recovery (${path})`,
+      { path }
+    )
   }
 
   async readSlot(service: Service, slot: Slot): Promise<SlotRecord | undefined> {

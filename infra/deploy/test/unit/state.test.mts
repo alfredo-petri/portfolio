@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { hostname, tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
 
@@ -276,5 +276,136 @@ describe("slot state machine (T15/T32/T43)", () => {
       content,
       /upstream portfolio_rum \{\n {4}server unix:\/run\/portfolio\/rum\/a\.sock;/
     )
+  })
+})
+
+describe("atomic state writes and abandoned deployment locks (round 2 items 5-7)", () => {
+  it("keeps the previous state bytes intact when a write fails between the temporary file and rename", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const store = new StateStore({ directory })
+    await store.ensureService("api", {
+      activeSlot: "a",
+      activeDigest: "sha256:old",
+      activeContainerId: "api-a-real",
+      generation: 3,
+    })
+    const before = await store.readService("api")
+    const failing = new StateStore({
+      directory,
+      beforeRename: () => {
+        throw new Error("injected failure before rename")
+      },
+    })
+    await assert.rejects(
+      () =>
+        failing.saveService({
+          service: "api",
+          slots: {
+            a: { ...before.slots.a, state: "draining" },
+            b: { ...before.slots.b, state: "active", generation: 4, digest: "sha256:new" },
+          },
+        }),
+      /injected failure before rename/
+    )
+    const after = await store.readService("api")
+    assert.deepEqual(
+      after,
+      before,
+      "previous state must survive a pre-rename failure byte for byte"
+    )
+    assert.deepEqual(
+      readdirSync(directory).filter((entry) => entry.endsWith(".tmp")),
+      [],
+      "failed temporary state files must be cleaned"
+    )
+  })
+
+  it("preserves coherence when directory fsync fails after the state rename", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const store = new StateStore({ directory })
+    await store.ensureService("api", {
+      activeSlot: "a",
+      activeDigest: "sha256:old",
+      activeContainerId: "api-a-real",
+      generation: 3,
+    })
+    const before = await store.readService("api")
+    const failing = new StateStore({
+      directory,
+      afterRename: () => {
+        throw new Error("injected directory fsync failure")
+      },
+    })
+    await assert.rejects(
+      () =>
+        failing.saveService({
+          service: "api",
+          slots: {
+            a: { ...before.slots.a, state: "draining" },
+            b: { ...before.slots.b, state: "active", generation: 4, digest: "sha256:new" },
+          },
+        }),
+      /injected directory fsync failure/
+    )
+    const after = await store.readService("api")
+    assert.deepEqual(after, before, "post-rename fsync failure must roll back or stay coherent")
+  })
+
+  it("recovers an abandoned deployment lock from a dead process, reboot or corrupt file and leaves no lock after failed creation", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const store = new StateStore({ directory })
+    const lockPath = join(directory, ".deploy.lock")
+    const deadPid = 999999
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        token: "dead-token",
+        pid: deadPid,
+        host: hostname(),
+        purpose: "promote",
+        at: "2026-12-24T12:00:00.000Z",
+      }),
+      { mode: 0o600 }
+    )
+    const releaseDead = await store.acquireLock("next")
+    assert.equal(
+      readdirSync(directory).filter((entry) => entry.startsWith(".deploy.lock")).length,
+      1
+    )
+    await releaseDead()
+
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        token: "old-boot",
+        pid: process.pid,
+        host: hostname(),
+        bootId: "boot-from-before-reboot",
+        pidStart: "1",
+        purpose: "promote",
+        at: "2026-12-24T12:00:00.000Z",
+      }),
+      { mode: 0o600 }
+    )
+    const releaseReboot = await store.acquireLock("next")
+    await releaseReboot()
+
+    writeFileSync(lockPath, "")
+    const releaseCorrupt = await store.acquireLock("next")
+    await releaseCorrupt()
+    assert.equal(readdirSync(directory).includes(".deploy.lock"), false)
+
+    chmodSync(directory, 0o500)
+    try {
+      await assert.rejects(() => store.acquireLock("cannot-create"))
+      assert.equal(readdirSync(directory).includes(".deploy.lock"), false)
+    } finally {
+      chmodSync(directory, 0o700)
+    }
+    const release = await store.acquireLock("after-failure")
+    await release()
   })
 })

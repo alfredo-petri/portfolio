@@ -80,7 +80,7 @@ describe("worker promotion/rollback protocol (T43)", () => {
     assert.equal(state.slots.a.containerId, "worker-a-live")
   })
 
-  it("does not signal the old worker when the new worker is not ready and discards only the new one", async () => {
+  it("gracefully stops the new worker when it is not ready and never signals the old one", async () => {
     const f = fixture()
     await f.initialize("a")
     const fake = fakeWorkerRuntime({ ready: false })
@@ -91,7 +91,14 @@ describe("worker promotion/rollback protocol (T43)", () => {
       pollIntervalMs: 5,
     })
     await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("readiness"))
-    assert.deepEqual(fake.signals, [])
+    assert.equal(fake.signals.length, 1, "the not-ready new worker must receive graceful SIGTERM")
+    assert.equal(fake.signals[0]?.slot, "b")
+    assert.equal(fake.signals[0]?.containerId, "worker-b-g4-fake")
+    assert.equal(
+      fake.signals.some((entry) => entry.containerId === "worker-a-live"),
+      false,
+      "the old active worker must never be signalled"
+    )
     assert.equal(fake.discarded.length, 1)
     const discarded = fake.discarded[0]
     assert.ok(discarded)
@@ -203,7 +210,7 @@ describe("worker promotion/rollback protocol (T43)", () => {
     assert.equal(fake.signals.filter((entry) => entry.containerId === oldId).length, 1)
   })
 
-  it("keeps the old state when rollback readiness fails: no signal to either worker and only the new container is discarded", async () => {
+  it("keeps the old state when rollback readiness fails: the old draining worker is not signalled again and only the new container is stopped gracefully", async () => {
     const f = fixture()
     await f.initialize("a")
     const fake = fakeWorkerRuntime()
@@ -217,7 +224,20 @@ describe("worker promotion/rollback protocol (T43)", () => {
     await orchestrator.promote("sha256:next")
     fake.flags.ready = false
     await assert.rejects(() => orchestrator.rollback(), expectStage("readiness"))
-    assert.equal(fake.signals.length, 1)
+    assert.equal(
+      fake.signals.filter((entry) => entry.containerId === "worker-a-live").length,
+      1,
+      "draining worker A was signalled once during the promotion and must not receive another"
+    )
+    assert.equal(
+      fake.signals.filter((entry) => entry.slot === "a").length,
+      2,
+      "old A plus new rollback A target"
+    )
+    const failedTargetSignal = fake.signals.at(-1)
+    assert.ok(failedTargetSignal)
+    assert.equal(failedTargetSignal.slot, "a")
+    assert.notEqual(failedTargetSignal.containerId, "worker-a-live")
     assert.equal(fake.discarded.length, 1)
     const state = await f.store.readService("worker")
     assert.equal(state.slots.a.state, "draining")
@@ -418,5 +438,41 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     gate.resolve(true)
     const completed = await first
     assert.equal(completed.activeSlot, "b")
+  })
+})
+
+describe("worker second-limit alert after signal failure (round 2 item 4)", () => {
+  it("emits one alert at the second limit when SIGTERM fails after recording the marker", async () => {
+    let nowMs = Date.parse("2026-12-24T12:00:00.000Z")
+    const f = fixture({ now: () => new Date(nowMs) })
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime({ signalFailureOnce: true })
+    const alerts: unknown[] = []
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100, alertAfterMs: 120 },
+      pollIntervalMs: 5,
+      onAlert: (alert: unknown) => alerts.push(alert),
+    })
+    await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("shutdown"))
+    const stateAfterFailure = await f.store.readService("worker")
+    assert.equal(stateAfterFailure.slots.b.state, "active")
+    assert.equal(stateAfterFailure.slots.a.state, "draining")
+    assert.equal(typeof stateAfterFailure.slots.a.terminationSentAt, "string")
+    assert.equal(fake.signals.length, 1)
+    assert.deepEqual(alerts, [])
+    nowMs = Date.parse("2026-12-24T12:00:10.000Z")
+    const retried = await orchestrator.retire()
+    assert.equal(retried.retired, false)
+    assert.equal(retried.alert, true)
+    assert.equal(alerts.length, 1)
+    assert.match(JSON.stringify(alerts[0]), /second-limit-exceeded/)
+    assert.equal(fake.signals.length, 1, "retire must never send a second SIGTERM")
+    const repeated = await orchestrator.retire()
+    assert.equal(repeated.alert, false)
+    assert.equal(alerts.length, 1)
+    const state = await f.store.readService("worker")
+    assert.equal(typeof state.slots.a.alertedAt, "string")
   })
 })

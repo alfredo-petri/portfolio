@@ -21,6 +21,7 @@ const tempDirectories: string[] = []
 const originalPath = process.env.PATH
 const originalLog = process.env.FAKE_DOCKER_LOG
 const originalPsIds = process.env.FAKE_DOCKER_PS_IDS
+const originalMode = process.env.FAKE_DOCKER_MODE
 
 afterEach(() => {
   process.env.PATH = originalPath
@@ -28,6 +29,8 @@ afterEach(() => {
   else process.env.FAKE_DOCKER_LOG = originalLog
   if (originalPsIds === undefined) delete process.env.FAKE_DOCKER_PS_IDS
   else process.env.FAKE_DOCKER_PS_IDS = originalPsIds
+  if (originalMode === undefined) delete process.env.FAKE_DOCKER_MODE
+  else process.env.FAKE_DOCKER_MODE = originalMode
   for (const directory of tempDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -48,6 +51,13 @@ if [ "$3" = "ps" ]; then
     for id in $FAKE_DOCKER_PS_IDS; do printf '%s\\n' "$id"; done
   fi
   exit 0
+fi
+if [ "$FAKE_DOCKER_MODE" = "terminate" ]; then
+  case "$3" in
+    run) exit 0;;
+    inspect) echo running; exit 0;;
+    kill) echo "Error response from daemon: sentinel SENTINEL_TOKEN_VALUE_123456" >&2; exit 1;;
+  esac
 fi
 prev=""
 for arg in "$@"; do
@@ -174,6 +184,28 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     assert.match(log, /CALL:.* ps -q /)
     assert.doesNotMatch(log, /CALL:run /)
     assert.doesNotMatch(log, /ENV_FILE:/)
+  })
+
+  it("fails terminate with redacted diagnostics when docker kill fails while the edge container stays running", async () => {
+    setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "terminate"
+    const runtime = new DockerEdgeSlotRuntime({
+      context: "rootless",
+      runSpec: () => edgeRunSpec,
+    })
+    const instance = await runtime.start({
+      service: "api",
+      slot: "b",
+      digest: "sha256:next",
+      generation: 4,
+    })
+    const error = await runtime.terminate(instance, 50).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /docker kill --signal SIGTERM/)
+    assertNoSentinels(error.message, "terminate error")
   })
 
   it("worker and edge orchestrator errors never expose sentinel secrets in message, details or cause", async () => {

@@ -62,10 +62,14 @@ const fixture = (clock?: { now: () => Date }) => {
   writeFileSync(mainConfigPath, "events {}\nhttp {\n  include /etc/nginx/portfolio/edge.conf;\n}\n")
   const stateDirectory = join(root, "state")
   let writeHook: ((path: string) => void) | undefined
+  let beforeRenameHook: ((path: string) => void) | undefined
+  let afterRenameHook: ((path: string) => void) | undefined
   const store = new StateStore({
     directory: stateDirectory,
     ...(clock ? { clock } : {}),
     beforeWrite: (path) => writeHook?.(path),
+    beforeRename: (path) => beforeRenameHook?.(path),
+    afterRename: (path) => afterRenameHook?.(path),
   })
   const paths = {
     portfolioDir,
@@ -94,6 +98,12 @@ const fixture = (clock?: { now: () => Date }) => {
     setWriteHook: (hook: ((path: string) => void) | undefined) => {
       writeHook = hook
     },
+    setBeforeRenameHook: (hook: ((path: string) => void) | undefined) => {
+      beforeRenameHook = hook
+    },
+    setAfterRenameHook: (hook: ((path: string) => void) | undefined) => {
+      afterRenameHook = hook
+    },
   }
 }
 
@@ -101,7 +111,9 @@ const buildOrchestrator = (
   f: ReturnType<typeof fixture>,
   fakeRuntime: ReturnType<typeof fakeEdgeRuntime>,
   fakeNginx: ReturnType<typeof fakeNginxController>,
-  extra: Partial<Pick<NginxEdgeOptions, "onAlert" | "onLog" | "timing" | "pollIntervalMs">> = {},
+  extra: Partial<
+    Pick<NginxEdgeOptions, "onAlert" | "onLog" | "timing" | "pollIntervalMs" | "atomicWriteHook">
+  > = {},
   hooks?: (stage: string) => void
 ) =>
   new NginxEdgeOrchestrator({
@@ -894,5 +906,160 @@ describe("shared Nginx generations and rollback safety (round 2 items 1 and 2)",
     const finalState = await f.store.readService("api")
     assert.equal(finalState.slots.a.state, "draining")
     assert.equal(finalState.slots.a.terminationSentAt, undefined)
+  })
+})
+
+describe("second-limit alerts after termination failures (round 2 item 4)", () => {
+  it("alerts once at the second limit when terminating a draining slot fails after recording SIGTERM", async () => {
+    let nowMs = Date.parse("2026-12-24T12:00:00.000Z")
+    const f = fixture({ now: () => new Date(nowMs) })
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime({ terminateExits: false })
+    const fakeNginx = fakeNginxController()
+    const alerts: unknown[] = []
+    const orchestrator = buildOrchestrator(
+      f,
+      fakeRuntime,
+      fakeNginx,
+      { onAlert: (alert: unknown) => alerts.push(alert) },
+      undefined
+    )
+    const promoted = await orchestrator.promote("api", "sha256:next")
+    assert.equal(promoted.retired, false)
+    assert.equal(promoted.alert, false)
+    const afterFailure = await f.store.readService("api")
+    assert.equal(typeof afterFailure.slots.a.terminationSentAt, "string")
+    assert.deepEqual(alerts, [])
+    nowMs = Date.parse("2026-12-24T12:00:10.000Z")
+    const retried = await orchestrator.retire("api")
+    assert.equal(retried.retired, false)
+    assert.equal(retried.alert, true)
+    assert.equal(alerts.length, 1)
+    assert.match(JSON.stringify(alerts[0]), /second-limit-exceeded/)
+    const repeated = await orchestrator.retire("api")
+    assert.equal(repeated.alert, false)
+    assert.equal(alerts.length, 1)
+    const state = await f.store.readService("api")
+    assert.equal(typeof state.slots.a.alertedAt, "string")
+  })
+
+  it("alerts once at the second limit when the process crashed between persisting terminationSentAt and signalling", async () => {
+    let nowMs = Date.parse("2026-12-24T12:00:00.000Z")
+    const f = fixture({ now: () => new Date(nowMs) })
+    await f.initialize("api")
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    const alerts: unknown[] = []
+    const orchestrator = buildOrchestrator(
+      f,
+      fakeRuntime,
+      fakeNginx,
+      { onAlert: (alert: unknown) => alerts.push(alert) },
+      undefined
+    )
+    const state = await f.store.readService("api")
+    await f.store.saveService({
+      service: "api",
+      slots: {
+        a: {
+          ...state.slots.a,
+          state: "draining",
+          updatedAt: "2026-12-24T11:59:00.000Z",
+          drainingSince: "2026-12-24T11:59:00.000Z",
+          firstDeadlineAt: "2026-12-24T11:59:01.000Z",
+          secondDeadlineAt: "2026-12-24T11:59:02.000Z",
+          alertedAt: null,
+          retireAttempts: 0,
+          retiringWorkerPids: [10],
+          terminationSentAt: "2026-12-24T11:59:00.000Z",
+        },
+        b: {
+          ...state.slots.b,
+          state: "active",
+          digest: "sha256:next",
+          generation: 4,
+          updatedAt: "2026-12-24T11:59:00.000Z",
+        },
+      },
+    })
+    fakeNginx.setWorkers([12, 13])
+    nowMs = Date.parse("2026-12-24T12:00:10.000Z")
+    const retried = await orchestrator.retire("api")
+    assert.equal(retried.retired, false)
+    assert.equal(retried.alert, true)
+    assert.equal(alerts.length, 1)
+    assert.match(JSON.stringify(alerts[0]), /second-limit-exceeded/)
+    assert.deepEqual(fakeRuntime.terminated, [], "must never send a second SIGTERM")
+    const repeated = await orchestrator.retire("api")
+    assert.equal(repeated.alert, false)
+    assert.equal(alerts.length, 1)
+  })
+})
+
+describe("atomic include writes and coherent state commit failures (round 2 items 5 and 7)", () => {
+  it("keeps the active include bytes and cleans temporary files when the write fails before rename", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const before = readFileSync(join(f.portfolioDir, "upstreams.conf"))
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    const orchestrator = buildOrchestrator(
+      f,
+      fakeRuntime,
+      fakeNginx,
+      {
+        atomicWriteHook: (phase) => {
+          if (phase === "before-rename") throw new Error("injected include rename failure")
+        },
+      },
+      undefined
+    )
+    await assert.rejects(() => orchestrator.promote("api", "sha256:next"), expectStage("rename"))
+    assert.deepEqual(readFileSync(join(f.portfolioDir, "upstreams.conf")), before)
+    assert.deepEqual(
+      readdirSync(f.portfolioDir).filter((entry) => entry.endsWith(".tmp")),
+      []
+    )
+    assert.equal(fakeNginx.reloads, 0)
+    const state = await f.store.readService("api")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "retired")
+  })
+
+  it("restores the include and keeps the old slot active when state save fails after the state rename", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const before = readFileSync(join(f.portfolioDir, "upstreams.conf"))
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    let afterRenameCalls = 0
+    f.setAfterRenameHook((path) => {
+      if (path.endsWith("api-state.json") && ++afterRenameCalls === 1) {
+        throw new Error("injected directory fsync failure")
+      }
+    })
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("state-save")
+    )
+    assert.deepEqual(readFileSync(join(f.portfolioDir, "upstreams.conf")), before)
+    const state = await f.store.readService("api")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "retired")
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["b"]
+    )
+    assert.equal(
+      fakeRuntime.terminated.some((entry) => entry.slot === "a"),
+      false
+    )
+    const retired = await orchestrator.retire("api")
+    assert.equal(retired.retired, true)
+    assert.equal(
+      fakeRuntime.terminated.some((entry) => entry.slot === "a"),
+      false
+    )
   })
 })

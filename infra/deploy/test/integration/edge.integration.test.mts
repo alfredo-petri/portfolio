@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { createHmac, randomUUID } from "node:crypto"
 import {
+  chmodSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -186,6 +187,7 @@ const buildEngine = async (
     contactRatePerMinute?: number
     forwardedFor?: string
     sitesEnabledTopology?: boolean
+    candidateVirtualDir?: string
     storeBeforeWrite?: (path: string) => void
     retireTimeoutMs?: number
     timingOverrides?: Partial<DeployTiming>
@@ -202,6 +204,7 @@ const buildEngine = async (
       : {}),
     ...(options.forwardedFor !== undefined ? { forwardedFor: options.forwardedFor } : {}),
     ...(options.sitesEnabledTopology ? { sitesEnabledTopology: true } : {}),
+    ...(options.candidateVirtualDir ? { candidateVirtualDir: options.candidateVirtualDir } : {}),
   })
   const runtimeBase = new EdgeFixtureRuntime(context, postgres, fixture)
   const runtime = options.runtimeFactory ? options.runtimeFactory(runtimeBase) : runtimeBase
@@ -231,19 +234,19 @@ const buildEngine = async (
       activeIncludeName: "upstreams.conf",
       mainConfigPath: fixture.mainConfigPath,
       candidateDir: fixture.candidateDir,
-      candidateVirtualDir: "/etc/nginx/candidate",
+      candidateVirtualDir: fixture.candidateVirtualDir,
       ...(fixture.sitesEnabledDir && fixture.sitesAvailableDir
         ? {
             stagedDirs: [
               {
                 hostDir: fixture.sitesEnabledDir,
                 virtualDir: "/etc/nginx/sites-enabled",
-                candidateVirtualDir: "/etc/nginx/candidate/sites-enabled",
+                candidateVirtualDir: `${fixture.candidateVirtualDir}/sites-enabled`,
               },
               {
                 hostDir: fixture.sitesAvailableDir,
                 virtualDir: "/etc/nginx/sites-available",
-                candidateVirtualDir: "/etc/nginx/candidate/sites-available",
+                candidateVirtualDir: `${fixture.candidateVirtualDir}/sites-available`,
               },
             ],
           }
@@ -437,7 +440,7 @@ const nginxContainerIp = (fixture: NginxFixture): string => {
   return ip
 }
 
-const startAuxClient = (network: string) => {
+const startAuxClient = (network: string, coordDir?: string) => {
   const name = uniqueName("client")
   docker([
     "run",
@@ -446,6 +449,7 @@ const startAuxClient = (network: string) => {
     name,
     "--network",
     network,
+    ...(coordDir ? ["-v", `${coordDir}:/coord:rw`] : []),
     "--entrypoint",
     "sleep",
     NODE_IMAGE,
@@ -477,11 +481,22 @@ const contactBody = JSON.stringify({
   locale: "en",
 })
 
-const clientRequestScript = (nginxIp: string, count: number, delayMs = 0): string => `
+const clientRequestScript = (
+  nginxIp: string,
+  count: number,
+  options: { spacingMs?: number; markerFile?: string } = {}
+): string => `
 import https from "node:https";
 import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
 const payload = ${JSON.stringify(contactBody)};
-const one = () => new Promise((resolve) => {
+let markerWritten = false;
+const one = (index) => new Promise((resolve) => {
+  const startedAt = Date.now();
+  if (${JSON.stringify(options.markerFile ?? null)} && !markerWritten && index === 0) {
+    markerWritten = true;
+    writeFileSync(${JSON.stringify(options.markerFile ?? "")}, String(startedAt));
+  }
   const req = https.request({
     host: ${JSON.stringify(nginxIp)},
     port: 443,
@@ -498,14 +513,21 @@ const one = () => new Promise((resolve) => {
   }, (response) => {
     let body = "";
     response.on("data", (chunk) => (body += chunk.toString("utf8")));
-    response.on("end", () => resolve({ status: response.statusCode ?? 0, body }));
+    response.on("end", () => resolve({ status: response.statusCode ?? 0, body, startedAt, finishedAt: Date.now() }));
   });
-  req.on("error", (error) => resolve({ status: 0, body: String(error) }));
+  req.on("error", (error) => resolve({ status: 0, body: String(error), startedAt, finishedAt: Date.now() }));
   req.end(payload);
 });
-if (${delayMs} > 0) await new Promise((resolve) => setTimeout(resolve, ${delayMs}));
-const results = await Promise.all(Array.from({ length: ${count} }, () => one()));
-console.log(JSON.stringify(results));
+const tasks = Array.from({ length: ${count} }, async (_, index) => {
+  if (${options.spacingMs ?? 0} > 0 && index > 0) {
+    await new Promise((resolve) => setTimeout(resolve, index * ${options.spacingMs ?? 0}));
+  }
+  return one(index);
+});
+const results = await Promise.all(tasks);
+const startedAt = Math.min(...results.map((entry) => entry.startedAt));
+const finishedAt = Math.max(...results.map((entry) => entry.finishedAt));
+console.log(JSON.stringify({ startedAt, finishedAt, results }));
 `
 
 const runDockerAsync = (
@@ -1291,6 +1313,8 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
     const messagesBefore = Number(postgres.psql("select count(*)::int from app.contact_message"))
     let client1: ReturnType<typeof startAuxClient> | undefined
     let client2: ReturnType<typeof startAuxClient> | undefined
+    const coordDir = mkdtempSync(join(tmpdir(), "portfolio-p3o-burst-"))
+    chmodSync(coordDir, 0o777)
     try {
       const apiA = await runtimeBase.start({
         service: "api",
@@ -1322,31 +1346,30 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         fixture.container,
       ]).stdout.trim()
       const nginxIp = nginxContainerIp(fixture)
-      client1 = startAuxClient(network)
-      client2 = startAuxClient(network)
+      client1 = startAuxClient(network, coordDir)
+      client2 = startAuxClient(network, coordDir)
       const burstCount = 12
+      const markerFile = join(coordDir, "burst-started")
+      let burstSettled = false
       const burstPromise = runDockerAsync([
         "exec",
         client1.name,
         "node",
         "--input-type=module",
         "-e",
-        clientRequestScript(nginxIp, burstCount, 250),
+        clientRequestScript(nginxIp, burstCount, {
+          spacingMs: 180,
+          markerFile: "/coord/burst-started",
+        }),
       ])
+      void burstPromise.then(() => {
+        burstSettled = true
+      })
+      await waitFor(() => (existsSync(markerFile) ? true : undefined), 10_000, "burst start marker")
+      const readinessAt = Date.now()
       const readiness = await requestUnix(join(fixture.runDir, "api", "a.sock"), "/health/ready")
       assert.equal(readiness.status, 200, "internal API readiness stays 200 during the burst")
-      const burst = await burstPromise
-      assert.equal(burst.status, 0, burst.stderr)
-      const statuses = (JSON.parse(burst.stdout.trim()) as { status: number }[]).map(
-        (entry) => entry.status
-      )
-      assert.equal(
-        statuses.filter((status) => status === 202).length,
-        5,
-        `the shared API store must accept exactly five submissions: ${statuses.join(",")}`
-      )
-      assert.ok(statuses.filter((status) => status === 429).length >= 1)
-
+      assert.equal(burstSettled, false, "readiness must be checked while the burst is still active")
       const other = await runDockerAsync([
         "exec",
         client2.name,
@@ -1355,13 +1378,44 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         "-e",
         clientRequestScript(nginxIp, 1),
       ])
+      assert.equal(burstSettled, false, "another client must send while the burst is still active")
       assert.equal(other.status, 0, other.stderr)
-      const otherResponse = JSON.parse(other.stdout.trim()) as { status: number; body: string }[]
+      const otherParsed = JSON.parse(other.stdout.trim()) as {
+        startedAt: number
+        finishedAt: number
+        results: { status: number; body: string; startedAt: number; finishedAt: number }[]
+      }
+      const otherResponse = otherParsed.results
       assert.equal(otherResponse[0]?.status, 202, "another client is accepted through Nginx")
       assert.deepEqual(JSON.parse(otherResponse[0]?.body ?? "{}"), {
         id: (JSON.parse(otherResponse[0]?.body ?? "{}") as { id?: string }).id,
         status: "received",
       })
+      const burst = await burstPromise
+      assert.equal(burst.status, 0, burst.stderr)
+      const burstParsed = JSON.parse(burst.stdout.trim()) as {
+        startedAt: number
+        finishedAt: number
+        results: { status: number; startedAt: number; finishedAt: number }[]
+      }
+      const statuses = burstParsed.results.map((entry) => entry.status)
+      assert.ok(
+        burstParsed.startedAt <= readinessAt && readinessAt <= burstParsed.finishedAt,
+        `readiness at ${readinessAt} must fall inside burst ${burstParsed.startedAt}-${burstParsed.finishedAt}`
+      )
+      const otherEntry = otherResponse[0]
+      assert.ok(otherEntry)
+      assert.ok(
+        burstParsed.startedAt <= otherEntry.startedAt &&
+          otherEntry.finishedAt <= burstParsed.finishedAt,
+        `other client ${otherEntry.startedAt}-${otherEntry.finishedAt} must overlap burst ${burstParsed.startedAt}-${burstParsed.finishedAt}`
+      )
+      assert.equal(
+        statuses.filter((status) => status === 202).length,
+        5,
+        `the shared API store must accept exactly five submissions: ${statuses.join(",")}`
+      )
+      assert.ok(statuses.filter((status) => status === 429).length >= 1)
 
       const client1Key = createHmac("sha256", CONTACT_RATE_LIMIT_SECRET)
         .update(client1.ip)
@@ -1391,6 +1445,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       client1?.stop()
       client2?.stop()
       await cleanup()
+      rmSync(coordDir, { recursive: true, force: true })
     }
   })
 
@@ -1664,6 +1719,36 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       assert.deepEqual(stateAfter, stateBefore)
       assert.equal(await runtimeBase.isAlive(orphan), true)
       assert.equal(stateAfter.slots.b.containerId, null)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it("validates a candidate tree mounted under a portfolio-prefixed path without chained path rewrites", async () => {
+    const engine = await buildEngine(postgres, {
+      retireTimeoutMs: 400,
+      sitesEnabledTopology: true,
+      candidateVirtualDir: "/etc/nginx/portfolio-candidate",
+      hookFactory: (fixture) => (stage) => {
+        if (stage === "before-candidate-test") {
+          writeFileSync(join(fixture.candidateDir, "upstreams.conf"), "broken candidate;\n")
+        }
+      },
+    })
+    const { fixture, runtimeBase, store, orchestrator, cleanup } = engine
+    try {
+      await setupStates(postgres, fixture, runtimeBase, store)
+      const upstreamsPath = join(fixture.portfolioDir, "upstreams.conf")
+      const before = readFileSync(upstreamsPath)
+      await assert.rejects(
+        () => orchestrator.promote("web", "sha256:next"),
+        expectStage("candidate-validation")
+      )
+      assert.deepEqual(readFileSync(upstreamsPath), before)
+      const state = await store.readService("web")
+      assert.equal(state.slots.a.state, "active")
+      assert.equal(state.slots.b.state, "retired")
+      assert.equal(readdirSync(fixture.candidateDir).length, 0)
     } finally {
       await cleanup()
     }

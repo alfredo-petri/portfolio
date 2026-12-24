@@ -151,6 +151,7 @@ export type NginxEdgeOptions = {
   readonly timing: DeployTiming
   readonly pollIntervalMs?: number
   readonly hook?: (stage: DeployStage) => Promise<void> | void
+  readonly atomicWriteHook?: (phase: "before-rename" | "after-rename", path: string) => void
   readonly onAlert?: (alert: NginxAlert) => void
   readonly onLog?: (entry: Readonly<Record<string, unknown>>) => void
 }
@@ -183,7 +184,7 @@ const withTimeout = async <T,>(
   }
 }
 
-const writeAtomicBytes = (path: string, bytes: Buffer): void => {
+const writeBytesRaw = (path: string, bytes: Buffer): void => {
   const temporary = `${path}.${process.pid}.${randomBytes(5).toString("hex")}.tmp`
   try {
     const descriptor = openSync(temporary, "wx", 0o644)
@@ -200,6 +201,41 @@ const writeAtomicBytes = (path: string, bytes: Buffer): void => {
   }
 }
 
+const writeAtomicBytes = (
+  path: string,
+  bytes: Buffer,
+  hook?: (phase: "before-rename" | "after-rename", path: string) => void
+): void => {
+  const previous = existsSync(path) ? readFileSync(path) : undefined
+  const temporary = `${path}.${process.pid}.${randomBytes(5).toString("hex")}.tmp`
+  let renamed = false
+  try {
+    const descriptor = openSync(temporary, "wx", 0o644)
+    try {
+      writeSync(descriptor, bytes)
+      fsyncSync(descriptor)
+    } finally {
+      closeSync(descriptor)
+    }
+    hook?.("before-rename", path)
+    renameSync(temporary, path)
+    renamed = true
+    hook?.("after-rename", path)
+  } catch (error) {
+    if (!renamed) {
+      rmSync(temporary, { force: true })
+      throw error
+    }
+    try {
+      if (previous === undefined) rmSync(path, { force: true })
+      else writeBytesRaw(path, previous)
+    } catch {
+      return
+    }
+    throw error
+  }
+}
+
 const restoreBytes = (path: string, previous: Buffer): void => {
   if (existsSync(path) && readFileSync(path).equals(previous)) return
   writeAtomicBytes(path, previous)
@@ -210,14 +246,18 @@ const activeWorkerPidsOf = (generation: NginxWorkerGeneration): readonly number[
 
 type PathRewrite = { readonly from: string; readonly to: string }
 
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
 const rewriteVirtualPaths = (text: string, rewrites: readonly PathRewrite[]): string => {
-  let output = text
-  for (const rewrite of [...rewrites].sort((left, right) => right.from.length - left.from.length)) {
-    if (rewrite.from && rewrite.from !== rewrite.to) {
-      output = output.split(rewrite.from).join(rewrite.to)
-    }
-  }
-  return output
+  const ordered = rewrites
+    .filter((rewrite) => rewrite.from && rewrite.from !== rewrite.to)
+    .sort((left, right) => right.from.length - left.from.length)
+  if (ordered.length === 0) return text
+  // One simultaneous pass: replacement output must never be rewritten again by a shorter prefix
+  // (for example a candidate virtual path that itself starts with the live portfolio path).
+  const replacements = new Map(ordered.map((rewrite) => [rewrite.from, rewrite.to]))
+  const expression = new RegExp(ordered.map((rewrite) => escapeRegExp(rewrite.from)).join("|"), "g")
+  return text.replace(expression, (matched) => replacements.get(matched) ?? matched)
 }
 
 const copyTreeRewritten = (
@@ -699,7 +739,11 @@ export class NginxEdgeOrchestrator {
 
       await step("rename", () => this.stage("before-rename"))
       await step("rename", async () => {
-        writeAtomicBytes(this.activeIncludePath, Buffer.from(candidateContent, "utf8"))
+        writeAtomicBytes(
+          this.activeIncludePath,
+          Buffer.from(candidateContent, "utf8"),
+          this.options.atomicWriteHook
+        )
       })
       activeSwitched = true
       await step("rename", () => this.stage("after-rename"))
@@ -814,39 +858,27 @@ export class NginxEdgeOrchestrator {
       )
       await step("after-wait-workers", () => this.stage("after-wait-workers"))
       if (!gone) {
-        const deferred: SlotRecord = {
-          ...drainingRecord,
-          updatedAt: this.clock.now().toISOString(),
-          retireAttempts: 1,
-        }
-        await step("retire-deferred-save", () => this.options.store.saveSlot(deferred))
-        this.options.onLog?.({
-          event: "deploy.nginx.retire-deferred",
-          service,
-          slot: activeSlot,
-          reason: "old_worker_pids_alive",
-          attempt: 1,
-          alert: false,
-        })
+        const attempt = this.recordRetireAttempt(service, activeSlot, drainingRecord)
+        await step("retire-deferred-save", () => this.options.store.saveSlot(attempt.record))
         return {
           service,
           mode: request.mode,
           activeSlot: targetSlot,
           retired: false,
           drainingSlot: activeSlot,
-          alert: false,
+          alert: attempt.alert,
           generation: request.generation,
         }
       }
 
-      const retired = await this.retireOldSlot(service, activeSlot, drainingRecord)
+      const retirement = await this.retireOldSlot(service, activeSlot, drainingRecord)
       return {
         service,
         mode: request.mode,
         activeSlot: targetSlot,
-        retired,
-        drainingSlot: retired ? null : activeSlot,
-        alert: false,
+        retired: retirement.retired,
+        drainingSlot: retirement.retired ? null : activeSlot,
+        alert: retirement.alert,
         generation: request.generation,
       }
     } catch (error) {
@@ -1017,60 +1049,37 @@ export class NginxEdgeOrchestrator {
         }
       }
       if (gone) {
-        const retired = await this.retireOldSlot(service, slot, {
+        const retirement = await this.retireOldSlot(service, slot, {
           ...record,
           retireAttempts: record.retireAttempts + 1,
         })
         return {
           service,
           slot,
-          retired,
-          alert: false,
+          retired: retirement.retired,
+          alert: retirement.alert,
           retireAttempts: record.retireAttempts + 1,
         }
       }
-      const now = this.clock.now()
-      const attempts = record.retireAttempts + 1
-      let alerted = record.alertedAt != null
-      const alertNow =
-        record.secondDeadlineAt !== undefined &&
-        now.getTime() >= new Date(record.secondDeadlineAt).getTime() &&
-        !alerted
-      if (alertNow) {
-        alerted = true
-        this.options.onAlert?.({
-          service,
-          slot,
-          kind: "second-limit-exceeded",
-          drainingSince: record.drainingSince ?? record.updatedAt,
-          secondDeadlineAt: record.secondDeadlineAt ?? now.toISOString(),
-          observedAt: now.toISOString(),
-          retireAttempts: attempts,
-        })
+      const attempt = this.recordRetireAttempt(service, slot, record)
+      await this.options.store.saveSlot(attempt.record)
+      if (!attempt.alert) {
         this.options.onLog?.({
-          event: "deploy.nginx.alert",
+          event: "deploy.nginx.retire-deferred",
           service,
           slot,
-          reason: "second_limit_exceeded",
-          attempt: attempts,
+          reason: record.terminationSentAt ? "termination_pending" : "old_worker_pids_alive",
+          attempt: attempt.record.retireAttempts,
+          alert: false,
         })
       }
-      const updated: SlotRecord = {
-        ...record,
-        updatedAt: now.toISOString(),
-        retireAttempts: attempts,
-        ...(alerted ? { alertedAt: record.alertedAt ?? now.toISOString() } : {}),
-      }
-      await this.options.store.saveSlot(updated)
-      this.options.onLog?.({
-        event: "deploy.nginx.retire-deferred",
+      return {
         service,
         slot,
-        reason: "old_worker_pids_alive",
-        attempt: attempts,
-        alert: alertNow,
-      })
-      return { service, slot, retired: false, alert: alertNow, retireAttempts: attempts }
+        retired: false,
+        alert: attempt.alert,
+        retireAttempts: attempt.record.retireAttempts,
+      }
     })
   }
 
@@ -1078,11 +1087,59 @@ export class NginxEdgeOrchestrator {
     return this.options.timing.terminationTimeoutMs ?? 10_000
   }
 
+  private recordRetireAttempt(
+    service: EdgeService,
+    slot: Slot,
+    record: SlotRecord
+  ): { readonly record: SlotRecord; readonly alert: boolean } {
+    const now = this.clock.now()
+    const observedAt = now.toISOString()
+    const deadline = record.secondDeadlineAt ? Date.parse(record.secondDeadlineAt) : Number.NaN
+    const alertNow =
+      record.alertedAt == null && Number.isFinite(deadline) && now.getTime() >= deadline
+    const attempt = record.retireAttempts + 1
+    if (alertNow) {
+      this.options.onAlert?.({
+        service,
+        slot,
+        kind: "second-limit-exceeded",
+        drainingSince: record.drainingSince ?? record.updatedAt,
+        secondDeadlineAt: record.secondDeadlineAt ?? observedAt,
+        observedAt,
+        retireAttempts: attempt,
+      })
+      this.options.onLog?.({
+        event: "deploy.nginx.alert",
+        service,
+        slot,
+        reason: "second_limit_exceeded",
+        attempt,
+      })
+      this.options.onLog?.({
+        event: "deploy.nginx.retire-deferred",
+        service,
+        slot,
+        reason: record.terminationSentAt ? "termination_pending" : "old_worker_pids_alive",
+        attempt,
+        alert: true,
+      })
+    }
+    return {
+      alert: alertNow,
+      record: {
+        ...record,
+        updatedAt: observedAt,
+        retireAttempts: attempt,
+        ...(alertNow ? { alertedAt: observedAt } : {}),
+      },
+    }
+  }
+
   private async retireOldSlot(
     service: EdgeService,
     slot: Slot,
     initialRecord: SlotRecord
-  ): Promise<boolean> {
+  ): Promise<{ readonly retired: boolean; readonly alert: boolean }> {
     const instance = this.instanceFromRecord(service, initialRecord)
     if (initialRecord.terminationSentAt) {
       // A SIGNAL already went to this draining process. Never send a second SIGTERM and never let
@@ -1097,18 +1154,16 @@ export class NginxEdgeOrchestrator {
         try {
           const state = await this.options.store.readService(service)
           const current = state.slots[slot]
-          await this.options.store.saveSlot({
-            ...current,
-            updatedAt: this.clock.now().toISOString(),
-            retireAttempts: current.retireAttempts + 1,
-          })
+          const attempt = this.recordRetireAttempt(service, slot, current)
+          await this.options.store.saveSlot(attempt.record)
+          return { retired: false, alert: attempt.alert }
         } catch (error) {
           throw failure("retire-state-save", error, { service, slot })
         }
-        return false
       }
       try {
-        return await this.markRetired(service, slot, initialRecord)
+        const retired = await this.markRetired(service, slot, initialRecord)
+        return { retired, alert: false }
       } catch (error) {
         throw failure("retired-state-save", error, { service, slot })
       }
@@ -1145,21 +1200,23 @@ export class NginxEdgeOrchestrator {
       afterTerminateError = error
     }
     if (!exited) {
+      let attempt: { readonly record: SlotRecord; readonly alert: boolean }
       try {
         const state = await this.options.store.readService(service)
         const current = state.slots[slot]
-        await this.options.store.saveSlot({
-          ...current,
-          updatedAt: this.clock.now().toISOString(),
-          retireAttempts: current.retireAttempts + 1,
-        })
+        attempt = this.recordRetireAttempt(service, slot, current)
+        await this.options.store.saveSlot(attempt.record)
       } catch (error) {
         throw failure("retire-state-save", error, { service, slot })
       }
       if (afterTerminateError) {
-        throw failure("after-terminate", afterTerminateError, { service, slot })
+        throw failure("after-terminate", afterTerminateError, {
+          service,
+          slot,
+          alert: attempt.alert,
+        })
       }
-      return false
+      return { retired: false, alert: attempt.alert }
     }
     let retired: boolean
     try {
@@ -1170,7 +1227,7 @@ export class NginxEdgeOrchestrator {
     if (afterTerminateError) {
       throw failure("after-terminate", afterTerminateError, { service, slot, retired })
     }
-    return retired
+    return { retired, alert: false }
   }
 
   private async markRetired(

@@ -44,6 +44,18 @@ export interface WorkerRuntime {
 export type WorkerTiming = {
   readonly startupTimeoutMs: number
   readonly drainTimeoutMs: number
+  readonly alertAfterMs?: number
+}
+
+export type WorkerAlert = {
+  readonly service: "worker"
+  readonly slot: Slot
+  readonly containerId?: string
+  readonly kind: "second-limit-exceeded"
+  readonly drainingSince?: string
+  readonly secondDeadlineAt: string
+  readonly observedAt: string
+  readonly retireAttempts: number
 }
 
 export type WorkerDeployResult = {
@@ -55,6 +67,7 @@ export type WorkerDeployResult = {
   readonly retired: boolean
   readonly drainingSlots: readonly Slot[]
   readonly drainFailures: number
+  readonly alert: boolean
 }
 
 export type WorkerOrchestratorOptions = {
@@ -63,6 +76,7 @@ export type WorkerOrchestratorOptions = {
   readonly timing: WorkerTiming
   readonly pollIntervalMs?: number
   readonly hook?: (stage: string) => Promise<void> | void
+  readonly onAlert?: (alert: WorkerAlert) => void
   readonly onLog?: (entry: Readonly<Record<string, unknown>>) => void
 }
 
@@ -110,6 +124,77 @@ export class WorkerOrchestrator {
 
   private get clock() {
     return this.options.store.clock
+  }
+
+  private alertAfterMs(): number {
+    return this.options.timing.alertAfterMs ?? this.options.timing.drainTimeoutMs
+  }
+
+  private emitSlotAlert(
+    slot: Slot,
+    record: SlotRecord,
+    now: Date
+  ): { readonly record: SlotRecord; readonly alert: boolean } {
+    if (record.alertedAt != null || !record.secondDeadlineAt) {
+      return { record, alert: false }
+    }
+    if (now.getTime() < Date.parse(record.secondDeadlineAt)) {
+      return { record, alert: false }
+    }
+    const observedAt = now.toISOString()
+    const attempt = record.retireAttempts + 1
+    this.options.onAlert?.({
+      service: "worker",
+      slot,
+      ...(record.containerId ? { containerId: record.containerId } : {}),
+      kind: "second-limit-exceeded",
+      ...(record.drainingSince ? { drainingSince: record.drainingSince } : {}),
+      secondDeadlineAt: record.secondDeadlineAt,
+      observedAt,
+      retireAttempts: attempt,
+    })
+    this.options.onLog?.({
+      event: "deploy.worker.alert",
+      slot,
+      container_id: record.containerId,
+      reason: "second_limit_exceeded",
+      attempt,
+    })
+    return { record: { ...record, alertedAt: observedAt }, alert: true }
+  }
+
+  private emitProcessAlert(
+    slot: Slot,
+    process: DrainingProcessRecord,
+    now: Date
+  ): { readonly record: DrainingProcessRecord; readonly alert: boolean } {
+    if (process.alertedAt != null || !process.secondDeadlineAt) {
+      return { record: process, alert: false }
+    }
+    if (now.getTime() < Date.parse(process.secondDeadlineAt)) {
+      return { record: process, alert: false }
+    }
+    const observedAt = now.toISOString()
+    const attempt = process.retireAttempts + 1
+    this.options.onAlert?.({
+      service: "worker",
+      slot,
+      containerId: process.containerId,
+      kind: "second-limit-exceeded",
+      drainingSince: process.drainingSince,
+      secondDeadlineAt: process.secondDeadlineAt,
+      observedAt,
+      retireAttempts: attempt,
+    })
+    this.options.onLog?.({
+      event: "deploy.worker.alert",
+      slot,
+      container_id: process.containerId,
+      kind: "history",
+      reason: "second_limit_exceeded",
+      attempt,
+    })
+    return { record: { ...process, alertedAt: observedAt }, alert: true }
   }
 
   private async ensureState(): Promise<ServiceState> {
@@ -337,11 +422,7 @@ export class WorkerOrchestrator {
     }
     await this.step("readiness", () => this.options.hook?.("after-ready"))
     if (!ready) {
-      try {
-        await this.options.runtime.discard(newInstance)
-      } catch {
-        // keep the original readiness failure
-      }
+      await this.stopUnusedNew(newInstance)
       const detail = readinessError instanceof Error ? `: ${readinessError.message}` : ""
       throw failure(
         "readiness",
@@ -381,6 +462,7 @@ export class WorkerOrchestrator {
     }
     const drainingSince = this.clock.now()
     const stopDeadline = new Date(drainingSince.getTime() + this.options.timing.drainTimeoutMs)
+    const alertDeadline = new Date(stopDeadline.getTime() + this.alertAfterMs())
     const drainingOld: SlotRecord = {
       service: "worker",
       slot: activeSlot,
@@ -391,6 +473,7 @@ export class WorkerOrchestrator {
       updatedAt: drainingSince.toISOString(),
       drainingSince: drainingSince.toISOString(),
       firstDeadlineAt: stopDeadline.toISOString(),
+      secondDeadlineAt: alertDeadline.toISOString(),
       alertedAt: null,
       retireAttempts: 0,
       terminationSentAt: drainingSince.toISOString(),
@@ -464,6 +547,7 @@ export class WorkerOrchestrator {
       retired: drainingSlots.length === 0,
       drainingSlots,
       drainFailures: drained.failures,
+      alert: drained.alert,
     }
   }
 
@@ -471,10 +555,11 @@ export class WorkerOrchestrator {
     return this.instanceFromRecord(record)
   }
 
-  private async waitAndRetire(state: ServiceState): Promise<{ failures: number }> {
+  private async waitAndRetire(state: ServiceState): Promise<{ failures: number; alert: boolean }> {
     const now = this.clock.now()
     const activeSlot = activeSlotOf(state)
     let failures = 0
+    let alertNow = false
     const pending: {
       slot: Slot
       kind: "slot" | "history"
@@ -554,9 +639,17 @@ export class WorkerOrchestrator {
         ...Object.fromEntries(
           (["a", "b"] as const).map((slot) => {
             const record = state.slots[slot]
+            const alertHistory = (entries: readonly DrainingProcessRecord[]) =>
+              entries.map((entry) => {
+                const result = this.emitProcessAlert(slot, entry, now)
+                if (result.alert) alertNow = true
+                return result.record
+              })
             if (exitedIds.has(record.containerId ?? "")) {
-              const remainingHistory = (record.drainingProcesses ?? []).filter(
-                (entry) => !exitedIds.has(entry.containerId)
+              const remainingHistory = alertHistory(
+                (record.drainingProcesses ?? []).filter(
+                  (entry) => !exitedIds.has(entry.containerId)
+                )
               )
               const retired: SlotRecord = {
                 service: "worker",
@@ -575,17 +668,19 @@ export class WorkerOrchestrator {
               return [slot, retired]
             }
             if (record.state === "draining") {
+              const alerted = this.emitSlotAlert(slot, record, now)
+              if (alerted.alert) alertNow = true
               return [
                 slot,
                 {
-                  ...record,
+                  ...alerted.record,
                   updatedAt: this.clock.now().toISOString(),
                   retireAttempts: record.retireAttempts + 1,
                 },
               ]
             }
-            const remainingHistory = (record.drainingProcesses ?? []).filter(
-              (entry) => !exitedIds.has(entry.containerId)
+            const remainingHistory = alertHistory(
+              (record.drainingProcesses ?? []).filter((entry) => !exitedIds.has(entry.containerId))
             )
             if (remainingHistory.length === 0) {
               return [slot, stripDraining({ ...record, updatedAt: this.clock.now().toISOString() })]
@@ -604,19 +699,21 @@ export class WorkerOrchestrator {
     }
     await this.options.store.saveService(updated)
     void activeSlot
-    return { failures }
+    return { failures, alert: alertNow }
   }
 
   async retire(): Promise<{
     readonly service: "worker"
     readonly retired: boolean
     readonly drainingSlots: readonly Slot[]
+    readonly alert: boolean
   }> {
     return this.withLock("worker-retire", async () => {
       const state = await this.ensureState()
       const activeSlot = activeSlotOf(state)
       const now = this.clock.now()
       const exitedIds = new Set<string>()
+      let alertNow = false
       for (const slot of ["a", "b"] as const) {
         const record = state.slots[slot]
         if (record.state === "draining") {
@@ -639,10 +736,18 @@ export class WorkerOrchestrator {
               const record = state.slots[slot]
               const recordId =
                 record.containerId ?? activeContainerIdFor("worker", slot, record.generation)
-              if (record.state === "draining" && exitedIds.has(recordId)) {
-                const remainingHistory = (record.drainingProcesses ?? []).filter(
+              const alertHistory = (entries: readonly DrainingProcessRecord[]) =>
+                entries.map((entry) => {
+                  const result = this.emitProcessAlert(slot, entry, now)
+                  if (result.alert) alertNow = true
+                  return result.record
+                })
+              const aliveHistory = alertHistory(
+                (record.drainingProcesses ?? []).filter(
                   (entry) => !exitedIds.has(entry.containerId)
                 )
+              )
+              if (record.state === "draining" && exitedIds.has(recordId)) {
                 const retired: SlotRecord = {
                   service: "worker",
                   slot,
@@ -652,7 +757,10 @@ export class WorkerOrchestrator {
                   containerId: record.containerId,
                   updatedAt: now.toISOString(),
                   retireAttempts: record.retireAttempts + 1,
-                  ...(remainingHistory.length > 0 ? { drainingProcesses: remainingHistory } : {}),
+                  ...(record.terminationSentAt
+                    ? { terminationSentAt: record.terminationSentAt }
+                    : {}),
+                  ...(aliveHistory.length > 0 ? { drainingProcesses: aliveHistory } : {}),
                 }
                 this.options.onLog?.({
                   event: "deploy.worker.retired",
@@ -664,30 +772,30 @@ export class WorkerOrchestrator {
                 })
                 return [slot, retired]
               }
-              const remainingHistory = (record.drainingProcesses ?? []).filter(
-                (entry) => !exitedIds.has(entry.containerId)
-              )
               if (record.state === "draining") {
+                const alerted = this.emitSlotAlert(slot, record, now)
+                if (alerted.alert) alertNow = true
                 this.options.onLog?.({
                   event: "deploy.worker.retire-deferred",
                   slot,
                   container_id: record.containerId,
                   kind: "slot",
                   attempt: record.retireAttempts + 1,
+                  alert: alerted.alert,
                 })
                 return [
                   slot,
                   {
-                    ...record,
+                    ...alerted.record,
                     updatedAt: now.toISOString(),
                     retireAttempts: record.retireAttempts + 1,
                   },
                 ]
               }
-              if (remainingHistory.length === 0 && record.drainingProcesses === undefined) {
+              if (aliveHistory.length === 0 && record.drainingProcesses === undefined) {
                 return [slot, record]
               }
-              if (remainingHistory.length === 0) {
+              if (aliveHistory.length === 0) {
                 return [slot, stripDraining(record)]
               }
               return [
@@ -695,7 +803,7 @@ export class WorkerOrchestrator {
                 {
                   ...record,
                   updatedAt: now.toISOString(),
-                  drainingProcesses: remainingHistory,
+                  drainingProcesses: aliveHistory,
                 },
               ]
             })
@@ -708,7 +816,12 @@ export class WorkerOrchestrator {
       if (drainingSlots.length === 0) {
         this.options.onLog?.({ event: "deploy.worker.retire-complete" })
       }
-      return { service: "worker", retired: drainingSlots.length === 0, drainingSlots }
+      return {
+        service: "worker",
+        retired: drainingSlots.length === 0,
+        drainingSlots,
+        alert: alertNow,
+      }
     })
   }
 }

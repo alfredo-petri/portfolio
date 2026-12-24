@@ -538,6 +538,7 @@ export interface NginxFixture {
   readonly root: string
   readonly portfolioDir: string
   readonly candidateDir: string
+  readonly candidateVirtualDir: string
   readonly runDir: string
   readonly mainConfigPath: string
   readonly certDir: string
@@ -574,12 +575,14 @@ export const startNginxFixture = async (
     contactRatePerMinute?: number
     forwardedFor?: string
     sitesEnabledTopology?: boolean
+    candidateVirtualDir?: string
   } = {}
 ): Promise<NginxFixture> => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-p3o-nginx-"))
   chmodSync(root, 0o755)
   const portfolioDir = join(root, "portfolio")
   const candidateDir = join(root, "candidate")
+  const candidateVirtualDir = options.candidateVirtualDir ?? "/etc/nginx/candidate"
   const runDir = join(root, "run")
   const certDir = join(root, "cert")
   const acmeDir = join(root, "acme")
@@ -726,6 +729,7 @@ http {
     root,
     portfolioDir,
     candidateDir,
+    candidateVirtualDir,
     runDir,
     mainConfigPath,
     certDir,
@@ -760,7 +764,7 @@ http {
       "-v",
       `${portfolioDir}:/etc/nginx/portfolio:rw`,
       "-v",
-      `${candidateDir}:/etc/nginx/candidate:rw`,
+      `${candidateDir}:${candidateVirtualDir}:rw`,
       "-v",
       `${runDir}:/run/portfolio:rw`,
       "-v",
