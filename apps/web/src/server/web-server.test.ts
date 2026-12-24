@@ -1,6 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -37,6 +38,7 @@ const VERSION = (
 const ORIGIN = "https://alfredopetri.dev.br"
 const SERVICE_KEYS = [
   "WEB_ADAPTER",
+  "WEB_RUM",
   "VERCEL_ENV",
   "VERCEL_GIT_COMMIT_SHA",
   "GITHUB_SHA",
@@ -279,6 +281,16 @@ describe("web server on a Unix socket", () => {
     })
   })
 
+  it("answers the bilingual 404 for overlong path segments", async () => {
+    const notFound = readFileSync(join(clientDir, "404.html"))
+    await withServer("production", async (socket) => {
+      const response = await request(socket, `/${"a".repeat(256)}`)
+      expect(response.status).toBe(404)
+      expect(response.headers.location).toBeUndefined()
+      expect(response.body.equals(notFound)).toBe(true)
+    })
+  })
+
   it("rejects dot segments without redirecting", async () => {
     for (const mode of MODES) {
       await withServer(mode, async (socket) => {
@@ -287,6 +299,56 @@ describe("web server on a Unix socket", () => {
           expect([400, 404], `${mode} ${path}`).toContain(response.status)
           expect(response.headers.location, `${mode} ${path}`).toBeUndefined()
           expect(response.text, `${mode} ${path}`).not.toContain("Allow: /")
+        }
+      })
+    }
+  })
+
+  it("rejects raw fragment markers in the request target without redirecting", async () => {
+    for (const mode of MODES) {
+      await withServer(mode, async (socket) => {
+        for (const path of [
+          "/pt-br/#",
+          "/foo/#a",
+          "/x/%2e#a",
+          "/pt-br/%23",
+          "/foo/%23a",
+          "/x/%2e%23a",
+        ]) {
+          const response = await request(socket, path)
+          expect(response.status, `${mode} ${path}`).toBe(400)
+          expect(response.headers.location, `${mode} ${path}`).toBeUndefined()
+          expect(response.text, `${mode} ${path}`).not.toContain("Allow: /")
+          expect(response.text, `${mode} ${path}`).not.toContain("pt-br/")
+        }
+      })
+    }
+  })
+
+  it("answers the bilingual 404 for server island paths on GET and POST", async () => {
+    const notFound = readFileSync(join(clientDir, "404.html"))
+    for (const mode of MODES) {
+      await withServer(mode, async (socket) => {
+        for (const method of ["GET", "POST"]) {
+          for (const path of [
+            "/_server-islands/ThemeToggle",
+            "/_server-islands/",
+            "//_server-islands/x",
+            "/%2f_server-islands/x",
+            "/%255fserver-islands/x",
+            "/%252f_server-islands/x",
+            "/%2573erver-islands/x",
+            "/%255fserver%252dislands/x",
+            "/%25255fserver-islands/x",
+          ]) {
+            const response = await request(socket, path, method)
+            expect(response.status, `${mode} ${method} ${path}`).toBe(404)
+            expect(response.headers.location, `${mode} ${method} ${path}`).toBeUndefined()
+            expect(response.headers["content-type"]).toBe("text/html; charset=utf-8")
+            expect(response.body.equals(notFound)).toBe(true)
+            expect(response.text).toContain('href="/pt-br"')
+            expect(response.text).toContain('href="/"')
+          }
         }
       })
     }
@@ -433,7 +495,7 @@ describe("web server on a Unix socket", () => {
     }
   })
 
-  it("answers 404 on a read error before headers without leaving a descriptor open", async () => {
+  it("answers 404 only for a missing file and 500 with no-store for other open errors", async () => {
     if (process.getuid?.() === 0) return
     const directory = mkdtempSync(join(TMP, "read-error-"))
     const socket = join(directory, "read-error.sock")
@@ -452,8 +514,11 @@ describe("web server on a Unix socket", () => {
     })
     try {
       const failed = await request(socket, "/")
-      expect(failed.status).toBe(404)
-      expect(failed.text).toBe("not found")
+      expect(failed.status).toBe(500)
+      expect(failed.headers["cache-control"]).toBe("no-store")
+      expect(failed.text).not.toContain("not found")
+      const missing = await request(socket, "/missing")
+      expect(missing.status).toBe(404)
       chmodSync(index, 0o600)
       const served = await request(socket, "/")
       expect(served.status).toBe(200)
@@ -513,19 +578,23 @@ describe("web process shutdown", () => {
     timeoutMs = 3_000,
     eventFile,
     lowFdLimit,
+    clientDirOverride = clientDir,
+    releaseFile,
   }: {
     socket: string
     handlerMode: "slow" | "hang" | "normal"
     timeoutMs?: number
     eventFile?: string
     lowFdLimit?: number
+    clientDirOverride?: string
+    releaseFile?: string
   }) => {
     let stderr = ""
     const entryUrl = pathToFileURL(join(OUT, "node", "server", "entry.mjs")).href
     const processUrl = pathToFileURL(resolve(import.meta.dirname, "process.ts")).href
     const configUrl = pathToFileURL(resolve(import.meta.dirname, "config.ts")).href
     const code = `
-      import { appendFileSync } from "node:fs"
+      import { appendFileSync, existsSync } from "node:fs"
       const { serveWeb } = await import(${JSON.stringify(processUrl)})
       const { loadWebConfig } = await import(${JSON.stringify(configUrl)})
       const entry = await import(${JSON.stringify(entryUrl)})
@@ -537,22 +606,37 @@ describe("web process shutdown", () => {
       const handler = handlerMode === "slow"
         ? (req, res) => {
             if (req.url === "/slow") {
-              setTimeout(() => {
+              if (eventFile) appendFileSync(eventFile, "request\\n")
+              const finish = () => {
                 if (eventFile) appendFileSync(eventFile, "response\\n")
                 res.writeHead(200, { "content-type": "text/plain" })
                 res.end("done")
-              }, 250)
+              }
+              const release = process.env.TEST_WEB_RELEASE_FILE
+              if (!release) {
+                setTimeout(finish, 250)
+                return
+              }
+              const timer = setInterval(() => {
+                if (existsSync(release)) {
+                  clearInterval(timer)
+                  finish()
+                }
+              }, 10)
               return
             }
             return entry.handler(req, res)
           }
         : handlerMode === "hang"
           ? (req, res) => {
-              if (req.url === "/hang") return
+              if (req.url === "/hang") {
+                if (eventFile) appendFileSync(eventFile, "request\\n")
+                return
+              }
               return entry.handler(req, res)
             }
           : entry.handler
-      await serveWeb({ config: effective, clientDir: ${JSON.stringify(clientDir)}, middlewareHandler: handler })
+      await serveWeb({ config: effective, clientDir: ${JSON.stringify(clientDirOverride)}, middlewareHandler: handler })
     `
     const nodeArgs = ["--input-type=module", "-e", code]
     const child = lowFdLimit
@@ -574,6 +658,7 @@ describe("web process shutdown", () => {
               WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
               SHUTDOWN_TIMEOUT_MS: String(timeoutMs),
               ...(eventFile ? { TEST_WEB_EVENT_FILE: eventFile } : {}),
+              ...(releaseFile ? { TEST_WEB_RELEASE_FILE: releaseFile } : {}),
             },
             stdio: ["ignore", "pipe", "pipe"],
           }
@@ -593,6 +678,7 @@ describe("web process shutdown", () => {
             WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
             SHUTDOWN_TIMEOUT_MS: String(timeoutMs),
             ...(eventFile ? { TEST_WEB_EVENT_FILE: eventFile } : {}),
+            ...(releaseFile ? { TEST_WEB_RELEASE_FILE: releaseFile } : {}),
           },
           stdio: ["ignore", "pipe", "pipe"],
         })
@@ -602,39 +688,77 @@ describe("web process shutdown", () => {
     return { child, stderr: () => stderr }
   }
 
+  const waitForEvent = async (
+    eventFile: string,
+    event: string,
+    child: ChildProcess,
+    stderr: () => string,
+    timeoutMs = 5_000
+  ): Promise<void> => {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      if (existsSync(eventFile)) {
+        const events = readFileSync(eventFile, "utf8").trim().split("\n")
+        if (events.includes(event)) return
+      }
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`child exited before ${event}: ${stderr()}`)
+      }
+      if (Date.now() > deadline) throw new Error(`event ${event} never appeared: ${stderr()}`)
+      await new Promise((resolveWait) => setTimeout(resolveWait, 10))
+    }
+  }
+
   it("finishes an in-flight request in order and exits on repeated identical signals before the timer", async () => {
     const socket = join(TMP, "stop.sock")
     const eventFile = join(TMP, "stop.events")
+    const releaseFile = join(TMP, "stop.release")
     const { child, stderr } = spawnProcess({
       socket,
       handlerMode: "slow",
       timeoutMs: 4_000,
       eventFile,
+      releaseFile,
     })
     const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit))
     try {
       await waitForHealth(socket, child, stderr)
-      const pending = request(socket, "/slow")
-      await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+      let settled = false
+      const pending = request(socket, "/slow").then((response) => {
+        settled = true
+        return response
+      })
+      await waitForEvent(eventFile, "request", child, stderr)
+      await new Promise((resolveWait) => setTimeout(resolveWait, 350))
+      expect(settled).toBe(false)
+      expect(readFileSync(eventFile, "utf8").trim().split("\n")).toEqual(["request"])
       const started = Date.now()
-      for (const signal of ["SIGTERM", "SIGTERM", "SIGINT", "SIGINT"] as const) {
-        child.kill(signal)
-        await new Promise((resolveWait) => setTimeout(resolveWait, 40))
+      child.kill("SIGTERM")
+      let refused: unknown
+      for (;;) {
+        refused = await request(socket, "/health/live").catch((error: unknown) => error)
+        if (refused instanceof Error) break
+        await new Promise((resolveWait) => setTimeout(resolveWait, 10))
       }
+      expect(["ECONNREFUSED", "ENOENT", "ECONNRESET", "EPIPE"]).toContain(
+        (refused as NodeJS.ErrnoException).code
+      )
+      for (const signal of ["SIGTERM", "SIGINT", "SIGINT"] as const) child.kill(signal)
       expect(child.exitCode).toBeNull()
       expect(child.signalCode).toBeNull()
-      const refused = await request(socket, "/health/live").catch(
-        (error: NodeJS.ErrnoException) => error
-      )
-      expect(refused).toBeInstanceOf(Error)
-      expect(["ECONNREFUSED", "ENOENT"]).toContain((refused as NodeJS.ErrnoException).code)
+      expect(readFileSync(eventFile, "utf8").trim().split("\n")).toEqual(["request"])
+      writeFileSync(releaseFile, "go")
       const response = await pending
       expect(response.status, stderr()).toBe(200)
       expect(response.text).toBe("done")
       const exitCode = await exited
       expect(exitCode, stderr()).toBe(0)
       expect(Date.now() - started).toBeLessThan(2_000)
-      expect(readFileSync(eventFile, "utf8").trim().split("\n")).toEqual(["response", "exit"])
+      expect(readFileSync(eventFile, "utf8").trim().split("\n")).toEqual([
+        "request",
+        "response",
+        "exit",
+      ])
     } finally {
       if (child.exitCode === null) child.kill("SIGKILL")
       try {
@@ -661,8 +785,13 @@ describe("web process shutdown", () => {
         },
       },
     }
+    let markStarted: () => void = () => {}
+    const slowStarted = new Promise<void>((resolveStarted) => {
+      markStarted = resolveStarted
+    })
     const slowHandler: MiddlewareHandler = (req, res, next) => {
       if (req.url === "/slow") {
+        markStarted()
         setTimeout(() => {
           res.writeHead(200, { "content-type": "text/plain" })
           res.end("done")
@@ -685,7 +814,7 @@ describe("web process shutdown", () => {
         client.once("error", rejectConnect)
       })
       client.write("GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
-      await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+      await slowStarted
       const shutdown = started.shutdown()
       client.write("GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
       const text = await new Promise<string>((resolveText, rejectText) => {
@@ -769,15 +898,40 @@ describe("web process shutdown", () => {
       client.on("error", () => resolveAbort())
     })
 
-  const openClientFiles = (pid: number): string[] =>
+  const openClientFiles = (pid: number, roots = [clientDir]): string[] =>
     readdirSync(`/proc/${pid}/fd`).flatMap((entry) => {
       try {
         const target = readlinkSync(`/proc/${pid}/fd/${entry}`)
-        return target.startsWith(`${clientDir}/`) ? [target] : []
+        return roots.some((root) => target.startsWith(`${root}/`)) ? [target] : []
       } catch {
         return []
       }
     })
+
+  const waitForNoClientFiles = async (
+    pid: number,
+    roots = [clientDir],
+    timeoutMs = 5_000
+  ): Promise<void> => {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const open = openClientFiles(pid, roots)
+      if (open.length === 0) return
+      if (Date.now() > deadline) {
+        throw new Error(`client descriptors still open after ${timeoutMs} ms: ${open.join(", ")}`)
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 25))
+    }
+  }
+
+  const createLargeClient = (): { directory: string; asset: string } => {
+    const directory = join(TMP, `large-client-${Math.random().toString(16).slice(2)}`)
+    cpSync(clientDir, directory, { recursive: true })
+    const assetPath = join(directory, "_astro", "large-probe.js")
+    // Larger than the socket buffer so aborted transfers still have a descriptor to close.
+    writeFileSync(assetPath, Buffer.alloc(4 * 1024 * 1024, 0x61))
+    return { directory, asset: "/_astro/large-probe.js" }
+  }
 
   const abortManyDownloads = async (socket: string, largeAsset: string) => {
     await Promise.all([
@@ -785,31 +939,37 @@ describe("web process shutdown", () => {
       ...Array.from({ length: 60 }, () => abortDownload(socket, largeAsset, "immediate")),
       ...Array.from({ length: 60 }, () => abortDownload(socket, "/pt-br", "mid-body")),
       ...Array.from({ length: 60 }, () => abortDownload(socket, largeAsset, "mid-body")),
+      ...Array.from({ length: 60 }, () => abortDownload(socket, "/missing-page", "immediate")),
+      ...Array.from({ length: 60 }, () => abortDownload(socket, "/missing-page", "mid-body")),
     ])
-    await new Promise((resolveWait) => setTimeout(resolveWait, 150))
   }
 
   it("closes file descriptors when clients abort downloads and keeps serving", async () => {
+    const { directory, asset: largeAsset } = createLargeClient()
     const socket = join(TMP, "fds.sock")
-    const { child, stderr } = spawnProcess({ socket, handlerMode: "normal" })
+    const { child, stderr } = spawnProcess({
+      socket,
+      handlerMode: "normal",
+      clientDirOverride: directory,
+    })
     const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit))
     try {
       await waitForHealth(socket, child, stderr)
-      const largeAsset = asset("ThemeToggle.", ".js")
       const pid = child.pid
       if (pid === undefined) throw new Error("child has no pid")
-      expect(statSync(join(clientDir, largeAsset)).size).toBeGreaterThan(64 * 1024)
-      expect(openClientFiles(pid)).toEqual([])
+      const roots = [directory, clientDir]
+      expect(statSync(join(directory, largeAsset)).size).toBeGreaterThan(1024 * 1024)
+      expect(openClientFiles(pid, roots)).toEqual([])
 
       await abortManyDownloads(socket, largeAsset)
-      expect(openClientFiles(pid)).toEqual([])
+      await waitForNoClientFiles(pid, roots)
       const head = await request(socket, largeAsset, "HEAD")
       expect(head.status).toBe(200)
       expect(head.body.equals(Buffer.alloc(0))).toBe(true)
       expect(head.headers["content-length"]).toBe(
-        String(statSync(join(clientDir, largeAsset)).size)
+        String(statSync(join(directory, largeAsset)).size)
       )
-      expect(openClientFiles(pid)).toEqual([])
+      await waitForNoClientFiles(pid, roots)
       const home = await request(socket, "/")
       expect(home.status).toBe(200)
       const health = await request(socket, "/health/ready")
@@ -821,20 +981,26 @@ describe("web process shutdown", () => {
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
       rmSync(socket, { force: true })
+      rmSync(directory, { recursive: true, force: true })
     }
   }, 30_000)
 
   it("handles aborted downloads under a low descriptor limit", async () => {
+    const { directory, asset: largeAsset } = createLargeClient()
     const socket = join(TMP, "low-fds.sock")
-    const { child, stderr } = spawnProcess({ socket, handlerMode: "normal", lowFdLimit: 64 })
+    const { child, stderr } = spawnProcess({
+      socket,
+      handlerMode: "normal",
+      lowFdLimit: 64,
+      clientDirOverride: directory,
+    })
     const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit))
     try {
       await waitForHealth(socket, child, stderr)
-      const largeAsset = asset("ThemeToggle.", ".js")
       await abortManyDownloads(socket, largeAsset)
       const pid = child.pid
       if (pid === undefined) throw new Error("child has no pid")
-      expect(openClientFiles(pid)).toEqual([])
+      await waitForNoClientFiles(pid, [directory, clientDir])
       expect((await request(socket, "/")).status).toBe(200)
       expect((await request(socket, "/health/ready")).status).toBe(200)
 
@@ -844,17 +1010,24 @@ describe("web process shutdown", () => {
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
       rmSync(socket, { force: true })
+      rmSync(directory, { recursive: true, force: true })
     }
   }, 30_000)
 
   it("enforces the configured shutdown timeout for a request that never finishes", async () => {
     const socket = join(TMP, "hang.sock")
-    const { child, stderr } = spawnProcess({ socket, handlerMode: "hang", timeoutMs: 3_000 })
+    const eventFile = join(TMP, "hang.events")
+    const { child, stderr } = spawnProcess({
+      socket,
+      handlerMode: "hang",
+      timeoutMs: 3_000,
+      eventFile,
+    })
     const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit))
     try {
       await waitForHealth(socket, child, stderr)
       const hanging = request(socket, "/hang").catch(() => undefined)
-      await new Promise((resolveWait) => setTimeout(resolveWait, 50))
+      await waitForEvent(eventFile, "request", child, stderr)
       const started = Date.now()
       child.kill("SIGTERM")
       const exitCode = await exited

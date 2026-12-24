@@ -36,8 +36,8 @@ jobs:
       - run: pnpm type-check
       - run: pnpm test
       - run: pnpm -r --if-present build
-      - run: pnpm --filter @portfolio/web exec playwright install --with-deps chromium
-      # Critical flows in a real browser on mobile, tablet and desktop, over the built site (CA-09–CA-14).
+      - run: pnpm --filter @portfolio/web exec playwright install --with-deps chromium firefox webkit
+      # Critical flows in real browsers (Chromium, Firefox and WebKit) over the built site (CA-09–CA-14).
       - run: pnpm --filter @portfolio/web test:e2e
       - if: failure()
         uses: actions/upload-artifact@v4

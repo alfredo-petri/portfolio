@@ -13,10 +13,21 @@ export default defineConfig({
   projects: [
     {
       name: "desktop",
+      testIgnore: /rum-browsers\.spec\.ts/,
       use: { ...devices["Desktop Chrome"], viewport: { width: 1280, height: 800 } },
     },
-    { name: "tablet", use: { ...devices["Galaxy Tab S4"] } },
-    { name: "mobile", use: { ...devices["Pixel 7"] } },
+    { name: "tablet", testIgnore: /rum-browsers\.spec\.ts/, use: { ...devices["Galaxy Tab S4"] } },
+    { name: "mobile", testIgnore: /rum-browsers\.spec\.ts/, use: { ...devices["Pixel 7"] } },
+    {
+      name: "firefox-rum",
+      testMatch: /rum-browsers\.spec\.ts/,
+      use: { browserName: "firefox", ...devices["Desktop Firefox"] },
+    },
+    {
+      name: "webkit-rum",
+      testMatch: /rum-browsers\.spec\.ts/,
+      use: { browserName: "webkit", ...devices["Desktop Safari"] },
+    },
   ],
   webServer: {
     command: `pnpm exec astro preview --ignore-lock --host 127.0.0.1 --port ${PORT}`,

@@ -91,7 +91,24 @@ const sitemap = (site: URL): string => {
 
 type ParsedPath = { pathname: string } | { malformed: true } | { traversal: true }
 
+const normalizeServerIslandsPath = (pathname: string): string => {
+  let current = pathname
+  for (;;) {
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(current)
+    } catch {
+      break
+    }
+    const normalized = decoded.replace(/^\/+/, "/")
+    if (normalized === current) break
+    current = normalized
+  }
+  return current.replace(/^\/+/, "/")
+}
+
 const parsePath = (url: string): ParsedPath => {
+  if (url.includes("#")) return { malformed: true }
   const raw = url.split("?")[0] ?? "/"
   if (!raw.startsWith("/")) return { malformed: true }
   let decoded: string
@@ -100,27 +117,43 @@ const parsePath = (url: string): ParsedPath => {
   } catch {
     return { malformed: true }
   }
-  if (decoded.includes("\0") || decoded.includes("\\")) return { malformed: true }
+  if (decoded.includes("\0") || decoded.includes("\\") || decoded.includes("#")) {
+    return { malformed: true }
+  }
   if (decoded.split("/").some((segment) => segment === "." || segment === "..")) {
     return { traversal: true }
   }
   return { pathname: decoded }
 }
 
-const resolveStaticFile = (root: string, pathname: string): string | undefined => {
+type StaticResolution = { kind: "file"; path: string } | { kind: "missing" } | { kind: "error" }
+
+type NotFoundBody = { ok: true; body: Buffer | string } | { ok: false }
+
+const isMissingError = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  return code === "ENOENT" || code === "ENOTDIR" || code === "ENAMETOOLONG"
+}
+
+const resolveStaticFile = (root: string, pathname: string): StaticResolution => {
   const candidate = pathname === "/" ? root : resolve(root, pathname.slice(1))
-  if (candidate !== root && !candidate.startsWith(root + sep)) return undefined
+  if (candidate !== root && !candidate.startsWith(root + sep)) return { kind: "missing" }
   try {
     const stats = statSync(candidate)
-    if (stats.isFile()) return candidate
+    if (stats.isFile()) return { kind: "file", path: candidate }
     if (stats.isDirectory()) {
       const index = resolve(candidate, "index.html")
-      if (index.startsWith(root + sep) && statSync(index).isFile()) return index
+      if (!index.startsWith(root + sep)) return { kind: "missing" }
+      try {
+        return statSync(index).isFile() ? { kind: "file", path: index } : { kind: "missing" }
+      } catch (error) {
+        return isMissingError(error) ? { kind: "missing" } : { kind: "error" }
+      }
     }
-  } catch {
-    return undefined
+    return { kind: "missing" }
+  } catch (error) {
+    return isMissingError(error) ? { kind: "missing" } : { kind: "error" }
   }
-  return undefined
 }
 
 const send = (
@@ -148,12 +181,35 @@ export const createWebHandler = ({
   const root = resolve(clientDir)
   const indexable = isIndexable(config)
   const site = siteUrl(config)
-  const notFoundHtml = (): Buffer | string => {
+  const readNotFound = (): NotFoundBody => {
     try {
-      return readFileSync(resolve(root, "404.html"))
-    } catch {
-      return "Not Found"
+      return { ok: true, body: readFileSync(resolve(root, "404.html")) }
+    } catch (error) {
+      return isMissingError(error) ? { ok: true, body: "Not Found" } : { ok: false }
     }
+  }
+  const sendInternalError = (res: ServerResponse, method: string): void => {
+    send(
+      res,
+      500,
+      { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+      "Internal Server Error",
+      method
+    )
+  }
+  const sendNotFound = (res: ServerResponse, method: string): void => {
+    const page = readNotFound()
+    if (!page.ok) {
+      sendInternalError(res, method)
+      return
+    }
+    send(
+      res,
+      404,
+      { "content-type": "text/html; charset=utf-8", "cache-control": SHORT_CACHE },
+      page.body,
+      method
+    )
   }
 
   return (req, res) => {
@@ -167,21 +223,22 @@ export const createWebHandler = ({
     }
 
     if ("traversal" in parsed) {
-      send(
-        res,
-        404,
-        {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": SHORT_CACHE,
-        },
-        notFoundHtml(),
-        method
-      )
+      sendNotFound(res, method)
       return
     }
 
     const { pathname } = parsed
     const isRead = method === "GET" || method === "HEAD"
+
+    // This static site has no server islands; keep Astro's internal endpoint from answering.
+    const serverIslandsPath = normalizeServerIslandsPath(pathname)
+    if (
+      serverIslandsPath === "/_server-islands" ||
+      serverIslandsPath.startsWith("/_server-islands/")
+    ) {
+      sendNotFound(res, method)
+      return
+    }
 
     if (pathname === "/health/live" || pathname === "/health/ready") {
       if (method !== "GET") {
@@ -231,13 +288,7 @@ export const createWebHandler = ({
         return
       }
       if (!indexable) {
-        send(
-          res,
-          404,
-          { "content-type": "text/html; charset=utf-8", "cache-control": SHORT_CACHE },
-          notFoundHtml(),
-          method
-        )
+        sendNotFound(res, method)
         return
       }
       send(
@@ -253,21 +304,17 @@ export const createWebHandler = ({
     // Trailing-slash normalization and legacy redirects belong to Nginx; the wrapper never
     // emits redirects.
     if (pathname !== "/" && pathname.endsWith("/")) {
-      send(
-        res,
-        404,
-        {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": SHORT_CACHE,
-        },
-        notFoundHtml(),
-        method
-      )
+      sendNotFound(res, method)
       return
     }
 
-    const file = resolveStaticFile(root, pathname)
-    if (file && isRead) {
+    const resolved = resolveStaticFile(root, pathname)
+    if (resolved.kind === "error") {
+      sendInternalError(res, method)
+      return
+    }
+    if (resolved.kind === "file" && isRead) {
+      const file = resolved.path
       if (req.destroyed || req.socket.destroyed || res.destroyed) return
       const headers: Record<string, string> = {
         "content-type": MIME_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream",
@@ -277,14 +324,12 @@ export const createWebHandler = ({
         const stats = statSync(file)
         headers["content-length"] = String(stats.size)
         headers["last-modified"] = stats.mtime.toUTCString()
-      } catch {
-        send(
-          res,
-          404,
-          { "content-type": "text/html; charset=utf-8", "cache-control": SHORT_CACHE },
-          notFoundHtml(),
-          method
-        )
+      } catch (error) {
+        if (isMissingError(error)) {
+          sendNotFound(res, method)
+        } else {
+          sendInternalError(res, method)
+        }
         return
       }
       if (method === "HEAD") {
@@ -294,27 +339,25 @@ export const createWebHandler = ({
       }
       const stream = createReadStream(file)
       let opened = false
-      const handleReadError = () => {
+      const handleReadError = (error: unknown) => {
         if (req.destroyed || req.socket.destroyed) {
           if (!res.destroyed) res.destroy()
           return
         }
         if (!res.headersSent && !res.destroyed) {
-          send(
-            res,
-            404,
-            { "content-type": "text/html; charset=utf-8", "cache-control": SHORT_CACHE },
-            notFoundHtml(),
-            method
-          )
+          if (isMissingError(error)) {
+            sendNotFound(res, method)
+          } else {
+            sendInternalError(res, method)
+          }
         } else if (!res.destroyed) {
           res.destroy()
         }
       }
-      stream.once("error", () => {
+      stream.once("error", (error) => {
         if (opened) return
         stream.destroy()
-        handleReadError()
+        handleReadError(error)
       })
       stream.once("open", () => {
         opened = true
@@ -324,7 +367,7 @@ export const createWebHandler = ({
         }
         res.writeHead(200, headers)
         pipeline(stream, res, (error) => {
-          if (error) handleReadError()
+          if (error) handleReadError(error)
         })
       })
       return
@@ -337,13 +380,7 @@ export const createWebHandler = ({
       .then(() => middlewareHandler(req, res))
       .catch(() => {
         if (!res.headersSent) {
-          send(
-            res,
-            500,
-            { "content-type": "text/plain; charset=utf-8" },
-            "Internal Server Error",
-            method
-          )
+          sendInternalError(res, method)
         } else {
           res.destroy()
         }

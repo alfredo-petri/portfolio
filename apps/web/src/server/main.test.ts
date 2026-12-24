@@ -1,6 +1,15 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  readlinkSync,
+  rmSync,
+} from "node:fs"
 import http from "node:http"
+import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -10,8 +19,9 @@ const APP = resolve(import.meta.dirname, "../..")
 const ROOT = resolve(APP, "../..")
 const CACHE = join(APP, "node_modules/.cache")
 mkdirSync(CACHE, { recursive: true })
-const TMP = mkdtempSync(join(CACHE, "web-main-"))
-const OUT = join(TMP, "node")
+const OUT_ROOT = mkdtempSync(join(CACHE, "web-main-build-"))
+const OUT = join(OUT_ROOT, "node")
+const TMP = mkdtempSync(join(tmpdir(), "web-main-"))
 const SOCKETS = join(TMP, "sockets")
 mkdirSync(SOCKETS, { recursive: true })
 const MAIN = resolve(import.meta.dirname, "main.ts")
@@ -23,6 +33,7 @@ const VERSION = (
 const ORIGIN = "https://alfredopetri.dev.br"
 const BUILD_KEYS = [
   "WEB_ADAPTER",
+  "WEB_RUM",
   "VERCEL_ENV",
   "VERCEL_GIT_COMMIT_SHA",
   "GITHUB_SHA",
@@ -84,6 +95,7 @@ afterAll(async () => {
     processToStop.kill("SIGKILL")
     await new Promise<void>((resolveExit) => processToStop.once("exit", () => resolveExit()))
   }
+  rmSync(OUT_ROOT, { recursive: true, force: true })
   rmSync(TMP, { recursive: true, force: true })
 })
 
@@ -156,6 +168,35 @@ const waitForFile = async (
   }
 }
 
+const tcpListenersOwnedBy = (pid: number): string[] => {
+  if (!existsSync(`/proc/${pid}/fd`)) return []
+  const inodes = new Set<string>()
+  for (const entry of readdirSync(`/proc/${pid}/fd`)) {
+    try {
+      const match = /^socket:\[(\d+)\]$/.exec(readlinkSync(`/proc/${pid}/fd/${entry}`))
+      if (match?.[1]) inodes.add(match[1])
+    } catch {
+      // A descriptor may disappear while it is inspected.
+    }
+  }
+  const listeners: string[] = []
+  for (const file of ["tcp", "tcp6"]) {
+    let lines: string[]
+    try {
+      lines = readFileSync(`/proc/${pid}/net/${file}`, "utf8").trim().split("\n").slice(1)
+    } catch {
+      continue
+    }
+    for (const line of lines) {
+      const columns = line.trim().split(/\s+/)
+      if (columns.length >= 10 && columns[3] === "0A" && inodes.has(columns[9] ?? "")) {
+        listeners.push(`${file}:${columns[1]}`)
+      }
+    }
+  }
+  return listeners
+}
+
 describe("web process entrypoint src/server/main.ts", () => {
   it("serves the default Node build without SERVICE_VERSION and exits cleanly on SIGTERM", async () => {
     const socket = join(SOCKETS, "main.sock")
@@ -167,6 +208,7 @@ describe("web process entrypoint src/server/main.ts", () => {
     try {
       const health = await waitForHealth(socket, main, stderr)
       expect(JSON.parse(health.text)).toEqual({ status: "ok", version: VERSION })
+      if (main.pid !== undefined) expect(tcpListenersOwnedBy(main.pid)).toEqual([])
 
       const home = await request(socket, "/")
       expect(home.status).toBe(200)
@@ -232,6 +274,43 @@ describe("web process entrypoint src/server/main.ts", () => {
       expect(existsSync(socket)).toBe(false)
     } finally {
       if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+      rmSync(socket, { force: true })
+    }
+  }, 20_000)
+
+  it("refuses a second process on the same socket with WEB_SOCKET_PATH while the first keeps serving", async () => {
+    const socket = join(SOCKETS, "occupied.sock")
+    const first = launchMain(socket)
+    const firstExited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolveExit) =>
+        first.child.once("exit", (code, signal) => resolveExit({ code, signal: signal ?? null }))
+    )
+    let second: ReturnType<typeof launchMain> | undefined
+    try {
+      await waitForHealth(socket, first.child, first.stderr)
+      const secondRun = launchMain(socket)
+      second = secondRun
+      const secondExited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolveExit) =>
+          secondRun.child.once("exit", (code, signal) =>
+            resolveExit({ code, signal: signal ?? null })
+          )
+      )
+      expect(await secondExited).toEqual({ code: 1, signal: null })
+      expect(secondRun.stderr()).toContain("WEB_SOCKET_PATH")
+      const health = await request(socket, "/health/ready")
+      expect(health.status).toBe(200)
+      expect(JSON.parse(health.text)).toEqual({ status: "ok", version: VERSION })
+      first.child.kill("SIGTERM")
+      expect(await firstExited).toEqual({ code: 0, signal: null })
+      expect(first.stderr()).toBe("")
+    } finally {
+      for (const processToStop of [first.child, second?.child]) {
+        if (processToStop && processToStop.exitCode === null && processToStop.signalCode === null) {
+          processToStop.kill("SIGKILL")
+          await new Promise<void>((resolveExit) => processToStop.once("exit", () => resolveExit()))
+        }
+      }
       rmSync(socket, { force: true })
     }
   }, 20_000)

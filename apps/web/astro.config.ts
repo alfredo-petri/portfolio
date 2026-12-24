@@ -1,15 +1,84 @@
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { fileURLToPath } from "node:url"
+
 import node from "@astrojs/node"
 import react from "@astrojs/react"
 import sitemap from "@astrojs/sitemap"
 import tailwindcss from "@tailwindcss/vite"
 import { CANONICAL_ORIGIN, isExactOrigin, isLoopbackHttpOrigin } from "@portfolio/runtime-config"
+import type { AstroIntegration } from "astro"
 import { defineConfig } from "astro/config"
+import ts from "typescript"
+
+import { isRumEnabled } from "./src/rum/enabled.ts"
 
 const adapter = process.env.WEB_ADAPTER
 if (adapter !== undefined && adapter !== "node") {
   throw new Error('Invalid WEB_ADAPTER: only "node" enables the Node adapter')
 }
 const nodeAdapter = adapter === "node"
+const rumEnabled = isRumEnabled(process.env)
+
+const injectBrowserRum = (dir: URL): void => {
+  if (!rumEnabled) return
+  const transpile = (file: string): string => {
+    const source = readFileSync(new URL(file, import.meta.url), "utf8")
+    const compiled = ts.transpileModule(source, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.ESNext,
+        removeComments: true,
+      },
+    })
+    if (compiled.diagnostics && compiled.diagnostics.length > 0) {
+      throw new Error("Invalid browser RUM source")
+    }
+    return compiled.outputText
+  }
+  const contract = transpile("./src/rum/contract.ts").replace(/^export /gm, "")
+  const client = transpile("./src/rum/rum-client.ts").replace(
+    /^import\s*\{[\s\S]*?\}\s*from\s*"\.\/contract\.ts";?\s*/m,
+    ""
+  )
+  const code = `${contract}\n${client}`
+  const hash = createHash("sha256").update(code).digest("hex").slice(0, 10)
+  const fileName = `rum-client.${hash}.js`
+  const root = fileURLToPath(dir)
+  const clientRoot = existsSync(join(root, "index.html"))
+    ? root
+    : existsSync(join(root, "client", "index.html"))
+      ? join(root, "client")
+      : undefined
+  if (!clientRoot) return
+  const assets = join(clientRoot, "_astro")
+  mkdirSync(assets, { recursive: true })
+  writeFileSync(join(assets, fileName), code)
+  const tag = `<script type="module" src="/_astro/${fileName}"></script>`
+  const visit = (directory: string): void => {
+    for (const name of readdirSync(directory)) {
+      const path = join(directory, name)
+      if (statSync(path).isDirectory()) {
+        if (path !== assets) visit(path)
+        continue
+      }
+      if (!name.endsWith(".html")) continue
+      const html = readFileSync(path, "utf8")
+      const headEnd = html.indexOf("</head>")
+      if (headEnd === -1 || html.includes(tag)) continue
+      writeFileSync(path, `${html.slice(0, headEnd)}${tag}${html.slice(headEnd)}`)
+    }
+  }
+  visit(clientRoot)
+}
+
+const browserRum = (): AstroIntegration => ({
+  name: "portfolio-browser-rum",
+  hooks: {
+    "astro:build:done": ({ dir }) => injectBrowserRum(dir),
+  },
+})
 
 const buildOrigin = (): string => {
   if (!nodeAdapter) return CANONICAL_ORIGIN
@@ -42,6 +111,7 @@ export default defineConfig({
   },
   integrations: [
     react(),
+    browserRum(),
     sitemap({
       i18n: { defaultLocale: "en", locales: { en: "en", "pt-br": "pt-BR" } },
       filter: (page) => !page.endsWith("/404") && !page.endsWith("/404/"),

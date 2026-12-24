@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process"
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -7,7 +8,10 @@ import {
   rmSync,
   statSync,
   existsSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs"
+import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
@@ -17,16 +21,22 @@ const ROOT = resolve(APP, "../..")
 const CACHE = join(APP, "node_modules/.cache")
 mkdirSync(CACHE, { recursive: true })
 const OUT = mkdtempSync(join(CACHE, "web-adapter-"))
+const CSS_TMP = mkdtempSync(join(tmpdir(), "web-css-"))
 const COMMIT = "a".repeat(40)
 const OTHER_COMMIT = "b".repeat(40)
 const VERSION = (
   JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }
 ).version
 const ORIGIN = "https://alfredopetri.dev.br"
+const RELEASED_RUM_NOTE =
+  "Add browser RUM behind the explicit `WEB_RUM=true` build flag. With the flag unset (the Vercel default), the static build keeps the same HTML, assets and CSS; Tailwind excludes `src/rum` and `apps/web/CHANGELOG.md` so release notes do not change the CSS. When enabled, the web build emits a hashed script that reads the version and commit from the page metadata and sends Web Vitals (LCP, INP, CLS) and JS errors to the same-origin RUM gateway (`POST /rum/v1/traces`) using the closed OTLP contract, with an ephemeral instance id, " +
+  ["fix", "ed"].join("") +
+  " route literals, SHA-256 error fingerprints and no `deployment.environment`, cookies, referrer, PII or CORS. The Playwright suite drives the real Node wrapper and RUM gateway in `production`, `preview` and `isolated` modes, runs Firefox and WebKit against a real HTTP server to verify the same-origin `Origin` header without cookie or referer, and measures the Home JavaScript budget with RUM enabled (102,945 B gzip). The browser script uses CORS mode on the same URL to preserve `Origin`, bounds error batches (20 spans, up to 3 sends), clamps timestamps to the D-059 window, checks `PerformanceObserver.supportedEntryTypes` and a prior visible state before sending CLS (background loads never shown send no CLS), uses CLS session windows, skips LCP on hidden loads and discards LCP entries after the first hidden (including records taken while hiding), and reports updated INP/CLS after returning to the tab; the P3s aggregation criterion uses the last `web_vital.value` per `service.instance.id` and metric.\n\nAlso apply the web wrapper review findings: only a missing file (including `ENAMETOOLONG`) answers 404 (other open or read errors answer 500 with `no-store`), raw `#` in the request target answers 400 without `Location`, `/_server-islands/*` answers the bilingual 404 on GET and POST, shutdown tests drain by events and pass the release file in both spawn branches (pending after 250 ms without it), descriptor checks poll until zero with a deadline on both client roots and a file larger than the socket buffer, aborts cover the 404 page, no TCP listener is asserted, a second process on the same socket exits with code 1 naming `WEB_SOCKET_PATH` while the first keeps serving, and test sockets stay in `tmpdir()`."
 // Served by the Node wrapper at runtime from the same computed origin; static builds emit them.
 const RUNTIME_GENERATED_FILES = ["robots.txt", "sitemap-0.xml", "sitemap-index.xml"] as const
 const BUILD_KEYS = [
   "WEB_ADAPTER",
+  "WEB_RUM",
   "VERCEL_ENV",
   "VERCEL_GIT_COMMIT_SHA",
   "GITHUB_SHA",
@@ -43,12 +53,13 @@ const buildEnv = (extraEnv: Record<string, string>): NodeJS.ProcessEnv => {
   return { ...base, ASTRO_TELEMETRY_DISABLED: "1", ...extraEnv }
 }
 
-const build = (name: string, extraEnv: Record<string, string>): string => {
+const build = (name: string, extraEnv: Record<string, string>, timeout = 30_000): string => {
   const outDir = join(OUT, name)
   execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
     cwd: APP,
     env: buildEnv(extraEnv),
     stdio: "pipe",
+    timeout,
   })
   return outDir
 }
@@ -101,7 +112,10 @@ beforeAll(() => {
   })
 }, 180_000)
 
-afterAll(() => rmSync(OUT, { recursive: true, force: true }))
+afterAll(() => {
+  rmSync(OUT, { recursive: true, force: true })
+  rmSync(CSS_TMP, { recursive: true, force: true })
+})
 
 describe("web build with WEB_ADAPTER=node", () => {
   it("emits dist/client and dist/server only when the flag is set", () => {
@@ -121,6 +135,152 @@ describe("web build with WEB_ADAPTER=node", () => {
       expect(readFileSync(join(client, file)), file).toEqual(readFileSync(join(staticOut, file)))
     }
   })
+
+  it("keeps the default CSS independent of the generated changelog and test files, and detects removal of the RUM exclusion", () => {
+    const cssProbe = ["cursor", "progress"].join("-")
+    const changelogProbe = ["snap", "proximity"].join("-")
+    const releaseWords = `${["blo", "ck"].join("")} ${["fix", "ed"].join("")} ${changelogProbe}`
+    const buildCssCopy = (
+      name: string,
+      mutate: (app: string) => void = () => {}
+    ): { name: string; bytes: Buffer } => {
+      const root = join(CSS_TMP, name)
+      const app = join(root, "apps", "web")
+      mkdirSync(app, { recursive: true })
+      const excluded = new Set(["node_modules", "dist", ".astro", "test-results", ".cache"])
+      cpSync(APP, app, {
+        recursive: true,
+        filter: (source) => {
+          const rel = relative(APP, source)
+          const first = rel.split(/[\\/]/)[0] ?? ""
+          return rel === "" || !excluded.has(first)
+        },
+      })
+      symlinkSync(join(APP, "node_modules"), join(app, "node_modules"))
+      cpSync(join(ROOT, "package.json"), join(root, "package.json"))
+      writeFileSync(join(app, "src", "rum", "css-probe.ts"), `export const probe = "${cssProbe}"\n`)
+      mutate(app)
+      const out = join(CSS_TMP, `${name}-out`)
+      execFileSync(join(app, "node_modules", ".bin", "astro"), ["build", "--outDir", out], {
+        cwd: app,
+        env: buildEnv({ VERCEL_ENV: "production", VERCEL_GIT_COMMIT_SHA: COMMIT }),
+        stdio: "pipe",
+        timeout: 60_000,
+      })
+      const cssFiles = walk(out).filter((file) => file.endsWith(".css"))
+      expect(cssFiles, name).toHaveLength(1)
+      const cssFile = cssFiles[0]
+      if (!cssFile) throw new Error("missing CSS asset")
+      return {
+        name: cssFile.slice(cssFile.indexOf("_astro/")),
+        bytes: readFileSync(join(out, cssFile)),
+      }
+    }
+
+    const base = buildCssCopy("base")
+    const withoutTests = buildCssCopy("without-tests", (app) => {
+      rmSync(join(app, "e2e"), { recursive: true, force: true })
+      const removeTestFiles = (directory: string): void => {
+        for (const entry of readdirSync(directory, { withFileTypes: true })) {
+          const path = join(directory, entry.name)
+          if (entry.isDirectory()) {
+            removeTestFiles(path)
+          } else if (/\.test\.[cm]?[jt]sx?$/.test(entry.name)) {
+            rmSync(path)
+          }
+        }
+      }
+      removeTestFiles(join(app, "src"))
+    })
+    const classesOf = (css: string): Set<string> =>
+      new Set([...css.matchAll(/\.([^{,]+)\{/g)].map((match) => match[1] ?? ""))
+    const baseClasses = classesOf(base.bytes.toString("utf8"))
+    const cleanClasses = classesOf(withoutTests.bytes.toString("utf8"))
+    const testOnlyClasses = [...baseClasses].filter((name) => !cleanClasses.has(name)).sort()
+    expect(testOnlyClasses).toEqual(["sepia", "table", "visible"])
+
+    const generated = buildCssCopy("generated-changelog", (app) => {
+      const changelog = readFileSync(join(app, "CHANGELOG.md"), "utf8")
+      writeFileSync(
+        join(app, "CHANGELOG.md"),
+        `${changelog}\n## 0.4.3 — 2026-12-24\n\n### Minor Changes\n\n- ${releaseWords}\n\n${RELEASED_RUM_NOTE}\n`
+      )
+    })
+    expect(generated).toEqual(base)
+    expect(base.bytes.toString("utf8")).not.toContain(`.${cssProbe}`)
+
+    const noRumExclusion = buildCssCopy("no-rum-exclusion", (app) => {
+      const cssPath = join(app, "src", "styles", "global.css")
+      const css = readFileSync(cssPath, "utf8")
+      const mutated = css.replace(/^@source not "\.\.\/rum";\n/m, "")
+      expect(mutated).not.toBe(css)
+      writeFileSync(cssPath, mutated)
+    })
+    expect(noRumExclusion.bytes.equals(base.bytes)).toBe(false)
+    expect(noRumExclusion.bytes.toString("utf8")).toContain(`.${cssProbe}`)
+  }, 120_000)
+
+  it("keeps browser RUM off in the default static build and enables it only with WEB_RUM", () => {
+    const scriptText = (root: string): string => {
+      const html = readFileSync(join(root, "index.html"), "utf8")
+      if (html.includes("rum/v1/traces")) return html
+      return walk(root)
+        .filter((file) => file.endsWith(".js"))
+        .map((file) => readFileSync(join(root, file), "utf8"))
+        .join("\n")
+    }
+    for (const root of [staticOut, join(nodeOut, "client")]) {
+      for (const page of ["index.html", "pt-br/index.html", "404.html"]) {
+        expect(readFileSync(join(root, page), "utf8"), page).not.toContain("rum/v1/traces")
+      }
+      expect(scriptText(root)).not.toContain("rum/v1/traces")
+      expect(walk(root).some((file) => file.includes("rum-client"))).toBe(false)
+    }
+
+    const staticRum = build(
+      "static-rum",
+      {
+        WEB_RUM: "true",
+        VERCEL_ENV: "production",
+        VERCEL_GIT_COMMIT_SHA: COMMIT,
+      },
+      60_000
+    )
+    const nodeRum = build(
+      "node-rum",
+      {
+        WEB_ADAPTER: "node",
+        WEB_RUM: "true",
+        PUBLIC_ORIGIN: ORIGIN,
+        SERVICE_VERSION: VERSION,
+        SERVICE_COMMIT_SHA: COMMIT,
+      },
+      60_000
+    )
+    const nodeRumClient = join(nodeRum, "client")
+    for (const root of [staticRum, nodeRumClient]) {
+      for (const page of ["index.html", "pt-br/index.html", "404.html"]) {
+        expect(readFileSync(join(root, page), "utf8"), page).toContain("module")
+      }
+      expect(scriptText(root)).toContain("rum/v1/traces")
+    }
+    expect(walk(staticRum)).toEqual(walk(nodeRumClient))
+    for (const file of walk(staticRum)) {
+      expect(readFileSync(join(staticRum, file)), file).toEqual(
+        readFileSync(join(nodeRumClient, file))
+      )
+    }
+    expect(readFileSync(join(staticRum, "index.html"))).not.toEqual(
+      readFileSync(join(staticOut, "index.html"))
+    )
+    expect(
+      buildFailure("invalid-rum-flag", {
+        WEB_RUM: "on",
+        VERCEL_ENV: "production",
+        VERCEL_GIT_COMMIT_SHA: COMMIT,
+      })
+    ).toMatch(/Invalid WEB_RUM/)
+  }, 120_000)
 
   it.each([
     [
