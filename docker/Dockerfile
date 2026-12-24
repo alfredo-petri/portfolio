@@ -1,0 +1,168 @@
+# syntax=docker/dockerfile:1
+# Minimal release images for web, API, worker and the RUM gateway (Spec 004, 4.1/T02/T03/T26).
+# The four targets share the deps/build stages so a release build compiles the workspace once.
+
+ARG NODE_IMAGE=node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
+
+FROM ${NODE_IMAGE} AS base
+ENV NODE_DISABLE_COMPILE_CACHE=1 \
+    HUSKY=0
+WORKDIR /src
+
+FROM base AS deps
+COPY docker/install-pnpm.mjs /tmp/install-pnpm.mjs
+RUN node /tmp/install-pnpm.mjs
+COPY . .
+RUN pnpm install --frozen-lockfile
+
+FROM deps AS build
+ARG SERVICE_VERSION
+ARG SERVICE_COMMIT_SHA
+ARG PUBLIC_ORIGIN
+ARG DEPLOYMENT_ENVIRONMENT
+ARG CREATED_AT
+ARG MIGRATIONS_HASH
+ARG CI_RUN_REF
+ARG DESCRIPTOR_SHA256
+COPY release-descriptor.json /src/release-descriptor.json
+RUN test -n "$SERVICE_VERSION" \
+    && test -n "$SERVICE_COMMIT_SHA" \
+    && test -n "$PUBLIC_ORIGIN" \
+    && test -n "$DEPLOYMENT_ENVIRONMENT" \
+    && test -n "$CREATED_AT" \
+    && test -n "$MIGRATIONS_HASH" \
+    && test -n "$CI_RUN_REF" \
+    && test -n "$DESCRIPTOR_SHA256"
+RUN node scripts/release-descriptor.mts verify-build \
+    --descriptor release-descriptor.json \
+    --version "$SERVICE_VERSION" \
+    --commit "$SERVICE_COMMIT_SHA" \
+    --origin "$PUBLIC_ORIGIN" \
+    --deployment-environment "$DEPLOYMENT_ENVIRONMENT" \
+    --created-at "$CREATED_AT" \
+    --migrations-hash "$MIGRATIONS_HASH" \
+    --ci-run-ref "$CI_RUN_REF" \
+    --descriptor-sha256 "$DESCRIPTOR_SHA256"
+# Vercel variables are deliberately absent; only descriptor metadata reaches the web build.
+RUN WEB_ADAPTER=node \
+    PUBLIC_ORIGIN="$PUBLIC_ORIGIN" \
+    SERVICE_VERSION="$SERVICE_VERSION" \
+    SERVICE_COMMIT_SHA="$SERVICE_COMMIT_SHA" \
+    pnpm -r --if-present run build
+
+FROM build AS export-web
+RUN node scripts/release-runtime.mts --package @portfolio/web --target /runtime/app
+
+FROM build AS export-api
+RUN node scripts/release-runtime.mts --package @portfolio/api --target /runtime/app
+
+FROM build AS export-worker
+RUN node scripts/release-runtime.mts --package @portfolio/worker --target /runtime/app
+
+FROM build AS export-rum-gateway
+RUN node scripts/release-runtime.mts --package @portfolio/rum-gateway --target /runtime/app
+
+FROM base AS runtime-base
+# The runtime never needs the package manager bundled with Node; removing it also drops its
+# build-only dependencies from the image (T03 vulnerability scan).
+RUN rm -rf /usr/local/lib/node_modules/npm \
+      /usr/local/lib/node_modules/corepack \
+      /usr/local/bin/npm \
+      /usr/local/bin/npx \
+      /usr/local/bin/corepack
+
+FROM runtime-base AS runtime-web
+ARG SERVICE_VERSION
+ARG SERVICE_COMMIT_SHA
+ARG PUBLIC_ORIGIN
+ARG DEPLOYMENT_ENVIRONMENT
+ARG CREATED_AT
+ARG DESCRIPTOR_SHA256
+LABEL org.opencontainers.image.title="portfolio-web" \
+      org.opencontainers.image.version="${SERVICE_VERSION}" \
+      org.opencontainers.image.revision="${SERVICE_COMMIT_SHA}" \
+      org.opencontainers.image.source="https://github.com/alfredo-petri/portfolio" \
+      org.opencontainers.image.created="${CREATED_AT}" \
+      io.portfolio.descriptor.sha256="${DESCRIPTOR_SHA256}" \
+      io.portfolio.public-origin="${PUBLIC_ORIGIN}" \
+      io.portfolio.deployment.environment="${DEPLOYMENT_ENVIRONMENT}"
+RUN groupadd --system --gid 10001 portfolio \
+    && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /app --shell /usr/sbin/nologin portfolio
+WORKDIR /app
+COPY --from=export-web /runtime/app /app
+USER 10001:10001
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["node"]
+CMD ["dist/server/main.js"]
+
+FROM runtime-base AS runtime-api
+ARG SERVICE_VERSION
+ARG SERVICE_COMMIT_SHA
+ARG PUBLIC_ORIGIN
+ARG DEPLOYMENT_ENVIRONMENT
+ARG CREATED_AT
+ARG DESCRIPTOR_SHA256
+LABEL org.opencontainers.image.title="portfolio-api" \
+      org.opencontainers.image.version="${SERVICE_VERSION}" \
+      org.opencontainers.image.revision="${SERVICE_COMMIT_SHA}" \
+      org.opencontainers.image.source="https://github.com/alfredo-petri/portfolio" \
+      org.opencontainers.image.created="${CREATED_AT}" \
+      io.portfolio.descriptor.sha256="${DESCRIPTOR_SHA256}" \
+      io.portfolio.public-origin="${PUBLIC_ORIGIN}" \
+      io.portfolio.deployment.environment="${DEPLOYMENT_ENVIRONMENT}"
+RUN groupadd --system --gid 10002 portfolio \
+    && useradd --system --uid 10002 --gid 10002 --no-create-home --home-dir /app --shell /usr/sbin/nologin portfolio
+WORKDIR /app
+COPY --from=export-api /runtime/app /app
+USER 10002:10002
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["node"]
+CMD ["dist/server.js"]
+
+FROM runtime-base AS runtime-worker
+ARG SERVICE_VERSION
+ARG SERVICE_COMMIT_SHA
+ARG PUBLIC_ORIGIN
+ARG DEPLOYMENT_ENVIRONMENT
+ARG CREATED_AT
+ARG DESCRIPTOR_SHA256
+LABEL org.opencontainers.image.title="portfolio-worker" \
+      org.opencontainers.image.version="${SERVICE_VERSION}" \
+      org.opencontainers.image.revision="${SERVICE_COMMIT_SHA}" \
+      org.opencontainers.image.source="https://github.com/alfredo-petri/portfolio" \
+      org.opencontainers.image.created="${CREATED_AT}" \
+      io.portfolio.descriptor.sha256="${DESCRIPTOR_SHA256}" \
+      io.portfolio.public-origin="${PUBLIC_ORIGIN}" \
+      io.portfolio.deployment.environment="${DEPLOYMENT_ENVIRONMENT}"
+RUN groupadd --system --gid 10003 portfolio \
+    && useradd --system --uid 10003 --gid 10003 --no-create-home --home-dir /app --shell /usr/sbin/nologin portfolio
+WORKDIR /app
+COPY --from=export-worker /runtime/app /app
+USER 10003:10003
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["node"]
+CMD ["dist/main.js"]
+
+FROM runtime-base AS runtime-rum-gateway
+ARG SERVICE_VERSION
+ARG SERVICE_COMMIT_SHA
+ARG PUBLIC_ORIGIN
+ARG DEPLOYMENT_ENVIRONMENT
+ARG CREATED_AT
+ARG DESCRIPTOR_SHA256
+LABEL org.opencontainers.image.title="portfolio-rum-gateway" \
+      org.opencontainers.image.version="${SERVICE_VERSION}" \
+      org.opencontainers.image.revision="${SERVICE_COMMIT_SHA}" \
+      org.opencontainers.image.source="https://github.com/alfredo-petri/portfolio" \
+      org.opencontainers.image.created="${CREATED_AT}" \
+      io.portfolio.descriptor.sha256="${DESCRIPTOR_SHA256}" \
+      io.portfolio.public-origin="${PUBLIC_ORIGIN}" \
+      io.portfolio.deployment.environment="${DEPLOYMENT_ENVIRONMENT}"
+RUN groupadd --system --gid 10004 portfolio \
+    && useradd --system --uid 10004 --gid 10004 --no-create-home --home-dir /app --shell /usr/sbin/nologin portfolio
+WORKDIR /app
+COPY --from=export-rum-gateway /runtime/app /app
+USER 10004:10004
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["node"]
+CMD ["dist/main.js"]

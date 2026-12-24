@@ -106,7 +106,7 @@ export const buildRuntime = () => {
   ])
 }
 
-const RUNTIME_PACKAGES = [
+export const RUNTIME_PACKAGES = [
   "apps/api",
   "apps/worker",
   "apps/rum-gateway",
@@ -130,12 +130,15 @@ const copyPackage = (source: string, target: string) => {
 
 // A temporary workspace with the built package contents and manifests: pnpm deploy runs without
 // touching the checkout node_modules or workspace state, just like a disposable build stage.
-export const stageWorkspace = (target: string) => {
+export const stageWorkspace = (
+  target: string,
+  packagePaths: readonly string[] = RUNTIME_PACKAGES
+) => {
   mkdirSync(target, { recursive: true })
   for (const file of ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"]) {
     cpSync(join(ROOT, file), join(target, file))
   }
-  for (const packagePath of RUNTIME_PACKAGES) {
+  for (const packagePath of packagePaths) {
     copyPackage(join(ROOT, packagePath), join(target, packagePath))
   }
   return target
@@ -177,10 +180,11 @@ const deployAsync = async (workspace: string, name: string, target: string) => {
 
 export const deployIntoTemporaryWorkspace = async (
   sandbox: string,
-  packages: readonly [name: string, target: string][]
+  packages: readonly [name: string, target: string][],
+  workspacePackages: readonly string[] = RUNTIME_PACKAGES
 ): Promise<typeof packages> => {
   // pnpm shares a SQLite store index, so concurrent deploys race with "readonly database".
-  const workspace = stageWorkspace(join(sandbox, "staged-workspace"))
+  const workspace = stageWorkspace(join(sandbox, "staged-workspace"), workspacePackages)
   try {
     for (const [name, target] of packages) await deployAsync(workspace, name, target)
   } finally {

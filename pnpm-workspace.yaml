@@ -8,3 +8,9 @@ allowBuilds:
   esbuild: false
   msw: false
   sharp: false
+
+# Patched transitive runtime packages required by the vulnerability scan (T03, Spec 004 4.1).
+overrides:
+  domutils@3.2.2: 4.1.2
+  fast-uri@3.1.2: 3.1.9
+  ip-address@10.2.0: 10.7.8

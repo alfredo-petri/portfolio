@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.build.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": [
+    "src/server/main.ts",
+    "src/server/app.ts",
+    "src/server/process.ts",
+    "src/server/config.ts",
+    "src/i18n/routes.ts"
+  ],
+  "exclude": ["src/**/*.test.ts", "src/**/*.int.test.ts", "src/testing/**", "test/**"]
+}
