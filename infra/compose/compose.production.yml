@@ -656,6 +656,7 @@ services:
 
   config-upload:
     # One-shot host job run on each configuration/secret change; publishes config/config-vN.json.enc.
+    # The mounted /etc/portfolio/config-payload.json must be owned by UID/GID 10005 and mode 0600.
     <<: *hardening
     profiles:
       - jobs

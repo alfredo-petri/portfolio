@@ -177,6 +177,11 @@ describe(
         delete erasureExportTemplate.profiles
         const configUploadTemplate = structuredClone(rendered.services["config-upload"])
         assert.ok(configUploadTemplate, "production Compose must define config-upload")
+        assert.equal(
+          configUploadTemplate.user,
+          "10005:10005",
+          "production config-upload must run as UID 10005"
+        )
         delete configUploadTemplate.env_file
         delete configUploadTemplate.profiles
         const backupVerifyTemplate = structuredClone(rendered.services["backup-verify"])
@@ -372,6 +377,25 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
               ],
               networks: { "net-egress-r2": {} },
             },
+            "config-upload-production-user": {
+              ...configUploadTemplate,
+              image,
+              environment: {
+                ...configUploadTemplate.environment,
+                PORTFOLIO_AGE_RECIPIENT: generated.recipient,
+                ...r2Env,
+                HOME: "/tmp",
+              },
+              volumes: [
+                {
+                  type: "bind",
+                  source: configPayloadFile,
+                  target: "/run/portfolio-config/config-payload.json",
+                  read_only: true,
+                },
+              ],
+              networks: { "net-egress-r2": {} },
+            },
             "backup-verify": {
               ...backupVerifyTemplate,
               image,
@@ -525,6 +549,21 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
         assert.match(
           erasureExport.stdout,
           /erasure export completed: sequence=[0-9]+ coverage=.+ key=[A-Za-z0-9._-]+/
+        )
+        const wrongOwner = compose(
+          fixture,
+          project,
+          ["run", "--rm", "--no-deps", "config-upload-production-user"],
+          { env, allowFailure: true, timeout: 120_000 }
+        )
+        assert.notEqual(
+          wrongOwner.status,
+          0,
+          `config-upload must refuse a payload not owned by UID 10005: ${wrongOwner.stdout}`
+        )
+        assert.match(
+          `${wrongOwner.stderr}\n${wrongOwner.stdout}`,
+          /config payload file is not owned by the container user \(expected UID 10005\)/
         )
         const configUpload = compose(
           fixture,

@@ -46,6 +46,49 @@ const fakeStorage = (
   }
 }
 
+const addValidBackupSet = (
+  entries: Map<string, Uint8Array>,
+  pair: ReturnType<typeof generateEd25519KeyPair>,
+  manifestKey: string,
+  snapshotAt: string,
+  id = "20261224T030000Z-abcdef"
+): void => {
+  const dump = new TextEncoder().encode("age-encryption.org/v1\nsynthetic dump")
+  const baseline = new TextEncoder().encode("age-encryption.org/v1\nsynthetic baseline")
+  const manifest = signJson(
+    {
+      version: 1 as const,
+      id,
+      kind: "external" as const,
+      snapshotAt,
+      erasureSequence: "1",
+      configVersion: 1,
+      configSha256: "a".repeat(64),
+      configSize: "1",
+      keyRef: "host-ed25519:test-1",
+      files: {
+        dump: {
+          name: "database.dump.age",
+          sha256: sha256(dump),
+          size: String(dump.byteLength),
+          encryptedAt: snapshotAt,
+        },
+        baseline: {
+          name: "baseline.json.age",
+          sha256: sha256(baseline),
+          size: String(baseline.byteLength),
+          encryptedAt: snapshotAt,
+        },
+      },
+    },
+    pair.privateKey
+  )
+  const baseDir = manifestKey.slice(0, manifestKey.lastIndexOf("/") + 1)
+  entries.set(manifestKey, new TextEncoder().encode(JSON.stringify(manifest)))
+  entries.set(`${baseDir}${id}/database.dump.age`, dump)
+  entries.set(`${baseDir}${id}/baseline.json.age`, baseline)
+}
+
 const validErasureEnvelope = (pair: ReturnType<typeof generateEd25519KeyPair>) => {
   const ciphertext = new TextEncoder().encode("synthetic ciphertext")
   const envelope = signJson(
@@ -63,10 +106,16 @@ const validErasureEnvelope = (pair: ReturnType<typeof generateEd25519KeyPair>) =
 }
 
 describe("remote verification scalability, incomplete batches and lock deadlines", () => {
-  it("reports incomplete erasure batch pairs as invalid instead of ignoring them", async () => {
+  it("does not alert a ciphertext-only partial when a later valid batch exists; envelope-only stays invalid", async () => {
     const pair = generateEd25519KeyPair()
     const { envelope, ciphertext } = validErasureEnvelope(pair)
     const entries = new Map<string, Uint8Array>()
+    addValidBackupSet(
+      entries,
+      pair,
+      "daily/2026-12-24/backup-manifest.json",
+      "2026-12-24T03:00:00.000Z"
+    )
     entries.set(
       "erasures/complete-set/envelope.json",
       new TextEncoder().encode(JSON.stringify(envelope))
@@ -76,7 +125,7 @@ describe("remote verification scalability, incomplete batches and lock deadlines
       "erasures/envelope-only/envelope.json",
       new TextEncoder().encode(JSON.stringify(envelope))
     )
-    entries.set("erasures/ciphertext-only/ciphertext.age", ciphertext)
+    entries.set("erasures/20261223T030000000Z-oldpartial/ciphertext.age", ciphertext)
     const result = await verifyRemoteState({
       storage: fakeStorage(entries),
       signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
@@ -89,8 +138,36 @@ describe("remote verification scalability, incomplete batches and lock deadlines
     expect(result.alerts).toContainEqual(
       expect.objectContaining({ code: "erasure-batch-invalid", subject: "envelope-only" })
     )
+    expect(result.alerts.some((alert) => alert.subject.includes("oldpartial"))).toBe(false)
+    expect(result.alerts).not.toContainEqual(
+      expect.objectContaining({ subject: "ciphertext-only" })
+    )
+  })
+
+  it("still reports missing valid erasure coverage when only ciphertext residue exists", async () => {
+    const pair = generateEd25519KeyPair()
+    const { ciphertext } = validErasureEnvelope(pair)
+    const entries = new Map<string, Uint8Array>()
+    addValidBackupSet(
+      entries,
+      pair,
+      "daily/2026-12-24/backup-manifest.json",
+      "2026-12-24T03:00:00.000Z"
+    )
+    entries.set("erasures/20261223T030000000Z-onlypartial/ciphertext.age", ciphertext)
+    const result = await verifyRemoteState({
+      storage: fakeStorage(entries),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      clock: { now: async () => new Date("2026-12-24T04:45:00.000Z") },
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 10 * 24 * 60 * 60 * 1000,
+      actionDeadlineMs: 60 * 60 * 1000,
+    })
+    expect(result.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "erasure-batch-invalid" })
+    )
     expect(result.alerts).toContainEqual(
-      expect.objectContaining({ code: "erasure-batch-invalid", subject: "ciphertext-only" })
+      expect.objectContaining({ code: "erasure-coverage-delayed", subject: "erasures/" })
     )
   })
 
@@ -212,4 +289,284 @@ describe("remote verification scalability, incomplete batches and lock deadlines
       )
     }
   )
+
+  it("validates manifest snapshotAt against daily, weekly and monthly key periods", async () => {
+    const pair = generateEd25519KeyPair()
+    const entries = new Map<string, Uint8Array>()
+    addValidBackupSet(
+      entries,
+      pair,
+      "daily/2026-12-24/backup-manifest.json",
+      "2026-12-24T00:00:00.000Z"
+    )
+    addValidBackupSet(
+      entries,
+      pair,
+      "weekly/2026-W52/backup-manifest.json",
+      "2026-12-27T23:59:59.000Z"
+    )
+    addValidBackupSet(
+      entries,
+      pair,
+      "monthly/2026-12/backup-manifest.json",
+      "2026-12-31T23:59:59.000Z"
+    )
+    const clock = { now: async () => new Date("2027-01-01T00:05:00.000Z") }
+    const valid = await verifyRemoteState({
+      storage: fakeStorage(entries),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      clock,
+      maxCoverageDelayMs: 10 * 24 * 60 * 60 * 1000,
+      maxBackupAgeMs: 10 * 24 * 60 * 60 * 1000,
+      actionDeadlineMs: 60 * 60 * 1000,
+    })
+    expect(valid.alerts.some((alert) => alert.code === "backup-set-invalid")).toBe(false)
+
+    const wrong = new Map<string, Uint8Array>()
+    addValidBackupSet(
+      wrong,
+      pair,
+      "daily/2026-12-24/backup-manifest.json",
+      "2026-12-23T23:59:59.000Z"
+    )
+    addValidBackupSet(
+      wrong,
+      pair,
+      "weekly/2026-W52/backup-manifest.json",
+      "2026-12-20T03:00:00.000Z"
+    )
+    addValidBackupSet(
+      wrong,
+      pair,
+      "monthly/2027-01/backup-manifest.json",
+      "2026-12-31T03:00:00.000Z"
+    )
+    const invalid = await verifyRemoteState({
+      storage: fakeStorage(wrong),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      clock,
+      maxCoverageDelayMs: 10 * 24 * 60 * 60 * 1000,
+      maxBackupAgeMs: 10 * 24 * 60 * 60 * 1000,
+      actionDeadlineMs: 60 * 60 * 1000,
+    })
+    expect(invalid.alerts).toContainEqual(
+      expect.objectContaining({
+        code: "backup-set-invalid",
+        subject: "daily/2026-12-24/backup-manifest.json",
+      })
+    )
+    expect(invalid.alerts).toContainEqual(
+      expect.objectContaining({
+        code: "backup-set-invalid",
+        subject: "weekly/2026-W52/backup-manifest.json",
+      })
+    )
+    expect(invalid.alerts).toContainEqual(
+      expect.objectContaining({
+        code: "backup-set-invalid",
+        subject: "monthly/2027-01/backup-manifest.json",
+      })
+    )
+  })
+
+  it("bounds concurrent GFS manifest/dump verification separately from batch parallelism", async () => {
+    const pair = generateEd25519KeyPair()
+    const entries = new Map<string, Uint8Array>()
+    for (let day = 19; day <= 24; day += 1) {
+      addValidBackupSet(
+        entries,
+        pair,
+        `daily/2026-12-${day}/backup-manifest.json`,
+        `2026-12-${day}T03:00:00.000Z`
+      )
+    }
+    let activeManifestObjects = 0
+    let maxManifestObjects = 0
+    let totalGets = 0
+    const storage: S3ObjectStorage = {
+      putObject: async () => undefined,
+      getObject: async (key) => {
+        totalGets += 1
+        const isManifestObject =
+          key.includes("/database.dump.age") || key.includes("/baseline.json.age")
+        if (isManifestObject) {
+          activeManifestObjects += 1
+          maxManifestObjects = Math.max(maxManifestObjects, activeManifestObjects)
+        }
+        try {
+          await sleep(30)
+          const value = entries.get(key)
+          if (!value) throw new ObjectStorageError(404)
+          return value
+        } finally {
+          if (isManifestObject) activeManifestObjects -= 1
+        }
+      },
+      listKeys: async (prefix) =>
+        [...entries.keys()].filter((key) => key.startsWith(prefix)).sort(),
+    }
+    const result = await verifyRemoteState({
+      storage,
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      clock: { now: async () => new Date("2026-12-24T04:45:00.000Z") },
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 10 * 24 * 60 * 60 * 1000,
+      actionDeadlineMs: 60 * 60 * 1000,
+    })
+    expect(result.manifestsVerified).toBe(6)
+    expect(totalGets).toBeGreaterThanOrEqual(12)
+    expect(maxManifestObjects).toBeGreaterThan(0)
+    expect(maxManifestObjects).toBeLessThanOrEqual(2)
+  })
+
+  it("retries isolated 503 GET failures without emitting invalid alerts", async () => {
+    const pair = generateEd25519KeyPair()
+    const { envelope, ciphertext } = validErasureEnvelope(pair)
+    const entries = new Map<string, Uint8Array>()
+    const manifestKey = "daily/2026-12-24/backup-manifest.json"
+    addValidBackupSet(entries, pair, manifestKey, "2026-12-24T03:00:00.000Z")
+    const batchKey = "20261224T044500Z-complete"
+    entries.set(
+      `erasures/${batchKey}/envelope.json`,
+      new TextEncoder().encode(JSON.stringify(envelope))
+    )
+    entries.set(`erasures/${batchKey}/ciphertext.age`, ciphertext)
+    const base = fakeStorage(entries)
+    const manifest = JSON.parse(new TextDecoder().decode(entries.get(manifestKey)!)) as {
+      id: string
+    }
+    const failingKeys = new Set([
+      manifestKey,
+      `daily/2026-12-24/${manifest.id}/database.dump.age`,
+      `erasures/${batchKey}/envelope.json`,
+      `erasures/${batchKey}/ciphertext.age`,
+    ])
+    const attempts = new Map<string, number>()
+    let listFailures = 1
+    let listAttempts = 0
+    const storage: S3ObjectStorage = {
+      putObject: (key, bytes, options) => base.putObject(key, bytes, options),
+      getObject: async (key) => {
+        attempts.set(key, (attempts.get(key) ?? 0) + 1)
+        if (failingKeys.has(key)) {
+          failingKeys.delete(key)
+          if (key.endsWith("/ciphertext.age")) {
+            throw Object.assign(new Error("socket reset"), { code: "ECONNRESET" })
+          }
+          throw new ObjectStorageError(503, "SlowDown")
+        }
+        return base.getObject(key)
+      },
+      listKeys: async (prefix) => {
+        listAttempts += 1
+        if (listFailures > 0) {
+          listFailures -= 1
+          throw new ObjectStorageError(503, "SlowDown")
+        }
+        return base.listKeys(prefix)
+      },
+    }
+    const result = await verifyRemoteState({
+      storage,
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      clock: { now: async () => new Date("2026-12-24T04:45:00.000Z") },
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 10 * 24 * 60 * 60 * 1000,
+      actionDeadlineMs: 60 * 60 * 1000,
+      retryDelayMs: 1,
+    })
+    expect(result).toMatchObject({ manifestsVerified: 1, batchesVerified: 1, alerts: [] })
+    expect(listAttempts).toBe(2)
+    for (const key of failingKeys) expect(key).toBeTruthy()
+  })
+
+  it("reports persistent 503 GET failures as storage-unavailable instead of invalid data", async () => {
+    const pair = generateEd25519KeyPair()
+    const { envelope, ciphertext } = validErasureEnvelope(pair)
+    const entries = new Map<string, Uint8Array>()
+    const manifestKey = "daily/2026-12-24/backup-manifest.json"
+    addValidBackupSet(entries, pair, manifestKey, "2026-12-24T03:00:00.000Z")
+    const batchKey = "20261224T044500Z-complete"
+    entries.set(
+      `erasures/${batchKey}/envelope.json`,
+      new TextEncoder().encode(JSON.stringify(envelope))
+    )
+    entries.set(`erasures/${batchKey}/ciphertext.age`, ciphertext)
+    const base = fakeStorage(entries)
+    const manifest = JSON.parse(new TextDecoder().decode(entries.get(manifestKey)!)) as {
+      id: string
+    }
+    const dumpKey = `daily/2026-12-24/${manifest.id}/database.dump.age`
+    const ciphertextKey = `erasures/${batchKey}/ciphertext.age`
+    const storage: S3ObjectStorage = {
+      putObject: (key, bytes, options) => base.putObject(key, bytes, options),
+      getObject: async (key) => {
+        if (key === dumpKey || key === ciphertextKey) {
+          throw new ObjectStorageError(503, "SlowDown")
+        }
+        return base.getObject(key)
+      },
+      listKeys: (prefix) => base.listKeys(prefix),
+    }
+    const result = await verifyRemoteState({
+      storage,
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      clock: { now: async () => new Date("2026-12-24T04:45:00.000Z") },
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 10 * 24 * 60 * 60 * 1000,
+      actionDeadlineMs: 60 * 60 * 1000,
+      retryDelayMs: 1,
+      retryAttempts: 2,
+    })
+    expect(result.alerts.every((alert) => alert.code === "storage-unavailable")).toBe(true)
+    expect(result.alerts).toContainEqual(
+      expect.objectContaining({ code: "storage-unavailable", subject: dumpKey })
+    )
+    expect(result.alerts).toContainEqual(
+      expect.objectContaining({ code: "storage-unavailable", subject: ciphertextKey })
+    )
+    expect(result.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid" })
+    )
+    expect(result.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "erasure-batch-invalid" })
+    )
+  })
+
+  it("reports persistent manifest GET failures as storage-unavailable instead of backup-set-invalid", async () => {
+    const pair = generateEd25519KeyPair()
+    const entries = new Map<string, Uint8Array>()
+    const manifestKey = "daily/2026-12-24/backup-manifest.json"
+    addValidBackupSet(entries, pair, manifestKey, "2026-12-24T03:00:00.000Z")
+    const base = fakeStorage(entries)
+    let manifestAttempts = 0
+    const storage: S3ObjectStorage = {
+      putObject: (key, bytes, options) => base.putObject(key, bytes, options),
+      getObject: async (key) => {
+        if (key === manifestKey) {
+          manifestAttempts += 1
+          throw new ObjectStorageError(503, "SlowDown")
+        }
+        return base.getObject(key)
+      },
+      listKeys: (prefix) => base.listKeys(prefix),
+    }
+    const result = await verifyRemoteState({
+      storage,
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      clock: { now: async () => new Date("2026-12-24T04:45:00.000Z") },
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 10 * 24 * 60 * 60 * 1000,
+      actionDeadlineMs: 60 * 60 * 1000,
+      retryDelayMs: 1,
+      retryAttempts: 2,
+    })
+    expect(manifestAttempts).toBe(2)
+    expect(result.alerts).toContainEqual(
+      expect.objectContaining({ code: "storage-unavailable", subject: manifestKey })
+    )
+    expect(result.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: manifestKey })
+    )
+  })
 })

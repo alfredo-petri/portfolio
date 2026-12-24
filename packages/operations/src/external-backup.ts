@@ -15,7 +15,13 @@ import {
 } from "./formats.ts"
 import { acquireOperationLock } from "./lock.ts"
 import { runPgDump, verifyDump } from "./pg-tools.ts"
-import { isObjectConflictError, isObjectNotFoundError, type S3ObjectStorage } from "./s3.ts"
+import {
+  isObjectConflictError,
+  isObjectNotFoundError,
+  isTransientObjectStorageError,
+  StorageUnavailableError,
+  type S3ObjectStorage,
+} from "./s3.ts"
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
 import { openSnapshot } from "./snapshot.ts"
 import { scanResiduals, withTempDirectory } from "./temp.ts"
@@ -191,9 +197,18 @@ export const readRemoteManifest = async ({
   if (!/^(daily|weekly|monthly)\/[A-Za-z0-9._-]+\/backup-manifest\.json$/.test(manifestKey)) {
     throw new Error("remote backup manifest key is invalid")
   }
+  let bytes: Uint8Array
+  try {
+    bytes = await storage.getObject(manifestKey)
+  } catch (error) {
+    if (isTransientObjectStorageError(error) || error instanceof StorageUnavailableError) {
+      throw error
+    }
+    throw new Error("remote backup manifest is unreadable")
+  }
   let raw: unknown
   try {
-    raw = JSON.parse(new TextDecoder().decode(await storage.getObject(manifestKey)))
+    raw = JSON.parse(new TextDecoder().decode(bytes))
   } catch {
     throw new Error("remote backup manifest is unreadable")
   }
@@ -205,6 +220,17 @@ export const readRemoteManifest = async ({
     manifest.kind !== "external"
   ) {
     throw new Error("remote backup manifest is invalid")
+  }
+  const [prefix, period] = manifestKey.split("/")
+  const snapshotDate = new Date(manifest.snapshotAt)
+  if (Number.isNaN(snapshotDate.getTime())) {
+    throw new Error("remote backup manifest snapshot instant is invalid")
+  }
+  const day = utcDay(snapshotDate)
+  const expectedPeriod =
+    prefix === "daily" ? day : prefix === "weekly" ? isoWeekKey(day) : monthlyKey(day)
+  if (period !== expectedPeriod) {
+    throw new Error("remote backup manifest does not match its key period")
   }
   return manifest
 }
@@ -295,6 +321,7 @@ const publishCopy = async ({
     return { kind, period, manifestKey, manifest: existing, status: "existing" }
   } catch (error) {
     if (!isObjectNotFoundError(error)) {
+      if (isTransientObjectStorageError(error)) throw error
       alert({ code: "remote-backup-copy-invalid" })
       throw new Error("existing backup copy set is invalid")
     }
@@ -348,7 +375,7 @@ const publishCopy = async ({
   }
 }
 
-const latestDailyForPeriod = async ({
+const dailyCandidatesForPeriod = async ({
   storage,
   kind,
   period,
@@ -358,9 +385,9 @@ const latestDailyForPeriod = async ({
   kind: "weekly" | "monthly"
   period: string
   today: string
-}): Promise<{ date: string; manifestKey: string; baseDir: string } | null> => {
+}): Promise<Array<{ date: string; manifestKey: string; baseDir: string }>> => {
   const keys = await storage.listKeys("daily/")
-  const dates = keys
+  return keys
     .map((key) => DAILY_KEY_PATTERN.exec(key))
     .filter((match): match is RegExpExecArray => match !== null)
     .map((match) => ({ date: match[1]!, key: `daily/${match[1]}/backup-manifest.json` }))
@@ -369,13 +396,11 @@ const latestDailyForPeriod = async ({
       kind === "weekly" ? dayInIsoWeek(date, period) : monthlyKey(date) === period
     )
     .sort((left, right) => right.date.localeCompare(left.date))
-  const latest = dates[0]
-  if (!latest) return null
-  return {
-    date: latest.date,
-    manifestKey: latest.key,
-    baseDir: `daily/${latest.date}/`,
-  }
+    .map(({ date, key }) => ({
+      date,
+      manifestKey: key,
+      baseDir: `daily/${date}/`,
+    }))
 }
 
 const publishPendingCopies = async ({
@@ -397,58 +422,83 @@ const publishPendingCopies = async ({
     weekly: null,
     monthly: null,
   }
+  const failures: unknown[] = []
   for (const [kind, period] of [
     ["weekly", weeklyPeriod],
     ["monthly", monthlyPeriod],
   ] as const) {
-    const manifestKey = `${kind}/${period}/backup-manifest.json`
-    let exists = false
     try {
-      await storage.getObject(manifestKey)
-      exists = true
-    } catch (error) {
-      if (!isObjectNotFoundError(error)) throw error
-    }
-    if (exists) {
+      const manifestKey = `${kind}/${period}/backup-manifest.json`
+      let exists = false
       try {
-        const manifest = await verifyRemoteBackupSet({ storage, manifestKey, signingPublicKeys })
-        result[kind] = { kind, period, manifestKey, manifest, status: "existing" }
-      } catch {
-        alert({ code: "remote-backup-copy-invalid" })
-        throw new Error("existing backup copy set is invalid")
+        await storage.getObject(manifestKey)
+        exists = true
+      } catch (error) {
+        if (!isObjectNotFoundError(error)) throw error
       }
-      continue
-    }
-    const source = await latestDailyForPeriod({
-      storage,
-      kind,
-      period,
-      today,
-    })
-    if (!source) continue
-    let sourceManifest: BackupManifest
-    try {
-      sourceManifest = await verifyRemoteBackupSet({
+      if (exists) {
+        try {
+          const manifest = await verifyRemoteBackupSet({
+            storage,
+            manifestKey,
+            signingPublicKeys,
+          })
+          result[kind] = { kind, period, manifestKey, manifest, status: "existing" }
+        } catch {
+          alert({ code: "remote-backup-copy-invalid" })
+          throw new Error("existing backup copy set is invalid")
+        }
+        continue
+      }
+      const candidates = await dailyCandidatesForPeriod({
         storage,
-        manifestKey: source.manifestKey,
-        signingPublicKeys,
+        kind,
+        period,
+        today,
       })
-    } catch {
-      alert({ code: "remote-backup-copy-invalid" })
-      throw new Error("latest daily backup for copy is invalid")
+      let selected: {
+        sourceManifest: BackupManifest
+        sourceManifestBytes: Uint8Array
+        sourceBaseDir: string
+      } | null = null
+      for (const candidate of candidates) {
+        let sourceManifest: BackupManifest
+        let sourceManifestBytes: Uint8Array
+        try {
+          sourceManifest = await verifyRemoteBackupSet({
+            storage,
+            manifestKey: candidate.manifestKey,
+            signingPublicKeys,
+          })
+          sourceManifestBytes = await storage.getObject(candidate.manifestKey)
+        } catch (error) {
+          if (isTransientObjectStorageError(error)) throw error
+          alert({ code: "remote-backup-copy-invalid" })
+          continue
+        }
+        selected = {
+          sourceManifest,
+          sourceManifestBytes,
+          sourceBaseDir: candidate.baseDir,
+        }
+        break
+      }
+      if (!selected) continue
+      result[kind] = await publishCopy({
+        storage,
+        kind,
+        period,
+        sourceManifest: selected.sourceManifest,
+        sourceManifestBytes: selected.sourceManifestBytes,
+        sourceBaseDir: selected.sourceBaseDir,
+        signingPublicKeys,
+        alert,
+      })
+    } catch (error) {
+      failures.push(error)
     }
-    const sourceManifestBytes = await storage.getObject(source.manifestKey)
-    result[kind] = await publishCopy({
-      storage,
-      kind,
-      period,
-      sourceManifest,
-      sourceManifestBytes,
-      sourceBaseDir: source.baseDir,
-      signingPublicKeys,
-      alert,
-    })
   }
+  if (failures.length > 0) throw failures[0]
   return result
 }
 
@@ -512,11 +562,14 @@ export const createExternalBackup = async (
   const lock = await acquireOperationLock(lockDirectory)
   try {
     const now = await options.clock.now()
-    let signingPublicKeys: SigningPublicKeys = options.signingPublicKeys ?? {}
-    const configuredKey = signingPublicKeys[options.keyRef]
-    if (configuredKey === undefined) {
-      signingPublicKeys = { ...signingPublicKeys, [options.keyRef]: signingPublicKey }
+    let signingPublicKeys: SigningPublicKeys
+    if (options.signingPublicKeys === undefined) {
+      signingPublicKeys = { [options.keyRef]: signingPublicKey }
     } else {
+      if (!Object.hasOwn(options.signingPublicKeys, options.keyRef)) {
+        throw new Error("manifest signing key is missing from the public key history")
+      }
+      signingPublicKeys = options.signingPublicKeys
       let resolvedKey: string
       try {
         resolvedKey = resolveSigningPublicKey({
@@ -569,6 +622,26 @@ export const createExternalBackup = async (
           connectTimeoutMs: options.connectTimeoutMs,
         })
         try {
+          const snapshotDate = utcDay(snapshot.snapshotAt)
+          const snapshotDayDir = `daily/${snapshotDate}`
+          const snapshotManifestKey = `${snapshotDayDir}/backup-manifest.json`
+          if (snapshotDate !== date) {
+            const lateExisting = await verifyExistingDaily({
+              storage: options.storage,
+              manifestKey: snapshotManifestKey,
+              signingPublicKeys,
+              alert,
+            })
+            if (lateExisting) {
+              await snapshot.rollback().catch(() => undefined)
+              return {
+                status: "existing" as const,
+                manifest: lateExisting,
+                date: snapshotDate,
+                manifestKey: snapshotManifestKey,
+              }
+            }
+          }
           const erasureBatch = await exportErasureBatch({
             connectionString: options.connectionString,
             clock: options.clock,
@@ -670,40 +743,54 @@ export const createExternalBackup = async (
           throwIfAborted(options.signal)
           const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest))
 
-          await options.storage.putObject(`${dayDir}/${manifest.id}/${DUMP_FILE}`, dumpCiphertext, {
-            condition: true,
-          })
           await options.storage.putObject(
-            `${dayDir}/${manifest.id}/${BASELINE_FILE}`,
+            `${snapshotDayDir}/${manifest.id}/${DUMP_FILE}`,
+            dumpCiphertext,
+            { condition: true }
+          )
+          await options.storage.putObject(
+            `${snapshotDayDir}/${manifest.id}/${BASELINE_FILE}`,
             baselineCiphertext,
             { condition: true }
           )
           try {
-            await options.storage.putObject(manifestKey, manifestBytes, { condition: true })
+            await options.storage.putObject(snapshotManifestKey, manifestBytes, {
+              condition: true,
+            })
           } catch (error) {
             if (!isObjectConflictError(error)) throw error
             const raced = await verifyExistingDaily({
               storage: options.storage,
-              manifestKey,
+              manifestKey: snapshotManifestKey,
               signingPublicKeys,
               alert,
             })
             if (!raced) throw error
-            return { status: "existing" as const, manifest: raced }
+            return {
+              status: "existing" as const,
+              manifest: raced,
+              date: snapshotDate,
+              manifestKey: snapshotManifestKey,
+            }
           }
-          const remote = await options.storage.getObject(manifestKey)
+          const remote = await options.storage.getObject(snapshotManifestKey)
           if (Buffer.compare(Buffer.from(remote), Buffer.from(manifestBytes)) !== 0) {
             throw new Error("remote backup manifest differs from the signed manifest")
           }
           const storedManifest = await verifyRemoteBackupSet({
             storage: options.storage,
-            manifestKey,
+            manifestKey: snapshotManifestKey,
             signingPublicKeys,
           })
           if (canonicalJson(storedManifest) !== canonicalJson(manifest)) {
             throw new Error("remote backup manifest verification differs")
           }
-          return { status: "created" as const, manifest: storedManifest }
+          return {
+            status: "created" as const,
+            manifest: storedManifest,
+            date: snapshotDate,
+            manifestKey: snapshotManifestKey,
+          }
         } catch (error) {
           await snapshot.rollback().catch(() => undefined)
           throw error
@@ -713,14 +800,14 @@ export const createExternalBackup = async (
     throwIfAborted(options.signal)
     const copies = await publishPendingCopies({
       storage: options.storage,
-      today: date,
+      today: created.date,
       signingPublicKeys,
       alert,
     })
     return {
       status: created.status,
-      date,
-      manifestKey,
+      date: created.date,
+      manifestKey: created.manifestKey,
       manifest: created.manifest,
       weekly: copies.weekly,
       monthly: copies.monthly,

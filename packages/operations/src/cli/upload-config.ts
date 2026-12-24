@@ -1,6 +1,4 @@
-import { lstatSync, readFileSync } from "node:fs"
-
-import { uploadConfigPackage } from "../config-package.ts"
+import { readConfigPayloadFile, uploadConfigPackage } from "../config-package.ts"
 import { s3StorageFromEnv } from "../s3.ts"
 
 const REQUIRED_ENV = [
@@ -15,7 +13,7 @@ const REQUIRED_ENV = [
 const USAGE = `upload-config: ${REQUIRED_ENV.join(", ")} are required.\n`
 
 const SAFE_FAILURE_PREFIXES = [
-  "config payload file is not a private regular file",
+  "config payload file ",
   "config package version already exists",
   "config package ",
   "config version must be a positive integer",
@@ -43,15 +41,6 @@ const write = (stream: NodeJS.WriteStream, text: string): Promise<void> =>
     stream.write(text, () => resolve())
   })
 
-const readPayload = (path: string): unknown => {
-  const stat = lstatSync(path)
-  if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) {
-    throw new Error("config payload file is not a private regular file")
-  }
-  const text = readFileSync(path, "utf8")
-  return JSON.parse(text) as unknown
-}
-
 const main = async (): Promise<void> => {
   process.umask(0o077)
   const env = process.env
@@ -64,12 +53,9 @@ const main = async (): Promise<void> => {
     const storage = s3StorageFromEnv(env)
     let payload: unknown
     try {
-      payload = readPayload(env.PORTFOLIO_CONFIG_PAYLOAD_FILE!)
+      payload = readConfigPayloadFile(env.PORTFOLIO_CONFIG_PAYLOAD_FILE!)
     } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === "config payload file is not a private regular file"
-      ) {
+      if (error instanceof Error && error.message.startsWith("config payload file ")) {
         throw error
       }
       throw new Error("config package failed")

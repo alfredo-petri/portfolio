@@ -19,6 +19,7 @@ const DEFAULT_MAX_COVERAGE_DELAY_SECONDS = 3_600
 const DEFAULT_MAX_BACKUP_AGE_SECONDS = 90_000
 const DEFAULT_ACTION_DEADLINE_SECONDS = 3_600
 const DEFAULT_VERIFY_CONCURRENCY = 64
+const DEFAULT_VERIFY_MANIFEST_CONCURRENCY = 2
 
 const formatAlert = (alert: RemoteVerificationAlert): string => {
   const detail =
@@ -83,6 +84,7 @@ const main = async (): Promise<void> => {
   let maxBackupAgeMs: number
   let actionDeadlineMs: number
   let concurrency: number
+  let manifestConcurrency: number
   let lockDays: { daily: number; weekly: number; monthly: number; erasures: number }
   try {
     maxCoverageMs =
@@ -110,6 +112,14 @@ const main = async (): Promise<void> => {
     )
     if (concurrency < 1 || concurrency > 256)
       throw new Error("PORTFOLIO_VERIFY_CONCURRENCY is invalid")
+    manifestConcurrency = parseSeconds(
+      env.PORTFOLIO_VERIFY_MANIFEST_CONCURRENCY,
+      DEFAULT_VERIFY_MANIFEST_CONCURRENCY,
+      "PORTFOLIO_VERIFY_MANIFEST_CONCURRENCY"
+    )
+    if (manifestConcurrency < 1 || manifestConcurrency > 256) {
+      throw new Error("PORTFOLIO_VERIFY_MANIFEST_CONCURRENCY is invalid")
+    }
     const parseLockDays = (name: string, fallback: number): number => {
       const raw = env[name]
       if (raw === undefined) return fallback
@@ -152,6 +162,7 @@ const main = async (): Promise<void> => {
       maxBackupAgeMs: maxBackupAgeMs,
       actionDeadlineMs: actionDeadlineMs,
       concurrency,
+      manifestConcurrency,
       lockDays,
       onAlert: (alert) => {
         process.stderr.write(formatAlert(alert))

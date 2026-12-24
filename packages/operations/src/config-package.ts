@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { lstatSync, readFileSync } from "node:fs"
 
 import { encryptAge } from "./crypto.ts"
 import { isObjectConflictError, isObjectNotFoundError, type S3ObjectStorage } from "./s3.ts"
@@ -23,6 +24,46 @@ export type UploadedConfigPackage = {
 export const configPackageKey = (version: number): string => `config/config-v${version}.json.enc`
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex")
+
+export const readConfigPayloadFile = (
+  path: string,
+  expectedUid: number | undefined = process.getuid?.()
+): unknown => {
+  let stat
+  try {
+    stat = lstatSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EACCES") {
+      throw new Error("config payload file is not readable by the container user")
+    }
+    throw new Error("config payload file is not a private regular file")
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) {
+    throw new Error("config payload file is not a private regular file")
+  }
+  if (expectedUid !== undefined && stat.uid !== expectedUid) {
+    throw new Error(
+      `config payload file is not owned by the container user (expected UID ${expectedUid})`
+    )
+  }
+  let text: string
+  try {
+    text = readFileSync(path, "utf8")
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException).code === "EACCES" ||
+      (error as NodeJS.ErrnoException).code === "EPERM"
+    ) {
+      throw new Error("config payload file is not readable by the container user")
+    }
+    throw new Error("config payload file is not a private regular file")
+  }
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    throw new Error("config payload file is not valid JSON")
+  }
+}
 
 // Encrypts a validated configuration payload with the owner's public age recipient. Only the
 // ciphertext, its SHA-256 and size are returned; clear secrets never leave this function (Spec 004,

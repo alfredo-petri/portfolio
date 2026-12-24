@@ -558,6 +558,52 @@ printf PGDMP
   )
 
   it(
+    "fails pre-migration CLI without PORTFOLIO_R2_* and never publishes a manifest",
+    { timeout: 30_000 },
+    async () => {
+      const age = await generateAgeIdentity()
+      const signing = generateEd25519KeyPair()
+      const root = makeRoot()
+      const directory = join(root, "pre-migration-no-r2-backups")
+      const cli = fileURLToPath(new URL("./cli/local-backup.ts", import.meta.url))
+      const env = {
+        ...process.env,
+        DATABASE_URL: database.backupUrl,
+        PORTFOLIO_BACKUP_DIRECTORY: directory,
+        PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: join(root, "local-erasures"),
+        PORTFOLIO_BACKUP_KIND: "pre-migration",
+        PORTFOLIO_AGE_RECIPIENT: age.recipient,
+        PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+        PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+        PORTFOLIO_CONFIG_VERSION: "4",
+        PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+        PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+      }
+      for (const name of [
+        "PORTFOLIO_R2_ENDPOINT",
+        "PORTFOLIO_R2_BUCKET",
+        "PORTFOLIO_R2_ACCESS_KEY_ID",
+        "PORTFOLIO_R2_SECRET_ACCESS_KEY",
+      ]) {
+        delete env[name as keyof typeof env]
+      }
+      const child = spawn(process.execPath, [cli], {
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let stdout = ""
+      let stderr = ""
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      const [code] = (await once(child, "close")) as [number | null]
+      expect(code).toBe(1)
+      expect(stdout).toBe("")
+      expect(stderr).toContain("PORTFOLIO_R2_ENDPOINT")
+      expect(existsSync(directory)).toBe(false)
+    }
+  )
+
+  it(
     "cleans plaintext on a real SIGTERM and exits with the signal code",
     { timeout: 25_000 },
     async () => {

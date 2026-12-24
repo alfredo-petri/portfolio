@@ -89,6 +89,45 @@ export const isObjectConflictError = (error: unknown): boolean =>
 export const isObjectNotFoundError = (error: unknown): boolean =>
   error instanceof ObjectStorageError && error.status === 404
 
+export class StorageUnavailableError extends Error {
+  readonly key: string
+
+  constructor(key: string) {
+    super("object storage is unavailable")
+    this.name = "StorageUnavailableError"
+    this.key = key
+  }
+}
+
+const TRANSIENT_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+])
+
+export const isTransientObjectStorageError = (error: unknown): boolean => {
+  if (error instanceof ObjectStorageError) {
+    return (
+      error.status === 408 || error.status === 425 || error.status === 429 || error.status >= 500
+    )
+  }
+  if (typeof error === "object" && error !== null) {
+    const code = (error as { code?: unknown }).code
+    if (typeof code === "string" && TRANSIENT_ERROR_CODES.has(code)) return true
+    if (error instanceof TypeError && /fetch failed/i.test(error.message)) return true
+    const cause = (error as { cause?: unknown }).cause
+    if (cause !== undefined && cause !== error && isTransientObjectStorageError(cause)) return true
+  }
+  return false
+}
+
 const parseErrorCode = (body: Uint8Array): string | undefined => {
   const text = new TextDecoder().decode(body)
   const match = /<Code>([^<]+)<\/Code>/.exec(text)

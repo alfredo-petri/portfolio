@@ -2,7 +2,11 @@ import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { createS3ErasureDestination } from "./erasure-destination.ts"
 import { readRemoteManifest, verifyRemoteBackupSet } from "./external-backup.ts"
 import { erasureEnvelopeSchema, parseErasureEnvelope } from "./formats.ts"
-import type { S3ObjectStorage } from "./s3.ts"
+import {
+  isTransientObjectStorageError,
+  StorageUnavailableError,
+  type S3ObjectStorage,
+} from "./s3.ts"
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
 
 export type RemoteVerificationAlertCode =
@@ -11,6 +15,7 @@ export type RemoteVerificationAlertCode =
   | "erasure-batch-invalid"
   | "erasure-batch-missing"
   | "erasure-coverage-delayed"
+  | "storage-unavailable"
 
 export type RemoteVerificationAlert = {
   code: RemoteVerificationAlertCode
@@ -36,6 +41,9 @@ export type VerifyRemoteStateOptions = {
   actionDeadlineMs: number
   lockDays?: Partial<RemoteVerificationLockDays>
   concurrency?: number
+  manifestConcurrency?: number
+  retryAttempts?: number
+  retryDelayMs?: number
   onAlert?: (alert: RemoteVerificationAlert) => void
 }
 
@@ -53,12 +61,18 @@ const DEFAULT_LOCK_DAYS: RemoteVerificationLockDays = {
   erasures: 100,
 }
 const DEFAULT_CONCURRENCY = 64
+const DEFAULT_MANIFEST_CONCURRENCY = 2
 const MAX_CONCURRENCY = 256
+const DEFAULT_RETRY_ATTEMPTS = 3
+const MAX_RETRY_ATTEMPTS = 10
+const DEFAULT_RETRY_DELAY_MS = 100
 const LOCK_SAFETY_MARGIN_MS = 60_000
 const MANIFEST_KEY = /^(daily|weekly|monthly)\/[A-Za-z0-9._-]+\/backup-manifest\.json$/
 const BATCH_PREFIX = "erasures/"
 const ENVELOPE_FILE = "envelope.json"
 const CIPHERTEXT_FILE = "ciphertext.age"
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
 const positiveDuration = (value: number, label: string): number => {
   if (!Number.isFinite(value) || value < 0) throw new Error(`${label} is invalid`)
@@ -106,6 +120,22 @@ export const verifyRemoteState = async (
   if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > MAX_CONCURRENCY) {
     throw new Error("verification concurrency is invalid")
   }
+  const manifestConcurrency = options.manifestConcurrency ?? DEFAULT_MANIFEST_CONCURRENCY
+  if (
+    !Number.isInteger(manifestConcurrency) ||
+    manifestConcurrency < 1 ||
+    manifestConcurrency > MAX_CONCURRENCY
+  ) {
+    throw new Error("verification manifest concurrency is invalid")
+  }
+  const retryAttempts = options.retryAttempts ?? DEFAULT_RETRY_ATTEMPTS
+  if (!Number.isInteger(retryAttempts) || retryAttempts < 1 || retryAttempts > MAX_RETRY_ATTEMPTS) {
+    throw new Error("verification retry attempts are invalid")
+  }
+  const retryDelayMs = positiveDuration(
+    options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS,
+    "retry delay"
+  )
   const now = await options.clock.now()
   if (Number.isNaN(now.getTime())) throw new Error("verification clock instant is invalid")
   const alerts: RemoteVerificationAlert[] = []
@@ -136,17 +166,49 @@ export const verifyRemoteState = async (
     return toUtcTimestamp(new Date(Math.min(proposed, latestBeforeLock)))
   }
 
-  const allKeys = await options.storage.listKeys("")
+  const retry = async <T>(key: string, operation: () => Promise<T>): Promise<T> => {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        return await operation()
+      } catch (error) {
+        if (!isTransientObjectStorageError(error)) throw error
+        if (attempt >= retryAttempts) throw new StorageUnavailableError(key)
+        if (retryDelayMs > 0) await sleep(retryDelayMs * attempt)
+      }
+    }
+  }
+  const storage: S3ObjectStorage = {
+    putObject: (key, data, putOptions) => options.storage.putObject(key, data, putOptions),
+    getObject: (key) => retry(key, () => options.storage.getObject(key)),
+    listKeys: (prefix) => retry("storage/", () => options.storage.listKeys(prefix)),
+  }
+
+  let allKeys: string[]
+  try {
+    allKeys = await storage.listKeys("")
+  } catch (error) {
+    if (error instanceof StorageUnavailableError) {
+      record({
+        code: "storage-unavailable",
+        subject: error.key,
+        actionBy: actionByFor(null, null),
+      })
+      return { manifestsVerified: 0, batchesVerified: 0, alerts }
+    }
+    throw error
+  }
   const manifestKeys = allKeys.filter((key) => MANIFEST_KEY.test(key))
   let manifestsVerified = 0
+  let manifestStorageFailed = false
+  let batchStorageFailed = false
   const state: {
     latestDaily: { snapshotAt: string; key: string } | null
     latestBatch: { sequence: bigint; coverageAt: string } | null
   } = { latestDaily: null, latestBatch: null }
-  await mapLimit(manifestKeys, concurrency, async (key) => {
+  await mapLimit(manifestKeys, manifestConcurrency, async (key) => {
     try {
       const manifest = await verifyRemoteBackupSet({
-        storage: options.storage,
+        storage,
         manifestKey: key,
         signingPublicKeys: options.signingPublicKeys,
       })
@@ -158,16 +220,34 @@ export const verifyRemoteState = async (
       ) {
         state.latestDaily = { snapshotAt: manifest.snapshotAt, key }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof StorageUnavailableError) {
+        manifestStorageFailed = true
+        record({
+          code: "storage-unavailable",
+          subject: error.key,
+          actionBy: actionByFor(null, null),
+        })
+        return
+      }
       let snapshotAt: number | null = null
       try {
         const manifest = await readRemoteManifest({
-          storage: options.storage,
+          storage,
           manifestKey: key,
           signingPublicKeys: options.signingPublicKeys,
         })
         snapshotAt = Date.parse(manifest.snapshotAt)
-      } catch {
+      } catch (manifestError) {
+        if (manifestError instanceof StorageUnavailableError) {
+          manifestStorageFailed = true
+          record({
+            code: "storage-unavailable",
+            subject: manifestError.key,
+            actionBy: actionByFor(null, null),
+          })
+          return
+        }
         snapshotAt = null
       }
       const kind = key.split("/")[0] as keyof RemoteVerificationLockDays
@@ -178,18 +258,20 @@ export const verifyRemoteState = async (
       })
     }
   })
-  if (state.latestDaily === null) {
-    record({ code: "backup-stale", subject: "daily/", actionBy: actionByFor(null, null) })
-  } else if (now.getTime() - Date.parse(state.latestDaily.snapshotAt) > maxBackupAgeMs) {
-    record({
-      code: "backup-stale",
-      subject: state.latestDaily.key,
-      actionBy: actionByFor(Date.parse(state.latestDaily.snapshotAt), "daily"),
-      snapshotAt: state.latestDaily.snapshotAt,
-    })
+  if (!manifestStorageFailed || state.latestDaily !== null) {
+    if (state.latestDaily === null) {
+      record({ code: "backup-stale", subject: "daily/", actionBy: actionByFor(null, null) })
+    } else if (now.getTime() - Date.parse(state.latestDaily.snapshotAt) > maxBackupAgeMs) {
+      record({
+        code: "backup-stale",
+        subject: state.latestDaily.key,
+        actionBy: actionByFor(Date.parse(state.latestDaily.snapshotAt), "daily"),
+        snapshotAt: state.latestDaily.snapshotAt,
+      })
+    }
   }
 
-  const destination = createS3ErasureDestination(options.storage)
+  const destination = createS3ErasureDestination(storage)
   const groups = new Map<string, Set<string>>()
   for (const objectKey of allKeys) {
     if (!objectKey.startsWith(BATCH_PREFIX)) continue
@@ -205,18 +287,33 @@ export const verifyRemoteState = async (
   let batchesVerified = 0
   await mapLimit(batchKeys, concurrency, async (key) => {
     const files = groups.get(key) ?? new Set<string>()
+    if (!files.has(ENVELOPE_FILE) && files.has(CIPHERTEXT_FILE)) {
+      // The adapter writes ciphertext first and the signed envelope last. A crash or transient
+      // failure between the two leaves an unreferenced ciphertext-only residue that expires by
+      // lifecycle; it is not a valid batch and never reports an integrity failure forever.
+      return
+    }
     if (!files.has(ENVELOPE_FILE) || !files.has(CIPHERTEXT_FILE)) {
       let coverageAt: number | null = null
       if (files.has(ENVELOPE_FILE)) {
         try {
           const raw = JSON.parse(
             new TextDecoder().decode(
-              await options.storage.getObject(`${BATCH_PREFIX}${key}/${ENVELOPE_FILE}`)
+              await storage.getObject(`${BATCH_PREFIX}${key}/${ENVELOPE_FILE}`)
             )
           )
           const parsed = erasureEnvelopeSchema.safeParse(raw)
           if (parsed.success) coverageAt = Date.parse(parsed.data.coverageAt)
-        } catch {
+        } catch (error) {
+          if (error instanceof StorageUnavailableError) {
+            batchStorageFailed = true
+            record({
+              code: "storage-unavailable",
+              subject: error.key,
+              actionBy: actionByFor(null, null),
+            })
+            return
+          }
           coverageAt = null
         }
       }
@@ -250,7 +347,16 @@ export const verifyRemoteState = async (
       ) {
         state.latestBatch = { sequence, coverageAt: rawEnvelope.coverageAt }
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof StorageUnavailableError) {
+        batchStorageFailed = true
+        record({
+          code: "storage-unavailable",
+          subject: error.key,
+          actionBy: actionByFor(null, null),
+        })
+        return
+      }
       record({
         code: "erasure-batch-invalid",
         subject: key,
@@ -258,19 +364,26 @@ export const verifyRemoteState = async (
       })
     }
   })
-  if (state.latestBatch === null) {
-    record({
-      code: "erasure-batch-missing",
-      subject: "erasures/",
-      actionBy: actionByFor(null, null),
-    })
-  } else if (now.getTime() - Date.parse(state.latestBatch.coverageAt) > maxCoverageDelayMs) {
-    record({
-      code: "erasure-coverage-delayed",
-      subject: "erasures/",
-      actionBy: actionByFor(Date.parse(state.latestBatch.coverageAt), "erasures"),
-      coverageAt: state.latestBatch.coverageAt,
-    })
+  if (!batchStorageFailed || state.latestBatch !== null) {
+    if (state.latestBatch === null) {
+      record({
+        code: "erasure-batch-missing",
+        subject: "erasures/",
+        actionBy: actionByFor(null, null),
+      })
+      record({
+        code: "erasure-coverage-delayed",
+        subject: "erasures/",
+        actionBy: actionByFor(null, null),
+      })
+    } else if (now.getTime() - Date.parse(state.latestBatch.coverageAt) > maxCoverageDelayMs) {
+      record({
+        code: "erasure-coverage-delayed",
+        subject: "erasures/",
+        actionBy: actionByFor(Date.parse(state.latestBatch.coverageAt), "erasures"),
+        coverageAt: state.latestBatch.coverageAt,
+      })
+    }
   }
   return { manifestsVerified, batchesVerified, alerts }
 }

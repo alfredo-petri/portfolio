@@ -125,6 +125,20 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
     }).catch((error: Error) => error)
     expect(String(noDestination)).toMatch(/erasure destination is required/)
     expect(migrated).toBe(0)
+    const noRemote = await runPreMigrationGate({
+      ...options,
+      remoteErasureDestination: undefined as never,
+      migrate: async () => {
+        migrated += 1
+      },
+    }).catch((error: Error) => error)
+    expect(String(noRemote)).toMatch(/R2 erasure destination is required/)
+    expect(migrated).toBe(0)
+    expect(
+      existsSync(options.directory)
+        ? readdirSync(options.directory).filter((entry) => !entry.startsWith("."))
+        : []
+    ).toEqual([])
   })
 
   it("blocks migration when the backup or the post-snapshot erasure export fails", async () => {
