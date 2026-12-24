@@ -496,6 +496,40 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
   }
 
+  // ClickHouse requires its own credentials in every render, and every service carries explicit
+  // resource limits (conservative defaults documented until T0 measures capacity).
+  const clickhouse = services["signoz-clickhouse"]
+  if (clickhouse) {
+    for (const key of ["CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD"]) {
+      const value = envString(clickhouse, key)
+      if (!value) add(`signoz-clickhouse must set ${key} (rendering must fail without credentials)`)
+    }
+  }
+  for (const [name, entry] of Object.entries(services)) {
+    const limits = (
+      entry.deploy as { resources?: { limits?: { cpus?: unknown; memory?: unknown } } } | undefined
+    )?.resources?.limits
+    if (
+      limits?.cpus === undefined ||
+      limits.cpus === "" ||
+      limits.memory === undefined ||
+      limits.memory === ""
+    ) {
+      add(`service ${name} must declare CPU and memory resource limits`)
+    }
+    const volumes = Array.isArray(entry.volumes) ? entry.volumes : []
+    if (
+      volumes.some(
+        (mount) =>
+          typeof mount === "object" &&
+          mount !== null &&
+          (mount as { source?: string }).source === "/opt/portfolio/operations"
+      )
+    ) {
+      add(`service ${name} must not mount host operations code (/opt/portfolio/operations)`)
+    }
+  }
+
   return errors
 }
 

@@ -5,6 +5,8 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, it } from "node:test"
 
+import { tmpfilesSourceErrors } from "../../validate.mts"
+
 const SOURCE = resolve(import.meta.dirname, "../../portfolio.conf")
 
 type AclEntry = { tag: number; perm: number; id: number }
@@ -50,6 +52,20 @@ const permissions = (entry: AclEntry): string =>
 describe("systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)", () => {
   const source = readFileSync(SOURCE, "utf8")
 
+  it("declares every required directory and fails when the backups/erasures mutation removes one", () => {
+    assert.deepEqual(tmpfilesSourceErrors(source), [])
+    const removed = source.replace(/^d \/var\/lib\/portfolio\/backups .*\n/m, "")
+    assert.ok(
+      tmpfilesSourceErrors(removed).some((error) => /backups/.test(error)),
+      "removing the backups directory must fail the tmpfiles contract"
+    )
+    const loose = source.replace(
+      "d /var/lib/portfolio/erasures 0700 10005 10005 -",
+      "d /var/lib/portfolio/erasures 0755 10005 10005 -"
+    )
+    assert.ok(tmpfilesSourceErrors(loose).some((error) => /erasures/.test(error)))
+  })
+
   it("declares the root-owned parent and per-service directories with the right owners and modes", () => {
     assert.match(source, /^d \/run\/portfolio 0755 root root -$/m)
     for (const [service, uid] of [
@@ -74,6 +90,21 @@ describe("systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)", () =
           "m"
         ),
         `${service} default ACL`
+      )
+    }
+    assert.match(source, /^d \/run\/portfolio\/log 0750 www-data www-data -$/m)
+    assert.match(source, /^d \/var\/log\/portfolio 0750 www-data www-data -$/m)
+    assert.match(source, /^d \/run\/portfolio\/signoz-ui 0750 10006 10006 -$/m)
+    assert.match(source, /^a \/run\/portfolio\/signoz-ui - - - - .*\bg:sudo:--x\b.*$/m)
+    assert.match(
+      source,
+      /^a\+ \/run\/portfolio\/signoz-ui - - - - d:u::rw-,d:g::---,d:o::---,d:g:sudo:rw-,d:m::rw-$/m
+    )
+    assert.match(source, /^d \/var\/lib\/portfolio 0755 root root -$/m)
+    for (const directory of ["backups", "erasures"]) {
+      assert.match(
+        source,
+        new RegExp(`^d /var/lib/portfolio/${directory} 0700 10005 10005 -$`, "m")
       )
     }
   })
@@ -105,6 +136,24 @@ describe("systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)", () =
 
       const parent = join(directory, "run/portfolio")
       assert.equal(statMode(parent), 0o755)
+      for (const name of ["backups", "erasures"]) {
+        const path = join(directory, "var/lib/portfolio", name)
+        assert.equal(statMode(path), 0o700, `${name} mode`)
+        const owner = statOwner(path)
+        assert.deepEqual(owner, [process.getuid?.() ?? 0, process.getgid?.() ?? 0])
+      }
+      assert.equal(statMode(join(directory, "run/portfolio/log")), 0o750)
+      assert.equal(statMode(join(directory, "var/log/portfolio")), 0o750)
+      const signozUi = join(directory, "run/portfolio/signoz-ui")
+      const signozAccess = decodeAcl(must(readAcl(signozUi, "system.posix_acl_access")))
+      const operator = signozAccess.find((item) => item.tag === TAGS.GROUP && item.id === 27)
+      assert.equal(operator && permissions(operator), "--x")
+      assert.equal(permissions(must(signozAccess.find((item) => item.tag === TAGS.MASK))), "r-x")
+      const signozDefault = decodeAcl(must(readAcl(signozUi, "system.posix_acl_default")))
+      const defaultOperator = signozDefault.find(
+        (item) => item.tag === TAGS.GROUP && item.id === 27
+      )
+      assert.equal(defaultOperator && permissions(defaultOperator), "rw-")
       for (const service of ["web", "api", "rum"]) {
         const path = join(directory, "run/portfolio", service)
         assert.equal(statMode(path), 0o750, `${service} mode`)
@@ -187,6 +236,13 @@ server.close()
     }
   })
 })
+
+const statOwner = (path: string): [number, number] => {
+  const result = spawnSync("stat", ["-c", "%u %g", path], { encoding: "utf8" })
+  if (result.status !== 0) throw new Error(result.stderr)
+  const [uid, gid] = result.stdout.trim().split(" ").map(Number)
+  return [uid ?? 0, gid ?? 0]
+}
 
 const statMode = (path: string): number => {
   const result = spawnSync("stat", ["-c", "%a", path], { encoding: "utf8" })

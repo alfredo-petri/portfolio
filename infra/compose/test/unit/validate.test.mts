@@ -1,8 +1,11 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import {
   developmentCompose,
+  FIXTURE_ENV,
   productionCompose,
   productionSource,
   type ComposeNetwork,
@@ -205,5 +208,122 @@ describe("production Compose validation (T02/T07/T44)", () => {
     const tag = clone(config)
     service(tag, "postgres").image = "postgres:18-alpine"
     assert.ok(developmentComposeErrors(tag).some((error) => /pinned PostgreSQL 18/.test(error)))
+  })
+})
+
+describe("production Compose hardening additions (review round 1)", () => {
+  const source = productionSource()
+
+  it("uses the pinned operations job image with PostgreSQL tools and no host bind for operations code", () => {
+    assert.match(source, /PORTFOLIO_OPERATIONS_IMAGE:\?/)
+    const config = productionCompose()
+    for (const job of [
+      "local-retention",
+      "backup",
+      "erasure-export",
+      "backup-verify",
+      "heartbeat",
+    ]) {
+      assert.equal(
+        service(config, job).image,
+        FIXTURE_ENV.PORTFOLIO_OPERATIONS_IMAGE,
+        `${job} must use the pinned operations job image`
+      )
+      assert.doesNotMatch(
+        JSON.stringify(service(config, job).volumes ?? []),
+        /\/opt\/portfolio\/operations/,
+        `${job} must not depend on host-mounted operations code`
+      )
+    }
+    const backup = service(config, "backup")
+    assert.ok(
+      Array.isArray(backup.volumes) &&
+        backup.volumes.some(
+          (mount) =>
+            (mount as { source?: string }).source === "/var/lib/portfolio/backups" &&
+            (mount as { target?: string }).target === "/var/lib/portfolio/backups"
+        ),
+      "backup must mount the tmpfiles-owned backups directory"
+    )
+  })
+
+  it("keeps the documentation image variables in sync with the Compose source", () => {
+    const docs = readFileSync(
+      resolve(import.meta.dirname, "../../../../aicontext/infraestrutura.md"),
+      "utf8"
+    )
+    const line = docs
+      .split("\n")
+      .find((entry) => entry.includes("compose.production.yml") && entry.includes("_IMAGE"))
+    assert.ok(line, "infrastructure guide must list Compose image variables")
+    for (const name of line.match(/[A-Z][A-Z0-9_]*_IMAGE/g) ?? []) {
+      assert.ok(
+        source.includes(`${name}:?`) || source.includes(`${name}:-`),
+        `docs cite ${name} without Compose usage`
+      )
+    }
+    assert.ok(line.includes("PORTFOLIO_OPERATIONS_IMAGE"))
+  })
+
+  it("requires ClickHouse credentials to render production Compose", () => {
+    assert.throws(
+      () => productionCompose({}, { SIGNOZ_CLICKHOUSE_PASSWORD: "" }),
+      /SIGNOZ_CLICKHOUSE_PASSWORD/
+    )
+    assert.throws(
+      () => productionCompose({}, { SIGNOZ_CLICKHOUSE_USER: "" }),
+      /SIGNOZ_CLICKHOUSE_USER/
+    )
+    const config = productionCompose()
+    const clickhouse = service(config, "signoz-clickhouse")
+    assert.equal(clickhouse.environment?.["CLICKHOUSE_USER"], FIXTURE_ENV.SIGNOZ_CLICKHOUSE_USER)
+    assert.equal(
+      clickhouse.environment?.["CLICKHOUSE_PASSWORD"],
+      FIXTURE_ENV.SIGNOZ_CLICKHOUSE_PASSWORD
+    )
+    const missing = clone(productionCompose())
+    delete environment(service(missing, "signoz-clickhouse"))["CLICKHOUSE_PASSWORD"]
+    assert.ok(
+      productionComposeErrors(missing).some((error) =>
+        /clickhouse.*password|CLICKHOUSE_PASSWORD/i.test(error)
+      )
+    )
+  })
+
+  it("declares explicit resource limits for every production service", () => {
+    const config = productionCompose()
+    for (const name of Object.keys(config.services)) {
+      const limits = (
+        service(config, name).deploy as
+          | { resources?: { limits?: { cpus?: unknown; memory?: unknown } } }
+          | undefined
+      )?.resources?.limits
+      assert.ok(limits?.cpus !== undefined && limits.cpus !== "", `${name} needs a CPU limit`)
+      assert.ok(limits.memory !== undefined && limits.memory !== "", `${name} needs a memory limit`)
+    }
+    const missing = clone(productionCompose())
+    delete service(missing, "worker").deploy
+    assert.ok(
+      productionComposeErrors(missing).some((error) => /worker.*limit/i.test(error)),
+      "removing a limit must be rejected"
+    )
+  })
+
+  it("catches build, IPv6, init and logging mutations", () => {
+    const build = clone(productionCompose())
+    service(build, "api-a").build = { context: "." }
+    assert.ok(productionComposeErrors(build).some((error) => /build/.test(error)))
+    const ipv6 = clone(productionCompose())
+    network(ipv6, "net-api-pg").enable_ipv6 = true
+    assert.ok(productionComposeErrors(ipv6).some((error) => /IPv6/.test(error)))
+    const init = clone(productionCompose())
+    service(init, "worker").init = false
+    assert.ok(productionComposeErrors(init).some((error) => /init/.test(error)))
+    const logs = clone(productionCompose())
+    service(logs, "web-a").logging = {
+      driver: "json-file",
+      options: { "max-size": "50m", "max-file": "5" },
+    }
+    assert.ok(productionComposeErrors(logs).some((error) => /10 MB/.test(error)))
   })
 })

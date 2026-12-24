@@ -52,7 +52,7 @@ describe("versioned systemd units and timers (T44)", () => {
       stack,
       /ExecStart=.*docker --context \$\{PORTFOLIO_DOCKER_CONTEXT\} compose .* up -d --remove-orphans --wait/
     )
-    assert.match(must(files["nginx.service.d/portfolio.conf"]), /After=portfolio\.service/)
+    assert.doesNotMatch(must(files["nginx.service.d/portfolio.conf"]), /portfolio\.service/)
     assert.match(must(files["portfolio-firewall.service"]), /DefaultDependencies=no/)
     assert.match(
       must(files["portfolio-firewall.service"]),
@@ -133,5 +133,91 @@ describe("versioned systemd units and timers (T44)", () => {
       ),
     }
     assert.ok(systemdInventoryErrors(noFirewallRule).some((error) => /nftables/.test(error)))
+  })
+})
+
+describe("systemd review round 1 invariants", () => {
+  const files = readUnits()
+
+  it("uses AssertPathExists instead of ConditionPathExists in the firewall unit", () => {
+    const firewall = must(files["portfolio-firewall.service"])
+    assert.match(firewall, /^AssertPathExists=\/etc\/portfolio\/firewall\/portfolio\.nft$/m)
+    assert.doesNotMatch(firewall, /^ConditionPathExists=/m)
+    const skipped = {
+      ...files,
+      "portfolio-firewall.service": firewall.replace(
+        /^AssertPathExists=.*$/m,
+        "ConditionPathExists=/etc/portfolio/firewall/portfolio.nft"
+      ),
+    }
+    assert.ok(
+      systemdInventoryErrors(skipped).some((error) => /ConditionPathExists/.test(error)),
+      "the validator must refuse ConditionPathExists in the firewall unit"
+    )
+  })
+
+  it("keeps the five timers active across stop/start without Requires=portfolio.service", () => {
+    for (const timer of [
+      "portfolio-backup.timer",
+      "portfolio-erasure-export.timer",
+      "portfolio-backup-verify.timer",
+      "portfolio-local-retention.timer",
+      "portfolio-heartbeat.timer",
+    ]) {
+      const text = must(files[timer])
+      assert.doesNotMatch(text, /^Requires=portfolio\.service$/m, timer)
+      const reloaded = {
+        ...files,
+        [timer]: text.replace("[Timer]", "Requires=portfolio.service\n\n[Timer]"),
+      }
+      assert.ok(
+        systemdInventoryErrors(reloaded).some((error) => /Requires/.test(error)),
+        `${timer} mutation with Requires must fail`
+      )
+    }
+  })
+
+  it("leaves timers whose CLIs are not shipped yet explicitly disabled", () => {
+    for (const timer of [
+      "portfolio-erasure-export.timer",
+      "portfolio-backup-verify.timer",
+      "portfolio-heartbeat.timer",
+    ]) {
+      const text = must(files[timer])
+      assert.doesNotMatch(text, /^WantedBy=timers\.target$/m, `${timer} must not be enabled`)
+      assert.doesNotMatch(text, /^\[Install\]$/m, `${timer} must not be installed yet`)
+      const enabled = {
+        ...files,
+        [timer]: `${text}\n[Install]\nWantedBy=timers.target\n`,
+      }
+      assert.ok(
+        systemdInventoryErrors(enabled).some((error) =>
+          /disabled|not enabled|timers\.target/.test(error)
+        ),
+        `${timer} enabled mutation must fail`
+      )
+      assert.match(text, /P3q|P3s|disabled/i, `${timer} must document why it is disabled`)
+    }
+    for (const timer of ["portfolio-backup.timer", "portfolio-local-retention.timer"]) {
+      assert.match(must(files[timer]), /^WantedBy=timers\.target$/m)
+    }
+  })
+
+  it("does not make the shared Nginx wait for or start the Portfolio stack", () => {
+    const dropIn = must(files["nginx.service.d/portfolio.conf"])
+    assert.doesNotMatch(dropIn, /^.*portfolio\.service\s*$/m)
+    for (const directive of [
+      "[Unit]\nAfter=portfolio.service\nDescription=x",
+      "[Unit]\nWants=portfolio.service\nDescription=x",
+      "[Unit]\nRequires=portfolio.service\nDescription=x",
+    ]) {
+      const mutated = { ...files, "nginx.service.d/portfolio.conf": directive }
+      assert.ok(
+        systemdInventoryErrors(mutated).some((error) =>
+          /Nginx|nginx|portfolio\.service/.test(error)
+        ),
+        `mutation ${directive.split("\n")[1]} must fail`
+      )
+    }
   })
 })

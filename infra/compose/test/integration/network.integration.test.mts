@@ -1,200 +1,212 @@
-// Real Docker network checks for the production boundaries (Spec 004, 3.1, T02/T07).
-// Requires an explicit Docker context (rootless locally, default on CI); it only touches containers
-// and networks it creates and removes them in a finally block. It uses the pinned Node 26 image.
+// Real Docker boundary checks for the production Compose networks (Spec 004, 3.1, T02/T07).
+// The fixture uses the exact network definitions rendered from compose.production.yml; it creates
+// only a disposable Compose project with test servers attached to those networks and removes it.
 import assert from "node:assert/strict"
-import { spawnSync } from "node:child_process"
-import { randomBytes } from "node:crypto"
+import { join } from "node:path"
 import { after, describe, it } from "node:test"
 
-const CONTEXT = process.env.PORTFOLIO_DOCKER_CONTEXT
+import { productionCompose } from "../helpers/compose.mts"
+import {
+  compose,
+  docker,
+  dockerText,
+  removeDirectory,
+  sandbox,
+  uniqueName,
+  waitFor,
+  writeComposeFixture,
+} from "../helpers/fixture.mts"
+
 const NODE_IMAGE =
   "node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214"
-const CONTAINERS: string[] = []
-const NETWORKS: string[] = []
 
-const cleanEnv = (): NodeJS.ProcessEnv => {
-  const env = { ...process.env }
-  delete env.DOCKER_HOST
-  return env
-}
+const PROJECTS: string[] = []
+const DIRECTORIES: string[] = []
 
-const docker = (args: readonly string[], allowFailure = false): string => {
-  if (!CONTEXT) throw new Error("Set PORTFOLIO_DOCKER_CONTEXT to run compose integration tests.")
-  const result = spawnSync("docker", ["--context", CONTEXT, ...args], {
-    encoding: "utf8",
-    env: cleanEnv(),
-    timeout: 120_000,
-    maxBuffer: 16 * 1024 * 1024,
-  })
-  if (result.error) throw result.error
-  if (!allowFailure && result.status !== 0) {
-    throw new Error(`docker ${args.join(" ")} failed: ${result.stderr}\n${result.stdout}`)
-  }
-  return result.stdout.trim()
-}
+const server = (port: number): string =>
+  `import http from "node:http"; http.createServer((request, response) => { response.writeHead(200); response.end("ok"); }).listen(${port}, "0.0.0.0")`
 
-const unique = (purpose: string) => `portfolio-p3m-${purpose}-${randomBytes(4).toString("hex")}`
+const service = (port: number, networks: Record<string, unknown>): Record<string, unknown> => ({
+  image: NODE_IMAGE,
+  entrypoint: ["node"],
+  command: ["--input-type=module", "-e", server(port)],
+  read_only: true,
+  cap_drop: ["ALL"],
+  security_opt: ["no-new-privileges:true"],
+  tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m"],
+  networks,
+})
 
-const createNetwork = (
-  name: string,
-  options: { internal: boolean; gatewayModeIsolated: boolean; labels: Record<string, string> }
-): string => {
-  const args = ["network", "create", "--label", "io.portfolio.test=1"]
-  if (options.internal) args.push("--internal")
-  if (options.gatewayModeIsolated) {
-    args.push("--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated")
-  }
-  for (const [key, value] of Object.entries(options.labels)) args.push("--label", `${key}=${value}`)
-  args.push(name)
-  docker(args)
-  NETWORKS.push(name)
-  return name
-}
-
-const startServer = (network: string, name: string, port: number): void => {
-  docker([
-    "run",
-    "-d",
-    "--rm",
-    "--name",
-    name,
-    "--network",
-    network,
-    "--read-only",
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges",
-    "--entrypoint",
-    "node",
-    NODE_IMAGE,
-    "--input-type=module",
-    "-e",
-    `import http from "node:http"; http.createServer((q,s)=>{s.writeHead(200);s.end("ok")}).listen(${port},"0.0.0.0")`,
-  ])
-  CONTAINERS.push(name)
-}
-
-const containerIp = (name: string, network: string): string => {
-  const raw = docker(["inspect", "--format", "{{json .NetworkSettings.Networks}}", name])
+const containerIp = (container: string, networkName: string): string => {
+  const raw = dockerText(["inspect", "--format", "{{json .NetworkSettings.Networks}}", container])
   const parsed = JSON.parse(raw) as Record<string, { IPAddress?: string }>
-  const address = parsed[network]?.IPAddress
-  assert.ok(address, `container ${name} must have an address on ${network}`)
+  const address = parsed[networkName]?.IPAddress
+  assert.ok(address, `container ${container} has no address on ${networkName}`)
   return address
 }
 
-const waitHealthy = async (name: string, port = 8080): Promise<void> => {
-  const deadline = Date.now() + 20_000
-  for (;;) {
-    const probe = spawnSync(
-      "docker",
-      [
-        "--context",
-        CONTEXT ?? "default",
-        "exec",
-        name,
-        "node",
-        "--input-type=module",
-        "-e",
-        `const response = await fetch("http://127.0.0.1:${port}/"); process.exit(response.ok ? 0 : 1)`,
-      ],
-      { encoding: "utf8", env: cleanEnv(), timeout: 10_000 }
-    )
-    if (probe.status === 0) return
-    if (Date.now() > deadline) throw new Error(`server ${name} did not start listening`)
-    await new Promise((resolve) => setTimeout(resolve, 200))
-  }
+const execFetch = (container: string, url: string): boolean =>
+  docker(
+    [
+      "exec",
+      container,
+      "node",
+      "--input-type=module",
+      "-e",
+      `try { const response = await fetch(${JSON.stringify(url)}, { signal: AbortSignal.timeout(1500) }); process.exit(response.ok ? 0 : 1) } catch { process.exit(1) }`,
+    ],
+    { allowFailure: true, timeout: 10_000 }
+  ).status === 0
+
+const waitListening = async (container: string, port: number): Promise<void> => {
+  await waitFor(
+    () =>
+      docker(
+        [
+          "exec",
+          container,
+          "node",
+          "--input-type=module",
+          "-e",
+          `const response = await fetch("http://127.0.0.1:${port}/"); process.exit(response.ok ? 0 : 1)`,
+        ],
+        { allowFailure: true, timeout: 10_000 }
+      ).status === 0
+        ? true
+        : undefined,
+    20_000,
+    `${container}:${port}`
+  )
 }
 
-const canReach = async (source: string, url: string): Promise<boolean> =>
-  new Promise((resolve) => {
-    const result = spawnSync(
-      "timeout",
-      [
-        "5",
-        "docker",
-        "--context",
-        CONTEXT ?? "default",
-        "exec",
-        source,
-        "node",
-        "--input-type=module",
-        "-e",
-        `try { const response = await fetch(${JSON.stringify(url)}, { signal: AbortSignal.timeout(1500) }); process.exit(response.ok ? 0 : 1) } catch { process.exit(1) }`,
-      ],
-      { encoding: "utf8", env: cleanEnv(), timeout: 10_000 }
-    )
-    resolve(result.status === 0)
-  })
-
 after(() => {
-  if (!CONTEXT) return
-  for (const name of CONTAINERS.splice(0)) {
-    docker(["rm", "-f", name], true)
-  }
-  for (const name of NETWORKS.splice(0)) {
-    docker(["network", "rm", name], true)
+  for (const project of PROJECTS.splice(0).reverse()) {
+    const directory = DIRECTORIES.pop()
+    if (directory) {
+      compose(join(directory, "compose.yml"), project, ["down", "-v", "--remove-orphans"], {
+        allowFailure: true,
+      })
+      removeDirectory(directory)
+    }
   }
 })
 
-describe("Docker network boundaries (T02/T07)", { timeout: 120_000 }, () => {
-  it("isolates internal service networks with internal:true + gateway_mode_ipv4=isolated and blocks host access to container IPs", async () => {
-    const internal = createNetwork(unique("net-api-pg"), {
-      internal: true,
-      gatewayModeIsolated: true,
-      labels: {
-        "io.portfolio.network.class": "internal",
-        "io.portfolio.network.function": "api-postgres",
+describe("versioned Compose network boundaries (T02/T07)", { timeout: 180_000 }, () => {
+  it("uses the production network definitions and blocks host access to internal container IPs", async () => {
+    const prefix = uniqueName("net")
+    const rendered = productionCompose({}, { PORTFOLIO_NET_PREFIX: prefix })
+    const project = uniqueName("project")
+    const directory = sandbox("compose-networks")
+    DIRECTORIES.push(directory)
+    PROJECTS.push(project)
+    const networks = rendered.networks ?? {}
+    const file = writeComposeFixture(directory, {
+      name: project,
+      services: {
+        postgres: service(8080, { "net-api-pg": {} }),
+        api: service(8080, { "net-api-pg": {}, "net-egress-api": {} }),
+        peer: service(8081, { "net-egress-api": {} }),
+        r2: service(8080, { "net-egress-r2": {} }),
       },
+      networks,
     })
-    const server = unique("postgres")
-    startServer(internal, server, 8080)
-    await waitHealthy(server)
-    const address = containerIp(server, internal)
+    const result = compose(file, project, ["up", "-d", "--remove-orphans"], {
+      env: { PORTFOLIO_NET_PREFIX: prefix },
+    })
+    assert.equal(result.status, 0, result.stderr)
+    await Promise.all([
+      waitListening(`${project}-postgres-1`, 8080),
+      waitListening(`${project}-api-1`, 8080),
+      waitListening(`${project}-peer-1`, 8081),
+      waitListening(`${project}-r2-1`, 8080),
+    ])
 
-    // The host cannot connect to the container IP on the isolated internal bridge.
+    const postgresId = dockerText([
+      "compose",
+      "--project-name",
+      project,
+      "-f",
+      file,
+      "ps",
+      "-q",
+      "postgres",
+    ]).trim()
+    const apiId = dockerText([
+      "compose",
+      "--project-name",
+      project,
+      "-f",
+      file,
+      "ps",
+      "-q",
+      "api",
+    ]).trim()
+    const r2Id = dockerText([
+      "compose",
+      "--project-name",
+      project,
+      "-f",
+      file,
+      "ps",
+      "-q",
+      "r2",
+    ]).trim()
+    const peerId = dockerText([
+      "compose",
+      "--project-name",
+      project,
+      "-f",
+      file,
+      "ps",
+      "-q",
+      "peer",
+    ]).trim()
+
+    // The network objects are the versioned Compose definitions.
+    for (const [key, expectedClass] of [
+      ["net-api-pg", "internal"],
+      ["net-egress-api", "egress"],
+      ["net-egress-r2", "egress"],
+    ] as const) {
+      const name = (networks[key] as { name?: string } | undefined)?.name
+      assert.ok(name, `missing rendered network ${key}`)
+      const inspected = JSON.parse(dockerText(["network", "inspect", name]))[0] as {
+        Internal: boolean
+        Labels?: Record<string, string>
+        Options?: Record<string, string>
+      }
+      assert.equal(inspected.Labels?.["io.portfolio.network.class"], expectedClass, `${key} label`)
+      if (expectedClass === "internal") {
+        assert.equal(inspected.Internal, true, `${key} internal`)
+        assert.equal(
+          inspected.Options?.["com.docker.network.bridge.gateway_mode_ipv4"],
+          "isolated",
+          `${key} gateway mode`
+        )
+      } else {
+        assert.notEqual(inspected.Internal, true, `${key} must not be internal`)
+      }
+    }
+    const apiNetwork = (networks["net-api-pg"] as { name: string }).name
+    const egressNetwork = (networks["net-egress-api"] as { name: string }).name
+    const r2Network = (networks["net-egress-r2"] as { name: string }).name
+    const internalAddress = containerIp(postgresId, apiNetwork)
+    const r2Address = containerIp(r2Id, r2Network)
+    const peerAddress = containerIp(peerId, egressNetwork)
+
     await assert.rejects(
-      fetch(`http://${address}:8080/`, { signal: AbortSignal.timeout(1500) }),
+      fetch(`http://${internalAddress}:8080/`, { signal: AbortSignal.timeout(1500) }),
       "host access to an internal container IP must fail"
     )
-    const inspect = JSON.parse(docker(["network", "inspect", internal])) as Array<{
-      Internal: boolean
-      Options?: Record<string, string>
-      Labels?: Record<string, string>
-    }>
-    assert.equal(inspect[0]?.Internal, true)
-    assert.equal(inspect[0]?.Options?.["com.docker.network.bridge.gateway_mode_ipv4"], "isolated")
-    assert.equal(inspect[0]?.Labels?.["io.portfolio.network.class"], "internal")
-  })
-
-  it("isolates separate egress networks while allowing same-network traffic", async () => {
-    const api = createNetwork(unique("net-egress-api"), {
-      internal: false,
-      gatewayModeIsolated: false,
-      labels: {
-        "io.portfolio.network.class": "egress",
-        "io.portfolio.network.destination": "github-oauth",
-      },
-    })
-    const r2 = createNetwork(unique("net-egress-r2"), {
-      internal: false,
-      gatewayModeIsolated: false,
-      labels: {
-        "io.portfolio.network.class": "egress",
-        "io.portfolio.network.destination": "cloudflare-r2",
-      },
-    })
-    const apiServer = unique("api")
-    const r2Server = unique("r2")
-    const samePeer = unique("peer")
-    startServer(api, apiServer, 8080)
-    startServer(r2, r2Server, 8080)
-    startServer(api, samePeer, 8081)
-    await Promise.all([waitHealthy(apiServer), waitHealthy(r2Server), waitHealthy(samePeer, 8081)])
-
-    const r2Address = containerIp(r2Server, r2)
-    const sameAddress = containerIp(samePeer, api)
-    assert.equal(await canReach(apiServer, `http://${r2Address}:8080/`), false)
-    assert.equal(await canReach(apiServer, `http://${sameAddress}:8081/`), true)
+    assert.equal(
+      execFetch(apiId, `http://${r2Address}:8080/`),
+      false,
+      "egress networks must be isolated"
+    )
+    assert.equal(
+      execFetch(apiId, `http://${peerAddress}:8081/`),
+      true,
+      "same egress network must work"
+    )
   })
 })

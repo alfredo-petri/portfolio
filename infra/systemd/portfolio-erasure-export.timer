@@ -1,13 +1,10 @@
+# Disabled until P3q provides the erasure-export CLI; do not enable before then.
 [Unit]
 Description=Periodic cumulative Portfolio erasure export (default 15 minutes)
 Documentation=https://github.com/alfredo-petri/portfolio
-Requires=portfolio.service
 
 [Timer]
 OnCalendar=*-*-* *:00/15:00 UTC
 Persistent=true
 AccuracySec=1s
 Unit=portfolio-erasure-export.service
-
-[Install]
-WantedBy=timers.target

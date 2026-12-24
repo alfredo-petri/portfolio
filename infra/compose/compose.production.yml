@@ -18,6 +18,30 @@ x-hardening: &hardening
     - no-new-privileges:true
   init: true
 
+x-limits-tiny: &limits-tiny
+  resources:
+    limits:
+      cpus: "0.25"
+      memory: 128M
+
+x-limits-small: &limits-small
+  resources:
+    limits:
+      cpus: "0.50"
+      memory: 256M
+
+x-limits-medium: &limits-medium
+  resources:
+    limits:
+      cpus: "1.0"
+      memory: 512M
+
+x-limits-large: &limits-large
+  resources:
+    limits:
+      cpus: "1.0"
+      memory: 1G
+
 x-api-healthcheck: &api-healthcheck
   test:
     - CMD
@@ -107,6 +131,7 @@ services:
       start_period: 10s
     restart: unless-stopped
     stop_grace_period: 30s
+    deploy: *limits-medium
     logging: *default-logging
 
   api-a:
@@ -144,6 +169,7 @@ services:
     healthcheck: *api-healthcheck
     stop_grace_period: 6s
     restart: unless-stopped
+    deploy: *limits-small
     logging: *default-logging
 
   api-b:
@@ -181,6 +207,7 @@ services:
     healthcheck: *api-healthcheck
     stop_grace_period: 6s
     restart: unless-stopped
+    deploy: *limits-small
     logging: *default-logging
 
   worker:
@@ -226,6 +253,7 @@ services:
       start_period: 15s
     stop_grace_period: 20s
     restart: unless-stopped
+    deploy: *limits-small
     logging: *default-logging
 
   web-a:
@@ -255,6 +283,7 @@ services:
     healthcheck: *web-healthcheck
     stop_grace_period: 6s
     restart: unless-stopped
+    deploy: *limits-tiny
     logging: *default-logging
 
   web-b:
@@ -284,6 +313,7 @@ services:
     healthcheck: *web-healthcheck
     stop_grace_period: 6s
     restart: unless-stopped
+    deploy: *limits-tiny
     logging: *default-logging
 
   rum-a:
@@ -319,6 +349,7 @@ services:
     healthcheck: *rum-healthcheck
     stop_grace_period: 6s
     restart: unless-stopped
+    deploy: *limits-tiny
     logging: *default-logging
 
   rum-b:
@@ -354,6 +385,7 @@ services:
     healthcheck: *rum-healthcheck
     stop_grace_period: 6s
     restart: unless-stopped
+    deploy: *limits-tiny
     logging: *default-logging
 
   signoz-otel-collector:
@@ -379,6 +411,7 @@ services:
       - no-new-privileges:true
     restart: unless-stopped
     stop_grace_period: 15s
+    deploy: *limits-medium
     logging: *default-logging
 
   signoz-ui:
@@ -396,6 +429,7 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+    deploy: *limits-small
     logging: *default-logging
 
   signoz-ui-forwarder:
@@ -431,6 +465,7 @@ services:
       signoz-ui:
         condition: service_started
     restart: unless-stopped
+    deploy: *limits-tiny
     logging: *default-logging
 
   signoz-keeper:
@@ -445,6 +480,7 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+    deploy: *limits-small
     logging: *default-logging
 
   signoz-metadata-db:
@@ -468,6 +504,7 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+    deploy: *limits-small
     logging: *default-logging
 
   signoz-clickhouse:
@@ -475,6 +512,10 @@ services:
     env_file:
       - path: /etc/portfolio/signoz.env
         required: false
+    environment:
+      CLICKHOUSE_USER: ${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}
+      CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
+      CLICKHOUSE_DB: ${SIGNOZ_CLICKHOUSE_DB:-signoz}
     volumes:
       - signoz-clickhouse-data:/var/lib/clickhouse
     networks:
@@ -482,6 +523,7 @@ services:
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
+    deploy: *limits-large
     logging: *default-logging
 
   migration:
@@ -507,18 +549,19 @@ services:
     networks:
       net-migration-pg: {}
     restart: "no"
+    deploy: *limits-small
     logging: *default-logging
 
   local-retention:
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
     user: "10005:10005"
     entrypoint:
       - node
     command:
-      - /app/dist/cli/prune-local-backups.js
+      - dist/cli/prune-local-backups.js
     working_dir: /app
     env_file:
       - path: /etc/portfolio/local-retention.env
@@ -526,10 +569,6 @@ services:
     environment:
       PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
     volumes:
-      - type: bind
-        source: /opt/portfolio/operations
-        target: /app
-        read_only: true
       - type: bind
         source: /var/lib/portfolio/backups
         target: /var/lib/portfolio/backups
@@ -542,107 +581,106 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    deploy: *limits-medium
     logging: *default-logging
 
   backup:
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
     user: "10005:10005"
     entrypoint:
       - node
     command:
-      - /app/dist/cli/local-backup.js
+      - dist/cli/local-backup.js
     working_dir: /app
     env_file:
       - path: /etc/portfolio/backup.env
         required: false
     volumes:
-      - type: bind
-        source: /opt/portfolio/operations
-        target: /app
-        read_only: true
       - /var/lib/portfolio/backups:/var/lib/portfolio/backups
       - /var/lib/portfolio/erasures:/var/lib/portfolio/erasures
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks:
       net-migration-pg: {}
       net-egress-r2: {}
     restart: "no"
+    deploy: *limits-medium
     logging: *default-logging
 
   erasure-export:
+    # Disabled timer until P3q provides the erasure export CLI; the service is versioned scaffolding.
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
     user: "10005:10005"
     entrypoint:
       - node
     command:
-      - /app/dist/cli/erasure-export.js
+      - dist/cli/erasure-export.js
     working_dir: /app
-    volumes:
-      - type: bind
-        source: /opt/portfolio/operations
-        target: /app
-        read_only: true
     env_file:
       - path: /etc/portfolio/erasure-export.env
         required: false
+    volumes:
+      - /var/lib/portfolio/erasures:/var/lib/portfolio/erasures
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks:
       net-migration-pg: {}
       net-egress-r2: {}
     restart: "no"
+    deploy: *limits-medium
     logging: *default-logging
 
   backup-verify:
+    # Disabled timer until P3r provides the verification CLI; the service is versioned scaffolding.
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
     user: "10005:10005"
     entrypoint:
       - node
     command:
-      - /app/dist/cli/verify-backups.js
+      - dist/cli/verify-backups.js
     working_dir: /app
-    volumes:
-      - type: bind
-        source: /opt/portfolio/operations
-        target: /app
-        read_only: true
     env_file:
       - path: /etc/portfolio/backup-verify.env
         required: false
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
     networks:
       net-migration-pg: {}
       net-egress-r2: {}
     restart: "no"
+    deploy: *limits-small
     logging: *default-logging
 
   heartbeat:
+    # Disabled timer until P3s provides the heartbeat CLI; the service is versioned scaffolding.
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
     user: "10005:10005"
     entrypoint:
       - node
     command:
-      - /app/dist/cli/heartbeat.js
+      - dist/cli/heartbeat.js
     working_dir: /app
-    volumes:
-      - type: bind
-        source: /opt/portfolio/operations
-        target: /app
-        read_only: true
     env_file:
       - path: /etc/portfolio/heartbeat.env
         required: false
@@ -651,24 +689,21 @@ services:
     networks:
       net-egress-heartbeat: {}
     restart: "no"
+    deploy: *limits-tiny
     logging: *default-logging
 
   alerts:
+    # Disabled future job (P3s) for SMTP/relay alert delivery; versioned scaffolding only.
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
     user: "10005:10005"
     entrypoint:
       - node
     command:
-      - /app/dist/cli/alerts.js
+      - dist/cli/alerts.js
     working_dir: /app
-    volumes:
-      - type: bind
-        source: /opt/portfolio/operations
-        target: /app
-        read_only: true
     env_file:
       - path: /etc/portfolio/alerts.env
         required: false
@@ -677,6 +712,7 @@ services:
     networks:
       net-egress-alerts: {}
     restart: "no"
+    deploy: *limits-tiny
     logging: *default-logging
 
 networks:

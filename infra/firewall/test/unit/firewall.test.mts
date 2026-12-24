@@ -80,3 +80,79 @@ describe("host firewall rules and destinations (T02/T07/T44)", () => {
     )
   })
 })
+
+describe("firewall review round 1 invariants (T44)", () => {
+  const source = readFileSync(SOURCE, "utf8")
+
+  it("atomically replaces the table and denies container traffic to the host and bridge gateways", () => {
+    const directives = source
+      .split("\n")
+      .map((line) => line.replace(/#.*$/, "").trim())
+      .filter((line) => line.length > 0)
+    assert.equal(directives[0], "add table inet portfolio")
+    assert.equal(directives[1], "delete table inet portfolio")
+    assert.match(
+      source,
+      /chain input \{[\s\S]*?type filter hook input priority 0; policy accept;[\s\S]*?ip saddr @container_networks drop[\s\S]*?\}/
+    )
+  })
+
+  it("rejects the five reviewed mutations and an absent destination", () => {
+    const mutations: Array<[string, string, RegExp]> = [
+      [
+        "commented egress drop",
+        source.replace("ip saddr @net_egress_api drop", "# ip saddr @net_egress_api drop"),
+        /net_egress_api|egress|missing rule/i,
+      ],
+      [
+        "commented output drop",
+        source.replace(
+          'oifname "br-*" ip daddr @container_networks drop',
+          '# oifname "br-*" ip daddr @container_networks drop'
+        ),
+        /output|host/i,
+      ],
+      [
+        "broad accept before drops",
+        source.replace(
+          "chain forward {\n    type filter hook forward priority 0; policy accept;",
+          "chain forward {\n    type filter hook forward priority 0; policy accept;\n    ip saddr @container_networks accept"
+        ),
+        /unconstrained bail|accept|broad/i,
+      ],
+      [
+        "missing same-subnet accept",
+        source.replace("    ip saddr @net_api_pg ip daddr @net_api_pg accept\n", ""),
+        /net_api_pg|same-subnet/i,
+      ],
+      [
+        "wrong hook",
+        source.replace(
+          "chain output {\n    type filter hook output priority 0; policy accept;",
+          "chain output {\n    type filter hook input priority 0; policy accept;"
+        ),
+        /hook|output/i,
+      ],
+      [
+        "commented input drop",
+        source.replace(
+          "    ip saddr @container_networks drop\n  }\n\n  chain output",
+          "    # ip saddr @container_networks drop\n  }\n\n  chain output"
+        ),
+        /input|host\/gateways/i,
+      ],
+      [
+        "removed destination",
+        source.replace("      159.69.66.229/32, ", ""),
+        /159\.69\.66\.229\/32|heartbeat/i,
+      ],
+    ]
+    for (const [name, mutated, pattern] of mutations) {
+      const errors = firewallSourceErrors(mutated)
+      assert.ok(
+        errors.some((error) => pattern.test(error)),
+        `${name} must fail, got: ${JSON.stringify(errors)}`
+      )
+    }
+  })
+})

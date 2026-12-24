@@ -142,6 +142,12 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     }
   }
 
+  for (const [name, unit] of Object.entries(files)) {
+    if (values(unit, "[Unit]", "ConditionPathExists").length > 0) {
+      add(`${name} must not use ConditionPathExists (a skipped unit does not fail Requires)`)
+    }
+  }
+
   const firewall = files["portfolio-firewall.service"]
   if (firewall) {
     if (!values(firewall, "[Unit]", "DefaultDependencies").includes("no")) {
@@ -151,6 +157,13 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       !hasAllTokens(values(firewall, "[Unit]", "Before"), ["portfolio.service", "nginx.service"])
     ) {
       add("firewall must load before portfolio.service and nginx.service")
+    }
+    if (
+      !values(firewall, "[Unit]", "AssertPathExists").includes(
+        "/etc/portfolio/firewall/portfolio.nft"
+      )
+    ) {
+      add("firewall unit must AssertPathExists=/etc/portfolio/firewall/portfolio.nft")
     }
     const exec = values(firewall, "[Service]", "ExecStart").join(" ")
     if (!exec.includes("nft -f /etc/portfolio/firewall/portfolio.nft")) {
@@ -168,11 +181,12 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
 
   const nginxDropIn = files["nginx.service.d/portfolio.conf"]
   if (nginxDropIn) {
-    if (!hasAllTokens(values(nginxDropIn, "[Unit]", "After"), ["portfolio.service"])) {
-      add("nginx drop-in must order nginx after portfolio.service")
-    }
-    if (!hasAllTokens(values(nginxDropIn, "[Unit]", "Wants"), ["portfolio.service"])) {
-      add("nginx drop-in must want portfolio.service")
+    const unitDirectives = parseSections(nginxDropIn)["[Unit]"] ?? []
+    for (const directive of unitDirectives) {
+      const tokens = (directive.split("=")[1] ?? "").split(/\s+/)
+      if (tokens.includes("portfolio.service")) {
+        add("nginx drop-in must not order against or want portfolio.service")
+      }
     }
   }
 
@@ -215,6 +229,11 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     }
   }
 
+  const DISABLED_TIMERS = new Set([
+    "portfolio-erasure-export.timer",
+    "portfolio-backup-verify.timer",
+    "portfolio-heartbeat.timer",
+  ])
   for (const { timer, service, job, calendar } of TIMERS) {
     const timerUnit = files[timer]
     const serviceUnit = files[service]
@@ -229,7 +248,27 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       if (!values(timerUnit, "[Timer]", "Unit").includes(service)) {
         add(`${timer} must activate ${service}`)
       }
-      if (!values(timerUnit, "[Install]", "WantedBy").includes("timers.target")) {
+      if (
+        [
+          ...values(timerUnit, "[Unit]", "Requires"),
+          ...values(timerUnit, "[Unit]", "BindsTo"),
+        ].some((value) => hasToken(value, "portfolio.service"))
+      ) {
+        add(`${timer} must not Requires=portfolio.service; stop/start would leave it inactive`)
+      }
+      if (DISABLED_TIMERS.has(timer)) {
+        const install = values(timerUnit, "[Install]", "WantedBy").concat(
+          values(timerUnit, "[Install]", "RequiredBy")
+        )
+        if (install.includes("timers.target") || parseSections(timerUnit)["[Install]"]) {
+          add(
+            `${timer} is disabled until its CLI ships and must not be enabled (WantedBy=timers.target)`
+          )
+        }
+        if (!/P3q|P3r|P3s|disabled/i.test(timerUnit)) {
+          add(`${timer} must document why it is disabled`)
+        }
+      } else if (!values(timerUnit, "[Install]", "WantedBy").includes("timers.target")) {
         add(`${timer} must be enabled at boot (WantedBy=timers.target)`)
       }
     }

@@ -5,7 +5,7 @@ DefaultDependencies=no
 After=local-fs.target
 Before=network-pre.target portfolio.service nginx.service
 Wants=network-pre.target
-ConditionPathExists=/etc/portfolio/firewall/portfolio.nft
+AssertPathExists=/etc/portfolio/firewall/portfolio.nft
 
 [Service]
 Type=oneshot

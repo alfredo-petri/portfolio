@@ -1,7 +1,6 @@
 [Unit]
 Description=Daily external Portfolio backup at 03:00 UTC
 Documentation=https://github.com/alfredo-petri/portfolio
-Requires=portfolio.service
 
 [Timer]
 OnCalendar=*-*-* 03:00:00 UTC

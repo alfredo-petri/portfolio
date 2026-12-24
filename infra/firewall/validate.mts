@@ -72,6 +72,13 @@ export const HEARTBEAT_PROVIDER_CIDRS = [
   "188.40.122.95/32",
 ] as const
 
+export const EGRESS_NETWORKS: Record<string, string> = {
+  "net-egress-api": "github-oauth",
+  "net-egress-alerts": "smtp-relay",
+  "net-egress-r2": "cloudflare-r2",
+  "net-egress-heartbeat": "heartbeat",
+}
+
 export const SMTP_PORTS = [25, 465, 587] as const
 
 type EgressPolicy = {
@@ -121,43 +128,288 @@ export const egressAllowed = (network: string, destination: string, port: number
   return policy.cidrs.some((cidr) => cidrContains(cidr, destination))
 }
 
+const stripComments = (source: string): string =>
+  source
+    .split("\n")
+    .map((line) => line.replace(/#.*$/, ""))
+    .join("\n")
+
+type Block = { name: string; body: string }
+
+const blocksOf = (source: string, kind: "set" | "chain"): Block[] => {
+  const pattern = new RegExp(`^\\s*${kind}\\s+([a-z0-9_]+)\\s*\\{`, "gm")
+  const result: Block[] = []
+  for (let match = pattern.exec(source); match !== null; match = pattern.exec(source)) {
+    const open = source.indexOf("{", match.index)
+    let depth = 0
+    let index = open
+    for (; index < source.length; index++) {
+      if (source[index] === "{") depth++
+      else if (source[index] === "}") {
+        depth--
+        if (depth === 0) break
+      }
+    }
+    if (depth !== 0) throw new Error(`unterminated ${kind} ${match[1]}`)
+    result.push({ name: match[1] ?? "", body: source.slice(open + 1, index) })
+    pattern.lastIndex = index + 1
+  }
+  return result
+}
+
+const elementsOf = (body: string): string[] => {
+  const match = /elements\s*=\s*\{([\s\S]*?)\}/.exec(body)
+  if (!match) return []
+  return (match[1] ?? "")
+    .split(/[,\n]/)
+    .map((value) => value.trim())
+    .filter((value) => value.length > 0)
+}
+
+const normalized = (value: string): string => value.replace(/\s+/g, " ").trim()
+
+const SAME_SUBNET_SETS = [
+  "net_api_pg",
+  "net_worker_pg",
+  "net_migration_pg",
+  "net_gateway_collector",
+  "net_signoz",
+  "net_egress_api",
+  "net_egress_alerts",
+  "net_egress_r2",
+  "net_egress_heartbeat",
+] as const
+
+const EGRESS_RULES: Array<{
+  set: string
+  allow: string
+  drop: string
+}> = [
+  {
+    set: "net_egress_api",
+    allow: "ip saddr @net_egress_api ip daddr @github_oauth tcp dport 443 accept",
+    drop: "ip saddr @net_egress_api drop",
+  },
+  {
+    set: "net_egress_alerts",
+    allow: "ip saddr @net_egress_alerts tcp dport { 25, 465, 587 } accept",
+    drop: "ip saddr @net_egress_alerts drop",
+  },
+  {
+    set: "net_egress_r2",
+    allow: "ip saddr @net_egress_r2 ip daddr @cloudflare_r2 tcp dport 443 accept",
+    drop: "ip saddr @net_egress_r2 drop",
+  },
+  {
+    set: "net_egress_heartbeat",
+    allow: "ip saddr @net_egress_heartbeat ip daddr @heartbeat_providers tcp dport 443 accept",
+    drop: "ip saddr @net_egress_heartbeat drop",
+  },
+]
+
+const EXPECTED_SETS = (): Record<string, readonly string[]> => {
+  const entries = Object.entries(FIREWALL_SUBNETS)
+  const setOf = (name: string): string[] => {
+    const subnet = FIREWALL_SUBNETS[name]
+    if (!subnet) throw new Error(`missing subnet ${name}`)
+    return [subnet]
+  }
+  return {
+    container_networks: entries.map(([, subnet]) => subnet),
+    internal_networks: Object.entries(FIREWALL_SUBNETS)
+      .filter(([name]) => name in INTERNAL_NETWORKS_FOR_SETS)
+      .map(([, subnet]) => subnet),
+    net_api_pg: setOf("net-api-pg"),
+    net_worker_pg: setOf("net-worker-pg"),
+    net_migration_pg: setOf("net-migration-pg"),
+    net_gateway_collector: setOf("net-gateway-collector"),
+    net_signoz: setOf("net-signoz"),
+    net_egress_api: setOf("net-egress-api"),
+    net_egress_alerts: setOf("net-egress-alerts"),
+    net_egress_r2: setOf("net-egress-r2"),
+    net_egress_heartbeat: setOf("net-egress-heartbeat"),
+    github_oauth: GITHUB_OAUTH_CIDRS,
+    cloudflare_r2: CLOUDFLARE_R2_CIDRS,
+    heartbeat_providers: HEARTBEAT_PROVIDER_CIDRS,
+  }
+}
+
+const INTERNAL_NETWORKS_FOR_SETS: Record<string, true> = {
+  "net-api-pg": true,
+  "net-worker-pg": true,
+  "net-migration-pg": true,
+  "net-gateway-collector": true,
+  "net-signoz": true,
+}
+
+const same = (left: readonly string[], right: readonly string[]): boolean => {
+  const sort = (values: readonly string[]): string[] => [...values].sort()
+  return JSON.stringify(sort(left)) === JSON.stringify(sort(right))
+}
+
 export const firewallSourceErrors = (source: string): string[] => {
   const errors: string[] = []
-  if (!/^table inet portfolio \{/m.test(source)) errors.push("missing table inet portfolio")
-  for (const [name, subnet] of Object.entries(FIREWALL_SUBNETS)) {
-    const set = name.replaceAll("-", "_")
-    if (!new RegExp(`set ${set} \\{[\\s\\S]*${subnet.replace(".", "\\.")}`).test(source)) {
-      errors.push(`missing subnet ${subnet} for ${name} in set ${set}`)
+  const clean = stripComments(source)
+  const directives = clean
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+  if (directives[0] !== "add table inet portfolio") {
+    errors.push("ruleset must start with add table inet portfolio for atomic replacement")
+  }
+  if (directives[1] !== "delete table inet portfolio") {
+    errors.push("ruleset must delete the previous inet portfolio table before redefining it")
+  }
+  if (!/^\s*table inet portfolio \{/m.test(clean)) {
+    errors.push("missing table inet portfolio declaration")
+  }
+
+  const sets = blocksOf(clean, "set")
+  const setByName = new Map(sets.map((block) => [block.name, block]))
+  for (const [name, expected] of Object.entries(EXPECTED_SETS())) {
+    const block = setByName.get(name)
+    if (!block) {
+      errors.push(`missing set ${name}`)
+      continue
     }
-    if (!source.includes(subnet)) errors.push(`missing subnet ${subnet}`)
+    const actual = elementsOf(block.body)
+    if (new Set(actual).size !== actual.length) errors.push(`set ${name} has duplicate elements`)
+    if (!same(actual, expected)) {
+      const missing = expected.filter((value) => !actual.includes(value))
+      const extra = actual.filter((value) => !expected.includes(value))
+      errors.push(
+        `set ${name} does not match the approved destinations (missing: ${missing.join(", ") || "none"}; unexpected: ${extra.join(", ") || "none"})`
+      )
+    }
   }
-  for (const cidr of [...GITHUB_OAUTH_CIDRS, ...CLOUDFLARE_R2_CIDRS, ...HEARTBEAT_PROVIDER_CIDRS]) {
-    if (!source.includes(cidr)) errors.push(`missing destination ${cidr}`)
+  for (const [name, subnet] of Object.entries(FIREWALL_SUBNETS)) {
+    if (!clean.includes(subnet)) errors.push(`missing subnet ${subnet} for ${name}`)
   }
-  if (!/chain output \{[\s\S]*oifname "br-\*" ip daddr @container_networks drop/.test(source)) {
-    errors.push("output chain must block host access to every container network")
+
+  const chains = Object.fromEntries(
+    blocksOf(clean, "chain").map((block) => [block.name, block.body])
+  )
+  const expectedHooks: Record<string, string> = {
+    input: "input",
+    output: "output",
+    forward: "forward",
   }
-  const forward = source.split(/chain forward \{/)[1]?.split(/\n {2}\}/)[0] ?? ""
-  for (const required of [
-    "ct state established,related accept",
-    "ip saddr @net_api_pg ip daddr @net_signoz drop",
-    "ip saddr @container_networks ip daddr @container_networks drop",
-    "ip saddr @net_egress_api ip daddr @github_oauth tcp dport 443 accept",
-    "ip saddr @net_egress_api drop",
-    "ip saddr @net_egress_alerts tcp dport { 25, 465, 587 } accept",
-    "ip saddr @net_egress_alerts drop",
-    "ip saddr @net_egress_r2 ip daddr @cloudflare_r2 tcp dport 443 accept",
-    "ip saddr @net_egress_r2 drop",
-    "ip saddr @net_egress_heartbeat ip daddr @heartbeat_providers tcp dport 443 accept",
-    "ip saddr @net_egress_heartbeat drop",
-    "ip saddr @internal_networks drop",
-  ]) {
-    if (!forward.includes(required)) errors.push(`forward chain missing rule: ${required}`)
+  for (const [name, hook] of Object.entries(expectedHooks)) {
+    const body = chains[name]
+    if (body === undefined) {
+      errors.push(`missing chain ${name}`)
+      continue
+    }
+    const header = body
+      .split("\n")
+      .map((line) => normalized(line))
+      .filter((line) => line.length > 0)[0]
+    if (header !== `type filter hook ${hook} priority 0; policy accept;`) {
+      errors.push(`${name} chain must use hook ${hook} priority 0 policy accept`)
+    }
   }
-  // The only broad accepts are those constrained by the same-subnet rules and established state;
-  // no egress network may accept an unrestricted `accept` before its drop rule.
-  if (/ip saddr @net_egress_[a-z]+ accept/.test(forward)) {
-    errors.push("an egress rule accepts without destination/port constraints")
+  for (const name of Object.keys(chains)) {
+    if (!(name in expectedHooks)) errors.push(`unexpected chain ${name}`)
   }
+
+  const output = chains["output"]
+  if (output !== undefined) {
+    const rules = output
+      .split("\n")
+      .map((line) => normalized(line))
+      .filter((line) => line.length > 0 && !line.startsWith("type "))
+    if (!rules.includes('oifname "br-*" ip daddr @container_networks drop')) {
+      errors.push("output chain must block host access to every container network")
+    }
+  }
+
+  const input = chains["input"]
+  if (input !== undefined) {
+    const rules = input
+      .split("\n")
+      .map((line) => normalized(line))
+      .filter((line) => line.length > 0 && !line.startsWith("type "))
+    if (!rules.includes("ip saddr @container_networks drop")) {
+      errors.push("input chain must drop traffic from container networks to the host/gateways")
+    }
+  }
+
+  const forward = chains["forward"]
+  if (forward !== undefined) {
+    const rules = forward
+      .split("\n")
+      .map((line) => normalized(line))
+      .filter((line) => line.length > 0 && !line.startsWith("type "))
+    if (new Set(rules).size !== rules.length) errors.push("forward chain contains duplicate rules")
+    const indexOf = (rule: string): number => rules.indexOf(rule)
+    const allowList = new Set<string>([
+      "ct state established,related accept",
+      ...SAME_SUBNET_SETS.map((name) => `ip saddr @${name} ip daddr @${name} accept`),
+      ...EGRESS_RULES.map((rule) => rule.allow),
+    ])
+    for (const rule of rules) {
+      if (rule.endsWith(" accept") && !allowList.has(rule)) {
+        errors.push(`forward chain has an unconstrained/broad accept rule: ${rule}`)
+      }
+    }
+    if (rules[0] !== "ct state established,related accept") {
+      errors.push("forward chain must begin with the established/related state accept")
+    }
+    const crossDrop = "ip saddr @container_networks ip daddr @container_networks drop"
+    const crossIndex = indexOf(crossDrop)
+    if (crossIndex < 0) errors.push("forward chain must drop cross-network container traffic")
+    const sameSubnetIndices: number[] = []
+    for (const name of SAME_SUBNET_SETS) {
+      const rule = `ip saddr @${name} ip daddr @${name} accept`
+      const index = indexOf(rule)
+      if (index < 0) {
+        errors.push(`forward chain missing same-subnet accept rule for ${name}`)
+      } else {
+        sameSubnetIndices.push(index)
+        if (crossIndex >= 0 && index > crossIndex) {
+          errors.push(`same-subnet accept rule for ${name} must precede the cross-network drop`)
+        }
+      }
+    }
+    if (
+      sameSubnetIndices.length > 0 &&
+      Math.min(...sameSubnetIndices) > (crossIndex < 0 ? Infinity : crossIndex)
+    ) {
+      errors.push("same-subnet accepts must precede the cross-network drop")
+    }
+    const apiAdminDrop = "ip saddr @net_api_pg ip daddr @net_signoz drop"
+    if (indexOf(apiAdminDrop) < 0) {
+      errors.push(
+        "forward chain missing API-to-SigNoz administrative drop rule (net_api_pg -> net_signoz)"
+      )
+    }
+    const egressDropIndices: number[] = []
+    for (const { set, allow, drop } of EGRESS_RULES) {
+      const allowIndex = indexOf(allow)
+      const dropIndex = indexOf(drop)
+      if (allowIndex < 0) errors.push(`forward chain missing constrained egress allow for ${set}`)
+      if (dropIndex < 0) errors.push(`forward chain missing egress drop rule for ${set}`)
+      if (allowIndex >= 0 && dropIndex >= 0 && allowIndex > dropIndex) {
+        errors.push(`egress allow for ${set} must precede its drop rule`)
+      }
+      if (dropIndex >= 0) egressDropIndices.push(dropIndex)
+    }
+    const internalDropRule = "ip saddr @internal_networks drop"
+    const internalDropIndex = indexOf(internalDropRule)
+    if (internalDropIndex < 0) {
+      errors.push("forward chain must drop internet egress from internal networks")
+    } else {
+      if (egressDropIndices.some((index) => internalDropIndex < index)) {
+        errors.push("internal network drop must follow the egress drops")
+      }
+    }
+  }
+
   return errors
 }
+
+// The egress services cannot share a network; ensure only the intended job/API carries each
+// egress network (verified by the per-service matrix above). Keep a helper for callers that need
+// to assert the destination labels of a single network.
+export const expectedEgressDestination = (network: string): string | undefined =>
+  EGRESS_NETWORKS[network]

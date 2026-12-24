@@ -20,6 +20,8 @@ const read = (path: string) => readFileSync(join(ROOT, path), "utf8")
 
 const NODE_BASE =
   "node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214"
+const POSTGRES_TOOLS_BASE =
+  "postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774"
 const REGISTRY_IMAGE =
   "registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04"
 const POSTGRES_IMAGE =
@@ -31,11 +33,15 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
   it("declares four service targets with pinned Node and distinct non-root users", () => {
     const dockerfile = read("docker/Dockerfile")
     assert.match(dockerfile, new RegExp(`ARG NODE_IMAGE=${NODE_BASE.replaceAll(":", "\\:")}`))
+    assert.match(
+      dockerfile,
+      new RegExp(`ARG\\s+POSTGRES_TOOLS_IMAGE=${POSTGRES_TOOLS_BASE.replaceAll(":", "\\:")}`)
+    )
     const froms = [...dockerfile.matchAll(/^FROM\s+(\S+)/gm)].map((match) => match[1])
     assert.ok(froms.length >= 4)
     for (const source of froms) {
-      if (source === "${NODE_IMAGE}") continue
-      if (/^(?:base|deps|build|runtime-base|export-[a-z-]+)$/.test(source)) continue
+      if (source === "${NODE_IMAGE}" || source === "${POSTGRES_TOOLS_IMAGE}") continue
+      if (/^(?:base|deps|dev|build|runtime-base|export-[a-z-]+)$/.test(source)) continue
       assert.match(source, /@sha256:[0-9a-f]{64}$/, `unpinned FROM ${source}`)
     }
     for (const [target, uid] of [
@@ -55,6 +61,20 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.doesNotMatch(dockerfile, /--from=\S+:\S+\s/)
     assert.doesNotMatch(dockerfile, /ENV\s+.*(SECRET|PASSWORD|TOKEN|KEY)/)
     assert.doesNotMatch(dockerfile, /ARG\s+.*(SECRET|PASSWORD|TOKEN|PRIVATE_KEY)/)
+  })
+
+  it("provides the derived operations job image with pinned PostgreSQL 18 client tools", () => {
+    const dockerfile = read("docker/Dockerfile")
+    assert.match(dockerfile, /FROM \$\{POSTGRES_TOOLS_IMAGE\} AS postgres-tools/)
+    assert.match(dockerfile, /FROM build AS export-operations/)
+    assert.match(dockerfile, /FROM runtime-base AS runtime-operations/)
+    assert.match(
+      dockerfile,
+      /cp \/usr\/lib\/postgresql\/18\/bin\/pg_dump \/usr\/lib\/postgresql\/18\/bin\/pg_restore/
+    )
+    assert.match(dockerfile, /@portfolio\/operations/)
+    assert.match(dockerfile, /groupadd[^\n]*\b10005\b/)
+    assert.match(dockerfile, /USER\s+10005:10005/)
   })
 
   it("installs pnpm from a verified pinned tarball without npm or yarn", () => {
