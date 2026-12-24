@@ -28,7 +28,7 @@ import {
   type ConfigRestorationOptions,
 } from "./restoration-config.ts"
 import { readMigrationsHash, readTableCounts } from "./snapshot.ts"
-import { withTempDirectory } from "./temp.ts"
+import { cleanupActiveTempDirectories, withTempDirectory } from "./temp.ts"
 
 export type RestorationSource =
   | {
@@ -133,7 +133,8 @@ export type RestorationTargetOptions = {
   connectionString: string
   expectedMigrationsHash: string
   migrate: (connectionString: string) => Promise<void>
-  bootstrapOwner?: () => Promise<void>
+  // Explicit step 6 of 8.2: restoration never completes without bootstrapping an active owner.
+  bootstrapOwner: () => Promise<void>
   pgRestoreBinary?: string
   tempRoot?: string
   sanitize?: boolean
@@ -923,13 +924,21 @@ const writeClearDump = (path: string, bytes: Uint8Array): void => {
 }
 
 // Restores a validated local backup into a new, empty, already provisioned database through the
-// migration login, runs the destination release migrations, then the 8.1 fusion and sanitization
-// (Spec 004, 8.2). Any failure stops before traffic and never touches the active database.
+// migration login, runs the destination release migrations, then the 8.1 fusion, sanitization and
+// explicit owner bootstrap (Spec 004, 8.2). Any failure stops before traffic and never touches the
+// active database. Real termination signals abort pg_restore and remove every clear temp directory
+// before the process exits with the signal code.
+const RESTORATION_SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const
+type RestorationTerminationSignal = keyof typeof RESTORATION_SIGNAL_EXIT_CODES
+
 export const restoreIsolatedDatabase = async (
   options: RestoreIsolatedDatabaseOptions
 ): Promise<IsolatedRestoreResult> => {
   if (options.target.sanitize === false) {
     throw new Error("restorations always sanitize restored authentication")
+  }
+  if (typeof options.target.bootstrapOwner !== "function") {
+    throw new Error("restoration requires an explicit owner bootstrap")
   }
   if (options.incident) {
     if (
@@ -941,90 +950,130 @@ export const restoreIsolatedDatabase = async (
       )
     }
   }
-  const bundle = await validateRestorationBundle(options.bundle)
   const target = options.target
-  const emptyClient = await connectClient(target.connectionString)
-  try {
-    if (!(await targetIsEmpty(emptyClient))) {
-      throw new Error("restore target database is not empty")
-    }
-  } finally {
-    await emptyClient.end().catch(() => undefined)
+  const controller = new AbortController()
+  const operationSignal = controller.signal
+  let termination: RestorationTerminationSignal | null = null
+  let watchdog: NodeJS.Timeout | undefined
+  const onExternalAbort = () => controller.abort()
+  if (target.signal?.aborted) controller.abort()
+  else target.signal?.addEventListener("abort", onExternalAbort, { once: true })
+  const handleSignal = (received: RestorationTerminationSignal) => {
+    if (termination !== null) return
+    termination = received
+    const exitCode = RESTORATION_SIGNAL_EXIT_CODES[received]
+    process.exitCode = exitCode
+    controller.abort()
+    cleanupActiveTempDirectories()
+    watchdog = setTimeout(() => {
+      cleanupActiveTempDirectories()
+      process.exit(exitCode)
+    }, 5_000)
   }
-  const tempRoot = target.tempRoot ?? join(tmpdir(), "portfolio-restoration")
-  return withTempDirectory(
-    { root: tempRoot, prefix: "portfolio-restore-" },
-    async (tempDirectory) => {
-      if (target.signal?.aborted) throw new Error("restore aborted")
-      const clearDump = await decryptAge(bundle.dumpCiphertext, options.bundle.ageIdentity)
-      const clearDumpPath = join(tempDirectory, "database.dump")
-      writeClearDump(clearDumpPath, clearDump)
-      try {
-        await verifyDump({ path: clearDumpPath, binary: target.pgRestoreBinary })
-        if (target.signal?.aborted) throw new Error("restore aborted")
-        await runPgRestore({
-          connectionString: target.connectionString,
-          inputPath: clearDumpPath,
-          binary: target.pgRestoreBinary,
-          signal: target.signal,
-        })
-      } finally {
-        rmSync(clearDumpPath, { force: true })
+  const onSighup = () => handleSignal("SIGHUP")
+  const onSigint = () => handleSignal("SIGINT")
+  const onSigterm = () => handleSignal("SIGTERM")
+  process.on("SIGHUP", onSighup)
+  process.on("SIGINT", onSigint)
+  process.on("SIGTERM", onSigterm)
+  const abortIfRequested = () => {
+    if (operationSignal.aborted) throw new Error("restore aborted")
+  }
+  try {
+    abortIfRequested()
+    const bundle = await validateRestorationBundle(options.bundle)
+    abortIfRequested()
+    const emptyClient = await connectClient(target.connectionString)
+    try {
+      if (!(await targetIsEmpty(emptyClient))) {
+        throw new Error("restore target database is not empty")
       }
-      if (target.signal?.aborted) throw new Error("restore aborted")
+    } finally {
+      await emptyClient.end().catch(() => undefined)
+    }
+    abortIfRequested()
+    const tempRoot = target.tempRoot ?? join(tmpdir(), "portfolio-restoration")
+    return await withTempDirectory(
+      { root: tempRoot, prefix: "portfolio-restore-" },
+      async (tempDirectory) => {
+        abortIfRequested()
+        const clearDump = await decryptAge(bundle.dumpCiphertext, options.bundle.ageIdentity)
+        const clearDumpPath = join(tempDirectory, "database.dump")
+        writeClearDump(clearDumpPath, clearDump)
+        try {
+          await verifyDump({ path: clearDumpPath, binary: target.pgRestoreBinary })
+          abortIfRequested()
+          await runPgRestore({
+            connectionString: target.connectionString,
+            inputPath: clearDumpPath,
+            binary: target.pgRestoreBinary,
+            signal: operationSignal,
+          })
+        } finally {
+          rmSync(clearDumpPath, { force: true })
+        }
+        abortIfRequested()
 
-      const verifyClient = await connectClient(target.connectionString)
-      try {
-        const counts = await readTableCounts(verifyClient)
-        compareBaselineCounts(counts, bundle.baseline.counts)
-        const migrationsHash = await readMigrationsHash(verifyClient)
-        if (migrationsHash !== bundle.baseline.migrationsHash) {
-          throw new Error("restored migration hash differs from the backup baseline")
+        const verifyClient = await connectClient(target.connectionString)
+        try {
+          const counts = await readTableCounts(verifyClient)
+          compareBaselineCounts(counts, bundle.baseline.counts)
+          const migrationsHash = await readMigrationsHash(verifyClient)
+          if (migrationsHash !== bundle.baseline.migrationsHash) {
+            throw new Error("restored migration hash differs from the backup baseline")
+          }
+          await checkRateLimitTable(verifyClient)
+          if (bundle.baseline.counts["app.contact_rate_limit"] !== undefined) {
+            throw new Error("the rate-limit table never enters the backup baseline")
+          }
+        } finally {
+          await verifyClient.end().catch(() => undefined)
         }
-        await checkRateLimitTable(verifyClient)
-        if (bundle.baseline.counts["app.contact_rate_limit"] !== undefined) {
-          throw new Error("the rate-limit table never enters the backup baseline")
+        abortIfRequested()
+        await target.migrate(target.connectionString)
+        abortIfRequested()
+        let report: RestorationMergeReport
+        const migrated = await connectClient(target.connectionString)
+        try {
+          const migratedHash = await readMigrationsHash(migrated)
+          if (migratedHash !== target.expectedMigrationsHash) {
+            throw new Error("migrations did not reach the expected hash")
+          }
+          if ((await checkRateLimitTable(migrated)) !== "ready") {
+            throw new Error("the restored rate-limit table is missing after migrations")
+          }
+          await verifyTriggerOwner(migrated)
+          report = await applyRestorationMerge(migrated, bundle, options.bundle.clock)
+        } finally {
+          await migrated.end().catch(() => undefined)
         }
-      } finally {
-        await verifyClient.end().catch(() => undefined)
-      }
-      if (target.signal?.aborted) throw new Error("restore aborted")
-      await target.migrate(target.connectionString)
-      let report: RestorationMergeReport
-      const migrated = await connectClient(target.connectionString)
-      try {
-        const migratedHash = await readMigrationsHash(migrated)
-        if (migratedHash !== target.expectedMigrationsHash) {
-          throw new Error("migrations did not reach the expected hash")
+        const sanitizeClient = await connectClient(target.connectionString)
+        let sanitized: SanitizedAuthResult
+        try {
+          sanitized = await sanitizeRestoredAuth(sanitizeClient, await options.bundle.clock.now())
+        } finally {
+          await sanitizeClient.end().catch(() => undefined)
         }
-        if ((await checkRateLimitTable(migrated)) !== "ready") {
-          throw new Error("the restored rate-limit table is missing after migrations")
-        }
-        await verifyTriggerOwner(migrated)
-        report = await applyRestorationMerge(migrated, bundle, options.bundle.clock)
-      } finally {
-        await migrated.end().catch(() => undefined)
-      }
-      const sanitizeClient = await connectClient(target.connectionString)
-      let sanitized: SanitizedAuthResult
-      try {
-        sanitized = await sanitizeRestoredAuth(sanitizeClient, await options.bundle.clock.now())
-      } finally {
-        await sanitizeClient.end().catch(() => undefined)
-      }
-      let bootstrapRan = false
-      if (target.bootstrapOwner) {
+        abortIfRequested()
+        let bootstrapRan = false
         await target.bootstrapOwner()
         bootstrapRan = true
+        abortIfRequested()
+        return {
+          manifestId: bundle.manifest.id,
+          activeConfig: bundle.activeConfig,
+          coverage: bundle.coverage,
+          merge: report,
+          sanitized,
+          bootstrapRan,
+        }
       }
-      return {
-        manifestId: bundle.manifest.id,
-        activeConfig: bundle.activeConfig,
-        coverage: bundle.coverage,
-        merge: report,
-        sanitized,
-        bootstrapRan,
-      }
-    }
-  )
+    )
+  } finally {
+    if (watchdog) clearTimeout(watchdog)
+    target.signal?.removeEventListener("abort", onExternalAbort)
+    process.off("SIGHUP", onSighup)
+    process.off("SIGINT", onSigint)
+    process.off("SIGTERM", onSigterm)
+  }
 }

@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
+import { once } from "node:events"
 import {
   chmodSync,
   copyFileSync,
@@ -12,6 +14,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import pg from "pg"
 import { afterEach, describe, expect, inject, it } from "vitest"
@@ -40,6 +43,7 @@ import {
   validateRestorationBundle,
   type RestorationBundleOptions,
   type RestorationSource,
+  type RestorationTargetOptions,
   type TotalLossConfirmation,
   type TotalLossAuditRecord,
 } from "./restoration.ts"
@@ -335,23 +339,21 @@ const restoreIntoNewDatabase = async (
         pgRestoreBinary: world.tools.pgRestore,
         tempRoot: join(world.root, `tmp-${name}`),
         ...(options.sanitize !== undefined ? { sanitize: options.sanitize } : {}),
-        bootstrapOwner:
-          options.bootstrap === false || !organizationId
-            ? undefined
-            : async () => {
-                const pool = new pg.Pool({ connectionString: url, max: 1 })
-                listenPoolErrors(pool, () => undefined)
-                try {
-                  await bootstrapOwner(createDatabase({ client: pool }), {
-                    organizationId,
-                    organizationName: "Synthetic Organization",
-                    email: options.bootstrapEmail ?? "owner@example.com",
-                    name: "Synthetic Owner",
-                  })
-                } finally {
-                  await closePool(pool).catch(() => false)
-                }
-              },
+        bootstrapOwner: async () => {
+          if (options.bootstrap === false || !organizationId) return
+          const pool = new pg.Pool({ connectionString: url, max: 1 })
+          listenPoolErrors(pool, () => undefined)
+          try {
+            await bootstrapOwner(createDatabase({ client: pool }), {
+              organizationId,
+              organizationName: "Synthetic Organization",
+              email: options.bootstrapEmail ?? "owner@example.com",
+              name: "Synthetic Owner",
+            })
+          } finally {
+            await closePool(pool).catch(() => false)
+          }
+        },
       },
     })
     return { result, adminUrl, name, url }
@@ -809,6 +811,70 @@ describe("restoration cases (b) to (g) and union precedence", () => {
       await dropDatabase(restored.adminUrl, restored.name)
     }
   })
+
+  it("applies a valid hold batch into the union and changes state and message", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    const target = await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const holdSequence = (BigInt(backup.manifest.erasureSequence) + 1n).toString()
+    const holdDestination = createLocalErasureDestination(join(world.root, "hold-valid"))
+    await writeCraftedBatch(
+      world,
+      holdDestination,
+      [
+        {
+          organizationId,
+          operationId: target.operationId,
+          messageId: target.messageId,
+          occurredAt: "2026-12-24T10:06:00.000Z",
+          state: "done",
+          stateVersion: 2,
+          reason: null,
+          sequence: holdSequence,
+        },
+      ],
+      holdSequence,
+      "2026-12-24T10:06:00.000Z"
+    )
+    world.clock.set("2026-12-24T10:10:00.000Z")
+    const bundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+      erasureSources: [{ kind: "hold", destination: holdDestination }],
+    })
+    const restored = await restoreIntoNewDatabase(world, database, bundle, { bootstrap: false })
+    try {
+      expect(restored.result.merge.erasedMessages).toBeGreaterThanOrEqual(1)
+      await withTargetPool(restored.adminUrl, restored.name, async (pool) => {
+        const { rows } = await pool.query(
+          `select
+             (select erased_at is not null from app.contact_message where id = $2) as erased,
+             (select name is null and email is null and message is null
+                from app.contact_message where id = $2) as cleared,
+             (select status from app.operation where id = $1) as status,
+             (select state from app.erasure_registry where operation_id = $1) as registered,
+             (select state_version from app.erasure_registry where operation_id = $1) as version,
+             (select sequence::text from app.erasure_registry where operation_id = $1) as sequence,
+             (select count(*)::int from app.audit_entry
+                where operation_id = $1 and decision = 'allowed') as audits`,
+          [target.operationId, target.messageId]
+        )
+        expect(rows).toEqual([
+          {
+            erased: true,
+            cleared: true,
+            status: "succeeded",
+            registered: "done",
+            version: 2,
+            sequence: holdSequence,
+            audits: 1,
+          },
+        ])
+      })
+    } finally {
+      await dropDatabase(restored.adminUrl, restored.name)
+    }
+  })
 })
 
 describe("restoration configuration rotation (Spec 004, 8.1, T31)", () => {
@@ -1249,6 +1315,7 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
             migrate: (connection) => runMigrations(connection),
             pgRestoreBinary: world.tools.pgRestore,
             tempRoot: join(world.root, "tmp-baseline"),
+            bootstrapOwner: async () => undefined,
           },
         })
       ).rejects.toThrow(/baseline/)
@@ -1272,6 +1339,7 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
             migrate: (connection) => runMigrations(connection),
             pgRestoreBinary: world.tools.pgRestore,
             tempRoot: join(world.root, "tmp-nonempty"),
+            bootstrapOwner: async () => undefined,
           },
         })
       ).rejects.toThrow(/target database is not empty/)
@@ -1440,6 +1508,16 @@ describe("two consecutive restorations (Spec 004, 8.1, T31/T41)", () => {
         firstRegistry = Object.fromEntries(
           rows.map((row) => [row.operation_id, { state: row.state, sequence: row.sequence }])
         )
+        expect(
+          Object.fromEntries(
+            Object.entries(firstRegistry).map(([operationId, entry]) => [operationId, entry.state])
+          )
+        ).toEqual({
+          [eraseTarget.operationId]: "done",
+          [denyTarget.operationId]: "denied",
+          [failTarget.operationId]: "denied",
+          [pendingOperationId]: "done",
+        })
         const state = await pool.query(
           `select
              (select erased_at is not null from app.contact_message where id = $1) as erased_message,
@@ -1509,14 +1587,11 @@ describe("two consecutive restorations (Spec 004, 8.1, T31/T41)", () => {
                from app.erasure_registry where organization_id = $1`,
             [organizationId]
           )
-          for (const row of all.rows) {
-            const previous = firstRegistry[row.operation_id]
-            expect(previous, row.operation_id).toBeDefined()
-            expect(row.state, row.operation_id).toBe(previous!.state)
-            expect(BigInt(row.sequence), row.operation_id).toBeGreaterThanOrEqual(
-              BigInt(previous!.sequence)
-            )
-          }
+          expect(Object.keys(firstRegistry).length).toBeGreaterThan(0)
+          const secondRegistry = Object.fromEntries(
+            all.rows.map((row) => [row.operation_id, { state: row.state, sequence: row.sequence }])
+          )
+          expect(secondRegistry).toEqual(firstRegistry)
           const state = await pool.query(
             `select
                (select erased_at is not null from app.contact_message where id = $1) as erased_message,
@@ -1597,6 +1672,7 @@ sleep 30
           pgRestoreBinary: hangingRestore,
           tempRoot,
           signal: controller.signal,
+          bootstrapOwner: async () => undefined,
         },
       }).catch((error: Error) => error)
       const deadline = Date.now() + 10_000
@@ -1615,6 +1691,173 @@ sleep 30
         : []
       expect(leftovers).toEqual([])
       expect(existsSync(tempRoot) ? readdirSync(tempRoot) : []).toEqual([])
+    } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
+
+  it.each([
+    ["SIGTERM", 143],
+    ["SIGINT", 130],
+  ] as const)(
+    "removes the clear dump and exits on a real %s during pg_restore",
+    { timeout: 30_000 },
+    async (signal, expectedCode) => {
+      const world = await createWorld()
+      const organizationId = await database.createOrganization()
+      await insertMessageAndOperation(database.pool, organizationId)
+      const backup = await takeBackup(world, database.backupUrl)
+      const marker = join(world.root, "restore-started")
+      const pidFile = join(world.root, "restore-pid")
+      const hangingRestore = join(world.root, "pg_restore-hanging.sh")
+      writeFileSync(
+        hangingRestore,
+        `#!/bin/sh
+if [ "$1" = "--list" ]; then
+  exec "${world.tools.pgRestore}" "$@"
+fi
+echo $$ > "${pidFile}"
+touch "${marker}"
+sleep 30
+`,
+        { mode: 0o700 }
+      )
+      const adminUrl = inject("adminDatabaseUrl")
+      const name = uniqueTestDatabaseName(`portfolio_test_signal_${signal.toLowerCase()}`)
+      const targetUrl = await createEmptyDatabase(adminUrl, name)
+      const tempRoot = join(world.root, `tmp-signal-${signal.toLowerCase()}`)
+      const bundle = buildBundle(world, database, backup, {
+        source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+      })
+      const fixturePath = join(world.root, `restore-fixture-${signal}.json`)
+      writeFileSync(
+        fixturePath,
+        JSON.stringify({
+          now: "2026-12-24T10:10:00.000Z",
+          bundle: {
+            backupDirectory: bundle.backupDirectory,
+            signingPublicKeys: bundle.signingPublicKeys,
+            ageIdentity: bundle.ageIdentity,
+            config: bundle.config,
+            erasureSources: [{ kind: "erasures", directory: world.erasures }],
+            maxCoverageGapMs: bundle.maxCoverageGapMs,
+            source: { kind: "total-loss", lossAt: "2026-12-24T10:10:00.000Z" },
+            authorization: bundle.authorization,
+          },
+          target: {
+            connectionString: targetUrl,
+            expectedMigrationsHash: await latestMigrationsHash(database.pool),
+            pgRestoreBinary: hangingRestore,
+            tempRoot,
+          },
+        })
+      )
+      const childScript = fileURLToPath(new URL("./testing/restore-child.ts", import.meta.url))
+      const child = spawn(process.execPath, [childScript, fixturePath], {
+        env: {
+          ...process.env,
+          NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let stdout = ""
+      let stderr = ""
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      let pid = 0
+      try {
+        const deadline = Date.now() + 10_000
+        const clearDumpPresent = () =>
+          existsSync(tempRoot) &&
+          readdirSync(tempRoot).some((entry) => existsSync(join(tempRoot, entry, "database.dump")))
+        while (!existsSync(marker) || !clearDumpPresent()) {
+          if (Date.now() > deadline) {
+            throw new Error(`restore child did not reach pg_restore (${stderr})`)
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        pid = Number(readFileSync(pidFile, "utf8"))
+        const started = Date.now()
+        child.kill(signal)
+        const closed = once(child, "close") as Promise<[number | null, NodeJS.Signals | null]>
+        const [code, childSignal] = await Promise.race([
+          closed,
+          new Promise<never>((_, reject) => {
+            const timer = setTimeout(
+              () => reject(new Error("restore child did not exit after signal")),
+              8_000
+            )
+            timer.unref()
+          }),
+        ])
+        expect({ code, signal: childSignal }).toEqual({ code: expectedCode, signal: null })
+        expect(Date.now() - started).toBeLessThan(8_000)
+        expect(stdout).toBe("")
+        const leftovers = existsSync(tempRoot)
+          ? readdirSync(tempRoot).flatMap((entry) => {
+              const path = join(tempRoot, entry)
+              return [path]
+            })
+          : []
+        expect(leftovers).toEqual([])
+        expect(stdout).not.toContain("completed")
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+        if (pid > 0) {
+          try {
+            process.kill(-pid, "SIGKILL")
+          } catch {
+            try {
+              process.kill(pid, "SIGKILL")
+            } catch {
+              // already gone
+            }
+          }
+        }
+        await dropDatabase(adminUrl, name)
+      }
+    }
+  )
+})
+
+describe("restoration requires an explicit owner bootstrap (Spec 004, 8.2, P3r)", () => {
+  const database = setupTestDatabase()
+
+  it("refuses to conclude without bootstrapOwner before touching the target", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_no_bootstrap")
+    const targetUrl = await createEmptyDatabase(adminUrl, name)
+    try {
+      const target = {
+        connectionString: targetUrl,
+        expectedMigrationsHash: await latestMigrationsHash(database.pool),
+        migrate: (connection: string) => runMigrations(connection),
+        pgRestoreBinary: world.tools.pgRestore,
+        tempRoot: join(world.root, "tmp-no-bootstrap"),
+      } as unknown as RestorationTargetOptions
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: buildBundle(world, database, backup, {
+            source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+          }),
+          incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+          target,
+        })
+      ).rejects.toThrow(/explicit owner bootstrap/i)
+      const targetCheck = new pg.Pool({ connectionString: targetUrl, max: 1 })
+      listenPoolErrors(targetCheck, () => undefined)
+      try {
+        const empty = await targetCheck.query<{ app: string | null }>(
+          "select to_regnamespace('app')::text as app"
+        )
+        expect(empty.rows).toEqual([{ app: null }])
+      } finally {
+        await closePool(targetCheck).catch(() => false)
+      }
     } finally {
       await dropDatabase(adminUrl, name)
     }

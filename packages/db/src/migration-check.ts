@@ -57,8 +57,11 @@ const ERASURE_FUNCTION_BODY = "function app.register_erasure body"
 const ERASURE_TRIGGER_WHEN = "trigger register_erasure WHEN clause"
 const ERASURE_TRIGGER_CALLS = "trigger register_erasure calls app.register_erasure"
 const ERASURE_BACKFILL = "erasure registry backfill"
+const ERASURE_STATE_FUNCTION = "function app.erasure_registry_state"
+const ERASURE_STATE_FUNCTION_BODY = "function app.erasure_registry_state body"
 
 const FUNCTION_CREATE = /(^|; )create (or replace )?function app\.register_erasure\b/
+const STATE_FUNCTION_CREATE = /(^|; )create (or replace )?function app\.erasure_registry_state\b/
 const TRIGGER_CREATE =
   /(^|; )create constraint trigger register_erasure after insert or update of status on app\.operation deferrable initially deferred /
 // The last definition is the one that runs. Without SECURITY DEFINER, the API and the worker could not
@@ -74,6 +77,15 @@ const FUNCTION_BODY = [
   "coalesce(o.completed_at, o.created_at)",
   "from app.operation o where o.organization_id = new.organization_id and o.id = new.id",
   "on conflict (organization_id, operation_id) do update set state = excluded.state, state_version = excluded.state_version, reason = excluded.reason, occurred_at = excluded.occurred_at, sequence = excluded.sequence where registered.state_version < excluded.state_version;",
+]
+const STATE_FUNCTION_BODY = [
+  "returns text",
+  "language sql",
+  "stable",
+  "security definer",
+  "set search_path = ''",
+  "select state from app.erasure_registry",
+  "where organization_id = p_organization_id and operation_id = p_operation_id",
 ]
 const TRIGGER_WHEN = "for each row when (new.action = 'contact-message.erase')"
 const TRIGGER_CALLS = "execute function app.register_erasure()"
@@ -105,6 +117,8 @@ export const missingErasureObjects = (migrationsFolder: string): string[] => {
   let triggerWhenValid = false
   let triggerCallsValid = false
   let backfillValid = false
+  let stateFunctionPresent = false
+  let stateFunctionBodyValid = false
 
   for (const { tag } of readJournal(migrationsFolder).entries) {
     const sql = readFileSync(join(migrationsFolder, `${tag}.sql`), "utf8")
@@ -118,6 +132,9 @@ export const missingErasureObjects = (migrationsFolder: string): string[] => {
       if (FUNCTION_CREATE.test(statement)) {
         functionPresent = true
         functionBodyValid = includesAll(statement, FUNCTION_BODY)
+      } else if (STATE_FUNCTION_CREATE.test(statement)) {
+        stateFunctionPresent = true
+        stateFunctionBodyValid = includesAll(statement, STATE_FUNCTION_BODY)
       } else if (TRIGGER_CREATE.test(statement)) {
         triggerPresent = true
         triggerWhenValid = statement.includes(TRIGGER_WHEN)
@@ -129,10 +146,27 @@ export const missingErasureObjects = (migrationsFolder: string): string[] => {
       if (/(^|; )alter function app\.register_erasure\b[^;]*\bsecurity invoker\b/.test(statement)) {
         functionBodyValid = false
       }
+      if (
+        /(^|; )alter function app\.erasure_registry_state\b[^;]*\bsecurity invoker\b/.test(
+          statement
+        ) ||
+        /(^|; )alter function app\.erasure_registry_state\b[^;]*\breset search_path\b/.test(
+          statement
+        ) ||
+        /(^|; )alter function app\.erasure_registry_state\b[^;]*\bset search_path = [^']/.test(
+          statement
+        )
+      ) {
+        stateFunctionBodyValid = false
+      }
 
       const removed: string[] = []
       if (/(^|; )drop function (if exists )?app\.register_erasure\b/.test(statement)) {
         removed.push("function", "trigger")
+      }
+      if (/(^|; )drop function (if exists )?app\.erasure_registry_state\b/.test(statement)) {
+        stateFunctionPresent = false
+        stateFunctionBodyValid = false
       }
       if (/(^|; )drop trigger (if exists )?register_erasure on app\.operation\b/.test(statement)) {
         removed.push("trigger")
@@ -168,5 +202,7 @@ export const missingErasureObjects = (migrationsFolder: string): string[] => {
     if (!triggerCallsValid) missing.push(ERASURE_TRIGGER_CALLS)
   }
   if (!backfillValid) missing.push(ERASURE_BACKFILL)
+  if (!stateFunctionPresent) missing.push(ERASURE_STATE_FUNCTION)
+  else if (!stateFunctionBodyValid) missing.push(ERASURE_STATE_FUNCTION_BODY)
   return missing
 }
