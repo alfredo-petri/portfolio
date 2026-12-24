@@ -2,6 +2,10 @@ import { describe, expect, it } from "vitest"
 
 import {
   buildOtlpPayload,
+  canTrackLcp,
+  clampRumSpanTimes,
+  createClsTracker,
+  recordLayoutShift,
   errorFingerprintInput,
   normalizeAssetPath,
   normalizeVitalValue,
@@ -208,6 +212,59 @@ describe("browser RUM contract", () => {
       normalizeAssetPath("https://evil.example.test/secret?q=1", "https://alfredopetri.dev.br")
     ).toBe("external")
     expect(normalizeAssetPath("", "https://alfredopetri.dev.br")).toBe("inline")
+  })
+
+  it("keeps the largest CLS session window with a 1 s gap and 5 s cap", () => {
+    const origin = 1_700_000_000_000
+    let tracker = createClsTracker(origin)
+    tracker = recordLayoutShift(tracker, { startTime: 1_000, value: 0.08 }, origin)
+    tracker = recordLayoutShift(tracker, { startTime: 2_500, value: 0.08 }, origin)
+    expect(tracker.maxValue).toBeCloseTo(0.08)
+
+    let t2 = createClsTracker(origin)
+    t2 = recordLayoutShift(t2, { startTime: 1_000, value: 0.04 }, origin)
+    t2 = recordLayoutShift(t2, { startTime: 1_500, value: 0.04 }, origin)
+    expect(t2.maxValue).toBeCloseTo(0.08)
+
+    let t3 = createClsTracker(origin)
+    t3 = recordLayoutShift(t3, { startTime: 1_000, value: 0.05 }, origin)
+    t3 = recordLayoutShift(t3, { startTime: 1_800, value: 0.01 }, origin)
+    t3 = recordLayoutShift(t3, { startTime: 2_600, value: 0.01 }, origin)
+    t3 = recordLayoutShift(t3, { startTime: 3_400, value: 0.01 }, origin)
+    t3 = recordLayoutShift(t3, { startTime: 4_200, value: 0.01 }, origin)
+    expect(t3.maxValue).toBeCloseTo(0.09)
+    t3 = recordLayoutShift(t3, { startTime: 6_000, value: 0.01 }, origin)
+    expect(t3.maxValue).toBeCloseTo(0.09)
+
+    let ignored = createClsTracker(origin)
+    ignored = recordLayoutShift(
+      ignored,
+      { startTime: 1_000, value: 0.5, hadRecentInput: true },
+      origin
+    )
+    expect(ignored.maxValue).toBe(0)
+  })
+
+  it("clamps span times into the gateway timestamp window", () => {
+    const now = 1_700_000_000_000
+    const day = 24 * 60 * 60 * 1000
+    const old = clampRumSpanTimes(now - 25 * 60 * 60 * 1000, now, now)
+    expect(old.startMs).toBeGreaterThanOrEqual(now - day)
+    expect(old.startMs).toBeLessThanOrEqual(now)
+    expect(old.endMs).toBe(now)
+    expect(old.endMs).toBeGreaterThanOrEqual(old.startMs)
+    const recent = clampRumSpanTimes(now - 1_000, now - 500, now)
+    expect(recent).toEqual({ startMs: now - 1_000, endMs: now - 500 })
+    const bothOld = clampRumSpanTimes(now - 30 * 60 * 60 * 1000, now - 29 * 60 * 60 * 1000, now)
+    expect(bothOld.startMs).toBeGreaterThanOrEqual(now - day)
+    expect(bothOld.endMs).toBeGreaterThanOrEqual(bothOld.startMs)
+    expect(bothOld.endMs).toBeLessThanOrEqual(now)
+  })
+
+  it("tracks LCP only on a page that started and remains visible", () => {
+    expect(canTrackLcp(false, "visible")).toBe(true)
+    expect(canTrackLcp(true, "visible")).toBe(false)
+    expect(canTrackLcp(false, "hidden")).toBe(false)
   })
 
   it("rejects invalid resource values", () => {

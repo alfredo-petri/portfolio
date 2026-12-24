@@ -1,17 +1,24 @@
 import {
   buildOtlpPayload,
+  canTrackLcp,
+  clampRumSpanTimes,
+  createClsTracker,
   errorFingerprintInput,
   normalizeAssetPath,
   normalizeVitalValue,
   parseBuildMeta,
   randomHex,
+  recordLayoutShift,
   routeForPath,
   RUM_ENDPOINT,
   sha256Hex,
   type ErrorType,
   type RumSpanSpec,
-  type VitalName,
 } from "./contract.ts"
+
+const MAX_ERROR_SPANS = 20
+const MAX_ERROR_REQUESTS = 3
+const ERROR_FLUSH_DELAY_MS = 250
 
 const startBrowserRum = (): void => {
   type InteractionEntry = { value: number; startMs: number; endMs: number }
@@ -22,17 +29,42 @@ const startBrowserRum = (): void => {
   if (build) {
     const origin = location.origin
     const timeOrigin = performance.timeOrigin
+    const startedHidden = document.visibilityState !== "visible"
     const instanceId = randomHex(16)
     const pending: RumSpanSpec[] = []
-    let flushScheduled = false
-    let vitalsFlushed = false
+    let errorFlushTimer: ReturnType<typeof setTimeout> | undefined
+    let recordedErrors = 0
+    let errorRequests = 0
+    const seenErrors = new Set<string>()
+    let lastSentLcpValue: number | undefined
+    let lastSentClsValue: number | undefined
+    let lastSentInpKey: string | undefined
+    let inpDirty = false
+
+    const cancelErrorFlush = (): void => {
+      if (errorFlushTimer !== undefined) {
+        clearTimeout(errorFlushTimer)
+        errorFlushTimer = undefined
+      }
+    }
 
     const flush = (): void => {
+      cancelErrorFlush()
       if (pending.length === 0) return
       const batch = pending.splice(0, 64)
+      const allowed = batch.filter(
+        (spec) => !(spec.kind === "js_error" && errorRequests >= MAX_ERROR_REQUESTS)
+      )
+      if (allowed.length === 0) return
+      if (allowed.some((spec) => spec.kind === "js_error")) errorRequests++
+      const now = Date.now()
+      const normalized = allowed.map((spec) => {
+        const times = clampRumSpanTimes(spec.startMs, spec.endMs, now)
+        return { ...spec, startMs: times.startMs, endMs: times.endMs } as RumSpanSpec
+      })
       const payload = buildOtlpPayload(
         { serviceVersion: build.serviceVersion, vcsRevision: build.vcsRevision, instanceId },
-        batch
+        normalized
       )
       const body = JSON.stringify(payload)
       if (new TextEncoder().encode(body).byteLength > 64 * 1024) return
@@ -42,19 +74,18 @@ const startBrowserRum = (): void => {
         body,
         keepalive: true,
         credentials: "omit",
-        mode: "same-origin",
+        mode: "cors",
         cache: "no-store",
         referrerPolicy: "no-referrer",
       }).catch(() => {})
     }
 
-    const scheduleFlush = (): void => {
-      if (flushScheduled) return
-      flushScheduled = true
-      Promise.resolve().then(() => {
-        flushScheduled = false
+    const scheduleErrorFlush = (): void => {
+      if (errorFlushTimer !== undefined) return
+      errorFlushTimer = setTimeout(() => {
+        errorFlushTimer = undefined
         flush()
-      })
+      }, ERROR_FLUSH_DELAY_MS)
     }
 
     const recordError = async (
@@ -63,9 +94,13 @@ const startBrowserRum = (): void => {
       line: number,
       column: number
     ): Promise<void> => {
+      const key = errorFingerprintInput(errorType, asset, line, column)
+      if (seenErrors.has(key) || recordedErrors >= MAX_ERROR_SPANS) return
+      seenErrors.add(key)
+      recordedErrors++
       let fingerprint: string | undefined
       try {
-        fingerprint = await sha256Hex(errorFingerprintInput(errorType, asset, line, column))
+        fingerprint = await sha256Hex(key)
       } catch {
         fingerprint = undefined
       }
@@ -78,11 +113,12 @@ const startBrowserRum = (): void => {
         startMs: now,
         endMs: now,
       })
-      scheduleFlush()
+      scheduleErrorFlush()
     }
 
     let lcp: { value: number; startMs: number } | undefined
     const processLcp = (entries: readonly PerformanceEntry[]): void => {
+      if (!canTrackLcp(startedHidden, document.visibilityState)) return
       for (const entry of entries) {
         lcp = { value: entry.startTime, startMs: timeOrigin + entry.startTime }
       }
@@ -95,14 +131,19 @@ const startBrowserRum = (): void => {
       // Unsupported observers simply omit that vital.
     }
 
-    let cls = 0
-    let clsStartMs = timeOrigin
+    let clsTracker = createClsTracker(timeOrigin)
     const processCls = (entries: readonly PerformanceEntry[]): void => {
       for (const entry of entries) {
         const shift = entry as PerformanceEntry & { value?: number; hadRecentInput?: boolean }
-        if (shift.hadRecentInput) continue
-        cls = Math.min(1, cls + (shift.value ?? 0))
-        clsStartMs = Math.min(clsStartMs, timeOrigin + entry.startTime)
+        clsTracker = recordLayoutShift(
+          clsTracker,
+          {
+            startTime: entry.startTime,
+            value: shift.value ?? 0,
+            hadRecentInput: shift.hadRecentInput,
+          },
+          timeOrigin
+        )
       }
     }
     let clsObserver: PerformanceObserver | undefined
@@ -125,6 +166,7 @@ const startBrowserRum = (): void => {
             Math.min(startMs + entry.duration, Math.max(startMs, Date.now()))
           )
           inp = { value: entry.duration, startMs, endMs }
+          inpDirty = true
         }
       }
     }
@@ -145,8 +187,6 @@ const startBrowserRum = (): void => {
     }
 
     const flushVitals = (): void => {
-      if (vitalsFlushed) return
-      vitalsFlushed = true
       processLcp(lcpObserver?.takeRecords() ?? [])
       processCls(clsObserver?.takeRecords() ?? [])
       processInp(eventObserver?.takeRecords() ?? [])
@@ -154,7 +194,7 @@ const startBrowserRum = (): void => {
       const end = Date.now()
       if (lcp) {
         const value = normalizeVitalValue("LCP", lcp.value)
-        if (value !== undefined) {
+        if (value !== undefined && value !== lastSentLcpValue) {
           pending.push({
             kind: "web_vitals",
             route,
@@ -163,31 +203,37 @@ const startBrowserRum = (): void => {
             startMs: lcp.startMs,
             endMs: Math.max(lcp.startMs, end),
           })
+          lastSentLcpValue = value
         }
       }
-      const clsValue = normalizeVitalValue("CLS", cls)
-      if (clsValue !== undefined) {
+      const clsValue = normalizeVitalValue("CLS", clsTracker.maxValue)
+      if (clsValue !== undefined && clsValue !== lastSentClsValue) {
         pending.push({
           kind: "web_vitals",
           route,
           vital: "CLS",
           value: clsValue,
-          startMs: clsStartMs,
-          endMs: Math.max(clsStartMs, end),
+          startMs: clsTracker.maxStartMs,
+          endMs: Math.max(clsTracker.maxStartMs, end),
         })
+        lastSentClsValue = clsValue
       }
       if (inp) {
-        const vitalName: VitalName = "INP"
-        const value = normalizeVitalValue(vitalName, inp.value)
+        const value = normalizeVitalValue("INP", inp.value)
         if (value !== undefined) {
-          pending.push({
-            kind: "web_vitals",
-            route,
-            vital: vitalName,
-            value,
-            startMs: inp.startMs,
-            endMs: inp.endMs,
-          })
+          const key = `${value}|${inp.startMs}|${inp.endMs}`
+          if (inpDirty || key !== lastSentInpKey) {
+            pending.push({
+              kind: "web_vitals",
+              route,
+              vital: "INP",
+              value,
+              startMs: inp.startMs,
+              endMs: inp.endMs,
+            })
+            lastSentInpKey = key
+            inpDirty = false
+          }
         }
       }
       flush()

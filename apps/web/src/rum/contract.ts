@@ -65,6 +65,83 @@ const VITAL_THRESHOLDS: Readonly<Record<VitalName, readonly [number, number]>> =
   CLS: [0.1, 0.25],
 }
 
+export const CLS_SESSION_GAP_MS = 1_000
+export const CLS_SESSION_MAX_MS = 5_000
+export const RUM_SPAN_MAX_AGE_MS = 24 * 60 * 60 * 1000 - 60_000
+
+export type LayoutShiftInput = {
+  startTime: number
+  value: number
+  hadRecentInput?: boolean
+}
+
+export type ClsTracker = {
+  maxValue: number
+  windowValue: number
+  windowStart: number
+  windowLast: number
+  maxStartMs: number
+  maxEndMs: number
+  hasShift: boolean
+}
+
+export const createClsTracker = (timeOrigin: number): ClsTracker => ({
+  maxValue: 0,
+  windowValue: 0,
+  windowStart: 0,
+  windowLast: 0,
+  maxStartMs: timeOrigin,
+  maxEndMs: timeOrigin,
+  hasShift: false,
+})
+
+export const recordLayoutShift = (
+  state: ClsTracker,
+  shift: LayoutShiftInput,
+  timeOrigin: number
+): ClsTracker => {
+  if (
+    shift.hadRecentInput ||
+    !Number.isFinite(shift.startTime) ||
+    !Number.isFinite(shift.value) ||
+    shift.value <= 0
+  ) {
+    return state
+  }
+  const startTime = Math.max(0, shift.startTime)
+  const sameWindow =
+    state.hasShift &&
+    startTime - state.windowLast < CLS_SESSION_GAP_MS &&
+    startTime - state.windowStart < CLS_SESSION_MAX_MS
+  const windowStart = sameWindow ? state.windowStart : startTime
+  const windowValue = sameWindow ? state.windowValue + shift.value : shift.value
+  const isNewMax = windowValue > state.maxValue
+  return {
+    maxValue: isNewMax ? windowValue : state.maxValue,
+    windowValue,
+    windowStart,
+    windowLast: startTime,
+    maxStartMs: isNewMax ? timeOrigin + windowStart : state.maxStartMs,
+    maxEndMs: isNewMax ? timeOrigin + startTime : state.maxEndMs,
+    hasShift: true,
+  }
+}
+
+export const clampRumSpanTimes = (
+  startMs: number,
+  endMs: number,
+  nowMs: number
+): { startMs: number; endMs: number } => {
+  const now = Math.max(1, Math.trunc(nowMs))
+  const lower = Math.max(1, now - RUM_SPAN_MAX_AGE_MS)
+  const start = Math.min(now, Math.max(Math.trunc(startMs), lower))
+  const end = Math.min(now, Math.max(Math.trunc(endMs), start))
+  return { startMs: start, endMs: Math.max(start, end) }
+}
+
+export const canTrackLcp = (startedHidden: boolean, visibilityState: string): boolean =>
+  !startedHidden && visibilityState === "visible"
+
 export const parseBuildMeta = (content: string | null | undefined): RumBuildMeta | undefined => {
   if (!content) return undefined
   const parts = content.split("+")

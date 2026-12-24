@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test, type BrowserContext } from "@playwright/test"
 import { gzipSync } from "node:zlib"
 
 import {
@@ -197,7 +197,7 @@ const expectGatewayResponse = (post: BrowserPost): void => {
   expect(post.headers.cookie).toBeUndefined()
   expect(post.headers.authorization).toBeUndefined()
   expect(post.headers.referer).toBeUndefined()
-  expect(post.headers.origin === ORIGIN || post.headers.origin === undefined).toBe(true)
+  expect(post.headers.origin).toBe(ORIGIN)
   expect(post.responseStatus).toBe(200)
   expect(post.responseHeaders["access-control-allow-origin"]).toBeUndefined()
   expect(post.responseHeaders["set-cookie"]).toBeUndefined()
@@ -239,6 +239,106 @@ const startRumEnvironment = async (
       webTemp.cleanup()
     },
   }
+}
+
+type FakePerformanceOptions = {
+  hidden?: boolean
+  timeOriginOffsetMs?: number
+  fakeFetch?: boolean
+}
+
+const installFakePerformance = async (
+  context: BrowserContext,
+  options: FakePerformanceOptions = {}
+): Promise<void> => {
+  await context.addInitScript((opts) => {
+    if (opts.timeOriginOffsetMs) {
+      const realTimeOrigin = performance.timeOrigin
+      Object.defineProperty(performance, "timeOrigin", {
+        configurable: true,
+        get: () => realTimeOrigin + (opts.timeOriginOffsetMs ?? 0),
+      })
+    }
+    let visible = !opts.hidden
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (visible ? "visible" : "hidden"),
+    })
+    Object.defineProperty(document, "hidden", {
+      configurable: true,
+      get: () => !visible,
+    })
+    const listeners: {
+      type: string
+      callback: (list: { getEntries: () => unknown[] }) => void
+    }[] = []
+    class FakePerformanceObserver {
+      constructor(private readonly callback: (list: { getEntries: () => unknown[] }) => void) {}
+      observe(init: { type?: string; entryTypes?: string[] }): void {
+        const type = init.type ?? init.entryTypes?.[0] ?? ""
+        listeners.push({ type, callback: this.callback })
+      }
+      disconnect(): void {}
+      takeRecords(): unknown[] {
+        return []
+      }
+    }
+    Reflect.set(window, "PerformanceObserver", FakePerformanceObserver)
+    Reflect.set(window, "__rumEmit", (type: string, entry: unknown) => {
+      for (const listener of listeners.filter((item) => item.type === type)) {
+        listener.callback({ getEntries: () => [entry] })
+      }
+    })
+    Reflect.set(window, "__setVisibility", (next: string) => {
+      visible = next === "visible"
+      document.dispatchEvent(new Event("visibilitychange"))
+    })
+    if (opts.fakeFetch) {
+      const calls: unknown[] = []
+      Reflect.set(window, "__rumFetches", calls)
+      const realFetch = window.fetch.bind(window)
+      window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+        if (url.endsWith("/rum/v1/traces")) {
+          calls.push({ url, method: init?.method, body: init?.body, headers: init?.headers })
+          return Promise.resolve(
+            new Response("{}", {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          )
+        }
+        return realFetch(input, init)
+      }) as typeof fetch
+    }
+  }, options)
+}
+
+const emitRumEntry = async (
+  page: import("@playwright/test").Page,
+  type: string,
+  entry: unknown
+): Promise<void> => {
+  await page.evaluate(
+    ({ entryType, payload }) => {
+      const emit = Reflect.get(window, "__rumEmit") as
+        | ((entryType: string, payload: unknown) => void)
+        | undefined
+      emit?.(entryType, payload)
+    },
+    { entryType: type, payload: entry }
+  )
+}
+
+const setVisibility = async (
+  page: import("@playwright/test").Page,
+  next: string
+): Promise<void> => {
+  await page.evaluate((state) => {
+    const set = Reflect.get(window, "__setVisibility") as ((state: string) => void) | undefined
+    set?.(state)
+  }, next)
 }
 
 test.describe.configure({ mode: "serial" })
@@ -396,6 +496,7 @@ test.describe("browser RUM", () => {
     page,
   }) => {
     test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
     const environment = await startRumEnvironment("production", requireBuild())
     const posts: BrowserPost[] = []
     await installOriginProxy(context, {
@@ -431,6 +532,7 @@ test.describe("browser RUM", () => {
 
   test("keeps the Home JavaScript budget with browser RUM enabled", async ({ context, page }) => {
     test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
     const environment = await startRumEnvironment("production", requireBuild())
     const posts: BrowserPost[] = []
     await installOriginProxy(context, {
@@ -470,6 +572,234 @@ test.describe("browser RUM", () => {
       expect(totalGzip).toBeLessThanOrEqual(105_624)
     } finally {
       page.removeAllListeners("response")
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("skips LCP when the page was loaded hidden", async ({ context, page }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context, { hidden: true })
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await emitRumEntry(page, "largest-contentful-paint", { startTime: 1_200 })
+      await emitRumEntry(page, "layout-shift", {
+        startTime: 1_300,
+        value: 0.05,
+        hadRecentInput: false,
+      })
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
+      const { payload } = await waitForPost(posts, (body) =>
+        spansOf(body).some((span) => span.name === "web_vitals")
+      )
+      const vitalNames = spansOf(payload)
+        .filter((span) => span.name === "web_vitals")
+        .map((span) => attrString(span.attributes, "web_vital.name"))
+      expect(vitalNames).not.toContain("LCP")
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("uses the largest CLS session window instead of summing separate shifts", async ({
+    context,
+    page,
+  }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context)
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await emitRumEntry(page, "layout-shift", {
+        startTime: 1_000,
+        value: 0.08,
+        hadRecentInput: false,
+      })
+      await emitRumEntry(page, "layout-shift", {
+        startTime: 2_500,
+        value: 0.08,
+        hadRecentInput: false,
+      })
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
+      const { payload } = await waitForPost(posts, (body) =>
+        spansOf(body).some((span) => span.name === "web_vitals")
+      )
+      const cls = spansOf(payload).find(
+        (span) =>
+          span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "CLS"
+      )
+      expect(cls).toBeDefined()
+      const value = cls?.attributes.find((attr) => attr.key === "web_vital.value")?.value
+        .doubleValue
+      expect(value).toBeCloseTo(0.08)
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("reports INP and updated CLS after the tab returns from hidden", async ({
+    context,
+    page,
+  }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context)
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await emitRumEntry(page, "layout-shift", {
+        startTime: 1_000,
+        value: 0.05,
+        hadRecentInput: false,
+      })
+      await setVisibility(page, "hidden")
+      await waitForPost(posts, (body) =>
+        spansOf(body).some(
+          (span) =>
+            span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "CLS"
+        )
+      )
+      await setVisibility(page, "visible")
+      await emitRumEntry(page, "layout-shift", {
+        startTime: 5_000,
+        value: 0.08,
+        hadRecentInput: false,
+      })
+      await emitRumEntry(page, "event", {
+        name: "click",
+        entryType: "event",
+        startTime: 2_600,
+        duration: 120,
+        interactionId: 42,
+      })
+      await setVisibility(page, "hidden")
+      const { payload } = await waitForPost(
+        posts,
+        (body) =>
+          spansOf(body).some(
+            (span) =>
+              span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "INP"
+          ),
+        1_500
+      )
+      const vitals = spansOf(payload).filter((span) => span.name === "web_vitals")
+      const vitalNames = vitals.map((span) => attrString(span.attributes, "web_vital.name"))
+      expect(vitalNames).toContain("INP")
+      expect(vitalNames).toContain("CLS")
+      const cls = vitals.find((span) => attrString(span.attributes, "web_vital.name") === "CLS")
+      expect(
+        cls?.attributes.find((attr) => attr.key === "web_vital.value")?.value.doubleValue
+      ).toBeCloseTo(0.08)
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("clamps old vital timestamps into the D-059 window", async ({ context, page }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context, { timeOriginOffsetMs: -25 * 60 * 60 * 1000 })
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await emitRumEntry(page, "largest-contentful-paint", { startTime: 100 })
+      await emitRumEntry(page, "layout-shift", {
+        startTime: 100,
+        value: 0.05,
+        hadRecentInput: false,
+      })
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
+      const { payload, post } = await waitForPost(posts, (body) =>
+        spansOf(body).some((span) => span.name === "web_vitals")
+      )
+      expect(post.responseStatus).toBe(200)
+      const now = Date.now()
+      for (const span of spansOf(payload)) {
+        expect(BigInt(span.startTimeUnixNano) / 1_000_000n).toBeGreaterThanOrEqual(
+          BigInt(now - 24 * 60 * 60 * 1000)
+        )
+        expect(BigInt(span.endTimeUnixNano) / 1_000_000n).toBeLessThanOrEqual(
+          BigInt(now + 5 * 60 * 1000)
+        )
+      }
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("bounds error sends under a storm of 1000 errors", async ({ context, page }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context, { fakeFetch: true })
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await page.evaluate(() => {
+        for (let index = 0; index < 1_000; index++) {
+          window.dispatchEvent(
+            new ErrorEvent("error", {
+              filename: "https://alfredopetri.dev.br/_astro/app.js",
+              lineno: index + 1,
+              colno: 1,
+            })
+          )
+        }
+      })
+      await page.waitForTimeout(800)
+      const calls = await page.evaluate(() => {
+        const fetches = Reflect.get(window, "__rumFetches") as
+          | { body?: string | null }[]
+          | undefined
+        return (fetches ?? []).map((call) => call.body ?? "")
+      })
+      expect(calls.length).toBeLessThanOrEqual(2)
+      const errorSpans = calls.flatMap((body) =>
+        spansOf(parsePayload(body)).filter((span) => span.name === "js_error")
+      )
+      expect(errorSpans.length).toBeLessThanOrEqual(20)
+    } finally {
       await context.unroute(`${ORIGIN}/**`)
       await environment.close()
     }

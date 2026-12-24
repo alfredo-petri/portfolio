@@ -281,6 +281,16 @@ describe("web server on a Unix socket", () => {
     })
   })
 
+  it("answers the bilingual 404 for overlong path segments", async () => {
+    const notFound = readFileSync(join(clientDir, "404.html"))
+    await withServer("production", async (socket) => {
+      const response = await request(socket, `/${"a".repeat(256)}`)
+      expect(response.status).toBe(404)
+      expect(response.headers.location).toBeUndefined()
+      expect(response.body.equals(notFound)).toBe(true)
+    })
+  })
+
   it("rejects dot segments without redirecting", async () => {
     for (const mode of MODES) {
       await withServer(mode, async (socket) => {
@@ -651,6 +661,7 @@ describe("web process shutdown", () => {
             WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
             SHUTDOWN_TIMEOUT_MS: String(timeoutMs),
             ...(eventFile ? { TEST_WEB_EVENT_FILE: eventFile } : {}),
+            ...(releaseFile ? { TEST_WEB_RELEASE_FILE: releaseFile } : {}),
           },
           stdio: ["ignore", "pipe", "pipe"],
         })
@@ -695,8 +706,15 @@ describe("web process shutdown", () => {
     const exited = new Promise<number | null>((resolveExit) => child.once("exit", resolveExit))
     try {
       await waitForHealth(socket, child, stderr)
-      const pending = request(socket, "/slow")
+      let settled = false
+      const pending = request(socket, "/slow").then((response) => {
+        settled = true
+        return response
+      })
       await waitForEvent(eventFile, "request", child, stderr)
+      await new Promise((resolveWait) => setTimeout(resolveWait, 350))
+      expect(settled).toBe(false)
+      expect(readFileSync(eventFile, "utf8").trim().split("\n")).toEqual(["request"])
       const started = Date.now()
       child.kill("SIGTERM")
       let refused: unknown
@@ -863,11 +881,11 @@ describe("web process shutdown", () => {
       client.on("error", () => resolveAbort())
     })
 
-  const openClientFiles = (pid: number, root = clientDir): string[] =>
+  const openClientFiles = (pid: number, roots = [clientDir]): string[] =>
     readdirSync(`/proc/${pid}/fd`).flatMap((entry) => {
       try {
         const target = readlinkSync(`/proc/${pid}/fd/${entry}`)
-        return target.startsWith(`${root}/`) ? [target] : []
+        return roots.some((root) => target.startsWith(`${root}/`)) ? [target] : []
       } catch {
         return []
       }
@@ -875,12 +893,12 @@ describe("web process shutdown", () => {
 
   const waitForNoClientFiles = async (
     pid: number,
-    root = clientDir,
+    roots = [clientDir],
     timeoutMs = 5_000
   ): Promise<void> => {
     const deadline = Date.now() + timeoutMs
     for (;;) {
-      const open = openClientFiles(pid, root)
+      const open = openClientFiles(pid, roots)
       if (open.length === 0) return
       if (Date.now() > deadline) {
         throw new Error(`client descriptors still open after ${timeoutMs} ms: ${open.join(", ")}`)
@@ -922,18 +940,19 @@ describe("web process shutdown", () => {
       await waitForHealth(socket, child, stderr)
       const pid = child.pid
       if (pid === undefined) throw new Error("child has no pid")
+      const roots = [directory, clientDir]
       expect(statSync(join(directory, largeAsset)).size).toBeGreaterThan(1024 * 1024)
-      expect(openClientFiles(pid, directory)).toEqual([])
+      expect(openClientFiles(pid, roots)).toEqual([])
 
       await abortManyDownloads(socket, largeAsset)
-      await waitForNoClientFiles(pid, directory)
+      await waitForNoClientFiles(pid, roots)
       const head = await request(socket, largeAsset, "HEAD")
       expect(head.status).toBe(200)
       expect(head.body.equals(Buffer.alloc(0))).toBe(true)
       expect(head.headers["content-length"]).toBe(
         String(statSync(join(directory, largeAsset)).size)
       )
-      await waitForNoClientFiles(pid, directory)
+      await waitForNoClientFiles(pid, roots)
       const home = await request(socket, "/")
       expect(home.status).toBe(200)
       const health = await request(socket, "/health/ready")
@@ -964,7 +983,7 @@ describe("web process shutdown", () => {
       await abortManyDownloads(socket, largeAsset)
       const pid = child.pid
       if (pid === undefined) throw new Error("child has no pid")
-      await waitForNoClientFiles(pid, directory)
+      await waitForNoClientFiles(pid, [directory, clientDir])
       expect((await request(socket, "/")).status).toBe(200)
       expect((await request(socket, "/health/ready")).status).toBe(200)
 

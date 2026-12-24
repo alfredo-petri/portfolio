@@ -14,7 +14,7 @@ export const VERSION = (
 ).version
 export const COMMIT = "a".repeat(40)
 export const RUM_MODES = ["production", "preview", "isolated"] as const
-export type RumMode = (typeof RUM_MODES)[number]
+export type RumMode = (typeof RUM_MODES)[number] | "development"
 
 const APP = resolve(import.meta.dirname, "..")
 const ROOT = resolve(APP, "../..")
@@ -149,10 +149,14 @@ export const startWebProcess = async ({
   mode,
   socket,
   build,
+  publicOrigin = ORIGIN,
+  deploymentEnvironment = "production",
 }: {
   mode: RumMode
   socket: string
   build: WebBuild
+  publicOrigin?: string
+  deploymentEnvironment?: string
 }): Promise<StartedProcess> => {
   let stderr = ""
   const child = spawn(process.execPath, ["--import", WEB_REDIRECT, WEB_MAIN], {
@@ -164,10 +168,10 @@ export const startWebProcess = async ({
       NODE_OPTIONS: "--conditions=development",
       NODE_DISABLE_COMPILE_CACHE: "1",
       PORTFOLIO_RUNTIME_ENV: mode,
-      DEPLOYMENT_ENVIRONMENT: "production",
+      DEPLOYMENT_ENVIRONMENT: deploymentEnvironment,
       SERVICE_VERSION: VERSION,
       SERVICE_COMMIT_SHA: COMMIT,
-      PUBLIC_ORIGIN: ORIGIN,
+      PUBLIC_ORIGIN: publicOrigin,
       WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
       TEST_WEB_SOCKET: socket,
       TEST_WEB_ENTRY_URL: build.entryUrl,
@@ -229,10 +233,14 @@ export const startGatewayProcess = async ({
   mode,
   socket,
   collectorUrl,
+  webOrigins = [ORIGIN],
+  deploymentEnvironment = "production",
 }: {
   mode: RumMode
   socket: string
   collectorUrl: string
+  webOrigins?: string[]
+  deploymentEnvironment?: string
 }): Promise<StartedProcess> => {
   let stderr = ""
   const child = spawn(process.execPath, ["--import", RUM_REDIRECT, RUM_MAIN], {
@@ -244,10 +252,10 @@ export const startGatewayProcess = async ({
       NODE_OPTIONS: "--conditions=development",
       NODE_DISABLE_COMPILE_CACHE: "1",
       PORTFOLIO_RUNTIME_ENV: mode,
-      DEPLOYMENT_ENVIRONMENT: "production",
+      DEPLOYMENT_ENVIRONMENT: deploymentEnvironment,
       SERVICE_VERSION: VERSION,
       SERVICE_COMMIT_SHA: COMMIT,
-      WEB_ORIGINS: ORIGIN,
+      WEB_ORIGINS: webOrigins.join(","),
       RUM_GATEWAY_SOCKET_PATH: "/run/portfolio/rum/a.sock",
       TEST_RUM_SOCKET: socket,
       OTEL_EXPORTER_OTLP_ENDPOINT: collectorUrl,
@@ -298,8 +306,11 @@ export const installOriginProxy = async (
       return
     }
     const body = request.postDataBuffer() ?? undefined
+    const allHeaders = Object.fromEntries(
+      Object.entries(await request.allHeaders()).map(([key, value]) => [key.toLowerCase(), value])
+    )
     const headers: Record<string, string> = {}
-    for (const [key, value] of Object.entries(request.headers())) {
+    for (const [key, value] of Object.entries(allHeaders)) {
       if (key === "content-length" || key === "connection") continue
       headers[key] = value
     }
@@ -324,7 +335,7 @@ export const installOriginProxy = async (
     if (isRum) {
       posts.push({
         url: request.url(),
-        headers: request.headers(),
+        headers: allHeaders,
         body: body?.toString("utf8") ?? "",
         responseStatus: response.status,
         responseHeaders,
@@ -336,4 +347,91 @@ export const installOriginProxy = async (
       body: response.body,
     })
   })
+}
+
+export type CapturedHttpRequest = {
+  method: string
+  path: string
+  headers: http.IncomingHttpHeaders
+  body: Buffer
+  text: string
+  responseStatus: number
+}
+
+export type OriginHttpServer = {
+  origin: string
+  requests: CapturedHttpRequest[]
+  close: () => Promise<void>
+}
+
+export const startOriginHttpServer = async ({
+  webSocket,
+  gatewaySocket,
+}: {
+  webSocket: string
+  gatewaySocket: string
+}): Promise<OriginHttpServer> => {
+  const requests: CapturedHttpRequest[] = []
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = []
+    request.on("data", (chunk: Buffer) => chunks.push(chunk))
+    request.on("end", async () => {
+      const body = Buffer.concat(chunks)
+      const path = request.url ?? "/"
+      const isRum = path === "/rum/v1/traces" && request.method === "POST"
+      const headers: Record<string, string> = {}
+      for (const [key, value] of Object.entries(request.headers)) {
+        if (value === undefined || key === "content-length" || key === "connection") continue
+        headers[key] = Array.isArray(value) ? value.join(", ") : value
+      }
+      if (body.byteLength > 0) headers["content-length"] = String(body.byteLength)
+      try {
+        const forward = await requestSocket(isRum ? gatewaySocket : webSocket, path, {
+          method: request.method ?? "GET",
+          headers,
+          ...(body.byteLength > 0 ? { body } : {}),
+        })
+        if (isRum) {
+          requests.push({
+            method: request.method ?? "",
+            path,
+            headers: request.headers,
+            body,
+            text: body.toString("utf8"),
+            responseStatus: forward.status,
+          })
+        }
+        const responseHeaders: Record<string, string | string[]> = {}
+        for (const [key, value] of Object.entries(forward.headers)) {
+          if (
+            value === undefined ||
+            key === "content-length" ||
+            key === "transfer-encoding" ||
+            key === "connection"
+          ) {
+            continue
+          }
+          responseHeaders[key] = value
+        }
+        response.writeHead(forward.status, responseHeaders)
+        response.end(forward.body)
+      } catch {
+        response.destroy()
+      }
+    })
+  })
+  await new Promise<void>((resolveListen, reject) => {
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => resolveListen())
+  })
+  const address = server.address()
+  if (!address || typeof address === "string") throw new Error("test origin has no TCP address")
+  return {
+    origin: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: async () => {
+      server.closeAllConnections()
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    },
+  }
 }

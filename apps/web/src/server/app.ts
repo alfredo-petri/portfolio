@@ -116,7 +116,7 @@ type NotFoundBody = { ok: true; body: Buffer | string } | { ok: false }
 
 const isMissingError = (error: unknown): boolean => {
   const code = (error as NodeJS.ErrnoException | undefined)?.code
-  return code === "ENOENT" || code === "ENOTDIR"
+  return code === "ENOENT" || code === "ENOTDIR" || code === "ENAMETOOLONG"
 }
 
 const resolveStaticFile = (root: string, pathname: string): StaticResolution => {
