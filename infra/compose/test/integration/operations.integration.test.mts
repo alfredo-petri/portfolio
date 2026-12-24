@@ -17,6 +17,7 @@ import { describe, it } from "node:test"
 
 import { productionCompose } from "../helpers/compose.mts"
 import {
+  bindMountUser,
   buildOperationsImage,
   compose,
   docker,
@@ -131,6 +132,7 @@ describe(
       buildOperationsImage(image)
       const project = uniqueName("backup")
       const directory = sandbox("backup-service")
+      const containerUser = bindMountUser()
       try {
         const prefix = uniqueName("net")
         const rendered = productionCompose({}, { PORTFOLIO_NET_PREFIX: prefix })
@@ -170,7 +172,7 @@ describe(
             backup: {
               ...backupTemplate,
               image,
-              user: "0:0",
+              user: containerUser,
               networks: { "net-migration-pg": {} },
               volumes: [
                 `${backupDirectory}:/var/lib/portfolio/backups`,
@@ -180,7 +182,7 @@ describe(
             "local-retention": {
               ...localRetentionTemplate,
               image,
-              user: "0:0",
+              user: containerUser,
               networks: { "net-migration-pg": {} },
             },
           },
@@ -226,6 +228,7 @@ describe(
           PORTFOLIO_CONFIG_SHA256: "a".repeat(64),
           PORTFOLIO_CONFIG_SIZE: "128",
           PORTFOLIO_BACKUP_KIND: "manual",
+          HOME: "/tmp",
         }
         // Test-only environment for the copied service definition.
         const withBackupEnv = JSON.parse(readFileSync(fixture, "utf8")) as {
@@ -266,7 +269,7 @@ console.log(manifest.id);
             "run",
             "--rm",
             "--user",
-            "0:0",
+            containerUser,
             "--entrypoint",
             "node",
             "-w",
@@ -275,6 +278,8 @@ console.log(manifest.id);
             `${backupDirectory}:/check:ro`,
             "-e",
             `TEST_PUBLIC_KEY=${generated.publicKey}`,
+            "-e",
+            "HOME=/tmp",
             image,
             "--input-type=module",
             "-e",
@@ -300,6 +305,7 @@ console.log(manifest.id);
             DATABASE_URL,
             PORTFOLIO_BACKUP_DIRECTORY: "/var/lib/portfolio/backups",
             PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({ "test-key": generated.publicKey }),
+            HOME: "/tmp",
           }
           must(retentionFixture.services["local-retention"])["volumes"] = [
             `${retentionDirectory}:/var/lib/portfolio/backups`,

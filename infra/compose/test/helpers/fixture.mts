@@ -41,6 +41,15 @@ export const docker = (
 export const dockerText = (args: readonly string[], env?: NodeJS.ProcessEnv): string =>
   docker(args, { env }).stdout.trim()
 
+// Test-only bind-mount owner: rootless containers map uid 0 to the host user, while rootful
+// containers need the runner UID/GID to match files created by the test without capabilities.
+export const bindMountUser = (): string => {
+  const options = dockerText(["info", "--format", "{{json .SecurityOptions}}"])
+  const rootless = options.includes("rootless")
+  if (rootless) return "0:0"
+  return `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`
+}
+
 export const compose = (
   file: string,
   project: string,
