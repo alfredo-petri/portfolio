@@ -40,7 +40,8 @@
     "prepare": "husky",
     "nginx:redirects": "node infra/nginx/generate-redirects.mts",
     "test:nginx": "node --test --test-concurrency=1 infra/nginx/test/integration/*.test.mts",
-    "operations:mark-pre-migration": "pnpm --filter @portfolio/operations mark-pre-migration"
+    "operations:mark-pre-migration": "pnpm --filter @portfolio/operations mark-pre-migration",
+    "test:images": "node --test --test-concurrency=1 infra/docker/test/integration/*.test.mts"
   },
   "lint-staged": {
     "*.{mts,mjs}": [

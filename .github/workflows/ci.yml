@@ -97,6 +97,35 @@ jobs:
       # Integration tests use PostgreSQL 18 with the real least-privilege roles; CA22 runs its
       # disposable backup/restore container.
       - run: pnpm test:integration
+  images:
+    runs-on: ubuntu-latest
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      # The runner's Docker daemon builds the four disposable images and runs the loopback registry.
+      PORTFOLIO_DOCKER_CONTEXT: default
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: docker buildx version
+      # Builds the four release images with SBOM/provenance, pushes/pulls only on the disposable
+      # loopback registry, scans with the pinned Trivy image and exercises T01/T02/T03/T26/T27/T33/T39.
+      - run: pnpm test:images
+        env:
+          PORTFOLIO_RELEASE_OUTPUT_DIR: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '.tmp/release-artifacts' || '' }}
+      # Only the main release build preserves the OCI layout and intermediate manifest; PR CI uses
+      # a disposable fixture and never seals the final manifest.
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-oci-layout
+          path: .tmp/release-artifacts
   nginx:
     runs-on: ubuntu-latest
     strategy:

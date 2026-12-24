@@ -1,0 +1,1343 @@
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { createHash, randomBytes } from "node:crypto"
+import { once } from "node:events"
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { after, before, describe, it } from "node:test"
+
+import {
+  buildArgsFromDescriptor,
+  descriptorDigest,
+  readReleaseDescriptor,
+  serializeReleaseDescriptor,
+  type ReleaseDescriptor,
+} from "../../../../scripts/release-descriptor.mts"
+import {
+  createFinalManifest,
+  createIntermediateManifest,
+  promotionReferences,
+  serializeReleaseArtifact,
+  validateFinalManifest,
+  validateIntermediateManifest,
+  type FinalManifest,
+  type IntermediateManifest,
+  type ReleaseService,
+} from "../../../../scripts/release-manifest.mts"
+import { scanImage } from "../../../../scripts/release-scan.mts"
+import {
+  inspectServiceFromLayout,
+  mergeOciLayouts,
+  validateOciLayout,
+} from "../../../../scripts/release-oci.mts"
+import {
+  docker,
+  dockerJson,
+  dockerSocketPath,
+  extractOciArchive,
+  NODE_IMAGE,
+  POSTGRES_IMAGE,
+  pullPinned,
+  pushOciLayout,
+  registryBlob,
+  registryManifest,
+  ROOT,
+  socketRequestScript,
+  spawnDocker,
+  startRegistry,
+  uniqueName,
+  unixRequestScript,
+  waitFor,
+  type Registry,
+} from "../helpers/containers.mts"
+
+const SERVICES: readonly ReleaseService[] = ["web", "api", "worker", "rum-gateway"]
+const TARGETS: Record<ReleaseService, string> = {
+  web: "runtime-web",
+  api: "runtime-api",
+  worker: "runtime-worker",
+  "rum-gateway": "runtime-rum-gateway",
+}
+const UIDS: Record<ReleaseService, number> = {
+  web: 10001,
+  api: 10002,
+  worker: 10003,
+  "rum-gateway": 10004,
+}
+const COMMIT = "a".repeat(40)
+const TAG = "ci-test"
+const CONTAINERS: string[] = []
+const NETWORKS: string[] = []
+const ORG_ID = "0190d5a0-0000-7000-8000-00000000e001"
+const CANONICAL = "https://alfredopetri.dev.br"
+
+const cleanupContainers = () => {
+  for (const container of CONTAINERS.splice(0)) {
+    docker(["rm", "-f", container], { allowFailure: true })
+  }
+  for (const network of NETWORKS.splice(0)) {
+    docker(["network", "rm", network], { allowFailure: true })
+  }
+}
+
+type BuiltImage = {
+  service: ReleaseService
+  layout: string
+  digest: string
+  ref: string
+  metadata: Record<string, unknown>
+}
+
+const sha256Hex = (bytes: Buffer | string): string =>
+  createHash("sha256").update(bytes).digest("hex")
+
+const must = <T,>(value: T | undefined, message = "missing item"): T => {
+  if (value === undefined) throw new Error(message)
+  return value
+}
+
+const first = <T,>(values: readonly T[]): T => must(values[0], "missing item")
+
+const fetchWebSocket = (
+  container: string,
+  path: string,
+  method = "GET"
+): { status: number; headers: Record<string, string>; body: Buffer } => {
+  const result = docker([
+    "exec",
+    container,
+    "node",
+    "--input-type=module",
+    "-e",
+    unixRequestScript(method, path),
+  ])
+  const parsed = JSON.parse(result.stdout) as {
+    status: number
+    headers: Record<string, string>
+    bodyBase64: string
+  }
+  return {
+    status: parsed.status,
+    headers: parsed.headers,
+    body: Buffer.from(parsed.bodyBase64, "base64"),
+  }
+}
+
+const startWeb = (
+  ref: string,
+  mode: "production" | "preview" | "isolated" | "development",
+  descriptor: ReleaseDescriptor,
+  envOverrides: Record<string, string | undefined> = {}
+): string => {
+  const name = uniqueName(`web-${mode}`)
+  const env: Record<string, string | undefined> = {
+    PORTFOLIO_RUNTIME_ENV: mode,
+    DEPLOYMENT_ENVIRONMENT: "production",
+    SERVICE_VERSION: descriptor.version,
+    SERVICE_COMMIT_SHA: descriptor.commit,
+    PUBLIC_ORIGIN: descriptor.publicOrigin,
+    WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
+    ...envOverrides,
+  }
+  const args = [
+    "run",
+    "-d",
+    "--name",
+    name,
+    "--read-only",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--network",
+    "none",
+    "--tmpfs",
+    "/run/portfolio/web:rw,mode=0770,uid=10001,gid=10001",
+  ]
+  for (const [key, value] of Object.entries(env)) {
+    if (value !== undefined) args.push("-e", `${key}=${value}`)
+  }
+  args.push(ref)
+  docker(args)
+  CONTAINERS.push(name)
+  return name
+}
+
+const stopContainer = (name: string): number => {
+  const code = docker(["wait", name]).stdout.trim()
+  docker(["rm", "-f", name], { allowFailure: true })
+  const index = CONTAINERS.indexOf(name)
+  if (index >= 0) CONTAINERS.splice(index, 1)
+  return Number(code)
+}
+
+const waitForWebReady = async (container: string) => {
+  await waitFor(
+    async () => {
+      const running = docker(["inspect", "-f", "{{.State.Running}}", container]).stdout.trim()
+      if (running !== "true") {
+        throw new Error(
+          `web container exited early: ${docker(["logs", container], { allowFailure: true }).stderr}`
+        )
+      }
+      const response = fetchWebSocket(container, "/health/ready")
+      return response.status === 200 ? response : undefined
+    },
+    15_000,
+    "web readiness"
+  )
+}
+
+const packageInventoryScript = `
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { join } from "node:path"
+const packages = []
+const visited = new Set()
+const visit = (directory) => {
+  let real
+  try { real = realpathSync(directory) } catch { return }
+  if (visited.has(real)) return
+  visited.add(real)
+  let entries
+  try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
+  for (const entry of entries) {
+    const path = join(directory, entry.name)
+    if (entry.name === "package.json" && entry.isFile()) {
+      try {
+        const manifest = JSON.parse(readFileSync(path, "utf8"))
+        if (manifest.name) packages.push({ name: manifest.name, version: manifest.version ?? null })
+      } catch {}
+    }
+    if (entry.name === "node_modules" || entry.isDirectory() || entry.isSymbolicLink()) {
+      try { if (statSync(path).isDirectory()) visit(path) } catch {}
+    }
+  }
+}
+visit("/app/node_modules")
+process.stdout.write(JSON.stringify(packages))
+`
+
+describe(
+  "release images in a disposable loopback registry (P3l/T01/T02/T26/T33/T39)",
+  { timeout: 600_000 },
+  () => {
+    const sandbox = mkdtempSync(join(tmpdir(), "portfolio-images-"))
+    const descriptorPath = join(sandbox, "release-descriptor.json")
+    let descriptor: ReleaseDescriptor
+    let descriptorSha256: string
+    let registry: Registry
+    let intermediate: IntermediateManifest
+    let intermediateText: string
+    const built = {} as Record<ReleaseService, BuiltImage>
+
+    before(async () => {
+      const product = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
+        version: string
+      }
+      const generate = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "scripts/release-descriptor.mts"),
+          "generate",
+          "--out",
+          descriptorPath,
+          "--version",
+          product.version,
+          "--commit",
+          COMMIT,
+          "--created-at",
+          "2026-12-24T12:00:00Z",
+          "--ci-run-ref",
+          "github-actions:alfredo-petri/portfolio:local:attempt-1",
+        ],
+        { cwd: ROOT, encoding: "utf8" }
+      )
+      assert.equal(generate.status, 0, generate.stderr)
+      const before = readReleaseDescriptor(descriptorPath)
+      const args = buildArgsFromDescriptor(before.descriptor)
+      descriptor = before.descriptor
+      descriptorSha256 = before.digest
+      assert.equal(descriptorSha256, descriptorDigest(descriptor))
+      assert.equal(generate.stdout.trim(), descriptorSha256)
+
+      for (const service of SERVICES) {
+        const ociArchive = join(sandbox, `${service}.oci.tar`)
+        const metadataPath = join(sandbox, `${service}.metadata.json`)
+        const layout = join(sandbox, "layouts", service)
+        docker([
+          "buildx",
+          "build",
+          "--sbom=true",
+          "--provenance=mode=max",
+          "--output",
+          `type=oci,dest=${ociArchive}`,
+          "--metadata-file",
+          metadataPath,
+          "--target",
+          TARGETS[service],
+          "--build-arg",
+          `SERVICE_VERSION=${args.version}`,
+          "--build-arg",
+          `SERVICE_COMMIT_SHA=${args.commit}`,
+          "--build-arg",
+          `PUBLIC_ORIGIN=${args.publicOrigin}`,
+          "--build-arg",
+          `DEPLOYMENT_ENVIRONMENT=${args.deploymentEnvironment}`,
+          "--build-arg",
+          `CREATED_AT=${args.createdAt}`,
+          "--build-arg",
+          `DESCRIPTOR_SHA256=${descriptorSha256}`,
+          "-f",
+          join(ROOT, "docker/Dockerfile"),
+          ROOT,
+        ])
+        extractOciArchive(ociArchive, layout)
+        const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as Record<string, unknown>
+        const digest = String(metadata["containerimage.digest"] ?? "")
+        assert.match(digest, /^sha256:[0-9a-f]{64}$/)
+        built[service] = { service, layout, digest, ref: "", metadata }
+      }
+      // The descriptor is immutable across the build and keeps the same bytes and digest.
+      assert.equal(readReleaseDescriptor(descriptorPath).digest, descriptorSha256)
+      assert.equal(readFileSync(descriptorPath, "utf8"), serializeReleaseDescriptor(descriptor))
+
+      registry = await startRegistry()
+      for (const service of SERVICES) {
+        const image = built[service]
+        const repository = `portfolio-${service}`
+        await pushOciLayout(image.layout, image.digest, registry, repository, TAG)
+        image.ref = `${registry.address}/${repository}@${image.digest}`
+      }
+      const images = Object.fromEntries(
+        SERVICES.map((service) => {
+          const image = built[service]
+          const inspected = inspectServiceFromLayout(image.layout, service, image.digest)
+          return [
+            service,
+            {
+              repository: `${registry.address}/portfolio-${service}`,
+              digest: image.digest,
+              sbom: inspected.sbom,
+              provenance: inspected.provenance,
+            },
+          ]
+        })
+      )
+      intermediate = createIntermediateManifest({ descriptor, descriptorSha256, images })
+      intermediateText = serializeReleaseArtifact(intermediate)
+
+      const merged = join(sandbox, "oci-layout")
+      mergeOciLayouts(
+        Object.fromEntries(SERVICES.map((service) => [service, built[service].layout])) as Record<
+          ReleaseService,
+          string
+        >,
+        merged
+      )
+      // Push from the disposable registry is enough for promotion; preserve the merged layout for
+      // an explicit digest check.
+      assert.doesNotThrow(() => validateOciLayout(merged, intermediate, descriptor))
+
+      const outputDir = process.env.PORTFOLIO_RELEASE_OUTPUT_DIR
+      if (outputDir) {
+        const target = resolve(ROOT, outputDir)
+        rmSync(target, { recursive: true, force: true })
+        mkdirSync(target, { recursive: true })
+        const productionManifest = createIntermediateManifest({
+          descriptor,
+          descriptorSha256,
+          images: Object.fromEntries(
+            SERVICES.map((service) => {
+              const entry = intermediate.images[service]
+              return [
+                service,
+                {
+                  ...entry,
+                  repository: `ghcr.io/alfredo-petri/portfolio-${service}`,
+                },
+              ]
+            })
+          ),
+        })
+        const layoutDir = join(target, "oci-layout")
+        cpSync(merged, layoutDir, { recursive: true })
+        validateOciLayout(layoutDir, productionManifest, descriptor)
+        writeFileSync(
+          join(target, "release-descriptor.json"),
+          serializeReleaseDescriptor(descriptor)
+        )
+        writeFileSync(
+          join(target, "release-manifest.intermediate.json"),
+          serializeReleaseArtifact(productionManifest)
+        )
+      }
+    })
+
+    after(() => {
+      cleanupContainers()
+      registry?.stop()
+      rmSync(sandbox, { recursive: true, force: true })
+    })
+
+    it("T01: pushes exact digests and attestations, resolves and pulls only by digest, and keeps promotion/rollback pinned without rebuild", async () => {
+      assert.equal(
+        validateIntermediateManifest(intermediate, {
+          descriptorText: serializeReleaseDescriptor(descriptor),
+        }).descriptorSha256,
+        descriptorSha256
+      )
+      const previouslyBuilt = new Map(SERVICES.map((service) => [service, built[service].digest]))
+      for (const service of SERVICES) {
+        const image = built[service]
+        const repository = `portfolio-${service}`
+        const manifest = await registryManifest(registry, repository, image.digest)
+        assert.equal(manifest.status, 200)
+        assert.equal(manifest.digest, image.digest)
+        assert.equal(`sha256:${sha256Hex(manifest.bytes)}`, image.digest)
+        const index = JSON.parse(manifest.bytes.toString("utf8")) as {
+          manifests: { digest: string; annotations?: Record<string, string> }[]
+        }
+        const attestation = index.manifests.find(
+          (entry) => entry.annotations?.["vnd.docker.reference.type"] === "attestation-manifest"
+        )
+        assert.ok(attestation, `missing attestation manifest for ${service}`)
+        const attestationBytes = await registryBlob(registry, repository, attestation.digest)
+        assert.equal(`sha256:${sha256Hex(attestationBytes)}`, attestation.digest)
+        const attested = JSON.parse(attestationBytes.toString("utf8")) as {
+          layers: { digest: string; annotations?: Record<string, string> }[]
+        }
+        const predicates = attested.layers.map(
+          (layer) => layer.annotations?.["in-toto.io/predicate-type"]
+        )
+        assert.ok(predicates.includes("https://spdx.dev/Document"), `missing SBOM for ${service}`)
+        assert.ok(
+          predicates.includes("https://slsa.dev/provenance/v1"),
+          `missing provenance for ${service}`
+        )
+        for (const layer of attested.layers) {
+          const bytes = await registryBlob(registry, repository, layer.digest)
+          assert.equal(`sha256:${sha256Hex(bytes)}`, layer.digest)
+        }
+        const pulled = docker(["pull", image.ref], { env: registry.dockerEnv })
+        assert.match(pulled.stdout + pulled.stderr, /Digest: sha256:[0-9a-f]{64}/)
+        const inspect = first(
+          dockerJson<
+            { Id: string; RepoDigests: string[]; Config: { Labels?: Record<string, string> } }[]
+          >(["image", "inspect", image.ref])
+        )
+        assert.equal(
+          inspect.Config.Labels?.["org.opencontainers.image.version"],
+          descriptor.version
+        )
+        assert.equal(
+          inspect.Config.Labels?.["org.opencontainers.image.revision"],
+          descriptor.commit
+        )
+        assert.equal(inspect.Config.Labels?.["io.portfolio.descriptor.sha256"], descriptorSha256)
+        assert.ok(inspect.RepoDigests.some((entry) => entry.endsWith(`@${image.digest}`)))
+      }
+
+      // Promotion resolves only digest references from the validated manifest.
+      const refs = promotionReferences(intermediate)
+      const active = join(sandbox, "active-release.json")
+      writeFileSync(active, serializeReleaseArtifact(intermediate))
+      assert.equal(JSON.parse(readFileSync(active, "utf8")).kind, "intermediate")
+      for (const service of SERVICES) {
+        assert.match(refs[service], new RegExp(`@sha256:[0-9a-f]{64}$`))
+        assert.ok(refs[service].endsWith(`@${previouslyBuilt.get(service)}`))
+      }
+      // Roll back to the previous manifest without rebuilding: the pinned digests are still present
+      // and unchanged.
+      const previous = join(sandbox, "previous-release.json")
+      writeFileSync(previous, intermediateText)
+      const rollback = promotionReferences(
+        validateIntermediateManifest(JSON.parse(readFileSync(previous, "utf8")))
+      )
+      assert.deepEqual(rollback, refs)
+      for (const service of SERVICES) {
+        assert.equal(built[service].digest, previouslyBuilt.get(service))
+        const stillThere = await registryManifest(
+          registry,
+          `portfolio-${service}`,
+          built[service].digest
+        )
+        assert.equal(stillThere.status, 200)
+        assert.equal(stillThere.digest, built[service].digest)
+      }
+      // A fixture final manifest binds the intermediate hash and every evidence kind to the digests;
+      // it is a disposable test fixture, not a production seal.
+      const finalFixture: FinalManifest = createFinalManifest({
+        descriptor,
+        intermediate,
+        evidence: (["ci", "heavy-drill", "t44", "validation"] as const).map((kind) => ({
+          kind,
+          reference: `ci:fixture:${kind}`,
+          recordedAt: "2026-12-24T13:00:00Z",
+          imageDigests: Object.fromEntries(
+            SERVICES.map((service) => [service, built[service].digest])
+          ),
+        })),
+      })
+      assert.doesNotThrow(() =>
+        validateFinalManifest(finalFixture, {
+          descriptorText: serializeReleaseDescriptor(descriptor),
+          intermediateText,
+        })
+      )
+      const mutated = JSON.parse(intermediateText) as Record<string, unknown>
+      mutated.version = "9.9.9"
+      assert.throws(
+        () =>
+          validateIntermediateManifest(mutated, {
+            descriptorText: serializeReleaseDescriptor(descriptor),
+          }),
+        /descriptor|manifest/i
+      )
+    })
+
+    it("T02/T26/T39: runs unprivileged with read-only rootfs, no capabilities, minimal JS inventory, migrations and aligned OTel", () => {
+      const otelExpected: Record<string, string> = {
+        "@opentelemetry/api": "1.10.0",
+        "@opentelemetry/core": "3.2.0",
+        "@opentelemetry/resources": "3.2.0",
+        "@opentelemetry/sdk-logs": "3.2.0",
+        "@opentelemetry/sdk-metrics": "3.2.0",
+        "@opentelemetry/sdk-trace": "3.2.0",
+        "@opentelemetry/exporter-logs-otlp-http": "0.303.0",
+        "@opentelemetry/exporter-metrics-otlp-http": "0.303.0",
+        "@opentelemetry/exporter-trace-otlp-http": "0.303.0",
+      }
+      for (const service of SERVICES) {
+        const ref = built[service].ref
+        const uid = UIDS[service]
+        const inspect = first(
+          dockerJson<
+            {
+              Config: {
+                User: string
+                Entrypoint: string[]
+                Cmd: string[]
+                Env?: string[]
+                Labels?: Record<string, string>
+              }
+            }[]
+          >(["image", "inspect", ref])
+        )
+        assert.equal(inspect.Config.User, `${uid}:${uid}`)
+        assert.deepEqual(inspect.Config.Entrypoint, ["node"])
+        assert.equal(
+          inspect.Config.Cmd[0],
+          service === "api"
+            ? "dist/server.js"
+            : service === "web"
+              ? "dist/server/main.js"
+              : "dist/main.js"
+        )
+        assert.equal(inspect.Config.Labels?.["io.portfolio.public-origin"], descriptor.publicOrigin)
+        assert.equal(
+          inspect.Config.Labels?.["io.portfolio.deployment.environment"],
+          descriptor.deploymentEnvironment
+        )
+        for (const entry of inspect.Config.Env ?? []) {
+          assert.doesNotMatch(entry.split("=")[0] ?? "", /SECRET|PASSWORD|TOKEN|PRIVATE_KEY/)
+        }
+
+        const runtime = docker([
+          "run",
+          "--rm",
+          "--read-only",
+          "--cap-drop",
+          "ALL",
+          "--security-opt",
+          "no-new-privileges",
+          "--network",
+          "none",
+          "--entrypoint",
+          "sh",
+          ref,
+          "-c",
+          "id -u; awk '/^CapEff/{print $2}' /proc/self/status; if touch /forbidden 2>/dev/null; then echo WRITABLE; else echo READONLY; fi",
+        ])
+          .stdout.trim()
+          .split("\n")
+        assert.equal(runtime[0], String(uid))
+        assert.equal(runtime[1], "0000000000000000")
+        assert.equal(runtime[2], "READONLY")
+
+        const listing = docker([
+          "run",
+          "--rm",
+          "--read-only",
+          "--entrypoint",
+          "sh",
+          ref,
+          "-c",
+          [
+            "test ! -d /app/src && echo no-src",
+            service === "api" || service === "worker"
+              ? "test -f /app/node_modules/@portfolio/db/migrations/meta/_journal.json && echo migrations"
+              : "echo migrations-na",
+            "if find -L /app -path '*/node_modules/*' -type f -name '*.ts' -print -quit | grep -q .; then echo typescript; else echo no-typescript; fi",
+            "if grep -R -E 'TEST_API_SOCKET|TEST_WEB_SOCKET|TEST_RUM_SOCKET|decorateJobs|afterNotificationRecord' /app/dist >/dev/null 2>&1; then echo seam; else echo no-seam; fi",
+            service === "web"
+              ? "test -f /app/dist/client/index.html && test -f /app/dist/server/main.js && test -f /app/dist/server/entry.mjs && echo web-build"
+              : "echo web-build-na",
+          ].join("; "),
+        ]).stdout
+        assert.match(listing, /no-src/)
+        assert.match(
+          listing,
+          service === "api" || service === "worker" ? /migrations/ : /migrations-na/
+        )
+        assert.match(listing, /no-typescript/)
+        assert.match(listing, /no-seam/)
+        assert.match(listing, service === "web" ? /web-build/ : /web-build-na/)
+        if (service === "api" || service === "worker") {
+          assert.match(listing, /migrations/)
+        }
+
+        const inventory = JSON.parse(
+          docker([
+            "run",
+            "--rm",
+            "--read-only",
+            "--entrypoint",
+            "node",
+            ref,
+            "--input-type=module",
+            "-e",
+            packageInventoryScript,
+          ]).stdout
+        ) as { name: string; version: string }[]
+        const names = new Set(inventory.map((entry) => entry.name))
+        for (const forbidden of ["typescript", "vitest", "drizzle-kit", "@types/node"]) {
+          assert.equal(names.has(forbidden), false, `${service} ships devDependency ${forbidden}`)
+        }
+        if (service === "web") {
+          assert.deepEqual(
+            [...names].filter(
+              (name) => name.startsWith("@opentelemetry/") || name === "@portfolio/telemetry"
+            ),
+            []
+          )
+          const scan = docker([
+            "run",
+            "--rm",
+            "--read-only",
+            "--entrypoint",
+            "sh",
+            ref,
+            "-c",
+            "if grep -R '@opentelemetry' /app/dist >/dev/null 2>&1; then echo otel; else echo no-otel; fi",
+          ]).stdout
+          assert.match(scan, /no-otel/)
+        } else {
+          const otel = inventory.filter((entry) => entry.name.startsWith("@opentelemetry/"))
+          assert.equal(
+            new Set(otel.map((entry) => entry.name)).size,
+            otel.length,
+            `${service} duplicate OTel package`
+          )
+          const versions = Object.fromEntries(otel.map((entry) => [entry.name, entry.version]))
+          for (const [name, version] of Object.entries(otelExpected)) {
+            assert.equal(versions[name], version, `${service} ${name}`)
+          }
+          assert.equal(versions["@opentelemetry/sdk-node"], undefined)
+          const load = docker([
+            "run",
+            "--rm",
+            "--read-only",
+            "--entrypoint",
+            "node",
+            ref,
+            "--input-type=module",
+            "-e",
+            "await import('@portfolio/telemetry')",
+          ])
+          assert.equal(load.stderr, "")
+        }
+      }
+    })
+
+    it("T03: scans the built images with the pinned scanner and refuses HIGH/CRITICAL fixable findings", async () => {
+      const cacheDir = join(sandbox, "trivy-cache")
+      mkdirSync(cacheDir, { recursive: true })
+      const socketPath = dockerSocketPath()
+      for (const service of SERVICES) {
+        const imageId = first(
+          dockerJson<{ Id: string }[]>(["image", "inspect", built[service].ref])
+        ).Id
+        const outputs = await scanImage({
+          imageRef: imageId,
+          cacheDir,
+          socketPath,
+          run: (args) => docker(args, { allowFailure: true }),
+        })
+        assert.match(outputs[0] ?? "", /Report Summary/)
+        assert.doesNotMatch(outputs[0] ?? "", /CVE-/)
+      }
+    })
+
+    it("T33: serves byte-identical HTML in four runtime modes with runtime indexing, canonical metadata and rejected production mismatches", async () => {
+      const responses: Record<
+        string,
+        Record<string, { status: number; headers: Record<string, string>; body: Buffer }>
+      > = {}
+      for (const mode of ["production", "preview", "isolated", "development"] as const) {
+        const container = startWeb(built.web.ref, mode, descriptor)
+        await waitForWebReady(container)
+        responses[mode] = {
+          home: fetchWebSocket(container, "/"),
+          pt: fetchWebSocket(container, "/pt-br"),
+          notFound: fetchWebSocket(container, "/missing"),
+          robots: fetchWebSocket(container, "/robots.txt"),
+          sitemap: fetchWebSocket(container, "/sitemap-0.xml"),
+          health: fetchWebSocket(container, "/health/ready"),
+        }
+        const started = Date.now()
+        docker(["kill", "-s", "SIGTERM", container])
+        docker(["kill", "-s", "SIGINT", container], { allowFailure: true })
+        const exitCode = stopContainer(container)
+        assert.equal(exitCode, 0)
+        assert.ok(Date.now() - started < 4_000)
+      }
+
+      const production = must(responses.production)
+      for (const key of ["home", "pt", "notFound"] as const) {
+        assert.equal(production[key]?.status, key === "notFound" ? 404 : 200)
+      }
+      assert.equal(production.home?.headers["x-robots-tag"], undefined)
+      assert.equal(production.robots?.status, 200)
+      assert.match(production.robots?.body.toString("utf8") ?? "", /Allow: \//)
+      assert.match(
+        production.robots?.body.toString("utf8") ?? "",
+        /Sitemap: https:\/\/alfredopetri\.dev\.br\/sitemap-index\.xml/
+      )
+      assert.equal(production.sitemap?.status, 200)
+      for (const [key, response] of Object.entries(production)) {
+        if (key === "home" || key === "pt") {
+          const html = response.body.toString("utf8")
+          assert.match(html, /<meta name="version" content="0\.4\.2\+a{40}"/)
+          assert.match(html, /<link rel="canonical" href="https:\/\/alfredopetri\.dev\.br/)
+          assert.doesNotMatch(html, /name="robots"/)
+        }
+        if (key === "notFound") {
+          assert.match(response.body.toString("utf8"), /<meta name="robots" content="noindex">/)
+        }
+      }
+      assert.deepEqual(JSON.parse(production.health?.body.toString("utf8") ?? ""), {
+        status: "ok",
+        version: descriptor.version,
+      })
+
+      for (const mode of ["preview", "isolated", "development"] as const) {
+        const other = must(responses[mode])
+        for (const key of ["home", "pt", "notFound"] as const) {
+          assert.equal(other[key]?.status, production[key]?.status)
+          assert.deepEqual(other[key]?.body, production[key]?.body, `${mode} ${key} HTML`)
+          assert.equal(other[key]?.headers["x-robots-tag"], "noindex")
+        }
+        assert.equal(other.robots?.status, 200)
+        assert.match(other.robots?.body.toString("utf8") ?? "", /Disallow: \//)
+        assert.doesNotMatch(other.robots?.body.toString("utf8") ?? "", /Sitemap:/)
+        assert.equal(other.sitemap?.status, 404)
+      }
+
+      const invalidCases: [Record<string, string | undefined>, RegExp][] = [
+        [
+          { PORTFOLIO_RUNTIME_ENV: "production", DEPLOYMENT_ENVIRONMENT: "staging" },
+          /DEPLOYMENT_ENVIRONMENT/,
+        ],
+        [
+          { PORTFOLIO_RUNTIME_ENV: "production", DEPLOYMENT_ENVIRONMENT: "preview" },
+          /DEPLOYMENT_ENVIRONMENT/,
+        ],
+        [
+          {
+            PORTFOLIO_RUNTIME_ENV: "production",
+            DEPLOYMENT_ENVIRONMENT: "production",
+            NODE_ENV: "test",
+          },
+          /NODE_ENV/,
+        ],
+        [
+          {
+            PORTFOLIO_RUNTIME_ENV: "production",
+            DEPLOYMENT_ENVIRONMENT: "production",
+            PUBLIC_ORIGIN: undefined,
+          },
+          /PUBLIC_ORIGIN/,
+        ],
+        [
+          {
+            PORTFOLIO_RUNTIME_ENV: "production",
+            DEPLOYMENT_ENVIRONMENT: "production",
+            PUBLIC_ORIGIN: "https://evil.example",
+          },
+          /PUBLIC_ORIGIN/,
+        ],
+      ]
+      for (const [overrides, expected] of invalidCases) {
+        const env: Record<string, string | undefined> = {
+          PORTFOLIO_RUNTIME_ENV: "production",
+          DEPLOYMENT_ENVIRONMENT: "production",
+          SERVICE_VERSION: descriptor.version,
+          SERVICE_COMMIT_SHA: descriptor.commit,
+          PUBLIC_ORIGIN: descriptor.publicOrigin,
+          WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
+          ...overrides,
+        }
+        const args = [
+          "run",
+          "--rm",
+          "--read-only",
+          "--cap-drop",
+          "ALL",
+          "--security-opt",
+          "no-new-privileges",
+          "--network",
+          "none",
+          "--tmpfs",
+          "/run/portfolio/web:rw,mode=0770,uid=10001,gid=10001",
+        ]
+        for (const [key, value] of Object.entries(env)) {
+          if (value !== undefined) args.push("-e", `${key}=${value}`)
+        }
+        args.push(built.web.ref)
+        const result = docker(args, { allowFailure: true })
+        assert.notEqual(result.status, 0, `invalid ${JSON.stringify(overrides)} must fail`)
+        assert.match(result.stderr, expected)
+        assert.doesNotMatch(result.stderr, /evil\.example/)
+      }
+    })
+
+    it("T27: drains in-flight API, worker and RUM gateway work once with repeated signals inside service ceilings", async () => {
+      pullPinned(POSTGRES_IMAGE)
+      pullPinned(NODE_IMAGE)
+      const network = uniqueName("net")
+      docker(["network", "create", network])
+      NETWORKS.push(network)
+      const pgPassword = randomBytes(16).toString("hex")
+      const pgName = uniqueName("pg")
+      CONTAINERS.push(pgName)
+      docker([
+        "run",
+        "-d",
+        "--name",
+        pgName,
+        "--network",
+        network,
+        "--network-alias",
+        "postgres",
+        "-e",
+        `POSTGRES_PASSWORD=${pgPassword}`,
+        "-e",
+        "POSTGRES_DB=portfolio",
+        POSTGRES_IMAGE,
+      ])
+      await waitFor(
+        () => {
+          const ready = docker(
+            ["exec", pgName, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"],
+            {
+              allowFailure: true,
+            }
+          )
+          return ready.status === 0 ? true : undefined
+        },
+        30_000,
+        "postgres"
+      )
+      const psql = (sql: string): string =>
+        docker([
+          "exec",
+          pgName,
+          "psql",
+          "-U",
+          "postgres",
+          "-d",
+          "portfolio",
+          "-tAc",
+          sql,
+        ]).stdout.trim()
+      const runOnce = (
+        image: string,
+        entry: string,
+        env: Record<string, string>,
+        args: string[] = []
+      ): string => {
+        const command = ["run", "--rm", "--read-only", "--cap-drop", "ALL"]
+        command.push("--security-opt", "no-new-privileges", "--network", network)
+        for (const [key, value] of Object.entries(env)) command.push("-e", `${key}=${value}`)
+        command.push("--entrypoint", "node", image, entry, ...args)
+        return docker(command).stdout
+      }
+      const migratePassword = randomBytes(16).toString("hex")
+      const apiPassword = randomBytes(16).toString("hex")
+      const workerPassword = randomBytes(16).toString("hex")
+      const backupPassword = randomBytes(16).toString("hex")
+      const migrationUrl = `postgres://portfolio_migration:${migratePassword}@postgres:5432/portfolio`
+      const apiUrl = `postgres://portfolio_api:${apiPassword}@postgres:5432/portfolio`
+      const workerUrl = `postgres://portfolio_worker:${workerPassword}@postgres:5432/portfolio`
+      const provision = runOnce(
+        built.api.ref,
+        "node_modules/@portfolio/db/dist/cli/provision-roles.js",
+        {
+          DATABASE_ADMIN_URL: `postgres://postgres:${pgPassword}@postgres:5432/portfolio`,
+          PORTFOLIO_MIGRATION_PASSWORD: migratePassword,
+          PORTFOLIO_API_PASSWORD: apiPassword,
+          PORTFOLIO_WORKER_PASSWORD: workerPassword,
+          PORTFOLIO_BACKUP_PASSWORD: backupPassword,
+        }
+      )
+      assert.match(provision, /PostgreSQL roles provisioned/)
+      const migrate = runOnce(built.api.ref, "node_modules/@portfolio/db/dist/cli/migrate.js", {
+        DATABASE_URL: migrationUrl,
+      })
+      assert.equal(migrate, "Migrations applied.\n")
+      const bootstrap = runOnce(
+        built.api.ref,
+        "node_modules/@portfolio/db/dist/cli/bootstrap-owner.js",
+        { DATABASE_URL: migrationUrl, PORTFOLIO_ORGANIZATION_ID: ORG_ID },
+        [
+          "--email",
+          "owner@example.com",
+          "--name",
+          "Example Owner",
+          "--organization-name",
+          "Example Organization",
+        ]
+      )
+      assert.match(bootstrap, /owner grant created/)
+
+      const startService = (
+        image: string,
+        name: string,
+        tmpfs: string,
+        env: Record<string, string>
+      ): void => {
+        const command = [
+          "run",
+          "-d",
+          "--name",
+          name,
+          "--read-only",
+          "--cap-drop",
+          "ALL",
+          "--security-opt",
+          "no-new-privileges",
+          "--network",
+          network,
+          "--tmpfs",
+          tmpfs,
+        ]
+        for (const [key, value] of Object.entries(env)) command.push("-e", `${key}=${value}`)
+        command.push(image)
+        docker(command)
+        CONTAINERS.push(name)
+      }
+      const logsOf = (name: string): string => {
+        const result = docker(["logs", name], { allowFailure: true })
+        return result.stdout + result.stderr
+      }
+      const collectChild = (child: ReturnType<typeof spawnDocker>) => {
+        let stdout = ""
+        let stderr = ""
+        child.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+        child.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+        const done = once(child, "close").then(([code]) => ({
+          code: code as number | null,
+          stdout,
+          stderr,
+        }))
+        return { child, done }
+      }
+      const waitExit = async (name: string, timeoutMs: number): Promise<number> =>
+        waitFor(
+          async () => {
+            const state = first(
+              dockerJson<{ State: { Running: boolean; ExitCode: number } }[]>(["inspect", name])
+            ).State
+            return state.Running ? undefined : state.ExitCode
+          },
+          timeoutMs,
+          `${name} exit`
+        )
+      const lockTable = async (table: string): Promise<{ release: () => Promise<void> }> => {
+        const child = spawnDocker(
+          ["exec", "-i", pgName, "psql", "-X", "-q", "-U", "postgres", "-d", "portfolio"],
+          { stdin: true }
+        )
+        const captured = collectChild(child)
+        captured.child.stdin?.write(`BEGIN;\nLOCK TABLE ${table} IN ACCESS EXCLUSIVE MODE;\n`)
+        const relation = table.slice(table.lastIndexOf(".") + 1)
+        await waitFor(
+          async () => {
+            const count = psql(
+              `select count(*) from pg_locks l join pg_class c on c.oid = l.relation where c.relname = '${relation}' and l.mode = 'AccessExclusiveLock' and l.granted`
+            )
+            return count !== "0" ? true : undefined
+          },
+          5_000,
+          `lock ${table}`
+        )
+        return {
+          release: async () => {
+            captured.child.stdin?.end("COMMIT;\n\\q\n")
+            const done = await captured.done
+            assert.equal(done.code, 0, done.stderr)
+          },
+        }
+      }
+
+      // API: a request blocked inside a transaction completes once during the drain.
+      const apiName = uniqueName("api")
+      const apiSecret = (label: string) => `${label}-${"x".repeat(32)}`
+      const apiEnv: Record<string, string> = {
+        PORTFOLIO_RUNTIME_ENV: "production",
+        DEPLOYMENT_ENVIRONMENT: "production",
+        SERVICE_VERSION: descriptor.version,
+        SERVICE_COMMIT_SHA: descriptor.commit,
+        DATABASE_URL: apiUrl,
+        PORTFOLIO_ORGANIZATION_ID: ORG_ID,
+        API_SOCKET_PATH: "/run/portfolio/api/a.sock",
+        PUBLIC_ORIGIN: CANONICAL,
+        BETTER_AUTH_URL: CANONICAL,
+        WEB_ORIGINS: CANONICAL,
+        OPERATION_HASH_SECRET: apiSecret("operation"),
+        BETTER_AUTH_SECRET: apiSecret("auth"),
+        CONTACT_RATE_LIMIT_SECRET: apiSecret("rate"),
+        GITHUB_CLIENT_ID: "github-client",
+        GITHUB_CLIENT_SECRET: "github-secret",
+        OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9",
+        SHUTDOWN_TIMEOUT_MS: "4000",
+      }
+      startService(
+        built.api.ref,
+        apiName,
+        "/run/portfolio/api:rw,mode=0770,uid=10002,gid=10002",
+        apiEnv
+      )
+      await waitFor(
+        () => {
+          const running = docker(["inspect", "-f", "{{.State.Running}}", apiName]).stdout.trim()
+          if (running !== "true") throw new Error(`API exited early: ${logsOf(apiName)}`)
+          const reply = JSON.parse(
+            docker([
+              "exec",
+              apiName,
+              "node",
+              "--input-type=module",
+              "-e",
+              socketRequestScript({ socket: "/run/portfolio/api/a.sock", path: "/health/ready" }),
+            ]).stdout
+          ) as { status: number }
+          return reply.status === 200 ? reply : undefined
+        },
+        20_000,
+        "API readiness"
+      )
+      const apiLock = await lockTable("app.contact_message")
+      const apiRequest = collectChild(
+        spawnDocker([
+          "exec",
+          apiName,
+          "node",
+          "--input-type=module",
+          "-e",
+          socketRequestScript({
+            socket: "/run/portfolio/api/a.sock",
+            method: "POST",
+            path: "/v1/contact-messages",
+            headers: {
+              "content-type": "application/json",
+              "idempotency-key": "0190d5a0-0000-7000-8000-00000000e101",
+              "x-forwarded-for": "127.0.0.1",
+            },
+            bodyBase64: Buffer.from(
+              JSON.stringify({
+                name: "Draining API Person",
+                email: "draining-api@example.com",
+                message: "In-flight API request during image drain.",
+                locale: "en",
+              })
+            ).toString("base64"),
+          }),
+        ])
+      )
+      let apiRequestFinished = false
+      void apiRequest.done.then(
+        () => (apiRequestFinished = true),
+        () => (apiRequestFinished = true)
+      )
+      try {
+        await waitFor(
+          async () => {
+            if (apiRequestFinished) {
+              const done = await apiRequest.done
+              throw new Error(
+                `API request returned before draining: code=${done.code} stdout=${done.stdout} stderr=${done.stderr} logs=${logsOf(apiName)}`
+              )
+            }
+            const blocked = psql(
+              "select count(*) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and wait_event_type = 'Lock' and query like '%contact_message%'"
+            )
+            return blocked !== "0" ? true : undefined
+          },
+          5_000,
+          "API request blocked on the table"
+        )
+      } catch (error) {
+        throw new Error(
+          `${error instanceof Error ? error.message : String(error)}; activity=${psql("select pid, state, wait_event_type, left(query, 80) from pg_stat_activity where datname = current_database()")}; logs=${logsOf(apiName)}`,
+          { cause: error }
+        )
+      }
+      const apiSignaled = Date.now()
+      docker(["kill", "-s", "SIGTERM", apiName])
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+      docker(["kill", "-s", "SIGTERM", apiName])
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+      docker(["kill", "-s", "SIGINT", apiName])
+      await apiLock.release()
+      const apiReply = await apiRequest.done
+      assert.equal(apiReply.code, 0, apiReply.stderr)
+      const apiBody = JSON.parse(apiReply.stdout) as { status: number }
+      assert.equal(apiBody.status, 202)
+      assert.equal(await waitExit(apiName, 6_000), 0)
+      assert.ok(Date.now() - apiSignaled < 4_000, "API must leave inside SHUTDOWN_TIMEOUT_MS")
+      assert.equal(
+        psql("select count(*) from app.contact_message where name = 'Draining API Person'"),
+        "1"
+      )
+      assert.doesNotMatch(logsOf(apiName), /API shutdown failed|uncaughtException/)
+
+      // Worker: a notification job already acquired finishes once during repeated signals.
+      const workerEnv: Record<string, string> = {
+        PORTFOLIO_RUNTIME_ENV: "production",
+        DEPLOYMENT_ENVIRONMENT: "production",
+        SERVICE_VERSION: descriptor.version,
+        SERVICE_COMMIT_SHA: descriptor.commit,
+        DATABASE_URL: workerUrl,
+        WORKER_BACKGROUND: "true",
+        WORKER_CONCURRENCY: "1",
+        WORKER_HEALTH_HOST: "127.0.0.1",
+        WORKER_HEALTH_PORT: "9464",
+        OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9",
+        SHUTDOWN_TIMEOUT_MS: "12500",
+      }
+      const workerLock = await lockTable("app.contact_notification")
+      const workerName = uniqueName("worker")
+      startService(built.worker.ref, workerName, "/tmp:rw,mode=1777,uid=10003,gid=10003", workerEnv)
+      await waitFor(
+        async () => {
+          const running = docker(["inspect", "-f", "{{.State.Running}}", workerName]).stdout.trim()
+          if (running !== "true") throw new Error(`Worker exited early: ${logsOf(workerName)}`)
+          const blocked = psql(
+            "select count(*) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and wait_event_type = 'Lock' and query like '%contact_notification%'"
+          )
+          return blocked !== "0" ? true : undefined
+        },
+        20_000,
+        "worker job blocked on notification table"
+      )
+      const workerSignaled = Date.now()
+      docker(["kill", "-s", "SIGTERM", workerName])
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+      docker(["kill", "-s", "SIGTERM", workerName])
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+      docker(["kill", "-s", "SIGINT", workerName])
+      await workerLock.release()
+      assert.equal(await waitExit(workerName, 13_000), 0)
+      assert.ok(Date.now() - workerSignaled < 12_500, "worker must leave inside its ceiling")
+      await waitFor(
+        async () =>
+          psql(
+            "select count(*) from app.contact_notification n join app.contact_message m on m.id = n.message_id where m.name = 'Draining API Person'"
+          ) === "1"
+            ? true
+            : undefined,
+        10_000,
+        "contact notification written once"
+      )
+      assert.equal(
+        psql(
+          "select count(*) from app.contact_notification n join app.contact_message m on m.id = n.message_id where m.name = 'Draining API Person'"
+        ),
+        "1"
+      )
+      assert.doesNotMatch(logsOf(workerName), /Worker shutdown failed|uncaughtException/)
+
+      // RUM gateway: a validated batch is in flight to a slow collector when signals repeat.
+      const collectorName = uniqueName("collector")
+      const collectorScript = `
+import http from "node:http"
+const server = http.createServer((req, res) => {
+  const chunks = []
+  req.on("data", (chunk) => chunks.push(chunk))
+  req.on("end", () => {
+    const text = Buffer.concat(chunks).toString("utf8")
+    const rum = req.url === "/v1/traces" && text.includes("portfolio-web")
+    if (rum) console.log("RUM_FORWARDED")
+    else console.log("OTEL " + req.url)
+    const respond = () => {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end("{}")
+    }
+    if (rum) setTimeout(respond, 700)
+    else respond()
+  })
+})
+server.listen(4318, "0.0.0.0", () => console.log("COLLECTOR_READY"))
+`
+      docker([
+        "run",
+        "-d",
+        "--name",
+        collectorName,
+        "--network",
+        network,
+        "--network-alias",
+        "collector",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--tmpfs",
+        "/tmp:rw,mode=1777",
+        "-e",
+        "NODE_DISABLE_COMPILE_CACHE=1",
+        "--entrypoint",
+        "node",
+        NODE_IMAGE,
+        "--input-type=module",
+        "-e",
+        collectorScript,
+      ])
+      CONTAINERS.push(collectorName)
+      await waitFor(
+        () => (logsOf(collectorName).includes("COLLECTOR_READY") ? true : undefined),
+        10_000,
+        "fake collector"
+      )
+      const gatewayName = uniqueName("rum")
+      const gatewayEnv: Record<string, string> = {
+        PORTFOLIO_RUNTIME_ENV: "production",
+        DEPLOYMENT_ENVIRONMENT: "production",
+        SERVICE_VERSION: descriptor.version,
+        SERVICE_COMMIT_SHA: descriptor.commit,
+        WEB_ORIGINS: CANONICAL,
+        RUM_GATEWAY_SOCKET_PATH: "/run/portfolio/rum/a.sock",
+        OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318",
+        SHUTDOWN_TIMEOUT_MS: "4000",
+        RUM_SAMPLE_RATIO: "1",
+      }
+      startService(
+        built["rum-gateway"].ref,
+        gatewayName,
+        "/run/portfolio/rum:rw,mode=0770,uid=10004,gid=10004",
+        gatewayEnv
+      )
+      await waitFor(
+        () => {
+          const running = docker(["inspect", "-f", "{{.State.Running}}", gatewayName]).stdout.trim()
+          if (running !== "true") throw new Error(`Gateway exited early: ${logsOf(gatewayName)}`)
+          const reply = JSON.parse(
+            docker([
+              "exec",
+              gatewayName,
+              "node",
+              "--input-type=module",
+              "-e",
+              socketRequestScript({ socket: "/run/portfolio/rum/a.sock", path: "/health/ready" }),
+            ]).stdout
+          ) as { status: number }
+          return reply.status === 200 ? reply : undefined
+        },
+        20_000,
+        "gateway readiness"
+      )
+      const nowNs = BigInt(Date.now()) * 1_000_000n
+      const rumPayload = {
+        resourceSpans: [
+          {
+            resource: {
+              attributes: [
+                { key: "service.name", value: { stringValue: "portfolio-web" } },
+                { key: "service.version", value: { stringValue: descriptor.version } },
+                { key: "service.instance.id", value: { stringValue: "b".repeat(32) } },
+                { key: "vcs.revision", value: { stringValue: descriptor.commit } },
+              ],
+            },
+            scopeSpans: [
+              {
+                scope: { name: "portfolio.web.rum", version: "1" },
+                spans: [
+                  {
+                    traceId: "c".repeat(32),
+                    spanId: "d".repeat(16),
+                    name: "web_vitals",
+                    kind: 1,
+                    startTimeUnixNano: (nowNs - 100_000_000n).toString(),
+                    endTimeUnixNano: nowNs.toString(),
+                    attributes: [
+                      { key: "page.route", value: { stringValue: "home_en" } },
+                      { key: "web_vital.name", value: { stringValue: "LCP" } },
+                      { key: "web_vital.value", value: { doubleValue: 1234.5 } },
+                      { key: "web_vital.rating", value: { stringValue: "good" } },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }
+      const gatewayRequest = collectChild(
+        spawnDocker([
+          "exec",
+          gatewayName,
+          "node",
+          "--input-type=module",
+          "-e",
+          socketRequestScript({
+            socket: "/run/portfolio/rum/a.sock",
+            method: "POST",
+            path: "/rum/v1/traces",
+            headers: {
+              "content-type": "application/json",
+              host: "localhost",
+              origin: CANONICAL,
+            },
+            bodyBase64: Buffer.from(JSON.stringify(rumPayload)).toString("base64"),
+          }),
+        ])
+      )
+      await waitFor(
+        () => (logsOf(collectorName).includes("RUM_FORWARDED") ? true : undefined),
+        5_000,
+        "RUM batch to reach the collector"
+      )
+      const gatewaySignaled = Date.now()
+      docker(["kill", "-s", "SIGTERM", gatewayName])
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+      docker(["kill", "-s", "SIGTERM", gatewayName])
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+      docker(["kill", "-s", "SIGINT", gatewayName])
+      const gatewayReply = await gatewayRequest.done
+      assert.equal(gatewayReply.code, 0, gatewayReply.stderr)
+      const gatewayBody = JSON.parse(gatewayReply.stdout) as { status: number; bodyBase64: string }
+      assert.equal(gatewayBody.status, 200)
+      assert.equal(Buffer.from(gatewayBody.bodyBase64, "base64").toString("utf8"), "{}")
+      assert.equal(await waitExit(gatewayName, 5_000), 0)
+      assert.ok(
+        Date.now() - gatewaySignaled < 4_000,
+        "gateway must leave inside SHUTDOWN_TIMEOUT_MS"
+      )
+      assert.equal(logsOf(collectorName).split("RUM_FORWARDED").length - 1, 1)
+      assert.doesNotMatch(logsOf(gatewayName), /RUM gateway shutdown failed|uncaughtException/)
+    })
+  }
+)
