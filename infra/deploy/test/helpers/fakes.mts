@@ -54,6 +54,12 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
       })
       return flags.ready
     },
+    liveInSlot: async ({ service, slot }) => {
+      calls.push({ action: "lookup", service, slot })
+      return [...instances.values()].filter(
+        (instance) => instance.service === service && instance.slot === slot
+      )
+    },
     isAlive: async (instance) => {
       calls.push({
         action: "alive",
@@ -187,6 +193,7 @@ export const fakeNginxController = (options: FakeNginxOptions = {}) => {
     testActive: options.testActive ?? true,
     reload: options.reload ?? true,
     workersObserved: options.workersObserved ?? true,
+    masterIdle: true,
     newWorkersAfterReload: options.newWorkersAfterReload ?? true,
     reloadDelayMs: options.reloadDelayMs ?? 0,
     keepOldWorkers: options.keepOldWorkers ?? false,
@@ -239,6 +246,7 @@ export const fakeNginxController = (options: FakeNginxOptions = {}) => {
       if (!flags.workersObserved) throw new Error("cannot observe workers")
       return {
         masterPid: 1,
+        masterIdle: flags.masterIdle,
         workerPids: [...workerPids],
         activeWorkerPids: [...activeWorkerPids],
       }
@@ -252,6 +260,7 @@ export const fakeNginxController = (options: FakeNginxOptions = {}) => {
       activeWorkerPids = [...(active ?? pids)]
       workerPids = [...pids]
       exitingWorkerPids = workerPids.filter((pid) => !activeWorkerPids.includes(pid))
+      nextWorker = Math.max(nextWorker, ...pids.map((pid) => pid + 1))
     },
     get workers() {
       return [...workerPids]

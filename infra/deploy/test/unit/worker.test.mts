@@ -488,6 +488,43 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
   })
 })
 
+describe("worker killed between the marker and the signal (round 4 item 4)", () => {
+  it("is released by the documented manual signal and accepts a new promotion", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    const logs: Readonly<Record<string, unknown>>[] = []
+    const build = (runtime: typeof fake.runtime) =>
+      new WorkerOrchestrator({
+        store: f.store,
+        runtime,
+        timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+        pollIntervalMs: 5,
+        onLog: (entry) => logs.push(entry),
+      })
+    // The marker is saved, and the process dies before the signal leaves.
+    await assert.rejects(() =>
+      build({
+        ...fake.runtime,
+        signalTerm: async () => {
+          throw new Error("killed before the signal")
+        },
+      }).promote("sha256:next")
+    )
+    const orchestrator = build(fake.runtime)
+    assert.equal((await orchestrator.retire()).retired, false)
+    await assert.rejects(() => orchestrator.promote("sha256:third"), /draining/)
+    assert.deepEqual(fake.signals, [], "the orchestrator never repeats an uncertain signal")
+    const deferred = logs.findLast((entry) => entry["event"] === "deploy.worker.retire-deferred")
+    assert.equal(deferred?.["container_id"], "worker-a-live")
+
+    // docker kill --signal SIGTERM worker-a-live
+    fake.release("worker-a-live")
+    assert.equal((await orchestrator.retire()).retired, true)
+    assert.equal((await orchestrator.promote("sha256:third")).retired, true)
+  })
+})
+
 describe("worker second-limit alert after signal failure (round 2 item 4)", () => {
   it("emits one alert at the second limit when SIGTERM fails after recording the marker", async () => {
     let nowMs = Date.parse("2026-12-24T12:00:00.000Z")

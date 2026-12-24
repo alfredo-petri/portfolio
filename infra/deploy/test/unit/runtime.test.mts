@@ -1,28 +1,40 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  readlinkSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
+import { pathToFileURL } from "node:url"
 
 import { NginxEdgeOrchestrator } from "../../nginx.mts"
-import { DockerEdgeSlotRuntime, DockerWorkerRuntime } from "../../runtime.mts"
+import {
+  DockerEdgeSlotRuntime,
+  DockerNginxController,
+  DockerWorkerRuntime,
+  sweepAbandonedEnvFiles,
+} from "../../runtime.mts"
 import { OrchestratorError, StateStore } from "../../state.mts"
 import { WorkerOrchestrator } from "../../worker.mts"
-import { fakeNginxController } from "../helpers/fakes.mts"
+import { fakeEdgeRuntime, fakeNginxController } from "../helpers/fakes.mts"
 
 const tempDirectories: string[] = []
 const originalPath = process.env.PATH
 const originalLog = process.env.FAKE_DOCKER_LOG
 const originalPsIds = process.env.FAKE_DOCKER_PS_IDS
 const originalMode = process.env.FAKE_DOCKER_MODE
+const originalWorkers = process.env.FAKE_DOCKER_WORKERS
 
 afterEach(() => {
   process.env.PATH = originalPath
@@ -32,6 +44,8 @@ afterEach(() => {
   else process.env.FAKE_DOCKER_PS_IDS = originalPsIds
   if (originalMode === undefined) delete process.env.FAKE_DOCKER_MODE
   else process.env.FAKE_DOCKER_MODE = originalMode
+  if (originalWorkers === undefined) delete process.env.FAKE_DOCKER_WORKERS
+  else process.env.FAKE_DOCKER_WORKERS = originalWorkers
   for (const directory of tempDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -47,6 +61,16 @@ const setupFakeDocker = () => {
     `#!/bin/sh
 LOG="$FAKE_DOCKER_LOG"
 printf 'CALL:%s\\n' "$*" >> "$LOG"
+if [ "$FAKE_DOCKER_MODE" = "slow" ]; then
+  exec sleep 5
+fi
+if [ "$FAKE_DOCKER_MODE" = "workers" ]; then
+  cat "$FAKE_DOCKER_WORKERS"
+  exit 0
+fi
+if [ "$FAKE_DOCKER_MODE" = "runhang" ] && [ "$3" = "run" ]; then
+  exec sleep 30
+fi
 if [ "$3" = "ps" ]; then
   if [ -n "$FAKE_DOCKER_PS_IDS" ]; then
     for id in $FAKE_DOCKER_PS_IDS; do printf '%s\\n' "$id"; done
@@ -281,7 +305,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
         testCandidate: async () => ({ ok: true, output: "ok" }),
         testActive: async () => ({ ok: true, output: "ok" }),
         reload: async () => ({ ok: true, output: "ok" }),
-        workers: async () => ({ masterPid: 1, workerPids: [1] }),
+        workers: async () => ({ masterPid: 1, masterIdle: true, workerPids: [1] }),
       },
       timing: {
         startupTimeoutMs: 100,
@@ -426,5 +450,274 @@ upstream portfolio_rum { server unix:/run/portfolio/rum/a.sock; }
     const logged = String(failedLog["error"])
     assert.match(logged, /\[redacted\]/)
     assertNoSentinels(logged, "terminate onLog")
+  })
+})
+
+describe("Nginx commands respect the configured limits (round 4 item 6)", () => {
+  const measure = async (run: () => Promise<unknown>) => {
+    let ticks = 0
+    const ticker = setInterval(() => ticks++, 10)
+    const startedAt = Date.now()
+    try {
+      const error = await run().then(
+        () => undefined,
+        (caught: unknown) => caught
+      )
+      return { error, ticks, elapsed: Date.now() - startedAt }
+    } finally {
+      clearInterval(ticker)
+    }
+  }
+
+  it("abandons a slow command at its own limit without blocking the event loop", async () => {
+    setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "slow"
+    const controller = new DockerNginxController({ context: "rootless", container: "nginx" })
+    for (const run of [
+      () => controller.reload(200),
+      () => controller.testActive(200),
+      () => controller.testCandidate("/etc/nginx/candidate/nginx.conf", 200),
+      () => controller.workers(200),
+    ]) {
+      const { error, ticks, elapsed } = await measure(run)
+      assert.ok(error instanceof Error)
+      assert.match(error.message, /docker exec timed out after 200 ms/)
+      assert.ok(elapsed < 2_000, `took ${elapsed} ms`)
+      assert.ok(ticks >= 5, `the event loop only ran ${ticks} times`)
+    }
+  })
+
+  it("fails a deployment at reloadTimeoutMs with the real adapter instead of its 60 s default", async () => {
+    setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "slow"
+    const root = mkdtempSync(join(tmpdir(), "portfolio-runtime-slow-"))
+    tempDirectories.push(root)
+    const store = new StateStore({ directory: join(root, "state") })
+    for (const service of ["web", "api", "rum"] as const) {
+      await store.ensureService(service, {
+        activeSlot: "a",
+        activeDigest: "sha256:previous",
+        activeContainerId: `${service}-a-real`,
+        generation: 3,
+      })
+    }
+    mkdirSync(join(root, "portfolio"))
+    writeFileSync(
+      join(root, "portfolio", "upstreams.conf"),
+      ["web", "api", "rum"]
+        .map(
+          (service) =>
+            `upstream portfolio_${service} { server unix:/run/portfolio/${service}/a.sock; }\n`
+        )
+        .join("")
+    )
+    writeFileSync(join(root, "nginx.conf"), "")
+    const { runtime, terminated } = fakeEdgeRuntime()
+    const edge = new NginxEdgeOrchestrator({
+      store,
+      paths: {
+        portfolioDir: join(root, "portfolio"),
+        portfolioVirtualDir: "/etc/nginx/portfolio",
+        activeIncludeName: "upstreams.conf",
+        mainConfigPath: join(root, "nginx.conf"),
+        candidateDir: join(root, "candidate"),
+        candidateVirtualDir: "/etc/nginx/candidate",
+      },
+      runtime,
+      controller: new DockerNginxController({ context: "rootless", container: "nginx" }),
+      timing: {
+        startupTimeoutMs: 200,
+        reloadTimeoutMs: 200,
+        generationTimeoutMs: 200,
+        retireTimeoutMs: 200,
+        alertAfterMs: 200,
+      },
+    })
+    const { error, elapsed } = await measure(() => edge.promote("api", "sha256:next"))
+    assert.ok(error instanceof OrchestratorError)
+    assert.equal(error.details["stage"], "candidate-validation")
+    assert.match(error.message, /timed out after 200 ms/)
+    assert.ok(elapsed < 2_000, `took ${elapsed} ms`)
+    assert.deepEqual(
+      terminated.map((entry) => entry.slot),
+      ["b"]
+    )
+  })
+
+  it("reads the master state exactly and never loses a worker because its master is gone", async () => {
+    const { directory } = setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "workers"
+    process.env.FAKE_DOCKER_WORKERS = join(directory, "workers.txt")
+    const controller = new DockerNginxController({ context: "rootless", container: "nginx" })
+    const observe = async (pending: string, shared: string, blocked: string) => {
+      writeFileSync(
+        join(directory, "workers.txt"),
+        `MASTER:7
+SigPnd:\t${pending}
+ShdPnd:\t${shared}
+SigBlk:\t${blocked}
+  PID  PPID COMMAND
+    7     1 nginx: master process nginx -g daemon off;
+   30     7 nginx: worker process
+   31     7 nginx: worker process is shutting down
+   32     1 nginx: worker process
+   33     7 nginx: cache manager process
+   40     7 sh -c grep nginx: worker process
+`
+      )
+      return controller.workers()
+    }
+    const none = "0000000000000000"
+    const idle = await observe(none, none, none)
+    assert.deepEqual(idle, {
+      masterPid: 7,
+      masterIdle: true,
+      workerPids: [30, 31, 32],
+      activeWorkerPids: [30, 32],
+    })
+    // Reading a configuration; the same with another SIGHUP waiting; signal just delivered; and the
+    // handler of SIGCHLD running, when SIGHUP itself is not blocked.
+    const busy: [string, string, string][] = [
+      [none, none, "0000000018016a07"],
+      [none, "0000000000000001", "0000000018016a07"],
+      [none, "0000000000000001", none],
+      ["0000000000000001", none, none],
+      [none, none, "0000000000010000"],
+    ]
+    for (const state of busy) {
+      assert.equal((await observe(...state)).masterIdle, false, state.join(" "))
+    }
+    writeFileSync(join(directory, "workers.txt"), "MASTER:7\n   30     7 nginx: worker process\n")
+    assert.equal((await controller.workers()).masterIdle, false, "no evidence is not idleness")
+  })
+})
+
+describe("env-files abandoned by a killed process (round 4 item 7)", () => {
+  const isolateTemporaryDirectory = () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-env-sweep-"))
+    tempDirectories.push(directory)
+    const previous = process.env.TMPDIR
+    process.env.TMPDIR = directory
+    return {
+      directory,
+      restore: () => {
+        if (previous === undefined) delete process.env.TMPDIR
+        else process.env.TMPDIR = previous
+      },
+    }
+  }
+  const envDirectories = (directory: string) =>
+    readdirSync(directory).filter((entry) => entry.startsWith("portfolio-p3o-env-"))
+
+  const startHanging = async (directory: string) => {
+    const script = join(directory, "start.mts")
+    const moduleUrl = pathToFileURL(join(import.meta.dirname, "../../runtime.mts")).href
+    writeFileSync(
+      script,
+      `import { DockerWorkerRuntime } from ${JSON.stringify(moduleUrl)}
+const runtime = new DockerWorkerRuntime({
+  context: "rootless",
+  runSpec: () => (${JSON.stringify(workerRunSpec)}),
+})
+await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 })
+`
+    )
+    const child = spawn(process.execPath, [script], { stdio: "ignore", detached: true })
+    while (envDirectories(directory).every((entry) => !existsSync(join(directory, entry, "env")))) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    return {
+      kill: async () => {
+        if (child.signalCode === null && child.exitCode === null) {
+          child.kill("SIGKILL")
+          await once(child, "close")
+        }
+        // The hanging docker process outlives its parent, in the same group.
+        if (child.pid) {
+          try {
+            process.kill(-child.pid, "SIGKILL")
+          } catch {
+            // already gone
+          }
+        }
+      },
+      killOwner: async () => {
+        child.kill("SIGKILL")
+        await once(child, "close")
+      },
+    }
+  }
+
+  it("removes the env-file of a process killed during docker run on the next start, but never one in use", async () => {
+    setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "runhang"
+    const { directory, restore } = isolateTemporaryDirectory()
+    const owner = await startHanging(directory)
+    try {
+      const [abandoned] = envDirectories(directory)
+      assert.ok(abandoned)
+      assert.match(readFileSync(join(directory, abandoned, "env"), "utf8"), /SENTINEL/)
+      const startAnother = async () => {
+        process.env.FAKE_DOCKER_MODE = "runfail"
+        await assert.rejects(() =>
+          new DockerEdgeSlotRuntime({ context: "rootless", runSpec: () => edgeRunSpec }).start({
+            service: "api",
+            slot: "b",
+            digest: "sha256:next",
+            generation: 4,
+          })
+        )
+      }
+      await startAnother()
+      assert.deepEqual(envDirectories(directory), [abandoned], "a live owner keeps its env-file")
+      await owner.killOwner()
+      assert.ok(existsSync(join(directory, abandoned, "env")), "SIGKILL leaves the secrets behind")
+      await startAnother()
+      assert.deepEqual(envDirectories(directory), [])
+    } finally {
+      await owner.kill()
+      restore()
+    }
+  })
+
+  it("only touches private directories of its own naming whose owner is proven dead", () => {
+    const { directory, restore } = isolateTemporaryDirectory()
+    try {
+      const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").slice(0, 8)
+      const namespace = readlinkSync("/proc/self/ns/pid").replace(/\D/g, "")
+      const create = (name: string, mode = 0o700) => {
+        mkdirSync(join(directory, name))
+        chmodSync(join(directory, name), mode)
+        writeFileSync(join(directory, name, "env"), "SECRET=1\n")
+        return name
+      }
+      const dead = create(`portfolio-p3o-env-${boot}-${namespace}-999999999-1-AAAAAA`)
+      const reused = create(`portfolio-p3o-env-${boot}-${namespace}-${process.pid}-1-BBBBBB`)
+      const rebooted = create(`portfolio-p3o-env-00000000-1-${process.pid}-1-CCCCCC`)
+      const kept = [
+        // Another PID namespace: this process cannot tell whether the owner lives.
+        create(`portfolio-p3o-env-${boot}-1-999999999-1-DDDDDD`),
+        create(`portfolio-p3o-env-${boot}-${namespace}-999999999-1-EEEEEE`, 0o755),
+        create("portfolio-p3o-env-FFFFFF"),
+        create("someone-else"),
+      ]
+      const outside = create("outside")
+      const file = `portfolio-p3o-env-${boot}-${namespace}-999999999-1-HHHHHH`
+      writeFileSync(join(directory, file), "not a directory", { mode: 0o600 })
+      const link = `portfolio-p3o-env-${boot}-${namespace}-999999999-1-GGGGGG`
+      symlinkSync(join(directory, outside), join(directory, link))
+      const removed = sweepAbandonedEnvFiles()
+      assert.deepEqual(
+        removed.sort(),
+        [dead, reused, rebooted].map((name) => join(directory, name)).sort()
+      )
+      for (const name of [...kept, outside]) {
+        assert.ok(existsSync(join(directory, name, "env")), `${name} must be kept`)
+      }
+      assert.ok(existsSync(join(directory, link)))
+      assert.ok(existsSync(join(directory, file)))
+    } finally {
+      restore()
+    }
   })
 })

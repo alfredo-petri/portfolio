@@ -1,13 +1,18 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import { createHmac, randomUUID } from "node:crypto"
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  linkSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -28,6 +33,7 @@ import {
   type EdgeSlotInstance,
   type EdgeSlotRuntime,
   type NginxController,
+  type NginxEdgeOptions,
   type NginxWorkerGeneration,
 } from "../../nginx.mts"
 import { DockerNginxController, DockerWorkerRuntime } from "../../runtime.mts"
@@ -228,7 +234,7 @@ const buildEngine = async (
     terminationTimeoutMs: 20_000,
     ...options.timingOverrides,
   }
-  const orchestrator = new NginxEdgeOrchestrator({
+  const orchestratorOptions: NginxEdgeOptions = {
     store,
     paths: {
       portfolioDir: fixture.portfolioDir,
@@ -260,13 +266,24 @@ const buildEngine = async (
     pollIntervalMs: 50,
     ...(options.hookFactory ? { hook: options.hookFactory(fixture) } : {}),
     ...(options.onAlert ? { onAlert: options.onAlert } : {}),
-  })
+  }
+  const orchestrator = new NginxEdgeOrchestrator(orchestratorOptions)
   const cleanup = async () => {
     await runtimeBase.removeAll()
     await fixture.stop()
     rmSync(storeDirectory, { recursive: true, force: true })
   }
-  return { fixture, runtime, runtimeBase, store, controller, realController, orchestrator, cleanup }
+  return {
+    fixture,
+    runtime,
+    runtimeBase,
+    store,
+    controller,
+    realController,
+    orchestratorOptions,
+    orchestrator,
+    cleanup,
+  }
 }
 
 const expectStage = (stage: string) => (error: unknown) =>
@@ -280,11 +297,11 @@ class FailReloadOnceController implements NginxController {
   constructor(real: NginxController) {
     this.real = real
   }
-  async testCandidate(path: string) {
-    return this.real.testCandidate(path)
+  async testCandidate(path: string, timeoutMs?: number) {
+    return this.real.testCandidate(path, timeoutMs)
   }
-  async testActive() {
-    return this.real.testActive()
+  async testActive(timeoutMs?: number) {
+    return this.real.testActive(timeoutMs)
   }
   async reload() {
     if (this.failNext) {
@@ -305,17 +322,17 @@ class SlowReloadOnceController implements NginxController {
   constructor(real: NginxController) {
     this.real = real
   }
-  async testCandidate(path: string) {
-    return this.real.testCandidate(path)
+  async testCandidate(path: string, timeoutMs?: number) {
+    return this.real.testCandidate(path, timeoutMs)
   }
-  async testActive() {
-    return this.real.testActive()
+  async testActive(timeoutMs?: number) {
+    return this.real.testActive(timeoutMs)
   }
   async reload() {
     if (!this.delayed) {
       this.delayed = true
       this.firstDone = (async () => {
-        await sleep(350)
+        await sleep(3_000)
         await this.real.reload()
       })()
       await this.firstDone
@@ -335,11 +352,11 @@ class StaleWorkersController implements NginxController {
   constructor(real: NginxController) {
     this.real = real
   }
-  async testCandidate(path: string) {
-    return this.real.testCandidate(path)
+  async testCandidate(path: string, timeoutMs?: number) {
+    return this.real.testCandidate(path, timeoutMs)
   }
-  async testActive() {
-    return this.real.testActive()
+  async testActive(timeoutMs?: number) {
+    return this.real.testActive(timeoutMs)
   }
   async reload() {
     this.reloads++
@@ -483,14 +500,16 @@ const contactBody = JSON.stringify({
   locale: "en",
 })
 
+// Prepared in advance: the client is already running when the test creates goFile, and leaves its
+// result in resultFile, so nothing in the measured window depends on starting a process.
 const clientRequestScript = (
   nginxIp: string,
   count: number,
-  options: { markerFile?: string } = {}
+  files: { readonly ready: string; readonly go: string; readonly result: string }
 ): string => `
 import https from "node:https";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 const payload = ${JSON.stringify(contactBody)};
 const one = () => new Promise((resolve) => {
   const startedAt = Date.now();
@@ -515,20 +534,19 @@ const one = () => new Promise((resolve) => {
   req.on("error", (error) => resolve({ status: 0, body: String(error), startedAt, finishedAt: Date.now() }));
   req.end(payload);
 });
-const tasks = Array.from({ length: ${count} }, () => one());
-if (${JSON.stringify(options.markerFile ?? null)}) {
-  writeFileSync(${JSON.stringify(options.markerFile ?? "")}, String(Date.now()));
-}
-const results = await Promise.all(tasks);
+writeFileSync(${JSON.stringify(files.ready)}, "1");
+while (!existsSync(${JSON.stringify(files.go)})) await new Promise((resolve) => setTimeout(resolve, 2));
+const results = await Promise.all(Array.from({ length: ${count} }, () => one()));
 const startedAt = Math.min(...results.map((entry) => entry.startedAt));
 const finishedAt = Math.max(...results.map((entry) => entry.finishedAt));
-console.log(JSON.stringify({ startedAt, finishedAt, results }));
+writeFileSync(${JSON.stringify(`${files.result}.tmp`)}, JSON.stringify({ startedAt, finishedAt, results }));
+renameSync(${JSON.stringify(`${files.result}.tmp`)}, ${JSON.stringify(files.result)});
 `
 
-const holdRateLimitRow = async (
-  postgres: DisposablePostgres,
-  clientKey: string
-): Promise<{ release(): Promise<void> }> => {
+// One psql session kept open, so a query costs a round trip instead of a docker exec.
+const openPsqlSession = async (
+  postgres: DisposablePostgres
+): Promise<{ query(sql: string): Promise<string>; close(): Promise<void> }> => {
   const child = spawn(
     "docker",
     [
@@ -538,36 +556,48 @@ const holdRateLimitRow = async (
       "-i",
       postgres.container,
       "psql",
+      "-v",
+      "ON_ERROR_STOP=1",
       "-U",
       "postgres",
       "-d",
       "portfolio",
-      "-At",
+      "-qAt",
     ],
     { stdio: ["pipe", "pipe", "pipe"] }
   )
   let output = ""
-  child.stdout?.setEncoding("utf8")
-  child.stdout?.on("data", (chunk: string) => {
-    output += chunk
-  })
-  if (!child.stdin) throw new Error("psql stdin unavailable")
-  child.stdin.write(
-    `begin;\nselect 1 from app.contact_rate_limit where client_key = '${clientKey}' for update;\nselect 'LOCKED';\n`
-  )
-  await waitFor(() => (output.includes("LOCKED") ? true : undefined), 5_000, "rate-limit row lock")
-  let released = false
+  let queries = 0
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk))
+  child.stderr.resume()
+  const exited = new Promise<void>((resolveExit) => child.once("close", () => resolveExit()))
+  const query = async (sql: string): Promise<string> => {
+    const marker = `query-${++queries}-done`
+    output = ""
+    child.stdin.write(`${sql};\n\\echo ${marker}\n`)
+    await waitForFast(() => output.includes(marker), 20_000, sql)
+    return output.slice(0, output.indexOf(marker)).trim()
+  }
+  await query("select 1")
   return {
-    release: async () => {
-      if (released) return
-      released = true
-      const exited = new Promise<void>((resolveExit) => {
-        child.once("exit", () => resolveExit())
-      })
-      if (!child.stdin?.destroyed) child.stdin?.end("commit;\n\\q\n")
+    query,
+    close: async () => {
+      if (!child.stdin.destroyed) child.stdin.end("\\q\n")
       await Promise.race([exited, sleep(5_000)])
       if (child.exitCode === null) child.kill("SIGKILL")
     },
+  }
+}
+
+const waitForFast = async (
+  probe: () => boolean | Promise<boolean>,
+  timeoutMs: number,
+  label: string
+): Promise<void> => {
+  const deadline = Date.now() + timeoutMs
+  while (!(await probe())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await sleep(2)
   }
 }
 
@@ -940,6 +970,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
                 return real.waitReady(instance, timeoutMs)
               },
               isAlive: (instance) => real.isAlive(instance),
+              liveInSlot: (input) => real.liveInSlot(input),
               terminate: (instance, timeoutMs) => real.terminate(instance, timeoutMs),
             }
           },
@@ -986,7 +1017,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         stage: "reload",
         options: {
           controllerFactory: (real) => new SlowReloadOnceController(real),
-          timingOverrides: { reloadTimeoutMs: 120 },
+          timingOverrides: { reloadTimeoutMs: 1_500 },
         },
       },
       {
@@ -1354,7 +1385,8 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
     const messagesBefore = Number(postgres.psql("select count(*)::int from app.contact_message"))
     let client1: ReturnType<typeof startAuxClient> | undefined
     let client2: ReturnType<typeof startAuxClient> | undefined
-    let rateLimitLock: { release(): Promise<void> } | undefined
+    let holder: Awaited<ReturnType<typeof openPsqlSession>> | undefined
+    let observer: Awaited<ReturnType<typeof openPsqlSession>> | undefined
     const coordDir = mkdtempSync(join(tmpdir(), "portfolio-p3o-burst-"))
     chmodSync(coordDir, 0o777)
     try {
@@ -1398,57 +1430,80 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
          values ('${client1Key}', 0, now() + interval '10 minutes')
          on conflict (client_key) do update set hits = 0, expires_at = excluded.expires_at`
       )
-      rateLimitLock = await holdRateLimitRow(postgres, client1Key)
       const burstCount = 12
-      const markerFile = join(coordDir, "burst-started")
-      let burstSettled = false
-      const burstPromise = runDockerAsync([
-        "exec",
-        client1.name,
-        "node",
-        "--input-type=module",
-        "-e",
-        clientRequestScript(nginxIp, burstCount, { markerFile: "/coord/burst-started" }),
-      ])
-      void burstPromise.then(() => {
-        burstSettled = true
-      })
-      await waitFor(() => (existsSync(markerFile) ? true : undefined), 10_000, "burst start marker")
-      await waitFor(
-        () =>
-          Number(
-            postgres.psql(
-              "select count(*)::int from pg_stat_activity where wait_event_type = 'Lock'"
-            )
-          ) > 0
-            ? true
-            : undefined,
+      const prepare = (client: string, name: string, count: number) => {
+        const files = {
+          ready: `/coord/${name}-ready`,
+          go: `/coord/${name}-go`,
+          result: `/coord/${name}-result`,
+        }
+        const exec = runDockerAsync([
+          "exec",
+          client,
+          "node",
+          "--input-type=module",
+          "-e",
+          clientRequestScript(nginxIp, count, files),
+        ])
+        const local = (kind: string) => join(coordDir, `${name}-${kind}`)
+        return {
+          exec,
+          ready: () => existsSync(local("ready")),
+          go: () => writeFileSync(local("go"), "1"),
+          settled: () => existsSync(local("result")),
+          result: () => JSON.parse(readFileSync(local("result"), "utf8")) as unknown,
+        }
+      }
+      // Everything slow happens before the row is locked: the store and the edge give up after two
+      // seconds, and the requests wait for the whole time the row is held.
+      const burstClient = prepare(client1.name, "burst", burstCount)
+      const otherClient = prepare(client2.name, "other", 1)
+      holder = await openPsqlSession(postgres)
+      observer = await openPsqlSession(postgres)
+      await waitForFast(
+        () => burstClient.ready() && otherClient.ready(),
+        60_000,
+        "clients ready to send"
+      )
+      const waitingOnLock = async (): Promise<number> =>
+        Number(
+          await observer?.query(
+            "select count(*)::int from pg_stat_activity where wait_event_type = 'Lock'"
+          )
+        )
+      await holder.query("begin")
+      await holder.query(
+        `select 1 from app.contact_rate_limit where client_key = '${client1Key}' for update`
+      )
+      burstClient.go()
+      await waitForFast(
+        async () => (await waitingOnLock()) > 0,
         10_000,
         "burst requests pending on the rate-limit row"
       )
       const readinessAt = Date.now()
       const readiness = await requestUnix(join(fixture.runDir, "api", "a.sock"), "/health/ready")
       assert.equal(readiness.status, 200, "internal API readiness stays 200 during the burst")
-      assert.equal(burstSettled, false, "readiness must be checked while the burst is still active")
-      const other = await runDockerAsync([
-        "exec",
-        client2.name,
-        "node",
-        "--input-type=module",
-        "-e",
-        clientRequestScript(nginxIp, 1),
-      ])
-      assert.equal(burstSettled, false, "another client must send while the burst is still active")
+      assert.equal(
+        burstClient.settled(),
+        false,
+        "readiness must be checked while the burst is still active"
+      )
+      otherClient.go()
+      await waitForFast(otherClient.settled, 10_000, "the other client's answer")
+      assert.equal(
+        burstClient.settled(),
+        false,
+        "another client must send while the burst is still active"
+      )
       assert.ok(
-        Number(
-          postgres.psql("select count(*)::int from pg_stat_activity where wait_event_type = 'Lock'")
-        ) > 0,
+        (await waitingOnLock()) > 0,
         "burst requests must still be pending when the other client finishes"
       )
-      await rateLimitLock.release()
-      rateLimitLock = undefined
+      await holder.query("commit")
+      const other = await otherClient.exec
       assert.equal(other.status, 0, other.stderr)
-      const otherParsed = JSON.parse(other.stdout.trim()) as {
+      const otherParsed = otherClient.result() as {
         startedAt: number
         finishedAt: number
         results: { status: number; body: string; startedAt: number; finishedAt: number }[]
@@ -1459,9 +1514,9 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         id: (JSON.parse(otherResponse[0]?.body ?? "{}") as { id?: string }).id,
         status: "received",
       })
-      const burst = await burstPromise
+      const burst = await burstClient.exec
       assert.equal(burst.status, 0, burst.stderr)
-      const burstParsed = JSON.parse(burst.stdout.trim()) as {
+      const burstParsed = burstClient.result() as {
         startedAt: number
         finishedAt: number
         results: { status: number; startedAt: number; finishedAt: number }[]
@@ -1515,7 +1570,8 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       assert.equal(dump.includes(client2.ip), false)
       assert.equal(dump.includes("Example Person"), false)
     } finally {
-      await rateLimitLock?.release()
+      await holder?.close()
+      await observer?.close()
       client1?.stop()
       client2?.stop()
       await cleanup()
@@ -1659,20 +1715,21 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
 
   it("keeps a draining slot alive when a failed rollback reloaded it and the restore reload failed under a slow stream", async () => {
     let reloadCalls = 0
+    let reloadBroken = true
     let afterGeneration = 0
     const engine = await buildEngine(postgres, {
       retireTimeoutMs: 400,
       controllerFactory: (real) => ({
-        testCandidate: (path) => real.testCandidate(path),
-        testActive: () => real.testActive(),
+        testCandidate: (path, timeoutMs) => real.testCandidate(path, timeoutMs),
+        testActive: (timeoutMs) => real.testActive(timeoutMs),
         reload: async () => {
           reloadCalls++
-          if (reloadCalls === 3) {
+          if (reloadBroken && reloadCalls >= 3) {
             return { ok: false, output: "injected restore reload failure" }
           }
           return real.reload()
         },
-        workers: () => real.workers(),
+        workers: (timeoutMs) => real.workers(timeoutMs),
       }),
       hookFactory: () => (stage) => {
         if (stage === "after-generation" && ++afterGeneration === 2) {
@@ -1740,6 +1797,13 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       assert.equal(response.status, 200)
       assert.equal(response.body, "web-a /")
       assert.equal(await runtimeBase.isAlive(webA), true)
+
+      // Once Nginx accepts reloads again, retire() proves the loaded include by itself.
+      reloadBroken = false
+      const unblocked = await orchestrator.retire("web")
+      assert.equal(unblocked.retired, true)
+      const after = await requestHttps({ port: fixture.httpsPort, path: "/" })
+      assert.equal(after.body, "web-b /")
     } finally {
       releaseSlow?.()
       await cleanup()
@@ -1752,8 +1816,8 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
     const engine = await buildEngine(postgres, {
       retireTimeoutMs: 400,
       controllerFactory: (real) => ({
-        testCandidate: (path) => real.testCandidate(path),
-        testActive: () => real.testActive(),
+        testCandidate: (path, timeoutMs) => real.testCandidate(path, timeoutMs),
+        testActive: (timeoutMs) => real.testActive(timeoutMs),
         reload: async () => {
           reloadCalls++
           if (reloadCalls === 2) {
@@ -1761,7 +1825,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
           }
           return real.reload()
         },
-        workers: () => real.workers(),
+        workers: (timeoutMs) => real.workers(timeoutMs),
       }),
       hookFactory: () => (stage) => {
         if (stage === "after-generation" && ++afterGeneration === 1) {
@@ -1793,6 +1857,15 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       assert.deepEqual(stateAfter, stateBefore)
       assert.equal(await runtimeBase.isAlive(orphan), true)
       assert.equal(stateAfter.slots.b.containerId, null)
+
+      const recovered = await orchestrator.recover()
+      assert.deepEqual(
+        recovered.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+        [[orphan.containerId, true]]
+      )
+      assert.equal(await runtimeBase.isAlive(orphan), false)
+      const promoted = await orchestrator.promote("api", "sha256:second")
+      assert.equal(promoted.activeSlot, "b")
     } finally {
       await cleanup()
     }
@@ -1954,6 +2027,16 @@ await orchestrator.rollback("web")
         })
         assert.equal(response.status, 200)
         assert.equal(await runtimeBase.isAlive(webA), true)
+
+        const recovered = await orchestrator.recover()
+        assert.deepEqual(recovered, { includeRestored: true, orphans: [] })
+        const routed = await requestHttps({ port: fixture.httpsPort, path: "/" })
+        assert.equal(routed.body, "web-b /", "the persisted active slot serves again")
+        assert.equal(await runtimeBase.isAlive(webA), true, "recover() leaves it to retire()")
+        assert.equal((await orchestrator.retire("web")).retired, true)
+        const next = await orchestrator.promote("web", "sha256:after-crash")
+        assert.equal(next.activeSlot, "a")
+        assert.equal(next.retired, true)
       } finally {
         if (child && child.exitCode === null) child.kill("SIGKILL")
         releaseSlow?.()
@@ -1962,6 +2045,171 @@ await orchestrator.rollback("web")
       }
     }
   })
+
+  for (const mode of ["promotion", "rollback"] as const) {
+    it(`${mode}: never signals a slot loaded by a SIGHUP applied after its deadline while the restore one was pending`, async () => {
+      // The master blocks opening a FIFO right after it read the include, as a slow configuration
+      // would, until the test lets it go on.
+      const lateCall = mode === "promotion" ? 1 : 2
+      let reloads = 0
+      const gate = { directory: "", container: "" }
+      const gatePath = (name: string) => join(gate.directory, name)
+      const blockNextCycle = (name: string) => {
+        assert.equal(spawnSync("mkfifo", [gatePath(name)]).status, 0)
+        linkSync(gatePath(name), gatePath("gate.next"))
+        renameSync(gatePath("gate.next"), gatePath("gate.conf"))
+      }
+      const unblockLaterCycles = () => {
+        writeFileSync(gatePath("gate.next"), "")
+        renameSync(gatePath("gate.next"), gatePath("gate.conf"))
+      }
+      const finishCycle = (name: string) =>
+        closeSync(openSync(gatePath(name), constants.O_WRONLY | constants.O_NONBLOCK))
+      const sendLateReload = async (real: NginxController) => {
+        blockNextCycle("first.fifo")
+        docker(["exec", gate.container, "sh", "-c", "kill -HUP $(cat /tmp/nginx.pid)"])
+        await waitFor(
+          async () => ((await real.workers()).masterIdle ? undefined : true),
+          5_000,
+          "master reading the switched include"
+        )
+        await sleep(200)
+        unblockLaterCycles()
+      }
+      const alerts: unknown[] = []
+      const engine = await buildEngine(postgres, {
+        retireTimeoutMs: 1_000,
+        timingOverrides: { reloadTimeoutMs: 3_000, generationTimeoutMs: 200 },
+        onAlert: (alert) => alerts.push(alert),
+        controllerFactory: (real) => ({
+          testCandidate: (path, timeoutMs) => real.testCandidate(path, timeoutMs),
+          testActive: (timeoutMs) => real.testActive(timeoutMs),
+          reload: async (timeoutMs) => {
+            if (++reloads !== lateCall) return real.reload(timeoutMs)
+            await sendLateReload(real)
+            return { ok: true, output: "SIGHUP sent" }
+          },
+          workers: (timeoutMs) => real.workers(timeoutMs),
+        }),
+      })
+      const { fixture, runtimeBase, realController, store, orchestrator, cleanup } = engine
+      gate.directory = fixture.portfolioDir
+      gate.container = fixture.container
+      writeFileSync(join(fixture.portfolioDir, "gate.conf"), "")
+      writeFileSync(
+        fixture.otherSitePath,
+        `${readFileSync(fixture.otherSitePath, "utf8")}include /etc/nginx/portfolio/gate.conf;\n`
+      )
+      const drainingStream = Promise.withResolvers<undefined>()
+      const lateStreams = Promise.withResolvers<undefined>()
+      let traffic: ReturnType<typeof startContinuousTraffic> | undefined
+      try {
+        const webA = await setupStates(postgres, fixture, runtimeBase, store)
+        traffic = startContinuousTraffic(fixture.httpsPort)
+        // A normal generation with real Nginx takes longer than 200 ms to observe.
+        const patient = new NginxEdgeOrchestrator({
+          ...engine.orchestratorOptions,
+          timing: { ...engine.orchestratorOptions.timing, generationTimeoutMs: 5_000 },
+        })
+        let draining: Promise<{ status: number; body: string }> | undefined
+        if (mode === "rollback") {
+          const started = Promise.withResolvers<undefined>()
+          runtimeBase.slowGate = {
+            onStarted: () => started.resolve(undefined),
+            release: drainingStream.promise,
+          }
+          draining = requestHttps({ port: fixture.httpsPort, path: "/slow" })
+          await started.promise
+          const promoted = await patient.promote("web", "sha256:next")
+          assert.equal(promoted.drainingSlot, "a")
+        }
+        const earlier = (await realController.workers()).workerPids
+        const target = mode === "promotion" ? "b" : "a"
+        const operation =
+          mode === "promotion"
+            ? orchestrator.promote("web", "sha256:next")
+            : orchestrator.rollback("web")
+        const rejected = assert.rejects(operation, expectStage("worker-generation"))
+        await waitFor(() => (reloads > lateCall ? true : undefined), 20_000, "restore reload")
+        assert.equal((await realController.workers()).masterIdle, false, "both SIGHUPs unapplied")
+
+        // The late generation comes into force while the restore reload is still being read.
+        blockNextCycle("second.fifo")
+        finishCycle("first.fifo")
+        await waitFor(
+          async () =>
+            (await realController.workers()).activeWorkerPids?.some((pid) => !earlier.includes(pid))
+              ? true
+              : undefined,
+          5_000,
+          "late generation in force"
+        )
+        runtimeBase.slowGate = { onStarted: () => undefined, release: lateStreams.promise }
+        const slow = Array.from({ length: 8 }, () =>
+          requestHttps({ port: fixture.httpsPort, path: "/slow" })
+        )
+        await sleep(800)
+        unblockLaterCycles()
+        finishCycle("second.fifo")
+        await rejected
+        const slot = mode === "promotion" ? runtimeBase.startCalls.at(-1) : webA
+        assert.ok(slot)
+        assert.equal(slot.slot, target)
+        if (mode === "rollback") {
+          // Only the workers of the late generation still use the slot.
+          drainingStream.resolve(undefined)
+          assert.equal((await draining)?.status, 200)
+          await waitFor(
+            async () =>
+              (await realController.workers()).workerPids.some((pid) => earlier.includes(pid))
+                ? undefined
+                : true,
+            10_000,
+            "workers from before the rollback gone"
+          )
+          assert.equal((await patient.retire("web")).retired, false)
+        }
+        assert.equal(
+          runtimeBase.terminateCalls.length,
+          0,
+          "no SIGTERM while a worker uses the slot"
+        )
+        assert.equal(await runtimeBase.isAlive(slot), true)
+
+        lateStreams.resolve(undefined)
+        const finished = await Promise.all(slow)
+        assert.deepEqual(
+          finished.map((entry) => [entry.status, entry.body]),
+          finished.map(() => [200, `web-${target} /slow`]),
+          "the late generation must have served the slot"
+        )
+        if (mode === "promotion") {
+          assert.match(JSON.stringify(alerts), new RegExp(slot.containerId))
+          const recovered = await patient.recover()
+          assert.equal(recovered.orphans[0]?.terminated, true)
+        } else {
+          await waitFor(
+            async () => ((await patient.retire("web")).retired ? true : undefined),
+            20_000,
+            "retirement after the streams"
+          )
+        }
+        assert.deepEqual(
+          runtimeBase.terminateCalls.map((entry) => entry.containerId),
+          [slot.containerId]
+        )
+        const next = await patient.promote("web", "sha256:after")
+        assert.equal(next.activeSlot, target)
+        await traffic.stop()
+        assert.deepEqual(traffic.errors.slice(0, 8), [], "traffic must stay at 200")
+      } finally {
+        drainingStream.resolve(undefined)
+        lateStreams.resolve(undefined)
+        await traffic?.stop()
+        await cleanup()
+      }
+    })
+  }
 
   it("does not signal the failed new target while an Nginx worker serving a slow stream on it still lives", async () => {
     let failWebSave = false

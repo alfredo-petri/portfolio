@@ -49,10 +49,9 @@ export type SlotRecord = {
   readonly retireAttempts: number
   // Nginx worker PIDs of the previous generation that must disappear before SIGTERM.
   readonly retiringWorkerPids?: readonly number[]
-  // Set before a draining-slot rollback reload and cleared only after the workers exposed by a
-  // failed reload are recorded; while present retire() refuses SIGTERM until fresh proof.
+  // Set before a rollback points the include at this draining slot again, and cleared only together
+  // with the proof of which workers may have loaded it. While present, retire() refuses SIGTERM.
   readonly retirementBlockedAt?: string
-  readonly retirementBaselinePids?: readonly number[]
   // Set before SIGTERM is sent to this draining slot; rollback must never reactivate it.
   readonly terminationSentAt?: string
   // Worker rollback while an older process is still draining can keep that process attached to
@@ -86,6 +85,7 @@ export const DEPLOYMENT_LOCKED = "deployment_locked"
 export const DEPLOYMENT_LOCK_UNAVAILABLE = "deployment_lock_unavailable"
 export const ROLLBACK_SLOT_SIGNALED = "rollback_slot_signaled"
 export const ORPHAN_SLOT_CONTAINER = "orphan_slot_container"
+export const RECOVERY_SLOT_NOT_ALIVE = "recovery_slot_not_alive"
 
 export class OrchestratorError extends Error {
   readonly code: string
@@ -270,22 +270,6 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
     }
     retiringWorkerPids = [...(retiringWorkerPidsRaw as number[])]
   }
-  const retirementBaselineRaw = record["retirementBaselinePids"]
-  let retirementBaselinePids: number[] | undefined
-  if (retirementBaselineRaw !== undefined) {
-    if (
-      !Array.isArray(retirementBaselineRaw) ||
-      !retirementBaselineRaw.every(
-        (entry) => typeof entry === "number" && Number.isInteger(entry) && entry > 0
-      )
-    ) {
-      throw new OrchestratorError(
-        STATE_CORRUPT,
-        "retirementBaselinePids must be a list of positive integer PIDs"
-      )
-    }
-    retirementBaselinePids = [...(retirementBaselineRaw as number[])]
-  }
   return {
     service,
     slot,
@@ -309,7 +293,6 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
     ...(requireOptionalString(record["retirementBlockedAt"], "retirementBlockedAt")
       ? { retirementBlockedAt: String(record["retirementBlockedAt"]) }
       : {}),
-    ...(retirementBaselinePids ? { retirementBaselinePids } : {}),
     ...(requireOptionalString(record["terminationSentAt"], "terminationSentAt")
       ? { terminationSentAt: String(record["terminationSentAt"]) }
       : {}),

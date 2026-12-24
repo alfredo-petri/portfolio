@@ -848,16 +848,7 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     generation: number
   }): Promise<EdgeSlotInstance> {
     const { service, slot, digest, generation } = input
-    const liveIds: string[] = []
-    for (const existing of this.instances.values()) {
-      if (
-        existing.service === service &&
-        existing.slot === slot &&
-        (await this.isAlive(existing))
-      ) {
-        liveIds.push(existing.containerId)
-      }
-    }
+    const liveIds = (await this.liveInSlot({ service, slot })).map((entry) => entry.containerId)
     if (liveIds.length > 0) {
       throw new OrchestratorError(
         ORPHAN_SLOT_CONTAINER,
@@ -986,6 +977,15 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
         apiSecrets(this.postgres)
       )}`
     )
+  }
+
+  async liveInSlot(input: { service: EdgeService; slot: Slot }): Promise<EdgeSlotInstance[]> {
+    const live: EdgeSlotInstance[] = []
+    for (const existing of this.instances.values()) {
+      if (existing.service !== input.service || existing.slot !== input.slot) continue
+      if (await this.isAlive(existing)) live.push(existing)
+    }
+    return live
   }
 
   async isAlive(instance: EdgeSlotInstance): Promise<boolean> {

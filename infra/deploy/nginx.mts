@@ -1,8 +1,15 @@
 // Nginx edge promotion, rollback and retirement orchestrator (Spec 004, 3.1 and 8.4; T15/T32).
 // It owns only the generated active include under the dedicated portfolio directory, validates a
 // staged candidate tree with `nginx -t -c <config-candidata>` before touching active bytes, switches
-// the include with tmp+rename in the same directory, runs `nginx -t` and reload, confirms the new
-// worker generation and waits for every previous worker PID to disappear before SIGTERM.
+// the include with tmp+rename in the same directory, runs `nginx -t` and reload, proves which worker
+// generation loaded it and waits for every previous worker PID to disappear before SIGTERM.
+//
+// SIGHUP is asynchronous: the master may read or apply a reload long after `nginx -s reload`
+// returned, so a new worker PID alone never tells which include it loaded. The only accepted proof
+// is ordered (proveLoadedInclude): write the include; observe the idle master, which means every
+// reload that could have read the older bytes has finished; list the workers; reload; observe the
+// idle master again with all active workers replaced. Whatever was in the list, or is leaving, may
+// hold older bytes. Every active worker loaded the bytes on disk.
 import {
   closeSync,
   existsSync,
@@ -29,6 +36,7 @@ import {
   parseActiveSlotFromUpstreams,
   renderUpstreams,
   ORPHAN_SLOT_CONTAINER,
+  RECOVERY_SLOT_NOT_ALIVE,
   ROLLBACK_SLOT_SIGNALED,
   STATE_CORRUPT,
   STATE_MISSING,
@@ -43,17 +51,22 @@ export type CommandResult = { readonly ok: boolean; readonly output: string }
 
 export type NginxWorkerGeneration = {
   readonly masterPid: number
+  // True only when the master had applied (or rejected) every reload signal sent before this
+  // observation and forked the resulting workers, which are therefore part of it.
+  readonly masterIdle: boolean
   readonly workerPids: readonly number[]
   // Workers still accepting/fulfilling new requests, excluding workers marked "is shutting down"
   // from a previous reload (possibly triggered by another service or externally).
   readonly activeWorkerPids?: readonly number[]
 }
 
+// Every command must give up after timeoutMs. A reload abandoned this way may still be delivered
+// later; the ordered proof tolerates it.
 export interface NginxController {
-  testCandidate(configPath: string): Promise<CommandResult>
-  testActive(): Promise<CommandResult>
-  reload(): Promise<CommandResult>
-  workers(): Promise<NginxWorkerGeneration>
+  testCandidate(configPath: string, timeoutMs?: number): Promise<CommandResult>
+  testActive(timeoutMs?: number): Promise<CommandResult>
+  reload(timeoutMs?: number): Promise<CommandResult>
+  workers(timeoutMs?: number): Promise<NginxWorkerGeneration>
 }
 
 export type EdgeSlotInstance = {
@@ -73,6 +86,8 @@ export interface EdgeSlotRuntime {
   }): Promise<EdgeSlotInstance>
   waitReady(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean>
   isAlive(instance: EdgeSlotInstance): Promise<boolean>
+  // Every live container of the slot, including one that no state file records.
+  liveInSlot(input: { service: EdgeService; slot: Slot }): Promise<EdgeSlotInstance[]>
   // Signals SIGTERM once and waits until the process/container is gone, up to timeoutMs.
   terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean>
 }
@@ -133,14 +148,35 @@ export type EdgeDeployResult = {
   readonly generation: number
 }
 
-export type NginxAlert = {
-  readonly service: EdgeService
-  readonly slot: Slot
-  readonly kind: "second-limit-exceeded"
-  readonly drainingSince: string
-  readonly secondDeadlineAt: string
-  readonly observedAt: string
-  readonly retireAttempts: number
+export type LeftRunningReason =
+  | "loaded_include_unproven"
+  | "suspect_workers_alive"
+  | "termination_failed"
+
+export type NginxAlert =
+  | {
+      readonly service: EdgeService
+      readonly slot: Slot
+      readonly kind: "second-limit-exceeded"
+      readonly drainingSince: string
+      readonly secondDeadlineAt: string
+      readonly observedAt: string
+      readonly retireAttempts: number
+    }
+  | {
+      // The target of a failed switch was left running and needs recover() or retire().
+      readonly service: EdgeService
+      readonly slot: Slot
+      readonly kind: "failed-target-left-running"
+      readonly containerId: string
+      readonly reason: LeftRunningReason
+      readonly observedAt: string
+    }
+
+export type EdgeRecoveryResult = {
+  readonly includeRestored: boolean
+  // Containers that no state file records, found in slots that are not in use.
+  readonly orphans: readonly (EdgeSlotInstance & { readonly terminated: boolean })[]
 }
 
 export type NginxEdgeOptions = {
@@ -249,8 +285,38 @@ const restoreBytes = (path: string, previous: Buffer): void => {
   writeAtomicBytes(path, previous)
 }
 
-const activeWorkerPidsOf = (generation: NginxWorkerGeneration): readonly number[] =>
-  generation.activeWorkerPids ?? generation.workerPids
+// A controller that tells leaving workers apart is authoritative. Otherwise the workers already
+// recorded as retiring are discounted.
+const activeWorkerPidsOf = (
+  generation: NginxWorkerGeneration,
+  retiring?: ReadonlySet<number>
+): readonly number[] =>
+  generation.activeWorkerPids ?? generation.workerPids.filter((pid) => !retiring?.has(pid))
+
+type LoadedIncludeProof = {
+  // The only workers that may have loaded an include older than the one on disk.
+  readonly suspectPids: readonly number[]
+  readonly generation: NginxWorkerGeneration
+}
+
+type RestoreOutcome =
+  // No worker was created since before the include changed: nothing can have loaded the target.
+  | { readonly kind: "unexposed" }
+  | { readonly kind: "proven"; readonly suspectPids: readonly number[] }
+  | { readonly kind: "unproven"; readonly observedPids: readonly number[] }
+
+const retiringPidsOf = (states: Record<EdgeService, ServiceState>): ReadonlySet<number> =>
+  new Set(
+    Object.values(states).flatMap((state) =>
+      (["a", "b"] as const).flatMap((slot) => state.slots[slot].retiringWorkerPids ?? [])
+    )
+  )
+
+const withoutGuard = (record: SlotRecord): SlotRecord => {
+  const copy = { ...record }
+  Reflect.deleteProperty(copy, "retirementBlockedAt")
+  return copy
+}
 
 type PathRewrite = { readonly from: string; readonly to: string }
 
@@ -479,23 +545,74 @@ export class NginxEdgeOrchestrator {
     this.emptyCandidateDirectory()
   }
 
-  private async waitForNewGeneration(
-    previous: NginxWorkerGeneration,
-    timeoutMs: number,
-    expectedWorkerCount = Math.max(1, activeWorkerPidsOf(previous).length)
-  ): Promise<NginxWorkerGeneration | undefined> {
-    const deadline = Date.now() + timeoutMs
-    const previousPids = new Set(previous.workerPids)
+  // Every Nginx command respects the configured limit, in the adapter and here.
+  private command<T>(label: string, run: (timeoutMs: number) => Promise<T>): Promise<T> {
+    const { reloadTimeoutMs } = this.options.timing
+    return withTimeout(run(reloadTimeoutMs), reloadTimeoutMs, label)
+  }
+
+  private observeWorkers(): Promise<NginxWorkerGeneration> {
+    return this.command("nginx worker observation", (timeoutMs) =>
+      this.options.controller.workers(timeoutMs)
+    )
+  }
+
+  private reloadNginx(label: string): Promise<CommandResult> {
+    return this.command(label, (timeoutMs) => this.options.controller.reload(timeoutMs))
+  }
+
+  private get settleTimeoutMs(): number {
+    return Math.max(this.options.timing.generationTimeoutMs, this.options.timing.reloadTimeoutMs)
+  }
+
+  // Waits for an idle master in two consecutive readings: a worker told to leave right before the
+  // first one still looks active until it handles the message.
+  private async settledWorkers(): Promise<NginxWorkerGeneration | undefined> {
+    const deadline = Date.now() + this.settleTimeoutMs
+    let previous: NginxWorkerGeneration | undefined
     for (;;) {
       try {
-        const current = await this.options.controller.workers()
-        const currentActive = activeWorkerPidsOf(current)
-        const newActivePids = currentActive.filter((pid) => !previousPids.has(pid))
+        const current = await this.observeWorkers()
         if (
-          current.masterPid === previous.masterPid &&
-          newActivePids.length >= Math.max(1, expectedWorkerCount)
+          previous?.masterIdle === true &&
+          current.masterIdle === true &&
+          previous.masterPid === current.masterPid
         ) {
           return current
+        }
+        previous = current
+      } catch {
+        // An observability failure proves nothing.
+        previous = undefined
+      }
+      if (Date.now() >= deadline) return undefined
+      await sleep(this.pollIntervalMs)
+    }
+  }
+
+  // After a reload sent once `settled` was observed, proves that all active workers were replaced.
+  private async waitForReplacement(
+    settled: NginxWorkerGeneration,
+    timeoutMs: number,
+    retiring: ReadonlySet<number>
+  ): Promise<LoadedIncludeProof | undefined> {
+    const expectedWorkers = Math.max(1, activeWorkerPidsOf(settled, retiring).length)
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      try {
+        const current = await this.observeWorkers()
+        const active = activeWorkerPidsOf(current, retiring)
+        if (
+          current.masterIdle === true &&
+          current.masterPid === settled.masterPid &&
+          active.length === expectedWorkers &&
+          !active.some((pid) => settled.workerPids.includes(pid))
+        ) {
+          const leaving = current.workerPids.filter((pid) => !active.includes(pid))
+          return {
+            suspectPids: [...new Set([...settled.workerPids, ...leaving])],
+            generation: current,
+          }
         }
       } catch {
         // Observability failure follows the same timeout path as an unobserved new generation.
@@ -505,31 +622,58 @@ export class NginxEdgeOrchestrator {
     }
   }
 
-  private async waitForStableGeneration(
-    previous: NginxWorkerGeneration,
-    timeoutMs: number,
-    expectedWorkerCount: number
-  ): Promise<NginxWorkerGeneration | undefined> {
-    const deadline = Date.now() + timeoutMs
-    const previousPids = new Set(previous.workerPids)
-    for (;;) {
-      try {
-        const current = await this.options.controller.workers()
-        const currentActive = activeWorkerPidsOf(current)
-        const newActivePids = currentActive.filter((pid) => !previousPids.has(pid))
-        if (
-          current.masterPid === previous.masterPid &&
-          newActivePids.length >= Math.max(1, expectedWorkerCount) &&
-          currentActive.length === expectedWorkerCount
-        ) {
-          return current
+  // Proves that the include already on disk is the one loaded. Must be called after writing it.
+  private async proveLoadedInclude(
+    retiring: ReadonlySet<number>
+  ): Promise<LoadedIncludeProof | undefined> {
+    const settled = await this.settledWorkers()
+    if (!settled) return undefined
+    const reload = await this.reloadNginx("nginx reload")
+    if (!reload.ok) return undefined
+    return this.waitForReplacement(settled, this.settleTimeoutMs, retiring)
+  }
+
+  // Puts the previous include back and finds out which workers may have loaded the failed target.
+  private async restorePrevious(input: {
+    readonly previousInclude: Buffer
+    readonly before: NginxWorkerGeneration
+    readonly reloadAttempted: boolean
+    readonly retiring: ReadonlySet<number>
+  }): Promise<RestoreOutcome> {
+    const { before, retiring } = input
+    const suspects = (pids: readonly number[]) =>
+      pids.filter((pid) => !before.workerPids.includes(pid))
+    try {
+      restoreBytes(this.activeIncludePath, input.previousInclude)
+      if (!input.reloadAttempted) {
+        const settled = await this.settledWorkers()
+        if (settled?.masterPid === before.masterPid && suspects(settled.workerPids).length === 0) {
+          return { kind: "unexposed" }
         }
-      } catch {
-        // keep polling until the deadline
       }
-      if (Date.now() >= deadline) return undefined
-      await sleep(this.pollIntervalMs)
+      try {
+        await this.command("restored nginx -t", (timeoutMs) =>
+          this.options.controller.testActive(timeoutMs)
+        )
+      } catch {
+        // best effort; the restore still runs
+      }
+      // The restored bytes must be loaded even when a slow master prevents the proof, so the first
+      // round reloads regardless. The second one proves it once the master catches up.
+      for (let round = 0; round < 2; round++) {
+        const settled = await this.settledWorkers()
+        const reload = await this.reloadNginx("restored nginx reload")
+        if (!reload.ok) break
+        if (!settled) continue
+        const proof = await this.waitForReplacement(settled, this.settleTimeoutMs, retiring)
+        if (!proof) break
+        return { kind: "proven", suspectPids: suspects(proof.suspectPids) }
+      }
+    } catch {
+      // The original failure is reported; without proof the target stays untouched.
     }
+    const observed = await this.observeWorkers().catch(() => undefined)
+    return { kind: "unproven", observedPids: suspects(observed?.workerPids ?? []) }
   }
 
   private async waitForOldWorkersGone(
@@ -539,7 +683,7 @@ export class NginxEdgeOrchestrator {
     const deadline = Date.now() + timeoutMs
     for (;;) {
       try {
-        const current = await this.options.controller.workers()
+        const current = await this.observeWorkers()
         if (!current.workerPids.some((pid) => previousWorkerPids.includes(pid))) return true
       } catch {
         // Without an observation the PIDs are not proven absent.
@@ -687,21 +831,17 @@ export class NginxEdgeOrchestrator {
 
     let createdTarget: EdgeSlotInstance | undefined
     let currentStage = "startup"
-    let activeSwitched = false
+    let includeTouched = false
     let reloadAttempted = false
     let committed = false
-    let workersBeforeForCatch: NginxWorkerGeneration | undefined
-    let observedGeneration: NginxWorkerGeneration | undefined
-    // Workers still shutting down from any service (or observed externally) are not part of the
-    // active generation. The Nginx master and its worker pool are shared by every vhost.
-    const knownRetiringPids = new Set<number>(
-      (Object.keys(states) as EdgeService[]).flatMap((knownService) =>
-        (["a", "b"] as const).flatMap(
-          (slot) => states[knownService].slots[slot].retiringWorkerPids ?? []
-        )
-      )
-    )
-    let expectedActiveWorkerCount = 1
+    let workersBefore: NginxWorkerGeneration | undefined
+    // Workers still leaving because of any service are not part of the active generation: the Nginx
+    // master and its worker pool are shared by every vhost.
+    const retiring = retiringPidsOf(states)
+    // Whether the draining target already lacked a proof: this operation must not hide that.
+    const guardedBefore = state.slots[targetSlot].retirementBlockedAt
+    const unprovenBefore =
+      guardedBefore !== undefined || !state.slots[targetSlot].retiringWorkerPids?.length
 
     const step = async <T,>(stage: string, run: () => Promise<T> | T): Promise<T> => {
       currentStage = stage
@@ -765,7 +905,9 @@ export class NginxEdgeOrchestrator {
       const candidateConfigPath = this.stageCandidate(candidateContent)
       await step("before-candidate-test", () => this.stage("before-candidate-test"))
       const candidateTest = await step("candidate-validation", () =>
-        this.options.controller.testCandidate(candidateConfigPath)
+        this.command("candidate nginx -t", (timeoutMs) =>
+          this.options.controller.testCandidate(candidateConfigPath, timeoutMs)
+        )
       )
       await step("after-candidate-test", () => this.stage("after-candidate-test"))
       if (!candidateTest.ok) {
@@ -777,14 +919,24 @@ export class NginxEdgeOrchestrator {
         })
       }
 
-      const workersBefore = await step("worker-generation", () => this.options.controller.workers())
-      workersBeforeForCatch = workersBefore
-      expectedActiveWorkerCount = Math.max(
-        1,
-        activeWorkerPidsOf(workersBefore).filter((pid) => !knownRetiringPids.has(pid)).length
-      )
+      // Workers that exist before the include changes cannot have loaded the target through it.
+      workersBefore = await step("worker-generation", () => this.observeWorkers())
+      if (!request.startNew) {
+        // From here on a crash or an unrelated reload may load the draining slot again, so its
+        // retirement needs a new proof.
+        await step("rollback-guard-save", async () => {
+          const current = (await this.options.store.readService(service)).slots[targetSlot]
+          const now = this.clock.now().toISOString()
+          await this.options.store.saveSlot({
+            ...current,
+            retirementBlockedAt: guardedBefore ?? now,
+            updatedAt: now,
+          })
+        })
+      }
 
       await step("rename", () => this.stage("before-rename"))
+      includeTouched = true
       await step("rename", async () => {
         writeAtomicBytes(
           this.activeIncludePath,
@@ -792,11 +944,14 @@ export class NginxEdgeOrchestrator {
           this.options.atomicWriteHook
         )
       })
-      activeSwitched = true
       await step("rename", () => this.stage("after-rename"))
 
       await step("active-test", () => this.stage("before-active-test"))
-      const activeTest = await step("active-test", () => this.options.controller.testActive())
+      const activeTest = await step("active-test", () =>
+        this.command("active nginx -t", (timeoutMs) =>
+          this.options.controller.testActive(timeoutMs)
+        )
+      )
       await step("active-test", () => this.stage("after-active-test"))
       if (!activeTest.ok) {
         throw failure("active-test", new Error(activeTest.output), {
@@ -808,29 +963,16 @@ export class NginxEdgeOrchestrator {
       }
 
       await step("reload", () => this.stage("before-reload"))
-      if (!request.startNew) {
-        await step("rollback-guard-save", async () => {
-          const stateNow = await this.options.store.readService(service)
-          const targetRecord = stateNow.slots[targetSlot]
-          if (targetRecord.state === "draining") {
-            const now = this.clock.now().toISOString()
-            await this.options.store.saveSlot({
-              ...targetRecord,
-              retirementBlockedAt: now,
-              retirementBaselinePids: [...workersBefore.workerPids],
-              updatedAt: now,
-            })
-          }
-        })
+      const settled = await step("worker-generation", () => this.settledWorkers())
+      if (!settled) {
+        throw failure(
+          "worker-generation",
+          new Error("the Nginx master did not finish earlier reloads before the deadline"),
+          { service, mode: request.mode, targetSlot, activeSlot }
+        )
       }
       reloadAttempted = true
-      const reload = await step("reload", () =>
-        withTimeout(
-          this.options.controller.reload(),
-          this.options.timing.reloadTimeoutMs,
-          "nginx reload"
-        )
-      )
+      const reload = await step("reload", () => this.reloadNginx("nginx reload"))
       await step("reload", () => this.stage("after-reload"))
       if (!reload.ok) {
         throw failure("reload", new Error(reload.output), {
@@ -842,16 +984,11 @@ export class NginxEdgeOrchestrator {
       }
 
       await step("worker-generation", () => this.stage("before-generation"))
-      const newGeneration = await step("worker-generation", () =>
-        this.waitForNewGeneration(
-          workersBefore,
-          this.options.timing.generationTimeoutMs,
-          expectedActiveWorkerCount
-        )
+      const proof = await step("worker-generation", () =>
+        this.waitForReplacement(settled, this.options.timing.generationTimeoutMs, retiring)
       )
-      observedGeneration = newGeneration
       await step("worker-generation", () => this.stage("after-generation"))
-      if (!newGeneration) {
+      if (!proof) {
         throw failure(
           "worker-generation",
           new Error("new Nginx worker generation was not observed before the deadline"),
@@ -892,7 +1029,7 @@ export class NginxEdgeOrchestrator {
         secondDeadlineAt: secondDeadlineAt.toISOString(),
         alertedAt: null,
         retireAttempts: 0,
-        retiringWorkerPids: [...workersBefore.workerPids],
+        retiringWorkerPids: proof.suspectPids,
       }
       const switched: ServiceState = {
         service,
@@ -910,13 +1047,13 @@ export class NginxEdgeOrchestrator {
         mode: request.mode,
         active_slot: targetSlot,
         draining_slot: activeSlot,
-        old_worker_pids: workersBefore.workerPids,
-        new_worker_pids: newGeneration.workerPids,
+        old_worker_pids: proof.suspectPids,
+        new_worker_pids: activeWorkerPidsOf(proof.generation),
       })
 
       await step("before-wait-workers", () => this.stage("before-wait-workers"))
       const gone = await step("retire", () =>
-        this.waitForOldWorkersGone(workersBefore.workerPids, this.options.timing.retireTimeoutMs)
+        this.waitForOldWorkersGone(proof.suspectPids, this.options.timing.retireTimeoutMs)
       )
       await step("after-wait-workers", () => this.stage("after-wait-workers"))
       if (!gone) {
@@ -956,149 +1093,27 @@ export class NginxEdgeOrchestrator {
           activeSlot,
         })
       }
-      // A failed reload may have loaded new Nginx workers that serve the failed target or the
-      // draining rollback slot. Record them before restore/termination so retire() can never
-      // signal a slot that is still serving requests. Without fresh observation the PIDs stay
-      // unknown and retirement/target cleanup remains blocked.
-      const beforePids = workersBeforeForCatch
-        ? new Set(workersBeforeForCatch.workerPids)
-        : undefined
-      let exposedPids: number[] | undefined
-      if (reloadAttempted && beforePids) {
-        try {
-          const current = await this.options.controller.workers()
-          exposedPids = current.workerPids.filter((pid) => !beforePids.has(pid))
-        } catch {
-          if (observedGeneration) {
-            exposedPids = activeWorkerPidsOf(observedGeneration).filter(
-              (pid) => !beforePids.has(pid)
-            )
-          }
-        }
-      }
-      // Pre-commit failure: the old slot has never been signalled. Restore exact previous bytes
-      // and confirm the previous configuration is loaded before stopping a failed new target.
-      let restoreConfirmed = !reloadAttempted
-      let restoredGeneration: NginxWorkerGeneration | undefined
-      try {
-        if (activeSwitched) restoreBytes(this.activeIncludePath, previousInclude)
-        if (reloadAttempted) {
-          restoreConfirmed = false
-          let workersBeforeRestore: NginxWorkerGeneration | undefined
-          try {
-            workersBeforeRestore = await withTimeout(
-              this.options.controller.workers(),
-              this.options.timing.reloadTimeoutMs,
-              "nginx workers before restore"
-            )
-            if (exposedPids === undefined && beforePids) {
-              exposedPids = workersBeforeRestore.workerPids.filter((pid) => !beforePids.has(pid))
-            }
-          } catch {
-            // best effort; restore reload still runs
-          }
-          try {
-            await withTimeout(
-              this.options.controller.testActive(),
-              this.options.timing.reloadTimeoutMs,
-              "restored nginx -t"
-            )
-          } catch {
-            // best effort; the restore still runs
-          }
-          let restoredReload: CommandResult | undefined
-          try {
-            restoredReload = await withTimeout(
-              this.options.controller.reload(),
-              this.options.timing.reloadTimeoutMs,
-              "restored nginx reload"
-            )
-          } catch {
-            // best effort; keep the original failure
-          }
-          if (restoredReload?.ok && workersBeforeRestore) {
-            try {
-              restoredGeneration = await this.waitForStableGeneration(
-                workersBeforeRestore,
-                Math.max(
-                  this.options.timing.generationTimeoutMs,
-                  this.options.timing.reloadTimeoutMs
-                ),
-                expectedActiveWorkerCount
-              )
-              restoreConfirmed = restoredGeneration !== undefined
-            } catch {
-              restoreConfirmed = false
-            }
-          }
-        }
-      } catch {
-        restoreConfirmed = false
-      }
-      if (!committed && reloadAttempted && !request.startNew && exposedPids !== undefined) {
-        try {
-          const stateNow = await this.options.store.readService(service)
-          const targetRecord = stateNow.slots[targetSlot]
-          if (targetRecord.state === "draining") {
-            const merged = [
-              ...new Set([...(targetRecord.retiringWorkerPids ?? []), ...exposedPids]),
-            ]
-            const recorded: SlotRecord = { ...targetRecord }
-            Reflect.deleteProperty(recorded, "retirementBlockedAt")
-            Reflect.deleteProperty(recorded, "retirementBaselinePids")
-            await this.options.store.saveSlot({
-              ...recorded,
-              retiringWorkerPids: merged,
-              updatedAt: this.clock.now().toISOString(),
+      // Pre-commit failure: the old slot has never been signalled. Restore the exact previous bytes
+      // and only stop the failed target, or allow a draining one to retire again, with proof of the
+      // workers that may have loaded it.
+      const outcome: RestoreOutcome =
+        includeTouched && workersBefore
+          ? await this.restorePrevious({
+              previousInclude,
+              before: workersBefore,
+              reloadAttempted,
+              retiring,
             })
-          }
-        } catch (recordError) {
-          this.options.onLog?.({
-            event: "deploy.nginx.retiring-workers-save-failed",
-            service,
-            slot: targetSlot,
-            error: recordError instanceof Error ? recordError.message : String(recordError),
-          })
-        }
-      }
+          : { kind: "unexposed" }
       this.clearCandidate()
-      if (request.startNew && createdTarget) {
-        let exposedGone = !reloadAttempted
-        if (reloadAttempted) {
-          const waitPids = new Set(exposedPids ?? [])
-          if (restoredGeneration) {
-            const restoredActive = new Set(activeWorkerPidsOf(restoredGeneration))
-            for (const pid of restoredGeneration.workerPids) {
-              // Only workers created by this promotion/rollback can have loaded the failed target;
-              // unrelated slow workers that already existed before it stay out of the wait.
-              if (!restoredActive.has(pid) && !beforePids?.has(pid)) waitPids.add(pid)
-            }
-          }
-          if (restoredGeneration || exposedPids !== undefined) {
-            exposedGone =
-              waitPids.size === 0
-                ? true
-                : await this.waitForOldWorkersGone(
-                    [...waitPids],
-                    this.options.timing.retireTimeoutMs
-                  )
-          }
-        }
-        if (!reloadAttempted || (restoreConfirmed && exposedGone)) {
-          try {
-            await this.options.runtime.terminate(createdTarget, this.terminationTimeout())
-          } catch {
-            // keep original failure
-          }
-        } else {
-          this.options.onLog?.({
-            event: "deploy.nginx.restore-unconfirmed",
-            service,
-            mode: request.mode,
-            target_slot: targetSlot,
-            target_left_running: true,
-          })
-        }
+      if (request.startNew) {
+        if (createdTarget) await this.stopFailedTarget(createdTarget, request.mode, outcome)
+      } else if (workersBefore) {
+        await this.settleFailedRollback(
+          request.existingInstance,
+          outcome,
+          unprovenBefore ? workersBefore.workerPids : undefined
+        )
       }
       if (
         error instanceof OrchestratorError &&
@@ -1134,36 +1149,35 @@ export class NginxEdgeOrchestrator {
       if (!slot) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
       let record = state.slots[slot]
       let gone = false
-      if (record.retirementBlockedAt) {
-        try {
-          const current = await this.options.controller.workers()
-          const baseline = new Set(record.retirementBaselinePids ?? [])
-          const suspects = current.workerPids.filter((pid) => !baseline.has(pid))
-          const merged = [...new Set([...(record.retiringWorkerPids ?? []), ...suspects])]
-          const cleared: SlotRecord = { ...record }
-          Reflect.deleteProperty(cleared, "retirementBlockedAt")
-          Reflect.deleteProperty(cleared, "retirementBaselinePids")
-          const recorded: SlotRecord = {
-            ...cleared,
-            retiringWorkerPids: merged,
-            updatedAt: this.clock.now().toISOString(),
+      try {
+        const recordedPids = record.retiringWorkerPids ?? []
+        if (record.terminationSentAt) {
+          // The workers were proven absent before the marker was written.
+          gone = true
+        } else if (record.retirementBlockedAt || recordedPids.length === 0) {
+          // Nothing proves which workers may use this slot. The proof lists every living worker that
+          // is not of the coherent include just loaded, so it replaces any older list.
+          const states = await this.ensureStates()
+          const proof = await this.proveLoadedInclude(retiringPidsOf(states))
+          if (proof) {
+            const proven: SlotRecord = {
+              ...withoutGuard(record),
+              retiringWorkerPids: proof.suspectPids,
+              updatedAt: this.clock.now().toISOString(),
+            }
+            await this.options.store.saveSlot(proven)
+            record = proven
+            gone = await this.waitForOldWorkersGone(
+              proof.suspectPids,
+              this.options.timing.retireTimeoutMs
+            )
           }
-          await this.options.store.saveSlot(recorded)
-          record = recorded
-          gone = !current.workerPids.some((pid) => merged.includes(pid))
-        } catch {
-          gone = false
+        } else {
+          const current = await this.observeWorkers()
+          gone = !current.workerPids.some((pid) => recordedPids.includes(pid))
         }
-      } else {
-        const oldPids = record.retiringWorkerPids ?? []
-        if (oldPids.length > 0) {
-          try {
-            const current = await this.options.controller.workers()
-            gone = !current.workerPids.some((pid) => oldPids.includes(pid))
-          } catch {
-            gone = false
-          }
-        }
+      } catch {
+        gone = false
       }
       if (gone) {
         const retirement = await this.retireOldSlot(service, slot, {
@@ -1180,16 +1194,7 @@ export class NginxEdgeOrchestrator {
       }
       const attempt = this.recordRetireAttempt(service, slot, record)
       await this.options.store.saveSlot(attempt.record)
-      if (!attempt.alert) {
-        this.options.onLog?.({
-          event: "deploy.nginx.retire-deferred",
-          service,
-          slot,
-          reason: record.terminationSentAt ? "termination_pending" : "old_worker_pids_alive",
-          attempt: attempt.record.retireAttempts,
-          alert: false,
-        })
-      }
+      if (!attempt.alert) this.logDeferred(service, slot, attempt.record)
       return {
         service,
         slot,
@@ -1197,6 +1202,199 @@ export class NginxEdgeOrchestrator {
         alert: attempt.alert,
         retireAttempts: attempt.record.retireAttempts,
       }
+    })
+  }
+
+  // Repairs what a killed operation left behind, using the persisted state as the only authority:
+  // rewrites the include from it when they differ, proves which workers may hold anything else and
+  // stops containers that no state records. A draining slot is left ready for retire().
+  async recover(): Promise<EdgeRecoveryResult> {
+    return this.withLock("recover", async () => {
+      const states = {} as Record<EdgeService, ServiceState>
+      for (const service of ["web", "api", "rum"] as const) {
+        states[service] = await this.options.store.readService(service)
+      }
+      const include = existsSync(this.activeIncludePath)
+        ? readFileSync(this.activeIncludePath, "utf8")
+        : ""
+      const diverged = (["web", "api", "rum"] as const).filter((service) => {
+        try {
+          return parseActiveSlotFromUpstreams(include, service) !== activeSlotOf(states[service])
+        } catch {
+          return true
+        }
+      })
+      for (const service of diverged) {
+        const record = states[service].slots[activeSlotOf(states[service])]
+        const alive =
+          record.containerId !== null &&
+          (await this.options.runtime.isAlive(this.instanceFromRecord(service, record)))
+        if (!alive) {
+          throw new OrchestratorError(
+            RECOVERY_SLOT_NOT_ALIVE,
+            `cannot route ${service} back to slot ${record.slot}: start its recorded container first`,
+            { service, slot: record.slot, containerId: record.containerId }
+          )
+        }
+        const other = states[service].slots[otherSlotOf(record.slot)]
+        if (other.state === "draining" && !other.terminationSentAt) {
+          await this.options.store.saveSlot({
+            ...other,
+            retirementBlockedAt: other.retirementBlockedAt ?? this.clock.now().toISOString(),
+          })
+        }
+      }
+      if (diverged.length > 0) {
+        writeAtomicBytes(
+          this.activeIncludePath,
+          Buffer.from(renderUpstreams(states), "utf8"),
+          this.options.atomicWriteHook
+        )
+      }
+      const test = await this.command("active nginx -t", (timeoutMs) =>
+        this.options.controller.testActive(timeoutMs)
+      )
+      if (!test.ok) throw failure("active-test", new Error(test.output))
+      const proof = await this.proveLoadedInclude(retiringPidsOf(states))
+      if (!proof) {
+        throw failure(
+          "recover-generation",
+          new Error(
+            "could not prove that Nginx loaded the recovered include; nothing was signalled"
+          )
+        )
+      }
+      const orphans: EdgeSlotInstance[] = []
+      for (const service of ["web", "api", "rum"] as const) {
+        const { slots } = await this.options.store.readService(service)
+        const other = slots[otherSlotOf(activeSlotOf(states[service]))]
+        if (other.state === "retired") {
+          orphans.push(...(await this.options.runtime.liveInSlot({ service, slot: other.slot })))
+        } else if (!other.terminationSentAt) {
+          await this.options.store.saveSlot({
+            ...withoutGuard(other),
+            retiringWorkerPids: proof.suspectPids,
+            updatedAt: this.clock.now().toISOString(),
+          })
+        }
+      }
+      const workersGone =
+        orphans.length === 0 ||
+        (await this.waitForOldWorkersGone(proof.suspectPids, this.options.timing.retireTimeoutMs))
+      const handled: (EdgeSlotInstance & { terminated: boolean })[] = []
+      for (const orphan of orphans) {
+        const terminated =
+          workersGone &&
+          (await this.options.runtime
+            .terminate(orphan, this.terminationTimeout())
+            .catch(() => false))
+        handled.push({ ...orphan, terminated })
+      }
+      const result: EdgeRecoveryResult = {
+        includeRestored: diverged.length > 0,
+        orphans: handled,
+      }
+      this.options.onLog?.({
+        event: "deploy.nginx.recovered",
+        include_restored: result.includeRestored,
+        orphans: handled.map(({ containerId, terminated }) => ({ containerId, terminated })),
+      })
+      return result
+    })
+  }
+
+  private reportLeftRunning(
+    instance: EdgeSlotInstance,
+    mode: "promotion" | "rollback",
+    reason: LeftRunningReason,
+    workerPids: readonly number[]
+  ): void {
+    this.options.onLog?.({
+      event: "deploy.nginx.restore-unconfirmed",
+      service: instance.service,
+      mode,
+      target_slot: instance.slot,
+      container_id: instance.containerId,
+      target_left_running: true,
+      reason,
+      worker_pids: workerPids,
+    })
+    this.options.onAlert?.({
+      service: instance.service,
+      slot: instance.slot,
+      kind: "failed-target-left-running",
+      containerId: instance.containerId,
+      reason,
+      observedAt: this.clock.now().toISOString(),
+    })
+  }
+
+  private async stopFailedTarget(
+    target: EdgeSlotInstance,
+    mode: "promotion" | "rollback",
+    outcome: RestoreOutcome
+  ): Promise<void> {
+    if (outcome.kind === "unproven") {
+      this.reportLeftRunning(target, mode, "loaded_include_unproven", outcome.observedPids)
+      return
+    }
+    if (
+      outcome.kind === "proven" &&
+      !(await this.waitForOldWorkersGone(outcome.suspectPids, this.options.timing.retireTimeoutMs))
+    ) {
+      this.reportLeftRunning(target, mode, "suspect_workers_alive", outcome.suspectPids)
+      return
+    }
+    const terminated = await this.options.runtime
+      .terminate(target, this.terminationTimeout())
+      .catch(() => false)
+    if (!terminated) this.reportLeftRunning(target, mode, "termination_failed", [])
+  }
+
+  // unprovenPids: the workers that existed before the rollback, when the slot already lacked a proof
+  // by then. Any of them may be an unregistered user of the slot, so none is taken as innocent.
+  private async settleFailedRollback(
+    target: EdgeSlotInstance,
+    outcome: RestoreOutcome,
+    unprovenPids: readonly number[] | undefined
+  ): Promise<void> {
+    const suspectPids = [
+      ...(outcome.kind === "proven" ? outcome.suspectPids : []),
+      ...(outcome.kind === "unproven" ? outcome.observedPids : []),
+      ...(unprovenPids ?? []),
+    ]
+    const cleared = outcome.kind === "proven" || (outcome.kind === "unexposed" && !unprovenPids)
+    try {
+      const record = (await this.options.store.readService(target.service)).slots[target.slot]
+      await this.options.store.saveSlot({
+        ...(cleared ? withoutGuard(record) : record),
+        retiringWorkerPids: [...new Set([...(record.retiringWorkerPids ?? []), ...suspectPids])],
+        updatedAt: this.clock.now().toISOString(),
+      })
+    } catch (error) {
+      // The guard saved before the switch is still there, so retire() asks for a new proof.
+      this.options.onLog?.({
+        event: "deploy.nginx.retiring-workers-save-failed",
+        service: target.service,
+        slot: target.slot,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+    if (outcome.kind === "unproven") {
+      this.reportLeftRunning(target, "rollback", "loaded_include_unproven", outcome.observedPids)
+    }
+  }
+
+  private logDeferred(service: EdgeService, slot: Slot, record: SlotRecord, alert = false): void {
+    const pending = record.retirementBlockedAt ? "loaded_include_unproven" : "old_worker_pids_alive"
+    this.options.onLog?.({
+      event: "deploy.nginx.retire-deferred",
+      service,
+      slot,
+      container_id: record.containerId,
+      reason: record.terminationSentAt ? "termination_pending" : pending,
+      attempt: record.retireAttempts,
+      alert,
     })
   }
 
@@ -1232,14 +1430,7 @@ export class NginxEdgeOrchestrator {
         reason: "second_limit_exceeded",
         attempt,
       })
-      this.options.onLog?.({
-        event: "deploy.nginx.retire-deferred",
-        service,
-        slot,
-        reason: record.terminationSentAt ? "termination_pending" : "old_worker_pids_alive",
-        attempt,
-        alert: true,
-      })
+      this.logDeferred(service, slot, { ...record, retireAttempts: attempt }, true)
     }
     return {
       alert: alertNow,
@@ -1273,6 +1464,7 @@ export class NginxEdgeOrchestrator {
           const current = state.slots[slot]
           const attempt = this.recordRetireAttempt(service, slot, current)
           await this.options.store.saveSlot(attempt.record)
+          if (!attempt.alert) this.logDeferred(service, slot, attempt.record)
           return { retired: false, alert: attempt.alert }
         } catch (error) {
           throw failure("retire-state-save", error, { service, slot })

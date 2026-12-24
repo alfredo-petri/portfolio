@@ -1,9 +1,18 @@
 // Real Docker adapters for the deployment orchestrator (Spec 004, 8.4; T15/T32/T43).
 // They never touch host systemd, host Nginx, host firewall or host networks: each command uses the
 // explicit disposable Docker context passed by the caller.
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -38,56 +47,139 @@ const redactDiagnosticText = (text: string, secrets: readonly string[]): string 
   return output.slice(-4000)
 }
 
+const diagnosticCommands = (container: string): readonly (readonly string[])[] => [
+  [
+    "inspect",
+    "--format",
+    "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}",
+    container,
+  ],
+  ["logs", "--tail", "40", container],
+]
+
+const formatDiagnostics = (
+  container: string,
+  [state, logs]: readonly DockerResult[],
+  secrets: readonly string[]
+): string => {
+  const stateText = `${state?.stdout ?? ""}${state?.stderr ?? ""}`.trim() || "inspect failed"
+  const logText = redactDiagnosticText(`${logs?.stdout ?? ""}${logs?.stderr ?? ""}`, secrets).trim()
+  return `container=${container} ${stateText}${logText ? `\n${logText}` : ""}`
+}
+
 export const containerDiagnostics = (
   context: string,
   container: string,
   secrets: readonly string[] = []
-): string => {
-  const state = runDocker(
-    context,
-    [
-      "inspect",
-      "--format",
-      "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}",
-      container,
-    ],
-    { allowFailure: true, timeout: 10_000 }
+): string =>
+  formatDiagnostics(
+    container,
+    diagnosticCommands(container).map((args) =>
+      runDocker(context, args, { allowFailure: true, timeout: 10_000 })
+    ),
+    secrets
   )
-  const logs = runDocker(context, ["logs", "--tail", "40", container], {
-    allowFailure: true,
-    timeout: 10_000,
-  })
-  const stateText = `${state.stdout}${state.stderr}`.trim() || "inspect failed"
-  const logText = redactDiagnosticText(`${logs.stdout}${logs.stderr}`, secrets).trim()
-  return `container=${container} ${stateText}${logText ? `\n${logText}` : ""}`
+
+const collectDiagnostics = async (
+  context: string,
+  container: string,
+  secrets: readonly string[]
+): Promise<string> => {
+  const results: DockerResult[] = []
+  for (const args of diagnosticCommands(container)) {
+    results.push(await execDocker(context, args, { allowFailure: true, timeout: 10_000 }))
+  }
+  return formatDiagnostics(container, results, secrets)
 }
 
 export const uniqueContainerName = (prefix: string, purpose: string): string =>
   `${prefix}-${purpose}-${process.pid}-${Date.now()}-${randomBytes(3).toString("hex")}`
 
+type DockerResult = {
+  readonly status: number | null
+  readonly stdout: string
+  readonly stderr: string
+}
+
+type DockerCommandOptions = {
+  readonly allowFailure?: boolean
+  readonly timeout?: number
+  readonly secrets?: readonly string[]
+}
+
+const checkedResult = (
+  args: readonly string[],
+  result: DockerResult,
+  options: DockerCommandOptions
+): DockerResult => {
+  if (options.allowFailure || result.status === 0) return result
+  const secrets = options.secrets ?? []
+  throw new Error(
+    `docker ${redactDiagnosticText(args.join(" "), secrets)} failed (${result.status}): ${redactDiagnosticText(
+      result.stderr || result.stdout,
+      secrets
+    )}`
+  )
+}
+
+// Blocks the event loop: only for final cleanup and test setup. Deployment commands use
+// execDocker, so their deadlines and timers keep running.
 export const runDocker = (
   context: string,
   args: readonly string[],
-  options: { allowFailure?: boolean; timeout?: number; secrets?: readonly string[] } = {}
-): { status: number | null; stdout: string; stderr: string } => {
-  const secrets = options.secrets ?? []
+  options: DockerCommandOptions = {}
+): DockerResult => {
   const result = spawnSync("docker", ["--context", context, ...args], {
     encoding: "utf8",
     env: cleanEnv(),
     timeout: options.timeout ?? 60_000,
     maxBuffer: 64 * 1024 * 1024,
   })
-  if (result.error) throw new Error(redactDiagnosticText(result.error.message, secrets))
-  if (!options.allowFailure && result.status !== 0) {
-    throw new Error(
-      `docker ${redactDiagnosticText(args.join(" "), secrets)} failed (${result.status}): ${redactDiagnosticText(
-        result.stderr || result.stdout,
-        secrets
-      )}`
-    )
+  if (result.error) {
+    throw new Error(redactDiagnosticText(result.error.message, options.secrets ?? []))
   }
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+  return checkedResult(
+    args,
+    { status: result.status, stdout: result.stdout, stderr: result.stderr },
+    options
+  )
 }
+
+export const execDocker = (
+  context: string,
+  args: readonly string[],
+  options: DockerCommandOptions = {}
+): Promise<DockerResult> =>
+  new Promise((resolve, reject) => {
+    const timeout = options.timeout ?? 60_000
+    const child = spawn("docker", ["--context", context, ...args], {
+      env: cleanEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    let stdout = ""
+    let stderr = ""
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL")
+      // A grandchild may keep the pipes open after the CLI dies; do not wait for it.
+      child.stdout.destroy()
+      child.stderr.destroy()
+      reject(new Error(`docker ${args[0] ?? ""} timed out after ${timeout} ms`))
+    }, timeout)
+    child.once("error", (error) => {
+      clearTimeout(timer)
+      reject(new Error(redactDiagnosticText(error.message, options.secrets ?? [])))
+    })
+    child.once("close", (status) => {
+      clearTimeout(timer)
+      try {
+        resolve(checkedResult(args, { status, stdout, stderr }, options))
+      } catch (error) {
+        reject(error)
+      }
+    })
+  })
 
 export type DockerNginxControllerOptions = {
   readonly context: string
@@ -104,31 +196,35 @@ export class DockerNginxController implements NginxController {
     this.pidFile = options.pidFile ?? "/tmp/nginx.pid"
   }
 
-  private exec(args: readonly string[]): CommandResult {
-    const result = runDocker(this.options.context, ["exec", this.options.container, ...args], {
-      allowFailure: true,
-    })
+  private async exec(args: readonly string[], timeoutMs?: number): Promise<CommandResult> {
+    const result = await execDocker(
+      this.options.context,
+      ["exec", this.options.container, ...args],
+      { allowFailure: true, ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}) }
+    )
     return {
       ok: result.status === 0,
       output: `${result.stdout}${result.stderr}`.trim(),
     }
   }
 
-  async testCandidate(configPath: string): Promise<CommandResult> {
-    return this.exec(["nginx", "-t", "-c", configPath])
+  async testCandidate(configPath: string, timeoutMs?: number): Promise<CommandResult> {
+    return this.exec(["nginx", "-t", "-c", configPath], timeoutMs)
   }
 
-  async testActive(): Promise<CommandResult> {
-    return this.exec(["nginx", "-t"])
+  async testActive(timeoutMs?: number): Promise<CommandResult> {
+    return this.exec(["nginx", "-t"], timeoutMs)
   }
 
-  async reload(): Promise<CommandResult> {
-    return this.exec(["nginx", "-s", "reload"])
+  async reload(timeoutMs?: number): Promise<CommandResult> {
+    return this.exec(["nginx", "-s", "reload"], timeoutMs)
   }
 
-  async workers(): Promise<NginxWorkerGeneration> {
-    const script = `master=$(cat ${this.pidFile}); echo "MASTER:$master"; ps -eo pid,ppid,args`
-    const result = this.exec(["sh", "-c", script])
+  async workers(timeoutMs?: number): Promise<NginxWorkerGeneration> {
+    // The master state is read before the process list: every worker forked by a configuration
+    // cycle that had finished by then is already in the list.
+    const script = `master=$(cat ${this.pidFile}) || exit 1; echo "MASTER:$master"; grep -E '^(SigPnd|ShdPnd|SigBlk):' /proc/$master/status || exit 1; ps -eo pid,ppid,args`
+    const result = await this.exec(["sh", "-c", script], timeoutMs)
     if (!result.ok) throw new Error(`cannot inspect Nginx workers: ${result.output}`)
     const masterMatch = /^MASTER:(\d+)$/m.exec(result.output)
     if (!masterMatch) throw new Error("cannot read Nginx master PID from pid file")
@@ -136,25 +232,24 @@ export class DockerNginxController implements NginxController {
     const workerPids: number[] = []
     const activeWorkerPids: number[] = []
     for (const line of result.output.split("\n")) {
-      const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line)
+      // Workers are matched by title, not by parent: a killed or replaced master leaves workers
+      // behind that still serve the configuration they loaded.
+      const match = /^\s*(\d+)\s+(\d+)\s+nginx: worker process(.*)$/.exec(line)
       if (!match) continue
       const pid = Number(match[1])
-      const ppid = Number(match[2])
-      const command = match[3]
-      if (
-        pid === masterPid ||
-        ppid !== masterPid ||
-        !command.includes("nginx") ||
-        command.includes("master process")
-      ) {
-        continue
-      }
       workerPids.push(pid)
-      if (!command.includes("shutting down")) activeWorkerPids.push(pid)
+      if (!match[3]?.includes("shutting down")) activeWorkerPids.push(pid)
     }
-    return { masterPid, workerPids, activeWorkerPids }
+    return { masterPid, masterIdle: masterIsIdle(result.output), workerPids, activeWorkerPids }
   }
 }
+
+// The Nginx master keeps its signals blocked while it runs and unblocks them only inside
+// sigsuspend(), after acting on everything it had received. An empty blocked mask without a pending
+// signal therefore proves that each SIGHUP sent before this reading was fully applied (or rejected),
+// including the fork of its workers. A slow or late reload shows a blocked mask or a pending SIGHUP.
+const masterIsIdle = (status: string): boolean =>
+  ["SigPnd", "ShdPnd", "SigBlk"].every((field) => new RegExp(`^${field}:\\s*0+$`, "m").test(status))
 
 export type DockerFileMount = {
   readonly source: string
@@ -178,6 +273,9 @@ export type DockerRunSpec = {
   readonly securityOpt?: readonly string[]
   readonly labels?: Readonly<Record<string, string>>
 }
+
+const probeTimeout = (deadline: number): number =>
+  Math.max(1, Math.min(5_000, deadline - Date.now()))
 
 const sensitiveEnvKey = /(?:SECRET|PASSWORD|TOKEN|PRIVATE_KEY|DATABASE_URL|API_KEY)/i
 
@@ -213,13 +311,67 @@ const dockerRunArgs = (
   return args
 }
 
-const runContainerSpec = (context: string, containerName: string, spec: DockerRunSpec): void => {
+const processStartTime = (pid: string): string | undefined => {
+  try {
+    const raw = readFileSync(`/proc/${pid}/stat`, "utf8")
+    return raw.slice(raw.lastIndexOf(")") + 2).split(" ")[19]
+  } catch {
+    return undefined
+  }
+}
+
+const processNamespace = (): { readonly boot: string; readonly pid: string } => ({
+  boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").slice(0, 8),
+  pid: readlinkSync("/proc/self/ns/pid").replace(/\D/g, ""),
+})
+
+const ENV_DIRECTORY = /^portfolio-p3o-env-([0-9a-f]{8})-(\d+)-(\d+)-(\d+)-[A-Za-z0-9]{6}$/
+
+// The directory name identifies its owner process, so a later start can tell an abandoned env-file
+// from one that another process is still handing to `docker run`.
+const createEnvDirectory = (): string => {
+  const { boot, pid } = processNamespace()
+  const start = processStartTime(String(process.pid)) ?? "0"
+  return mkdtempSync(join(tmpdir(), `portfolio-p3o-env-${boot}-${pid}-${process.pid}-${start}-`))
+}
+
+// Removes env-files left by a process killed during `docker run`. Only private directories of this
+// user whose owner is proven dead are touched; anything undecidable stays.
+export const sweepAbandonedEnvFiles = (): string[] => {
+  const current = processNamespace()
+  const removed: string[] = []
+  for (const entry of readdirSync(tmpdir())) {
+    const match = ENV_DIRECTORY.exec(entry)
+    if (!match) continue
+    const [, boot, namespace, pid = "", start] = match
+    const abandoned =
+      boot !== current.boot || (namespace === current.pid && processStartTime(pid) !== start)
+    if (!abandoned) continue
+    const path = join(tmpdir(), entry)
+    try {
+      const stats = lstatSync(path)
+      if (!stats.isDirectory() || stats.uid !== process.getuid?.() || stats.mode & 0o077) continue
+      rmSync(path, { recursive: true, force: true })
+      removed.push(path)
+    } catch {
+      // Another start may be sweeping the same directory; the next one tries again.
+    }
+  }
+  return removed
+}
+
+const runContainerSpec = async (
+  context: string,
+  containerName: string,
+  spec: DockerRunSpec
+): Promise<void> => {
+  sweepAbandonedEnvFiles()
   const entries = Object.entries(spec.env ?? {}).filter(
     (entry): entry is [string, string] => entry[1] !== undefined
   )
   const secrets = envSecrets(spec.env)
   if (entries.length === 0) {
-    runDocker(context, dockerRunArgs(containerName, spec, undefined), { secrets })
+    await execDocker(context, dockerRunArgs(containerName, spec, undefined), { secrets })
     return
   }
   for (const [key, value] of entries) {
@@ -227,14 +379,14 @@ const runContainerSpec = (context: string, containerName: string, spec: DockerRu
       throw new Error(`environment value for ${key} must not contain a newline`)
     }
   }
-  const directory = mkdtempSync(join(tmpdir(), "portfolio-p3o-env-"))
+  const directory = createEnvDirectory()
   try {
     const envFile = join(directory, "env")
     writeFileSync(envFile, `${entries.map(([key, value]) => `${key}=${value}`).join("\n")}\n`, {
       mode: 0o600,
     })
     chmodSync(envFile, 0o600)
-    runDocker(context, dockerRunArgs(containerName, spec, envFile), { secrets })
+    await execDocker(context, dockerRunArgs(containerName, spec, envFile), { secrets })
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -265,8 +417,10 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     this.pollIntervalMs = options.pollIntervalMs ?? 100
   }
 
-  private inspect(container: string): { status: string; exitCode: number | null } | undefined {
-    const result = runDocker(
+  private async inspect(
+    container: string
+  ): Promise<{ status: string; exitCode: number | null } | undefined> {
+    const result = await execDocker(
       this.options.context,
       ["inspect", "--format", "{{.State.Status}}|{{.State.ExitCode}}", container],
       { allowFailure: true }
@@ -303,20 +457,22 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     }
     const secrets = envSecrets(spec.env)
     const known = new Set(input.knownContainerIds ?? [])
-    const orphanLines = runDocker(
-      this.options.context,
-      [
-        "ps",
-        "--format",
-        "{{.ID}}|{{.Names}}",
-        "--filter",
-        "label=io.portfolio.p3o.service=worker",
-        "--filter",
-        `label=io.portfolio.p3o.slot=${input.slot}`,
-      ],
-      { secrets }
-    )
-      .stdout.split(/\r?\n/)
+    const orphanLines = (
+      await execDocker(
+        this.options.context,
+        [
+          "ps",
+          "--format",
+          "{{.ID}}|{{.Names}}",
+          "--filter",
+          "label=io.portfolio.p3o.service=worker",
+          "--filter",
+          `label=io.portfolio.p3o.slot=${input.slot}`,
+        ],
+        { secrets }
+      )
+    ).stdout
+      .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean)
     const orphans = orphanLines
@@ -335,10 +491,10 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     }
     this.secretValues.set(containerName, secrets)
     try {
-      runContainerSpec(this.options.context, containerName, spec)
+      await runContainerSpec(this.options.context, containerName, spec)
     } catch (error) {
       try {
-        runDocker(this.options.context, ["rm", "-f", "-v", containerName], {
+        await execDocker(this.options.context, ["rm", "-f", "-v", containerName], {
           allowFailure: true,
           secrets,
         })
@@ -361,17 +517,17 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   async waitReady(instance: WorkerInstance, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs
     const diagnostic = () =>
-      containerDiagnostics(
+      collectDiagnostics(
         this.options.context,
         instance.containerId,
         this.secretValues.get(instance.containerId) ?? []
       )
     while (Date.now() < deadline) {
-      const state = this.inspect(instance.containerId)
+      const state = await this.inspect(instance.containerId)
       if (!state || state.status !== "running") {
-        throw new Error(`worker container exited before readiness: ${diagnostic()}`)
+        throw new Error(`worker container exited before readiness: ${await diagnostic()}`)
       }
-      const probe = runDocker(
+      const probe = await execDocker(
         this.options.context,
         [
           "exec",
@@ -381,25 +537,27 @@ export class DockerWorkerRuntime implements WorkerRuntime {
           "-e",
           `try { const r = await fetch(${JSON.stringify(this.healthUrl)}, { signal: AbortSignal.timeout(1500) }); process.exit(r.status === 200 ? 0 : 1) } catch { process.exit(1) }`,
         ],
-        { allowFailure: true, timeout: 5_000 }
+        { allowFailure: true, timeout: probeTimeout(deadline) }
       )
       if (probe.status === 0) return true
       await sleep(this.pollIntervalMs)
     }
-    throw new Error(`worker container did not become ready in ${timeoutMs} ms: ${diagnostic()}`)
+    throw new Error(
+      `worker container did not become ready in ${timeoutMs} ms: ${await diagnostic()}`
+    )
   }
 
   async signalTerm(instance: WorkerInstance): Promise<void> {
-    const state = this.inspect(instance.containerId)
+    const state = await this.inspect(instance.containerId)
     if (!state || state.status === "exited" || state.status === "dead") return
     const secrets = this.secretValues.get(instance.containerId) ?? []
-    const result = runDocker(
+    const result = await execDocker(
       this.options.context,
       ["kill", "--signal", "SIGTERM", instance.containerId],
       { allowFailure: true, secrets }
     )
     if (result.status === 0) return
-    const after = this.inspect(instance.containerId)
+    const after = await this.inspect(instance.containerId)
     if (!after || after.status === "exited" || after.status === "dead") return
     throw new Error(
       `docker kill --signal SIGTERM ${instance.containerId} failed (${result.status}): ${redactDiagnosticText(
@@ -412,7 +570,7 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   async waitExited(instance: WorkerInstance, timeoutMs: number): Promise<WorkerExit> {
     const deadline = Date.now() + timeoutMs
     for (;;) {
-      const state = this.inspect(instance.containerId)
+      const state = await this.inspect(instance.containerId)
       if (!state || state.status === "exited" || state.status === "dead") {
         return { exited: true, code: state?.exitCode ?? null, signal: null }
       }
@@ -422,12 +580,12 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   }
 
   async isAlive(instance: WorkerInstance): Promise<boolean> {
-    const state = this.inspect(instance.containerId)
+    const state = await this.inspect(instance.containerId)
     return state?.status === "running" || state?.status === "restarting"
   }
 
   async discard(instance: WorkerInstance): Promise<void> {
-    runDocker(this.options.context, ["rm", "-f", "-v", instance.containerId], {
+    await execDocker(this.options.context, ["rm", "-f", "-v", instance.containerId], {
       allowFailure: true,
       secrets: this.secretValues.get(instance.containerId) ?? [],
     })
@@ -472,8 +630,8 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     this.pollIntervalMs = options.pollIntervalMs ?? 100
   }
 
-  private inspect(container: string): string | undefined {
-    const result = runDocker(
+  private async inspect(container: string): Promise<string | undefined> {
+    const result = await execDocker(
       this.options.context,
       ["inspect", "--format", "{{.State.Status}}", container],
       { allowFailure: true }
@@ -507,19 +665,21 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
       },
     }
     const secrets = envSecrets(spec.env)
-    const orphans = runDocker(
-      this.options.context,
-      [
-        "ps",
-        "-q",
-        "--filter",
-        `label=io.portfolio.p3o.service=${input.service}`,
-        "--filter",
-        `label=io.portfolio.p3o.slot=${input.slot}`,
-      ],
-      { secrets }
-    )
-      .stdout.split(/\s+/)
+    const orphans = (
+      await execDocker(
+        this.options.context,
+        [
+          "ps",
+          "-q",
+          "--filter",
+          `label=io.portfolio.p3o.service=${input.service}`,
+          "--filter",
+          `label=io.portfolio.p3o.slot=${input.slot}`,
+        ],
+        { secrets }
+      )
+    ).stdout
+      .split(/\s+/)
       .filter(Boolean)
     if (orphans.length > 0) {
       throw new OrchestratorError(
@@ -530,10 +690,10 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     }
     this.secretValues.set(containerName, secrets)
     try {
-      runContainerSpec(this.options.context, containerName, spec)
+      await runContainerSpec(this.options.context, containerName, spec)
     } catch (error) {
       try {
-        runDocker(this.options.context, ["rm", "-f", "-v", containerName], {
+        await execDocker(this.options.context, ["rm", "-f", "-v", containerName], {
           allowFailure: true,
           secrets,
         })
@@ -553,49 +713,72 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     const deadline = Date.now() + timeoutMs
     const command = this.readyCommands.get(instance.containerId)
     const diagnostic = () =>
-      containerDiagnostics(
+      collectDiagnostics(
         this.options.context,
         instance.containerId,
         this.secretValues.get(instance.containerId) ?? []
       )
     while (Date.now() < deadline) {
-      const status = this.inspect(instance.containerId)
+      const status = await this.inspect(instance.containerId)
       if (status !== "running") {
-        throw new Error(`edge container exited before readiness: ${diagnostic()}`)
+        throw new Error(`edge container exited before readiness: ${await diagnostic()}`)
       }
       if (!command) return true
-      const probe = runDocker(this.options.context, ["exec", instance.containerId, ...command], {
-        allowFailure: true,
-        timeout: 5_000,
-        secrets: this.secretValues.get(instance.containerId) ?? [],
-      })
+      const probe = await execDocker(
+        this.options.context,
+        ["exec", instance.containerId, ...command],
+        {
+          allowFailure: true,
+          timeout: probeTimeout(deadline),
+          secrets: this.secretValues.get(instance.containerId) ?? [],
+        }
+      )
       if (probe.status === 0) {
-        const stillRunning = this.inspect(instance.containerId)
+        const stillRunning = await this.inspect(instance.containerId)
         if (stillRunning === "running") return true
-        throw new Error(`edge container exited after readiness probe: ${diagnostic()}`)
+        throw new Error(`edge container exited after readiness probe: ${await diagnostic()}`)
       }
       await sleep(this.pollIntervalMs)
     }
-    throw new Error(`edge container did not become ready in ${timeoutMs} ms: ${diagnostic()}`)
+    throw new Error(`edge container did not become ready in ${timeoutMs} ms: ${await diagnostic()}`)
+  }
+
+  async liveInSlot(input: { service: EdgeService; slot: Slot }): Promise<EdgeSlotInstance[]> {
+    const listed = await execDocker(this.options.context, [
+      "ps",
+      "--format",
+      '{{.Names}}|{{.Label "io.portfolio.p3o.digest"}}|{{.Label "io.portfolio.p3o.generation"}}',
+      "--filter",
+      `label=io.portfolio.p3o.service=${input.service}`,
+      "--filter",
+      `label=io.portfolio.p3o.slot=${input.slot}`,
+    ])
+    return listed.stdout
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => {
+        const [containerId = "", digest = "", generation = ""] = line.split("|")
+        return { ...input, digest, generation: Number(generation), containerId }
+      })
   }
 
   async isAlive(instance: EdgeSlotInstance): Promise<boolean> {
-    const status = this.inspect(instance.containerId)
+    const status = await this.inspect(instance.containerId)
     return status === "running" || status === "restarting"
   }
 
   async terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
-    const initial = this.inspect(instance.containerId)
+    const initial = await this.inspect(instance.containerId)
     if (!initial || initial === "exited" || initial === "dead") return true
     const secrets = this.secretValues.get(instance.containerId) ?? []
     if (initial === "running") {
-      const killed = runDocker(
+      const killed = await execDocker(
         this.options.context,
         ["kill", "--signal", "SIGTERM", instance.containerId],
         { allowFailure: true, secrets }
       )
       if (killed.status !== 0) {
-        const after = this.inspect(instance.containerId)
+        const after = await this.inspect(instance.containerId)
         if (after && after !== "exited" && after !== "dead") {
           throw new Error(
             `docker kill --signal SIGTERM ${instance.containerId} failed (${killed.status}): ${redactDiagnosticText(
@@ -608,7 +791,7 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     }
     const deadline = Date.now() + timeoutMs
     for (;;) {
-      const status = this.inspect(instance.containerId)
+      const status = await this.inspect(instance.containerId)
       if (!status || status === "exited" || status === "dead") return true
       if (Date.now() >= deadline) return false
       await sleep(this.pollIntervalMs)

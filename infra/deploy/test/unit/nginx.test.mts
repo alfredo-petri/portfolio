@@ -270,6 +270,7 @@ describe("edge slot failure injection (T32)", () => {
       },
       workers: async (): Promise<NginxWorkerGeneration> => ({
         masterPid: 1,
+        masterIdle: true,
         workerPids: [10, 11],
       }),
     }
@@ -315,6 +316,7 @@ describe("edge slot failure injection (T32)", () => {
       },
       workers: async (): Promise<NginxWorkerGeneration> => ({
         masterPid: 1,
+        masterIdle: true,
         workerPids: reloads === 0 ? [10, 11] : reloads === 1 ? [10, 12] : [20, 21],
       }),
     }
@@ -1182,7 +1184,6 @@ describe("coherent retire and rollback proof gates (round 3 items 1, 4, 5 and 6)
           retireAttempts: 0,
           retiringWorkerPids: [10],
           retirementBlockedAt: "2026-12-24T11:00:00.000Z",
-          retirementBaselinePids: [10],
         },
         b: {
           ...state.slots.b,
@@ -1203,7 +1204,7 @@ describe("coherent retire and rollback proof gates (round 3 items 1, 4, 5 and 6)
       )
     )
     const fakeRuntime = fakeEdgeRuntime()
-    const fakeNginx = fakeNginxController()
+    const fakeNginx = fakeNginxController({ keepOldWorkers: true })
     const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
     fakeNginx.flags.workersObserved = false
     const blocked = await orchestrator.retire("api")
