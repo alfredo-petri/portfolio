@@ -41,7 +41,7 @@ const spanKeys = [
 ]
 
 describe("browser RUM contract", () => {
-  it("maps only the three fixed route literals", () => {
+  it("maps only the three route literals", () => {
     expect(routeForPath("/")).toBe("home_en")
     expect(routeForPath("/pt-br")).toBe("home_pt_br")
     for (const path of ["/missing", "/pt-br/", "/pt-br/sobre", "/?q=secret", "/foo"]) {

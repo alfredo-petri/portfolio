@@ -335,6 +335,11 @@ describe("web server on a Unix socket", () => {
             "/_server-islands/",
             "//_server-islands/x",
             "/%2f_server-islands/x",
+            "/%255fserver-islands/x",
+            "/%252f_server-islands/x",
+            "/%2573erver-islands/x",
+            "/%255fserver%252dislands/x",
+            "/%25255fserver-islands/x",
           ]) {
             const response = await request(socket, path, method)
             expect(response.status, `${mode} ${method} ${path}`).toBe(404)

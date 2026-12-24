@@ -91,6 +91,22 @@ const sitemap = (site: URL): string => {
 
 type ParsedPath = { pathname: string } | { malformed: true } | { traversal: true }
 
+const normalizeServerIslandsPath = (pathname: string): string => {
+  let current = pathname
+  for (;;) {
+    let decoded: string
+    try {
+      decoded = decodeURIComponent(current)
+    } catch {
+      break
+    }
+    const normalized = decoded.replace(/^\/+/, "/")
+    if (normalized === current) break
+    current = normalized
+  }
+  return current.replace(/^\/+/, "/")
+}
+
 const parsePath = (url: string): ParsedPath => {
   if (url.includes("#")) return { malformed: true }
   const raw = url.split("?")[0] ?? "/"
@@ -213,12 +229,12 @@ export const createWebHandler = ({
 
     const { pathname } = parsed
     const isRead = method === "GET" || method === "HEAD"
-    const consolidatedPath = pathname.replace(/^\/+/, "/")
 
     // This static site has no server islands; keep Astro's internal endpoint from answering.
+    const serverIslandsPath = normalizeServerIslandsPath(pathname)
     if (
-      consolidatedPath === "/_server-islands" ||
-      consolidatedPath.startsWith("/_server-islands/")
+      serverIslandsPath === "/_server-islands" ||
+      serverIslandsPath.startsWith("/_server-islands/")
     ) {
       sendNotFound(res, method)
       return
