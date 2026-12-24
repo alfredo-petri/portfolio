@@ -1,4 +1,4 @@
-# Disabled until P3r/P3q provides the backup verification CLI; do not enable before then.
+# Disabled until a later slice provides the backup verification CLI; do not enable before then.
 [Unit]
 Description=Periodic Portfolio backup verification at 04:30 UTC
 Documentation=https://github.com/alfredo-petri/portfolio

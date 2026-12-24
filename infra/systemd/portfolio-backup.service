@@ -1,5 +1,5 @@
 [Unit]
-Description=Portfolio local backup one-shot (remote upload in P3q)
+Description=Portfolio external R2 backup one-shot with GFS copies
 Documentation=https://github.com/alfredo-petri/portfolio
 Requisite=portfolio.service
 After=network-online.target portfolio.service

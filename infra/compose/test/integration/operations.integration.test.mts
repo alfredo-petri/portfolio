@@ -1,6 +1,7 @@
-// Runs the versioned backup and local-retention Compose services against a disposable PostgreSQL
-// 18 server (Spec 004, 8.1/T44 review round 2). Uses the derived runtime-operations image with
-// the pinned PostgreSQL 18 pg_dump/pg_restore binaries and the tmpfiles-created private tree.
+// Runs the versioned external R2-style backup, local backup and local-retention Compose services
+// against disposable PostgreSQL 18 and MinIO (Spec 004, 8.1/T13/T14/T44). It uses the derived
+// runtime-operations image, the pinned PostgreSQL 18 pg_dump/pg_restore binaries and disposable
+// credentials; no production bucket or secret is contacted.
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
@@ -23,8 +24,13 @@ import {
 
 const POSTGRES_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
+const MINIO_IMAGE =
+  "pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372"
 const TMPFILES_SOURCE = join(import.meta.dirname, "../../../tmpfiles.d/portfolio.conf")
 const PASSWORD = "backup-test-password"
+const MINIO_USER = "backupuser"
+const MINIO_PASSWORD = "backup-secret-123"
+const BUCKET = "portfolio-backups"
 const DAY_MS = 24 * 60 * 60 * 1000
 const DATABASE_URL = `postgres://postgres:${PASSWORD}@postgres:5432/portfolio`
 const INIT_SQL = `
@@ -37,6 +43,7 @@ create unlogged table app.contact_rate_limit (
   client_key text primary key, hits integer not null default 0,
   expires_at timestamptz not null default now()
 );
+create table app.organization (id text primary key, name text not null);
 create table app.erasure_registry (
   organization_id text not null, operation_id text not null, message_id text not null,
   occurred_at timestamptz not null default now(), state text not null,
@@ -65,6 +72,9 @@ const must = <T,>(value: T | undefined, message = "missing item"): T => {
   if (value === undefined) throw new Error(message)
   return value
 }
+
+const lastLine = (text: string): string =>
+  must(text.trim().split("\n").at(-1), "missing output line")
 
 const privateTree = (): string => {
   const root = sandbox("tmpfiles-clean")
@@ -118,16 +128,17 @@ console.log(JSON.stringify({
 }
 
 describe(
-  "backup and local-retention Compose services with PostgreSQL 18 (T44)",
+  "external R2 backup and local-retention Compose services with PostgreSQL 18 (T13/T14)",
   {
     timeout: 600_000,
   },
   () => {
-    it("executes the backup service and verifies a valid signed local manifest", async () => {
-      const image = `portfolio-p3m-operations:${process.pid}`
+    it("runs the external backup job against MinIO, verifies it remotely and prunes local residue", async () => {
+      const image = `portfolio-p3q-operations:${process.pid}`
       buildOperationsImage(image)
       const project = uniqueName("backup")
       const directory = sandbox("backup-service")
+      const minioData = sandbox("minio-data")
       const containerUser = bindMountUser()
       const generated = keys(image)
       const tree = privateTree()
@@ -144,10 +155,10 @@ describe(
         assert.ok(backupTemplate, "production Compose must define the backup service")
         delete backupTemplate.env_file
         delete backupTemplate.profiles
-        assert.equal(
-          backupTemplate.environment?.["PORTFOLIO_BACKUP_KIND"],
-          "manual",
-          "the rendered backup service must fix the expiring manual kind"
+        assert.ok(
+          Array.isArray(backupTemplate.command) &&
+            backupTemplate.command.some((part) => String(part).includes("external-backup")),
+          "the rendered backup service must run the compiled external-backup CLI"
         )
         const localRetentionTemplate = structuredClone(rendered.services["local-retention"])
         assert.ok(localRetentionTemplate, "production Compose must define local-retention")
@@ -156,8 +167,23 @@ describe(
 
         const backupEnv = {
           DATABASE_URL,
+          PORTFOLIO_AGE_RECIPIENT: generated.recipient,
+          PORTFOLIO_SIGNING_PRIVATE_KEY: generated.privateKey,
+          PORTFOLIO_SIGNING_KEY_REF: "test-key",
+          PORTFOLIO_CONFIG_VERSION: "1",
+          PORTFOLIO_CONFIG_SHA256: "a".repeat(64),
+          PORTFOLIO_CONFIG_SIZE: "128",
+          PORTFOLIO_R2_ENDPOINT: "http://minio:9000",
+          PORTFOLIO_R2_BUCKET: BUCKET,
+          PORTFOLIO_R2_ACCESS_KEY_ID: MINIO_USER,
+          PORTFOLIO_R2_SECRET_ACCESS_KEY: MINIO_PASSWORD,
+          HOME: "/tmp",
+        }
+        const localBackupEnv = {
+          DATABASE_URL,
           PORTFOLIO_BACKUP_DIRECTORY: "/var/lib/portfolio/backups",
           PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: "/var/lib/portfolio/erasures",
+          PORTFOLIO_BACKUP_KIND: "manual",
           PORTFOLIO_AGE_RECIPIENT: generated.recipient,
           PORTFOLIO_SIGNING_PRIVATE_KEY: generated.privateKey,
           PORTFOLIO_SIGNING_KEY_REF: "test-key",
@@ -166,6 +192,29 @@ describe(
           PORTFOLIO_CONFIG_SIZE: "128",
           HOME: "/tmp",
         }
+        const verifyScript = `
+import { S3Storage, verifyRemoteBackupSet, createS3ErasureDestination, verifyStoredErasureBatch } from "/app/dist/index.js";
+const storage = new S3Storage({
+  endpoint: process.env.R2_ENDPOINT,
+  bucket: process.env.R2_BUCKET,
+  region: "us-east-1",
+  accessKeyId: process.env.R2_ACCESS_KEY_ID,
+  secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+  checksum: "content-md5",
+});
+const dailyKeys = (await storage.listKeys("daily/")).filter((key) => key.endsWith("/backup-manifest.json"));
+if (dailyKeys.length !== 1) throw new Error("expected exactly one daily manifest");
+const manifest = await verifyRemoteBackupSet({
+  storage,
+  manifestKey: dailyKeys[0],
+  signingPublicKeys: { "test-key": process.env.TEST_PUBLIC_KEY },
+});
+const destination = createS3ErasureDestination(storage);
+const batches = await destination.list();
+if (batches.length !== 1) throw new Error("expected one erasure batch");
+await verifyStoredErasureBatch({ destination, key: batches[0], signingPublicKey: process.env.TEST_PUBLIC_KEY });
+console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKeys[0] }));
+`
         const fixture = writeComposeFixture(directory, {
           name: project,
           services: {
@@ -179,16 +228,54 @@ describe(
               volumes: [`${initDirectory}:/docker-entrypoint-initdb.d:ro`],
               networks: { "net-migration-pg": {} },
             },
+            minio: {
+              image: MINIO_IMAGE,
+              command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"],
+              environment: {
+                MINIO_ROOT_USER: MINIO_USER,
+                MINIO_ROOT_PASSWORD: MINIO_PASSWORD,
+              },
+              volumes: [`${minioData}:/data`],
+              networks: { "net-egress-r2": {} },
+            },
             backup: {
               ...backupTemplate,
               image,
               user: containerUser,
               environment: { ...backupTemplate.environment, ...backupEnv },
+              networks: { "net-migration-pg": {}, "net-egress-r2": {} },
+              volumes: [`${backupDirectory}:/var/lib/portfolio/backups`],
+            },
+            "local-backup": {
+              ...backupTemplate,
+              image,
+              user: containerUser,
+              entrypoint: ["node"],
+              command: ["dist/cli/local-backup.js"],
+              working_dir: "/app",
+              environment: localBackupEnv,
               networks: { "net-migration-pg": {} },
               volumes: [
                 `${backupDirectory}:/var/lib/portfolio/backups`,
                 `${erasureDirectory}:/var/lib/portfolio/erasures`,
               ],
+            },
+            "verify-remote": {
+              image,
+              user: containerUser,
+              entrypoint: ["node"],
+              command: ["--input-type=module", "-e", verifyScript],
+              working_dir: "/app",
+              environment: {
+                R2_ENDPOINT: "http://minio:9000",
+                R2_BUCKET: BUCKET,
+                R2_ACCESS_KEY_ID: MINIO_USER,
+                R2_SECRET_ACCESS_KEY: MINIO_PASSWORD,
+                TEST_PUBLIC_KEY: generated.publicKey,
+                HOME: "/tmp",
+              },
+              networks: { "net-egress-r2": {} },
+              tmpfs: ["/tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m"],
             },
             "local-retention": {
               ...localRetentionTemplate,
@@ -203,23 +290,26 @@ describe(
                 HOME: "/tmp",
               },
               networks: { "net-migration-pg": {} },
-              volumes: [`${backupDirectory}:/var/lib/portfolio/backups`],
+              volumes: [
+                `${backupDirectory}:/var/lib/portfolio/backups`,
+                `${erasureDirectory}:/var/lib/portfolio/erasures`,
+              ],
             },
           },
           networks: rendered.networks,
         })
         const env = { PORTFOLIO_NET_PREFIX: prefix }
-        compose(fixture, project, ["up", "-d", "--remove-orphans", "postgres"], {
+        compose(fixture, project, ["up", "-d", "--remove-orphans", "postgres", "minio"], {
           env,
           timeout: 300_000,
         })
-        const container = compose(fixture, project, ["ps", "-q", "postgres"], { env }).stdout.trim()
+        const postgres = compose(fixture, project, ["ps", "-q", "postgres"], { env }).stdout.trim()
         await waitFor(
           () =>
             docker(
               [
                 "exec",
-                container,
+                postgres,
                 "psql",
                 "-U",
                 "postgres",
@@ -235,10 +325,33 @@ describe(
           30_000,
           "PostgreSQL init"
         )
+        const minio = compose(fixture, project, ["ps", "-q", "minio"], { env }).stdout.trim()
+        await waitFor(
+          () =>
+            docker(
+              [
+                "exec",
+                minio,
+                "/usr/bin/mc",
+                "alias",
+                "set",
+                "local",
+                "http://127.0.0.1:9000",
+                MINIO_USER,
+                MINIO_PASSWORD,
+              ],
+              { allowFailure: true, timeout: 10_000 }
+            ).status === 0
+              ? true
+              : undefined,
+          30_000,
+          "MinIO ready"
+        )
+        docker(["exec", minio, "/usr/bin/mc", "mb", "--ignore-existing", `local/${BUCKET}`])
         const psql = (sql: string): string =>
           docker([
             "exec",
-            container,
+            postgres,
             "psql",
             "-U",
             "postgres",
@@ -247,12 +360,67 @@ describe(
             "-Atc",
             sql,
           ]).stdout.trim()
+        psql(
+          `insert into app.organization (id, name) values ('0190d5a0-0000-7000-8000-00000000e001', 'Example')`
+        )
+        psql(
+          `insert into app.operation (organization_id, id, action, resource_id, status, created_at)
+            values ('0190d5a0-0000-7000-8000-00000000e001', '0190d5a0-0000-7000-8000-00000000e002',
+              'contact-message.erase', '0190d5a0-0000-7000-8000-00000000e003', 'pending', now())`
+        )
 
-        // Simulate a backup produced eight days ago by the real service clock (PostgreSQL).
+        const external = compose(fixture, project, ["run", "--rm", "--no-deps", "backup"], {
+          env,
+          allowFailure: true,
+          timeout: 300_000,
+        })
+        assert.equal(external.status, 0, `${external.stderr}\n${external.stdout}`)
+        const completed = /^external backup completed: (\S+) \((.+)\)$/m.exec(external.stdout)
+        assert.ok(completed, `missing completion line: ${external.stdout}\n${external.stderr}`)
+        const backupId = must(completed[1])
+        const manifestKey = must(completed[2])
+        assert.match(manifestKey, /^daily\/[0-9]{4}-[0-9]{2}-[0-9]{2}\/backup-manifest\.json$/)
+
+        const verifiedRemote = compose(
+          fixture,
+          project,
+          ["run", "--rm", "--no-deps", "verify-remote"],
+          { env, allowFailure: true, timeout: 120_000 }
+        )
+        assert.equal(verifiedRemote.status, 0, `${verifiedRemote.stderr}\n${verifiedRemote.stdout}`)
+        const remote = JSON.parse(lastLine(verifiedRemote.stdout)) as {
+          id: string
+          kind: string
+          key: string
+        }
+        assert.deepEqual(remote, { id: backupId, kind: "external", key: manifestKey })
+
+        // Same-day retry verifies the existing daily set and writes no second valid set.
+        const retry = compose(fixture, project, ["run", "--rm", "--no-deps", "backup"], {
+          env,
+          allowFailure: true,
+          timeout: 300_000,
+        })
+        assert.equal(retry.status, 0, `${retry.stderr}\n${retry.stdout}`)
+        assert.match(
+          retry.stdout,
+          new RegExp(`^external backup verified: ${backupId} \\(.+\\)$`, "m")
+        )
+        const remoteRetry = compose(
+          fixture,
+          project,
+          ["run", "--rm", "--no-deps", "verify-remote"],
+          { env, allowFailure: true, timeout: 120_000 }
+        )
+        assert.equal(remoteRetry.status, 0, `${remoteRetry.stderr}\n${remoteRetry.stdout}`)
+        assert.equal(JSON.parse(lastLine(remoteRetry.stdout)).id, backupId)
+
+        // A local manual backup eight days old leaves both its set and its local erasure batch for
+        // local-retention to prune (T13 local removal).
         psql("ALTER ROLE postgres SET search_path = clock_test, pg_catalog")
-        let backup: ReturnType<typeof compose>
+        let localBackup: ReturnType<typeof compose>
         try {
-          backup = compose(fixture, project, ["run", "--rm", "--no-deps", "backup"], {
+          localBackup = compose(fixture, project, ["run", "--rm", "--no-deps", "local-backup"], {
             env,
             allowFailure: true,
             timeout: 300_000,
@@ -260,66 +428,25 @@ describe(
         } finally {
           psql("ALTER ROLE postgres RESET search_path")
         }
-        assert.equal(backup.status, 0, `${backup.stderr}\n${backup.stdout}`)
-        const completed = /^local backup completed: (\S+)$/m.exec(backup.stdout)
-        assert.ok(completed, `missing completion line: ${backup.stdout}\n${backup.stderr}`)
-        const backupId = must(completed[1])
-        const manifestPath = join(backupDirectory, backupId, "backup-manifest.json")
+        assert.equal(localBackup.status, 0, `${localBackup.stderr}\n${localBackup.stdout}`)
+        const localCompleted = /^local backup completed: (\S+)$/m.exec(localBackup.stdout)
+        assert.ok(localCompleted, `missing local completion line: ${localBackup.stdout}`)
+        const localId = must(localCompleted[1])
+        const manifestPath = join(backupDirectory, localId, "backup-manifest.json")
         assert.equal(existsSync(manifestPath), true, "manifest must be written")
         const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
           id: string
           kind: string
           snapshotAt: string
-          signature: string
         }
-        assert.equal(manifest.id, backupId)
+        assert.equal(manifest.id, localId)
         assert.equal(manifest.kind, "manual")
-        assert.ok(manifest.signature)
-        assert.ok(
-          Date.now() - Date.parse(manifest.snapshotAt) >= 7 * DAY_MS,
-          `the backup set must be older than seven days: ${manifest.snapshotAt}`
+        assert.ok(Date.now() - Date.parse(manifest.snapshotAt) >= 7 * DAY_MS)
+        assert.equal(
+          readdirSync(erasureDirectory).filter((name) => !name.startsWith(".")).length,
+          1
         )
-        const verifyScript = `
-import { verifyLocalBackup } from "/app/dist/index.js";
-const manifest = await verifyLocalBackup({
-  directory: process.argv[1],
-  signingPublicKeys: { "test-key": process.env.TEST_PUBLIC_KEY },
-});
-console.log(manifest.id);
-`
-        const verified = docker(
-          [
-            "run",
-            "--rm",
-            "--user",
-            containerUser,
-            "--entrypoint",
-            "node",
-            "-w",
-            "/app",
-            "-v",
-            `${backupDirectory}:/check:ro`,
-            "-e",
-            `TEST_PUBLIC_KEY=${generated.publicKey}`,
-            "-e",
-            "HOME=/tmp",
-            image,
-            "--input-type=module",
-            "-e",
-            verifyScript,
-            `/check/${backupId}`,
-          ],
-          { allowFailure: true, timeout: 120_000 }
-        )
-        assert.equal(verified.status, 0, `${verified.stderr}\n${verified.stdout}`)
-        assert.equal(verified.stdout.trim(), backupId)
 
-        // Local retention on the clean tmpfiles tree removes the expired manual set produced by
-        // the Compose backup service, using the rendered service environment.
-        const retentionDirectory = backupDirectory
-        const stat = lstatSync(retentionDirectory)
-        assert.equal(stat.isDirectory(), true)
-        assert.equal(stat.mode & 0o077, 0)
         const retention = compose(
           fixture,
           project,
@@ -327,18 +454,29 @@ console.log(manifest.id);
           { env, allowFailure: true, timeout: 120_000 }
         )
         assert.equal(retention.status, 0, `${retention.stderr}\n${retention.stdout}`)
-        assert.match(retention.stdout, /local backups pruned: removed=1 kept=0 residues=0/)
-        assert.equal(existsSync(join(retentionDirectory, backupId)), false)
+        assert.match(
+          retention.stdout,
+          /local backups pruned: removed=1 kept=0 residues=0 erasures-removed=1 erasures-kept=0/
+        )
+        assert.equal(existsSync(join(backupDirectory, localId)), false)
         assert.deepEqual(
-          readdirSync(retentionDirectory).filter((name) => name !== ".tmp"),
+          readdirSync(backupDirectory).filter((name) => name !== ".tmp"),
           []
         )
+        assert.deepEqual(
+          readdirSync(erasureDirectory).filter((name) => !name.startsWith(".")),
+          []
+        )
+        const stat = lstatSync(backupDirectory)
+        assert.equal(stat.isDirectory(), true)
+        assert.equal(stat.mode & 0o077, 0)
       } finally {
         compose(fixtureFile(directory), project, ["down", "-v", "--remove-orphans"], {
           allowFailure: true,
         })
         docker(["rmi", "-f", image], { allowFailure: true })
         removeDirectory(tree)
+        removeDirectory(minioData)
         removeDirectory(directory)
       }
     })

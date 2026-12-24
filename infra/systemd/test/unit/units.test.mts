@@ -178,11 +178,7 @@ describe("systemd review round 1 invariants", () => {
   })
 
   it("leaves timers whose CLIs are not shipped yet explicitly disabled", () => {
-    for (const timer of [
-      "portfolio-erasure-export.timer",
-      "portfolio-backup-verify.timer",
-      "portfolio-heartbeat.timer",
-    ]) {
+    for (const timer of ["portfolio-backup-verify.timer", "portfolio-heartbeat.timer"]) {
       const text = must(files[timer])
       assert.doesNotMatch(text, /^WantedBy=timers\.target$/m, `${timer} must not be enabled`)
       assert.doesNotMatch(text, /^\[Install\]$/m, `${timer} must not be installed yet`)
@@ -198,9 +194,24 @@ describe("systemd review round 1 invariants", () => {
       )
       assert.match(text, /P3q|P3s|disabled/i, `${timer} must document why it is disabled`)
     }
-    for (const timer of ["portfolio-backup.timer", "portfolio-local-retention.timer"]) {
+    for (const timer of [
+      "portfolio-backup.timer",
+      "portfolio-erasure-export.timer",
+      "portfolio-local-retention.timer",
+    ]) {
       assert.match(must(files[timer]), /^WantedBy=timers\.target$/m)
     }
+    const erasureDisabled = {
+      ...files,
+      "portfolio-erasure-export.timer": must(files["portfolio-erasure-export.timer"]).replace(
+        /\n\[Install\]\nWantedBy=timers\.target\n/,
+        "\n"
+      ),
+    }
+    assert.ok(
+      systemdInventoryErrors(erasureDisabled).some((error) => /erasure-export\.timer/.test(error)),
+      "disabling the shipped erasure-export timer must fail"
+    )
   })
 
   it("does not make the shared Nginx wait for or start the Portfolio stack", () => {
@@ -258,24 +269,24 @@ describe("systemd review round 2 invariants", () => {
     }
   })
 
-  it("describes the daily backup as local until R2 delivery exists in P3q", () => {
+  it("describes the daily backup as an external R2 backup", () => {
     const timerText = must(files["portfolio-backup.timer"])
     const serviceText = must(files["portfolio-backup.service"])
-    assert.match(timerText, /Description=.*\blocal\b.*P3q/i)
-    assert.match(serviceText, /Description=.*\blocal\b.*P3q/i)
-    assert.doesNotMatch(timerText, /Description=.*external/i)
-    assert.doesNotMatch(serviceText, /Description=.*external/i)
+    assert.match(timerText, /Description=.*\bexternal\b.*R2/i)
+    assert.match(serviceText, /Description=.*\bexternal\b.*R2/i)
+    assert.doesNotMatch(timerText, /Description=.*\blocal\b/i)
+    assert.doesNotMatch(serviceText, /Description=.*\blocal\b/i)
     for (const unit of ["portfolio-backup.timer", "portfolio-backup.service"]) {
       const mutated = {
         ...files,
         [unit]: must(files[unit]).replace(
           /^Description=.*$/m,
-          "Description=Daily external Portfolio backup at 03:00 UTC"
+          "Description=Daily local Portfolio backup at 03:00 UTC"
         ),
       }
       assert.ok(
-        systemdInventoryErrors(mutated).some((error) => /local backup|external|P3q/i.test(error)),
-        `${unit} with an external description must fail`
+        systemdInventoryErrors(mutated).some((error) => /external R2 backup|local/i.test(error)),
+        `${unit} with a local description must fail`
       )
     }
   })
