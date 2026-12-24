@@ -152,30 +152,37 @@ export const runPgDump = async ({
     let childClosed = false
     let streamFinished = false
     let exitCode: number | null = null
+    let failure: Error | null = null
+    let terminating = false
     let forceTimer: NodeJS.Timeout | undefined
 
-    const finish = (error?: Error) => {
+    const stopTimer = () => {
+      if (forceTimer) clearTimeout(forceTimer)
+      forceTimer = undefined
+    }
+    const settle = () => {
       if (settled) return
-      if (error) {
+      if (failure) {
+        if (!childClosed) return
         settled = true
-        if (forceTimer) clearTimeout(forceTimer)
+        stopTimer()
         signal?.removeEventListener("abort", onAbort)
-        output.destroy()
+        if (!output.destroyed) output.destroy()
         cleanupPartial()
-        reject(error)
+        reject(failure)
         return
       }
       if (!childClosed || !streamFinished) return
       if (exitCode === 0) {
         settled = true
-        if (forceTimer) clearTimeout(forceTimer)
+        stopTimer()
         signal?.removeEventListener("abort", onAbort)
         resolve()
       } else {
         settled = true
-        if (forceTimer) clearTimeout(forceTimer)
+        stopTimer()
         signal?.removeEventListener("abort", onAbort)
-        output.destroy()
+        if (!output.destroyed) output.destroy()
         cleanupPartial()
         reject(new Error("pg_dump failed"))
       }
@@ -198,25 +205,34 @@ export const runPgDump = async ({
         }
       }
     }
-    const onAbort = () => {
-      if (childClosed) return
-      killGroup("SIGTERM")
-      forceTimer = setTimeout(() => killGroup("SIGKILL"), 1_000)
-      forceTimer.unref()
-      finish(new Error("pg_dump aborted"))
+    const terminate = (error: Error) => {
+      if (settled) return
+      if (!failure) failure = error
+      if (!output.destroyed) output.destroy()
+      if (!terminating && !childClosed) {
+        terminating = true
+        killGroup("SIGTERM")
+        forceTimer = setTimeout(() => killGroup("SIGKILL"), 1_000)
+      }
+      settle()
     }
+    const onAbort = () => terminate(new Error("pg_dump aborted"))
     child.stderr.resume()
     child.stdout.pipe(output)
-    child.on("error", () => finish(new Error("pg_dump failed")))
+    child.on("error", () => {
+      childClosed = true
+      exitCode = -1
+      terminate(new Error("pg_dump failed"))
+    })
     child.on("close", (code) => {
       childClosed = true
       exitCode = code
-      finish()
+      settle()
     })
-    output.on("error", () => finish(new Error("pg_dump failed")))
+    output.on("error", () => terminate(new Error("pg_dump failed")))
     output.on("finish", () => {
       streamFinished = true
-      finish()
+      settle()
     })
     if (signal?.aborted) onAbort()
     else signal?.addEventListener("abort", onAbort, { once: true })

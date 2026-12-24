@@ -1,0 +1,9 @@
+[Unit]
+Description=Portfolio local backup retention (Spec 004, 8.1)
+Documentation=https://github.com/alfredo-petri/portfolio/blob/main/aicontext/infraestrutura.md
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/portfolio/local-backup-retention.env
+ExecStart=/usr/bin/env pnpm --filter @portfolio/operations prune-local-backups
+UMask=0077

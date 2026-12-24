@@ -1,10 +1,11 @@
 import pg from "pg"
 
 import { PostgresClock } from "../clock.ts"
-import { pruneLocalBackups } from "../local-retention.ts"
+import { pruneLocalBackups, retentionFailed } from "../local-retention.ts"
+import { readSigningPublicKeys } from "../signing-keys.ts"
 
 const USAGE =
-  "prune-local-backups: DATABASE_URL, PORTFOLIO_BACKUP_DIRECTORY and PORTFOLIO_SIGNING_PUBLIC_KEY are required.\n"
+  "prune-local-backups: DATABASE_URL, PORTFOLIO_BACKUP_DIRECTORY and PORTFOLIO_SIGNING_PUBLIC_KEYS (keyRef to public key JSON) are required.\n"
 
 const write = (stream: NodeJS.WriteStream, text: string): Promise<void> =>
   new Promise((resolve) => {
@@ -14,7 +15,13 @@ const write = (stream: NodeJS.WriteStream, text: string): Promise<void> =>
 const main = async (): Promise<void> => {
   process.umask(0o077)
   const env = process.env
-  if (!env.DATABASE_URL || !env.PORTFOLIO_BACKUP_DIRECTORY || !env.PORTFOLIO_SIGNING_PUBLIC_KEY) {
+  if (!env.DATABASE_URL || !env.PORTFOLIO_BACKUP_DIRECTORY) {
+    await write(process.stderr, USAGE)
+    process.exitCode = 1
+    return
+  }
+  const signingPublicKeys = readSigningPublicKeys(env)
+  if (!signingPublicKeys) {
     await write(process.stderr, USAGE)
     process.exitCode = 1
     return
@@ -40,14 +47,19 @@ const main = async (): Promise<void> => {
     const result = await pruneLocalBackups({
       directory: env.PORTFOLIO_BACKUP_DIRECTORY,
       clock: new PostgresClock(client),
-      signingPublicKey: env.PORTFOLIO_SIGNING_PUBLIC_KEY,
+      signingPublicKeys,
       ...(retentionDays !== undefined ? { retentionDays } : {}),
     })
     await write(
       process.stdout,
-      `local backups pruned: removed=${result.removed.length} kept=${result.kept.length}\n`
+      `local backups pruned: removed=${result.removed.length} kept=${result.kept.length} residues=${result.residues}\n`
     )
-    process.exitCode = 0
+    if (retentionFailed(result.alerts)) {
+      await write(process.stderr, "local backup retention failed\n")
+      process.exitCode = 1
+    } else {
+      process.exitCode = 0
+    }
   } catch {
     await write(process.stderr, "local backup retention failed\n")
     process.exitCode = 1

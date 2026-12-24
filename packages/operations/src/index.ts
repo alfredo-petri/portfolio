@@ -1,6 +1,20 @@
 export * from "./clock.ts"
 export * from "./crypto.ts"
-export * from "./erasure-export.ts"
+export {
+  createLocalErasureDestination,
+  verifyStoredErasureBatch,
+  type ErasureDestination,
+  type StoredErasureBatch,
+} from "./erasure-destination.ts"
+export {
+  decryptErasureBatch,
+  erasurePayloadSchema,
+  exportErasureBatch,
+  runErasureExportCycle,
+  type ErasureBatch,
+  type ExportErasureOptions,
+  type PublishErasureBatch,
+} from "./erasure-export.ts"
 export * from "./formats.ts"
 export * from "./local-backup.ts"
 export * from "./local-retention.ts"

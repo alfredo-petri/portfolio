@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import {
   chmodSync,
   existsSync,
@@ -9,6 +10,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 
 import { afterEach, describe, expect, it } from "vitest"
 
@@ -188,6 +190,137 @@ sleep 30`
       await expect(verifyDump({ path: dump, binary: verifyCheck })).resolves.toBeUndefined()
     } finally {
       delete process.env.PORTFOLIO_SIGNING_PRIVATE_KEY
+    }
+  })
+  it(
+    "kills pg_dump and exits in bounded time when writing the dump fails",
+    { timeout: 10_000 },
+    async () => {
+      const root = makeRoot()
+      const dump = join(root, "dump")
+      const pidFile = join(root, "pid")
+      const marker = join(root, "started")
+      const fakeDump = script(
+        root,
+        "write-error-pg-dump",
+        `echo $$ > "${pidFile}"
+touch "${marker}"
+yes A | head -c 65536
+sleep 30`
+      )
+      const runner = join(root, "runner.mts")
+      const moduleUrl = pathToFileURL(join(import.meta.dirname, "pg-tools.ts")).href
+      writeFileSync(
+        runner,
+        `import { runPgDump } from "${moduleUrl}"
+try {
+  await runPgDump({
+    connectionString: "postgres://user:pass@127.0.0.1:5432/db",
+    snapshotId: "snap",
+    outputPath: "${dump}",
+    binary: "${fakeDump}",
+  })
+  process.stdout.write("resolved")
+} catch (error) {
+  process.stdout.write("rejected:" + (error as Error).message)
+}
+`
+      )
+      let pid = 0
+      try {
+        const result = spawnSync("prlimit", ["--fsize=8192", process.execPath, runner], {
+          encoding: "utf8",
+          timeout: 8_000,
+        })
+        expect(result.error).toBeUndefined()
+        expect(result.status).toBe(0)
+        expect(result.stdout).toMatch(/rejected:.*pg_dump failed/)
+        expect(existsSync(pidFile)).toBe(true)
+        pid = Number(readFileSync(pidFile, "utf8"))
+        let alive = true
+        for (let i = 0; i < 60 && alive; i += 1) {
+          try {
+            process.kill(pid, 0)
+            await new Promise((resolve) => setTimeout(resolve, 20))
+          } catch {
+            alive = false
+          }
+        }
+        expect(alive).toBe(false)
+      } finally {
+        if (pid > 0) {
+          try {
+            process.kill(-pid, "SIGKILL")
+          } catch {
+            try {
+              process.kill(pid, "SIGKILL")
+            } catch {
+              // already gone
+            }
+          }
+        }
+        void marker
+      }
+    }
+  )
+
+  it("escalates to SIGKILL when pg_dump ignores SIGTERM", { timeout: 10_000 }, async () => {
+    const root = makeRoot()
+    const dump = join(root, "dump")
+    const marker = join(root, "started")
+    const pidFile = join(root, "pid")
+    const stubborn = script(
+      root,
+      "stubborn-pg-dump",
+      `trap '' TERM
+echo $$ > "${pidFile}"
+touch "${marker}"
+printf PGDMP
+sleep 30`
+    )
+    const controller = new AbortController()
+    const pending = runPgDump({
+      connectionString: "postgres://user:pass@127.0.0.1:5432/db",
+      snapshotId: "snap",
+      outputPath: dump,
+      binary: stubborn,
+      signal: controller.signal,
+    })
+    let alive = true
+    let pid = 0
+    try {
+      const deadline = Date.now() + 5_000
+      while (!existsSync(marker)) {
+        if (Date.now() > deadline) throw new Error("stubborn pg_dump did not start")
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      pid = Number(readFileSync(pidFile, "utf8"))
+      controller.abort()
+      const started = performance.now()
+      const error = await pending.catch((e: Error) => e)
+      expect(String(error)).toMatch(/aborted/)
+      expect(performance.now() - started).toBeLessThan(5_000)
+      for (let i = 0; i < 60 && alive; i += 1) {
+        try {
+          process.kill(pid, 0)
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        } catch {
+          alive = false
+        }
+      }
+      expect(alive).toBe(false)
+    } finally {
+      if (pid > 0 && alive) {
+        try {
+          process.kill(-pid, "SIGKILL")
+        } catch {
+          try {
+            process.kill(pid, "SIGKILL")
+          } catch {
+            // already gone
+          }
+        }
+      }
     }
   })
 })

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Portfolio local backup retention timer
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+Persistent=true
+Unit=portfolio-local-backup-retention.service
+
+[Install]
+WantedBy=timers.target

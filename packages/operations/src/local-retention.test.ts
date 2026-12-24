@@ -22,6 +22,7 @@ import {
   markDeployValidated,
   markObservationClosed,
   pruneLocalBackups,
+  retentionFailed,
   verifyLocalBackup,
 } from "./local-retention.ts"
 
@@ -49,7 +50,14 @@ const makeBackup = (
     kind,
     snapshotAt,
     privateKey,
-  }: { id: string; kind: "manual" | "pre-migration"; snapshotAt: string; privateKey: string }
+    keyRef = "host-ed25519:test-1",
+  }: {
+    id: string
+    kind: "manual" | "pre-migration"
+    snapshotAt: string
+    privateKey: string
+    keyRef?: string
+  }
 ): string => {
   const directory = join(base, id)
   mkdirSync(directory, { mode: 0o700 })
@@ -68,7 +76,7 @@ const makeBackup = (
       configVersion: 1,
       configSha256: "a".repeat(64),
       configSize: "1",
-      keyRef: "host-ed25519:test-1",
+      keyRef,
       files: {
         dump: {
           name: "database.dump.age",
@@ -112,7 +120,10 @@ describe("local backup retention (Spec 004, 8.1)", () => {
     const alerts: unknown[] = []
     expect(DEFAULT_LOCAL_RETENTION_DAYS).toBe(7)
     expect(
-      await verifyLocalBackup({ directory: fresh, signingPublicKey: pair.publicKey })
+      await verifyLocalBackup({
+        directory: fresh,
+        signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      })
     ).toMatchObject({
       id: "fresh",
     })
@@ -120,7 +131,7 @@ describe("local backup retention (Spec 004, 8.1)", () => {
     const result = await pruneLocalBackups({
       directory: base,
       clock: new ManualClock(now),
-      signingPublicKey: pair.publicKey,
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
       alert: (event) => alerts.push(event),
     })
     expect(result.removed).toEqual(["expired"])
@@ -133,7 +144,7 @@ describe("local backup retention (Spec 004, 8.1)", () => {
     const custom = await pruneLocalBackups({
       directory: base,
       clock: new ManualClock(now),
-      signingPublicKey: pair.publicKey,
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
       retentionDays: 1,
       alert: (event) => alerts.push(event),
     })
@@ -162,7 +173,7 @@ describe("local backup retention (Spec 004, 8.1)", () => {
       pruneLocalBackups({
         directory: base,
         clock: new ManualClock("2026-12-23T12:00:00.000Z"),
-        signingPublicKey: pair.publicKey,
+        signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
         alert: (event) => alerts.push(event),
       })
 
@@ -187,7 +198,10 @@ describe("local backup retention (Spec 004, 8.1)", () => {
       observationClosed: true,
     })
     await expect(
-      verifyLocalBackup({ directory: expired, signingPublicKey: pair.publicKey })
+      verifyLocalBackup({
+        directory: expired,
+        signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      })
     ).resolves.toMatchObject({ kind: "pre-migration" })
 
     const third = await run()
@@ -218,7 +232,7 @@ describe("local backup retention (Spec 004, 8.1)", () => {
     const result = await pruneLocalBackups({
       directory: base,
       clock: new ManualClock("2026-12-23T12:00:00.000Z"),
-      signingPublicKey: pair.publicKey,
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
       alert: (event) => alerts.push(event),
     })
     expect(result.removed).toEqual([])
@@ -233,5 +247,127 @@ describe("local backup retention (Spec 004, 8.1)", () => {
         pair.publicKey
       )
     ).not.toThrow()
+  })
+  it("keeps an expired pre-migration backup when only observation is closed", async () => {
+    const root = makeRoot()
+    const base = join(root, "backups")
+    mkdirSync(base, { mode: 0o700 })
+    const pair = generateEd25519KeyPair()
+    const directory = makeBackup(base, {
+      id: "only-observation-closed",
+      kind: "pre-migration",
+      snapshotAt: "2026-12-15T00:00:00.000Z",
+      privateKey: pair.privateKey,
+    })
+    markObservationClosed(directory)
+    const alerts: Array<{ code: string; backupId?: string }> = []
+    const first = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      alert: (event) => alerts.push(event),
+    })
+    expect(first.removed).toEqual([])
+    expect(first.kept).toEqual(["only-observation-closed"])
+    expect(alerts).toEqual([
+      expect.objectContaining({
+        code: "pre-migration-backup-protected",
+        backupId: "only-observation-closed",
+      }),
+    ])
+    markDeployValidated(directory)
+    const second = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+    })
+    expect(second.removed).toEqual(["only-observation-closed"])
+  })
+
+  it("expires backups signed with a historical keyRef when the key ring includes it", async () => {
+    const root = makeRoot()
+    const base = join(root, "backups")
+    mkdirSync(base, { mode: 0o700 })
+    const oldPair = generateEd25519KeyPair()
+    const newPair = generateEd25519KeyPair()
+    const old = makeBackup(base, {
+      id: "old-key",
+      kind: "manual",
+      snapshotAt: "2026-12-01T00:00:00.000Z",
+      privateKey: oldPair.privateKey,
+      keyRef: "host-ed25519:old-1",
+    })
+    const current = makeBackup(base, {
+      id: "new-key",
+      kind: "manual",
+      snapshotAt: "2026-12-23T11:00:00.000Z",
+      privateKey: newPair.privateKey,
+      keyRef: "host-ed25519:new-1",
+    })
+    const withoutOld = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:new-1": newPair.publicKey },
+    })
+    expect(withoutOld.removed).toEqual([])
+    expect(withoutOld.kept).toEqual(["new-key", "old-key"])
+    expect(withoutOld.alerts).toContainEqual(
+      expect.objectContaining({ code: "local-backup-invalid", backupId: "old-key" })
+    )
+    const withHistory = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: {
+        "host-ed25519:old-1": oldPair.publicKey,
+        "host-ed25519:new-1": newPair.publicKey,
+      },
+    })
+    expect(withHistory.removed).toEqual(["old-key"])
+    expect(withHistory.kept).toEqual(["new-key"])
+    expect(existsSync(old)).toBe(false)
+    expect(existsSync(current)).toBe(true)
+  })
+
+  it("reports prune failure alerts as failures and removes stale .tmp residues", async () => {
+    const root = makeRoot()
+    const base = join(root, "backups")
+    mkdirSync(base, { mode: 0o700 })
+    const pair = generateEd25519KeyPair()
+    const expired = makeBackup(base, {
+      id: "cannot-remove",
+      kind: "manual",
+      snapshotAt: "2026-12-01T00:00:00.000Z",
+      privateKey: pair.privateKey,
+    })
+    mkdirSync(join(base, ".tmp"), { mode: 0o700 })
+    const tmpDir = join(base, ".tmp", "portfolio-backup-stale")
+    mkdirSync(tmpDir, { mode: 0o700 })
+    writeFileSync(join(tmpDir, "database.dump"), "PGDMP PLAINTEXT", { mode: 0o600 })
+    const failed = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      removeBackup: () => {
+        throw new Error("simulated removal failure")
+      },
+    })
+    expect(failed.removed).toEqual([])
+    expect(failed.kept).toEqual(["cannot-remove"])
+    expect(failed.residues).toBe(1)
+    expect(failed.alerts).toContainEqual(
+      expect.objectContaining({ code: "local-backup-prune-failed", backupId: "cannot-remove" })
+    )
+    expect(failed.alerts).toContainEqual(
+      expect.objectContaining({ code: "local-backup-residue-removed" })
+    )
+    expect(retentionFailed(failed.alerts)).toBe(true)
+    expect(existsSync(tmpDir)).toBe(false)
+    expect(existsSync(expired)).toBe(true)
+    const protectedOnly = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+    }).catch(() => ({ alerts: [] }))
+    expect(retentionFailed(protectedOnly.alerts)).toBe(false)
   })
 })

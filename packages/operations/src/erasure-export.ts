@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import pg from "pg"
 import { z } from "zod"
 
-import { toUtcTimestamp } from "./clock.ts"
+import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { decryptAge, encryptAge, ed25519PublicKeyFromPrivate, signJson } from "./crypto.ts"
 import {
   erasureEntrySchema,
@@ -12,7 +12,7 @@ import {
   type ErasureEnvelope,
   type ErasureEntry,
 } from "./formats.ts"
-import { readErasureSequence, readTransactionTimestamp, type Queryable } from "./snapshot.ts"
+import { readErasureSequence, type Queryable } from "./snapshot.ts"
 
 export type ErasureBatch = {
   envelope: ErasureEnvelope
@@ -21,6 +21,7 @@ export type ErasureBatch = {
 
 export type ExportErasureOptions = {
   connectionString: string
+  clock: Clock
   ageRecipient: string
   signingPrivateKey: string
   keyRef: string
@@ -124,7 +125,7 @@ export const exportErasureBatch = async (options: ExportErasureOptions): Promise
   try {
     await client.query("begin transaction isolation level repeatable read read only")
     // A fresh transaction after the backup snapshot: it covers every commit before this read.
-    coverageAt = await readTransactionTimestamp(client)
+    coverageAt = await options.clock.now()
     const read = await readEntries(client)
     entries = read.entries
     if (read.legacy) {

@@ -7,7 +7,8 @@ import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "@port
 import { closePool, listenPoolErrors } from "@portfolio/db"
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
-import { detectEmptyDatabase, openSnapshot } from "./snapshot.ts"
+import { PostgresClock } from "./clock.ts"
+import { detectEmptyDatabase, openSnapshot, readMigrationsHash } from "./snapshot.ts"
 
 describe("PostgreSQL snapshot and baseline reads (Spec 004, 8.1/13 T13)", () => {
   const database = setupTestDatabase()
@@ -27,7 +28,10 @@ describe("PostgreSQL snapshot and baseline reads (Spec 004, 8.1/13 T13)", () => 
     )
     const before = (await database.pool.query<{ now: Date }>("select clock_timestamp() as now"))
       .rows[0]!.now
-    const snapshot = await openSnapshot({ connectionString: database.backupUrl })
+    const snapshot = await openSnapshot({
+      connectionString: database.backupUrl,
+      clock: new PostgresClock(database.pool),
+    })
     const after = (await database.pool.query<{ now: Date }>("select clock_timestamp() as now"))
       .rows[0]!.now
     try {
@@ -72,9 +76,20 @@ describe("PostgreSQL snapshot and baseline reads (Spec 004, 8.1/13 T13)", () => 
     try {
       expect(await detectEmptyDatabase(pool)).toBe(true)
       await pool.query("create schema app")
-      expect(await detectEmptyDatabase(pool)).toBe(false)
-      await pool.query("drop schema app")
       expect(await detectEmptyDatabase(pool)).toBe(true)
+      await pool.query("create table app.anything (id integer)")
+      expect(await detectEmptyDatabase(pool)).toBe(false)
+      await pool.query("drop schema app cascade")
+      expect(await detectEmptyDatabase(pool)).toBe(true)
+      await pool.query(`
+        create schema drizzle;
+        create table drizzle.__drizzle_migrations (
+          id serial primary key, hash text not null, created_at bigint
+        );
+      `)
+      expect(await detectEmptyDatabase(pool)).toBe(true)
+      expect(await readMigrationsHash(pool)).toBe("d41d8cd98f00b204e9800998ecf8427e")
+      await pool.query("drop schema drizzle cascade")
       expect(await detectEmptyDatabase(database.pool)).toBe(false)
     } finally {
       await closePool(pool)

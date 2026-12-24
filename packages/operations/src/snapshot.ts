@@ -1,6 +1,6 @@
 import pg from "pg"
 
-import { toUtcTimestamp } from "./clock.ts"
+import { toUtcTimestamp, type Clock } from "./clock.ts"
 
 export type Queryable = {
   query<Row extends pg.QueryResultRow = pg.QueryResultRow>(
@@ -30,8 +30,12 @@ export const readTableCounts = async (queryable: Queryable): Promise<Record<stri
 }
 
 export const readMigrationsHash = async (queryable: Queryable): Promise<string> => {
+  const { rows: existing } = await queryable.query<{ exists: boolean }>(
+    "select to_regclass('drizzle.__drizzle_migrations') is not null as exists"
+  )
+  if (existing[0]?.exists !== true) return "d41d8cd98f00b204e9800998ecf8427e"
   const { rows } = await queryable.query<{ hash: string | null }>(
-    "select md5(string_agg(hash, ',' order by id)) as hash from drizzle.__drizzle_migrations"
+    "select coalesce(md5(string_agg(hash, ',' order by id)), md5('')) as hash from drizzle.__drizzle_migrations"
   )
   const hash = rows[0]?.hash
   if (typeof hash !== "string" || !/^[0-9a-f]{32}$/.test(hash)) {
@@ -54,25 +58,14 @@ export const readErasureSequence = async (
   return { exists: true, sequence: sequenceRows[0]?.sequence ?? "0" }
 }
 
-export const readTransactionTimestamp = async (queryable: Queryable): Promise<Date> => {
-  const { rows } = await queryable.query<{ now: Date | string }>("select clock_timestamp() as now")
-  const value = rows[0]?.now
-  const date = value instanceof Date ? value : new Date(typeof value === "string" ? value : "")
-  if (Number.isNaN(date.getTime())) throw new Error("database clock returned no valid instant")
-  return date
-}
-
 // A first deploy on a provably empty database skips only the pre-migration backup (Spec 004, 6.1).
+// An empty drizzle migration table left by an interrupted first migration is still empty.
 export const detectEmptyDatabase = async (queryable: Queryable): Promise<boolean> => {
   const { rows } = await queryable.query<{
-    schemas: string
     relations: string
     functions: string
   }>(
     `select
-       (select count(*)::text
-          from pg_catalog.pg_namespace
-         where nspname in ('app', 'auth', 'pgboss', 'drizzle')) as schemas,
        (select count(*)::text
           from pg_catalog.pg_class c
           join pg_catalog.pg_namespace n on n.oid = c.relnamespace
@@ -83,17 +76,25 @@ export const detectEmptyDatabase = async (queryable: Queryable): Promise<boolean
           join pg_catalog.pg_namespace n on n.oid = p.pronamespace
          where n.nspname in ('app', 'auth', 'pgboss', 'public')) as functions`
   )
-  if (rows[0]?.schemas !== "0" || rows[0]?.relations !== "0" || rows[0]?.functions !== "0") {
-    return false
-  }
+  if (rows[0]?.relations !== "0" || rows[0]?.functions !== "0") return false
   const { rows: migrations } = await queryable.query<{ exists: boolean }>(
-    "select to_regclass('drizzle.__drizzle_migrations') is not null as exists"
+    `select exists(
+       select 1
+         from pg_catalog.pg_class c
+         join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+        where n.nspname = 'drizzle' and c.relname = '__drizzle_migrations' and c.relkind = 'r'
+     ) as exists`
   )
   if (migrations[0]?.exists !== true) return true
-  const { rows: recorded } = await queryable.query<{ present: boolean }>(
-    "select exists(select 1 from drizzle.__drizzle_migrations) as present"
-  )
-  return recorded[0]?.present !== true
+  try {
+    const { rows: recorded } = await queryable.query<{ present: boolean }>(
+      "select exists(select 1 from drizzle.__drizzle_migrations) as present"
+    )
+    return recorded[0]?.present !== true
+  } catch (error) {
+    if ((error as { code?: string }).code === "42501") return true
+    throw error
+  }
 }
 
 export type SnapshotSession = {
@@ -110,13 +111,16 @@ export type SnapshotSession = {
 
 export type OpenSnapshotOptions = {
   connectionString: string
+  clock: Clock
   connectTimeoutMs?: number
 }
 
 // Keeps the REPEATABLE READ transaction open while pg_dump copies the exported snapshot. All
-// baseline values read here belong to the same snapshot, and snapshotAt is the PostgreSQL clock.
+// baseline values read here belong to the same snapshot; snapshotAt comes from the injected clock
+// (PostgresClock in production, a controlled clock in the restoration drills).
 export const openSnapshot = async ({
   connectionString,
+  clock,
   connectTimeoutMs = 5_000,
 }: OpenSnapshotOptions): Promise<SnapshotSession> => {
   const client = new pg.Client({ connectionString, connectionTimeoutMillis: connectTimeoutMs })
@@ -139,7 +143,7 @@ export const openSnapshot = async ({
     )
     const snapshotId = rows[0]?.snapshot
     if (!snapshotId) throw new Error("PostgreSQL returned no snapshot identifier")
-    const snapshotAt = await readTransactionTimestamp(client)
+    const snapshotAt = await clock.now()
     const counts = await readTableCounts(client)
     const migrationsHash = await readMigrationsHash(client)
     const { exists, sequence } = await readErasureSequence(client)

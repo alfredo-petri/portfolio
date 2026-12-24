@@ -11,8 +11,9 @@ import {
 import { join } from "node:path"
 
 import { toUtcTimestamp, type Clock } from "./clock.ts"
-import { ed25519PublicKeyFromPrivate, encryptAge, signJson } from "./crypto.ts"
-import { exportErasureBatch, type PublishErasureBatch } from "./erasure-export.ts"
+import { canonicalJson, ed25519PublicKeyFromPrivate, encryptAge, signJson } from "./crypto.ts"
+import { exportErasureBatch } from "./erasure-export.ts"
+import { verifyStoredErasureBatch, type ErasureDestination } from "./erasure-destination.ts"
 import {
   decimalSchema,
   parseBackupManifest,
@@ -22,6 +23,7 @@ import {
   type Baseline,
 } from "./formats.ts"
 import { verifyLocalBackup } from "./local-retention.ts"
+import { acquireOperationLock } from "./lock.ts"
 import { runPgDump, verifyDump } from "./pg-tools.ts"
 import { openSnapshot } from "./snapshot.ts"
 import { withTempDirectory } from "./temp.ts"
@@ -45,8 +47,8 @@ export type CreateLocalBackupOptions = {
   tempRoot?: string
   pgDumpBinary?: string
   pgRestoreBinary?: string
+  erasureDestination: ErasureDestination
   connectTimeoutMs?: number
-  publishErasure?: PublishErasureBatch
   signal?: AbortSignal
 }
 
@@ -87,6 +89,13 @@ export const createLocalBackup = async (
   options: CreateLocalBackupOptions
 ): Promise<LocalBackupResult> => {
   throwIfAborted(options.signal)
+  if (
+    !options.erasureDestination ||
+    typeof options.erasureDestination.write !== "function" ||
+    typeof options.erasureDestination.read !== "function"
+  ) {
+    throw new Error("a durable erasure destination is required")
+  }
   if (!Number.isInteger(options.configVersion) || options.configVersion <= 0) {
     throw new Error("config version must be a positive integer")
   }
@@ -94,129 +103,150 @@ export const createLocalBackup = async (
   decimalSchema.parse(options.configSize)
   ensurePrivateDirectory(options.directory)
   const tempRoot = options.tempRoot ?? join(options.directory, ".tmp")
+  const signingPublicKey = ed25519PublicKeyFromPrivate(options.signingPrivateKey)
+  const lock = acquireOperationLock(options.directory)
 
-  return withTempDirectory({ root: tempRoot, prefix: TEMP_PREFIX }, async (tempDirectory) => {
-    const snapshot = await openSnapshot({
-      connectionString: options.connectionString,
-      connectTimeoutMs: options.connectTimeoutMs,
-    })
-    try {
-      // Mandatory export in a fresh transaction immediately after the snapshot was fixed. If it
-      // fails, the manifest is never produced or published.
-      const erasureBatch = await exportErasureBatch({
-        connectionString: options.connectionString,
-        ageRecipient: options.ageRecipient,
-        signingPrivateKey: options.signingPrivateKey,
-        keyRef: options.keyRef,
-        snapshotAt: snapshot.snapshotAt,
-        connectTimeoutMs: options.connectTimeoutMs,
-      })
-      if (options.publishErasure) await options.publishErasure(erasureBatch)
-      throwIfAborted(options.signal)
+  try {
+    return await withTempDirectory(
+      { root: tempRoot, prefix: TEMP_PREFIX },
+      async (tempDirectory) => {
+        const snapshot = await openSnapshot({
+          connectionString: options.connectionString,
+          clock: options.clock,
+          connectTimeoutMs: options.connectTimeoutMs,
+        })
+        try {
+          // Mandatory export in a fresh transaction immediately after the snapshot was fixed. It must
+          // reach a durable destination and be read back and verified before the manifest exists.
+          const erasureBatch = await exportErasureBatch({
+            connectionString: options.connectionString,
+            clock: options.clock,
+            ageRecipient: options.ageRecipient,
+            signingPrivateKey: options.signingPrivateKey,
+            keyRef: options.keyRef,
+            snapshotAt: snapshot.snapshotAt,
+            connectTimeoutMs: options.connectTimeoutMs,
+          })
+          throwIfAborted(options.signal)
+          const stored = await options.erasureDestination.write(erasureBatch)
+          const persistedEnvelope = await verifyStoredErasureBatch({
+            destination: options.erasureDestination,
+            key: stored.key,
+            signingPublicKey,
+          })
+          if (canonicalJson(persistedEnvelope) !== canonicalJson(erasureBatch.envelope)) {
+            throw new Error("persisted erasure batch differs from the exported one")
+          }
+          throwIfAborted(options.signal)
 
-      // (1) Clear dump verified, baseline draft produced.
-      const clearDumpPath = join(tempDirectory, "database.dump")
-      await runPgDump({
-        connectionString: options.connectionString,
-        snapshotId: snapshot.snapshotId,
-        outputPath: clearDumpPath,
-        binary: options.pgDumpBinary,
-        signal: options.signal,
-      })
-      throwIfAborted(options.signal)
-      await verifyDump({ path: clearDumpPath, binary: options.pgRestoreBinary })
-      throwIfAborted(options.signal)
-      const baselineDraft = {
-        snapshotAt: toUtcTimestamp(snapshot.snapshotAt),
-        erasureSequence: snapshot.erasureSequence,
-        migrationsHash: snapshot.migrationsHash,
-        counts: snapshot.counts,
-      }
-      await snapshot.commit()
+          // (1) Clear dump verified, baseline draft produced.
+          const clearDumpPath = join(tempDirectory, "database.dump")
+          await runPgDump({
+            connectionString: options.connectionString,
+            snapshotId: snapshot.snapshotId,
+            outputPath: clearDumpPath,
+            binary: options.pgDumpBinary,
+            signal: options.signal,
+          })
+          throwIfAborted(options.signal)
+          await verifyDump({ path: clearDumpPath, binary: options.pgRestoreBinary })
+          throwIfAborted(options.signal)
+          const baselineDraft = {
+            snapshotAt: toUtcTimestamp(snapshot.snapshotAt),
+            erasureSequence: snapshot.erasureSequence,
+            migrationsHash: snapshot.migrationsHash,
+            counts: snapshot.counts,
+          }
+          await snapshot.commit()
 
-      // (2) Encrypt the clear dump with age (X25519 + ChaCha20-Poly1305), hash the ciphertext and
-      // delete the clear copy.
-      const clearDump = readFileSync(clearDumpPath)
-      const dumpCiphertext = await encryptAge(new Uint8Array(clearDump), options.ageRecipient)
-      throwIfAborted(options.signal)
-      const dumpEncryptedAt = toUtcTimestamp(await options.clock.now())
-      writePrivateFile(join(tempDirectory, DUMP_FILE), dumpCiphertext)
-      rmSync(clearDumpPath, { force: true })
-      const dumpCiphertextHash = sha256(dumpCiphertext)
+          // (2) Encrypt the clear dump with age (X25519 + ChaCha20-Poly1305), hash the ciphertext and
+          // delete the clear copy.
+          const clearDump = readFileSync(clearDumpPath)
+          const dumpCiphertext = await encryptAge(new Uint8Array(clearDump), options.ageRecipient)
+          throwIfAborted(options.signal)
+          const dumpEncryptedAt = toUtcTimestamp(await options.clock.now())
+          writePrivateFile(join(tempDirectory, DUMP_FILE), dumpCiphertext)
+          rmSync(clearDumpPath, { force: true })
+          const dumpCiphertextHash = sha256(dumpCiphertext)
 
-      // (3) Consolidate the complete clear baseline with the ciphertext dump hash and verify it.
-      const baseline: Baseline = parseBaseline({
-        version: 1,
-        ...baselineDraft,
-        dump: {
-          sha256: dumpCiphertextHash,
-          size: String(dumpCiphertext.byteLength),
-        },
-      })
-      const clearBaselinePath = join(tempDirectory, "baseline.json")
-      writePrivateFile(clearBaselinePath, JSON.stringify(baseline))
-      const verifiedBaseline = parseBaseline(JSON.parse(readFileSync(clearBaselinePath, "utf8")))
-
-      // (4) Encrypt the baseline with the same scheme, hash it and delete the clear copy.
-      const baselineCiphertext = await encryptAge(
-        new TextEncoder().encode(JSON.stringify(verifiedBaseline)),
-        options.ageRecipient
-      )
-      throwIfAborted(options.signal)
-      const baselineEncryptedAt = toUtcTimestamp(await options.clock.now())
-      writePrivateFile(join(tempDirectory, BASELINE_FILE), baselineCiphertext)
-      rmSync(clearBaselinePath, { force: true })
-
-      // (5) Clear manifest signed with the host Ed25519 key.
-      const id = backupId(snapshot.snapshotAt)
-      const signedManifest = signJson(
-        {
-          version: 1 as const,
-          id,
-          kind: options.kind,
-          snapshotAt: toUtcTimestamp(snapshot.snapshotAt),
-          erasureSequence: snapshot.erasureSequence,
-          configVersion: options.configVersion,
-          configSha256: options.configSha256,
-          configSize: options.configSize,
-          keyRef: options.keyRef,
-          files: {
+          // (3) Consolidate the complete clear baseline with the ciphertext dump hash and verify it.
+          const baseline: Baseline = parseBaseline({
+            version: 1,
+            ...baselineDraft,
             dump: {
-              name: DUMP_FILE,
               sha256: dumpCiphertextHash,
               size: String(dumpCiphertext.byteLength),
-              encryptedAt: dumpEncryptedAt,
             },
-            baseline: {
-              name: BASELINE_FILE,
-              sha256: sha256(baselineCiphertext),
-              size: String(baselineCiphertext.byteLength),
-              encryptedAt: baselineEncryptedAt,
+          })
+          const clearBaselinePath = join(tempDirectory, "baseline.json")
+          writePrivateFile(clearBaselinePath, JSON.stringify(baseline))
+          const verifiedBaseline = parseBaseline(
+            JSON.parse(readFileSync(clearBaselinePath, "utf8"))
+          )
+
+          // (4) Encrypt the baseline with the same scheme, hash it and delete the clear copy.
+          const baselineCiphertext = await encryptAge(
+            new TextEncoder().encode(JSON.stringify(verifiedBaseline)),
+            options.ageRecipient
+          )
+          throwIfAborted(options.signal)
+          const baselineEncryptedAt = toUtcTimestamp(await options.clock.now())
+          writePrivateFile(join(tempDirectory, BASELINE_FILE), baselineCiphertext)
+          rmSync(clearBaselinePath, { force: true })
+
+          // (5) Clear manifest signed with the host Ed25519 key.
+          const id = backupId(snapshot.snapshotAt)
+          const signedManifest = signJson(
+            {
+              version: 1 as const,
+              id,
+              kind: options.kind,
+              snapshotAt: toUtcTimestamp(snapshot.snapshotAt),
+              erasureSequence: snapshot.erasureSequence,
+              configVersion: options.configVersion,
+              configSha256: options.configSha256,
+              configSize: options.configSize,
+              keyRef: options.keyRef,
+              files: {
+                dump: {
+                  name: DUMP_FILE,
+                  sha256: dumpCiphertextHash,
+                  size: String(dumpCiphertext.byteLength),
+                  encryptedAt: dumpEncryptedAt,
+                },
+                baseline: {
+                  name: BASELINE_FILE,
+                  sha256: sha256(baselineCiphertext),
+                  size: String(baselineCiphertext.byteLength),
+                  encryptedAt: baselineEncryptedAt,
+                },
+              },
             },
-          },
-        },
-        options.signingPrivateKey
-      )
-      const signingPublicKey = ed25519PublicKeyFromPrivate(options.signingPrivateKey)
-      const manifest = parseBackupManifest(signedManifest, signingPublicKey)
-      writePrivateFile(join(tempDirectory, MANIFEST_FILE), JSON.stringify(manifest))
+            options.signingPrivateKey
+          )
+          const manifest = parseBackupManifest(signedManifest, signingPublicKey)
+          writePrivateFile(join(tempDirectory, MANIFEST_FILE), JSON.stringify(manifest))
 
-      // (6) Verify local hashes and signature before exposing the set.
-      throwIfAborted(options.signal)
-      const verified = await verifyLocalBackup({
-        directory: tempDirectory,
-        signingPublicKey,
-      })
+          // (6) Verify local hashes and signature before exposing the set.
+          throwIfAborted(options.signal)
+          const verified = await verifyLocalBackup({
+            directory: tempDirectory,
+            signingPublicKeys: { [options.keyRef]: signingPublicKey },
+          })
 
-      // (7) Expose the complete set atomically under its own directory.
-      throwIfAborted(options.signal)
-      const finalDirectory = join(options.directory, manifest.id)
-      if (existsSync(finalDirectory)) throw new Error("backup directory already exists")
-      renameSync(tempDirectory, finalDirectory)
-      return { backupDirectory: finalDirectory, manifest: verified }
-    } catch (error) {
-      await snapshot.rollback().catch(() => undefined)
-      throw error
-    }
-  })
+          // (7) Expose the complete set atomically under its own directory.
+          throwIfAborted(options.signal)
+          const finalDirectory = join(options.directory, manifest.id)
+          if (existsSync(finalDirectory)) throw new Error("backup directory already exists")
+          renameSync(tempDirectory, finalDirectory)
+          return { backupDirectory: finalDirectory, manifest: verified }
+        } catch (error) {
+          await snapshot.rollback().catch(() => undefined)
+          throw error
+        }
+      }
+    )
+  } finally {
+    lock.release()
+  }
 }

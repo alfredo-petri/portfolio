@@ -12,7 +12,8 @@
     "test:integration": "vitest run --project integration",
     "lint": "eslint --max-warnings 0 src",
     "backup:local": "node src/cli/local-backup.ts",
-    "prune-local-backups": "node src/cli/prune-local-backups.ts"
+    "prune-local-backups": "node src/cli/prune-local-backups.ts",
+    "mark-pre-migration": "node src/cli/mark-pre-migration.ts"
   },
   "dependencies": {
     "age-encryption": "0.4.0",

@@ -19,19 +19,20 @@ import pg from "pg"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { closePool, listenPoolErrors } from "@portfolio/db"
-import { cloneDatabase, dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
+import { dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
 import { inject } from "vitest"
 
-import { PostgresClock } from "./clock.ts"
+import { ManualClock, PostgresClock } from "./clock.ts"
 import { decryptAge, generateAgeIdentity, generateEd25519KeyPair } from "./crypto.ts"
+import { createLocalErasureDestination, verifyStoredErasureBatch } from "./erasure-destination.ts"
 import { createLocalBackup } from "./local-backup.ts"
-import { markDeployValidated, markObservationClosed, verifyLocalBackup } from "./local-retention.ts"
+import { verifyLocalBackup } from "./local-retention.ts"
 import { decryptErasureBatch } from "./erasure-export.ts"
 import { parseBaseline, parseErasureEnvelope, verifyErasureEnvelope } from "./formats.ts"
 import { createPgToolWrappers } from "./testing/pg-tools.ts"
-import { testDatabaseUrlForRole } from "../../db/src/roles.ts"
+import { createLegacy042Database } from "./testing/legacy.ts"
 
 const roots: string[] = []
 const wrappers: Array<{ cleanup: () => void }> = []
@@ -104,7 +105,10 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
     const tools = getTools()
     const root = makeRoot()
     const directory = join(root, "backups")
-    const published: Array<{ envelope: unknown; ciphertext: Uint8Array }> = []
+    const erasuresDirectory = join(root, "erasures")
+    const destination = createLocalErasureDestination(erasuresDirectory)
+    const controlled = "2030-02-03T04:05:06.000Z"
+    const clock = new ManualClock(controlled)
 
     const result = await createLocalBackup({
       connectionString: database.backupUrl,
@@ -116,12 +120,10 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
       ageRecipient: age.recipient,
       signingPrivateKey: signing.privateKey,
       keyRef: "host-ed25519:test-1",
-      clock: new PostgresClock(database.pool),
+      clock,
+      erasureDestination: destination,
       pgDumpBinary: tools.pgDump,
       pgRestoreBinary: tools.pgRestore,
-      publishErasure: async (batch) => {
-        published.push({ envelope: batch.envelope, ciphertext: batch.ciphertext })
-      },
     })
 
     expect(result.manifest.kind).toBe("manual")
@@ -129,7 +131,9 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
     expect(result.manifest.configSha256).toBe(CONFIG.sha256)
     expect(result.manifest.configSize).toBe("128")
     expect(result.manifest.keyRef).toBe("host-ed25519:test-1")
-    expect(Date.parse(result.manifest.snapshotAt)).toBeGreaterThan(Date.now() - 10_000)
+    expect(result.manifest.snapshotAt).toBe(controlled)
+    expect(result.manifest.files.dump.encryptedAt).toBe(controlled)
+    expect(result.manifest.files.baseline.encryptedAt).toBe(controlled)
     expect(statSync(directory).mode & 0o777).toBe(0o700)
     expect(statSync(result.backupDirectory).mode & 0o777).toBe(0o700)
     expect(readdirSync(result.backupDirectory).sort()).toEqual([
@@ -145,7 +149,7 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
     expect(
       await verifyLocalBackup({
         directory: result.backupDirectory,
-        signingPublicKey: signing.publicKey,
+        signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
       })
     ).toEqual(result.manifest)
 
@@ -180,17 +184,25 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
       createHash("sha256").update(baselineCiphertext).digest("hex")
     )
 
-    expect(published).toHaveLength(1)
-    const batch = published[0]!
-    expect(verifyErasureEnvelope(batch.envelope, signing.publicKey, batch.ciphertext)).toBe(true)
-    const parsedEnvelope = parseErasureEnvelope(batch.envelope, signing.publicKey, batch.ciphertext)
-    expect(parsedEnvelope.sequence).toBe(result.manifest.erasureSequence)
-    expect(Date.parse(parsedEnvelope.coverageAt)).toBeGreaterThanOrEqual(
-      Date.parse(result.manifest.snapshotAt)
+    const persistedKeys = readdirSync(erasuresDirectory)
+    expect(persistedKeys).toHaveLength(1)
+    const storedEnvelope = await verifyStoredErasureBatch({
+      destination,
+      key: persistedKeys[0]!,
+      signingPublicKey: signing.publicKey,
+    })
+    expect(storedEnvelope.coverageAt).toBe(controlled)
+    expect(storedEnvelope.sequence).toBe(result.manifest.erasureSequence)
+    expect(verifyErasureEnvelope(storedEnvelope, signing.publicKey)).toBe(true)
+    const stored = await destination.read(persistedKeys[0]!)
+    const parsedEnvelope = parseErasureEnvelope(
+      stored.envelope,
+      signing.publicKey,
+      stored.ciphertext
     )
     const entries = await decryptErasureBatch({
       envelope: parsedEnvelope,
-      ciphertext: batch.ciphertext,
+      ciphertext: stored.ciphertext,
       ageIdentity: age.identity,
       signingPublicKey: signing.publicKey,
     })
@@ -209,6 +221,7 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
     const tools = getTools()
     const root = makeRoot()
     const directory = join(root, "backups")
+    const destination = createLocalErasureDestination(join(root, "erasures"))
     const baseOptions = {
       connectionString: database.backupUrl,
       directory,
@@ -220,23 +233,49 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
       signingPrivateKey: signing.privateKey,
       keyRef: "host-ed25519:test-1",
       clock: new PostgresClock(database.pool),
+      erasureDestination: destination,
       pgDumpBinary: tools.pgDump,
       pgRestoreBinary: tools.pgRestore,
     }
 
+    const missingDestination = await createLocalBackup({
+      ...baseOptions,
+      erasureDestination: undefined as never,
+    }).catch((error: Error) => error)
+    expect(String(missingDestination)).toMatch(/erasure destination is required/)
+    expect(
+      existsSync(directory) ? readdirSync(directory).filter((e) => !e.startsWith(".")) : []
+    ).toEqual([])
+
     const exportError = await createLocalBackup({
       ...baseOptions,
-      publishErasure: async () => {
-        throw new Error("export publish failed")
+      erasureDestination: {
+        write: async () => {
+          throw new Error("export publish failed")
+        },
+        read: async () => ({ envelope: {}, ciphertext: new Uint8Array() }),
       },
     }).catch((error: Error) => error)
     expect(String(exportError)).toContain("export publish failed")
-    expect(existsSync(directory) ? readdirSync(directory) : []).not.toContain(
-      expect.stringMatching(/^2026|^[A-Za-z0-9-]{20,}$/)
-    )
+    const afterExportFailure = existsSync(directory)
+      ? readdirSync(directory).filter((entry) => !entry.startsWith("."))
+      : []
+    expect(afterExportFailure).toEqual([])
     expect(existsSync(join(directory, ".tmp")) ? readdirSync(join(directory, ".tmp")) : []).toEqual(
       []
     )
+
+    const tamperedRead = await createLocalBackup({
+      ...baseOptions,
+      erasureDestination: {
+        write: (batch) => destination.write(batch),
+        read: async () => ({ envelope: {}, ciphertext: new TextEncoder().encode("bad") }),
+      },
+    }).catch((error: Error) => error)
+    expect(String(tamperedRead)).toMatch(/erasure envelope|invalid|signature/)
+    expect(
+      existsSync(directory) ? readdirSync(directory).filter((entry) => !entry.startsWith(".")) : []
+    ).toEqual([])
 
     const failingRestore = join(root, "pg_restore")
     writeFileSync(failingRestore, "#!/bin/sh\nexit 1\n", { mode: 0o700 })
@@ -259,22 +298,14 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
     expect(readdirSync(join(directory, ".tmp"))).toEqual([])
   })
 
-  it("exports a legacy 0.4.2 database with sequence 0 in a new transaction after the snapshot", async () => {
+  it("exports a real legacy 0.4.2 database with sequence 0 after provisioning, before grants.sql", async () => {
     const adminUrl = inject("adminDatabaseUrl")
-    const template = inject("templateDatabase")
     const name = uniqueTestDatabaseName("portfolio_test_legacy_backup")
-    const migrationUrl = await cloneDatabase(adminUrl, template, name)
-    const backupUrl = testDatabaseUrlForRole(adminUrl, name, "backup")
+    const { migrationUrl, backupUrl } = await createLegacy042Database(adminUrl, name)
     const pool = new pg.Pool({ connectionString: migrationUrl, max: 2 })
     listenPoolErrors(pool, () => undefined)
     const tools = getTools()
     try {
-      await pool.query(`
-        drop trigger register_erasure on app.operation;
-        drop function app.register_erasure();
-        drop table app.erasure_registry;
-        drop sequence app.erasure_registry_sequence;
-      `)
       const organizationId = randomUUID()
       await pool.query("insert into app.organization (id, name) values ($1, 'Legacy')", [
         organizationId,
@@ -284,8 +315,7 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
       const age = await generateAgeIdentity()
       const signing = generateEd25519KeyPair()
       const root = makeRoot()
-      const published: Array<{ envelope: unknown; ciphertext: Uint8Array }> = []
-
+      const legacyDestination = createLocalErasureDestination(join(root, "legacy-erasures"))
       const created = await createLocalBackup({
         connectionString: backupUrl,
         directory: join(root, "backups"),
@@ -297,11 +327,9 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
         signingPrivateKey: signing.privateKey,
         keyRef: "host-ed25519:test-1",
         clock: new PostgresClock(pool),
+        erasureDestination: legacyDestination,
         pgDumpBinary: tools.pgDump,
         pgRestoreBinary: tools.pgRestore,
-        publishErasure: async (batch) => {
-          published.push({ envelope: batch.envelope, ciphertext: batch.ciphertext })
-        },
       })
 
       expect(created.manifest.kind).toBe("pre-migration")
@@ -319,16 +347,14 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
       expect(baseline.erasureSequence).toBe("0")
       expect(Object.hasOwn(baseline.counts, "app.erasure_registry")).toBe(false)
       expect(baseline.counts["app.operation"]).toBe("2")
-      expect(published).toHaveLength(1)
-      const envelope = parseErasureEnvelope(
-        published[0]!.envelope,
-        signing.publicKey,
-        published[0]!.ciphertext
-      )
+      const storedKeys = readdirSync(join(root, "legacy-erasures"))
+      expect(storedKeys).toHaveLength(1)
+      const stored = await legacyDestination.read(storedKeys[0]!)
+      const envelope = parseErasureEnvelope(stored.envelope, signing.publicKey, stored.ciphertext)
       expect(envelope.sequence).toBe("0")
       const entries = await decryptErasureBatch({
         envelope,
-        ciphertext: published[0]!.ciphertext,
+        ciphertext: stored.ciphertext,
         ageIdentity: age.identity,
         signingPublicKey: signing.publicKey,
       })
@@ -348,6 +374,7 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
       await dropDatabase(adminUrl, name)
     }
   })
+
   it(
     "cleans temporary plaintext when interrupted during the dump",
     { timeout: 15_000 },
@@ -382,6 +409,7 @@ sleep 30
         signingPrivateKey: signing.privateKey,
         keyRef: "host-ed25519:test-1",
         clock: new PostgresClock(database.pool),
+        erasureDestination: createLocalErasureDestination(join(root, "abort-erasures")),
         pgDumpBinary: hangingDump,
         pgRestoreBinary: tools.pgRestore,
         signal: controller.signal,
@@ -426,15 +454,28 @@ sleep 30
       await insertErasure(database.pool, organizationId, "pending")
       const age = await generateAgeIdentity()
       const signing = generateEd25519KeyPair()
-      const tools = getTools()
       const root = makeRoot()
       const directory = join(root, "cli-backups")
+      const destinationDirectory = join(root, "cli-erasures")
+      const bin = join(root, "bin")
+      mkdirSync(bin, { mode: 0o700 })
+      const umaskProbe = join(root, "umask-probe")
+      writeFileSync(
+        join(bin, "pg_dump"),
+        `#!/bin/sh
+: > "${umaskProbe}"
+printf PGDMP
+`,
+        { mode: 0o700 }
+      )
+      writeFileSync(join(bin, "pg_restore"), `#!/bin/sh\nexit 0\n`, { mode: 0o700 })
       const cli = fileURLToPath(new URL("./cli/local-backup.ts", import.meta.url))
-      const child = spawn(process.execPath, [cli], {
+      const child = spawn("/bin/sh", ["-c", 'umask 022; exec "$0" "$1"', process.execPath, cli], {
         env: {
           ...process.env,
           DATABASE_URL: database.backupUrl,
           PORTFOLIO_BACKUP_DIRECTORY: directory,
+          PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: destinationDirectory,
           PORTFOLIO_BACKUP_KIND: "manual",
           PORTFOLIO_AGE_RECIPIENT: age.recipient,
           PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
@@ -442,7 +483,7 @@ sleep 30
           PORTFOLIO_CONFIG_VERSION: "4",
           PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
           PORTFOLIO_CONFIG_SIZE: CONFIG.size,
-          PATH: `${tools.directory}:${process.env.PATH}`,
+          PATH: `${bin}:${process.env.PATH}`,
         },
         stdio: ["ignore", "pipe", "pipe"],
       })
@@ -456,14 +497,61 @@ sleep 30
 
       expect({ code, stderr }).toEqual({ code: 0, stderr: "" })
       expect(stdout).toMatch(/^local backup completed: [A-Za-z0-9-]+\n$/)
+      expect(statSync(umaskProbe).mode & 0o777).toBe(0o600)
       const id = stdout.trim().split(": ")[1]!
       expect(statSync(directory).mode & 0o777).toBe(0o700)
       const manifest = await verifyLocalBackup({
         directory: join(directory, id),
-        signingPublicKey: signing.publicKey,
+        signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
       })
       expect(manifest.id).toBe(id)
       expect(manifest.kind).toBe("manual")
+      const destination = createLocalErasureDestination(destinationDirectory)
+      const keys = readdirSync(destinationDirectory)
+      expect(keys).toHaveLength(1)
+      await expect(
+        verifyStoredErasureBatch({
+          destination,
+          key: keys[0]!,
+          signingPublicKey: signing.publicKey,
+        })
+      ).resolves.toMatchObject({ sequence: manifest.erasureSequence, keyRef: manifest.keyRef })
+    }
+  )
+
+  it(
+    "fails without publishing a manifest when the CLI has no durable erasure destination",
+    { timeout: 30_000 },
+    async () => {
+      const age = await generateAgeIdentity()
+      const signing = generateEd25519KeyPair()
+      const root = makeRoot()
+      const directory = join(root, "no-destination-backups")
+      const cli = fileURLToPath(new URL("./cli/local-backup.ts", import.meta.url))
+      const child = spawn(process.execPath, [cli], {
+        env: {
+          ...process.env,
+          DATABASE_URL: database.backupUrl,
+          PORTFOLIO_BACKUP_DIRECTORY: directory,
+          PORTFOLIO_BACKUP_KIND: "pre-migration",
+          PORTFOLIO_AGE_RECIPIENT: age.recipient,
+          PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+          PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+          PORTFOLIO_CONFIG_VERSION: "4",
+          PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+          PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let stdout = ""
+      let stderr = ""
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      const [code] = (await once(child, "close")) as [number | null]
+      expect(code).toBe(1)
+      expect(stdout).toBe("")
+      expect(stderr).toContain("PORTFOLIO_ERASURE_DESTINATION_DIRECTORY")
+      expect(existsSync(directory)).toBe(false)
     }
   )
 
@@ -505,6 +593,7 @@ exit 0
           ...process.env,
           DATABASE_URL: database.backupUrl,
           PORTFOLIO_BACKUP_DIRECTORY: directory,
+          PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: join(root, "signal-erasures"),
           PORTFOLIO_BACKUP_KIND: "manual",
           PORTFOLIO_AGE_RECIPIENT: age.recipient,
           PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
@@ -577,6 +666,7 @@ exit 0
         signingPrivateKey: signing.privateKey,
         keyRef: "host-ed25519:test-1",
         clock: new PostgresClock(database.pool),
+        erasureDestination: createLocalErasureDestination(join(root, "prune-erasures")),
         pgDumpBinary: tools.pgDump,
         pgRestoreBinary: tools.pgRestore,
       }
@@ -589,7 +679,9 @@ exit 0
             ...process.env,
             DATABASE_URL: database.backupUrl,
             PORTFOLIO_BACKUP_DIRECTORY: directory,
-            PORTFOLIO_SIGNING_PUBLIC_KEY: signing.publicKey,
+            PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+              "host-ed25519:test-1": signing.publicKey,
+            }),
             PORTFOLIO_LOCAL_RETENTION_DAYS: "0.0000001",
           },
           stdio: ["ignore", "pipe", "pipe"],
@@ -609,12 +701,344 @@ exit 0
       expect(existsSync(manual.backupDirectory)).toBe(false)
       expect(existsSync(preMigration.backupDirectory)).toBe(true)
 
-      markDeployValidated(preMigration.backupDirectory)
-      markObservationClosed(preMigration.backupDirectory)
+      const markCli = fileURLToPath(new URL("./cli/mark-pre-migration.ts", import.meta.url))
+      const runMark = async (...args: string[]) => {
+        const mark = spawn(process.execPath, [markCli, ...args], {
+          env: {
+            ...process.env,
+            PORTFOLIO_BACKUP_DIRECTORY: directory,
+            PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+              "host-ed25519:test-1": signing.publicKey,
+            }),
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        let markOut = ""
+        let markErr = ""
+        mark.stdout.setEncoding("utf8").on("data", (c: string) => (markOut += c))
+        mark.stderr.setEncoding("utf8").on("data", (c: string) => (markErr += c))
+        const [markCode] = (await once(mark, "close")) as [number | null]
+        return { markCode, markOut, markErr }
+      }
+      const markedDeploy = await runMark(
+        "--backup-id",
+        preMigration.manifest.id,
+        "--deploy-validated"
+      )
+      expect(markedDeploy.markCode).toBe(0)
+      expect(markedDeploy.markErr).toBe("")
+      const markedObservation = await runMark(
+        "--backup-id",
+        preMigration.manifest.id,
+        "--observation-closed"
+      )
+      expect(markedObservation.markCode).toBe(0)
       const second = await runPrune()
       expect(second.code).toBe(0)
       expect(second.stdout).toContain("removed=1 kept=0")
       expect(existsSync(preMigration.backupDirectory)).toBe(false)
     }
   )
+  it(
+    "refuses a second concurrent backup without touching the first temporary dump",
+    { timeout: 30_000 },
+    async () => {
+      const organizationId = await database.createOrganization()
+      await insertErasure(database.pool, organizationId, "pending")
+      const age = await generateAgeIdentity()
+      const signing = generateEd25519KeyPair()
+      const root = makeRoot()
+      const directory = join(root, "shared-backups")
+      const destinationDirectory = join(root, "shared-erasures")
+      const bin = join(root, "bin")
+      mkdirSync(bin, { mode: 0o700 })
+      const started = join(root, "started")
+      const release = join(root, "release")
+      const dumpPid = join(root, "dump-pid")
+      writeFileSync(
+        join(bin, "pg_dump"),
+        `#!/bin/sh
+echo $$ > "${dumpPid}"
+touch "${started}"
+printf 'PGDMP PLAINTEXT CONCURRENT'
+while [ ! -f "${release}" ]; do sleep 0.05; done
+`,
+        { mode: 0o700 }
+      )
+      writeFileSync(join(bin, "pg_restore"), `#!/bin/sh\nexit 0\n`, { mode: 0o700 })
+      const cli = fileURLToPath(new URL("./cli/local-backup.ts", import.meta.url))
+      const spawnCli = () =>
+        spawn(process.execPath, [cli], {
+          env: {
+            ...process.env,
+            DATABASE_URL: database.backupUrl,
+            PORTFOLIO_BACKUP_DIRECTORY: directory,
+            PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: destinationDirectory,
+            PORTFOLIO_BACKUP_KIND: "manual",
+            PORTFOLIO_AGE_RECIPIENT: age.recipient,
+            PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+            PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+            PORTFOLIO_CONFIG_VERSION: "4",
+            PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+            PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+            PATH: `${bin}:${process.env.PATH}`,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+      const first = spawnCli()
+      const secondOutput = { stdout: "", stderr: "" }
+      let second: ReturnType<typeof spawnCli> | undefined
+      try {
+        const deadline = Date.now() + 10_000
+        while (
+          !existsSync(started) ||
+          filesContaining(directory, "PGDMP PLAINTEXT CONCURRENT").length === 0
+        ) {
+          if (Date.now() > deadline) throw new Error("first backup did not start dumping")
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        expect(existsSync(join(directory, ".operation.lock"))).toBe(true)
+        second = spawnCli()
+        second.stdout.setEncoding("utf8").on("data", (c: string) => (secondOutput.stdout += c))
+        second.stderr.setEncoding("utf8").on("data", (c: string) => (secondOutput.stderr += c))
+        const [secondCode] = (await once(second, "close")) as [number | null]
+        expect(secondCode).toBe(1)
+        expect(secondOutput.stdout).toBe("")
+        expect(secondOutput.stderr).toContain("local backup failed")
+        // The refused run did not delete the active run's temporary plaintext or lock.
+        expect(filesContaining(directory, "PGDMP PLAINTEXT CONCURRENT").length).toBe(1)
+        expect(existsSync(join(directory, ".operation.lock"))).toBe(true)
+
+        writeFileSync(release, "")
+        let firstStdout = ""
+        first.stdout.setEncoding("utf8").on("data", (c: string) => (firstStdout += c))
+        const [firstCode] = (await once(first, "close")) as [number | null]
+        expect(firstCode).toBe(0)
+        expect(firstStdout).toMatch(/^local backup completed: [A-Za-z0-9-]+\n$/)
+        expect(existsSync(join(directory, ".operation.lock"))).toBe(false)
+        expect(filesContaining(directory, "PGDMP PLAINTEXT CONCURRENT")).toEqual([])
+        const backups = readdirSync(directory).filter((entry) => !entry.startsWith("."))
+        expect(backups).toHaveLength(1)
+        await expect(
+          verifyLocalBackup({
+            directory: join(directory, backups[0]!),
+            signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+          })
+        ).resolves.toMatchObject({ kind: "manual" })
+      } finally {
+        for (const child of [first, second]) {
+          if (child && child.exitCode === null) child.kill("SIGKILL")
+        }
+        if (existsSync(dumpPid)) {
+          try {
+            process.kill(Number(readFileSync(dumpPid, "utf8")), "SIGKILL")
+          } catch {
+            // gone
+          }
+        }
+      }
+    }
+  )
+
+  it("cleans plaintext on SIGHUP with the signal exit code", { timeout: 25_000 }, async () => {
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const root = makeRoot()
+    const directory = join(root, "sighup-backups")
+    const bin = join(root, "bin")
+    mkdirSync(bin, { mode: 0o700 })
+    const marker = join(root, "dump-started")
+    const pidFile = join(root, "dump-pid")
+    writeFileSync(
+      join(bin, "pg_dump"),
+      `#!/bin/sh
+echo $$ > "${pidFile}"
+touch "${marker}"
+printf 'PGDMP PLAINTEXT SIGHUP'
+sleep 30
+`,
+      { mode: 0o700 }
+    )
+    writeFileSync(join(bin, "pg_restore"), `#!/bin/sh\nexit 0\n`, { mode: 0o700 })
+    const cli = fileURLToPath(new URL("./cli/local-backup.ts", import.meta.url))
+    const child = spawn(process.execPath, [cli], {
+      env: {
+        ...process.env,
+        DATABASE_URL: database.backupUrl,
+        PORTFOLIO_BACKUP_DIRECTORY: directory,
+        PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: join(root, "sighup-erasures"),
+        PORTFOLIO_BACKUP_KIND: "manual",
+        PORTFOLIO_AGE_RECIPIENT: age.recipient,
+        PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+        PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+        PORTFOLIO_CONFIG_VERSION: "4",
+        PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+        PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+        PATH: `${bin}:${process.env.PATH}`,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    let pid = 0
+    try {
+      const deadline = Date.now() + 10_000
+      while (
+        !existsSync(marker) ||
+        filesContaining(directory, "PGDMP PLAINTEXT SIGHUP").length === 0
+      ) {
+        if (Date.now() > deadline) throw new Error("hanging SIGHUP dump did not start")
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      pid = Number(readFileSync(pidFile, "utf8"))
+      child.kill("SIGHUP")
+      const [code, signal] = (await once(child, "close")) as [number | null, NodeJS.Signals | null]
+      expect({ code, signal }).toMatchObject({ code: 129 })
+      expect(readdirSync(directory).filter((entry) => !entry.startsWith("."))).toEqual([])
+      expect(existsSync(join(directory, ".operation.lock"))).toBe(false)
+      expect(filesContaining(directory, "PGDMP PLAINTEXT SIGHUP")).toEqual([])
+      const cleanDeadline = Date.now() + 3_000
+      let alive = true
+      while (alive && Date.now() < cleanDeadline) {
+        try {
+          process.kill(pid, 0)
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        } catch {
+          alive = false
+        }
+      }
+      expect(alive).toBe(false)
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL")
+      if (pid > 0) {
+        try {
+          process.kill(-pid, "SIGKILL")
+        } catch {
+          try {
+            process.kill(pid, "SIGKILL")
+          } catch {
+            // gone
+          }
+        }
+      }
+    }
+  })
+
+  it(
+    "handles a SIGKILL residue on the next prune cycle and removes the stale lock",
+    { timeout: 30_000 },
+    async () => {
+      const age = await generateAgeIdentity()
+      const signing = generateEd25519KeyPair()
+      const root = makeRoot()
+      const directory = join(root, "sigkill-backups")
+      const bin = join(root, "bin")
+      mkdirSync(bin, { mode: 0o700 })
+      const marker = join(root, "dump-started")
+      const pidFile = join(root, "dump-pid")
+      writeFileSync(
+        join(bin, "pg_dump"),
+        `#!/bin/sh
+echo $$ > "${pidFile}"
+touch "${marker}"
+printf 'PGDMP PLAINTEXT SIGKILL'
+sleep 30
+`,
+        { mode: 0o700 }
+      )
+      writeFileSync(join(bin, "pg_restore"), `#!/bin/sh\nexit 0\n`, { mode: 0o700 })
+      const cli = fileURLToPath(new URL("./cli/local-backup.ts", import.meta.url))
+      const child = spawn(process.execPath, [cli], {
+        env: {
+          ...process.env,
+          DATABASE_URL: database.backupUrl,
+          PORTFOLIO_BACKUP_DIRECTORY: directory,
+          PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: join(root, "sigkill-erasures"),
+          PORTFOLIO_BACKUP_KIND: "manual",
+          PORTFOLIO_AGE_RECIPIENT: age.recipient,
+          PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+          PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+          PORTFOLIO_CONFIG_VERSION: "4",
+          PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+          PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+          PATH: `${bin}:${process.env.PATH}`,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let pid = 0
+      try {
+        const deadline = Date.now() + 10_000
+        while (
+          !existsSync(marker) ||
+          filesContaining(directory, "PGDMP PLAINTEXT SIGKILL").length === 0
+        ) {
+          if (Date.now() > deadline) throw new Error("hanging SIGKILL dump did not start")
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        pid = Number(readFileSync(pidFile, "utf8"))
+        child.kill("SIGKILL")
+        await once(child, "close")
+        expect(filesContaining(directory, "PGDMP PLAINTEXT SIGKILL").length).toBe(1)
+        expect(existsSync(join(directory, ".operation.lock"))).toBe(true)
+
+        const pruneCli = fileURLToPath(new URL("./cli/prune-local-backups.ts", import.meta.url))
+        const prune = spawn(process.execPath, [pruneCli], {
+          env: {
+            ...process.env,
+            DATABASE_URL: database.backupUrl,
+            PORTFOLIO_BACKUP_DIRECTORY: directory,
+            PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+              "host-ed25519:test-1": signing.publicKey,
+            }),
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        let stdout = ""
+        let stderr = ""
+        prune.stdout.setEncoding("utf8").on("data", (c: string) => (stdout += c))
+        prune.stderr.setEncoding("utf8").on("data", (c: string) => (stderr += c))
+        const [code] = (await once(prune, "close")) as [number | null]
+        expect(code).toBe(0)
+        expect(stdout).toContain("residues=1")
+        expect(stderr).toContain("local-backup-residue-removed")
+        expect(filesContaining(directory, "PGDMP PLAINTEXT SIGKILL")).toEqual([])
+        expect(existsSync(join(directory, ".operation.lock"))).toBe(false)
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL")
+        if (pid > 0) {
+          try {
+            process.kill(-pid, "SIGKILL")
+          } catch {
+            try {
+              process.kill(pid, "SIGKILL")
+            } catch {
+              // gone
+            }
+          }
+        }
+      }
+    }
+  )
+
+  it("prune CLI exits nonzero on a retention failure alert", { timeout: 20_000 }, async () => {
+    const root = makeRoot()
+    const directory = join(root, "broken-backups")
+    mkdirSync(join(directory, "broken"), { recursive: true })
+    writeFileSync(join(directory, "broken", "backup-manifest.json"), "{}", { mode: 0o600 })
+    const cli = fileURLToPath(new URL("./cli/prune-local-backups.ts", import.meta.url))
+    const child = spawn(process.execPath, [cli], {
+      env: {
+        ...process.env,
+        DATABASE_URL: database.backupUrl,
+        PORTFOLIO_BACKUP_DIRECTORY: directory,
+        PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({ "host-ed25519:test-1": "invalid" }),
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    let stdout = ""
+    let stderr = ""
+    child.stdout.setEncoding("utf8").on("data", (c: string) => (stdout += c))
+    child.stderr.setEncoding("utf8").on("data", (c: string) => (stderr += c))
+    const [code] = (await once(child, "close")) as [number | null]
+    expect(code).not.toBe(0)
+    expect(stderr).toContain("local backup retention failed")
+  })
 })

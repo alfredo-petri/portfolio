@@ -5,14 +5,15 @@ import { createHash } from "node:crypto"
 import { inject, describe, expect, it } from "vitest"
 
 import { closePool, listenPoolErrors } from "@portfolio/db"
-import { cloneDatabase, dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
+import { dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
+import { ManualClock, PostgresClock } from "./clock.ts"
 import { generateAgeIdentity, generateEd25519KeyPair } from "./crypto.ts"
 import { decryptErasureBatch, exportErasureBatch, runErasureExportCycle } from "./erasure-export.ts"
 import { parseErasureEnvelope, verifyErasureEnvelope } from "./formats.ts"
 import { openSnapshot } from "./snapshot.ts"
-import { testDatabaseUrlForRole } from "../../db/src/roles.ts"
+import { createLegacy042Database } from "./testing/legacy.ts"
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -47,6 +48,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
 
     const batch = await exportErasureBatch({
       connectionString: database.backupUrl,
+      clock: new PostgresClock(database.pool),
       ageRecipient: age.recipient,
       signingPrivateKey: signing.privateKey,
       keyRef: "host-ed25519:test-1",
@@ -112,6 +114,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
     await expect(
       exportErasureBatch({
         connectionString: database.backupUrl,
+        clock: new PostgresClock(database.pool),
         ageRecipient: age.recipient,
         signingPrivateKey: signing.privateKey,
         keyRef: "host-ed25519:test-1",
@@ -128,6 +131,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
       await sleep(2)
       const result = await runErasureExportCycle({
         connectionString: database.backupUrl,
+        clock: new PostgresClock(database.pool),
         ageRecipient: age.recipient,
         signingPrivateKey: signing.privateKey,
         keyRef: "host-ed25519:test-1",
@@ -138,6 +142,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
       await sleep(10)
       const second = await runErasureExportCycle({
         connectionString: database.backupUrl,
+        clock: new PostgresClock(database.pool),
         ageRecipient: age.recipient,
         signingPrivateKey: signing.privateKey,
         keyRef: "host-ed25519:test-1",
@@ -157,19 +162,11 @@ describe("erasure export (Spec 004, 8.1)", () => {
 
   it("exports a legacy 0.4.2 database without app.erasure_registry with sequence 0", async () => {
     const adminUrl = inject("adminDatabaseUrl")
-    const template = inject("templateDatabase")
     const name = uniqueTestDatabaseName("portfolio_test_legacy")
-    const url = await cloneDatabase(adminUrl, template, name)
-    const backupUrl = testDatabaseUrlForRole(adminUrl, name, "backup")
+    const { migrationUrl: url, backupUrl } = await createLegacy042Database(adminUrl, name)
     const pool = new pg.Pool({ connectionString: url, max: 2 })
     listenPoolErrors(pool, () => undefined)
     try {
-      await pool.query(`
-        drop trigger register_erasure on app.operation;
-        drop function app.register_erasure();
-        drop table app.erasure_registry;
-        drop sequence app.erasure_registry_sequence;
-      `)
       const organizationId = randomUUID()
       await pool.query("insert into app.organization (id, name) values ($1, 'Legacy')", [
         organizationId,
@@ -202,7 +199,10 @@ describe("erasure export (Spec 004, 8.1)", () => {
       )
       const age = await generateAgeIdentity()
       const signing = generateEd25519KeyPair()
-      const snapshot = await openSnapshot({ connectionString: backupUrl })
+      const snapshot = await openSnapshot({
+        connectionString: backupUrl,
+        clock: new PostgresClock(pool),
+      })
       let batch: Awaited<ReturnType<typeof exportErasureBatch>>
       let late: { operationId: string }
       try {
@@ -210,6 +210,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
         late = await insertErasureOperation(pool, organizationId, "pending")
         batch = await exportErasureBatch({
           connectionString: backupUrl,
+          clock: new PostgresClock(pool),
           ageRecipient: age.recipient,
           signingPrivateKey: signing.privateKey,
           keyRef: "host-ed25519:test-1",
@@ -243,5 +244,29 @@ describe("erasure export (Spec 004, 8.1)", () => {
       await closePool(pool, { timeoutMs: 2_000 }).catch(() => false)
       await dropDatabase(adminUrl, name)
     }
+  })
+  it("uses the injected clock for coverageAt and rejects a coverage before the snapshot", async () => {
+    const organizationId = await database.createOrganization()
+    await insertErasureOperation(database.pool, organizationId, "pending")
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const controlled = "2031-05-06T07:08:09.000Z"
+    const batch = await exportErasureBatch({
+      connectionString: database.backupUrl,
+      clock: new ManualClock(controlled),
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+    })
+    expect(batch.envelope.coverageAt).toBe(controlled)
+    const early = await exportErasureBatch({
+      connectionString: database.backupUrl,
+      clock: new ManualClock("2020-01-01T00:00:00.000Z"),
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+      snapshotAt: new Date("2021-01-01T00:00:00.000Z"),
+    }).catch((error: Error) => error)
+    expect(String(early)).toMatch(/coverage precedes the snapshot/)
   })
 })

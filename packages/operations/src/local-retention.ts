@@ -16,6 +16,7 @@ import { z } from "zod"
 
 import type { Clock } from "./clock.ts"
 import { parseBackupManifest, type BackupManifest } from "./formats.ts"
+import { acquireOperationLock } from "./lock.ts"
 
 export const DEFAULT_LOCAL_RETENTION_DAYS = 7
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -31,6 +32,7 @@ export type PreMigrationState = z.infer<typeof preMigrationStateSchema>
 export type RetentionAlertCode =
   | "local-backup-invalid"
   | "local-backup-prune-failed"
+  | "local-backup-residue-removed"
   | "pre-migration-backup-protected"
 
 export type RetentionAlert = {
@@ -56,6 +58,23 @@ const readState = (directory: string): PreMigrationState => {
   return preMigrationStateSchema.parse(JSON.parse(readPrivateFile(path).toString("utf8")))
 }
 
+export type SigningPublicKeys = Readonly<Record<string, string>>
+
+const keyForManifest = (raw: unknown, signingPublicKeys: SigningPublicKeys): string => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("backup manifest is not an object")
+  }
+  const keyRef = (raw as Record<string, unknown>).keyRef
+  if (typeof keyRef !== "string" || !Object.hasOwn(signingPublicKeys, keyRef)) {
+    throw new Error("manifest signing key is unknown")
+  }
+  const publicKey = signingPublicKeys[keyRef]
+  if (typeof publicKey !== "string" || !publicKey) {
+    throw new Error("manifest signing key is unknown")
+  }
+  return publicKey
+}
+
 const writePrivateFile = (path: string, data: string | Uint8Array): void => {
   const temp = `${path}.${randomBytes(6).toString("hex")}.tmp`
   writeFileSync(temp, data, { mode: 0o600, flag: "wx" })
@@ -67,10 +86,10 @@ const writePrivateFile = (path: string, data: string | Uint8Array): void => {
 // absence of clear copies or extra files. It needs only the Ed25519 public key.
 export const verifyLocalBackup = async ({
   directory,
-  signingPublicKey,
+  signingPublicKeys,
 }: {
   directory: string
-  signingPublicKey: string
+  signingPublicKeys: SigningPublicKeys
 }): Promise<BackupManifest> => {
   const directoryStat = lstatSync(directory)
   if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
@@ -83,7 +102,7 @@ export const verifyLocalBackup = async ({
     throw new Error("backup manifest is not a private regular file")
   }
   const raw = JSON.parse(readFileSync(manifestPath, "utf8"))
-  const manifest = parseBackupManifest(raw, signingPublicKey)
+  const manifest = parseBackupManifest(raw, keyForManifest(raw, signingPublicKeys))
   const required = [MANIFEST_FILE, manifest.files.dump.name, manifest.files.baseline.name]
   const allowed = new Set([
     ...required,
@@ -138,19 +157,27 @@ export const markObservationClosed = (directory: string): PreMigrationState => {
 export type PruneLocalBackupsOptions = {
   directory: string
   clock: Clock
-  signingPublicKey: string
+  signingPublicKeys: SigningPublicKeys
   retentionDays?: number
   alert?: (alert: RetentionAlert) => void
+  removeBackup?: (directory: string) => void
 }
 
 export type PruneLocalBackupsResult = {
   removed: string[]
   kept: string[]
+  residues: number
+  alerts: RetentionAlert[]
 }
 
 const defaultAlert = (alert: RetentionAlert): void => {
   process.stderr.write(`local-backup-retention: ${alert.code} ${alert.backupId}\n`)
 }
+
+export const retentionFailed = (alerts: readonly RetentionAlert[]): boolean =>
+  alerts.some(
+    (alert) => alert.code === "local-backup-prune-failed" || alert.code === "local-backup-invalid"
+  )
 
 export const pruneLocalBackups = async (
   options: PruneLocalBackupsOptions
@@ -159,62 +186,91 @@ export const pruneLocalBackups = async (
   if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
     throw new Error("local backup retention days must be positive")
   }
-  const alert = options.alert ?? defaultAlert
+  const collectedAlerts: RetentionAlert[] = []
+  const report = options.alert ?? defaultAlert
+  const alert = (event: RetentionAlert): void => {
+    collectedAlerts.push(event)
+    report(event)
+  }
   const now = await options.clock.now()
   const retentionMs = retentionDays * DAY_MS
   ensurePrivateDirectory(options.directory)
+  const lock = acquireOperationLock(options.directory)
   const removed: string[] = []
   const kept: string[] = []
-
-  const entries = readdirSync(options.directory, { withFileTypes: true }).sort((a, b) =>
-    a.name.localeCompare(b.name)
-  )
-  for (const entry of entries) {
-    if (entry.name.startsWith(".")) continue
-    if (entry.isSymbolicLink() || !entry.isDirectory()) {
-      alert({ code: "local-backup-invalid", backupId: entry.name })
-      kept.push(entry.name)
-      continue
-    }
-    const directory = join(options.directory, entry.name)
-    let manifest: BackupManifest
-    try {
-      manifest = await verifyLocalBackup({
-        directory,
-        signingPublicKey: options.signingPublicKey,
-      })
-      if (manifest.id !== basename(directory)) {
-        throw new Error("backup directory does not match manifest id")
-      }
-    } catch {
-      alert({ code: "local-backup-invalid", backupId: entry.name })
-      kept.push(entry.name)
-      continue
-    }
-    const snapshotAt = Date.parse(manifest.snapshotAt)
-    const expired = now.getTime() - snapshotAt >= retentionMs
-    let remove = expired
-    if (manifest.kind === "pre-migration") {
-      const state = readState(directory)
-      if (state.deployValidated && state.observationClosed) {
-        // Both conditions are met, so the pre-migration backup may leave even before the deadline.
-        remove = true
+  let residues = 0
+  try {
+    const tempRoot = join(options.directory, ".tmp")
+    if (existsSync(tempRoot)) {
+      const tempStat = lstatSync(tempRoot)
+      if (!tempStat.isDirectory() || tempStat.isSymbolicLink()) {
+        alert({ code: "local-backup-invalid", backupId: ".tmp" })
       } else {
-        remove = false
-        if (expired) alert({ code: "pre-migration-backup-protected", backupId: entry.name })
+        for (const entry of readdirSync(tempRoot)) {
+          try {
+            rmSync(join(tempRoot, entry), { recursive: true, force: true })
+            residues += 1
+            alert({ code: "local-backup-residue-removed", backupId: entry })
+          } catch {
+            alert({ code: "local-backup-prune-failed", backupId: entry })
+          }
+        }
       }
     }
-    if (!remove) {
-      kept.push(entry.name)
-      continue
+    const entries = readdirSync(options.directory, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    )
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue
+      if (entry.isSymbolicLink() || !entry.isDirectory()) {
+        alert({ code: "local-backup-invalid", backupId: entry.name })
+        kept.push(entry.name)
+        continue
+      }
+      const directory = join(options.directory, entry.name)
+      let manifest: BackupManifest
+      try {
+        manifest = await verifyLocalBackup({
+          directory,
+          signingPublicKeys: options.signingPublicKeys,
+        })
+        if (manifest.id !== basename(directory)) {
+          throw new Error("backup directory does not match manifest id")
+        }
+      } catch {
+        alert({ code: "local-backup-invalid", backupId: entry.name })
+        kept.push(entry.name)
+        continue
+      }
+      const snapshotAt = Date.parse(manifest.snapshotAt)
+      const expired = now.getTime() - snapshotAt >= retentionMs
+      let remove = expired
+      if (manifest.kind === "pre-migration") {
+        const state = readState(directory)
+        if (state.deployValidated && state.observationClosed) {
+          // Both conditions are met, so the pre-migration backup may leave even before the deadline.
+          remove = true
+        } else {
+          remove = false
+          if (expired) alert({ code: "pre-migration-backup-protected", backupId: entry.name })
+        }
+      }
+      if (!remove) {
+        kept.push(entry.name)
+        continue
+      }
+      try {
+        const remove =
+          options.removeBackup ?? ((path: string) => rmSync(path, { recursive: true, force: true }))
+        remove(directory)
+        removed.push(entry.name)
+      } catch {
+        alert({ code: "local-backup-prune-failed", backupId: entry.name })
+        kept.push(entry.name)
+      }
     }
-    try {
-      rmSync(directory, { recursive: true, force: true })
-      removed.push(entry.name)
-    } catch {
-      alert({ code: "local-backup-prune-failed", backupId: entry.name })
-      kept.push(entry.name)
-    }
+  } finally {
+    lock.release()
   }
-  return { removed, kept }
+  return { removed, kept, residues, alerts: collectedAlerts }
 }

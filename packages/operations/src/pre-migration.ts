@@ -46,6 +46,16 @@ const isEmptyDatabase = async (
 export const runPreMigrationGate = async (
   options: PreMigrationGateOptions
 ): Promise<PreMigrationGateResult> => {
+  if (options.kind !== "pre-migration") {
+    throw new Error("the pre-migration gate only accepts pre-migration backups")
+  }
+  if (
+    !options.erasureDestination ||
+    typeof options.erasureDestination.write !== "function" ||
+    typeof options.erasureDestination.read !== "function"
+  ) {
+    throw new Error("a durable erasure destination is required")
+  }
   if (await isEmptyDatabase(options.connectionString, options.connectTimeoutMs)) {
     const emptyCheck: EmptyDatabaseCheck = {
       kind: "empty-database",
