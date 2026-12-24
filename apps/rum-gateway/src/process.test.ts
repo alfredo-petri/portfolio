@@ -457,4 +457,52 @@ describe("gateway process entrypoint", () => {
       rmSync(socket, { force: true })
     }
   }, 20_000)
+
+  it("finishes an accepted chunked request whose body is still in progress when SIGTERM arrives", async () => {
+    const collector = await startCollector()
+    cleanups.push(async () => {
+      await collector.close()
+    })
+    const dir = tempDirectory()
+    const socket = join(dir, "drain-chunked.sock")
+    const { child: main, stderr } = launchMain(socket, collector.url)
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+      main.once("exit", (code, signal) => resolve({ code, signal: signal ?? null }))
+    )
+    try {
+      await waitForHealth(socket, main, stderr)
+      const payload = JSON.stringify(validPayload())
+      const client = connect(socket)
+      await new Promise<void>((resolve) => client.once("connect", () => resolve()))
+      const received: Buffer[] = []
+      client.on("data", (chunk: Buffer) => received.push(chunk))
+      const closed = new Promise<void>((resolve) => client.once("close", () => resolve()))
+      const split = Math.min(20, payload.length)
+      client.write(
+        `POST /rum/v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${Buffer.byteLength(payload).toString(16)}\r\n${payload.slice(0, split)}`
+      )
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      const started = Date.now()
+      main.kill("SIGTERM")
+      main.kill("SIGINT")
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      client.write(`${payload.slice(split)}\r\n0\r\n\r\n`)
+      await Promise.race([
+        closed,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("chunked request did not finish during drain")), 3_000)
+        ),
+      ])
+      const response = Buffer.concat(received)
+      expect(parseRawStatus(response)).toBe(200)
+      expect(parseRawBody(response)).toBe("{}")
+      expect(await exited).toEqual({ code: 0, signal: null })
+      expect(Date.now() - started).toBeLessThan(4_000)
+      expect(stderr()).toBe("")
+      expect(browserTracePayloads(collector.requests)).toHaveLength(1)
+    } finally {
+      if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+      rmSync(socket, { force: true })
+    }
+  }, 20_000)
 })

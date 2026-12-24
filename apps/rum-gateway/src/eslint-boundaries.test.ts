@@ -8,9 +8,9 @@ import { describe, expect, it } from "vitest"
 
 const root = fileURLToPath(new URL("../../..", import.meta.url))
 
-const lint = async (code: string) => {
+const lint = async (code: string, fileName = "src/__fixture__.ts") => {
   const cwd = join(root, "apps/rum-gateway")
-  const filePath = join(root, "apps/rum-gateway/src/__fixture__.ts")
+  const filePath = join(root, "apps/rum-gateway", fileName)
   const eslint = new ESLint({ cwd })
   expect(await eslint.isPathIgnored(filePath)).toBe(false)
   const [result] = await eslint.lintText(code, { filePath })
@@ -20,8 +20,8 @@ const lint = async (code: string) => {
   }))
 }
 
-const cliFails = (code: string) => {
-  const path = join(root, "apps/rum-gateway/src/__eslint_fixture__.ts")
+const cliFails = (code: string, fileName = "src/__eslint_fixture__.ts") => {
+  const path = join(root, "apps/rum-gateway", fileName)
   writeFileSync(path, code)
   try {
     const result = spawnSync("pnpm", ["lint"], {
@@ -56,6 +56,56 @@ describe("RUM gateway ESLint import boundary", () => {
     ).toBe(true)
   })
 
+  it.each([
+    [
+      "a test file importing the database workspace package",
+      "src/__fixture__.test.ts",
+      'import { createDatabase } from "@portfolio/db"',
+    ],
+    [
+      "a testing helper importing the database workspace package",
+      "src/testing/__fixture__.ts",
+      'import { createDatabase } from "@portfolio/db"',
+    ],
+    [
+      "a production file importing packages/db by relative path",
+      "src/__fixture__.ts",
+      'import { createDatabase } from "../../../packages/db/src/index.ts"',
+    ],
+    [
+      "a test file importing packages/db by relative path",
+      "src/__fixture__.test.ts",
+      'import { createDatabase } from "../../../packages/db/src/index.ts"',
+    ],
+  ])("rejects %s", async (_name, fileName, code) => {
+    const messages = await lint(code, fileName)
+    expect(
+      messages.some((message) => message.ruleId === "portfolio/no-gateway-forbidden-imports")
+    ).toBe(true)
+  })
+
+  it("keeps the database rule in tests and allows only @opentelemetry/sdk-metrics", async () => {
+    expect(
+      await lint(
+        'import { AggregationTemporality } from "@opentelemetry/sdk-metrics"',
+        "src/__fixture__.test.ts"
+      )
+    ).toEqual([])
+    expect(
+      await lint(
+        'import { AggregationTemporality } from "@opentelemetry/sdk-metrics"',
+        "src/testing/__fixture__.ts"
+      )
+    ).toEqual([])
+    const messages = await lint(
+      'import { trace } from "@opentelemetry/api"',
+      "src/__fixture__.test.ts"
+    )
+    expect(
+      messages.some((message) => message.ruleId === "portfolio/no-gateway-forbidden-imports")
+    ).toBe(true)
+  })
+
   it("accepts the runtime, telemetry and socket workspace packages", async () => {
     const messages = await lint(
       [
@@ -69,7 +119,15 @@ describe("RUM gateway ESLint import boundary", () => {
     expect(messages).toEqual([])
   })
 
-  it("fails the real gateway lint command for a forbidden fixture", () => {
+  it("fails the real gateway lint command for forbidden fixtures", () => {
     cliFails('import { createDatabase } from "@portfolio/db"')
+    cliFails(
+      'import { createDatabase } from "../../../packages/db/src/index.ts"',
+      "src/__eslint_relative_fixture__.ts"
+    )
+    cliFails(
+      'import { createDatabase } from "@portfolio/db"',
+      "src/__eslint_test_fixture__.test.ts"
+    )
   }, 30_000)
 })

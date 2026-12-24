@@ -80,6 +80,28 @@ const payload = (spans: unknown[] = [virtualSpan()], extraResourceAttrs: unknown
   ],
 })
 
+const replaceResourceAttribute = (
+  key: string,
+  value: string,
+  spans: unknown[] = [virtualSpan()]
+) => ({
+  resourceSpans: [
+    {
+      resource: {
+        attributes: resourceAttributes().map((attribute) =>
+          (attribute as { key: string }).key === key ? string(key, value) : attribute
+        ),
+      },
+      scopeSpans: [
+        {
+          scope: { name: "portfolio.web.rum", version: "1" },
+          spans,
+        },
+      ],
+    },
+  ],
+})
+
 const validate = (value: unknown, options: RumValidationOptions = OPTIONS) =>
   validateRumPayload(Buffer.from(JSON.stringify(value)), options)
 
@@ -349,6 +371,25 @@ describe("validateRumPayload", () => {
     expectInvalid(attrExtra)
   })
 
+  it("rejects an invalid service.name in place and an invalid scope name or version", () => {
+    for (const serviceName of ["portfolio-other", "portfolio-web ", "portfolio-api", ""]) {
+      expectInvalid(replaceResourceAttribute("service.name", serviceName))
+    }
+    const wrongScopeName = payload()
+    Object.assign(wrongScopeName.resourceSpans[0]!.scopeSpans[0]!.scope, { name: "other" })
+    expectInvalid(wrongScopeName)
+    const wrongScopeVersion = payload()
+    Object.assign(wrongScopeVersion.resourceSpans[0]!.scopeSpans[0]!.scope, { version: "2" })
+    expectInvalid(wrongScopeVersion)
+    const missingScopeName = payload()
+    delete (missingScopeName.resourceSpans[0]!.scopeSpans[0]!.scope as { name?: string }).name
+    expectInvalid(missingScopeName)
+    const missingScopeVersion = payload()
+    delete (missingScopeVersion.resourceSpans[0]!.scopeSpans[0]!.scope as { version?: string })
+      .version
+    expectInvalid(missingScopeVersion)
+  })
+
   it("rejects unknown attributes and duplicate attribute keys", () => {
     expectInvalid(payload([virtualSpan()], [string("unknown.attr", "x")]))
     const duplicateResource = payload()
@@ -415,12 +456,10 @@ describe("validateRumPayload", () => {
       "Zelda Unique",
     ]
     for (const pii of values) {
-      expect(validate(payload([virtualSpan()], [string("service.name", pii)])).ok).toBe(false)
-      expect(validate(payload([virtualSpan()], [string("service.version", pii)])).ok).toBe(false)
-      expect(validate(payload([virtualSpan()], [string("service.instance.id", pii)])).ok).toBe(
-        false
-      )
-      expect(validate(payload([virtualSpan()], [string("vcs.revision", pii)])).ok).toBe(false)
+      expect(validate(replaceResourceAttribute("service.name", pii)).ok).toBe(false)
+      expect(validate(replaceResourceAttribute("service.version", pii)).ok).toBe(false)
+      expect(validate(replaceResourceAttribute("service.instance.id", pii)).ok).toBe(false)
+      expect(validate(replaceResourceAttribute("vcs.revision", pii)).ok).toBe(false)
       for (const attributes of [
         [
           string("page.route", pii),
@@ -498,6 +537,29 @@ describe("validateRumPayload", () => {
     const batch = validate(payload([valid, invalid]))
     expect(batch.ok).toBe(false)
     if (!batch.ok) expect(batch.reason).toBe("invalid")
+  })
+
+  it("marks replacement before rejecting an earlier invalid attribute or too many spans", () => {
+    const invalidFirst = replaceResourceAttribute("service.version", "1.2.3", [virtualSpan()])
+    invalidFirst.resourceSpans[0]!.resource.attributes[1] = pair("service.version", {
+      intValue: "1",
+    })
+    invalidFirst.resourceSpans[0]!.resource.attributes.push(
+      string("deployment.environment", "staging-sentinel")
+    )
+    expect(validate(invalidFirst)).toMatchObject({
+      ok: false,
+      reason: "invalid",
+      replaced: true,
+    })
+
+    const spans = Array.from({ length: MAX_SPANS + 1 }, () => virtualSpan())
+    const tooMany = payload(spans, [string("deployment.environment", "staging-sentinel")])
+    expect(validate(tooMany)).toMatchObject({
+      ok: false,
+      reason: "too_many_spans",
+      replaced: true,
+    })
   })
 
   it("rejects malformed bodies and reports replacement when the reserved field was scanned", () => {

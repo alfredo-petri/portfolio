@@ -275,6 +275,7 @@ export const createGatewayServer = ({
   let inFlight = 0
 
   const rejectConnection = (socket: Socket) => {
+    const startedAt = performance.now()
     socket.setNoDelay(true)
     socket.on("error", () => {})
     socket.on("data", () => {})
@@ -285,6 +286,12 @@ export const createGatewayServer = ({
     socket.once("close", () => {
       clearTimeout(timer)
       rejectedSockets.delete(socket)
+    })
+    telemetry.recordHttpRequest({
+      method: "OTHER",
+      route: "unmatched",
+      statusCode: 503,
+      durationMs: Math.max(0, performance.now() - startedAt),
     })
     socket.end(responseBytes(503, errorBody(503)))
   }
@@ -348,9 +355,10 @@ export const createGatewayServer = ({
       const method = requestInfo?.method ?? "OTHER"
       const route = requestInfo?.route ?? "unmatched"
       const durationMs = Math.max(0, performance.now() - startedAt)
+      const startedWallMs = performance.timeOrigin + startedAt
       const span = telemetry.tracer.startSpan(`HTTP ${method}`, {
         kind: SpanKind.SERVER,
-        startTime: new Date(performance.timeOrigin + startedAt),
+        startTime: new Date(startedWallMs),
         attributes: {
           "http.request.method": method,
           "http.route": route,
@@ -358,19 +366,18 @@ export const createGatewayServer = ({
       })
       span.setAttribute("http.response.status_code", status)
       if (status >= 500) span.setStatus({ code: SpanStatusCode.ERROR })
-      telemetry.runWithSpan(span, () => {
-        telemetry.logger.info(
-          {
-            event: "http.request",
-            http_method: method,
-            http_route: route,
-            status_code: status,
-            duration_ms: Math.round(durationMs),
-          },
-          "request completed"
-        )
-      })
-      span.end()
+      const spanContext = span.spanContext()
+      telemetry.logger.child({ trace_id: spanContext.traceId, span_id: spanContext.spanId }).info(
+        {
+          event: "http.request",
+          http_method: method,
+          http_route: route,
+          status_code: status,
+          duration_ms: Math.round(durationMs),
+        },
+        "request completed"
+      )
+      span.end(new Date(startedWallMs + durationMs))
       telemetry.recordHttpRequest({ method, route, statusCode: status, durationMs })
     }
 

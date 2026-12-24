@@ -65,6 +65,13 @@ export type RumValidationResult =
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
+const containsReservedEnvironment = (value: unknown): boolean => {
+  if (Array.isArray(value)) return value.some(containsReservedEnvironment)
+  if (!isRecord(value)) return false
+  if (value.key === RESERVED_ENV) return true
+  return Object.values(value).some(containsReservedEnvironment)
+}
+
 const expectRecord = (value: unknown, keys: readonly string[]): Record<string, unknown> => {
   if (!isRecord(value)) fail()
   const own = Object.keys(value)
@@ -309,10 +316,6 @@ export const validateRumPayload = (
   body: Buffer,
   options: RumValidationOptions
 ): RumValidationResult => {
-  let replaced = false
-  const onReserved = () => {
-    replaced = true
-  }
   const nowMs = options.nowMs ?? Date.now()
   if (!Number.isFinite(nowMs)) return { ok: false, reason: "invalid", replaced: false }
   const nowNs = BigInt(Math.trunc(nowMs)) * 1_000_000n
@@ -327,6 +330,12 @@ export const validateRumPayload = (
       return { ok: false, reason: "invalid", replaced: false }
     }
     return { ok: false, reason: "invalid", replaced: false }
+  }
+  // Count the reserved field before validating anything else: an earlier invalid attribute or an
+  // oversized batch still replaced it when it was present in the parsed payload.
+  let replaced = containsReservedEnvironment(root)
+  const onReserved = () => {
+    replaced = true
   }
   try {
     const { payload, spanCount } = buildPayload(root, options, onReserved, windowMin, windowMax)

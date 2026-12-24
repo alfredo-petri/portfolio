@@ -186,12 +186,14 @@ export const validSpan = (
 export const validPayload = ({
   spans = [validSpan()],
   resourceAttributes = [],
+  serviceName = "portfolio-web",
   version = VERSION,
   revision = COMMIT,
   instanceId = "b".repeat(32),
 }: {
   spans?: unknown[]
   resourceAttributes?: unknown[]
+  serviceName?: string
   version?: string
   revision?: string
   instanceId?: string
@@ -200,7 +202,7 @@ export const validPayload = ({
     {
       resource: {
         attributes: [
-          { key: "service.name", value: { stringValue: "portfolio-web" } },
+          { key: "service.name", value: { stringValue: serviceName } },
           { key: "service.version", value: { stringValue: version } },
           { key: "service.instance.id", value: { stringValue: instanceId } },
           { key: "vcs.revision", value: { stringValue: revision } },
@@ -278,6 +280,16 @@ export const metricsOf = (exporter: InMemoryMetricExporter) =>
     .getMetrics()
     .flatMap((resource) => resource.scopeMetrics)
     .flatMap((scope) => scope.metrics)
+
+export type MetricPoint = {
+  attributes?: Record<string, unknown>
+  value?: number | { count?: number; sum?: number }
+}
+
+export const metricPointsOf = (exporter: InMemoryMetricExporter, name: string) =>
+  metricsOf(exporter)
+    .filter((metric) => metric.descriptor.name === name)
+    .flatMap((metric) => metric.dataPoints as unknown as MetricPoint[])
 
 export const metricTotals = (exporter: InMemoryMetricExporter): Record<string, number> => {
   const totals: Record<string, number> = {}

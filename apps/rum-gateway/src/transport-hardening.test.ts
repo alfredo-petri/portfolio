@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { startCollector } from "./testing/collector.ts"
 import {
   browserTracePayloads,
+  metricPointsOf,
   metricTotals,
   parseRawBody,
   parseRawStatus,
@@ -209,6 +210,32 @@ describe("request smuggling and repeated headers", () => {
     await expectErrorStatus(res, 413)
     expect(browserTracePayloads(collector.requests)).toHaveLength(1)
   })
+
+  it("rejects extra bytes received while a batch is being forwarded and aborts the forward", async () => {
+    const collector = await startCollector((_req, _res) => {})
+    cleanups.push(async () => {
+      await collector.close()
+    })
+    const test = await startTestGateway({ collectorUrl: collector.url })
+    cleanups.push(async () => {
+      await test.close()
+    })
+    const sentinel = "forward-extra-sentinel"
+    const response = rawExchange(test.socket, [baseRaw(), `EXTRA-${sentinel}`], {
+      chunkDelayMs: 120,
+      timeoutMs: 3_000,
+    })
+    await waitFor(
+      () => collector.requests.some((item) => item.text.includes("portfolio-web")),
+      2_000
+    )
+    const raw = await response
+    expect(parseRawStatus(raw)).toBe(400)
+    expect(JSON.parse(parseRawBody(raw))).toEqual({ error: { code: "invalid_request" } })
+    expect(Buffer.from(raw).toString("utf8")).not.toContain(sentinel)
+    await test.gateway.telemetry.forceFlush()
+    await expectNoSentinel(test.lines, collector.requests, sentinel)
+  }, 10_000)
 
   it("rejects extra body bytes beyond Content-Length and pipelined requests", async () => {
     const { gateway, socket, collector, lines } = await setup()
@@ -420,7 +447,7 @@ describe("slow, idle and cancelled clients", () => {
   }, 10_000)
 
   it("answers 503 with a deadline above the connection limit without retaining the socket", async () => {
-    const { gateway, socket } = await setup({
+    const { gateway, socket, metricExporter } = await setup({
       serve: { limits: { maxConnections: 1, rejectTimeoutMs: 40 } },
     })
     const first = connect(socket)
@@ -458,6 +485,22 @@ describe("slow, idle and cancelled clients", () => {
     ])
     clearInterval(deadline)
     expect(Date.now() - closedAt).toBeLessThan(300)
+
+    await gateway.telemetry.forceFlush()
+    const rejectionPoint = metricPointsOf(metricExporter, "http.server.request.duration").find(
+      (point) =>
+        point.attributes?.["http.request.method"] === "OTHER" &&
+        point.attributes?.["http.route"] === "unmatched" &&
+        point.attributes?.["http.response.status_code"] === 503
+    )
+    expect(rejectionPoint).toBeDefined()
+    expect(typeof rejectionPoint!.value).toBe("object")
+    expect((rejectionPoint!.value as { count?: number }).count).toBe(1)
+    expect(Object.keys(rejectionPoint!.attributes ?? {}).sort()).toEqual([
+      "http.request.method",
+      "http.response.status_code",
+      "http.route",
+    ])
 
     first.write(baseRaw())
     const firstChunks: Buffer[] = []

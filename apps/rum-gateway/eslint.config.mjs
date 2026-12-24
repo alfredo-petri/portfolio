@@ -1,3 +1,6 @@
+import { dirname, isAbsolute, relative, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
+
 import parser from "@typescript-eslint/parser"
 
 import { plugin } from "../../tools/eslint/boundaries.mjs"
@@ -7,6 +10,8 @@ const ALLOWED_WORKSPACE = new Set([
   "@portfolio/telemetry",
   "@portfolio/unix-socket",
 ])
+const PACKAGES_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../packages")
+const ALLOWED_PACKAGE_DIRECTORIES = new Set(["runtime-config", "telemetry", "unix-socket"])
 const FORBIDDEN_EXTERNAL =
   /^(?:@fastify\/|@opentelemetry\/|astro(?:\/|$)|better-auth(?:\/|$)|drizzle-orm(?:\/|$)|fastify(?:\/|$)|next(?:\/|$)|pg(?:-boss)?(?:\/|$)|pino(?:\/|$)|react(?:-dom)?(?:\/|$))/
 
@@ -15,18 +20,38 @@ const isForbidden = (source) => {
   return FORBIDDEN_EXTERNAL.test(source)
 }
 
+const isForbiddenRelative = (source, filename) => {
+  if (!source.startsWith(".") && !isAbsolute(source)) return false
+  if (!filename) return false
+  const resolved = resolve(dirname(filename), source)
+  const rel = relative(PACKAGES_ROOT, resolved)
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return false
+  const packageDirectory = rel.split(/[\\/]/)[0]
+  return !ALLOWED_PACKAGE_DIRECTORIES.has(packageDirectory)
+}
+
 const noGatewayForbiddenImports = {
   meta: {
     type: "problem",
     docs: { description: "Rejects imports outside the gateway runtime boundary" },
-    schema: [],
+    schema: [
+      {
+        type: "object",
+        properties: {
+          allow: { type: "array", items: { type: "string" } },
+        },
+        additionalProperties: false,
+      },
+    ],
     messages: {
       forbidden: 'Forbidden import "{{source}}" in the RUM gateway.',
     },
   },
   create(context) {
+    const allowedSources = new Set(context.options[0]?.allow ?? [])
     const check = (source, node) => {
-      if (typeof source === "string" && isForbidden(source)) {
+      if (typeof source !== "string" || allowedSources.has(source)) return
+      if (isForbidden(source) || isForbiddenRelative(source, context.filename)) {
         context.report({ node, messageId: "forbidden", data: { source } })
       }
     }
@@ -92,7 +117,10 @@ export default [
   {
     files: ["src/**/*.test.ts", "src/testing/**/*.ts"],
     rules: {
-      "portfolio/no-gateway-forbidden-imports": "off",
+      "portfolio/no-gateway-forbidden-imports": [
+        "error",
+        { allow: ["@opentelemetry/sdk-metrics"] },
+      ],
     },
   },
 ]

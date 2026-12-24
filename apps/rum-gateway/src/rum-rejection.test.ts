@@ -199,6 +199,30 @@ describe("RUM-03 attributes and structural fields outside the closed envelope", 
     await expectNoLeak(collector, lines, sentinel)
   })
 
+  it("rejects an invalid service.name in place and an invalid scope name or version without exporting", async () => {
+    const { gateway, socket, collector, lines } = await setup()
+    const sentinel = "scope-service-sentinel"
+    const wrongScopeName = clone(validPayload()) as any
+    wrongScopeName.resourceSpans[0].scopeSpans[0].scope.name = sentinel
+    const wrongScopeVersion = clone(validPayload()) as any
+    wrongScopeVersion.resourceSpans[0].scopeSpans[0].scope.version = "2"
+    for (const payload of [
+      validPayload({ serviceName: sentinel }),
+      wrongScopeName,
+      wrongScopeVersion,
+    ]) {
+      const response = await request(socket, {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+      await expectRejectedGeneric(response)
+      expect(response.text).not.toContain(sentinel)
+    }
+    expect(browserTracePayloads(collector.requests)).toHaveLength(0)
+    await gateway.telemetry.forceFlush()
+    await expectNoLeak(collector, lines, sentinel)
+  })
+
   it("accepts deployment.environment with any value or type, replaces and counts it, never exports it", async () => {
     const { gateway, socket, collector, lines, metricExporter } = await setup()
     const sentinel = "reserved-sentinel-Zelda-cookie=abc-203.0.113.7"
@@ -340,6 +364,52 @@ describe("RUM-04 and RUM-04b types, values, limits and descriptor SHA", () => {
     expect(browserTracePayloads(collector.requests)).toHaveLength(2)
   })
 
+  it.each([
+    {
+      name: "an earlier invalid attribute",
+      expectedStatus: 400,
+      payload: () =>
+        validPayload({
+          resourceAttributes: [
+            { key: "service.version", value: { intValue: "1" } },
+            {
+              key: "deployment.environment",
+              value: { stringValue: "staging-sentinel-Zelda" },
+            },
+          ],
+        }),
+    },
+    {
+      name: "65 spans",
+      expectedStatus: 413,
+      payload: () =>
+        validPayload({
+          spans: Array.from({ length: 65 }, (_, index) =>
+            validSpan("web_vitals", {
+              spanId: (index + 1).toString(16).padStart(16, "0"),
+            })
+          ),
+          resourceAttributes: [
+            {
+              key: "deployment.environment",
+              value: { stringValue: "staging-sentinel-Zelda" },
+            },
+          ],
+        }),
+    },
+  ])("counts deployment.environment replacement before rejecting $name", async (testCase) => {
+    const { gateway, socket, collector, lines, metricExporter } = await setup()
+    const response = await request(socket, {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(testCase.payload()),
+    })
+    await expectRejectedGeneric(response, testCase.expectedStatus)
+    expect(browserTracePayloads(collector.requests)).toHaveLength(0)
+    await gateway.telemetry.forceFlush()
+    expect(metricTotals(metricExporter)["portfolio.rum.deployment_environment_replaced"]).toBe(1)
+    await expectNoLeak(collector, lines, "staging-sentinel-Zelda")
+  })
+
   it("accepts 64 spans and answers 413 for 65 spans", async () => {
     const { socket, collector } = await setup()
     const spans64 = Array.from({ length: 64 }, (_, index) =>
@@ -415,9 +485,7 @@ describe("RUM-05 PII in every allowed string field", () => {
         validPayload({ version: pii }),
         validPayload({ instanceId: pii }),
         validPayload({ revision: pii }),
-        validPayload({
-          resourceAttributes: [{ key: "service.name", value: { stringValue: pii } }],
-        }),
+        validPayload({ serviceName: pii }),
         validPayload({ spans: [validSpan("web_vitals", { route: pii })] }),
         validPayload({ spans: [validSpan("web_vitals", { vitalName: pii })] }),
         validPayload({ spans: [validSpan("web_vitals", { rating: pii })] }),
@@ -636,11 +704,7 @@ describe("RUM-08 method and Content-Type", () => {
       const headers: Record<string, string> = contentType ? { "content-type": contentType } : {}
       const response = await request(socket, {
         headers,
-        body: JSON.stringify(
-          validPayload({
-            resourceAttributes: [{ key: "service.name", value: { stringValue: sentinel } }],
-          })
-        ),
+        body: JSON.stringify(validPayload({ serviceName: sentinel })),
       })
       await expectRejectedGeneric(response, 415)
       expect(response.text).not.toContain(sentinel)

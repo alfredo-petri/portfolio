@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { startCollector, type Collector } from "./testing/collector.ts"
 import {
@@ -8,6 +8,7 @@ import {
   browserTracePayloads,
   constRandom,
   metricsOf,
+  metricPointsOf,
   metricTotals,
   request,
   startTestGateway,
@@ -277,11 +278,7 @@ describe("RUM-01 valid payload", () => {
     const sentinel = "telemetry-sentinel-Zelda-203.0.113.7"
     const response = await request(socket, {
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(
-        validPayload({
-          resourceAttributes: [{ key: "service.name", value: { stringValue: sentinel } }],
-        })
-      ),
+      body: JSON.stringify(validPayload({ serviceName: sentinel })),
     })
     expect(response.status).toBe(400)
     await gateway.telemetry.forceFlush()
@@ -326,6 +323,176 @@ describe("RUM-01 valid payload", () => {
     expect(traces).toBeDefined()
     expect(traces!.text).toContain("portfolio-rum-gateway")
     expect(traces!.text).not.toContain(sentinel)
+  })
+
+  it("correlates local and OTLP gateway logs with the HTTP POST span for 200, 400 and 503", async () => {
+    const { gateway, socket, collector, lines } = await setup()
+    const post = (payload: unknown) =>
+      request(socket, {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+    expect((await post(validPayload())).status).toBe(200)
+    expect((await post(validPayload({ serviceName: "portfolio-other" }))).status).toBe(400)
+    collector.setHandler((req, res, body) => {
+      if (req.url === "/v1/traces" && body.toString("utf8").includes("portfolio-web")) {
+        res.writeHead(503, { "content-type": "application/json" }).end("{}")
+      } else {
+        res.writeHead(200, { "content-type": "application/json" }).end("{}")
+      }
+    })
+    expect((await post(validPayload())).status).toBe(503)
+    await gateway.telemetry.forceFlush()
+
+    type OtlpAttr = {
+      key: string
+      value: { stringValue?: string; intValue?: number | string; doubleValue?: number }
+    }
+    const attrValue = (attrs: OtlpAttr[] | undefined, key: string) => {
+      const entry = attrs?.find((attr) => attr.key === key)
+      return entry?.value.stringValue ?? entry?.value.intValue ?? entry?.value.doubleValue
+    }
+
+    const local = lines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((entry) => entry.event === "http.request")
+    const exportedLogs = collector.requests
+      .filter((item) => item.path === "/v1/logs")
+      .flatMap((item) => {
+        const json = item.json as
+          | {
+              resourceLogs?: {
+                resource?: { attributes?: OtlpAttr[] }
+                scopeLogs?: {
+                  logRecords?: {
+                    body?: { stringValue?: string }
+                    attributes?: OtlpAttr[]
+                    traceId?: string
+                    spanId?: string
+                  }[]
+                }[]
+              }[]
+            }
+          | undefined
+        return (json?.resourceLogs ?? []).flatMap((resourceLog) => {
+          if (
+            attrValue(resourceLog.resource?.attributes, "service.name") !== "portfolio-rum-gateway"
+          )
+            return []
+          return (resourceLog.scopeLogs ?? []).flatMap((scopeLog) => scopeLog.logRecords ?? [])
+        })
+      })
+      .filter((record) => record.body?.stringValue === "http.request")
+
+    const gatewaySpans = collector.requests
+      .filter((item) => item.path === "/v1/traces")
+      .flatMap((item) => {
+        const json = item.json as
+          | {
+              resourceSpans?: {
+                resource?: { attributes?: OtlpAttr[] }
+                scopeSpans?: { spans?: Record<string, unknown>[] }[]
+              }[]
+            }
+          | undefined
+        return (json?.resourceSpans ?? []).flatMap((resourceSpan) => {
+          if (
+            attrValue(resourceSpan.resource?.attributes, "service.name") !== "portfolio-rum-gateway"
+          )
+            return []
+          return (resourceSpan.scopeSpans ?? []).flatMap((scopeSpan) => scopeSpan.spans ?? [])
+        })
+      })
+      .filter((span) => span.name === "HTTP POST")
+
+    for (const status of [200, 400, 503]) {
+      const localEntry = local.find((entry) => entry.status_code === status)
+      expect(localEntry, `local log ${status}`).toBeDefined()
+      expect(localEntry!.trace_id).toMatch(/^[0-9a-f]{32}$/)
+      expect(localEntry!.span_id).toMatch(/^[0-9a-f]{16}$/)
+
+      const logRecord = exportedLogs.find(
+        (record) => Number(attrValue(record.attributes, "status_code")) === status
+      )
+      expect(logRecord, `OTLP log ${status}`).toBeDefined()
+      expect(logRecord!.traceId).toBe(localEntry!.trace_id)
+      expect(logRecord!.spanId).toBe(localEntry!.span_id)
+
+      const span = gatewaySpans.find(
+        (item) =>
+          Number(
+            attrValue(item.attributes as OtlpAttr[] | undefined, "http.response.status_code")
+          ) === status
+      )
+      expect(span, `HTTP span ${status}`).toBeDefined()
+      expect(span!.traceId).toBe(localEntry!.trace_id)
+      expect(span!.spanId).toBe(localEntry!.span_id)
+    }
+  })
+
+  it("keeps the span duration aligned with the metric across wall-clock jumps", async () => {
+    for (const jumpMs of [10_000, -10_000]) {
+      const realNow = Date.now.bind(Date)
+      let offset = 0
+      const spy = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset)
+      try {
+        const collector = await startCollector((_req, res) => {
+          setTimeout(() => {
+            offset = jumpMs
+            res.writeHead(200, { "content-type": "application/json" }).end("{}")
+          }, 120)
+        })
+        cleanups.push(async () => {
+          await collector.close()
+        })
+        const test = await startTestGateway({ collectorUrl: collector.url })
+        cleanups.push(async () => {
+          await test.close()
+        })
+        const response = await request(test.socket, {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(validPayload()),
+        })
+        expect(response.status).toBe(200)
+        await test.gateway.telemetry.forceFlush()
+
+        const metricPoint = metricPointsOf(
+          test.metricExporter,
+          "http.server.request.duration"
+        ).find((point) => point.attributes?.["http.route"] === "/rum/v1/traces")
+        const metricSum = typeof metricPoint?.value === "object" ? metricPoint.value.sum : undefined
+        expect(metricSum).toBeGreaterThan(100)
+
+        const spans = collector.requests
+          .filter((item) => item.path === "/v1/traces")
+          .flatMap((item) => {
+            const json = item.json as
+              | {
+                  resourceSpans?: {
+                    resource?: { attributes?: { key: string; value: { stringValue?: string } }[] }
+                    scopeSpans?: { spans?: Record<string, unknown>[] }[]
+                  }[]
+                }
+              | undefined
+            return (json?.resourceSpans ?? []).flatMap((resourceSpan) => {
+              const service = resourceSpan.resource?.attributes?.find(
+                (attr) => attr.key === "service.name"
+              )?.value.stringValue
+              if (service !== "portfolio-rum-gateway") return []
+              return (resourceSpan.scopeSpans ?? []).flatMap((scopeSpan) => scopeSpan.spans ?? [])
+            })
+          })
+        const span = spans.find((item) => item.name === "HTTP POST")
+        expect(span).toBeDefined()
+        const spanDurationMs =
+          Number(BigInt(String(span!.endTimeUnixNano)) - BigInt(String(span!.startTimeUnixNano))) /
+          1_000_000
+        expect(spanDurationMs).toBeGreaterThan(100)
+        expect(Math.abs(spanDurationMs - metricSum!)).toBeLessThan(50)
+      } finally {
+        spy.mockRestore()
+      }
+    }
   })
 
   it("starts the gateway span at the real request start and matches the metric duration", async () => {
