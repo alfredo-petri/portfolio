@@ -74,10 +74,7 @@ export const uploadConfigPackage = async ({
       if (isObjectNotFoundError(readError)) throw error
       throw readError
     }
-    if (
-      existing.byteLength !== pkg.ciphertext.byteLength ||
-      sha256(existing) !== pkg.sha256
-    ) {
+    if (existing.byteLength !== pkg.ciphertext.byteLength || sha256(existing) !== pkg.sha256) {
       throw new Error("config package version already exists")
     }
   }

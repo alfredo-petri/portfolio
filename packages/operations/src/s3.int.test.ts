@@ -118,9 +118,7 @@ describe("S3 erasure destination (T13/T14 erasures prefix)", () => {
     const second = await destination.write(batch)
     expect(first.key).not.toBe(second.key)
     expect(first.key).toMatch(/^[A-Za-z0-9._-]+$/)
-    expect((await destination.list!()).slice(-2)).toEqual(
-      [first.key, second.key].sort()
-    )
+    expect((await destination.list!()).slice(-2)).toEqual([first.key, second.key].sort())
     expect(
       await verifyStoredErasureBatch({
         destination,
@@ -129,7 +127,9 @@ describe("S3 erasure destination (T13/T14 erasures prefix)", () => {
       })
     ).toEqual(batch.envelope)
     // A partial attempt (only ciphertext, no envelope) is not a valid batch and is ignored.
-    await client.putObject(`erasures/partial-attempt/ciphertext.age`, ciphertext, { condition: true })
+    await client.putObject(`erasures/partial-attempt/ciphertext.age`, ciphertext, {
+      condition: true,
+    })
     expect(await destination.list!()).not.toContain("partial-attempt")
     await expect(destination.read("../escape")).rejects.toThrow(/key/)
   })

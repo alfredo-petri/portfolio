@@ -2,17 +2,9 @@ import { createHash, randomBytes } from "node:crypto"
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-import {
-  canonicalJson,
-  ed25519PublicKeyFromPrivate,
-  encryptAge,
-  signJson,
-} from "./crypto.ts"
+import { canonicalJson, ed25519PublicKeyFromPrivate, encryptAge, signJson } from "./crypto.ts"
 import { fsDurability, type Durability } from "./durability.ts"
-import {
-  verifyStoredErasureBatch,
-  type ErasureDestination,
-} from "./erasure-destination.ts"
+import { verifyStoredErasureBatch, type ErasureDestination } from "./erasure-destination.ts"
 import { exportErasureBatch } from "./erasure-export.ts"
 import {
   decimalSchema,
@@ -23,11 +15,7 @@ import {
 } from "./formats.ts"
 import { acquireOperationLock } from "./lock.ts"
 import { runPgDump, verifyDump } from "./pg-tools.ts"
-import {
-  isObjectConflictError,
-  isObjectNotFoundError,
-  type S3ObjectStorage,
-} from "./s3.ts"
+import { isObjectConflictError, isObjectNotFoundError, type S3ObjectStorage } from "./s3.ts"
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
 import { openSnapshot } from "./snapshot.ts"
 import { scanResiduals, withTempDirectory } from "./temp.ts"
@@ -103,9 +91,7 @@ const backupId = (snapshotAt: Date): string => {
 
 const isoWeekKey = (day: string): string => {
   const date = parseUtcDay(day)
-  const target = new Date(
-    Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
-  )
+  const target = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()))
   const dayNumber = target.getUTCDay() || 7
   target.setUTCDate(target.getUTCDate() + 4 - dayNumber)
   const yearStart = new Date(Date.UTC(target.getUTCFullYear(), 0, 1))
@@ -200,9 +186,7 @@ export const verifyRemoteBackupSet = async ({
   manifestKey: string
   signingPublicKeys: SigningPublicKeys
 }): Promise<BackupManifest> => {
-  if (
-    !/^(daily|weekly|monthly)\/[A-Za-z0-9._-]+\/backup-manifest\.json$/.test(manifestKey)
-  ) {
+  if (!/^(daily|weekly|monthly)\/[A-Za-z0-9._-]+\/backup-manifest\.json$/.test(manifestKey)) {
     throw new Error("remote backup manifest key is invalid")
   }
   const baseDir = manifestKey.slice(0, manifestKey.lastIndexOf("/") + 1)
@@ -258,7 +242,8 @@ const uploadBytes = async (
     if (
       existing.byteLength !== bytes.byteLength ||
       (expectedSha256 !== undefined && sha256(existing) !== expectedSha256) ||
-      (expectedSha256 === undefined && Buffer.compare(Buffer.from(existing), Buffer.from(bytes)) !== 0)
+      (expectedSha256 === undefined &&
+        Buffer.compare(Buffer.from(existing), Buffer.from(bytes)) !== 0)
     ) {
       throw new Error("existing remote object differs from the intended bytes")
     }
@@ -387,7 +372,9 @@ const publishPendingCopies = async ({
   signingPublicKeys: SigningPublicKeys
   alert: (event: ExternalBackupAlert) => void
 }): Promise<{ weekly: ExternalBackupCopy | null; monthly: ExternalBackupCopy | null }> => {
-  const weeklyPeriod = isSunday(today) ? isoWeekKey(today) : isoWeekKey(previousWeekReference(today))
+  const weeklyPeriod = isSunday(today)
+    ? isoWeekKey(today)
+    : isoWeekKey(previousWeekReference(today))
   const monthlyPeriod = isLastDayOfMonth(today) ? monthlyKey(today) : previousMonthKey(today)
   const result: { weekly: ExternalBackupCopy | null; monthly: ExternalBackupCopy | null } = {
     weekly: null,
@@ -493,9 +480,11 @@ export const createExternalBackup = async (
   sha256Schema.parse(options.configSha256)
   decimalSchema.parse(options.configSize)
   if (!options.tempRoot) throw new Error("temporary directory root is required")
-  const alert = options.alert ?? ((event: ExternalBackupAlert) => {
-    process.stderr.write(`remote-backup: ${event.code}\n`)
-  })
+  const alert =
+    options.alert ??
+    ((event: ExternalBackupAlert) => {
+      process.stderr.write(`remote-backup: ${event.code}\n`)
+    })
   const signingPublicKey = ed25519PublicKeyFromPrivate(options.signingPrivateKey)
   const signingPublicKeys: SigningPublicKeys = { [options.keyRef]: signingPublicKey }
   const durability = options.durability ?? fsDurability
@@ -642,11 +631,9 @@ export const createExternalBackup = async (
           throwIfAborted(options.signal)
           const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest))
 
-          await options.storage.putObject(
-            `${dayDir}/${manifest.id}/${DUMP_FILE}`,
-            dumpCiphertext,
-            { condition: true }
-          )
+          await options.storage.putObject(`${dayDir}/${manifest.id}/${DUMP_FILE}`, dumpCiphertext, {
+            condition: true,
+          })
           await options.storage.putObject(
             `${dayDir}/${manifest.id}/${BASELINE_FILE}`,
             baselineCiphertext,
@@ -703,4 +690,3 @@ export const createExternalBackup = async (
     lock.release()
   }
 }
-

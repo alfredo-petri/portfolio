@@ -247,7 +247,9 @@ const verifyLocalErasureBatch = async ({
   if (readdirSync(batchDirectory).sort().join(",") !== BATCH_FILES.join(",")) {
     throw new Error("local erasure batch has unexpected files")
   }
-  const rawEnvelope = JSON.parse(readPrivateFile(join(batchDirectory, "envelope.json")).toString("utf8"))
+  const rawEnvelope = JSON.parse(
+    readPrivateFile(join(batchDirectory, "envelope.json")).toString("utf8")
+  )
   const parsedEnvelope = erasureEnvelopeSchema.parse(rawEnvelope)
   const publicKey = resolveSigningPublicKey({
     signingPublicKeys,
@@ -306,11 +308,13 @@ const pruneLocalErasureBatches = async ({
     const batchDirectory = join(directory, entry.name)
     let coverageAt: string
     try {
-      coverageAt = (await verifyLocalErasureBatch({
-        directory,
-        key: entry.name,
-        signingPublicKeys,
-      })).coverageAt
+      coverageAt = (
+        await verifyLocalErasureBatch({
+          directory,
+          key: entry.name,
+          signingPublicKeys,
+        })
+      ).coverageAt
     } catch {
       alert({ code: "local-erasure-batch-invalid", backupId: entry.name })
       kept.push(entry.name)

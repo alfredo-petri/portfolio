@@ -48,10 +48,7 @@ const positiveDuration = (value: number, label: string): number => {
 export const verifyRemoteState = async (
   options: VerifyRemoteStateOptions
 ): Promise<VerifyRemoteStateResult> => {
-  const maxCoverageDelayMs = positiveDuration(
-    options.maxCoverageDelayMs,
-    "maximum coverage delay"
-  )
+  const maxCoverageDelayMs = positiveDuration(options.maxCoverageDelayMs, "maximum coverage delay")
   const maxBackupAgeMs = positiveDuration(options.maxBackupAgeMs, "maximum backup age")
   const actionDeadlineMs = positiveDuration(options.actionDeadlineMs, "action deadline")
   const now = await options.clock.now()
@@ -71,7 +68,10 @@ export const verifyRemoteState = async (
       })
       manifestsVerified += 1
       if (key.startsWith("daily/")) {
-        if (latestDaily === null || Date.parse(manifest.snapshotAt) > Date.parse(latestDaily.snapshotAt)) {
+        if (
+          latestDaily === null ||
+          Date.parse(manifest.snapshotAt) > Date.parse(latestDaily.snapshotAt)
+        ) {
           latestDaily = { snapshotAt: manifest.snapshotAt, key }
         }
       }

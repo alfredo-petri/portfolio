@@ -103,7 +103,10 @@ const main = async (): Promise<void> => {
     configVersion <= 0 ||
     !/^[0-9]+$/.test(env.PORTFOLIO_CONFIG_VERSION!)
   ) {
-    await write(process.stderr, "external-backup: PORTFOLIO_CONFIG_VERSION must be a positive integer.\n")
+    await write(
+      process.stderr,
+      "external-backup: PORTFOLIO_CONFIG_VERSION must be a positive integer.\n"
+    )
     process.exitCode = 1
     return
   }

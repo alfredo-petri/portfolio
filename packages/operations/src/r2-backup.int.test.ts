@@ -69,7 +69,6 @@ afterAll(() => {
 })
 
 describe("external R2-style backup (Spec 004, 8.1/T13)", () => {
-
   const storage = () =>
     new S3Storage({
       endpoint: s3.endpoint,
@@ -139,11 +138,13 @@ describe("external R2-style backup (Spec 004, 8.1/T13)", () => {
       signingPublicKey: signing.publicKey,
     })
     expect(envelope.sequence).toBe("1")
-    expect(await verifyRemoteBackupSet({
-      storage: client,
-      manifestKey: first.manifestKey,
-      signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
-    })).toEqual(first.manifest)
+    expect(
+      await verifyRemoteBackupSet({
+        storage: client,
+        manifestKey: first.manifestKey,
+        signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+      })
+    ).toEqual(first.manifest)
 
     const beforeRetry = await client.listKeys("")
     const beforeDaily = beforeRetry.filter((key) => key === first.manifestKey)
@@ -157,19 +158,16 @@ describe("external R2-style backup (Spec 004, 8.1/T13)", () => {
     expect(await client.listKeys("")).toEqual(beforeRetry)
 
     // A corrupted existing daily set is reported and never replaced by another valid set.
-    const raw = JSON.parse(new TextDecoder().decode(await client.getObject(first.manifestKey))) as Record<
-      string,
-      unknown
-    >
+    const raw = JSON.parse(
+      new TextDecoder().decode(await client.getObject(first.manifestKey))
+    ) as Record<string, unknown>
     const tampered = signJson(
       { ...raw, snapshotAt: "2026-12-24T03:00:01.000Z" },
       generateEd25519KeyPair().privateKey
     )
-    await client.putObject(
-      first.manifestKey,
-      new TextEncoder().encode(JSON.stringify(tampered)),
-      { condition: false }
-    )
+    await client.putObject(first.manifestKey, new TextEncoder().encode(JSON.stringify(tampered)), {
+      condition: false,
+    })
     const alerts: string[] = []
     const failed = await createExternalBackup({
       ...options,
@@ -217,7 +215,10 @@ const backupOptions = async (
   clock: ManualClock,
   age: Awaited<ReturnType<typeof generateAgeIdentity>>,
   signing: ReturnType<typeof generateEd25519KeyPair>,
-  overrides: { storage?: S3ObjectStorage; erasureDestination?: ReturnType<typeof createS3ErasureDestination> } = {}
+  overrides: {
+    storage?: S3ObjectStorage
+    erasureDestination?: ReturnType<typeof createS3ErasureDestination>
+  } = {}
 ) => {
   const organizationId = await database.createOrganization()
   await insertErasure(database.pool, organizationId, "pending")
@@ -240,7 +241,10 @@ const backupOptions = async (
   }
 }
 
-const failingStorage = (base: S3ObjectStorage, blocked: (key: string) => boolean): S3ObjectStorage => ({
+const failingStorage = (
+  base: S3ObjectStorage,
+  blocked: (key: string) => boolean
+): S3ObjectStorage => ({
   putObject: async (key, data, options) => {
     if (blocked(key)) throw new Error("injected boundary failure")
     return base.putObject(key, data, options)
@@ -277,9 +281,9 @@ describe("external GFS copies and erasure cycles (Spec 004, 8.1/T14)", () => {
       signingPublicKeys: keys,
     })
     expect(weekly.id).toBe(first.manifest.id)
-    expect(
-      await client.getObject(`weekly/2026-W51/${weekly.id}/database.dump.age`)
-    ).toEqual(await client.getObject(`daily/2026-12-20/${first.manifest.id}/database.dump.age`))
+    expect(await client.getObject(`weekly/2026-W51/${weekly.id}/database.dump.age`)).toEqual(
+      await client.getObject(`daily/2026-12-20/${first.manifest.id}/database.dump.age`)
+    )
     // Delete the daily set completely to simulate lifecycle expiration; the weekly copy must verify.
     for (const key of await client.listKeys("daily/")) {
       await deleteForTest(test, key)
@@ -357,7 +361,9 @@ describe("external GFS copies and erasure cycles (Spec 004, 8.1/T14)", () => {
       createExternalBackup({ ...sunday, alert: (event) => alerts.push(event.code) })
     ).rejects.toThrow(/injected boundary failure/)
     expect(alerts).toContain("remote-backup-copy-failed")
-    expect(await client.getObject("daily/2026-12-20/backup-manifest.json")).toBeInstanceOf(Uint8Array)
+    expect(await client.getObject("daily/2026-12-20/backup-manifest.json")).toBeInstanceOf(
+      Uint8Array
+    )
     const retry = await createExternalBackup({
       ...sunday,
       storage: client,
@@ -460,7 +466,9 @@ describe("external GFS copies and erasure cycles (Spec 004, 8.1/T14)", () => {
     const age = await generateAgeIdentity()
     const signing = generateEd25519KeyPair()
     const destination = createS3ErasureDestination(client)
-    const publish = async (batch: Parameters<ReturnType<typeof createS3ErasureDestination>["write"]>[0]) => {
+    const publish = async (
+      batch: Parameters<ReturnType<typeof createS3ErasureDestination>["write"]>[0]
+    ) => {
       const stored = await destination.write(batch)
       const envelope = await verifyStoredErasureBatch({
         destination,
@@ -589,17 +597,24 @@ describe("P3q operations CLIs", () => {
       PORTFOLIO_CONFIG_PAYLOAD_FILE: payloadFile,
       PORTFOLIO_AGE_RECIPIENT: age.recipient,
       PORTFOLIO_R2_ENDPOINT: s3.endpoint,
-      PORTFOLIO_R2_BUCKET: client instanceof S3Storage ? (client as unknown as { base: { bucket: string } }).base.bucket : "",
+      PORTFOLIO_R2_BUCKET:
+        client instanceof S3Storage
+          ? (client as unknown as { base: { bucket: string } }).base.bucket
+          : "",
       PORTFOLIO_R2_ACCESS_KEY_ID: s3.accessKeyId,
       PORTFOLIO_R2_SECRET_ACCESS_KEY: s3.secretAccessKey,
     }
     const cli = fileURLToPath(new URL("./cli/upload-config.ts", import.meta.url))
     const result = await runCli(cli, env)
     expect(result.code).toBe(0)
-    expect(result.stdout).toMatch(/^config package published: version=5 sha256=[0-9a-f]{64} size=\d+ status=created\n$/)
+    expect(result.stdout).toMatch(
+      /^config package published: version=5 sha256=[0-9a-f]{64} size=\d+ status=created\n$/
+    )
     expect(result.stdout + result.stderr).not.toContain("synthetic-secret-value")
     const object = await client.getObject("config/config-v5.json.enc")
-    expect(JSON.parse(new TextDecoder().decode(await decryptAge(object, age.identity)))).toEqual(payload)
+    expect(JSON.parse(new TextDecoder().decode(await decryptAge(object, age.identity)))).toEqual(
+      payload
+    )
     const repeated = await runCli(cli, env)
     expect(repeated.code).toBe(1)
     expect(repeated.stderr).toContain("config package version already exists")
@@ -735,12 +750,7 @@ describe("periodic remote verification with public keys only (Spec 004, 8.1/T13)
     const age2 = await generateAgeIdentity()
     const signing2 = generateEd25519KeyPair()
     const created2 = await createExternalBackup(
-      await backupOptions(
-        fresh.client,
-        new ManualClock("2026-12-24T03:00:00.000Z"),
-        age2,
-        signing2
-      )
+      await backupOptions(fresh.client, new ManualClock("2026-12-24T03:00:00.000Z"), age2, signing2)
     )
     const delayed = await verifyRemoteState({
       storage: fresh.client,
@@ -766,12 +776,7 @@ describe("periodic remote verification with public keys only (Spec 004, 8.1/T13)
     const age = await generateAgeIdentity()
     const signing = generateEd25519KeyPair()
     const created = await createExternalBackup(
-      await backupOptions(
-        client,
-        new ManualClock("2026-12-24T03:00:00.000Z"),
-        age,
-        signing
-      )
+      await backupOptions(client, new ManualClock("2026-12-24T03:00:00.000Z"), age, signing)
     )
     const cli = fileURLToPath(new URL("./cli/verify-backups.ts", import.meta.url))
     const result = await runCli(cli, {
@@ -787,9 +792,7 @@ describe("periodic remote verification with public keys only (Spec 004, 8.1/T13)
       PORTFOLIO_MAX_COVERAGE_DELAY_SECONDS: "9000000",
     })
     expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" })
-    expect(result.stdout).toMatch(
-      /^remote verification ok: manifests=[0-9]+ batches=[0-9]+\n$/
-    )
+    expect(result.stdout).toMatch(/^remote verification ok: manifests=[0-9]+ batches=[0-9]+\n$/)
     expect(created.manifest.id).toBeTruthy()
   })
 })

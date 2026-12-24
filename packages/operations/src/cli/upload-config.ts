@@ -66,7 +66,10 @@ const main = async (): Promise<void> => {
     try {
       payload = readPayload(env.PORTFOLIO_CONFIG_PAYLOAD_FILE!)
     } catch (error) {
-      if (error instanceof Error && error.message === "config payload file is not a private regular file") {
+      if (
+        error instanceof Error &&
+        error.message === "config payload file is not a private regular file"
+      ) {
         throw error
       }
       throw new Error("config package failed")
