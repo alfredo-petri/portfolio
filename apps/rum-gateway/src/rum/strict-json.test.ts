@@ -52,7 +52,14 @@ describe("parseStrictJson", () => {
     expect(decodeStrictUtf8(Buffer.from("ação", "utf8"))).toBe("ação")
   })
 
-  it("rejects trailing data, missing values and BOM", () => {
+  it("strips a single UTF-8 BOM before parsing", () => {
+    const decoded = decodeStrictUtf8(Buffer.from("\ufeff{}", "utf8"))
+    expect(decoded).toBe("{}")
+    expect(parseStrictJson(decoded)).toEqual({})
+    expect(() => parseStrictJson("\ufeff{}")).toThrow(StrictJsonError)
+  })
+
+  it("rejects trailing data, missing values and raw BOM", () => {
     invalid('{"a":1} trailing')
     invalid('{"a":}')
     invalid('{"a":1')

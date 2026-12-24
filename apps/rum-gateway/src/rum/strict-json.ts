@@ -15,11 +15,13 @@ function fail(): never {
 const decodeUtf8 = new TextDecoder("utf-8", { fatal: true })
 
 export const decodeStrictUtf8 = (bytes: Buffer): string => {
+  let decoded: string
   try {
-    return decodeUtf8.decode(bytes)
+    decoded = decodeUtf8.decode(bytes)
   } catch {
     throw new StrictJsonError()
   }
+  return decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded
 }
 
 const hasUnpairedSurrogate = (value: string): boolean => {

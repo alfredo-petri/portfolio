@@ -24,6 +24,7 @@ export type GatewayLimits = {
   forwardTimeoutMs: number
   maxInFlight: number
   maxConnections: number
+  rejectTimeoutMs: number
 }
 
 export const LIMITS: GatewayLimits = {
@@ -35,12 +36,14 @@ export const LIMITS: GatewayLimits = {
   forwardTimeoutMs: 1_000,
   maxInFlight: 64,
   maxConnections: 128,
+  rejectTimeoutMs: 250,
 }
 
 export type GatewayServerOptions = {
   config: GatewayConfig
   limits?: Partial<GatewayLimits>
   random?: () => number
+  now?: () => number
   telemetryOptions?: Partial<TelemetryConfig>
   isReady?: () => boolean
 }
@@ -79,8 +82,20 @@ const CRLF = Buffer.from("\r\n")
 const HEADER_END = Buffer.from("\r\n\r\n")
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
 const HEADER_VALUE = /^[\t\x20-\x7e]*$/
-const METHOD = /^[A-Z]{1,16}$/
 const PATH = /^\/[\x21-\x7e]*$/
+const DISCARDED_HEADERS = new Set([
+  "authorization",
+  "cookie",
+  "forwarded",
+  "proxy-authorization",
+  "referer",
+  "user-agent",
+  "x-api-key",
+  "x-forwarded-for",
+  "x-real-ip",
+])
+const isDiscardedHeader = (name: string): boolean =>
+  DISCARDED_HEADERS.has(name) || name.startsWith("x-forwarded-")
 
 const errorBody = (status: number): string =>
   JSON.stringify({ error: { code: ERROR_CODES[status] ?? "invalid_request" } })
@@ -133,7 +148,7 @@ const parseHead = (raw: string, maxHeaders: number): Head => {
   const parts = requestLine.split(" ")
   if (parts.length !== 3) fail()
   const [method, target, version] = parts as [string, string, string]
-  if (!METHOD.test(method)) fail()
+  if (!TOKEN.test(method)) fail()
   if (!PATH.test(target) || target.length > 2_048) fail()
   if (version !== "HTTP/1.1") fail()
   const headers = new Map<string, string>()
@@ -145,10 +160,11 @@ const parseHead = (raw: string, maxHeaders: number): Head => {
     if (colon <= 0) fail()
     const name = line.slice(0, colon)
     if (!TOKEN.test(name)) fail()
+    const key = name.toLowerCase()
+    if (isDiscardedHeader(key)) continue
     const rawValue = line.slice(colon + 1)
     if (!isAsciiLine(rawValue)) fail()
     const value = rawValue.trim()
-    const key = name.toLowerCase()
     if (headers.has(key)) fail()
     headers.set(key, value)
   }
@@ -168,7 +184,7 @@ const parseFraming = (headers: Map<string, string>): BodyMode => {
     return { kind: "chunked" }
   }
   if (length !== undefined) {
-    if (!/^(0|[1-9]\d{0,9})$/.test(length)) fail()
+    if (!/^(0|[1-9]\d*)$/.test(length)) fail()
     return { kind: "length", length: Number(length) }
   }
   return { kind: "none" }
@@ -236,6 +252,7 @@ export const createGatewayServer = ({
   config,
   limits: limitOverrides = {},
   random = Math.random,
+  now = Date.now,
   telemetryOptions = {},
   isReady = () => true,
 }: GatewayServerOptions): Gateway => {
@@ -254,11 +271,27 @@ export const createGatewayServer = ({
     destroy: () => void
     keepOnDrain: () => boolean
   }>()
+  const rejectedSockets = new Set<Socket>()
   let inFlight = 0
+
+  const rejectConnection = (socket: Socket) => {
+    socket.setNoDelay(true)
+    socket.on("error", () => {})
+    socket.on("data", () => {})
+    rejectedSockets.add(socket)
+    const timer = setTimeout(() => {
+      socket.destroy()
+    }, limits.rejectTimeoutMs)
+    socket.once("close", () => {
+      clearTimeout(timer)
+      rejectedSockets.delete(socket)
+    })
+    socket.end(responseBytes(503, errorBody(503)))
+  }
 
   const handleConnection = (socket: Socket) => {
     if (connections.size >= limits.maxConnections) {
-      socket.destroy()
+      rejectConnection(socket)
       return
     }
     socket.setNoDelay(true)
@@ -317,6 +350,7 @@ export const createGatewayServer = ({
       const durationMs = Math.max(0, performance.now() - startedAt)
       const span = telemetry.tracer.startSpan(`HTTP ${method}`, {
         kind: SpanKind.SERVER,
+        startTime: new Date(performance.timeOrigin + startedAt),
         attributes: {
           "http.request.method": method,
           "http.route": route,
@@ -400,6 +434,7 @@ export const createGatewayServer = ({
         result = validateRumPayload(body, {
           deploymentEnvironment: telemetryEnvironment(config),
           acceptedVersionPairs: config.acceptedVersionPairs,
+          nowMs: now(),
         })
       } catch {
         sendStatus(400)
@@ -639,7 +674,8 @@ export const createGatewayServer = ({
 
     const connection = {
       destroy,
-      keepOnDrain: () => phase === "processing" && !responded,
+      keepOnDrain: () =>
+        !responded && (phase === "length" || phase === "chunked" || phase === "processing"),
     }
     connections.add(connection)
 
@@ -658,12 +694,14 @@ export const createGatewayServer = ({
     for (const connection of connections) {
       if (!connection.keepOnDrain()) connection.destroy()
     }
+    for (const socket of rejectedSockets) socket.destroy()
   }
 
   const close = (): Promise<void> => {
     if (closedPromise) return closedPromise
     closedPromise = (async () => {
       for (const connection of connections) connection.destroy()
+      for (const socket of rejectedSockets) socket.destroy()
       if (server.listening) {
         await new Promise<void>((resolve) => {
           server.close(() => resolve())

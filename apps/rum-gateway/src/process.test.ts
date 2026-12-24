@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process"
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs"
-import type { Server } from "node:net"
+import { connect, type Server } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
@@ -13,6 +13,9 @@ import {
   COMMIT,
   ORIGIN,
   VERSION,
+  browserTracePayloads,
+  parseRawBody,
+  parseRawStatus,
   request,
   startTestGateway,
   validPayload,
@@ -350,5 +353,108 @@ describe("gateway process entrypoint", () => {
     expect(stderr()).toContain("RUM_GATEWAY_SOCKET_PATH is not a socket")
     expect(existsSync(socket)).toBe(true)
     expect(stderr()).not.toContain("keep-me")
+  }, 20_000)
+
+  it("loads validated contingency version pairs from RUM_VERSION_ALLOWLIST and rejects cross combinations", async () => {
+    const collector = await startCollector()
+    cleanups.push(async () => {
+      await collector.close()
+    })
+    const observed = { serviceVersion: "1.2.4", vcsRevision: "f".repeat(40) }
+    const dir = tempDirectory()
+    const socket = join(dir, "allowlist.sock")
+    const { child: main, stderr } = launchMain(socket, collector.url, {
+      RUM_VERSION_ALLOWLIST: `${observed.serviceVersion}:${observed.vcsRevision}`,
+    })
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+      main.once("exit", (code, signal) => resolve({ code, signal: signal ?? null }))
+    )
+    try {
+      await waitForHealth(socket, main, stderr)
+      const post = (version: string, revision: string) =>
+        request(socket, {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(validPayload({ version, revision })),
+        })
+      expect((await post(VERSION, COMMIT)).status).toBe(200)
+      expect((await post(observed.serviceVersion, observed.vcsRevision)).status).toBe(200)
+      expect((await post(VERSION, observed.vcsRevision)).status).toBe(400)
+      expect((await post(observed.serviceVersion, COMMIT)).status).toBe(400)
+      expect(browserTracePayloads(collector.requests)).toHaveLength(2)
+      main.kill("SIGTERM")
+      expect(await exited).toEqual({ code: 0, signal: null })
+      expect(stderr()).toBe("")
+    } finally {
+      if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+      rmSync(socket, { force: true })
+    }
+  }, 20_000)
+
+  it("refuses an invalid RUM_VERSION_ALLOWLIST before listening without echoing its value", async () => {
+    const collector = await startCollector()
+    cleanups.push(async () => {
+      await collector.close()
+    })
+    const dir = tempDirectory()
+    const socket = join(dir, "bad-allowlist.sock")
+    const invalid = "1.2.4:secret-allowlist-value"
+    const { child: main, stderr } = launchMain(socket, collector.url, {
+      RUM_VERSION_ALLOWLIST: invalid,
+    })
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+      main.once("exit", (code, signal) => resolve({ code, signal: signal ?? null }))
+    )
+    expect(await exited).toEqual({ code: 1, signal: null })
+    expect(stderr()).toContain("RUM_VERSION_ALLOWLIST")
+    expect(stderr()).not.toContain("secret-allowlist-value")
+    expect(existsSync(socket)).toBe(false)
+  }, 20_000)
+
+  it("finishes an accepted request whose body is still in progress when SIGTERM arrives", async () => {
+    const collector = await startCollector()
+    cleanups.push(async () => {
+      await collector.close()
+    })
+    const dir = tempDirectory()
+    const socket = join(dir, "drain-body.sock")
+    const { child: main, stderr } = launchMain(socket, collector.url)
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
+      main.once("exit", (code, signal) => resolve({ code, signal: signal ?? null }))
+    )
+    try {
+      await waitForHealth(socket, main, stderr)
+      const payload = JSON.stringify(validPayload())
+      const client = connect(socket)
+      await new Promise<void>((resolve) => client.once("connect", () => resolve()))
+      const received: Buffer[] = []
+      client.on("data", (chunk: Buffer) => received.push(chunk))
+      const closed = new Promise<void>((resolve) => client.once("close", () => resolve()))
+      const split = Math.min(20, payload.length)
+      client.write(
+        `POST /rum/v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload.slice(0, split)}`
+      )
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      const started = Date.now()
+      main.kill("SIGTERM")
+      main.kill("SIGINT")
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      client.write(payload.slice(split))
+      await Promise.race([
+        closed,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("request did not finish during drain")), 3_000)
+        ),
+      ])
+      const response = Buffer.concat(received)
+      expect(parseRawStatus(response)).toBe(200)
+      expect(parseRawBody(response)).toBe("{}")
+      expect(await exited).toEqual({ code: 0, signal: null })
+      expect(Date.now() - started).toBeLessThan(4_000)
+      expect(stderr()).toBe("")
+      expect(browserTracePayloads(collector.requests)).toHaveLength(1)
+    } finally {
+      if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+      rmSync(socket, { force: true })
+    }
   }, 20_000)
 })

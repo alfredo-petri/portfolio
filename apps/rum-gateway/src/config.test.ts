@@ -232,6 +232,47 @@ describe("loadGatewayConfig", () => {
     ).toThrow(/SERVICE_VERSION/)
   })
 
+  it("loads optional validated contingency pairs from RUM_VERSION_ALLOWLIST", () => {
+    const observed = { serviceVersion: "1.2.4", vcsRevision: "b".repeat(40) }
+    const second = { serviceVersion: "1.2.5", vcsRevision: "c".repeat(40) }
+    const config = load(
+      production({
+        RUM_VERSION_ALLOWLIST: `${observed.serviceVersion}:${observed.vcsRevision},${second.serviceVersion}:${second.vcsRevision}`,
+      }),
+      { extraVersionPairs: [second] }
+    )
+    expect(config.acceptedVersionPairs).toEqual([
+      { serviceVersion: VERSION, vcsRevision: COMMIT },
+      observed,
+      second,
+    ])
+    expect(
+      load(production({ RUM_VERSION_ALLOWLIST: `${VERSION}:${COMMIT}` })).acceptedVersionPairs
+    ).toEqual([{ serviceVersion: VERSION, vcsRevision: COMMIT }])
+
+    for (const invalid of [
+      "",
+      "1.2.4",
+      "1.2.4:abc",
+      "1.2.4+sha:" + "b".repeat(40),
+      `1.2.4:${"B".repeat(40)}`,
+      `1.2.4:${"b".repeat(40)},`,
+      `,1.2.4:${"b".repeat(40)}`,
+      `1.2.4:${"b".repeat(40)}:extra`,
+      "secret-allowlist-value",
+    ]) {
+      expectError(production({ RUM_VERSION_ALLOWLIST: invalid }), /RUM_VERSION_ALLOWLIST/)
+      if (invalid !== "") {
+        try {
+          load(production({ RUM_VERSION_ALLOWLIST: invalid }))
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          expect(message).not.toContain(invalid)
+        }
+      }
+    }
+  })
+
   it("accepts contingency descriptor pairs and rejects cross combinations by pairing", () => {
     const observed = { serviceVersion: "1.2.4", vcsRevision: "b".repeat(40) }
     const config = load(production(), { extraVersionPairs: [observed] })

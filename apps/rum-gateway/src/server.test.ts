@@ -7,6 +7,7 @@ import {
   VERSION,
   browserTracePayloads,
   constRandom,
+  metricsOf,
   metricTotals,
   request,
   startTestGateway,
@@ -325,5 +326,72 @@ describe("RUM-01 valid payload", () => {
     expect(traces).toBeDefined()
     expect(traces!.text).toContain("portfolio-rum-gateway")
     expect(traces!.text).not.toContain(sentinel)
+  })
+
+  it("starts the gateway span at the real request start and matches the metric duration", async () => {
+    const collector = await startCollector((_req, res, body) => {
+      if (body.includes("portfolio-web")) {
+        setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end("{}"), 150)
+      } else {
+        res.writeHead(200, { "content-type": "application/json" }).end("{}")
+      }
+    })
+    cleanups.push(async () => {
+      await collector.close()
+    })
+    const test = await startTestGateway({ collectorUrl: collector.url })
+    cleanups.push(async () => {
+      await test.close()
+    })
+    const started = Date.now()
+    const response = await request(test.socket, {
+      headers: { "content-type": "application/json", origin: ORIGIN },
+      body: JSON.stringify(validPayload()),
+    })
+    expect(response.status).toBe(200)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(100)
+    await test.gateway.telemetry.forceFlush()
+
+    const metric = metricsOf(test.metricExporter).find(
+      (item) => item.descriptor.name === "http.server.request.duration"
+    )
+    const point = (
+      metric?.dataPoints as unknown as
+        | { attributes?: Record<string, unknown>; value?: { sum?: number } }[]
+        | undefined
+    )?.find((item) => item.attributes?.["http.route"] === "/rum/v1/traces")
+    const metricSum = point?.value?.sum
+    expect(metricSum).toBeGreaterThan(100)
+
+    type TracePayload = {
+      resourceSpans: {
+        resource: { attributes: { key: string; value: { stringValue?: string } }[] }
+        scopeSpans: { spans: Record<string, unknown>[] }[]
+      }[]
+    }
+    const spans = collector.requests
+      .filter((item) => item.path === "/v1/traces")
+      .flatMap((item) => {
+        const payload = item.json as TracePayload | undefined
+        if (!payload) return []
+        const resource = payload.resourceSpans[0]?.resource.attributes
+        const isGateway =
+          resource?.some(
+            (attr) =>
+              attr.key === "service.name" && attr.value.stringValue === "portfolio-rum-gateway"
+          ) ?? false
+        if (!isGateway) return []
+        return payload.resourceSpans.flatMap((rs) => rs.scopeSpans.flatMap((ss) => ss.spans))
+      })
+    const span = spans.find((item) => item.name === "HTTP POST")
+    expect(span).toBeDefined()
+    const startNs = BigInt(String(span!.startTimeUnixNano))
+    const endNs = BigInt(String(span!.endTimeUnixNano))
+    const spanDurationMs = Number(endNs - startNs) / 1_000_000
+    expect(spanDurationMs).toBeGreaterThan(100)
+    expect(Math.abs(spanDurationMs - metricSum!)).toBeLessThan(50)
+    const startMs = Number(startNs) / 1_000_000
+    expect(startMs).toBeGreaterThan(started - 1_000)
+    expect(startMs).toBeLessThan(started + 100)
   })
 })

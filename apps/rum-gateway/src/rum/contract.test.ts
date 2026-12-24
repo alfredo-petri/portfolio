@@ -13,9 +13,11 @@ const INSTANCE = "b".repeat(32)
 const TRACE = "c".repeat(32)
 const SPAN_ID = "d".repeat(16)
 const FINGERPRINT = "e".repeat(64)
+const NOW_MS = 1_700_000_000_000
 const OPTIONS: RumValidationOptions = {
   deploymentEnvironment: "production",
   acceptedVersionPairs: [{ serviceVersion: VERSION, vcsRevision: COMMIT }],
+  nowMs: NOW_MS,
 }
 
 const pair = (key: string, value: Record<string, unknown>) => ({
@@ -157,6 +159,7 @@ describe("validateRumPayload", () => {
       const result = validate(payload(), {
         deploymentEnvironment: environment,
         acceptedVersionPairs: OPTIONS.acceptedVersionPairs,
+        nowMs: NOW_MS,
       })
       expect(result.ok).toBe(true)
       if (!result.ok) continue
@@ -366,6 +369,7 @@ describe("validateRumPayload", () => {
     const both = {
       deploymentEnvironment: "preview",
       acceptedVersionPairs: [{ serviceVersion: VERSION, vcsRevision: COMMIT }, observed],
+      nowMs: NOW_MS,
     }
     const withVersion = (version: string, revision: string) =>
       payload(
@@ -459,6 +463,41 @@ describe("validateRumPayload", () => {
     const result = validate(payload([...spans, virtualSpan()]))
     expect(result).toMatchObject({ ok: false, reason: "too_many_spans" })
     expectInvalid(payload([]))
+  })
+
+  it("enforces the timestamp window of 24 h past to 5 min future around the injected clock", () => {
+    const nowNs = BigInt(NOW_MS) * 1_000_000n
+    const past = 24n * 60n * 60n * 1_000_000_000n
+    const future = 5n * 60n * 1_000_000_000n
+    const withTimes = (start: bigint, end: bigint, extra: Record<string, unknown>[] = []) =>
+      validate(
+        payload(
+          [
+            virtualSpan({
+              startTimeUnixNano: start.toString(),
+              endTimeUnixNano: end.toString(),
+            }),
+          ],
+          extra
+        )
+      )
+    expect(withTimes(nowNs - past, nowNs).ok).toBe(true)
+    expect(withTimes(nowNs - past - 1n, nowNs).ok).toBe(false)
+    expect(withTimes(nowNs, nowNs + future).ok).toBe(true)
+    expect(withTimes(nowNs, nowNs + future + 1n).ok).toBe(false)
+    expect(withTimes(nowNs, nowNs).ok).toBe(true)
+    expect(withTimes(0n, 0n).ok).toBe(false)
+    expect(withTimes((1n << 64n) - 1n, (1n << 64n) - 1n).ok).toBe(false)
+    expect(withTimes(nowNs - 1_000n, nowNs - 2_000n).ok).toBe(false)
+    const valid = virtualSpan({ spanId: "1".repeat(16) })
+    const invalid = virtualSpan({
+      spanId: "2".repeat(16),
+      startTimeUnixNano: (nowNs + future + 1n).toString(),
+      endTimeUnixNano: (nowNs + future + 2n).toString(),
+    })
+    const batch = validate(payload([valid, invalid]))
+    expect(batch.ok).toBe(false)
+    if (!batch.ok) expect(batch.reason).toBe("invalid")
   })
 
   it("rejects malformed bodies and reports replacement when the reserved field was scanned", () => {

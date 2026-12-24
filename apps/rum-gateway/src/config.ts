@@ -47,6 +47,7 @@ const gatewayShape = {
   OTEL_EXPORTER_OTLP_ENDPOINT: optionalOtlpEndpoint,
   TRACE_SAMPLE_RATIO: ratioBetween(0.01, 1).default(1),
   RUM_SAMPLE_RATIO: ratioBetween(0.1, 1).default(1),
+  RUM_VERSION_ALLOWLIST: z.string().optional(),
   SHUTDOWN_TIMEOUT_MS: integerBetween(3_000, 4_000).default(4_000),
   HOST: z.string().optional(),
   PORT: z.string().optional(),
@@ -67,6 +68,12 @@ const gatewayEnvSchema = z.strictObject(gatewayShape).superRefine((env, context)
   }
   if (env.SERVICE_VERSION !== undefined && !isReleaseVersion(env.SERVICE_VERSION)) {
     report("SERVICE_VERSION", "must be a release version without suffix")
+  }
+  if (
+    env.RUM_VERSION_ALLOWLIST !== undefined &&
+    decodeVersionAllowlist(env.RUM_VERSION_ALLOWLIST) === undefined
+  ) {
+    report("RUM_VERSION_ALLOWLIST", "must be a comma-separated list of version:SHA pairs")
   }
   if (runtimeEnv !== "production") return
   if (env.WEB_ORIGINS.length !== 1 || env.WEB_ORIGINS[0] !== CANONICAL_ORIGIN) {
@@ -89,6 +96,19 @@ export type LoadGatewayConfigOptions = {
 
 const invalidPair = (name: string) =>
   new Error(`Invalid configuration: ${name}: has an invalid descriptor pair`)
+
+const decodeVersionAllowlist = (value: string): VersionPair[] | undefined => {
+  if (value === "") return undefined
+  const pairs: VersionPair[] = []
+  for (const entry of value.split(",")) {
+    const parts = entry.split(":")
+    if (parts.length !== 2) return undefined
+    const [serviceVersion, vcsRevision] = parts as [string, string]
+    if (!isReleaseVersion(serviceVersion) || !/^[0-9a-f]{40}$/.test(vcsRevision)) return undefined
+    pairs.push({ serviceVersion, vcsRevision })
+  }
+  return pairs
+}
 
 const validatePairs = (pairs: readonly VersionPair[]): VersionPair[] =>
   pairs.map((pair) => {
@@ -116,7 +136,23 @@ export const loadGatewayConfig = (
     serviceVersion,
     vcsRevision: parsed.SERVICE_COMMIT_SHA,
   }
-  const extra = validatePairs(extraVersionPairs)
+  const envPairs =
+    parsed.RUM_VERSION_ALLOWLIST === undefined
+      ? []
+      : (decodeVersionAllowlist(parsed.RUM_VERSION_ALLOWLIST) ?? [])
+  const extra = validatePairs([...envPairs, ...extraVersionPairs])
+  const accepted: VersionPair[] = [local]
+  for (const pair of extra) {
+    if (
+      !accepted.some(
+        (existing) =>
+          existing.serviceVersion === pair.serviceVersion &&
+          existing.vcsRevision === pair.vcsRevision
+      )
+    ) {
+      accepted.push(pair)
+    }
+  }
   return {
     serviceVersion,
     serviceCommitSha: parsed.SERVICE_COMMIT_SHA,
@@ -130,12 +166,6 @@ export const loadGatewayConfig = (
     traceSampleRatio: parsed.TRACE_SAMPLE_RATIO,
     rumSampleRatio: parsed.RUM_SAMPLE_RATIO,
     shutdownTimeoutMs: parsed.SHUTDOWN_TIMEOUT_MS,
-    acceptedVersionPairs: [
-      local,
-      ...extra.filter(
-        (pair) =>
-          pair.serviceVersion !== local.serviceVersion || pair.vcsRevision !== local.vcsRevision
-      ),
-    ],
+    acceptedVersionPairs: accepted,
   }
 }

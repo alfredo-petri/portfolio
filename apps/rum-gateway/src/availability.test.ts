@@ -130,9 +130,10 @@ describe("RUM-10 collector unavailable, slow or partial", () => {
     expect(ok.status).toBe(503)
   })
 
-  it("times out a collector that sends response headers one byte at a time", async () => {
+  it("times out a collector that sends response headers one byte at a time, near the deadline", async () => {
     const sockets = new Set<Socket>()
     let closed = false
+    const timers = new Set<NodeJS.Timeout>()
     const server = createNetServer((socket) => {
       sockets.add(socket)
       socket.on("close", () => {
@@ -141,13 +142,29 @@ describe("RUM-10 collector unavailable, slow or partial", () => {
       })
       socket.on("error", () => {})
       socket.on("data", () => {
-        socket.write("HTTP/1.1 200 OK\r\nX-Partial: ")
+        const response = "HTTP/1.1 200 OK\r\nX-Partial: "
+        let index = 0
+        const timer = setInterval(() => {
+          if (index >= response.length) {
+            clearInterval(timer)
+            timers.delete(timer)
+            return
+          }
+          socket.write(response[index]!)
+          index++
+        }, 15)
+        timers.add(timer)
+        socket.on("close", () => {
+          clearInterval(timer)
+          timers.delete(timer)
+        })
       })
     })
     server.listen(0, "127.0.0.1")
     await once(server, "listening")
     const port = (server.address() as AddressInfo).port
     cleanups.push(async () => {
+      for (const timer of timers) clearInterval(timer)
       for (const socket of sockets) socket.destroy()
       await new Promise<void>((resolve) => server.close(() => resolve()))
     })
@@ -165,7 +182,10 @@ describe("RUM-10 collector unavailable, slow or partial", () => {
       body: bodyText,
     })
     expect(response.status).toBe(503)
-    expect(Date.now() - started).toBeLessThan(800)
+    const elapsed = Date.now() - started
+    // 28 bytes * 15 ms would last 420 ms; the 120 ms forwarding deadline must win.
+    expect(elapsed).toBeGreaterThanOrEqual(80)
+    expect(elapsed).toBeLessThan(350)
     await waitFor(() => closed, 1_000)
   })
 

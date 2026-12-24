@@ -34,6 +34,9 @@ const setup = async (options: Parameters<typeof startTestGateway>[0] = {}) => {
 
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
 
+const rawFrom = (lines: string[], body: string | Buffer): string =>
+  `${lines.join("\r\n")}\r\n\r\n${Buffer.isBuffer(body) ? body.toString("latin1") : body}`
+
 const expectRejectedGeneric = async (response: { status: number; text: string }, status = 400) => {
   expect(response.status).toBe(status)
   expect(JSON.parse(response.text)).toEqual({
@@ -61,6 +64,21 @@ const expectNoLeak = async (collector: Collector, lines: string[], sentinel: str
 }
 
 describe("RUM-02 malformed JSON and hostile JSON", () => {
+  it("accepts a valid payload prefixed by a UTF-8 BOM", async () => {
+    const { socket, collector } = await setup()
+    const body = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(JSON.stringify(validPayload())),
+    ])
+    const response = await request(socket, {
+      headers: { "content-type": "application/json" },
+      body,
+    })
+    expect(response.status).toBe(200)
+    expect(JSON.parse(response.text)).toEqual({})
+    expect(browserTracePayloads(collector.requests)).toHaveLength(1)
+  })
+
   it("rejects malformed, duplicated, extreme, deep and invalid Unicode bodies without echoing", async () => {
     const { gateway, socket, collector, lines } = await setup()
     const sentinel = "malformed-sentinel-Zelda"
@@ -75,7 +93,6 @@ describe("RUM-02 malformed JSON and hostile JSON", () => {
       `{"resourceSpans":"${sentinel}"} trailing`,
       `{"${sentinel}":"\\ud800"}`,
       Buffer.concat([Buffer.from(`{"${sentinel}":1}`), Buffer.from([0xff])]),
-      Buffer.from(`\ufeff{"${sentinel}":1}`, "utf8"),
       `{"${sentinel}":01}`,
     ]
     for (const body of bodies) {
@@ -338,6 +355,45 @@ describe("RUM-04 and RUM-04b types, values, limits and descriptor SHA", () => {
   })
 })
 
+describe("timestamp window around the gateway clock", () => {
+  it("accepts the four borders and rejects 0, max uint64 and a mixed invalid batch without forwarding", async () => {
+    const nowMs = 1_700_000_000_000
+    const nowNs = BigInt(nowMs) * 1_000_000n
+    const past = 24n * 60n * 60n * 1_000_000_000n
+    const future = 5n * 60n * 1_000_000_000n
+    const { socket, collector } = await setup({ serve: { now: () => nowMs } })
+    const post = (spans: Record<string, unknown>[]) =>
+      request(socket, {
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(validPayload({ spans })),
+      })
+    const spanAt = (start: bigint, end: bigint, spanId: string) =>
+      validSpan("web_vitals", {
+        spanId,
+        startTimeUnixNano: start.toString(),
+        endTimeUnixNano: end.toString(),
+      })
+    expect((await post([spanAt(nowNs - past, nowNs, "1".repeat(16))])).status).toBe(200)
+    expect((await post([spanAt(nowNs, nowNs + future, "2".repeat(16))])).status).toBe(200)
+    expect((await post([spanAt(nowNs, nowNs, "3".repeat(16))])).status).toBe(200)
+    const rejected = [
+      [spanAt(nowNs - past - 1n, nowNs, "4".repeat(16))],
+      [spanAt(nowNs, nowNs + future + 1n, "5".repeat(16))],
+      [spanAt(nowNs + 1n, nowNs, "6".repeat(16))],
+      [spanAt(0n, 0n, "7".repeat(16))],
+      [spanAt((1n << 64n) - 1n, (1n << 64n) - 1n, "8".repeat(16))],
+      [
+        spanAt(nowNs, nowNs, "9".repeat(16)),
+        spanAt(nowNs + future + 1n, nowNs + future + 2n, "a".repeat(16)),
+      ],
+    ]
+    for (const spans of rejected) {
+      await expectRejectedGeneric(await post(spans))
+    }
+    expect(browserTracePayloads(collector.requests)).toHaveLength(3)
+  })
+})
+
 describe("RUM-05 PII in every allowed string field", () => {
   it("rejects addresses, cookies, URLs, e-mails and names with generic 400 and leaks nothing", async () => {
     const { gateway, socket, collector, lines } = await setup()
@@ -429,6 +485,49 @@ describe("RUM-06 automatic transport headers", () => {
   })
 })
 
+describe("RUM-06 discarded transport headers tolerate non-ASCII and repetition", () => {
+  it("accepts valid payloads with repeated or non-ASCII User-Agent, Referer, Cookie and X-Forwarded-*", async () => {
+    const { gateway, socket, collector, lines } = await setup()
+    const sentinel = "discarded-sentinel-Zelda"
+    const headers = [
+      "POST /rum/v1/traces HTTP/1.1",
+      "Host: localhost",
+      "Content-Type: application/json",
+      `Content-Length: ${Buffer.byteLength(JSON.stringify(validPayload()))}`,
+      "Origin: https://alfredopetri.dev.br",
+    ]
+    const body = JSON.stringify(validPayload())
+    const baseline = await rawExchange(socket, rawFrom([...headers, "User-Agent: baseline"], body))
+    expect(parseRawStatus(baseline)).toBe(200)
+    const nonAscii = Buffer.from(
+      [
+        ...headers,
+        `Cookie: session=${sentinel}`,
+        "Cookie: other=\xff\xfe",
+        "User-Agent: \xff\xfe" + sentinel,
+        "User-Agent: second",
+        `Referer: https://example.test/${sentinel}`,
+        "Referer: \xc3\xa9",
+        `X-Forwarded-For: 203.0.113.7`,
+        "X-Forwarded-For: 203.0.113.8",
+        "X-Forwarded-Proto: \xff",
+        `Authorization: Bearer ${sentinel}`,
+        "Authorization: Basic \xff",
+        "Forwarded: for=203.0.113.7",
+        "Forwarded: \xff",
+      ].join("\r\n") + "\r\n\r\n",
+      "latin1"
+    )
+    const response = await rawExchange(socket, Buffer.concat([nonAscii, Buffer.from(body)]))
+    expect(parseRawStatus(response)).toBe(200)
+    expect(parseRawBody(response)).toBe("{}")
+    expect(Buffer.from(response).toString("utf8")).not.toContain(sentinel)
+    expect(browserTracePayloads(collector.requests)).toHaveLength(2)
+    await gateway.telemetry.forceFlush()
+    await expectNoLeak(collector, lines, sentinel)
+  })
+})
+
 describe("RUM-07 Origin allowlist", () => {
   it("accepts absent or exact origin and rejects divergent, null, external and malformed origins with 403", async () => {
     const { gateway, socket, collector, lines } = await setup()
@@ -508,7 +607,7 @@ describe("RUM-08 method and Content-Type", () => {
   it("answers 405 for methods other than POST and 415 for non-JSON Content-Type, without processing the body", async () => {
     const { gateway, socket, collector, lines } = await setup()
     const sentinel = "method-sentinel"
-    for (const method of ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+    for (const method of ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS", "PROPFIND"]) {
       const response = await request(socket, {
         method,
         headers: { "content-type": "application/json" },
@@ -518,6 +617,15 @@ describe("RUM-08 method and Content-Type", () => {
       expect(response.headers.allow).toBe("POST")
       expect(response.headers["cache-control"]).toBe("no-store")
       if (method !== "HEAD") await expectRejectedGeneric(response, 405)
+    }
+    const validBody = JSON.stringify(validPayload())
+    for (const method of ["post", "get", "A".repeat(100)]) {
+      const raw = await rawExchange(
+        socket,
+        `${method} /rum/v1/traces HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(validBody)}\r\n\r\n${validBody}`
+      )
+      expect(parseRawStatus(raw)).toBe(405)
+      expect(Buffer.from(raw).toString("latin1")).toContain("Allow: POST")
     }
     for (const contentType of [undefined, "text/plain", "application/xml", "application/jsonx"]) {
       const headers: Record<string, string> = contentType ? { "content-type": contentType } : {}

@@ -121,6 +121,7 @@ export type ServeGatewayOptions = {
   config: GatewayConfig
   limits?: Partial<GatewayLimits>
   random?: () => number
+  now?: () => number
   telemetryOptions?: Partial<TelemetryConfig>
   installSignals?: boolean
   processRef?: ProcessLike
@@ -134,6 +135,7 @@ export const serveGateway = async ({
   config,
   limits,
   random,
+  now,
   telemetryOptions,
   installSignals = true,
   processRef = process,
@@ -146,6 +148,7 @@ export const serveGateway = async ({
     config,
     ...(limits ? { limits } : {}),
     ...(random ? { random } : {}),
+    ...(now ? { now } : {}),
     ...(telemetryOptions ? { telemetryOptions } : {}),
     isReady: () => !draining && (ready?.() ?? true),
   }

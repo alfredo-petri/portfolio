@@ -2,6 +2,8 @@ import { decodeStrictUtf8, parseStrictJson, StrictJsonError } from "./strict-jso
 
 export const MAX_BODY_BYTES = 64 * 1024
 export const MAX_SPANS = 64
+export const RUM_TIMESTAMP_PAST_WINDOW_MS = 24 * 60 * 60 * 1000
+export const RUM_TIMESTAMP_FUTURE_WINDOW_MS = 5 * 60 * 1000
 export const RUM_SCOPE = { name: "portfolio.web.rum", version: "1" } as const
 const RESERVED_ENV = "deployment.environment"
 
@@ -29,6 +31,7 @@ export type VersionPair = { serviceVersion: string; vcsRevision: string }
 export type RumValidationOptions = {
   deploymentEnvironment: string
   acceptedVersionPairs: readonly VersionPair[]
+  nowMs?: number
 }
 
 type AttributeValue = { type: "string"; value: string } | { type: "double"; value: number }
@@ -165,7 +168,12 @@ const parseNanos = (value: unknown): bigint => {
   return parsed
 }
 
-const parseSpan = (value: unknown, onReserved: () => void): OtlpSpan => {
+const parseSpan = (
+  value: unknown,
+  onReserved: () => void,
+  windowMin: bigint,
+  windowMax: bigint
+): OtlpSpan => {
   const span = expectRecord(value, [
     "traceId",
     "spanId",
@@ -185,6 +193,7 @@ const parseSpan = (value: unknown, onReserved: () => void): OtlpSpan => {
   const start = parseNanos(span.startTimeUnixNano)
   const end = parseNanos(span.endTimeUnixNano)
   if (end < start) fail()
+  if (start < windowMin || start > windowMax || end < windowMin || end > windowMax) fail()
   const attrs = parseAttributes(span.attributes, onReserved)
 
   if (name === "web_vitals") {
@@ -260,7 +269,9 @@ const countSpans = (root: unknown): void => {
 const buildPayload = (
   root: unknown,
   options: RumValidationOptions,
-  onReserved: () => void
+  onReserved: () => void,
+  windowMin: bigint,
+  windowMax: bigint
 ): { payload: OtlpPayload; spanCount: number } => {
   countSpans(root)
   const envelope = expectRecord(root, ["resourceSpans"])
@@ -279,7 +290,7 @@ const buildPayload = (
       if (!Array.isArray(scopeSpan.spans)) fail()
       const spans = scopeSpan.spans.map((span) => {
         spanCount++
-        return parseSpan(span, onReserved)
+        return parseSpan(span, onReserved, windowMin, windowMax)
       })
       scopeSpans.push({
         scope: { name: RUM_SCOPE.name, version: RUM_SCOPE.version },
@@ -302,6 +313,11 @@ export const validateRumPayload = (
   const onReserved = () => {
     replaced = true
   }
+  const nowMs = options.nowMs ?? Date.now()
+  if (!Number.isFinite(nowMs)) return { ok: false, reason: "invalid", replaced: false }
+  const nowNs = BigInt(Math.trunc(nowMs)) * 1_000_000n
+  const windowMin = nowNs - BigInt(RUM_TIMESTAMP_PAST_WINDOW_MS) * 1_000_000n
+  const windowMax = nowNs + BigInt(RUM_TIMESTAMP_FUTURE_WINDOW_MS) * 1_000_000n
   let root: unknown
   try {
     const text = decodeStrictUtf8(body)
@@ -313,7 +329,7 @@ export const validateRumPayload = (
     return { ok: false, reason: "invalid", replaced: false }
   }
   try {
-    const { payload, spanCount } = buildPayload(root, options, onReserved)
+    const { payload, spanCount } = buildPayload(root, options, onReserved, windowMin, windowMax)
     return { ok: true, replaced, spanCount, payload }
   } catch (error) {
     if (error === TOO_MANY) return { ok: false, reason: "too_many_spans", replaced }

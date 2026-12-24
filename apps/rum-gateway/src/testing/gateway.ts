@@ -146,11 +146,16 @@ export const validSpan = (
     fingerprint?: string
     traceId?: string
     spanId?: string
+    startTimeUnixNano?: string
+    endTimeUnixNano?: string
     extraAttributes?: { key: string; value: Record<string, unknown> }[]
   } = {}
 ): Record<string, unknown> => {
   const traceId = options.traceId ?? "c".repeat(32)
   const spanId = options.spanId ?? (name === "web_vitals" ? "d".repeat(16) : "e".repeat(16))
+  const nowNs = BigInt(Date.now()) * 1_000_000n
+  const startTimeUnixNano = options.startTimeUnixNano ?? (nowNs - 100_000_000n).toString()
+  const endTimeUnixNano = options.endTimeUnixNano ?? nowNs.toString()
   const attributes: { key: string; value: Record<string, unknown> }[] =
     name === "web_vitals"
       ? [
@@ -172,8 +177,8 @@ export const validSpan = (
     spanId,
     name,
     kind: 1,
-    startTimeUnixNano: "1700000000000000000",
-    endTimeUnixNano: "1700000000001000000",
+    startTimeUnixNano,
+    endTimeUnixNano,
     attributes: [...attributes, ...(options.extraAttributes ?? [])],
   }
 }
@@ -221,6 +226,7 @@ export const rawExchange = (
     const chunks = Array.isArray(input) ? input : [input]
     const socket: Socket = connect(socketPath)
     const received: Buffer[] = []
+    let stopped = false
     const timeoutMs = options.timeoutMs ?? 2_000
     const timer = setTimeout(() => {
       socket.destroy()
@@ -236,15 +242,18 @@ export const rawExchange = (
       reject(error)
     })
     socket.on("close", () => {
+      stopped = true
       clearTimeout(timer)
       resolve(Buffer.concat(received))
     })
     socket.on("connect", async () => {
       for (const [index, chunk] of chunks.entries()) {
+        if (stopped || socket.destroyed) break
         if (index > 0 && options.chunkDelayMs) {
           await new Promise((resolveDelay) => setTimeout(resolveDelay, options.chunkDelayMs))
         }
-        if (!socket.destroyed) socket.write(chunk)
+        if (stopped || socket.destroyed) break
+        socket.write(chunk)
       }
     })
   })
