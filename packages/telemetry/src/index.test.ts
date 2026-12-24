@@ -366,6 +366,27 @@ describe("queue and job metrics", () => {
     await telemetry.shutdown()
   })
 
+  it("counts RUM payloads whose reserved deployment.environment was replaced without attributes", async () => {
+    const metricExporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE)
+    const telemetry = createTelemetry({
+      serviceName: "portfolio-rum-gateway",
+      serviceVersion: "0.0.0",
+      environment: "test",
+      logLevel: "silent",
+      metricExporter,
+    })
+    telemetry.recordRumDeploymentEnvironmentReplaced()
+    telemetry.recordRumDeploymentEnvironmentReplaced()
+    await telemetry.forceFlush()
+    expect(metricsOf(metricExporter)).toMatchObject([
+      {
+        descriptor: { name: "portfolio.rum.deployment_environment_replaced" },
+        dataPoints: [{ attributes: {}, value: 2 }],
+      },
+    ])
+    await telemetry.shutdown()
+  })
+
   it("records retries, definitive failures, dead letters and queue depth without IDs", async () => {
     const metricExporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE)
     const telemetry = createTelemetry({

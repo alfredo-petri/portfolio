@@ -1,0 +1,26 @@
+{
+  "name": "@portfolio/rum-gateway",
+  "version": "0.4.2",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/main.ts",
+    "start": "node src/main.ts",
+    "type-check": "tsc --noEmit -p .",
+    "lint": "eslint --max-warnings 0 src",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@portfolio/runtime-config": "workspace:*",
+    "@portfolio/telemetry": "workspace:*",
+    "@portfolio/unix-socket": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@opentelemetry/sdk-metrics": "^3.2.0",
+    "@types/node": "^26.6.12",
+    "@vitest/coverage-v8": "4.1.7",
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.7"
+  }
+}

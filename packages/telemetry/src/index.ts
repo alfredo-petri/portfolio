@@ -105,6 +105,7 @@ export type Telemetry = {
   runWithSpan: <T>(span: Span, fn: () => T) => T
   recordQueueDepth: (depths: readonly { queue: string; state: string; value: number }[]) => void
   recordExhaustedPending: (count: number) => void
+  recordRumDeploymentEnvironmentReplaced: () => void
   forceFlush: () => Promise<void>
   shutdown: () => Promise<void>
 }
@@ -421,6 +422,12 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
   exhaustedGauge.addCallback((result) => {
     if (exhaustedPending !== undefined) result.observe(exhaustedPending)
   })
+  const rumEnvironmentReplaced = meter.createCounter(
+    "portfolio.rum.deployment_environment_replaced",
+    {
+      description: "RUM payloads whose reserved deployment.environment attribute was replaced",
+    }
+  )
 
   const localLogs = config.logDestination ?? pino.destination(1)
   const logger = pino(
@@ -490,6 +497,9 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
     },
     recordExhaustedPending: (count) => {
       exhaustedPending = count
+    },
+    recordRumDeploymentEnvironmentReplaced: () => {
+      rumEnvironmentReplaced.add(1)
     },
     forceFlush: async () => {
       await settleWithin(FLUSH_TIMEOUT_MS, [
