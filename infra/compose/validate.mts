@@ -185,6 +185,9 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (typeof service.image !== "string" || !DIGEST_IMAGE.test(service.image)) {
       add(`service ${name} image must be pinned by @sha256 digest`)
     }
+    if (!service.security_opt?.some((option) => /^no-new-privileges(?::true)?$/i.test(option))) {
+      add(`service ${name} must set no-new-privileges`)
+    }
     const expectedNetworks = SERVICE_NETWORKS[name]
     if (!expectedNetworks || expectedNetworks.length === 0) {
       if (name === "web-a" || name === "web-b") {
@@ -264,9 +267,6 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
     if (service.read_only !== true) add(`service ${name} must use a read-only rootfs`)
     if (!service.cap_drop?.includes("ALL")) add(`service ${name} must drop ALL capabilities`)
-    if (!service.security_opt?.some((option) => /^no-new-privileges(?::true)?$/i.test(option))) {
-      add(`service ${name} must set no-new-privileges`)
-    }
     if (service.init !== true) add(`service ${name} must set init: true`)
     if (!(service.tmpfs ?? []).some((entry) => entry.startsWith("/tmp:"))) {
       add(`service ${name} must mount a tmpfs at /tmp`)
@@ -279,6 +279,15 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (!service.profiles?.includes("jobs")) add(`job service ${name} must be in the jobs profile`)
     if (service.restart !== "no" && service.restart !== undefined) {
       add(`job service ${name} must not restart automatically`)
+    }
+  }
+
+  const backup = services["backup"]
+  if (backup) {
+    if (envString(backup, "PORTFOLIO_BACKUP_KIND") !== "manual") {
+      add(
+        "service backup must set PORTFOLIO_BACKUP_KIND=manual so daily backups expire under local-retention"
+      )
     }
   }
 

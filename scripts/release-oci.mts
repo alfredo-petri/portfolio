@@ -113,7 +113,7 @@ const readLayoutDescriptor = (layout: string, descriptor: OciDescriptor): OciInd
   throw new Error(`unsupported OCI media type ${descriptor.mediaType}`)
 }
 
-// Merges the four build outputs into one OCI layout without rewriting any blob.
+// Merges the five build outputs into one OCI layout without rewriting any blob.
 export const mergeOciLayouts = (layouts: Record<ReleaseService, string>, target: string): void => {
   mkdirSync(join(target, "blobs", "sha256"), { recursive: true })
   writeFileSync(join(target, "oci-layout"), '{"imageLayoutVersion":"1.0.0"}')

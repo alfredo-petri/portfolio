@@ -251,10 +251,17 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       if (
         [
           ...values(timerUnit, "[Unit]", "Requires"),
+          ...values(timerUnit, "[Unit]", "Wants"),
           ...values(timerUnit, "[Unit]", "BindsTo"),
         ].some((value) => hasToken(value, "portfolio.service"))
       ) {
         add(`${timer} must not Requires=portfolio.service; stop/start would leave it inactive`)
+      }
+      if (timer === "portfolio-backup.timer") {
+        const description = values(timerUnit, "[Unit]", "Description").join(" ")
+        if (!/\blocal\b.*P3q/i.test(description) || /\bexternal\b/i.test(description)) {
+          add("portfolio-backup.timer must describe the local daily backup until P3q remote upload")
+        }
       }
       if (DISABLED_TIMERS.has(timer)) {
         const install = values(timerUnit, "[Install]", "WantedBy").concat(
@@ -284,11 +291,30 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
           add(`${service} must run the one-shot container ${job} (${token})`)
       }
       if (/\bnode\b/.test(exec)) add(`${service} must not run Node directly on the host`)
-      if (!hasAllTokens(values(serviceUnit, "[Unit]", "Requires"), ["portfolio.service"])) {
-        add(`${service} must require portfolio.service`)
+      if (
+        [
+          ...values(serviceUnit, "[Unit]", "Requires"),
+          ...values(serviceUnit, "[Unit]", "Wants"),
+          ...values(serviceUnit, "[Unit]", "BindsTo"),
+        ].some((value) => hasToken(value, "portfolio.service"))
+      ) {
+        add(
+          `${service} must not Requires/Wants/BindsTo portfolio.service; it would start the stack`
+        )
+      }
+      if (!hasAllTokens(values(serviceUnit, "[Unit]", "Requisite"), ["portfolio.service"])) {
+        add(
+          `${service} must Requisite=portfolio.service so it fails closed when the stack is stopped`
+        )
       }
       if (!hasAllTokens(values(serviceUnit, "[Unit]", "After"), ["portfolio.service"])) {
         add(`${service} must run after portfolio.service`)
+      }
+      if (service === "portfolio-backup.service") {
+        const description = values(serviceUnit, "[Unit]", "Description").join(" ")
+        if (!/\blocal\b.*P3q/i.test(description) || /\bexternal\b/i.test(description)) {
+          add(`${service} must describe the local daily backup until P3q remote upload`)
+        }
       }
       if (
         !values(serviceUnit, "[Service]", "EnvironmentFile").some((path) =>

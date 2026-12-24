@@ -1,4 +1,8 @@
 # Portfolio host firewall (Spec 004, 3.1, 8.1 and T02/T07/T44).
+# DNS prerequisite (T0/T44): Docker's embedded DNS forwards container queries through the host
+# resolver and this ruleset adds no DNS exception; the host resolver must stay on loopback
+# (systemd-resolved 127.0.0.53), otherwise container-origin queries bypass the egress allowlist
+# and the privacy policy. A non-loopback resolver blocks rollout until treated.
 # Installed as /etc/portfolio/firewall/portfolio.nft and loaded by portfolio-firewall.service
 # before the stack and Nginx start. Fixed Compose subnets make the rules deterministic:
 #   internal: 172.30.1.0/24 net-api-pg, 172.30.2.0/24 net-worker-pg,

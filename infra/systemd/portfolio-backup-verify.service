@@ -1,7 +1,7 @@
 [Unit]
 Description=Portfolio non-decrypting backup verification one-shot
 Documentation=https://github.com/alfredo-petri/portfolio
-Requires=portfolio.service
+Requisite=portfolio.service
 After=network-online.target portfolio.service
 
 [Service]

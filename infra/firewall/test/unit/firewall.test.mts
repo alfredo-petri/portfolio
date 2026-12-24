@@ -156,3 +156,87 @@ describe("firewall review round 1 invariants (T44)", () => {
     }
   })
 })
+
+describe("firewall review round 2 invariants (T44)", () => {
+  const source = readFileSync(SOURCE, "utf8")
+  const guide = readFileSync(
+    resolve(import.meta.dirname, "../../../../aicontext/infraestrutura.md"),
+    "utf8"
+  )
+
+  const dnsPrerequisiteErrors = (rules: string, documentation: string): string[] => {
+    const errors: string[] = []
+    if (!/127\.0\.0\.53/.test(rules) || !/T0\/T44/.test(rules)) {
+      errors.push(
+        "firewall ruleset must document the loopback host resolver prerequisite (T0/T44 127.0.0.53)"
+      )
+    }
+    if (
+      !/127\.0\.0\.53/.test(documentation) ||
+      !/T0/.test(documentation) ||
+      !/T44/.test(documentation)
+    ) {
+      errors.push("infrastructure guide must document the T0/T44 loopback resolver prerequisite")
+    }
+    if (!/(resolvedor|resolver)/i.test(documentation) || !/privacidade/i.test(documentation)) {
+      errors.push("infrastructure guide must explain the resolver privacy prerequisite")
+    }
+    return errors
+  }
+
+  it("compares the exact input, output and forward rule lists and refuses earlier accepts/returns", () => {
+    assert.deepEqual(firewallSourceErrors(source), [])
+    const inputAccept = source.replace(
+      "    ip saddr @container_networks drop\n  }\n\n  chain output",
+      "    ip saddr @container_networks accept\n    ip saddr @container_networks drop\n  }\n\n  chain output"
+    )
+    assert.notEqual(inputAccept, source)
+    assert.ok(
+      firewallSourceErrors(inputAccept).some((error) =>
+        /input.*(rule|accept|unexpected)/i.test(error)
+      ),
+      "an accept before the input drop must be refused"
+    )
+    const outputAccept = source.replace(
+      '    oifname "br-*" ip daddr @container_networks drop',
+      '    oifname "br-*" ip daddr @container_networks accept\n    oifname "br-*" ip daddr @container_networks drop'
+    )
+    assert.notEqual(outputAccept, source)
+    assert.ok(
+      firewallSourceErrors(outputAccept).some((error) =>
+        /output.*(rule|accept|unexpected)/i.test(error)
+      ),
+      "an accept before the output drop must be refused"
+    )
+    const forwardReturn = source.replace(
+      "    ct state established,related accept\n",
+      "    ct state established,related accept\n    return\n"
+    )
+    assert.notEqual(forwardReturn, source)
+    assert.ok(
+      firewallSourceErrors(forwardReturn).some((error) =>
+        /forward.*(rule|return|unexpected)/i.test(error)
+      ),
+      "a return in the forward chain must be refused"
+    )
+  })
+
+  it("documents the loopback DNS resolver prerequisite for T0/T44", () => {
+    assert.deepEqual(dnsPrerequisiteErrors(source, guide), [])
+    assert.ok(
+      dnsPrerequisiteErrors(source.replaceAll("127.0.0.53", "127.0.0.1"), guide).some((error) =>
+        /resolver prerequisite/.test(error)
+      )
+    )
+    assert.ok(
+      dnsPrerequisiteErrors(source, guide.replace("127.0.0.53", "127.0.0.1")).some((error) =>
+        /resolver prerequisite/.test(error)
+      )
+    )
+    assert.ok(
+      dnsPrerequisiteErrors(source, guide.replace(/privacidade/gi, "operacao")).some((error) =>
+        /privacy prerequisite/.test(error)
+      )
+    )
+  })
+})

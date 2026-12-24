@@ -221,3 +221,62 @@ describe("systemd review round 1 invariants", () => {
     }
   })
 })
+
+describe("systemd review round 2 invariants", () => {
+  const files = readUnits()
+
+  it("keeps job units on Requisite=portfolio.service and never starts the stack when it is stopped", () => {
+    for (const service of [
+      "portfolio-backup.service",
+      "portfolio-erasure-export.service",
+      "portfolio-backup-verify.service",
+      "portfolio-local-retention.service",
+      "portfolio-heartbeat.service",
+    ]) {
+      const text = must(files[service])
+      assert.match(text, /^Requisite=portfolio\.service$/m, service)
+      assert.doesNotMatch(text, /^(?:Requires|Wants|BindsTo)=.*portfolio\.service/m, service)
+      assert.match(text, /^After=.*portfolio\.service/m, service)
+      const started = {
+        ...files,
+        [service]: text.replace(/^Requisite=portfolio\.service$/m, "Requires=portfolio.service"),
+      }
+      assert.ok(
+        systemdInventoryErrors(started).some((error) =>
+          /Requires|start the stack|Requisite/.test(error)
+        ),
+        `${service} mutation from Requisite to Requires must fail`
+      )
+      const missing = {
+        ...files,
+        [service]: text.replace(/^Requisite=portfolio\.service\n/m, ""),
+      }
+      assert.ok(
+        systemdInventoryErrors(missing).some((error) => /Requisite|portfolio\.service/.test(error)),
+        `${service} without Requisite must fail`
+      )
+    }
+  })
+
+  it("describes the daily backup as local until R2 delivery exists in P3q", () => {
+    const timerText = must(files["portfolio-backup.timer"])
+    const serviceText = must(files["portfolio-backup.service"])
+    assert.match(timerText, /Description=.*\blocal\b.*P3q/i)
+    assert.match(serviceText, /Description=.*\blocal\b.*P3q/i)
+    assert.doesNotMatch(timerText, /Description=.*external/i)
+    assert.doesNotMatch(serviceText, /Description=.*external/i)
+    for (const unit of ["portfolio-backup.timer", "portfolio-backup.service"]) {
+      const mutated = {
+        ...files,
+        [unit]: must(files[unit]).replace(
+          /^Description=.*$/m,
+          "Description=Daily external Portfolio backup at 03:00 UTC"
+        ),
+      }
+      assert.ok(
+        systemdInventoryErrors(mutated).some((error) => /local backup|external|P3q/i.test(error)),
+        `${unit} with an external description must fail`
+      )
+    }
+  })
+})

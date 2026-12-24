@@ -188,9 +188,9 @@ ENTRYPOINT ["node"]
 CMD ["dist/main.js"]
 
 # Derived one-shot job image for the host operations timers (Spec 004, 8.1/T44). It carries the
-# packaged @portfolio/operations CLI plus PostgreSQL 18 pg_dump/pg_restore from the pinned image;
-# it is not one of the four release images in the immutable manifest, but is pinned by digest in
-# the deployment environment (PORTFOLIO_OPERATIONS_IMAGE).
+# packaged @portfolio/operations CLI plus PostgreSQL 18 pg_dump/pg_restore from the pinned image.
+# It is tracked as the fifth release image (`operations`) in the manifest, OCI layout, SBOM and
+# Trivy scan, and pinned by digest in the deployment environment (PORTFOLIO_OPERATIONS_IMAGE).
 FROM runtime-base AS runtime-operations
 ARG SERVICE_VERSION
 ARG SERVICE_COMMIT_SHA

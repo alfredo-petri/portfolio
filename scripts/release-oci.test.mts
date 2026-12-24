@@ -163,13 +163,13 @@ const makeServiceLayout = (
   }
 }
 
-describe("OCI layout preserved with the same four digests (T01)", () => {
-  it("merges four layouts and refuses a digest that diverges from the manifest", () => {
+describe("OCI layout preserved with the same five digests (T01)", () => {
+  it("merges five layouts and refuses a digest that diverges from the manifest", () => {
     const root = mkdtempSync(join(tmpdir(), "portfolio-oci-"))
     try {
       const descriptorValue = descriptor()
       const descriptorSha256 = descriptorDigest(descriptorValue)
-      const services = ["web", "api", "worker", "rum-gateway"] as const
+      const services = ["web", "api", "worker", "rum-gateway", "operations"] as const
       const layouts = Object.fromEntries(
         services.map((service) => [
           service,
@@ -255,6 +255,7 @@ describe("OCI layout preserved with the same four digests (T01)", () => {
           api: otherLayout.layout,
           worker: layouts.worker.layout,
           "rum-gateway": layouts["rum-gateway"].layout,
+          operations: layouts.operations.layout,
         },
         mixed
       )

@@ -63,18 +63,20 @@ import {
   type Registry,
 } from "../helpers/containers.mts"
 
-const SERVICES: readonly ReleaseService[] = ["web", "api", "worker", "rum-gateway"]
+const SERVICES: readonly ReleaseService[] = ["web", "api", "worker", "rum-gateway", "operations"]
 const TARGETS: Record<ReleaseService, string> = {
   web: "runtime-web",
   api: "runtime-api",
   worker: "runtime-worker",
   "rum-gateway": "runtime-rum-gateway",
+  operations: "runtime-operations",
 }
 const UIDS: Record<ReleaseService, number> = {
   web: 10001,
   api: 10002,
   worker: 10003,
   "rum-gateway": 10004,
+  operations: 10005,
 }
 const FIXTURE_COMMIT = "a".repeat(40)
 const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
@@ -594,7 +596,9 @@ describe(
             ? "dist/server.js"
             : service === "web"
               ? "dist/server/main.js"
-              : "dist/main.js"
+              : service === "operations"
+                ? "dist/cli/prune-local-backups.js"
+                : "dist/main.js"
         )
         assert.equal(inspect.Config.Labels?.["io.portfolio.public-origin"], descriptor.publicOrigin)
         assert.equal(
@@ -658,6 +662,19 @@ describe(
         if (service === "api" || service === "worker") {
           assert.match(listing, /migrations/)
         }
+        if (service === "operations") {
+          const tools = docker([
+            "run",
+            "--rm",
+            "--read-only",
+            "--entrypoint",
+            "sh",
+            ref,
+            "-c",
+            "test -x /opt/pg-tools/bin/pg_dump && test -x /opt/pg-tools/bin/pg_restore && echo pg-tools",
+          ]).stdout
+          assert.match(tools, /pg-tools/)
+        }
 
         const inventory = JSON.parse(
           docker([
@@ -676,7 +693,7 @@ describe(
         for (const forbidden of ["typescript", "vitest", "drizzle-kit", "@types/node"]) {
           assert.equal(names.has(forbidden), false, `${service} ships devDependency ${forbidden}`)
         }
-        if (service === "web") {
+        if (service === "web" || service === "operations") {
           assert.deepEqual(
             [...names].filter(
               (name) => name.startsWith("@opentelemetry/") || name === "@portfolio/telemetry"

@@ -327,3 +327,47 @@ describe("production Compose hardening additions (review round 1)", () => {
     assert.ok(productionComposeErrors(logs).some((error) => /10 MB/.test(error)))
   })
 })
+
+describe("production Compose hardening additions (review round 2)", () => {
+  it("pins the daily backup service to a manual local backup and refuses other kinds", () => {
+    const config = productionCompose()
+    const backup = service(config, "backup")
+    assert.equal(
+      backup.environment?.["PORTFOLIO_BACKUP_KIND"],
+      "manual",
+      "the rendered backup service must use the expiring manual backup kind"
+    )
+    const missing = clone(productionCompose())
+    delete environment(service(missing, "backup"))["PORTFOLIO_BACKUP_KIND"]
+    assert.ok(
+      productionComposeErrors(missing).some((error) =>
+        /backup.*PORTFOLIO_BACKUP_KIND.*manual/i.test(error)
+      ),
+      "a backup service without PORTFOLIO_BACKUP_KIND must fail validation"
+    )
+    const preMigration = clone(productionCompose())
+    environment(service(preMigration, "backup"))["PORTFOLIO_BACKUP_KIND"] = "pre-migration"
+    assert.ok(
+      productionComposeErrors(preMigration).some((error) =>
+        /backup.*PORTFOLIO_BACKUP_KIND.*manual/i.test(error)
+      ),
+      "the daily backup service must refuse the protected pre-migration kind"
+    )
+  })
+
+  it("sets no-new-privileges on postgres as on every service", () => {
+    const config = productionCompose()
+    assert.ok(
+      service(config, "postgres").security_opt?.some((option) =>
+        /^no-new-privileges(?::true)?$/i.test(option)
+      ),
+      "postgres must set no-new-privileges"
+    )
+    const postgres = clone(productionCompose())
+    delete service(postgres, "postgres").security_opt
+    assert.ok(
+      productionComposeErrors(postgres).some((error) => /postgres.*no-new-privileges/i.test(error)),
+      "removing no-new-privileges from postgres must fail validation"
+    )
+  })
+})

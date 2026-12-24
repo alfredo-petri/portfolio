@@ -247,6 +247,36 @@ const same = (left: readonly string[], right: readonly string[]): boolean => {
   return JSON.stringify(sort(left)) === JSON.stringify(sort(right))
 }
 
+const expectedForwardRules = (): string[] => [
+  "ct state established,related accept",
+  ...SAME_SUBNET_SETS.map((name) => `ip saddr @${name} ip daddr @${name} accept`),
+  "ip saddr @net_api_pg ip daddr @net_signoz drop",
+  "ip saddr @container_networks ip daddr @container_networks drop",
+  ...EGRESS_RULES.flatMap(({ allow, drop }) => [allow, drop]),
+  "ip saddr @internal_networks drop",
+]
+
+const exactRuleListErrors = (
+  chain: string,
+  rules: readonly string[],
+  expected: readonly string[],
+  errors: string[]
+): void => {
+  const missing = expected.filter((rule) => !rules.includes(rule))
+  const unexpected = rules.filter((rule) => !expected.includes(rule))
+  const orderDiverges = rules.some((rule, index) => rule !== expected[index])
+  if (
+    missing.length > 0 ||
+    unexpected.length > 0 ||
+    orderDiverges ||
+    rules.length !== expected.length
+  ) {
+    errors.push(
+      `${chain} chain must match the exact approved rule list and order (missing rule: ${missing.join("; ") || "none"}; unexpected rule: ${unexpected.join("; ") || "none"})`
+    )
+  }
+}
+
 export const firewallSourceErrors = (source: string): string[] => {
   const errors: string[] = []
   const clean = stripComments(source)
@@ -321,6 +351,12 @@ export const firewallSourceErrors = (source: string): string[] => {
     if (!rules.includes('oifname "br-*" ip daddr @container_networks drop')) {
       errors.push("output chain must block host access to every container network")
     }
+    exactRuleListErrors(
+      "output",
+      rules,
+      ['oifname "br-*" ip daddr @container_networks drop'],
+      errors
+    )
   }
 
   const input = chains["input"]
@@ -332,6 +368,7 @@ export const firewallSourceErrors = (source: string): string[] => {
     if (!rules.includes("ip saddr @container_networks drop")) {
       errors.push("input chain must drop traffic from container networks to the host/gateways")
     }
+    exactRuleListErrors("input", rules, ["ip saddr @container_networks drop"], errors)
   }
 
   const forward = chains["forward"]
@@ -403,6 +440,7 @@ export const firewallSourceErrors = (source: string): string[] => {
         errors.push("internal network drop must follow the egress drops")
       }
     }
+    exactRuleListErrors("forward", rules, expectedForwardRules(), errors)
   }
 
   return errors

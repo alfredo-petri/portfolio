@@ -14,6 +14,7 @@ import { join, resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { pruneRuntime } from "./packaging-runtime.mts"
+import { RELEASE_SERVICES } from "./release-manifest.mts"
 
 const ROOT = resolve(import.meta.dirname, "..")
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8")
@@ -65,6 +66,7 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
 
   it("provides the derived operations job image with pinned PostgreSQL 18 client tools", () => {
     const dockerfile = read("docker/Dockerfile")
+    assert.deepEqual(RELEASE_SERVICES, ["web", "api", "worker", "rum-gateway", "operations"])
     assert.match(dockerfile, /FROM \$\{POSTGRES_TOOLS_IMAGE\} AS postgres-tools/)
     assert.match(dockerfile, /FROM build AS export-operations/)
     assert.match(dockerfile, /FROM runtime-base AS runtime-operations/)
@@ -75,6 +77,14 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.match(dockerfile, /@portfolio\/operations/)
     assert.match(dockerfile, /groupadd[^\n]*\b10005\b/)
     assert.match(dockerfile, /USER\s+10005:10005/)
+    const integration = read("infra/docker/test/integration/release-images.integration.test.mts")
+    assert.match(integration, /operations: "runtime-operations"/)
+    assert.match(integration, /operations: 10005/)
+    assert.match(
+      integration,
+      /SERVICES: readonly ReleaseService\[\] = \[[\s\S]*?"operations"[\s\S]*?\]/
+    )
+    assert.match(read("aicontext/infraestrutura.md"), /cinco imagens|operações.*manifesto/i)
   })
 
   it("installs pnpm from a verified pinned tarball without npm or yarn", () => {

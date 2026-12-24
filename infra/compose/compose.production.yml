@@ -129,6 +129,8 @@ services:
       timeout: 3s
       retries: 12
       start_period: 10s
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
     stop_grace_period: 30s
     deploy: *limits-medium
@@ -585,6 +587,8 @@ services:
     logging: *default-logging
 
   backup:
+    # Daily local backup until P3q adds R2 delivery. The manual kind is not protected as a
+    # pre-migration backup, so local-retention expires it after seven days.
     <<: *hardening
     profiles:
       - jobs
@@ -598,6 +602,8 @@ services:
     env_file:
       - path: /etc/portfolio/backup.env
         required: false
+    environment:
+      PORTFOLIO_BACKUP_KIND: manual
     volumes:
       - /var/lib/portfolio/backups:/var/lib/portfolio/backups
       - /var/lib/portfolio/erasures:/var/lib/portfolio/erasures

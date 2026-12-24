@@ -62,6 +62,12 @@ const images = () => ({
     sbom: digest("rum-sbom"),
     provenance: digest("rum-provenance"),
   },
+  operations: {
+    repository: "127.0.0.1:5000/portfolio-operations",
+    digest: digest("operations-image"),
+    sbom: digest("operations-sbom"),
+    provenance: digest("operations-provenance"),
+  },
 })
 
 const imageDigests = () =>
@@ -116,7 +122,7 @@ describe("intermediate and sealed release manifests (T01)", () => {
       images: images(),
     })
 
-  it("binds the intermediate manifest to the descriptor and requires all four images", () => {
+  it("binds the intermediate manifest to the descriptor and requires all five images", () => {
     const manifest = intermediate()
     assert.equal(manifest.descriptorSha256, descriptorDigest(descriptor()))
     assert.equal(manifest.ciRunRef, descriptor().ciRunRef)
@@ -131,6 +137,9 @@ describe("intermediate and sealed release manifests (T01)", () => {
     const missing = JSON.parse(JSON.stringify(manifest)) as Record<string, unknown>
     delete (missing.images as Record<string, unknown>).worker
     assert.throws(() => validateIntermediateManifest(missing), /worker/)
+    const missingOperations = JSON.parse(JSON.stringify(manifest)) as Record<string, unknown>
+    delete (missingOperations.images as Record<string, unknown>).operations
+    assert.throws(() => validateIntermediateManifest(missingOperations), /operations/)
 
     assert.throws(
       () =>
@@ -167,6 +176,20 @@ describe("intermediate and sealed release manifests (T01)", () => {
           evidence: evidence().filter((entry) => entry.kind !== "heavy-drill"),
         }),
       /heavy-drill/
+    )
+    assert.throws(
+      () =>
+        createFinalManifest({
+          descriptor: descriptor(),
+          intermediate: base,
+          evidence: evidence().map((entry, index) => {
+            if (index !== 0) return entry
+            const imageDigests = { ...entry.imageDigests } as Record<string, string>
+            delete imageDigests.operations
+            return { ...entry, imageDigests }
+          }),
+        }),
+      /operations/
     )
     assert.throws(
       () =>
