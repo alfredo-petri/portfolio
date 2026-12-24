@@ -229,7 +229,7 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     }
   }
 
-  const DISABLED_TIMERS = new Set(["portfolio-backup-verify.timer", "portfolio-heartbeat.timer"])
+  const DISABLED_TIMERS = new Set(["portfolio-heartbeat.timer"])
   for (const { timer, service, job, calendar } of TIMERS) {
     const timerUnit = files[timer]
     const serviceUnit = files[service]

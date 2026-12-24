@@ -684,7 +684,7 @@ services:
     logging: *default-logging
 
   backup-verify:
-    # Disabled timer until P3r provides the verification CLI; the service is versioned scaffolding.
+    # Periodic non-decrypting verification with public keys only (enabled timer in P3q).
     <<: *hardening
     profiles:
       - jobs

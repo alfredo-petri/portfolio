@@ -178,7 +178,7 @@ describe("systemd review round 1 invariants", () => {
   })
 
   it("leaves timers whose CLIs are not shipped yet explicitly disabled", () => {
-    for (const timer of ["portfolio-backup-verify.timer", "portfolio-heartbeat.timer"]) {
+    for (const timer of ["portfolio-heartbeat.timer"]) {
       const text = must(files[timer])
       assert.doesNotMatch(text, /^WantedBy=timers\.target$/m, `${timer} must not be enabled`)
       assert.doesNotMatch(text, /^\[Install\]$/m, `${timer} must not be installed yet`)
@@ -197,21 +197,23 @@ describe("systemd review round 1 invariants", () => {
     for (const timer of [
       "portfolio-backup.timer",
       "portfolio-erasure-export.timer",
+      "portfolio-backup-verify.timer",
       "portfolio-local-retention.timer",
     ]) {
       assert.match(must(files[timer]), /^WantedBy=timers\.target$/m)
     }
-    const erasureDisabled = {
-      ...files,
-      "portfolio-erasure-export.timer": must(files["portfolio-erasure-export.timer"]).replace(
-        /\n\[Install\]\nWantedBy=timers\.target\n/,
-        "\n"
-      ),
+    for (const timer of ["portfolio-erasure-export.timer", "portfolio-backup-verify.timer"]) {
+      const disabled = {
+        ...files,
+        [timer]: must(files[timer]).replace(/\n\[Install\]\nWantedBy=timers\.target\n/, "\n"),
+      }
+      assert.ok(
+        systemdInventoryErrors(disabled).some((error) =>
+          new RegExp(`${timer.replace(".", "\\.")}`).test(error)
+        ),
+        `disabling the shipped ${timer} must fail`
+      )
     }
-    assert.ok(
-      systemdInventoryErrors(erasureDisabled).some((error) => /erasure-export\.timer/.test(error)),
-      "disabling the shipped erasure-export timer must fail"
-    )
   })
 
   it("does not make the shared Nginx wait for or start the Portfolio stack", () => {

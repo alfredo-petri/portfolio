@@ -15,6 +15,7 @@ import { createS3ErasureDestination, verifyStoredErasureBatch } from "./erasure-
 import { createExternalBackup, verifyRemoteBackupSet } from "./external-backup.ts"
 import { fileURLToPath } from "node:url"
 import { uploadConfigPackage } from "./config-package.ts"
+import { verifyRemoteState } from "./remote-verification.ts"
 import type { S3ObjectStorage } from "./s3.ts"
 import { decryptErasureBatch, runErasureExportCycle } from "./erasure-export.ts"
 import { parseBackupManifest, parseBaseline } from "./formats.ts"
@@ -674,5 +675,121 @@ describe("P3q operations CLIs", () => {
       /^external backup verified: [A-Za-z0-9-]+ \(daily\/[0-9]{4}-[0-9]{2}-[0-9]{2}\/backup-manifest\.json\)\n$/
     )
     expect(await client.listKeys("daily/")).toEqual(before)
+  })
+})
+
+describe("periodic remote verification with public keys only (Spec 004, 8.1/T13)", () => {
+  it("reports tampered objects, invalid erasure batches and delayed coverage with an action deadline", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const keys = { "host-ed25519:test-1": signing.publicKey }
+    const clock = new ManualClock("2026-12-24T03:00:00.000Z")
+    const options = await backupOptions(client, clock, age, signing)
+    const created = await createExternalBackup(options)
+    const ok = await verifyRemoteState({
+      storage: client,
+      signingPublicKeys: keys,
+      clock: new ManualClock("2026-12-24T03:30:00.000Z"),
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 25 * 60 * 60 * 1000,
+      actionDeadlineMs: 30 * 60 * 1000,
+    })
+    expect(ok).toEqual({ manifestsVerified: 1, batchesVerified: 1, alerts: [] })
+
+    const dumpKey = `daily/${created.date}/${created.manifest.id}/database.dump.age`
+    await client.putObject(dumpKey, new TextEncoder().encode("truncated"), { condition: false })
+    const tampered = await verifyRemoteState({
+      storage: client,
+      signingPublicKeys: keys,
+      clock: new ManualClock("2026-12-24T03:30:00.000Z"),
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 25 * 60 * 60 * 1000,
+      actionDeadlineMs: 30 * 60 * 1000,
+    })
+    expect(tampered.alerts).toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: created.manifestKey })
+    )
+
+    const destination = createS3ErasureDestination(client)
+    const batchKey = (await destination.list!())[0]!
+    await client.putObject(`erasures/${batchKey}/ciphertext.age`, new TextEncoder().encode("bad"), {
+      condition: false,
+    })
+    const badBatch = await verifyRemoteState({
+      storage: client,
+      signingPublicKeys: keys,
+      clock: new ManualClock("2026-12-24T03:30:00.000Z"),
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 25 * 60 * 60 * 1000,
+      actionDeadlineMs: 30 * 60 * 1000,
+    })
+    expect(badBatch.alerts).toContainEqual(
+      expect.objectContaining({ code: "erasure-batch-invalid", subject: batchKey })
+    )
+    expect(badBatch.alerts).toContainEqual(
+      expect.objectContaining({ code: "erasure-batch-missing", subject: "erasures/" })
+    )
+
+    const fresh = await freshStorage()
+    const age2 = await generateAgeIdentity()
+    const signing2 = generateEd25519KeyPair()
+    const created2 = await createExternalBackup(
+      await backupOptions(
+        fresh.client,
+        new ManualClock("2026-12-24T03:00:00.000Z"),
+        age2,
+        signing2
+      )
+    )
+    const delayed = await verifyRemoteState({
+      storage: fresh.client,
+      signingPublicKeys: { "host-ed25519:test-1": signing2.publicKey },
+      clock: new ManualClock("2026-12-24T09:00:00.000Z"),
+      maxCoverageDelayMs: 60 * 60 * 1000,
+      maxBackupAgeMs: 25 * 60 * 60 * 1000,
+      actionDeadlineMs: 30 * 60 * 1000,
+    })
+    expect(delayed.alerts).toContainEqual(
+      expect.objectContaining({
+        code: "erasure-coverage-delayed",
+        subject: "erasures/",
+        coverageAt: "2026-12-24T03:00:00.000Z",
+        actionBy: "2026-12-24T09:30:00.000Z",
+      })
+    )
+    expect(created2.manifest.id).toBeTruthy()
+  })
+
+  it("runs the non-decrypting backup verification CLI with only public keys", async () => {
+    const { test, client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const created = await createExternalBackup(
+      await backupOptions(
+        client,
+        new ManualClock("2026-12-24T03:00:00.000Z"),
+        age,
+        signing
+      )
+    )
+    const cli = fileURLToPath(new URL("./cli/verify-backups.ts", import.meta.url))
+    const result = await runCli(cli, {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+        "host-ed25519:test-1": signing.publicKey,
+      }),
+      PORTFOLIO_R2_ENDPOINT: test.endpoint,
+      PORTFOLIO_R2_BUCKET: test.bucket,
+      PORTFOLIO_R2_ACCESS_KEY_ID: test.accessKeyId,
+      PORTFOLIO_R2_SECRET_ACCESS_KEY: test.secretAccessKey,
+      PORTFOLIO_MAX_BACKUP_AGE_SECONDS: "9000000",
+      PORTFOLIO_MAX_COVERAGE_DELAY_SECONDS: "9000000",
+    })
+    expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" })
+    expect(result.stdout).toMatch(
+      /^remote verification ok: manifests=[0-9]+ batches=[0-9]+\n$/
+    )
+    expect(created.manifest.id).toBeTruthy()
   })
 })

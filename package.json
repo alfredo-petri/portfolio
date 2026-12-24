@@ -45,7 +45,8 @@
     "test:compose": "node --test --test-concurrency=1 infra/compose/test/integration/*.test.mts",
     "operations:backup-external": "pnpm --filter @portfolio/operations backup:external",
     "operations:erasure-export": "pnpm --filter @portfolio/operations erasure:export",
-    "operations:upload-config": "pnpm --filter @portfolio/operations config:upload"
+    "operations:upload-config": "pnpm --filter @portfolio/operations config:upload",
+    "operations:verify-backups": "pnpm --filter @portfolio/operations verify:backups"
   },
   "lint-staged": {
     "*.{mts,mjs}": [

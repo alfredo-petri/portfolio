@@ -22,7 +22,8 @@
     "mark-pre-migration": "node --conditions=development src/cli/mark-pre-migration.ts",
     "backup:external": "node --conditions=development src/cli/external-backup.ts",
     "erasure:export": "node --conditions=development src/cli/erasure-export.ts",
-    "config:upload": "node --conditions=development src/cli/upload-config.ts"
+    "config:upload": "node --conditions=development src/cli/upload-config.ts",
+    "verify:backups": "node --conditions=development src/cli/verify-backups.ts"
   },
   "dependencies": {
     "age-encryption": "0.4.0",
