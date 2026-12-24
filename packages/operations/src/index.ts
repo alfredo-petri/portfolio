@@ -9,6 +9,7 @@ export {
 } from "./erasure-merge.ts"
 export {
   createLocalErasureDestination,
+  createS3ErasureDestination,
   verifyStoredErasureBatch,
   type ErasureDestination,
   type StoredErasureBatch,
