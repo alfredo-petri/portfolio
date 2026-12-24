@@ -355,6 +355,12 @@ describe("production Compose hardening additions (review round 2)", () => {
       productionComposeErrors(wrongTemp).some((error) => /backup.*temporary/.test(error)),
       "a public temporary directory must fail validation"
     )
+    const wrongLock = clone(productionCompose())
+    delete environment(service(wrongLock, "backup"))["PORTFOLIO_BACKUP_DIRECTORY"]
+    assert.ok(
+      productionComposeErrors(wrongLock).some((error) => /backup.*shared lock/.test(error)),
+      "a backup without the shared local retention lock directory must fail validation"
+    )
     const localKind = clone(productionCompose())
     environment(service(localKind, "backup"))["PORTFOLIO_BACKUP_KIND"] = "manual"
     assert.ok(

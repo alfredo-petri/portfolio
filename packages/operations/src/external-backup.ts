@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto"
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 
 import { canonicalJson, ed25519PublicKeyFromPrivate, encryptAge, signJson } from "./crypto.ts"
 import { fsDurability, type Durability } from "./durability.ts"
@@ -40,11 +40,13 @@ export type ExternalBackupOptions = {
   ageRecipient: string
   signingPrivateKey: string
   keyRef: string
+  signingPublicKeys?: SigningPublicKeys
   configVersion: number
   configSha256: string
   configSize: string
   erasureDestination: ErasureDestination
   tempRoot: string
+  lockDirectory?: string
   pgDumpBinary?: string
   pgRestoreBinary?: string
   durability?: Durability
@@ -175,9 +177,9 @@ const manifestPublicKey = (raw: unknown, signingPublicKeys: SigningPublicKeys): 
   })
 }
 
-// Verifies a remote set using only public Ed25519 keys: signature, object hashes/sizes and the age
-// envelope header. It never decrypts anything (Spec 004, 8.1/T13).
-export const verifyRemoteBackupSet = async ({
+// Reads and verifies only the signed remote manifest with public Ed25519 keys. It does not read
+// the referenced objects and never decrypts anything.
+export const readRemoteManifest = async ({
   storage,
   manifestKey,
   signingPublicKeys,
@@ -189,7 +191,6 @@ export const verifyRemoteBackupSet = async ({
   if (!/^(daily|weekly|monthly)\/[A-Za-z0-9._-]+\/backup-manifest\.json$/.test(manifestKey)) {
     throw new Error("remote backup manifest key is invalid")
   }
-  const baseDir = manifestKey.slice(0, manifestKey.lastIndexOf("/") + 1)
   let raw: unknown
   try {
     raw = JSON.parse(new TextDecoder().decode(await storage.getObject(manifestKey)))
@@ -205,6 +206,22 @@ export const verifyRemoteBackupSet = async ({
   ) {
     throw new Error("remote backup manifest is invalid")
   }
+  return manifest
+}
+
+// Verifies a remote set using only public Ed25519 keys: signature, object hashes/sizes and the age
+// envelope header. It never decrypts anything (Spec 004, 8.1/T13).
+export const verifyRemoteBackupSet = async ({
+  storage,
+  manifestKey,
+  signingPublicKeys,
+}: {
+  storage: S3ObjectStorage
+  manifestKey: string
+  signingPublicKeys: SigningPublicKeys
+}): Promise<BackupManifest> => {
+  const manifest = await readRemoteManifest({ storage, manifestKey, signingPublicKeys })
+  const baseDir = manifestKey.slice(0, manifestKey.lastIndexOf("/") + 1)
   for (const file of [manifest.files.dump, manifest.files.baseline]) {
     const bytes = await storage.getObject(`${baseDir}${manifest.id}/${file.name}`)
     if (String(bytes.byteLength) !== file.size || sha256(bytes) !== file.sha256) {
@@ -486,13 +503,35 @@ export const createExternalBackup = async (
       process.stderr.write(`remote-backup: ${event.code}\n`)
     })
   const signingPublicKey = ed25519PublicKeyFromPrivate(options.signingPrivateKey)
-  const signingPublicKeys: SigningPublicKeys = { [options.keyRef]: signingPublicKey }
   const durability = options.durability ?? fsDurability
   mkdirSync(options.tempRoot, { recursive: true, mode: 0o700 })
   chmodSync(options.tempRoot, 0o700)
-  const lock = await acquireOperationLock(options.tempRoot)
+  const lockDirectory =
+    options.lockDirectory ??
+    (basename(options.tempRoot) === ".tmp" ? dirname(options.tempRoot) : options.tempRoot)
+  const lock = await acquireOperationLock(lockDirectory)
   try {
     const now = await options.clock.now()
+    let signingPublicKeys: SigningPublicKeys = options.signingPublicKeys ?? {}
+    const configuredKey = signingPublicKeys[options.keyRef]
+    if (configuredKey === undefined) {
+      signingPublicKeys = { ...signingPublicKeys, [options.keyRef]: signingPublicKey }
+    } else {
+      let resolvedKey: string
+      try {
+        resolvedKey = resolveSigningPublicKey({
+          signingPublicKeys,
+          keyRef: options.keyRef,
+          issuedAt: now.getTime(),
+          purpose: "manifest",
+        })
+      } catch {
+        throw new Error("manifest signing key is invalid, expired or revoked")
+      }
+      if (resolvedKey !== signingPublicKey) {
+        throw new Error("manifest signing key does not match the configured public key")
+      }
+    }
     const date = utcDay(now)
     const dayDir = `daily/${date}`
     const manifestKey = `${dayDir}/backup-manifest.json`

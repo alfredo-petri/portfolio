@@ -608,6 +608,7 @@ services:
       - path: /etc/portfolio/backup.env
         required: false
     environment:
+      PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
       PORTFOLIO_TEMP_DIRECTORY: /var/lib/portfolio/backups/.tmp
     volumes:
       - type: bind

@@ -99,7 +99,9 @@ const privateTree = (): string => {
   return root
 }
 
-const keys = (image: string): { recipient: string; privateKey: string; publicKey: string } => {
+const keys = (
+  image: string
+): { recipient: string; identity: string; privateKey: string; publicKey: string } => {
   const script = `
 import { generateKeyPairSync } from "node:crypto";
 import { generateX25519Identity, identityToRecipient } from "age-encryption";
@@ -108,6 +110,7 @@ const recipient = await identityToRecipient(identity);
 const pair = generateKeyPairSync("ed25519");
 console.log(JSON.stringify({
   recipient,
+  identity,
   privateKey: pair.privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"),
   publicKey: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
 }));
@@ -124,7 +127,12 @@ console.log(JSON.stringify({
     "-e",
     script,
   ])
-  return JSON.parse(output) as { recipient: string; privateKey: string; publicKey: string }
+  return JSON.parse(output) as {
+    recipient: string
+    identity: string
+    privateKey: string
+    publicKey: string
+  }
 }
 
 describe(
@@ -163,19 +171,36 @@ describe(
         assert.ok(localRetentionTemplate, "production Compose must define local-retention")
         delete localRetentionTemplate.env_file
         delete localRetentionTemplate.profiles
+        const erasureExportTemplate = structuredClone(rendered.services["erasure-export"])
+        assert.ok(erasureExportTemplate, "production Compose must define erasure-export")
+        delete erasureExportTemplate.env_file
+        delete erasureExportTemplate.profiles
+        const configUploadTemplate = structuredClone(rendered.services["config-upload"])
+        assert.ok(configUploadTemplate, "production Compose must define config-upload")
+        delete configUploadTemplate.env_file
+        delete configUploadTemplate.profiles
+        const backupVerifyTemplate = structuredClone(rendered.services["backup-verify"])
+        assert.ok(backupVerifyTemplate, "production Compose must define backup-verify")
+        delete backupVerifyTemplate.env_file
+        delete backupVerifyTemplate.profiles
 
-        const backupEnv = {
-          DATABASE_URL,
-          PORTFOLIO_AGE_RECIPIENT: generated.recipient,
-          PORTFOLIO_SIGNING_PRIVATE_KEY: generated.privateKey,
-          PORTFOLIO_SIGNING_KEY_REF: "test-key",
-          PORTFOLIO_CONFIG_VERSION: "1",
-          PORTFOLIO_CONFIG_SHA256: "a".repeat(64),
-          PORTFOLIO_CONFIG_SIZE: "128",
+        const r2Env = {
           PORTFOLIO_R2_ENDPOINT: "http://minio:9000",
           PORTFOLIO_R2_BUCKET: BUCKET,
           PORTFOLIO_R2_ACCESS_KEY_ID: MINIO_USER,
           PORTFOLIO_R2_SECRET_ACCESS_KEY: MINIO_PASSWORD,
+        }
+        const backupEnv = {
+          DATABASE_URL,
+          PORTFOLIO_BACKUP_DIRECTORY: "/var/lib/portfolio/backups",
+          PORTFOLIO_AGE_RECIPIENT: generated.recipient,
+          PORTFOLIO_SIGNING_PRIVATE_KEY: generated.privateKey,
+          PORTFOLIO_SIGNING_KEY_REF: "test-key",
+          PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({ "test-key": generated.publicKey }),
+          PORTFOLIO_CONFIG_VERSION: "1",
+          PORTFOLIO_CONFIG_SHA256: "a".repeat(64),
+          PORTFOLIO_CONFIG_SIZE: "128",
+          ...r2Env,
           HOME: "/tmp",
         }
         const localBackupEnv = {
@@ -192,6 +217,7 @@ describe(
           HOME: "/tmp",
         }
         const verifyScript = `
+import { decryptAge } from "/app/dist/index.js";
 import { S3Storage, verifyRemoteBackupSet, createS3ErasureDestination, verifyStoredErasureBatch } from "/app/dist/index.js";
 const storage = new S3Storage({
   endpoint: process.env.R2_ENDPOINT,
@@ -210,10 +236,25 @@ const manifest = await verifyRemoteBackupSet({
 });
 const destination = createS3ErasureDestination(storage);
 const batches = await destination.list();
-if (batches.length !== 1) throw new Error("expected one erasure batch");
-await verifyStoredErasureBatch({ destination, key: batches[0], signingPublicKey: process.env.TEST_PUBLIC_KEY });
-console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKeys[0] }));
+if (batches.length < 1) throw new Error("expected at least one erasure batch");
+for (const batchKey of batches) {
+  await verifyStoredErasureBatch({ destination, key: batchKey, signingPublicKey: process.env.TEST_PUBLIC_KEY });
+}
+const configKeys = await storage.listKeys("config/");
+if (configKeys.length > 0) {
+  const ciphertext = await storage.getObject(configKeys.at(-1));
+  const clear = JSON.parse(new TextDecoder().decode(await decryptAge(ciphertext, process.env.TEST_AGE_IDENTITY)));
+  if (clear.version !== Number(process.env.EXPECTED_CONFIG_VERSION)) throw new Error("config version mismatch");
+}
+console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKeys[0], batches: batches.length, configKeys: configKeys.length }));
 `
+        const configPayloadFile = join(directory, "config-payload.json")
+        const configPayload = {
+          version: 1,
+          secrets: { SYNTHETIC_SECRET: "synthetic-secret-value-0000000000000000" },
+          signingPublicKeys: { "test-key": generated.publicKey },
+        }
+        writeFileSync(configPayloadFile, JSON.stringify(configPayload), { mode: 0o600 })
         const fixture = writeComposeFixture(directory, {
           name: project,
           services: {
@@ -271,6 +312,8 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
                 R2_ACCESS_KEY_ID: MINIO_USER,
                 R2_SECRET_ACCESS_KEY: MINIO_PASSWORD,
                 TEST_PUBLIC_KEY: generated.publicKey,
+                TEST_AGE_IDENTITY: generated.identity,
+                EXPECTED_CONFIG_VERSION: "1",
                 HOME: "/tmp",
               },
               networks: { "net-egress-r2": {} },
@@ -293,6 +336,58 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
                 `${backupDirectory}:/var/lib/portfolio/backups`,
                 `${erasureDirectory}:/var/lib/portfolio/erasures`,
               ],
+            },
+            "erasure-export": {
+              ...erasureExportTemplate,
+              image,
+              user: containerUser,
+              environment: {
+                ...erasureExportTemplate.environment,
+                DATABASE_URL,
+                PORTFOLIO_AGE_RECIPIENT: generated.recipient,
+                PORTFOLIO_SIGNING_PRIVATE_KEY: generated.privateKey,
+                PORTFOLIO_SIGNING_KEY_REF: "test-key",
+                ...r2Env,
+                HOME: "/tmp",
+              },
+              networks: { "net-migration-pg": {}, "net-egress-r2": {} },
+            },
+            "config-upload": {
+              ...configUploadTemplate,
+              image,
+              user: containerUser,
+              environment: {
+                ...configUploadTemplate.environment,
+                PORTFOLIO_AGE_RECIPIENT: generated.recipient,
+                ...r2Env,
+                HOME: "/tmp",
+              },
+              volumes: [
+                {
+                  type: "bind",
+                  source: configPayloadFile,
+                  target: "/run/portfolio-config/config-payload.json",
+                  read_only: true,
+                },
+              ],
+              networks: { "net-egress-r2": {} },
+            },
+            "backup-verify": {
+              ...backupVerifyTemplate,
+              image,
+              user: containerUser,
+              environment: {
+                ...backupVerifyTemplate.environment,
+                DATABASE_URL,
+                PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+                  "test-key": generated.publicKey,
+                }),
+                PORTFOLIO_MAX_BACKUP_AGE_SECONDS: "172800",
+                PORTFOLIO_MAX_COVERAGE_DELAY_SECONDS: "7200",
+                ...r2Env,
+                HOME: "/tmp",
+              },
+              networks: { "net-migration-pg": {}, "net-egress-r2": {} },
             },
           },
           networks: rendered.networks,
@@ -392,7 +487,13 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           kind: string
           key: string
         }
-        assert.deepEqual(remote, { id: backupId, kind: "external", key: manifestKey })
+        assert.deepEqual(remote, {
+          id: backupId,
+          kind: "external",
+          key: manifestKey,
+          batches: 1,
+          configKeys: 0,
+        })
 
         // Same-day retry verifies the existing daily set and writes no second valid set.
         const retry = compose(fixture, project, ["run", "--rm", "--no-deps", "backup"], {
@@ -413,6 +514,55 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
         )
         assert.equal(remoteRetry.status, 0, `${remoteRetry.stderr}\n${remoteRetry.stdout}`)
         assert.equal(JSON.parse(lastLine(remoteRetry.stdout)).id, backupId)
+
+        const erasureExport = compose(
+          fixture,
+          project,
+          ["run", "--rm", "--no-deps", "erasure-export"],
+          { env, allowFailure: true, timeout: 300_000 }
+        )
+        assert.equal(erasureExport.status, 0, `${erasureExport.stderr}\n${erasureExport.stdout}`)
+        assert.match(
+          erasureExport.stdout,
+          /erasure export completed: sequence=[0-9]+ coverage=.+ key=[A-Za-z0-9._-]+/
+        )
+        const configUpload = compose(
+          fixture,
+          project,
+          ["run", "--rm", "--no-deps", "config-upload"],
+          { env, allowFailure: true, timeout: 120_000 }
+        )
+        assert.equal(configUpload.status, 0, `${configUpload.stderr}\n${configUpload.stdout}`)
+        assert.match(
+          configUpload.stdout,
+          /config package published: version=1 sha256=[0-9a-f]{64} size=[0-9]+ status=created/
+        )
+        assert.doesNotMatch(
+          `${configUpload.stdout}\n${configUpload.stderr}`,
+          /synthetic-secret-value/
+        )
+        const afterJobs = compose(fixture, project, ["run", "--rm", "--no-deps", "verify-remote"], {
+          env,
+          allowFailure: true,
+          timeout: 120_000,
+        })
+        assert.equal(afterJobs.status, 0, `${afterJobs.stderr}\n${afterJobs.stdout}`)
+        const remoteAfterJobs = JSON.parse(lastLine(afterJobs.stdout)) as {
+          id: string
+          batches: number
+          configKeys: number
+        }
+        assert.equal(remoteAfterJobs.id, backupId)
+        assert.equal(remoteAfterJobs.batches, 2)
+        assert.equal(remoteAfterJobs.configKeys, 1)
+        const backupVerify = compose(
+          fixture,
+          project,
+          ["run", "--rm", "--no-deps", "backup-verify"],
+          { env, allowFailure: true, timeout: 180_000 }
+        )
+        assert.equal(backupVerify.status, 0, `${backupVerify.stderr}\n${backupVerify.stdout}`)
+        assert.match(backupVerify.stdout, /remote verification ok: manifests=1 batches=2/)
 
         // A local manual backup eight days old leaves both its set and its local erasure batch for
         // local-retention to prune (T13 local removal).

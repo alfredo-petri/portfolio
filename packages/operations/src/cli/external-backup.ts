@@ -5,6 +5,7 @@ import { createS3ErasureDestination } from "../erasure-destination.ts"
 import { createExternalBackup } from "../external-backup.ts"
 import { describeOperationLockFailure, releaseActiveOperationLocks } from "../lock.ts"
 import { s3StorageFromEnv } from "../s3.ts"
+import { readSigningPublicKeys } from "../signing-keys.ts"
 import { cleanupActiveTempDirectories } from "../temp.ts"
 
 const REQUIRED_ENV = [
@@ -36,6 +37,7 @@ const SAFE_FAILURE_PREFIXES = [
   "persisted erasure batch differs from the exported one",
   "erasure export coverage precedes the snapshot",
   "backup manifest signature is invalid",
+  "manifest signing key ",
   "config version must be a positive integer",
   "existing backup set is invalid",
   "existing backup copy set is invalid",
@@ -118,6 +120,15 @@ const main = async (): Promise<void> => {
     process.exitCode = 1
     return
   }
+  const historyRequested =
+    env.PORTFOLIO_SIGNING_PUBLIC_KEYS !== undefined ||
+    (env.PORTFOLIO_SIGNING_KEY_REF !== undefined && env.PORTFOLIO_SIGNING_PUBLIC_KEY !== undefined)
+  const signingPublicKeys = historyRequested ? readSigningPublicKeys(env) : undefined
+  if (historyRequested && !signingPublicKeys) {
+    await write(process.stderr, "external-backup: PORTFOLIO_SIGNING_PUBLIC_KEYS is invalid.\n")
+    process.exitCode = 1
+    return
+  }
   const connectionString = env.DATABASE_URL!
   const client = new pg.Client({
     connectionString,
@@ -150,11 +161,13 @@ const main = async (): Promise<void> => {
       ageRecipient: env.PORTFOLIO_AGE_RECIPIENT!,
       signingPrivateKey: env.PORTFOLIO_SIGNING_PRIVATE_KEY!,
       keyRef: env.PORTFOLIO_SIGNING_KEY_REF!,
+      ...(signingPublicKeys ? { signingPublicKeys } : {}),
       configVersion,
       configSha256: env.PORTFOLIO_CONFIG_SHA256!,
       configSize: env.PORTFOLIO_CONFIG_SIZE!,
       erasureDestination: createS3ErasureDestination(storage),
       tempRoot: env.PORTFOLIO_TEMP_DIRECTORY!,
+      ...(env.PORTFOLIO_BACKUP_DIRECTORY ? { lockDirectory: env.PORTFOLIO_BACKUP_DIRECTORY } : {}),
       signal: controller.signal,
       alert: (alert) => {
         void write(process.stderr, `remote-backup: ${alert.code}\n`)

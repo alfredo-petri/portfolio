@@ -1,7 +1,7 @@
 import pg from "pg"
 
 import { PostgresClock } from "../clock.ts"
-import { verifyRemoteState } from "../remote-verification.ts"
+import { verifyRemoteState, type RemoteVerificationAlert } from "../remote-verification.ts"
 import { s3StorageFromEnv } from "../s3.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
 
@@ -18,6 +18,17 @@ const USAGE = `verify-backups: ${REQUIRED_ENV.join(", ")} and PORTFOLIO_SIGNING_
 const DEFAULT_MAX_COVERAGE_DELAY_SECONDS = 3_600
 const DEFAULT_MAX_BACKUP_AGE_SECONDS = 90_000
 const DEFAULT_ACTION_DEADLINE_SECONDS = 3_600
+const DEFAULT_VERIFY_CONCURRENCY = 64
+
+const formatAlert = (alert: RemoteVerificationAlert): string => {
+  const detail =
+    alert.coverageAt !== undefined
+      ? ` coverage_at=${alert.coverageAt}`
+      : alert.snapshotAt !== undefined
+        ? ` snapshot_at=${alert.snapshotAt}`
+        : ""
+  return `remote-verification: ${alert.code} ${alert.subject} action_by=${alert.actionBy}${detail}\n`
+}
 
 const SAFE_FAILURE_PREFIXES = [
   "object storage ",
@@ -71,6 +82,8 @@ const main = async (): Promise<void> => {
   let maxCoverageMs: number
   let maxBackupAgeMs: number
   let actionDeadlineMs: number
+  let concurrency: number
+  let lockDays: { daily: number; weekly: number; monthly: number; erasures: number }
   try {
     maxCoverageMs =
       parseSeconds(
@@ -90,6 +103,26 @@ const main = async (): Promise<void> => {
         DEFAULT_ACTION_DEADLINE_SECONDS,
         "PORTFOLIO_ACTION_DEADLINE_SECONDS"
       ) * 1000
+    concurrency = parseSeconds(
+      env.PORTFOLIO_VERIFY_CONCURRENCY,
+      DEFAULT_VERIFY_CONCURRENCY,
+      "PORTFOLIO_VERIFY_CONCURRENCY"
+    )
+    if (concurrency < 1 || concurrency > 256)
+      throw new Error("PORTFOLIO_VERIFY_CONCURRENCY is invalid")
+    const parseLockDays = (name: string, fallback: number): number => {
+      const raw = env[name]
+      if (raw === undefined) return fallback
+      const value = Number(raw)
+      if (!Number.isFinite(value) || value <= 0) throw new Error(`${name} is invalid`)
+      return value
+    }
+    lockDays = {
+      daily: parseLockDays("PORTFOLIO_LOCK_DAYS_DAILY", 7),
+      weekly: parseLockDays("PORTFOLIO_LOCK_DAYS_WEEKLY", 28),
+      monthly: parseLockDays("PORTFOLIO_LOCK_DAYS_MONTHLY", 92),
+      erasures: parseLockDays("PORTFOLIO_LOCK_DAYS_ERASURES", 100),
+    }
   } catch (error) {
     const cause = describeFailure(error)
     await write(process.stderr, `backup verification failed: ${cause}\n`)
@@ -118,20 +151,13 @@ const main = async (): Promise<void> => {
       maxCoverageDelayMs: maxCoverageMs,
       maxBackupAgeMs: maxBackupAgeMs,
       actionDeadlineMs: actionDeadlineMs,
+      concurrency,
+      lockDays,
+      onAlert: (alert) => {
+        process.stderr.write(formatAlert(alert))
+      },
     })
     if (result.alerts.length > 0) {
-      for (const alert of result.alerts) {
-        const detail =
-          alert.coverageAt !== undefined
-            ? ` coverage_at=${alert.coverageAt}`
-            : alert.snapshotAt !== undefined
-              ? ` snapshot_at=${alert.snapshotAt}`
-              : ""
-        await write(
-          process.stderr,
-          `remote-verification: ${alert.code} ${alert.subject} action_by=${alert.actionBy}${detail}\n`
-        )
-      }
       process.exitCode = 1
     } else {
       await write(

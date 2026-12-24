@@ -6,6 +6,8 @@ After=network-online.target portfolio.service
 
 [Service]
 Type=oneshot
+Restart=on-failure
+RestartSec=15min
 Environment=PORTFOLIO_DOCKER_CONTEXT=default
 EnvironmentFile=-/etc/portfolio/portfolio.env
 WorkingDirectory=/opt/portfolio

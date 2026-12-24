@@ -56,6 +56,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
     return {
       directory: join(root, "backups"),
       erasureDestination: createLocalErasureDestination(join(root, "erasures")),
+      remoteErasureDestination: createLocalErasureDestination(join(root, "r2-erasures")),
       connectionString: database.backupUrl,
       kind: "pre-migration" as const,
       configVersion: CONFIG.version,
@@ -165,6 +166,26 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
     expect(readdirSync(options.directory).filter((n) => n !== ".tmp")).toEqual([])
   })
 
+  it("blocks migration when the R2 erasure destination fails after the snapshot", async () => {
+    const options = await base()
+    let migrated = 0
+    const r2Failure = await runPreMigrationGate({
+      ...options,
+      remoteErasureDestination: {
+        write: async () => {
+          throw new Error("r2 erasure export failed")
+        },
+        read: async () => ({ envelope: {}, ciphertext: new Uint8Array() }),
+      },
+      migrate: async () => {
+        migrated += 1
+      },
+    }).catch((error: Error) => error)
+    expect(String(r2Failure)).toContain("r2 erasure export failed")
+    expect(migrated).toBe(0)
+    expect(readdirSync(options.directory).filter((entry) => !entry.startsWith("."))).toHaveLength(0)
+  })
+
   it("skips only the empty-database first deploy with recorded evidence and backs up later deploys", async () => {
     const adminUrl = inject("adminDatabaseUrl")
     const name = uniqueTestDatabaseName("portfolio_test_empty_gate")
@@ -182,6 +203,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
         connectionString: backupUrl,
         directory,
         erasureDestination: createLocalErasureDestination(join(root, "empty-erasures")),
+        remoteErasureDestination: createLocalErasureDestination(join(root, "empty-r2-erasures")),
         kind: "pre-migration" as const,
         configVersion: CONFIG.version,
         configSha256: CONFIG.sha256,
@@ -239,6 +261,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
     const root = makeRoot()
     const directory = join(root, "backups")
     const destination = createLocalErasureDestination(join(root, "erasures"))
+    const remoteDestination = createLocalErasureDestination(join(root, "r2-erasures"))
     const pool = new pg.Pool({ connectionString: migrationUrl, max: 1 })
     try {
       const organizationId = "0190d5a0-0000-7000-8000-00000000c001"
@@ -266,6 +289,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
         keyRef: "host-ed25519:test-1",
         clock: new PostgresClock(pool),
         erasureDestination: destination,
+        remoteErasureDestination: remoteDestination,
         pgDumpBinary: tools.pgDump,
         pgRestoreBinary: tools.pgRestore,
         migrate: async () => {
@@ -277,6 +301,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
       expect(result.backup?.manifest.erasureSequence).toBe("0")
       const keys = readdirSync(join(root, "erasures"))
       expect(keys).toHaveLength(1)
+      expect(readdirSync(join(root, "r2-erasures"))).toHaveLength(1)
       await expect(
         verifyLocalBackup({
           directory: result.backup!.backupDirectory,
@@ -314,6 +339,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
         keyRef: "host-ed25519:test-1",
         clock: new PostgresClock(database.pool),
         erasureDestination: createLocalErasureDestination(join(root, "erasures")),
+        remoteErasureDestination: createLocalErasureDestination(join(root, "r2-erasures")),
         pgDumpBinary: tools.pgDump,
         pgRestoreBinary: tools.pgRestore,
         recordEmptyDatabase: async (evidence) => {
@@ -342,6 +368,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
     const root = makeRoot()
     const directory = join(root, "backups")
     const destination = createLocalErasureDestination(join(root, "erasures"))
+    const remoteDestination = createLocalErasureDestination(join(root, "r2-erasures"))
     const options = {
       connectionString: backupUrl,
       directory,
@@ -354,6 +381,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
       keyRef: "host-ed25519:test-1",
       clock: new PostgresClock(database.pool),
       erasureDestination: destination,
+      remoteErasureDestination: remoteDestination,
       pgDumpBinary: tools.pgDump,
       pgRestoreBinary: tools.pgRestore,
     }
@@ -418,6 +446,7 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
         keyRef: "host-ed25519:test-1",
         clock: new PostgresClock(database.pool),
         erasureDestination: createLocalErasureDestination(join(makeRoot(), "erasures")),
+        remoteErasureDestination: createLocalErasureDestination(join(makeRoot(), "r2-erasures")),
         migrate: async () => {
           migrated += 1
         },
@@ -437,10 +466,12 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
       syncDirectory: (path) => steps.push(`dir:${path}`),
     }
     const destinationDirectory = join(makeRoot(), "recorded-erasures")
+    const remoteDirectory = join(makeRoot(), "recorded-r2-erasures")
     const result = await runPreMigrationGate({
       ...options,
       durability: recording,
       erasureDestination: createLocalErasureDestination(destinationDirectory, recording),
+      remoteErasureDestination: createLocalErasureDestination(remoteDirectory),
       migrate: async () => {
         steps.push("migrate")
       },
@@ -502,6 +533,9 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
         directory,
         durability: failing,
         erasureDestination: createLocalErasureDestination(destinationDir, failing),
+        remoteErasureDestination: createLocalErasureDestination(
+          join(faultRoot, "fault-r2-erasures")
+        ),
         migrate: async () => {
           migrated += 1
         },

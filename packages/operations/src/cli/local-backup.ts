@@ -1,9 +1,13 @@
 import pg from "pg"
 
 import { PostgresClock } from "../clock.ts"
-import { createLocalErasureDestination } from "../erasure-destination.ts"
+import {
+  createLocalErasureDestination,
+  createS3ErasureDestination,
+} from "../erasure-destination.ts"
 import { createLocalBackup } from "../local-backup.ts"
 import { releaseActiveOperationLocks } from "../lock.ts"
+import { s3StorageFromEnv } from "../s3.ts"
 import { cleanupActiveTempDirectories } from "../temp.ts"
 
 const USAGE =
@@ -24,6 +28,14 @@ const SAFE_FAILURE_PREFIXES = [
   "backup file ",
   "backup directory already exists",
   "config version must be a positive integer",
+  "an R2 erasure destination is required",
+  "object storage ",
+  "S3 configuration is incomplete",
+  "S3 endpoint is invalid",
+  "S3 bucket is invalid",
+  "S3 credentials are missing",
+  "S3 region is invalid",
+  "S3 checksum mode is invalid",
 ] as const
 
 // Only fixed messages produced by this package enter stderr; unexpected errors cannot leak paths,
@@ -89,6 +101,30 @@ const main = async (): Promise<void> => {
     process.exitCode = 1
     return
   }
+  const r2Names = [
+    "PORTFOLIO_R2_ENDPOINT",
+    "PORTFOLIO_R2_BUCKET",
+    "PORTFOLIO_R2_ACCESS_KEY_ID",
+    "PORTFOLIO_R2_SECRET_ACCESS_KEY",
+  ] as const
+  const r2Configured = r2Names.every((name) => env[name] !== undefined)
+  const anyR2Configured = r2Names.some((name) => env[name] !== undefined)
+  if (kind === "pre-migration" && !r2Configured) {
+    await write(
+      process.stderr,
+      "local-backup: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and PORTFOLIO_R2_SECRET_ACCESS_KEY are required for pre-migration backups.\n"
+    )
+    process.exitCode = 1
+    return
+  }
+  if (kind === "manual" && anyR2Configured && !r2Configured) {
+    await write(
+      process.stderr,
+      "local-backup: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and PORTFOLIO_R2_SECRET_ACCESS_KEY must be complete.\n"
+    )
+    process.exitCode = 1
+    return
+  }
   const configVersion = Number(env.PORTFOLIO_CONFIG_VERSION)
   if (
     !Number.isInteger(configVersion) ||
@@ -134,6 +170,9 @@ const main = async (): Promise<void> => {
   try {
     await client.connect()
     const destination = createLocalErasureDestination(env.PORTFOLIO_ERASURE_DESTINATION_DIRECTORY!)
+    const remoteDestination = r2Configured
+      ? createS3ErasureDestination(s3StorageFromEnv(env))
+      : undefined
     const result = await createLocalBackup({
       connectionString,
       directory: env.PORTFOLIO_BACKUP_DIRECTORY!,
@@ -146,6 +185,7 @@ const main = async (): Promise<void> => {
       keyRef: env.PORTFOLIO_SIGNING_KEY_REF!,
       clock: new PostgresClock(client),
       erasureDestination: destination,
+      ...(remoteDestination ? { remoteErasureDestination: remoteDestination } : {}),
       signal: controller.signal,
     })
     if (signalCode === null) {

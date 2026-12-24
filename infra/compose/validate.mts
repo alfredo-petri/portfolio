@@ -291,6 +291,9 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (!Array.isArray(command) || !command.some((part) => part.includes("external-backup"))) {
       add("backup must execute the compiled external-backup CLI")
     }
+    if (envString(backup, "PORTFOLIO_BACKUP_DIRECTORY") !== "/var/lib/portfolio/backups") {
+      add("backup must use /var/lib/portfolio/backups as the shared lock directory")
+    }
     if (envString(backup, "PORTFOLIO_TEMP_DIRECTORY") !== "/var/lib/portfolio/backups/.tmp") {
       add("backup must use /var/lib/portfolio/backups/.tmp as its private temporary root")
     }

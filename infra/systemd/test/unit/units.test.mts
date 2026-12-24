@@ -292,4 +292,28 @@ describe("systemd review round 2 invariants", () => {
       )
     }
   })
+
+  it("retries a failed daily backup automatically within the same UTC day", () => {
+    const serviceText = must(files["portfolio-backup.service"])
+    assert.match(serviceText, /^Restart=on-failure$/m)
+    assert.match(serviceText, /^RestartSec=15min$/m)
+    const withoutRestart = {
+      ...files,
+      "portfolio-backup.service": serviceText.replace(/^Restart=on-failure\n/m, ""),
+    }
+    assert.ok(
+      systemdInventoryErrors(withoutRestart).some((error) => /backup.*Restart|retry/i.test(error)),
+      "the validator must refuse the daily backup unit without a retry policy"
+    )
+    const permanentRestart = {
+      ...files,
+      "portfolio-backup.service": serviceText.replace(/^Restart=on-failure$/m, "Restart=always"),
+    }
+    assert.ok(
+      systemdInventoryErrors(permanentRestart).some((error) =>
+        /backup.*Restart=on-failure/i.test(error)
+      ),
+      "the backup unit must use Restart=on-failure, not a restart loop on success"
+    )
+  })
 })

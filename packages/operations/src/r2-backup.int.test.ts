@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { createHash, randomUUID } from "node:crypto"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -11,10 +11,17 @@ import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
 import { ManualClock } from "./clock.ts"
 import { decryptAge, generateAgeIdentity, generateEd25519KeyPair, signJson } from "./crypto.ts"
-import { createS3ErasureDestination, verifyStoredErasureBatch } from "./erasure-destination.ts"
+import {
+  createLocalErasureDestination,
+  createS3ErasureDestination,
+  verifyStoredErasureBatch,
+} from "./erasure-destination.ts"
 import { createExternalBackup, verifyRemoteBackupSet } from "./external-backup.ts"
+import { pruneLocalBackups } from "./local-retention.ts"
+import { runPreMigrationGate } from "./pre-migration.ts"
 import { fileURLToPath } from "node:url"
 import { uploadConfigPackage } from "./config-package.ts"
+import type { SigningPublicKeys } from "./signing-keys.ts"
 import { verifyRemoteState } from "./remote-verification.ts"
 import type { S3ObjectStorage } from "./s3.ts"
 import { decryptErasureBatch, runErasureExportCycle } from "./erasure-export.ts"
@@ -218,6 +225,8 @@ const backupOptions = async (
   overrides: {
     storage?: S3ObjectStorage
     erasureDestination?: ReturnType<typeof createS3ErasureDestination>
+    keyRef?: string
+    signingPublicKeys?: SigningPublicKeys
   } = {}
 ) => {
   const organizationId = await database.createOrganization()
@@ -233,7 +242,8 @@ const backupOptions = async (
     configVersion: CONFIG.version,
     configSha256: CONFIG.sha256,
     configSize: CONFIG.size,
-    keyRef: "host-ed25519:test-1",
+    keyRef: overrides.keyRef ?? "host-ed25519:test-1",
+    ...(overrides.signingPublicKeys ? { signingPublicKeys: overrides.signingPublicKeys } : {}),
     erasureDestination: overrides.erasureDestination ?? createS3ErasureDestination(client),
     tempRoot: join(root, "tmp"),
     pgDumpBinary: tools.pgDump,
@@ -794,5 +804,398 @@ describe("periodic remote verification with public keys only (Spec 004, 8.1/T13)
     expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" })
     expect(result.stdout).toMatch(/^remote verification ok: manifests=[0-9]+ batches=[0-9]+\n$/)
     expect(created.manifest.id).toBeTruthy()
+  })
+})
+
+describe("backup and local-retention locking (Spec 004, 8.1/T13)", () => {
+  it("refuses concurrent retention while an external backup is paused in pg_dump and lets it finish", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const options = await backupOptions(
+      client,
+      new ManualClock("2026-12-24T03:00:00.000Z"),
+      age,
+      signing
+    )
+    const root = makeRoot()
+    const backups = join(root, "backups")
+    const tempRoot = join(backups, ".tmp")
+    const marker = join(root, "dump-started")
+    const release = join(root, "dump-release")
+    const pgDump = join(root, "paused-pg-dump")
+    const pgRestore = join(root, "ok-pg-restore")
+    writeFileSync(
+      pgDump,
+      `#!/bin/sh\nset -eu\ntouch ${JSON.stringify(marker)}\nwhile [ ! -f ${JSON.stringify(release)} ]; do sleep 0.05; done\nprintf PGDMP\n`,
+      { mode: 0o700 }
+    )
+    writeFileSync(pgRestore, "#!/bin/sh\nexit 0\n", { mode: 0o700 })
+    const pending = createExternalBackup({
+      ...options,
+      tempRoot,
+      pgDumpBinary: pgDump,
+      pgRestoreBinary: pgRestore,
+    })
+    const deadline = Date.now() + 15_000
+    while (!existsSync(marker)) {
+      if (Date.now() > deadline) throw new Error("paused pg_dump did not start")
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    const retention = await pruneLocalBackups({
+      directory: backups,
+      clock: new ManualClock("2026-12-24T04:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+    }).catch((error: Error) => error)
+    expect(String(retention)).toMatch(/another local backup operation is already running/)
+    expect(existsSync(marker)).toBe(true)
+    writeFileSync(release, "go", { mode: 0o600 })
+    const result = await pending
+    expect(result.status).toBe("created")
+    expect(await client.listKeys("daily/")).toContain(result.manifestKey)
+  })
+})
+
+describe("Ed25519 signing key rotation across daily and GFS copies (Spec 004, 8.1)", () => {
+  it("compensates a weekly copy signed by the old key after rotating to a new key", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const oldKey = generateEd25519KeyPair()
+    const newKey = generateEd25519KeyPair()
+    const history = {
+      "host-ed25519:A": oldKey.publicKey,
+      "host-ed25519:B": newKey.publicKey,
+    }
+    const sunday = await backupOptions(
+      client,
+      new ManualClock("2026-12-20T03:00:00.000Z"),
+      age,
+      oldKey,
+      {
+        keyRef: "host-ed25519:A",
+        storage: failingStorage(client, (key) => key === "weekly/2026-W51/backup-manifest.json"),
+      }
+    )
+    await expect(createExternalBackup(sunday)).rejects.toThrow(/injected boundary failure/)
+    const monday = await backupOptions(
+      client,
+      new ManualClock("2026-12-21T03:00:00.000Z"),
+      age,
+      newKey,
+      {
+        keyRef: "host-ed25519:B",
+        signingPublicKeys: history,
+      }
+    )
+    const next = await createExternalBackup(monday)
+    expect(next.status).toBe("created")
+    expect(next.weekly).toMatchObject({
+      period: "2026-W51",
+      manifestKey: "weekly/2026-W51/backup-manifest.json",
+      status: "created",
+    })
+    expect(next.weekly?.manifest.keyRef).toBe("host-ed25519:A")
+    expect(
+      await verifyRemoteBackupSet({
+        storage: client,
+        manifestKey: "weekly/2026-W51/backup-manifest.json",
+        signingPublicKeys: history,
+      })
+    ).toEqual(next.weekly?.manifest)
+  })
+
+  it("compensates a monthly copy signed by the old key and verifies existing weekly copies after rotation", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const oldKey = generateEd25519KeyPair()
+    const newKey = generateEd25519KeyPair()
+    const history = {
+      "host-ed25519:A": oldKey.publicKey,
+      "host-ed25519:B": newKey.publicKey,
+    }
+    const nov29 = await backupOptions(
+      client,
+      new ManualClock("2026-11-29T03:00:00.000Z"),
+      age,
+      oldKey,
+      { keyRef: "host-ed25519:A" }
+    )
+    const prior = await createExternalBackup(nov29)
+    const dec1 = await backupOptions(
+      client,
+      new ManualClock("2026-12-01T03:00:00.000Z"),
+      age,
+      newKey,
+      { keyRef: "host-ed25519:B", signingPublicKeys: history }
+    )
+    const next = await createExternalBackup(dec1)
+    expect(next.status).toBe("created")
+    expect(next.monthly).toMatchObject({
+      period: "2026-11",
+      manifestKey: "monthly/2026-11/backup-manifest.json",
+      status: "created",
+    })
+    expect(next.monthly?.manifest.keyRef).toBe("host-ed25519:A")
+    expect(next.monthly?.manifest.id).toBe(prior.manifest.id)
+    expect(next.weekly).toMatchObject({
+      period: "2026-W48",
+      manifestKey: "weekly/2026-W48/backup-manifest.json",
+      status: "existing",
+    })
+    expect(next.weekly?.manifest.keyRef).toBe("host-ed25519:A")
+  })
+
+  it("refuses a daily set signed by an unknown key or by a revoked key", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const oldKey = generateEd25519KeyPair()
+    const otherKey = generateEd25519KeyPair()
+    const createdAt = new ManualClock("2026-12-19T03:00:00.000Z")
+    const original = await backupOptions(client, createdAt, age, oldKey, {
+      keyRef: "host-ed25519:A",
+    })
+    await createExternalBackup(original)
+
+    const unknown = await backupOptions(client, createdAt, age, otherKey, {
+      keyRef: "host-ed25519:X",
+    })
+    const alerts: string[] = []
+    await expect(
+      createExternalBackup({ ...unknown, alert: (alert) => alerts.push(alert.code) })
+    ).rejects.toThrow(/existing backup set is invalid/)
+    expect(alerts).toContain("remote-backup-existing-invalid")
+
+    const revoked = await backupOptions(
+      client,
+      new ManualClock("2026-12-19T12:00:00.000Z"),
+      age,
+      otherKey,
+      {
+        keyRef: "host-ed25519:B",
+        signingPublicKeys: {
+          "host-ed25519:A": {
+            publicKey: oldKey.publicKey,
+            revokedAt: "2026-12-19T00:00:00.000Z",
+          },
+          "host-ed25519:B": otherKey.publicKey,
+        },
+      }
+    )
+    const revokedAlerts: string[] = []
+    await expect(
+      createExternalBackup({ ...revoked, alert: (alert) => revokedAlerts.push(alert.code) })
+    ).rejects.toThrow(/existing backup set is invalid/)
+    expect(revokedAlerts).toContain("remote-backup-existing-invalid")
+  })
+})
+
+describe("conditional uploads during concurrent same-day attempts (Spec 004, 8.1/T13)", () => {
+  it("uses conditional PUTs for every daily object and settles a race between two tempRoots", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const optionsA = await backupOptions(
+      client,
+      new ManualClock("2026-12-24T03:00:00.000Z"),
+      age,
+      signing
+    )
+    const optionsB = await backupOptions(
+      client,
+      new ManualClock("2026-12-24T03:00:01.000Z"),
+      age,
+      signing
+    )
+    const manifestKey = "daily/2026-12-24/backup-manifest.json"
+    const puts: Array<{ key: string; condition: boolean | undefined }> = []
+    let arrivals = 0
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    const barrier = async () => {
+      arrivals += 1
+      if (arrivals === 2) releaseGate?.()
+      await gate
+    }
+    const racing = (base: S3ObjectStorage) => {
+      let waited = false
+      const wrapped: S3ObjectStorage = {
+        getObject: async (key) => {
+          if (key === manifestKey && !waited) {
+            waited = true
+            await barrier()
+          }
+          return base.getObject(key)
+        },
+        putObject: async (key, bytes, options) => {
+          puts.push({ key, condition: options?.condition })
+          return base.putObject(key, bytes, options)
+        },
+        listKeys: (prefix) => base.listKeys(prefix),
+      }
+      return wrapped
+    }
+    const [first, second] = await Promise.all([
+      createExternalBackup({
+        ...optionsA,
+        storage: racing(client),
+        erasureDestination: createS3ErasureDestination(racing(client)),
+      }),
+      createExternalBackup({
+        ...optionsB,
+        storage: racing(client),
+        erasureDestination: createS3ErasureDestination(racing(client)),
+      }),
+    ])
+    expect(new Set([first.status, second.status])).toEqual(new Set(["created", "existing"]))
+    const winner = first.status === "created" ? first : second
+    const dailyPuts = puts.filter((put) => put.key.startsWith("daily/2026-12-24/"))
+    expect(dailyPuts.length).toBeGreaterThanOrEqual(6)
+    expect(dailyPuts.every((put) => put.condition === true)).toBe(true)
+    expect(dailyPuts.filter((put) => put.key === manifestKey).length).toBeGreaterThanOrEqual(2)
+    expect((await client.listKeys("daily/")).filter((key) => key === manifestKey)).toEqual([
+      manifestKey,
+    ])
+    expect(
+      await verifyRemoteBackupSet({
+        storage: client,
+        manifestKey,
+        signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+      })
+    ).toEqual(winner.manifest)
+  })
+})
+
+describe("same-day retry after a transient R2 failure (Spec 004, 8.1)", () => {
+  it("converges to one valid daily set when the next invocation succeeds", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const manifestKey = "daily/2026-12-24/backup-manifest.json"
+    const options = await backupOptions(
+      client,
+      new ManualClock("2026-12-24T03:00:00.000Z"),
+      age,
+      signing,
+      { storage: failingStorage(client, (key) => key === manifestKey) }
+    )
+    await expect(createExternalBackup(options)).rejects.toThrow(/injected boundary failure/)
+    expect(
+      (await client.listKeys("daily/")).filter((key) => key.endsWith("/backup-manifest.json"))
+    ).toEqual([])
+    const retry = await createExternalBackup({
+      ...options,
+      storage: client,
+      clock: new ManualClock("2026-12-24T03:15:00.000Z"),
+    })
+    expect(retry.status).toBe("created")
+    expect(
+      (await client.listKeys("daily/")).filter((key) => key.endsWith("/backup-manifest.json"))
+    ).toEqual([manifestKey])
+    expect(
+      await verifyRemoteBackupSet({
+        storage: client,
+        manifestKey,
+        signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+      })
+    ).toEqual(retry.manifest)
+  })
+})
+
+describe("current signing key validity (Spec 004, 8.1)", () => {
+  it("refuses to sign a new daily set with a revoked current key", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const options = await backupOptions(
+      client,
+      new ManualClock("2026-12-24T03:00:00.000Z"),
+      age,
+      signing,
+      {
+        signingPublicKeys: {
+          "host-ed25519:test-1": {
+            publicKey: signing.publicKey,
+            revokedAt: "2026-12-24T00:00:00.000Z",
+          },
+        },
+      }
+    )
+    await expect(createExternalBackup(options)).rejects.toThrow(/manifest signing key/)
+    expect(await client.listKeys("daily/")).toEqual([])
+  })
+})
+
+describe("pre-migration gate with an R2 erasure destination (Spec 004, 6.1/8.1)", () => {
+  it("writes and verifies the erasure batch in S3 and blocks migration when S3 fails", async () => {
+    const { client } = await freshStorage()
+    const organizationId = await database.createOrganization()
+    await insertErasure(database.pool, organizationId, "pending")
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const tools = getTools()
+    const root = makeRoot()
+    const localDestination = createLocalErasureDestination(join(root, "local-erasures"))
+    const remoteDestination = createS3ErasureDestination(client)
+    const base = {
+      connectionString: database.backupUrl,
+      configVersion: CONFIG.version,
+      configSha256: CONFIG.sha256,
+      configSize: CONFIG.size,
+      kind: "pre-migration" as const,
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+      clock: new ManualClock("2026-12-03T03:00:00.000Z"),
+      pgDumpBinary: tools.pgDump,
+      pgRestoreBinary: tools.pgRestore,
+    }
+    let migrated = 0
+    const result = await runPreMigrationGate({
+      ...base,
+      directory: join(root, "backups"),
+      erasureDestination: localDestination,
+      remoteErasureDestination: remoteDestination,
+      migrate: async () => {
+        migrated += 1
+      },
+    })
+    expect(migrated).toBe(1)
+    expect(result.backup?.manifest.kind).toBe("pre-migration")
+    expect(await remoteDestination.list!()).toHaveLength(1)
+    expect(
+      await verifyStoredErasureBatch({
+        destination: remoteDestination,
+        key: (await remoteDestination.list!())[0]!,
+        signingPublicKey: signing.publicKey,
+      })
+    ).toMatchObject({ sequence: result.backup?.manifest.erasureSequence })
+
+    let blocked = 0
+    const blockedRoot = makeRoot()
+    await expect(
+      runPreMigrationGate({
+        ...base,
+        directory: join(blockedRoot, "blocked-backups"),
+        erasureDestination: createLocalErasureDestination(join(blockedRoot, "local-erasures")),
+        remoteErasureDestination: {
+          write: async () => {
+            throw new Error("R2 write failed")
+          },
+          read: async () => ({ envelope: {}, ciphertext: new Uint8Array() }),
+        },
+        migrate: async () => {
+          blocked += 1
+        },
+      })
+    ).rejects.toThrow("R2 write failed")
+    expect(blocked).toBe(0)
+    expect(existsSync(join(blockedRoot, "blocked-backups"))).toBe(true)
+    expect(
+      readdirSync(join(blockedRoot, "blocked-backups"), { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+        .map((entry) => entry.name)
+    ).toEqual([])
   })
 })

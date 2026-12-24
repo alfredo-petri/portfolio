@@ -311,6 +311,14 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
         if (!/\bexternal\b/i.test(description) || /\blocal\b/i.test(description)) {
           add(`${service} must describe the external R2 backup`)
         }
+        const restart = values(serviceUnit, "[Service]", "Restart")
+        const restartSec = values(serviceUnit, "[Service]", "RestartSec")
+        if (!restart.includes("on-failure")) {
+          add(`${service} must set Restart=on-failure to retry a failed daily backup`)
+        }
+        if (restartSec.length === 0 || restartSec.includes("0") || restartSec.includes("0s")) {
+          add(`${service} must set a positive RestartSec retry delay`)
+        }
       }
       if (
         !values(serviceUnit, "[Service]", "EnvironmentFile").some((path) =>

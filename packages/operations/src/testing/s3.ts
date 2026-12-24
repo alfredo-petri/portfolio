@@ -13,6 +13,7 @@ export type TestS3 = {
   region: string
   accessKeyId: string
   secretAccessKey: string
+  containerName: string
   cleanup: () => void
 }
 
@@ -43,6 +44,7 @@ export const startTestS3 = async (): Promise<TestS3> => {
   let run = docker([
     "run",
     "-d",
+    "--rm",
     "--name",
     name,
     "-p",
@@ -68,6 +70,7 @@ export const startTestS3 = async (): Promise<TestS3> => {
     run = docker([
       "run",
       "-d",
+      "--rm",
       "--name",
       name,
       "-p",
@@ -89,7 +92,7 @@ export const startTestS3 = async (): Promise<TestS3> => {
     throw new Error(`MinIO startup failed: ${run.stderr}`)
   }
   const cleanup = () => {
-    docker(["rm", "-f", name], 60_000)
+    docker(["rm", "-f", "-v", name], 60_000)
   }
   try {
     const portResult = docker(["port", name, "9000/tcp"], 30_000)
@@ -120,7 +123,15 @@ export const startTestS3 = async (): Promise<TestS3> => {
       checksum: "content-md5" as const,
     }
     await sendSignedS3Request(options, { method: "PUT", path: `/${bucket}` })
-    return { endpoint, bucket, region: "us-east-1", accessKeyId, secretAccessKey, cleanup }
+    return {
+      endpoint,
+      bucket,
+      region: "us-east-1",
+      accessKeyId,
+      secretAccessKey,
+      containerName: name,
+      cleanup,
+    }
   } catch (error) {
     cleanup()
     throw error
@@ -140,4 +151,32 @@ export const createTestBucket = async (s3: TestS3, bucket: string): Promise<Test
     { method: "PUT", path: `/${bucket}` }
   )
   return { ...s3, bucket }
+}
+
+export const listContainerVolumes = (container: string): string[] => {
+  const result = docker(
+    [
+      "inspect",
+      "--format",
+      '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}',
+      container,
+    ],
+    30_000
+  )
+  if (result.status !== 0) throw new Error(`docker inspect failed: ${result.stderr}`)
+  return result.stdout
+    .split(/\s+/)
+    .map((value) => value.trim())
+    .filter(Boolean)
+    .sort()
+}
+
+export const listTestDockerVolumes = (): string[] => {
+  const result = docker(["volume", "ls", "-q", "--format", "{{.Name}}"], 30_000)
+  if (result.status !== 0) throw new Error(`docker volume ls failed: ${result.stderr}`)
+  return result.stdout
+    .split("\n")
+    .map((value) => value.trim())
+    .filter(Boolean)
+    .sort()
 }
