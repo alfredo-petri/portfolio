@@ -228,6 +228,70 @@ describe("upstream bodies, deadlines, buffering and log level", () => {
     }
   })
 
+  it("proxies a valid RUM POST over HTTP/1.1 so the gateway accepts it with 200", async () => {
+    const http11OnlyRum: UpstreamHandler = (captured, response) => {
+      if (captured.httpVersion !== "1.1") {
+        response.writeHead(400, { "content-type": "application/json" })
+        response.end('{"error":{"code":"invalid_request"}}')
+        return
+      }
+      response.writeHead(200, {
+        "content-type": "application/json",
+        "set-cookie": "rum=must-not-reach-browser; HttpOnly",
+      })
+      response.end("{}")
+    }
+    const body = JSON.stringify({ resourceSpans: [] })
+    const post = (port: number) =>
+      request({
+        port,
+        path: "/rum/v1/traces",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://alfredopetri.dev.br",
+        },
+        body,
+      })
+    for (const config of ["edge", "contingency"] as const) {
+      const cluster = await startCluster({
+        config,
+        withSanitizer: false,
+        handlers: { rum: http11OnlyRum },
+      })
+      try {
+        const response = await post(cluster.httpsPort)
+        assert.equal(response.status, 200, config)
+        assert.equal(response.body, "{}")
+        assert.equal(response.headers["set-cookie"], undefined)
+        const captured = cluster.requests.rum.at(-1)
+        assert.ok(captured, `${config}: no RUM upstream request`)
+        assert.equal(captured.httpVersion, "1.1", config)
+        assert.equal(captured.method, "POST")
+        assert.equal(captured.body, body)
+      } finally {
+        await cluster.stop()
+      }
+    }
+
+    const rumConfig = readSnippet("rum-proxy.conf")
+    const mutation = rumConfig.replace("proxy_http_version 1.1;\n", "")
+    assert.notEqual(mutation, rumConfig)
+    const mutated = await startCluster({
+      config: "edge",
+      withSanitizer: false,
+      overrides: { "snippets/rum-proxy.conf": mutation },
+      handlers: { rum: http11OnlyRum },
+    })
+    try {
+      const response = await post(mutated.httpsPort)
+      assert.equal(response.status, 400)
+      assert.equal(mutated.requests.rum.at(-1)?.httpVersion, "1.0")
+    } finally {
+      await mutated.stop()
+    }
+  })
+
   it("logs from warn up: info events never reach the sanitizer and errors still do", async () => {
     const cluster = await startCluster({ config: "edge" })
     try {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import http2 from "node:http2"
 import tls from "node:tls"
 import { describe, it } from "node:test"
@@ -195,6 +196,36 @@ const assertSmuggling = async (
 }
 
 describe("P3n review reproductions and security matrix", () => {
+  it("needs the decoded separator guard to keep /v1 local", async () => {
+    const original = readFileSync(
+      new URL("../../snippets/apex-common.conf", import.meta.url),
+      "utf8"
+    )
+    const guard = 'location ~* "^/+v1(?:[/?#;]|\\x5c|[[:space:]]|$)" {'
+    assert.ok(original.includes(guard))
+    const mutation = original.replace(guard, "location ~* ^/+v1(?:/|$) {")
+    assert.notEqual(mutation, original)
+    const cluster = await startCluster({
+      config: "contingency",
+      withSanitizer: false,
+      overrides: { "snippets/apex-common.conf": mutation },
+    })
+    try {
+      const response = await request({
+        port: cluster.httpsPort,
+        path: "/v1%5ccontact-messages",
+      })
+      assert.equal(response.status, 200)
+      assert.match(response.body, /^external /)
+      assert.equal(
+        cluster.requests.external.some((entry) => entry.url === "/v1%5ccontact-messages"),
+        true
+      )
+    } finally {
+      await cluster.stop()
+    }
+  })
+
   it("B1: chunked and HTTP/2 bodies do not smuggle requests into /rum/ or /v1/ on edge and contingency", async () => {
     for (const config of ["edge", "contingency"] as const) {
       const cluster = await startCluster({ config, withSanitizer: false })
@@ -249,6 +280,17 @@ describe("P3n review reproductions and security matrix", () => {
       { method: "POST", path: "/RUM//V1//TRACES", body: JSON.stringify({ resourceSpans: [] }) },
       { method: "GET", path: "/%2Fv1%2Fcontact-messages" },
       { method: "GET", path: "/%2F%2Fhealth%2Fready" },
+      { method: "GET", path: "/v1%5ccontact-messages" },
+      { method: "GET", path: "/V1\\contact-messages" },
+      { method: "GET", path: "/v1;foo/contact-messages" },
+      { method: "GET", path: "/v1%3bfoo/contact-messages" },
+      { method: "GET", path: "/v1%09/contact-messages" },
+      { method: "GET", path: "/auth%5csession" },
+      { method: "GET", path: "/auth;foo/session" },
+      { method: "POST", path: "/rum%5cv1%5ctraces", body: JSON.stringify({ resourceSpans: [] }) },
+      { method: "POST", path: "/rum;foo/v1/traces", body: JSON.stringify({ resourceSpans: [] }) },
+      { method: "GET", path: "/health%5cready" },
+      { method: "GET", path: "/mcp%5cping" },
     ]
     for (const config of ["interim", "contingency"] as const) {
       const cluster = await startCluster({ config, withSanitizer: false })

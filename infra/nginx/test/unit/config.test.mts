@@ -83,12 +83,13 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
 
   it("routes protected local paths through case-insensitive regex locations in the shared apex block", () => {
     assert.match(files.apex, /location ~\* \^\/\+v1\/contact-messages\$/)
-    assert.match(files.apex, /location ~\* \^\/\+v1\(\?:\/\|\$\)/)
-    assert.match(files.apex, /location ~\* \^\/\+auth\(\?:\/\|\$\)/)
+    for (const prefix of ["v1", "auth", "rum", "health", "mcp"]) {
+      assert.ok(
+        files.apex.includes(`location ~* "^/+${prefix}(?:[/?#;]|\\x5c|[[:space:]]|$)" {`),
+        `${prefix} must keep every separator form local`
+      )
+    }
     assert.match(files.apex, /location ~\* \^\/\+rum\/v1\/traces\$/)
-    assert.match(files.apex, /location ~\* \^\/\+rum\(\?:\/\|\$\)/)
-    assert.match(files.apex, /location ~\* \^\/\+health\(\?:\/\|\$\)/)
-    assert.match(files.apex, /location ~\* \^\/\+mcp\(\?:\/\|\$\)/)
     assert.match(files.apex, /proxy_pass http:\/\/portfolio_api;/)
     assert.match(files.apex, /proxy_pass http:\/\/portfolio_rum;/)
     for (const config of [files.edge, files.contingency, files.interim]) {

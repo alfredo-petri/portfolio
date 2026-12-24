@@ -45,6 +45,7 @@ export interface CapturedRequest {
   readonly url: string
   readonly headers: IncomingHttpHeaders
   readonly body: string
+  readonly httpVersion: string
 }
 
 export interface FakeUpstream {
@@ -69,6 +70,7 @@ export const startFakeUpstream = async (
         url: req.url ?? "",
         headers: req.headers,
         body: Buffer.concat(chunks).toString("utf8"),
+        httpVersion: req.httpVersion,
       }
       requests.push(captured)
       handler(captured, res)
@@ -348,6 +350,8 @@ export interface NginxCluster {
     readonly external: CapturedRequest[]
   }
   nginxConfigTest(): string
+  nginxConfigTestResult(): { readonly status: number; readonly output: string }
+  nginxReload(): void
   nginxDumpConfiguration(): string
   stopSanitizer(): Promise<void>
   stop(): Promise<void>
@@ -362,6 +366,7 @@ export const startCluster = async ({
   useProductionExternalTarget = false,
   caFile,
   globalErrorLog = false,
+  switchableVhost = false,
   handlers = {},
 }: {
   config?: "edge" | "contingency" | "interim"
@@ -372,7 +377,13 @@ export const startCluster = async ({
   useProductionExternalTarget?: boolean
   caFile?: string
   globalErrorLog?: boolean
-  handlers?: { api?: UpstreamHandler; rum?: UpstreamHandler; external?: UpstreamHandler }
+  switchableVhost?: boolean
+  handlers?: {
+    web?: UpstreamHandler
+    api?: UpstreamHandler
+    rum?: UpstreamHandler
+    external?: UpstreamHandler
+  }
 }): Promise<NginxCluster> => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-nginx-"))
   chmodSync(root, 0o755)
@@ -392,6 +403,9 @@ set $portfolio_external_host "portfolio-gules-omega-42.vercel.app";
 set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
 `
     )
+  }
+  if (switchableVhost) {
+    writeFileSync(join(confDir, "active.conf"), readFileSync(join(confDir, "edge.conf")))
   }
   if (includeOtherSite) {
     writeFileSync(
@@ -472,7 +486,10 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
     throw new Error(`openssl failed: ${openssl.stderr || openssl.error?.message}`)
   }
 
-  const web = await startFakeUpstream(join(runDir, "web", "a.sock"), defaultWebHandler)
+  const web = await startFakeUpstream(
+    join(runDir, "web", "a.sock"),
+    handlers.web ?? defaultWebHandler
+  )
   const api = await startFakeUpstream(
     join(runDir, "api", "a.sock"),
     handlers.api ?? defaultApiHandler
@@ -517,7 +534,7 @@ http {
   client_body_temp_path /var/lib/nginx/body;
   proxy_temp_path /var/lib/nginx/proxy;
   access_log off;
-  include /etc/nginx/portfolio/${config === "edge" ? "edge.conf" : `${config}/${config}.conf`};
+  include /etc/nginx/portfolio/${switchableVhost ? "active.conf" : config === "edge" ? "edge.conf" : `${config}/${config}.conf`};
 ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : ""}}
 `
   )
@@ -632,6 +649,13 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
     nginxConfigTest: () => {
       const exec = runDocker(["exec", containerName, "nginx", "-t"])
       return `${exec.stdout}${exec.stderr}`
+    },
+    nginxConfigTestResult: () => {
+      const exec = runDocker(["exec", containerName, "nginx", "-t"], true)
+      return { status: exec.status ?? 1, output: `${exec.stdout}${exec.stderr}` }
+    },
+    nginxReload: () => {
+      runDocker(["exec", containerName, "nginx", "-s", "reload"])
     },
     nginxDumpConfiguration: () => {
       const exec = runDocker(["exec", containerName, "nginx", "-T"])

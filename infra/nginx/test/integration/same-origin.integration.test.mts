@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
 import tls from "node:tls"
 import { describe, it } from "node:test"
 
@@ -233,6 +234,14 @@ describe("redirects and dot segments stay on the origin", () => {
       "/auth/...",
       "/auth/.x/y",
     ]
+    const mixedDoubleEncoded = [
+      "/v1/%25%32%65%25%32%65/x",
+      "/v1/%25%32%66..%25%32%66x",
+      "/foo/%25%32%65%25%32%65/bar",
+      "/pt-BR/%25%32%65%25%32%65/",
+      "/foo/%25%32%66%25%32%65%25%32%65/x",
+    ]
+    const allRefused = [...new Set([...refused, ...mixedDoubleEncoded])]
     for (const config of CONFIGS) {
       const cluster = await startCluster({ config, withSanitizer: false })
       try {
@@ -240,13 +249,13 @@ describe("redirects and dot segments stay on the origin", () => {
         const upstreams = () =>
           Object.values(cluster.requests).reduce((total, list) => total + list.length, 0)
         const before = upstreams()
-        await mapConcurrently([...new Set(refused)], async (path) => {
+        await mapConcurrently(allRefused, async (path) => {
           const response = await request({ port: cluster.httpsPort, path })
           if (response.status !== 400) wrong.push(`${path} -> ${response.status}`)
         })
         assert.deepEqual(wrong.slice(0, 12), [], `${config}: ${wrong.length} not refused`)
         assert.equal(upstreams(), before, `${config}: a dot segment reached an upstream`)
-        for (const path of ["/v1/..%2fx", "/auth/%2e%2e%2fx"]) {
+        for (const path of ["/v1/..%2fx", "/auth/%2e%2e%2fx", "/v1/%25%32%65%25%32%65/x"]) {
           assertOwnResponse(await request({ port: cluster.httpsPort, path }), 400, "bad_request")
         }
         for (const path of allowed) {
@@ -256,6 +265,35 @@ describe("redirects and dot segments stay on the origin", () => {
       } finally {
         await cluster.stop()
       }
+    }
+  })
+
+  it("needs the decoded $uri guard to refuse mixed double-encoded dot segments", async () => {
+    const snippet = readFileSync(
+      new URL("../../snippets/reject-dot-segments.conf", import.meta.url),
+      "utf8"
+    )
+    const guard = /if \(\$uri ~\*[^\n]*\) \{\n {4}rewrite \^ \/__bad_request last;\n\}\n/
+    assert.match(snippet, guard)
+    const mutation = snippet.replace(guard, "")
+    assert.notEqual(mutation, snippet)
+    const cluster = await startCluster({
+      config: "contingency",
+      withSanitizer: false,
+      overrides: { "snippets/reject-dot-segments.conf": mutation },
+    })
+    try {
+      const response = await request({
+        port: cluster.httpsPort,
+        path: "/foo/%25%32%65%25%32%65/bar",
+      })
+      assert.equal(response.status, 200)
+      assert.equal(
+        cluster.requests.external.some((entry) => entry.url === "/foo/%25%32%65%25%32%65/bar"),
+        true
+      )
+    } finally {
+      await cluster.stop()
     }
   })
 

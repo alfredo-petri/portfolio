@@ -206,13 +206,14 @@ describe("sanitizer review blocks B2/B3", () => {
       rawDatagrams.push(randomBytes(256 + (index % 7) * 200))
     }
     const started = Date.now()
-    for (const datagram of rawDatagrams) sendUnixDatagramBytes(sanitizer.socketPath, datagram)
-    sendUnixDatagram(
-      sanitizer.socketPath,
-      raw(
-        "upstream prematurely closed connection while reading response header from upstream, client: 203.0.113.9"
-      )
-    )
+    sendUnixDatagrams(sanitizer.socketPath, [
+      ...rawDatagrams,
+      Buffer.from(
+        raw(
+          "upstream prematurely closed connection while reading response header from upstream, client: 203.0.113.9"
+        )
+      ),
+    ])
     await waitFor(
       () => {
         if (!existsSync(sanitizer.outputPath)) return undefined
