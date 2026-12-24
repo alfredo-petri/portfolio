@@ -144,8 +144,7 @@ export const supportsEntryType = (
   type: string
 ): boolean => Array.isArray(supported) && supported.includes(type)
 
-export const canTrackLcp = (startedHidden: boolean, visibilityState: string): boolean =>
-  !startedHidden && visibilityState === "visible"
+export const canTrackLcp = (startedHidden: boolean): boolean => !startedHidden
 
 export const isLcpEntryAllowed = (startTime: number, firstHiddenAt: number | undefined): boolean =>
   firstHiddenAt === undefined || startTime <= firstHiddenAt

@@ -4,6 +4,7 @@
 @plugin "@tailwindcss/typography";
 
 @source not "../rum";
+@source not "../../CHANGELOG.md";
 
 @custom-variant dark (&:is(.dark *));
 

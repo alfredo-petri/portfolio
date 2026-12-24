@@ -65,6 +65,10 @@ test("sends the RUM POST with the real page Origin and without cookie or referer
     webOrigins: [server.origin],
     deploymentEnvironment: "development",
   })
+  const parseSpans = (text: string): Span[] =>
+    (JSON.parse(text) as Payload).resourceSpans.flatMap((resourceSpan) =>
+      resourceSpan.scopeSpans.flatMap((scopeSpan) => scopeSpan.spans)
+    )
   try {
     await context.addCookies([
       {
@@ -86,30 +90,42 @@ test("sends the RUM POST with the real page Origin and without cookie or referer
         })
       )
     })
-    await page.waitForTimeout(50)
-    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
-    await expect.poll(() => server.requests.length, { timeout: 5_000 }).toBeGreaterThan(0)
-    const request = server.requests[0]
-    if (!request) throw new Error("expected RUM request")
-    expect(request.method).toBe("POST")
-    expect(request.path).toBe("/rum/v1/traces")
-    expect(request.headers.origin).toBe(server.origin)
-    expect(request.headers.cookie).toBeUndefined()
-    expect(request.headers.referer).toBeUndefined()
-    expect(request.headers.authorization).toBeUndefined()
-    expect(request.responseStatus).toBe(200)
-    const payload = JSON.parse(request.text) as Payload
-    expect(JSON.stringify(payload)).not.toContain("deployment.environment")
-    const resourceAttrs = payload.resourceSpans[0]?.resource.attributes ?? []
-    expect(attrString(resourceAttrs, "service.name")).toBe("portfolio-web")
-    const spans = payload.resourceSpans[0]?.scopeSpans[0]?.spans ?? []
-    expect(spans.some((span) => span.name === "js_error")).toBe(true)
-    expect(
-      spans.some(
-        (span) =>
-          span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "CLS"
+    await expect
+      .poll(
+        () =>
+          server.requests.some((request) =>
+            parseSpans(request.text).some((span) => span.name === "js_error")
+          ),
+        { timeout: 5_000 }
       )
-    ).toBe(false)
+      .toBe(true)
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
+    await page.waitForTimeout(400)
+    expect(server.requests.length).toBeGreaterThan(0)
+    for (const request of server.requests) {
+      expect(request.method).toBe("POST")
+      expect(request.path).toBe("/rum/v1/traces")
+      expect(request.headers.origin).toBe(server.origin)
+      expect(request.headers.cookie).toBeUndefined()
+      expect(request.headers.referer).toBeUndefined()
+      expect(request.headers.authorization).toBeUndefined()
+      expect(request.responseStatus).toBe(200)
+      const spans = parseSpans(request.text)
+      expect(JSON.stringify(request.text)).not.toContain("deployment.environment")
+      expect(
+        spans.some(
+          (span) =>
+            span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "CLS"
+        ),
+        "no CLS span in any RUM POST"
+      ).toBe(false)
+    }
+    const allSpans = server.requests.flatMap((request) => parseSpans(request.text))
+    const resourceAttrs =
+      (JSON.parse(server.requests[0]?.text ?? "{}") as Payload).resourceSpans[0]?.resource
+        .attributes ?? []
+    expect(attrString(resourceAttrs, "service.name")).toBe("portfolio-web")
+    expect(allSpans.some((span) => span.name === "js_error")).toBe(true)
   } finally {
     await context.close()
     await gateway.stop()

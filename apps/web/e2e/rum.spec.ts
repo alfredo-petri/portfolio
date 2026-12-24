@@ -280,15 +280,21 @@ const installFakePerformance = async (
       type: string
       callback: (list: { getEntries: () => unknown[] }) => void
     }[] = []
+    const takeRecordsModes = new Map<string, string>()
     class FakePerformanceObserver {
       static supportedEntryTypes = ["largest-contentful-paint", "layout-shift", "event"]
+      private type = ""
       constructor(private readonly callback: (list: { getEntries: () => unknown[] }) => void) {}
       observe(init: { type?: string; entryTypes?: string[] }): void {
         const type = init.type ?? init.entryTypes?.[0] ?? ""
+        this.type = type
         listeners.push({ type, callback: this.callback })
       }
       disconnect(): void {}
       takeRecords(): unknown[] {
+        const mode = takeRecordsModes.get(this.type)
+        if (mode === "before-hidden") return [{ startTime: 10 }]
+        if (mode === "after-hidden") return [{ startTime: 1_000_000 }]
         return []
       }
     }
@@ -301,6 +307,10 @@ const installFakePerformance = async (
     Reflect.set(window, "__setVisibility", (next: string) => {
       visible = next === "visible"
       document.dispatchEvent(new Event("visibilitychange"))
+    })
+    Reflect.set(window, "__rumSetTakeRecords", (type: string, mode: string | null) => {
+      if (mode === "before-hidden" || mode === "after-hidden") takeRecordsModes.set(type, mode)
+      else takeRecordsModes.delete(type)
     })
     if (opts.fakeFetch) {
       const calls: unknown[] = []
@@ -341,6 +351,22 @@ const setVisibility = async (page: Page, next: string): Promise<void> => {
     const set = Reflect.get(window, "__setVisibility") as ((state: string) => void) | undefined
     set?.(state)
   }, next)
+}
+
+const setTakeRecords = async (
+  page: Page,
+  type: string,
+  mode: "before-hidden" | "after-hidden" | "clear"
+): Promise<void> => {
+  await page.evaluate(
+    ({ entryType, nextMode }) => {
+      const set = Reflect.get(window, "__rumSetTakeRecords") as
+        | ((entryType: string, mode: string | null) => void)
+        | undefined
+      set?.(entryType, nextMode === "clear" ? null : nextMode)
+    },
+    { entryType: type, nextMode: mode }
+  )
 }
 
 const dispatchErrorEvent = async (page: Page, line: number): Promise<void> => {
@@ -619,14 +645,110 @@ test.describe("browser RUM", () => {
         value: 0.05,
         hadRecentInput: false,
       })
+      await dispatchErrorEvent(page, 1)
       await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
       const { payload } = await waitForPost(posts, (body) =>
-        spansOf(body).some((span) => span.name === "web_vitals")
+        spansOf(body).some((span) => span.name === "js_error")
       )
       const vitalNames = spansOf(payload)
         .filter((span) => span.name === "web_vitals")
         .map((span) => attrString(span.attributes, "web_vital.name"))
       expect(vitalNames).not.toContain("LCP")
+      expect(vitalNames).not.toContain("CLS")
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("does not send CLS when a page loaded hidden is never shown", async ({ context, page }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context, { hidden: true })
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await dispatchErrorEvent(page, 1)
+      await expect
+        .poll(() =>
+          posts.some((post) =>
+            spansOf(parsePayload(post.body)).some((span) => span.name === "js_error")
+          )
+        )
+        .toBe(true)
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
+      await page.waitForTimeout(400)
+      expect(posts.length).toBeGreaterThan(0)
+      for (const post of posts) {
+        expect(
+          spansOf(parsePayload(post.body)).some(
+            (span) =>
+              span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "CLS"
+          )
+        ).toBe(false)
+      }
+    } finally {
+      await context.unroute(`${ORIGIN}/**`)
+      await environment.close()
+    }
+  })
+
+  test("sends LCP records taken on hidden only when they predate the first hidden", async ({
+    context,
+    page,
+  }) => {
+    test.skip(test.info().project.name !== "desktop", "RUM harness runs in the desktop project")
+    test.setTimeout(60_000)
+    const environment = await startRumEnvironment("production", requireBuild())
+    const posts: BrowserPost[] = []
+    await installFakePerformance(context)
+    await installOriginProxy(context, {
+      webSocket: environment.webTemp.socket,
+      gatewaySocket: environment.gatewayTemp.socket,
+      posts,
+    })
+    try {
+      await page.goto(`${ORIGIN}/`)
+      await page.waitForLoadState("networkidle")
+      await setTakeRecords(page, "largest-contentful-paint", "before-hidden")
+      await setVisibility(page, "hidden")
+      const { payload } = await waitForPost(posts, (body) =>
+        spansOf(body).some(
+          (span) =>
+            span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "LCP"
+        )
+      )
+      const firstLcp = spansOf(payload).find(
+        (span) =>
+          span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "LCP"
+      )
+      expect(
+        firstLcp?.attributes.find((attr) => attr.key === "web_vital.value")?.value.doubleValue
+      ).toBeCloseTo(10)
+
+      const afterPage = await context.newPage()
+      await afterPage.goto(`${ORIGIN}/`)
+      await afterPage.waitForLoadState("networkidle")
+      await setTakeRecords(afterPage, "largest-contentful-paint", "after-hidden")
+      await setVisibility(afterPage, "hidden")
+      await afterPage.waitForTimeout(400)
+      const lcpSpans = posts
+        .flatMap((post) => spansOf(parsePayload(post.body)))
+        .filter(
+          (span) =>
+            span.name === "web_vitals" && attrString(span.attributes, "web_vital.name") === "LCP"
+        )
+      expect(lcpSpans).toHaveLength(1)
+      expect(
+        lcpSpans[0]?.attributes.find((attr) => attr.key === "web_vital.value")?.value.doubleValue
+      ).toBeCloseTo(10)
     } finally {
       await context.unroute(`${ORIGIN}/**`)
       await environment.close()

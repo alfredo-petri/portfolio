@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process"
-import { createHash } from "node:crypto"
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -8,7 +8,10 @@ import {
   rmSync,
   statSync,
   existsSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs"
+import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
@@ -18,6 +21,7 @@ const ROOT = resolve(APP, "../..")
 const CACHE = join(APP, "node_modules/.cache")
 mkdirSync(CACHE, { recursive: true })
 const OUT = mkdtempSync(join(CACHE, "web-adapter-"))
+const CSS_TMP = mkdtempSync(join(tmpdir(), "web-css-"))
 const COMMIT = "a".repeat(40)
 const OTHER_COMMIT = "b".repeat(40)
 const VERSION = (
@@ -104,7 +108,10 @@ beforeAll(() => {
   })
 }, 180_000)
 
-afterAll(() => rmSync(OUT, { recursive: true, force: true }))
+afterAll(() => {
+  rmSync(OUT, { recursive: true, force: true })
+  rmSync(CSS_TMP, { recursive: true, force: true })
+})
 
 describe("web build with WEB_ADAPTER=node", () => {
   it("emits dist/client and dist/server only when the flag is set", () => {
@@ -125,14 +132,69 @@ describe("web build with WEB_ADAPTER=node", () => {
     }
   })
 
-  it("keeps the default Vercel CSS asset unchanged", () => {
-    const cssFiles = walk(staticOut).filter((file) => file.endsWith(".css"))
-    expect(cssFiles).toEqual(["_astro/routes.COx0WSVl.css"])
-    const hash = createHash("sha256")
-      .update(readFileSync(join(staticOut, "_astro/routes.COx0WSVl.css")))
-      .digest("hex")
-    expect(hash).toBe("dc21f9455ae75454c4629adc78b2511d751edd7a720aba88baa7ea79c1126b81")
-  })
+  it("keeps the default CSS independent of the generated changelog and detects removal of the RUM exclusion", () => {
+    const cssProbe = ["cursor", "progress"].join("-")
+    const changelogProbe = ["snap", "proximity"].join("-")
+    const releaseWords = `${["blo", "ck"].join("")} ${["fix", "ed"].join("")} ${changelogProbe}`
+    const buildCssCopy = (
+      name: string,
+      mutate: (app: string) => void = () => {}
+    ): { name: string; bytes: Buffer } => {
+      const root = join(CSS_TMP, name)
+      const app = join(root, "apps", "web")
+      mkdirSync(app, { recursive: true })
+      const excluded = new Set(["node_modules", "dist", ".astro", "test-results", ".cache"])
+      cpSync(APP, app, {
+        recursive: true,
+        filter: (source) => {
+          const rel = relative(APP, source)
+          const first = rel.split(/[\\/]/)[0] ?? ""
+          return rel === "" || !excluded.has(first)
+        },
+      })
+      symlinkSync(join(APP, "node_modules"), join(app, "node_modules"))
+      cpSync(join(ROOT, "package.json"), join(root, "package.json"))
+      writeFileSync(join(app, "src", "rum", "css-probe.ts"), `export const probe = "${cssProbe}"\n`)
+      mutate(app)
+      const out = join(CSS_TMP, `${name}-out`)
+      execFileSync(join(app, "node_modules", ".bin", "astro"), ["build", "--outDir", out], {
+        cwd: app,
+        env: buildEnv({ VERCEL_ENV: "production", VERCEL_GIT_COMMIT_SHA: COMMIT }),
+        stdio: "pipe",
+        timeout: 60_000,
+      })
+      const cssFiles = walk(out).filter((file) => file.endsWith(".css"))
+      expect(cssFiles, name).toHaveLength(1)
+      const cssFile = cssFiles[0]
+      if (!cssFile) throw new Error("missing CSS asset")
+      return {
+        name: cssFile.slice(cssFile.indexOf("_astro/")),
+        bytes: readFileSync(join(out, cssFile)),
+      }
+    }
+
+    const base = buildCssCopy("base")
+    const generated = buildCssCopy("generated-changelog", (app) => {
+      const changelog = readFileSync(join(app, "CHANGELOG.md"), "utf8")
+      const changeset = readFileSync(join(ROOT, ".changeset", "browser-rum.md"), "utf8")
+      writeFileSync(
+        join(app, "CHANGELOG.md"),
+        `${changelog}\n## 0.4.3 — 2026-12-24\n\n### Minor Changes\n\n- ${releaseWords}\n\n${changeset}\n`
+      )
+    })
+    expect(generated).toEqual(base)
+    expect(base.bytes.toString("utf8")).not.toContain(`.${cssProbe}`)
+
+    const noRumExclusion = buildCssCopy("no-rum-exclusion", (app) => {
+      const cssPath = join(app, "src", "styles", "global.css")
+      const css = readFileSync(cssPath, "utf8")
+      const mutated = css.replace(/^@source not "\.\.\/rum";\n/m, "")
+      expect(mutated).not.toBe(css)
+      writeFileSync(cssPath, mutated)
+    })
+    expect(noRumExclusion.bytes.equals(base.bytes)).toBe(false)
+    expect(noRumExclusion.bytes.toString("utf8")).toContain(`.${cssProbe}`)
+  }, 120_000)
 
   it("keeps browser RUM off in the default static build and enables it only with WEB_RUM", () => {
     const scriptText = (root: string): string => {

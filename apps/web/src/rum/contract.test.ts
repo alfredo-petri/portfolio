@@ -279,10 +279,9 @@ describe("browser RUM contract", () => {
     expect(supportsEntryType([], "layout-shift")).toBe(false)
   })
 
-  it("tracks LCP only on a page that started and remains visible", () => {
-    expect(canTrackLcp(false, "visible")).toBe(true)
-    expect(canTrackLcp(true, "visible")).toBe(false)
-    expect(canTrackLcp(false, "hidden")).toBe(false)
+  it("tracks LCP only on a page that did not start hidden", () => {
+    expect(canTrackLcp(false)).toBe(true)
+    expect(canTrackLcp(true)).toBe(false)
   })
 
   it("rejects invalid resource values", () => {

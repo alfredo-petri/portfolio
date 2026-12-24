@@ -32,6 +32,7 @@ const startBrowserRum = (): void => {
     const origin = location.origin
     const timeOrigin = performance.timeOrigin
     const startedHidden = document.visibilityState !== "visible"
+    let hasBeenVisible = !startedHidden
     const instanceId = randomHex(16)
     const pending: RumSpanSpec[] = []
     let errorFlushTimer: ReturnType<typeof setTimeout> | undefined
@@ -121,7 +122,7 @@ const startBrowserRum = (): void => {
     let lcp: { value: number; startMs: number } | undefined
     let firstHiddenAt: number | undefined
     const processLcp = (entries: readonly PerformanceEntry[]): void => {
-      if (!canTrackLcp(startedHidden, document.visibilityState)) return
+      if (!canTrackLcp(startedHidden)) return
       for (const entry of entries) {
         if (!isLcpEntryAllowed(entry.startTime, firstHiddenAt)) continue
         lcp = { value: entry.startTime, startMs: timeOrigin + entry.startTime }
@@ -217,9 +218,10 @@ const startBrowserRum = (): void => {
           lastSentLcpValue = value
         }
       }
-      const clsValue = layoutShiftSupported
-        ? normalizeVitalValue("CLS", clsTracker.maxValue)
-        : undefined
+      const clsValue =
+        layoutShiftSupported && hasBeenVisible
+          ? normalizeVitalValue("CLS", clsTracker.maxValue)
+          : undefined
       if (clsValue !== undefined && clsValue !== lastSentClsValue) {
         pending.push({
           kind: "web_vitals",
@@ -280,6 +282,7 @@ const startBrowserRum = (): void => {
       void recordError("unhandledrejection", "document", 0, 0)
     })
     document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") hasBeenVisible = true
       if (document.visibilityState === "hidden") {
         if (firstHiddenAt === undefined) firstHiddenAt = performance.now()
         flushVitals()
