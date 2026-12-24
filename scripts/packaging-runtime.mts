@@ -178,15 +178,12 @@ export const deployIntoTemporaryWorkspace = async (
   sandbox: string,
   packages: readonly [name: string, target: string][]
 ): Promise<typeof packages> => {
-  await Promise.all(
-    packages.map(async ([name, target]) => {
-      const workspace = stageWorkspace(join(sandbox, `staged-${name.replace(/[^a-z0-9]/gi, "-")}`))
-      try {
-        await deployAsync(workspace, name, target)
-      } finally {
-        rmSync(workspace, { recursive: true, force: true })
-      }
-    })
-  )
+  // pnpm shares a SQLite store index, so concurrent deploys race with "readonly database".
+  const workspace = stageWorkspace(join(sandbox, "staged-workspace"))
+  try {
+    for (const [name, target] of packages) await deployAsync(workspace, name, target)
+  } finally {
+    rmSync(workspace, { recursive: true, force: true })
+  }
   return packages
 }
