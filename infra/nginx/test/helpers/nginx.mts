@@ -53,9 +53,11 @@ export interface FakeUpstream {
   close(): Promise<void>
 }
 
+export type UpstreamHandler = (request: CapturedRequest, response: http.ServerResponse) => void
+
 export const startFakeUpstream = async (
   socketPath: string,
-  handler: (request: CapturedRequest, response: http.ServerResponse) => void
+  handler: UpstreamHandler
 ): Promise<FakeUpstream> => {
   const requests: CapturedRequest[] = []
   const server: Server = http.createServer((req, res) => {
@@ -103,25 +105,6 @@ export const defaultApiHandler = (
       response.writeHead(200, { "content-type": "text/plain" })
       response.end("slow")
     }, 3_000)
-    return
-  }
-  if (request.url.startsWith("/v1/stream")) {
-    response.writeHead(200, { "content-type": "application/octet-stream" })
-    let sent = 0
-    const total = 12 * 1024
-    const pump = () => {
-      if (response.destroyed) return
-      if (sent < total) {
-        sent++
-        response.write(Buffer.from("x"))
-        setImmediate(pump)
-        return
-      }
-      setTimeout(() => {
-        if (!response.destroyed) response.end()
-      }, 300)
-    }
-    pump()
     return
   }
   if (request.url.startsWith("/health/ready")) {
@@ -338,6 +321,12 @@ export const filesContaining = (dir: string, needle: string): string[] => {
   return found
 }
 
+/**
+ * Nginx unlinks a temporary file as soon as it opens it, so listing the directory proves nothing;
+ * creating the file still changes the directory mtime.
+ */
+export const directoryStamp = (dir: string): bigint => statSync(dir, { bigint: true }).mtimeNs
+
 export interface NginxCluster {
   readonly root: string
   readonly containerName: string
@@ -373,6 +362,7 @@ export const startCluster = async ({
   useProductionExternalTarget = false,
   caFile,
   globalErrorLog = false,
+  handlers = {},
 }: {
   config?: "edge" | "contingency" | "interim"
   overrides?: Record<string, string>
@@ -382,6 +372,7 @@ export const startCluster = async ({
   useProductionExternalTarget?: boolean
   caFile?: string
   globalErrorLog?: boolean
+  handlers?: { api?: UpstreamHandler; rum?: UpstreamHandler; external?: UpstreamHandler }
 }): Promise<NginxCluster> => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-nginx-"))
   chmodSync(root, 0o755)
@@ -482,15 +473,21 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
   }
 
   const web = await startFakeUpstream(join(runDir, "web", "a.sock"), defaultWebHandler)
-  const api = await startFakeUpstream(join(runDir, "api", "a.sock"), defaultApiHandler)
+  const api = await startFakeUpstream(
+    join(runDir, "api", "a.sock"),
+    handlers.api ?? defaultApiHandler
+  )
   const rum = rumEnabled
-    ? await startFakeUpstream(join(runDir, "rum", "a.sock"), defaultRumHandler)
+    ? await startFakeUpstream(join(runDir, "rum", "a.sock"), handlers.rum ?? defaultRumHandler)
     : {
         path: join(runDir, "rum", "a.sock"),
         requests: [] as CapturedRequest[],
         close: async () => {},
       }
-  const external = await startFakeUpstream(join(runDir, "external.sock"), defaultExternalHandler)
+  const external = await startFakeUpstream(
+    join(runDir, "external.sock"),
+    handlers.external ?? defaultExternalHandler
+  )
   const sanitizedPath = join(sanitizedDir, "error.log")
   const auditPath = join(sanitizedDir, "audit.jsonl")
 

@@ -59,7 +59,7 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
       assert.match(config, /access_log off;/, name)
       assert.match(
         config,
-        /error_log syslog:server=unix:\/run\/portfolio\/log\/nginx-error\.sock,tag=portfolio info;/,
+        /error_log syslog:server=unix:\/run\/portfolio\/log\/nginx-error\.sock,tag=portfolio warn;/,
         name
       )
       assert.doesNotMatch(config, /default_server/, name)

@@ -5,7 +5,7 @@ const at = <T,>(values: readonly T[], index: number): T => {
 }
 
 import assert from "node:assert/strict"
-import { existsSync, readFileSync, readdirSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
 
@@ -15,6 +15,7 @@ import {
 } from "../../../../apps/web/src/i18n/legacy-redirect-chains.ts"
 import { findDuplicateConflicts } from "../../validate.mts"
 import {
+  directoryStamp,
   filesContaining,
   request,
   requestUnix,
@@ -358,6 +359,8 @@ describe("real Nginx edge and contingency (P3n)", () => {
     const body = Buffer.from(`{"marker":"${identifier}","padding":"${"x".repeat(55 * 1024)}"}`)
     const tooBig = Buffer.from(`{"marker":"${identifier}","padding":"${"y".repeat(64 * 1024)}"}`)
 
+    const bodyStamp = directoryStamp(cluster.bodyDir)
+
     const rum = await request({
       port: cluster.httpsPort,
       path: "/rum/v1/traces",
@@ -403,7 +406,7 @@ describe("real Nginx edge and contingency (P3n)", () => {
     assert.equal(apiTooBig.status, 413)
     assert.equal(apiTooBig.headers["cache-control"], "no-store")
 
-    assert.deepEqual(readdirSync(cluster.bodyDir), [])
+    assert.equal(directoryStamp(cluster.bodyDir), bodyStamp)
     assert.deepEqual(filesContaining(cluster.bodyDir, identifier), [])
     assert.deepEqual(filesContaining(cluster.runDir, identifier), [])
   })

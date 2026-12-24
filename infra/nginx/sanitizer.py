@@ -159,7 +159,7 @@ def categorize(description: str) -> str:
     if stripped.startswith("limiting requests, excess:"):
         number = _number_after(stripped, "limiting requests, excess: ")
         return f"limiting requests number={number}" if number else "limiting requests"
-    if stripped.startswith("upstream response is buffered to a temporary file"):
+    if stripped.startswith("an upstream response is buffered to a temporary file"):
         return "upstream response is buffered to a temporary file"
     if stripped.startswith("a client request body is buffered to a temporary file"):
         return "a client request body is buffered to a temporary file"

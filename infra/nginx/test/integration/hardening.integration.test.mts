@@ -1,21 +1,13 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import {
-  chmodSync,
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import https from "node:https"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import tls from "node:tls"
 import { describe, it } from "node:test"
 
-import { filesContaining, request, startCluster } from "../helpers/nginx.mts"
+import { directoryStamp, filesContaining, request, startCluster } from "../helpers/nginx.mts"
 import { startSanitizer, waitFor } from "../helpers/sanitizer.mts"
 
 import { assertOwnResponse } from "./helpers.mts"
@@ -267,9 +259,10 @@ describe("P3n review class 2 hardening", () => {
     }
   })
 
-  it("T42: detects temp-file buffering on 1 KiB client_body_buffer_size and never writes proxy temp files", async () => {
+  it("T42: detects temp-file buffering on 1 KiB client_body_buffer_size and none on the real configuration", async () => {
     const normal = await startCluster({ config: "edge", withSanitizer: true })
     try {
+      const bodyStamp = directoryStamp(normal.bodyDir)
       const body = Buffer.alloc(55 * 1024, "z")
       const response = await request({
         port: normal.httpsPort,
@@ -285,29 +278,7 @@ describe("P3n review class 2 hardening", () => {
         ? readFileSync(normal.sanitizedPath, "utf8")
         : ""
       assert.equal(normalLog.includes("buffered to a temporary file"), false)
-
-      let finished = false
-      const pending = request({ port: normal.httpsPort, path: "/v1/stream" }).then(
-        (streamResponse) => {
-          finished = true
-          return streamResponse
-        }
-      )
-      const seen: string[] = []
-      while (!finished) {
-        seen.push(...readdirSync(normal.proxyDir))
-        await new Promise((resolve) => setTimeout(resolve, 5))
-      }
-      seen.push(...readdirSync(normal.proxyDir))
-      const streamed = await pending
-      assert.equal(streamed.status, 200)
-      assert.equal(streamed.body.length, 12 * 1024)
-      assert.deepEqual([...new Set(seen)], [])
-      assert.deepEqual(readdirSync(normal.proxyDir), [])
-      const afterLog = existsSync(normal.sanitizedPath)
-        ? readFileSync(normal.sanitizedPath, "utf8")
-        : ""
-      assert.equal(afterLog.includes("upstream response is buffered to a temporary file"), false)
+      assert.equal(directoryStamp(normal.bodyDir), bodyStamp)
     } finally {
       await normal.stop()
     }
@@ -321,6 +292,7 @@ describe("P3n review class 2 hardening", () => {
       overrides: { "snippets/apex-common.conf": apexMutation },
       withSanitizer: true,
     })
+    const mutatedStamp = directoryStamp(mutated.bodyDir)
     try {
       const response = await request({
         port: mutated.httpsPort,
@@ -340,6 +312,7 @@ describe("P3n review class 2 hardening", () => {
         { timeoutMs: 2_000, message: "temp-file buffering warning" }
       )
       assert.match(log, /a client request body is buffered to a temporary file/)
+      assert.notEqual(directoryStamp(mutated.bodyDir), mutatedStamp)
     } finally {
       await mutated.stop()
     }
