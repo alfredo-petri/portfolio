@@ -1,0 +1,311 @@
+import { randomBytes } from "node:crypto"
+import {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { isAbsolute, join, resolve, sep } from "node:path"
+
+import { z } from "zod"
+
+import { toUtcTimestamp, type Clock, type UtcTimestamp } from "./clock.ts"
+import { utcTimestampSchema } from "./formats.ts"
+
+const DAY_MS = 24 * 60 * 60 * 1000
+export const DEFAULT_ORIGIN_RETENTION_DAYS = 7
+const STATE_FILE = "origin.json"
+const AUDIT_FILE = "audit.jsonl"
+const ORIGIN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/
+
+const stateSchema = z.strictObject({
+  version: z.literal(1),
+  originId: z.string().regex(ORIGIN_ID_PATTERN),
+  targetPath: z.string().min(1),
+  switchedAt: utcTimestampSchema,
+  discardAfter: utcTimestampSchema,
+  discardedAt: utcTimestampSchema.nullable(),
+})
+
+export type IsolatedOriginState = z.infer<typeof stateSchema>
+
+export type IsolatedOriginAlert = {
+  code: "origin-isolation-expired"
+  originId: string
+  discardAfter: string
+}
+
+export type OriginDiscardConfirmation = {
+  kind: "origin-discard"
+  originId: string
+  owner: string
+  confirmedAt: string
+}
+
+export type OriginAuditEntry = {
+  action: "origin.discard"
+  originId: string
+  target: string
+  decision: "allowed" | "denied"
+  reason?: string
+  confirmedAt?: string
+  occurredAt: string
+  result?: "removed" | "failed"
+}
+
+export type DiscardOriginResult = { discarded: true } | { discarded: false; reason: string }
+
+export type RegisterOriginOptions = {
+  directory: string
+  originId: string
+  targetPath: string
+  activeTargetPath?: string
+  clock: Clock
+  retentionDays?: number
+  switchedAt?: Date
+}
+
+export type CheckOriginExpiryOptions = {
+  directory: string
+  clock: Clock
+  alert?: (alert: IsolatedOriginAlert) => void
+}
+
+export type DiscardOriginOptions = {
+  directory: string
+  originId: string
+  clock: Clock
+  activeTargetPath: string
+  confirmation?: OriginDiscardConfirmation
+  removeOrigin?: (targetPath: string) => void
+  audit?: (entry: OriginAuditEntry) => void
+}
+
+const ensurePrivateDirectory = (directory: string): void => {
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  chmodSync(directory, 0o700)
+}
+
+const privateStat = (path: string): void => {
+  const stat = lstatSync(path)
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("origin state is not a regular file")
+  if ((stat.mode & 0o077) !== 0) throw new Error("origin state permissions are too broad")
+}
+
+const readState = (directory: string): IsolatedOriginState => {
+  const path = join(directory, STATE_FILE)
+  privateStat(path)
+  return stateSchema.parse(JSON.parse(readFileSync(path, "utf8")))
+}
+
+const writeState = (directory: string, state: IsolatedOriginState): void => {
+  ensurePrivateDirectory(directory)
+  const temp = join(directory, `.origin-${randomBytes(6).toString("hex")}.tmp`)
+  writeFileSync(temp, JSON.stringify(state), { mode: 0o600, flag: "wx" })
+  chmodSync(temp, 0o600)
+  try {
+    renameSync(temp, join(directory, STATE_FILE))
+  } catch (error) {
+    rmSync(temp, { force: true })
+    throw error
+  }
+}
+
+const appendAudit = (
+  directory: string,
+  entry: OriginAuditEntry,
+  report?: (entry: OriginAuditEntry) => void
+): void => {
+  ensurePrivateDirectory(directory)
+  const path = join(directory, AUDIT_FILE)
+  if (existsSync(path)) privateStat(path)
+  appendFileSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 })
+  chmodSync(path, 0o600)
+  report?.(entry)
+}
+
+const checkedTargetPath = (directory: string, targetPath: string): string => {
+  if (typeof targetPath !== "string" || !isAbsolute(targetPath)) {
+    throw new Error("origin target path must be absolute")
+  }
+  const target = resolve(targetPath)
+  const state = resolve(directory)
+  if (target === sep) throw new Error("origin target cannot be the filesystem root")
+  if (target === state || state === target || state.startsWith(`${target}${sep}`)) {
+    throw new Error("origin target cannot contain the isolation state")
+  }
+  return target
+}
+
+// Records the isolated origin after the restoration switch (Spec 004, 8.2). The default retention
+// period is 7 days and is configurable; nothing here ever removes the origin on a timer.
+export const registerIsolatedOrigin = async (
+  options: RegisterOriginOptions
+): Promise<IsolatedOriginState> => {
+  if (!ORIGIN_ID_PATTERN.test(options.originId)) throw new Error("origin identifier is invalid")
+  const retentionDays = options.retentionDays ?? DEFAULT_ORIGIN_RETENTION_DAYS
+  if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
+    throw new Error("origin retention days must be positive")
+  }
+  const targetPath = checkedTargetPath(options.directory, options.targetPath)
+  if (options.activeTargetPath !== undefined) {
+    const active = resolve(options.activeTargetPath)
+    if (active === targetPath) throw new Error("origin target is the active database")
+  }
+  ensurePrivateDirectory(options.directory)
+  const existing = join(options.directory, STATE_FILE)
+  if (existsSync(existing)) throw new Error("an isolated origin is already registered here")
+  const switchedAt = options.switchedAt
+    ? new Date(options.switchedAt.getTime())
+    : await options.clock.now()
+  if (Number.isNaN(switchedAt.getTime())) throw new Error("origin switch instant is invalid")
+  const discardAfter = new Date(switchedAt.getTime() + retentionDays * DAY_MS)
+  const state: IsolatedOriginState = {
+    version: 1,
+    originId: options.originId,
+    targetPath,
+    switchedAt: toUtcTimestamp(switchedAt),
+    discardAfter: toUtcTimestamp(discardAfter),
+    discardedAt: null,
+  }
+  writeState(options.directory, state)
+  return state
+}
+
+// The timer path: alerts when the deadline has passed, but never removes the origin.
+export const checkIsolatedOriginExpiry = async ({
+  directory,
+  clock,
+  alert,
+}: CheckOriginExpiryOptions): Promise<{
+  due: boolean
+  discarded: boolean
+  state: IsolatedOriginState
+}> => {
+  const state = readState(directory)
+  if (state.discardedAt !== null) return { due: false, discarded: true, state }
+  const now = await clock.now()
+  if (now.getTime() < Date.parse(state.discardAfter)) {
+    return { due: false, discarded: false, state }
+  }
+  const event: IsolatedOriginAlert = {
+    code: "origin-isolation-expired",
+    originId: state.originId,
+    discardAfter: state.discardAfter,
+  }
+  if (alert) alert(event)
+  else process.stderr.write(`origin-isolation: ${event.code} ${event.originId}\n`)
+  return { due: true, discarded: false, state }
+}
+
+const validInstant = (value: unknown): value is string => {
+  if (typeof value !== "string") return false
+  const parsed = utcTimestampSchema.safeParse(value)
+  return parsed.success && !Number.isNaN(Date.parse(value))
+}
+
+// Discards only the registered origin volume after the retention deadline, with an explicit owner
+// confirmation specific to this origin and distinct from the restoration authorization (another
+// `kind`). The active database path is always protected, and every refusal or outcome is audited.
+export const discardIsolatedOrigin = async ({
+  directory,
+  originId,
+  clock,
+  activeTargetPath,
+  confirmation,
+  removeOrigin,
+  audit,
+}: DiscardOriginOptions): Promise<DiscardOriginResult> => {
+  const state = readState(directory)
+  const now = await clock.now()
+  const occurredAt = toUtcTimestamp(now) as UtcTimestamp
+  const deny = (reason: string, extra: Partial<OriginAuditEntry> = {}): DiscardOriginResult => {
+    appendAudit(
+      directory,
+      {
+        action: "origin.discard",
+        originId,
+        target: state.targetPath,
+        decision: "denied",
+        reason,
+        occurredAt,
+        ...extra,
+      },
+      audit
+    )
+    return { discarded: false, reason }
+  }
+  if (state.originId !== originId) return deny("origin_mismatch")
+  if (state.discardedAt !== null) return deny("already_discarded")
+  if (
+    !confirmation ||
+    confirmation.kind !== "origin-discard" ||
+    confirmation.originId !== state.originId ||
+    typeof confirmation.owner !== "string" ||
+    confirmation.owner.trim() === "" ||
+    !validInstant(confirmation.confirmedAt)
+  ) {
+    if (!confirmation) return deny("confirmation_required")
+    if (confirmation.kind !== "origin-discard") return deny("confirmation_kind_invalid")
+    if (confirmation.originId !== state.originId) return deny("confirmation_origin_mismatch")
+    return deny("confirmation_invalid")
+  }
+  if (Date.parse(confirmation.confirmedAt) > now.getTime()) {
+    return deny("confirmation_in_future", { confirmedAt: confirmation.confirmedAt })
+  }
+  if (now.getTime() < Date.parse(state.discardAfter)) {
+    return deny("retention_period_not_elapsed", { confirmedAt: confirmation.confirmedAt })
+  }
+  if (typeof activeTargetPath !== "string" || activeTargetPath.trim() === "") {
+    return deny("active_target_unavailable", { confirmedAt: confirmation.confirmedAt })
+  }
+  const active = resolve(activeTargetPath)
+  const target = resolve(state.targetPath)
+  if (active === target) {
+    return deny("target_is_active_database", { confirmedAt: confirmation.confirmedAt })
+  }
+  if (
+    target === sep ||
+    target === resolve(directory) ||
+    resolve(directory).startsWith(`${target}${sep}`)
+  ) {
+    return deny("target_invalid", { confirmedAt: confirmation.confirmedAt })
+  }
+  try {
+    if (removeOrigin) removeOrigin(target)
+    else rmSync(target, { recursive: true, force: true })
+    if (existsSync(target)) {
+      return deny("removal_unverified", {
+        confirmedAt: confirmation.confirmedAt,
+        result: "failed",
+      })
+    }
+  } catch {
+    return deny("removal_failed", {
+      confirmedAt: confirmation.confirmedAt,
+      result: "failed",
+    })
+  }
+  writeState(directory, { ...state, discardedAt: occurredAt })
+  appendAudit(
+    directory,
+    {
+      action: "origin.discard",
+      originId,
+      target,
+      decision: "allowed",
+      confirmedAt: confirmation.confirmedAt,
+      occurredAt,
+      result: "removed",
+    },
+    audit
+  )
+  return { discarded: true }
+}
+
+export const originStatePath = (directory: string): string => join(directory, STATE_FILE)

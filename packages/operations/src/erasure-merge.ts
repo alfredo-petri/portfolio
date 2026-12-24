@@ -74,23 +74,14 @@ export const mergeErasureRegistry = (
     const entries = uniqueEntries(batch.entries, "erasure batch")
     for (const entry of entries.values()) add(entry, index + 1)
   })
-  // Batches also carry a sequence even when the operation entry itself is older; keep the envelope
-  // maximum per key so the merged history never regresses behind an observed batch.
-  const envelopeByKey = new Map<string, string>()
-  for (const batch of orderedBatches) {
-    for (const entry of batch.entries) {
-      const key = keyOf(entry)
-      const current = envelopeByKey.get(key) ?? "0"
-      envelopeByKey.set(key, maxDecimal(maxDecimal(current, entry.sequence), batch.sequence))
-    }
-  }
-
   const entries: ErasureEntry[] = []
   const failedRequests: FailedErasureRequest[] = []
   for (const [key, list] of candidates) {
     let winner = list[0]!
-    let sequence = envelopeByKey.get(key) ?? winner.entry.sequence
+    let sequence = "0"
     for (const candidate of list) {
+      // The final sequence is the highest among the entries of this operation, never the batch
+      // envelope maximum (which belongs to other operations too), and it never regresses.
       sequence = maxDecimal(sequence, candidate.entry.sequence)
       const currentVersion = winner.entry.stateVersion
       const nextVersion = candidate.entry.stateVersion

@@ -25,6 +25,7 @@ export {
 export * from "./formats.ts"
 export * from "./local-backup.ts"
 export * from "./local-retention.ts"
+export * from "./origin-isolation.ts"
 export * from "./pg-tools.ts"
 export * from "./pre-migration.ts"
 export * from "./restoration-config.ts"
