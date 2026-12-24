@@ -1467,6 +1467,14 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         results: { status: number; startedAt: number; finishedAt: number }[]
       }
       const statuses = burstParsed.results.map((entry) => entry.status)
+      assert.equal(burstParsed.results.length, burstCount, "all twelve requests must be launched")
+      const launchSpread =
+        Math.max(...burstParsed.results.map((entry) => entry.startedAt)) -
+        Math.min(...burstParsed.results.map((entry) => entry.startedAt))
+      assert.ok(
+        launchSpread < 1_000,
+        `burst requests must start simultaneously (spread ${launchSpread} ms)`
+      )
       assert.ok(
         burstParsed.startedAt <= readinessAt && readinessAt <= burstParsed.finishedAt,
         `readiness at ${readinessAt} must fall inside burst ${burstParsed.startedAt}-${burstParsed.finishedAt}`
