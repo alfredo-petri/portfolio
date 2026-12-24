@@ -979,6 +979,7 @@ export class NginxEdgeOrchestrator {
       // Pre-commit failure: the old slot has never been signalled. Restore exact previous bytes
       // and confirm the previous configuration is loaded before stopping a failed new target.
       let restoreConfirmed = !reloadAttempted
+      let restoredGeneration: NginxWorkerGeneration | undefined
       try {
         if (activeSwitched) restoreBytes(this.activeIncludePath, previousInclude)
         if (reloadAttempted) {
@@ -1017,7 +1018,7 @@ export class NginxEdgeOrchestrator {
           }
           if (restoredReload?.ok && workersBeforeRestore) {
             try {
-              const restoredGeneration = await this.waitForStableGeneration(
+              restoredGeneration = await this.waitForStableGeneration(
                 workersBeforeRestore,
                 Math.max(
                   this.options.timing.generationTimeoutMs,
@@ -1064,11 +1065,21 @@ export class NginxEdgeOrchestrator {
       if (request.startNew && createdTarget) {
         let exposedGone = !reloadAttempted
         if (reloadAttempted) {
-          if (exposedPids !== undefined) {
+          const waitPids = new Set(exposedPids ?? [])
+          if (restoredGeneration) {
+            const restoredActive = new Set(activeWorkerPidsOf(restoredGeneration))
+            for (const pid of restoredGeneration.workerPids) {
+              if (!restoredActive.has(pid)) waitPids.add(pid)
+            }
+          }
+          if (restoredGeneration || exposedPids !== undefined) {
             exposedGone =
-              exposedPids.length === 0
+              waitPids.size === 0
                 ? true
-                : await this.waitForOldWorkersGone(exposedPids, this.options.timing.retireTimeoutMs)
+                : await this.waitForOldWorkersGone(
+                    [...waitPids],
+                    this.options.timing.retireTimeoutMs
+                  )
           }
         }
         if (!reloadAttempted || (restoreConfirmed && exposedGone)) {
