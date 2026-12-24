@@ -1,0 +1,24 @@
+[Unit]
+Description=Portfolio Nginx error_log sanitizer
+Documentation=https://github.com/alfredo-petri/portfolio
+Requires=systemd-tmpfiles-setup.service
+After=systemd-tmpfiles-setup.service network.target
+Before=nginx.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+ExecStart=/usr/bin/python3 /opt/portfolio/infra/nginx/sanitizer.py --socket /run/portfolio/log/nginx-error.sock --output /var/log/portfolio/nginx-error.log --audit /var/log/portfolio/nginx-error-audit.jsonl --max-bytes 10485760 --keep 5 --max-total-bytes 52428800 --flush-interval-ms 1000
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/run/portfolio/log /var/log/portfolio
+UMask=0007
+
+[Install]
+WantedBy=multi-user.target

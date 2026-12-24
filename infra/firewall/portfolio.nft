@@ -1,0 +1,154 @@
+# Portfolio host firewall (Spec 004, 3.1, 8.1 and T02/T07/T44).
+# Installed as /etc/portfolio/firewall/portfolio.nft and loaded by portfolio-firewall.service
+# before the stack and Nginx start. Fixed Compose subnets make the rules deterministic:
+#   internal: 172.30.1.0/24 net-api-pg, 172.30.2.0/24 net-worker-pg,
+#             172.30.3.0/24 net-migration-pg, 172.30.4.0/24 net-gateway-collector,
+#             172.30.5.0/24 net-signoz
+#   egress:   172.30.11.0/24 net-egress-api, 172.30.12.0/24 net-egress-alerts,
+#             172.30.13.0/24 net-egress-r2, 172.30.14.0/24 net-egress-heartbeat
+# Host output to any container subnet is dropped, including loopback-published ports (production
+# publishes none). Forwarding is accepted only inside the same bridge subnet and from each egress
+# subnet to its own destination; cross-network traffic (including API to SigNoz administration) is
+# dropped. IPv6 is disabled on every Compose network, so no IPv6 bridge traffic exists.
+table inet portfolio {
+  set container_networks {
+    type ipv4_addr
+    flags interval
+    elements = {
+      172.30.1.0/24, 172.30.2.0/24, 172.30.3.0/24, 172.30.4.0/24, 172.30.5.0/24,
+      172.30.11.0/24, 172.30.12.0/24, 172.30.13.0/24, 172.30.14.0/24
+    }
+  }
+
+  set internal_networks {
+    type ipv4_addr
+    flags interval
+    elements = {
+      172.30.1.0/24, 172.30.2.0/24, 172.30.3.0/24, 172.30.4.0/24, 172.30.5.0/24
+    }
+  }
+
+  set net_api_pg {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.1.0/24 }
+  }
+  set net_worker_pg {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.2.0/24 }
+  }
+  set net_migration_pg {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.3.0/24 }
+  }
+  set net_gateway_collector {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.4.0/24 }
+  }
+  set net_signoz {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.5.0/24 }
+  }
+  set net_egress_api {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.11.0/24 }
+  }
+  set net_egress_alerts {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.12.0/24 }
+  }
+  set net_egress_r2 {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.13.0/24 }
+  }
+  set net_egress_heartbeat {
+    type ipv4_addr
+    flags interval
+    elements = { 172.30.14.0/24 }
+  }
+
+  # GitHub web/API ranges for OAuth token exchange and user lookup (T0 refreshes from GitHub meta).
+  set github_oauth {
+    type ipv4_addr
+    flags interval
+    elements = {
+      192.30.252.0/22, 185.199.108.0/22, 140.82.112.0/20, 143.55.64.0/20,
+      20.205.243.160/32, 20.205.243.166/32, 20.205.243.168/32, 20.87.245.0/31,
+      20.87.245.4/31, 20.87.245.6/32, 20.87.245.8/31, 4.237.22.32/29,
+      4.228.31.144/29, 20.207.73.80/30, 20.207.73.84/31, 20.27.177.112/29,
+      20.200.245.240/29, 20.175.192.144/30, 20.233.83.144/30, 20.29.134.16/29,
+      20.199.39.224/29, 20.217.135.0/30, 4.225.11.192/29, 20.250.119.64/29,
+      4.208.26.192/29, 20.26.156.208/29, 172.182.252.128/29, 4.249.131.160/29,
+      48.202.248.32/29, 48.204.201.0/29
+    }
+  }
+
+  # Cloudflare IPv4 ranges for the R2 endpoint.
+  set cloudflare_r2 {
+    type ipv4_addr
+    flags interval
+    elements = {
+      173.245.48.0/20, 103.21.244.0/22, 103.22.200.0/22, 103.31.4.0/22,
+      141.101.64.0/18, 108.162.192.0/18, 190.93.240.0/20, 188.114.96.0/20,
+      197.234.240.0/22, 198.41.128.0/17, 162.158.0.0/15, 104.16.0.0/13,
+      104.24.0.0/14, 172.64.0.0/13, 131.0.72.0/22
+    }
+  }
+
+  # Healthchecks.io addresses (the configurable default provider; T0 updates if the provider changes).
+  set heartbeat_providers {
+    type ipv4_addr
+    flags interval
+    elements = {
+      159.69.66.229/32, 176.9.71.146/32, 178.63.26.145/32, 188.40.122.95/32
+    }
+  }
+
+  chain output {
+    type filter hook output priority 0; policy accept;
+    # The host must not reach any container IP on a bridge (no production port is published).
+    oifname "br-*" ip daddr @container_networks drop
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy accept;
+    # Same-subnet container traffic stays inside its own network (API/database/collector, SigNoz
+    # components, same-slot peers); cross-network forwarding is dropped below.
+    ct state established,related accept
+    ip saddr @net_api_pg ip daddr @net_api_pg accept
+    ip saddr @net_worker_pg ip daddr @net_worker_pg accept
+    ip saddr @net_migration_pg ip daddr @net_migration_pg accept
+    ip saddr @net_gateway_collector ip daddr @net_gateway_collector accept
+    ip saddr @net_signoz ip daddr @net_signoz accept
+    ip saddr @net_egress_api ip daddr @net_egress_api accept
+    ip saddr @net_egress_alerts ip daddr @net_egress_alerts accept
+    ip saddr @net_egress_r2 ip daddr @net_egress_r2 accept
+    ip saddr @net_egress_heartbeat ip daddr @net_egress_heartbeat accept
+
+    # API to SigNoz administrative components (different bridge) is never allowed.
+    ip saddr @net_api_pg ip daddr @net_signoz drop
+    # Nothing may cross between container networks (including between egress networks).
+    ip saddr @container_networks ip daddr @container_networks drop
+
+    # Egress networks may reach only their own destination and service ports.
+    ip saddr @net_egress_api ip daddr @github_oauth tcp dport 443 accept
+    ip saddr @net_egress_api drop
+    ip saddr @net_egress_alerts tcp dport { 25, 465, 587 } accept
+    ip saddr @net_egress_alerts drop
+    ip saddr @net_egress_r2 ip daddr @cloudflare_r2 tcp dport 443 accept
+    ip saddr @net_egress_r2 drop
+    ip saddr @net_egress_heartbeat ip daddr @heartbeat_providers tcp dport 443 accept
+    ip saddr @net_egress_heartbeat drop
+
+    # Internal networks have no internet route; only their same-subnet rules above may match.
+    ip saddr @internal_networks drop
+  }
+}
+

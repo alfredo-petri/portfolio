@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "types": ["node"]
   },
-  "include": ["scripts/**/*.mts", "infra/nginx/**/*.mts", "infra/docker/**/*.mts"]
+  "include": ["scripts/**/*.mts", "infra/**/*.mts"]
 }

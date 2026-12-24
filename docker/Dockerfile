@@ -15,6 +15,12 @@ RUN node /tmp/install-pnpm.mjs
 COPY . .
 RUN pnpm install --frozen-lockfile
 
+# Local development only (T04): source and dependencies baked at build time; Compose watches and
+# syncs source edits into the container for Node --watch/Astro hot reload. No dev target is used
+# by release images or the production Compose.
+FROM deps AS dev
+CMD ["node", "--version"]
+
 FROM deps AS build
 ARG SERVICE_VERSION
 ARG SERVICE_COMMIT_SHA
