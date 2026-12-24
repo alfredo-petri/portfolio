@@ -2,7 +2,15 @@ import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { once } from "node:events"
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { after, before, describe, it } from "node:test"
@@ -10,8 +18,11 @@ import { after, before, describe, it } from "node:test"
 import {
   buildArgsFromDescriptor,
   descriptorDigest,
+  escapeRegExp,
   readReleaseDescriptor,
+  resolveReleaseIdentity,
   serializeReleaseDescriptor,
+  webMetaVersion,
   type ReleaseDescriptor,
 } from "../../../../scripts/release-descriptor.mts"
 import {
@@ -65,7 +76,9 @@ const UIDS: Record<ReleaseService, number> = {
   worker: 10003,
   "rum-gateway": 10004,
 }
-const COMMIT = "a".repeat(40)
+const FIXTURE_COMMIT = "a".repeat(40)
+const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
+const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
 const TAG = "ci-test"
 const CONTAINERS: string[] = []
 const NETWORKS: string[] = []
@@ -228,6 +241,9 @@ describe(
   () => {
     const sandbox = mkdtempSync(join(tmpdir(), "portfolio-images-"))
     const descriptorPath = join(sandbox, "release-descriptor.json")
+    const buildDescriptorPath = join(ROOT, "release-descriptor.json")
+    const artifactOutputDir = process.env.PORTFOLIO_RELEASE_OUTPUT_DIR
+    let previousDescriptor: Buffer | undefined
     let descriptor: ReleaseDescriptor
     let descriptorSha256: string
     let registry: Registry
@@ -239,6 +255,15 @@ describe(
       const product = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
         version: string
       }
+      const identity = resolveReleaseIdentity({
+        artifactOutput: Boolean(artifactOutputDir),
+        env: process.env,
+        fixture: {
+          commit: FIXTURE_COMMIT,
+          createdAt: FIXTURE_CREATED_AT,
+          ciRunRef: FIXTURE_CI_RUN_REF,
+        },
+      })
       const generate = spawnSync(
         process.execPath,
         [
@@ -249,11 +274,11 @@ describe(
           "--version",
           product.version,
           "--commit",
-          COMMIT,
+          identity.commit,
           "--created-at",
-          "2026-12-24T12:00:00Z",
+          identity.createdAt,
           "--ci-run-ref",
-          "github-actions:alfredo-petri/portfolio:local:attempt-1",
+          identity.ciRunRef,
         ],
         { cwd: ROOT, encoding: "utf8" }
       )
@@ -264,6 +289,27 @@ describe(
       descriptorSha256 = before.digest
       assert.equal(descriptorSha256, descriptorDigest(descriptor))
       assert.equal(generate.stdout.trim(), descriptorSha256)
+      if (artifactOutputDir) {
+        assert.equal(process.env.GITHUB_SHA, identity.commit)
+        assert.equal(descriptor.commit, process.env.GITHUB_SHA)
+        assert.equal(descriptor.commit, identity.commit)
+        assert.equal(descriptor.createdAt, identity.createdAt)
+        assert.match(descriptor.createdAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/)
+        assert.notEqual(descriptor.createdAt, FIXTURE_CREATED_AT)
+        assert.equal(
+          descriptor.ciRunRef,
+          `github-actions:${process.env.GITHUB_RUN_ID}:attempt-${process.env.GITHUB_RUN_ATTEMPT}`
+        )
+        assert.notEqual(descriptor.ciRunRef, FIXTURE_CI_RUN_REF)
+      } else {
+        assert.equal(descriptor.commit, FIXTURE_COMMIT)
+        assert.equal(descriptor.createdAt, FIXTURE_CREATED_AT)
+        assert.equal(descriptor.ciRunRef, FIXTURE_CI_RUN_REF)
+      }
+      previousDescriptor = existsSync(buildDescriptorPath)
+        ? readFileSync(buildDescriptorPath)
+        : undefined
+      writeFileSync(buildDescriptorPath, readFileSync(descriptorPath))
 
       for (const service of SERVICES) {
         const ociArchive = join(sandbox, `${service}.oci.tar`)
@@ -291,6 +337,10 @@ describe(
           "--build-arg",
           `CREATED_AT=${args.createdAt}`,
           "--build-arg",
+          `MIGRATIONS_HASH=${args.migrationsHash}`,
+          "--build-arg",
+          `CI_RUN_REF=${args.ciRunRef}`,
+          "--build-arg",
           `DESCRIPTOR_SHA256=${descriptorSha256}`,
           "-f",
           join(ROOT, "docker/Dockerfile"),
@@ -304,6 +354,7 @@ describe(
       }
       // The descriptor is immutable across the build and keeps the same bytes and digest.
       assert.equal(readReleaseDescriptor(descriptorPath).digest, descriptorSha256)
+      assert.equal(readReleaseDescriptor(buildDescriptorPath).digest, descriptorSha256)
       assert.equal(readFileSync(descriptorPath, "utf8"), serializeReleaseDescriptor(descriptor))
 
       registry = await startRegistry()
@@ -343,9 +394,8 @@ describe(
       // an explicit digest check.
       assert.doesNotThrow(() => validateOciLayout(merged, intermediate, descriptor))
 
-      const outputDir = process.env.PORTFOLIO_RELEASE_OUTPUT_DIR
-      if (outputDir) {
-        const target = resolve(ROOT, outputDir)
+      if (artifactOutputDir) {
+        const target = resolve(ROOT, artifactOutputDir)
         rmSync(target, { recursive: true, force: true })
         mkdirSync(target, { recursive: true })
         const productionManifest = createIntermediateManifest({
@@ -375,6 +425,12 @@ describe(
           join(target, "release-manifest.intermediate.json"),
           serializeReleaseArtifact(productionManifest)
         )
+        assert.equal(existsSync(join(layoutDir, "index.json")), true)
+        assert.equal(existsSync(join(target, "release-descriptor.json")), true)
+        assert.equal(existsSync(join(target, "release-manifest.intermediate.json")), true)
+        const storedDescriptor = readReleaseDescriptor(join(target, "release-descriptor.json"))
+        assert.equal(storedDescriptor.digest, descriptorSha256)
+        assert.equal(storedDescriptor.descriptor.commit, process.env.GITHUB_SHA)
       }
     })
 
@@ -382,6 +438,8 @@ describe(
       cleanupContainers()
       registry?.stop()
       rmSync(sandbox, { recursive: true, force: true })
+      if (previousDescriptor === undefined) rmSync(buildDescriptorPath, { force: true })
+      else writeFileSync(buildDescriptorPath, previousDescriptor)
     })
 
     it("T01: pushes exact digests and attestations, resolves and pulls only by digest, and keeps promotion/rollback pinned without rebuild", async () => {
@@ -582,7 +640,7 @@ describe(
             service === "api" || service === "worker"
               ? "test -f /app/node_modules/@portfolio/db/migrations/meta/_journal.json && echo migrations"
               : "echo migrations-na",
-            "if find -L /app -path '*/node_modules/*' -type f -name '*.ts' -print -quit | grep -q .; then echo typescript; else echo no-typescript; fi",
+            "if find -L /app -path '*/node_modules/*' -type f \\( -name '*.ts' -o -name '*.mts' -o -name '*.cts' \\) -print -quit | grep -q .; then echo typescript; else echo no-typescript; fi",
             "if grep -R -E 'TEST_API_SOCKET|TEST_WEB_SOCKET|TEST_RUM_SOCKET|decorateJobs|afterNotificationRecord' /app/dist >/dev/null 2>&1; then echo seam; else echo no-seam; fi",
             service === "web"
               ? "test -f /app/dist/client/index.html && test -f /app/dist/server/main.js && test -f /app/dist/server/entry.mjs && echo web-build"
@@ -725,7 +783,10 @@ describe(
       for (const [key, response] of Object.entries(production)) {
         if (key === "home" || key === "pt") {
           const html = response.body.toString("utf8")
-          assert.match(html, /<meta name="version" content="0\.4\.2\+a{40}"/)
+          assert.match(
+            html,
+            new RegExp(`<meta name="version" content="${escapeRegExp(webMetaVersion(descriptor))}"`)
+          )
           assert.match(html, /<link rel="canonical" href="https:\/\/alfredopetri\.dev\.br/)
           assert.doesNotMatch(html, /name="robots"/)
         }
@@ -1102,12 +1163,33 @@ describe(
         )
       }
       const apiSignaled = Date.now()
-      docker(["kill", "-s", "SIGTERM", apiName])
-      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
-      docker(["kill", "-s", "SIGTERM", apiName])
-      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
-      docker(["kill", "-s", "SIGINT", apiName])
-      await apiLock.release()
+      try {
+        docker(["kill", "-s", "SIGTERM", apiName])
+        await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+        docker(["kill", "-s", "SIGTERM", apiName])
+        await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+        docker(["kill", "-s", "SIGINT", apiName])
+        await waitFor(
+          () => {
+            const probe = docker(
+              [
+                "exec",
+                apiName,
+                "node",
+                "--input-type=module",
+                "-e",
+                socketRequestScript({ socket: "/run/portfolio/api/a.sock", path: "/health/live" }),
+              ],
+              { allowFailure: true }
+            )
+            return probe.status !== 0 && /ECONNREFUSED|ENOENT/.test(probe.stderr) ? true : undefined
+          },
+          1_500,
+          "API refusing new traffic during drain"
+        )
+      } finally {
+        await apiLock.release()
+      }
       const apiReply = await apiRequest.done
       assert.equal(apiReply.code, 0, apiReply.stderr)
       const apiBody = JSON.parse(apiReply.stdout) as { status: number }
@@ -1128,7 +1210,7 @@ describe(
         SERVICE_COMMIT_SHA: descriptor.commit,
         DATABASE_URL: workerUrl,
         WORKER_BACKGROUND: "true",
-        WORKER_CONCURRENCY: "1",
+        WORKER_CONCURRENCY: "2",
         WORKER_HEALTH_HOST: "127.0.0.1",
         WORKER_HEALTH_PORT: "9464",
         OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9",
@@ -1149,14 +1231,49 @@ describe(
         20_000,
         "worker job blocked on notification table"
       )
+      const queuedMessageId = "0190d5a0-0000-7000-8000-00000000e202"
       const workerSignaled = Date.now()
-      docker(["kill", "-s", "SIGTERM", workerName])
-      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
-      docker(["kill", "-s", "SIGTERM", workerName])
-      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
-      docker(["kill", "-s", "SIGINT", workerName])
-      await workerLock.release()
+      try {
+        docker(["kill", "-s", "SIGTERM", workerName])
+        await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+        docker(["kill", "-s", "SIGTERM", workerName])
+        await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+        docker(["kill", "-s", "SIGINT", workerName])
+        const queuedEventId = "0190d5a0-0000-7000-8000-00000000e203"
+        psql(
+          `insert into app.contact_message (organization_id, id, locale, name, email, message, received_at) values ('${ORG_ID}', '${queuedMessageId}', 'en', 'Queued During Drain', 'queued@example.com', 'Queued during drain.', now())`
+        )
+        psql(
+          `insert into pgboss.job (name, data) values ('contact.notify', '${JSON.stringify({
+            eventId: queuedEventId,
+            organizationId: ORG_ID,
+            messageId: queuedMessageId,
+            traceparent: null,
+          })}'::jsonb)`
+        )
+        await new Promise((resolveWait) => setTimeout(resolveWait, 300))
+        assert.equal(
+          psql(
+            `select state::text from pgboss.job where name = 'contact.notify' and data->>'messageId' = '${queuedMessageId}'`
+          ),
+          "created"
+        )
+      } finally {
+        await workerLock.release()
+      }
       assert.equal(await waitExit(workerName, 13_000), 0)
+      assert.equal(
+        psql(
+          `select state::text from pgboss.job where name = 'contact.notify' and data->>'messageId' = '${queuedMessageId}'`
+        ),
+        "created"
+      )
+      assert.equal(
+        psql(
+          `select count(*) from app.contact_notification where message_id = '${queuedMessageId}'`
+        ),
+        "0"
+      )
       assert.ok(Date.now() - workerSignaled < 12_500, "worker must leave inside its ceiling")
       await waitFor(
         async () =>
@@ -1333,6 +1450,24 @@ server.listen(4318, "0.0.0.0", () => console.log("COLLECTOR_READY"))
       docker(["kill", "-s", "SIGTERM", gatewayName])
       await new Promise((resolveWait) => setTimeout(resolveWait, 100))
       docker(["kill", "-s", "SIGINT", gatewayName])
+      await waitFor(
+        () => {
+          const probe = docker(
+            [
+              "exec",
+              gatewayName,
+              "node",
+              "--input-type=module",
+              "-e",
+              socketRequestScript({ socket: "/run/portfolio/rum/a.sock", path: "/health/live" }),
+            ],
+            { allowFailure: true }
+          )
+          return probe.status !== 0 && /ECONNREFUSED|ENOENT/.test(probe.stderr) ? true : undefined
+        },
+        1_500,
+        "gateway refusing new traffic during drain"
+      )
       const gatewayReply = await gatewayRequest.done
       assert.equal(gatewayReply.code, 0, gatewayReply.stderr)
       const gatewayBody = JSON.parse(gatewayReply.stdout) as { status: number; bodyBase64: string }

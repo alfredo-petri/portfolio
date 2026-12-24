@@ -21,19 +21,27 @@ ARG SERVICE_COMMIT_SHA
 ARG PUBLIC_ORIGIN
 ARG DEPLOYMENT_ENVIRONMENT
 ARG CREATED_AT
+ARG MIGRATIONS_HASH
+ARG CI_RUN_REF
 ARG DESCRIPTOR_SHA256
+COPY release-descriptor.json /src/release-descriptor.json
 RUN test -n "$SERVICE_VERSION" \
     && test -n "$SERVICE_COMMIT_SHA" \
     && test -n "$PUBLIC_ORIGIN" \
     && test -n "$DEPLOYMENT_ENVIRONMENT" \
     && test -n "$CREATED_AT" \
+    && test -n "$MIGRATIONS_HASH" \
+    && test -n "$CI_RUN_REF" \
     && test -n "$DESCRIPTOR_SHA256"
 RUN node scripts/release-descriptor.mts verify-build \
+    --descriptor release-descriptor.json \
     --version "$SERVICE_VERSION" \
     --commit "$SERVICE_COMMIT_SHA" \
     --origin "$PUBLIC_ORIGIN" \
     --deployment-environment "$DEPLOYMENT_ENVIRONMENT" \
     --created-at "$CREATED_AT" \
+    --migrations-hash "$MIGRATIONS_HASH" \
+    --ci-run-ref "$CI_RUN_REF" \
     --descriptor-sha256 "$DESCRIPTOR_SHA256"
 # Vercel variables are deliberately absent; only descriptor metadata reaches the web build.
 RUN WEB_ADAPTER=node \

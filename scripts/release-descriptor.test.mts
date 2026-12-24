@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -9,10 +10,14 @@ import {
   buildArgsFromDescriptor,
   createReleaseDescriptor,
   descriptorDigest,
+  escapeRegExp,
   migrationsHashOf,
   readReleaseDescriptor,
+  releaseIdentityFromCi,
+  resolveReleaseIdentity,
   serializeReleaseDescriptor,
   validateBuildMetadata,
+  webMetaVersion,
   writeReleaseDescriptor,
 } from "./release-descriptor.mts"
 
@@ -85,28 +90,186 @@ describe("immutable release descriptor (T01/T33)", () => {
       migrationsHash: "b".repeat(32),
       ciRunRef: "github-actions:alfredo-petri/portfolio:42:attempt-1",
     })
-    const metadata = {
-      version: args.version,
-      commit: args.commit,
-      publicOrigin: args.publicOrigin,
-      deploymentEnvironment: args.deploymentEnvironment,
-      createdAt: args.createdAt,
-      descriptorSha256: descriptorDigest(descriptor()),
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-build-metadata-"))
+    try {
+      const migrationsFolder = new URL("../packages/db/migrations", import.meta.url).pathname
+      const realDescriptor = createReleaseDescriptor({
+        ...descriptor(),
+        migrationsHash: migrationsHashOf(migrationsFolder),
+      })
+      const descriptorPath = join(directory, "release-descriptor.json")
+      const written = writeReleaseDescriptor(descriptorPath, realDescriptor)
+      const realArgs = buildArgsFromDescriptor(realDescriptor)
+      const metadata = {
+        version: realArgs.version,
+        commit: realArgs.commit,
+        publicOrigin: realArgs.publicOrigin,
+        deploymentEnvironment: realArgs.deploymentEnvironment,
+        createdAt: realArgs.createdAt,
+        migrationsHash: realArgs.migrationsHash,
+        ciRunRef: realArgs.ciRunRef,
+        descriptorSha256: written.digest,
+      }
+      const options = { descriptorPath, migrationsFolder }
+      assert.doesNotThrow(() => validateBuildMetadata(metadata, "0.4.2", options))
+      assert.throws(
+        () => validateBuildMetadata({ ...metadata, version: "0.4.2+local" }, "0.4.2", options),
+        /release version/
+      )
+      assert.throws(() => validateBuildMetadata(metadata, "0.4.3", options), /product version/)
+      assert.throws(
+        () =>
+          validateBuildMetadata(
+            { ...metadata, publicOrigin: "https://example.com" },
+            "0.4.2",
+            options
+          ),
+        /canonical origin/
+      )
+      assert.throws(
+        () =>
+          validateBuildMetadata(
+            { ...metadata, descriptorSha256: `sha256:${"d".repeat(64)}` },
+            "0.4.2",
+            options
+          ),
+        /descriptor digest/
+      )
+      assert.throws(
+        () =>
+          validateBuildMetadata({ ...metadata, migrationsHash: "c".repeat(32) }, "0.4.2", options),
+        /migrationsHash/
+      )
+      assert.throws(
+        () =>
+          validateBuildMetadata(
+            { ...metadata, ciRunRef: "github-actions:other:1:attempt-1" },
+            "0.4.2",
+            options
+          ),
+        /ciRunRef/
+      )
+
+      // A descriptor mutated after generate must not pass with the original metadata/hash.
+      const mutated = JSON.parse(readFileSync(descriptorPath, "utf8")) as Record<string, unknown>
+      mutated.ciRunRef = "github-actions:other:1:attempt-1"
+      writeFileSync(descriptorPath, `${JSON.stringify(mutated, null, 2)}\n`)
+      assert.throws(
+        () => validateBuildMetadata(metadata, "0.4.2", options),
+        /descriptor digest|ciRunRef/
+      )
+
+      // A descriptor with a valid-format but divergent migrationsHash is refused even when the
+      // build arguments match it and its own hash is recomputed.
+      const divergent = createReleaseDescriptor({
+        ...realDescriptor,
+        migrationsHash: "e".repeat(32),
+      })
+      const divergentPath = join(directory, "divergent-descriptor.json")
+      const divergentWritten = writeReleaseDescriptor(divergentPath, divergent)
+      const divergentArgs = buildArgsFromDescriptor(divergent)
+      assert.throws(
+        () =>
+          validateBuildMetadata(
+            {
+              version: divergentArgs.version,
+              commit: divergentArgs.commit,
+              publicOrigin: divergentArgs.publicOrigin,
+              deploymentEnvironment: divergentArgs.deploymentEnvironment,
+              createdAt: divergentArgs.createdAt,
+              migrationsHash: divergentArgs.migrationsHash,
+              ciRunRef: divergentArgs.ciRunRef,
+              descriptorSha256: divergentWritten.digest,
+            },
+            "0.4.2",
+            { descriptorPath: divergentPath, migrationsFolder }
+          ),
+        /migrationsHash/
+      )
+
+      // The CLI requires the descriptor file and fails on a mutated descriptor.
+      const cli = (path: string, sha: string) =>
+        spawnSync(
+          process.execPath,
+          [
+            new URL("./release-descriptor.mts", import.meta.url).pathname,
+            "verify-build",
+            "--descriptor",
+            path,
+            "--version",
+            metadata.version,
+            "--commit",
+            metadata.commit,
+            "--origin",
+            metadata.publicOrigin,
+            "--deployment-environment",
+            metadata.deploymentEnvironment,
+            "--created-at",
+            metadata.createdAt,
+            "--migrations-hash",
+            metadata.migrationsHash,
+            "--ci-run-ref",
+            metadata.ciRunRef,
+            "--descriptor-sha256",
+            sha,
+          ],
+          { encoding: "utf8" }
+        )
+      assert.equal(cli(descriptorPath, written.digest).status, 1)
+      const originalPath = join(directory, "original-descriptor.json")
+      writeReleaseDescriptor(originalPath, realDescriptor)
+      assert.equal(cli(originalPath, written.digest).status, 0)
+      assert.equal(cli(originalPath, `sha256:${"f".repeat(64)}`).status, 1)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
     }
-    assert.doesNotThrow(() => validateBuildMetadata(metadata, "0.4.2"))
-    assert.throws(
-      () => validateBuildMetadata({ ...metadata, version: "0.4.2+local" }, "0.4.2"),
-      /release version/
+  })
+
+  it("derives the CI identity from trusted run variables and refuses missing values", () => {
+    const env = {
+      GITHUB_SHA: COMMIT,
+      GITHUB_RUN_ID: "51543195088",
+      GITHUB_RUN_ATTEMPT: "2",
+    }
+    const now = new Date("2026-12-24T15:00:00.000Z")
+    assert.deepEqual(releaseIdentityFromCi(env, now), {
+      commit: COMMIT,
+      createdAt: "2026-12-24T15:00:00.000Z",
+      ciRunRef: "github-actions:51543195088:attempt-2",
+    })
+    for (const missing of ["GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"] as const) {
+      const incomplete: Partial<typeof env> = { ...env }
+      incomplete[missing] = undefined
+      assert.throws(() => releaseIdentityFromCi(incomplete, now), new RegExp(missing))
+    }
+    assert.throws(() => releaseIdentityFromCi({ ...env, GITHUB_SHA: "abc" }, now), /GITHUB_SHA/)
+    const fixture = {
+      commit: "b".repeat(40),
+      createdAt: "2026-12-24T12:00:00Z",
+      ciRunRef: "fixture:local",
+    }
+    assert.deepEqual(
+      resolveReleaseIdentity({ artifactOutput: false, env: {}, fixture, now }),
+      fixture
     )
-    assert.throws(() => validateBuildMetadata(metadata, "0.4.3"), /product version/)
-    assert.throws(
-      () => validateBuildMetadata({ ...metadata, publicOrigin: "https://example.com" }, "0.4.2"),
-      /canonical origin/
+    assert.deepEqual(
+      resolveReleaseIdentity({ artifactOutput: true, env, fixture, now }),
+      releaseIdentityFromCi(env, now)
     )
     assert.throws(
-      () => validateBuildMetadata({ ...metadata, descriptorSha256: "sha256:abc" }, "0.4.2"),
-      /sha256/
+      () => resolveReleaseIdentity({ artifactOutput: true, env: {}, fixture, now }),
+      /GITHUB_SHA/
     )
+  })
+
+  it("derives the web meta version from the descriptor and supports an elevated version", () => {
+    const elevated = createReleaseDescriptor({ ...descriptor(), version: "0.5.0" })
+    assert.equal(webMetaVersion(elevated), `0.5.0+${COMMIT}`)
+    const pattern = new RegExp(
+      `<meta name="version" content="${escapeRegExp(webMetaVersion(elevated))}"`
+    )
+    assert.match(`<meta name="version" content="0.5.0+${COMMIT}">`, pattern)
+    assert.doesNotMatch(`<meta name="version" content="0.4.2+${COMMIT}">`, pattern)
   })
 
   it("computes the migration hash from the journal files (matches Drizzle hashes)", () => {

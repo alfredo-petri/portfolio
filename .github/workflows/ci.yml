@@ -118,14 +118,26 @@ jobs:
       # loopback registry, scans with the pinned Trivy image and exercises T01/T02/T03/T26/T27/T33/T39.
       - run: pnpm test:images
         env:
-          PORTFOLIO_RELEASE_OUTPUT_DIR: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '.tmp/release-artifacts' || '' }}
+          PORTFOLIO_RELEASE_OUTPUT_DIR: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'release-artifacts' || '' }}
       # Only the main release build preserves the OCI layout and intermediate manifest; PR CI uses
-      # a disposable fixture and never seals the final manifest.
+      # a disposable fixture and never seals the final manifest. The artifact path is not hidden,
+      # because upload-artifact@v4 skips hidden files unless include-hidden-files is enabled.
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/upload-artifact@v4
         with:
           name: release-oci-layout
-          path: .tmp/release-artifacts
+          path: release-artifacts
+          if-no-files-found: error
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-oci-layout
+          path: downloaded-release-artifacts
+      - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          test -f downloaded-release-artifacts/oci-layout/index.json
+          test -f downloaded-release-artifacts/release-descriptor.json
+          test -f downloaded-release-artifacts/release-manifest.intermediate.json
   nginx:
     runs-on: ubuntu-latest
     strategy:

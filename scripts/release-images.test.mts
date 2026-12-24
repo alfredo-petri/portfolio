@@ -1,7 +1,19 @@
 import assert from "node:assert/strict"
-import { existsSync, readFileSync } from "node:fs"
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, it } from "node:test"
+
+import { pruneRuntime } from "./packaging-runtime.mts"
 
 const ROOT = resolve(import.meta.dirname, "..")
 const read = (path: string) => readFileSync(join(ROOT, path), "utf8")
@@ -57,12 +69,51 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.match(dockerfile, /pnpm (?:install|--filter|-r)/)
   })
 
+  it("links the Docker build to the exact descriptor file and its migration/CI metadata", () => {
+    const dockerfile = read("docker/Dockerfile")
+    assert.match(dockerfile, /COPY release-descriptor\.json/)
+    assert.match(dockerfile, /ARG MIGRATIONS_HASH/)
+    assert.match(dockerfile, /ARG CI_RUN_REF/)
+    assert.match(dockerfile, /--descriptor release-descriptor\.json/)
+    assert.match(dockerfile, /--migrations-hash "\$MIGRATIONS_HASH"/)
+    assert.match(dockerfile, /--ci-run-ref "\$CI_RUN_REF"/)
+    assert.match(dockerfile, /--descriptor-sha256 "\$DESCRIPTOR_SHA256"/)
+  })
+
+  it("prunes .ts, .mts and .cts files and external links from the runtime", () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-prune-"))
+    try {
+      const runtime = join(directory, "runtime")
+      const outside = join(directory, "outside.js")
+      mkdirSync(join(runtime, "node_modules", "pkg"), { recursive: true })
+      for (const name of ["a.ts", "b.mts", "c.cts", "keep.js"]) {
+        writeFileSync(join(runtime, "node_modules", "pkg", name), "export {}\n")
+      }
+      writeFileSync(outside, "export {}\n")
+      symlinkSync(outside, join(runtime, "node_modules", "pkg", "external.js"))
+      pruneRuntime(runtime)
+      for (const removed of ["a.ts", "b.mts", "c.cts", "external.js"]) {
+        assert.equal(
+          existsSync(join(runtime, "node_modules", "pkg", removed)),
+          false,
+          `${removed} must be pruned`
+        )
+      }
+      assert.equal(existsSync(join(runtime, "node_modules", "pkg", "keep.js")), true)
+      assert.equal(lstatSync(join(runtime, "node_modules", "pkg", "keep.js")).isFile(), true)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it("excludes local state, secrets, caches, reports and build output from the Docker context", () => {
     const ignore = read(".dockerignore")
     for (const pattern of [
       ".git",
       "node_modules",
       ".env*",
+      "**/.env*",
+      "release-artifacts",
       ".next",
       ".cache",
       "coverage",
@@ -85,6 +136,15 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.match(workflow, /permissions:\s*\n\s*contents: read/)
     assert.doesNotMatch(workflow, /docker\/login-action|packages: write/)
     assert.match(workflow, /docker buildx/)
+    assert.match(imagesJob, /PORTFOLIO_RELEASE_OUTPUT_DIR:.*release-artifacts/)
+    assert.doesNotMatch(imagesJob, /PORTFOLIO_RELEASE_OUTPUT_DIR:.*\.tmp/)
+    assert.match(imagesJob, /path: release-artifacts/)
+    assert.match(imagesJob, /if-no-files-found: error/)
+    assert.doesNotMatch(imagesJob, /include-hidden-files:\s*false/)
+    assert.match(imagesJob, /actions\/download-artifact@v4/)
+    assert.match(imagesJob, /downloaded-release-artifacts\/oci-layout\/index\.json/)
+    assert.match(imagesJob, /downloaded-release-artifacts\/release-descriptor\.json/)
+    assert.match(imagesJob, /downloaded-release-artifacts\/release-manifest\.intermediate\.json/)
     for (const image of [REGISTRY_IMAGE, POSTGRES_IMAGE, TRIVY_IMAGE]) {
       assert.ok(existsSync(join(ROOT, "package.json")))
       assert.ok(image.includes("@sha256:"))
@@ -109,5 +169,14 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
       compilerOptions?: Record<string, unknown>
     }
     assert.equal(tsconfig.compilerOptions?.outDir, "dist")
+  })
+
+  it("keeps the image inventory and web metadata assertions dynamic for future versions", () => {
+    const integration = read("infra/docker/test/integration/release-images.integration.test.mts")
+    assert.match(integration, /-name '\*\.ts'/)
+    assert.match(integration, /-name '\*\.mts'/)
+    assert.match(integration, /-name '\*\.cts'/)
+    assert.doesNotMatch(integration, /0\\\.4\\\.2\+/)
+    assert.match(integration, /webMetaVersion\(descriptor\)/)
   })
 })

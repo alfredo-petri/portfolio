@@ -170,6 +170,63 @@ export const writeReleaseDescriptor = (
   return { text, digest: sha256Digest(text) }
 }
 
+export const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+
+export const webMetaVersion = (descriptor: ReleaseDescriptor): string => {
+  const valid = parseDescriptorFields(descriptor)
+  return `${valid.version}+${valid.commit}`
+}
+
+export type ReleaseIdentity = {
+  commit: string
+  createdAt: string
+  ciRunRef: string
+}
+
+const validateIdentity = (identity: ReleaseIdentity): ReleaseIdentity => {
+  assertCommitSha("commit", identity.commit)
+  assertUtcTimestamp("createdAt", identity.createdAt)
+  assertString("ciRunRef", identity.ciRunRef)
+  if (!CI_RUN_REF_PATTERN.test(identity.ciRunRef)) {
+    throw new Error("ciRunRef must be a safe reference without whitespace")
+  }
+  return identity
+}
+
+// Trusted CI run identity for the main artifact; it is never the synthetic PR fixture.
+export const releaseIdentityFromCi = (
+  env: NodeJS.ProcessEnv,
+  now = new Date()
+): ReleaseIdentity => {
+  assertCommitSha("GITHUB_SHA", env.GITHUB_SHA)
+  const runId = env.GITHUB_RUN_ID
+  if (typeof runId !== "string" || !/^[1-9]\d*$/.test(runId)) {
+    throw new Error("GITHUB_RUN_ID is required and must be a positive run ID")
+  }
+  const attempt = env.GITHUB_RUN_ATTEMPT
+  if (typeof attempt !== "string" || !/^[1-9]\d*$/.test(attempt)) {
+    throw new Error("GITHUB_RUN_ATTEMPT is required and must be a positive attempt")
+  }
+  return validateIdentity({
+    commit: env.GITHUB_SHA,
+    createdAt: now.toISOString(),
+    ciRunRef: `github-actions:${runId}:attempt-${attempt}`,
+  })
+}
+
+export const resolveReleaseIdentity = ({
+  artifactOutput,
+  env = process.env,
+  fixture,
+  now = new Date(),
+}: {
+  artifactOutput: boolean
+  env?: NodeJS.ProcessEnv
+  fixture: ReleaseIdentity
+  now?: Date
+}): ReleaseIdentity =>
+  artifactOutput ? releaseIdentityFromCi(env, now) : validateIdentity(fixture)
+
 export const migrationsHashOf = (migrationsFolder: string): string => {
   const journal = JSON.parse(
     readFileSync(join(migrationsFolder, "meta", "_journal.json"), "utf8")
@@ -210,16 +267,23 @@ export const buildArgsFromDescriptor = (descriptor: ReleaseDescriptor): ReleaseB
 
 // Used inside the Docker build stage: only the exact descriptor metadata matching the product
 // manifest version is accepted. Values are validated, never echoed in errors.
+export type ReleaseBuildMetadata = {
+  version?: string
+  commit?: string
+  publicOrigin?: string
+  deploymentEnvironment?: string
+  createdAt?: string
+  migrationsHash?: string
+  ciRunRef?: string
+  descriptorSha256?: string
+}
+
+// Used inside the Docker build stage: every metadata argument and the migrations hash must match
+// the descriptor file present in the build context byte for byte, and the product version.
 export const validateBuildMetadata = (
-  metadata: {
-    version?: string
-    commit?: string
-    publicOrigin?: string
-    deploymentEnvironment?: string
-    createdAt?: string
-    descriptorSha256?: string
-  },
-  productVersion: string
+  metadata: ReleaseBuildMetadata,
+  productVersion: string,
+  options: { descriptorPath: string; migrationsFolder: string }
 ): void => {
   assertReleaseVersion("SERVICE_VERSION", metadata.version)
   assertReleaseVersion("product version", productVersion)
@@ -230,11 +294,44 @@ export const validateBuildMetadata = (
   assertPublicOrigin("PUBLIC_ORIGIN", metadata.publicOrigin)
   assertDeploymentEnvironment("DEPLOYMENT_ENVIRONMENT", metadata.deploymentEnvironment)
   assertUtcTimestamp("CREATED_AT", metadata.createdAt)
+  assertString("MIGRATIONS_HASH", metadata.migrationsHash)
+  if (!MIGRATIONS_HASH_PATTERN.test(metadata.migrationsHash)) {
+    throw new Error("migrationsHash must be a 32-character lowercase hexadecimal MD5 hash")
+  }
+  assertString("CI_RUN_REF", metadata.ciRunRef)
+  if (!CI_RUN_REF_PATTERN.test(metadata.ciRunRef)) {
+    throw new Error("ciRunRef must be a safe reference without whitespace")
+  }
   if (
     typeof metadata.descriptorSha256 !== "string" ||
     !SHA256_PATTERN.test(metadata.descriptorSha256)
   ) {
     throw new Error("DESCRIPTOR_SHA256 must be a sha256 digest")
+  }
+  const actual = readReleaseDescriptor(options.descriptorPath)
+  if (metadata.descriptorSha256 !== actual.digest) {
+    throw new Error("DESCRIPTOR_SHA256 does not match the release descriptor digest")
+  }
+  const mismatches: [keyof ReleaseDescriptor, string, unknown][] = [
+    ["version", "SERVICE_VERSION", metadata.version],
+    ["commit", "SERVICE_COMMIT_SHA", metadata.commit],
+    ["publicOrigin", "PUBLIC_ORIGIN", metadata.publicOrigin],
+    ["deploymentEnvironment", "DEPLOYMENT_ENVIRONMENT", metadata.deploymentEnvironment],
+    ["createdAt", "CREATED_AT", metadata.createdAt],
+    ["migrationsHash", "migrationsHash", metadata.migrationsHash],
+    ["ciRunRef", "ciRunRef", metadata.ciRunRef],
+  ]
+  for (const [field, name, value] of mismatches) {
+    if (value !== actual.descriptor[field]) {
+      throw new Error(`${name} does not match the release descriptor`)
+    }
+  }
+  const computedMigrationsHash = migrationsHashOf(options.migrationsFolder)
+  if (
+    actual.descriptor.migrationsHash !== computedMigrationsHash ||
+    metadata.migrationsHash !== computedMigrationsHash
+  ) {
+    throw new Error("migrationsHash does not match the repository migrations hash")
   }
 }
 
@@ -275,9 +372,10 @@ const CLI = () => {
     return
   }
   if (command === "verify-build") {
-    const product = JSON.parse(
-      readFileSync(join(args.get("root") ?? root, "package.json"), "utf8")
-    ) as { version: string }
+    const projectRoot = resolve(args.get("root") ?? root)
+    const product = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf8")) as {
+      version: string
+    }
     validateBuildMetadata(
       {
         version: args.get("version"),
@@ -285,9 +383,15 @@ const CLI = () => {
         publicOrigin: args.get("origin"),
         deploymentEnvironment: args.get("deployment-environment"),
         createdAt: args.get("created-at"),
+        migrationsHash: args.get("migrations-hash"),
+        ciRunRef: args.get("ci-run-ref"),
         descriptorSha256: args.get("descriptor-sha256"),
       },
-      product.version
+      product.version,
+      {
+        descriptorPath: resolve(required("descriptor")),
+        migrationsFolder: join(projectRoot, "packages/db/migrations"),
+      }
     )
     process.stdout.write("release metadata verified\n")
     return

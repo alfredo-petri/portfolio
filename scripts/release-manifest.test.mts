@@ -1,11 +1,16 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { describe, it } from "node:test"
 
 import {
   createReleaseDescriptor,
   descriptorDigest,
   serializeReleaseDescriptor,
+  sha256Digest,
 } from "./release-descriptor.mts"
 import {
   createFinalManifest,
@@ -14,6 +19,7 @@ import {
   serializeReleaseArtifact,
   validateFinalManifest,
   validateIntermediateManifest,
+  verifyReleaseManifestFile,
 } from "./release-manifest.mts"
 
 const COMMIT = "a".repeat(40)
@@ -178,16 +184,44 @@ describe("intermediate and sealed release manifests (T01)", () => {
         }),
       /differs from the release digest/
     )
-    const diverged = JSON.parse(JSON.stringify(final)) as Record<string, unknown>
-    ;((diverged.images as Record<string, { digest: string }>).api as { digest: string }).digest =
-      digest("divergent-api")
+    // Mutate the image and every evidence digest coherently, keeping the original descriptor and
+    // intermediate: only the final<->intermediate image comparison can reject this manifest.
+    const diverged = JSON.parse(JSON.stringify(final)) as {
+      images: Record<string, { digest: string }>
+      evidence: { imageDigests: Record<string, string> }[]
+    }
+    const divergentApi = digest("divergent-api")
+    const apiImage = diverged.images.api
+    if (!apiImage) throw new Error("missing api image")
+    apiImage.digest = divergentApi
+    for (const entry of diverged.evidence) entry.imageDigests.api = divergentApi
     assert.throws(
       () =>
         validateFinalManifest(diverged, {
           descriptorText: serializeReleaseDescriptor(descriptor()),
           intermediateText: serializeReleaseArtifact(base),
         }),
-      /final|differs|manifest|digest/i
+      /final and intermediate image digests differ/
+    )
+
+    // Mutate the descriptor and recompute its hash against the mutated descriptor text; the
+    // original intermediate still binds the original descriptor, so verification must fail.
+    const mutatedDescriptor = createReleaseDescriptor({
+      ...descriptor(),
+      createdAt: "2026-12-24T12:01:00Z",
+    })
+    const mutatedDescriptorText = serializeReleaseDescriptor(mutatedDescriptor)
+    const mutatedFinal = JSON.parse(JSON.stringify(final)) as Record<string, unknown>
+    Object.assign(mutatedFinal, mutatedDescriptor, {
+      descriptorSha256: sha256Digest(mutatedDescriptorText),
+    })
+    assert.throws(
+      () =>
+        validateFinalManifest(mutatedFinal, {
+          descriptorText: mutatedDescriptorText,
+          intermediateText: serializeReleaseArtifact(base),
+        }),
+      /final and intermediate manifests reference different descriptors/
     )
     assert.throws(
       () =>
@@ -200,6 +234,79 @@ describe("intermediate and sealed release manifests (T01)", () => {
         }),
       /evidence/
     )
+  })
+
+  it("requires descriptor and intermediate files to verify a sealed final manifest", () => {
+    const base = intermediate()
+    const final = createFinalManifest({
+      descriptor: descriptor(),
+      intermediate: base,
+      evidence: evidence(),
+    })
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-manifest-verify-"))
+    try {
+      const manifestPath = join(directory, "release-manifest.json")
+      const descriptorPath = join(directory, "release-descriptor.json")
+      const intermediatePath = join(directory, "release-manifest.intermediate.json")
+      writeFileSync(manifestPath, serializeReleaseArtifact(final))
+      writeFileSync(descriptorPath, serializeReleaseDescriptor(descriptor()))
+      writeFileSync(intermediatePath, serializeReleaseArtifact(base))
+      assert.equal(
+        verifyReleaseManifestFile({ manifestPath, descriptorPath, intermediatePath }),
+        sha256Digest(serializeReleaseArtifact(final))
+      )
+      assert.throws(
+        () => verifyReleaseManifestFile({ manifestPath }),
+        /--descriptor and --intermediate/
+      )
+      assert.throws(
+        () => verifyReleaseManifestFile({ manifestPath, descriptorPath }),
+        /--descriptor and --intermediate/
+      )
+      assert.throws(
+        () => verifyReleaseManifestFile({ manifestPath, intermediatePath }),
+        /--descriptor and --intermediate/
+      )
+
+      const cli = (args: string[]) =>
+        spawnSync(
+          process.execPath,
+          [new URL("./release-manifest.mts", import.meta.url).pathname, "verify", ...args],
+          { encoding: "utf8" }
+        )
+      assert.equal(cli(["--manifest", manifestPath]).status, 1)
+      const verified = cli([
+        "--manifest",
+        manifestPath,
+        "--descriptor",
+        descriptorPath,
+        "--intermediate",
+        intermediatePath,
+      ])
+      assert.equal(verified.status, 0, verified.stderr)
+      assert.equal(verified.stdout.trim(), sha256Digest(serializeReleaseArtifact(final)))
+
+      const forged = JSON.parse(JSON.stringify(final)) as Record<string, unknown>
+      forged.intermediateSha256 = `sha256:${"d".repeat(64)}`
+      writeFileSync(manifestPath, serializeReleaseArtifact(forged))
+      assert.throws(
+        () => verifyReleaseManifestFile({ manifestPath, descriptorPath, intermediatePath }),
+        /intermediate manifest digest does not match/
+      )
+      assert.equal(
+        cli([
+          "--manifest",
+          manifestPath,
+          "--descriptor",
+          descriptorPath,
+          "--intermediate",
+          intermediatePath,
+        ]).status,
+        1
+      )
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
 

@@ -412,6 +412,36 @@ export const promotionReferences = (
     })
   ) as Record<ReleaseService, string>
 
+export const verifyReleaseManifestFile = ({
+  manifestPath,
+  descriptorPath,
+  intermediatePath,
+}: {
+  manifestPath: string
+  descriptorPath?: string
+  intermediatePath?: string
+}): string => {
+  const text = readFileSync(manifestPath, "utf8")
+  const value: unknown = JSON.parse(text)
+  const kind = isRecord(value) ? value.kind : undefined
+  if (kind === "intermediate") {
+    const descriptorText =
+      descriptorPath === undefined ? undefined : readFileSync(descriptorPath, "utf8")
+    validateIntermediateManifest(value, descriptorText === undefined ? {} : { descriptorText })
+  } else if (kind === "final") {
+    if (descriptorPath === undefined || intermediatePath === undefined) {
+      throw new Error("final manifest verification requires --descriptor and --intermediate")
+    }
+    validateFinalManifest(value, {
+      descriptorText: readFileSync(descriptorPath, "utf8"),
+      intermediateText: readFileSync(intermediatePath, "utf8"),
+    })
+  } else {
+    throw new Error("manifest kind must be intermediate or final")
+  }
+  return sha256Digest(text)
+}
+
 const CLI = () => {
   const [command, ...rest] = process.argv.slice(2)
   const args = new Map<string, string>()
@@ -427,17 +457,17 @@ const CLI = () => {
     return value
   }
   if (command === "verify") {
-    const path = required("manifest")
-    const text = readFileSync(path, "utf8")
-    const value: unknown = JSON.parse(text)
-    const kind = isRecord(value) ? value.kind : undefined
-    if (kind === "intermediate") validateIntermediateManifest(value)
-    else if (kind === "final") validateFinalManifest(value)
-    else throw new Error("manifest kind must be intermediate or final")
-    process.stdout.write(`${sha256Digest(text)}\n`)
+    const digest = verifyReleaseManifestFile({
+      manifestPath: required("manifest"),
+      ...(args.get("descriptor") ? { descriptorPath: args.get("descriptor") } : {}),
+      ...(args.get("intermediate") ? { intermediatePath: args.get("intermediate") } : {}),
+    })
+    process.stdout.write(`${digest}\n`)
     return
   }
-  throw new Error("usage: release-manifest.mts verify --manifest <path>")
+  throw new Error(
+    "usage: release-manifest.mts verify --manifest <path> [--descriptor <path> --intermediate <path>]"
+  )
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

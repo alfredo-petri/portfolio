@@ -4,12 +4,15 @@
 node_modules
 **/node_modules
 .env*
+**/.env*
 .next
 **/.next
 .cache
 **/.cache
 .tmp
 **/.tmp
+release-artifacts
+downloaded-release-artifacts
 coverage
 **/coverage
 playwright-report

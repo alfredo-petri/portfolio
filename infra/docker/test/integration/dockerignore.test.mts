@@ -1,0 +1,63 @@
+import assert from "node:assert/strict"
+import { randomBytes } from "node:crypto"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, it } from "node:test"
+
+import { docker, ROOT } from "../helpers/containers.mts"
+
+describe("Docker build context exclusions (T02/T03)", { timeout: 120_000 }, () => {
+  it("keeps nested .env files out of the build context while copying normal files", () => {
+    const sentinel = join(ROOT, "apps/web/.env.context-probe")
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-dockerignore-"))
+    writeFileSync(sentinel, `PORTFOLIO_PROBE=${randomBytes(8).toString("hex")}\n`)
+    try {
+      const dockerfile = join(directory, "Dockerfile")
+      writeFileSync(dockerfile, "FROM scratch\nCOPY apps/web/.env.context-probe /sentinel\n")
+      const rejected = docker(
+        [
+          "buildx",
+          "build",
+          "--progress=plain",
+          "--output",
+          `type=local,dest=${join(directory, "rejected")}`,
+          "-f",
+          dockerfile,
+          ROOT,
+        ],
+        { allowFailure: true }
+      )
+      assert.notEqual(
+        rejected.status,
+        0,
+        `nested .env must not enter the build context:\n${rejected.stdout}\n${rejected.stderr}`
+      )
+      assert.match(
+        rejected.stdout + rejected.stderr,
+        /not found|failed to compute cache key|failed to solve/i
+      )
+
+      const positiveDockerfile = join(directory, "Dockerfile.positive")
+      writeFileSync(positiveDockerfile, "FROM scratch\nCOPY package.json /package.json\n")
+      const positive = docker(
+        [
+          "buildx",
+          "build",
+          "--progress=plain",
+          "--output",
+          `type=local,dest=${join(directory, "positive")}`,
+          "-f",
+          positiveDockerfile,
+          ROOT,
+        ],
+        { allowFailure: true }
+      )
+      assert.equal(positive.status, 0, positive.stdout + positive.stderr)
+      assert.equal(existsSync(join(directory, "positive", "package.json")), true)
+    } finally {
+      rmSync(sentinel, { force: true })
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
