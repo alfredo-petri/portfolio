@@ -2,6 +2,12 @@ export * from "./clock.ts"
 export * from "./crypto.ts"
 export * from "./durability.ts"
 export {
+  mergeErasureRegistry,
+  type ErasureMergeBatch,
+  type ErasureMergeResult,
+  type FailedErasureRequest,
+} from "./erasure-merge.ts"
+export {
   createLocalErasureDestination,
   verifyStoredErasureBatch,
   type ErasureDestination,
