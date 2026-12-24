@@ -11,14 +11,15 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
-  statSync,
   writeSync,
 } from "node:fs"
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
+import { createServer as createNetServer } from "node:net"
 import { hostname } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 
 export const SERVICES = ["web", "api", "rum", "worker"] as const
 export type Service = (typeof SERVICES)[number]
@@ -329,8 +330,19 @@ export type StateStoreOptions = {
   readonly beforeRename?: (path: string) => void
   /** Test hook called after the atomic rename and before the directory fsync. */
   readonly afterRename?: (path: string) => void
+  /** Test hook called after the first stale-lock probe and before serialized reclamation. */
+  readonly afterStaleLockDetected?: (path: string) => void | Promise<void>
+  /** Test hook called while the serialized reclamation mutex is held, before removing a stale lock. */
+  readonly beforeStaleLockRemoval?: (path: string) => void | Promise<void>
 }
 
+const realpathOrSelf = (path: string): string => {
+  try {
+    return resolve(realpathSync(path))
+  } catch {
+    return resolve(path)
+  }
+}
 const currentBootId = (): string | undefined => {
   try {
     return readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()
@@ -357,13 +369,25 @@ export class StateStore {
   private readonly beforeWrite: ((path: string) => void) | undefined
   private readonly beforeRename: ((path: string) => void) | undefined
   private readonly afterRename: ((path: string) => void) | undefined
+  private readonly afterStaleLockDetected: ((path: string) => void | Promise<void>) | undefined
+  private readonly beforeStaleLockRemoval: ((path: string) => void | Promise<void>) | undefined
 
-  constructor({ directory, clock, beforeWrite, beforeRename, afterRename }: StateStoreOptions) {
+  constructor({
+    directory,
+    clock,
+    beforeWrite,
+    beforeRename,
+    afterRename,
+    afterStaleLockDetected,
+    beforeStaleLockRemoval,
+  }: StateStoreOptions) {
     this.directory = directory
     this.clock = clock ?? { now: () => new Date() }
     this.beforeWrite = beforeWrite
     this.beforeRename = beforeRename
     this.afterRename = afterRename
+    this.afterStaleLockDetected = afterStaleLockDetected
+    this.beforeStaleLockRemoval = beforeStaleLockRemoval
   }
 
   private serviceFile(service: Service): string {
@@ -376,6 +400,7 @@ export class StateStore {
 
   private writeBytesAtomicRaw(path: string, content: string): void {
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
+    let renamed = false
     try {
       const descriptor = openSync(temporary, "wx", 0o644)
       try {
@@ -385,6 +410,8 @@ export class StateStore {
         closeSync(descriptor)
       }
       renameSync(temporary, path)
+      renamed = true
+      this.afterRename?.(path)
       const directoryDescriptor = openSync(this.directory, "r")
       try {
         fsyncSync(directoryDescriptor)
@@ -392,7 +419,7 @@ export class StateStore {
         closeSync(directoryDescriptor)
       }
     } catch (error) {
-      rmSync(temporary, { force: true })
+      if (!renamed) rmSync(temporary, { force: true })
       throw error
     }
   }
@@ -439,10 +466,16 @@ export class StateStore {
           this.writeBytesAtomicRaw(path, previous)
         }
       } catch {
-        // The new state file is already visible and authoritative. Reporting an uncommitted
-        // failure here would make callers restore an include that no longer matches it.
-        return
+        // Fall through and decide from the bytes actually on disk: a failed restoration may
+        // still have renamed the previous file back before its directory fsync failed.
       }
+      let actual: string | undefined
+      try {
+        actual = readFileSync(path, "utf8")
+      } catch {
+        actual = undefined
+      }
+      if (actual === content) return
       throw error
     }
   }
@@ -523,36 +556,64 @@ export class StateStore {
     }
   }
 
-  private removeStaleLock(path: string): void {
-    let rawBefore: string
-    let statBefore: { ino: bigint; dev: bigint }
-    try {
-      rawBefore = readFileSync(path, "utf8")
-      const stats = statSync(path, { bigint: true })
-      statBefore = { ino: stats.ino, dev: stats.dev }
-    } catch {
-      return
+  private lockMutexName(): string {
+    const canonical = realpathOrSelf(this.directory)
+    const digest = createHash("sha256").update(canonical).digest("hex").slice(0, 48)
+    // Linux abstract Unix socket: binding is atomic and the kernel releases it when the holder
+    // exits, so a recoverer that dies while reclaiming a stale lock never leaves a second stale
+    // mutex behind.
+    return `\0portfolio-deploy-lock-${digest}`
+  }
+
+  private async withLockMutex<T>(run: () => Promise<T> | T): Promise<T> {
+    mkdirSync(this.directory, { recursive: true })
+    const name = this.lockMutexName()
+    const deadline = Date.now() + 5_000
+    for (;;) {
+      const server = createNetServer()
+      try {
+        await new Promise<void>((resolveBind, rejectBind) => {
+          const onError = (error: NodeJS.ErrnoException) => {
+            server.off("listening", onListening)
+            rejectBind(error)
+          }
+          const onListening = () => {
+            server.off("error", onError)
+            resolveBind()
+          }
+          server.once("error", onError)
+          server.once("listening", onListening)
+          server.listen(name)
+        })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EADDRINUSE" && Date.now() < deadline) {
+          await new Promise<void>((resolveWait) => setTimeout(resolveWait, 2))
+          continue
+        }
+        throw error
+      }
+      try {
+        return await run()
+      } finally {
+        await new Promise<void>((resolveClose) => {
+          server.close(() => resolveClose())
+        })
+      }
     }
+  }
+
+  private removeStaleLockLocked(path: string): void {
     const stalePath = `${this.lockFile()}.stale.${process.pid}.${randomBytes(6).toString("hex")}`
     try {
-      const rawNow = readFileSync(path, "utf8")
-      const statsNow = statSync(path, { bigint: true })
-      if (
-        rawNow !== rawBefore ||
-        statsNow.ino !== statBefore.ino ||
-        statsNow.dev !== statBefore.dev
-      ) {
-        return
-      }
       renameSync(path, stalePath)
-      const moved = statSync(stalePath, { bigint: true })
-      if (moved.ino !== statBefore.ino || moved.dev !== statBefore.dev) {
-        renameSync(stalePath, path)
-        return
-      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return
+      throw error
+    }
+    try {
       rmSync(stalePath, { force: true })
     } catch {
-      rmSync(stalePath, { force: true })
+      // A stale tombstone left behind is harmless; it never owns the deployment lock path.
     }
   }
 
@@ -576,18 +637,48 @@ export class StateStore {
         this.directory,
         `.deploy.lock.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
       )
+      const descriptor = openSync(temporary, "wx", 0o600)
       try {
-        const descriptor = openSync(temporary, "wx", 0o600)
-        try {
-          writeSync(descriptor, content)
-          fsyncSync(descriptor)
-        } finally {
-          closeSync(descriptor)
-        }
+        writeSync(descriptor, content)
+        fsyncSync(descriptor)
+      } finally {
+        closeSync(descriptor)
+      }
+      try {
         try {
           linkSync(temporary, path)
-          rmSync(temporary, { force: true })
-          return async () => {
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+          if (!(await this.lockStale(path))) {
+            throw new OrchestratorError(
+              DEPLOYMENT_LOCKED,
+              `another deployment operation is already running (${path})`,
+              { path }
+            )
+          }
+          await this.afterStaleLockDetected?.(path)
+          const acquired = await this.withLockMutex(async () => {
+            if (!(await this.lockStale(path))) {
+              throw new OrchestratorError(
+                DEPLOYMENT_LOCKED,
+                `another deployment operation is already running (${path})`,
+                { path }
+              )
+            }
+            await this.beforeStaleLockRemoval?.(path)
+            this.removeStaleLockLocked(path)
+            try {
+              linkSync(temporary, path)
+              return true
+            } catch (linkError) {
+              if ((linkError as NodeJS.ErrnoException).code === "EEXIST") return false
+              throw linkError
+            }
+          })
+          if (!acquired) continue
+        }
+        return async () => {
+          await this.withLockMutex(() => {
             try {
               const raw = readFileSync(path, "utf8")
               const owner = JSON.parse(raw) as { token?: unknown }
@@ -597,24 +688,11 @@ export class StateStore {
                 // A corrupt lock is safer to leave for operator recovery than to remove blindly.
               }
             }
-          }
-        } catch (error) {
-          rmSync(temporary, { force: true })
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+          })
         }
-      } catch (error) {
+      } finally {
         rmSync(temporary, { force: true })
-        throw error
       }
-      if (await this.lockStale(path)) {
-        this.removeStaleLock(path)
-        continue
-      }
-      throw new OrchestratorError(
-        DEPLOYMENT_LOCKED,
-        `another deployment operation is already running (${path})`,
-        { path }
-      )
     }
     throw new OrchestratorError(
       DEPLOYMENT_LOCKED,

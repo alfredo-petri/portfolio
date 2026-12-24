@@ -230,8 +230,16 @@ const writeAtomicBytes = (
       if (previous === undefined) rmSync(path, { force: true })
       else writeBytesRaw(path, previous)
     } catch {
-      return
+      // Inspect the bytes actually on disk; a failed restoration may still have renamed the
+      // previous include back before its directory fsync failed.
     }
+    let actual: Buffer | undefined
+    try {
+      actual = readFileSync(path)
+    } catch {
+      actual = undefined
+    }
+    if (actual !== undefined && actual.equals(bytes)) return
     throw error
   }
 }

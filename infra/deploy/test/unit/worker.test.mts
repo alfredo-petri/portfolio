@@ -17,10 +17,12 @@ const fixture = (clock?: { now: () => Date }) => {
   const directory = mkdtempSync(join(tmpdir(), "portfolio-deploy-worker-"))
   directories.push(directory)
   let writeHook: ((path: string) => void) | undefined
+  let afterRenameHook: ((path: string) => void) | undefined
   const store = new StateStore({
     directory,
     ...(clock ? { clock } : {}),
     beforeWrite: (path) => writeHook?.(path),
+    afterRename: (path) => afterRenameHook?.(path),
   })
   const initialize = async (activeSlot: "a" | "b" = "a") => {
     await store.ensureService("worker", {
@@ -37,6 +39,9 @@ const fixture = (clock?: { now: () => Date }) => {
     initialize,
     setWriteHook: (hook: ((path: string) => void) | undefined) => {
       writeHook = hook
+    },
+    setAfterRenameHook: (hook: ((path: string) => void) | undefined) => {
+      afterRenameHook = hook
     },
   }
 }
@@ -103,6 +108,13 @@ describe("worker promotion/rollback protocol (T43)", () => {
     const discarded = fake.discarded[0]
     assert.ok(discarded)
     assert.equal(discarded.slot, "b")
+    assert.deepEqual(
+      fake.calls
+        .filter((call) => call.containerId === "worker-b-g4-fake" && call.action !== "ready")
+        .map((call) => call.action),
+      ["alive", "signal", "wait-exit", "discard"],
+      "stopUnusedNew must signal, wait for exit, and only then discard"
+    )
     const state = await f.store.readService("worker")
     assert.equal(state.slots.a.state, "active")
     assert.equal(state.slots.b.state, "retired")
@@ -246,6 +258,41 @@ describe("worker promotion/rollback protocol (T43)", () => {
 })
 
 describe("worker handoff robustness and history preservation (items 2 and 5)", () => {
+  it("rejects the promotion and keeps the old active worker when both post-rename fsyncs fail on the state write", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    let renameCalls = 0
+    f.setAfterRenameHook((path) => {
+      if (path.endsWith("worker-state.json") && ++renameCalls <= 2) {
+        throw new Error("injected directory fsync failure")
+      }
+    })
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("state-save"))
+    assert.equal(
+      fake.signals.some((entry) => entry.containerId === "worker-a-live"),
+      false,
+      "the old active worker must stay untouched when the new state did not stay on disk"
+    )
+    assert.deepEqual(
+      fake.calls
+        .filter((call) => call.containerId === "worker-b-g4-fake" && call.action !== "ready")
+        .map((call) => call.action),
+      ["alive", "signal", "wait-exit", "discard"],
+      "the unused new worker must be stopped in graceful order"
+    )
+    const state = await f.store.readService("worker")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "retired")
+    assert.equal(state.slots.a.containerId, "worker-a-live")
+  })
+
   it("refuses a worker promotion without persisted state and never invents a container ID", async () => {
     const f = fixture()
     const fake = fakeWorkerRuntime()

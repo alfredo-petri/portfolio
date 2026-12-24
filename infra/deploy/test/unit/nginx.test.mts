@@ -1062,4 +1062,36 @@ describe("atomic include writes and coherent state commit failures (round 2 item
       false
     )
   })
+
+  it("rejects the commit and restores the include when both post-rename fsyncs fail on the state write", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const before = readFileSync(join(f.portfolioDir, "upstreams.conf"))
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    let renameCalls = 0
+    f.setAfterRenameHook((path) => {
+      if (path.endsWith("api-state.json") && ++renameCalls <= 2) {
+        throw new Error("injected directory fsync failure")
+      }
+    })
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("state-save")
+    )
+    assert.deepEqual(readFileSync(join(f.portfolioDir, "upstreams.conf")), before)
+    const state = await f.store.readService("api")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "retired")
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["b"]
+    )
+    assert.equal(
+      fakeRuntime.instances.has("api-b-g4-fake"),
+      false,
+      "the failed target must be cleaned after the restored configuration is confirmed"
+    )
+  })
 })

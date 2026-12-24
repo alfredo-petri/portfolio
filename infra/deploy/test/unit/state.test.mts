@@ -1,7 +1,18 @@
 import assert from "node:assert/strict"
-import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { hostname, tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { afterEach, describe, it } from "node:test"
 
 import {
@@ -407,5 +418,236 @@ describe("atomic state writes and abandoned deployment locks (round 2 items 5-7)
     }
     const release = await store.acquireLock("after-failure")
     await release()
+  })
+
+  it("recovers a lock stale only by bootId and another stale only by pidStart", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const store = new StateStore({ directory })
+    const lockPath = join(directory, ".deploy.lock")
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        token: "old-boot-only",
+        pid: process.pid,
+        host: hostname(),
+        bootId: "boot-from-before-reboot",
+        purpose: "promote",
+        at: "2026-12-24T12:00:00.000Z",
+      }),
+      { mode: 0o600 }
+    )
+    const releaseBoot = await store.acquireLock("next")
+    await releaseBoot()
+
+    const raw = readFileSync("/proc/self/stat", "utf8")
+    const actualStart = raw.slice(raw.lastIndexOf(")") + 2).split(/\s+/)[19]
+    assert.ok(actualStart)
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        token: "old-start-only",
+        pid: process.pid,
+        host: hostname(),
+        pidStart: `${actualStart}9`,
+        purpose: "promote",
+        at: "2026-12-24T12:00:00.000Z",
+      }),
+      { mode: 0o600 }
+    )
+    const releaseStart = await store.acquireLock("next")
+    await releaseStart()
+    assert.equal(existsSync(lockPath), false)
+  })
+
+  it("rejects B with DEPLOYMENT_LOCKED when A recovers and acquires between B's stale check and B's removal", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const lockPath = join(directory, ".deploy.lock")
+    writeFileSync(
+      lockPath,
+      JSON.stringify({
+        token: "dead-token",
+        pid: 999999,
+        host: hostname(),
+        purpose: "promote",
+        at: "2026-12-24T12:00:00.000Z",
+      }),
+      { mode: 0o600 }
+    )
+    const entered = Promise.withResolvers<undefined>()
+    const gate = Promise.withResolvers<undefined>()
+    const storeA = new StateStore({ directory })
+    const storeB = new StateStore({
+      directory,
+      afterStaleLockDetected: async () => {
+        entered.resolve(undefined)
+        await gate.promise
+      },
+    })
+    const bAttempt = storeB.acquireLock("b")
+    await entered.promise
+    const releaseA = await storeA.acquireLock("a")
+    gate.resolve(undefined)
+    await assert.rejects(
+      () => bAttempt,
+      (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+    )
+    const owner = JSON.parse(readFileSync(lockPath, "utf8")) as { token?: string }
+    assert.equal(typeof owner.token, "string")
+    assert.notEqual(owner.token, "dead-token")
+    await assert.rejects(
+      () => storeB.acquireLock("c"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+    )
+    await releaseA()
+    assert.equal(existsSync(lockPath), false)
+  })
+
+  it("keeps at most one owner across separate processes over stale locks and recovers if the recoverer dies", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const root = mkdtempSync(join(tmpdir(), "portfolio-slot-lock-procs-"))
+    directories.push(root)
+    const moduleUrl = pathToFileURL(join(import.meta.dirname, "../../state.mts")).href
+    const rounds = 200
+    const labels = ["a", "b", "c", "d"]
+    const script = join(root, "worker.mts")
+    writeFileSync(
+      script,
+      `import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { StateStore } from "${moduleUrl}"
+const [dir, root, label] = process.argv.slice(2)
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const waitFor = async (path) => {
+  while (!existsSync(path)) await delay(1)
+}
+const writeResult = (round, text) => {
+  const path = join(root, "out", "result-" + round + "-" + label)
+  writeFileSync(path + ".tmp", text)
+  renameSync(path + ".tmp", path)
+}
+const store = new StateStore({ directory: dir })
+mkdirSync(join(root, "out"), { recursive: true })
+for (let round = 0; round < ${rounds}; round += 1) {
+  writeFileSync(join(root, "out", "ready-" + round + "-" + label), "1")
+  await waitFor(join(root, "out", "go-" + round))
+  try {
+    const release = await store.acquireLock("round-" + round)
+    writeResult(round, "won")
+    await waitFor(join(root, "out", "release-" + round))
+    await release()
+  } catch (error) {
+    writeResult(round, "refused:" + (error && error.code ? error.code : String(error)))
+  }
+  writeFileSync(join(root, "out", "done-" + round + "-" + label), "1")
+}
+`
+    )
+    const children = labels.map((label) => {
+      const child = spawn(process.execPath, [script, directory, root, label], {
+        stdio: ["ignore", "ignore", "pipe"],
+      })
+      let stderr = ""
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      const closed = once(child, "close").then(([code]) => {
+        assert.equal(code, 0, stderr)
+      })
+      return { label, child, closed }
+    })
+    try {
+      for (let round = 0; round < rounds; round += 1) {
+        for (const { label } of children) {
+          while (!existsSync(join(root, "out", `ready-${round}-${label}`))) {
+            await new Promise<void>((resolveWait) => setTimeout(resolveWait, 1))
+          }
+        }
+        writeFileSync(
+          join(directory, ".deploy.lock"),
+          JSON.stringify({
+            token: `stale-${round}`,
+            pid: 999999,
+            host: hostname(),
+            purpose: "promote",
+            at: "2026-12-24T12:00:00.000Z",
+          }),
+          { mode: 0o600 }
+        )
+        writeFileSync(join(root, "out", `go-${round}`), "1")
+        for (const { label } of children) {
+          while (!existsSync(join(root, "out", `result-${round}-${label}`))) {
+            await new Promise<void>((resolveWait) => setTimeout(resolveWait, 1))
+          }
+        }
+        const results = labels.map((label) =>
+          readFileSync(join(root, "out", `result-${round}-${label}`), "utf8")
+        )
+        assert.equal(
+          results.filter((result) => result === "won").length,
+          1,
+          `round ${round} must have exactly one owner: ${results.join(",")}`
+        )
+        for (const result of results) {
+          if (result !== "won")
+            assert.match(result, /refused:DEPLOYMENT_LOCKED|refused:deployment_locked/)
+        }
+        writeFileSync(join(root, "out", `release-${round}`), "1")
+        for (const { label } of children) {
+          while (!existsSync(join(root, "out", `done-${round}-${label}`))) {
+            await new Promise<void>((resolveWait) => setTimeout(resolveWait, 1))
+          }
+        }
+      }
+      for (const { closed } of children) await closed
+    } finally {
+      for (const { child } of children) {
+        if (child.exitCode === null) child.kill("SIGKILL")
+      }
+      await Promise.allSettled(children.map(({ closed }) => closed))
+    }
+
+    const recoveryDir = mkdtempSync(join(tmpdir(), "portfolio-slot-lock-recoverer-"))
+    directories.push(recoveryDir)
+    writeFileSync(
+      join(recoveryDir, ".deploy.lock"),
+      JSON.stringify({
+        token: "dead-recoverer-test",
+        pid: 999999,
+        host: hostname(),
+        purpose: "promote",
+        at: "2026-12-24T12:00:00.000Z",
+      }),
+      { mode: 0o600 }
+    )
+    const entered = join(recoveryDir, "reclaimer-entered")
+    const recovererScript = join(recoveryDir, "recoverer.mts")
+    writeFileSync(
+      recovererScript,
+      `import { writeFileSync } from "node:fs"
+import { StateStore } from "${moduleUrl}"
+const [dir, marker] = process.argv.slice(2)
+const store = new StateStore({
+  directory: dir,
+  beforeStaleLockRemoval: () => {
+    writeFileSync(marker, "1")
+    return new Promise(() => {})
+  },
+})
+await store.acquireLock("recover")
+`
+    )
+    const recoverer = spawn(process.execPath, [recovererScript, recoveryDir, entered], {
+      stdio: ["ignore", "ignore", "inherit"],
+    })
+    while (!existsSync(entered)) {
+      await new Promise<void>((resolveWait) => setTimeout(resolveWait, 1))
+    }
+    recoverer.kill("SIGKILL")
+    await once(recoverer, "close")
+    const store = new StateStore({ directory: recoveryDir })
+    const release = await store.acquireLock("after-recoverer-death")
+    await release()
+    assert.equal(existsSync(join(recoveryDir, ".deploy.lock")), false)
   })
 })
