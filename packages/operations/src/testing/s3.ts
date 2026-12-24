@@ -109,3 +109,18 @@ export const startTestS3 = async (): Promise<TestS3> => {
     throw error
   }
 }
+
+export const createTestBucket = async (s3: TestS3, bucket: string): Promise<TestS3> => {
+  await sendSignedS3Request(
+    {
+      endpoint: s3.endpoint,
+      bucket,
+      region: s3.region,
+      accessKeyId: s3.accessKeyId,
+      secretAccessKey: s3.secretAccessKey,
+      checksum: "content-md5",
+    },
+    { method: "PUT", path: `/${bucket}` }
+  )
+  return { ...s3, bucket }
+}
