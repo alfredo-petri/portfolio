@@ -3,17 +3,34 @@
 # The four targets share the deps/build stages so a release build compiles the workspace once.
 
 ARG NODE_IMAGE=node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
+ARG POSTGRES_TOOLS_IMAGE=postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774
 
 FROM ${NODE_IMAGE} AS base
 ENV NODE_DISABLE_COMPILE_CACHE=1 \
     HUSKY=0
 WORKDIR /src
 
+# PostgreSQL 18 client tools extracted from the pinned Debian image for the operations job image.
+FROM ${POSTGRES_TOOLS_IMAGE} AS postgres-tools
+RUN mkdir -p /opt/pg-tools/bin /opt/pg-tools/lib \
+    && cp /usr/lib/postgresql/18/bin/pg_dump /usr/lib/postgresql/18/bin/pg_restore /opt/pg-tools/bin/ \
+    && for binary in /opt/pg-tools/bin/pg_dump /opt/pg-tools/bin/pg_restore; do \
+         ldd "$binary" | awk '{print $3}' | grep '^/' \
+           | grep -Ev '/(lib|usr/lib)/x86_64-linux-gnu/(libc\.so|libm\.so|libresolv\.so|ld-linux)' \
+           | sort -u | while read -r library; do cp -L "$library" /opt/pg-tools/lib/; done; \
+       done
+
 FROM base AS deps
 COPY docker/install-pnpm.mjs /tmp/install-pnpm.mjs
 RUN node /tmp/install-pnpm.mjs
 COPY . .
 RUN pnpm install --frozen-lockfile
+
+# Local development only (T04): source and dependencies baked at build time; Compose watches and
+# syncs source edits into the container for Node --watch/Astro hot reload. No dev target is used
+# by release images or the production Compose.
+FROM deps AS dev
+CMD ["node", "--version"]
 
 FROM deps AS build
 ARG SERVICE_VERSION
@@ -61,6 +78,9 @@ RUN node scripts/release-runtime.mts --package @portfolio/worker --target /runti
 
 FROM build AS export-rum-gateway
 RUN node scripts/release-runtime.mts --package @portfolio/rum-gateway --target /runtime/app
+
+FROM build AS export-operations
+RUN node scripts/release-runtime.mts --package @portfolio/operations --target /runtime/operations
 
 FROM base AS runtime-base
 # The runtime never needs the package manager bundled with Node; removing it also drops its
@@ -166,3 +186,34 @@ USER 10004:10004
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["node"]
 CMD ["dist/main.js"]
+
+# Derived one-shot job image for the host operations timers (Spec 004, 8.1/T44). It carries the
+# packaged @portfolio/operations CLI plus PostgreSQL 18 pg_dump/pg_restore from the pinned image.
+# It is tracked as the fifth release image (`operations`) in the manifest, OCI layout, SBOM and
+# Trivy scan, and pinned by digest in the deployment environment (PORTFOLIO_OPERATIONS_IMAGE).
+FROM runtime-base AS runtime-operations
+ARG SERVICE_VERSION
+ARG SERVICE_COMMIT_SHA
+ARG PUBLIC_ORIGIN
+ARG DEPLOYMENT_ENVIRONMENT
+ARG CREATED_AT
+ARG DESCRIPTOR_SHA256
+LABEL org.opencontainers.image.title="portfolio-operations" \
+      org.opencontainers.image.version="${SERVICE_VERSION}" \
+      org.opencontainers.image.revision="${SERVICE_COMMIT_SHA}" \
+      org.opencontainers.image.source="https://github.com/alfredo-petri/portfolio" \
+      org.opencontainers.image.created="${CREATED_AT}" \
+      io.portfolio.descriptor.sha256="${DESCRIPTOR_SHA256}" \
+      io.portfolio.public-origin="${PUBLIC_ORIGIN}" \
+      io.portfolio.deployment.environment="${DEPLOYMENT_ENVIRONMENT}"
+RUN groupadd --system --gid 10005 portfolio \
+    && useradd --system --uid 10005 --gid 10005 --no-create-home --home-dir /app --shell /usr/sbin/nologin portfolio
+WORKDIR /app
+COPY --from=postgres-tools /opt/pg-tools /opt/pg-tools
+ENV PATH="/opt/pg-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    LD_LIBRARY_PATH=/opt/pg-tools/lib
+COPY --from=export-operations /runtime/operations /app
+USER 10005:10005
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["node"]
+CMD ["dist/cli/prune-local-backups.js"]

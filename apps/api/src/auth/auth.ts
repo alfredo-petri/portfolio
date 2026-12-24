@@ -40,6 +40,9 @@ export const createAuth = (db: Database, config: AuthConfig, options: AuthOption
         verification: authSchema.verification,
       },
     }),
+    // This product signs in only through GitHub OAuth. Unlinking the sole provider would lock the
+    // owner out, so the endpoint stays unavailable and the API role has no DELETE on auth.account.
+    disabledPaths: ["/unlink-account"],
     emailAndPassword: { enabled: config.testCredentials },
     plugins: options.plugins ?? [],
     ...(options.logger ? { logger: options.logger as never } : {}),

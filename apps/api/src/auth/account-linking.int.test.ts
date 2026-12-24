@@ -1,10 +1,11 @@
 import { createServer, type Server } from "node:http"
 
 import { drizzle } from "drizzle-orm/node-postgres"
+import pg from "pg"
 import { genericOAuth } from "better-auth/plugins"
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest"
 
-import { bootstrapOwner } from "@portfolio/db"
+import { bootstrapOwner, closePool, createDatabase } from "@portfolio/db"
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
 import { createAuth, type Auth } from "./auth.ts"
@@ -19,8 +20,11 @@ describe("GitHub account linking (R2)", () => {
   let providerUrl: string
   let profile = { email: OWNER_EMAIL, emailVerified: true }
   let auth: Auth
+  let apiPool: pg.Pool
 
   beforeAll(async () => {
+    apiPool = new pg.Pool({ connectionString: database.apiUrl, max: 2 })
+    apiPool.on("error", () => undefined)
     provider = createServer((request, response) => {
       if (request.url === "/token") {
         response.writeHead(200, { "content-type": "application/json" })
@@ -52,6 +56,7 @@ describe("GitHub account linking (R2)", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => provider.close(() => resolve()))
+    await closePool(apiPool)
   })
 
   beforeEach(async () => {
@@ -66,7 +71,7 @@ describe("GitHub account linking (R2)", () => {
     })
     profile = { email: OWNER_EMAIL, emailVerified: true }
     auth = createAuth(
-      drizzle({ client: database.pool }),
+      createDatabase({ client: apiPool }),
       {
         secret: "test-better-auth-secret-with-enough-entropy",
         baseURL: API,
@@ -164,12 +169,25 @@ describe("GitHub account linking (R2)", () => {
     expect(await counts()).toEqual({ users: 1, accounts: 0, sessions: 0 })
   })
 
+  it("keeps unlink-account unavailable with the API login and leaves the linked account", async () => {
+    const { cookie } = await signIn()
+    const response = await auth.handler(
+      new Request(`${API}/auth/unlink-account`, {
+        method: "POST",
+        headers: { origin: WEB, "content-type": "application/json", cookie },
+        body: JSON.stringify({ providerId: "github" }),
+      })
+    )
+    expect(response.status).toBe(404)
+    expect(await counts()).toEqual({ users: 1, accounts: 1, sessions: 1 })
+  })
+
   it("refuses email and password credentials outside tests", () => {
     const previous = process.env.NODE_ENV
     process.env.NODE_ENV = "production"
     try {
       expect(() =>
-        createAuth(drizzle({ client: database.pool }), {
+        createAuth(createDatabase({ client: apiPool }), {
           secret: "test-better-auth-secret-with-enough-entropy",
           baseURL: API,
           trustedOrigins: [WEB],

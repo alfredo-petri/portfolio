@@ -65,8 +65,8 @@ const scramVerifier = async (password: string): Promise<string> => {
   return `SCRAM-SHA-256$${SCRAM_ITERATIONS}:${salt.toString("base64")}$${storedKey}:${serverKey}`
 }
 
-// Database-level and public-schema ACL shared by provisioning and every disposable test database.
-// The target database name is quoted as an identifier; no password enters the SQL text.
+// Packages with ACL entries shared by provisioning and every disposable test database. The target
+// database name is quoted as an identifier; no password enters the SQL text.
 export const configureDatabaseAccess = async (
   client: pg.Client,
   databaseName: string
@@ -75,7 +75,7 @@ export const configureDatabaseAccess = async (
   const roles = DATABASE_ROLE_NAMES
   await client.query(`REVOKE ALL ON DATABASE ${db} FROM PUBLIC`)
   await client.query(
-    `REVOKE ALL ON DATABASE ${db} FROM ${roles.api}, ${roles.worker}, ${roles.backup}, ${roles.erasureTrigger}`
+    `REVOKE ALL ON DATABASE ${db} FROM ${roles.migration}, ${roles.api}, ${roles.worker}, ${roles.backup}, ${roles.erasureTrigger}`
   )
   await client.query(`GRANT CONNECT, CREATE ON DATABASE ${db} TO ${roles.migration}`)
   await client.query(
@@ -83,9 +83,45 @@ export const configureDatabaseAccess = async (
   )
   await client.query(`REVOKE ALL ON SCHEMA public FROM PUBLIC`)
   await client.query(
-    `REVOKE ALL ON SCHEMA public FROM ${roles.api}, ${roles.worker}, ${roles.backup}, ${roles.erasureTrigger}`
+    `REVOKE ALL ON SCHEMA public FROM ${roles.migration}, ${roles.api}, ${roles.worker}, ${roles.backup}, ${roles.erasureTrigger}`
   )
   await client.query(`GRANT USAGE, CREATE ON SCHEMA public TO ${roles.migration}`)
+  // Marks a database configured as the Portfolio application database so later provisioning of a
+  // different database on the same server does not strip its legitimate role grants.
+  await client.query(`COMMENT ON DATABASE ${db} IS 'portfolio:application-database'`)
+}
+
+// Roles are cluster-wide and PostgreSQL grants CONNECT/TEMPORARY to PUBLIC on every database by
+// default. Provisioning locks down every other existing non-template database, leaving the
+// administrative login able to reach the lock database ("postgres"), where the provisioning
+// advisory lock lives. Test database clones only configure their own database so parallel suites
+// do not revoke each other's grants.
+const configureServerDatabaseAccess = async (
+  client: pg.Client,
+  adminRole: string
+): Promise<void> => {
+  const roles = DATABASE_ROLE_NAMES
+  const { rows } = await client.query<{ name: string }>(
+    `SELECT datname AS name
+       FROM pg_catalog.pg_database
+      WHERE datistemplate = false
+        AND datname <> current_database()
+        AND datname NOT LIKE 'portfolio_test_%'
+        AND coalesce(pg_catalog.shobj_description(oid, 'pg_database'), '') <> 'portfolio:application-database'
+      ORDER BY datname`
+  )
+  for (const { name } of rows) {
+    const db = quoteIdentifier(name)
+    await client.query(`REVOKE ALL ON DATABASE ${db} FROM PUBLIC`)
+    await client.query(
+      `REVOKE ALL ON DATABASE ${db} FROM ${roles.migration}, ${roles.api}, ${roles.worker}, ${roles.backup}, ${roles.erasureTrigger}`
+    )
+    if (name === LOCK_DATABASE) {
+      // The administrative connection opened the lock transaction before this revoke; keep its
+      // future connects working even when the login is not a superuser or database owner.
+      await client.query(`GRANT CONNECT ON DATABASE ${db} TO ${quoteIdentifier(adminRole)}`)
+    }
+  }
 }
 
 const withClient = async <T>(
@@ -133,7 +169,11 @@ export const provisionDatabaseRoles = async (
         const { rows } = await client.query<{ name: string }>("SELECT current_database() AS name")
         const databaseName = rows[0]?.name
         if (!databaseName) throw new Error("the provisioned database name is unavailable")
+        const admin = await client.query<{ name: string }>("SELECT current_user AS name")
+        const adminRole = admin.rows[0]?.name
+        if (!adminRole) throw new Error("the administrative role name is unavailable")
         await configureDatabaseAccess(client, databaseName)
+        await configureServerDatabaseAccess(client, adminRole)
         await grantBackupPreMigrationAccess(client)
         await client.query("COMMIT")
       } catch (error) {

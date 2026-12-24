@@ -1,0 +1,22 @@
+[Unit]
+Description=Portfolio production stack (Docker Compose)
+Documentation=https://github.com/alfredo-petri/portfolio
+Requires=docker.service portfolio-firewall.service systemd-tmpfiles-setup.service
+After=network-online.target docker.service portfolio-firewall.service systemd-tmpfiles-setup.service
+Wants=network-online.target
+RequiresMountsFor=/run/portfolio/web /run/portfolio/api /run/portfolio/rum /var/lib/portfolio/backups
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PORTFOLIO_DOCKER_CONTEXT=default
+EnvironmentFile=-/etc/portfolio/portfolio.env
+WorkingDirectory=/opt/portfolio
+ExecStart=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml up -d --remove-orphans --wait
+ExecReload=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml up -d --remove-orphans --wait
+ExecStop=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml down --remove-orphans
+TimeoutStartSec=300
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

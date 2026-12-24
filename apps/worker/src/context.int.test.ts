@@ -67,7 +67,7 @@ describe("worker pool errors on idle connections", () => {
     expect(entry.error_code).toBe("57P01")
 
     const allLines = logs.lines.join("\n")
-    for (const sensitive of sensitiveValues(harness.database.url)) {
+    for (const sensitive of sensitiveValues(harness.database.workerUrl)) {
       expect(allLines).not.toContain(sensitive)
     }
     expect(parsedLogs(logs.lines).filter((item) => item.event === "pgpool.error")).toHaveLength(1)

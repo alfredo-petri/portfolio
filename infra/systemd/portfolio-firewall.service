@@ -1,0 +1,26 @@
+[Unit]
+Description=Portfolio host firewall (nftables)
+Documentation=https://github.com/alfredo-petri/portfolio
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target portfolio.service nginx.service
+Wants=network-pre.target
+AssertPathExists=/etc/portfolio/firewall/portfolio.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/portfolio/firewall/portfolio.nft
+ExecReload=/usr/sbin/nft -f /etc/portfolio/firewall/portfolio.nft
+ExecStop=/usr/sbin/nft delete table inet portfolio
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+
+[Install]
+WantedBy=multi-user.target

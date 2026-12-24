@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Portfolio expired local backup retention at 04:00 UTC
+Documentation=https://github.com/alfredo-petri/portfolio
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 UTC
+Persistent=true
+AccuracySec=1m
+Unit=portfolio-local-retention.service
+
+[Install]
+WantedBy=timers.target

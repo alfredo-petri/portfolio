@@ -46,6 +46,29 @@ REVOKE ALL ON ALL TABLES IN SCHEMA app, auth, pgboss, drizzle FROM
   PUBLIC, portfolio_api, portfolio_worker, portfolio_backup, portfolio_erasure_trigger;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA app, auth, pgboss, drizzle FROM
   PUBLIC, portfolio_api, portfolio_worker, portfolio_backup, portfolio_erasure_trigger;
+-- Functions created before default privileges existed (or by a different owner) must lose the
+-- implicit PUBLIC EXECUTE too; the grants below restore only the reviewed entry points. The
+-- trigger-owned SECURITY DEFINER function is excluded here and handled with SET ROLE at the end
+-- (the migration role cannot revoke ACLs on an object owned by another role without switching).
+DO $$
+DECLARE
+  item record;
+BEGIN
+  FOR item IN
+    SELECT p.oid::regprocedure::text AS signature
+      FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = ANY (ARRAY['app', 'auth', 'pgboss', 'drizzle'])
+       AND pg_catalog.pg_get_userbyid(p.proowner) <> 'portfolio_erasure_trigger'
+     ORDER BY p.oid::regprocedure::text
+  LOOP
+    EXECUTE format(
+      'REVOKE ALL ON FUNCTION %s FROM PUBLIC, portfolio_api, portfolio_worker, portfolio_backup, portfolio_erasure_trigger',
+      item.signature
+    );
+  END LOOP;
+END
+$$;
 
 -- The API stores and lists messages, writes operations, events, audits, rate-limit counters and queue
 -- jobs, and only reads grants (locking them for authorization) and the readiness metadata. The worker
@@ -174,6 +197,16 @@ BEGIN
     WHERE p.oid = to_regprocedure('pgboss.create_queue(text, jsonb)');
   IF body IS NULL THEN
     RAISE EXCEPTION 'pg-boss no longer has create_queue(text, jsonb): review its wrapper';
+  END IF;
+  IF EXISTS (
+    SELECT 1
+      FROM pg_catalog.pg_proc p
+      JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'pgboss'
+       AND p.proname = 'create_queue'
+       AND p.oid <> to_regprocedure('pgboss.create_queue(text, jsonb)')
+  ) THEN
+    RAISE EXCEPTION 'pg-boss has a new create_queue overload: review its wrapper';
   END IF;
   IF position('pgboss.create_queue_unchecked' IN body) = 0 THEN
     DROP FUNCTION IF EXISTS pgboss.create_queue_unchecked(text, jsonb);

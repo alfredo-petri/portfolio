@@ -1,0 +1,13 @@
+[Unit]
+Description=Portfolio cumulative erasure export one-shot
+Documentation=https://github.com/alfredo-petri/portfolio
+Requisite=portfolio.service
+After=network-online.target portfolio.service
+
+[Service]
+Type=oneshot
+Environment=PORTFOLIO_DOCKER_CONTEXT=default
+EnvironmentFile=-/etc/portfolio/portfolio.env
+WorkingDirectory=/opt/portfolio
+ExecStart=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml --profile jobs run --rm --no-deps erasure-export
+TimeoutStartSec=300

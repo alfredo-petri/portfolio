@@ -1,0 +1,10 @@
+# Disabled until P3r/P3q provides the backup verification CLI; do not enable before then.
+[Unit]
+Description=Periodic Portfolio backup verification at 04:30 UTC
+Documentation=https://github.com/alfredo-petri/portfolio
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+Persistent=true
+AccuracySec=1m
+Unit=portfolio-backup-verify.service

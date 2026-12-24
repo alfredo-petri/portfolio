@@ -1,0 +1,196 @@
+# Local development stack (Spec 004, T04 and D-029): pinned PostgreSQL 18 on a loopback port only,
+# plus API, worker and web from the shared dev Dockerfile stage with Node --watch/Astro hot reload.
+# All credentials below are synthetic local-only values; production uses separate secret files.
+name: portfolio-dev
+
+x-dev-env: &dev-env
+  NODE_ENV: development
+  PORTFOLIO_RUNTIME_ENV: development
+  DEPLOYMENT_ENVIRONMENT: development
+  PORTFOLIO_ORGANIZATION_ID: 0190d5a0-0000-7000-8000-00000000d001
+  OPERATION_HASH_SECRET: dev-only-operation-hash-secret-000000000001
+  BETTER_AUTH_SECRET: dev-only-better-auth-secret-000000000002
+  CONTACT_RATE_LIMIT_SECRET: dev-only-contact-rate-limit-secret-0003
+  BETTER_AUTH_URL: http://localhost:${PORTFOLIO_DEV_API_PORT:-3000}
+  PUBLIC_ORIGIN: http://localhost:${PORTFOLIO_DEV_WEB_PORT:-4321}
+  WEB_ORIGINS: http://localhost:${PORTFOLIO_DEV_WEB_PORT:-4321},http://127.0.0.1:${PORTFOLIO_DEV_WEB_PORT:-4321}
+
+services:
+  postgres:
+    image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PORTFOLIO_DEV_POSTGRES_PASSWORD:-portfolio-dev-password}
+      POSTGRES_DB: portfolio
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - synchronous_commit=on
+    ports:
+      - 127.0.0.1:${PORTFOLIO_DEV_POSTGRES_PORT:-5432}:5432
+    volumes:
+      - postgres-dev-data:/var/lib/postgresql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U postgres -d portfolio
+      interval: 3s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  init:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+      target: dev
+    command:
+      - sh
+      - -c
+      - pnpm --filter @portfolio/db provision-roles && pnpm --filter @portfolio/db db:migrate
+    environment:
+      DATABASE_ADMIN_URL: postgres://postgres:${PORTFOLIO_DEV_POSTGRES_PASSWORD:-portfolio-dev-password}@postgres:5432/portfolio
+      DATABASE_URL: postgres://portfolio_migration:portfolio-dev-migration-password@postgres:5432/portfolio
+      PORTFOLIO_MIGRATION_PASSWORD: portfolio-dev-migration-password
+      PORTFOLIO_API_PASSWORD: portfolio-dev-api-password
+      PORTFOLIO_WORKER_PASSWORD: portfolio-dev-worker-password
+      PORTFOLIO_BACKUP_PASSWORD: portfolio-dev-backup-password
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+      target: dev
+    command:
+      - pnpm
+      - --filter
+      - "@portfolio/api"
+      - dev
+    environment:
+      <<: *dev-env
+      HOST: 0.0.0.0
+      PORT: "3000"
+      DATABASE_URL: postgres://portfolio_api:portfolio-dev-api-password@postgres:5432/portfolio
+    ports:
+      - 127.0.0.1:${PORTFOLIO_DEV_API_PORT:-3000}:3000
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init:
+        condition: service_completed_successfully
+    develop:
+      watch:
+        - action: sync
+          path: ../../apps/api/src
+          target: /src/apps/api/src
+        - action: sync
+          path: ../../packages/db/src
+          target: /src/packages/db/src
+        - action: sync
+          path: ../../packages/contact/src
+          target: /src/packages/contact/src
+        - action: sync
+          path: ../../packages/access/src
+          target: /src/packages/access/src
+        - action: sync
+          path: ../../packages/runtime-config/src
+          target: /src/packages/runtime-config/src
+        - action: sync
+          path: ../../packages/telemetry/src
+          target: /src/packages/telemetry/src
+        - action: sync
+          path: ../../packages/shared-kernel/src
+          target: /src/packages/shared-kernel/src
+        - action: sync
+          path: ../../packages/unix-socket/src
+          target: /src/packages/unix-socket/src
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+      target: dev
+    command:
+      - pnpm
+      - --filter
+      - "@portfolio/worker"
+      - dev
+    environment:
+      <<: *dev-env
+      DATABASE_URL: postgres://portfolio_worker:portfolio-dev-worker-password@postgres:5432/portfolio
+      WORKER_BACKGROUND: "true"
+      WORKER_CONCURRENCY: "2"
+      WORKER_HEALTH_HOST: 127.0.0.1
+      WORKER_HEALTH_PORT: "9464"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init:
+        condition: service_completed_successfully
+    develop:
+      watch:
+        - action: sync
+          path: ../../apps/worker/src
+          target: /src/apps/worker/src
+        - action: sync
+          path: ../../packages/db/src
+          target: /src/packages/db/src
+        - action: sync
+          path: ../../packages/contact/src
+          target: /src/packages/contact/src
+        - action: sync
+          path: ../../packages/access/src
+          target: /src/packages/access/src
+        - action: sync
+          path: ../../packages/runtime-config/src
+          target: /src/packages/runtime-config/src
+        - action: sync
+          path: ../../packages/telemetry/src
+          target: /src/packages/telemetry/src
+        - action: sync
+          path: ../../packages/shared-kernel/src
+          target: /src/packages/shared-kernel/src
+        - action: sync
+          path: ../../packages/unix-socket/src
+          target: /src/packages/unix-socket/src
+
+  web:
+    build:
+      context: ../..
+      dockerfile: docker/Dockerfile
+      target: dev
+    command:
+      - pnpm
+      - --filter
+      - "@portfolio/web"
+      - exec
+      - astro
+      - dev
+      - --host
+      - 0.0.0.0
+      - --port
+      - "4321"
+    environment:
+      <<: *dev-env
+    ports:
+      - 127.0.0.1:${PORTFOLIO_DEV_WEB_PORT:-4321}:4321
+    develop:
+      watch:
+        - action: sync
+          path: ../../apps/web/src
+          target: /src/apps/web/src
+        - action: sync
+          path: ../../packages/runtime-config/src
+          target: /src/packages/runtime-config/src
+        - action: sync
+          path: ../../packages/unix-socket/src
+          target: /src/packages/unix-socket/src
+
+volumes:
+  postgres-dev-data:

@@ -1,0 +1,186 @@
+// Shared helpers for the Compose integration tests. They use only disposable projects/networks
+// built from the versioned production Compose definitions; no host firewall/systemd is touched.
+import { spawnSync } from "node:child_process"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+
+export const dockerContext = (): string => {
+  const context = process.env.PORTFOLIO_DOCKER_CONTEXT
+  if (!context) {
+    throw new Error("Set PORTFOLIO_DOCKER_CONTEXT to run Compose integration tests.")
+  }
+  return context
+}
+
+export const cleanEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
+  const env = { ...process.env, ...extra }
+  delete env.DOCKER_HOST
+  return env
+}
+
+export const docker = (
+  args: readonly string[],
+  options: { allowFailure?: boolean; env?: NodeJS.ProcessEnv; timeout?: number } = {}
+): { status: number | null; stdout: string; stderr: string } => {
+  const result = spawnSync("docker", ["--context", dockerContext(), ...args], {
+    encoding: "utf8",
+    env: cleanEnv(options.env),
+    timeout: options.timeout ?? 180_000,
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (result.error) throw result.error
+  if (!options.allowFailure && result.status !== 0) {
+    throw new Error(
+      `docker ${args.join(" ")} failed (${result.status}):\n${result.stderr}\n${result.stdout}`
+    )
+  }
+  return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+}
+
+export const dockerText = (args: readonly string[], env?: NodeJS.ProcessEnv): string =>
+  docker(args, { env }).stdout.trim()
+
+// Test-only bind-mount owner: rootless containers map uid 0 to the host user, while rootful
+// containers need the runner UID/GID to match files created by the test without capabilities.
+export const bindMountUser = (): string => {
+  const options = dockerText(["info", "--format", "{{json .SecurityOptions}}"])
+  const rootless = options.includes("rootless")
+  if (rootless) return "0:0"
+  return `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`
+}
+
+export const compose = (
+  file: string,
+  project: string,
+  args: readonly string[],
+  options: { allowFailure?: boolean; env?: NodeJS.ProcessEnv; timeout?: number } = {}
+) =>
+  docker(
+    [
+      "compose",
+      "--project-name",
+      project,
+      "--project-directory",
+      dirname(file),
+      "-f",
+      file,
+      ...args,
+    ],
+    options
+  )
+
+export const uniqueName = (purpose: string): string =>
+  `portfolio-p3m-${purpose}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+
+export const waitFor = async <T,>(
+  probe: () => T | undefined | Promise<T | undefined>,
+  timeoutMs = 20_000,
+  label = "condition"
+): Promise<T> => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await Promise.resolve()
+      .then(probe)
+      .catch(() => undefined)
+    if (value !== undefined) return value
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+}
+
+export const sandbox = (purpose: string): string =>
+  mkdtempSync(join(tmpdir(), `portfolio-${purpose}-`))
+
+export type FixtureDocument = {
+  name: string
+  services: Record<string, Record<string, unknown>>
+  networks?: Record<string, unknown>
+  volumes?: Record<string, unknown>
+}
+
+export const writeComposeFixture = (directory: string, document: FixtureDocument): string => {
+  const file = join(directory, "compose.yml")
+  writeFileSync(file, JSON.stringify(document, null, 2))
+  return file
+}
+
+export const readFixtureFile = (path: string): string => readFileSync(path, "utf8")
+
+export const removeDirectory = (path: string): void =>
+  rmSync(path, { recursive: true, force: true })
+
+export const makeDirectory = (path: string): string => {
+  mkdirSync(path, { recursive: true })
+  return path
+}
+
+export const ROOT = resolve(import.meta.dirname, "../../../..")
+const FIXTURE_COMMIT = "a".repeat(40)
+const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
+const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
+
+// Builds the derived runtime-operations job image from the versioned Dockerfile and fixture
+// descriptor; the descriptor file is restored/removed after the build.
+export const buildOperationsImage = (tag: string): void => {
+  const temporary = sandbox("descriptor")
+  const descriptorPath = join(temporary, "release-descriptor.json")
+  const buildDescriptorPath = join(ROOT, "release-descriptor.json")
+  const previous = existsSync(buildDescriptorPath) ? readFileSync(buildDescriptorPath) : undefined
+  try {
+    const generate = spawnSync(
+      process.execPath,
+      [
+        join(ROOT, "scripts/release-descriptor.mts"),
+        "generate",
+        "--out",
+        descriptorPath,
+        "--version",
+        JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version as string,
+        "--commit",
+        FIXTURE_COMMIT,
+        "--created-at",
+        FIXTURE_CREATED_AT,
+        "--ci-run-ref",
+        FIXTURE_CI_RUN_REF,
+      ],
+      { cwd: ROOT, encoding: "utf8", env: cleanEnv() }
+    )
+    if (generate.status !== 0) throw new Error(`descriptor generate failed: ${generate.stderr}`)
+    const descriptorText = readFileSync(descriptorPath, "utf8")
+    const descriptor = JSON.parse(descriptorText) as Record<string, string>
+    const digest = generate.stdout.trim()
+    writeFileSync(buildDescriptorPath, descriptorText)
+    const args = [
+      "build",
+      "--target",
+      "runtime-operations",
+      "-t",
+      tag,
+      "--build-arg",
+      `SERVICE_VERSION=${descriptor.version}`,
+      "--build-arg",
+      `SERVICE_COMMIT_SHA=${descriptor.commit}`,
+      "--build-arg",
+      `PUBLIC_ORIGIN=${descriptor.publicOrigin}`,
+      "--build-arg",
+      `DEPLOYMENT_ENVIRONMENT=${descriptor.deploymentEnvironment}`,
+      "--build-arg",
+      `CREATED_AT=${descriptor.createdAt}`,
+      "--build-arg",
+      `MIGRATIONS_HASH=${descriptor.migrationsHash}`,
+      "--build-arg",
+      `CI_RUN_REF=${descriptor.ciRunRef}`,
+      "--build-arg",
+      `DESCRIPTOR_SHA256=${digest}`,
+      "-f",
+      join(ROOT, "docker/Dockerfile"),
+      ROOT,
+    ]
+    docker(args, { timeout: 600_000 })
+  } finally {
+    if (previous) writeFileSync(buildDescriptorPath, previous)
+    else rmSync(buildDescriptorPath, { force: true })
+    removeDirectory(temporary)
+  }
+}

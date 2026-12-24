@@ -1,0 +1,839 @@
+# Production Portfolio stack (Spec 004, 3.1, 3.2, 6.1, 8.1, 8.4 and T02/T04/T07/T11/T44).
+# The image digests come from the sealed release manifest; Compose never builds an image here and
+# refuses mutable tags (checked by infra/compose/validate.mts). No service publishes a TCP port.
+# Secrets and release metadata are injected from host configuration files outside Git and images.
+name: portfolio
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  init: true
+
+x-limits-tiny: &limits-tiny
+  resources:
+    limits:
+      cpus: "0.25"
+      memory: 128M
+
+x-limits-small: &limits-small
+  resources:
+    limits:
+      cpus: "0.50"
+      memory: 256M
+
+x-limits-medium: &limits-medium
+  resources:
+    limits:
+      cpus: "1.0"
+      memory: 512M
+
+x-limits-large: &limits-large
+  resources:
+    limits:
+      cpus: "1.0"
+      memory: 1G
+
+x-api-healthcheck: &api-healthcheck
+  test:
+    - CMD
+    - node
+    - --input-type=module
+    - -e
+    - >-
+      import http from "node:http";
+      const socketPath = process.env.API_SOCKET_PATH;
+      const request = http.request({ socketPath, path: "/health/ready", method: "GET", headers: { host: "localhost" } }, (response) => { response.resume(); process.exit(response.statusCode === 200 ? 0 : 1); });
+      request.on("error", () => process.exit(1));
+      request.end();
+  interval: 10s
+  timeout: 3s
+  retries: 5
+  start_period: 10s
+
+x-web-healthcheck: &web-healthcheck
+  test:
+    - CMD
+    - node
+    - --input-type=module
+    - -e
+    - >-
+      import http from "node:http";
+      const socketPath = process.env.WEB_SOCKET_PATH;
+      const request = http.request({ socketPath, path: "/health/ready", method: "GET", headers: { host: "localhost" } }, (response) => { response.resume(); process.exit(response.statusCode === 200 ? 0 : 1); });
+      request.on("error", () => process.exit(1));
+      request.end();
+  interval: 10s
+  timeout: 3s
+  retries: 5
+  start_period: 10s
+
+x-rum-healthcheck: &rum-healthcheck
+  test:
+    - CMD
+    - node
+    - --input-type=module
+    - -e
+    - >-
+      import http from "node:http";
+      const socketPath = process.env.RUM_GATEWAY_SOCKET_PATH;
+      const request = http.request({ socketPath, path: "/health/ready", method: "GET", headers: { host: "localhost" } }, (response) => { response.resume(); process.exit(response.statusCode === 200 ? 0 : 1); });
+      request.on("error", () => process.exit(1));
+      request.end();
+  interval: 10s
+  timeout: 3s
+  retries: 5
+  start_period: 10s
+
+x-socket-mount: &api-socket-mount
+  type: bind
+  source: /run/portfolio/api
+  target: /run/portfolio/api
+  read_only: false
+
+services:
+  postgres:
+    image: ${PORTFOLIO_POSTGRES_IMAGE:-postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5}
+    environment:
+      POSTGRES_USER: ${PORTFOLIO_POSTGRES_ADMIN_USER:-postgres}
+      POSTGRES_PASSWORD: ${PORTFOLIO_POSTGRES_ADMIN_PASSWORD:?set the PostgreSQL administrative password}
+      POSTGRES_DB: portfolio
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - synchronous_commit=on
+      - -c
+      - max_connections=64
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    networks:
+      net-api-pg: {}
+      net-worker-pg: {}
+      net-migration-pg: {}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    deploy: *limits-medium
+    logging: *default-logging
+
+  api-a:
+    <<: *hardening
+    image: ${PORTFOLIO_API_IMAGE:?set the pinned API image}
+    user: "10002:10002"
+    env_file:
+      - path: /etc/portfolio/api.env
+        required: false
+    environment:
+      PORTFOLIO_RUNTIME_ENV: production
+      NODE_ENV: production
+      DEPLOYMENT_ENVIRONMENT: production
+      SERVICE_VERSION: ${SERVICE_VERSION:?set the release version}
+      SERVICE_COMMIT_SHA: ${SERVICE_COMMIT_SHA:?set the release commit}
+      PUBLIC_ORIGIN: https://alfredopetri.dev.br
+      BETTER_AUTH_URL: https://alfredopetri.dev.br
+      WEB_ORIGINS: https://alfredopetri.dev.br
+      API_SOCKET_PATH: /run/portfolio/api/a.sock
+      API_REPLICAS: "1"
+      SHUTDOWN_TIMEOUT_MS: "4000"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-otel-collector:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      signoz-otel-collector:
+        condition: service_started
+    volumes:
+      - *api-socket-mount
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m
+    networks:
+      net-api-pg: {}
+      net-egress-api: {}
+    healthcheck: *api-healthcheck
+    stop_grace_period: 6s
+    restart: unless-stopped
+    deploy: *limits-small
+    logging: *default-logging
+
+  api-b:
+    <<: *hardening
+    image: ${PORTFOLIO_API_IMAGE:?set the pinned API image}
+    user: "10002:10002"
+    env_file:
+      - path: /etc/portfolio/api.env
+        required: false
+    environment:
+      PORTFOLIO_RUNTIME_ENV: production
+      NODE_ENV: production
+      DEPLOYMENT_ENVIRONMENT: production
+      SERVICE_VERSION: ${SERVICE_VERSION:?set the release version}
+      SERVICE_COMMIT_SHA: ${SERVICE_COMMIT_SHA:?set the release commit}
+      PUBLIC_ORIGIN: https://alfredopetri.dev.br
+      BETTER_AUTH_URL: https://alfredopetri.dev.br
+      WEB_ORIGINS: https://alfredopetri.dev.br
+      API_SOCKET_PATH: /run/portfolio/api/b.sock
+      API_REPLICAS: "1"
+      SHUTDOWN_TIMEOUT_MS: "4000"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-otel-collector:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      signoz-otel-collector:
+        condition: service_started
+    volumes:
+      - *api-socket-mount
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m
+    networks:
+      net-api-pg: {}
+      net-egress-api: {}
+    healthcheck: *api-healthcheck
+    stop_grace_period: 6s
+    restart: unless-stopped
+    deploy: *limits-small
+    logging: *default-logging
+
+  worker:
+    <<: *hardening
+    image: ${PORTFOLIO_WORKER_IMAGE:?set the pinned worker image}
+    user: "10003:10003"
+    env_file:
+      - path: /etc/portfolio/worker.env
+        required: false
+    environment:
+      PORTFOLIO_RUNTIME_ENV: production
+      NODE_ENV: production
+      DEPLOYMENT_ENVIRONMENT: production
+      SERVICE_VERSION: ${SERVICE_VERSION:?set the release version}
+      SERVICE_COMMIT_SHA: ${SERVICE_COMMIT_SHA:?set the release commit}
+      WORKER_BACKGROUND: "true"
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      WORKER_HEALTH_HOST: 127.0.0.1
+      WORKER_HEALTH_PORT: ${WORKER_HEALTH_PORT:-9464}
+      SHUTDOWN_TIMEOUT_MS: "13000"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-otel-collector:4318
+    depends_on:
+      postgres:
+        condition: service_healthy
+      signoz-otel-collector:
+        condition: service_started
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m
+    networks:
+      net-worker-pg: {}
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - --input-type=module
+        - -e
+        - >-
+          const response = await fetch(`http://127.0.0.1:$${process.env.WORKER_HEALTH_PORT ?? "9464"}/health/ready`);
+          process.exit(response.status === 200 ? 0 : 1);
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+    stop_grace_period: 20s
+    restart: unless-stopped
+    deploy: *limits-small
+    logging: *default-logging
+
+  web-a:
+    <<: *hardening
+    image: ${PORTFOLIO_WEB_IMAGE:?set the pinned web image}
+    user: "10001:10001"
+    env_file:
+      - path: /etc/portfolio/web.env
+        required: false
+    environment:
+      PORTFOLIO_RUNTIME_ENV: production
+      NODE_ENV: production
+      DEPLOYMENT_ENVIRONMENT: production
+      SERVICE_VERSION: ${SERVICE_VERSION:?set the release version}
+      SERVICE_COMMIT_SHA: ${SERVICE_COMMIT_SHA:?set the release commit}
+      PUBLIC_ORIGIN: https://alfredopetri.dev.br
+      WEB_SOCKET_PATH: /run/portfolio/web/a.sock
+      SHUTDOWN_TIMEOUT_MS: "4000"
+    network_mode: none
+    volumes:
+      - type: bind
+        source: /run/portfolio/web
+        target: /run/portfolio/web
+        read_only: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m
+    healthcheck: *web-healthcheck
+    stop_grace_period: 6s
+    restart: unless-stopped
+    deploy: *limits-tiny
+    logging: *default-logging
+
+  web-b:
+    <<: *hardening
+    image: ${PORTFOLIO_WEB_IMAGE:?set the pinned web image}
+    user: "10001:10001"
+    env_file:
+      - path: /etc/portfolio/web.env
+        required: false
+    environment:
+      PORTFOLIO_RUNTIME_ENV: production
+      NODE_ENV: production
+      DEPLOYMENT_ENVIRONMENT: production
+      SERVICE_VERSION: ${SERVICE_VERSION:?set the release version}
+      SERVICE_COMMIT_SHA: ${SERVICE_COMMIT_SHA:?set the release commit}
+      PUBLIC_ORIGIN: https://alfredopetri.dev.br
+      WEB_SOCKET_PATH: /run/portfolio/web/b.sock
+      SHUTDOWN_TIMEOUT_MS: "4000"
+    network_mode: none
+    volumes:
+      - type: bind
+        source: /run/portfolio/web
+        target: /run/portfolio/web
+        read_only: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m
+    healthcheck: *web-healthcheck
+    stop_grace_period: 6s
+    restart: unless-stopped
+    deploy: *limits-tiny
+    logging: *default-logging
+
+  rum-a:
+    <<: *hardening
+    image: ${PORTFOLIO_RUM_GATEWAY_IMAGE:?set the pinned RUM gateway image}
+    user: "10004:10004"
+    env_file:
+      - path: /etc/portfolio/rum.env
+        required: false
+    environment:
+      PORTFOLIO_RUNTIME_ENV: production
+      NODE_ENV: production
+      DEPLOYMENT_ENVIRONMENT: production
+      SERVICE_VERSION: ${SERVICE_VERSION:?set the release version}
+      SERVICE_COMMIT_SHA: ${SERVICE_COMMIT_SHA:?set the release commit}
+      PUBLIC_ORIGIN: https://alfredopetri.dev.br
+      WEB_ORIGINS: https://alfredopetri.dev.br
+      RUM_GATEWAY_SOCKET_PATH: /run/portfolio/rum/a.sock
+      SHUTDOWN_TIMEOUT_MS: "4000"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-otel-collector:4318
+    depends_on:
+      signoz-otel-collector:
+        condition: service_started
+    volumes:
+      - type: bind
+        source: /run/portfolio/rum
+        target: /run/portfolio/rum
+        read_only: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-gateway-collector: {}
+    healthcheck: *rum-healthcheck
+    stop_grace_period: 6s
+    restart: unless-stopped
+    deploy: *limits-tiny
+    logging: *default-logging
+
+  rum-b:
+    <<: *hardening
+    image: ${PORTFOLIO_RUM_GATEWAY_IMAGE:?set the pinned RUM gateway image}
+    user: "10004:10004"
+    env_file:
+      - path: /etc/portfolio/rum.env
+        required: false
+    environment:
+      PORTFOLIO_RUNTIME_ENV: production
+      NODE_ENV: production
+      DEPLOYMENT_ENVIRONMENT: production
+      SERVICE_VERSION: ${SERVICE_VERSION:?set the release version}
+      SERVICE_COMMIT_SHA: ${SERVICE_COMMIT_SHA:?set the release commit}
+      PUBLIC_ORIGIN: https://alfredopetri.dev.br
+      WEB_ORIGINS: https://alfredopetri.dev.br
+      RUM_GATEWAY_SOCKET_PATH: /run/portfolio/rum/b.sock
+      SHUTDOWN_TIMEOUT_MS: "4000"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-otel-collector:4318
+    depends_on:
+      signoz-otel-collector:
+        condition: service_started
+    volumes:
+      - type: bind
+        source: /run/portfolio/rum
+        target: /run/portfolio/rum
+        read_only: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-gateway-collector: {}
+    healthcheck: *rum-healthcheck
+    stop_grace_period: 6s
+    restart: unless-stopped
+    deploy: *limits-tiny
+    logging: *default-logging
+
+  signoz-otel-collector:
+    image: ${SIGNOZ_COLLECTOR_IMAGE:?set the pinned SigNoz collector image}
+    env_file:
+      - path: /etc/portfolio/signoz.env
+        required: false
+    environment:
+      SIGNOZ_RETENTION_TRACES_DAYS: ${SIGNOZ_RETENTION_TRACES_DAYS:-7}
+      SIGNOZ_RETENTION_METRICS_DAYS: ${SIGNOZ_RETENTION_METRICS_DAYS:-30}
+      SIGNOZ_RETENTION_LOGS_DAYS: ${SIGNOZ_RETENTION_LOGS_DAYS:-14}
+    networks:
+      net-api-pg: {}
+      net-worker-pg: {}
+      net-gateway-collector: {}
+      net-signoz: {}
+    depends_on:
+      signoz-clickhouse:
+        condition: service_started
+      signoz-keeper:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    stop_grace_period: 15s
+    deploy: *limits-medium
+    logging: *default-logging
+
+  signoz-ui:
+    image: ${SIGNOZ_UI_IMAGE:?set the pinned SigNoz UI image}
+    env_file:
+      - path: /etc/portfolio/signoz.env
+        required: false
+    networks:
+      net-signoz: {}
+    depends_on:
+      signoz-otel-collector:
+        condition: service_started
+      signoz-metadata-db:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy: *limits-small
+    logging: *default-logging
+
+  signoz-ui-forwarder:
+    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    user: "10006:10006"
+    entrypoint:
+      - node
+    command:
+      - /app/signoz-ui-forwarder.mjs
+    environment:
+      SIGNOZ_UI_UPSTREAM: http://signoz-ui:8080
+      SIGNOZ_UI_SOCKET_PATH: ${SIGNOZ_UI_SOCKET_PATH:-/run/portfolio/signoz-ui/ui.sock}
+    volumes:
+      - type: bind
+        source: /opt/portfolio/infra/compose/signoz-ui-forwarder.mjs
+        target: /app/signoz-ui-forwarder.mjs
+        read_only: true
+      - type: bind
+        source: /run/portfolio/signoz-ui
+        target: /run/portfolio/signoz-ui
+        read_only: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    networks:
+      net-signoz: {}
+    depends_on:
+      signoz-ui:
+        condition: service_started
+    restart: unless-stopped
+    deploy: *limits-tiny
+    logging: *default-logging
+
+  signoz-keeper:
+    image: ${SIGNOZ_KEEPER_IMAGE:?set the pinned SigNoz Keeper image}
+    env_file:
+      - path: /etc/portfolio/signoz.env
+        required: false
+    volumes:
+      - signoz-keeper-data:/var/lib/clickhouse_keeper
+    networks:
+      net-signoz: {}
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy: *limits-small
+    logging: *default-logging
+
+  signoz-metadata-db:
+    image: ${PORTFOLIO_POSTGRES_IMAGE:-postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5}
+    environment:
+      POSTGRES_USER: ${SIGNOZ_METADATA_USER:?set the SigNoz metadata database user}
+      POSTGRES_PASSWORD: ${SIGNOZ_METADATA_PASSWORD:?set the SigNoz metadata database password}
+      POSTGRES_DB: ${SIGNOZ_METADATA_DB:-signoz}
+    volumes:
+      - signoz-metadata-data:/var/lib/postgresql
+    networks:
+      net-signoz: {}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy: *limits-small
+    logging: *default-logging
+
+  signoz-clickhouse:
+    image: ${SIGNOZ_CLICKHOUSE_IMAGE:?set the pinned SigNoz ClickHouse image}
+    env_file:
+      - path: /etc/portfolio/signoz.env
+        required: false
+    environment:
+      CLICKHOUSE_USER: ${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}
+      CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
+      CLICKHOUSE_DB: ${SIGNOZ_CLICKHOUSE_DB:-signoz}
+    volumes:
+      - signoz-clickhouse-data:/var/lib/clickhouse
+    networks:
+      net-signoz: {}
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy: *limits-large
+    logging: *default-logging
+
+  migration:
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_API_IMAGE:?set the pinned API image}
+    user: "10002:10002"
+    entrypoint:
+      - node
+    command:
+      - node_modules/@portfolio/db/dist/cli/migrate.js
+    env_file:
+      - path: /etc/portfolio/migration.env
+        required: false
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-migration-pg: {}
+    restart: "no"
+    deploy: *limits-small
+    logging: *default-logging
+
+  local-retention:
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/prune-local-backups.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/local-retention.env
+        required: false
+    environment:
+      PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
+    volumes:
+      - type: bind
+        source: /var/lib/portfolio/backups
+        target: /var/lib/portfolio/backups
+        read_only: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-migration-pg: {}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    deploy: *limits-medium
+    logging: *default-logging
+
+  backup:
+    # Daily local backup until P3q adds R2 delivery. The manual kind is not protected as a
+    # pre-migration backup, so local-retention expires it after seven days.
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/local-backup.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/backup.env
+        required: false
+    environment:
+      PORTFOLIO_BACKUP_KIND: manual
+    volumes:
+      - /var/lib/portfolio/backups:/var/lib/portfolio/backups
+      - /var/lib/portfolio/erasures:/var/lib/portfolio/erasures
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      net-migration-pg: {}
+      net-egress-r2: {}
+    restart: "no"
+    deploy: *limits-medium
+    logging: *default-logging
+
+  erasure-export:
+    # Disabled timer until P3q provides the erasure export CLI; the service is versioned scaffolding.
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/erasure-export.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/erasure-export.env
+        required: false
+    volumes:
+      - /var/lib/portfolio/erasures:/var/lib/portfolio/erasures
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      net-migration-pg: {}
+      net-egress-r2: {}
+    restart: "no"
+    deploy: *limits-medium
+    logging: *default-logging
+
+  backup-verify:
+    # Disabled timer until P3r provides the verification CLI; the service is versioned scaffolding.
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/verify-backups.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/backup-verify.env
+        required: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      net-migration-pg: {}
+      net-egress-r2: {}
+    restart: "no"
+    deploy: *limits-small
+    logging: *default-logging
+
+  heartbeat:
+    # Disabled timer until P3s provides the heartbeat CLI; the service is versioned scaffolding.
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/heartbeat.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/heartbeat.env
+        required: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-egress-heartbeat: {}
+    restart: "no"
+    deploy: *limits-tiny
+    logging: *default-logging
+
+  alerts:
+    # Disabled future job (P3s) for SMTP/relay alert delivery; versioned scaffolding only.
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/alerts.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/alerts.env
+        required: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-egress-alerts: {}
+    restart: "no"
+    deploy: *limits-tiny
+    logging: *default-logging
+
+networks:
+  net-api-pg:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-api-pg
+    ipam:
+      config:
+        - subnet: 172.30.1.0/24
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    labels:
+      io.portfolio.network.class: internal
+      io.portfolio.network.function: api-postgres
+  net-worker-pg:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-worker-pg
+    ipam:
+      config:
+        - subnet: 172.30.2.0/24
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    labels:
+      io.portfolio.network.class: internal
+      io.portfolio.network.function: worker-postgres
+  net-migration-pg:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-migration-pg
+    ipam:
+      config:
+        - subnet: 172.30.3.0/24
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    labels:
+      io.portfolio.network.class: internal
+      io.portfolio.network.function: migration-postgres
+  net-gateway-collector:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-gateway-collector
+    ipam:
+      config:
+        - subnet: 172.30.4.0/24
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    labels:
+      io.portfolio.network.class: internal
+      io.portfolio.network.function: gateway-collector
+  net-signoz:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-signoz
+    ipam:
+      config:
+        - subnet: 172.30.5.0/24
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    labels:
+      io.portfolio.network.class: internal
+      io.portfolio.network.function: signoz
+  net-egress-api:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-egress-api
+    ipam:
+      config:
+        - subnet: 172.30.11.0/24
+    driver: bridge
+    internal: false
+    enable_ipv6: false
+    labels:
+      io.portfolio.network.class: egress
+      io.portfolio.network.destination: github-oauth
+  net-egress-alerts:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-egress-alerts
+    ipam:
+      config:
+        - subnet: 172.30.12.0/24
+    driver: bridge
+    internal: false
+    enable_ipv6: false
+    labels:
+      io.portfolio.network.class: egress
+      io.portfolio.network.destination: smtp-relay
+  net-egress-r2:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-egress-r2
+    ipam:
+      config:
+        - subnet: 172.30.13.0/24
+    driver: bridge
+    internal: false
+    enable_ipv6: false
+    labels:
+      io.portfolio.network.class: egress
+      io.portfolio.network.destination: cloudflare-r2
+  net-egress-heartbeat:
+    name: ${PORTFOLIO_NET_PREFIX:-portfolio}-net-egress-heartbeat
+    ipam:
+      config:
+        - subnet: 172.30.14.0/24
+    driver: bridge
+    internal: false
+    enable_ipv6: false
+    labels:
+      io.portfolio.network.class: egress
+      io.portfolio.network.destination: heartbeat
+
+volumes:
+  postgres-data:
+  signoz-clickhouse-data:
+  signoz-keeper-data:
+  signoz-metadata-data:

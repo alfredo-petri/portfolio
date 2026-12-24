@@ -13,7 +13,7 @@ import {
   type ReleaseDescriptor,
 } from "./release-descriptor.mts"
 
-export const RELEASE_SERVICES = ["web", "api", "worker", "rum-gateway"] as const
+export const RELEASE_SERVICES = ["web", "api", "worker", "rum-gateway", "operations"] as const
 export type ReleaseService = (typeof RELEASE_SERVICES)[number]
 
 export const IMAGE_DIGEST_PATTERN = SHA256_PATTERN
