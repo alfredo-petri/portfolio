@@ -1,0 +1,1038 @@
+// Disposable Docker/network/fixture helpers for the P3o deployment integration tests.
+// Every resource belongs to this test run and is removed afterwards; host systemd, Nginx,
+// firewall and host networks are never touched.
+import { spawnSync } from "node:child_process"
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
+import http, { type IncomingHttpHeaders } from "node:http"
+import https from "node:https"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+
+import { runDocker, uniqueContainerName } from "../../runtime.mts"
+import type { EdgeSlotInstance, EdgeSlotRuntime } from "../../nginx.mts"
+import type { EdgeService, Slot } from "../../state.mts"
+
+export const ROOT = resolve(import.meta.dirname, "../../../..")
+export const NODE_IMAGE =
+  "node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214"
+export const POSTGRES_IMAGE =
+  "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
+export const NGINX_IMAGE =
+  "nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+export const CANONICAL_ORIGIN = "https://alfredopetri.dev.br"
+export const SERVICE_VERSION = "0.5.0"
+export const SERVICE_COMMIT_SHA = "0123456789abcdef0123456789abcdef01234567"
+export const ORGANIZATION_ID = "0190d5a0-0000-7000-8000-00000000e001"
+export const CONTACT_RATE_LIMIT_SECRET = "rate-limit-secret-with-more-than-32-characters"
+export const OPERATION_HASH_SECRET = "operation-hash-secret-with-more-than-32-characters"
+export const BETTER_AUTH_SECRET = "better-auth-secret-with-more-than-32-characters"
+
+export const dockerContext = (): string => {
+  const context = process.env.PORTFOLIO_DOCKER_CONTEXT
+  if (!context) {
+    throw new Error("Set PORTFOLIO_DOCKER_CONTEXT to run the P3o deployment integration tests.")
+  }
+  return context
+}
+
+export const docker = (
+  args: readonly string[],
+  options: { allowFailure?: boolean; timeout?: number } = {}
+) => runDocker(dockerContext(), args, options)
+
+export const dockerText = (args: readonly string[], allowFailure = false): string =>
+  docker(args, { allowFailure }).stdout.trim()
+
+export const waitFor = async <T,>(
+  probe: () => T | undefined | Promise<T | undefined>,
+  timeoutMs = 30_000,
+  label = "condition"
+): Promise<T> => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await Promise.resolve()
+      .then(probe)
+      .catch(() => undefined)
+    if (value !== undefined) return value
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+  }
+}
+
+export const freePort = (): Promise<number> =>
+  new Promise((resolvePort, reject) => {
+    const server = createServer()
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address()
+      const port = typeof address === "object" && address ? address.port : 0
+      server.close(() => resolvePort(port))
+    })
+  })
+
+export const uniqueName = (purpose: string): string =>
+  `portfolio-p3o-${purpose}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+
+export class DisposablePostgres {
+  readonly context: string
+  readonly network: string
+  readonly container: string
+  readonly password: string
+  readonly hostAdminUrl: string
+  readonly hostPort: number
+  readonly migrationPassword: string
+  readonly apiPassword: string
+  readonly workerPassword: string
+  readonly backupPassword: string
+  readonly networkPostgresHost = "postgres"
+  readonly orgId = ORGANIZATION_ID
+
+  constructor(options: {
+    context: string
+    network: string
+    container: string
+    password: string
+    port: number
+  }) {
+    this.context = options.context
+    this.network = options.network
+    this.container = options.container
+    this.password = options.password
+    this.hostPort = options.port
+    this.hostAdminUrl = `postgres://postgres:${options.password}@127.0.0.1:${options.port}/portfolio`
+    this.migrationPassword = "migration-" + "a".repeat(24)
+    this.apiPassword = "api-" + "b".repeat(24)
+    this.workerPassword = "worker-" + "c".repeat(24)
+    this.backupPassword = "backup-" + "d".repeat(24)
+  }
+
+  hostUrl(role: "portfolio_api" | "portfolio_worker" | "portfolio_migration"): string {
+    const password =
+      role === "portfolio_api"
+        ? this.apiPassword
+        : role === "portfolio_worker"
+          ? this.workerPassword
+          : this.migrationPassword
+    return `postgres://${role}:${password}@127.0.0.1:${this.hostPort}/portfolio`
+  }
+
+  networkUrl(role: "portfolio_api" | "portfolio_worker" | "portfolio_migration"): string {
+    const password =
+      role === "portfolio_api"
+        ? this.apiPassword
+        : role === "portfolio_worker"
+          ? this.workerPassword
+          : this.migrationPassword
+    return `postgres://${role}:${password}@postgres:5432/portfolio`
+  }
+
+  psql(sql: string): string {
+    return docker([
+      "exec",
+      this.container,
+      "psql",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      "postgres",
+      "-d",
+      "portfolio",
+      "-At",
+      "-c",
+      sql,
+    ]).stdout.trim()
+  }
+
+  dumpRateLimit(): string {
+    return docker([
+      "exec",
+      this.container,
+      "pg_dump",
+      "-U",
+      "postgres",
+      "-d",
+      "portfolio",
+      "--data-only",
+      "--table=app.contact_rate_limit",
+    ]).stdout
+  }
+
+  provision(): void {
+    const env = {
+      ...process.env,
+      DATABASE_ADMIN_URL: this.hostAdminUrl,
+      PORTFOLIO_MIGRATION_PASSWORD: this.migrationPassword,
+      PORTFOLIO_API_PASSWORD: this.apiPassword,
+      PORTFOLIO_WORKER_PASSWORD: this.workerPassword,
+      PORTFOLIO_BACKUP_PASSWORD: this.backupPassword,
+    }
+    const provision = spawnSync(
+      process.execPath,
+      ["--conditions=development", join(ROOT, "packages/db/src/cli/provision-roles.ts")],
+      { cwd: ROOT, env, encoding: "utf8" }
+    )
+    if (provision.status !== 0) {
+      throw new Error(`provision-roles failed: ${provision.stderr || provision.stdout}`)
+    }
+    const migrate = spawnSync(
+      process.execPath,
+      ["--conditions=development", join(ROOT, "packages/db/src/cli/migrate.ts")],
+      {
+        cwd: ROOT,
+        env: { ...env, DATABASE_URL: this.hostUrl("portfolio_migration") },
+        encoding: "utf8",
+      }
+    )
+    if (migrate.status !== 0) {
+      throw new Error(`migrate failed: ${migrate.stderr || migrate.stdout}`)
+    }
+    this.psql(
+      `insert into app.organization (id, name) values ('${this.orgId}', 'Example organization') on conflict do nothing`
+    )
+  }
+}
+
+export const startPostgres = async (): Promise<DisposablePostgres> => {
+  const context = dockerContext()
+  const network = uniqueName("net")
+  docker(["network", "create", network])
+  const password = "pg-" + Math.random().toString(16).slice(2).repeat(4)
+  const container = uniqueName("pg")
+  let started = false
+  try {
+    let lastError: unknown
+    for (let attempt = 0; attempt < 8; attempt++) {
+      try {
+        docker([
+          "run",
+          "-d",
+          "--name",
+          container,
+          "--network",
+          network,
+          "--network-alias",
+          "postgres",
+          "-e",
+          `POSTGRES_PASSWORD=${password}`,
+          "-e",
+          "POSTGRES_DB=portfolio",
+          "-p",
+          "127.0.0.1::5432",
+          POSTGRES_IMAGE,
+        ])
+        started = true
+        break
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        docker(["rm", "-f", container], { allowFailure: true })
+        if (!message.includes("address already in use")) throw error
+        lastError = error
+        // Rootless Docker picks a port without seeing host listeners; retry only a taken port.
+        await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+      }
+    }
+    if (!started) throw lastError ?? new Error("could not start disposable PostgreSQL")
+    await waitFor(
+      () => {
+        const ready = docker(
+          ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "portfolio"],
+          { allowFailure: true }
+        )
+        if (ready.status !== 0) return undefined
+        const query = docker(
+          [
+            "exec",
+            "-e",
+            `PGPASSWORD=${password}`,
+            container,
+            "psql",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "postgres",
+            "-d",
+            "portfolio",
+            "-At",
+            "-c",
+            "select 1",
+          ],
+          { allowFailure: true }
+        )
+        return query.status === 0 && query.stdout.trim() === "1" ? true : undefined
+      },
+      60_000,
+      "postgres readiness"
+    )
+    const portText = dockerText(["port", container, "5432/tcp"])
+    const hostPort = Number(portText.slice(portText.lastIndexOf(":") + 1))
+    return new DisposablePostgres({ context, network, container, password, port: hostPort })
+  } catch (error) {
+    docker(["rm", "-f", container], { allowFailure: true })
+    docker(["network", "rm", network], { allowFailure: true })
+    throw error
+  }
+}
+
+export const disposePostgres = (postgres: DisposablePostgres | undefined): void => {
+  if (!postgres) return
+  docker(["rm", "-f", postgres.container], { allowFailure: true })
+  docker(["network", "rm", postgres.network], { allowFailure: true })
+}
+
+export type HttpResult = {
+  readonly status: number
+  readonly headers: IncomingHttpHeaders
+  readonly body: string
+}
+
+export const requestHttps = ({
+  port,
+  path = "/",
+  method = "GET",
+  headers = {},
+  body,
+  localAddress,
+  host = "alfredopetri.dev.br",
+}: {
+  port: number
+  path?: string
+  method?: string
+  headers?: Record<string, string>
+  body?: Buffer | string
+  localAddress?: string
+  host?: string
+}): Promise<HttpResult> =>
+  new Promise((resolveRequest, reject) => {
+    const payload =
+      body === undefined ? undefined : Buffer.isBuffer(body) ? body : Buffer.from(body)
+    const requestHeaders: Record<string, string | number> = {
+      Host: host,
+      Connection: "close",
+      ...headers,
+    }
+    if (payload !== undefined && requestHeaders["Content-Length"] === undefined) {
+      requestHeaders["Content-Length"] = payload.length
+    }
+    const req = https.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method,
+        headers: requestHeaders,
+        ...(localAddress ? { localAddress } : {}),
+        servername: host,
+        rejectUnauthorized: false,
+      },
+      (response) => {
+        const chunks: Buffer[] = []
+        response.on("data", (chunk: Buffer) => chunks.push(chunk))
+        response.on("end", () =>
+          resolveRequest({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          })
+        )
+      }
+    )
+    req.on("error", reject)
+    if (payload !== undefined) req.write(payload)
+    req.end()
+  })
+
+export const requestUnix = (
+  socketPath: string,
+  path: string,
+  options: { method?: string; headers?: Record<string, string>; body?: string } = {}
+): Promise<HttpResult> =>
+  new Promise((resolveRequest, reject) => {
+    const payload = options.body === undefined ? undefined : Buffer.from(options.body)
+    const headers: Record<string, string | number> = {
+      host: "localhost",
+      ...(options.headers ?? {}),
+    }
+    if (payload !== undefined && headers["Content-Length"] === undefined) {
+      headers["Content-Length"] = payload.length
+    }
+    const req = http.request(
+      {
+        socketPath,
+        path,
+        method: options.method ?? "GET",
+        headers,
+      },
+      (response) => {
+        const chunks: Buffer[] = []
+        response.on("data", (chunk: Buffer) => chunks.push(chunk))
+        response.on("end", () =>
+          resolveRequest({
+            status: response.statusCode ?? 0,
+            headers: response.headers,
+            body: Buffer.concat(chunks).toString("utf8"),
+          })
+        )
+      }
+    )
+    req.on("error", reject)
+    if (payload !== undefined) req.write(payload)
+    req.end()
+  })
+
+const copyConfigTree = (source: string, destination: string): void => {
+  cpSync(source, destination, {
+    recursive: true,
+    filter: (path) => {
+      const relativePath = path.slice(source.length)
+      if (relativePath.startsWith("/test")) return false
+      if (path.endsWith(".mts") || path.endsWith(".mjs") || path.endsWith(".py")) return false
+      return true
+    },
+  })
+}
+
+export interface NginxFixture {
+  readonly root: string
+  readonly portfolioDir: string
+  readonly candidateDir: string
+  readonly runDir: string
+  readonly mainConfigPath: string
+  readonly certDir: string
+  readonly acmeDir: string
+  readonly bodyDir: string
+  readonly proxyDir: string
+  readonly externalTargetPath: string
+  readonly otherSitePath: string
+  httpPort: number
+  httpsPort: number
+  container: string
+  stop(): Promise<void>
+}
+
+const INITIAL_UPSTREAMS = `# initial active slots (fixture)
+upstream portfolio_web {
+    server unix:/run/portfolio/web/a.sock;
+}
+
+upstream portfolio_api {
+    server unix:/run/portfolio/api/a.sock;
+}
+
+upstream portfolio_rum {
+    server unix:/run/portfolio/rum/a.sock;
+}
+`
+
+export const startNginxFixture = async (
+  postgres: DisposablePostgres,
+  options: { contactRatePerMinute?: number; forwardedFor?: string } = {}
+): Promise<NginxFixture> => {
+  const root = mkdtempSync(join(tmpdir(), "portfolio-p3o-nginx-"))
+  chmodSync(root, 0o755)
+  const portfolioDir = join(root, "portfolio")
+  const candidateDir = join(root, "candidate")
+  const runDir = join(root, "run")
+  const certDir = join(root, "cert")
+  const acmeDir = join(root, "acme")
+  const bodyDir = join(root, "body")
+  const proxyDir = join(root, "proxy")
+  copyConfigTree(resolve(ROOT, "infra/nginx"), portfolioDir)
+  mkdirSync(candidateDir, { recursive: true })
+  for (const directory of [
+    runDir,
+    join(runDir, "web"),
+    join(runDir, "api"),
+    join(runDir, "rum"),
+    join(runDir, "log"),
+    certDir,
+    acmeDir,
+    bodyDir,
+    proxyDir,
+  ]) {
+    mkdirSync(directory, { recursive: true })
+    chmodSync(directory, 0o777)
+  }
+  mkdirSync(join(acmeDir, ".well-known", "acme-challenge"), { recursive: true })
+  writeFileSync(join(acmeDir, ".well-known", "acme-challenge", "token-test"), "acme-token")
+  const externalTargetPath = join(portfolioDir, "external-target.conf")
+  writeFileSync(
+    externalTargetPath,
+    `resolver 127.0.0.53 valid=300s ipv6=off;
+set $portfolio_external_host "portfolio-gules-omega-42.vercel.app";
+set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
+`
+  )
+  const upstreamsPath = join(portfolioDir, "upstreams.conf")
+  writeFileSync(upstreamsPath, INITIAL_UPSTREAMS)
+  const otherSitePath = join(portfolioDir, "other-site.conf")
+  writeFileSync(
+    otherSitePath,
+    `server {
+  listen 443 ssl;
+  server_name other.example;
+  ssl_certificate /etc/letsencrypt/live/alfredopetri.dev.br/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/alfredopetri.dev.br/privkey.pem;
+  access_log off;
+  location / { return 200 "other-site"; }
+}
+`
+  )
+  const commonPath = join(portfolioDir, "snippets/http-common.conf")
+  if (options.contactRatePerMinute !== undefined) {
+    const common = readFileSync(commonPath, "utf8")
+    const replaced = common.replace(
+      "limit_req_zone $portfolio_client_key zone=portfolio_contact:10m rate=12r/m;",
+      `limit_req_zone $portfolio_client_key zone=portfolio_contact:10m rate=${options.contactRatePerMinute}r/m;`
+    )
+    if (replaced === common) throw new Error("contact rate snippet did not have the expected zone")
+    writeFileSync(commonPath, replaced)
+    const apexPath = join(portfolioDir, "snippets/apex-common.conf")
+    const apex = readFileSync(apexPath, "utf8")
+    const replacedApex = apex.replace(
+      "limit_req zone=portfolio_contact burst=5 nodelay;",
+      "limit_req zone=portfolio_contact burst=1000 nodelay;"
+    )
+    if (replacedApex === apex)
+      throw new Error("contact burst snippet did not have the expected rule")
+    writeFileSync(apexPath, replacedApex)
+  }
+  if (options.forwardedFor !== undefined) {
+    const localProxyPath = join(portfolioDir, "snippets/local-proxy.conf")
+    const localProxy = readFileSync(localProxyPath, "utf8")
+    const replaced = localProxy.replace(
+      "proxy_set_header X-Forwarded-For $remote_addr;",
+      `proxy_set_header X-Forwarded-For ${options.forwardedFor};`
+    )
+    if (replaced === localProxy) throw new Error("local proxy snippet did not have X-Forwarded-For")
+    writeFileSync(localProxyPath, replaced)
+  }
+  const openssl = spawnSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-nodes",
+      "-newkey",
+      "rsa:2048",
+      "-keyout",
+      join(certDir, "privkey.pem"),
+      "-out",
+      join(certDir, "fullchain.pem"),
+      "-days",
+      "2",
+      "-subj",
+      "/CN=alfredopetri.dev.br",
+    ],
+    { encoding: "utf8" }
+  )
+  if (openssl.status !== 0)
+    throw new Error(`openssl failed: ${openssl.stderr || openssl.error?.message}`)
+
+  const mainConfigPath = join(root, "nginx.conf")
+  writeFileSync(
+    mainConfigPath,
+    `user root;
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events { worker_connections 1024; }
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+  client_body_temp_path /var/lib/nginx/body;
+  proxy_temp_path /var/lib/nginx/proxy;
+  access_log off;
+  include /etc/nginx/portfolio/edge.conf;
+  include /etc/nginx/portfolio/other-site.conf;
+}
+`
+  )
+  const httpPort = await freePort()
+  const httpsPort = await freePort()
+  const container = uniqueContainerName("portfolio-p3o", "nginx")
+  const fixture: NginxFixture = {
+    root,
+    portfolioDir,
+    candidateDir,
+    runDir,
+    mainConfigPath,
+    certDir,
+    acmeDir,
+    bodyDir,
+    proxyDir,
+    externalTargetPath,
+    otherSitePath,
+    httpPort,
+    httpsPort,
+    container,
+    stop: async () => {
+      docker(["rm", "-f", container], { allowFailure: true })
+      rmSync(root, { recursive: true, force: true })
+    },
+  }
+  try {
+    docker([
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      container,
+      "-p",
+      `127.0.0.1:${httpPort}:80`,
+      "-p",
+      `127.0.0.1:${httpsPort}:443`,
+      "-v",
+      `${mainConfigPath}:/etc/nginx/nginx.conf:ro`,
+      "-v",
+      `${portfolioDir}:/etc/nginx/portfolio:rw`,
+      "-v",
+      `${candidateDir}:/etc/nginx/candidate:rw`,
+      "-v",
+      `${runDir}:/run/portfolio:rw`,
+      "-v",
+      `${certDir}:/etc/letsencrypt/live/alfredopetri.dev.br:ro`,
+      "-v",
+      `${acmeDir}:/var/www/html:rw`,
+      "-v",
+      `${bodyDir}:/var/lib/nginx/body:rw`,
+      "-v",
+      `${proxyDir}:/var/lib/nginx/proxy:rw`,
+      NGINX_IMAGE,
+    ])
+    await waitFor(
+      async () => {
+        try {
+          const response = await requestHttps({ port: httpsPort, path: "/health/live" })
+          return response.status > 0 ? true : undefined
+        } catch {
+          return undefined
+        }
+      },
+      30_000,
+      "Nginx fixture readiness"
+    )
+    return fixture
+  } catch (error) {
+    await fixture.stop()
+    throw error
+  }
+  // postgres is mounted through the caller's network; no host mutation happens here.
+}
+
+export type FakeUpstream = {
+  readonly slot: Slot
+  readonly socketPath: string
+  requests: number
+  close(): Promise<void>
+}
+
+export class EdgeFixtureRuntime implements EdgeSlotRuntime {
+  private readonly context: string
+  private readonly postgres: DisposablePostgres
+  private readonly nginx: NginxFixture
+  private readonly instances = new Map<string, EdgeSlotInstance>()
+  private readonly fakes = new Map<string, FakeUpstream>()
+  private readonly containers = new Set<string>()
+  private readonly servers = new Map<string, { server: http.Server; socketPath: string }>()
+  readonly terminateCalls: EdgeSlotInstance[] = []
+  readonly startCalls: EdgeSlotInstance[] = []
+  slowGate: { onStarted: () => void; release: Promise<void> } | undefined
+
+  constructor(context: string, postgres: DisposablePostgres, nginx: NginxFixture) {
+    this.context = context
+    this.postgres = postgres
+    this.nginx = nginx
+  }
+
+  private makeContainerName(service: EdgeService, slot: Slot, generation: number): string {
+    return uniqueContainerName("portfolio-p3o", `${service}-${slot}-g${generation}`)
+  }
+
+  async start(input: {
+    service: EdgeService
+    slot: Slot
+    digest: string
+    generation: number
+  }): Promise<EdgeSlotInstance> {
+    const { service, slot, digest, generation } = input
+    if (service === "api") {
+      const container = this.makeContainerName(service, slot, generation)
+      const socketPath = `/run/portfolio/api/${slot}.sock`
+      docker([
+        "run",
+        "-d",
+        "--name",
+        container,
+        "--network",
+        this.postgres.network,
+        "--user",
+        "0:0",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--workdir",
+        "/app",
+        "--entrypoint",
+        "node",
+        "-v",
+        `${ROOT}:/app:ro`,
+        "-v",
+        `${this.nginx.runDir}:/run/portfolio:rw`,
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m",
+        "-e",
+        "NODE_DISABLE_COMPILE_CACHE=1",
+        "-e",
+        "NODE_ENV=production",
+        "-e",
+        "PORTFOLIO_RUNTIME_ENV=production",
+        "-e",
+        "DEPLOYMENT_ENVIRONMENT=production",
+        "-e",
+        `SERVICE_VERSION=${SERVICE_VERSION}`,
+        "-e",
+        `SERVICE_COMMIT_SHA=${SERVICE_COMMIT_SHA}`,
+        "-e",
+        `PUBLIC_ORIGIN=${CANONICAL_ORIGIN}`,
+        "-e",
+        `BETTER_AUTH_URL=${CANONICAL_ORIGIN}`,
+        "-e",
+        `WEB_ORIGINS=${CANONICAL_ORIGIN}`,
+        "-e",
+        `BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}`,
+        "-e",
+        `OPERATION_HASH_SECRET=${OPERATION_HASH_SECRET}`,
+        "-e",
+        `CONTACT_RATE_LIMIT_SECRET=${CONTACT_RATE_LIMIT_SECRET}`,
+        "-e",
+        "GITHUB_CLIENT_ID=github-client",
+        "-e",
+        "GITHUB_CLIENT_SECRET=github-secret",
+        "-e",
+        "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9",
+        "-e",
+        `API_SOCKET_PATH=${socketPath}`,
+        "-e",
+        "API_REPLICAS=1",
+        "-e",
+        "SHUTDOWN_TIMEOUT_MS=4000",
+        "-e",
+        `DATABASE_URL=${this.postgres.networkUrl("portfolio_api")}`,
+        "-e",
+        `PORTFOLIO_ORGANIZATION_ID=${ORGANIZATION_ID}`,
+        NODE_IMAGE,
+        "--conditions=development",
+        "apps/api/src/server.ts",
+      ])
+      this.containers.add(container)
+      const instance: EdgeSlotInstance = {
+        service,
+        slot,
+        digest,
+        generation,
+        containerId: container,
+      }
+      this.instances.set(container, instance)
+      this.startCalls.push(instance)
+      return instance
+    }
+
+    const socketPath = join(this.nginx.runDir, service, `${slot}.sock`)
+    if (existsSync(socketPath)) unlinkSync(socketPath)
+    const requestsRef = { count: 0 }
+    const server = http.createServer((request, response) => {
+      requestsRef.count++
+      if (service === "web" && request.url === "/slow") {
+        this.slowGate?.onStarted()
+        const release = this.slowGate?.release ?? Promise.resolve()
+        void release.then(() => {
+          if (response.writableEnded || response.destroyed) return
+          response.writeHead(200, { "content-type": "text/html" })
+          response.end(`web-${slot} /slow`)
+        })
+        return
+      }
+      if (service === "rum") {
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end("{}")
+        return
+      }
+      response.writeHead(200, { "content-type": "text/html" })
+      response.end(`web-${slot} ${request.url ?? "/"}`)
+    })
+    await new Promise<void>((resolveListen, rejectListen) => {
+      server.once("error", rejectListen)
+      server.listen(socketPath, () => resolveListen())
+    })
+    chmodSync(socketPath, 0o666)
+    const instance: EdgeSlotInstance = {
+      service,
+      slot,
+      digest,
+      generation,
+      containerId: `${service}-${slot}-g${generation}-fixture`,
+    }
+    this.servers.set(instance.containerId, { server, socketPath })
+    this.fakes.set(instance.containerId, {
+      slot,
+      socketPath,
+      get requests() {
+        return requestsRef.count
+      },
+      close: async () => {
+        server.closeAllConnections()
+        await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+        if (existsSync(socketPath)) unlinkSync(socketPath)
+      },
+    })
+    this.instances.set(instance.containerId, instance)
+    this.startCalls.push(instance)
+    return instance
+  }
+
+  async waitReady(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
+    if (instance.service !== "api") return true
+    const deadline = Date.now() + timeoutMs
+    const socketPath = join(this.nginx.runDir, "api", `${instance.slot}.sock`)
+    while (Date.now() < deadline) {
+      const state = docker(["inspect", "--format", "{{.State.Status}}", instance.containerId], {
+        allowFailure: true,
+      })
+      if (state.status !== 0 || state.stdout.trim() !== "running") return false
+      try {
+        const response = await requestUnix(socketPath, "/health/ready")
+        if (response.status === 200) return true
+      } catch {
+        // not listening yet
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+    }
+    return false
+  }
+
+  async isAlive(instance: EdgeSlotInstance): Promise<boolean> {
+    const local = this.servers.get(instance.containerId)
+    if (local) return local.server.listening
+    const result = docker(["inspect", "--format", "{{.State.Status}}", instance.containerId], {
+      allowFailure: true,
+    })
+    if (result.status !== 0) return false
+    return result.stdout.trim() === "running"
+  }
+
+  async terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
+    this.terminateCalls.push(instance)
+    const local = this.fakes.get(instance.containerId)
+    if (local) {
+      await local.close()
+      this.servers.delete(instance.containerId)
+      this.instances.delete(instance.containerId)
+      return true
+    }
+    const state = docker(["inspect", "--format", "{{.State.Status}}", instance.containerId], {
+      allowFailure: true,
+    })
+    if (state.status === 0 && state.stdout.trim() === "running") {
+      docker(["kill", "--signal", "SIGTERM", instance.containerId], { allowFailure: true })
+    }
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const current = docker(["inspect", "--format", "{{.State.Status}}", instance.containerId], {
+        allowFailure: true,
+      })
+      if (current.status !== 0 || current.stdout.trim() !== "running") return true
+      if (Date.now() >= deadline) return false
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+    }
+  }
+
+  async removeAll(): Promise<void> {
+    for (const fake of this.fakes.values()) await fake.close().catch(() => undefined)
+    this.fakes.clear()
+    this.servers.clear()
+    for (const container of this.containers) {
+      docker(["rm", "-f", container], { allowFailure: true })
+    }
+    this.containers.clear()
+    this.instances.clear()
+  }
+}
+
+export const startApiContainer = async (
+  postgres: DisposablePostgres,
+  options: { socketRoot?: string; slot?: "a" | "b" } = {}
+): Promise<{
+  container: string
+  socketPath: string
+  stop(): void
+}> => {
+  const slot = options.slot ?? "a"
+  const socketRoot = options.socketRoot ?? mkdtempSync(join(tmpdir(), "portfolio-p3o-api-"))
+  mkdirSync(join(socketRoot, "api"), { recursive: true })
+  chmodSync(join(socketRoot, "api"), 0o777)
+  const container = uniqueContainerName("portfolio-p3o", `api-${slot}`)
+  const socketPath = join(socketRoot, "api", `${slot}.sock`)
+  docker([
+    "run",
+    "-d",
+    "--name",
+    container,
+    "--network",
+    postgres.network,
+    "--user",
+    "0:0",
+    "--read-only",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--workdir",
+    "/app",
+    "--entrypoint",
+    "node",
+    "-v",
+    `${ROOT}:/app:ro`,
+    "-v",
+    `${socketRoot}:/run/portfolio:rw`,
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m",
+    "-e",
+    "NODE_DISABLE_COMPILE_CACHE=1",
+    "-e",
+    "NODE_ENV=production",
+    "-e",
+    "PORTFOLIO_RUNTIME_ENV=production",
+    "-e",
+    "DEPLOYMENT_ENVIRONMENT=production",
+    "-e",
+    `SERVICE_VERSION=${SERVICE_VERSION}`,
+    "-e",
+    `SERVICE_COMMIT_SHA=${SERVICE_COMMIT_SHA}`,
+    "-e",
+    `PUBLIC_ORIGIN=${CANONICAL_ORIGIN}`,
+    "-e",
+    `BETTER_AUTH_URL=${CANONICAL_ORIGIN}`,
+    "-e",
+    `WEB_ORIGINS=${CANONICAL_ORIGIN}`,
+    "-e",
+    `BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}`,
+    "-e",
+    `OPERATION_HASH_SECRET=${OPERATION_HASH_SECRET}`,
+    "-e",
+    `CONTACT_RATE_LIMIT_SECRET=${CONTACT_RATE_LIMIT_SECRET}`,
+    "-e",
+    "GITHUB_CLIENT_ID=github-client",
+    "-e",
+    "GITHUB_CLIENT_SECRET=github-secret",
+    "-e",
+    "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9",
+    "-e",
+    `API_SOCKET_PATH=/run/portfolio/api/${slot}.sock`,
+    "-e",
+    "API_REPLICAS=1",
+    "-e",
+    "SHUTDOWN_TIMEOUT_MS=4000",
+    "-e",
+    `DATABASE_URL=${postgres.networkUrl("portfolio_api")}`,
+    "-e",
+    `PORTFOLIO_ORGANIZATION_ID=${ORGANIZATION_ID}`,
+    NODE_IMAGE,
+    "--conditions=development",
+    "apps/api/src/server.ts",
+  ])
+  await waitFor(
+    async () => {
+      const state = docker(["inspect", "--format", "{{.State.Running}}", container], {
+        allowFailure: true,
+      })
+      if (state.status !== 0 || state.stdout.trim() !== "true") return undefined
+      try {
+        const response = await requestUnix(socketPath, "/health/ready")
+        return response.status === 200 ? true : undefined
+      } catch {
+        return undefined
+      }
+    },
+    45_000,
+    "API container readiness"
+  )
+  return {
+    container,
+    socketPath,
+    stop: () => {
+      docker(["rm", "-f", container], { allowFailure: true })
+      if (!options.socketRoot) rmSync(socketRoot, { recursive: true, force: true })
+    },
+  }
+}
+
+export const workerRunSpec = (input: {
+  readonly postgres: DisposablePostgres
+  readonly containerName: string
+  readonly slot: Slot
+  readonly digest: string
+  readonly generation: number
+  readonly databaseUrl?: string
+}): {
+  image: string
+  entrypoint?: string
+  command?: readonly string[]
+  env?: Readonly<Record<string, string | undefined>>
+  mounts?: readonly { source: string; target: string; readOnly?: boolean }[]
+  tmpfs?: readonly string[]
+  network?: string
+  workdir?: string
+  user?: string
+  init?: boolean
+  readOnly?: boolean
+  capDrop?: readonly string[]
+  securityOpt?: readonly string[]
+  labels?: Readonly<Record<string, string>>
+} => ({
+  image: NODE_IMAGE,
+  entrypoint: "node",
+  command: ["--conditions=development", "apps/worker/src/main.ts"],
+  workdir: "/app",
+  user: "0:0",
+  init: false,
+  readOnly: true,
+  capDrop: ["ALL"],
+  securityOpt: ["no-new-privileges"],
+  network: input.postgres.network,
+  mounts: [{ source: ROOT, target: "/app", readOnly: true }],
+  tmpfs: ["/tmp"],
+  env: {
+    NODE_DISABLE_COMPILE_CACHE: "1",
+    NODE_ENV: "production",
+    PORTFOLIO_RUNTIME_ENV: "production",
+    DEPLOYMENT_ENVIRONMENT: "production",
+    SERVICE_VERSION: SERVICE_VERSION,
+    SERVICE_COMMIT_SHA: SERVICE_COMMIT_SHA,
+    DATABASE_URL: input.databaseUrl ?? input.postgres.networkUrl("portfolio_worker"),
+    WORKER_BACKGROUND: "true",
+    WORKER_CONCURRENCY: "1",
+    WORKER_HEALTH_PORT: "9464",
+    WORKER_HEALTH_HOST: "127.0.0.1",
+    SHUTDOWN_TIMEOUT_MS: "13000",
+    TRACE_SAMPLE_RATIO: "1",
+    OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9",
+  },
+  labels: {
+    "io.portfolio.p3o.slot": input.slot,
+    "io.portfolio.p3o.generation": String(input.generation),
+    "io.portfolio.p3o.digest": input.digest,
+  },
+})

@@ -18,7 +18,7 @@
     "type-check": "tsc --noEmit && pnpm -r --if-present type-check",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test": "node --test --test-concurrency=1 scripts/ infra/nginx/test/unit/ infra/compose/test/unit/ infra/tmpfiles.d/test/unit/ infra/systemd/test/unit/ infra/firewall/test/unit/ && pnpm -r --if-present test",
+    "test": "node --test --test-concurrency=1 scripts/ infra/nginx/test/unit/ infra/compose/test/unit/ infra/tmpfiles.d/test/unit/ infra/systemd/test/unit/ infra/firewall/test/unit/ infra/deploy/test/unit/ && pnpm -r --if-present test",
     "test:integration": "pnpm -r --if-present test:integration",
     "test:coverage": "NODE_OPTIONS=--conditions=development node apps/api/node_modules/vitest/vitest.mjs run --config vitest.config.mts --coverage",
     "db:migrate": "pnpm --filter @portfolio/db db:migrate",
@@ -42,7 +42,8 @@
     "test:nginx": "node --test --test-concurrency=1 infra/nginx/test/integration/*.test.mts",
     "operations:mark-pre-migration": "pnpm --filter @portfolio/operations mark-pre-migration",
     "test:images": "node --test --test-concurrency=1 infra/docker/test/integration/*.test.mts",
-    "test:compose": "node --test --test-concurrency=1 infra/compose/test/integration/*.test.mts"
+    "test:compose": "node --test --test-concurrency=1 infra/compose/test/integration/*.test.mts",
+    "test:deploy": "node --test --test-concurrency=1 infra/deploy/test/integration/*.test.mts"
   },
   "lint-staged": {
     "*.{mts,mjs}": [
