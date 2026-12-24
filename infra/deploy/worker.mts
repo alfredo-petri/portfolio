@@ -264,6 +264,7 @@ export class WorkerOrchestrator {
       this.options.runtime.start({ slot: targetSlot, digest, generation })
     )
     let ready: boolean
+    let readinessError: unknown
     try {
       ready = await this.step("readiness", () =>
         withTimeout(
@@ -273,7 +274,14 @@ export class WorkerOrchestrator {
         )
       )
     } catch (error) {
-      if (error instanceof OrchestratorError) throw error
+      if (
+        error instanceof OrchestratorError &&
+        error.code === "deployment_failed" &&
+        error.details["stage"] !== "readiness"
+      ) {
+        throw error
+      }
+      readinessError = error
       ready = false
     }
     await this.step("readiness", () => this.options.hook?.("after-ready"))
@@ -283,12 +291,17 @@ export class WorkerOrchestrator {
       } catch {
         // keep the original readiness failure
       }
-      throw failure("readiness", new Error(`worker slot ${targetSlot} did not become ready`), {
-        service: "worker",
-        mode,
-        targetSlot,
-        activeSlot,
-      })
+      const detail = readinessError instanceof Error ? `: ${readinessError.message}` : ""
+      throw failure(
+        "readiness",
+        new Error(`worker slot ${targetSlot} did not become ready${detail}`),
+        {
+          service: "worker",
+          mode,
+          targetSlot,
+          activeSlot,
+        }
+      )
     }
 
     if (priorTargetRecord.drainingProcesses && priorTargetRecord.state !== "draining") {

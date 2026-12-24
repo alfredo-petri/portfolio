@@ -514,10 +514,20 @@ describe(
         const beforeContainers = new Set(recorder.raw.containers)
         await assert.rejects(
           () => orchestrator.promote("sha256:next"),
-          (error: unknown) =>
-            error instanceof OrchestratorError &&
-            error.code === "deployment_failed" &&
-            error.details["stage"] === "readiness"
+          (error: unknown) => {
+            assert.ok(error instanceof OrchestratorError)
+            assert.equal(error.code, "deployment_failed")
+            assert.equal(error.details["stage"], "readiness")
+            const text = error.message
+            assert.match(text, /container=portfolio-p3o-.*status=.*exit=/)
+            assert.equal(
+              text.includes("wrong-password"),
+              false,
+              "diagnostics must not leak secrets"
+            )
+            assert.equal(text.includes(postgres.workerPassword), false)
+            return true
+          }
         )
         assert.equal(recorder.signals.length, 0, "no SIGTERM after failed readiness")
         const created = recorder.raw.containers.filter(

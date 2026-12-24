@@ -698,6 +698,16 @@ export class NginxEdgeOrchestrator {
       try {
         if (activeSwitched) restoreBytes(this.activeIncludePath, previousInclude)
         if (reloadAttempted) {
+          let workersBeforeRestore: NginxWorkerGeneration | undefined
+          try {
+            workersBeforeRestore = await withTimeout(
+              this.options.controller.workers(),
+              this.options.timing.reloadTimeoutMs,
+              "nginx workers before restore"
+            )
+          } catch {
+            // best effort; restore reload still runs
+          }
           try {
             await withTimeout(
               this.options.controller.testActive(),
@@ -707,10 +717,28 @@ export class NginxEdgeOrchestrator {
           } catch {
             // best effort; the restore still runs
           }
+          let restoredReload: CommandResult | undefined
           try {
-            await this.options.controller.reload()
+            restoredReload = await withTimeout(
+              this.options.controller.reload(),
+              this.options.timing.reloadTimeoutMs,
+              "restored nginx reload"
+            )
           } catch {
             // best effort; keep the original failure
+          }
+          if (restoredReload?.ok && workersBeforeRestore) {
+            try {
+              await this.waitForNewGeneration(
+                workersBeforeRestore,
+                Math.max(
+                  this.options.timing.generationTimeoutMs,
+                  this.options.timing.reloadTimeoutMs
+                )
+              )
+            } catch {
+              // best effort; the original failure is preserved
+            }
           }
         }
       } catch {

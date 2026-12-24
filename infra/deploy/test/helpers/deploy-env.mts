@@ -19,7 +19,7 @@ import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-import { runDocker, uniqueContainerName } from "../../runtime.mts"
+import { containerDiagnostics, runDocker, uniqueContainerName } from "../../runtime.mts"
 import type { EdgeSlotInstance, EdgeSlotRuntime } from "../../nginx.mts"
 import type { EdgeService, Slot } from "../../state.mts"
 
@@ -50,6 +50,32 @@ export const docker = (
   args: readonly string[],
   options: { allowFailure?: boolean; timeout?: number } = {}
 ) => runDocker(dockerContext(), args, options)
+
+let cachedContainerUser: string | undefined
+
+// Test containers that write host-visible sockets/files must use the host test UID/GID in rootful
+// Docker, while rootless Docker maps container root (0:0) to the host user. Using 0:0 everywhere left
+// root-owned 0660 sockets unreadable by the non-root runner in rootful CI.
+export const containerUser = (): string => {
+  if (cachedContainerUser) return cachedContainerUser
+  const options = docker(["info", "--format", "{{json .SecurityOptions}}"]).stdout
+  cachedContainerUser = options.includes("rootless")
+    ? "0:0"
+    : `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`
+  return cachedContainerUser
+}
+
+const apiSecrets = (postgres: DisposablePostgres): string[] => [
+  BETTER_AUTH_SECRET,
+  OPERATION_HASH_SECRET,
+  CONTACT_RATE_LIMIT_SECRET,
+  "github-secret",
+  postgres.password,
+  postgres.apiPassword,
+  postgres.workerPassword,
+  postgres.migrationPassword,
+  postgres.backupPassword,
+]
 
 export const dockerText = (args: readonly string[], allowFailure = false): string =>
   docker(args, { allowFailure }).stdout.trim()
@@ -540,6 +566,8 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
     throw new Error(`openssl failed: ${openssl.stderr || openssl.error?.message}`)
 
   const mainConfigPath = join(root, "nginx.conf")
+  // The fixture Nginx runs as root inside its container: rootless maps container root to the host
+  // user, while rootful root has DAC_OVERRIDE to connect to the host-owned 0660 API socket.
   writeFileSync(
     mainConfigPath,
     `user root;
@@ -677,7 +705,7 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
         "--network",
         this.postgres.network,
         "--user",
-        "0:0",
+        containerUser(),
         "--read-only",
         "--cap-drop",
         "ALL",
@@ -807,20 +835,36 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     if (instance.service !== "api") return true
     const deadline = Date.now() + timeoutMs
     const socketPath = join(this.nginx.runDir, "api", `${instance.slot}.sock`)
+    let lastError = "socket not ready"
     while (Date.now() < deadline) {
       const state = docker(["inspect", "--format", "{{.State.Status}}", instance.containerId], {
         allowFailure: true,
       })
-      if (state.status !== 0 || state.stdout.trim() !== "running") return false
+      if (state.status !== 0 || state.stdout.trim() !== "running") {
+        throw new Error(
+          `API container exited before readiness (${lastError}): ${containerDiagnostics(
+            this.context,
+            instance.containerId,
+            apiSecrets(this.postgres)
+          )}`
+        )
+      }
       try {
         const response = await requestUnix(socketPath, "/health/ready")
         if (response.status === 200) return true
-      } catch {
-        // not listening yet
+        lastError = `health/ready returned ${response.status}`
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error)
       }
       await new Promise((resolveWait) => setTimeout(resolveWait, 100))
     }
-    return false
+    throw new Error(
+      `API container did not become ready in ${timeoutMs} ms (${lastError}): ${containerDiagnostics(
+        this.context,
+        instance.containerId,
+        apiSecrets(this.postgres)
+      )}`
+    )
   }
 
   async isAlive(instance: EdgeSlotInstance): Promise<boolean> {
@@ -893,7 +937,7 @@ export const startApiContainer = async (
     "--network",
     postgres.network,
     "--user",
-    "0:0",
+    containerUser(),
     "--read-only",
     "--cap-drop",
     "ALL",
@@ -953,22 +997,31 @@ export const startApiContainer = async (
     "--conditions=development",
     "apps/api/src/server.ts",
   ])
-  await waitFor(
-    async () => {
-      const state = docker(["inspect", "--format", "{{.State.Running}}", container], {
-        allowFailure: true,
-      })
-      if (state.status !== 0 || state.stdout.trim() !== "true") return undefined
-      try {
-        const response = await requestUnix(socketPath, "/health/ready")
-        return response.status === 200 ? true : undefined
-      } catch {
-        return undefined
-      }
-    },
-    45_000,
-    "API container readiness"
-  )
+  try {
+    await waitFor(
+      async () => {
+        const state = docker(["inspect", "--format", "{{.State.Running}}", container], {
+          allowFailure: true,
+        })
+        if (state.status !== 0 || state.stdout.trim() !== "true") return undefined
+        try {
+          const response = await requestUnix(socketPath, "/health/ready")
+          return response.status === 200 ? true : undefined
+        } catch {
+          return undefined
+        }
+      },
+      45_000,
+      "API container readiness"
+    )
+  } catch (error) {
+    throw new Error(
+      `API container readiness failed: ${
+        error instanceof Error ? error.message : String(error)
+      }\n${containerDiagnostics(dockerContext(), container, apiSecrets(postgres))}`,
+      { cause: error }
+    )
+  }
   return {
     container,
     socketPath,
@@ -1006,7 +1059,7 @@ export const workerRunSpec = (input: {
   entrypoint: "node",
   command: ["--conditions=development", "apps/worker/src/main.ts"],
   workdir: "/app",
-  user: "0:0",
+  user: containerUser(),
   init: false,
   readOnly: true,
   capDrop: ["ALL"],

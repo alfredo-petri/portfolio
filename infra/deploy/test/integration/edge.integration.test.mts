@@ -299,6 +299,7 @@ class SlowReloadOnceController implements NginxController {
 class StaleWorkersController implements NginxController {
   private readonly real: NginxController
   private stale: NginxWorkerGeneration | undefined
+  private reloads = 0
   constructor(real: NginxController) {
     this.real = real
   }
@@ -309,11 +310,17 @@ class StaleWorkersController implements NginxController {
     return this.real.testActive()
   }
   async reload() {
+    this.reloads++
     return this.real.reload()
   }
   async workers(): Promise<NginxWorkerGeneration> {
-    this.stale ??= await this.real.workers()
-    return this.stale
+    if (this.reloads <= 1) {
+      this.stale ??= await this.real.workers()
+      return this.stale
+    }
+    // After the restore reload, generation observation works again so the orchestrator can prove
+    // the previous configuration is loaded before the failed target is cleaned up.
+    return this.real.workers()
   }
 }
 
@@ -628,6 +635,10 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         generation: 3,
       })
       assert.equal(await runtime.waitReady(a1, 30_000), true)
+      const socketA = join(fixture.runDir, "api", "a.sock")
+      const owned = statSync(socketA)
+      assert.equal(owned.uid, process.getuid?.() ?? 0, "socket must belong to the host test user")
+      assert.equal(owned.mode & 0o777, 0o660)
       const b1 = await runtime.start({
         service: "api",
         slot: "b",
@@ -635,7 +646,6 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         generation: 4,
       })
       assert.equal(await runtime.waitReady(b1, 30_000), true)
-      const socketA = join(fixture.runDir, "api", "a.sock")
       const socketB = join(fixture.runDir, "api", "b.sock")
       const stampA1 = statSync(socketA, { bigint: true }).ctimeNs
       const inodeB1 = statSync(socketB, { bigint: true }).ino
@@ -865,6 +875,14 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         generation: 3,
       })
       assert.equal(await runtimeBase.waitReady(apiA, 45_000), true)
+      const apiSocket = join(fixture.runDir, "api", "a.sock")
+      const apiSocketStats = statSync(apiSocket)
+      assert.equal(
+        apiSocketStats.uid,
+        process.getuid?.() ?? 0,
+        "API socket must be owned by the host test user in both Docker modes"
+      )
+      assert.equal(apiSocketStats.mode & 0o777, 0o660)
       const workerS = await workerRuntime.start({
         slot: "b",
         digest: "sha256:previous",

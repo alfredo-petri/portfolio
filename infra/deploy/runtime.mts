@@ -22,6 +22,43 @@ const cleanEnv = (): NodeJS.ProcessEnv => {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
+const redactDiagnosticText = (text: string, secrets: readonly string[]): string => {
+  let output = text
+  for (const secret of secrets) {
+    if (secret.length >= 6) output = output.split(secret).join("[redacted]")
+  }
+  output = output.replace(/postgres(?:ql)?:\/\/[^@\s"']+@/gi, "postgres://[redacted]@")
+  output = output.replace(
+    /\b([A-Z0-9_]*(?:SECRET|PASSWORD|TOKEN|PRIVATE_KEY|DATABASE_URL)=)[^\s"']+/g,
+    "$1[redacted]"
+  )
+  return output.slice(-4000)
+}
+
+export const containerDiagnostics = (
+  context: string,
+  container: string,
+  secrets: readonly string[] = []
+): string => {
+  const state = runDocker(
+    context,
+    [
+      "inspect",
+      "--format",
+      "status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} restarts={{.RestartCount}}",
+      container,
+    ],
+    { allowFailure: true, timeout: 10_000 }
+  )
+  const logs = runDocker(context, ["logs", "--tail", "40", container], {
+    allowFailure: true,
+    timeout: 10_000,
+  })
+  const stateText = `${state.stdout}${state.stderr}`.trim() || "inspect failed"
+  const logText = redactDiagnosticText(`${logs.stdout}${logs.stderr}`, secrets).trim()
+  return `container=${container} ${stateText}${logText ? `\n${logText}` : ""}`
+}
+
 export const uniqueContainerName = (prefix: string, purpose: string): string =>
   `${prefix}-${purpose}-${process.pid}-${Date.now()}-${randomBytes(3).toString("hex")}`
 
@@ -184,6 +221,7 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   private readonly options: DockerWorkerRuntimeOptions
   private readonly healthUrl: string
   private readonly pollIntervalMs: number
+  private readonly secretValues = new Map<string, readonly string[]>()
   readonly containers: string[] = []
 
   constructor(options: DockerWorkerRuntimeOptions) {
@@ -219,6 +257,14 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     const spec = this.options.runSpec({ ...input, containerName })
     runDocker(this.options.context, dockerRunArgs(containerName, spec))
     this.containers.push(containerName)
+    const secrets = Object.entries(spec.env ?? {}).flatMap(([key, value]) =>
+      value !== undefined &&
+      /(?:SECRET|PASSWORD|TOKEN|PRIVATE_KEY|DATABASE_URL)/i.test(key) &&
+      value.length >= 6
+        ? [value]
+        : []
+    )
+    this.secretValues.set(containerName, secrets)
     return {
       service: "worker",
       slot: input.slot,
@@ -230,9 +276,17 @@ export class DockerWorkerRuntime implements WorkerRuntime {
 
   async waitReady(instance: WorkerInstance, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs
+    const diagnostic = () =>
+      containerDiagnostics(
+        this.options.context,
+        instance.containerId,
+        this.secretValues.get(instance.containerId) ?? []
+      )
     while (Date.now() < deadline) {
       const state = this.inspect(instance.containerId)
-      if (!state || state.status !== "running") return false
+      if (!state || state.status !== "running") {
+        throw new Error(`worker container exited before readiness: ${diagnostic()}`)
+      }
       const probe = runDocker(
         this.options.context,
         [
@@ -248,7 +302,7 @@ export class DockerWorkerRuntime implements WorkerRuntime {
       if (probe.status === 0) return true
       await sleep(this.pollIntervalMs)
     }
-    return false
+    throw new Error(`worker container did not become ready in ${timeoutMs} ms: ${diagnostic()}`)
   }
 
   async signalTerm(instance: WorkerInstance): Promise<void> {
@@ -280,6 +334,7 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     for (const container of this.containers.splice(0)) {
       runDocker(this.options.context, ["rm", "-f", container], { allowFailure: true })
     }
+    this.secretValues.clear()
   }
 }
 
@@ -303,6 +358,7 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
   private readonly options: DockerEdgeSlotRuntimeOptions
   private readonly pollIntervalMs: number
   private readonly readyCommands = new Map<string, readonly string[]>()
+  private readonly secretValues = new Map<string, readonly string[]>()
   readonly containers: string[] = []
 
   constructor(options: DockerEdgeSlotRuntimeOptions) {
@@ -336,6 +392,14 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     const spec = this.options.runSpec({ ...input, containerName })
     runDocker(this.options.context, dockerRunArgs(containerName, spec))
     this.containers.push(containerName)
+    const secrets = Object.entries(spec.env ?? {}).flatMap(([key, value]) =>
+      value !== undefined &&
+      /(?:SECRET|PASSWORD|TOKEN|PRIVATE_KEY|DATABASE_URL)/i.test(key) &&
+      value.length >= 6
+        ? [value]
+        : []
+    )
+    this.secretValues.set(containerName, secrets)
     if (spec.readyCommand) this.readyCommands.set(containerName, spec.readyCommand)
     return { ...input, containerId: containerName }
   }
@@ -384,5 +448,6 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
       runDocker(this.options.context, ["rm", "-f", container], { allowFailure: true })
     }
     this.readyCommands.clear()
+    this.secretValues.clear()
   }
 }
