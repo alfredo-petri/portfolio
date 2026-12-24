@@ -14,7 +14,7 @@ import type {
   NginxController,
   NginxWorkerGeneration,
 } from "./nginx.mts"
-import type { EdgeService, Slot } from "./state.mts"
+import { ORPHAN_SLOT_CONTAINER, OrchestratorError, type EdgeService, type Slot } from "./state.mts"
 import type { WorkerExit, WorkerInstance, WorkerRuntime } from "./worker.mts"
 
 const cleanEnv = (): NodeJS.ProcessEnv => {
@@ -127,40 +127,32 @@ export class DockerNginxController implements NginxController {
   }
 
   async workers(): Promise<NginxWorkerGeneration> {
-    const script = `master=$(cat ${this.pidFile}); echo "MASTER:$master"; ps -eo pid,ppid,comm`
+    const script = `master=$(cat ${this.pidFile}); echo "MASTER:$master"; ps -eo pid,ppid,args`
     const result = this.exec(["sh", "-c", script])
     if (!result.ok) throw new Error(`cannot inspect Nginx workers: ${result.output}`)
     const masterMatch = /^MASTER:(\d+)$/m.exec(result.output)
     if (!masterMatch) throw new Error("cannot read Nginx master PID from pid file")
     const masterPid = Number(masterMatch[1])
     const workerPids: number[] = []
+    const activeWorkerPids: number[] = []
     for (const line of result.output.split("\n")) {
-      const match = /^\s*(\d+)\s+(\d+)\s+(\S+)/.exec(line)
+      const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line)
       if (!match) continue
       const pid = Number(match[1])
       const ppid = Number(match[2])
       const command = match[3]
-      if (pid !== masterPid && ppid === masterPid && /^nginx/.test(command)) workerPids.push(pid)
-    }
-    if (workerPids.length === 0) {
-      // On some BusyBox versions the worker process command is shown as "nginx: worker".
-      for (const line of result.output.split("\n")) {
-        const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(line)
-        if (!match) continue
-        const pid = Number(match[1])
-        const ppid = Number(match[2])
-        const command = match[3]
-        if (
-          pid !== masterPid &&
-          ppid === masterPid &&
-          command.includes("nginx") &&
-          !command.includes("master")
-        ) {
-          workerPids.push(pid)
-        }
+      if (
+        pid === masterPid ||
+        ppid !== masterPid ||
+        !command.includes("nginx") ||
+        command.includes("master process")
+      ) {
+        continue
       }
+      workerPids.push(pid)
+      if (!command.includes("shutting down")) activeWorkerPids.push(pid)
     }
-    return { masterPid, workerPids }
+    return { masterPid, workerPids, activeWorkerPids }
   }
 }
 
@@ -448,8 +440,39 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
       "portfolio-p3o",
       `${input.service}-${input.slot}-g${input.generation}`
     )
-    const spec = this.options.runSpec({ ...input, containerName })
+    const baseSpec = this.options.runSpec({ ...input, containerName })
+    const spec: DockerEdgeSlotRunSpec = {
+      ...baseSpec,
+      labels: {
+        ...baseSpec.labels,
+        "io.portfolio.p3o.service": input.service,
+        "io.portfolio.p3o.slot": input.slot,
+        "io.portfolio.p3o.digest": input.digest,
+        "io.portfolio.p3o.generation": String(input.generation),
+      },
+    }
     const secrets = envSecrets(spec.env)
+    const orphans = runDocker(
+      this.options.context,
+      [
+        "ps",
+        "-q",
+        "--filter",
+        `label=io.portfolio.p3o.service=${input.service}`,
+        "--filter",
+        `label=io.portfolio.p3o.slot=${input.slot}`,
+      ],
+      { secrets }
+    )
+      .stdout.split(/\s+/)
+      .filter(Boolean)
+    if (orphans.length > 0) {
+      throw new OrchestratorError(
+        ORPHAN_SLOT_CONTAINER,
+        `refusing to start ${input.service} slot ${input.slot}: live container(s) already hold the slot`,
+        { service: input.service, slot: input.slot, containerIds: orphans }
+      )
+    }
     this.secretValues.set(containerName, secrets)
     runContainerSpec(this.options.context, containerName, spec)
     this.containers.push(containerName)
@@ -477,7 +500,11 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
         timeout: 5_000,
         secrets: this.secretValues.get(instance.containerId) ?? [],
       })
-      if (probe.status === 0) return true
+      if (probe.status === 0) {
+        const stillRunning = this.inspect(instance.containerId)
+        if (stillRunning === "running") return true
+        throw new Error(`edge container exited after readiness probe: ${diagnostic()}`)
+      }
       await sleep(this.pollIntervalMs)
     }
     throw new Error(`edge container did not become ready in ${timeoutMs} ms: ${diagnostic()}`)
@@ -491,11 +518,24 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
   async terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
     const initial = this.inspect(instance.containerId)
     if (!initial || initial === "exited" || initial === "dead") return true
+    const secrets = this.secretValues.get(instance.containerId) ?? []
     if (initial === "running") {
-      runDocker(this.options.context, ["kill", "--signal", "SIGTERM", instance.containerId], {
-        allowFailure: true,
-        secrets: this.secretValues.get(instance.containerId) ?? [],
-      })
+      const killed = runDocker(
+        this.options.context,
+        ["kill", "--signal", "SIGTERM", instance.containerId],
+        { allowFailure: true, secrets }
+      )
+      if (killed.status !== 0) {
+        const after = this.inspect(instance.containerId)
+        if (after && after !== "exited" && after !== "dead") {
+          throw new Error(
+            `docker kill --signal SIGTERM ${instance.containerId} failed (${killed.status}): ${redactDiagnosticText(
+              killed.stderr || killed.stdout,
+              secrets
+            )}`
+          )
+        }
+      }
     }
     const deadline = Date.now() + timeoutMs
     for (;;) {

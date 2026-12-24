@@ -28,6 +28,7 @@ import {
   OrchestratorError,
   parseActiveSlotFromUpstreams,
   renderUpstreams,
+  ORPHAN_SLOT_CONTAINER,
   ROLLBACK_SLOT_SIGNALED,
   STATE_CORRUPT,
   STATE_MISSING,
@@ -43,6 +44,9 @@ export type CommandResult = { readonly ok: boolean; readonly output: string }
 export type NginxWorkerGeneration = {
   readonly masterPid: number
   readonly workerPids: readonly number[]
+  // Workers still accepting/fulfilling new requests, excluding workers marked "is shutting down"
+  // from a previous reload (possibly triggered by another service or externally).
+  readonly activeWorkerPids?: readonly number[]
 }
 
 export interface NginxController {
@@ -200,6 +204,9 @@ const restoreBytes = (path: string, previous: Buffer): void => {
   if (existsSync(path) && readFileSync(path).equals(previous)) return
   writeAtomicBytes(path, previous)
 }
+
+const activeWorkerPidsOf = (generation: NginxWorkerGeneration): readonly number[] =>
+  generation.activeWorkerPids ?? generation.workerPids
 
 type PathRewrite = { readonly from: string; readonly to: string }
 
@@ -388,16 +395,18 @@ export class NginxEdgeOrchestrator {
   private async waitForNewGeneration(
     previous: NginxWorkerGeneration,
     timeoutMs: number,
-    expectedWorkerCount = Math.max(1, previous.workerPids.length)
+    expectedWorkerCount = Math.max(1, activeWorkerPidsOf(previous).length)
   ): Promise<NginxWorkerGeneration | undefined> {
     const deadline = Date.now() + timeoutMs
+    const previousPids = new Set(previous.workerPids)
     for (;;) {
       try {
         const current = await this.options.controller.workers()
-        const newWorkerPids = current.workerPids.filter((pid) => !previous.workerPids.includes(pid))
+        const currentActive = activeWorkerPidsOf(current)
+        const newActivePids = currentActive.filter((pid) => !previousPids.has(pid))
         if (
           current.masterPid === previous.masterPid &&
-          newWorkerPids.length >= Math.max(1, expectedWorkerCount)
+          newActivePids.length >= Math.max(1, expectedWorkerCount)
         ) {
           return current
         }
@@ -415,14 +424,16 @@ export class NginxEdgeOrchestrator {
     expectedWorkerCount: number
   ): Promise<NginxWorkerGeneration | undefined> {
     const deadline = Date.now() + timeoutMs
+    const previousPids = new Set(previous.workerPids)
     for (;;) {
       try {
         const current = await this.options.controller.workers()
-        const newWorkerPids = current.workerPids.filter((pid) => !previous.workerPids.includes(pid))
+        const currentActive = activeWorkerPidsOf(current)
+        const newActivePids = currentActive.filter((pid) => !previousPids.has(pid))
         if (
           current.masterPid === previous.masterPid &&
-          newWorkerPids.length >= Math.max(1, expectedWorkerCount) &&
-          current.workerPids.length === expectedWorkerCount
+          newActivePids.length >= Math.max(1, expectedWorkerCount) &&
+          currentActive.length === expectedWorkerCount
         ) {
           return current
         }
@@ -592,9 +603,16 @@ export class NginxEdgeOrchestrator {
     let activeSwitched = false
     let reloadAttempted = false
     let committed = false
-    // Old draining workers still listed by Nginx are not part of the active generation.
+    let workersBeforeForCatch: NginxWorkerGeneration | undefined
+    let observedGeneration: NginxWorkerGeneration | undefined
+    // Workers still shutting down from any service (or observed externally) are not part of the
+    // active generation. The Nginx master and its worker pool are shared by every vhost.
     const knownRetiringPids = new Set<number>(
-      (["a", "b"] as const).flatMap((slot) => state.slots[slot].retiringWorkerPids ?? [])
+      (Object.keys(states) as EdgeService[]).flatMap((knownService) =>
+        (["a", "b"] as const).flatMap(
+          (slot) => states[knownService].slots[slot].retiringWorkerPids ?? []
+        )
+      )
     )
     let expectedActiveWorkerCount = 1
 
@@ -603,7 +621,12 @@ export class NginxEdgeOrchestrator {
       try {
         return await run()
       } catch (error) {
-        if (error instanceof OrchestratorError && error.code === "deployment_failed") throw error
+        if (
+          error instanceof OrchestratorError &&
+          (error.code === "deployment_failed" || error.code === ORPHAN_SLOT_CONTAINER)
+        ) {
+          throw error
+        }
         throw failure(stage, error, { service, mode: request.mode, targetSlot, activeSlot })
       }
     }
@@ -668,9 +691,10 @@ export class NginxEdgeOrchestrator {
       }
 
       const workersBefore = await step("worker-generation", () => this.options.controller.workers())
+      workersBeforeForCatch = workersBefore
       expectedActiveWorkerCount = Math.max(
         1,
-        workersBefore.workerPids.filter((pid) => !knownRetiringPids.has(pid)).length
+        activeWorkerPidsOf(workersBefore).filter((pid) => !knownRetiringPids.has(pid)).length
       )
 
       await step("rename", () => this.stage("before-rename"))
@@ -719,6 +743,7 @@ export class NginxEdgeOrchestrator {
           expectedActiveWorkerCount
         )
       )
+      observedGeneration = newGeneration
       await step("worker-generation", () => this.stage("after-generation"))
       if (!newGeneration) {
         throw failure(
@@ -837,6 +862,21 @@ export class NginxEdgeOrchestrator {
           activeSlot,
         })
       }
+      // A failed rollback of an existing draining slot may have loaded new Nginx workers for that
+      // slot. Record those workers before restore/termination so retire() can never signal a slot
+      // that is still serving requests.
+      let exposedRollbackPids: number[] = []
+      if (reloadAttempted && !request.startNew && workersBeforeForCatch) {
+        const beforePids = new Set(workersBeforeForCatch.workerPids)
+        try {
+          const current = await this.options.controller.workers()
+          exposedRollbackPids = current.workerPids.filter((pid) => !beforePids.has(pid))
+        } catch {
+          exposedRollbackPids = observedGeneration
+            ? activeWorkerPidsOf(observedGeneration).filter((pid) => !beforePids.has(pid))
+            : []
+        }
+      }
       // Pre-commit failure: the old slot has never been signalled. Restore exact previous bytes
       // and confirm the previous configuration is loaded before stopping a failed new target.
       let restoreConfirmed = !reloadAttempted
@@ -892,6 +932,29 @@ export class NginxEdgeOrchestrator {
       } catch {
         restoreConfirmed = false
       }
+      if (!committed && reloadAttempted && !request.startNew && exposedRollbackPids.length > 0) {
+        try {
+          const stateNow = await this.options.store.readService(service)
+          const targetRecord = stateNow.slots[targetSlot]
+          if (targetRecord.state === "draining") {
+            const merged = [
+              ...new Set([...(targetRecord.retiringWorkerPids ?? []), ...exposedRollbackPids]),
+            ]
+            await this.options.store.saveSlot({
+              ...targetRecord,
+              retiringWorkerPids: merged,
+              updatedAt: this.clock.now().toISOString(),
+            })
+          }
+        } catch (recordError) {
+          this.options.onLog?.({
+            event: "deploy.nginx.retiring-workers-save-failed",
+            service,
+            slot: targetSlot,
+            error: recordError instanceof Error ? recordError.message : String(recordError),
+          })
+        }
+      }
       this.clearCandidate()
       if (request.startNew && createdTarget) {
         if (!reloadAttempted || restoreConfirmed) {
@@ -910,7 +973,10 @@ export class NginxEdgeOrchestrator {
           })
         }
       }
-      if (error instanceof OrchestratorError && error.code === "deployment_failed") {
+      if (
+        error instanceof OrchestratorError &&
+        (error.code === "deployment_failed" || error.code === ORPHAN_SLOT_CONTAINER)
+      ) {
         throw error
       }
       throw failure(currentStage, error, {

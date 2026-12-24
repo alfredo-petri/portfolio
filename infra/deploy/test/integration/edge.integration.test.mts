@@ -1393,4 +1393,279 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       await cleanup()
     }
   })
+
+  it("promotes another service while slow-stream Nginx workers are shutting down and cleans an injected failure target", async () => {
+    const engine = await buildEngine(postgres, { retireTimeoutMs: 400 })
+    const { fixture, runtimeBase, store, orchestrator, cleanup } = engine
+    let markSlowStarted: (() => void) | undefined
+    const slowStarted = new Promise<void>((resolveSlow) => {
+      markSlowStarted = resolveSlow
+    })
+    let releaseSlow: (() => void) | undefined
+    const slowRelease = new Promise<void>((resolveSlow) => {
+      releaseSlow = resolveSlow
+    })
+    try {
+      const webA = await setupStates(postgres, fixture, runtimeBase, store)
+      runtimeBase.slowGate = {
+        onStarted: () => markSlowStarted?.(),
+        release: slowRelease,
+      }
+      const slowRequest = requestHttps({ port: fixture.httpsPort, path: "/slow" })
+      await slowStarted
+      const webPromoted = await orchestrator.promote("web", "sha256:next")
+      assert.equal(webPromoted.activeSlot, "b")
+      assert.equal(webPromoted.retired, false)
+      const apiPromoted = await orchestrator.promote("api", "sha256:next")
+      assert.equal(apiPromoted.activeSlot, "b")
+      const apiState = await store.readService("api")
+      assert.equal(apiState.slots.b.state, "active")
+      assert.equal(apiState.slots.a.state, "draining")
+      releaseSlow?.()
+      const slow = await slowRequest
+      assert.equal(slow.status, 200)
+      assert.equal(slow.body, "web-a /slow")
+      assert.equal(await runtimeBase.isAlive(webA), true)
+    } finally {
+      releaseSlow?.()
+      await cleanup()
+    }
+
+    let generationCalls = 0
+    const failing = await buildEngine(postgres, {
+      retireTimeoutMs: 400,
+      hookFactory: () => (stage) => {
+        if (stage === "after-generation" && ++generationCalls === 2) {
+          throw new Error("injected API failure after reload")
+        }
+      },
+    })
+    const failedRuntime = failing.runtimeBase
+    let markFailedSlowStarted: (() => void) | undefined
+    const failedSlowStarted = new Promise<void>((resolveSlow) => {
+      markFailedSlowStarted = resolveSlow
+    })
+    let releaseFailedSlow: (() => void) | undefined
+    const failedSlowRelease = new Promise<void>((resolveSlow) => {
+      releaseFailedSlow = resolveSlow
+    })
+    try {
+      await setupStates(postgres, failing.fixture, failedRuntime, failing.store)
+      failedRuntime.slowGate = {
+        onStarted: () => markFailedSlowStarted?.(),
+        release: failedSlowRelease,
+      }
+      const slowRequest = requestHttps({ port: failing.fixture.httpsPort, path: "/slow" })
+      await failedSlowStarted
+      await failing.orchestrator.promote("web", "sha256:next")
+      await assert.rejects(
+        () => failing.orchestrator.promote("api", "sha256:next"),
+        expectStage("worker-generation")
+      )
+      const failedApi = failedRuntime.startCalls.find(
+        (entry) => entry.service === "api" && entry.slot === "b"
+      )
+      assert.ok(failedApi)
+      assert.equal(await failedRuntime.isAlive(failedApi), false, "failed target must be cleaned")
+      assert.equal(
+        failedRuntime.terminateCalls.some((entry) => entry.containerId === failedApi.containerId),
+        true
+      )
+      const apiState = await failing.store.readService("api")
+      assert.equal(apiState.slots.a.state, "active")
+      assert.equal(apiState.slots.b.state, "retired")
+      releaseFailedSlow?.()
+      const slow = await slowRequest
+      assert.equal(slow.status, 200)
+    } finally {
+      releaseFailedSlow?.()
+      await failing.cleanup()
+    }
+  })
+
+  it("promotes after an external reload left unregistered shutting-down workers", async () => {
+    const engine = await buildEngine(postgres, { retireTimeoutMs: 400 })
+    const { fixture, runtimeBase, realController, store, orchestrator, cleanup } = engine
+    let markSlowStarted: (() => void) | undefined
+    const slowStarted = new Promise<void>((resolveSlow) => {
+      markSlowStarted = resolveSlow
+    })
+    let releaseSlow: (() => void) | undefined
+    const slowRelease = new Promise<void>((resolveSlow) => {
+      releaseSlow = resolveSlow
+    })
+    try {
+      await setupStates(postgres, fixture, runtimeBase, store)
+      runtimeBase.slowGate = {
+        onStarted: () => markSlowStarted?.(),
+        release: slowRelease,
+      }
+      const slowRequest = requestHttps({ port: fixture.httpsPort, path: "/slow" })
+      await slowStarted
+      const external = await realController.reload()
+      assert.equal(external.ok, true, external.output)
+      await waitFor(
+        async () => {
+          const current = await realController.workers()
+          return current.workerPids.length >= 2 &&
+            (current.activeWorkerPids?.length ?? current.workerPids.length) === 1
+            ? true
+            : undefined
+        },
+        5_000,
+        "external reload leaves one shutting-down and one active worker"
+      )
+      const promoted = await orchestrator.promote("api", "sha256:next")
+      assert.equal(promoted.activeSlot, "b")
+      const state = await store.readService("api")
+      assert.equal(state.slots.b.state, "active")
+      releaseSlow?.()
+      const slow = await slowRequest
+      assert.equal(slow.status, 200)
+    } finally {
+      releaseSlow?.()
+      await cleanup()
+    }
+  })
+
+  it("keeps a draining slot alive when a failed rollback reloaded it and the restore reload failed under a slow stream", async () => {
+    let reloadCalls = 0
+    let afterGeneration = 0
+    const engine = await buildEngine(postgres, {
+      retireTimeoutMs: 400,
+      controllerFactory: (real) => ({
+        testCandidate: (path) => real.testCandidate(path),
+        testActive: () => real.testActive(),
+        reload: async () => {
+          reloadCalls++
+          if (reloadCalls === 3) {
+            return { ok: false, output: "injected restore reload failure" }
+          }
+          return real.reload()
+        },
+        workers: () => real.workers(),
+      }),
+      hookFactory: () => (stage) => {
+        if (stage === "after-generation" && ++afterGeneration === 2) {
+          throw new Error("injected rollback failure after reload")
+        }
+      },
+    })
+    const { fixture, runtimeBase, controller, store, orchestrator, cleanup } = engine
+    let markSlowStarted: (() => void) | undefined
+    const slowStarted = new Promise<void>((resolveSlow) => {
+      markSlowStarted = resolveSlow
+    })
+    let releaseSlow: (() => void) | undefined
+    const slowRelease = new Promise<void>((resolveSlow) => {
+      releaseSlow = resolveSlow
+    })
+    try {
+      const webA = await setupStates(postgres, fixture, runtimeBase, store)
+      runtimeBase.slowGate = {
+        onStarted: () => markSlowStarted?.(),
+        release: slowRelease,
+      }
+      const slowRequest = requestHttps({ port: fixture.httpsPort, path: "/slow" })
+      await slowStarted
+      const promoted = await orchestrator.promote("web", "sha256:next")
+      assert.equal(promoted.drainingSlot, "a")
+      const beforePids = (await controller.workers()).workerPids
+      await assert.rejects(() => orchestrator.rollback("web"), expectStage("worker-generation"))
+      const stateAfterFailure = await store.readService("web")
+      assert.equal(stateAfterFailure.slots.a.state, "draining")
+      assert.ok(
+        (stateAfterFailure.slots.a.retiringWorkerPids?.length ?? 0) >= 1,
+        "retiring PIDs must be recorded"
+      )
+      releaseSlow?.()
+      const slow = await slowRequest
+      assert.equal(slow.status, 200)
+      assert.equal(slow.body, "web-a /slow")
+      // Wait until workers that predate the failed rollback reload are gone while the worker that
+      // loaded slot a remains active.
+      await waitFor(
+        async () => {
+          const current = await controller.workers()
+          const active = current.activeWorkerPids ?? current.workerPids
+          return current.workerPids.every((pid) => !beforePids.includes(pid)) &&
+            active.some((pid) => !beforePids.includes(pid))
+            ? true
+            : undefined
+        },
+        5_000,
+        "workers from before the failed rollback exit while the new slot-a worker remains"
+      )
+      const retire = await orchestrator.retire("web")
+      assert.equal(retire.retired, false)
+      assert.equal(
+        runtimeBase.terminateCalls.some((entry) => entry.containerId === webA.containerId),
+        false,
+        "retire must not signal the slot while a worker loaded by the failed rollback exists"
+      )
+      const response = await requestHttps({
+        port: fixture.httpsPort,
+        path: "/",
+        headers: { Connection: "close" },
+      })
+      assert.equal(response.status, 200)
+      assert.equal(response.body, "web-a /")
+      assert.equal(await runtimeBase.isAlive(webA), true)
+    } finally {
+      releaseSlow?.()
+      await cleanup()
+    }
+  })
+
+  it("refuses a repeated promotion while an orphan target from the failed promotion still holds the slot", async () => {
+    let afterGeneration = 0
+    let reloadCalls = 0
+    const engine = await buildEngine(postgres, {
+      retireTimeoutMs: 400,
+      controllerFactory: (real) => ({
+        testCandidate: (path) => real.testCandidate(path),
+        testActive: () => real.testActive(),
+        reload: async () => {
+          reloadCalls++
+          if (reloadCalls === 2) {
+            return { ok: false, output: "injected restore reload failure" }
+          }
+          return real.reload()
+        },
+        workers: () => real.workers(),
+      }),
+      hookFactory: () => (stage) => {
+        if (stage === "after-generation" && ++afterGeneration === 1) {
+          throw new Error("injected failure after reload")
+        }
+      },
+    })
+    const { fixture, runtimeBase, store, orchestrator, cleanup } = engine
+    try {
+      await setupStates(postgres, fixture, runtimeBase, store)
+      await assert.rejects(
+        () => orchestrator.promote("api", "sha256:next"),
+        expectStage("worker-generation")
+      )
+      const orphan = runtimeBase.startCalls.find(
+        (entry) => entry.service === "api" && entry.slot === "b"
+      )
+      assert.ok(orphan)
+      assert.equal(await runtimeBase.isAlive(orphan), true, "failed target stays alive as orphan")
+      const stateBefore = await store.readService("api")
+      const startsBefore = runtimeBase.startCalls.length
+      await assert.rejects(
+        () => orchestrator.promote("api", "sha256:second"),
+        (error: unknown) =>
+          error instanceof OrchestratorError && error.code === "orphan_slot_container"
+      )
+      assert.equal(runtimeBase.startCalls.length, startsBefore, "no second target may be started")
+      const stateAfter = await store.readService("api")
+      assert.deepEqual(stateAfter, stateBefore)
+      assert.equal(await runtimeBase.isAlive(orphan), true)
+      assert.equal(stateAfter.slots.b.containerId, null)
+    } finally {
+      await cleanup()
+    }
+  })
 })

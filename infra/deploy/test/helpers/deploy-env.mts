@@ -22,7 +22,12 @@ import { join, resolve } from "node:path"
 
 import { containerDiagnostics, runDocker, uniqueContainerName } from "../../runtime.mts"
 import type { EdgeSlotInstance, EdgeSlotRuntime } from "../../nginx.mts"
-import type { EdgeService, Slot } from "../../state.mts"
+import {
+  ORPHAN_SLOT_CONTAINER,
+  OrchestratorError,
+  type EdgeService,
+  type Slot,
+} from "../../state.mts"
 
 export const ROOT = resolve(import.meta.dirname, "../../../..")
 export const NODE_IMAGE =
@@ -832,6 +837,23 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     generation: number
   }): Promise<EdgeSlotInstance> {
     const { service, slot, digest, generation } = input
+    const liveIds: string[] = []
+    for (const existing of this.instances.values()) {
+      if (
+        existing.service === service &&
+        existing.slot === slot &&
+        (await this.isAlive(existing))
+      ) {
+        liveIds.push(existing.containerId)
+      }
+    }
+    if (liveIds.length > 0) {
+      throw new OrchestratorError(
+        ORPHAN_SLOT_CONTAINER,
+        `refusing to start ${service} slot ${slot}: live container(s) already hold the slot`,
+        { service, slot, containerIds: liveIds }
+      )
+    }
     if (service === "api") {
       const container = this.makeContainerName(service, slot, generation)
       runApiContainer({
@@ -926,7 +948,20 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
       }
       try {
         const response = await requestUnix(socketPath, "/health/ready")
-        if (response.status === 200) return true
+        if (response.status === 200) {
+          const stillRunning = docker(
+            ["inspect", "--format", "{{.State.Status}}", instance.containerId],
+            { allowFailure: true }
+          )
+          if (stillRunning.status === 0 && stillRunning.stdout.trim() === "running") return true
+          throw new Error(
+            `API container exited after readiness probe: ${containerDiagnostics(
+              this.context,
+              instance.containerId,
+              apiSecrets(this.postgres)
+            )}`
+          )
+        }
         lastError = `health/ready returned ${response.status}`
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error)

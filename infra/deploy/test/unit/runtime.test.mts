@@ -20,11 +20,14 @@ import { WorkerOrchestrator } from "../../worker.mts"
 const tempDirectories: string[] = []
 const originalPath = process.env.PATH
 const originalLog = process.env.FAKE_DOCKER_LOG
+const originalPsIds = process.env.FAKE_DOCKER_PS_IDS
 
 afterEach(() => {
   process.env.PATH = originalPath
   if (originalLog === undefined) delete process.env.FAKE_DOCKER_LOG
   else process.env.FAKE_DOCKER_LOG = originalLog
+  if (originalPsIds === undefined) delete process.env.FAKE_DOCKER_PS_IDS
+  else process.env.FAKE_DOCKER_PS_IDS = originalPsIds
   for (const directory of tempDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -40,6 +43,12 @@ const setupFakeDocker = () => {
     `#!/bin/sh
 LOG="$FAKE_DOCKER_LOG"
 printf 'CALL:%s\\n' "$*" >> "$LOG"
+if [ "$3" = "ps" ]; then
+  if [ -n "$FAKE_DOCKER_PS_IDS" ]; then
+    for id in $FAKE_DOCKER_PS_IDS; do printf '%s\\n' "$id"; done
+  fi
+  exit 0
+fi
 prev=""
 for arg in "$@"; do
   if [ "$prev" = "--env-file" ]; then
@@ -138,6 +147,33 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     assert.match(log, /--env-file/)
     assert.match(log, /ENV_MODE:600/)
     assert.doesNotMatch(log, /CALL:.* -e /)
+  })
+
+  it("refuses to start another edge container for a slot while an orphan from the same slot is alive", async () => {
+    const { logPath } = setupFakeDocker()
+    process.env.FAKE_DOCKER_PS_IDS = "orphan-container-123"
+    const runtime = new DockerEdgeSlotRuntime({
+      context: "rootless",
+      runSpec: () => edgeRunSpec,
+    })
+    const error = await runtime
+      .start({
+        service: "api",
+        slot: "b",
+        digest: "sha256:next",
+        generation: 4,
+      })
+      .then(
+        () => undefined,
+        (caught: unknown) => caught
+      )
+    assert.ok(error instanceof OrchestratorError)
+    assert.equal(error.code, "orphan_slot_container")
+    assertNoSentinels(error.message, "orphan refusal")
+    const log = readFileSync(logPath, "utf8")
+    assert.match(log, /CALL:.* ps -q /)
+    assert.doesNotMatch(log, /CALL:run /)
+    assert.doesNotMatch(log, /ENV_FILE:/)
   })
 
   it("worker and edge orchestrator errors never expose sentinel secrets in message, details or cause", async () => {

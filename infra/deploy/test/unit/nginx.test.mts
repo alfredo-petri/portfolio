@@ -830,3 +830,69 @@ describe("edge failures after the switch never roll back to a dead slot (item 1 
     })
   }
 })
+
+describe("shared Nginx generations and rollback safety (round 2 items 1 and 2)", () => {
+  it("promotes another service while a previous service or an external reload left shutting-down workers", async () => {
+    const first = fixture()
+    for (const service of ["web", "api", "rum"] as const) await first.initialize(service)
+    const firstRuntime = fakeEdgeRuntime()
+    const firstNginx = fakeNginxController({ workerPids: [10], keepOldWorkers: true })
+    const firstOrchestrator = buildOrchestrator(first, firstRuntime, firstNginx)
+    const web = await firstOrchestrator.promote("web", "sha256:next")
+    assert.equal(web.drainingSlot, "a")
+    assert.deepEqual(firstNginx.activeWorkers, [11])
+    assert.deepEqual(firstNginx.exitingWorkers, [10])
+    const api = await firstOrchestrator.promote("api", "sha256:next")
+    assert.equal(api.activeSlot, "b")
+    assert.equal(api.generation, 4)
+    const apiState = await first.store.readService("api")
+    assert.equal(apiState.slots.b.state, "active")
+    assert.equal(firstNginx.reloads, 2)
+
+    const second = fixture()
+    for (const service of ["web", "api", "rum"] as const) await second.initialize(service)
+    const secondRuntime = fakeEdgeRuntime()
+    const secondNginx = fakeNginxController({ workerPids: [10], exitingWorkerPids: [9] })
+    const secondOrchestrator = buildOrchestrator(second, secondRuntime, secondNginx)
+    const external = await secondOrchestrator.promote("api", "sha256:next")
+    assert.equal(external.activeSlot, "b")
+    const webState = await second.store.readService("web")
+    assert.equal(webState.slots.a.state, "active")
+  })
+
+  it("records workers created by a failed rollback reload so retire never signals a slot still in use", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime({ terminateExits: true })
+    const fakeNginx = fakeNginxController({ workerPids: [10], keepOldWorkers: true })
+    let afterGeneration = 0
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx, {}, (stage) => {
+      if (stage !== "after-generation") return
+      afterGeneration++
+      if (afterGeneration === 2) {
+        fakeNginx.flags.reload = false
+        throw new Error("injected rollback failure after reload")
+      }
+    })
+    const promoted = await orchestrator.promote("api", "sha256:next")
+    assert.equal(promoted.drainingSlot, "a")
+    await assert.rejects(() => orchestrator.rollback("api"), expectStage("worker-generation"))
+    const stateAfterFailure = await f.store.readService("api")
+    assert.equal(stateAfterFailure.slots.a.state, "draining")
+    assert.equal(stateAfterFailure.slots.b.state, "active")
+    assert.ok(
+      stateAfterFailure.slots.a.retiringWorkerPids?.includes(12),
+      `new rollback worker PID must be recorded: ${JSON.stringify(
+        stateAfterFailure.slots.a.retiringWorkerPids
+      )}`
+    )
+    // The old promotion worker exits, but the failed rollback's worker still serves slot a.
+    fakeNginx.setWorkers([12], [12])
+    const retired = await orchestrator.retire("api")
+    assert.equal(retired.retired, false)
+    assert.deepEqual(fakeRuntime.terminated, [])
+    const finalState = await f.store.readService("api")
+    assert.equal(finalState.slots.a.state, "draining")
+    assert.equal(finalState.slots.a.terminationSentAt, undefined)
+  })
+})

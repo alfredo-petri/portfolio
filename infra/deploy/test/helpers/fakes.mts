@@ -80,6 +80,7 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
 
 export type FakeNginxOptions = {
   workerPids?: number[]
+  exitingWorkerPids?: number[]
   testCandidate?: boolean
   testActive?: boolean
   reload?: boolean
@@ -177,7 +178,9 @@ export const fakeWorkerRuntime = (
 }
 export const fakeNginxController = (options: FakeNginxOptions = {}) => {
   const calls: string[] = []
-  let workerPids = [...(options.workerPids ?? [10, 11])]
+  let activeWorkerPids = [...(options.workerPids ?? [10, 11])]
+  let exitingWorkerPids = [...(options.exitingWorkerPids ?? [])]
+  let workerPids = [...exitingWorkerPids, ...activeWorkerPids]
   let nextWorker = Math.max(...workerPids, 0) + 1
   const flags = {
     testCandidate: options.testCandidate ?? true,
@@ -214,26 +217,50 @@ export const fakeNginxController = (options: FakeNginxOptions = {}) => {
       if (!flags.reload) return { ok: false, output: "reload failed" }
       reloads++
       if (flags.newWorkersAfterReload) {
-        const fresh = [nextWorker++, nextWorker++]
-        workerPids = flags.keepOldWorkers ? [...workerPids, ...fresh] : fresh
+        const fresh = Array.from(
+          { length: Math.max(1, activeWorkerPids.length) },
+          () => nextWorker++
+        )
+        if (flags.keepOldWorkers) {
+          // Old workers are shutting down while keeping their connections open.
+          exitingWorkerPids = [...exitingWorkerPids, ...activeWorkerPids]
+          activeWorkerPids = fresh
+          workerPids = [...exitingWorkerPids, ...activeWorkerPids]
+        } else {
+          exitingWorkerPids = []
+          activeWorkerPids = fresh
+          workerPids = [...fresh]
+        }
       }
       return { ok: true, output: "reloaded" }
     },
     workers: async (): Promise<NginxWorkerGeneration> => {
       calls.push("workers")
       if (!flags.workersObserved) throw new Error("cannot observe workers")
-      return { masterPid: 1, workerPids: [...workerPids] }
+      return {
+        masterPid: 1,
+        workerPids: [...workerPids],
+        activeWorkerPids: [...activeWorkerPids],
+      }
     },
   }
   return {
     controller,
     calls,
     flags,
-    setWorkers: (pids: number[]) => {
+    setWorkers: (pids: number[], active?: number[]) => {
+      activeWorkerPids = [...(active ?? pids)]
       workerPids = [...pids]
+      exitingWorkerPids = workerPids.filter((pid) => !activeWorkerPids.includes(pid))
     },
     get workers() {
       return [...workerPids]
+    },
+    get activeWorkers() {
+      return [...activeWorkerPids]
+    },
+    get exitingWorkers() {
+      return [...exitingWorkerPids]
     },
     get reloads() {
       return reloads

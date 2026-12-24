@@ -74,6 +74,7 @@ export const STATE_CORRUPT = "state_corrupt"
 export const STATE_MISSING = "state_missing"
 export const DEPLOYMENT_LOCKED = "deployment_locked"
 export const ROLLBACK_SLOT_SIGNALED = "rollback_slot_signaled"
+export const ORPHAN_SLOT_CONTAINER = "orphan_slot_container"
 
 export class OrchestratorError extends Error {
   readonly code: string
