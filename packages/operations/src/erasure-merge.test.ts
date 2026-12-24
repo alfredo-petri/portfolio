@@ -116,6 +116,25 @@ describe("erasure registry merge (Spec 004, 8.1, P3r)", () => {
     }
   })
 
+  it("omits failed requests once another operation erased the same message", () => {
+    const otherOperation = "0190d5a0-0000-7000-8000-00000000b304"
+    const result = mergeErasureRegistry(
+      [
+        entry({ state: "denied", stateVersion: 2, reason: "failed", sequence: "8" }),
+        entry({
+          operationId: otherOperation,
+          state: "done",
+          stateVersion: 2,
+          reason: null,
+          sequence: "9",
+        }),
+      ],
+      []
+    )
+    expect(result.failedRequests).toEqual([])
+    expect(result.entries).toHaveLength(2)
+  })
+
   it("reports failed denials separately without personal data", () => {
     const result = mergeErasureRegistry(
       [entry()],

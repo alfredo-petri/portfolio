@@ -331,6 +331,9 @@ export const discardIsolatedOrigin = async ({
     return deny("active_target_unavailable", { confirmedAt: confirmation.confirmedAt })
   }
   const active = resolve(activeTargetPath)
+  if (!existsSync(active)) {
+    return deny("active_target_unavailable", { confirmedAt: confirmation.confirmedAt })
+  }
   const target = resolve(state.targetPath)
   const canonicalTarget = canonicalPath(target)
   if (pathsOverlap(active, target)) {
@@ -346,15 +349,37 @@ export const discardIsolatedOrigin = async ({
   ) {
     return deny("target_invalid", { confirmedAt: confirmation.confirmedAt })
   }
+  const allow = (): DiscardOriginResult => {
+    writeState(directory, { ...state, removalStartedAt: null, discardedAt: occurredAt })
+    appendAudit(
+      directory,
+      {
+        action: "origin.discard",
+        originId,
+        target,
+        decision: "allowed",
+        confirmedAt: confirmation.confirmedAt,
+        occurredAt,
+        result: "removed",
+      },
+      audit
+    )
+    return { discarded: true }
+  }
   try {
     if (isSymlink(target)) {
       return deny("target_is_symlink", { confirmedAt: confirmation.confirmedAt })
     }
     if (!pathPresent(target)) {
-      return deny(
-        (state.removalStartedAt ?? null) !== null ? "removal_state_incomplete" : "target_missing",
-        { confirmedAt: confirmation.confirmedAt }
-      )
+      const removalStarted = (state.removalStartedAt ?? null) !== null
+      if (removalStarted && !pathPresent(canonicalTarget)) {
+        // The prior attempt recorded removalStartedAt and the origin is verifiably absent: an
+        // explicit new owner confirmation completes and audits the interruption.
+        return allow()
+      }
+      return deny(removalStarted ? "removal_state_incomplete" : "target_missing", {
+        confirmedAt: confirmation.confirmedAt,
+      })
     }
     writeState(directory, { ...state, removalStartedAt: occurredAt })
     if (removeOrigin) removeOrigin(target)
@@ -371,21 +396,7 @@ export const discardIsolatedOrigin = async ({
       result: "failed",
     })
   }
-  writeState(directory, { ...state, removalStartedAt: null, discardedAt: occurredAt })
-  appendAudit(
-    directory,
-    {
-      action: "origin.discard",
-      originId,
-      target,
-      decision: "allowed",
-      confirmedAt: confirmation.confirmedAt,
-      occurredAt,
-      result: "removed",
-    },
-    audit
-  )
-  return { discarded: true }
+  return allow()
 }
 
 export const originStatePath = (directory: string): string => join(directory, STATE_FILE)

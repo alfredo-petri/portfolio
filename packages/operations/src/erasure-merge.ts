@@ -113,9 +113,17 @@ export const mergeErasureRegistry = (
     if (sequence !== 0n) return sequence > 0n ? 1 : -1
     return keyOf(left).localeCompare(keyOf(right))
   })
+  const erasedMessages = new Set(
+    entries
+      .filter((merged) => merged.state === "done" || merged.state === "pending")
+      .map((merged) => `${merged.organizationId}:${merged.messageId}`)
+  )
+  const remainingFailedRequests = failedRequests.filter(
+    (request) => !erasedMessages.has(`${request.organizationId}:${request.messageId}`)
+  )
   const requestKey = (request: { organizationId: string; operationId: string }): string =>
     `${request.organizationId}:${request.operationId}`
-  failedRequests.sort((left, right) => requestKey(left).localeCompare(requestKey(right)))
+  remainingFailedRequests.sort((left, right) => requestKey(left).localeCompare(requestKey(right)))
   const maxSequence = entries.reduce((max, entry) => maxDecimal(max, entry.sequence), "0")
-  return { entries, failedRequests, maxSequence }
+  return { entries, failedRequests: remainingFailedRequests, maxSequence }
 }

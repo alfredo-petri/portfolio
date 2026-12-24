@@ -206,7 +206,7 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
         },
       })
     ).toEqual({ discarded: false, reason: "removal_failed" })
-    const incompleteAudit: unknown[] = []
+    const recoveryAudit: unknown[] = []
     expect(
       await discardIsolatedOrigin({
         directory: stateDirectory,
@@ -214,16 +214,75 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
         clock,
         activeTargetPath: activeDirectory,
         confirmation,
-        audit: (entry) => incompleteAudit.push(entry),
+        audit: (entry) => recoveryAudit.push(entry),
       })
-    ).toEqual({ discarded: false, reason: "removal_state_incomplete" })
-    expect(incompleteAudit).toEqual([
-      expect.objectContaining({ decision: "denied", reason: "removal_state_incomplete" }),
+    ).toEqual({ discarded: true })
+    expect(recoveryAudit).toEqual([
+      expect.objectContaining({ decision: "allowed", result: "removed" }),
     ])
+    expect(await checkIsolatedOriginExpiry({ directory: stateDirectory, clock })).toMatchObject({
+      due: false,
+      discarded: true,
+    })
+  })
+
+  it("refuses a registered directory replaced by a symlink before discard without deleting data", async () => {
+    const { root, stateDirectory, originDirectory, activeDirectory, clock } = await setup()
+    clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const replacement = join(root, "origin-replacement")
+    mkdirSync(replacement, { recursive: true })
+    writeFileSync(join(replacement, "marker"), "origin-data")
+    rmSync(originDirectory, { recursive: true, force: true })
+    symlinkSync(replacement, originDirectory)
+    const audit: unknown[] = []
+    const result = await discardIsolatedOrigin({
+      directory: stateDirectory,
+      originId: "origin-2026-12-24",
+      clock,
+      activeTargetPath: activeDirectory,
+      confirmation: {
+        kind: "origin-discard",
+        originId: "origin-2026-12-24",
+        owner: "Synthetic Owner",
+        confirmedAt: "2026-12-31T10:00:00.000Z",
+      },
+      audit: (entry) => audit.push(entry),
+    })
+    expect(result).toEqual({ discarded: false, reason: "target_is_symlink" })
+    expect(existsSync(originDirectory)).toBe(true)
+    expect(existsSync(join(replacement, "marker"))).toBe(true)
     expect(await checkIsolatedOriginExpiry({ directory: stateDirectory, clock })).toMatchObject({
       due: true,
       discarded: false,
     })
+    expect(audit).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "target_is_symlink" }),
+    ])
+  })
+
+  it("refuses when the active target path does not exist without removing the origin", async () => {
+    const { root, stateDirectory, originDirectory, clock } = await setup()
+    clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const audit: unknown[] = []
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: join(root, "typo-active"),
+        confirmation: {
+          kind: "origin-discard",
+          originId: "origin-2026-12-24",
+          owner: "Synthetic Owner",
+          confirmedAt: "2026-12-31T10:00:00.000Z",
+        },
+        audit: (entry) => audit.push(entry),
+      })
+    ).toEqual({ discarded: false, reason: "active_target_unavailable" })
+    expect(existsSync(originDirectory)).toBe(true)
+    expect(audit).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "active_target_unavailable" }),
+    ])
   })
 
   it("reports removal_unverified when the remover leaves the origin present", async () => {

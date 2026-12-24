@@ -13,7 +13,7 @@ const CONFIG_FILE_PATTERN = /^config-v([1-9][0-9]*)\.json\.enc$/
 export const configPayloadSchema = z.strictObject({
   version: z.number().int().positive(),
   secrets: z.record(z.string(), z.string()),
-  signingPublicKeys: z.union([signingPublicKeysSchema, z.array(z.unknown())]).optional(),
+  signingPublicKeys: signingPublicKeysSchema.optional(),
 })
 
 export type ConfigPayload = z.infer<typeof configPayloadSchema>

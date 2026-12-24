@@ -387,12 +387,12 @@ const withTargetPool = async <T>(
   }
 }
 
-const writeCraftedBatch = async (
+const makeCraftedBatch = async (
   world: World,
-  destination: ReturnType<typeof createLocalErasureDestination>,
   entries: ErasureEntry[],
   sequence: string,
-  coverageAt: string
+  coverageAt: string,
+  keyRef = "host-ed25519:test-1"
 ) => {
   const ciphertext = await encryptAge(
     new TextEncoder().encode(JSON.stringify({ version: 1, entries })),
@@ -405,13 +405,22 @@ const writeCraftedBatch = async (
       coverageAt,
       ciphertextSha256: sha256(ciphertext),
       ciphertextSize: String(ciphertext.byteLength),
-      keyRef: "host-ed25519:test-1",
+      keyRef,
     },
     world.signing.privateKey
   )
   const envelope = parseErasureEnvelope(signed, world.signing.publicKey, ciphertext)
-  return destination.write({ envelope, ciphertext })
+  return { envelope, ciphertext }
 }
+
+const writeCraftedBatch = async (
+  world: World,
+  destination: ReturnType<typeof createLocalErasureDestination>,
+  entries: ErasureEntry[],
+  sequence: string,
+  coverageAt: string,
+  keyRef = "host-ed25519:test-1"
+) => destination.write(await makeCraftedBatch(world, entries, sequence, coverageAt, keyRef))
 
 describe("restoration cases (b) to (g) and union precedence", () => {
   const database = setupTestDatabase()
@@ -1271,6 +1280,122 @@ describe("restoration signing key validity history (Spec 004, 8.1, P3r)", () => 
     expect(validated.activeConfig.version).toBe(5)
     expect(validated.activeConfig.payload.signingPublicKeys).toEqual(keyHistory)
   })
+
+  it("rejects malformed key formats in manifests and batches without touching the target", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const publicKey = world.signing.publicKey
+    const variants: [string, unknown][] = [
+      [
+        "outer revokedAt with periods",
+        {
+          publicKey,
+          revokedAt: "2026-12-24T09:00:00.000Z",
+          periods: [{ publicKey, validFrom: "2026-12-24T08:00:00.000Z" }],
+        },
+      ],
+      [
+        "outer revoked flag with periods",
+        {
+          publicKey,
+          revoked: true,
+          periods: [{ publicKey, validFrom: "2026-12-24T08:00:00.000Z" }],
+        },
+      ],
+      [
+        "outer validUntil with periods",
+        {
+          publicKey,
+          validUntil: "2026-12-24T09:00:00.000Z",
+          periods: [{ publicKey, validFrom: "2026-12-24T08:00:00.000Z" }],
+        },
+      ],
+      [
+        "active and revoked list",
+        [
+          { publicKey, validFrom: "2026-12-24T08:00:00.000Z" },
+          { publicKey, revokedAt: "2026-12-24T09:00:00.000Z" },
+        ],
+      ],
+      ["revocations object", { publicKey, revocations: { from: "2026-12-24T09:00:00.000Z" } }],
+      [
+        "revocations with revokedFrom",
+        { publicKey, revocations: [{ revokedFrom: "2026-12-24T09:00:00.000Z" }] },
+      ],
+      ["unknown validTo", { publicKey, validTo: "2026-12-24T09:00:00.000Z" }],
+      ["unknown revoked_at", { publicKey, revoked_at: "2026-12-24T09:00:00.000Z" }],
+    ]
+    const baseBundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+    })
+    const badDestination = createLocalErasureDestination(join(world.root, "bad-key-batches"))
+    await writeCraftedBatch(
+      world,
+      badDestination,
+      [],
+      "0",
+      "2026-12-24T10:05:00.000Z",
+      "host-ed25519:batch-1"
+    )
+    const batchBundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+      erasureSources: [{ kind: "erasures", destination: badDestination }],
+    })
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_bad_key")
+    const targetUrl = await createEmptyDatabase(adminUrl, name)
+    const targetBase = {
+      connectionString: targetUrl,
+      expectedMigrationsHash: await latestMigrationsHash(database.pool),
+      migrate: (connection: string) => runMigrations(connection),
+      pgRestoreBinary: world.tools.pgRestore,
+      tempRoot: join(world.root, "tmp-bad-key"),
+      bootstrapOwner: async () => undefined,
+    }
+    try {
+      for (const [label, entry] of variants) {
+        await expect(
+          restoreIsolatedDatabase({
+            bundle: {
+              ...baseBundle,
+              signingPublicKeys: { "host-ed25519:test-1": entry as never },
+            },
+            incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+            target: targetBase,
+          }),
+          `manifest ${label}`
+        ).rejects.toThrow(/signing key/)
+        await expect(
+          restoreIsolatedDatabase({
+            bundle: {
+              ...batchBundle,
+              signingPublicKeys: {
+                "host-ed25519:test-1": publicKey,
+                "host-ed25519:batch-1": entry as never,
+              },
+            },
+            incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+            target: targetBase,
+          }),
+          `batch ${label}`
+        ).rejects.toThrow(/signing key/)
+      }
+      const pool = new pg.Pool({ connectionString: targetUrl, max: 1 })
+      listenPoolErrors(pool, () => undefined)
+      try {
+        const { rows } = await pool.query<{ app: string | null }>(
+          "select to_regnamespace('app')::text as app"
+        )
+        expect(rows).toEqual([{ app: null }])
+      } finally {
+        await closePool(pool).catch(() => false)
+      }
+    } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
 })
 
 describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
@@ -1511,6 +1636,133 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
     ).rejects.toThrow(/final erasure export coverage precedes the write stop/)
   })
 
+  it("refuses a final export whose sequence regressed behind the manifest or largest batch", async () => {
+    const world = await createWorld("2026-12-24T09:00:00.000Z")
+    const organizationId = await database.createOrganization()
+    const target = await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const stoppedAt = new Date("2026-12-24T10:00:00.000Z")
+    const baseBundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+    })
+    const sourceBelowManifest: RestorationSource = {
+      kind: "available",
+      stoppedAt,
+      destination: world.destination,
+      exportFinal: async () => makeCraftedBatch(world, [], "0", "2026-12-24T10:05:00.000Z"),
+    }
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_regressed_export")
+    const targetUrl = await createEmptyDatabase(adminUrl, name)
+    try {
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: {
+            ...baseBundle,
+            source: sourceBelowManifest,
+            erasureSources: [{ kind: "erasures", destination: world.destination }],
+          },
+          incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+          target: {
+            connectionString: targetUrl,
+            expectedMigrationsHash: await latestMigrationsHash(database.pool),
+            migrate: (connection) => runMigrations(connection),
+            pgRestoreBinary: world.tools.pgRestore,
+            tempRoot: join(world.root, "tmp-regressed-export"),
+            bootstrapOwner: async () => undefined,
+          },
+        })
+      ).rejects.toThrow(/final erasure export sequence regressed/)
+      const check = new pg.Pool({ connectionString: targetUrl, max: 1 })
+      listenPoolErrors(check, () => undefined)
+      try {
+        const { rows } = await check.query<{ app: string | null }>(
+          "select to_regnamespace('app')::text as app"
+        )
+        expect(rows).toEqual([{ app: null }])
+      } finally {
+        await closePool(check).catch(() => false)
+      }
+
+      const higherBatchDestination = createLocalErasureDestination(join(world.root, "higher-batch"))
+      await writeCraftedBatch(
+        world,
+        higherBatchDestination,
+        [
+          {
+            organizationId,
+            operationId: target.operationId,
+            messageId: target.messageId,
+            occurredAt: "2026-12-24T09:50:00.000Z",
+            state: "done",
+            stateVersion: 2,
+            reason: null,
+            sequence: "5",
+          },
+        ],
+        "5",
+        "2026-12-24T09:50:00.000Z"
+      )
+      const sourceRegressedBehindBatch: RestorationSource = {
+        kind: "available",
+        stoppedAt,
+        destination: world.destination,
+        exportFinal: async () =>
+          makeCraftedBatch(
+            world,
+            [
+              {
+                organizationId,
+                operationId: target.operationId,
+                messageId: target.messageId,
+                occurredAt: "2026-12-24T10:00:00.000Z",
+                state: "done",
+                stateVersion: 2,
+                reason: null,
+                sequence: "3",
+              },
+            ],
+            "3",
+            "2026-12-24T10:05:00.000Z"
+          ),
+      }
+      await expect(
+        validateRestorationBundle(
+          buildBundle(world, database, backup, {
+            source: sourceRegressedBehindBatch,
+            erasureSources: [{ kind: "erasures", destination: higherBatchDestination }],
+          })
+        )
+      ).rejects.toThrow(/final erasure export sequence regressed/)
+
+      const normalSource: RestorationSource = {
+        kind: "available",
+        stoppedAt,
+        destination: world.destination,
+        exportFinal: async () => {
+          world.clock.set("2026-12-24T10:05:00.000Z")
+          return exportErasureBatch({
+            connectionString: database.backupUrl,
+            clock: world.clock,
+            ageRecipient: world.age.recipient,
+            signingPrivateKey: world.signing.privateKey,
+            keyRef: "host-ed25519:test-1",
+            snapshotAt: new Date(backup.manifest.snapshotAt),
+          })
+        },
+      }
+      const validated = await validateRestorationBundle(
+        buildBundle(world, database, backup, {
+          source: normalSource,
+          erasureSources: [{ kind: "erasures", destination: world.destination }],
+        })
+      )
+      expect(validated.batches.some((batch) => batch.source === "final")).toBe(true)
+    } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
+
   it("refuses a divergent migrations hash after restoring migrations", async () => {
     const world = await createWorld()
     const organizationId = await database.createOrganization()
@@ -1536,6 +1788,180 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
           },
         })
       ).rejects.toThrow(/migrations did not reach the expected hash/)
+    } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
+
+  it("refuses a restored rate-limit table that is not UNLOGGED", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    await database.pool.query("alter table app.contact_rate_limit set logged")
+    let backup
+    try {
+      backup = await takeBackup(world, database.backupUrl)
+    } finally {
+      await database.pool.query("alter table app.contact_rate_limit set unlogged")
+    }
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_logged_rate_limit")
+    const targetUrl = await createEmptyDatabase(adminUrl, name)
+    try {
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: buildBundle(world, database, backup, {
+            source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+          }),
+          incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+          target: {
+            connectionString: targetUrl,
+            expectedMigrationsHash: await latestMigrationsHash(database.pool),
+            migrate: (connection) => runMigrations(connection),
+            pgRestoreBinary: world.tools.pgRestore,
+            tempRoot: join(world.root, "tmp-logged-rate-limit"),
+            bootstrapOwner: async () => undefined,
+          },
+        })
+      ).rejects.toThrow(/rate-limit table must be unlogged and empty/)
+    } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
+
+  it("refuses wrong erasure function owner or ACL after migrations", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const adminUrl = inject("adminDatabaseUrl")
+    const bundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+    })
+    const attempt = async (
+      label: string,
+      tamper: (adminTargetUrl: string) => Promise<void>,
+      pattern: RegExp
+    ) => {
+      const name = uniqueTestDatabaseName(`portfolio_test_${label}`)
+      const targetUrl = await createEmptyDatabase(adminUrl, name)
+      const adminTargetUrl = (() => {
+        const url = new URL(adminUrl)
+        url.pathname = `/${name}`
+        return url.toString()
+      })()
+      try {
+        await expect(
+          restoreIsolatedDatabase({
+            bundle,
+            incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+            target: {
+              connectionString: targetUrl,
+              expectedMigrationsHash: await latestMigrationsHash(database.pool),
+              migrate: async (connection) => {
+                await runMigrations(connection)
+                await tamper(adminTargetUrl)
+              },
+              pgRestoreBinary: world.tools.pgRestore,
+              tempRoot: join(world.root, `tmp-${label}`),
+              bootstrapOwner: async () => undefined,
+            },
+          }),
+          label
+        ).rejects.toThrow(pattern)
+      } finally {
+        await dropDatabase(adminUrl, name)
+      }
+    }
+    const adminQuery = async (adminTargetUrl: string, statement: string) => {
+      const client = new pg.Client({ connectionString: adminTargetUrl })
+      client.on("error", () => undefined)
+      await client.connect()
+      try {
+        await client.query(statement)
+      } finally {
+        await client.end().catch(() => undefined)
+      }
+    }
+    await attempt(
+      "wrong_owner",
+      (adminTargetUrl) =>
+        adminQuery(
+          adminTargetUrl,
+          "alter function app.register_erasure() owner to portfolio_migration"
+        ),
+      /restored erasure functions have the wrong owner/
+    )
+    await attempt(
+      "wrong_acl",
+      (adminTargetUrl) =>
+        adminQuery(
+          adminTargetUrl,
+          "revoke execute on function app.erasure_registry_state(uuid, uuid) from portfolio_worker"
+        ),
+      /restored erasure function privileges are invalid/
+    )
+  })
+
+  it("refuses a restored migrations hash that differs from the backup baseline", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const tamperedDirectory = join(world.root, "tampered-baseline-hash")
+    copyBackupSet(backup.backupDirectory, tamperedDirectory)
+    const manifestRaw = JSON.parse(
+      readFileSync(join(tamperedDirectory, "backup-manifest.json"), "utf8")
+    ) as Record<string, unknown>
+    const baselinePath = join(tamperedDirectory, "baseline.json.age")
+    const { decryptAge } = await import("./crypto.ts")
+    const clearBaseline = JSON.parse(
+      new TextDecoder().decode(
+        await decryptAge(new Uint8Array(readFileSync(baselinePath)), world.age.identity)
+      )
+    ) as { migrationsHash: string }
+    clearBaseline.migrationsHash =
+      clearBaseline.migrationsHash === "0".repeat(32) ? "1".repeat(32) : "0".repeat(32)
+    const baselineCiphertext = await encryptAge(
+      new TextEncoder().encode(JSON.stringify(clearBaseline)),
+      world.age.recipient
+    )
+    writeFileSync(baselinePath, baselineCiphertext, { mode: 0o600 })
+    const unsigned = { ...manifestRaw }
+    delete unsigned.signature
+    const files = unsigned.files as { baseline: { sha256: string; size: string } }
+    files.baseline.sha256 = sha256(baselineCiphertext)
+    files.baseline.size = String(baselineCiphertext.byteLength)
+    writeFileSync(
+      join(tamperedDirectory, "backup-manifest.json"),
+      JSON.stringify(signJson(unsigned, world.signing.privateKey)),
+      { mode: 0o600 }
+    )
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_baseline_hash")
+    const targetUrl = await createEmptyDatabase(adminUrl, name)
+    try {
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: buildBundle(
+            world,
+            database,
+            { ...backup, backupDirectory: tamperedDirectory },
+            {
+              source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+            }
+          ),
+          incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+          target: {
+            connectionString: targetUrl,
+            expectedMigrationsHash: await latestMigrationsHash(database.pool),
+            migrate: (connection) => runMigrations(connection),
+            pgRestoreBinary: world.tools.pgRestore,
+            tempRoot: join(world.root, "tmp-baseline-hash"),
+            bootstrapOwner: async () => undefined,
+          },
+        })
+      ).rejects.toThrow(/restored migration hash differs from the backup baseline/)
     } finally {
       await dropDatabase(adminUrl, name)
     }
@@ -2255,6 +2681,87 @@ sleep 30
       expect(existsSync(planted)).toBe(false)
       expect(existsSync(tempRoot) ? readdirSync(tempRoot) : []).toEqual([])
     } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
+
+  it("refuses a concurrent restore on the same temp root without sweeping the active dump", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const marker = join(world.root, "concurrent-started")
+    const hangingRestore = join(world.root, "pg_restore-concurrent.sh")
+    writeFileSync(
+      hangingRestore,
+      `#!/bin/sh
+if [ "$1" = "--list" ]; then
+  exec "${world.tools.pgRestore}" "$@"
+fi
+touch "${marker}"
+sleep 30
+`,
+      { mode: 0o700 }
+    )
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_concurrent")
+    const targetUrl = await createEmptyDatabase(adminUrl, name)
+    const tempRoot = join(world.root, "tmp-concurrent")
+    const expectedMigrationsHash = await latestMigrationsHash(database.pool)
+    const controller = new AbortController()
+    const bundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+    })
+    const target = {
+      connectionString: targetUrl,
+      expectedMigrationsHash,
+      migrate: (connection: string) => runMigrations(connection),
+      pgRestoreBinary: hangingRestore,
+      tempRoot,
+      signal: controller.signal,
+      bootstrapOwner: async () => undefined,
+    }
+    let first: Promise<unknown> | undefined
+    try {
+      first = restoreIsolatedDatabase({
+        bundle,
+        incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+        target,
+      }).catch((error: Error) => error)
+      const deadline = Date.now() + 10_000
+      const activeDump = () => {
+        if (!existsSync(tempRoot)) return undefined
+        const entry = readdirSync(tempRoot).find((candidate) =>
+          existsSync(join(tempRoot, candidate, "database.dump"))
+        )
+        return entry ? join(tempRoot, entry, "database.dump") : undefined
+      }
+      let activeDumpPath: string | undefined
+      while (!existsSync(marker) || (activeDumpPath = activeDump()) === undefined) {
+        if (Date.now() > deadline) throw new Error("first restore did not start")
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: {
+            ...bundle,
+            authorization: {
+              ...bundle.authorization,
+              window: { from: "2026-12-23T00:00:00.000Z", to: "2026-12-24T09:00:00.000Z" },
+            },
+          },
+          incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+          target,
+        })
+      ).rejects.toThrow(/already running|operation lock/)
+      expect(existsSync(activeDumpPath)).toBe(true)
+      controller.abort()
+      const error = await first
+      expect(String(error)).toMatch(/aborted|pg_restore/)
+      expect(existsSync(tempRoot) ? readdirSync(tempRoot) : []).toEqual([])
+    } finally {
+      controller.abort()
+      if (first) await first.catch(() => undefined)
       await dropDatabase(adminUrl, name)
     }
   })
