@@ -23,6 +23,8 @@
     "test:coverage": "NODE_OPTIONS=--conditions=development node apps/api/node_modules/vitest/vitest.mjs run --config vitest.config.mts --coverage",
     "db:migrate": "pnpm --filter @portfolio/db db:migrate",
     "db:provision-roles": "pnpm --filter @portfolio/db provision-roles",
+    "operations:backup": "pnpm --filter @portfolio/operations backup:local",
+    "operations:prune-local-backups": "pnpm --filter @portfolio/operations prune-local-backups",
     "test:e2e": "pnpm --filter @portfolio/web test:e2e",
     "smoke:redirects": "pnpm --filter @portfolio/web smoke:redirects",
     "vercel:config": "pnpm --filter @portfolio/web vercel:config",

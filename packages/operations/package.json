@@ -10,7 +10,9 @@
     "type-check": "tsc --noEmit -p .",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
-    "lint": "eslint --max-warnings 0 src"
+    "lint": "eslint --max-warnings 0 src",
+    "backup:local": "node src/cli/local-backup.ts",
+    "prune-local-backups": "node src/cli/prune-local-backups.ts"
   },
   "dependencies": {
     "age-encryption": "0.4.0",

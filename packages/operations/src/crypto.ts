@@ -17,10 +17,7 @@ export const generateAgeIdentity = async (): Promise<AgeIdentity> => {
   return { identity, recipient }
 }
 
-export const encryptAge = async (
-  plaintext: Uint8Array,
-  recipient: string
-): Promise<Uint8Array> => {
+export const encryptAge = async (plaintext: Uint8Array, recipient: string): Promise<Uint8Array> => {
   try {
     const encrypter = new Encrypter()
     encrypter.addRecipient(recipient)
@@ -31,10 +28,7 @@ export const encryptAge = async (
   }
 }
 
-export const decryptAge = async (
-  ciphertext: Uint8Array,
-  identity: string
-): Promise<Uint8Array> => {
+export const decryptAge = async (ciphertext: Uint8Array, identity: string): Promise<Uint8Array> => {
   try {
     const decrypter = new Decrypter()
     decrypter.addIdentity(identity)
@@ -50,6 +44,19 @@ export const generateEd25519KeyPair = (): Ed25519KeyPair => {
   return {
     publicKey: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
     privateKey: privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"),
+  }
+}
+
+export const ed25519PublicKeyFromPrivate = (privateKey: string): string => {
+  try {
+    const key = createPrivateKey({
+      key: Buffer.from(privateKey, "base64"),
+      format: "der",
+      type: "pkcs8",
+    })
+    return createPublicKey(key).export({ format: "der", type: "spki" }).toString("base64")
+  } catch {
+    throw new Error("ed25519 private key is invalid")
   }
 }
 
@@ -114,12 +121,7 @@ export const verifySignedJson = (
       format: "der",
       type: "spki",
     })
-    return verifyBytes(
-      null,
-      Buffer.from(canonicalJson(unsigned(record)), "utf8"),
-      key,
-      signature
-    )
+    return verifyBytes(null, Buffer.from(canonicalJson(unsigned(record)), "utf8"), key, signature)
   } catch {
     return false
   }

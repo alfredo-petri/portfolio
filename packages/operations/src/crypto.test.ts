@@ -20,7 +20,9 @@ describe("age encryption (X25519 + ChaCha20-Poly1305)", () => {
     expect(first.recipient).toMatch(/^age1/)
     expect(first.identity).toMatch(/^AGE-SECRET-KEY-1/)
     expect(Buffer.from(ciphertext).toString("utf8")).not.toContain("synthetic backup payload")
-    expect(Buffer.from(await decryptAge(ciphertext, first.identity))).toEqual(Buffer.from(plaintext))
+    expect(Buffer.from(await decryptAge(ciphertext, first.identity))).toEqual(
+      Buffer.from(plaintext)
+    )
     await expect(decryptAge(ciphertext, second.identity)).rejects.toThrow()
   })
 
@@ -48,8 +50,6 @@ describe("Ed25519 signed JSON", () => {
     expect(verifySignedJson(signed, other.publicKey)).toBe(false)
     expect(verifySignedJson({ ...signed, signature: "AAAA" }, pair.publicKey)).toBe(false)
     expect(verifySignedJson({ version: 1 }, pair.publicKey)).toBe(false)
-    expect(canonicalJson({ b: 1, a: [2, { d: 4, c: 3 }] })).toBe(
-      '{"a":[2,{"c":3,"d":4}],"b":1}'
-    )
+    expect(canonicalJson({ b: 1, a: [2, { d: 4, c: 3 }] })).toBe('{"a":[2,{"c":3,"d":4}],"b":1}')
   })
 })

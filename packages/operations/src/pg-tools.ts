@@ -1,0 +1,224 @@
+import { spawn } from "node:child_process"
+import { createWriteStream, rmSync } from "node:fs"
+
+const TOOL_ENV_KEYS = [
+  "PATH",
+  "HOME",
+  "TMPDIR",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "LD_LIBRARY_PATH",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "XDG_RUNTIME_DIR",
+  "DOCKER_CONFIG",
+  "PGPASSWORD",
+  "PGSSLMODE",
+  "PORTFOLIO_DOCKER_CONTEXT",
+  "PORTFOLIO_BACKUP_POSTGRES_IMAGE",
+] as const
+
+// External PostgreSQL tools receive only what they need, never application secrets or connection
+// URLs from the job environment.
+const toolEnvironment = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => {
+  const env: NodeJS.ProcessEnv = {}
+  for (const key of TOOL_ENV_KEYS) {
+    if (process.env[key] !== undefined) env[key] = process.env[key]
+  }
+  return { ...env, ...extra }
+}
+
+export type PgDumpInvocation = {
+  args: string[]
+  env: Record<string, string>
+}
+
+const parseConnection = (connectionString: string) => {
+  let url: URL
+  try {
+    url = new URL(connectionString)
+  } catch {
+    throw new Error("connection string is invalid")
+  }
+  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+    throw new Error("connection string must use postgres")
+  }
+  const database = decodeURIComponent(url.pathname.replace(/^\/+/, ""))
+  if (!database) throw new Error("connection string must include a database name")
+  const username = decodeURIComponent(url.username)
+  if (!username) throw new Error("connection string must include a user")
+  const host = url.hostname.replace(/^\[|\]$/g, "")
+  if (!host) throw new Error("connection string must include a host")
+  const port = url.port || "5432"
+  const password = decodeURIComponent(url.password)
+  const sslmode = url.searchParams.get("sslmode")
+  return { host, port, database, username, password, sslmode }
+}
+
+// The password never enters argv: pg_dump receives it through PGPASSWORD, and the remaining
+// connection parameters are passed without the URL (Spec 004, 8.1).
+export const pgDumpInvocation = ({
+  connectionString,
+  snapshotId,
+}: {
+  connectionString: string
+  snapshotId: string
+  outputPath: string
+}): PgDumpInvocation => {
+  if (!snapshotId) throw new Error("snapshot identifier is required")
+  const { host, port, database, username, password, sslmode } = parseConnection(connectionString)
+  const env: Record<string, string> = { PGPASSWORD: password }
+  if (sslmode) env.PGSSLMODE = sslmode
+  return {
+    args: [
+      "-Fc",
+      "--snapshot",
+      snapshotId,
+      "--exclude-table-data=app.contact_rate_limit",
+      "--host",
+      host,
+      "--port",
+      port,
+      "--username",
+      username,
+      "--dbname",
+      database,
+      "--no-password",
+    ],
+    env,
+  }
+}
+
+const runSimple = (
+  binary: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  errorMessage: string
+): Promise<void> =>
+  new Promise((resolve, reject) => {
+    let settled = false
+    const fail = () => {
+      if (settled) return
+      settled = true
+      reject(new Error(errorMessage))
+    }
+    const child = spawn(binary, args, { env, stdio: ["ignore", "ignore", "ignore"] })
+    child.on("error", fail)
+    child.on("close", (code) => {
+      if (settled) return
+      settled = true
+      if (code === 0) resolve()
+      else reject(new Error(errorMessage))
+    })
+  })
+
+export const verifyDump = async ({
+  path,
+  binary = "pg_restore",
+}: {
+  path: string
+  binary?: string
+}): Promise<void> => {
+  await runSimple(binary, ["--list", path], toolEnvironment(), "dump verification failed")
+}
+
+export const runPgDump = async ({
+  connectionString,
+  snapshotId,
+  outputPath,
+  binary = "pg_dump",
+  signal,
+}: {
+  connectionString: string
+  snapshotId: string
+  outputPath: string
+  binary?: string
+  signal?: AbortSignal
+}): Promise<void> => {
+  if (signal?.aborted) throw new Error("pg_dump aborted")
+  const invocation = pgDumpInvocation({ connectionString, snapshotId, outputPath })
+  const env = toolEnvironment(invocation.env)
+  const output = createWriteStream(outputPath, { flags: "wx", mode: 0o600 })
+  const cleanupPartial = () => {
+    try {
+      rmSync(outputPath, { force: true })
+    } catch {
+      // The temp workspace removal handles what is left.
+    }
+  }
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    let childClosed = false
+    let streamFinished = false
+    let exitCode: number | null = null
+    let forceTimer: NodeJS.Timeout | undefined
+
+    const finish = (error?: Error) => {
+      if (settled) return
+      if (error) {
+        settled = true
+        if (forceTimer) clearTimeout(forceTimer)
+        signal?.removeEventListener("abort", onAbort)
+        output.destroy()
+        cleanupPartial()
+        reject(error)
+        return
+      }
+      if (!childClosed || !streamFinished) return
+      if (exitCode === 0) {
+        settled = true
+        if (forceTimer) clearTimeout(forceTimer)
+        signal?.removeEventListener("abort", onAbort)
+        resolve()
+      } else {
+        settled = true
+        if (forceTimer) clearTimeout(forceTimer)
+        signal?.removeEventListener("abort", onAbort)
+        output.destroy()
+        cleanupPartial()
+        reject(new Error("pg_dump failed"))
+      }
+    }
+
+    const child = spawn(binary, invocation.args, {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: true,
+    })
+    const killGroup = (killSignal: NodeJS.Signals) => {
+      if (child.pid === undefined) return
+      try {
+        process.kill(-child.pid, killSignal)
+      } catch {
+        try {
+          child.kill(killSignal)
+        } catch {
+          // The process already ended.
+        }
+      }
+    }
+    const onAbort = () => {
+      if (childClosed) return
+      killGroup("SIGTERM")
+      forceTimer = setTimeout(() => killGroup("SIGKILL"), 1_000)
+      forceTimer.unref()
+      finish(new Error("pg_dump aborted"))
+    }
+    child.stderr.resume()
+    child.stdout.pipe(output)
+    child.on("error", () => finish(new Error("pg_dump failed")))
+    child.on("close", (code) => {
+      childClosed = true
+      exitCode = code
+      finish()
+    })
+    output.on("error", () => finish(new Error("pg_dump failed")))
+    output.on("finish", () => {
+      streamFinished = true
+      finish()
+    })
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener("abort", onAbort, { once: true })
+  })
+}
