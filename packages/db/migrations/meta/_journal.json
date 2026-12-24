@@ -29,6 +29,13 @@
       "when": 1798041009651,
       "tag": "0003_erasure_trigger_owner",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798095709139,
+      "tag": "0004_erasure_registry_state",
+      "breakpoints": true
     }
   ]
 }

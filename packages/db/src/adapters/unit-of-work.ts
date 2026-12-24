@@ -10,6 +10,8 @@ import type {
   ContactNotificationLog,
   ContactReadPorts,
   ContactTransactionPorts,
+  ErasureRegistryReader,
+  ErasureRegistryState,
   OperationReader,
 } from "@portfolio/contact"
 import {
@@ -249,6 +251,21 @@ export const createOperationReader = (executor: Database | Transaction): Operati
   },
 })
 
+export const createErasureRegistryReader = (
+  executor: Database | Transaction
+): ErasureRegistryReader => ({
+  findState: async (organizationId, operationId) => {
+    const result = await executor.execute(
+      sql`select app.erasure_registry_state(${organizationId}::uuid, ${operationId}::uuid) as state`
+    )
+    const rows = result.rows as Array<{ state: string | null }>
+    const state = rows[0]?.state
+    return state === "pending" || state === "done" || state === "denied"
+      ? (state as ErasureRegistryState)
+      : null
+  },
+})
+
 export const createContactNotificationLog = (
   executor: Database | Transaction
 ): ContactNotificationLog => ({
@@ -331,6 +348,7 @@ export const createContactErasurePorts = (
   access: createAccessPolicy(createGrantReader(tx), clock),
   audit: createAuditLog(tx),
   operationReader: createOperationReader(tx),
+  erasureRegistry: createErasureRegistryReader(tx),
 })
 
 export const createContactErasureUnitOfWork = (db: Database, boss: PgBoss, clock: Clock) => ({

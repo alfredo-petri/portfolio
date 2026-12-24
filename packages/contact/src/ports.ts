@@ -42,6 +42,14 @@ export type OperationState = {
 
 export type OperationForExecution = OperationState & { result: unknown }
 
+export type ErasureRegistryState = "pending" | "done" | "denied"
+
+// The worker reads the registry only through the SECURITY DEFINER function of the trigger owner;
+// API and worker have no direct privilege on app.erasure_registry (Spec 004, 6.4/6.3).
+export type ErasureRegistryReader = {
+  findState: (organizationId: string, operationId: string) => Promise<ErasureRegistryState | null>
+}
+
 export type OperationReader = {
   find: (organizationId: string, id: string) => Promise<OperationState | null>
   // Locks the operation row (FOR UPDATE) before any effect, grant or message lock is taken.
@@ -90,6 +98,7 @@ export type ContactErasurePorts = ContactTransactionPorts & {
   access: AccessPolicy
   audit: AuditLog
   operationReader: OperationReader
+  erasureRegistry: ErasureRegistryReader
 }
 
 export type ContactErasureUnitOfWork = UnitOfWork<ContactErasurePorts>

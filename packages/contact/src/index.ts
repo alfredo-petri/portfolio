@@ -53,6 +53,8 @@ export type {
   StalledErasures,
   OperationReader,
   OperationState,
+  ErasureRegistryReader,
+  ErasureRegistryState,
 } from "./ports.ts"
 export {
   ERASE_ACTION,

@@ -26,6 +26,7 @@ export type EraseContactMessageResult =
   | { outcome: "already-erased"; operationId: string }
   | { outcome: "denied"; operationId: string; reason: string }
   | { outcome: "failed"; operationId: string }
+  | { outcome: "refused"; operationId: string; reason: "registry_closed" }
 
 const actorFromKey = (key: string): Actor | null =>
   key.startsWith("user:") ? { type: "user", userId: key.slice("user:".length) } : null
@@ -38,7 +39,7 @@ export const eraseContactMessage =
     const operationId = canonicalUuid(command.operationId) ?? command.operationId
     const messageId = canonicalUuid(command.messageId) ?? command.messageId
     return unitOfWork.run(
-      async ({ messages, operations, outbox, access, audit, operationReader }) => {
+      async ({ messages, operations, outbox, access, audit, operationReader, erasureRegistry }) => {
         const now = clock.now()
         // Atomic terminal check first: a terminal operation never runs its effect again (GA3-R6).
         const guarded = await operationReader.lockForExecution(organizationId, operationId)
@@ -66,6 +67,12 @@ export const eraseContactMessage =
         }
         if (guarded.status === "failed") {
           return { outcome: "failed", operationId: operationId }
+        }
+        // A closed registry (done or denied) wins over an operation left pending before the fusion:
+        // the worker refuses without erasing, reopening the operation or writing an audit entry.
+        const registered = await erasureRegistry.findState(organizationId, operationId)
+        if (registered === "done" || registered === "denied") {
+          return { outcome: "refused", operationId: operationId, reason: "registry_closed" }
         }
         const persistedActorKey = guarded.actorKey
         const current = await messages.findCurrent(organizationId, messageId)
