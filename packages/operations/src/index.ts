@@ -1,4 +1,5 @@
 export * from "./clock.ts"
+export * from "./config-package.ts"
 export * from "./crypto.ts"
 export * from "./durability.ts"
 export {

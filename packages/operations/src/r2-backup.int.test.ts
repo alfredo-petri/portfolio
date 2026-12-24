@@ -1,5 +1,7 @@
-import { randomUUID } from "node:crypto"
-import { mkdtempSync, rmSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -11,6 +13,8 @@ import { ManualClock } from "./clock.ts"
 import { decryptAge, generateAgeIdentity, generateEd25519KeyPair, signJson } from "./crypto.ts"
 import { createS3ErasureDestination, verifyStoredErasureBatch } from "./erasure-destination.ts"
 import { createExternalBackup, verifyRemoteBackupSet } from "./external-backup.ts"
+import { fileURLToPath } from "node:url"
+import { uploadConfigPackage } from "./config-package.ts"
 import type { S3ObjectStorage } from "./s3.ts"
 import { decryptErasureBatch, runErasureExportCycle } from "./erasure-export.ts"
 import { parseBackupManifest, parseBaseline } from "./formats.ts"
@@ -501,5 +505,174 @@ describe("external GFS copies and erasure cycles (Spec 004, 8.1/T14)", () => {
     expect(second.envelope.coverageAt).toBe("2026-12-24T10:15:00.000Z")
     expect(await destination.list!()).toHaveLength(2)
     expect(second.ciphertext).not.toEqual(first.ciphertext)
+  })
+})
+
+describe("encrypted versioned config package (Spec 004, 8.1)", () => {
+  it("encrypts, uploads conditionally and keeps an existing version immutable", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const payload = {
+      version: 4,
+      secrets: { BETTER_AUTH_SECRET: "synthetic-secret-value-0000000000000000" },
+      signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+    }
+    const first = await uploadConfigPackage({
+      storage: client,
+      payload,
+      ageRecipient: age.recipient,
+    })
+    expect(first).toMatchObject({
+      version: 4,
+      key: "config/config-v4.json.enc",
+      status: "created",
+    })
+    const stored = await client.getObject(first.key)
+    expect(stored.byteLength).toBe(Number(first.size))
+    expect(createHash("sha256").update(stored).digest("hex")).toBe(first.sha256)
+    const clear = JSON.parse(new TextDecoder().decode(await decryptAge(stored, age.identity)))
+    expect(clear).toEqual(payload)
+    expect(new TextDecoder().decode(stored)).not.toContain("BETTER_AUTH_SECRET")
+    expect(await client.listKeys("config/")).toEqual(["config/config-v4.json.enc"])
+    await expect(
+      uploadConfigPackage({
+        storage: client,
+        payload,
+        ageRecipient: age.recipient,
+      })
+    ).rejects.toThrow(/already exists/)
+    await expect(
+      uploadConfigPackage({
+        storage: client,
+        payload: { ...payload, secrets: { BETTER_AUTH_SECRET: "different-secret" } },
+        ageRecipient: age.recipient,
+      })
+    ).rejects.toThrow(/already exists/)
+    expect(await client.getObject(first.key)).toEqual(stored)
+  })
+})
+
+const runCli = async (
+  cli: string,
+  env: NodeJS.ProcessEnv
+): Promise<{ code: number | null; stdout: string; stderr: string }> => {
+  const child = spawn(process.execPath, [cli], {
+    env: { ...process.env, ...env },
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let stdout = ""
+  let stderr = ""
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+  const timer = setTimeout(() => child.kill("SIGKILL"), 60_000)
+  const [code] = (await once(child, "exit")) as [number | null]
+  clearTimeout(timer)
+  return { code, stdout, stderr }
+}
+
+describe("P3q operations CLIs", () => {
+  it("uploads an encrypted config payload and reports no secret values", async () => {
+    const { client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const root = makeRoot()
+    const payloadFile = join(root, "config-payload.json")
+    const payload = {
+      version: 5,
+      secrets: { BETTER_AUTH_SECRET: "synthetic-secret-value-0000000000000000" },
+      signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+    }
+    writeFileSync(payloadFile, JSON.stringify(payload), { mode: 0o600 })
+    const env = {
+      PORTFOLIO_CONFIG_PAYLOAD_FILE: payloadFile,
+      PORTFOLIO_AGE_RECIPIENT: age.recipient,
+      PORTFOLIO_R2_ENDPOINT: s3.endpoint,
+      PORTFOLIO_R2_BUCKET: client instanceof S3Storage ? (client as unknown as { base: { bucket: string } }).base.bucket : "",
+      PORTFOLIO_R2_ACCESS_KEY_ID: s3.accessKeyId,
+      PORTFOLIO_R2_SECRET_ACCESS_KEY: s3.secretAccessKey,
+    }
+    const cli = fileURLToPath(new URL("./cli/upload-config.ts", import.meta.url))
+    const result = await runCli(cli, env)
+    expect(result.code).toBe(0)
+    expect(result.stdout).toMatch(/^config package published: version=5 sha256=[0-9a-f]{64} size=\d+ status=created\n$/)
+    expect(result.stdout + result.stderr).not.toContain("synthetic-secret-value")
+    const object = await client.getObject("config/config-v5.json.enc")
+    expect(JSON.parse(new TextDecoder().decode(await decryptAge(object, age.identity)))).toEqual(payload)
+    const repeated = await runCli(cli, env)
+    expect(repeated.code).toBe(1)
+    expect(repeated.stderr).toContain("config package version already exists")
+    expect(repeated.stdout + repeated.stderr).not.toContain("synthetic-secret-value")
+  })
+
+  it("runs the cumulative erasure export CLI into the configured erasures prefix", async () => {
+    const { test, client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const root = makeRoot()
+    const cli = fileURLToPath(new URL("./cli/erasure-export.ts", import.meta.url))
+    const result = await runCli(cli, {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_AGE_RECIPIENT: age.recipient,
+      PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+      PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+      PORTFOLIO_R2_ENDPOINT: test.endpoint,
+      PORTFOLIO_R2_BUCKET: test.bucket,
+      PORTFOLIO_R2_ACCESS_KEY_ID: test.accessKeyId,
+      PORTFOLIO_R2_SECRET_ACCESS_KEY: test.secretAccessKey,
+      TMPDIR: root,
+    })
+    expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" })
+    expect(result.stdout).toMatch(
+      /^erasure export completed: sequence=[0-9]+ coverage=.* key=[A-Za-z0-9._-]+\n$/
+    )
+    const keys = await client.listKeys("erasures/")
+    expect(keys).toHaveLength(2)
+    const destination = createS3ErasureDestination(client)
+    const batches = await destination.list!()
+    expect(batches).toHaveLength(1)
+    await verifyStoredErasureBatch({
+      destination,
+      key: batches[0]!,
+      signingPublicKey: signing.publicKey,
+    })
+  })
+
+  it("runs the external daily backup CLI and verifies a same-day retry without a second manifest", async () => {
+    const { test, client } = await freshStorage()
+    const organizationId = await database.createOrganization()
+    await insertErasure(database.pool, organizationId, "pending")
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const tools = getTools()
+    const root = makeRoot()
+    const cli = fileURLToPath(new URL("./cli/external-backup.ts", import.meta.url))
+    const env = {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_AGE_RECIPIENT: age.recipient,
+      PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+      PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+      PORTFOLIO_CONFIG_VERSION: String(CONFIG.version),
+      PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+      PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+      PORTFOLIO_TEMP_DIRECTORY: join(root, "tmp"),
+      PORTFOLIO_R2_ENDPOINT: test.endpoint,
+      PORTFOLIO_R2_BUCKET: test.bucket,
+      PORTFOLIO_R2_ACCESS_KEY_ID: test.accessKeyId,
+      PORTFOLIO_R2_SECRET_ACCESS_KEY: test.secretAccessKey,
+      PATH: `${tools.directory}:${process.env.PATH}`,
+    }
+    const first = await runCli(cli, env)
+    expect({ code: first.code, stderr: first.stderr }).toEqual({ code: 0, stderr: "" })
+    expect(first.stdout).toMatch(
+      /^external backup completed: [A-Za-z0-9-]+ \(daily\/[0-9]{4}-[0-9]{2}-[0-9]{2}\/backup-manifest\.json\)\n$/
+    )
+    const before = await client.listKeys("daily/")
+    const second = await runCli(cli, env)
+    expect({ code: second.code, stderr: second.stderr }).toEqual({ code: 0, stderr: "" })
+    expect(second.stdout).toMatch(
+      /^external backup verified: [A-Za-z0-9-]+ \(daily\/[0-9]{4}-[0-9]{2}-[0-9]{2}\/backup-manifest\.json\)\n$/
+    )
+    expect(await client.listKeys("daily/")).toEqual(before)
   })
 })
