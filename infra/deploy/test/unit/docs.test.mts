@@ -11,4 +11,10 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     assert.match(guide, /^## Orquestrador de slots e worker \(P3o\)$/m)
     assert.doesNotMatch(guide, /^\s*-\s*##\s+/m)
   })
+
+  it("documents the STATE_CORRUPT recovery for a crash between include rename and state save", () => {
+    const guide = readFileSync(GUIDE, "utf8")
+    assert.match(guide, /Recuperação de `STATE_CORRUPT`/)
+    assert.match(guide, /Nunca apague o estado, invente IDs nem sinalize/)
+  })
 })
