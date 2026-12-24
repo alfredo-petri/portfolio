@@ -12,7 +12,7 @@ function fail(): never {
   throw new StrictJsonError()
 }
 
-const decodeUtf8 = new TextDecoder("utf-8", { fatal: true })
+const decodeUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 
 export const decodeStrictUtf8 = (bytes: Buffer): string => {
   let decoded: string

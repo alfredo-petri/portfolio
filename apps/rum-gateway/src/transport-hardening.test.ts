@@ -99,13 +99,20 @@ describe("request smuggling and repeated headers", () => {
   it("rejects Content-Length with Transfer-Encoding without forwarding or echoing", async () => {
     const { gateway, socket, collector, lines } = await setup()
     const sentinel = "smuggle-sentinel"
-    const baseline = await rawExchange(socket, baseRaw())
+    const baseline = await rawExchange(socket, chunkedRaw())
     expect(parseRawStatus(baseline)).toBe(200)
     expect(browserTracePayloads(collector.requests)).toHaveLength(1)
 
     const mutated = rawLines(
-      [...baseLines(), "Transfer-Encoding: chunked", `X-Sentinel: ${sentinel}`],
-      bodyText
+      [
+        "POST /rum/v1/traces HTTP/1.1",
+        "Host: localhost",
+        "Content-Type: application/json",
+        `Content-Length: ${Buffer.byteLength(bodyText)}`,
+        "Transfer-Encoding: chunked",
+        `X-Sentinel: ${sentinel}`,
+      ],
+      `${Buffer.byteLength(bodyText).toString(16)}\r\n${bodyText}\r\n0\r\n\r\n`
     )
     const res = await rawExchange(socket, mutated)
     await expectGeneric400(res)
@@ -171,17 +178,23 @@ describe("request smuggling and repeated headers", () => {
     ["Transfer-Encoding:", 400],
   ])("rejects invalid framing %s", async (framing, expectedStatus) => {
     const { socket, collector } = await setup()
-    const baseline = await rawExchange(socket, baseRaw())
+    const chunked = framing.startsWith("Transfer-Encoding:")
+    const baseline = await rawExchange(socket, chunked ? chunkedRaw() : baseRaw())
     expect(parseRawStatus(baseline)).toBe(200)
     expect(browserTracePayloads(collector.requests)).toHaveLength(1)
 
-    const lines = baseLines()
-    if (framing.startsWith("Content-Length:")) {
-      lines[3] = framing
-    } else {
-      lines.splice(3, 1, framing)
-    }
-    const res = await rawExchange(socket, rawLines(lines, bodyText))
+    const lines = chunked
+      ? [
+          "POST /rum/v1/traces HTTP/1.1",
+          "Host: localhost",
+          "Content-Type: application/json",
+          framing,
+        ]
+      : [baseLines()[0]!, baseLines()[1]!, baseLines()[2]!, framing]
+    const body = chunked
+      ? `${Buffer.byteLength(bodyText).toString(16)}\r\n${bodyText}\r\n0\r\n\r\n`
+      : bodyText
+    const res = await rawExchange(socket, rawLines(lines, body))
     await expectErrorStatus(res, expectedStatus)
     expect(browserTracePayloads(collector.requests)).toHaveLength(1)
   })
@@ -359,7 +372,7 @@ describe("slow, idle and cancelled clients", () => {
 
   it("clears timers and descriptors when clients cancel during headers and body", async () => {
     const { gateway, socket, collector, lines } = await setup({
-      serve: { limits: { headersTimeoutMs: 60, bodyTimeoutMs: 60 } },
+      serve: { limits: { headersTimeoutMs: 500, bodyTimeoutMs: 500 } },
     })
     const beforeFds = readdirSync("/proc/self/fd").length
     const beforeTimers = process
@@ -388,8 +401,13 @@ describe("slow, idle and cancelled clients", () => {
     }
     await Promise.all(aborted)
     await waitFor(() => gateway.connections() === 0)
-    // Wait well beyond both deadlines: retained timers would answer and log or stay active.
-    await new Promise((resolve) => setTimeout(resolve, 200))
+    // Before the 500 ms deadlines: retained timers would still be active here.
+    const cancelledTimers = process
+      .getActiveResourcesInfo()
+      .filter((name) => name === "Timeout").length
+    expect(cancelledTimers).toBeLessThanOrEqual(beforeTimers + 2)
+    // Wait well beyond both deadlines: retained timers would answer and log.
+    await new Promise((resolve) => setTimeout(resolve, 600))
     expect(lines.length).toBe(beforeLines)
     expect(gateway.connections()).toBe(0)
     expect(browserTracePayloads(collector.requests)).toHaveLength(0)
