@@ -114,6 +114,7 @@ export const setupApiProcesses = (database: TestDatabase) => {
     const child = spawn(process.execPath, [...nodeOptions, MAIN], {
       env: {
         PATH: process.env.PATH ?? "",
+        NODE_OPTIONS: "--conditions=development",
         NODE_DISABLE_COMPILE_CACHE: "1",
         DATABASE_URL: database.apiUrl,
         PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,

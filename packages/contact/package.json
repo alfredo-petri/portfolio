@@ -4,12 +4,18 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "production": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
   "scripts": {
     "type-check": "tsc --noEmit -p .",
     "test": "vitest run",
-    "lint": "eslint --max-warnings 0 src"
+    "lint": "eslint --max-warnings 0 src",
+    "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
     "@portfolio/access": "workspace:*",
@@ -22,5 +28,8 @@
     "eslint": "^9.39.4",
     "typescript": "~6.0.3",
     "vitest": "^4.1.7"
-  }
+  },
+  "files": [
+    "dist"
+  ]
 }

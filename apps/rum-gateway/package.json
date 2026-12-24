@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --watch src/main.ts",
-    "start": "node src/main.ts",
+    "dev": "node --conditions=development --watch src/main.ts",
+    "start": "node dist/main.js",
     "type-check": "tsc --noEmit -p .",
     "lint": "eslint --max-warnings 0 src",
-    "test": "vitest run"
+    "test": "NODE_OPTIONS=--conditions=development vitest run",
+    "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
     "@portfolio/runtime-config": "workspace:*",
@@ -22,5 +23,8 @@
     "@vitest/coverage-v8": "4.1.7",
     "typescript": "~6.0.3",
     "vitest": "^4.1.7"
-  }
+  },
+  "files": [
+    "dist"
+  ]
 }

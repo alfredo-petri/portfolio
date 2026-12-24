@@ -211,6 +211,7 @@ const launchMain = (
       PATH: process.env.PATH ?? "",
       HOME: process.env.HOME ?? "",
       TMPDIR: process.env.TMPDIR ?? "",
+      NODE_OPTIONS: "--conditions=development",
       NODE_DISABLE_COMPILE_CACHE: "1",
       PORTFOLIO_RUNTIME_ENV: "production",
       DEPLOYMENT_ENVIRONMENT: "production",

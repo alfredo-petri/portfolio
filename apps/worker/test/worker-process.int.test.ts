@@ -45,6 +45,7 @@ describe("worker process (CA18)", () => {
     child = spawn(process.execPath, [MAIN], {
       env: {
         PATH: process.env.PATH ?? "",
+        NODE_OPTIONS: "--conditions=development",
         NODE_DISABLE_COMPILE_CACHE: "1",
         DATABASE_URL: harness.database.workerUrl,
         WORKER_HEALTH_PORT: String(port),
@@ -137,6 +138,7 @@ describe("worker process shutdown with a stuck job or collector", () => {
     const child = spawn(process.execPath, [MAIN], {
       env: {
         PATH: process.env.PATH ?? "",
+        NODE_OPTIONS: "--conditions=development",
         NODE_DISABLE_COMPILE_CACHE: "1",
         DATABASE_URL: harness.database.workerUrl,
         WORKER_HEALTH_PORT: String(port),
@@ -238,6 +240,7 @@ describe("worker process stopped while it starts", () => {
     const child = spawn(process.execPath, [MAIN], {
       env: {
         PATH: process.env.PATH ?? "",
+        NODE_OPTIONS: "--conditions=development",
         NODE_DISABLE_COMPILE_CACHE: "1",
         DATABASE_URL: harness.database.workerUrl,
         WORKER_HEALTH_PORT: String(await freePort()),

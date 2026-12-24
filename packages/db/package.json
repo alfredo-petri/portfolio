@@ -4,21 +4,40 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./testing": "./src/testing/index.ts",
-    "./testing/global-setup": "./src/testing/global-setup.ts",
-    "./testing/vitest": "./src/testing/test-database.ts"
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "production": "./src/index.ts",
+      "default": "./dist/index.js"
+    },
+    "./testing": {
+      "types": "./src/testing/index.ts",
+      "development": "./src/testing/index.ts",
+      "production": "./src/testing/index.ts",
+      "default": "./dist/testing/index.js"
+    },
+    "./testing/global-setup": {
+      "types": "./src/testing/global-setup.ts",
+      "development": "./src/testing/global-setup.ts",
+      "production": "./src/testing/global-setup.ts"
+    },
+    "./testing/vitest": {
+      "types": "./src/testing/test-database.ts",
+      "development": "./src/testing/test-database.ts",
+      "production": "./src/testing/test-database.ts"
+    }
   },
   "scripts": {
     "type-check": "tsc --noEmit -p .",
     "db:generate": "drizzle-kit generate",
-    "db:check": "drizzle-kit check && node src/cli/check-migrations.ts",
-    "db:migrate": "node src/cli/migrate.ts",
-    "test": "vitest run --project unit",
-    "test:integration": "vitest run --project integration",
-    "bootstrap-owner": "node src/cli/bootstrap-owner.ts",
-    "provision-roles": "node src/cli/provision-roles.ts",
-    "revoke-grant": "node src/cli/revoke-grant.ts"
+    "db:check": "drizzle-kit check && node --conditions=development src/cli/check-migrations.ts",
+    "db:migrate": "node --conditions=development src/cli/migrate.ts",
+    "test": "NODE_OPTIONS=--conditions=development vitest run --project unit",
+    "test:integration": "NODE_OPTIONS=--conditions=development vitest run --project integration",
+    "bootstrap-owner": "node --conditions=development src/cli/bootstrap-owner.ts",
+    "provision-roles": "node --conditions=development src/cli/provision-roles.ts",
+    "revoke-grant": "node --conditions=development src/cli/revoke-grant.ts",
+    "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
     "@portfolio/access": "workspace:*",
@@ -35,5 +54,10 @@
     "drizzle-kit": "^0.31.11",
     "typescript": "~6.0.3",
     "vitest": "^4.1.7"
-  }
+  },
+  "files": [
+    "dist",
+    "migrations",
+    "sql"
+  ]
 }

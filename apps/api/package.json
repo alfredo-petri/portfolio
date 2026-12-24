@@ -4,12 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node --watch src/server.ts",
-    "start": "node src/server.ts",
+    "dev": "node --conditions=development --watch src/server.ts",
+    "start": "node dist/server.js",
     "type-check": "tsc --noEmit -p .",
-    "test:integration": "vitest run --project integration",
+    "test:integration": "NODE_OPTIONS=--conditions=development vitest run --project integration",
     "lint": "eslint --max-warnings 0 src",
-    "test": "vitest run --project unit"
+    "test": "NODE_OPTIONS=--conditions=development vitest run --project unit",
+    "build": "tsc -p tsconfig.build.json"
   },
   "dependencies": {
     "@fastify/rate-limit": "^11.3.0",
@@ -37,5 +38,8 @@
     "@vitest/coverage-v8": "4.1.7",
     "typescript": "~6.0.3",
     "vitest": "^4.1.7"
-  }
+  },
+  "files": [
+    "dist"
+  ]
 }
