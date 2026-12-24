@@ -5,7 +5,6 @@ import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import {
   cpSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -13,7 +12,7 @@ import {
   rmSync,
   unlinkSync,
 } from "node:fs"
-import { dirname, join, relative, resolve, sep } from "node:path"
+import { dirname, join, resolve, sep } from "node:path"
 
 export const ROOT = resolve(import.meta.dirname, "..")
 
@@ -163,19 +162,6 @@ export const pruneRuntime = (target: string) => {
   }
 }
 
-export const deploy = (workspace: string, name: string, target: string) => {
-  const parent = dirname(target)
-  mkdirSync(parent, { recursive: true })
-  rmSync(target, { recursive: true, force: true })
-  run(
-    "pnpm",
-    ["--ignore-scripts", "--filter", name, "deploy", "--prod", "--legacy", "--no-optional", target],
-    { cwd: workspace }
-  )
-  pruneRuntime(target)
-  return target
-}
-
 const deployAsync = async (workspace: string, name: string, target: string) => {
   mkdirSync(dirname(target), { recursive: true })
   rmSync(target, { recursive: true, force: true })
@@ -204,5 +190,3 @@ export const deployIntoTemporaryWorkspace = async (
   )
   return packages
 }
-
-export { existsSync, relative }
