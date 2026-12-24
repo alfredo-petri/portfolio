@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url"
 
 import { afterEach, describe, expect, it } from "vitest"
 
+import { PNPM_ENV, deployIntoTemporaryWorkspace } from "../../../scripts/packaging-runtime.mts"
+
 const root = fileURLToPath(new URL("../../../../", import.meta.url))
 const roots: string[] = []
 afterEach(() => {
@@ -14,30 +16,26 @@ afterEach(() => {
 
 describe("production deployment of the operations package", () => {
   it(
-    "runs the backup CLI after pnpm deploy --prod without devDependencies",
+    "runs the compiled backup CLI after pnpm deploy --prod without devDependencies",
     { timeout: 90_000 },
-    () => {
-      const directory = mkdtempSync(join(tmpdir(), "portfolio-ops-deploy-"))
-      roots.push(directory)
-      const deploy = spawnSync(
-        "pnpm",
-        [
-          "--filter",
-          "@portfolio/operations",
-          "deploy",
-          "--prod",
-          "--legacy",
-          "--offline",
-          "--ignore-scripts",
-          directory,
-        ],
-        { cwd: root, encoding: "utf8", timeout: 75_000, env: { ...process.env, CI: "true" } }
-      )
-      expect(deploy.status, deploy.stderr).toBe(0)
-      expect(existsSync(join(directory, "node_modules", "@portfolio", "db"))).toBe(false)
-      const cli = join(directory, "src", "cli", "local-backup.ts")
+    async () => {
+      const build = spawnSync("pnpm", ["--filter", "@portfolio/operations", "build"], {
+        cwd: root,
+        encoding: "utf8",
+        timeout: 60_000,
+        env: PNPM_ENV,
+      })
+      expect(build.status, build.stderr).toBe(0)
+      const sandbox = mkdtempSync(join(tmpdir(), "portfolio-operations-deploy-"))
+      roots.push(sandbox)
+      const target = join(sandbox, "operations")
+      await deployIntoTemporaryWorkspace(sandbox, [["@portfolio/operations", target]])
+      expect(existsSync(join(target, "node_modules", "@portfolio", "db"))).toBe(false)
+      expect(existsSync(join(target, "src"))).toBe(false)
+      const cli = join(target, "dist", "cli", "local-backup.js")
       expect(existsSync(cli)).toBe(true)
       const result = spawnSync(process.execPath, [cli], {
+        cwd: target,
         encoding: "utf8",
         env: { PATH: process.env.PATH, HOME: process.env.HOME },
         timeout: 15_000,
@@ -46,6 +44,7 @@ describe("production deployment of the operations package", () => {
       expect(result.stdout).toBe("")
       expect(result.stderr).toContain("PORTFOLIO_ERASURE_DESTINATION_DIRECTORY")
       expect(result.stderr).not.toContain("ERR_MODULE_NOT_FOUND")
+      expect(result.stderr).not.toContain("ERR_UNSUPPORTED")
     }
   )
 })

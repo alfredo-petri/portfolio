@@ -4,16 +4,22 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./src/index.ts",
+      "development": "./src/index.ts",
+      "production": "./src/index.ts",
+      "default": "./dist/index.js"
+    }
   },
   "scripts": {
     "type-check": "tsc --noEmit -p .",
-    "test": "vitest run --project unit",
-    "test:integration": "vitest run --project integration",
+    "build": "tsc -p tsconfig.build.json",
+    "test": "NODE_OPTIONS=--conditions=development vitest run --project unit",
+    "test:integration": "NODE_OPTIONS=--conditions=development vitest run --project integration",
     "lint": "eslint --max-warnings 0 src",
-    "backup:local": "node src/cli/local-backup.ts",
-    "prune-local-backups": "node src/cli/prune-local-backups.ts",
-    "mark-pre-migration": "node src/cli/mark-pre-migration.ts"
+    "backup:local": "node --conditions=development src/cli/local-backup.ts",
+    "prune-local-backups": "node --conditions=development src/cli/prune-local-backups.ts",
+    "mark-pre-migration": "node --conditions=development src/cli/mark-pre-migration.ts"
   },
   "dependencies": {
     "age-encryption": "0.4.0",
@@ -27,5 +33,8 @@
     "@vitest/coverage-v8": "4.1.7",
     "typescript": "~6.0.3",
     "vitest": "^4.1.7"
-  }
+  },
+  "files": [
+    "dist"
+  ]
 }
