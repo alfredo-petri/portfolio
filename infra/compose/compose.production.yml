@@ -548,7 +548,7 @@ services:
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
     user: "10005:10005"
     entrypoint:
       - node
@@ -559,6 +559,10 @@ services:
       - path: /etc/portfolio/backup.env
         required: false
     volumes:
+      - type: bind
+        source: /opt/portfolio/operations
+        target: /app
+        read_only: true
       - /var/lib/portfolio/backups:/var/lib/portfolio/backups
       - /var/lib/portfolio/erasures:/var/lib/portfolio/erasures
     tmpfs:
@@ -573,13 +577,18 @@ services:
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
     user: "10005:10005"
     entrypoint:
       - node
     command:
       - /app/dist/cli/erasure-export.js
     working_dir: /app
+    volumes:
+      - type: bind
+        source: /opt/portfolio/operations
+        target: /app
+        read_only: true
     env_file:
       - path: /etc/portfolio/erasure-export.env
         required: false
@@ -595,13 +604,18 @@ services:
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
     user: "10005:10005"
     entrypoint:
       - node
     command:
       - /app/dist/cli/verify-backups.js
     working_dir: /app
+    volumes:
+      - type: bind
+        source: /opt/portfolio/operations
+        target: /app
+        read_only: true
     env_file:
       - path: /etc/portfolio/backup-verify.env
         required: false
@@ -617,13 +631,18 @@ services:
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
     user: "10005:10005"
     entrypoint:
       - node
     command:
       - /app/dist/cli/heartbeat.js
     working_dir: /app
+    volumes:
+      - type: bind
+        source: /opt/portfolio/operations
+        target: /app
+        read_only: true
     env_file:
       - path: /etc/portfolio/heartbeat.env
         required: false
@@ -638,13 +657,18 @@ services:
     <<: *hardening
     profiles:
       - jobs
-    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
     user: "10005:10005"
     entrypoint:
       - node
     command:
       - /app/dist/cli/alerts.js
     working_dir: /app
+    volumes:
+      - type: bind
+        source: /opt/portfolio/operations
+        target: /app
+        read_only: true
     env_file:
       - path: /etc/portfolio/alerts.env
         required: false

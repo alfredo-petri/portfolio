@@ -16,7 +16,6 @@ export const FIXTURE_ENV: Record<string, string> = {
   PORTFOLIO_WORKER_IMAGE: `ghcr.io/alfredo-petri/portfolio-worker@${digest("2")}`,
   PORTFOLIO_WEB_IMAGE: `ghcr.io/alfredo-petri/portfolio-web@${digest("3")}`,
   PORTFOLIO_RUM_GATEWAY_IMAGE: `ghcr.io/alfredo-petri/portfolio-rum-gateway@${digest("4")}`,
-  PORTFOLIO_OPERATIONS_IMAGE: `ghcr.io/alfredo-petri/portfolio-operations@${digest("5")}`,
   SIGNOZ_COLLECTOR_IMAGE: `signoz/signoz-otel-collector@${digest("6")}`,
   SIGNOZ_UI_IMAGE: `signoz/signoz@${digest("7")}`,
   SIGNOZ_KEEPER_IMAGE: `signoz/clickhouse-keeper@${digest("8")}`,
