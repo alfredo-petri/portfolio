@@ -7,11 +7,11 @@
     "dev": "astro dev",
     "build": "astro build",
     "preview": "astro preview",
-    "start": "node src/server/main.ts",
+    "start": "node --conditions=development src/server/main.ts",
     "lint": "eslint",
     "type-check": "astro check",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "test": "NODE_OPTIONS=--conditions=development vitest run",
+    "test:watch": "NODE_OPTIONS=--conditions=development vitest",
     "smoke:redirects": "node scripts/smoke-redirects.ts",
     "test:e2e": "playwright test",
     "vercel:config": "node scripts/vercel-config.ts"
@@ -56,5 +56,8 @@
     "happy-dom": "^21.0.4",
     "typescript": "~6.0.3",
     "vitest": "^4.1.7"
-  }
+  },
+  "files": [
+    "dist"
+  ]
 }

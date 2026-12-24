@@ -23,7 +23,8 @@ Open `http://localhost:4321/` or `http://localhost:4321/pt-br`.
 | --- | --- |
 | `pnpm lint` / `pnpm type-check` / `pnpm format:check` | Lint, static checking and formatting |
 | `pnpm test` | Tooling tests and the web unit, component and build tests |
-| `pnpm build` / `pnpm test:e2e` | Build the site and run the Playwright suite on it |
+| `pnpm build` | Compile the workspace packages and Node apps to JavaScript in `dist/` and build the site |
+| `pnpm test:e2e` | Run the Playwright suite on the built site |
 | `pnpm dev:api` / `pnpm dev:worker` | Run the API or worker with reload after `pnpm db:migrate` |
 | `pnpm db:provision-roles` | Provision the least-privilege PostgreSQL roles and managed object ownership (secret passwords stay in environment variables) |
 | `pnpm db:migrate` | Apply Drizzle migrations, reconcile pg-boss queues and schedules, and grant the reviewed role privileges |
