@@ -52,10 +52,10 @@ describe("parseStrictJson", () => {
     expect(decodeStrictUtf8(Buffer.from("ação", "utf8"))).toBe("ação")
   })
 
-  it("strips a single UTF-8 BOM before parsing", () => {
+  it("keeps a leading UTF-8 BOM so the parser rejects it", () => {
     const decoded = decodeStrictUtf8(Buffer.from("\ufeff{}", "utf8"))
-    expect(decoded).toBe("{}")
-    expect(parseStrictJson(decoded)).toEqual({})
+    expect(decoded).toBe("\ufeff{}")
+    expect(() => parseStrictJson(decoded)).toThrow(StrictJsonError)
     expect(() => parseStrictJson("\ufeff{}")).toThrow(StrictJsonError)
   })
 

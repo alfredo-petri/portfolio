@@ -21,7 +21,7 @@ export const decodeStrictUtf8 = (bytes: Buffer): string => {
   } catch {
     throw new StrictJsonError()
   }
-  return decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded
+  return decoded
 }
 
 const hasUnpairedSurrogate = (value: string): boolean => {

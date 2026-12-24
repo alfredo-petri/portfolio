@@ -64,8 +64,8 @@ const expectNoLeak = async (collector: Collector, lines: string[], sentinel: str
 }
 
 describe("RUM-02 malformed JSON and hostile JSON", () => {
-  it("accepts a valid payload prefixed by a UTF-8 BOM", async () => {
-    const { socket, collector } = await setup()
+  it("rejects a valid payload prefixed by a UTF-8 BOM with generic 400 and no export", async () => {
+    const { gateway, socket, collector, lines } = await setup()
     const body = Buffer.concat([
       Buffer.from([0xef, 0xbb, 0xbf]),
       Buffer.from(JSON.stringify(validPayload())),
@@ -74,9 +74,14 @@ describe("RUM-02 malformed JSON and hostile JSON", () => {
       headers: { "content-type": "application/json" },
       body,
     })
-    expect(response.status).toBe(200)
-    expect(JSON.parse(response.text)).toEqual({})
-    expect(browserTracePayloads(collector.requests)).toHaveLength(1)
+    await expectRejectedGeneric(response)
+    expect(response.headers["cache-control"]).toBe("no-store")
+    expect(browserTracePayloads(collector.requests)).toHaveLength(0)
+    await gateway.telemetry.forceFlush()
+    expect(lines.join("\n")).not.toContain("portfolio-web")
+    for (const forwarded of collector.requests) {
+      expect(forwarded.text).not.toContain("portfolio-web")
+    }
   })
 
   it("rejects malformed, duplicated, extreme, deep and invalid Unicode bodies without echoing", async () => {
