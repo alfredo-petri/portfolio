@@ -1069,7 +1069,9 @@ export class NginxEdgeOrchestrator {
           if (restoredGeneration) {
             const restoredActive = new Set(activeWorkerPidsOf(restoredGeneration))
             for (const pid of restoredGeneration.workerPids) {
-              if (!restoredActive.has(pid)) waitPids.add(pid)
+              // Only workers created by this promotion/rollback can have loaded the failed target;
+              // unrelated slow workers that already existed before it stay out of the wait.
+              if (!restoredActive.has(pid) && !beforePids?.has(pid)) waitPids.add(pid)
             }
           }
           if (restoredGeneration || exposedPids !== undefined) {
