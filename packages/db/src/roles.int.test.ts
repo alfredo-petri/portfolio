@@ -1,10 +1,13 @@
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
+
 import pg from "pg"
 import { afterAll, beforeAll, describe, expect, inject, it } from "vitest"
 
 import { uuidv7 } from "@portfolio/shared-kernel"
 
 import { runMigrations } from "./migrate.ts"
-import { provisionDatabaseRoles, testRolePasswords } from "./roles.ts"
+import { applyDatabasePrivileges, provisionDatabaseRoles, testRolePasswords } from "./roles.ts"
 import { dropDatabase, uniqueTestDatabaseName } from "./testing/index.ts"
 import { REVIEWED_COLUMNS } from "./testing/reviewed-columns.ts"
 import { setupTestDatabase, type TestDatabase } from "./testing/test-database.ts"
@@ -861,5 +864,77 @@ describe("PostgreSQL roles and privileges", () => {
     ).rejects.toMatchObject({
       code: "42501",
     })
+  })
+})
+
+describe("db:migrate create_queue upgrade guards", () => {
+  const database = setupTestDatabase()
+  const MIGRATE = fileURLToPath(new URL("./cli/migrate.ts", import.meta.url))
+  const migrate = () =>
+    spawnSync(process.execPath, [MIGRATE], {
+      encoding: "utf8",
+      env: { ...process.env, DATABASE_URL: database.url },
+    })
+
+  it("exits with 0 on the committed pg-boss wrapper", () => {
+    expect(migrate()).toMatchObject({ status: 0, stdout: "Migrations applied.\n", stderr: "" })
+  })
+
+  it("exits with 1 when pg-boss no longer defines create_queue(text, jsonb)", async () => {
+    const before = await database.adminPool.query<{ definition: string }>(
+      "select pg_get_functiondef('pgboss.create_queue(text,jsonb)'::regprocedure) as definition"
+    )
+    const definition = before.rows[0]!.definition
+    await database.adminPool.query("drop function pgboss.create_queue(text, jsonb)")
+    try {
+      const result = migrate()
+      expect(result.status).toBe(1)
+      expect(result.stdout).toBe("")
+      expect(result.stderr).toMatch(
+        /^migrate failed: database operation failed(?: \([0-9A-Z]{5}\))?\n$/
+      )
+      const client = new pg.Client({ connectionString: database.url })
+      client.on("error", () => undefined)
+      await client.connect()
+      try {
+        await expect(applyDatabasePrivileges(client)).rejects.toThrow(
+          /pg-boss no longer has create_queue\(text, jsonb\)/
+        )
+      } finally {
+        await client.end()
+      }
+    } finally {
+      await database.adminPool.query(definition)
+      await database.adminPool.query(
+        "alter function pgboss.create_queue(text, jsonb) owner to portfolio_migration"
+      )
+    }
+  })
+
+  it("exits with 1 when pg-boss adds a new create_queue overload", async () => {
+    await database.adminPool.query(
+      `create function pgboss.create_queue(queue_name text, options jsonb, extra boolean)
+         returns void language plpgsql as $$ begin end $$`
+    )
+    try {
+      const result = migrate()
+      expect(result.status).toBe(1)
+      expect(result.stdout).toBe("")
+      expect(result.stderr).toMatch(
+        /^migrate failed: database operation failed(?: \([0-9A-Z]{5}\))?\n$/
+      )
+      const client = new pg.Client({ connectionString: database.url })
+      client.on("error", () => undefined)
+      await client.connect()
+      try {
+        await expect(applyDatabasePrivileges(client)).rejects.toThrow(
+          /pg-boss has a new create_queue overload/
+        )
+      } finally {
+        await client.end()
+      }
+    } finally {
+      await database.adminPool.query("drop function pgboss.create_queue(text, jsonb, boolean)")
+    }
   })
 })

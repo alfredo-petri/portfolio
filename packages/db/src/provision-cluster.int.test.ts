@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { uuidv7 } from "@portfolio/shared-kernel"
 
 import {
+  DATABASE_ROLE_NAMES,
   LOGIN_ROLES,
   databaseUrlForRole,
   provisionDatabaseRoles,
@@ -203,6 +204,97 @@ describe.skipIf(skipsBackupDrill(process.env))(
       )
 
       expect(results.filter((result) => result.status === "rejected")).toEqual([])
+    })
+
+    it("keeps CONNECT and TEMPORARY closed on postgres and other databases while the admin login reaches postgres", async () => {
+      const database = await createDatabase()
+      const otherName = `portfolio_other_${randomBytes(4).toString("hex")}`
+      const passwords = newPasswords()
+      await withClient(cluster.adminUrl, (admin) => admin.query(`create database "${otherName}"`))
+      try {
+        await database.provision(passwords)
+        await withClient(cluster.adminUrl, async (admin) => {
+          const roleNames = LOGIN_ROLES.map((role) => DATABASE_ROLE_NAMES[role])
+          const trigger = DATABASE_ROLE_NAMES.erasureTrigger
+          for (const name of ["postgres", otherName]) {
+            for (const role of [...roleNames, trigger]) {
+              const { rows } = await admin.query<{ connect: boolean; temporary: boolean }>(
+                `select pg_catalog.has_database_privilege($1, $2, 'CONNECT') as connect,
+                        pg_catalog.has_database_privilege($1, $2, 'TEMPORARY') as temporary`,
+                [role, name]
+              )
+              expect(rows[0], `${role} on ${name}`).toEqual({ connect: false, temporary: false })
+            }
+            const publicAcl = await admin.query<{ count: number }>(
+              `select count(*)::int as count
+                 from pg_catalog.pg_database d,
+                      lateral aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a
+                where d.datname = $1 and a.grantee = 0`,
+              [name]
+            )
+            expect(publicAcl.rows[0]?.count, `PUBLIC ACL on ${name}`).toBe(0)
+          }
+          const adminGrant = await admin.query<{ ok: boolean }>(
+            `select exists (
+               select 1
+                 from pg_catalog.pg_database d,
+                      lateral aclexplode(d.datacl) a
+                where d.datname = 'postgres'
+                  and a.grantee = (select oid from pg_catalog.pg_roles where rolname = current_user)
+                  and a.privilege_type = 'CONNECT'
+             ) as ok`
+          )
+          expect(adminGrant.rows[0]?.ok).toBe(true)
+          expect(
+            await admin.query("select 1 from pg_catalog.pg_database where datname = 'postgres'")
+          ).toMatchObject({ rowCount: 1 })
+        })
+        // The administrative login keeps reaching postgres for the provisioning lock.
+        await withClient(
+          (() => {
+            const url = new URL(cluster.adminUrl)
+            url.pathname = "/postgres"
+            return url.toString()
+          })(),
+          (admin) => admin.query("select 1")
+        )
+        for (const role of LOGIN_ROLES) {
+          await expect(
+            withClient(
+              databaseUrlForRole(cluster.adminUrl, otherName, role, passwords),
+              async () => undefined
+            ),
+            `other database ${role}`
+          ).rejects.toMatchObject({ code: "42501" })
+          await expect(
+            withClient(databaseUrlForRole(cluster.adminUrl, otherName, role, passwords), (client) =>
+              client.query("select 1")
+            ),
+            `other database query ${role}`
+          ).rejects.toMatchObject({ code: "42501" })
+        }
+        for (const role of LOGIN_ROLES) {
+          await withClient(database.url(role, passwords), async (client) => {
+            const privileges = await client.query<{ connect: boolean; temporary: boolean }>(
+              `select pg_catalog.has_database_privilege(current_user, current_database(), 'CONNECT') as connect,
+                      pg_catalog.has_database_privilege(current_user, current_database(), 'TEMPORARY') as temporary`
+            )
+            expect(privileges.rows[0], `${role} on target`).toEqual({
+              connect: true,
+              temporary: false,
+            })
+          })
+        }
+        await withClient(database.url("api", passwords), async (api) => {
+          await expect(
+            api.query("create temp table forbidden_temp (id integer)")
+          ).rejects.toMatchObject({ code: "42501" })
+        })
+      } finally {
+        await withClient(cluster.adminUrl, (admin) =>
+          admin.query(`drop database if exists "${otherName}" with (force)`)
+        )
+      }
     })
 
     describe("with every statement in the server log", () => {
