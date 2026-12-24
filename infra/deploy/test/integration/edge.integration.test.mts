@@ -1989,6 +1989,19 @@ await orchestrator.rollback("web")
           onStarted: () => markSlowStarted?.(),
           release: slowRelease,
         }
+        const routeDeadline = Date.now() + 8_000
+        for (;;) {
+          const probe = await requestHttps({
+            port: fixture.httpsPort,
+            path: "/",
+            headers: { Connection: "close" },
+          })
+          if (probe.status === 200 && probe.body.startsWith("web-b ")) break
+          if (Date.now() >= routeDeadline) {
+            throw new Error(`new connections did not reach web-b: ${probe.status} ${probe.body}`)
+          }
+          await sleep(50)
+        }
         slowPromise = requestHttps({ port: fixture.httpsPort, path: "/slow" })
         void slowPromise.then(() => {
           slowSettled = true
