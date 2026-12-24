@@ -330,7 +330,12 @@ describe("web server on a Unix socket", () => {
     for (const mode of MODES) {
       await withServer(mode, async (socket) => {
         for (const method of ["GET", "POST"]) {
-          for (const path of ["/_server-islands/ThemeToggle", "/_server-islands/"]) {
+          for (const path of [
+            "/_server-islands/ThemeToggle",
+            "/_server-islands/",
+            "//_server-islands/x",
+            "/%2f_server-islands/x",
+          ]) {
             const response = await request(socket, path, method)
             expect(response.status, `${mode} ${method} ${path}`).toBe(404)
             expect(response.headers.location, `${mode} ${method} ${path}`).toBeUndefined()

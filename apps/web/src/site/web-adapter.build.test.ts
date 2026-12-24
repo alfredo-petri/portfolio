@@ -28,6 +28,8 @@ const VERSION = (
   JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as { version: string }
 ).version
 const ORIGIN = "https://alfredopetri.dev.br"
+const RELEASED_RUM_NOTE =
+  "Add browser RUM behind the explicit `WEB_RUM=true` build flag. With the flag unset (the Vercel default), the static build keeps the same HTML, assets and CSS; Tailwind excludes `src/rum` and `apps/web/CHANGELOG.md` so release notes do not change the CSS. When enabled, the web build emits a hashed script that reads the version and commit from the page metadata and sends Web Vitals (LCP, INP, CLS) and JS errors to the same-origin RUM gateway (`POST /rum/v1/traces`) using the closed OTLP contract, with an ephemeral instance id, fixed route literals, SHA-256 error fingerprints and no `deployment.environment`, cookies, referrer, PII or CORS. The Playwright suite drives the real Node wrapper and RUM gateway in `production`, `preview` and `isolated` modes, runs Firefox and WebKit against a real HTTP server to verify the same-origin `Origin` header without cookie or referer, and measures the Home JavaScript budget with RUM enabled (102,945 B gzip). The browser script uses CORS mode on the same URL to preserve `Origin`, bounds error batches (20 spans, up to 3 sends), clamps timestamps to the D-059 window, checks `PerformanceObserver.supportedEntryTypes` and a prior visible state before sending CLS (background loads never shown send no CLS), uses CLS session windows, skips LCP on hidden loads and discards LCP entries after the first hidden (including records taken while hiding), and reports updated INP/CLS after returning to the tab; the P3s aggregation criterion uses the last `web_vital.value` per `service.instance.id` and metric.\n\nAlso apply the web wrapper review findings: only a missing file (including `ENAMETOOLONG`) answers 404 (other open or read errors answer 500 with `no-store`), raw `#` in the request target answers 400 without `Location`, `/_server-islands/*` answers the bilingual 404 on GET and POST, shutdown tests drain by events and pass the release file in both spawn branches (pending after 250 ms without it), descriptor checks poll until zero with a deadline on both client roots and a file larger than the socket buffer, aborts cover the 404 page, no TCP listener is asserted, a second process on the same socket exits with code 1 naming `WEB_SOCKET_PATH` while the first keeps serving, and test sockets stay in `tmpdir()`."
 // Served by the Node wrapper at runtime from the same computed origin; static builds emit them.
 const RUNTIME_GENERATED_FILES = ["robots.txt", "sitemap-0.xml", "sitemap-index.xml"] as const
 const BUILD_KEYS = [
@@ -176,10 +178,9 @@ describe("web build with WEB_ADAPTER=node", () => {
     const base = buildCssCopy("base")
     const generated = buildCssCopy("generated-changelog", (app) => {
       const changelog = readFileSync(join(app, "CHANGELOG.md"), "utf8")
-      const changeset = readFileSync(join(ROOT, ".changeset", "browser-rum.md"), "utf8")
       writeFileSync(
         join(app, "CHANGELOG.md"),
-        `${changelog}\n## 0.4.3 — 2026-12-24\n\n### Minor Changes\n\n- ${releaseWords}\n\n${changeset}\n`
+        `${changelog}\n## 0.4.3 — 2026-12-24\n\n### Minor Changes\n\n- ${releaseWords}\n\n${RELEASED_RUM_NOTE}\n`
       )
     })
     expect(generated).toEqual(base)

@@ -213,9 +213,13 @@ export const createWebHandler = ({
 
     const { pathname } = parsed
     const isRead = method === "GET" || method === "HEAD"
+    const consolidatedPath = pathname.replace(/^\/+/, "/")
 
     // This static site has no server islands; keep Astro's internal endpoint from answering.
-    if (pathname === "/_server-islands" || pathname.startsWith("/_server-islands/")) {
+    if (
+      consolidatedPath === "/_server-islands" ||
+      consolidatedPath.startsWith("/_server-islands/")
+    ) {
       sendNotFound(res, method)
       return
     }
