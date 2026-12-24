@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import pg from "pg"
@@ -806,7 +806,9 @@ while [ ! -f "${release}" ]; do sleep 0.05; done
         const [secondCode] = (await once(second, "close")) as [number | null]
         expect(secondCode).toBe(1)
         expect(secondOutput.stdout).toBe("")
-        expect(secondOutput.stderr).toContain("local backup failed")
+        expect(secondOutput.stderr).toContain(
+          "local backup failed: another local backup operation is already running"
+        )
         // The refused run did not delete the active run's temporary plaintext or lock.
         expect(filesContaining(directory, "PGDMP PLAINTEXT CONCURRENT").length).toBe(1)
         expect(existsSync(join(directory, ".operation.lock"))).toBe(true)
@@ -1276,5 +1278,148 @@ sleep 30
         state: "pending",
       })
     )
+  })
+  it("blocks the manifest if the export clock goes backwards after the snapshot", async () => {
+    const organizationId = await database.createOrganization()
+    await insertErasure(database.pool, organizationId, "pending")
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const tools = getTools()
+    const root = makeRoot()
+    const directory = join(root, "backwards-backups")
+    let calls = 0
+    const backwardsClock = {
+      now: async () => {
+        calls += 1
+        return new Date(calls === 1 ? "2030-02-03T04:05:06.000Z" : "2030-02-03T04:05:05.000Z")
+      },
+    }
+    const error = await createLocalBackup({
+      connectionString: database.backupUrl,
+      directory,
+      kind: "manual",
+      configVersion: CONFIG.version,
+      configSha256: CONFIG.sha256,
+      configSize: CONFIG.size,
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+      clock: backwardsClock,
+      erasureDestination: createLocalErasureDestination(join(root, "backwards-erasures")),
+      pgDumpBinary: tools.pgDump,
+      pgRestoreBinary: tools.pgRestore,
+    }).catch((failure: Error) => failure)
+    expect(String(error)).toMatch(/coverage precedes the snapshot/)
+    expect(readdirSync(directory).filter((entry) => !entry.startsWith("."))).toEqual([])
+    expect(existsSync(join(directory, ".tmp")) ? readdirSync(join(directory, ".tmp")) : []).toEqual(
+      []
+    )
+  })
+
+  it("blocks the manifest when a temporary ciphertext is tampered before verification", async () => {
+    const organizationId = await database.createOrganization()
+    await insertErasure(database.pool, organizationId, "pending")
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const tools = getTools()
+    const root = makeRoot()
+    const directory = join(root, "tampered-temp-backups")
+    const tampering = {
+      syncFile: (path: string) => {
+        if (basename(path) === "backup-manifest.json") {
+          writeFileSync(join(dirname(path), "database.dump.age"), "age-encryption.org/v1\ntampered")
+        }
+      },
+      syncDirectory: () => undefined,
+    }
+    const error = await createLocalBackup({
+      connectionString: database.backupUrl,
+      directory,
+      kind: "manual",
+      configVersion: CONFIG.version,
+      configSha256: CONFIG.sha256,
+      configSize: CONFIG.size,
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+      clock: new PostgresClock(database.pool),
+      erasureDestination: createLocalErasureDestination(join(root, "tampered-erasures")),
+      durability: tampering,
+      pgDumpBinary: tools.pgDump,
+      pgRestoreBinary: tools.pgRestore,
+    }).catch((failure: Error) => failure)
+    expect(String(error)).toMatch(/backup file (hash|size) mismatch/)
+    expect(readdirSync(directory).filter((entry) => !entry.startsWith("."))).toEqual([])
+    expect(existsSync(join(directory, ".operation.lock"))).toBe(false)
+  })
+
+  it("CLIs report the specific lock refusal cause and keep an invalid lock path intact", async () => {
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const root = makeRoot()
+    const directory = join(root, "refused-backups")
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    const lockPath = join(directory, ".operation.lock")
+    writeFileSync(lockPath, "preserve me", { mode: 0o600 })
+    const spawnCli = async (cli: string, env: Record<string, string>, args: string[] = []) => {
+      const child = spawn(process.execPath, [cli, ...args], {
+        env: { ...process.env, ...env },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let stdout = ""
+      let stderr = ""
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      const [code] = (await once(child, "close")) as [number | null]
+      return { code, stdout, stderr }
+    }
+    const specific =
+      "local backup operation is not safe to start: local backup lock path is not a directory"
+    const localBackup = fileURLToPath(new URL("./cli/local-backup.ts", import.meta.url))
+    const backupResult = await spawnCli(localBackup, {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_BACKUP_DIRECTORY: directory,
+      PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: join(root, "refused-erasures"),
+      PORTFOLIO_BACKUP_KIND: "manual",
+      PORTFOLIO_AGE_RECIPIENT: age.recipient,
+      PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+      PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+      PORTFOLIO_CONFIG_VERSION: "4",
+      PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+      PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+    })
+    expect(backupResult.code).toBe(1)
+    expect(backupResult.stdout).toBe("")
+    expect(backupResult.stderr).toBe(`local backup failed: ${specific}\n`)
+
+    const prune = fileURLToPath(new URL("./cli/prune-local-backups.ts", import.meta.url))
+    const pruneResult = await spawnCli(prune, {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_BACKUP_DIRECTORY: directory,
+      PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+        "host-ed25519:test-1": signing.publicKey,
+      }),
+    })
+    expect(pruneResult.code).toBe(1)
+    expect(pruneResult.stdout).toBe("")
+    expect(pruneResult.stderr).toBe(`local backup retention failed: ${specific}\n`)
+
+    const mark = fileURLToPath(new URL("./cli/mark-pre-migration.ts", import.meta.url))
+    const markResult = await spawnCli(
+      mark,
+      {
+        PORTFOLIO_BACKUP_DIRECTORY: directory,
+        PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+          "host-ed25519:test-1": signing.publicKey,
+        }),
+      },
+      ["--backup-id", "20300203T040506Z-abcdef", "--deploy-validated"]
+    )
+    expect(markResult.code).toBe(1)
+    expect(markResult.stdout).toBe("")
+    expect(markResult.stderr).toBe(`pre-migration state failed: ${specific}\n`)
+
+    expect(statSync(lockPath).isFile()).toBe(true)
+    expect(readFileSync(lockPath, "utf8")).toBe("preserve me")
   })
 })

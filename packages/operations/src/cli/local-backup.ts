@@ -9,6 +9,33 @@ import { cleanupActiveTempDirectories } from "../temp.ts"
 const USAGE =
   "local-backup: DATABASE_URL, PORTFOLIO_BACKUP_DIRECTORY, PORTFOLIO_ERASURE_DESTINATION_DIRECTORY, PORTFOLIO_AGE_RECIPIENT, PORTFOLIO_SIGNING_PRIVATE_KEY, PORTFOLIO_SIGNING_KEY_REF, PORTFOLIO_CONFIG_VERSION, PORTFOLIO_CONFIG_SHA256 and PORTFOLIO_CONFIG_SIZE are required.\n"
 
+const SAFE_FAILURE_PREFIXES = [
+  "another local backup operation is already running",
+  "could not acquire the local backup operation lock",
+  "local backup ",
+  "age encryption failed",
+  "age decryption failed",
+  "pg_dump failed",
+  "dump verification failed",
+  "a durable erasure destination is required",
+  "persisted erasure batch differs from the exported one",
+  "erasure export coverage precedes the snapshot",
+  "backup manifest signature is invalid",
+  "backup file ",
+  "backup directory already exists",
+  "config version must be a positive integer",
+] as const
+
+// Only fixed messages produced by this package enter stderr; unexpected errors cannot leak paths,
+// SQL, credentials or configuration values.
+const describeBackupFailure = (error: unknown): string => {
+  const message = error instanceof Error ? error.message : ""
+  for (const prefix of SAFE_FAILURE_PREFIXES) {
+    if (message === prefix || message.startsWith(prefix)) return message
+  }
+  return "local backup failed"
+}
+
 const write = (stream: NodeJS.WriteStream, text: string): Promise<void> =>
   new Promise((resolve) => {
     stream.write(text, () => resolve())
@@ -125,9 +152,15 @@ const main = async (): Promise<void> => {
       await write(process.stdout, `local backup completed: ${result.manifest.id}\n`)
       process.exitCode = 0
     }
-  } catch {
+  } catch (error) {
     if (signalCode === null) {
-      await write(process.stderr, "local backup failed\n")
+      const cause = describeBackupFailure(error)
+      await write(
+        process.stderr,
+        cause === "local backup failed"
+          ? "local backup failed\n"
+          : `local backup failed: ${cause}\n`
+      )
       process.exitCode = 1
     }
   } finally {

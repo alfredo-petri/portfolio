@@ -2,6 +2,7 @@ import pg from "pg"
 
 import { PostgresClock } from "../clock.ts"
 import { pruneLocalBackups, retentionFailed } from "../local-retention.ts"
+import { describeOperationLockFailure } from "../lock.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
 
 const USAGE =
@@ -60,8 +61,14 @@ const main = async (): Promise<void> => {
     } else {
       process.exitCode = 0
     }
-  } catch {
-    await write(process.stderr, "local backup retention failed\n")
+  } catch (error) {
+    const cause = describeOperationLockFailure(error)
+    await write(
+      process.stderr,
+      cause === null
+        ? "local backup retention failed\n"
+        : `local backup retention failed: ${cause}\n`
+    )
     process.exitCode = 1
   } finally {
     await client.end().catch(() => undefined)

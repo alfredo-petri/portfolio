@@ -7,7 +7,7 @@ import {
   markObservationClosed,
   verifyLocalBackup,
 } from "../local-retention.ts"
-import { acquireOperationLock } from "../lock.ts"
+import { acquireOperationLock, describeOperationLockFailure } from "../lock.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
 
 const USAGE =
@@ -68,8 +68,12 @@ const main = async (): Promise<void> => {
     if (observationClosed) markObservationClosed(directory)
     await write(process.stdout, `pre-migration state updated: ${backupId}\n`)
     process.exitCode = 0
-  } catch {
-    await write(process.stderr, "pre-migration state failed\n")
+  } catch (error) {
+    const cause = describeOperationLockFailure(error)
+    await write(
+      process.stderr,
+      cause === null ? "pre-migration state failed\n" : `pre-migration state failed: ${cause}\n`
+    )
     process.exitCode = 1
   } finally {
     lock?.release()
