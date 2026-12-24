@@ -19,10 +19,13 @@ import { afterEach, describe, expect, inject, it } from "vitest"
 import {
   bootstrapOwner,
   closePool,
+  createContactErasureRecoveryUnitOfWork,
+  createContactErasureUnitOfWork,
   createDatabase,
   listenPoolErrors,
   runMigrations,
 } from "@portfolio/db"
+import { eraseContactMessage, recoverStalledErasures } from "../../contact/src/index.ts"
 import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
@@ -312,7 +315,7 @@ const restoreIntoNewDatabase = async (
   world: World,
   database: { pool: pg.Pool; backupUrl: string },
   bundle: RestorationBundleOptions,
-  options: { bootstrap?: boolean; bootstrapEmail?: string } = {}
+  options: { bootstrap?: boolean; bootstrapEmail?: string; sanitize?: boolean } = {}
 ) => {
   const adminUrl = inject("adminDatabaseUrl")
   const name = uniqueTestDatabaseName()
@@ -331,6 +334,7 @@ const restoreIntoNewDatabase = async (
         migrate: (connection) => runMigrations(connection),
         pgRestoreBinary: world.tools.pgRestore,
         tempRoot: join(world.root, `tmp-${name}`),
+        ...(options.sanitize !== undefined ? { sanitize: options.sanitize } : {}),
         bootstrapOwner:
           options.bootstrap === false || !organizationId
             ? undefined
@@ -1613,6 +1617,197 @@ sleep 30
       expect(existsSync(tempRoot) ? readdirSync(tempRoot) : []).toEqual([])
     } finally {
       await dropDatabase(adminUrl, name)
+    }
+  })
+})
+
+describe("restoration owner and ACL adoption (Spec 004, 6.4/8.2, P3r)", () => {
+  const database = setupTestDatabase()
+
+  it("adopts both SECURITY DEFINER erasure functions and lets the worker refuse a closed registry", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId, { job: "both" })
+    const backup = await takeBackup(world, database.backupUrl)
+    const restored = await restoreIntoNewDatabase(
+      world,
+      database,
+      buildBundle(world, database, backup, { finalAt: "2026-12-24T10:11:00.000Z" }),
+      { bootstrap: false }
+    )
+    const adminUrl = inject("adminDatabaseUrl")
+    try {
+      const messageId = randomUUID()
+      const operationId = randomUUID()
+      await withTargetPool(adminUrl, restored.name, async (pool) => {
+        const { rows: owners } = await pool.query<{ name: string; owner: string }>(
+          `select p.proname as name, pg_catalog.pg_get_userbyid(p.proowner) as owner
+             from pg_catalog.pg_proc p
+            where p.oid in (
+              'app.register_erasure()'::regprocedure,
+              'app.erasure_registry_state(uuid,uuid)'::regprocedure
+            )
+            order by p.proname`
+        )
+        expect(owners).toEqual([
+          { name: "erasure_registry_state", owner: "portfolio_erasure_trigger" },
+          { name: "register_erasure", owner: "portfolio_erasure_trigger" },
+        ])
+        const { rows: acl } = await pool.query<{
+          worker: boolean
+          api: boolean
+          backup: boolean
+          public_grants: number
+        }>(
+          `select
+             pg_catalog.has_function_privilege(
+               'portfolio_worker', 'app.erasure_registry_state(uuid,uuid)', 'EXECUTE'
+             ) as worker,
+             pg_catalog.has_function_privilege(
+               'portfolio_api', 'app.erasure_registry_state(uuid,uuid)', 'EXECUTE'
+             ) as api,
+             pg_catalog.has_function_privilege(
+               'portfolio_backup', 'app.erasure_registry_state(uuid,uuid)', 'EXECUTE'
+             ) as backup,
+             (select count(*)::int
+                from pg_catalog.pg_proc p,
+                     lateral pg_catalog.aclexplode(
+                       coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))
+                     ) a
+               where p.oid = 'app.erasure_registry_state(uuid,uuid)'::regprocedure
+                 and a.grantee = 0) as public_grants`
+        )
+        expect(acl).toEqual([{ worker: true, api: false, backup: false, public_grants: 0 }])
+
+        await pool.query(
+          `insert into app.contact_message
+             (organization_id, id, locale, name, email, message, received_at)
+           values ($1, $2, 'en', 'Restored worker person', 'worker@example.com',
+                   'Must stay intact', '2026-12-24T10:20:00Z')`,
+          [organizationId, messageId]
+        )
+        await pool.query(
+          `insert into app.operation
+             (organization_id, id, actor_key, action, resource_type, resource_id, idempotency_key,
+              request_hash, status, response, created_at)
+           values ($1, $2, 'user:example-owner', 'contact-message.erase', 'contact-message', $3,
+                   $4, 'hash', 'pending', '{"statusCode":202}'::jsonb,
+                   '2026-12-24T10:21:00Z')`,
+          [organizationId, operationId, messageId, randomUUID()]
+        )
+        await pool.query(
+          `update app.erasure_registry
+              set state = 'denied', state_version = 2, reason = 'denied',
+                  sequence = nextval('app.erasure_registry_sequence')
+            where organization_id = $1 and operation_id = $2`,
+          [organizationId, operationId]
+        )
+      })
+
+      const workerPool = new pg.Pool({
+        connectionString: testDatabaseUrlForRole(adminUrl, restored.name, "worker"),
+        max: 2,
+      })
+      listenPoolErrors(workerPool, () => undefined)
+      try {
+        const workerDb = createDatabase({ client: workerPool })
+        const workerClock = { now: () => new Date("2026-12-24T10:22:00.000Z") }
+        const refused = await eraseContactMessage({
+          unitOfWork: createContactErasureUnitOfWork(workerDb, {} as never, workerClock),
+          clock: workerClock,
+        })({
+          organizationId,
+          operationId,
+          messageId,
+          traceparent: null,
+          traceId: null,
+        })
+        expect(refused).toEqual({
+          outcome: "refused",
+          operationId,
+          reason: "registry_closed",
+        })
+        const recovered = await recoverStalledErasures({
+          unitOfWork: createContactErasureRecoveryUnitOfWork(workerDb, {} as never),
+        })()
+        expect(recovered).toMatchObject({ requeued: 0, exhausted: 0 })
+      } finally {
+        await closePool(workerPool).catch(() => false)
+      }
+      await withTargetPool(adminUrl, restored.name, async (pool) => {
+        const state = await pool.query(
+          `select
+             (select name from app.contact_message where id = $2) as name,
+             (select status from app.operation where id = $1) as status,
+             (select state from app.erasure_registry where operation_id = $1) as registered`,
+          [operationId, messageId]
+        )
+        expect(state.rows).toEqual([
+          { name: "Restored worker person", status: "pending", registered: "denied" },
+        ])
+      })
+    } finally {
+      await dropDatabase(adminUrl, restored.name)
+    }
+  })
+})
+
+describe("restoration always sanitizes authentication (Spec 004, 8.2, P3r)", () => {
+  const database = setupTestDatabase()
+
+  it("rejects sanitize:false and sanitizes sessions, verifications, OAuth tokens and grants", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    await database.pool.query(
+      `insert into app.access_grant (organization_id, id, user_id, role, granted_by)
+       values ($1, $2, 'example-owner', 'owner', 'bootstrap')`,
+      [organizationId, randomUUID()]
+    )
+    await database.pool.query(
+      `insert into auth.user (id, name, email, email_verified)
+       values ('sanitize-user', 'Synthetic Owner', 'sanitize@example.com', true)`
+    )
+    await database.pool.query(
+      `insert into auth.session (id, expires_at, token, user_id)
+       values ('sanitize-session', '2027-01-01T00:00:00Z', 'sanitize-token', 'sanitize-user')`
+    )
+    await database.pool.query(
+      `insert into auth.account (id, account_id, provider_id, user_id, access_token, refresh_token, id_token)
+       values ('sanitize-account', 'sanitize-0001', 'github', 'sanitize-user',
+               'access', 'refresh', 'id')`
+    )
+    await database.pool.query(
+      `insert into auth.verification (id, identifier, value, expires_at)
+       values ('sanitize-verification', 'identifier', 'value', '2027-01-01T00:00:00Z')`
+    )
+    const backup = await takeBackup(world, database.backupUrl)
+    const bundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+    })
+
+    await expect(
+      restoreIntoNewDatabase(world, database, bundle, { bootstrap: false, sanitize: false })
+    ).rejects.toThrow(/saniti[sz]e/i)
+
+    const restored = await restoreIntoNewDatabase(world, database, bundle, { bootstrap: false })
+    try {
+      expect(restored.result.sanitized).not.toBeNull()
+      await withTargetPool(restored.adminUrl, restored.name, async (pool) => {
+        const { rows } = await pool.query(
+          `select
+             (select count(*)::int from auth.session) as sessions,
+             (select count(*)::int from auth.verification) as verifications,
+             (select access_token is null and refresh_token is null and id_token is null
+                from auth.account where id = 'sanitize-account') as tokens_cleared,
+             (select count(*)::int from app.access_grant where revoked_at is null) as active_grants`
+        )
+        expect(rows).toEqual([
+          { sessions: 0, verifications: 0, tokens_cleared: true, active_grants: 0 },
+        ])
+      })
+    } finally {
+      await dropDatabase(restored.adminUrl, restored.name)
     }
   })
 })

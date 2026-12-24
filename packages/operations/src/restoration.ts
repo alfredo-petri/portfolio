@@ -156,7 +156,7 @@ export type IsolatedRestoreResult = {
   activeConfig: ActiveRestoredConfig
   coverage: RestorationCoverage
   merge: RestorationMergeReport
-  sanitized: SanitizedAuthResult | null
+  sanitized: SanitizedAuthResult
   bootstrapRan: boolean
 }
 
@@ -589,13 +589,49 @@ const compareBaselineCounts = (
 }
 
 const verifyTriggerOwner = async (client: pg.Client): Promise<void> => {
-  const { rows } = await client.query<{ owner: string | null }>(
-    `select pg_catalog.pg_get_userbyid(p.proowner) as owner
+  const { rows: owners } = await client.query<{ name: string; owner: string | null }>(
+    `select p.proname as name, pg_catalog.pg_get_userbyid(p.proowner) as owner
        from pg_catalog.pg_proc p
-      where p.oid = to_regprocedure('app.register_erasure()')`
+      where p.oid in (
+        'app.register_erasure()'::regprocedure,
+        'app.erasure_registry_state(uuid,uuid)'::regprocedure
+      )`
   )
-  if (rows[0]?.owner !== "portfolio_erasure_trigger") {
-    throw new Error("the restored erasure trigger has the wrong owner")
+  const expected = ["erasure_registry_state", "register_erasure"]
+  if (
+    owners.length !== expected.length ||
+    expected.some((name) => !owners.some((row) => row.name === name)) ||
+    owners.some((row) => row.owner !== "portfolio_erasure_trigger")
+  ) {
+    throw new Error("the restored erasure functions have the wrong owner")
+  }
+  const signatures: readonly { signature: string; worker: boolean }[] = [
+    { signature: "app.register_erasure()", worker: false },
+    { signature: "app.erasure_registry_state(uuid,uuid)", worker: true },
+  ]
+  for (const { signature, worker } of signatures) {
+    const { rows } = await client.query<{
+      worker: boolean
+      api: boolean
+      backup: boolean
+      public_grants: number
+    }>(
+      `select
+         pg_catalog.has_function_privilege('portfolio_worker', $1::regprocedure, 'EXECUTE') as worker,
+         pg_catalog.has_function_privilege('portfolio_api', $1::regprocedure, 'EXECUTE') as api,
+         pg_catalog.has_function_privilege('portfolio_backup', $1::regprocedure, 'EXECUTE') as backup,
+         (select count(*)::int
+            from pg_catalog.pg_proc p,
+                 lateral pg_catalog.aclexplode(
+                   coalesce(p.proacl, pg_catalog.acldefault('f', p.proowner))
+                 ) a
+           where p.oid = $1::regprocedure and a.grantee = 0) as public_grants`,
+      [signature]
+    )
+    const acl = rows[0]
+    if (!acl || acl.worker !== worker || acl.api || acl.backup || acl.public_grants !== 0) {
+      throw new Error("the restored erasure function privileges are invalid")
+    }
   }
 }
 
@@ -892,6 +928,9 @@ const writeClearDump = (path: string, bytes: Uint8Array): void => {
 export const restoreIsolatedDatabase = async (
   options: RestoreIsolatedDatabaseOptions
 ): Promise<IsolatedRestoreResult> => {
+  if (options.target.sanitize === false) {
+    throw new Error("restorations always sanitize restored authentication")
+  }
   if (options.incident) {
     if (
       !options.incident.confirmed ||
@@ -966,14 +1005,12 @@ export const restoreIsolatedDatabase = async (
       } finally {
         await migrated.end().catch(() => undefined)
       }
-      let sanitized: SanitizedAuthResult | null = null
-      if (target.sanitize !== false) {
-        const sanitizeClient = await connectClient(target.connectionString)
-        try {
-          sanitized = await sanitizeRestoredAuth(sanitizeClient, await options.bundle.clock.now())
-        } finally {
-          await sanitizeClient.end().catch(() => undefined)
-        }
+      const sanitizeClient = await connectClient(target.connectionString)
+      let sanitized: SanitizedAuthResult
+      try {
+        sanitized = await sanitizeRestoredAuth(sanitizeClient, await options.bundle.clock.now())
+      } finally {
+        await sanitizeClient.end().catch(() => undefined)
       }
       let bootstrapRan = false
       if (target.bootstrapOwner) {

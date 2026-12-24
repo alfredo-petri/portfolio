@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -138,6 +138,91 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
       expect.objectContaining({ decision: "denied", reason: "target_is_active_database" }),
       expect.objectContaining({ decision: "denied", reason: "removal_failed", result: "failed" }),
     ])
+  })
+
+  it("refuses equal, ancestor, descendant and symlink aliases of the active database in both directions", async () => {
+    const cases = ["equal", "ancestor", "descendant", "origin-symlink", "active-symlink"] as const
+    for (const kind of cases) {
+      const root = makeRoot()
+      const stateDirectory = join(root, "state")
+      const originDirectory = join(root, "origin")
+      const activeDirectory = join(root, "active")
+      mkdirSync(originDirectory, { recursive: true })
+      mkdirSync(activeDirectory, { recursive: true })
+      writeFileSync(join(originDirectory, "origin-data"), "origin")
+      writeFileSync(join(activeDirectory, "active-data"), "active")
+      let targetPath = originDirectory
+      let activeTargetPath = activeDirectory
+      if (kind === "equal") {
+        targetPath = activeDirectory
+      } else if (kind === "ancestor") {
+        const parent = join(root, "origin-parent")
+        const activeChild = join(parent, "active-child")
+        mkdirSync(activeChild, { recursive: true })
+        writeFileSync(join(activeChild, "active-data"), "active")
+        targetPath = parent
+        activeTargetPath = activeChild
+      } else if (kind === "descendant") {
+        targetPath = join(activeDirectory, "origin-child")
+        mkdirSync(targetPath, { recursive: true })
+        writeFileSync(join(targetPath, "origin-data"), "origin")
+      } else if (kind === "origin-symlink") {
+        const link = join(root, "origin-link")
+        symlinkSync(activeDirectory, link)
+        targetPath = link
+      } else {
+        const link = join(root, "active-link")
+        symlinkSync(originDirectory, link)
+        activeTargetPath = link
+      }
+      const clock = new ManualClock("2026-12-24T10:00:00.000Z")
+      await expect(
+        registerIsolatedOrigin({
+          directory: join(root, "guarded-state"),
+          originId: `guard-${kind}`,
+          targetPath,
+          activeTargetPath,
+          clock,
+        }),
+        `register ${kind}`
+      ).rejects.toThrow("origin target is the active database")
+      await registerIsolatedOrigin({
+        directory: stateDirectory,
+        originId: `origin-${kind}`,
+        targetPath,
+        clock,
+      })
+      clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+      const audit: unknown[] = []
+      const result = await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: `origin-${kind}`,
+        clock,
+        activeTargetPath,
+        confirmation: {
+          kind: "origin-discard",
+          originId: `origin-${kind}`,
+          owner: "Synthetic Owner",
+          confirmedAt: "2026-12-31T10:00:00.000Z",
+        },
+        audit: (entry) => audit.push(entry),
+      })
+      expect(result, kind).toEqual({ discarded: false, reason: "target_is_active_database" })
+      expect(existsSync(activeTargetPath), kind).toBe(true)
+      expect(
+        existsSync(
+          join(activeTargetPath, kind === "active-symlink" ? "origin-data" : "active-data")
+        ),
+        kind
+      ).toBe(true)
+      expect(existsSync(join(originDirectory, "origin-data")), kind).toBe(true)
+      expect(audit, kind).toEqual([
+        expect.objectContaining({
+          decision: "denied",
+          reason: "target_is_active_database",
+        }),
+      ])
+    }
   })
 
   it("refuses discard without specific owner confirmation even after the deadline and audits both attempts", async () => {

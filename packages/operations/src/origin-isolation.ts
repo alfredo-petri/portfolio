@@ -6,11 +6,12 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { isAbsolute, join, resolve, sep } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
 
 import { z } from "zod"
 
@@ -86,6 +87,33 @@ export type DiscardOriginOptions = {
   audit?: (entry: OriginAuditEntry) => void
 }
 
+// Resolves symlinks and aliases through the deepest existing ancestor, so a path that does not
+// exist yet still compares against the real active database directory.
+const canonicalPath = (path: string): string => {
+  let current = resolve(path)
+  const missing: string[] = []
+  for (;;) {
+    try {
+      const real = realpathSync(current)
+      return missing.length === 0 ? real : join(real, ...missing.reverse())
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return resolve(path)
+      missing.push(basename(current))
+      current = parent
+    }
+  }
+}
+
+const containsPath = (parent: string, child: string): boolean =>
+  child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`)
+
+const pathsOverlap = (left: string, right: string): boolean => {
+  const canonicalLeft = canonicalPath(left)
+  const canonicalRight = canonicalPath(right)
+  return containsPath(canonicalLeft, canonicalRight) || containsPath(canonicalRight, canonicalLeft)
+}
+
 const ensurePrivateDirectory = (directory: string): void => {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   chmodSync(directory, 0o700)
@@ -153,9 +181,11 @@ export const registerIsolatedOrigin = async (
     throw new Error("origin retention days must be positive")
   }
   const targetPath = checkedTargetPath(options.directory, options.targetPath)
-  if (options.activeTargetPath !== undefined) {
-    const active = resolve(options.activeTargetPath)
-    if (active === targetPath) throw new Error("origin target is the active database")
+  if (
+    options.activeTargetPath !== undefined &&
+    pathsOverlap(options.activeTargetPath, targetPath)
+  ) {
+    throw new Error("origin target is the active database")
   }
   ensurePrivateDirectory(options.directory)
   const existing = join(options.directory, STATE_FILE)
@@ -266,7 +296,7 @@ export const discardIsolatedOrigin = async ({
   }
   const active = resolve(activeTargetPath)
   const target = resolve(state.targetPath)
-  if (active === target) {
+  if (pathsOverlap(active, target)) {
     return deny("target_is_active_database", { confirmedAt: confirmation.confirmedAt })
   }
   if (
