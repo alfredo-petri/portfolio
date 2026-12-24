@@ -359,6 +359,45 @@ export class NginxEdgeOrchestrator {
     return states
   }
 
+  private async ensureServiceCoherent(service: EdgeService): Promise<ServiceState> {
+    const include = existsSync(this.activeIncludePath)
+      ? readFileSync(this.activeIncludePath, "utf8")
+      : ""
+    let state: ServiceState
+    try {
+      state = await this.options.store.readService(service)
+    } catch (error) {
+      if (error instanceof OrchestratorError && error.code === STATE_MISSING) {
+        throw new OrchestratorError(
+          STATE_MISSING,
+          `persistent slot state with real container IDs is required for ${service}; refusing to invent one`,
+          { service }
+        )
+      }
+      throw error
+    }
+    const activeSlot = activeSlotOf(state)
+    if (include) {
+      const includeSlot = parseActiveSlotFromUpstreams(include, service)
+      if (includeSlot !== activeSlot) {
+        throw new OrchestratorError(
+          STATE_CORRUPT,
+          `active include points ${service} slot ${includeSlot} but persistent state says ${activeSlot}`,
+          { service, includeSlot, stateSlot: activeSlot }
+        )
+      }
+    }
+    const activeRecord = state.slots[activeSlot]
+    if (!activeRecord.containerId || !activeRecord.digest) {
+      throw new OrchestratorError(
+        STATE_MISSING,
+        `slot ${service}/${activeSlot} needs a persisted container ID and digest`,
+        { service, slot: activeSlot }
+      )
+    }
+    return state
+  }
+
   private async withLock<T>(purpose: string, run: () => Promise<T>): Promise<T> {
     const release = await this.options.store.acquireLock(purpose)
     try {
@@ -769,6 +808,21 @@ export class NginxEdgeOrchestrator {
       }
 
       await step("reload", () => this.stage("before-reload"))
+      if (!request.startNew) {
+        await step("rollback-guard-save", async () => {
+          const stateNow = await this.options.store.readService(service)
+          const targetRecord = stateNow.slots[targetSlot]
+          if (targetRecord.state === "draining") {
+            const now = this.clock.now().toISOString()
+            await this.options.store.saveSlot({
+              ...targetRecord,
+              retirementBlockedAt: now,
+              retirementBaselinePids: [...workersBefore.workerPids],
+              updatedAt: now,
+            })
+          }
+        })
+      }
       reloadAttempted = true
       const reload = await step("reload", () =>
         withTimeout(
@@ -902,19 +956,24 @@ export class NginxEdgeOrchestrator {
           activeSlot,
         })
       }
-      // A failed rollback of an existing draining slot may have loaded new Nginx workers for that
-      // slot. Record those workers before restore/termination so retire() can never signal a slot
-      // that is still serving requests.
-      let exposedRollbackPids: number[] = []
-      if (reloadAttempted && !request.startNew && workersBeforeForCatch) {
-        const beforePids = new Set(workersBeforeForCatch.workerPids)
+      // A failed reload may have loaded new Nginx workers that serve the failed target or the
+      // draining rollback slot. Record them before restore/termination so retire() can never
+      // signal a slot that is still serving requests. Without fresh observation the PIDs stay
+      // unknown and retirement/target cleanup remains blocked.
+      const beforePids = workersBeforeForCatch
+        ? new Set(workersBeforeForCatch.workerPids)
+        : undefined
+      let exposedPids: number[] | undefined
+      if (reloadAttempted && beforePids) {
         try {
           const current = await this.options.controller.workers()
-          exposedRollbackPids = current.workerPids.filter((pid) => !beforePids.has(pid))
+          exposedPids = current.workerPids.filter((pid) => !beforePids.has(pid))
         } catch {
-          exposedRollbackPids = observedGeneration
-            ? activeWorkerPidsOf(observedGeneration).filter((pid) => !beforePids.has(pid))
-            : []
+          if (observedGeneration) {
+            exposedPids = activeWorkerPidsOf(observedGeneration).filter(
+              (pid) => !beforePids.has(pid)
+            )
+          }
         }
       }
       // Pre-commit failure: the old slot has never been signalled. Restore exact previous bytes
@@ -931,6 +990,9 @@ export class NginxEdgeOrchestrator {
               this.options.timing.reloadTimeoutMs,
               "nginx workers before restore"
             )
+            if (exposedPids === undefined && beforePids) {
+              exposedPids = workersBeforeRestore.workerPids.filter((pid) => !beforePids.has(pid))
+            }
           } catch {
             // best effort; restore reload still runs
           }
@@ -972,16 +1034,19 @@ export class NginxEdgeOrchestrator {
       } catch {
         restoreConfirmed = false
       }
-      if (!committed && reloadAttempted && !request.startNew && exposedRollbackPids.length > 0) {
+      if (!committed && reloadAttempted && !request.startNew && exposedPids !== undefined) {
         try {
           const stateNow = await this.options.store.readService(service)
           const targetRecord = stateNow.slots[targetSlot]
           if (targetRecord.state === "draining") {
             const merged = [
-              ...new Set([...(targetRecord.retiringWorkerPids ?? []), ...exposedRollbackPids]),
+              ...new Set([...(targetRecord.retiringWorkerPids ?? []), ...exposedPids]),
             ]
+            const recorded: SlotRecord = { ...targetRecord }
+            Reflect.deleteProperty(recorded, "retirementBlockedAt")
+            Reflect.deleteProperty(recorded, "retirementBaselinePids")
             await this.options.store.saveSlot({
-              ...targetRecord,
+              ...recorded,
               retiringWorkerPids: merged,
               updatedAt: this.clock.now().toISOString(),
             })
@@ -997,7 +1062,16 @@ export class NginxEdgeOrchestrator {
       }
       this.clearCandidate()
       if (request.startNew && createdTarget) {
-        if (!reloadAttempted || restoreConfirmed) {
+        let exposedGone = !reloadAttempted
+        if (reloadAttempted) {
+          if (exposedPids !== undefined) {
+            exposedGone =
+              exposedPids.length === 0
+                ? true
+                : await this.waitForOldWorkersGone(exposedPids, this.options.timing.retireTimeoutMs)
+          }
+        }
+        if (!reloadAttempted || (restoreConfirmed && exposedGone)) {
           try {
             await this.options.runtime.terminate(createdTarget, this.terminationTimeout())
           } catch {
@@ -1036,7 +1110,7 @@ export class NginxEdgeOrchestrator {
     readonly retireAttempts: number
   }> {
     return this.withLock("retire", async () => {
-      const state = await this.options.store.readService(service)
+      const state = await this.ensureServiceCoherent(service)
       const draining = (["a", "b"] as const).filter(
         (slot) => state.slots[slot].state === "draining"
       )
@@ -1045,15 +1119,37 @@ export class NginxEdgeOrchestrator {
       }
       const slot = draining[0]
       if (!slot) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
-      const record = state.slots[slot]
-      const oldPids = record.retiringWorkerPids ?? []
+      let record = state.slots[slot]
       let gone = false
-      if (oldPids.length > 0) {
+      if (record.retirementBlockedAt) {
         try {
           const current = await this.options.controller.workers()
-          gone = !current.workerPids.some((pid) => oldPids.includes(pid))
+          const baseline = new Set(record.retirementBaselinePids ?? [])
+          const suspects = current.workerPids.filter((pid) => !baseline.has(pid))
+          const merged = [...new Set([...(record.retiringWorkerPids ?? []), ...suspects])]
+          const cleared: SlotRecord = { ...record }
+          Reflect.deleteProperty(cleared, "retirementBlockedAt")
+          Reflect.deleteProperty(cleared, "retirementBaselinePids")
+          const recorded: SlotRecord = {
+            ...cleared,
+            retiringWorkerPids: merged,
+            updatedAt: this.clock.now().toISOString(),
+          }
+          await this.options.store.saveSlot(recorded)
+          record = recorded
+          gone = !current.workerPids.some((pid) => merged.includes(pid))
         } catch {
           gone = false
+        }
+      } else {
+        const oldPids = record.retiringWorkerPids ?? []
+        if (oldPids.length > 0) {
+          try {
+            const current = await this.options.controller.workers()
+            gone = !current.workerPids.some((pid) => oldPids.includes(pid))
+          } catch {
+            gone = false
+          }
         }
       }
       if (gone) {
@@ -1196,10 +1292,21 @@ export class NginxEdgeOrchestrator {
       throw failure("signal-state-save", error, { service, slot })
     }
     let exited: boolean
+    let terminateError: unknown
     try {
       exited = await this.options.runtime.terminate(instance, this.terminationTimeout())
-    } catch {
+    } catch (error) {
+      terminateError = error
       exited = false
+    }
+    if (terminateError !== undefined) {
+      this.options.onLog?.({
+        event: "deploy.nginx.terminate-failed",
+        service,
+        slot,
+        container_id: instance.containerId,
+        error: terminateError instanceof Error ? terminateError.message : String(terminateError),
+      })
     }
     let afterTerminateError: unknown
     try {

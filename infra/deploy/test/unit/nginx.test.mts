@@ -978,10 +978,18 @@ describe("second-limit alerts after termination failures (round 2 item 4)", () =
           state: "active",
           digest: "sha256:next",
           generation: 4,
+          containerId: "api-b-live",
           updatedAt: "2026-12-24T11:59:00.000Z",
         },
       },
     })
+    writeFileSync(
+      join(f.portfolioDir, "upstreams.conf"),
+      readFileSync(join(f.portfolioDir, "upstreams.conf"), "utf8").replace(
+        "unix:/run/portfolio/api/a.sock",
+        "unix:/run/portfolio/api/b.sock"
+      )
+    )
     fakeNginx.setWorkers([12, 13])
     nowMs = Date.parse("2026-12-24T12:00:10.000Z")
     const retried = await orchestrator.retire("api")
@@ -1093,5 +1101,246 @@ describe("atomic include writes and coherent state commit failures (round 2 item
       false,
       "the failed target must be cleaned after the restored configuration is confirmed"
     )
+  })
+})
+
+describe("coherent retire and rollback proof gates (round 3 items 1, 4, 5 and 6)", () => {
+  it("refuses retire with STATE_CORRUPT without signalling when include points the slot already serving after a crash before state save", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController({ keepOldWorkers: true })
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    const promoted = await orchestrator.promote("api", "sha256:next")
+    assert.equal(promoted.drainingSlot, "a")
+    // Simulate the rollback process dying after the include rename (and after Nginx loaded slot a):
+    // include points a, while state still says b active and a draining with only old PIDs.
+    writeFileSync(
+      join(f.portfolioDir, "upstreams.conf"),
+      readFileSync(join(f.portfolioDir, "upstreams.conf"), "utf8").replace(
+        "unix:/run/portfolio/api/b.sock",
+        "unix:/run/portfolio/api/a.sock"
+      )
+    )
+    fakeNginx.setWorkers([12, 13])
+    const beforeTerminated = fakeRuntime.terminated.length
+    await assert.rejects(
+      () => orchestrator.retire("api"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === "state_corrupt"
+    )
+    assert.equal(fakeRuntime.terminated.length, beforeTerminated)
+    assert.equal(
+      fakeRuntime.terminated.some((entry) => entry.slot === "a"),
+      false
+    )
+    assert.match(readFileSync(join(f.portfolioDir, "upstreams.conf"), "utf8"), /api\/a\.sock/)
+  })
+
+  it("refuses to promote when a crashed promotion left the include on the new live slot while state says the old active slot", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    // Simulate state still at a active while include was already renamed to b before the crash.
+    const state = await f.store.readService("api")
+    writeFileSync(
+      join(f.portfolioDir, "upstreams.conf"),
+      readFileSync(join(f.portfolioDir, "upstreams.conf"), "utf8").replace(
+        "unix:/run/portfolio/api/a.sock",
+        "unix:/run/portfolio/api/b.sock"
+      )
+    )
+    assert.equal(state.slots.a.state, "active")
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:third"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === "state_corrupt"
+    )
+    assert.deepEqual(fakeRuntime.started, [])
+    assert.equal(fakeRuntime.terminated.length, 0)
+    assert.equal(fakeNginx.reloads, 0)
+  })
+
+  it("keeps retirement blocked until workers can be observed and records new suspect PIDs before any SIGTERM", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const state = await f.store.readService("api")
+    await f.store.saveService({
+      service: "api",
+      slots: {
+        a: {
+          ...state.slots.a,
+          state: "draining",
+          digest: "sha256:previous",
+          generation: 3,
+          containerId: "api-a-live",
+          updatedAt: "2026-12-24T11:00:00.000Z",
+          drainingSince: "2026-12-24T11:00:00.000Z",
+          firstDeadlineAt: "2026-12-24T11:00:10.000Z",
+          secondDeadlineAt: "2026-12-24T11:00:20.000Z",
+          alertedAt: null,
+          retireAttempts: 0,
+          retiringWorkerPids: [10],
+          retirementBlockedAt: "2026-12-24T11:00:00.000Z",
+          retirementBaselinePids: [10],
+        },
+        b: {
+          ...state.slots.b,
+          state: "active",
+          digest: "sha256:next",
+          generation: 4,
+          containerId: "api-b-live",
+          updatedAt: "2026-12-24T11:00:00.000Z",
+          retireAttempts: 0,
+        },
+      },
+    })
+    writeFileSync(
+      join(f.portfolioDir, "upstreams.conf"),
+      readFileSync(join(f.portfolioDir, "upstreams.conf"), "utf8").replace(
+        "unix:/run/portfolio/api/a.sock",
+        "unix:/run/portfolio/api/b.sock"
+      )
+    )
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    fakeNginx.flags.workersObserved = false
+    const blocked = await orchestrator.retire("api")
+    assert.equal(blocked.retired, false)
+    assert.equal(fakeRuntime.terminated.length, 0)
+    let stored = await f.store.readService("api")
+    assert.equal(stored.slots.a.retirementBlockedAt, "2026-12-24T11:00:00.000Z")
+
+    fakeNginx.flags.workersObserved = true
+    fakeNginx.setWorkers([10, 12])
+    const proof = await orchestrator.retire("api")
+    assert.equal(proof.retired, false)
+    assert.equal(fakeRuntime.terminated.length, 0)
+    stored = await f.store.readService("api")
+    assert.equal(stored.slots.a.retirementBlockedAt, undefined)
+    assert.deepEqual(stored.slots.a.retiringWorkerPids, [10, 12])
+
+    fakeNginx.setWorkers([12])
+    const waiting = await orchestrator.retire("api")
+    assert.equal(waiting.retired, false)
+    assert.equal(fakeRuntime.terminated.length, 0)
+
+    fakeNginx.setWorkers([])
+    const done = await orchestrator.retire("api")
+    assert.equal(done.retired, true)
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["a"]
+    )
+  })
+
+  it("keeps the rollback retirement guard when the failed rollback cannot save exposed PIDs or observe workers", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController({ keepOldWorkers: true })
+    let failSaves = false
+    f.setWriteHook((path) => {
+      if (failSaves && path.endsWith("api-state.json")) throw new Error("ENOSPC")
+    })
+    let rollbackReloads = 0
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx, {}, (stage) => {
+      if (stage === "after-reload") {
+        rollbackReloads++
+        if (rollbackReloads === 2) {
+          failSaves = true
+          fakeNginx.flags.workersObserved = false
+          throw new Error("injected rollback failure after reload")
+        }
+      }
+    })
+    const promoted = await orchestrator.promote("api", "sha256:next")
+    assert.equal(promoted.drainingSlot, "a")
+    fakeNginx.setWorkers([12, 13])
+    await assert.rejects(() => orchestrator.rollback("api"), expectStage("reload"))
+    let stored = await f.store.readService("api")
+    assert.equal(stored.slots.a.state, "draining")
+    assert.equal(typeof stored.slots.a.retirementBlockedAt, "string")
+    assert.equal(
+      fakeRuntime.terminated.some((entry) => entry.slot === "a"),
+      false
+    )
+
+    failSaves = false
+    fakeNginx.flags.workersObserved = true
+    fakeNginx.setWorkers([14, 15])
+    const proof = await orchestrator.retire("api")
+    assert.equal(proof.retired, false)
+    assert.equal(
+      fakeRuntime.terminated.some((entry) => entry.slot === "a"),
+      false
+    )
+    stored = await f.store.readService("api")
+    assert.equal(stored.slots.a.retirementBlockedAt, undefined)
+    assert.ok(stored.slots.a.retiringWorkerPids?.includes(14))
+    fakeNginx.setWorkers([])
+    const done = await orchestrator.retire("api")
+    assert.equal(done.retired, true)
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["a"]
+    )
+  })
+
+  it("waits for Nginx workers that loaded the failed new target to disappear before terminating it", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController({ keepOldWorkers: true })
+    let failState = true
+    f.setWriteHook((path) => {
+      if (failState && path.endsWith("api-state.json")) throw new Error("ENOSPC")
+    })
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("state-save")
+    )
+    assert.deepEqual(fakeRuntime.terminated, [], "no SIGTERM while old target workers still exist")
+    assert.equal(fakeRuntime.instances.has("api-b-g4-fake"), true)
+    const state = await f.store.readService("api")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "retired")
+    failState = false
+  })
+
+  it("logs the redacted terminate error cause through onLog", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const logs: Record<string, unknown>[] = []
+    const failingRuntime = {
+      ...fakeRuntime.runtime,
+      terminate: async () => {
+        throw new Error("docker kill failed: injected redacted cause")
+      },
+    }
+    const fakeNginx = fakeNginxController()
+    const orchestratorWithFailing = new NginxEdgeOrchestrator({
+      store: f.store,
+      paths: f.paths,
+      runtime: failingRuntime,
+      controller: fakeNginx.controller,
+      pollIntervalMs: 5,
+      timing: {
+        startupTimeoutMs: 120,
+        reloadTimeoutMs: 120,
+        generationTimeoutMs: 120,
+        retireTimeoutMs: 120,
+        alertAfterMs: 120,
+      },
+      onLog: (entry: Record<string, unknown>) => logs.push(entry),
+    })
+    const result = await orchestratorWithFailing.promote("api", "sha256:next")
+    assert.equal(result.retired, false)
+    const failedLog = logs.find((entry) => entry["event"] === "deploy.nginx.terminate-failed")
+    assert.ok(failedLog, JSON.stringify(logs))
+    assert.match(String(failedLog["error"]), /injected redacted cause/)
   })
 })

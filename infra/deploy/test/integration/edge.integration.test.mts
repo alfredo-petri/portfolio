@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { createHmac, randomUUID } from "node:crypto"
 import {
   chmodSync,
@@ -13,6 +14,7 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 import { connect } from "node:net"
 import http2 from "node:http2"
 import https from "node:https"
@@ -1750,6 +1752,221 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       assert.equal(state.slots.b.state, "retired")
       assert.equal(readdirSync(fixture.candidateDir).length, 0)
     } finally {
+      await cleanup()
+    }
+  })
+
+  it("refuses retire without SIGTERM and keeps serving 200 when a rollback process dies after the include rename or after the reload", async () => {
+    for (const killAt of ["after-rename", "after-reload"] as const) {
+      const engine = await buildEngine(postgres, { retireTimeoutMs: 300 })
+      const { fixture, runtimeBase, controller, store, orchestrator, cleanup } = engine
+      let markSlowStarted: (() => void) | undefined
+      const slowStarted = new Promise<void>((resolveSlow) => {
+        markSlowStarted = resolveSlow
+      })
+      let releaseSlow: (() => void) | undefined
+      const slowRelease = new Promise<void>((resolveSlow) => {
+        releaseSlow = resolveSlow
+      })
+      const scriptDirectory = mkdtempSync(join(tmpdir(), "portfolio-p3o-crash-"))
+      let child: ReturnType<typeof spawn> | undefined
+      try {
+        const webA = await setupStates(postgres, fixture, runtimeBase, store)
+        runtimeBase.slowGate = {
+          onStarted: () => markSlowStarted?.(),
+          release: slowRelease,
+        }
+        const slowRequest = requestHttps({ port: fixture.httpsPort, path: "/slow" })
+        await slowStarted
+        const promoted = await orchestrator.promote("web", "sha256:next")
+        assert.equal(promoted.activeSlot, "b")
+        assert.equal(promoted.drainingSlot, "a")
+        releaseSlow?.()
+        assert.equal((await slowRequest).status, 200)
+        const beforeRollback = await controller.workers()
+        const script = join(scriptDirectory, "crash-rollback.mts")
+        const nginxUrl = pathToFileURL(join(import.meta.dirname, "../../nginx.mts")).href
+        const stateUrl = pathToFileURL(join(import.meta.dirname, "../../state.mts")).href
+        const runtimeUrl = pathToFileURL(join(import.meta.dirname, "../../runtime.mts")).href
+        writeFileSync(
+          script,
+          `import { NginxEdgeOrchestrator } from ${JSON.stringify(nginxUrl)}
+import { StateStore } from ${JSON.stringify(stateUrl)}
+import { DockerNginxController } from ${JSON.stringify(runtimeUrl)}
+const config = JSON.parse(process.argv[2])
+const store = new StateStore({ directory: config.stateDirectory })
+const controller = new DockerNginxController({
+  context: config.context,
+  container: config.container,
+})
+const runtime = {
+  start: async () => { throw new Error("unexpected start") },
+  waitReady: async () => true,
+  isAlive: async () => true,
+  terminate: async () => { throw new Error("unexpected terminate") },
+}
+const orchestrator = new NginxEdgeOrchestrator({
+  store,
+  controller,
+  runtime,
+  paths: config.paths,
+  pollIntervalMs: 50,
+  timing: {
+    startupTimeoutMs: 5000,
+    reloadTimeoutMs: 5000,
+    generationTimeoutMs: 5000,
+    retireTimeoutMs: 1000,
+    alertAfterMs: 1000,
+    terminationTimeoutMs: 10000,
+  },
+  hook: async (stage) => {
+    if (stage === config.killAt) process.kill(process.pid, "SIGKILL")
+  },
+})
+await orchestrator.rollback("web")
+`
+        )
+        child = spawn(
+          process.execPath,
+          [
+            script,
+            JSON.stringify({
+              stateDirectory: store.directory,
+              context: dockerContext(),
+              container: fixture.container,
+              paths: {
+                portfolioDir: fixture.portfolioDir,
+                portfolioVirtualDir: "/etc/nginx/portfolio",
+                activeIncludeName: "upstreams.conf",
+                mainConfigPath: fixture.mainConfigPath,
+                candidateDir: fixture.candidateDir,
+                candidateVirtualDir: fixture.candidateVirtualDir,
+              },
+              killAt,
+            }),
+          ],
+          { stdio: ["ignore", "ignore", "pipe"] }
+        )
+        let stderr = ""
+        child.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+        const [code, signal] = await once(child, "close")
+        assert.equal(code, null, stderr)
+        assert.equal(signal, "SIGKILL")
+        assert.equal(existsSync(join(store.directory, ".deploy.lock")), true)
+        if (killAt === "after-reload") {
+          await waitFor(
+            async () => {
+              const current = await controller.workers()
+              const active = current.activeWorkerPids ?? current.workerPids
+              return active.some((pid) => !beforeRollback.workerPids.includes(pid))
+                ? true
+                : undefined
+            },
+            5_000,
+            "rollback reload workers are serving slot a"
+          )
+        }
+        await assert.rejects(
+          () => orchestrator.retire("web"),
+          (error: unknown) => error instanceof OrchestratorError && error.code === "state_corrupt"
+        )
+        assert.equal(
+          runtimeBase.terminateCalls.some((entry) => entry.containerId === webA.containerId),
+          false,
+          "retire must never signal the slot the include points to"
+        )
+        const response = await requestHttps({
+          port: fixture.httpsPort,
+          path: "/",
+          headers: { Connection: "close" },
+        })
+        assert.equal(response.status, 200)
+        assert.equal(await runtimeBase.isAlive(webA), true)
+      } finally {
+        if (child && child.exitCode === null) child.kill("SIGKILL")
+        releaseSlow?.()
+        await cleanup()
+        rmSync(scriptDirectory, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it("does not signal the failed new target while an Nginx worker serving a slow stream on it still lives", async () => {
+    let failWebSave = false
+    let markSlowStarted: (() => void) | undefined
+    const slowStarted = new Promise<void>((resolveSlow) => {
+      markSlowStarted = resolveSlow
+    })
+    let releaseSlow: (() => void) | undefined
+    const slowRelease = new Promise<void>((resolveSlow) => {
+      releaseSlow = resolveSlow
+    })
+    let slowPromise: Promise<{ status: number; body: string }> | undefined
+    let slowSettled = false
+    const runtimeHolder: { runtime?: EdgeFixtureRuntime } = {}
+    const engine = await buildEngine(postgres, {
+      retireTimeoutMs: 4_000,
+      storeBeforeWrite: (path) => {
+        if (failWebSave && path.endsWith("web-state.json")) throw new Error("ENOSPC")
+      },
+      hookFactory: (fixture) => async (stage) => {
+        if (stage !== "after-generation") return
+        failWebSave = true
+        if (!runtimeHolder.runtime) throw new Error("runtime fixture is not ready")
+        runtimeHolder.runtime.slowGate = {
+          onStarted: () => markSlowStarted?.(),
+          release: slowRelease,
+        }
+        slowPromise = requestHttps({ port: fixture.httpsPort, path: "/slow" })
+        void slowPromise.then(() => {
+          slowSettled = true
+        })
+        await slowStarted
+      },
+    })
+    runtimeHolder.runtime = engine.runtimeBase
+    const { fixture, runtimeBase, orchestrator, cleanup } = engine
+    try {
+      await setupStates(postgres, fixture, runtimeBase, engine.store)
+      const promotePromise = orchestrator.promote("web", "sha256:next")
+      const upstreamsPath = join(fixture.portfolioDir, "upstreams.conf")
+      await waitFor(
+        () => {
+          const content = readFileSync(upstreamsPath, "utf8")
+          return /upstream portfolio_web \{\n\s*server unix:\/run\/portfolio\/web\/a\.sock;/.test(
+            content
+          )
+            ? true
+            : undefined
+        },
+        10_000,
+        "failed promotion restores include to web slot a"
+      )
+      await sleep(150)
+      const webB = runtimeBase.startCalls.find(
+        (entry) => entry.service === "web" && entry.slot === "b"
+      )
+      assert.ok(webB)
+      assert.equal(slowSettled, false, "the slow stream to the failed target is still pending")
+      assert.equal(await runtimeBase.isAlive(webB), true, "the failed target must stay alive")
+      assert.equal(
+        runtimeBase.terminateCalls.some((entry) => entry.containerId === webB.containerId),
+        false,
+        "no SIGTERM while a worker that loaded the target still lives"
+      )
+      releaseSlow?.()
+      await assert.rejects(promotePromise, expectStage("state-save"))
+      const slow = await slowPromise
+      assert.ok(slow)
+      assert.equal(slow.status, 200)
+      assert.equal(slow.body, "web-b /slow")
+      assert.equal(
+        runtimeBase.terminateCalls.some((entry) => entry.containerId === webB.containerId),
+        true,
+        "the failed target is cleaned only after those worker PIDs are gone"
+      )
+    } finally {
+      releaseSlow?.()
       await cleanup()
     }
   })

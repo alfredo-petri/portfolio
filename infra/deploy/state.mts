@@ -48,6 +48,10 @@ export type SlotRecord = {
   readonly retireAttempts: number
   // Nginx worker PIDs of the previous generation that must disappear before SIGTERM.
   readonly retiringWorkerPids?: readonly number[]
+  // Set before a draining-slot rollback reload and cleared only after the workers exposed by a
+  // failed reload are recorded; while present retire() refuses SIGTERM until fresh proof.
+  readonly retirementBlockedAt?: string
+  readonly retirementBaselinePids?: readonly number[]
   // Set before SIGTERM is sent to this draining slot; rollback must never reactivate it.
   readonly terminationSentAt?: string
   // Worker rollback while an older process is still draining can keep that process attached to
@@ -264,6 +268,22 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
     }
     retiringWorkerPids = [...(retiringWorkerPidsRaw as number[])]
   }
+  const retirementBaselineRaw = record["retirementBaselinePids"]
+  let retirementBaselinePids: number[] | undefined
+  if (retirementBaselineRaw !== undefined) {
+    if (
+      !Array.isArray(retirementBaselineRaw) ||
+      !retirementBaselineRaw.every(
+        (entry) => typeof entry === "number" && Number.isInteger(entry) && entry > 0
+      )
+    ) {
+      throw new OrchestratorError(
+        STATE_CORRUPT,
+        "retirementBaselinePids must be a list of positive integer PIDs"
+      )
+    }
+    retirementBaselinePids = [...(retirementBaselineRaw as number[])]
+  }
   return {
     service,
     slot,
@@ -284,6 +304,10 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
     ...(alertedAt !== undefined ? { alertedAt: alertedAt as string | null } : {}),
     retireAttempts: record["retireAttempts"],
     ...(retiringWorkerPids ? { retiringWorkerPids } : {}),
+    ...(requireOptionalString(record["retirementBlockedAt"], "retirementBlockedAt")
+      ? { retirementBlockedAt: String(record["retirementBlockedAt"]) }
+      : {}),
+    ...(retirementBaselinePids ? { retirementBaselinePids } : {}),
     ...(requireOptionalString(record["terminationSentAt"], "terminationSentAt")
       ? { terminationSentAt: String(record["terminationSentAt"]) }
       : {}),

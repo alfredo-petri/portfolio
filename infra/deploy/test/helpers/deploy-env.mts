@@ -589,6 +589,13 @@ export const startNginxFixture = async (
   const bodyDir = join(root, "body")
   const proxyDir = join(root, "proxy")
   copyConfigTree(resolve(ROOT, "infra/nginx"), portfolioDir)
+  // Slow-stream and failure drills can outlast the production 5 s web read timeout on a busy CI
+  // runner; widen only the disposable fixture copy, never the versioned infra/nginx files.
+  const webProxyPath = join(portfolioDir, "snippets/web-proxy.conf")
+  const webProxy = readFileSync(webProxyPath, "utf8")
+  const widened = webProxy.replace("proxy_read_timeout 5s;", "proxy_read_timeout 60s;")
+  if (widened === webProxy) throw new Error("fixture web proxy snippet did not have its timeout")
+  writeFileSync(webProxyPath, widened)
   mkdirSync(candidateDir, { recursive: true })
   for (const directory of [
     runDir,
