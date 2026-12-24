@@ -8,6 +8,7 @@ import {
   assertPromotionAllowed,
   otherSlotOf,
   OrchestratorError,
+  STATE_MISSING,
   type DrainingProcessRecord,
   type ServiceState,
   type Slot,
@@ -112,12 +113,56 @@ export class WorkerOrchestrator {
   }
 
   private async ensureState(): Promise<ServiceState> {
-    return this.options.store.ensureService("worker", {
-      activeSlot: "a",
-      activeDigest: null,
-      activeContainerId: activeContainerIdFor("worker", "a", 1),
-      generation: 1,
-    })
+    let state: ServiceState
+    try {
+      state = await this.options.store.readService("worker")
+    } catch (error) {
+      if (error instanceof OrchestratorError && error.code === STATE_MISSING) {
+        throw new OrchestratorError(
+          STATE_MISSING,
+          "persistent worker state with a real container ID and digest is required; refusing to invent one",
+          { service: "worker" }
+        )
+      }
+      throw error
+    }
+    const active = activeSlotOf(state)
+    const activeRecord = state.slots[active]
+    if (!activeRecord.containerId || !activeRecord.digest) {
+      throw new OrchestratorError(
+        STATE_MISSING,
+        `worker slot ${active} needs a persisted container ID and digest`,
+        { service: "worker", slot: active }
+      )
+    }
+    return state
+  }
+
+  private async withLock<T>(purpose: string, run: () => Promise<T>): Promise<T> {
+    const release = await this.options.store.acquireLock(purpose)
+    try {
+      return await run()
+    } finally {
+      await release()
+    }
+  }
+
+  private async stopUnusedNew(instance: WorkerInstance): Promise<void> {
+    try {
+      const alive = await this.options.runtime.isAlive(instance).catch(() => true)
+      if (alive) {
+        await this.options.runtime.signalTerm(instance)
+        await this.options.runtime.waitExited(instance, this.options.timing.drainTimeoutMs)
+      }
+    } catch {
+      // discard still removes the container below
+    } finally {
+      try {
+        await this.options.runtime.discard(instance)
+      } catch {
+        // keep the original failure
+      }
+    }
   }
 
   private nextGeneration(state: ServiceState): number {
@@ -176,27 +221,51 @@ export class WorkerOrchestrator {
   }
 
   async promote(digest: string): Promise<WorkerDeployResult> {
-    const state = await this.ensureState()
-    const active = activeSlotOf(state)
-    const target = otherSlotOf(active)
-    assertPromotionAllowed(state, { kind: "promotion", targetSlot: target })
-    return this.swap({
-      state,
-      mode: "promotion",
-      targetSlot: target,
-      digest,
-      generation: this.nextGeneration(state),
+    return this.withLock("worker-promote", async () => {
+      const state = await this.ensureState()
+      const active = activeSlotOf(state)
+      const target = otherSlotOf(active)
+      assertPromotionAllowed(state, { kind: "promotion", targetSlot: target })
+      return this.swap({
+        state,
+        mode: "promotion",
+        targetSlot: target,
+        digest,
+        generation: this.nextGeneration(state),
+      })
     })
   }
 
   async rollback(digest?: string): Promise<WorkerDeployResult> {
-    const state = await this.ensureState()
-    const draining = (["a", "b"] as const).filter((slot) => state.slots[slot].state === "draining")
-    if (draining.length > 0) {
-      const target = draining[0]
-      if (!target) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
+    return this.withLock("worker-rollback", async () => {
+      const state = await this.ensureState()
+      const draining = (["a", "b"] as const).filter(
+        (slot) => state.slots[slot].state === "draining"
+      )
+      if (draining.length > 0) {
+        const target = draining[0]
+        if (!target) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
+        assertPromotionAllowed(state, { kind: "rollback", targetSlot: target })
+        const previousDigest = state.slots[target].digest
+        if (!previousDigest) {
+          throw new OrchestratorError(
+            "rollback_digest_missing",
+            `cannot roll back worker slot ${target} without its previous digest`,
+            { service: "worker", slot: target }
+          )
+        }
+        return this.swap({
+          state,
+          mode: "rollback",
+          targetSlot: target,
+          digest: previousDigest,
+          generation: this.nextGeneration(state),
+        })
+      }
+      const active = activeSlotOf(state)
+      const target = otherSlotOf(active)
       assertPromotionAllowed(state, { kind: "rollback", targetSlot: target })
-      const previousDigest = state.slots[target].digest
+      const previousDigest = digest ?? state.slots[target].digest
       if (!previousDigest) {
         throw new OrchestratorError(
           "rollback_digest_missing",
@@ -211,24 +280,6 @@ export class WorkerOrchestrator {
         digest: previousDigest,
         generation: this.nextGeneration(state),
       })
-    }
-    const active = activeSlotOf(state)
-    const target = otherSlotOf(active)
-    assertPromotionAllowed(state, { kind: "rollback", targetSlot: target })
-    const previousDigest = digest ?? state.slots[target].digest
-    if (!previousDigest) {
-      throw new OrchestratorError(
-        "rollback_digest_missing",
-        `cannot roll back worker slot ${target} without its previous digest`,
-        { service: "worker", slot: target }
-      )
-    }
-    return this.swap({
-      state,
-      mode: "rollback",
-      targetSlot: target,
-      digest: previousDigest,
-      generation: this.nextGeneration(state),
     })
   }
 
@@ -304,9 +355,6 @@ export class WorkerOrchestrator {
       )
     }
 
-    if (priorTargetRecord.drainingProcesses && priorTargetRecord.state !== "draining") {
-      // Keep history if a retired target somehow carries old draining processes.
-    }
     const inheritedHistory: DrainingProcessRecord[] = [
       ...(priorTargetRecord.drainingProcesses ?? []),
       ...(priorTargetRecord.state === "draining"
@@ -325,7 +373,12 @@ export class WorkerOrchestrator {
       ...(inheritedHistory.length > 0 ? { drainingProcesses: inheritedHistory } : {}),
     }
     const oldInstance = this.descriptorFor(previousActiveRecord)
-    await this.step("shutdown", () => this.options.runtime.signalTerm(oldInstance))
+    let oldAlive: boolean
+    try {
+      oldAlive = await this.options.runtime.isAlive(oldInstance)
+    } catch {
+      oldAlive = true
+    }
     const drainingSince = this.clock.now()
     const stopDeadline = new Date(drainingSince.getTime() + this.options.timing.drainTimeoutMs)
     const drainingOld: SlotRecord = {
@@ -340,6 +393,23 @@ export class WorkerOrchestrator {
       firstDeadlineAt: stopDeadline.toISOString(),
       alertedAt: null,
       retireAttempts: 0,
+      terminationSentAt: drainingSince.toISOString(),
+      ...(previousActiveRecord.drainingProcesses
+        ? { drainingProcesses: previousActiveRecord.drainingProcesses }
+        : {}),
+    }
+    const retiredOld: SlotRecord = {
+      service: "worker",
+      slot: activeSlot,
+      state: "retired",
+      digest: previousActiveRecord.digest,
+      generation: previousActiveRecord.generation,
+      containerId: oldInstance.containerId,
+      updatedAt: drainingSince.toISOString(),
+      retireAttempts: previousActiveRecord.retireAttempts + 1,
+      ...(previousActiveRecord.terminationSentAt
+        ? { terminationSentAt: previousActiveRecord.terminationSentAt }
+        : {}),
       ...(previousActiveRecord.drainingProcesses
         ? { drainingProcesses: previousActiveRecord.drainingProcesses }
         : {}),
@@ -348,20 +418,38 @@ export class WorkerOrchestrator {
       service: "worker",
       slots: {
         ...state.slots,
-        [activeSlot]: drainingOld,
+        [activeSlot]: oldAlive ? drainingOld : retiredOld,
         [targetSlot]: newActive,
       } as Record<Slot, SlotRecord>,
     }
-    await this.options.store.saveService(nextState)
+    try {
+      await this.step("state-save", () => this.options.store.saveService(nextState))
+    } catch (error) {
+      await this.stopUnusedNew(newInstance)
+      throw error
+    }
+    if (!oldAlive) {
+      try {
+        await this.options.runtime.discard(oldInstance)
+      } catch {
+        // old container is already gone or exited; cleanup is best effort
+      }
+    } else {
+      // State already records the new active worker and the old draining marker before SIGTERM.
+      // If signalling fails, the new worker stays registered as active (never an unregistered
+      // orphan) and a retry/retire never sends a second SIGTERM.
+      await this.step("shutdown", () => this.options.runtime.signalTerm(oldInstance))
+    }
     this.options.onLog?.({
       event: "deploy.worker.promoted",
       mode,
       active_slot: targetSlot,
-      draining_slot: activeSlot,
+      draining_slot: oldAlive ? activeSlot : null,
       digest,
       generation,
       container_id: newInstance.containerId,
       old_container_id: oldInstance.containerId,
+      old_alive: oldAlive,
     })
 
     const drained = await this.waitAndRetire(nextState)
@@ -467,6 +555,9 @@ export class WorkerOrchestrator {
           (["a", "b"] as const).map((slot) => {
             const record = state.slots[slot]
             if (exitedIds.has(record.containerId ?? "")) {
+              const remainingHistory = (record.drainingProcesses ?? []).filter(
+                (entry) => !exitedIds.has(entry.containerId)
+              )
               const retired: SlotRecord = {
                 service: "worker",
                 slot,
@@ -476,15 +567,12 @@ export class WorkerOrchestrator {
                 containerId: record.containerId,
                 updatedAt: this.clock.now().toISOString(),
                 retireAttempts: record.retireAttempts + 1,
-                ...(record.drainingProcesses && record.drainingProcesses.length > 0
-                  ? {
-                      drainingProcesses: record.drainingProcesses.filter(
-                        (entry) => !exitedIds.has(entry.containerId)
-                      ),
-                    }
+                ...(record.terminationSentAt
+                  ? { terminationSentAt: record.terminationSentAt }
                   : {}),
+                ...(remainingHistory.length > 0 ? { drainingProcesses: remainingHistory } : {}),
               }
-              return [slot, stripDraining(retired)]
+              return [slot, retired]
             }
             if (record.state === "draining") {
               return [
@@ -524,101 +612,103 @@ export class WorkerOrchestrator {
     readonly retired: boolean
     readonly drainingSlots: readonly Slot[]
   }> {
-    const state = await this.ensureState()
-    const activeSlot = activeSlotOf(state)
-    const now = this.clock.now()
-    const exitedIds = new Set<string>()
-    for (const slot of ["a", "b"] as const) {
-      const record = state.slots[slot]
-      if (record.state === "draining") {
-        const instance = this.instanceFromRecord(record)
-        const alive = await this.options.runtime.isAlive(instance).catch(() => true)
-        if (!alive) exitedIds.add(instance.containerId)
+    return this.withLock("worker-retire", async () => {
+      const state = await this.ensureState()
+      const activeSlot = activeSlotOf(state)
+      const now = this.clock.now()
+      const exitedIds = new Set<string>()
+      for (const slot of ["a", "b"] as const) {
+        const record = state.slots[slot]
+        if (record.state === "draining") {
+          const instance = this.instanceFromRecord(record)
+          const alive = await this.options.runtime.isAlive(instance).catch(() => true)
+          if (!alive) exitedIds.add(instance.containerId)
+        }
+        for (const process of record.drainingProcesses ?? []) {
+          const instance = this.instanceFromProcess(slot, process)
+          const alive = await this.options.runtime.isAlive(instance).catch(() => true)
+          if (!alive) exitedIds.add(process.containerId)
+        }
       }
-      for (const process of record.drainingProcesses ?? []) {
-        const instance = this.instanceFromProcess(slot, process)
-        const alive = await this.options.runtime.isAlive(instance).catch(() => true)
-        if (!alive) exitedIds.add(process.containerId)
-      }
-    }
-    const updated: ServiceState = {
-      service: "worker",
-      slots: {
-        ...state.slots,
-        ...Object.fromEntries(
-          (["a", "b"] as const).map((slot) => {
-            const record = state.slots[slot]
-            const recordId =
-              record.containerId ?? activeContainerIdFor("worker", slot, record.generation)
-            if (record.state === "draining" && exitedIds.has(recordId)) {
+      const updated: ServiceState = {
+        service: "worker",
+        slots: {
+          ...state.slots,
+          ...Object.fromEntries(
+            (["a", "b"] as const).map((slot) => {
+              const record = state.slots[slot]
+              const recordId =
+                record.containerId ?? activeContainerIdFor("worker", slot, record.generation)
+              if (record.state === "draining" && exitedIds.has(recordId)) {
+                const remainingHistory = (record.drainingProcesses ?? []).filter(
+                  (entry) => !exitedIds.has(entry.containerId)
+                )
+                const retired: SlotRecord = {
+                  service: "worker",
+                  slot,
+                  state: "retired",
+                  digest: record.digest,
+                  generation: record.generation,
+                  containerId: record.containerId,
+                  updatedAt: now.toISOString(),
+                  retireAttempts: record.retireAttempts + 1,
+                  ...(remainingHistory.length > 0 ? { drainingProcesses: remainingHistory } : {}),
+                }
+                this.options.onLog?.({
+                  event: "deploy.worker.retired",
+                  slot,
+                  container_id: record.containerId,
+                  kind: "slot",
+                  outcome: "retired",
+                  attempt: retired.retireAttempts,
+                })
+                return [slot, retired]
+              }
               const remainingHistory = (record.drainingProcesses ?? []).filter(
                 (entry) => !exitedIds.has(entry.containerId)
               )
-              const retired: SlotRecord = {
-                service: "worker",
-                slot,
-                state: "retired",
-                digest: record.digest,
-                generation: record.generation,
-                containerId: record.containerId,
-                updatedAt: now.toISOString(),
-                retireAttempts: record.retireAttempts + 1,
-                ...(remainingHistory.length > 0 ? { drainingProcesses: remainingHistory } : {}),
+              if (record.state === "draining") {
+                this.options.onLog?.({
+                  event: "deploy.worker.retire-deferred",
+                  slot,
+                  container_id: record.containerId,
+                  kind: "slot",
+                  attempt: record.retireAttempts + 1,
+                })
+                return [
+                  slot,
+                  {
+                    ...record,
+                    updatedAt: now.toISOString(),
+                    retireAttempts: record.retireAttempts + 1,
+                  },
+                ]
               }
-              this.options.onLog?.({
-                event: "deploy.worker.retired",
-                slot,
-                container_id: record.containerId,
-                kind: "slot",
-                outcome: "retired",
-                attempt: retired.retireAttempts,
-              })
-              return [slot, retired]
-            }
-            const remainingHistory = (record.drainingProcesses ?? []).filter(
-              (entry) => !exitedIds.has(entry.containerId)
-            )
-            if (record.state === "draining") {
-              this.options.onLog?.({
-                event: "deploy.worker.retire-deferred",
-                slot,
-                container_id: record.containerId,
-                kind: "slot",
-                attempt: record.retireAttempts + 1,
-              })
+              if (remainingHistory.length === 0 && record.drainingProcesses === undefined) {
+                return [slot, record]
+              }
+              if (remainingHistory.length === 0) {
+                return [slot, stripDraining(record)]
+              }
               return [
                 slot,
                 {
                   ...record,
                   updatedAt: now.toISOString(),
-                  retireAttempts: record.retireAttempts + 1,
+                  drainingProcesses: remainingHistory,
                 },
               ]
-            }
-            if (remainingHistory.length === 0 && record.drainingProcesses === undefined) {
-              return [slot, record]
-            }
-            if (remainingHistory.length === 0) {
-              return [slot, stripDraining(record)]
-            }
-            return [
-              slot,
-              {
-                ...record,
-                updatedAt: now.toISOString(),
-                drainingProcesses: remainingHistory,
-              },
-            ]
-          })
-        ),
-      } as Record<Slot, SlotRecord>,
-    }
-    await this.options.store.saveService(updated)
-    void activeSlot
-    const drainingSlots = this.drainingSlotsOf(updated)
-    if (drainingSlots.length === 0) {
-      this.options.onLog?.({ event: "deploy.worker.retire-complete" })
-    }
-    return { service: "worker", retired: drainingSlots.length === 0, drainingSlots }
+            })
+          ),
+        } as Record<Slot, SlotRecord>,
+      }
+      await this.options.store.saveService(updated)
+      void activeSlot
+      const drainingSlots = this.drainingSlotsOf(updated)
+      if (drainingSlots.length === 0) {
+        this.options.onLog?.({ event: "deploy.worker.retire-complete" })
+      }
+      return { service: "worker", retired: drainingSlots.length === 0, drainingSlots }
+    })
   }
 }

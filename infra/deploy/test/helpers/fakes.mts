@@ -92,7 +92,12 @@ export type FakeNginxOptions = {
 }
 
 export const fakeWorkerRuntime = (
-  options: { ready?: boolean; exitOnSignal?: boolean; exitCode?: number } = {}
+  options: {
+    ready?: boolean
+    exitOnSignal?: boolean
+    exitCode?: number
+    signalFailureOnce?: boolean
+  } = {}
 ) => {
   const calls: { action: string; slot?: Slot; containerId?: string }[] = []
   const started: WorkerInstance[] = []
@@ -105,6 +110,7 @@ export const fakeWorkerRuntime = (
     ready: options.ready ?? true,
     exitOnSignal: options.exitOnSignal ?? true,
     exitCode: options.exitCode ?? 0,
+    signalFailureOnce: options.signalFailureOnce ?? false,
   }
   const runtime: WorkerRuntime = {
     start: async ({ slot, digest, generation }) => {
@@ -128,6 +134,10 @@ export const fakeWorkerRuntime = (
     signalTerm: async (instance) => {
       calls.push({ action: "signal", slot: instance.slot, containerId: instance.containerId })
       signals.push(instance)
+      if (flags.signalFailureOnce) {
+        flags.signalFailureOnce = false
+        throw new Error("injected signal failure")
+      }
       if (flags.exitOnSignal && !keepAlive.has(instance.containerId)) {
         exited.add(instance.containerId)
       }

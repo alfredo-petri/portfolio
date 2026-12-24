@@ -18,7 +18,7 @@ import {
   writeSync,
 } from "node:fs"
 import { randomBytes } from "node:crypto"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 
 import {
   activeContainerIdFor,
@@ -28,6 +28,9 @@ import {
   OrchestratorError,
   parseActiveSlotFromUpstreams,
   renderUpstreams,
+  ROLLBACK_SLOT_SIGNALED,
+  STATE_CORRUPT,
+  STATE_MISSING,
   type EdgeService,
   type ServiceState,
   type Slot,
@@ -70,6 +73,12 @@ export interface EdgeSlotRuntime {
   terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean>
 }
 
+export type StagedConfigDir = {
+  readonly hostDir: string
+  readonly virtualDir: string
+  readonly candidateVirtualDir: string
+}
+
 export type NginxPaths = {
   readonly portfolioDir: string
   readonly portfolioVirtualDir: string
@@ -77,6 +86,10 @@ export type NginxPaths = {
   readonly mainConfigPath: string
   readonly candidateDir: string
   readonly candidateVirtualDir: string
+  // Additional Nginx config directories (e.g. sites-enabled/sites-available) that the candidate
+  // main config includes and that must be cloned/rewritten so nginx -t -c validates the candidate
+  // active include instead of the live one.
+  readonly stagedDirs?: readonly StagedConfigDir[]
 }
 
 export type DeployStage =
@@ -188,17 +201,23 @@ const restoreBytes = (path: string, previous: Buffer): void => {
   writeAtomicBytes(path, previous)
 }
 
-const rewriteVirtualPaths = (text: string, from: string, to: string): string => {
-  if (!from || from === to) return text
-  return text.split(from).join(to)
+type PathRewrite = { readonly from: string; readonly to: string }
+
+const rewriteVirtualPaths = (text: string, rewrites: readonly PathRewrite[]): string => {
+  let output = text
+  for (const rewrite of [...rewrites].sort((left, right) => right.from.length - left.from.length)) {
+    if (rewrite.from && rewrite.from !== rewrite.to) {
+      output = output.split(rewrite.from).join(rewrite.to)
+    }
+  }
+  return output
 }
 
 const copyTreeRewritten = (
   source: string,
   destination: string,
   skip: string | undefined,
-  from: string,
-  to: string
+  rewrites: readonly PathRewrite[]
 ): void => {
   mkdirSync(destination, { recursive: true })
   for (const entry of readdirSync(source)) {
@@ -207,11 +226,11 @@ const copyTreeRewritten = (
     if (skip && (sourcePath === skip || sourcePath.startsWith(`${skip}/`))) continue
     const stats = statSync(sourcePath)
     if (stats.isDirectory()) {
-      copyTreeRewritten(sourcePath, destinationPath, skip, from, to)
+      copyTreeRewritten(sourcePath, destinationPath, skip, rewrites)
     } else if (stats.isFile()) {
       const content = readFileSync(sourcePath)
-      if (entry.endsWith(".conf")) {
-        writeFileSync(destinationPath, rewriteVirtualPaths(content.toString("utf8"), from, to), {
+      if (!content.includes(0)) {
+        writeFileSync(destinationPath, rewriteVirtualPaths(content.toString("utf8"), rewrites), {
           mode: 0o644,
         })
       } else {
@@ -248,15 +267,50 @@ export class NginxEdgeOrchestrator {
       : ""
     const states = {} as Record<EdgeService, ServiceState>
     for (const service of ["web", "api", "rum"] as const) {
-      const activeSlot = include ? parseActiveSlotFromUpstreams(include, service) : "a"
-      states[service] = await this.options.store.ensureService(service, {
-        activeSlot,
-        activeDigest: null,
-        activeContainerId: activeContainerIdFor(service, activeSlot, 1),
-        generation: 1,
-      })
+      let state: ServiceState
+      try {
+        state = await this.options.store.readService(service)
+      } catch (error) {
+        if (error instanceof OrchestratorError && error.code === STATE_MISSING) {
+          throw new OrchestratorError(
+            STATE_MISSING,
+            `persistent slot state with real container IDs is required for ${service}; refusing to invent one`,
+            { service }
+          )
+        }
+        throw error
+      }
+      const activeSlot = activeSlotOf(state)
+      if (include) {
+        const includeSlot = parseActiveSlotFromUpstreams(include, service)
+        if (includeSlot !== activeSlot) {
+          throw new OrchestratorError(
+            STATE_CORRUPT,
+            `active include points ${service} slot ${includeSlot} but persistent state says ${activeSlot}`,
+            { service, includeSlot, stateSlot: activeSlot }
+          )
+        }
+      }
+      const activeRecord = state.slots[activeSlot]
+      if (!activeRecord.containerId || !activeRecord.digest) {
+        throw new OrchestratorError(
+          STATE_MISSING,
+          `slot ${service}/${activeSlot} needs a persisted container ID and digest`,
+          { service, slot: activeSlot }
+        )
+      }
+      states[service] = state
     }
     return states
+  }
+
+  private async withLock<T>(purpose: string, run: () => Promise<T>): Promise<T> {
+    const release = await this.options.store.acquireLock(purpose)
+    try {
+      return await run()
+    } finally {
+      await release()
+    }
   }
 
   private renderCandidate(
@@ -288,24 +342,36 @@ export class NginxEdgeOrchestrator {
   private stageCandidate(content: string): string {
     const { paths } = this.options
     this.emptyCandidateDirectory()
-    copyTreeRewritten(
-      paths.portfolioDir,
-      paths.candidateDir,
-      paths.candidateDir,
-      paths.portfolioVirtualDir,
-      paths.candidateVirtualDir
-    )
+    const rewrites: PathRewrite[] = [
+      { from: paths.portfolioVirtualDir, to: paths.candidateVirtualDir },
+      ...(paths.stagedDirs ?? []).map((directory) => ({
+        from: directory.virtualDir,
+        to: directory.candidateVirtualDir,
+      })),
+    ]
+    copyTreeRewritten(paths.portfolioDir, paths.candidateDir, paths.candidateDir, rewrites)
+    for (const directory of paths.stagedDirs ?? []) {
+      const relativeCandidate = relative(paths.candidateVirtualDir, directory.candidateVirtualDir)
+      if (relativeCandidate.startsWith("..") || relativeCandidate === "") {
+        throw new OrchestratorError(
+          STATE_CORRUPT,
+          `staged config ${directory.virtualDir} must map inside the candidate directory`
+        )
+      }
+      copyTreeRewritten(
+        directory.hostDir,
+        join(paths.candidateDir, relativeCandidate),
+        undefined,
+        rewrites
+      )
+    }
     const candidateInclude = join(paths.candidateDir, paths.activeIncludeName)
     mkdirSync(join(candidateInclude, ".."), { recursive: true })
     writeFileSync(candidateInclude, content, { mode: 0o644 })
     const main = readFileSync(paths.mainConfigPath)
     writeFileSync(
       join(paths.candidateDir, "nginx.conf"),
-      rewriteVirtualPaths(
-        main.toString("utf8"),
-        paths.portfolioVirtualDir,
-        paths.candidateVirtualDir
-      ),
+      rewriteVirtualPaths(main.toString("utf8"), rewrites),
       { mode: 0o644 }
     )
     this.options.onLog?.({
@@ -321,21 +387,47 @@ export class NginxEdgeOrchestrator {
 
   private async waitForNewGeneration(
     previous: NginxWorkerGeneration,
-    timeoutMs: number
+    timeoutMs: number,
+    expectedWorkerCount = Math.max(1, previous.workerPids.length)
   ): Promise<NginxWorkerGeneration | undefined> {
     const deadline = Date.now() + timeoutMs
     for (;;) {
       try {
         const current = await this.options.controller.workers()
+        const newWorkerPids = current.workerPids.filter((pid) => !previous.workerPids.includes(pid))
         if (
           current.masterPid === previous.masterPid &&
-          current.workerPids.length > 0 &&
-          current.workerPids.some((pid) => !previous.workerPids.includes(pid))
+          newWorkerPids.length >= Math.max(1, expectedWorkerCount)
         ) {
           return current
         }
       } catch {
         // Observability failure follows the same timeout path as an unobserved new generation.
+      }
+      if (Date.now() >= deadline) return undefined
+      await sleep(this.pollIntervalMs)
+    }
+  }
+
+  private async waitForStableGeneration(
+    previous: NginxWorkerGeneration,
+    timeoutMs: number,
+    expectedWorkerCount: number
+  ): Promise<NginxWorkerGeneration | undefined> {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      try {
+        const current = await this.options.controller.workers()
+        const newWorkerPids = current.workerPids.filter((pid) => !previous.workerPids.includes(pid))
+        if (
+          current.masterPid === previous.masterPid &&
+          newWorkerPids.length >= Math.max(1, expectedWorkerCount) &&
+          current.workerPids.length === expectedWorkerCount
+        ) {
+          return current
+        }
+      } catch {
+        // keep polling until the deadline
       }
       if (Date.now() >= deadline) return undefined
       await sleep(this.pollIntervalMs)
@@ -382,65 +474,90 @@ export class NginxEdgeOrchestrator {
   }
 
   async promote(service: EdgeService, digest: string): Promise<EdgeDeployResult> {
-    const states = await this.ensureStates()
-    const state = states[service]
-    const active = activeSlotOf(state)
-    const target = otherSlotOf(active)
-    assertPromotionAllowed(state, { kind: "promotion", targetSlot: target })
-    return this.swapTo(service, states, {
-      mode: "promotion",
-      targetSlot: target,
-      startNew: true,
-      digest,
-      generation: this.nextGeneration(state),
+    return this.withLock("promote", async () => {
+      const states = await this.ensureStates()
+      const state = states[service]
+      const active = activeSlotOf(state)
+      const target = otherSlotOf(active)
+      assertPromotionAllowed(state, { kind: "promotion", targetSlot: target })
+      return this.swapTo(service, states, {
+        mode: "promotion",
+        targetSlot: target,
+        startNew: true,
+        digest,
+        generation: this.nextGeneration(state),
+      })
     })
   }
 
   async rollback(service: EdgeService, digest?: string): Promise<EdgeDeployResult> {
-    const states = await this.ensureStates()
-    const state = states[service]
-    const active = activeSlotOf(state)
-    const draining = (["a", "b"] as const).filter((slot) => state.slots[slot].state === "draining")
-    if (draining.length > 0) {
-      const target = draining[0]
-      if (!target) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
+    return this.withLock("rollback", async () => {
+      const states = await this.ensureStates()
+      const state = states[service]
+      const active = activeSlotOf(state)
+      const draining = (["a", "b"] as const).filter(
+        (slot) => state.slots[slot].state === "draining"
+      )
+      if (draining.length > 0) {
+        const target = draining[0]
+        if (!target) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
+        assertPromotionAllowed(state, { kind: "rollback", targetSlot: target })
+        const record = state.slots[target]
+        if (record.terminationSentAt) {
+          throw new OrchestratorError(
+            ROLLBACK_SLOT_SIGNALED,
+            `cannot reactivate ${service} slot ${target}: SIGTERM was already sent to it`,
+            {
+              service,
+              slot: target,
+              containerId: record.containerId,
+              terminationSentAt: record.terminationSentAt,
+            }
+          )
+        }
+        if (!record.containerId || !record.digest) {
+          throw new OrchestratorError(
+            STATE_MISSING,
+            `cannot reactivate ${service} slot ${target} without a real container ID and digest`,
+            { service, slot: target }
+          )
+        }
+        const instance = this.instanceFromRecord(service, record)
+        const alive = await this.options.runtime.isAlive(instance)
+        if (!alive) {
+          throw new OrchestratorError(
+            "rollback_slot_not_alive",
+            `cannot reactivate ${service} slot ${target}: the previous process is no longer alive`,
+            { service, slot: target, containerId: instance.containerId }
+          )
+        }
+        return this.swapTo(service, states, {
+          mode: "rollback",
+          targetSlot: target,
+          startNew: false,
+          existingInstance: instance,
+          generation: record.generation,
+          digest: record.digest,
+        })
+      }
+      const target = otherSlotOf(active)
       assertPromotionAllowed(state, { kind: "rollback", targetSlot: target })
-      const record = state.slots[target]
-      const instance = this.instanceFromRecord(service, record)
-      const alive = await this.options.runtime.isAlive(instance)
-      if (!alive) {
+      const targetRecord = state.slots[target]
+      const rollbackDigest = digest ?? targetRecord.digest
+      if (!rollbackDigest) {
         throw new OrchestratorError(
-          "rollback_slot_not_alive",
-          `cannot reactivate ${service} slot ${target}: the previous process is no longer alive`,
-          { service, slot: target, containerId: instance.containerId }
+          "rollback_digest_missing",
+          `cannot roll back ${service} slot ${target} without its previous digest`,
+          { service, slot: target }
         )
       }
       return this.swapTo(service, states, {
         mode: "rollback",
         targetSlot: target,
-        startNew: false,
-        existingInstance: instance,
-        generation: record.generation,
-        digest: record.digest ?? "",
+        startNew: true,
+        digest: rollbackDigest,
+        generation: this.nextGeneration(state),
       })
-    }
-    const target = otherSlotOf(active)
-    assertPromotionAllowed(state, { kind: "rollback", targetSlot: target })
-    const targetRecord = state.slots[target]
-    const rollbackDigest = digest ?? targetRecord.digest
-    if (!rollbackDigest) {
-      throw new OrchestratorError(
-        "rollback_digest_missing",
-        `cannot roll back ${service} slot ${target} without its previous digest`,
-        { service, slot: target }
-      )
-    }
-    return this.swapTo(service, states, {
-      mode: "rollback",
-      targetSlot: target,
-      startNew: true,
-      digest: rollbackDigest,
-      generation: this.nextGeneration(state),
     })
   }
 
@@ -474,6 +591,12 @@ export class NginxEdgeOrchestrator {
     let currentStage = "startup"
     let activeSwitched = false
     let reloadAttempted = false
+    let committed = false
+    // Old draining workers still listed by Nginx are not part of the active generation.
+    const knownRetiringPids = new Set<number>(
+      (["a", "b"] as const).flatMap((slot) => state.slots[slot].retiringWorkerPids ?? [])
+    )
+    let expectedActiveWorkerCount = 1
 
     const step = async <T,>(stage: string, run: () => Promise<T> | T): Promise<T> => {
       currentStage = stage
@@ -530,11 +653,11 @@ export class NginxEdgeOrchestrator {
 
       const candidateContent = this.renderCandidate(service, states, targetSlot)
       const candidateConfigPath = this.stageCandidate(candidateContent)
-      await step("startup", () => this.stage("before-candidate-test"))
+      await step("before-candidate-test", () => this.stage("before-candidate-test"))
       const candidateTest = await step("candidate-validation", () =>
         this.options.controller.testCandidate(candidateConfigPath)
       )
-      await step("candidate-validation", () => this.stage("after-candidate-test"))
+      await step("after-candidate-test", () => this.stage("after-candidate-test"))
       if (!candidateTest.ok) {
         throw failure("candidate-validation", new Error(candidateTest.output), {
           service,
@@ -545,6 +668,10 @@ export class NginxEdgeOrchestrator {
       }
 
       const workersBefore = await step("worker-generation", () => this.options.controller.workers())
+      expectedActiveWorkerCount = Math.max(
+        1,
+        workersBefore.workerPids.filter((pid) => !knownRetiringPids.has(pid)).length
+      )
 
       await step("rename", () => this.stage("before-rename"))
       await step("rename", async () => {
@@ -586,7 +713,11 @@ export class NginxEdgeOrchestrator {
 
       await step("worker-generation", () => this.stage("before-generation"))
       const newGeneration = await step("worker-generation", () =>
-        this.waitForNewGeneration(workersBefore, this.options.timing.generationTimeoutMs)
+        this.waitForNewGeneration(
+          workersBefore,
+          this.options.timing.generationTimeoutMs,
+          expectedActiveWorkerCount
+        )
       )
       await step("worker-generation", () => this.stage("after-generation"))
       if (!newGeneration) {
@@ -640,7 +771,8 @@ export class NginxEdgeOrchestrator {
           [targetSlot]: newActive,
         } as Record<Slot, SlotRecord>,
       }
-      await this.options.store.saveService(switched)
+      await step("state-save", () => this.options.store.saveService(switched))
+      committed = true
       this.options.onLog?.({
         event: "deploy.nginx.reload",
         service,
@@ -651,18 +783,18 @@ export class NginxEdgeOrchestrator {
         new_worker_pids: newGeneration.workerPids,
       })
 
-      await step("retire", () => this.stage("before-wait-workers"))
+      await step("before-wait-workers", () => this.stage("before-wait-workers"))
       const gone = await step("retire", () =>
         this.waitForOldWorkersGone(workersBefore.workerPids, this.options.timing.retireTimeoutMs)
       )
-      await step("retire", () => this.stage("after-wait-workers"))
+      await step("after-wait-workers", () => this.stage("after-wait-workers"))
       if (!gone) {
         const deferred: SlotRecord = {
           ...drainingRecord,
           updatedAt: this.clock.now().toISOString(),
           retireAttempts: 1,
         }
-        await this.options.store.saveSlot(deferred)
+        await step("retire-deferred-save", () => this.options.store.saveSlot(deferred))
         this.options.onLog?.({
           event: "deploy.nginx.retire-deferred",
           service,
@@ -693,11 +825,25 @@ export class NginxEdgeOrchestrator {
         generation: request.generation,
       }
     } catch (error) {
-      // Restore exact previous include bytes and the previously loaded Nginx configuration on
-      // validation, rename, active test, reload or generation failure. Never signal the old slot.
+      if (committed) {
+        // The active include already points to the new live slot and the state was persisted
+        // atomically. Never restore the include to the old slot or terminate the loaded new slot.
+        this.clearCandidate()
+        if (error instanceof OrchestratorError && error.code === "deployment_failed") throw error
+        throw failure(currentStage, error, {
+          service,
+          mode: request.mode,
+          targetSlot,
+          activeSlot,
+        })
+      }
+      // Pre-commit failure: the old slot has never been signalled. Restore exact previous bytes
+      // and confirm the previous configuration is loaded before stopping a failed new target.
+      let restoreConfirmed = !reloadAttempted
       try {
         if (activeSwitched) restoreBytes(this.activeIncludePath, previousInclude)
         if (reloadAttempted) {
+          restoreConfirmed = false
           let workersBeforeRestore: NginxWorkerGeneration | undefined
           try {
             workersBeforeRestore = await withTimeout(
@@ -729,27 +875,39 @@ export class NginxEdgeOrchestrator {
           }
           if (restoredReload?.ok && workersBeforeRestore) {
             try {
-              await this.waitForNewGeneration(
+              const restoredGeneration = await this.waitForStableGeneration(
                 workersBeforeRestore,
                 Math.max(
                   this.options.timing.generationTimeoutMs,
                   this.options.timing.reloadTimeoutMs
-                )
+                ),
+                expectedActiveWorkerCount
               )
+              restoreConfirmed = restoredGeneration !== undefined
             } catch {
-              // best effort; the original failure is preserved
+              restoreConfirmed = false
             }
           }
         }
       } catch {
-        // keep original failure; previous bytes may already be intact
+        restoreConfirmed = false
       }
       this.clearCandidate()
       if (request.startNew && createdTarget) {
-        try {
-          await this.options.runtime.terminate(createdTarget, this.terminationTimeout())
-        } catch {
-          // keep original failure
+        if (!reloadAttempted || restoreConfirmed) {
+          try {
+            await this.options.runtime.terminate(createdTarget, this.terminationTimeout())
+          } catch {
+            // keep original failure
+          }
+        } else {
+          this.options.onLog?.({
+            event: "deploy.nginx.restore-unconfirmed",
+            service,
+            mode: request.mode,
+            target_slot: targetSlot,
+            target_left_running: true,
+          })
         }
       }
       if (error instanceof OrchestratorError && error.code === "deployment_failed") {
@@ -771,79 +929,83 @@ export class NginxEdgeOrchestrator {
     readonly alert: boolean
     readonly retireAttempts: number
   }> {
-    const state = await this.options.store.readService(service)
-    const draining = (["a", "b"] as const).filter((slot) => state.slots[slot].state === "draining")
-    if (draining.length === 0) {
-      return { service, slot: null, retired: true, alert: false, retireAttempts: 0 }
-    }
-    const slot = draining[0]
-    if (!slot) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
-    const record = state.slots[slot]
-    const oldPids = record.retiringWorkerPids ?? []
-    let gone = false
-    if (oldPids.length > 0) {
-      try {
-        const current = await this.options.controller.workers()
-        gone = !current.workerPids.some((pid) => oldPids.includes(pid))
-      } catch {
-        gone = false
+    return this.withLock("retire", async () => {
+      const state = await this.options.store.readService(service)
+      const draining = (["a", "b"] as const).filter(
+        (slot) => state.slots[slot].state === "draining"
+      )
+      if (draining.length === 0) {
+        return { service, slot: null, retired: true, alert: false, retireAttempts: 0 }
       }
-    }
-    if (gone) {
-      const retired = await this.retireOldSlot(service, slot, {
+      const slot = draining[0]
+      if (!slot) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
+      const record = state.slots[slot]
+      const oldPids = record.retiringWorkerPids ?? []
+      let gone = false
+      if (oldPids.length > 0) {
+        try {
+          const current = await this.options.controller.workers()
+          gone = !current.workerPids.some((pid) => oldPids.includes(pid))
+        } catch {
+          gone = false
+        }
+      }
+      if (gone) {
+        const retired = await this.retireOldSlot(service, slot, {
+          ...record,
+          retireAttempts: record.retireAttempts + 1,
+        })
+        return {
+          service,
+          slot,
+          retired,
+          alert: false,
+          retireAttempts: record.retireAttempts + 1,
+        }
+      }
+      const now = this.clock.now()
+      const attempts = record.retireAttempts + 1
+      let alerted = record.alertedAt != null
+      const alertNow =
+        record.secondDeadlineAt !== undefined &&
+        now.getTime() >= new Date(record.secondDeadlineAt).getTime() &&
+        !alerted
+      if (alertNow) {
+        alerted = true
+        this.options.onAlert?.({
+          service,
+          slot,
+          kind: "second-limit-exceeded",
+          drainingSince: record.drainingSince ?? record.updatedAt,
+          secondDeadlineAt: record.secondDeadlineAt ?? now.toISOString(),
+          observedAt: now.toISOString(),
+          retireAttempts: attempts,
+        })
+        this.options.onLog?.({
+          event: "deploy.nginx.alert",
+          service,
+          slot,
+          reason: "second_limit_exceeded",
+          attempt: attempts,
+        })
+      }
+      const updated: SlotRecord = {
         ...record,
-        retireAttempts: record.retireAttempts + 1,
-      })
-      return {
-        service,
-        slot,
-        retired,
-        alert: false,
-        retireAttempts: record.retireAttempts + 1,
-      }
-    }
-    const now = this.clock.now()
-    const attempts = record.retireAttempts + 1
-    let alerted = record.alertedAt != null
-    const alertNow =
-      record.secondDeadlineAt !== undefined &&
-      now.getTime() >= new Date(record.secondDeadlineAt).getTime() &&
-      !alerted
-    if (alertNow) {
-      alerted = true
-      this.options.onAlert?.({
-        service,
-        slot,
-        kind: "second-limit-exceeded",
-        drainingSince: record.drainingSince ?? record.updatedAt,
-        secondDeadlineAt: record.secondDeadlineAt ?? now.toISOString(),
-        observedAt: now.toISOString(),
+        updatedAt: now.toISOString(),
         retireAttempts: attempts,
-      })
+        ...(alerted ? { alertedAt: record.alertedAt ?? now.toISOString() } : {}),
+      }
+      await this.options.store.saveSlot(updated)
       this.options.onLog?.({
-        event: "deploy.nginx.alert",
+        event: "deploy.nginx.retire-deferred",
         service,
         slot,
-        reason: "second_limit_exceeded",
+        reason: "old_worker_pids_alive",
         attempt: attempts,
+        alert: alertNow,
       })
-    }
-    const updated: SlotRecord = {
-      ...record,
-      updatedAt: now.toISOString(),
-      retireAttempts: attempts,
-      ...(alerted ? { alertedAt: record.alertedAt ?? now.toISOString() } : {}),
-    }
-    await this.options.store.saveSlot(updated)
-    this.options.onLog?.({
-      event: "deploy.nginx.retire-deferred",
-      service,
-      slot,
-      reason: "old_worker_pids_alive",
-      attempt: attempts,
-      alert: alertNow,
+      return { service, slot, retired: false, alert: alertNow, retireAttempts: attempts }
     })
-    return { service, slot, retired: false, alert: alertNow, retireAttempts: attempts }
   }
 
   private terminationTimeout(): number {
@@ -853,26 +1015,103 @@ export class NginxEdgeOrchestrator {
   private async retireOldSlot(
     service: EdgeService,
     slot: Slot,
-    drainingRecord: SlotRecord
+    initialRecord: SlotRecord
   ): Promise<boolean> {
-    const instance = this.instanceFromRecord(service, drainingRecord)
-    await this.stage("before-terminate")
+    const instance = this.instanceFromRecord(service, initialRecord)
+    if (initialRecord.terminationSentAt) {
+      // A SIGNAL already went to this draining process. Never send a second SIGTERM and never let
+      // rollback reactivate it; only observe whether it finished exiting.
+      let alive: boolean
+      try {
+        alive = await this.options.runtime.isAlive(instance)
+      } catch {
+        alive = true
+      }
+      if (alive) {
+        try {
+          const state = await this.options.store.readService(service)
+          const current = state.slots[slot]
+          await this.options.store.saveSlot({
+            ...current,
+            updatedAt: this.clock.now().toISOString(),
+            retireAttempts: current.retireAttempts + 1,
+          })
+        } catch (error) {
+          throw failure("retire-state-save", error, { service, slot })
+        }
+        return false
+      }
+      try {
+        return await this.markRetired(service, slot, initialRecord)
+      } catch (error) {
+        throw failure("retired-state-save", error, { service, slot })
+      }
+    }
+
+    try {
+      await this.stage("before-terminate")
+    } catch (error) {
+      throw failure("before-terminate", error, { service, slot })
+    }
+    const signaledAt = this.clock.now().toISOString()
+    const marked: SlotRecord = {
+      ...initialRecord,
+      terminationSentAt: signaledAt,
+      updatedAt: signaledAt,
+    }
+    // Record the signal durably before sending it: a crash or failed later write can never make a
+    // retry signal the old slot twice, and a failed write here aborts before any SIGTERM.
+    try {
+      await this.options.store.saveSlot(marked)
+    } catch (error) {
+      throw failure("signal-state-save", error, { service, slot })
+    }
     let exited: boolean
     try {
       exited = await this.options.runtime.terminate(instance, this.terminationTimeout())
     } catch {
       exited = false
     }
-    await this.stage("after-terminate")
+    let afterTerminateError: unknown
+    try {
+      await this.stage("after-terminate")
+    } catch (error) {
+      afterTerminateError = error
+    }
     if (!exited) {
-      const updated: SlotRecord = {
-        ...drainingRecord,
-        updatedAt: this.clock.now().toISOString(),
-        retireAttempts: drainingRecord.retireAttempts + 1,
+      try {
+        const state = await this.options.store.readService(service)
+        const current = state.slots[slot]
+        await this.options.store.saveSlot({
+          ...current,
+          updatedAt: this.clock.now().toISOString(),
+          retireAttempts: current.retireAttempts + 1,
+        })
+      } catch (error) {
+        throw failure("retire-state-save", error, { service, slot })
       }
-      await this.options.store.saveSlot(updated)
+      if (afterTerminateError) {
+        throw failure("after-terminate", afterTerminateError, { service, slot })
+      }
       return false
     }
+    let retired: boolean
+    try {
+      retired = await this.markRetired(service, slot, marked)
+    } catch (error) {
+      throw failure("retired-state-save", error, { service, slot })
+    }
+    if (afterTerminateError) {
+      throw failure("after-terminate", afterTerminateError, { service, slot, retired })
+    }
+    return retired
+  }
+
+  private async markRetired(
+    service: EdgeService,
+    slot: Slot,
+    drainingRecord: SlotRecord
+  ): Promise<boolean> {
     const state = await this.options.store.readService(service)
     const now = this.clock.now().toISOString()
     const retired: SlotRecord = {
@@ -884,6 +1123,9 @@ export class NginxEdgeOrchestrator {
       containerId: drainingRecord.containerId,
       updatedAt: now,
       retireAttempts: drainingRecord.retireAttempts + 1,
+      ...(drainingRecord.terminationSentAt
+        ? { terminationSentAt: drainingRecord.terminationSentAt }
+        : {}),
     }
     const nextState: ServiceState = {
       service,

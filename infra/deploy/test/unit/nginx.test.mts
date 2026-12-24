@@ -4,8 +4,23 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
 
-import { NginxEdgeOrchestrator, type NginxEdgeOptions } from "../../nginx.mts"
-import { OrchestratorError, StateStore, type EdgeService, type Slot } from "../../state.mts"
+import {
+  NginxEdgeOrchestrator,
+  type EdgeSlotInstance,
+  type EdgeSlotRuntime,
+  type NginxController,
+  type NginxEdgeOptions,
+  type NginxWorkerGeneration,
+} from "../../nginx.mts"
+import {
+  DEPLOYMENT_LOCKED,
+  OrchestratorError,
+  ROLLBACK_SLOT_SIGNALED,
+  STATE_MISSING,
+  StateStore,
+  type EdgeService,
+  type Slot,
+} from "../../state.mts"
 import { fakeEdgeRuntime, fakeNginxController } from "../helpers/fakes.mts"
 
 const directories: string[] = []
@@ -46,9 +61,11 @@ const fixture = (clock?: { now: () => Date }) => {
   const mainConfigPath = join(root, "nginx.conf")
   writeFileSync(mainConfigPath, "events {}\nhttp {\n  include /etc/nginx/portfolio/edge.conf;\n}\n")
   const stateDirectory = join(root, "state")
+  let writeHook: ((path: string) => void) | undefined
   const store = new StateStore({
     directory: stateDirectory,
     ...(clock ? { clock } : {}),
+    beforeWrite: (path) => writeHook?.(path),
   })
   const paths = {
     portfolioDir,
@@ -66,7 +83,18 @@ const fixture = (clock?: { now: () => Date }) => {
       generation: 3,
     })
   }
-  return { root, portfolioDir, candidateDir, mainConfigPath, store, paths, initialize }
+  return {
+    root,
+    portfolioDir,
+    candidateDir,
+    mainConfigPath,
+    store,
+    paths,
+    initialize,
+    setWriteHook: (hook: ((path: string) => void) | undefined) => {
+      writeHook = hook
+    },
+  }
 }
 
 const buildOrchestrator = (
@@ -162,7 +190,10 @@ describe("edge slot failure injection (T32)", () => {
   })
 
   it("restores exact bytes and reloads the previous configuration on reload failure or slow reload", async () => {
-    for (const option of [{ reload: false }, { firstReloadHangs: true }] as const) {
+    for (const option of [
+      { reload: false, expectRestored: false },
+      { firstReloadHangs: true, expectRestored: true },
+    ] as const) {
       const f = fixture()
       for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
       const before = readFileSync(join(f.portfolioDir, "upstreams.conf"))
@@ -174,8 +205,16 @@ describe("edge slot failure injection (T32)", () => {
       assert.ok(fakeNginx.calls.filter((call) => call === "reload").length >= 1)
       assert.deepEqual(
         fakeRuntime.terminated.map((entry) => entry.slot),
-        ["b"]
+        option.expectRestored ? ["b"] : [],
+        "only terminate the failed new target when the restored configuration is confirmed"
       )
+      if (!option.expectRestored) {
+        assert.equal(
+          fakeRuntime.instances.has("api-b-g4-fake"),
+          true,
+          "unconfirmed restore must keep the possibly loaded new target alive"
+        )
+      }
       assert.equal((await f.store.readService("api")).slots.a.state, "active")
     }
   })
@@ -195,9 +234,185 @@ describe("edge slot failure injection (T32)", () => {
     assert.ok(fakeNginx.reloads >= 1)
     assert.deepEqual(
       fakeRuntime.terminated.map((entry) => entry.slot),
+      [],
+      "an unconfirmed restore must keep the new target alive"
+    )
+    assert.equal(fakeRuntime.instances.has("api-b-g4-fake"), true)
+    assert.equal((await f.store.readService("api")).slots.a.state, "active")
+  })
+
+  it("keeps the new target alive when the restore reload fails after an unobserved generation", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const before = readFileSync(join(f.portfolioDir, "upstreams.conf"))
+    const fakeRuntime = fakeEdgeRuntime()
+    let reloads = 0
+    const controller: NginxController = {
+      testCandidate: async () => ({ ok: true, output: "ok" }),
+      testActive: async () => ({ ok: true, output: "ok" }),
+      reload: async () => {
+        reloads++
+        return reloads === 1
+          ? { ok: true, output: "reloaded" }
+          : { ok: false, output: "restore reload failed" }
+      },
+      workers: async (): Promise<NginxWorkerGeneration> => ({
+        masterPid: 1,
+        workerPids: [10, 11],
+      }),
+    }
+    const orchestrator = new NginxEdgeOrchestrator({
+      store: f.store,
+      paths: f.paths,
+      runtime: fakeRuntime.runtime,
+      controller,
+      pollIntervalMs: 5,
+      timing: {
+        startupTimeoutMs: 120,
+        reloadTimeoutMs: 120,
+        generationTimeoutMs: 120,
+        retireTimeoutMs: 120,
+        alertAfterMs: 120,
+      },
+    })
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("worker-generation")
+    )
+    assert.deepEqual(readFileSync(join(f.portfolioDir, "upstreams.conf")), before)
+    assert.equal(reloads, 2)
+    assert.deepEqual(fakeRuntime.terminated, [])
+    assert.equal(fakeRuntime.instances.has("api-b-g4-fake"), true)
+    const state = await f.store.readService("api")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "retired")
+  })
+
+  it("does not confirm a generation with only one new PID when two workers existed; restores and terminates only after a full new generation", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const before = readFileSync(join(f.portfolioDir, "upstreams.conf"))
+    const fakeRuntime = fakeEdgeRuntime()
+    let reloads = 0
+    const controller: NginxController = {
+      testCandidate: async () => ({ ok: true, output: "ok" }),
+      testActive: async () => ({ ok: true, output: "ok" }),
+      reload: async () => {
+        reloads++
+        return { ok: true, output: "reloaded" }
+      },
+      workers: async (): Promise<NginxWorkerGeneration> => ({
+        masterPid: 1,
+        workerPids: reloads === 0 ? [10, 11] : reloads === 1 ? [10, 12] : [20, 21],
+      }),
+    }
+    const orchestrator = new NginxEdgeOrchestrator({
+      store: f.store,
+      paths: f.paths,
+      runtime: fakeRuntime.runtime,
+      controller,
+      pollIntervalMs: 5,
+      timing: {
+        startupTimeoutMs: 120,
+        reloadTimeoutMs: 120,
+        generationTimeoutMs: 120,
+        retireTimeoutMs: 120,
+        alertAfterMs: 120,
+      },
+    })
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("worker-generation")
+    )
+    assert.equal(reloads, 2)
+    assert.deepEqual(readFileSync(join(f.portfolioDir, "upstreams.conf")), before)
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
       ["b"]
     )
     assert.equal((await f.store.readService("api")).slots.a.state, "active")
+  })
+
+  it("refuses a promotion without persisted state and never invents a container ID", async () => {
+    const f = fixture()
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === STATE_MISSING
+    )
+    assert.equal(fakeRuntime.started.length, 0)
+    assert.equal(fakeRuntime.terminated.length, 0)
+    assert.equal(fakeNginx.reloads, 0)
+    assert.deepEqual(
+      readFileSync(join(f.portfolioDir, "upstreams.conf")),
+      Buffer.from(INITIAL_UPSTREAMS)
+    )
+  })
+
+  it("records SIGTERM and refuses rollback to a slot that already received it without sending a second signal", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime({ terminateExits: false })
+    const fakeNginx = fakeNginxController()
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    const promoted = await orchestrator.promote("api", "sha256:next")
+    assert.equal(promoted.retired, false)
+    assert.equal(promoted.drainingSlot, "a")
+    const state = await f.store.readService("api")
+    assert.equal(typeof state.slots.a.terminationSentAt, "string")
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["a"]
+    )
+    await assert.rejects(
+      () => orchestrator.rollback("api"),
+      (error: unknown) =>
+        error instanceof OrchestratorError && error.code === ROLLBACK_SLOT_SIGNALED
+    )
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["a"],
+      "rollback must not signal the healthy active slot"
+    )
+    const retry = await orchestrator.retire("api")
+    assert.equal(retry.retired, false)
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["a"],
+      "retry must never send a second SIGTERM to the signaled slot"
+    )
+  })
+
+  it("refuses a concurrent promotion from another orchestrator while one holds the deployment lock", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    const gate = Promise.withResolvers<boolean>()
+    const wrapped = {
+      ...fakeRuntime,
+      runtime: {
+        ...fakeRuntime.runtime,
+        waitReady: async (instance: EdgeSlotInstance) =>
+          instance.slot === "b" ? gate.promise : true,
+      } satisfies EdgeSlotRuntime,
+    }
+    const first = buildOrchestrator(f, wrapped, fakeNginx).promote("web", "sha256:next")
+    await new Promise((resolveWait) => setTimeout(resolveWait, 10))
+    const second = buildOrchestrator(f, wrapped, fakeNginx)
+    await assert.rejects(
+      () => second.promote("api", "sha256:next"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+    )
+    assert.equal(fakeRuntime.started.length, 1, "the locked promotion must not start another slot")
+    gate.resolve(true)
+    const completed = await first
+    assert.equal(completed.activeSlot, "b")
+    const after = buildOrchestrator(f, wrapped, fakeNginx)
+    const secondRun = await after.promote("api", "sha256:next")
+    assert.equal(secondRun.activeSlot, "b")
   })
 
   it("validates the candidate before touching active bytes and confirms old PIDs gone before SIGTERM", async () => {
@@ -253,7 +468,7 @@ describe("draining timeout, second alert and rollback during draining (T15/T32)"
         error instanceof OrchestratorError && error.code === "promotion_blocked_by_draining"
     )
 
-    // First retry after the deadlines but before alert? Advance past second deadline only later.
+    // Before the first deadline: still no alert.
     nowMs = Date.parse("2026-12-24T12:00:00.100Z")
     let retry = await orchestrator.retire("api")
     assert.equal(retry.retired, false)
@@ -261,11 +476,19 @@ describe("draining timeout, second alert and rollback during draining (T15/T32)"
     assert.equal(retry.retireAttempts, 2)
     assert.deepEqual(alerts, [])
 
+    // Between the first (120 ms) and second (240 ms) limits: the first limit must not alert.
+    nowMs = Date.parse("2026-12-24T12:00:00.180Z")
+    retry = await orchestrator.retire("api")
+    assert.equal(retry.retired, false)
+    assert.equal(retry.alert, false)
+    assert.equal(retry.retireAttempts, 3)
+    assert.deepEqual(alerts, [])
+
     nowMs = Date.parse("2026-12-24T12:00:01.000Z")
     retry = await orchestrator.retire("api")
     assert.equal(retry.retired, false)
     assert.equal(retry.alert, true)
-    assert.equal(retry.retireAttempts, 3)
+    assert.equal(retry.retireAttempts, 4)
     assert.equal(alerts.length, 1)
     assert.match(JSON.stringify(alerts[0]), /second-limit-exceeded/)
     assert.equal(fakeRuntime.terminated.length, 0)
@@ -467,4 +690,143 @@ describe("edge slot orchestrator (T15/T32)", () => {
       false
     )
   })
+})
+
+describe("edge failures after the switch never roll back to a dead slot (item 1 matrix)", () => {
+  const assertConsistent = async (
+    f: ReturnType<typeof fixture>,
+    service: EdgeService,
+    activeSlot: Slot
+  ) => {
+    const state = await f.store.readService(service)
+    assert.equal(state.slots[activeSlot].state, "active")
+    const include = readFileSync(join(f.portfolioDir, "upstreams.conf"), "utf8")
+    const pattern = new RegExp(
+      `upstream portfolio_${service} \\{[\\s\\S]*?server unix:/run/portfolio/${service}/${activeSlot}\\.sock;`
+    )
+    assert.match(include, pattern)
+    return state
+  }
+
+  it("aborts before SIGTERM and keeps the committed new slot when the commit state write fails, restoring safely to the old live slot", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const before = readFileSync(join(f.portfolioDir, "upstreams.conf"))
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    let writes = 0
+    f.setWriteHook((path) => {
+      if (path.endsWith("api-state.json") && ++writes === 1) throw new Error("ENOSPC")
+    })
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("state-save")
+    )
+    assert.deepEqual(readFileSync(join(f.portfolioDir, "upstreams.conf")), before)
+    const state = await f.store.readService("api")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "retired")
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["b"]
+    )
+    assert.ok(fakeNginx.reloads >= 2)
+  })
+
+  it("keeps the include on the new live slot when the deferred retirement save fails", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController({ keepOldWorkers: true })
+    let writes = 0
+    f.setWriteHook((path) => {
+      if (path.endsWith("api-state.json") && ++writes === 2) throw new Error("EIO")
+    })
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("retire-deferred-save")
+    )
+    const state = await assertConsistent(f, "api", "b")
+    assert.equal(state.slots.a.state, "draining")
+    assert.equal(state.slots.a.terminationSentAt, undefined)
+    assert.deepEqual(fakeRuntime.terminated, [])
+    assert.equal(fakeRuntime.instances.has("api-b-g4-fake"), true)
+  })
+
+  it("does not send SIGTERM when the signal-marker state write fails", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    let writes = 0
+    f.setWriteHook((path) => {
+      if (path.endsWith("api-state.json") && ++writes === 2) throw new Error("ENOSPC")
+    })
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("signal-state-save")
+    )
+    const state = await assertConsistent(f, "api", "b")
+    assert.equal(state.slots.a.state, "draining")
+    assert.equal(state.slots.a.terminationSentAt, undefined)
+    assert.deepEqual(fakeRuntime.terminated, [])
+    assert.equal(fakeRuntime.instances.has("api-b-g4-fake"), true)
+  })
+
+  it("keeps the new live slot active when the retired-state write fails after the old slot got SIGTERM", async () => {
+    const f = fixture()
+    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+    const fakeRuntime = fakeEdgeRuntime()
+    const fakeNginx = fakeNginxController()
+    let writes = 0
+    f.setWriteHook((path) => {
+      if (path.endsWith("api-state.json") && ++writes === 3) throw new Error("EIO")
+    })
+    const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      expectStage("retired-state-save")
+    )
+    const state = await assertConsistent(f, "api", "b")
+    assert.equal(state.slots.a.state, "draining")
+    assert.equal(typeof state.slots.a.terminationSentAt, "string")
+    assert.deepEqual(
+      fakeRuntime.terminated.map((entry) => entry.slot),
+      ["a"]
+    )
+    assert.equal(fakeRuntime.instances.has("api-b-g4-fake"), true)
+  })
+
+  for (const [stage, expectRetired, expectSignal] of [
+    ["before-wait-workers", false, false],
+    ["after-wait-workers", false, false],
+    ["before-terminate", false, false],
+    ["after-terminate", true, true],
+  ] as const) {
+    it(`keeps the new active slot consistent when the ${stage} hook throws`, async () => {
+      const f = fixture()
+      for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
+      const fakeRuntime = fakeEdgeRuntime()
+      const fakeNginx = fakeNginxController()
+      const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx, {}, (hookStage) => {
+        if (hookStage === stage) throw new Error(`injected ${stage}`)
+      })
+      await assert.rejects(() => orchestrator.promote("api", "sha256:next"), expectStage(stage))
+      const state = await assertConsistent(f, "api", "b")
+      if (expectRetired) {
+        assert.equal(state.slots.a.state, "retired")
+      } else {
+        assert.equal(state.slots.a.state, "draining")
+        assert.equal(state.slots.a.terminationSentAt, undefined)
+      }
+      assert.deepEqual(
+        fakeRuntime.terminated.map((entry) => entry.slot),
+        expectSignal ? ["a"] : []
+      )
+      assert.equal(fakeRuntime.instances.has("api-b-g4-fake"), true)
+    })
+  }
 })

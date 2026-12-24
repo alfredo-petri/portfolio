@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
 import { createHmac, randomUUID } from "node:crypto"
 import {
   existsSync,
@@ -31,6 +32,7 @@ import { OrchestratorError, StateStore } from "../../state.mts"
 import {
   CONTACT_RATE_LIMIT_SECRET,
   EdgeFixtureRuntime,
+  NODE_IMAGE,
   type NginxFixture,
   disposePostgres,
   docker,
@@ -39,6 +41,7 @@ import {
   requestUnix,
   startNginxFixture,
   startPostgres,
+  uniqueName,
   waitFor,
   workerRunSpec,
   type DisposablePostgres,
@@ -61,6 +64,8 @@ const DIRECTORY_SNAPSHOT_FILES = (fixture: NginxFixture): Record<string, Buffer>
     }
   }
   walk(fixture.portfolioDir, "")
+  if (fixture.sitesEnabledDir) walk(fixture.sitesEnabledDir, "sites-enabled")
+  if (fixture.sitesAvailableDir) walk(fixture.sitesAvailableDir, "sites-available")
   files["nginx.conf"] = readFileSync(fixture.mainConfigPath)
   return files
 }
@@ -180,6 +185,8 @@ const buildEngine = async (
   options: {
     contactRatePerMinute?: number
     forwardedFor?: string
+    sitesEnabledTopology?: boolean
+    storeBeforeWrite?: (path: string) => void
     retireTimeoutMs?: number
     timingOverrides?: Partial<DeployTiming>
     controllerFactory?: (real: NginxController) => NginxController
@@ -194,11 +201,15 @@ const buildEngine = async (
       ? { contactRatePerMinute: options.contactRatePerMinute }
       : {}),
     ...(options.forwardedFor !== undefined ? { forwardedFor: options.forwardedFor } : {}),
+    ...(options.sitesEnabledTopology ? { sitesEnabledTopology: true } : {}),
   })
   const runtimeBase = new EdgeFixtureRuntime(context, postgres, fixture)
   const runtime = options.runtimeFactory ? options.runtimeFactory(runtimeBase) : runtimeBase
   const storeDirectory = mkdtempSync(join(tmpdir(), "portfolio-p3o-state-"))
-  const store = new StateStore({ directory: storeDirectory })
+  const store = new StateStore({
+    directory: storeDirectory,
+    ...(options.storeBeforeWrite ? { beforeWrite: options.storeBeforeWrite } : {}),
+  })
   const realController = new DockerNginxController({ context, container: fixture.container })
   const controller = options.controllerFactory
     ? options.controllerFactory(realController)
@@ -221,6 +232,22 @@ const buildEngine = async (
       mainConfigPath: fixture.mainConfigPath,
       candidateDir: fixture.candidateDir,
       candidateVirtualDir: "/etc/nginx/candidate",
+      ...(fixture.sitesEnabledDir && fixture.sitesAvailableDir
+        ? {
+            stagedDirs: [
+              {
+                hostDir: fixture.sitesEnabledDir,
+                virtualDir: "/etc/nginx/sites-enabled",
+                candidateVirtualDir: "/etc/nginx/candidate/sites-enabled",
+              },
+              {
+                hostDir: fixture.sitesAvailableDir,
+                virtualDir: "/etc/nginx/sites-available",
+                candidateVirtualDir: "/etc/nginx/candidate/sites-available",
+              },
+            ],
+          }
+        : {}),
     },
     controller,
     runtime,
@@ -361,6 +388,139 @@ const requestWithAgent = (
     )
     req.on("error", reject)
     req.end(payload)
+  })
+
+const startContinuousTraffic = (port: number) => {
+  let stop = false
+  const errors: string[] = []
+  const seen = new Set<string>()
+  const workers = Array.from({ length: 4 }, async () => {
+    while (!stop) {
+      try {
+        const response = await requestHttps({
+          port,
+          path: "/",
+          headers: { Connection: "close" },
+        })
+        if (response.status !== 200) errors.push(`status ${response.status}`)
+        else {
+          const match = /^(web-[ab]) \/$/.exec(response.body)
+          const slotName = match?.[1]
+          if (!slotName) errors.push(`body ${response.body.slice(0, 40)}`)
+          else seen.add(slotName)
+        }
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error))
+      }
+      await sleep(15)
+    }
+  })
+  return {
+    stop: async () => {
+      stop = true
+      await Promise.all(workers)
+    },
+    errors,
+    seen,
+  }
+}
+
+const nginxContainerIp = (fixture: NginxFixture): string => {
+  const output = docker([
+    "inspect",
+    "--format",
+    "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+    fixture.container,
+  ]).stdout.trim()
+  const ip = output.split(/\s+/).find(Boolean)
+  if (!ip) throw new Error("Nginx fixture container has no bridge IP")
+  return ip
+}
+
+const startAuxClient = (network: string) => {
+  const name = uniqueName("client")
+  docker([
+    "run",
+    "-d",
+    "--name",
+    name,
+    "--network",
+    network,
+    "--entrypoint",
+    "sleep",
+    NODE_IMAGE,
+    "120",
+  ])
+  const ip = docker([
+    "inspect",
+    "--format",
+    "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+    name,
+  ])
+    .stdout.trim()
+    .split(/\s+/)
+    .find(Boolean)
+  if (!ip) throw new Error(`client container ${name} has no IP`)
+  return {
+    name,
+    ip,
+    stop: () => {
+      docker(["rm", "-f", "-v", name], { allowFailure: true })
+    },
+  }
+}
+
+const contactBody = JSON.stringify({
+  name: "Example Person",
+  email: "person@example.com",
+  message: "Hello, I would like to talk about a project.",
+  locale: "en",
+})
+
+const clientRequestScript = (nginxIp: string, count: number, delayMs = 0): string => `
+import https from "node:https";
+import { randomUUID } from "node:crypto";
+const payload = ${JSON.stringify(contactBody)};
+const one = () => new Promise((resolve) => {
+  const req = https.request({
+    host: ${JSON.stringify(nginxIp)},
+    port: 443,
+    path: "/v1/contact-messages",
+    method: "POST",
+    servername: "alfredopetri.dev.br",
+    rejectUnauthorized: false,
+    headers: {
+      Host: "alfredopetri.dev.br",
+      "Content-Type": "application/json",
+      "Idempotency-Key": randomUUID(),
+      "Content-Length": Buffer.byteLength(payload),
+    },
+  }, (response) => {
+    let body = "";
+    response.on("data", (chunk) => (body += chunk.toString("utf8")));
+    response.on("end", () => resolve({ status: response.statusCode ?? 0, body }));
+  });
+  req.on("error", (error) => resolve({ status: 0, body: String(error) }));
+  req.end(payload);
+});
+if (${delayMs} > 0) await new Promise((resolve) => setTimeout(resolve, ${delayMs}));
+const results = await Promise.all(Array.from({ length: ${count} }, () => one()));
+console.log(JSON.stringify(results));
+`
+
+const runDockerAsync = (
+  args: readonly string[]
+): Promise<{ status: number | null; stdout: string; stderr: string }> =>
+  new Promise((resolveRun, rejectRun) => {
+    const child = spawn("docker", ["--context", dockerContext(), ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    let stdout = ""
+    let stderr = ""
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+    child.once("error", rejectRun)
+    child.once("close", (status) => resolveRun({ status, stdout, stderr }))
   })
 
 const snapshotOtherSite = async (fixture: NginxFixture): Promise<void> => {
@@ -782,6 +942,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         retireTimeoutMs: 400,
       })
       const { fixture, runtimeBase, store, orchestrator, cleanup } = engine
+      const traffic = startContinuousTraffic(fixture.httpsPort)
       try {
         const webA = await setupStates(postgres, fixture, runtimeBase, store)
         const upstreamsPath = join(fixture.portfolioDir, "upstreams.conf")
@@ -794,7 +955,6 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         )
         if (engine.controller instanceof SlowReloadOnceController) {
           await engine.controller.firstDone
-          await sleep(60)
         }
         assert.deepEqual(
           readFileSync(upstreamsPath),
@@ -807,15 +967,16 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
           0,
           `${scenario.label}: candidate tree must be cleaned`
         )
-        const probe = await requestHttps({
-          port: fixture.httpsPort,
-          path: "/",
-          headers: { Connection: "close" },
-        })
-        assert.equal(probe.status, 200, scenario.label)
-        assert.equal(
-          probe.body,
-          "web-a /",
+        await waitFor(
+          async () => {
+            const response = await requestHttps({
+              port: fixture.httpsPort,
+              path: "/",
+              headers: { Connection: "close" },
+            })
+            return response.status === 200 && response.body === "web-a /" ? true : undefined
+          },
+          10_000,
           `${scenario.label}: loaded configuration must still use the previous active slot`
         )
         await snapshotOtherSite(fixture)
@@ -840,8 +1001,15 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
         )
         void webA
       } finally {
+        await traffic.stop()
         await cleanup()
       }
+      assert.deepEqual(
+        traffic.errors.slice(0, 8),
+        [],
+        `${scenario.label}: continuous traffic must have no 502/error during/after failures`
+      )
+      assert.ok(traffic.seen.has("web-a"))
     }
   })
 
@@ -1017,6 +1185,211 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
       }
     } finally {
       workerRuntime.removeAll()
+      await cleanup()
+    }
+  })
+
+  it("keeps the new slot active and never terminates the loaded slot when retirement fails after the switch under continuous traffic", async () => {
+    const engine = await buildEngine(postgres, {
+      retireTimeoutMs: 400,
+      hookFactory: () => (stage) => {
+        if (stage === "after-terminate") throw new Error("injected after-terminate failure")
+      },
+    })
+    const { fixture, runtimeBase, store, orchestrator, cleanup } = engine
+    const traffic = startContinuousTraffic(fixture.httpsPort)
+    try {
+      await setupStates(postgres, fixture, runtimeBase, store)
+      await assert.rejects(
+        () => orchestrator.promote("web", "sha256:next"),
+        expectStage("after-terminate")
+      )
+      const state = await store.readService("web")
+      assert.equal(state.slots.b.state, "active")
+      assert.equal(state.slots.a.state, "retired")
+      assert.match(
+        readFileSync(join(fixture.portfolioDir, "upstreams.conf"), "utf8"),
+        /upstream portfolio_web \{\n {4}server unix:\/run\/portfolio\/web\/b\.sock;/
+      )
+      assert.deepEqual(
+        runtimeBase.terminateCalls.map((entry) => entry.slot),
+        ["a"],
+        "only the old already-drained slot receives SIGTERM; the loaded new slot stays alive"
+      )
+      const webB = runtimeBase.startCalls.find(
+        (entry) => entry.service === "web" && entry.slot === "b"
+      )
+      assert.ok(webB)
+      assert.equal(
+        runtimeBase.terminateCalls.some((entry) => entry.containerId === webB.containerId),
+        false
+      )
+      await waitFor(
+        async () => {
+          const response = await requestHttps({
+            port: fixture.httpsPort,
+            path: "/",
+            headers: { Connection: "close" },
+          })
+          return response.status === 200 && response.body === "web-b /" ? true : undefined
+        },
+        10_000,
+        "committed new slot serving traffic"
+      )
+    } finally {
+      await traffic.stop()
+      await cleanup()
+    }
+    assert.deepEqual(traffic.errors.slice(0, 8), [])
+    assert.ok(traffic.seen.has("web-b"))
+  })
+
+  it("validates the candidate include when the vhost lives in sites-enabled/sites-available", async () => {
+    const engine = await buildEngine(postgres, {
+      retireTimeoutMs: 400,
+      sitesEnabledTopology: true,
+      hookFactory: (fixture) => (stage) => {
+        if (stage === "before-candidate-test") {
+          writeFileSync(join(fixture.candidateDir, "upstreams.conf"), "broken candidate;\n")
+        }
+      },
+    })
+    const { fixture, runtimeBase, store, orchestrator, cleanup } = engine
+    const traffic = startContinuousTraffic(fixture.httpsPort)
+    try {
+      await setupStates(postgres, fixture, runtimeBase, store)
+      const upstreamsPath = join(fixture.portfolioDir, "upstreams.conf")
+      const before = readFileSync(upstreamsPath)
+      const snapshot = DIRECTORY_SNAPSHOT_FILES(fixture)
+      await assert.rejects(
+        () => orchestrator.promote("web", "sha256:next"),
+        expectStage("candidate-validation"),
+        "candidate validation must use the candidate upstream include, not the live one"
+      )
+      assert.deepEqual(readFileSync(upstreamsPath), before)
+      assertSnapshotUnchanged(fixture, snapshot)
+      assert.deepEqual(
+        runtimeBase.terminateCalls.map((entry) => entry.slot),
+        ["b"]
+      )
+      const state = await store.readService("web")
+      assert.equal(state.slots.a.state, "active")
+      assert.equal(state.slots.b.state, "retired")
+      assert.equal(readdirSync(fixture.candidateDir).length, 0)
+    } finally {
+      await traffic.stop()
+      await cleanup()
+    }
+    assert.deepEqual(traffic.errors.slice(0, 8), [])
+    assert.ok(traffic.seen.has("web-a"))
+  })
+
+  it("reproduces the §3.1 edge burst with the real API/store, accepts another client through Nginx, keeps internal readiness 200 and stores only HMAC keys", async () => {
+    const engine = await buildEngine(postgres, { retireTimeoutMs: 400 })
+    const { fixture, runtimeBase, store, cleanup } = engine
+    postgres.psql("truncate table app.contact_rate_limit")
+    const messagesBefore = Number(postgres.psql("select count(*)::int from app.contact_message"))
+    let client1: ReturnType<typeof startAuxClient> | undefined
+    let client2: ReturnType<typeof startAuxClient> | undefined
+    try {
+      const apiA = await runtimeBase.start({
+        service: "api",
+        slot: "a",
+        digest: "sha256:previous",
+        generation: 3,
+      })
+      assert.equal(await runtimeBase.waitReady(apiA, 45_000), true)
+      for (const service of ["web", "rum"] as const) {
+        await store.ensureService(service, {
+          activeSlot: "a",
+          activeDigest: "sha256:previous",
+          activeContainerId: `${service}-a-fixture`,
+          generation: 3,
+          otherDigest: "sha256:older",
+        })
+      }
+      await store.ensureService("api", {
+        activeSlot: "a",
+        activeDigest: "sha256:previous",
+        activeContainerId: apiA.containerId,
+        generation: 3,
+        otherDigest: "sha256:older",
+      })
+      const network = docker([
+        "inspect",
+        "--format",
+        "{{.HostConfig.NetworkMode}}",
+        fixture.container,
+      ]).stdout.trim()
+      const nginxIp = nginxContainerIp(fixture)
+      client1 = startAuxClient(network)
+      client2 = startAuxClient(network)
+      const burstCount = 12
+      const burstPromise = runDockerAsync([
+        "exec",
+        client1.name,
+        "node",
+        "--input-type=module",
+        "-e",
+        clientRequestScript(nginxIp, burstCount, 250),
+      ])
+      const readiness = await requestUnix(join(fixture.runDir, "api", "a.sock"), "/health/ready")
+      assert.equal(readiness.status, 200, "internal API readiness stays 200 during the burst")
+      const burst = await burstPromise
+      assert.equal(burst.status, 0, burst.stderr)
+      const statuses = (JSON.parse(burst.stdout.trim()) as { status: number }[]).map(
+        (entry) => entry.status
+      )
+      assert.equal(
+        statuses.filter((status) => status === 202).length,
+        5,
+        `the shared API store must accept exactly five submissions: ${statuses.join(",")}`
+      )
+      assert.ok(statuses.filter((status) => status === 429).length >= 1)
+
+      const other = await runDockerAsync([
+        "exec",
+        client2.name,
+        "node",
+        "--input-type=module",
+        "-e",
+        clientRequestScript(nginxIp, 1),
+      ])
+      assert.equal(other.status, 0, other.stderr)
+      const otherResponse = JSON.parse(other.stdout.trim()) as { status: number; body: string }[]
+      assert.equal(otherResponse[0]?.status, 202, "another client is accepted through Nginx")
+      assert.deepEqual(JSON.parse(otherResponse[0]?.body ?? "{}"), {
+        id: (JSON.parse(otherResponse[0]?.body ?? "{}") as { id?: string }).id,
+        status: "received",
+      })
+
+      const client1Key = createHmac("sha256", CONTACT_RATE_LIMIT_SECRET)
+        .update(client1.ip)
+        .digest("hex")
+      const client2Key = createHmac("sha256", CONTACT_RATE_LIMIT_SECRET)
+        .update(client2.ip)
+        .digest("hex")
+      const rows = postgres.psql(
+        "select client_key || ':' || hits from app.contact_rate_limit order by client_key"
+      )
+      const parsedRows = Object.fromEntries(
+        rows
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => line.split(":") as [string, string])
+      )
+      assert.ok(Number(parsedRows[client1Key]) >= 5, `rows=${rows}`)
+      assert.ok(Number(parsedRows[client1Key]) <= 6, `rows=${rows}`)
+      assert.equal(Number(parsedRows[client2Key]), 1)
+      const messagesAfter = Number(postgres.psql("select count(*)::int from app.contact_message"))
+      assert.equal(messagesAfter - messagesBefore, 6)
+      const dump = postgres.dumpRateLimit()
+      assert.equal(dump.includes(client1.ip), false)
+      assert.equal(dump.includes(client2.ip), false)
+      assert.equal(dump.includes("Example Person"), false)
+    } finally {
+      client1?.stop()
+      client2?.stop()
       await cleanup()
     }
   })

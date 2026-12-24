@@ -10,6 +10,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs"
@@ -79,6 +80,99 @@ const apiSecrets = (postgres: DisposablePostgres): string[] => [
 
 export const dockerText = (args: readonly string[], allowFailure = false): string =>
   docker(args, { allowFailure }).stdout.trim()
+const withEnvFile = <T,>(
+  env: Readonly<Record<string, string | undefined>>,
+  run: (args: readonly string[]) => T
+): T => {
+  const entries = Object.entries(env).filter(
+    (entry): entry is [string, string] => entry[1] !== undefined
+  )
+  if (entries.length === 0) return run([])
+  const directory = mkdtempSync(join(tmpdir(), "portfolio-p3o-env-"))
+  try {
+    const file = join(directory, "env")
+    writeFileSync(file, `${entries.map(([key, value]) => `${key}=${value}`).join("\n")}\n`, {
+      mode: 0o600,
+    })
+    chmodSync(file, 0o600)
+    return run(["--env-file", file])
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+}
+
+const apiContainerEnvironment = (
+  postgres: DisposablePostgres,
+  slot: Slot,
+  overrides: Readonly<Record<string, string | undefined>> = {}
+): Record<string, string | undefined> => ({
+  NODE_DISABLE_COMPILE_CACHE: "1",
+  NODE_ENV: "production",
+  PORTFOLIO_RUNTIME_ENV: "production",
+  DEPLOYMENT_ENVIRONMENT: "production",
+  SERVICE_VERSION,
+  SERVICE_COMMIT_SHA,
+  PUBLIC_ORIGIN: CANONICAL_ORIGIN,
+  BETTER_AUTH_URL: CANONICAL_ORIGIN,
+  WEB_ORIGINS: CANONICAL_ORIGIN,
+  BETTER_AUTH_SECRET,
+  OPERATION_HASH_SECRET,
+  CONTACT_RATE_LIMIT_SECRET,
+  GITHUB_CLIENT_ID: "github-client",
+  GITHUB_CLIENT_SECRET: "github-secret",
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://127.0.0.1:9",
+  API_SOCKET_PATH: `/run/portfolio/api/${slot}.sock`,
+  API_REPLICAS: "1",
+  SHUTDOWN_TIMEOUT_MS: "4000",
+  DATABASE_URL: postgres.networkUrl("portfolio_api"),
+  PORTFOLIO_ORGANIZATION_ID: ORGANIZATION_ID,
+  ...overrides,
+})
+
+const runApiContainer = (options: {
+  postgres: DisposablePostgres
+  socketRoot: string
+  slot: Slot
+  containerName: string
+  overrides?: Readonly<Record<string, string | undefined>>
+}): void => {
+  const { postgres, socketRoot, slot, containerName } = options
+  const env = apiContainerEnvironment(postgres, slot, options.overrides ?? {})
+  const baseArgs = [
+    "run",
+    "-d",
+    "--name",
+    containerName,
+    "--network",
+    postgres.network,
+    "--user",
+    containerUser(),
+    "--read-only",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--workdir",
+    "/app",
+    "--entrypoint",
+    "node",
+    "-v",
+    `${ROOT}:/app:ro`,
+    "-v",
+    `${socketRoot}:/run/portfolio:rw`,
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m",
+  ]
+  withEnvFile(env, (envArgs) => {
+    docker([
+      ...baseArgs,
+      ...envArgs,
+      NODE_IMAGE,
+      "--conditions=development",
+      "apps/api/src/server.ts",
+    ])
+  })
+}
 
 export const waitFor = async <T,>(
   probe: () => T | undefined | Promise<T | undefined>,
@@ -240,28 +334,33 @@ export const startPostgres = async (): Promise<DisposablePostgres> => {
     let lastError: unknown
     for (let attempt = 0; attempt < 8; attempt++) {
       try {
-        docker([
-          "run",
-          "-d",
-          "--name",
-          container,
-          "--network",
-          network,
-          "--network-alias",
-          "postgres",
-          "-e",
-          `POSTGRES_PASSWORD=${password}`,
-          "-e",
-          "POSTGRES_DB=portfolio",
-          "-p",
-          "127.0.0.1::5432",
-          POSTGRES_IMAGE,
-        ])
+        withEnvFile(
+          {
+            POSTGRES_PASSWORD: password,
+            POSTGRES_DB: "portfolio",
+          },
+          (envArgs) => {
+            docker([
+              "run",
+              "-d",
+              "--name",
+              container,
+              "--network",
+              network,
+              "--network-alias",
+              "postgres",
+              ...envArgs,
+              "-p",
+              "127.0.0.1::5432",
+              POSTGRES_IMAGE,
+            ])
+          }
+        )
         started = true
         break
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        docker(["rm", "-f", container], { allowFailure: true })
+        docker(["rm", "-f", "-v", container], { allowFailure: true })
         if (!message.includes("address already in use")) throw error
         lastError = error
         // Rootless Docker picks a port without seeing host listeners; retry only a taken port.
@@ -277,22 +376,7 @@ export const startPostgres = async (): Promise<DisposablePostgres> => {
         )
         if (ready.status !== 0) return undefined
         const query = docker(
-          [
-            "exec",
-            "-e",
-            `PGPASSWORD=${password}`,
-            container,
-            "psql",
-            "-h",
-            "127.0.0.1",
-            "-U",
-            "postgres",
-            "-d",
-            "portfolio",
-            "-At",
-            "-c",
-            "select 1",
-          ],
+          ["exec", container, "psql", "-U", "postgres", "-d", "portfolio", "-At", "-c", "select 1"],
           { allowFailure: true }
         )
         return query.status === 0 && query.stdout.trim() === "1" ? true : undefined
@@ -304,7 +388,7 @@ export const startPostgres = async (): Promise<DisposablePostgres> => {
     const hostPort = Number(portText.slice(portText.lastIndexOf(":") + 1))
     return new DisposablePostgres({ context, network, container, password, port: hostPort })
   } catch (error) {
-    docker(["rm", "-f", container], { allowFailure: true })
+    docker(["rm", "-f", "-v", container], { allowFailure: true })
     docker(["network", "rm", network], { allowFailure: true })
     throw error
   }
@@ -312,8 +396,25 @@ export const startPostgres = async (): Promise<DisposablePostgres> => {
 
 export const disposePostgres = (postgres: DisposablePostgres | undefined): void => {
   if (!postgres) return
-  docker(["rm", "-f", postgres.container], { allowFailure: true })
+  const volumes = dockerText(
+    [
+      "inspect",
+      "--format",
+      '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}',
+      postgres.container,
+    ],
+    true
+  )
+    .split(/\s+/)
+    .filter(Boolean)
+  docker(["rm", "-f", "-v", postgres.container], { allowFailure: true })
   docker(["network", "rm", postgres.network], { allowFailure: true })
+  for (const volume of volumes) {
+    const check = docker(["volume", "inspect", volume], { allowFailure: true })
+    if (check.status === 0) {
+      throw new Error(`PostgreSQL anonymous volume ${volume} was left behind`)
+    }
+  }
 }
 
 export type HttpResult = {
@@ -440,6 +541,8 @@ export interface NginxFixture {
   readonly proxyDir: string
   readonly externalTargetPath: string
   readonly otherSitePath: string
+  readonly sitesEnabledDir?: string
+  readonly sitesAvailableDir?: string
   httpPort: number
   httpsPort: number
   container: string
@@ -462,7 +565,11 @@ upstream portfolio_rum {
 
 export const startNginxFixture = async (
   postgres: DisposablePostgres,
-  options: { contactRatePerMinute?: number; forwardedFor?: string } = {}
+  options: {
+    contactRatePerMinute?: number
+    forwardedFor?: string
+    sitesEnabledTopology?: boolean
+  } = {}
 ): Promise<NginxFixture> => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-p3o-nginx-"))
   chmodSync(root, 0o755)
@@ -565,9 +672,30 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
   if (openssl.status !== 0)
     throw new Error(`openssl failed: ${openssl.stderr || openssl.error?.message}`)
 
+  let sitesEnabledDir: string | undefined
+  let sitesAvailableDir: string | undefined
+  if (options.sitesEnabledTopology) {
+    sitesEnabledDir = join(root, "sites-enabled")
+    sitesAvailableDir = join(root, "sites-available")
+    mkdirSync(sitesEnabledDir, { recursive: true })
+    mkdirSync(sitesAvailableDir, { recursive: true })
+    chmodSync(sitesEnabledDir, 0o755)
+    chmodSync(sitesAvailableDir, 0o755)
+    writeFileSync(
+      join(sitesAvailableDir, "alfredopetri.dev.br"),
+      readFileSync(join(portfolioDir, "edge.conf"))
+    )
+    symlinkSync(
+      "../sites-available/alfredopetri.dev.br",
+      join(sitesEnabledDir, "alfredopetri.dev.br")
+    )
+  }
   const mainConfigPath = join(root, "nginx.conf")
   // The fixture Nginx runs as root inside its container: rootless maps container root to the host
   // user, while rootful root has DAC_OVERRIDE to connect to the host-owned 0660 API socket.
+  const vhostInclude = options.sitesEnabledTopology
+    ? "include /etc/nginx/sites-enabled/*;"
+    : "include /etc/nginx/portfolio/edge.conf;"
   writeFileSync(
     mainConfigPath,
     `user root;
@@ -581,7 +709,7 @@ http {
   client_body_temp_path /var/lib/nginx/body;
   proxy_temp_path /var/lib/nginx/proxy;
   access_log off;
-  include /etc/nginx/portfolio/edge.conf;
+  ${vhostInclude}
   include /etc/nginx/portfolio/other-site.conf;
 }
 `
@@ -601,6 +729,8 @@ http {
     proxyDir,
     externalTargetPath,
     otherSitePath,
+    ...(sitesEnabledDir ? { sitesEnabledDir } : {}),
+    ...(sitesAvailableDir ? { sitesAvailableDir } : {}),
     httpPort,
     httpsPort,
     container,
@@ -632,6 +762,14 @@ http {
       `${certDir}:/etc/letsencrypt/live/alfredopetri.dev.br:ro`,
       "-v",
       `${acmeDir}:/var/www/html:rw`,
+      ...(sitesEnabledDir
+        ? [
+            "-v",
+            `${sitesEnabledDir}:/etc/nginx/sites-enabled:rw`,
+            "-v",
+            `${sitesAvailableDir}:/etc/nginx/sites-available:rw`,
+          ]
+        : []),
       "-v",
       `${bodyDir}:/var/lib/nginx/body:rw`,
       "-v",
@@ -696,75 +834,12 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     const { service, slot, digest, generation } = input
     if (service === "api") {
       const container = this.makeContainerName(service, slot, generation)
-      const socketPath = `/run/portfolio/api/${slot}.sock`
-      docker([
-        "run",
-        "-d",
-        "--name",
-        container,
-        "--network",
-        this.postgres.network,
-        "--user",
-        containerUser(),
-        "--read-only",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--workdir",
-        "/app",
-        "--entrypoint",
-        "node",
-        "-v",
-        `${ROOT}:/app:ro`,
-        "-v",
-        `${this.nginx.runDir}:/run/portfolio:rw`,
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m",
-        "-e",
-        "NODE_DISABLE_COMPILE_CACHE=1",
-        "-e",
-        "NODE_ENV=production",
-        "-e",
-        "PORTFOLIO_RUNTIME_ENV=production",
-        "-e",
-        "DEPLOYMENT_ENVIRONMENT=production",
-        "-e",
-        `SERVICE_VERSION=${SERVICE_VERSION}`,
-        "-e",
-        `SERVICE_COMMIT_SHA=${SERVICE_COMMIT_SHA}`,
-        "-e",
-        `PUBLIC_ORIGIN=${CANONICAL_ORIGIN}`,
-        "-e",
-        `BETTER_AUTH_URL=${CANONICAL_ORIGIN}`,
-        "-e",
-        `WEB_ORIGINS=${CANONICAL_ORIGIN}`,
-        "-e",
-        `BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}`,
-        "-e",
-        `OPERATION_HASH_SECRET=${OPERATION_HASH_SECRET}`,
-        "-e",
-        `CONTACT_RATE_LIMIT_SECRET=${CONTACT_RATE_LIMIT_SECRET}`,
-        "-e",
-        "GITHUB_CLIENT_ID=github-client",
-        "-e",
-        "GITHUB_CLIENT_SECRET=github-secret",
-        "-e",
-        "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9",
-        "-e",
-        `API_SOCKET_PATH=${socketPath}`,
-        "-e",
-        "API_REPLICAS=1",
-        "-e",
-        "SHUTDOWN_TIMEOUT_MS=4000",
-        "-e",
-        `DATABASE_URL=${this.postgres.networkUrl("portfolio_api")}`,
-        "-e",
-        `PORTFOLIO_ORGANIZATION_ID=${ORGANIZATION_ID}`,
-        NODE_IMAGE,
-        "--conditions=development",
-        "apps/api/src/server.ts",
-      ])
+      runApiContainer({
+        postgres: this.postgres,
+        socketRoot: this.nginx.runDir,
+        slot,
+        containerName: container,
+      })
       this.containers.add(container)
       const instance: EdgeSlotInstance = {
         service,
@@ -908,7 +983,7 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     this.fakes.clear()
     this.servers.clear()
     for (const container of this.containers) {
-      docker(["rm", "-f", container], { allowFailure: true })
+      docker(["rm", "-f", "-v", container], { allowFailure: true })
     }
     this.containers.clear()
     this.instances.clear()
@@ -917,7 +992,11 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
 
 export const startApiContainer = async (
   postgres: DisposablePostgres,
-  options: { socketRoot?: string; slot?: "a" | "b" } = {}
+  options: {
+    socketRoot?: string
+    slot?: "a" | "b"
+    envOverrides?: Readonly<Record<string, string | undefined>>
+  } = {}
 ): Promise<{
   container: string
   socketPath: string
@@ -929,96 +1008,56 @@ export const startApiContainer = async (
   chmodSync(join(socketRoot, "api"), 0o777)
   const container = uniqueContainerName("portfolio-p3o", `api-${slot}`)
   const socketPath = join(socketRoot, "api", `${slot}.sock`)
-  docker([
-    "run",
-    "-d",
-    "--name",
-    container,
-    "--network",
-    postgres.network,
-    "--user",
-    containerUser(),
-    "--read-only",
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges",
-    "--workdir",
-    "/app",
-    "--entrypoint",
-    "node",
-    "-v",
-    `${ROOT}:/app:ro`,
-    "-v",
-    `${socketRoot}:/run/portfolio:rw`,
-    "--tmpfs",
-    "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m",
-    "-e",
-    "NODE_DISABLE_COMPILE_CACHE=1",
-    "-e",
-    "NODE_ENV=production",
-    "-e",
-    "PORTFOLIO_RUNTIME_ENV=production",
-    "-e",
-    "DEPLOYMENT_ENVIRONMENT=production",
-    "-e",
-    `SERVICE_VERSION=${SERVICE_VERSION}`,
-    "-e",
-    `SERVICE_COMMIT_SHA=${SERVICE_COMMIT_SHA}`,
-    "-e",
-    `PUBLIC_ORIGIN=${CANONICAL_ORIGIN}`,
-    "-e",
-    `BETTER_AUTH_URL=${CANONICAL_ORIGIN}`,
-    "-e",
-    `WEB_ORIGINS=${CANONICAL_ORIGIN}`,
-    "-e",
-    `BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET}`,
-    "-e",
-    `OPERATION_HASH_SECRET=${OPERATION_HASH_SECRET}`,
-    "-e",
-    `CONTACT_RATE_LIMIT_SECRET=${CONTACT_RATE_LIMIT_SECRET}`,
-    "-e",
-    "GITHUB_CLIENT_ID=github-client",
-    "-e",
-    "GITHUB_CLIENT_SECRET=github-secret",
-    "-e",
-    "OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9",
-    "-e",
-    `API_SOCKET_PATH=/run/portfolio/api/${slot}.sock`,
-    "-e",
-    "API_REPLICAS=1",
-    "-e",
-    "SHUTDOWN_TIMEOUT_MS=4000",
-    "-e",
-    `DATABASE_URL=${postgres.networkUrl("portfolio_api")}`,
-    "-e",
-    `PORTFOLIO_ORGANIZATION_ID=${ORGANIZATION_ID}`,
-    NODE_IMAGE,
-    "--conditions=development",
-    "apps/api/src/server.ts",
-  ])
+  runApiContainer({
+    postgres,
+    socketRoot,
+    slot,
+    containerName: container,
+    ...(options.envOverrides ? { overrides: options.envOverrides } : {}),
+  })
   try {
-    await waitFor(
-      async () => {
-        const state = docker(["inspect", "--format", "{{.State.Running}}", container], {
-          allowFailure: true,
-        })
-        if (state.status !== 0 || state.stdout.trim() !== "true") return undefined
-        try {
-          const response = await requestUnix(socketPath, "/health/ready")
-          return response.status === 200 ? true : undefined
-        } catch {
-          return undefined
-        }
-      },
-      45_000,
-      "API container readiness"
-    )
+    const deadline = Date.now() + 45_000
+    let lastError = "socket not ready"
+    for (;;) {
+      const state = docker(["inspect", "--format", "{{.State.Running}}", container], {
+        allowFailure: true,
+      })
+      if (state.status !== 0 || state.stdout.trim() !== "true") {
+        throw new Error(
+          `API container exited before readiness (${lastError}): ${containerDiagnostics(
+            dockerContext(),
+            container,
+            apiSecrets(postgres)
+          )}`
+        )
+      }
+      try {
+        const response = await requestUnix(socketPath, "/health/ready")
+        if (response.status === 200) break
+        lastError = `health/ready returned ${response.status}`
+      } catch (error) {
+        lastError = error instanceof Error ? error.message : String(error)
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `API container did not become ready in 45000 ms (${lastError}): ${containerDiagnostics(
+            dockerContext(),
+            container,
+            apiSecrets(postgres)
+          )}`
+        )
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 100))
+    }
   } catch (error) {
+    const diagnostic = containerDiagnostics(dockerContext(), container, apiSecrets(postgres))
+    docker(["rm", "-f", "-v", container], { allowFailure: true })
+    rmSync(socketRoot, { recursive: true, force: true })
+    const message = error instanceof Error ? error.message : String(error)
     throw new Error(
-      `API container readiness failed: ${
-        error instanceof Error ? error.message : String(error)
-      }\n${containerDiagnostics(dockerContext(), container, apiSecrets(postgres))}`,
+      message.includes("status=")
+        ? message
+        : `API container readiness failed: ${message}\n${diagnostic}`,
       { cause: error }
     )
   }
@@ -1026,7 +1065,7 @@ export const startApiContainer = async (
     container,
     socketPath,
     stop: () => {
-      docker(["rm", "-f", container], { allowFailure: true })
+      docker(["rm", "-f", "-v", container], { allowFailure: true })
       if (!options.socketRoot) rmSync(socketRoot, { recursive: true, force: true })
     },
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
@@ -468,6 +468,13 @@ describe(
           20_000,
           "old workers exit"
         )
+        const oldWorkersExitedAt = Date.now()
+        const signalAt = recorder.signalTimes.get(workerA.containerId)
+        assert.ok(signalAt !== undefined)
+        assert.ok(
+          oldWorkersExitedAt - signalAt < 13_000,
+          `worker A exit after SIGTERM took ${oldWorkersExitedAt - signalAt} ms`
+        )
         const retired = await orchestrator.retire()
         assert.equal(retired.retired, true)
         assert.deepEqual(retired.drainingSlots, [])
@@ -479,9 +486,6 @@ describe(
 
         await submitter
         await waitNotifications(postgres, messageIds)
-        const signalAt = recorder.signalTimes.get(workerA.containerId)
-        assert.ok(signalAt !== undefined)
-        assert.ok(Date.now() - signalAt < 13_000)
       } finally {
         await lock?.release()
         await recorder.cleanup()
@@ -557,6 +561,134 @@ describe(
         await recorder.cleanup()
         api.stop()
         rmSync(stateDirectory, { recursive: true, force: true })
+      }
+    })
+
+    it("promotes and rolls back with an exited active worker, leaving exactly one registered active worker and no SIGTERM", async () => {
+      const api = await startApiContainer(postgres)
+      const recorder = createWorkerRuntime(postgres)
+      const stateDirectory = mkdtempSync(join(tmpdir(), "portfolio-p3o-worker-exited-"))
+      const store = new StateStore({ directory: stateDirectory })
+      const orchestrator = new WorkerOrchestrator({
+        store,
+        runtime: recorder.runtime,
+        timing: { startupTimeoutMs: 30_000, drainTimeoutMs: 20_000 },
+        pollIntervalMs: 100,
+      })
+      try {
+        const workerA = await recorder.runtime.start({
+          slot: "a",
+          digest: "sha256:previous",
+          generation: 3,
+        })
+        assert.equal(await recorder.runtime.waitReady(workerA, 40_000), true)
+        await setupWorkerState(store, workerA)
+        docker(["kill", "--signal", "SIGKILL", workerA.containerId])
+        await waitFor(
+          () =>
+            docker(["inspect", "--format", "{{.State.Status}}", workerA.containerId], {
+              allowFailure: true,
+            }).stdout.trim() === "exited"
+              ? true
+              : undefined,
+          10_000,
+          "old worker exited"
+        )
+        const promoted = await orchestrator.promote("sha256:next")
+        assert.equal(promoted.activeSlot, "b")
+        assert.equal(promoted.retired, true)
+        assert.equal(recorder.signals.length, 0, "no SIGTERM to an exited old worker")
+        const stateAfterPromotion = await store.readService("worker")
+        assert.equal(stateAfterPromotion.slots.b.state, "active")
+        assert.equal(stateAfterPromotion.slots.a.state, "retired")
+        const workerBId = stateAfterPromotion.slots.b.containerId
+        assert.ok(workerBId)
+        const runningAfterPromotion = recorder.raw.containers.filter(
+          (container) =>
+            docker(["inspect", "--format", "{{.State.Running}}", container], {
+              allowFailure: true,
+            }).stdout.trim() === "true"
+        )
+        assert.deepEqual(runningAfterPromotion, [workerBId])
+
+        docker(["kill", "--signal", "SIGKILL", workerBId])
+        await waitFor(
+          () =>
+            docker(["inspect", "--format", "{{.State.Status}}", workerBId], {
+              allowFailure: true,
+            }).stdout.trim() === "exited"
+              ? true
+              : undefined,
+          10_000,
+          "active worker B exited"
+        )
+        const rolled = await orchestrator.rollback()
+        assert.equal(rolled.activeSlot, "a")
+        assert.equal(rolled.retired, true)
+        assert.equal(rolled.digest, "sha256:previous")
+        assert.equal(rolled.generation, 5)
+        assert.equal(recorder.signals.length, 0, "no SIGTERM to an exited active worker")
+        const finalState = await store.readService("worker")
+        assert.equal(finalState.slots.a.state, "active")
+        assert.equal(finalState.slots.b.state, "retired")
+        const runningAfterRollback = recorder.raw.containers.filter(
+          (container) =>
+            docker(["inspect", "--format", "{{.State.Running}}", container], {
+              allowFailure: true,
+            }).stdout.trim() === "true"
+        )
+        assert.deepEqual(runningAfterRollback, [finalState.slots.a.containerId])
+        assert.notEqual(
+          docker(["inspect", "--format", "{{.State.Status}}", workerA.containerId], {
+            allowFailure: true,
+          }).status,
+          0,
+          "old exited container should be removed"
+        )
+      } finally {
+        await recorder.cleanup()
+        api.stop()
+        rmSync(stateDirectory, { recursive: true, force: true })
+      }
+    })
+
+    it("fails API readiness with redacted diagnostics and cleans its container and temporary directory", async () => {
+      const parent = mkdtempSync(join(tmpdir(), "portfolio-p3o-api-fail-"))
+      const socketRoot = join(parent, "sockets")
+      let error: unknown
+      try {
+        error = await startApiContainer(postgres, {
+          socketRoot,
+          envOverrides: { API_SOCKET_PATH: "/tmp/not-allowed.sock" },
+        }).then(
+          () => undefined,
+          (caught: unknown) => caught
+        )
+        assert.ok(error instanceof Error)
+        const message = error.message
+        assert.match(message, /container=portfolio-p3o-.*status=exited exit=1/)
+        assert.match(message, /logs=|API_SOCKET_PATH/)
+        for (const secret of [
+          "better-auth-secret-with-more-than-32-characters",
+          "operation-hash-secret-with-more-than-32-characters",
+          "rate-limit-secret-with-more-than-32-characters",
+          "github-secret",
+          postgres.apiPassword,
+        ]) {
+          assert.equal(message.includes(secret), false, `diagnostics leaked ${secret}`)
+        }
+        const container = /container=(\S+)/.exec(message)?.[1]
+        assert.ok(container)
+        assert.notEqual(
+          docker(["inspect", "--format", "{{.State.Status}}", container], {
+            allowFailure: true,
+          }).status,
+          0,
+          "failed API container must be removed"
+        )
+        assert.equal(existsSync(socketRoot), false, "temporary socket directory must be removed")
+      } finally {
+        rmSync(parent, { recursive: true, force: true })
       }
     })
   }

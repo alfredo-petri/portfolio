@@ -7,11 +7,13 @@ import { afterEach, describe, it } from "node:test"
 import {
   activeSlotOf,
   assertPromotionAllowed,
+  DEPLOYMENT_LOCKED,
   OrchestratorError,
   PROMOTION_BLOCKED_BY_DRAINING,
   parseActiveSlotFromUpstreams,
   renderUpstreams,
   STATE_CORRUPT,
+  STATE_MISSING,
   StateStore,
   type ServiceState,
 } from "../../state.mts"
@@ -77,7 +79,7 @@ describe("slot state machine (T15/T32/T43)", () => {
     )
   })
 
-  it("persists each slot in its own atomic state file with the injected clock", async () => {
+  it("persists both slots in one atomic service state file with the injected clock", async () => {
     let now = new Date("2026-12-24T12:00:00.000Z")
     const store = storeIn({ now: () => now })
     await store.ensureService("web", {
@@ -86,26 +88,25 @@ describe("slot state machine (T15/T32/T43)", () => {
       activeContainerId: "web-a-generation-7",
       generation: 7,
     })
-    const files = readFileSync(join(store.directory, "web-a.json"), "utf8")
-    assert.match(files, /"state": "active"/)
-    assert.match(files, /"generation": 7/)
-    assert.match(files, /"digest": "sha256:n-1"/)
-    assert.match(files, /"updatedAt": "2026-12-24T12:00:00.000Z"/)
-    assert.deepEqual(
-      JSON.parse(readFileSync(join(store.directory, "web-b.json"), "utf8")),
-      JSON.parse(
-        JSON.stringify({
-          service: "web",
-          slot: "b",
-          state: "retired",
-          digest: null,
-          generation: 0,
-          containerId: null,
-          updatedAt: "2026-12-24T12:00:00.000Z",
-          retireAttempts: 0,
-        })
-      )
-    )
+    const raw = JSON.parse(readFileSync(join(store.directory, "web-state.json"), "utf8")) as {
+      service: string
+      slots: Record<string, Record<string, unknown>>
+    }
+    assert.equal(raw.service, "web")
+    assert.equal(raw.slots["a"]?.["state"], "active")
+    assert.equal(raw.slots["a"]?.["generation"], 7)
+    assert.equal(raw.slots["a"]?.["digest"], "sha256:n-1")
+    assert.equal(raw.slots["a"]?.["updatedAt"], "2026-12-24T12:00:00.000Z")
+    assert.deepEqual(raw.slots["b"], {
+      service: "web",
+      slot: "b",
+      state: "retired",
+      digest: null,
+      generation: 0,
+      containerId: null,
+      updatedAt: "2026-12-24T12:00:00.000Z",
+      retireAttempts: 0,
+    })
     const state = await store.readService("web")
     assert.equal(activeSlotOf(state), "a")
 
@@ -124,20 +125,102 @@ describe("slot state machine (T15/T32/T43)", () => {
     assert.equal(reloaded.slots.b.updatedAt, "2026-12-24T12:01:00.000Z")
   })
 
-  it("rejects partial or corrupt state instead of guessing a slot", async () => {
+  it("leaves the previous coherent state intact when an atomic write fails", async () => {
+    let fail = false
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const store = new StateStore({
+      directory,
+      beforeWrite: () => {
+        if (fail) throw new Error("ENOSPC")
+      },
+    })
+    await store.ensureService("api", {
+      activeSlot: "a",
+      activeDigest: "sha256:old",
+      activeContainerId: "api-a-real",
+      generation: 3,
+    })
+    const before = await store.readService("api")
+    fail = true
+    await assert.rejects(
+      () =>
+        store.saveService({
+          service: "api",
+          slots: {
+            a: { ...before.slots.a, state: "draining" },
+            b: { ...before.slots.b, state: "active", generation: 4 },
+          },
+        }),
+      /ENOSPC/
+    )
+    const after = await store.readService("api")
+    assert.equal(after.slots.a.state, "active")
+    assert.equal(after.slots.b.state, "retired")
+    assert.equal(after.slots.a.containerId, "api-a-real")
+  })
+
+  it("commits both slot records in one atomic write, never exposing a mixed state if a second write fails", async () => {
+    let writes = 0
+    let failSecond = false
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const store = new StateStore({
+      directory,
+      beforeWrite: () => {
+        writes++
+        if (failSecond && writes === 2) throw new Error("EIO")
+      },
+    })
+    await store.ensureService("api", {
+      activeSlot: "a",
+      activeDigest: "sha256:old",
+      activeContainerId: "api-a-real",
+      generation: 3,
+    })
+    const before = await store.readService("api")
+    writes = 0
+    failSecond = true
+    await store.saveService({
+      service: "api",
+      slots: {
+        a: { ...before.slots.a, state: "draining" },
+        b: { ...before.slots.b, state: "active", generation: 4, digest: "sha256:new" },
+      },
+    })
+    assert.equal(writes, 1, "a service state transition must use one atomic file write")
+    const after = await store.readService("api")
+    assert.equal(after.slots.a.state, "draining")
+    assert.equal(after.slots.b.state, "active")
+    assert.equal(activeSlotOf(after), "b")
+  })
+
+  it("rejects missing or corrupt state instead of guessing a slot", async () => {
     const store = storeIn()
     await store.ensureService("api", { activeSlot: "a" })
-    rmSync(join(store.directory, "api-b.json"))
+    rmSync(join(store.directory, "api-state.json"))
     await assert.rejects(
       () => store.readService("api"),
-      (error: unknown) =>
-        error instanceof OrchestratorError && error.message.includes("missing persistent state")
+      (error: unknown) => error instanceof OrchestratorError && error.code === STATE_MISSING
     )
-    writeFileSync(join(store.directory, "api-b.json"), "{not json")
+    await store.ensureService("api", { activeSlot: "a" })
+    writeFileSync(join(store.directory, "api-state.json"), "{not json")
     await assert.rejects(
       () => store.readService("api"),
       (error: unknown) => error instanceof OrchestratorError && error.code === STATE_CORRUPT
     )
+  })
+
+  it("holds one exclusive deployment lock at a time and releases it for the next operation", async () => {
+    const store = storeIn()
+    const release = await store.acquireLock("promote")
+    await assert.rejects(
+      () => store.acquireLock("promote"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+    )
+    await release()
+    const releaseAgain = await store.acquireLock("promote")
+    await releaseAgain()
   })
 
   it("rejects two active slots and derives the initial active slot from upstreams", async () => {

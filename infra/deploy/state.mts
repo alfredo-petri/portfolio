@@ -1,7 +1,8 @@
 // Persistent slot state machine for the deployment orchestrator (Spec 004, 3.1 and 8.4;
-// T15/T32/T43). Every service keeps one state file per slot (web-a.json, worker-b.json, ...),
-// written atomically with a temporary file in the same directory and rename. Timestamps use the
-// injected clock (D-059 style) so deadlines and alerts are deterministic in tests.
+// T15/T32/T43). Every service keeps one state file with both slot records (web-state.json,
+// worker-state.json, ...), written atomically with a temporary file in the same directory and
+// rename so a service never appears with zero or two active slots. Timestamps use the injected
+// clock (D-059 style) so deadlines and alerts are deterministic in tests.
 import {
   closeSync,
   fsyncSync,
@@ -42,6 +43,8 @@ export type SlotRecord = {
   readonly retireAttempts: number
   // Nginx worker PIDs of the previous generation that must disappear before SIGTERM.
   readonly retiringWorkerPids?: readonly number[]
+  // Set before SIGTERM is sent to this draining slot; rollback must never reactivate it.
+  readonly terminationSentAt?: string
   // Worker rollback while an older process is still draining can keep that process attached to
   // the same slot record without reusing or signaling it again.
   readonly drainingProcesses?: readonly DrainingProcessRecord[]
@@ -69,6 +72,8 @@ export const PROMOTION_BLOCKED_BY_DRAINING = "promotion_blocked_by_draining"
 export const INVALID_SLOT_STATE = "invalid_slot_state"
 export const STATE_CORRUPT = "state_corrupt"
 export const STATE_MISSING = "state_missing"
+export const DEPLOYMENT_LOCKED = "deployment_locked"
+export const ROLLBACK_SLOT_SIGNALED = "rollback_slot_signaled"
 
 export class OrchestratorError extends Error {
   readonly code: string
@@ -273,6 +278,9 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
     ...(alertedAt !== undefined ? { alertedAt: alertedAt as string | null } : {}),
     retireAttempts: record["retireAttempts"],
     ...(retiringWorkerPids ? { retiringWorkerPids } : {}),
+    ...(requireOptionalString(record["terminationSentAt"], "terminationSentAt")
+      ? { terminationSentAt: String(record["terminationSentAt"]) }
+      : {}),
     ...(processes ? { drainingProcesses: processes } : {}),
   }
 }
@@ -286,7 +294,7 @@ export const validateServiceState = (state: ServiceState): ServiceState => {
     if (record.service !== state.service || record.slot !== slot) {
       throw new OrchestratorError(
         STATE_CORRUPT,
-        `slot file ${state.service}-${slot}.json describes another service or slot`
+        `slot record ${state.service}/${slot} describes another service or slot`
       )
     }
   }
@@ -310,23 +318,32 @@ export const validateServiceState = (state: ServiceState): ServiceState => {
 export type StateStoreOptions = {
   readonly directory: string
   readonly clock?: Clock
+  /** Test hook called before each atomic file write; throwing leaves the previous file intact. */
+  readonly beforeWrite?: (path: string) => void
 }
 
 export class StateStore {
   readonly directory: string
   readonly clock: Clock
+  private readonly beforeWrite: ((path: string) => void) | undefined
 
-  constructor({ directory, clock }: StateStoreOptions) {
+  constructor({ directory, clock, beforeWrite }: StateStoreOptions) {
     this.directory = directory
     this.clock = clock ?? { now: () => new Date() }
+    this.beforeWrite = beforeWrite
   }
 
-  private fileFor(service: Service, slot: Slot): string {
-    return join(this.directory, `${service}-${slot}.json`)
+  private serviceFile(service: Service): string {
+    return join(this.directory, `${service}-state.json`)
+  }
+
+  private lockFile(): string {
+    return join(this.directory, ".deploy.lock")
   }
 
   private writeAtomic(path: string, content: string): void {
     mkdirSync(this.directory, { recursive: true })
+    this.beforeWrite?.(path)
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     try {
       const descriptor = openSync(temporary, "wx", 0o644)
@@ -337,16 +354,22 @@ export class StateStore {
         closeSync(descriptor)
       }
       renameSync(temporary, path)
+      const directoryDescriptor = openSync(this.directory, "r")
+      try {
+        fsyncSync(directoryDescriptor)
+      } finally {
+        closeSync(directoryDescriptor)
+      }
     } catch (error) {
       rmSync(temporary, { force: true })
       throw error
     }
   }
 
-  async readSlot(service: Service, slot: Slot): Promise<SlotRecord | undefined> {
+  private readServiceSync(service: Service): ServiceState | undefined {
     let raw: string
     try {
-      raw = readFileSync(this.fileFor(service, slot), "utf8")
+      raw = readFileSync(this.serviceFile(service), "utf8")
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
       throw error
@@ -355,33 +378,105 @@ export class StateStore {
     try {
       parsed = JSON.parse(raw)
     } catch {
-      throw new OrchestratorError(STATE_CORRUPT, `slot state ${service}-${slot} is not valid JSON`)
+      throw new OrchestratorError(STATE_CORRUPT, `state ${service}-state.json is not valid JSON`)
     }
-    const record = validateSlotRecord(parsed)
-    if (record.service !== service || record.slot !== slot) {
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      !("service" in parsed) ||
+      !("slots" in parsed)
+    ) {
+      throw new OrchestratorError(STATE_CORRUPT, `state ${service}-state.json is malformed`)
+    }
+    const candidate = parsed as { service: unknown; slots: unknown }
+    if (candidate.service !== service) {
       throw new OrchestratorError(
         STATE_CORRUPT,
-        `slot file ${service}-${slot}.json describes another service or slot`
+        `state file ${service}-state.json names another service`
       )
     }
-    return record
+    const slots = candidate.slots as Record<string, unknown> | undefined
+    if (!slots || typeof slots !== "object") {
+      throw new OrchestratorError(STATE_CORRUPT, `state ${service}-state.json has no slots`)
+    }
+    return validateServiceState({
+      service,
+      slots: { a: slots["a"], b: slots["b"] } as Record<Slot, SlotRecord>,
+    })
+  }
+
+  async acquireLock(purpose: string): Promise<() => Promise<void>> {
+    mkdirSync(this.directory, { recursive: true })
+    const path = this.lockFile()
+    const token = randomBytes(8).toString("hex")
+    const content = JSON.stringify({
+      token,
+      pid: process.pid,
+      purpose,
+      at: this.clock.now().toISOString(),
+    })
+    let descriptor: number
+    try {
+      descriptor = openSync(path, "wx", 0o600)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new OrchestratorError(
+          DEPLOYMENT_LOCKED,
+          `another deployment operation is already running (${path})`,
+          { path }
+        )
+      }
+      throw error
+    }
+    try {
+      writeSync(descriptor, content)
+      fsyncSync(descriptor)
+    } finally {
+      closeSync(descriptor)
+    }
+    return async () => {
+      try {
+        const raw = readFileSync(path, "utf8")
+        const owner = JSON.parse(raw) as { token?: unknown }
+        if (owner.token === token) rmSync(path, { force: true })
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          // A corrupt lock is safer to leave for operator recovery than to remove blindly.
+        }
+      }
+    }
+  }
+
+  async readSlot(service: Service, slot: Slot): Promise<SlotRecord | undefined> {
+    const state = this.readServiceSync(service)
+    return state?.slots[slot]
   }
 
   async saveSlot(record: SlotRecord): Promise<void> {
     const valid = validateSlotRecord(record)
-    this.writeAtomic(this.fileFor(valid.service, valid.slot), `${JSON.stringify(valid, null, 2)}\n`)
+    const current = this.readServiceSync(valid.service)
+    if (!current) {
+      throw new OrchestratorError(
+        STATE_MISSING,
+        `missing persistent state for ${valid.service}; cannot save slot ${valid.slot}`
+      )
+    }
+    await this.saveService({
+      service: valid.service,
+      slots: { ...current.slots, [valid.slot]: valid } as Record<Slot, SlotRecord>,
+    })
   }
 
   async readService(service: Service): Promise<ServiceState> {
-    const [a, b] = await Promise.all([this.readSlot(service, "a"), this.readSlot(service, "b")])
-    if (!a || !b) {
+    const state = this.readServiceSync(service)
+    if (!state) {
       throw new OrchestratorError(
         STATE_MISSING,
-        `missing persistent state for ${service}: both ${service}-a.json and ${service}-b.json are required`,
-        { service, missing: [!a ? "a" : undefined, !b ? "b" : undefined].filter(Boolean) }
+        `missing persistent state for ${service}: ${service}-state.json is required`,
+        { service }
       )
     }
-    return validateServiceState({ service, slots: { a, b } })
+    return state
   }
 
   async ensureService(
@@ -395,15 +490,9 @@ export class StateStore {
       generation?: number
     }
   ): Promise<ServiceState> {
+    const existing = this.readServiceSync(service)
+    if (existing) return existing
     const now = this.clock.now().toISOString()
-    const [a, b] = await Promise.all([this.readSlot(service, "a"), this.readSlot(service, "b")])
-    if (a && b) return validateServiceState({ service, slots: { a, b } })
-    if (a || b) {
-      throw new OrchestratorError(
-        STATE_CORRUPT,
-        `partial persistent state for ${service}; restore or initialize both slot files`
-      )
-    }
     const active = initial.activeSlot
     const inactive = otherSlotOf(active)
     const activeRecord: SlotRecord = {
@@ -431,17 +520,20 @@ export class StateStore {
       updatedAt: now,
       retireAttempts: 0,
     }
-    await Promise.all([this.saveSlot(activeRecord), this.saveSlot(otherRecord)])
-    return validateServiceState({
+    const state: ServiceState = {
       service,
       slots: { [active]: activeRecord, [inactive]: otherRecord } as Record<Slot, SlotRecord>,
-    })
+    }
+    await this.saveService(state)
+    return state
   }
 
   async saveService(state: ServiceState): Promise<ServiceState> {
     const valid = validateServiceState(state)
-    await this.saveSlot(valid.slots.a)
-    await this.saveSlot(valid.slots.b)
+    this.writeAtomic(
+      this.serviceFile(valid.service),
+      `${JSON.stringify({ service: valid.service, slots: { a: valid.slots.a, b: valid.slots.b } }, null, 2)}\n`
+    )
     return valid
   }
 }

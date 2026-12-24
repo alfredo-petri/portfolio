@@ -1,0 +1,229 @@
+import assert from "node:assert/strict"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { afterEach, describe, it } from "node:test"
+
+import { NginxEdgeOrchestrator } from "../../nginx.mts"
+import { DockerEdgeSlotRuntime, DockerWorkerRuntime } from "../../runtime.mts"
+import { OrchestratorError, StateStore } from "../../state.mts"
+import { WorkerOrchestrator } from "../../worker.mts"
+
+const tempDirectories: string[] = []
+const originalPath = process.env.PATH
+const originalLog = process.env.FAKE_DOCKER_LOG
+
+afterEach(() => {
+  process.env.PATH = originalPath
+  if (originalLog === undefined) delete process.env.FAKE_DOCKER_LOG
+  else process.env.FAKE_DOCKER_LOG = originalLog
+  for (const directory of tempDirectories.splice(0)) {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+const setupFakeDocker = () => {
+  const directory = mkdtempSync(join(tmpdir(), "portfolio-fake-docker-"))
+  tempDirectories.push(directory)
+  const logPath = join(directory, "argv.log")
+  const dockerPath = join(directory, "docker")
+  writeFileSync(
+    dockerPath,
+    `#!/bin/sh
+LOG="$FAKE_DOCKER_LOG"
+printf 'CALL:%s\\n' "$*" >> "$LOG"
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--env-file" ]; then
+    printf 'ENV_FILE:%s\\n' "$arg" >> "$LOG"
+    stat -c 'ENV_MODE:%a' "$arg" >> "$LOG" 2>/dev/null || true
+    cat "$arg" >&2
+  fi
+  prev="$arg"
+done
+echo "Error response from daemon: No such image: portfolio-missing:sentinel" >&2
+exit 1
+`
+  )
+  chmodSync(dockerPath, 0o755)
+  process.env.PATH = `${directory}:${originalPath ?? ""}`
+  process.env.FAKE_DOCKER_LOG = logPath
+  return { directory, logPath }
+}
+
+const sentinels = [
+  "SENTINEL_DB_PASSWORD_123456",
+  "SENTINEL_AUTH_SECRET_123456",
+  "SENTINEL_TOKEN_VALUE_123456",
+]
+
+const workerRunSpec = {
+  image: "portfolio-missing:sentinel",
+  env: {
+    DATABASE_URL: `postgres://worker:${sentinels[0]}@postgres:5432/portfolio`,
+    BETTER_AUTH_SECRET: sentinels[1],
+    API_TOKEN: sentinels[2],
+    NODE_ENV: "production",
+  },
+}
+
+const edgeRunSpec = {
+  image: "portfolio-missing:sentinel",
+  readyCommand: ["true"],
+  env: {
+    DATABASE_URL: `postgres://api:${sentinels[0]}@postgres:5432/portfolio`,
+    CONTACT_RATE_LIMIT_SECRET: sentinels[1],
+    PRIVATE_KEY: sentinels[2],
+  },
+}
+
+const assertNoSentinels = (text: string, label: string) => {
+  for (const sentinel of sentinels) {
+    assert.equal(text.includes(sentinel), false, `${label} leaked ${sentinel}`)
+  }
+}
+
+describe("Docker runtime adapters keep secrets out of argv and redact errors (item 3)", () => {
+  it("worker start passes env through a temporary 0600 env-file and redacts argv/daemon errors", async () => {
+    const { logPath } = setupFakeDocker()
+    const runtime = new DockerWorkerRuntime({
+      context: "rootless",
+      runSpec: () => workerRunSpec,
+    })
+    const error = await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 }).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    assert.ok(error instanceof Error)
+    const log = readFileSync(logPath, "utf8")
+    assertNoSentinels(error.message, "worker error message")
+    assertNoSentinels(log, "worker docker argv")
+    assert.match(log, /--env-file/)
+    assert.match(log, /ENV_MODE:600/)
+    assert.doesNotMatch(log, /CALL:.* -e /)
+    const envFileLine = /^ENV_FILE:(.+)$/m.exec(log)
+    assert.ok(envFileLine)
+    assert.equal(existsSync(envFileLine[1] ?? ""), false, "temporary env-file must be deleted")
+  })
+
+  it("edge start passes env through a temporary 0600 env-file and redacts argv/daemon errors", async () => {
+    const { logPath } = setupFakeDocker()
+    const runtime = new DockerEdgeSlotRuntime({
+      context: "rootless",
+      runSpec: () => edgeRunSpec,
+    })
+    const error = await runtime
+      .start({
+        service: "api",
+        slot: "b",
+        digest: "sha256:next",
+        generation: 4,
+      })
+      .then(
+        () => undefined,
+        (caught: unknown) => caught
+      )
+    assert.ok(error instanceof Error)
+    const log = readFileSync(logPath, "utf8")
+    assertNoSentinels(error.message, "edge error message")
+    assertNoSentinels(log, "edge docker argv")
+    assert.match(log, /--env-file/)
+    assert.match(log, /ENV_MODE:600/)
+    assert.doesNotMatch(log, /CALL:.* -e /)
+  })
+
+  it("worker and edge orchestrator errors never expose sentinel secrets in message, details or cause", async () => {
+    setupFakeDocker()
+    const stateDirectory = mkdtempSync(join(tmpdir(), "portfolio-runtime-state-"))
+    tempDirectories.push(stateDirectory)
+    const workerStore = new StateStore({ directory: join(stateDirectory, "worker") })
+    await workerStore.ensureService("worker", {
+      activeSlot: "a",
+      activeDigest: "sha256:previous",
+      activeContainerId: "worker-a-real",
+      generation: 3,
+    })
+    const workerRuntime = new DockerWorkerRuntime({
+      context: "rootless",
+      runSpec: () => workerRunSpec,
+    })
+    const worker = new WorkerOrchestrator({
+      store: workerStore,
+      runtime: workerRuntime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    const workerError = await worker.promote("sha256:next").then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    assert.ok(workerError instanceof OrchestratorError)
+    assertNoSentinels(
+      `${workerError.message}\n${JSON.stringify(workerError.details)}\n${String(workerError.cause)}`,
+      "worker orchestrator"
+    )
+
+    const edgeStore = new StateStore({ directory: join(stateDirectory, "edge") })
+    for (const service of ["web", "api", "rum"] as const) {
+      await edgeStore.ensureService(service, {
+        activeSlot: "a",
+        activeDigest: "sha256:previous",
+        activeContainerId: `${service}-a-real`,
+        generation: 3,
+      })
+    }
+    const portfolioDir = join(stateDirectory, "portfolio")
+    mkdirSync(portfolioDir, { recursive: true })
+    writeFileSync(
+      join(portfolioDir, "upstreams.conf"),
+      "upstream portfolio_web { server unix:/run/portfolio/web/a.sock; }\nupstream portfolio_api { server unix:/run/portfolio/api/a.sock; }\nupstream portfolio_rum { server unix:/run/portfolio/rum/a.sock; }\n"
+    )
+    const edgeRuntime = new DockerEdgeSlotRuntime({
+      context: "rootless",
+      runSpec: () => edgeRunSpec,
+    })
+    const edge = new NginxEdgeOrchestrator({
+      store: edgeStore,
+      paths: {
+        portfolioDir,
+        portfolioVirtualDir: "/etc/nginx/portfolio",
+        activeIncludeName: "upstreams.conf",
+        mainConfigPath: join(stateDirectory, "nginx.conf"),
+        candidateDir: join(stateDirectory, "candidate"),
+        candidateVirtualDir: "/etc/nginx/candidate",
+      },
+      runtime: edgeRuntime,
+      controller: {
+        testCandidate: async () => ({ ok: true, output: "ok" }),
+        testActive: async () => ({ ok: true, output: "ok" }),
+        reload: async () => ({ ok: true, output: "ok" }),
+        workers: async () => ({ masterPid: 1, workerPids: [1] }),
+      },
+      timing: {
+        startupTimeoutMs: 100,
+        reloadTimeoutMs: 100,
+        generationTimeoutMs: 100,
+        retireTimeoutMs: 100,
+        alertAfterMs: 100,
+      },
+      pollIntervalMs: 5,
+    })
+    const edgeError = await edge.promote("api", "sha256:next").then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    assert.ok(edgeError instanceof OrchestratorError)
+    assertNoSentinels(
+      `${edgeError.message}\n${JSON.stringify(edgeError.details)}\n${String(edgeError.cause)}`,
+      "edge orchestrator"
+    )
+  })
+})

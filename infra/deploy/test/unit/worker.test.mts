@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
 
-import { OrchestratorError, StateStore } from "../../state.mts"
+import { DEPLOYMENT_LOCKED, OrchestratorError, STATE_MISSING, StateStore } from "../../state.mts"
 import { WorkerOrchestrator } from "../../worker.mts"
 import { fakeWorkerRuntime } from "../helpers/fakes.mts"
 
@@ -16,7 +16,12 @@ afterEach(() => {
 const fixture = (clock?: { now: () => Date }) => {
   const directory = mkdtempSync(join(tmpdir(), "portfolio-deploy-worker-"))
   directories.push(directory)
-  const store = new StateStore({ directory, ...(clock ? { clock } : {}) })
+  let writeHook: ((path: string) => void) | undefined
+  const store = new StateStore({
+    directory,
+    ...(clock ? { clock } : {}),
+    beforeWrite: (path) => writeHook?.(path),
+  })
   const initialize = async (activeSlot: "a" | "b" = "a") => {
     await store.ensureService("worker", {
       activeSlot,
@@ -27,7 +32,13 @@ const fixture = (clock?: { now: () => Date }) => {
       generation: 3,
     })
   }
-  return { store, initialize }
+  return {
+    store,
+    initialize,
+    setWriteHook: (hook: ((path: string) => void) | undefined) => {
+      writeHook = hook
+    },
+  }
 }
 
 const expectStage = (stage: string) => (error: unknown) =>
@@ -211,5 +222,201 @@ describe("worker promotion/rollback protocol (T43)", () => {
     const state = await f.store.readService("worker")
     assert.equal(state.slots.a.state, "draining")
     assert.equal(state.slots.b.state, "active")
+  })
+})
+
+describe("worker handoff robustness and history preservation (items 2 and 5)", () => {
+  it("refuses a worker promotion without persisted state and never invents a container ID", async () => {
+    const f = fixture()
+    const fake = fakeWorkerRuntime()
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    await assert.rejects(
+      () => orchestrator.promote("sha256:next"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === STATE_MISSING
+    )
+    assert.equal(fake.started.length, 0)
+    assert.equal(fake.signals.length, 0)
+  })
+
+  it("promotion and rollback with an exited/nonexistent active worker complete with one registered active worker and no SIGTERM", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    fake.release("worker-a-live")
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    const promoted = await orchestrator.promote("sha256:next")
+    assert.equal(promoted.activeSlot, "b")
+    assert.equal(promoted.retired, true)
+    assert.deepEqual(fake.signals, [])
+    assert.equal(
+      fake.discarded.some((entry) => entry.containerId === "worker-a-live"),
+      true
+    )
+    const stateAfterPromotion = await f.store.readService("worker")
+    assert.equal(stateAfterPromotion.slots.b.state, "active")
+    assert.equal(stateAfterPromotion.slots.a.state, "retired")
+
+    // The active worker B also disappears before rollback; rollback starts a fresh previous-digest
+    // container without inventing or signalling a missing process.
+    fake.release("worker-b-g4-fake")
+    const rolled = await orchestrator.rollback()
+    assert.equal(rolled.activeSlot, "a")
+    assert.equal(rolled.generation, 5)
+    assert.equal(rolled.digest, "sha256:previous")
+    assert.equal(fake.signals.length, 0)
+    assert.equal(
+      fake.discarded.some((entry) => entry.containerId === "worker-b-g4-fake"),
+      true
+    )
+    const state = await f.store.readService("worker")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.a.containerId, "worker-a-g5-fake")
+    assert.equal(state.slots.b.state, "retired")
+    assert.equal([state.slots.a, state.slots.b].filter((slot) => slot.state === "active").length, 1)
+  })
+
+  it("stops the newly ready worker cleanly and keeps old active when state persistence fails, then retries without a second SIGTERM", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    let fail = true
+    f.setWriteHook((path) => {
+      if (fail && path.endsWith("worker-state.json")) throw new Error("ENOSPC")
+    })
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("state-save"))
+    const newId = "worker-b-g4-fake"
+    assert.equal(fake.started.length, 1)
+    assert.equal(
+      fake.discarded.some((entry) => entry.containerId === newId),
+      true
+    )
+    assert.equal(
+      fake.signals.some((entry) => entry.containerId === "worker-a-live"),
+      false,
+      "old worker must not receive SIGTERM when state persistence failed before signalling"
+    )
+    const state = await f.store.readService("worker")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "retired")
+    fail = false
+    const retried = await orchestrator.promote("sha256:next")
+    assert.equal(retried.activeSlot, "b")
+    assert.equal(fake.started.length, 2, "retry after cleanup creates exactly one replacement")
+    assert.equal(
+      fake.signals.filter((entry) => entry.containerId === "worker-a-live").length,
+      1,
+      "old worker receives SIGTERM only once on the successful retry"
+    )
+  })
+
+  it("keeps the new worker registered as active when signalling the old worker fails, without orphaning or a second signal", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime({ signalFailureOnce: true })
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("shutdown"))
+    assert.equal(fake.started.length, 1)
+    assert.equal(fake.discarded.length, 0, "the registered active new worker must not be discarded")
+    const state = await f.store.readService("worker")
+    assert.equal(state.slots.b.state, "active")
+    assert.equal(state.slots.a.state, "draining")
+    assert.equal(typeof state.slots.a.terminationSentAt, "string")
+    assert.equal(fake.signals.filter((entry) => entry.containerId === "worker-a-live").length, 1)
+    await assert.rejects(
+      () => orchestrator.promote("sha256:third"),
+      (error: unknown) =>
+        error instanceof OrchestratorError && error.code === "promotion_blocked_by_draining"
+    )
+    const retired = await orchestrator.retire()
+    assert.equal(retired.retired, false)
+    assert.equal(
+      fake.signals.filter((entry) => entry.containerId === "worker-a-live").length,
+      1,
+      "retire/retry must not send a second SIGTERM"
+    )
+  })
+
+  it("preserves still-live old processes in history after two rollbacks and refuses a new promotion", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    fake.keepAlive("worker-a-live")
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 30 },
+      pollIntervalMs: 5,
+    })
+    await orchestrator.promote("sha256:next")
+    // B also stays alive while draining, so rollback 2 can target its draining slot.
+    fake.keepAlive("worker-b-g4-fake")
+    await orchestrator.rollback()
+    let state = await f.store.readService("worker")
+    assert.equal(state.slots.a.state, "active")
+    assert.equal(state.slots.b.state, "draining")
+    assert.equal(state.slots.a.drainingProcesses?.length, 1)
+    // Rollback 2 starts D in slot b, signalling C (a active) which exits; slot a becomes retired
+    // with old A still alive in drainingProcesses, and B remains draining too.
+    const rolledAgain = await orchestrator.rollback()
+    assert.equal(rolledAgain.activeSlot, "b")
+    state = await f.store.readService("worker")
+    assert.equal(state.slots.a.state, "retired")
+    assert.equal(state.slots.a.drainingProcesses?.length, 1)
+    assert.equal(state.slots.a.drainingProcesses?.[0]?.containerId, "worker-a-live")
+    assert.equal(state.slots.b.state, "active")
+    await assert.rejects(
+      () => orchestrator.promote("sha256:fourth"),
+      (error: unknown) =>
+        error instanceof OrchestratorError && error.code === "promotion_blocked_by_draining"
+    )
+  })
+
+  it("takes the deployment lock so a concurrent worker operation is refused", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    const gate = Promise.withResolvers<boolean>()
+    const runtime = {
+      ...fake.runtime,
+      waitReady: async (instance: { slot: string }) =>
+        instance.slot === "b" ? gate.promise : true,
+    }
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime,
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    const first = orchestrator.promote("sha256:next")
+    await new Promise((resolveWait) => setTimeout(resolveWait, 10))
+    await assert.rejects(
+      () => orchestrator.promote("sha256:third"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === DEPLOYMENT_LOCKED
+    )
+    assert.equal(fake.started.length, 1)
+    gate.resolve(true)
+    const completed = await first
+    assert.equal(completed.activeSlot, "b")
   })
 })

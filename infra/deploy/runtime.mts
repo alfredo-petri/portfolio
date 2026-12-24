@@ -3,6 +3,9 @@
 // explicit disposable Docker context passed by the caller.
 import { spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 
 import type {
   CommandResult,
@@ -65,18 +68,22 @@ export const uniqueContainerName = (prefix: string, purpose: string): string =>
 export const runDocker = (
   context: string,
   args: readonly string[],
-  options: { allowFailure?: boolean; timeout?: number } = {}
+  options: { allowFailure?: boolean; timeout?: number; secrets?: readonly string[] } = {}
 ): { status: number | null; stdout: string; stderr: string } => {
+  const secrets = options.secrets ?? []
   const result = spawnSync("docker", ["--context", context, ...args], {
     encoding: "utf8",
     env: cleanEnv(),
     timeout: options.timeout ?? 60_000,
     maxBuffer: 64 * 1024 * 1024,
   })
-  if (result.error) throw result.error
+  if (result.error) throw new Error(redactDiagnosticText(result.error.message, secrets))
   if (!options.allowFailure && result.status !== 0) {
     throw new Error(
-      `docker ${args.join(" ")} failed (${result.status}): ${result.stderr || result.stdout}`
+      `docker ${redactDiagnosticText(args.join(" "), secrets)} failed (${result.status}): ${redactDiagnosticText(
+        result.stderr || result.stdout,
+        secrets
+      )}`
     )
   }
   return { status: result.status, stdout: result.stdout, stderr: result.stderr }
@@ -180,7 +187,18 @@ export type DockerRunSpec = {
   readonly labels?: Readonly<Record<string, string>>
 }
 
-const dockerRunArgs = (containerName: string, spec: DockerRunSpec): string[] => {
+const sensitiveEnvKey = /(?:SECRET|PASSWORD|TOKEN|PRIVATE_KEY|DATABASE_URL|API_KEY)/i
+
+const envSecrets = (env: Readonly<Record<string, string | undefined>> | undefined): string[] =>
+  Object.entries(env ?? {}).flatMap(([key, value]) =>
+    value !== undefined && sensitiveEnvKey.test(key) && value.length >= 6 ? [value] : []
+  )
+
+const dockerRunArgs = (
+  containerName: string,
+  spec: DockerRunSpec,
+  envFile: string | undefined
+): string[] => {
   const args = ["run", "-d", "--name", containerName]
   if (spec.init) args.push("--init")
   if (spec.readOnly) args.push("--read-only")
@@ -194,15 +212,40 @@ const dockerRunArgs = (containerName: string, spec: DockerRunSpec): string[] => 
     args.push("-v", `${mount.source}:${mount.target}${mount.readOnly ? ":ro" : ""}`)
   }
   for (const tmpfs of spec.tmpfs ?? []) args.push("--tmpfs", tmpfs)
-  for (const [key, value] of Object.entries(spec.env ?? {})) {
-    if (value !== undefined) args.push("-e", `${key}=${value}`)
-  }
+  if (envFile) args.push("--env-file", envFile)
   for (const [key, value] of Object.entries(spec.labels ?? {})) {
     args.push("--label", `${key}=${value}`)
   }
   args.push(spec.image)
   if (spec.command && spec.command.length > 0) args.push(...spec.command)
   return args
+}
+
+const runContainerSpec = (context: string, containerName: string, spec: DockerRunSpec): void => {
+  const entries = Object.entries(spec.env ?? {}).filter(
+    (entry): entry is [string, string] => entry[1] !== undefined
+  )
+  const secrets = envSecrets(spec.env)
+  if (entries.length === 0) {
+    runDocker(context, dockerRunArgs(containerName, spec, undefined), { secrets })
+    return
+  }
+  for (const [key, value] of entries) {
+    if (value.includes("\n") || value.includes("\r")) {
+      throw new Error(`environment value for ${key} must not contain a newline`)
+    }
+  }
+  const directory = mkdtempSync(join(tmpdir(), "portfolio-p3o-env-"))
+  try {
+    const envFile = join(directory, "env")
+    writeFileSync(envFile, `${entries.map(([key, value]) => `${key}=${value}`).join("\n")}\n`, {
+      mode: 0o600,
+    })
+    chmodSync(envFile, 0o600)
+    runDocker(context, dockerRunArgs(containerName, spec, envFile), { secrets })
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
 }
 
 export type DockerWorkerRuntimeOptions = {
@@ -255,16 +298,10 @@ export class DockerWorkerRuntime implements WorkerRuntime {
       `worker-${input.slot}-g${input.generation}`
     )
     const spec = this.options.runSpec({ ...input, containerName })
-    runDocker(this.options.context, dockerRunArgs(containerName, spec))
-    this.containers.push(containerName)
-    const secrets = Object.entries(spec.env ?? {}).flatMap(([key, value]) =>
-      value !== undefined &&
-      /(?:SECRET|PASSWORD|TOKEN|PRIVATE_KEY|DATABASE_URL)/i.test(key) &&
-      value.length >= 6
-        ? [value]
-        : []
-    )
+    const secrets = envSecrets(spec.env)
     this.secretValues.set(containerName, secrets)
+    runContainerSpec(this.options.context, containerName, spec)
+    this.containers.push(containerName)
     return {
       service: "worker",
       slot: input.slot,
@@ -306,7 +343,23 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   }
 
   async signalTerm(instance: WorkerInstance): Promise<void> {
-    runDocker(this.options.context, ["kill", "--signal", "SIGTERM", instance.containerId])
+    const state = this.inspect(instance.containerId)
+    if (!state || state.status === "exited" || state.status === "dead") return
+    const secrets = this.secretValues.get(instance.containerId) ?? []
+    const result = runDocker(
+      this.options.context,
+      ["kill", "--signal", "SIGTERM", instance.containerId],
+      { allowFailure: true, secrets }
+    )
+    if (result.status === 0) return
+    const after = this.inspect(instance.containerId)
+    if (!after || after.status === "exited" || after.status === "dead") return
+    throw new Error(
+      `docker kill --signal SIGTERM ${instance.containerId} failed (${result.status}): ${redactDiagnosticText(
+        result.stderr || result.stdout,
+        secrets
+      )}`
+    )
   }
 
   async waitExited(instance: WorkerInstance, timeoutMs: number): Promise<WorkerExit> {
@@ -327,12 +380,18 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   }
 
   async discard(instance: WorkerInstance): Promise<void> {
-    runDocker(this.options.context, ["rm", "-f", instance.containerId], { allowFailure: true })
+    runDocker(this.options.context, ["rm", "-f", "-v", instance.containerId], {
+      allowFailure: true,
+      secrets: this.secretValues.get(instance.containerId) ?? [],
+    })
   }
 
   removeAll(): void {
     for (const container of this.containers.splice(0)) {
-      runDocker(this.options.context, ["rm", "-f", container], { allowFailure: true })
+      runDocker(this.options.context, ["rm", "-f", "-v", container], {
+        allowFailure: true,
+        secrets: this.secretValues.get(container) ?? [],
+      })
     }
     this.secretValues.clear()
   }
@@ -390,16 +449,10 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
       `${input.service}-${input.slot}-g${input.generation}`
     )
     const spec = this.options.runSpec({ ...input, containerName })
-    runDocker(this.options.context, dockerRunArgs(containerName, spec))
-    this.containers.push(containerName)
-    const secrets = Object.entries(spec.env ?? {}).flatMap(([key, value]) =>
-      value !== undefined &&
-      /(?:SECRET|PASSWORD|TOKEN|PRIVATE_KEY|DATABASE_URL)/i.test(key) &&
-      value.length >= 6
-        ? [value]
-        : []
-    )
+    const secrets = envSecrets(spec.env)
     this.secretValues.set(containerName, secrets)
+    runContainerSpec(this.options.context, containerName, spec)
+    this.containers.push(containerName)
     if (spec.readyCommand) this.readyCommands.set(containerName, spec.readyCommand)
     return { ...input, containerId: containerName }
   }
@@ -407,18 +460,27 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
   async waitReady(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs
     const command = this.readyCommands.get(instance.containerId)
+    const diagnostic = () =>
+      containerDiagnostics(
+        this.options.context,
+        instance.containerId,
+        this.secretValues.get(instance.containerId) ?? []
+      )
     while (Date.now() < deadline) {
       const status = this.inspect(instance.containerId)
-      if (status !== "running") return false
+      if (status !== "running") {
+        throw new Error(`edge container exited before readiness: ${diagnostic()}`)
+      }
       if (!command) return true
       const probe = runDocker(this.options.context, ["exec", instance.containerId, ...command], {
         allowFailure: true,
         timeout: 5_000,
+        secrets: this.secretValues.get(instance.containerId) ?? [],
       })
       if (probe.status === 0) return true
       await sleep(this.pollIntervalMs)
     }
-    return false
+    throw new Error(`edge container did not become ready in ${timeoutMs} ms: ${diagnostic()}`)
   }
 
   async isAlive(instance: EdgeSlotInstance): Promise<boolean> {
@@ -432,6 +494,7 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     if (initial === "running") {
       runDocker(this.options.context, ["kill", "--signal", "SIGTERM", instance.containerId], {
         allowFailure: true,
+        secrets: this.secretValues.get(instance.containerId) ?? [],
       })
     }
     const deadline = Date.now() + timeoutMs
@@ -445,7 +508,10 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
 
   removeAll(): void {
     for (const container of this.containers.splice(0)) {
-      runDocker(this.options.context, ["rm", "-f", container], { allowFailure: true })
+      runDocker(this.options.context, ["rm", "-f", "-v", container], {
+        allowFailure: true,
+        secrets: this.secretValues.get(container) ?? [],
+      })
     }
     this.readyCommands.clear()
     this.secretValues.clear()
