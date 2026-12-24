@@ -347,6 +347,8 @@ describe("local backup (Spec 004, 6.2, 8.1, T12/T13)", () => {
       expect(baseline.erasureSequence).toBe("0")
       expect(Object.hasOwn(baseline.counts, "app.erasure_registry")).toBe(false)
       expect(baseline.counts["app.operation"]).toBe("2")
+      expect(Number(baseline.counts["pgboss.queue"])).toBeGreaterThan(0)
+      expect(baseline.counts["pgboss.job"]).toBe("0")
       const storedKeys = readdirSync(join(root, "legacy-erasures"))
       expect(storedKeys).toHaveLength(1)
       const stored = await legacyDestination.read(storedKeys[0]!)
@@ -1215,4 +1217,64 @@ sleep 30
       }
     }
   )
+  it("exports an erasure committed after the snapshot inside the backup run", async () => {
+    const organizationId = await database.createOrganization()
+    const before = await database.pool.query<{ sequence: string }>(
+      "select coalesce(max(sequence), 0)::text as sequence from app.erasure_registry"
+    )
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const tools = getTools()
+    const root = makeRoot()
+    const directory = join(root, "late-erasure-backups")
+    const erasuresDirectory = join(root, "late-erasures")
+    const destination = createLocalErasureDestination(erasuresDirectory)
+    let calls = 0
+    let late: { operationId: string; messageId: string } | undefined
+    const clock = {
+      now: async () => {
+        calls += 1
+        if (calls === 2) {
+          // Called inside the fresh export transaction, strictly after pg_export_snapshot().
+          late = await insertErasure(database.pool, organizationId, "pending")
+        }
+        return new Date("2030-02-03T04:05:06.000Z")
+      },
+    }
+    const result = await createLocalBackup({
+      connectionString: database.backupUrl,
+      directory,
+      kind: "manual",
+      configVersion: CONFIG.version,
+      configSha256: CONFIG.sha256,
+      configSize: CONFIG.size,
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+      clock,
+      erasureDestination: destination,
+      pgDumpBinary: tools.pgDump,
+      pgRestoreBinary: tools.pgRestore,
+    })
+    expect(late).toBeDefined()
+    expect(result.manifest.erasureSequence).toBe(before.rows[0]!.sequence)
+    const keys = readdirSync(erasuresDirectory)
+    expect(keys).toHaveLength(1)
+    const stored = await destination.read(keys[0]!)
+    const envelope = parseErasureEnvelope(stored.envelope, signing.publicKey, stored.ciphertext)
+    expect(BigInt(envelope.sequence)).toBeGreaterThan(BigInt(result.manifest.erasureSequence))
+    const entries = await decryptErasureBatch({
+      envelope,
+      ciphertext: stored.ciphertext,
+      ageIdentity: age.identity,
+      signingPublicKey: signing.publicKey,
+    })
+    expect(entries).toContainEqual(
+      expect.objectContaining({
+        operationId: late!.operationId,
+        messageId: late!.messageId,
+        state: "pending",
+      })
+    )
+  })
 })

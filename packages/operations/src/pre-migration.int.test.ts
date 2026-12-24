@@ -1,6 +1,6 @@
 import { mkdtempSync, readdirSync, rmSync, existsSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { basename, join } from "node:path"
 
 import { afterEach, describe, expect, it } from "vitest"
 import { inject } from "vitest"
@@ -13,6 +13,7 @@ import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "@port
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
 import { PostgresClock } from "./clock.ts"
+import type { Durability } from "./durability.ts"
 import { createLocalErasureDestination } from "./erasure-destination.ts"
 import { generateAgeIdentity, generateEd25519KeyPair } from "./crypto.ts"
 import { verifyLocalBackup } from "./local-retention.ts"
@@ -426,6 +427,91 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
     } finally {
       await closePool(pool).catch(() => false)
       await dropDatabase(adminUrl, name)
+    }
+  })
+  it("flushes files and directories before migrate and aborts on a durability failure", async () => {
+    const options = await base()
+    const steps: string[] = []
+    const recording: Durability = {
+      syncFile: (path) => steps.push(`file:${basename(path)}`),
+      syncDirectory: (path) => steps.push(`dir:${path}`),
+    }
+    const destinationDirectory = join(makeRoot(), "recorded-erasures")
+    const result = await runPreMigrationGate({
+      ...options,
+      durability: recording,
+      erasureDestination: createLocalErasureDestination(destinationDirectory, recording),
+      migrate: async () => {
+        steps.push("migrate")
+      },
+    })
+    expect(result.backup).not.toBeNull()
+    const migrateIndex = steps.indexOf("migrate")
+    expect(migrateIndex).toBeGreaterThan(0)
+    for (const file of [
+      "file:envelope.json",
+      "file:ciphertext.age",
+      "file:database.dump.age",
+      "file:baseline.json.age",
+      "file:backup-manifest.json",
+    ]) {
+      const index = steps.indexOf(file)
+      expect(index, file).toBeGreaterThan(-1)
+      expect(index, file).toBeLessThan(migrateIndex)
+    }
+    expect(steps.indexOf(`dir:${destinationDirectory}`)).toBeLessThan(migrateIndex)
+    const destinationTargetDir = steps.find(
+      (step) => step.startsWith("dir:") && step.includes(`${destinationDirectory}/`)
+    )
+    expect(destinationTargetDir).toBeDefined()
+    expect(steps.indexOf("file:envelope.json")).toBeLessThan(steps.indexOf(destinationTargetDir!))
+    expect(steps.indexOf(destinationTargetDir!)).toBeLessThan(
+      steps.indexOf(`dir:${destinationDirectory}`)
+    )
+    const stagingDir = steps.find(
+      (step) => step.startsWith("dir:") && step.includes("/.tmp/portfolio-backup-")
+    )
+    expect(stagingDir).toBeDefined()
+    expect(steps.indexOf("file:backup-manifest.json")).toBeLessThan(steps.indexOf(stagingDir!))
+    expect(steps.indexOf(stagingDir!)).toBeLessThan(steps.indexOf(`dir:${options.directory}`))
+    expect(steps.indexOf(`dir:${options.directory}`)).toBeLessThan(migrateIndex)
+    for (let i = 1; i < steps.length; i += 1) {
+      // The final parent-directory flush is the last durability action before migrate.
+      if (steps[i] === "migrate") expect(steps[i - 1]).toMatch(/^dir:/)
+    }
+
+    for (const failure of ["file", "directory"] as const) {
+      const faultRoot = makeRoot()
+      const directory = join(faultRoot, "fault-backups")
+      const destinationDir = join(faultRoot, "fault-erasures")
+      const failing: Durability = {
+        syncFile: (path) => {
+          if (failure === "file" && basename(path) === "backup-manifest.json") {
+            throw new Error("injected file sync failure")
+          }
+        },
+        syncDirectory: (path) => {
+          if (failure === "directory" && path === directory) {
+            throw new Error("injected directory sync failure")
+          }
+        },
+      }
+      let migrated = 0
+      const error = await runPreMigrationGate({
+        ...options,
+        directory,
+        durability: failing,
+        erasureDestination: createLocalErasureDestination(destinationDir, failing),
+        migrate: async () => {
+          migrated += 1
+        },
+      }).catch((failureValue: Error) => failureValue)
+      expect(String(error)).toMatch(new RegExp(`injected ${failure} sync failure`))
+      expect(migrated).toBe(0)
+      expect(
+        existsSync(directory) ? readdirSync(directory).filter((e) => !e.startsWith(".")) : []
+      ).toEqual([])
+      expect(existsSync(join(directory, ".operation.lock"))).toBe(false)
     }
   })
 })

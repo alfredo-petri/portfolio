@@ -285,6 +285,7 @@ export const pruneLocalBackups = async (
       try {
         if (options.removeBackup) {
           options.removeBackup(directory)
+          removed.push(entry.name)
         } else {
           const trashRoot = join(options.directory, ".tmp")
           ensurePrivateDirectory(trashRoot)
@@ -296,16 +297,14 @@ export const pruneLocalBackups = async (
           try {
             if (options.removeTrash) options.removeTrash(trash)
             else rmSync(trash, { recursive: true, force: true })
-          } catch (error) {
-            try {
-              renameSync(trash, directory)
-            } catch {
-              // Left as a .tmp residue to be cleaned by the next retention cycle.
-            }
-            throw error
+            removed.push(entry.name)
+          } catch {
+            // Never put a partial set back into the final directory: the remainder stays in
+            // .tmp and the next retention cycle removes it as a residue.
+            alert({ code: "local-backup-prune-failed", backupId: entry.name })
+            removed.push(entry.name)
           }
         }
-        removed.push(entry.name)
       } catch {
         alert({ code: "local-backup-prune-failed", backupId: entry.name })
         kept.push(entry.name)

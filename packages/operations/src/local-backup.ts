@@ -8,10 +8,11 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { canonicalJson, ed25519PublicKeyFromPrivate, encryptAge, signJson } from "./crypto.ts"
+import { fsDurability, type Durability } from "./durability.ts"
 import { exportErasureBatch } from "./erasure-export.ts"
 import { verifyStoredErasureBatch, type ErasureDestination } from "./erasure-destination.ts"
 import {
@@ -48,6 +49,7 @@ export type CreateLocalBackupOptions = {
   pgDumpBinary?: string
   pgRestoreBinary?: string
   erasureDestination: ErasureDestination
+  durability?: Durability
   connectTimeoutMs?: number
   signal?: AbortSignal
 }
@@ -62,9 +64,14 @@ const ensurePrivateDirectory = (directory: string): void => {
   chmodSync(directory, 0o700)
 }
 
-const writePrivateFile = (path: string, data: string | Uint8Array): void => {
+const writePrivateFile = (
+  path: string,
+  data: string | Uint8Array,
+  durability: Durability
+): void => {
   writeFileSync(path, data, { mode: 0o600, flag: "wx" })
   chmodSync(path, 0o600)
+  durability.syncFile(path)
 }
 
 const sha256 = (data: Uint8Array): string => createHash("sha256").update(data).digest("hex")
@@ -102,6 +109,8 @@ export const createLocalBackup = async (
   sha256Schema.parse(options.configSha256)
   decimalSchema.parse(options.configSize)
   ensurePrivateDirectory(options.directory)
+  const durability = options.durability ?? fsDurability
+  durability.syncDirectory(dirname(options.directory))
   const tempRoot = options.tempRoot ?? join(options.directory, ".tmp")
   const signingPublicKey = ed25519PublicKeyFromPrivate(options.signingPrivateKey)
   const lock = await acquireOperationLock(options.directory)
@@ -165,7 +174,7 @@ export const createLocalBackup = async (
           const dumpCiphertext = await encryptAge(new Uint8Array(clearDump), options.ageRecipient)
           throwIfAborted(options.signal)
           const dumpEncryptedAt = toUtcTimestamp(await options.clock.now())
-          writePrivateFile(join(tempDirectory, DUMP_FILE), dumpCiphertext)
+          writePrivateFile(join(tempDirectory, DUMP_FILE), dumpCiphertext, durability)
           rmSync(clearDumpPath, { force: true })
           const dumpCiphertextHash = sha256(dumpCiphertext)
 
@@ -179,7 +188,7 @@ export const createLocalBackup = async (
             },
           })
           const clearBaselinePath = join(tempDirectory, "baseline.json")
-          writePrivateFile(clearBaselinePath, JSON.stringify(baseline))
+          writePrivateFile(clearBaselinePath, JSON.stringify(baseline), durability)
           const verifiedBaseline = parseBaseline(
             JSON.parse(readFileSync(clearBaselinePath, "utf8"))
           )
@@ -191,7 +200,7 @@ export const createLocalBackup = async (
           )
           throwIfAborted(options.signal)
           const baselineEncryptedAt = toUtcTimestamp(await options.clock.now())
-          writePrivateFile(join(tempDirectory, BASELINE_FILE), baselineCiphertext)
+          writePrivateFile(join(tempDirectory, BASELINE_FILE), baselineCiphertext, durability)
           rmSync(clearBaselinePath, { force: true })
 
           // (5) Clear manifest signed with the host Ed25519 key.
@@ -225,7 +234,7 @@ export const createLocalBackup = async (
             options.signingPrivateKey
           )
           const manifest = parseBackupManifest(signedManifest, signingPublicKey)
-          writePrivateFile(join(tempDirectory, MANIFEST_FILE), JSON.stringify(manifest))
+          writePrivateFile(join(tempDirectory, MANIFEST_FILE), JSON.stringify(manifest), durability)
 
           // (6) Verify local hashes and signature before exposing the set.
           throwIfAborted(options.signal)
@@ -234,11 +243,19 @@ export const createLocalBackup = async (
             signingPublicKeys: { [options.keyRef]: signingPublicKey },
           })
 
-          // (7) Expose the complete set atomically under its own directory.
+          // (7) Expose the complete set atomically under its own directory after flushing files and
+          // the staging directory, then flush the parent directory entry.
           throwIfAborted(options.signal)
+          durability.syncDirectory(tempDirectory)
           const finalDirectory = join(options.directory, manifest.id)
           if (existsSync(finalDirectory)) throw new Error("backup directory already exists")
           renameSync(tempDirectory, finalDirectory)
+          try {
+            durability.syncDirectory(options.directory)
+          } catch (error) {
+            rmSync(finalDirectory, { recursive: true, force: true })
+            throw error
+          }
           return { backupDirectory: finalDirectory, manifest: verified }
         } catch (error) {
           await snapshot.rollback().catch(() => undefined)

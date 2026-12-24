@@ -14,7 +14,7 @@ import {
 } from "node:fs"
 import net from "node:net"
 import { hostname } from "node:os"
-import { isAbsolute, join, relative } from "node:path"
+import { join } from "node:path"
 
 const LOCK_DIR = ".operation.lock"
 const RECLAIM_DIR = ".operation.reclaim"
@@ -31,8 +31,7 @@ const ensurePrivateDirectory = (directory: string): void => {
 
 const pidNamespace = (): string => {
   try {
-    const link = readlinkSync("/proc/self/ns/pid")
-    return link
+    return readlinkSync("/proc/self/ns/pid")
   } catch {
     return "unknown-namespace"
   }
@@ -42,7 +41,6 @@ const processStart = (): string | null => {
   try {
     const stat = readFileSync("/proc/self/stat", "utf8")
     const afterCommand = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
-    // Field 22 of /proc/<pid>/stat is the process start time; field 3 is index 0 here.
     return afterCommand[19] ?? null
   } catch {
     return null
@@ -75,8 +73,11 @@ const writeOwnerAtomically = (lockDir: string, owner: OperationLockOwner): void 
 // Unix socket paths have a short kernel limit. Opening the lock directory and using the short
 // /proc/self/fd/<fd>/holder.sock reference keeps the shared-volume socket usable from deep paths,
 // other containers and the host on Linux.
-const socketReference = (lockDir: string): { path: string; close: () => void } => {
-  if (existsSync("/proc/self/fd")) {
+const socketReference = (
+  lockDir: string
+): { path: string; close: () => void } | { absent: true } => {
+  if (!existsSync("/proc/self/fd")) return { absent: true }
+  try {
     const fd = openSync(lockDir, "r")
     return {
       path: `/proc/self/fd/${fd}/${SOCKET_FILE}`,
@@ -88,60 +89,117 @@ const socketReference = (lockDir: string): { path: string; close: () => void } =
         }
       },
     }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { absent: true }
+    throw error
   }
-  return { path: join(lockDir, SOCKET_FILE), close: () => undefined }
 }
 
-const canConnect = (lockDir: string): Promise<boolean> =>
+type ProbeResult =
+  | { state: "connected" }
+  | { state: "refused" }
+  | { state: "absent" }
+  | { state: "indeterminate" }
+
+// Only ECONNREFUSED proves that no holder is listening. A timeout, EACCES or any other error is
+// inconclusive and must refuse the operation, never reclaim the lock.
+const probeSocket = (lockDir: string): Promise<ProbeResult> =>
   new Promise((resolve) => {
     let finished = false
-    let reference: ReturnType<typeof socketReference>
+    let reference: Exclude<ReturnType<typeof socketReference>, { absent: true }>
     try {
-      reference = socketReference(lockDir)
+      const opened = socketReference(lockDir)
+      if ("absent" in opened) {
+        resolve({ state: "absent" })
+        return
+      }
+      reference = opened
     } catch {
-      resolve(false)
+      resolve({ state: "indeterminate" })
       return
     }
     const socket = net.connect({ path: reference.path })
-    const finish = (value: boolean) => {
+    const finish = (result: ProbeResult) => {
       if (finished) return
       finished = true
       clearTimeout(timer)
       socket.destroy()
       reference.close()
-      resolve(value)
+      resolve(result)
     }
-    const timer = setTimeout(() => finish(false), CONNECT_TIMEOUT_MS)
+    const timer = setTimeout(() => finish({ state: "indeterminate" }), CONNECT_TIMEOUT_MS)
     timer.unref()
-    socket.once("connect", () => finish(true))
-    socket.once("error", () => finish(false))
+    socket.once("connect", () => finish({ state: "connected" }))
+    socket.once("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "ECONNREFUSED") finish({ state: "refused" })
+      else if (error.code === "ENOENT") finish({ state: "absent" })
+      else finish({ state: "indeterminate" })
+    })
   })
 
-// Liveness is proven by connecting to the holder's Unix socket on the shared backup volume.
-// This works across PID namespaces (containers where the job is PID 1) and on the host, where the
-// PID alone would mean systemd; no kill(pid, 0) decision is made from PID metadata.
-const inspectExisting = async (lockDir: string): Promise<"active" | "stale" | "initializing"> => {
+type ExistingState =
+  | { state: "absent" }
+  | { state: "initializing" }
+  | { state: "active" }
+  | { state: "indeterminate"; reason: string }
+  | { state: "abandoned"; identity: string; token: string }
+
+const statIdentity = (stat: { ino: number; ctimeMs: number }): string =>
+  `${stat.ino}:${stat.ctimeMs}`
+
+const readOwner = (ownerPath: string): { token: string } | "absent" | "indeterminate" => {
+  try {
+    const stat = lstatSync(ownerPath, { throwIfNoEntry: false })
+    if (stat === undefined) return "absent"
+    if (!stat.isFile() || stat.isSymbolicLink()) return "indeterminate"
+    if ((stat.mode & 0o077) !== 0) return "indeterminate"
+    const parsed = JSON.parse(readFileSync(ownerPath, "utf8")) as { token?: unknown }
+    if (typeof parsed.token !== "string" || !parsed.token) return "indeterminate"
+    return { token: parsed.token }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent"
+    return "indeterminate"
+  }
+}
+
+const inspectExisting = async (lockDir: string): Promise<ExistingState> => {
   let stat
   try {
-    stat = lstatSync(lockDir)
+    stat = lstatSync(lockDir, { throwIfNoEntry: false })
   } catch {
-    return "stale"
+    return { state: "indeterminate", reason: "local backup lock directory is not readable" }
   }
+  if (stat === undefined) return { state: "absent" }
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
-    // Legacy lock file from older versions or a corrupt path: safe to reclaim atomically.
-    return "stale"
+    return { state: "indeterminate", reason: "local backup lock path is not a directory" }
   }
   const ownerPath = join(lockDir, OWNER_FILE)
-  const socketPath = join(lockDir, SOCKET_FILE)
-  if (!existsSync(ownerPath)) {
-    // A contender can observe the directory between its atomic creation and the owner write.
-    return Date.now() - stat.mtimeMs < INIT_GRACE_MS ? "initializing" : "stale"
+  const owner = readOwner(ownerPath)
+  if (owner === "absent") {
+    return Date.now() - stat.mtimeMs < INIT_GRACE_MS
+      ? { state: "initializing" }
+      : { state: "indeterminate", reason: "local backup lock owner is missing" }
   }
-  if (!existsSync(socketPath)) {
-    // Owners are written only after the socket is listening, so this is a dead or corrupt lock.
-    return "stale"
+  if (owner === "indeterminate") {
+    return { state: "indeterminate", reason: "local backup lock owner cannot be verified" }
   }
-  return (await canConnect(lockDir)) ? "active" : "stale"
+  let socketStat
+  try {
+    socketStat = lstatSync(join(lockDir, SOCKET_FILE), { throwIfNoEntry: false })
+  } catch {
+    return { state: "indeterminate", reason: "local backup lock socket is not readable" }
+  }
+  if (socketStat === undefined) return { state: "absent" }
+  if (!socketStat.isSocket() || socketStat.isSymbolicLink()) {
+    return { state: "indeterminate", reason: "local backup lock socket is invalid" }
+  }
+  const probe = await probeSocket(lockDir)
+  if (probe.state === "connected") return { state: "active" }
+  if (probe.state === "absent") return { state: "absent" }
+  if (probe.state === "refused") {
+    return { state: "abandoned", identity: statIdentity(stat), token: owner.token }
+  }
+  return { state: "indeterminate", reason: "local backup lock liveness is inconclusive" }
 }
 
 const acquireReclaim = (directory: string): boolean => {
@@ -155,10 +213,11 @@ const acquireReclaim = (directory: string): boolean => {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
       let stale = false
       try {
-        const stat = lstatSync(reclaimDir)
+        const stat = lstatSync(reclaimDir, { throwIfNoEntry: false })
+        if (stat === undefined) continue
         stale = Date.now() - stat.mtimeMs > 5_000
       } catch {
-        continue
+        return false
       }
       if (!stale) return false
       rmSync(reclaimDir, { recursive: true, force: true })
@@ -167,7 +226,26 @@ const acquireReclaim = (directory: string): boolean => {
   return false
 }
 
-const reclaimStaleLock = (directory: string, lockDir: string): void => {
+const reclaimStaleLock = (
+  directory: string,
+  lockDir: string,
+  expected: { identity: string; token: string }
+): void => {
+  let current
+  try {
+    current = lstatSync(lockDir, { throwIfNoEntry: false })
+  } catch {
+    return
+  }
+  if (current === undefined) return
+  if (statIdentity(current) !== expected.identity) {
+    throw new Error("local backup lock changed while reclaiming it")
+  }
+  const owner = readOwner(join(lockDir, OWNER_FILE))
+  if (owner === "absent") return
+  if (owner === "indeterminate" || owner.token !== expected.token) {
+    throw new Error("local backup lock owner changed while reclaiming it")
+  }
   const trash = join(directory, `.operation.lock.stale-${randomBytes(8).toString("hex")}`)
   try {
     renameSync(lockDir, trash)
@@ -175,13 +253,29 @@ const reclaimStaleLock = (directory: string, lockDir: string): void => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return
     throw error
   }
+  const movedOwner = readOwner(join(trash, OWNER_FILE))
+  if (
+    movedOwner === "indeterminate" ||
+    movedOwner === "absent" ||
+    movedOwner.token !== expected.token
+  ) {
+    try {
+      renameSync(trash, lockDir)
+    } catch {
+      // Left for the next cycle; do not delete a lock we could not prove ours to reclaim.
+    }
+    throw new Error("local backup lock owner changed while reclaiming it")
+  }
   rmSync(trash, { recursive: true, force: true })
 }
 
+const refusal = (state: Extract<ExistingState, { state: "indeterminate" }>): Error =>
+  new Error(`local backup operation is not safe to start: ${state.reason}`)
+
 // Serializes local backup/retention jobs on one directory even across containers and the host.
 // The lock directory is created atomically; the owner file is written atomically and the holder
-// listens on a Unix socket for liveness. A stale lock is reclaimed by an atomic rename so two
-// recoverers cannot remove each other's newly acquired lock.
+// listens on a Unix socket for liveness. Only ECONNREFUSED proves abandonment; reclaim is
+// serialized and verifies the lock identity and owner token before moving it aside.
 export const acquireOperationLock = async (directory: string): Promise<OperationLock> => {
   ensurePrivateDirectory(directory)
   const lockDir = join(directory, LOCK_DIR)
@@ -193,10 +287,17 @@ export const acquireOperationLock = async (directory: string): Promise<Operation
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
       const status = await inspectExisting(lockDir)
-      if (status === "active") {
+      if (status.state === "active") {
         throw new Error("another local backup operation is already running")
       }
-      if (status === "initializing") {
+      if (status.state === "indeterminate") throw refusal(status)
+      if (status.state === "absent") {
+        if (Date.now() > deadline)
+          throw new Error("could not acquire the local backup operation lock")
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        continue
+      }
+      if (status.state === "initializing") {
         if (Date.now() > deadline)
           throw new Error("could not acquire the local backup operation lock")
         await new Promise((resolve) => setTimeout(resolve, 20))
@@ -210,10 +311,16 @@ export const acquireOperationLock = async (directory: string): Promise<Operation
       }
       try {
         const confirmed = await inspectExisting(lockDir)
-        if (confirmed === "active") {
+        if (confirmed.state === "active") {
           throw new Error("another local backup operation is already running")
         }
-        if (confirmed === "stale") reclaimStaleLock(directory, lockDir)
+        if (confirmed.state === "indeterminate") throw refusal(confirmed)
+        if (confirmed.state === "abandoned") {
+          if (confirmed.identity !== status.identity || confirmed.token !== status.token) {
+            throw new Error("local backup lock changed while reclaiming it")
+          }
+          reclaimStaleLock(directory, lockDir, confirmed)
+        }
       } finally {
         rmSync(join(directory, RECLAIM_DIR), { recursive: true, force: true })
       }
@@ -228,6 +335,7 @@ export const acquireOperationLock = async (directory: string): Promise<Operation
     })
     try {
       const reference = socketReference(lockDir)
+      if ("absent" in reference) throw new Error("local backup lock socket is unavailable")
       try {
         await new Promise<void>((resolve, reject) => {
           const onError = (error: Error) => reject(error)
@@ -261,7 +369,17 @@ export const acquireOperationLock = async (directory: string): Promise<Operation
         } catch {
           // already closed
         }
-        rmSync(lockDir, { recursive: true, force: true })
+        // Remove only the lock carrying our token: never a path replaced by another process.
+        const currentOwner = readOwner(join(lockDir, OWNER_FILE))
+        if (currentOwner === "absent" || currentOwner === "indeterminate") return
+        if (currentOwner.token !== token) return
+        const trash = join(directory, `.operation.lock.released-${token}`)
+        try {
+          renameSync(lockDir, trash)
+        } catch {
+          return
+        }
+        rmSync(trash, { recursive: true, force: true })
       }
       activeLocks.set(token, release)
       return { path: lockDir, owner, release }

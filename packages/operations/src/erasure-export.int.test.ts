@@ -217,6 +217,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
           snapshotAt: snapshot.snapshotAt,
         })
         expect(snapshot.counts["app.operation"]).toBe("3")
+        expect(Number(snapshot.counts["pgboss.queue"])).toBeGreaterThan(0)
         expect(snapshot.erasureSequence).toBe("0")
       } finally {
         await snapshot.commit()

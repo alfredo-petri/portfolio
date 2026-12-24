@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  utimesSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -36,6 +37,20 @@ const makeRoot = (): string => {
 }
 
 const lockDirectory = (directory: string) => join(directory, ".operation.lock")
+
+const createDeadSocket = async (lockDir: string): Promise<void> => {
+  const server = net.createServer((socket) => socket.end())
+  const fd = openSync(lockDir, "r")
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(`/proc/self/fd/${fd}/holder.sock`, () => resolve())
+    })
+  } finally {
+    closeSync(fd)
+  }
+  await new Promise<void>((resolve) => server.close(() => resolve()))
+}
 
 const createRawLock = async (
   directory: string,
@@ -98,6 +113,7 @@ describe("local backup operation lock", () => {
     const directory = join(makeRoot(), "backups")
     const lockDir = lockDirectory(directory)
     mkdirSync(lockDir, { recursive: true, mode: 0o700 })
+    await createDeadSocket(lockDir)
     writeFileSync(
       join(lockDir, "owner.json"),
       JSON.stringify({
@@ -111,16 +127,18 @@ describe("local backup operation lock", () => {
       }),
       { mode: 0o600 }
     )
-    writeFileSync(join(lockDir, "holder.sock"), "", { mode: 0o600 })
     const lock = await acquireOperationLock(directory)
     expect(lock.owner.pid).toBe(process.pid)
     lock.release()
 
-    // Legacy regular-file lock (old protocol) is also reclaimed atomically.
+    // A non-directory lock path is inconclusive and must not be removed.
     rmSync(lockDir, { recursive: true, force: true })
     writeFileSync(lockDir, "1\nlegacy-stale\n", { mode: 0o600 })
-    const legacy = await acquireOperationLock(directory)
-    legacy.release()
+    await expect(acquireOperationLock(directory)).rejects.toThrow(/not a directory|not safe/)
+    expect(existsSync(lockDir)).toBe(true)
+    rmSync(lockDir, { force: true })
+    const fresh = await acquireOperationLock(directory)
+    fresh.release()
   })
 
   it("treats a live holder in another PID namespace as active even with PID 1 in the metadata", async () => {
@@ -148,6 +166,7 @@ describe("local backup operation lock", () => {
         mkdirSync(directory, { mode: 0o700 })
         if (stale) {
           mkdirSync(lockDirectory(directory), { mode: 0o700 })
+          await createDeadSocket(lockDirectory(directory))
           writeFileSync(
             join(lockDirectory(directory), "owner.json"),
             JSON.stringify({
@@ -161,7 +180,6 @@ describe("local backup operation lock", () => {
             }),
             { mode: 0o600 }
           )
-          writeFileSync(join(lockDirectory(directory), "holder.sock"), "", { mode: 0o600 })
         }
         const script = join(root, "contender.mts")
         const moduleUrl = pathToFileURL(join(import.meta.dirname, "lock.ts")).href
@@ -216,4 +234,93 @@ try {
       }
     }
   })
+  it("refuses indeterminate permission errors instead of reclaiming the active lock", async () => {
+    const directory = join(makeRoot(), "backups")
+    const raw = await createRawLock(directory, {}, true)
+    const lockDir = lockDirectory(directory)
+    const ownerPath = join(lockDir, "owner.json")
+    const old = new Date(Date.now() - 10 * 60_000)
+    utimesSync(lockDir, old, old)
+    chmodSync(ownerPath, 0)
+    try {
+      await expect(acquireOperationLock(directory)).rejects.toThrow(/not safe|not readable|verif/)
+      expect(existsSync(lockDir)).toBe(true)
+      expect(existsSync(ownerPath)).toBe(true)
+    } finally {
+      chmodSync(ownerPath, 0o600)
+      await raw.close()
+    }
+  })
+
+  it("refuses an inconclusive socket probe permission error instead of reclaiming", async () => {
+    const directory = join(makeRoot(), "backups")
+    const raw = await createRawLock(directory, {}, true)
+    const lockDir = lockDirectory(directory)
+    const socketPath = join(lockDir, "holder.sock")
+    chmodSync(socketPath, 0)
+    try {
+      await expect(acquireOperationLock(directory)).rejects.toThrow(/not safe|inconclusive|verif/)
+      expect(existsSync(lockDir)).toBe(true)
+    } finally {
+      chmodSync(socketPath, 0o600)
+      await raw.close()
+    }
+  })
+
+  it("releases only a lock whose owner token still matches", async () => {
+    const directory = join(makeRoot(), "backups")
+    const lock = await acquireOperationLock(directory)
+    const ownerPath = join(lockDirectory(directory), "owner.json")
+    const foreign = {
+      ...lock.owner,
+      token: "foreign-token",
+    }
+    writeFileSync(ownerPath, JSON.stringify(foreign), { mode: 0o600 })
+    lock.release()
+    expect(existsSync(lockDirectory(directory))).toBe(true)
+    expect(JSON.parse(readFileSync(ownerPath, "utf8")).token).toBe("foreign-token")
+    rmSync(lockDirectory(directory), { recursive: true, force: true })
+  })
+
+  it("never overlaps in hundreds of in-process contention rounds, with and without stale locks", async () => {
+    const directory = join(makeRoot(), "backups")
+    mkdirSync(directory, { mode: 0o700 })
+    for (let round = 0; round < 200; round += 1) {
+      if (round % 10 === 0) {
+        const lockDir = lockDirectory(directory)
+        mkdirSync(lockDir, { mode: 0o700 })
+        await createDeadSocket(lockDir)
+        writeFileSync(
+          join(lockDir, "owner.json"),
+          JSON.stringify({
+            version: 2,
+            token: `stale-${round}`,
+            pid: 1,
+            hostname: "dead",
+            namespace: "pid:[1]",
+            processStart: "1",
+            startedAt: "2026-12-24T00:00:00.000Z",
+          }),
+          { mode: 0o600 }
+        )
+      }
+      const results = await Promise.allSettled(
+        Array.from({ length: 4 }, () => acquireOperationLock(directory))
+      )
+      const winners = results.filter(
+        (
+          result
+        ): result is PromiseFulfilledResult<Awaited<ReturnType<typeof acquireOperationLock>>> =>
+          result.status === "fulfilled"
+      )
+      expect(winners).toHaveLength(1)
+      for (const result of results) {
+        if (result.status === "rejected") {
+          expect(String(result.reason)).toMatch(/already running|could not acquire/)
+        }
+      }
+      winners[0]!.value.release()
+      expect(existsSync(lockDirectory(directory))).toBe(false)
+    }
+  }, 60_000)
 })

@@ -3,7 +3,9 @@ import { readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 
 import pg from "pg"
+import { PgBoss } from "pg-boss"
 
+import { PGBOSS_SCHEMA, PGBOSS_SEND_IT_QUEUE, QUEUE_DEFINITIONS, SCHEDULES } from "@portfolio/db"
 import { createEmptyDatabase } from "@portfolio/db/testing"
 import { provisionDatabaseRoles, testRolePasswords } from "../../../db/src/roles.ts"
 import { testDatabaseUrlForRole } from "../../../db/src/roles.ts"
@@ -14,6 +16,38 @@ const JOURNAL = JSON.parse(readFileSync(`${MIGRATIONS}/meta/_journal.json`, "utf
   entries: { tag: string; when: number }[]
 }
 const INITIAL_WHEN = JOURNAL.entries.find((entry) => entry.tag === "0000_initial")?.when ?? 0
+
+const installLegacyPgBoss = async (connectionString: string): Promise<void> => {
+  const boss = new PgBoss({
+    connectionString,
+    schema: PGBOSS_SCHEMA,
+    migrate: true,
+    supervise: false,
+    schedule: false,
+    registerInstance: false,
+    max: 2,
+    connectionTimeoutMillis: 2_000,
+  })
+  boss.on("error", () => undefined)
+  await boss.start()
+  try {
+    for (const { name, ...options } of QUEUE_DEFINITIONS) {
+      const existing = await boss.getQueue(name)
+      if (existing) {
+        const { retryLimit, retryDelay, retryBackoff, deadLetter } = options
+        await boss.updateQueue(name, { retryLimit, retryDelay, retryBackoff, deadLetter })
+      } else {
+        await boss.createQueue(name, options)
+      }
+    }
+    for (const { name, cron } of SCHEDULES) {
+      await boss.schedule(name, cron, {}, { tz: "UTC" })
+    }
+    await boss.createQueue(PGBOSS_SEND_IT_QUEUE)
+  } finally {
+    await boss.stop({ graceful: false })
+  }
+}
 
 const createMigrationTable = async (client: pg.Client): Promise<void> => {
   await client.query("create schema if not exists drizzle")
@@ -63,6 +97,7 @@ export const createLegacy042Database = async (
   } finally {
     await client.end().catch(() => undefined)
   }
+  await installLegacyPgBoss(migrationUrl)
   await provisionDatabaseRoles(adminForDatabase(adminUrl, name), testRolePasswords(adminUrl))
   return {
     migrationUrl,

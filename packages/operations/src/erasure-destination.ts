@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto"
 import { chmodSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 
+import { fsDurability, type Durability } from "./durability.ts"
 import { erasureEnvelopeSchema, parseErasureEnvelope, type ErasureEnvelope } from "./formats.ts"
 
 const KEY_PATTERN = /^[A-Za-z0-9._-]{1,160}$/
@@ -38,9 +39,14 @@ const readPrivateFile = (path: string): Buffer => {
   return readFileSync(path)
 }
 
-const writePrivateFile = (path: string, data: string | Uint8Array): void => {
+const writePrivateFile = (
+  path: string,
+  data: string | Uint8Array,
+  durability: Durability
+): void => {
   writeFileSync(path, data, { mode: 0o600, flag: "wx" })
   chmodSync(path, 0o600)
+  durability.syncFile(path)
 }
 
 const validateKey = (key: string): string => {
@@ -53,8 +59,12 @@ const objectKey = (coverageAt: string): string => {
   return `${compact}-${randomBytes(8).toString("hex")}`
 }
 
-export const createLocalErasureDestination = (directory: string): ErasureDestination => {
+export const createLocalErasureDestination = (
+  directory: string,
+  durability: Durability = fsDurability
+): ErasureDestination => {
   ensurePrivateDirectory(directory)
+  durability.syncDirectory(dirname(directory))
   return {
     write: async (batch) => {
       const envelope = erasureEnvelopeSchema.parse(batch.envelope)
@@ -63,8 +73,10 @@ export const createLocalErasureDestination = (directory: string): ErasureDestina
       mkdirSync(target, { mode: 0o700 })
       chmodSync(target, 0o700)
       try {
-        writePrivateFile(join(target, ENVELOPE_FILE), JSON.stringify(envelope))
-        writePrivateFile(join(target, CIPHERTEXT_FILE), batch.ciphertext)
+        writePrivateFile(join(target, ENVELOPE_FILE), JSON.stringify(envelope), durability)
+        writePrivateFile(join(target, CIPHERTEXT_FILE), batch.ciphertext, durability)
+        durability.syncDirectory(target)
+        durability.syncDirectory(directory)
       } catch (error) {
         rmSync(target, { recursive: true, force: true })
         throw error

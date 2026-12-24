@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -421,7 +422,7 @@ describe("local backup retention (Spec 004, 8.1)", () => {
     expect(existsSync(trash)).toBe(false)
     expect(existsSync(directory)).toBe(true)
   })
-  it("rolls back an interrupted atomic removal instead of leaving a partial set", async () => {
+  it("keeps a partially removed backup in .tmp and deletes the remainder next cycle", async () => {
     const root = makeRoot()
     const base = join(root, "backups")
     mkdirSync(base, { mode: 0o700 })
@@ -439,22 +440,31 @@ describe("local backup retention (Spec 004, 8.1)", () => {
       signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
       removeTrash: (trash) => {
         trashed.push(trash)
+        // Remove one file, then fail as an interrupted removal would.
+        rmSync(join(trash, "database.dump.age"))
         throw new Error("interrupted removal")
       },
     })
     expect(trashed[0]).toContain(join(base, ".tmp", "removing-atomic-removal-"))
-    expect(failed.removed).toEqual([])
-    expect(failed.kept).toEqual(["atomic-removal"])
+    expect(failed.removed).toEqual(["atomic-removal"])
+    expect(failed.kept).toEqual([])
     expect(failed.alerts).toContainEqual(
       expect.objectContaining({ code: "local-backup-prune-failed", backupId: "atomic-removal" })
     )
-    expect(existsSync(directory)).toBe(true)
-    const removed = await pruneLocalBackups({
+    expect(existsSync(directory)).toBe(false)
+    expect(existsSync(join(trashed[0]!, "baseline.json.age"))).toBe(true)
+    expect(retentionFailed(failed.alerts)).toBe(true)
+
+    const cleaned = await pruneLocalBackups({
       directory: base,
       clock: new ManualClock("2026-12-23T12:00:00.000Z"),
       signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
     })
-    expect(removed.removed).toEqual(["atomic-removal"])
-    expect(existsSync(directory)).toBe(false)
+    expect(cleaned.residues).toBe(1)
+    expect(cleaned.alerts).toContainEqual(
+      expect.objectContaining({ code: "local-backup-residue-removed" })
+    )
+    expect(existsSync(trashed[0]!)).toBe(false)
+    expect(existsSync(join(base, ".tmp")) ? readdirSync(join(base, ".tmp")) : []).toEqual([])
   })
 })
