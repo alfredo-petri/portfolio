@@ -30,7 +30,8 @@ Open `http://localhost:4321/` or `http://localhost:4321/pt-br`.
 | `pnpm db:migrate` | Apply Drizzle migrations, reconcile pg-boss queues and schedules, and grant the reviewed role privileges |
 | `pnpm test:integration` | Integration suites against real PostgreSQL 18 and Docker (CA22) |
 | `pnpm test:images` | Release image build with SBOM/provenance, loopback OCI registry, Trivy scan and image runtime tests (T01/T02/T03/T26/T27/T33/T39; `PORTFOLIO_DOCKER_CONTEXT` explicit) |
-| `pnpm test:compose` | Disposable Docker networks for the production boundaries (T02/T07; `PORTFOLIO_DOCKER_CONTEXT` explicit) |
+| `pnpm test:compose` | Disposable Docker networks, jobs and operations against PostgreSQL 18 and MinIO (T02/T07/T13/T14; `PORTFOLIO_DOCKER_CONTEXT` explicit) |
+| `pnpm operations:backup-external` / `operations:erasure-export` / `operations:upload-config` / `operations:verify-backups` | One-shot R2 jobs for the external backup/GFS, cumulative erasure export, immutable config package and public-key verification |
 | `pnpm changeset` | Describe a change for the next release |
 | `pnpm docs:check` | Verify the manual via MCP after [reader setup](docs/mcp.md) |
 | `pnpm --silent docs:mcp` | Serve the local manual over stdio |

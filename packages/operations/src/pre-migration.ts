@@ -65,6 +65,13 @@ export const runPreMigrationGate = async (
     await options.migrate()
     return { emptyCheck, backup: null }
   }
+  if (
+    !options.remoteErasureDestination ||
+    typeof options.remoteErasureDestination.write !== "function" ||
+    typeof options.remoteErasureDestination.read !== "function"
+  ) {
+    throw new Error("an R2 erasure destination is required")
+  }
   const { migrate, recordEmptyDatabase: _recordEmptyDatabase, ...backupOptions } = options
   const backup = await createLocalBackup(backupOptions)
   await migrate()

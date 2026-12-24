@@ -15,7 +15,7 @@ Abra os guias **Geral** e apenas os assuntos pertinentes. Caminhos relativos a `
 | Alterar idioma, URL, conteúdo ou SEO | [Internacionalização](internacionalizacao.md) | Inglês, português, revisão e descoberta |
 | Autorizar pessoas, agentes ou MCP | [Segurança](seguranca.md) | Atores, delegação, escopo e auditoria |
 | Escolher testes e interpretar resultados | [Testes](testes.md) | Ambientes e critérios verificáveis |
-| Preparar máquina, container, domínio, imagens de release e OCI | [Infraestrutura](infraestrutura.md) | VPS, DNS, TLS, Docker, UID/rootfs, descritor/manifesto/OCI, SBOM/scan, operações, orquestração de slots, backups locais e recuperação |
+| Preparar máquina, container, domínio, imagens de release e OCI | [Infraestrutura](infraestrutura.md) | VPS, DNS, TLS, Docker, UID/rootfs, descritor/manifesto/OCI, SBOM/scan, operações, orquestração de slots, backups locais/R2, GFS e recuperação |
 | Instrumentar e investigar produção | [Observabilidade](observabilidade.md) | SigNoz, logs, métricas e traces |
 | Alterar versões, CI/CD ou notas | [Releases](releases.md) | Changesets, GitHub, GHCR e rollback |
 | Integrar editor de aparência | [Morpheus](integracoes/morpheus.md) | Contrato visual, revisões e MCP |
@@ -29,7 +29,7 @@ Abra os guias **Geral** e apenas os assuntos pertinentes. Caminhos relativos a `
 | Validar migração e escopo inicial | [Spec 001](../specs/001-foundation.md) | Contratos, tarefas e aceite |
 | Migrar a web para Astro (implementada, 0.3.0) | [Spec 002](../specs/002-web-astro.md) | Rotas, redirecionamentos, workspace, CI, Changesets e deploy |
 | Implementar API, autorização e worker (implementada no PR #3) | [Spec 003](../specs/003-api-worker.md) | Contato, contratos, plano, decisões e tarefas concluídas |
-| Implementar infraestrutura, entrega e operação (aprovada na Round 15, em implementação) | [Spec 004](../specs/004-infraestrutura.md) | Topologia, configuração, deploy, backup, telemetria (incluindo RUM no navegador), corte e matriz de testes |
+| Implementar infraestrutura, entrega e operação (aprovada na Round 15, em implementação; P3q cobre R2, GFS, config/ e verificação) | [Spec 004](../specs/004-infraestrutura.md) | Topologia, configuração, deploy, backup local/R2, GFS, telemetria (incluindo RUM no navegador), corte e matriz de testes |
 | Registrar conhecimento | [Onde salvar](#onde-salvar) | Classificação |
 | Criar ou revisar textos | [Como documentar](#como-documentar) | Manutenção e cadastro |
 | Redigir a primeira entrada | [Modelo](#modelo-de-guia) e [exemplos](#exemplos) | Estrutura mínima |

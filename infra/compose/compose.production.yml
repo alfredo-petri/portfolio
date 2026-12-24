@@ -1,4 +1,4 @@
-# Production Portfolio stack (Spec 004, 3.1, 3.2, 6.1, 8.1, 8.4 and T02/T04/T07/T11/T44).
+# Production Portfolio stack (Spec 004, 3.1, 3.2, 6.1, 8.1, 8.4 and T02/T04/T07/T11/T13/T14/T44).
 # The image digests come from the sealed release manifest; Compose never builds an image here and
 # refuses mutable tags (checked by infra/compose/validate.mts). No service publishes a TCP port.
 # Secrets and release metadata are injected from host configuration files outside Git and images.
@@ -570,10 +570,15 @@ services:
         required: false
     environment:
       PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
+      PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: /var/lib/portfolio/erasures
     volumes:
       - type: bind
         source: /var/lib/portfolio/backups
         target: /var/lib/portfolio/backups
+        read_only: false
+      - type: bind
+        source: /var/lib/portfolio/erasures
+        target: /var/lib/portfolio/erasures
         read_only: false
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
@@ -587,8 +592,8 @@ services:
     logging: *default-logging
 
   backup:
-    # Daily local backup until P3q adds R2 delivery. The manual kind is not protected as a
-    # pre-migration backup, so local-retention expires it after seven days.
+    # Daily external backup to R2 with GFS copies; weekly/monthly copies are self-contained and
+    # retention is exclusively managed by R2 bucket locks and lifecycle rules.
     <<: *hardening
     profiles:
       - jobs
@@ -597,16 +602,19 @@ services:
     entrypoint:
       - node
     command:
-      - dist/cli/local-backup.js
+      - dist/cli/external-backup.js
     working_dir: /app
     env_file:
       - path: /etc/portfolio/backup.env
         required: false
     environment:
-      PORTFOLIO_BACKUP_KIND: manual
+      PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
+      PORTFOLIO_TEMP_DIRECTORY: /var/lib/portfolio/backups/.tmp
     volumes:
-      - /var/lib/portfolio/backups:/var/lib/portfolio/backups
-      - /var/lib/portfolio/erasures:/var/lib/portfolio/erasures
+      - type: bind
+        source: /var/lib/portfolio/backups
+        target: /var/lib/portfolio/backups
+        read_only: false
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
     depends_on:
@@ -620,7 +628,7 @@ services:
     logging: *default-logging
 
   erasure-export:
-    # Disabled timer until P3q provides the erasure export CLI; the service is versioned scaffolding.
+    # Periodic cumulative erasure export to the R2 erasures prefix (enabled timer in P3q).
     <<: *hardening
     profiles:
       - jobs
@@ -634,8 +642,6 @@ services:
     env_file:
       - path: /etc/portfolio/erasure-export.env
         required: false
-    volumes:
-      - /var/lib/portfolio/erasures:/var/lib/portfolio/erasures
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
     depends_on:
@@ -648,8 +654,39 @@ services:
     deploy: *limits-medium
     logging: *default-logging
 
+  config-upload:
+    # One-shot host job run on each configuration/secret change; publishes config/config-vN.json.enc.
+    # The mounted /etc/portfolio/config-payload.json must be owned by UID/GID 10005 and mode 0600.
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/upload-config.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/config-upload.env
+        required: false
+    environment:
+      PORTFOLIO_CONFIG_PAYLOAD_FILE: /run/portfolio-config/config-payload.json
+    volumes:
+      - type: bind
+        source: /etc/portfolio/config-payload.json
+        target: /run/portfolio-config/config-payload.json
+        read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-egress-r2: {}
+    restart: "no"
+    deploy: *limits-small
+    logging: *default-logging
+
   backup-verify:
-    # Disabled timer until P3r provides the verification CLI; the service is versioned scaffolding.
+    # Periodic non-decrypting verification with public keys only (enabled timer in P3q).
     <<: *hardening
     profiles:
       - jobs

@@ -11,6 +11,7 @@ import {
 import { dirname, join } from "node:path"
 
 import { fsDurability, type Durability } from "./durability.ts"
+import type { S3ObjectStorage } from "./s3.ts"
 import { erasureEnvelopeSchema, parseErasureEnvelope, type ErasureEnvelope } from "./formats.ts"
 
 const KEY_PATTERN = /^[A-Za-z0-9._-]{1,160}$/
@@ -126,4 +127,64 @@ export const verifyStoredErasureBatch = async ({
 }): Promise<ErasureEnvelope> => {
   const stored = await destination.read(key)
   return parseErasureEnvelope(stored.envelope, signingPublicKey, stored.ciphertext)
+}
+
+const PREFIX_PATTERN = /^[a-z0-9][a-z0-9-]*\/$/
+
+const validatePrefix = (prefix: string): string => {
+  if (!PREFIX_PATTERN.test(prefix) || prefix.includes("..")) {
+    throw new Error("erasure object prefix is invalid")
+  }
+  return prefix
+}
+
+// R2/S3 destination with the same durable contract as the local one: each batch is a pair of
+// objects under a unique key, both written with conditional If-None-Match. Partial attempts stay
+// unlisted and expire through the bucket lifecycle (Spec 004, 8.1/T13/T14).
+export const createS3ErasureDestination = (
+  storage: S3ObjectStorage,
+  prefix = "erasures/"
+): ErasureDestination => {
+  const validPrefix = validatePrefix(prefix)
+  const envelopeKey = (key: string): string => `${validPrefix}${key}/${ENVELOPE_FILE}`
+  const ciphertextKey = (key: string): string => `${validPrefix}${key}/${CIPHERTEXT_FILE}`
+  return {
+    write: async (batch) => {
+      const envelope = erasureEnvelopeSchema.parse(batch.envelope)
+      const key = validateKey(objectKey(envelope.coverageAt))
+      await storage.putObject(ciphertextKey(key), batch.ciphertext, { condition: true })
+      await storage.putObject(
+        envelopeKey(key),
+        new TextEncoder().encode(JSON.stringify(envelope)),
+        { condition: true }
+      )
+      return { key }
+    },
+    read: async (key) => {
+      const valid = validateKey(key)
+      const envelope = JSON.parse(
+        new TextDecoder().decode(await storage.getObject(envelopeKey(valid)))
+      )
+      const ciphertext = await storage.getObject(ciphertextKey(valid))
+      return { envelope, ciphertext }
+    },
+    list: async () => {
+      const keys = await storage.listKeys(validPrefix)
+      const complete = new Map<string, Set<string>>()
+      for (const objectKey of keys) {
+        const relative = objectKey.slice(validPrefix.length)
+        const match = /^([A-Za-z0-9._-]+)\/(envelope\.json|ciphertext\.age)$/.exec(relative)
+        if (!match) continue
+        const batchKey = match[1]!
+        if (!KEY_PATTERN.test(batchKey) || batchKey.includes("..")) continue
+        const files = complete.get(batchKey) ?? new Set<string>()
+        files.add(match[2]!)
+        complete.set(batchKey, files)
+      }
+      return [...complete.entries()]
+        .filter(([, files]) => files.has(ENVELOPE_FILE) && files.has(CIPHERTEXT_FILE))
+        .map(([batchKey]) => batchKey)
+        .sort()
+    },
+  }
 }

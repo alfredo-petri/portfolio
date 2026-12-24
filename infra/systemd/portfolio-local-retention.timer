@@ -1,5 +1,5 @@
 [Unit]
-Description=Daily Portfolio expired local backup retention at 04:00 UTC
+Description=Daily Portfolio expired local backup and erasure batch retention at 04:00 UTC
 Documentation=https://github.com/alfredo-petri/portfolio
 
 [Timer]

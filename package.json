@@ -43,7 +43,11 @@
     "operations:mark-pre-migration": "pnpm --filter @portfolio/operations mark-pre-migration",
     "test:images": "node --test --test-concurrency=1 infra/docker/test/integration/*.test.mts",
     "test:compose": "node --test --test-concurrency=1 infra/compose/test/integration/*.test.mts",
-    "test:deploy": "node --test --test-concurrency=1 infra/deploy/test/integration/*.test.mts"
+    "test:deploy": "node --test --test-concurrency=1 infra/deploy/test/integration/*.test.mts",
+    "operations:backup-external": "pnpm --filter @portfolio/operations backup:external",
+    "operations:erasure-export": "pnpm --filter @portfolio/operations erasure:export",
+    "operations:upload-config": "pnpm --filter @portfolio/operations config:upload",
+    "operations:verify-backups": "pnpm --filter @portfolio/operations verify:backups"
   },
   "lint-staged": {
     "*.{mts,mjs}": [
