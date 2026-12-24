@@ -54,6 +54,18 @@ const workerProductionEnv = (databaseUrl: string): NodeJS.ProcessEnv => ({
   OTEL_EXPORTER_OTLP_ENDPOINT: "https://otel.example.com",
 })
 
+const gatewayProductionEnv = (): NodeJS.ProcessEnv => ({
+  PATH: process.env.PATH ?? "",
+  NODE_DISABLE_COMPILE_CACHE: "1",
+  PORTFOLIO_RUNTIME_ENV: "production",
+  DEPLOYMENT_ENVIRONMENT: "production",
+  SERVICE_VERSION: "0.4.2",
+  SERVICE_COMMIT_SHA: COMMIT,
+  WEB_ORIGINS: "https://alfredopetri.dev.br",
+  RUM_GATEWAY_SOCKET_PATH: "/run/portfolio/rum/a.sock",
+  OTEL_EXPORTER_OTLP_ENDPOINT: "https://otel.example.com",
+})
+
 const developmentEnv = (databaseUrl: string): NodeJS.ProcessEnv => ({
   PATH: process.env.PATH ?? "",
   NODE_DISABLE_COMPILE_CACHE: "1",
@@ -85,6 +97,7 @@ describe("packaged runtime (T26)", () => {
   const sandbox = mkdtempSync(join(tmpdir(), "portfolio-packaging-"))
   const api = join(sandbox, "apps/api")
   const worker = join(sandbox, "apps/worker")
+  const gateway = join(sandbox, "apps/rum-gateway")
   const db = join(sandbox, "packages/db")
 
   before(async () => {
@@ -92,6 +105,7 @@ describe("packaged runtime (T26)", () => {
     await deployIntoTemporaryWorkspace(sandbox, [
       ["@portfolio/api", api],
       ["@portfolio/worker", worker],
+      ["@portfolio/rum-gateway", gateway],
       ["@portfolio/db", db],
     ])
   })
@@ -100,9 +114,10 @@ describe("packaged runtime (T26)", () => {
     rmSync(sandbox, { recursive: true, force: true })
   })
 
-  it("loads the API and worker production configuration from a package deployed outside the checkout", () => {
+  it("loads the API, worker and gateway production configuration from packages deployed outside the checkout", () => {
     assert.equal(existsSync(join(api, "dist/server.js")), true, "API dist/server.js is missing")
     assert.equal(existsSync(join(worker, "dist/main.js")), true, "worker dist/main.js is missing")
+    assert.equal(existsSync(join(gateway, "dist/main.js")), true, "gateway dist/main.js is missing")
 
     // The fallback reader points three levels above dist/config.js; it must not be consulted.
     writeFileSync(join(sandbox, "package.json"), "{ this is not valid JSON")
@@ -122,6 +137,7 @@ describe("packaged runtime (T26)", () => {
         workerProductionEnv("postgres://worker:worker-password@127.0.0.1:1/portfolio"),
         "0.4.2",
       ],
+      [gateway, "dist/config.js", "loadGatewayConfig", gatewayProductionEnv(), "0.4.2"],
     ] as const) {
       const result = probeModule(
         cwd,
@@ -149,7 +165,7 @@ describe("packaged runtime (T26)", () => {
   })
 
   it("deploys only compiled JavaScript, runtime files, migrations and runtime dependencies", () => {
-    for (const directory of [api, worker, db]) {
+    for (const directory of [api, worker, gateway, db]) {
       const files = walk(directory)
       for (const path of files) {
         const relativePath = relative(directory, path)

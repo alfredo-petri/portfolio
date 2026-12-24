@@ -262,17 +262,11 @@ describe("packaged runtime against PostgreSQL (T26)", () => {
   })
 
   it("refuses to start when the deployed migrations are missing", () => {
-    const migrations = walk(join(api, "node_modules")).filter((path) =>
-      /\/@portfolio\/db\/migrations\/meta\/_journal\.json$/.test(path)
-    )
-    expect(migrations.length).toBeGreaterThan(0)
-    const migrationsDirectory = join(migrations[0]!.replace(/\/meta\/_journal\.json$/, ""))
-    renameSync(migrationsDirectory, `${migrationsDirectory}-missing`)
-    try {
-      const result = spawnSync(process.execPath, [join(api, "dist/server.js")], {
-        cwd: api,
-        env: {
-          ...baseEnv(),
+    for (const [directory, entry, env] of [
+      [
+        api,
+        "dist/server.js",
+        {
           PORTFOLIO_RUNTIME_ENV: "development",
           DEPLOYMENT_ENVIRONMENT: "development",
           DATABASE_URL: database.apiUrl,
@@ -286,13 +280,41 @@ describe("packaged runtime against PostgreSQL (T26)", () => {
           SERVICE_VERSION: "0.4.2",
           SERVICE_COMMIT_SHA: COMMIT,
         },
-        encoding: "utf8",
-        timeout: 10_000,
-      })
-      expect(result.status).not.toBe(0)
-      expect(result.stderr).toContain("_journal.json")
-    } finally {
-      renameSync(`${migrationsDirectory}-missing`, migrationsDirectory)
+      ],
+      [
+        worker,
+        "dist/main.js",
+        {
+          PORTFOLIO_RUNTIME_ENV: "development",
+          DEPLOYMENT_ENVIRONMENT: "development",
+          DATABASE_URL: database.workerUrl,
+          WORKER_BACKGROUND: "false",
+          WORKER_CONCURRENCY: "1",
+          WORKER_HEALTH_HOST: "127.0.0.1",
+          WORKER_HEALTH_PORT: "0",
+          SERVICE_VERSION: "0.4.2",
+          SERVICE_COMMIT_SHA: COMMIT,
+        },
+      ],
+    ] as const) {
+      const migrations = walk(join(directory, "node_modules")).filter((path) =>
+        /\/@portfolio\/db\/migrations\/meta\/_journal\.json$/.test(path)
+      )
+      expect(migrations.length).toBeGreaterThan(0)
+      const migrationsDirectory = join(migrations[0]!.replace(/\/meta\/_journal\.json$/, ""))
+      renameSync(migrationsDirectory, `${migrationsDirectory}-missing`)
+      try {
+        const result = spawnSync(process.execPath, [join(directory, entry)], {
+          cwd: directory,
+          env: { ...baseEnv(), ...env },
+          encoding: "utf8",
+          timeout: 10_000,
+        })
+        expect(result.status).not.toBe(0)
+        expect(result.stderr).toContain("_journal.json")
+      } finally {
+        renameSync(`${migrationsDirectory}-missing`, migrationsDirectory)
+      }
     }
   })
 })
