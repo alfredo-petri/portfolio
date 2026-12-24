@@ -83,16 +83,20 @@ const main = async (): Promise<void> => {
   })
   client.on("error", () => undefined)
   const controller = new AbortController()
-  let terminating = false
+  let signalCode: number | null = null
+  let watchdog: NodeJS.Timeout | undefined
   const handleSignal = (signal: "SIGHUP" | "SIGINT" | "SIGTERM") => {
-    if (terminating) return
-    terminating = true
-    // Abort kills the running pg_dump and its process group; the synchronous removal also erases
-    // any clear dump/baseline written before the signal arrived and drops our lock and temp dirs.
+    if (signalCode !== null) return
+    signalCode = signal === "SIGHUP" ? 129 : signal === "SIGINT" ? 130 : 143
+    // Abort kills the running pg_dump and its process group; wait for the termination (including
+    // the SIGKILL timer for a stubborn child) before exiting. The watchdog bounds a stuck job.
     controller.abort()
     cleanupActiveTempDirectories()
-    releaseActiveOperationLocks()
-    process.exit(signal === "SIGHUP" ? 129 : signal === "SIGINT" ? 130 : 143)
+    watchdog = setTimeout(() => {
+      cleanupActiveTempDirectories()
+      releaseActiveOperationLocks()
+      process.exit(signalCode ?? 1)
+    }, 5_000)
   }
   const onSighup = () => handleSignal("SIGHUP")
   const onSigint = () => handleSignal("SIGINT")
@@ -117,13 +121,19 @@ const main = async (): Promise<void> => {
       erasureDestination: destination,
       signal: controller.signal,
     })
-    await write(process.stdout, `local backup completed: ${result.manifest.id}\n`)
-    process.exitCode = 0
+    if (signalCode === null) {
+      await write(process.stdout, `local backup completed: ${result.manifest.id}\n`)
+      process.exitCode = 0
+    }
   } catch {
-    await write(process.stderr, "local backup failed\n")
-    process.exitCode = 1
+    if (signalCode === null) {
+      await write(process.stderr, "local backup failed\n")
+      process.exitCode = 1
+    }
   } finally {
+    if (watchdog) clearTimeout(watchdog)
     await closeClientWithin(client, 2_000)
+    if (signalCode !== null) process.exitCode = signalCode
   }
 }
 

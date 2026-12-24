@@ -370,4 +370,91 @@ describe("local backup retention (Spec 004, 8.1)", () => {
     }).catch(() => ({ alerts: [] }))
     expect(retentionFailed(protectedOnly.alerts)).toBe(false)
   })
+  it("survives an interrupted state replace or removal leaving stale temp files", async () => {
+    const root = makeRoot()
+    const base = join(root, "backups")
+    mkdirSync(base, { mode: 0o700 })
+    const pair = generateEd25519KeyPair()
+    const directory = makeBackup(base, {
+      id: "interrupted-state",
+      kind: "pre-migration",
+      snapshotAt: "2026-12-01T00:00:00.000Z",
+      privateKey: pair.privateKey,
+    })
+    writeFileSync(
+      join(directory, "pre-migration-state.json.deadbeef1234.tmp"),
+      '{"deployValidated":true,"observationClosed":false}',
+      { mode: 0o600 }
+    )
+    await expect(
+      verifyLocalBackup({
+        directory,
+        signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      })
+    ).resolves.toMatchObject({ id: "interrupted-state" })
+    expect(markDeployValidated(directory)).toEqual({
+      deployValidated: true,
+      observationClosed: false,
+    })
+    expect(existsSync(join(directory, "pre-migration-state.json.deadbeef1234.tmp"))).toBe(false)
+
+    // Simulate an interrupted atomic removal: only a .tmp/removing-* residue remains.
+    const interruptedRemoval = makeBackup(base, {
+      id: "removing-gone",
+      kind: "manual",
+      snapshotAt: "2026-12-01T00:00:00.000Z",
+      privateKey: pair.privateKey,
+    })
+    const trashRoot = join(base, ".tmp")
+    mkdirSync(trashRoot, { recursive: true, mode: 0o700 })
+    const trash = join(trashRoot, "removing-removing-gone-deadbeef")
+    mkdirSync(trash, { mode: 0o700 })
+    writeFileSync(join(trash, "partial"), "PGDMP", { mode: 0o600 })
+    rmSync(interruptedRemoval, { recursive: true, force: true })
+    const pruned = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+    })
+    expect(pruned.residues).toBe(1)
+    expect(pruned.alerts.every((alert) => alert.code !== "local-backup-invalid")).toBe(true)
+    expect(existsSync(trash)).toBe(false)
+    expect(existsSync(directory)).toBe(true)
+  })
+  it("rolls back an interrupted atomic removal instead of leaving a partial set", async () => {
+    const root = makeRoot()
+    const base = join(root, "backups")
+    mkdirSync(base, { mode: 0o700 })
+    const pair = generateEd25519KeyPair()
+    const directory = makeBackup(base, {
+      id: "atomic-removal",
+      kind: "manual",
+      snapshotAt: "2026-12-01T00:00:00.000Z",
+      privateKey: pair.privateKey,
+    })
+    const trashed: string[] = []
+    const failed = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+      removeTrash: (trash) => {
+        trashed.push(trash)
+        throw new Error("interrupted removal")
+      },
+    })
+    expect(trashed[0]).toContain(join(base, ".tmp", "removing-atomic-removal-"))
+    expect(failed.removed).toEqual([])
+    expect(failed.kept).toEqual(["atomic-removal"])
+    expect(failed.alerts).toContainEqual(
+      expect.objectContaining({ code: "local-backup-prune-failed", backupId: "atomic-removal" })
+    )
+    expect(existsSync(directory)).toBe(true)
+    const removed = await pruneLocalBackups({
+      directory: base,
+      clock: new ManualClock("2026-12-23T12:00:00.000Z"),
+      signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+    })
+    expect(removed.removed).toEqual(["atomic-removal"])
+    expect(existsSync(directory)).toBe(false)
+  })
 })

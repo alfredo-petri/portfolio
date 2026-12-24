@@ -92,7 +92,9 @@ export const detectEmptyDatabase = async (queryable: Queryable): Promise<boolean
     )
     return recorded[0]?.present !== true
   } catch (error) {
-    if ((error as { code?: string }).code === "42501") return true
+    if ((error as { code?: string }).code === "42501") {
+      throw new Error("migration registry is unreadable; lack of proof of an empty database")
+    }
     throw error
   }
 }
@@ -162,6 +164,9 @@ export const openSnapshot = async ({
     finished = true
     await client.query("rollback").catch(() => undefined)
     await client.end().catch(() => undefined)
+    if ((error as { code?: string }).code === "42501") {
+      throw new Error("backup login lacks access to existing objects; re-run db:provision-roles")
+    }
     throw error
   }
 }

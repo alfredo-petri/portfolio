@@ -15,6 +15,17 @@ const JOURNAL = JSON.parse(readFileSync(`${MIGRATIONS}/meta/_journal.json`, "utf
 }
 const INITIAL_WHEN = JOURNAL.entries.find((entry) => entry.tag === "0000_initial")?.when ?? 0
 
+const createMigrationTable = async (client: pg.Client): Promise<void> => {
+  await client.query("create schema if not exists drizzle")
+  await client.query(`
+    create table if not exists drizzle.__drizzle_migrations (
+      id serial primary key,
+      hash text not null,
+      created_at bigint
+    )
+  `)
+}
+
 const adminForDatabase = (adminUrl: string, name: string): string => {
   const url = new URL(adminUrl)
   url.pathname = `/${name}`
@@ -60,7 +71,8 @@ export const createLegacy042Database = async (
 }
 
 // Simulates Drizzle having created the drizzle schema and migration table before the very first
-// migration failed, leaving no rows and no application objects.
+// migration failed. The retry deploy runs provision-roles again, which now grants backup read
+// access on the existing drizzle objects.
 export const simulateInterruptedFirstMigration = async (
   adminUrl: string,
   name: string,
@@ -70,15 +82,46 @@ export const simulateInterruptedFirstMigration = async (
   client.on("error", () => undefined)
   await client.connect()
   try {
-    await client.query("create schema if not exists drizzle")
-    await client.query(`
-      create table if not exists drizzle.__drizzle_migrations (
-        id serial primary key,
-        hash text not null,
-        created_at bigint
-      )
-    `)
+    await createMigrationTable(client)
   } finally {
     await client.end().catch(() => undefined)
+  }
+  await provisionDatabaseRoles(adminForDatabase(adminUrl, name), testRolePasswords(adminUrl))
+}
+
+// Simulates a first migration that committed the Drizzle migrations but failed before installQueues
+// and grants.sql: the database is no longer empty and portfolio_backup has no relations access yet.
+export const simulateDrizzleCommittedBeforeGrants = async (
+  adminUrl: string,
+  name: string
+): Promise<{ migrationUrl: string; backupUrl: string }> => {
+  const migrationUrl = await createEmptyDatabase(adminUrl, name)
+  await provisionDatabaseRoles(adminForDatabase(adminUrl, name), testRolePasswords(adminUrl))
+  const client = new pg.Client({ connectionString: migrationUrl })
+  client.on("error", () => undefined)
+  await client.connect()
+  try {
+    await createMigrationTable(client)
+    await client.query("begin")
+    for (const entry of JOURNAL.entries) {
+      const sql = readFileSync(`${MIGRATIONS}/${entry.tag}.sql`, "utf8")
+      for (const statement of sql.split("--> statement-breakpoint")) {
+        if (statement.trim()) await client.query(statement)
+      }
+      await client.query(
+        `insert into drizzle.__drizzle_migrations ("hash", "created_at") values ($1, $2)`,
+        [createHash("sha256").update(sql).digest("hex"), entry.when]
+      )
+    }
+    await client.query("commit")
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined)
+    throw error
+  } finally {
+    await client.end().catch(() => undefined)
+  }
+  return {
+    migrationUrl,
+    backupUrl: testDatabaseUrlForRole(adminUrl, name, "backup"),
   }
 }

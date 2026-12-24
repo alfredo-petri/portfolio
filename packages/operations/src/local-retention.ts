@@ -10,7 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { basename, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 
 import { z } from "zod"
 
@@ -21,6 +21,7 @@ import { acquireOperationLock } from "./lock.ts"
 export const DEFAULT_LOCAL_RETENTION_DAYS = 7
 const DAY_MS = 24 * 60 * 60 * 1000
 const PRE_MIGRATION_STATE_FILE = "pre-migration-state.json"
+const STATE_TEMP_FILE = /^pre-migration-state\.json\.[0-9a-f]+\.tmp$/
 const MANIFEST_FILE = "backup-manifest.json"
 
 export const preMigrationStateSchema = z.strictObject({
@@ -75,11 +76,27 @@ const keyForManifest = (raw: unknown, signingPublicKeys: SigningPublicKeys): str
   return publicKey
 }
 
-const writePrivateFile = (path: string, data: string | Uint8Array): void => {
-  const temp = `${path}.${randomBytes(6).toString("hex")}.tmp`
+const cleanupStateTemps = (directory: string): void => {
+  for (const entry of readdirSync(directory)) {
+    if (STATE_TEMP_FILE.test(entry)) rmSync(join(directory, entry), { force: true })
+  }
+}
+
+// The state is replaced atomically through a temporary file in the parent .tmp directory, so an
+// interruption before the rename never leaves a hidden file inside the backup set.
+const writeStateFile = (directory: string, data: string): void => {
+  const tempRoot = join(dirname(directory), ".tmp")
+  mkdirSync(tempRoot, { recursive: true, mode: 0o700 })
+  chmodSync(tempRoot, 0o700)
+  const temp = join(tempRoot, `state-${randomBytes(8).toString("hex")}.tmp`)
   writeFileSync(temp, data, { mode: 0o600, flag: "wx" })
   chmodSync(temp, 0o600)
-  renameSync(temp, path)
+  try {
+    renameSync(temp, join(directory, PRE_MIGRATION_STATE_FILE))
+  } catch (error) {
+    rmSync(temp, { force: true })
+    throw error
+  }
 }
 
 // Verifies the local set from the signed clear manifest: signature, file hashes/sizes and the
@@ -109,8 +126,10 @@ export const verifyLocalBackup = async ({
     ...(manifest.kind === "pre-migration" ? [PRE_MIGRATION_STATE_FILE] : []),
   ])
   const entries = readdirSync(directory).sort()
+  const ignorableStateTemps =
+    manifest.kind === "pre-migration" ? (entry: string) => STATE_TEMP_FILE.test(entry) : () => false
   if (
-    entries.some((entry) => !allowed.has(entry)) ||
+    entries.some((entry) => !allowed.has(entry) && !ignorableStateTemps(entry)) ||
     required.some((entry) => !entries.includes(entry))
   ) {
     throw new Error("local backup directory has unexpected files")
@@ -142,15 +161,17 @@ const requirePreMigrationDirectory = (directory: string): void => {
 
 export const markDeployValidated = (directory: string): PreMigrationState => {
   requirePreMigrationDirectory(directory)
+  cleanupStateTemps(directory)
   const state = { ...readState(directory), deployValidated: true }
-  writePrivateFile(join(directory, PRE_MIGRATION_STATE_FILE), JSON.stringify(state))
+  writeStateFile(directory, JSON.stringify(state))
   return state
 }
 
 export const markObservationClosed = (directory: string): PreMigrationState => {
   requirePreMigrationDirectory(directory)
+  cleanupStateTemps(directory)
   const state = { ...readState(directory), observationClosed: true }
-  writePrivateFile(join(directory, PRE_MIGRATION_STATE_FILE), JSON.stringify(state))
+  writeStateFile(directory, JSON.stringify(state))
   return state
 }
 
@@ -161,6 +182,7 @@ export type PruneLocalBackupsOptions = {
   retentionDays?: number
   alert?: (alert: RetentionAlert) => void
   removeBackup?: (directory: string) => void
+  removeTrash?: (trash: string) => void
 }
 
 export type PruneLocalBackupsResult = {
@@ -195,7 +217,7 @@ export const pruneLocalBackups = async (
   const now = await options.clock.now()
   const retentionMs = retentionDays * DAY_MS
   ensurePrivateDirectory(options.directory)
-  const lock = acquireOperationLock(options.directory)
+  const lock = await acquireOperationLock(options.directory)
   const removed: string[] = []
   const kept: string[] = []
   let residues = 0
@@ -242,6 +264,7 @@ export const pruneLocalBackups = async (
         kept.push(entry.name)
         continue
       }
+      if (manifest.kind === "pre-migration") cleanupStateTemps(directory)
       const snapshotAt = Date.parse(manifest.snapshotAt)
       const expired = now.getTime() - snapshotAt >= retentionMs
       let remove = expired
@@ -260,9 +283,28 @@ export const pruneLocalBackups = async (
         continue
       }
       try {
-        const remove =
-          options.removeBackup ?? ((path: string) => rmSync(path, { recursive: true, force: true }))
-        remove(directory)
+        if (options.removeBackup) {
+          options.removeBackup(directory)
+        } else {
+          const trashRoot = join(options.directory, ".tmp")
+          ensurePrivateDirectory(trashRoot)
+          const trash = join(
+            trashRoot,
+            `removing-${basename(directory)}-${randomBytes(6).toString("hex")}`
+          )
+          renameSync(directory, trash)
+          try {
+            if (options.removeTrash) options.removeTrash(trash)
+            else rmSync(trash, { recursive: true, force: true })
+          } catch (error) {
+            try {
+              renameSync(trash, directory)
+            } catch {
+              // Left as a .tmp residue to be cleaned by the next retention cycle.
+            }
+            throw error
+          }
+        }
         removed.push(entry.name)
       } catch {
         alert({ code: "local-backup-prune-failed", backupId: entry.name })

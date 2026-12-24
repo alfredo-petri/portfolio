@@ -8,6 +8,7 @@ import { inject } from "vitest"
 import pg from "pg"
 
 import { closePool, runMigrations } from "@portfolio/db"
+import { provisionDatabaseRoles, testRolePasswords } from "../../db/src/roles.ts"
 import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
@@ -16,7 +17,11 @@ import { createLocalErasureDestination } from "./erasure-destination.ts"
 import { generateAgeIdentity, generateEd25519KeyPair } from "./crypto.ts"
 import { verifyLocalBackup } from "./local-retention.ts"
 import { runPreMigrationGate, type EmptyDatabaseCheck } from "./pre-migration.ts"
-import { createLegacy042Database, simulateInterruptedFirstMigration } from "./testing/legacy.ts"
+import {
+  createLegacy042Database,
+  simulateDrizzleCommittedBeforeGrants,
+  simulateInterruptedFirstMigration,
+} from "./testing/legacy.ts"
 import { createPgToolWrappers } from "./testing/pg-tools.ts"
 import { testDatabaseUrlForRole } from "../../db/src/roles.ts"
 
@@ -323,6 +328,103 @@ describe("pre-migration gate (Spec 004, 6.1/6.2, T12)", () => {
       expect(migrated).toBe(1)
       expect(checks).toHaveLength(1)
     } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
+  it("recovers from a first migration committed before grants.sql by re-running provision-roles", async () => {
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_partial_migration")
+    const { migrationUrl, backupUrl } = await simulateDrizzleCommittedBeforeGrants(adminUrl, name)
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const tools = getTools()
+    const root = makeRoot()
+    const directory = join(root, "backups")
+    const destination = createLocalErasureDestination(join(root, "erasures"))
+    const options = {
+      connectionString: backupUrl,
+      directory,
+      kind: "pre-migration" as const,
+      configVersion: CONFIG.version,
+      configSha256: CONFIG.sha256,
+      configSize: CONFIG.size,
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+      clock: new PostgresClock(database.pool),
+      erasureDestination: destination,
+      pgDumpBinary: tools.pgDump,
+      pgRestoreBinary: tools.pgRestore,
+    }
+    try {
+      let migrated = 0
+      const blocked = await runPreMigrationGate({
+        ...options,
+        migrate: async () => {
+          migrated += 1
+        },
+      }).catch((error: Error) => error)
+      expect(String(blocked)).toMatch(/db:provision-roles/)
+      expect(migrated).toBe(0)
+
+      const adminForDb = new URL(adminUrl)
+      adminForDb.pathname = `/${name}`
+      await provisionDatabaseRoles(adminForDb.toString(), testRolePasswords(adminUrl))
+      const recovered = await runPreMigrationGate({
+        ...options,
+        migrate: async () => {
+          migrated += 1
+          await runMigrations(migrationUrl)
+        },
+      })
+      expect(migrated).toBe(1)
+      expect(recovered.backup).not.toBeNull()
+      await expect(
+        verifyLocalBackup({
+          directory: recovered.backup!.backupDirectory,
+          signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+        })
+      ).resolves.toMatchObject({ kind: "pre-migration" })
+    } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
+
+  it("fails closed when an unreadable drizzle migration table may contain rows", async () => {
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_unreadable_migrations")
+    const migrationUrl = await createEmptyDatabase(adminUrl, name)
+    const backupUrl = testDatabaseUrlForRole(adminUrl, name, "backup")
+    const pool = new pg.Pool({ connectionString: migrationUrl, max: 1 })
+    try {
+      await pool.query(`
+        create schema drizzle;
+        create table drizzle.__drizzle_migrations (
+          id serial primary key, hash text not null, created_at bigint
+        );
+        insert into drizzle.__drizzle_migrations (hash, created_at) values ('registered', 1);
+      `)
+      let migrated = 0
+      const error = await runPreMigrationGate({
+        connectionString: backupUrl,
+        directory: join(makeRoot(), "backups"),
+        kind: "pre-migration",
+        configVersion: CONFIG.version,
+        configSha256: CONFIG.sha256,
+        configSize: CONFIG.size,
+        ageRecipient: (await generateAgeIdentity()).recipient,
+        signingPrivateKey: generateEd25519KeyPair().privateKey,
+        keyRef: "host-ed25519:test-1",
+        clock: new PostgresClock(database.pool),
+        erasureDestination: createLocalErasureDestination(join(makeRoot(), "erasures")),
+        migrate: async () => {
+          migrated += 1
+        },
+      }).catch((failure: Error) => failure)
+      expect(String(error)).toMatch(/unreadable|empty database/)
+      expect(migrated).toBe(0)
+    } finally {
+      await closePool(pool).catch(() => false)
       await dropDatabase(adminUrl, name)
     }
   })

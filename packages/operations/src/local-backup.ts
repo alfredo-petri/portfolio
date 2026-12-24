@@ -104,7 +104,7 @@ export const createLocalBackup = async (
   ensurePrivateDirectory(options.directory)
   const tempRoot = options.tempRoot ?? join(options.directory, ".tmp")
   const signingPublicKey = ed25519PublicKeyFromPrivate(options.signingPrivateKey)
-  const lock = acquireOperationLock(options.directory)
+  const lock = await acquireOperationLock(options.directory)
 
   try {
     return await withTempDirectory(

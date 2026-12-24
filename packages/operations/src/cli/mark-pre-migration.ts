@@ -7,6 +7,7 @@ import {
   markObservationClosed,
   verifyLocalBackup,
 } from "../local-retention.ts"
+import { acquireOperationLock } from "../lock.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
 
 const USAGE =
@@ -57,8 +58,10 @@ const main = async (): Promise<void> => {
     process.exitCode = 1
     return
   }
+  let lock: Awaited<ReturnType<typeof acquireOperationLock>> | undefined
   try {
     const directory = join(env.PORTFOLIO_BACKUP_DIRECTORY, backupId)
+    lock = await acquireOperationLock(env.PORTFOLIO_BACKUP_DIRECTORY)
     const manifest = await verifyLocalBackup({ directory, signingPublicKeys })
     if (manifest.kind !== "pre-migration") throw new Error("not a pre-migration backup")
     if (deployValidated) markDeployValidated(directory)
@@ -68,6 +71,8 @@ const main = async (): Promise<void> => {
   } catch {
     await write(process.stderr, "pre-migration state failed\n")
     process.exitCode = 1
+  } finally {
+    lock?.release()
   }
 }
 

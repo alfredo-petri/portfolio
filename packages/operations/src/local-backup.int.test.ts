@@ -25,7 +25,7 @@ import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 import { inject } from "vitest"
 
 import { ManualClock, PostgresClock } from "./clock.ts"
-import { decryptAge, generateAgeIdentity, generateEd25519KeyPair } from "./crypto.ts"
+import { decryptAge, generateAgeIdentity, generateEd25519KeyPair, signJson } from "./crypto.ts"
 import { createLocalErasureDestination, verifyStoredErasureBatch } from "./erasure-destination.ts"
 import { createLocalBackup } from "./local-backup.ts"
 import { verifyLocalBackup } from "./local-retention.ts"
@@ -75,7 +75,7 @@ const filesContaining = (root: string, needle: string): string[] => {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const child = join(path, entry.name)
       if (entry.isDirectory()) walk(child)
-      else if (readFileSync(child).includes(needle)) found.push(child)
+      else if (entry.isFile() && readFileSync(child).includes(needle)) found.push(child)
     }
   }
   walk(root)
@@ -978,6 +978,20 @@ sleep 30
         await once(child, "close")
         expect(filesContaining(directory, "PGDMP PLAINTEXT SIGKILL").length).toBe(1)
         expect(existsSync(join(directory, ".operation.lock"))).toBe(true)
+        // The dead holder is recorded as PID 1 in another namespace (container or host systemd).
+        writeFileSync(
+          join(directory, ".operation.lock", "owner.json"),
+          JSON.stringify({
+            version: 2,
+            token: "dead-pid-one",
+            pid: 1,
+            hostname: "host-or-other-container",
+            namespace: "pid:[4026531836]",
+            processStart: "1",
+            startedAt: "2026-12-24T00:00:00.000Z",
+          }),
+          { mode: 0o600 }
+        )
 
         const pruneCli = fileURLToPath(new URL("./cli/prune-local-backups.ts", import.meta.url))
         const prune = spawn(process.execPath, [pruneCli], {
@@ -1001,6 +1015,32 @@ sleep 30
         expect(stderr).toContain("local-backup-residue-removed")
         expect(filesContaining(directory, "PGDMP PLAINTEXT SIGKILL")).toEqual([])
         expect(existsSync(join(directory, ".operation.lock"))).toBe(false)
+
+        // A subsequent backup recovers the lock too (new process/container or host).
+        writeFileSync(join(bin, "pg_dump"), "#!/bin/sh\nprintf PGDMP\n", { mode: 0o700 })
+        writeFileSync(join(bin, "pg_restore"), "#!/bin/sh\nexit 0\n", { mode: 0o700 })
+        const recovered = spawn(process.execPath, [cli], {
+          env: {
+            ...process.env,
+            DATABASE_URL: database.backupUrl,
+            PORTFOLIO_BACKUP_DIRECTORY: directory,
+            PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: join(root, "sigkill-erasures"),
+            PORTFOLIO_BACKUP_KIND: "manual",
+            PORTFOLIO_AGE_RECIPIENT: age.recipient,
+            PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+            PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+            PORTFOLIO_CONFIG_VERSION: "4",
+            PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+            PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+            PATH: `${bin}:${process.env.PATH}`,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+        let recoveredOut = ""
+        recovered.stdout.setEncoding("utf8").on("data", (c: string) => (recoveredOut += c))
+        const [recoveredCode] = (await once(recovered, "close")) as [number | null]
+        expect(recoveredCode).toBe(0)
+        expect(recoveredOut).toMatch(/^local backup completed: [A-Za-z0-9-]+\n$/)
       } finally {
         if (child.exitCode === null) child.kill("SIGKILL")
         if (pid > 0) {
@@ -1041,4 +1081,138 @@ sleep 30
     expect(code).not.toBe(0)
     expect(stderr).toContain("local backup retention failed")
   })
+  it("rejects a destination that stores another valid signed batch before the manifest", async () => {
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const tools = getTools()
+    const root = makeRoot()
+    const directory = join(root, "alternate-backups")
+    const erasuresDirectory = join(root, "alternate-erasures")
+    const realDestination = createLocalErasureDestination(erasuresDirectory)
+    const alternateDestination = {
+      write: async (batch: { envelope: Record<string, unknown>; ciphertext: Uint8Array }) => {
+        const { key } = await realDestination.write(batch as never)
+        const { signature: _signature, ...unsignedEnvelope } = batch.envelope
+        const alternate = signJson(
+          { ...unsignedEnvelope, coverageAt: "2030-02-03T04:07:06.000Z" },
+          signing.privateKey
+        )
+        writeFileSync(join(erasuresDirectory, key, "envelope.json"), JSON.stringify(alternate), {
+          mode: 0o600,
+        })
+        return { key }
+      },
+      read: (key: string) => realDestination.read(key),
+    }
+    const error = await createLocalBackup({
+      connectionString: database.backupUrl,
+      directory,
+      kind: "manual",
+      configVersion: CONFIG.version,
+      configSha256: CONFIG.sha256,
+      configSize: CONFIG.size,
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+      clock: new PostgresClock(database.pool),
+      erasureDestination: alternateDestination,
+      pgDumpBinary: tools.pgDump,
+      pgRestoreBinary: tools.pgRestore,
+    }).catch((failure: Error) => failure)
+    expect(String(error)).toMatch(/persisted erasure batch differs/)
+    expect(readdirSync(directory).filter((entry) => !entry.startsWith("."))).toEqual([])
+    expect(existsSync(join(directory, ".tmp")) ? readdirSync(join(directory, ".tmp")) : []).toEqual(
+      []
+    )
+  })
+
+  it(
+    "kills a pg_dump that ignores SIGTERM before exiting on a CLI signal",
+    { timeout: 25_000 },
+    async () => {
+      const age = await generateAgeIdentity()
+      const signing = generateEd25519KeyPair()
+      const root = makeRoot()
+      const directory = join(root, "stubborn-signal-backups")
+      const bin = join(root, "bin")
+      mkdirSync(bin, { mode: 0o700 })
+      const marker = join(root, "dump-started")
+      const pidFile = join(root, "dump-pid")
+      writeFileSync(
+        join(bin, "pg_dump"),
+        `#!/bin/sh
+trap '' TERM
+echo $$ > "${pidFile}"
+touch "${marker}"
+printf 'PGDMP PLAINTEXT STUBBORN'
+sleep 30
+`,
+        { mode: 0o700 }
+      )
+      writeFileSync(join(bin, "pg_restore"), `#!/bin/sh\nexit 0\n`, { mode: 0o700 })
+      const cli = fileURLToPath(new URL("./cli/local-backup.ts", import.meta.url))
+      const child = spawn(process.execPath, [cli], {
+        env: {
+          ...process.env,
+          DATABASE_URL: database.backupUrl,
+          PORTFOLIO_BACKUP_DIRECTORY: directory,
+          PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: join(root, "stubborn-erasures"),
+          PORTFOLIO_BACKUP_KIND: "manual",
+          PORTFOLIO_AGE_RECIPIENT: age.recipient,
+          PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey,
+          PORTFOLIO_SIGNING_KEY_REF: "host-ed25519:test-1",
+          PORTFOLIO_CONFIG_VERSION: "4",
+          PORTFOLIO_CONFIG_SHA256: CONFIG.sha256,
+          PORTFOLIO_CONFIG_SIZE: CONFIG.size,
+          PATH: `${bin}:${process.env.PATH}`,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      })
+      let pid = 0
+      try {
+        const deadline = Date.now() + 10_000
+        while (
+          !existsSync(marker) ||
+          filesContaining(directory, "PGDMP PLAINTEXT STUBBORN").length === 0
+        ) {
+          if (Date.now() > deadline) throw new Error("stubborn CLI dump did not start")
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+        pid = Number(readFileSync(pidFile, "utf8"))
+        const started = performance.now()
+        child.kill("SIGTERM")
+        const [code, signal] = (await once(child, "close")) as [
+          number | null,
+          NodeJS.Signals | null,
+        ]
+        expect({ code, signal }).toMatchObject({ code: 143 })
+        expect(performance.now() - started).toBeLessThan(8_000)
+        let alive = true
+        for (let i = 0; i < 50 && alive; i += 1) {
+          try {
+            process.kill(pid, 0)
+            await new Promise((resolve) => setTimeout(resolve, 20))
+          } catch {
+            alive = false
+          }
+        }
+        expect(alive).toBe(false)
+        expect(filesContaining(directory, "PGDMP PLAINTEXT STUBBORN")).toEqual([])
+        expect(existsSync(join(directory, ".operation.lock"))).toBe(false)
+      } finally {
+        if (child.exitCode === null) child.kill("SIGKILL")
+        if (pid > 0) {
+          try {
+            process.kill(-pid, "SIGKILL")
+          } catch {
+            try {
+              process.kill(pid, "SIGKILL")
+            } catch {
+              // gone
+            }
+          }
+        }
+      }
+    }
+  )
 })
