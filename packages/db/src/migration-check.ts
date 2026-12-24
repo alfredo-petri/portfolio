@@ -146,8 +146,9 @@ export const missingErasureObjects = (migrationsFolder: string): string[] => {
       if (/(^|; )alter function app\.register_erasure\b[^;]*\bsecurity invoker\b/.test(statement)) {
         functionBodyValid = false
       }
-      const stateAlter = /(^|; )alter function app\.erasure_registry_state\b([^;]*)/.exec(statement)
-      if (stateAlter) {
+      for (const stateAlter of statement.matchAll(
+        /(^|; )alter function app\.erasure_registry_state\b([^;]*)/g
+      )) {
         const action = (stateAlter[2] ?? "").replace(/;\s*$/, "").trim()
         const emptySearchPath = /\bset\s+search_path\s+(=|to)\s*''$/.test(action)
         if (

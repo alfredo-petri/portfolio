@@ -15,8 +15,11 @@ import { basename, dirname, join } from "node:path"
 import { z } from "zod"
 
 import type { Clock } from "./clock.ts"
-import { parseBackupManifest, type BackupManifest } from "./formats.ts"
+import { backupManifestSchema, parseBackupManifest, type BackupManifest } from "./formats.ts"
 import { acquireOperationLock } from "./lock.ts"
+import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
+
+export type { SigningPublicKeys } from "./signing-keys.ts"
 
 export const DEFAULT_LOCAL_RETENTION_DAYS = 7
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -59,21 +62,22 @@ const readState = (directory: string): PreMigrationState => {
   return preMigrationStateSchema.parse(JSON.parse(readPrivateFile(path).toString("utf8")))
 }
 
-export type SigningPublicKeys = Readonly<Record<string, string>>
-
 const keyForManifest = (raw: unknown, signingPublicKeys: SigningPublicKeys): string => {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new Error("backup manifest is not an object")
   }
-  const keyRef = (raw as Record<string, unknown>).keyRef
-  if (typeof keyRef !== "string" || !Object.hasOwn(signingPublicKeys, keyRef)) {
-    throw new Error("manifest signing key is unknown")
-  }
-  const publicKey = signingPublicKeys[keyRef]
-  if (typeof publicKey !== "string" || !publicKey) {
-    throw new Error("manifest signing key is unknown")
-  }
-  return publicKey
+  const parsed = backupManifestSchema.parse(raw)
+  const issuedAt = Math.max(
+    Date.parse(parsed.snapshotAt),
+    Date.parse(parsed.files.dump.encryptedAt),
+    Date.parse(parsed.files.baseline.encryptedAt)
+  )
+  return resolveSigningPublicKey({
+    signingPublicKeys,
+    keyRef: parsed.keyRef,
+    issuedAt,
+    purpose: "manifest",
+  })
 }
 
 const cleanupStateTemps = (directory: string): void => {

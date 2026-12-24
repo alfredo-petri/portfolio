@@ -46,6 +46,20 @@ describe("erasure registry merge (Spec 004, 8.1, P3r)", () => {
       entry({ state: "done", stateVersion: 2, sequence: "11" }),
     ])
 
+    // Equal terminal stateVersion: a batch older than the snapshot still wins the tie, and the
+    // merged sequence never regresses below the snapshot sequence.
+    expect(
+      mergeErasureRegistry(
+        [entry({ state: "done", stateVersion: 2, sequence: "10" })],
+        [
+          batch([entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "4" })], {
+            sequence: "4",
+            coverageAt: "2026-12-22T12:00:00.000Z",
+          }),
+        ]
+      ).entries
+    ).toEqual([entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "10" })])
+
     const olderBatch = batch(
       [
         entry({

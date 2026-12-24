@@ -12,6 +12,7 @@ import { decryptErasureBatch, type ErasureBatch } from "./erasure-export.ts"
 import { mergeErasureRegistry, type FailedErasureRequest } from "./erasure-merge.ts"
 import {
   erasureEntrySchema,
+  erasureEnvelopeSchema,
   parseBaseline,
   parseErasureEnvelope,
   utcTimestampSchema,
@@ -22,13 +23,14 @@ import {
 } from "./formats.ts"
 import { verifyLocalBackup, type SigningPublicKeys } from "./local-retention.ts"
 import { runPgRestore, verifyDump } from "./pg-tools.ts"
+import { resolveSigningPublicKey } from "./signing-keys.ts"
 import {
   validateConfigForRestoration,
   type ActiveRestoredConfig,
   type ConfigRestorationOptions,
 } from "./restoration-config.ts"
 import { readMigrationsHash, readTableCounts } from "./snapshot.ts"
-import { cleanupActiveTempDirectories, withTempDirectory } from "./temp.ts"
+import { scanResiduals, cleanupActiveTempDirectories, withTempDirectory } from "./temp.ts"
 
 export type RestorationSource =
   | {
@@ -199,25 +201,6 @@ const assertRestorationAuthorization = async (
   }
 }
 
-const keyRefOfEnvelope = (raw: unknown): string => {
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    throw new Error("erasure envelope is not an object")
-  }
-  const keyRef = (raw as Record<string, unknown>).keyRef
-  if (typeof keyRef !== "string") throw new Error("erasure envelope has no key reference")
-  return keyRef
-}
-
-const publicKeyFor = (raw: unknown, signingPublicKeys: SigningPublicKeys): string => {
-  const keyRef = keyRefOfEnvelope(raw)
-  if (!Object.hasOwn(signingPublicKeys, keyRef)) {
-    throw new Error("erasure envelope signing key is unknown")
-  }
-  const key = signingPublicKeys[keyRef]
-  if (typeof key !== "string" || !key) throw new Error("erasure envelope signing key is unknown")
-  return key
-}
-
 const validateEntriesAgainstEnvelope = (
   entries: ErasureEntry[],
   envelope: ErasureEnvelope
@@ -253,11 +236,29 @@ const parseStoredBatch = async ({
   ageIdentity: string
   label: string
 }): Promise<{ envelope: ErasureEnvelope; entries: ErasureEntry[] }> => {
+  let parsedEnvelope: ErasureEnvelope
+  try {
+    parsedEnvelope = erasureEnvelopeSchema.parse(stored.envelope)
+  } catch {
+    throw new Error(`${label} is invalid`)
+  }
   let publicKey: string
+  try {
+    publicKey = resolveSigningPublicKey({
+      signingPublicKeys,
+      keyRef: parsedEnvelope.keyRef,
+      issuedAt: Date.parse(parsedEnvelope.coverageAt),
+      purpose: "erasure envelope",
+    })
+  } catch (error) {
+    if (error instanceof Error && /unknown/.test(error.message)) {
+      throw new Error(`${label} is invalid`)
+    }
+    throw error
+  }
   let envelope: ErasureEnvelope
   let entries: ErasureEntry[]
   try {
-    publicKey = publicKeyFor(stored.envelope, signingPublicKeys)
     envelope = parseErasureEnvelope(stored.envelope, publicKey, stored.ciphertext)
     entries = await decryptErasureBatch({
       envelope,
@@ -328,12 +329,13 @@ const validateCoverage = async ({
   }
   const snapshotAt = parseInstant(manifest.snapshotAt, "backup snapshot instant")
   const latest = [...batches].sort(compareBatchCoverage).at(-1)
+  const now = await clock.now()
   let endpoint: Date
   if (source.kind === "available") {
     endpoint = source.stoppedAt
     if (Number.isNaN(endpoint.getTime())) throw new Error("write stop instant is invalid")
   } else {
-    endpoint = source.lossAt ?? (await clock.now())
+    endpoint = source.lossAt ?? now
     if (Number.isNaN(endpoint.getTime())) throw new Error("loss instant is invalid")
   }
   const failures: string[] = []
@@ -373,6 +375,9 @@ const validateCoverage = async ({
       typeof confirmation.audit === "function"
     if (!valid) {
       throw new Error(`restoration coverage is invalid: ${failures.join("; ")}`)
+    }
+    if (Date.parse(confirmation!.confirmedAt) > now.getTime()) {
+      throw new Error("total-loss confirmation instant is in the future")
     }
     await confirmation!.audit({
       kind: "total-loss",
@@ -944,6 +949,10 @@ type RestorationTerminationSignal = keyof typeof RESTORATION_SIGNAL_EXIT_CODES
 export const restoreIsolatedDatabase = async (
   options: RestoreIsolatedDatabaseOptions
 ): Promise<IsolatedRestoreResult> => {
+  const tempRoot = options.target.tempRoot ?? join(tmpdir(), "portfolio-restoration")
+  // Scan residuals before any refusal (authorization, target state or validation), like local backup:
+  // a SIGKILL/OOM during pg_restore must never leave a clear dump indefinitely.
+  scanResiduals(tempRoot, "portfolio-restore-")
   if (options.target.sanitize === false) {
     throw new Error("restorations always sanitize restored authentication")
   }
@@ -1002,7 +1011,6 @@ export const restoreIsolatedDatabase = async (
       await emptyClient.end().catch(() => undefined)
     }
     abortIfRequested()
-    const tempRoot = target.tempRoot ?? join(tmpdir(), "portfolio-restoration")
     return await withTempDirectory(
       { root: tempRoot, prefix: "portfolio-restore-" },
       async (tempDirectory) => {

@@ -6,13 +6,14 @@ import { z } from "zod"
 
 import { decryptAge } from "./crypto.ts"
 import { decimalSchema, sha256Schema, type BackupManifest } from "./formats.ts"
+import { signingPublicKeysSchema } from "./signing-keys.ts"
 
 const CONFIG_FILE_PATTERN = /^config-v([1-9][0-9]*)\.json\.enc$/
 
 export const configPayloadSchema = z.strictObject({
   version: z.number().int().positive(),
   secrets: z.record(z.string(), z.string()),
-  signingPublicKeys: z.record(z.string(), z.string()).optional(),
+  signingPublicKeys: z.union([signingPublicKeysSchema, z.array(z.unknown())]).optional(),
 })
 
 export type ConfigPayload = z.infer<typeof configPayloadSchema>

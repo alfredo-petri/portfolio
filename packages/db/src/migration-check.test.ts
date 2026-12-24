@@ -200,6 +200,13 @@ describe("missingErasureObjects", () => {
       append('ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) RESET ALL;'),
       [STATE_FUNCTION_BODY],
     ],
+    [
+      "has an unsafe second ALTER in the same block",
+      append(
+        'ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) OWNER TO portfolio_erasure_trigger; ALTER FUNCTION "app"."erasure_registry_state"(uuid, uuid) SECURITY INVOKER;'
+      ),
+      [STATE_FUNCTION_BODY],
+    ],
   ])("reports the registry state function when it %s", (_case, edit, missing) => {
     expect(withMigration("0004_erasure_registry_state.sql", edit, missingErasureObjects)).toEqual(
       missing

@@ -31,6 +31,9 @@ const stateSchema = z.strictObject({
   switchedAt: utcTimestampSchema,
   discardAfter: utcTimestampSchema,
   discardedAt: utcTimestampSchema.nullable(),
+  // Written before deleting the origin, cleared when discardedAt is recorded. A crash between the
+  // removal and the final state write is distinguishable from a target that vanished beforehand.
+  removalStartedAt: utcTimestampSchema.nullable().optional(),
 })
 
 export type IsolatedOriginState = z.infer<typeof stateSchema>
@@ -206,6 +209,19 @@ export const registerIsolatedOrigin = async (
   ) {
     throw new Error("origin target is the active database")
   }
+  let targetStat
+  try {
+    targetStat = lstatSync(targetPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error("origin target does not exist")
+    }
+    throw error
+  }
+  if (targetStat.isSymbolicLink() || canonicalPath(targetPath) !== targetPath) {
+    throw new Error("origin target cannot be a symbolic link")
+  }
+  if (!targetStat.isDirectory()) throw new Error("origin target is not a directory")
   ensurePrivateDirectory(options.directory)
   const existing = join(options.directory, STATE_FILE)
   if (existsSync(existing)) throw new Error("an isolated origin is already registered here")
@@ -221,6 +237,7 @@ export const registerIsolatedOrigin = async (
     switchedAt: toUtcTimestamp(switchedAt),
     discardAfter: toUtcTimestamp(discardAfter),
     discardedAt: null,
+    removalStartedAt: null,
   }
   writeState(options.directory, state)
   return state
@@ -333,6 +350,13 @@ export const discardIsolatedOrigin = async ({
     if (isSymlink(target)) {
       return deny("target_is_symlink", { confirmedAt: confirmation.confirmedAt })
     }
+    if (!pathPresent(target)) {
+      return deny(
+        (state.removalStartedAt ?? null) !== null ? "removal_state_incomplete" : "target_missing",
+        { confirmedAt: confirmation.confirmedAt }
+      )
+    }
+    writeState(directory, { ...state, removalStartedAt: occurredAt })
     if (removeOrigin) removeOrigin(target)
     else rmSync(target, { recursive: true, force: true })
     if (pathPresent(target) || pathPresent(canonicalTarget)) {
@@ -347,7 +371,7 @@ export const discardIsolatedOrigin = async ({
       result: "failed",
     })
   }
-  writeState(directory, { ...state, discardedAt: occurredAt })
+  writeState(directory, { ...state, removalStartedAt: null, discardedAt: occurredAt })
   appendAudit(
     directory,
     {

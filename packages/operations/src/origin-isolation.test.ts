@@ -129,50 +129,101 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
     expect(existsSync(originDirectory)).toBe(false)
   })
 
-  it("refuses a symlink origin target at discard without deleting or reporting the real directory removed", async () => {
+  it("refuses nonexistent and symlink targets at registration without writing state", async () => {
     const root = makeRoot()
     const stateDirectory = join(root, "state")
-    const realOrigin = join(root, "origin-real")
     const activeDirectory = join(root, "active")
+    const realOrigin = join(root, "origin-real")
     const link = join(root, "origin-link")
-    mkdirSync(realOrigin, { recursive: true })
     mkdirSync(activeDirectory, { recursive: true })
+    mkdirSync(realOrigin, { recursive: true })
     writeFileSync(join(realOrigin, "marker"), "origin-data")
     symlinkSync(realOrigin, link)
     const clock = new ManualClock("2026-12-24T10:00:00.000Z")
-    await registerIsolatedOrigin({
-      directory: stateDirectory,
-      originId: "origin-link",
-      targetPath: link,
-      activeTargetPath: activeDirectory,
-      clock,
-    })
-    clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
-    const audit: unknown[] = []
-    const result = await discardIsolatedOrigin({
-      directory: stateDirectory,
-      originId: "origin-link",
-      clock,
-      activeTargetPath: activeDirectory,
-      confirmation: {
-        kind: "origin-discard",
+    await expect(
+      registerIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-missing",
+        targetPath: join(root, "does-not-exist"),
+        activeTargetPath: activeDirectory,
+        clock,
+      })
+    ).rejects.toThrow(/does not exist/)
+    await expect(
+      registerIsolatedOrigin({
+        directory: stateDirectory,
         originId: "origin-link",
-        owner: "Synthetic Owner",
-        confirmedAt: "2026-12-31T10:00:00.000Z",
-      },
-      audit: (entry) => audit.push(entry),
-    })
-    expect(result).toEqual({ discarded: false, reason: "target_is_symlink" })
-    expect(existsSync(realOrigin)).toBe(true)
+        targetPath: link,
+        activeTargetPath: activeDirectory,
+        clock,
+      })
+    ).rejects.toThrow(/symbolic link/)
+    expect(existsSync(join(stateDirectory, "origin.json"))).toBe(false)
     expect(existsSync(join(realOrigin, "marker"))).toBe(true)
-    expect(existsSync(link)).toBe(true)
+  })
+
+  it("refuses a target that vanished before discard and distinguishes an interrupted removal state", async () => {
+    const { stateDirectory, originDirectory, activeDirectory, clock } = await setup()
+    clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const confirmation = {
+      kind: "origin-discard" as const,
+      originId: "origin-2026-12-24",
+      owner: "Synthetic Owner",
+      confirmedAt: "2026-12-31T10:00:00.000Z",
+    }
+    rmSync(originDirectory, { recursive: true, force: true })
+    const missingAudit: unknown[] = []
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation,
+        audit: (entry) => missingAudit.push(entry),
+      })
+    ).toEqual({ discarded: false, reason: "target_missing" })
+    expect(missingAudit).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "target_missing" }),
+    ])
     expect(await checkIsolatedOriginExpiry({ directory: stateDirectory, clock })).toMatchObject({
       due: true,
       discarded: false,
     })
-    expect(audit).toEqual([
-      expect.objectContaining({ decision: "denied", reason: "target_is_symlink" }),
+
+    mkdirSync(originDirectory, { recursive: true })
+    writeFileSync(join(originDirectory, "marker"), "origin-data")
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation,
+        removeOrigin: () => {
+          rmSync(originDirectory, { recursive: true, force: true })
+          throw new Error("crash after removal")
+        },
+      })
+    ).toEqual({ discarded: false, reason: "removal_failed" })
+    const incompleteAudit: unknown[] = []
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation,
+        audit: (entry) => incompleteAudit.push(entry),
+      })
+    ).toEqual({ discarded: false, reason: "removal_state_incomplete" })
+    expect(incompleteAudit).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "removal_state_incomplete" }),
     ])
+    expect(await checkIsolatedOriginExpiry({ directory: stateDirectory, clock })).toMatchObject({
+      due: true,
+      discarded: false,
+    })
   })
 
   it("reports removal_unverified when the remover leaves the origin present", async () => {
@@ -324,6 +375,19 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
         }),
         `register ${kind}`
       ).rejects.toThrow("origin target is the active database")
+      if (kind === "origin-symlink") {
+        await expect(
+          registerIsolatedOrigin({
+            directory: stateDirectory,
+            originId: `origin-${kind}`,
+            targetPath,
+            clock,
+          }),
+          `register symlink ${kind}`
+        ).rejects.toThrow(/symbolic link/)
+        expect(existsSync(join(stateDirectory, "origin.json"))).toBe(false)
+        continue
+      }
       await registerIsolatedOrigin({
         directory: stateDirectory,
         originId: `origin-${kind}`,
