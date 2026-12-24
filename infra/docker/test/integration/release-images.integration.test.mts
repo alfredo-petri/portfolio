@@ -69,6 +69,7 @@ const COMMIT = "a".repeat(40)
 const TAG = "ci-test"
 const CONTAINERS: string[] = []
 const NETWORKS: string[] = []
+const VOLUMES: string[] = []
 const ORG_ID = "0190d5a0-0000-7000-8000-00000000e001"
 const CANONICAL = "https://alfredopetri.dev.br"
 
@@ -78,6 +79,9 @@ const cleanupContainers = () => {
   }
   for (const network of NETWORKS.splice(0)) {
     docker(["network", "rm", network], { allowFailure: true })
+  }
+  for (const volume of VOLUMES.splice(0)) {
+    docker(["volume", "rm", volume], { allowFailure: true })
   }
 }
 
@@ -661,8 +665,11 @@ describe(
     })
 
     it("T03: scans the built images with the pinned scanner and refuses HIGH/CRITICAL fixable findings", async () => {
-      const cacheDir = join(sandbox, "trivy-cache")
-      mkdirSync(cacheDir, { recursive: true })
+      // A Docker volume keeps the Trivy cache owned by the scanner container on rootful CI runners,
+      // so host cleanup never tries to remove root-owned files.
+      const cacheVolume = uniqueName("trivy-cache")
+      docker(["volume", "create", cacheVolume])
+      VOLUMES.push(cacheVolume)
       const socketPath = dockerSocketPath()
       for (const service of SERVICES) {
         const imageId = first(
@@ -670,7 +677,7 @@ describe(
         ).Id
         const outputs = await scanImage({
           imageRef: imageId,
-          cacheDir,
+          cacheDir: cacheVolume,
           socketPath,
           run: (args) => docker(args, { allowFailure: true }),
         })
