@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
@@ -84,6 +85,21 @@ describe("redaction of what the CLI prints", () => {
       redact("redis://user:other@host GITHUB_TOKEN=abc https://alfredopetri.dev.br 1.0.0", secrets),
       "redis://[redacted]@host GITHUB_TOKEN=[redacted] https://alfredopetri.dev.br 1.0.0"
     )
+  })
+})
+
+describe("the CLI as a program", () => {
+  it("runs, and refuses a wrong call, also through a symbolic link to its directory", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "portfolio-cli-link-"))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const directory = join(import.meta.dirname, "../..")
+    symlinkSync(directory, join(root, "current"))
+    for (const path of [directory, join(root, "current")]) {
+      const { status, stdout } = spawnSync(process.execPath, [join(path, "cli.mts"), "deploy"], {
+        encoding: "utf8",
+      })
+      assert.deepEqual([status, JSON.parse(stdout || "{}").outcome], [2, "usage"], path)
+    }
   })
 })
 

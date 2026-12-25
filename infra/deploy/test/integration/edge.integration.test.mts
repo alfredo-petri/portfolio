@@ -2044,6 +2044,7 @@ await orchestrator.rollback("web")
           adopted: [webA],
           orphans: [],
           unavailable: [],
+          alert: false,
         })
         const routed = await requestHttps({ port: fixture.httpsPort, path: "/" })
         assert.equal(routed.body, "web-a /", "the interrupted rollback is completed")

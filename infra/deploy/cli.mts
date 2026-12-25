@@ -446,4 +446,5 @@ const main = async (args: readonly string[]): Promise<number> => {
   }
 }
 
-if (process.argv[1] === import.meta.filename) process.exit(await main(process.argv.slice(2)))
+// Only an import skips it. Comparing paths, or a Node without this property, would end in a silent 0.
+if (import.meta.main !== false) process.exit(await main(process.argv.slice(2)))
