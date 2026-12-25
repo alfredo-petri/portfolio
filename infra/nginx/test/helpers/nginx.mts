@@ -224,6 +224,7 @@ export interface HttpResponse {
   readonly status: number
   readonly headers: IncomingHttpHeaders
   readonly body: string
+  readonly bodyBytes: Buffer
 }
 
 export const request = ({
@@ -272,13 +273,15 @@ export const request = ({
     const req = transport.request(options, (res) => {
       const chunks: Buffer[] = []
       res.on("data", (chunk: Buffer) => chunks.push(chunk))
-      res.on("end", () =>
+      res.on("end", () => {
+        const bodyBytes = Buffer.concat(chunks)
         resolve({
           status: res.statusCode ?? 0,
           headers: res.headers,
-          body: Buffer.concat(chunks).toString("utf8"),
+          body: bodyBytes.toString("utf8"),
+          bodyBytes,
         })
-      )
+      })
     })
     req.on("error", reject)
     if (payload !== undefined) req.write(payload)
@@ -290,13 +293,15 @@ export const requestUnix = (socketPath: string, path: string): Promise<HttpRespo
     const req = http.request({ socketPath, path, method: "GET" }, (res) => {
       const chunks: Buffer[] = []
       res.on("data", (chunk: Buffer) => chunks.push(chunk))
-      res.on("end", () =>
+      res.on("end", () => {
+        const bodyBytes = Buffer.concat(chunks)
         resolve({
           status: res.statusCode ?? 0,
           headers: res.headers,
-          body: Buffer.concat(chunks).toString("utf8"),
+          body: bodyBytes.toString("utf8"),
+          bodyBytes,
         })
-      )
+      })
     })
     req.on("error", reject)
     req.end()
@@ -333,6 +338,7 @@ export interface NginxCluster {
   readonly root: string
   readonly containerName: string
   readonly confDir: string
+  readonly candidateDir: string
   readonly runDir: string
   readonly logDir: string
   readonly bodyDir: string
@@ -367,6 +373,7 @@ export const startCluster = async ({
   caFile,
   globalErrorLog = false,
   switchableVhost = false,
+  hostInstance,
   handlers = {},
 }: {
   config?: "edge" | "contingency" | "interim"
@@ -378,6 +385,10 @@ export const startCluster = async ({
   caFile?: string
   globalErrorLog?: boolean
   switchableVhost?: boolean
+  hostInstance?: {
+    gzip?: boolean
+    portfolio?: boolean
+  }
   handlers?: {
     web?: UpstreamHandler
     api?: UpstreamHandler
@@ -388,6 +399,9 @@ export const startCluster = async ({
   const root = mkdtempSync(join(tmpdir(), "portfolio-nginx-"))
   chmodSync(root, 0o755)
   const confDir = join(root, "conf")
+  const candidateDir = join(root, "candidate")
+  mkdirSync(candidateDir, { recursive: true })
+  chmodSync(candidateDir, 0o777)
   cpSync(nginxSource, confDir, {
     recursive: true,
     filter: (source) => !source.includes(resolve(nginxSource, "test")),
@@ -417,6 +431,16 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
   ssl_certificate_key /etc/letsencrypt/live/alfredopetri.dev.br/privkey.pem;
   access_log off;
   location / { return 200 "other-site"; }
+  location = /large.html {
+    default_type text/html;
+    return 200 '<html><body>${"other-site".repeat(200)}</body></html>';
+  }
+  location = /data.json {
+    default_type application/json;
+    add_header Cache-Control "public, max-age=60" always;
+    add_header X-Other-Site "fixture" always;
+    return 200 '${JSON.stringify({ data: "x".repeat(1500) })}';
+  }
 }
 `
     )
@@ -522,9 +546,16 @@ set $portfolio_external_base "http://unix:/run/portfolio/external.sock:";
   }
 
   const mainConfigPath = join(root, "nginx.conf")
-  writeFileSync(
-    mainConfigPath,
-    `worker_processes 1;
+  const vhostInclude = `include /etc/nginx/portfolio/${switchableVhost ? "active.conf" : config === "edge" ? "edge.conf" : `${config}/${config}.conf`};`
+  const otherSiteInclude = includeOtherSite
+    ? "include /etc/nginx/portfolio/test-other-site.conf;"
+    : ""
+  const mainConfig = hostInstance
+    ? readFileSync(new URL("../fixtures/ubuntu-nginx.conf", import.meta.url), "utf8")
+        .replace("__GZIP_ON__", hostInstance.gzip ? "gzip on;" : "")
+        .replace("__PORTFOLIO_INCLUDE__", hostInstance.portfolio === false ? "" : vhostInclude)
+        .replace("__OTHER_SITE_INCLUDE__", otherSiteInclude)
+    : `worker_processes 1;
 pid /tmp/nginx.pid;
 error_log ${globalErrorLog ? "/run/portfolio/log/global-error.log info" : "/dev/stderr warn"};
 events { worker_connections 1024; }
@@ -534,15 +565,21 @@ http {
   client_body_temp_path /var/lib/nginx/body;
   proxy_temp_path /var/lib/nginx/proxy;
   access_log off;
-  include /etc/nginx/portfolio/${switchableVhost ? "active.conf" : config === "edge" ? "edge.conf" : `${config}/${config}.conf`};
-${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : ""}}
+  ${vhostInclude}
+  ${otherSiteInclude}
+}
 `
-  )
+  writeFileSync(mainConfigPath, mainConfig)
 
-  const httpPort = await freePort()
-  const httpsPort = await freePort()
+  const allocatePorts = async (): Promise<[number, number]> => {
+    const http = await freePort()
+    let https = await freePort()
+    while (https === http) https = await freePort()
+    return [http, https]
+  }
+  let [httpPort, httpsPort] = await allocatePorts()
   const containerName = newContainerName()
-  const dockerArgs = [
+  const dockerArgsFor = () => [
     "run",
     "-d",
     "--rm",
@@ -556,6 +593,8 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
     `${mainConfigPath}:/etc/nginx/nginx.conf:ro`,
     "-v",
     `${confDir}:/etc/nginx/portfolio:ro`,
+    "-v",
+    `${candidateDir}:/etc/nginx/candidate:rw`,
     "-v",
     `${runDir}:/run/portfolio:rw`,
     "-v",
@@ -591,10 +630,22 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
   }
 
   try {
-    const result = runDocker(dockerArgs, true)
-    if (result.status !== 0) {
+    let result: ReturnType<typeof runDocker> | undefined
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt > 0) [httpPort, httpsPort] = await allocatePorts()
+      result = runDocker(dockerArgsFor(), true)
+      if (result.status === 0) break
+      if (
+        !/port is already allocated|address already in use/i.test(
+          `${result.stderr}${result.stdout}`
+        )
+      ) {
+        break
+      }
+    }
+    if (!result || result.status !== 0) {
       throw new Error(
-        `Nginx container did not start: ${result.stderr || result.stdout || result.error?.message}`
+        `Nginx container did not start: ${result?.stderr || result?.stdout || result?.error?.message}`
       )
     }
     started = true
@@ -630,6 +681,7 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
     root,
     containerName,
     confDir,
+    candidateDir,
     runDir,
     logDir,
     bodyDir,

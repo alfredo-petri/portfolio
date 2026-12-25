@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   cpSync,
@@ -13,7 +14,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
-import { createReleaseDescriptor, descriptorDigest } from "./release-descriptor.mts"
+import {
+  createReleaseDescriptor,
+  descriptorDigest,
+  serializeReleaseDescriptor,
+} from "./release-descriptor.mts"
 import { createIntermediateManifest, serializeReleaseArtifact } from "./release-manifest.mts"
 import { inspectServiceFromLayout, mergeOciLayouts, validateOciLayout } from "./release-oci.mts"
 
@@ -68,7 +73,8 @@ const makeServiceLayout = (
     })
   )
   const configDigest = blob(layout, configBytes)
-  const layerDigest = blob(layout, Buffer.from(`layer-${service}`))
+  const layerBytes = Buffer.from(`layer-${service}`)
+  const layerDigest = blob(layout, layerBytes)
   const imageManifest = JSON.stringify({
     schemaVersion: 2,
     mediaType: "application/vnd.oci.image.manifest.v1+json",
@@ -81,33 +87,36 @@ const makeServiceLayout = (
       {
         mediaType: "application/vnd.oci.image.layer.v1.tar+gzip",
         digest: layerDigest,
-        size: 6,
+        size: layerBytes.byteLength,
       },
     ],
   })
   const imageManifestDigest = blob(layout, imageManifest)
-  const sbomDigest = blob(layout, Buffer.from(`sbom-${service}`))
-  const provenanceDigest = blob(layout, Buffer.from(`provenance-${service}`))
+  const sbomBytes = Buffer.from(`sbom-${service}`)
+  const provenanceBytes = Buffer.from(`provenance-${service}`)
+  const sbomDigest = blob(layout, sbomBytes)
+  const provenanceDigest = blob(layout, provenanceBytes)
+  const emptyConfigDigest = blob(layout, "{}")
   const attestationManifest = JSON.stringify({
     schemaVersion: 2,
     mediaType: "application/vnd.oci.image.manifest.v1+json",
     artifactType: "application/vnd.docker.attestation.manifest.v1+json",
     config: {
       mediaType: "application/vnd.oci.empty.v1+json",
-      digest: digestOf("{}"),
+      digest: emptyConfigDigest,
       size: 2,
     },
     layers: [
       {
         mediaType: "application/vnd.in-toto+json",
         digest: sbomDigest,
-        size: 14,
+        size: sbomBytes.byteLength,
         annotations: { "in-toto.io/predicate-type": "https://spdx.dev/Document" },
       },
       {
         mediaType: "application/vnd.in-toto+json",
         digest: provenanceDigest,
-        size: 18,
+        size: provenanceBytes.byteLength,
         annotations: { "in-toto.io/predicate-type": "https://slsa.dev/provenance/v1" },
       },
     ],
@@ -216,7 +225,7 @@ describe("OCI layout preserved with the same five digests (T01)", () => {
       const divergent = join(root, "divergent")
       cpSync(merged, divergent, { recursive: true })
       const index = JSON.parse(readFileSync(join(divergent, "index.json"), "utf8")) as {
-        manifests: { digest: string }[]
+        manifests: { digest: string; annotations?: Record<string, string> }[]
       }
       const firstManifest = index.manifests[0]
       assert.ok(firstManifest)
@@ -224,8 +233,210 @@ describe("OCI layout preserved with the same five digests (T01)", () => {
       writeFileSync(join(divergent, "index.json"), serializeReleaseArtifact(index))
       assert.throws(
         () => validateOciLayout(divergent, manifest, descriptorValue),
-        /digest|blob|manifest/i
+        /digest|blob|manifest|annotation/i
       )
+
+      // Duplicate expected digests cannot satisfy the five-image manifest contract.
+      const duplicateDigestManifest = createIntermediateManifest({
+        descriptor: descriptorValue,
+        descriptorSha256,
+        images: {
+          ...manifest.images,
+          operations: {
+            ...manifest.images.operations,
+            digest: manifest.images.web.digest,
+            sbom: manifest.images.web.sbom,
+            provenance: manifest.images.web.provenance,
+          },
+        },
+      })
+      assert.throws(
+        () => validateOciLayout(merged, duplicateDigestManifest, descriptorValue),
+        /distinct|digest|manifest/i
+      )
+
+      // The descriptor is mandatory and label comparisons use its fields.
+      assert.throws(
+        () => validateOciLayout(merged, manifest, undefined as never),
+        /descriptor is required/
+      )
+      const wrongDescriptor = createReleaseDescriptor({
+        ...descriptorValue,
+        commit: "d".repeat(40),
+      })
+      assert.throws(() => validateOciLayout(merged, manifest, wrongDescriptor), /label/i)
+
+      // Missing or wrong service annotations are refused.
+      const wrongAnnotation = join(root, "wrong-annotation")
+      cpSync(merged, wrongAnnotation, { recursive: true })
+      const annotatedIndex = JSON.parse(
+        readFileSync(join(wrongAnnotation, "index.json"), "utf8")
+      ) as { manifests: { digest: string; annotations?: Record<string, string> }[] }
+      const annotated = annotatedIndex.manifests[0]
+      assert.ok(annotated)
+      annotated.annotations = { ...annotated.annotations, "io.portfolio.service": "api" }
+      writeFileSync(join(wrongAnnotation, "index.json"), serializeReleaseArtifact(annotatedIndex))
+      assert.throws(
+        () => validateOciLayout(wrongAnnotation, manifest, descriptorValue),
+        /annotation/i
+      )
+
+      // Missing, truncated or altered image/attestation blob content must fail closed.
+      const mutatedRoots = [
+        ["image layer", "web", "layer-web"],
+        ["attestation layer", "api", "sbom-api"],
+        ["attestation provenance", "worker", "provenance-worker"],
+      ] as const
+      for (const [label, service, content] of mutatedRoots) {
+        const missing = join(root, `missing-${label}-${service}`)
+        cpSync(merged, missing, { recursive: true })
+        const digest = digestOf(content)
+        rmSync(join(missing, "blobs", "sha256", digest.slice(7)))
+        assert.throws(
+          () => validateOciLayout(missing, manifest, descriptorValue),
+          /missing|content|digest|layer/i,
+          `${label} removal for ${service}`
+        )
+        const altered = join(root, `altered-${label}-${service}`)
+        cpSync(merged, altered, { recursive: true })
+        writeFileSync(join(altered, "blobs", "sha256", digest.slice(7)), `${content}-tampered`)
+        assert.throws(
+          () => validateOciLayout(altered, manifest, descriptorValue),
+          /content does not match|size|digest/i,
+          `${label} alteration for ${service}`
+        )
+        // Same-length corruption must still be caught by the SHA-256 comparison, not by size.
+        const sameSize = join(root, `same-size-${label}-${service}`)
+        cpSync(merged, sameSize, { recursive: true })
+        const tampered = Buffer.from(content)
+        tampered[tampered.length - 1] = tampered[tampered.length - 1] === 0x78 ? 0x79 : 0x78
+        writeFileSync(join(sameSize, "blobs", "sha256", digest.slice(7)), tampered)
+        assert.throws(
+          () => validateOciLayout(sameSize, manifest, descriptorValue),
+          /content does not match|digest/i,
+          `${label} same-size alteration for ${service}`
+        )
+      }
+
+      // The attestation config blob (empty JSON) must be present, complete and unchanged.
+      const emptyConfigDigest = digestOf("{}")
+      for (const [label, mutate] of [
+        ["removal", (path: string) => rmSync(path)],
+        ["truncation", (path: string) => writeFileSync(path, "{")],
+        ["alteration", (path: string) => writeFileSync(path, "[]")],
+      ] as const) {
+        const mutatedConfig = join(root, `attestation-config-${label}`)
+        cpSync(merged, mutatedConfig, { recursive: true })
+        mutate(join(mutatedConfig, "blobs", "sha256", emptyConfigDigest.slice(7)))
+        assert.throws(
+          () => validateOciLayout(mutatedConfig, manifest, descriptorValue),
+          /missing|size|content|config/i,
+          `attestation config ${label}`
+        )
+      }
+
+      // Every index descriptor must declare its size.
+      const missingRootSize = join(root, "missing-size-root")
+      cpSync(merged, missingRootSize, { recursive: true })
+      const rootIndex = JSON.parse(readFileSync(join(missingRootSize, "index.json"), "utf8")) as {
+        manifests: { size?: number }[]
+      }
+      delete rootIndex.manifests[0]?.size
+      writeFileSync(join(missingRootSize, "index.json"), serializeReleaseArtifact(rootIndex))
+      assert.throws(
+        () => validateOciLayout(missingRootSize, manifest, descriptorValue),
+        /size/i,
+        "missing root index descriptor size"
+      )
+
+      const missingNestedSize = join(root, "missing-size-nested")
+      cpSync(merged, missingNestedSize, { recursive: true })
+      const nestedRootIndex = JSON.parse(
+        readFileSync(join(missingNestedSize, "index.json"), "utf8")
+      ) as { manifests: { digest: string; size?: number }[] }
+      const webRoot = nestedRootIndex.manifests.find(
+        (entry) => entry === nestedRootIndex.manifests[0]
+      )
+      assert.ok(webRoot)
+      const nestedPath = join(missingNestedSize, "blobs", "sha256", webRoot.digest.slice(7))
+      const nested = JSON.parse(readFileSync(nestedPath, "utf8")) as {
+        manifests: { size?: number }[]
+      }
+      delete nested.manifests[0]?.size
+      // Keep the nested blob digest valid so only the missing size is refused.
+      const nestedBytes = Buffer.from(JSON.stringify(nested))
+      const newNestedDigest = digestOf(nestedBytes)
+      writeFileSync(
+        join(missingNestedSize, "blobs", "sha256", newNestedDigest.slice(7)),
+        nestedBytes
+      )
+      webRoot.digest = newNestedDigest
+      webRoot.size = nestedBytes.byteLength
+      writeFileSync(
+        join(missingNestedSize, "index.json"),
+        serializeReleaseArtifact(nestedRootIndex)
+      )
+      const nestedManifest = createIntermediateManifest({
+        descriptor: descriptorValue,
+        descriptorSha256,
+        images: {
+          ...manifest.images,
+          web: { ...manifest.images.web, digest: newNestedDigest },
+        },
+      })
+      assert.throws(
+        () => validateOciLayout(missingNestedSize, nestedManifest, descriptorValue),
+        /size/i,
+        "missing nested index descriptor size"
+      )
+
+      // The CLI verifies the downloaded OCI layout and rejects truncated content.
+      const filesDir = join(root, "files")
+      mkdirSync(filesDir, { recursive: true })
+      writeFileSync(
+        join(filesDir, "release-descriptor.json"),
+        serializeReleaseDescriptor(descriptorValue)
+      )
+      writeFileSync(
+        join(filesDir, "release-manifest.intermediate.json"),
+        serializeReleaseArtifact(manifest)
+      )
+      const cli = spawnSync(
+        process.execPath,
+        [
+          new URL("./release-oci.mts", import.meta.url).pathname,
+          "verify",
+          "--layout",
+          merged,
+          "--manifest",
+          join(filesDir, "release-manifest.intermediate.json"),
+          "--descriptor",
+          join(filesDir, "release-descriptor.json"),
+        ],
+        { encoding: "utf8" }
+      )
+      assert.equal(cli.status, 0, cli.stderr)
+      assert.equal(cli.stdout, "OCI layout verified\n")
+      const brokenLayout = join(root, "cli-broken")
+      cpSync(merged, brokenLayout, { recursive: true })
+      const brokenDigest = digestOf("layer-web")
+      rmSync(join(brokenLayout, "blobs", "sha256", brokenDigest.slice(7)))
+      const rejectedCli = spawnSync(
+        process.execPath,
+        [
+          new URL("./release-oci.mts", import.meta.url).pathname,
+          "verify",
+          "--layout",
+          brokenLayout,
+          "--manifest",
+          join(filesDir, "release-manifest.intermediate.json"),
+          "--descriptor",
+          join(filesDir, "release-descriptor.json"),
+        ],
+        { encoding: "utf8" }
+      )
+      assert.equal(rejectedCli.status, 1)
+      assert.match(rejectedCli.stderr, /missing|content|digest|layer/i)
 
       // A different version label across images must fail.
       const otherLayout = makeServiceLayout(

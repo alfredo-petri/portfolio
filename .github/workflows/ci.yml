@@ -36,15 +36,6 @@ jobs:
       - run: pnpm type-check
       - run: pnpm test
       - run: pnpm -r --if-present build
-      - run: pnpm --filter @portfolio/web exec playwright install --with-deps chromium firefox webkit
-      # Critical flows in real browsers (Chromium, Firefox and WebKit) over the built site (CA-09–CA-14).
-      - run: pnpm --filter @portfolio/web test:e2e
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-report
-          path: apps/web/test-results
-          retention-days: 7
   integration:
     runs-on: ubuntu-latest
     services:
@@ -101,7 +92,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ASTRO_TELEMETRY_DISABLED: "1"
-      # The runner's Docker daemon builds the four disposable images and runs the loopback registry.
+      # The runner's Docker daemon builds the five release images once and runs the loopback registry.
       PORTFOLIO_DOCKER_CONTEXT: default
     steps:
       - uses: actions/checkout@v5
@@ -119,6 +110,20 @@ jobs:
       - run: pnpm test:images
         env:
           PORTFOLIO_RELEASE_OUTPUT_DIR: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'release-artifacts' || '' }}
+          # Written once by test:images and reused by the Playwright E2E step below (no rebuild).
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
+      - run: pnpm --filter @portfolio/web exec playwright install --with-deps chromium firefox webkit
+      # Playwright runs against the release images already built above behind the test Nginx;
+      # no astro preview is started (Q6(i), T17/T20/T33).
+      - run: pnpm test:e2e
+        env:
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: apps/web/test-results
+          retention-days: 7
       # Only the main release build preserves the OCI layout and intermediate manifest; PR CI uses
       # a disposable fixture and never seals the final manifest. The artifact path is not hidden,
       # because upload-artifact@v4 skips hidden files unless include-hidden-files is enabled.
@@ -138,6 +143,8 @@ jobs:
           test -f downloaded-release-artifacts/oci-layout/index.json
           test -f downloaded-release-artifacts/release-descriptor.json
           test -f downloaded-release-artifacts/release-manifest.intermediate.json
+          node scripts/release-manifest.mts verify --manifest downloaded-release-artifacts/release-manifest.intermediate.json --descriptor downloaded-release-artifacts/release-descriptor.json
+          node scripts/release-oci.mts verify --layout downloaded-release-artifacts/oci-layout --manifest downloaded-release-artifacts/release-manifest.intermediate.json --descriptor downloaded-release-artifacts/release-descriptor.json
   nginx:
     runs-on: ubuntu-latest
     strategy:
