@@ -742,7 +742,7 @@ describe("PostgreSQL roles and privileges", () => {
          ) as executes`
       )
       expect(publicGrant.rows).toEqual([{ executes: true }])
-      await applyDatabasePrivileges(migration)
+      await runMigrations(database.url)
       const after = await database.adminPool.query<{ executes: boolean }>(
         `select exists (
            select 1 from pg_catalog.pg_proc p
