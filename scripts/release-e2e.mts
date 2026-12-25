@@ -5,10 +5,17 @@ import { spawnSync } from "node:child_process"
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-import { createReleaseStack, PAGE_ORIGINS, ROOT, type ReleaseMode } from "./release-e2e-stack.mts"
+import {
+  createReleaseStack,
+  PAGE_ORIGINS,
+  ROOT,
+  type ReleaseMode,
+  type ReleaseStack,
+} from "./release-e2e-stack.mts"
+import { runReleaseLifecycle } from "./release-e2e-lifecycle.mts"
 
 const runPlaywright = (
-  stack: Awaited<ReturnType<typeof createReleaseStack>>,
+  stack: ReleaseStack,
   mode: ReleaseMode,
   referencePath: string,
   args: string[] = []
@@ -43,43 +50,29 @@ const runPlaywright = (
   if (result.status !== 0) throw new Error(`Playwright failed for ${mode} (exit ${result.status})`)
 }
 
-let stack: Awaited<ReturnType<typeof createReleaseStack>> | undefined
-let stopping = false
-const stop = async () => {
-  if (stopping) return
-  stopping = true
-  try {
-    await stack?.stop()
-  } finally {
-    stack = undefined
-  }
-}
-process.once("SIGINT", () => void stop().finally(() => process.exit(130)))
-process.once("SIGTERM", () => void stop().finally(() => process.exit(143)))
+await runReleaseLifecycle({
+  createStack: createReleaseStack,
+  run: async (stack) => {
+    const reference = await stack.fetchReferenceHtml()
+    const referencePath = join(stack.root, "reference-html.json")
+    writeFileSync(referencePath, `${JSON.stringify(reference, null, 2)}\n`)
 
-try {
-  stack = await createReleaseStack()
-  const reference = await stack.fetchReferenceHtml()
-  const referencePath = join(stack.root, "reference-html.json")
-  writeFileSync(referencePath, `${JSON.stringify(reference, null, 2)}\n`)
+    // T17 also covers the contact flow through the real API, pg-boss and worker without any UI.
+    await stack.verifyContactFlow()
 
-  // T17 also covers the contact flow through the real API, pg-boss and worker without any UI.
-  await stack.verifyContactFlow()
-
-  stack.clearCollector()
-  runPlaywright(stack, "production", referencePath)
-  await stack.stopGatewayAndAssertMetric("production")
-
-  for (const mode of ["preview", "isolated", "development"] as const) {
-    await stack.setMode(mode)
     stack.clearCollector()
-    const args =
-      mode === "development"
-        ? ["e2e/release-t33.spec.ts", "--project=desktop"]
-        : ["e2e/release-rum.spec.ts", "e2e/release-t33.spec.ts", "--project=desktop"]
-    runPlaywright(stack, mode, referencePath, args)
-    if (mode !== "development") await stack.stopGatewayAndAssertMetric(mode)
-  }
-} finally {
-  await stop()
-}
+    runPlaywright(stack, "production", referencePath)
+    await stack.stopGatewayAndAssertMetric("production")
+
+    for (const mode of ["preview", "isolated", "development"] as const) {
+      await stack.setMode(mode)
+      stack.clearCollector()
+      const args =
+        mode === "development"
+          ? ["e2e/release-t33.spec.ts", "--project=desktop"]
+          : ["e2e/release-rum.spec.ts", "e2e/release-t33.spec.ts", "--project=desktop"]
+      runPlaywright(stack, mode, referencePath, args)
+      if (mode !== "development") await stack.stopGatewayAndAssertMetric(mode)
+    }
+  },
+})

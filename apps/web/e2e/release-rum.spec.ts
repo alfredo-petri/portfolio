@@ -25,6 +25,7 @@ const STAMPED = expectedEnvironment()
 const PII_SENTINEL = "secret@example.test"
 const RESERVED_SENTINEL = "spoofed-environment-sentinel"
 const HEADER_SENTINEL = "header-sentinel-value"
+const COOKIE_SENTINEL = "browser-cookie-sentinel"
 
 const resourceAttributesOf = (payload: OtlpTrace): OtlpAttribute[] =>
   payload.resourceSpans[0]?.resource.attributes ?? []
@@ -44,6 +45,16 @@ test.describe("release image RUM browser flow", () => {
     )
     test.setTimeout(60_000)
     const posts: BrowserPost[] = []
+    await context.addCookies([
+      {
+        name: "session",
+        value: COOKIE_SENTINEL,
+        domain: new URL(ORIGIN).hostname,
+        path: "/",
+        secure: true,
+        httpOnly: true,
+      },
+    ])
     await installNginxProxy(context, {
       origin: ORIGIN,
       port: nginxPort(),
@@ -60,12 +71,29 @@ test.describe("release image RUM browser flow", () => {
         void Promise.reject(new Error("release e2e unhandled rejection"))
       })
       await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")))
-      await expect.poll(() => posts.length, { timeout: 8_000 }).toBeGreaterThan(0)
+      await expect
+        .poll(
+          () => {
+            const names = new Set(
+              posts.flatMap((post) =>
+                parseTrace(post.body).resourceSpans.flatMap((resourceSpan) =>
+                  resourceSpan.scopeSpans.flatMap((scopeSpan) =>
+                    scopeSpan.spans.map((span) => span.name)
+                  )
+                )
+              )
+            )
+            return names.has("web_vitals") && names.has("js_error")
+          },
+          { timeout: 8_000 }
+        )
+        .toBe(true)
       for (const post of posts) {
         expect(post.url).toBe(`${ORIGIN}/rum/v1/traces`)
         expect(post.headers.cookie).toBeUndefined()
         expect(post.headers.authorization).toBeUndefined()
         expect(post.headers.referer).toBeUndefined()
+        expect(post.body).not.toContain(COOKIE_SENTINEL)
         expect(post.responseStatus).toBe(200)
         expect(post.responseHeaders["access-control-allow-origin"]).toBeUndefined()
         expect(post.responseHeaders["set-cookie"]).toBeUndefined()
@@ -200,10 +228,11 @@ test.describe("release image RUM browser flow", () => {
                 spans: [
                   {
                     ...span,
-                    attributes: [
-                      ...span.attributes,
-                      { key: "page.route", value: { stringValue: PII_SENTINEL } },
-                    ],
+                    attributes: span.attributes.map((attr) =>
+                      attr.key === "page.route"
+                        ? { key: "page.route", value: { stringValue: PII_SENTINEL } }
+                        : attr
+                    ),
                   },
                 ],
               },
@@ -222,10 +251,11 @@ test.describe("release image RUM browser flow", () => {
                 spans: [
                   {
                     ...span,
-                    attributes: [
-                      ...span.attributes,
-                      { key: "web_vital.value", value: { boolValue: true } },
-                    ],
+                    attributes: span.attributes.map((attr) =>
+                      attr.key === "web_vital.value"
+                        ? { key: "web_vital.value", value: { boolValue: true } }
+                        : attr
+                    ),
                   },
                 ],
               },
@@ -291,11 +321,11 @@ test.describe("release image RUM browser flow", () => {
       }
     })
     await new Promise((resolveWait) => setTimeout(resolveWait, 500))
-    const allCollectorBodies = collectorRequests()
-      .map((entry) => entry.body)
+    const allCollectorContent = collectorRequests()
+      .map((entry) => `${entry.body}\n${JSON.stringify(entry.headers)}`)
       .join("\n")
-    for (const forbidden of [...forbiddenContent, HEADER_SENTINEL]) {
-      expect(allCollectorBodies).not.toContain(forbidden)
+    for (const forbidden of [...forbiddenContent, HEADER_SENTINEL, COOKIE_SENTINEL]) {
+      expect(allCollectorContent).not.toContain(forbidden)
     }
   })
 })

@@ -88,6 +88,7 @@ export const startSanitizer = async ({
   keep = 5,
   maxTotalBytes,
   flushIntervalMs,
+  signal,
 }: {
   socketPath: string
   outputPath: string
@@ -96,7 +97,9 @@ export const startSanitizer = async ({
   keep?: number
   maxTotalBytes?: number
   flushIntervalMs?: number
+  signal?: AbortSignal
 }): Promise<StartedSanitizer> => {
+  if (signal?.aborted) throw new Error("sanitizer startup aborted")
   const child = spawn(
     "python3",
     [
@@ -120,29 +123,54 @@ export const startSanitizer = async ({
   child.stderr?.on("data", (chunk: Buffer) => {
     stderr += chunk.toString()
   })
-  await new Promise<void>((resolve, reject) => {
-    let settled = false
-    const fail = (error: Error) => {
-      if (!settled) {
-        settled = true
-        reject(error)
-      }
-    }
-    child.once("exit", (code) => fail(new Error(`sanitizer exited early with ${code}: ${stderr}`)))
-    void waitForSocket(socketPath)
-      .then(() => {
-        setTimeout(() => {
-          if (settled) return
-          if (child.exitCode !== null || child.signalCode !== null) {
-            fail(new Error(`sanitizer exited early with ${child.exitCode}: ${stderr}`))
-            return
-          }
+  const abort = (): void => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM")
+  }
+  signal?.addEventListener("abort", abort, { once: true })
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const fail = (error: Error) => {
+        if (!settled) {
           settled = true
-          resolve()
-        }, 100)
-      })
-      .catch(fail)
-  })
+          reject(error)
+        }
+      }
+      child.once("exit", (code) =>
+        fail(
+          new Error(
+            signal?.aborted
+              ? "sanitizer startup aborted"
+              : `sanitizer exited early with ${code}: ${stderr}`
+          )
+        )
+      )
+      void waitForSocket(socketPath)
+        .then(() => {
+          setTimeout(() => {
+            if (settled) return
+            if (signal?.aborted) {
+              fail(new Error("sanitizer startup aborted"))
+              return
+            }
+            if (child.exitCode !== null || child.signalCode !== null) {
+              fail(new Error(`sanitizer exited early with ${child.exitCode}: ${stderr}`))
+              return
+            }
+            settled = true
+            resolve()
+          }, 100)
+        })
+        .catch((error) => {
+          fail(new Error(signal?.aborted ? "sanitizer startup aborted" : String(error)))
+        })
+    })
+  } catch (error) {
+    abort()
+    throw error
+  } finally {
+    signal?.removeEventListener("abort", abort)
+  }
   return {
     process: child,
     socketPath,

@@ -25,6 +25,7 @@ import type { ReleaseDescriptor } from "./release-descriptor.mts"
 import type { ReleaseService } from "./release-manifest.mts"
 import {
   docker,
+  fatalProbeError,
   NODE_IMAGE,
   POSTGRES_IMAGE,
   socketRequestScript,
@@ -134,12 +135,117 @@ const httpsRequest = ({
     req.end()
   })
 
+const containerLogs = (name: string): string => {
+  const result = docker(["logs", name], { allowFailure: true })
+  return `${result.stdout}${result.stderr}`
+}
+
+export const readNetworkSnapshot = (): string => {
+  const parts: string[] = []
+  for (const file of ["/proc/net/route", "/proc/net/ipv6_route"]) {
+    try {
+      parts.push(readFileSync(file, "utf8"))
+    } catch {
+      // Socket-less or restricted hosts still expose the interface list.
+    }
+  }
+  try {
+    parts.push(readdirSync("/sys/class/net").sort().join(","))
+  } catch {
+    // Fall back to the route snapshot alone when sysfs is unavailable.
+  }
+  return parts.join("\n")
+}
+
+export const waitForQuietState = async ({
+  snapshot = readNetworkSnapshot,
+  quietMs = 500,
+  timeoutMs = 15_000,
+  pollMs = 100,
+  now = Date.now,
+  sleep = (ms: number) => new Promise((resolveWait) => setTimeout(resolveWait, ms)),
+}: {
+  snapshot?: () => string
+  quietMs?: number
+  timeoutMs?: number
+  pollMs?: number
+  now?: () => number
+  sleep?: (ms: number) => Promise<void>
+} = {}): Promise<void> => {
+  let previous = snapshot()
+  const startedAt = now()
+  let stableSince = startedAt
+  for (;;) {
+    if (now() - startedAt > timeoutMs) {
+      throw new Error("timed out waiting for stable host network after container swap")
+    }
+    await sleep(pollMs)
+    const current = snapshot()
+    if (current !== previous) {
+      previous = current
+      stableSince = now()
+    } else if (now() - stableSince >= quietMs) {
+      return
+    }
+  }
+}
+
 export type CollectorRequest = {
   method: string
   url: string
   headers: Record<string, unknown>
   body: string
 }
+
+export const collectorHasSubstitutionMetric = (
+  requests: readonly CollectorRequest[],
+  mode: ReleaseMode
+): boolean =>
+  requests
+    .filter((entry) => entry.url === "/v1/metrics")
+    .some((entry) => {
+      try {
+        const payload = JSON.parse(entry.body) as {
+          resourceMetrics?: {
+            resource?: { attributes?: { key: string; value?: { stringValue?: string } }[] }
+            scopeMetrics?: {
+              metrics?: {
+                name?: string
+                sum?: { dataPoints?: { asInt?: string; asDouble?: number }[] }
+              }[]
+            }[]
+          }[]
+        }
+        return (payload.resourceMetrics ?? []).some((resourceEntry) => {
+          const environment = resourceEntry.resource?.attributes?.find(
+            (attr) => attr.key === "deployment.environment"
+          )?.value?.stringValue
+          if (environment !== (mode === "production" ? "production" : mode)) return false
+          return (resourceEntry.scopeMetrics ?? []).some((scope) =>
+            (scope.metrics ?? []).some(
+              (metric) =>
+                metric.name === "portfolio.rum.deployment_environment_replaced" &&
+                (metric.sum?.dataPoints ?? []).some(
+                  (point) => Number(point.asInt ?? point.asDouble ?? 0) > 0
+                )
+            )
+          )
+        })
+      } catch {
+        return false
+      }
+    })
+
+export const waitForSubstitutionMetric = async (
+  requests: () => readonly CollectorRequest[],
+  mode: ReleaseMode,
+  timeoutMs = 10_000
+): Promise<true> =>
+  waitFor(
+    () => (collectorHasSubstitutionMetric(requests(), mode) ? true : undefined),
+    timeoutMs,
+    "RUM deployment.environment substitution metric"
+  )
 
 export class ReleaseStack {
   readonly state: ImageState
@@ -171,6 +277,9 @@ export class ReleaseStack {
   nginxName = ""
   sanitizer: StartedSanitizer | undefined
   readonly containers: string[] = []
+  stopped = false
+  private stopPromise: Promise<void> | undefined
+  private readonly abort = new AbortController()
 
   constructor(state: ImageState, root: string, containerUserValue: string) {
     this.state = state
@@ -198,6 +307,10 @@ export class ReleaseStack {
       BETTER_AUTH_SECRET: `auth-${"y".repeat(40)}`,
       CONTACT_RATE_LIMIT_SECRET: `rate-${"z".repeat(40)}`,
     }
+  }
+
+  private assertActive(): void {
+    if (this.stopped) throw new Error("release stack stopped")
   }
 
   private track(name: string): string {
@@ -472,9 +585,7 @@ server.listen(4318, "0.0.0.0", () => console.log("COLLECTOR_READY"))
       () => {
         const running = docker(["inspect", "-f", "{{.State.Running}}", name]).stdout.trim()
         if (running !== "true") {
-          throw new Error(
-            `API exited early: ${docker(["logs", name], { allowFailure: true }).stderr}`
-          )
+          throw fatalProbeError(`API exited early: ${containerLogs(name)}`)
         }
         const reply = docker(
           [
@@ -534,9 +645,7 @@ server.listen(4318, "0.0.0.0", () => console.log("COLLECTOR_READY"))
       () => {
         const running = docker(["inspect", "-f", "{{.State.Running}}", name]).stdout.trim()
         if (running !== "true") {
-          throw new Error(
-            `Worker exited early: ${docker(["logs", name], { allowFailure: true }).stderr}`
-          )
+          throw fatalProbeError(`Worker exited early: ${containerLogs(name)}`)
         }
         const reply = docker(
           [
@@ -653,9 +762,7 @@ server.listen(4318, "0.0.0.0", () => console.log("COLLECTOR_READY"))
       () => {
         const running = docker(["inspect", "-f", "{{.State.Running}}", name]).stdout.trim()
         if (running !== "true") {
-          throw new Error(
-            `${name} exited early: ${docker(["logs", name], { allowFailure: true }).stderr}`
-          )
+          throw fatalProbeError(`${name} exited early: ${containerLogs(name)}`)
         }
         const reply = docker(
           [
@@ -725,6 +832,7 @@ http {
       outputPath: join(this.sanitizedDir, "error.log"),
       auditPath: join(this.sanitizedDir, "audit.jsonl"),
       flushIntervalMs: 50,
+      signal: this.abort.signal,
     })
     chmodSync(this.sanitizer.socketPath, 0o666)
     this.httpPort = await freePort()
@@ -802,32 +910,51 @@ ${extra}}`
   }
 
   async start(): Promise<void> {
+    this.assertActive()
     this.prepareDirectories()
     assert.ok(this.containerUser)
     docker(["network", "create", this.network])
+    this.assertActive()
     await this.startCollector()
+    this.assertActive()
     await this.startPostgres()
+    this.assertActive()
     await this.provisionAndMigrate()
+    this.assertActive()
     await this.startApi()
+    this.assertActive()
     await this.startWorker()
+    this.assertActive()
     this.startWeb("production")
     await this.waitServiceReady(this.currentWeb, "/run/portfolio/web/a.sock")
+    this.assertActive()
     this.startGateway("production")
     await this.waitServiceReady(this.currentGateway, "/run/portfolio/rum/a.sock")
+    this.assertActive()
     await this.startNginx()
+    this.assertActive()
+    await waitForQuietState()
+    this.assertActive()
     this.mode = "production"
   }
 
   async setMode(mode: ReleaseMode): Promise<void> {
+    this.assertActive()
     this.mode = mode
     this.stopService(this.currentWeb, join(this.runDir, "web", "a.sock"))
     this.currentWeb = ""
+    this.assertActive()
     this.startWeb(mode)
     await this.waitServiceReady(this.currentWeb, "/run/portfolio/web/a.sock")
+    this.assertActive()
     this.startGateway(mode)
     await this.waitServiceReady(this.currentGateway, "/run/portfolio/rum/a.sock")
+    this.assertActive()
     this.updateOriginMap(mode)
     await this.waitNginxServing()
+    this.assertActive()
+    await waitForQuietState()
+    this.assertActive()
   }
 
   collectorRequests(): CollectorRequest[] {
@@ -855,46 +982,7 @@ ${extra}}`
     const name = this.currentGateway
     this.currentGateway = ""
     if (name) this.stopService(name, join(this.runDir, "rum", "a.sock"))
-    await waitFor(
-      () => {
-        const requests = this.collectorRequests().filter((entry) => entry.url === "/v1/metrics")
-        return requests.some((entry) => {
-          try {
-            const payload = JSON.parse(entry.body) as {
-              resourceMetrics?: {
-                resource?: { attributes?: { key: string; value?: { stringValue?: string } }[] }
-                scopeMetrics?: {
-                  metrics?: { name?: string; sum?: { dataPoints?: { asInt?: string }[] } }[]
-                }[]
-              }[]
-            }
-            return ((payload.resourceMetrics ?? []) as Record<string, unknown>[]).some((entry) => {
-              const resource = entry.resource as
-                | { attributes?: { key: string; value?: { stringValue?: string } }[] }
-                | undefined
-              const environment = resource?.attributes?.find(
-                (attr) => attr.key === "deployment.environment"
-              )?.value?.stringValue
-              if (environment !== (mode === "production" ? "production" : mode)) return false
-              const scopes = entry.scopeMetrics as
-                | { metrics?: { name?: string; sum?: { dataPoints?: { asInt?: string }[] } }[] }[]
-                | undefined
-              return (scopes ?? []).some((scope) =>
-                (scope.metrics ?? []).some(
-                  (metric) =>
-                    metric.name === "portfolio.rum.deployment_environment_replaced" &&
-                    (metric.sum?.dataPoints ?? []).some((point) => Number(point.asInt ?? "0") > 0)
-                )
-              )
-            })
-          } catch {
-            return false
-          }
-        }) as boolean | undefined
-      },
-      10_000,
-      "RUM deployment.environment substitution metric"
-    )
+    await waitForSubstitutionMetric(() => this.collectorRequests(), mode, 10_000)
   }
 
   async verifyContactFlow(): Promise<void> {
@@ -957,23 +1045,55 @@ ${extra}}`
     return reference
   }
 
-  async stop(): Promise<void> {
-    for (const name of [...this.containers].reverse()) {
-      docker(["rm", "-f", name], { allowFailure: true })
-    }
-    this.containers.length = 0
-    if (this.network) docker(["network", "rm", this.network], { allowFailure: true })
-    if (this.sanitizer) await this.sanitizer.stop()
-    this.sanitizer = undefined
-    rmSync(this.root, { recursive: true, force: true })
+  stop(): Promise<void> {
+    this.stopped = true
+    this.abort.abort()
+    if (this.stopPromise) return this.stopPromise
+    this.stopPromise = (async () => {
+      try {
+        for (const name of [...this.containers].reverse()) {
+          try {
+            docker(["rm", "-f", name], { allowFailure: true })
+          } catch {
+            // Keep removing the remaining containers, the network and the root directory.
+          }
+        }
+        this.containers.length = 0
+        if (this.network) {
+          try {
+            docker(["network", "rm", this.network], { allowFailure: true })
+          } catch {
+            // The root directory cleanup below still runs.
+          }
+        }
+      } finally {
+        try {
+          if (this.sanitizer) {
+            const sanitizer = this.sanitizer
+            this.sanitizer = undefined
+            try {
+              await sanitizer.stop()
+            } catch {
+              // Keep removing the root directory even if the sanitizer already stopped.
+            }
+          }
+        } finally {
+          rmSync(this.root, { recursive: true, force: true })
+        }
+      }
+    })()
+    return this.stopPromise
   }
 }
 
-export const createReleaseStack = async (): Promise<ReleaseStack> => {
+export const createReleaseStack = async (
+  onCreate?: (stack: ReleaseStack) => void
+): Promise<ReleaseStack> => {
   const state = readImageState()
   const root = mkdtempSync(join(tmpdir(), "portfolio-release-e2e-"))
   const stack = new ReleaseStack(state, root, containerUser())
   try {
+    onCreate?.(stack)
     await stack.start()
     return stack
   } catch (error) {
