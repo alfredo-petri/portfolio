@@ -32,13 +32,17 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       "termination_pending",
       "recovery_slot_not_ready",
       "slot_observation_failed",
-      "active_slot_not_alive",
+      "rollback_slot_not_ready",
+      "recovery_required",
+      "service-unavailable",
+      "active_slot_not_ready",
       "slot_unobservable",
       "recover-generation",
     ]) {
       assert.match(section, new RegExp(`^\\|.*${sign}.*\\|.*\\|.+\\|$`, "m"), sign)
     }
     assert.match(section, /docker kill --signal SIGTERM/)
+    assert.match(section, /Se só o `exec` falha.*`docker stop <id>` e `recover\(\)`/)
     assert.match(section, /`nginx -T` lê os arquivos do disco/)
     const steps = ["recover()", "rollback(", "retire(", "promote("].map((step) =>
       section.search(new RegExp(`^\\d\\. .*${step.replace(/[()]/g, "\\$&")}`, "m"))
@@ -57,7 +61,9 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     assert.ok(start >= 0)
     const section = guide.slice(start, guide.indexOf("\n**Troca borda", start))
     assert.match(section, /CLI para `promote`, `rollback`, `retire` e `recover`/)
+    assert.match(section, /código diferente de zero quando `recover\(\)` devolver `unavailable`/)
     assert.match(section, /restart policy, limites/)
+    assert.match(section, /`restarting`, que o Docker e o orquestrador contam como vivo/)
     assert.match(section, /rotação de log/)
     assert.match(section, /múltiplas redes/)
     for (const service of ["web-a", "api-a", "rum-a", "worker"]) {
