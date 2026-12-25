@@ -47,7 +47,6 @@ export type InspectedImage = {
 
 const OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 const OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
-const OCI_EMPTY_CONFIG = "application/vnd.oci.empty.v1+json"
 const SPDX_PREDICATE = "https://spdx.dev/Document"
 const SLSA_PREDICATE = "https://slsa.dev/provenance/v1"
 const DESCRIPTION_LABEL = "io.portfolio.descriptor.sha256"
@@ -218,9 +217,6 @@ export const inspectServiceFromLayout = (
     }>(layout, descriptor, "OCI attestation manifest")
     if (!attestation.config?.digest) {
       throw new Error("OCI attestation config is missing")
-    }
-    if (attestation.config.mediaType !== OCI_EMPTY_CONFIG) {
-      throw new Error("OCI attestation config media type diverges")
     }
     const attestationConfig = readBlob(
       layout,
