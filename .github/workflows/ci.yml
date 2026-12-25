@@ -94,8 +94,6 @@ jobs:
       ASTRO_TELEMETRY_DISABLED: "1"
       # The runner's Docker daemon builds the five release images once and runs the loopback registry.
       PORTFOLIO_DOCKER_CONTEXT: default
-      # Written once by test:images and reused by the Playwright E2E step below (no rebuild).
-      PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
     steps:
       - uses: actions/checkout@v5
         with:
@@ -112,10 +110,14 @@ jobs:
       - run: pnpm test:images
         env:
           PORTFOLIO_RELEASE_OUTPUT_DIR: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'release-artifacts' || '' }}
+          # Written once by test:images and reused by the Playwright E2E step below (no rebuild).
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
       - run: pnpm --filter @portfolio/web exec playwright install --with-deps chromium firefox webkit
       # Playwright runs against the release images already built above behind the test Nginx;
       # no astro preview is started (Q6(i), T17/T20/T33).
       - run: pnpm test:e2e
+        env:
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
