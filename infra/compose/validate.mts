@@ -1,10 +1,11 @@
 // Validation contract for the production Compose stack (Spec 004, 3.1, 4.1, T01/T02/T07/T44).
-// It runs on two renders of `docker compose config --format json`, never on the text of the file, so
-// quotes, anchors, profiles and extends are resolved first: the interpolated one, for the values, and
-// the one with --no-interpolate, for the variables that they come from.
+// It runs on two renders of `docker compose config --format json`, so quotes, anchors, profiles and
+// extends are resolved first: the interpolated one, for the values, and the one with --no-interpolate,
+// for the variables that they come from. The text of the file is only searched for literal secrets.
 import { isDeepStrictEqual } from "node:util"
 
 import { FIREWALL_SUBNETS } from "../firewall/validate.mts"
+import { composeTexts, hostVariables, literalSecrets } from "./literal-secrets.mts"
 
 type ComposeService = {
   image?: string
@@ -957,6 +958,15 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
   return errors
 }
 
+// Without interpolation Compose keeps a list as a list. An item without "=", or a key without a value,
+// takes the host variable of the same name.
+const environmentItems = (environment: unknown): string[] =>
+  Array.isArray(environment)
+    ? environment.map(String)
+    : Object.entries(environment ?? {}).map(([key, value]) =>
+        value === null ? key : `${key}=${String(value)}`
+      )
+
 // Checks the render without interpolation: which host variables each value comes from.
 export const productionReferenceErrors = (config: ComposeConfig): string[] => {
   const errors: string[] = []
@@ -980,26 +990,40 @@ export const productionReferenceErrors = (config: ComposeConfig): string[] => {
       )
     }
 
-    const environment = Object.entries(service.environment ?? {})
     const variables = new Set(
-      environment.flatMap(([, value]) =>
-        [...String(value).matchAll(/(?<!\$)\$\{?([A-Za-z_]\w*)/g)].map(([, variable]) => variable)
+      environmentItems(service.environment).flatMap((item) =>
+        item.includes("=") ? hostVariables(item) : [item]
       )
     )
     const allowed = SERVICE_VARIABLES[name] ?? []
-    if (!isDeepStrictEqual(sorted([...variables] as string[]), sorted(allowed))) {
+    if (!isDeepStrictEqual(sorted([...variables]), sorted(allowed))) {
       add(
         `service ${name} must receive only the host variables ${sorted(allowed).join(", ") || "of its env file"} (got ${[...variables].join(", ") || "none"})`
       )
     }
-    for (const [key, value] of environment) {
-      if (/PASSWORD|SECRET|TOKEN|PRIVATE_KEY/.test(key) && !String(value).startsWith("${")) {
-        add(`service ${name} must not contain a literal secret (${key})`)
-      }
-    }
+  }
+
+  for (const { path, text, secrets } of composeTexts(config)) {
+    const field = path.join(".")
+    if (secrets.length > 0)
+      add(`${field} must not contain a literal secret (${secrets.join(", ")})`)
+    // The loop above checks these two.
+    if (path[0] === "services" && ["environment", "image"].includes(path[2] ?? "")) continue
+    const accepted = path[0] === "networks" && path[2] === "name" ? ["PORTFOLIO_NET_PREFIX"] : []
+    const refused = hostVariables(text).filter((variable) => !accepted.includes(variable))
+    if (refused.length > 0) add(`${field} must not receive a host variable (${refused.join(", ")})`)
   }
   return errors
 }
+
+// The render has no comments and may leave out what no service uses, but the repository keeps both.
+export const productionSourceErrors = (source: string): string[] =>
+  source.split("\n").flatMap((line, index) => {
+    const secrets = literalSecrets(line)
+    return secrets.length > 0
+      ? [`line ${index + 1} must not contain a literal secret (${secrets.join(", ")})`]
+      : []
+  })
 
 // Development Compose (T04): a pinned PostgreSQL 18 on a loopback port and API, worker and web with
 // hot reload (Compose watch + Node --watch/Astro dev) and the same provisioned roles/schemas.

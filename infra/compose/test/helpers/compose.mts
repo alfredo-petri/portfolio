@@ -76,7 +76,7 @@ const runConfig = (
   env: Record<string, string>,
   options: readonly string[] = []
 ): RenderedCompose => {
-  const args = ["compose", "--project-name", "portfolio-compose-test", "--profile", "jobs"]
+  const args = ["compose", "--project-name", "portfolio-compose-test", "--profile", "*"]
   for (const file of files) args.push("-f", file)
   args.push("config", "--format", "json", ...options)
   const clean = { ...process.env, ...FIXTURE_ENV, ...env }

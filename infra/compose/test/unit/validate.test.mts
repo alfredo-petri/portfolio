@@ -17,6 +17,7 @@ import {
   developmentComposeErrors,
   productionComposeErrors,
   productionReferenceErrors,
+  productionSourceErrors,
 } from "../../validate.mts"
 
 const clone = <T,>(value: T): T => structuredClone(value)
@@ -678,6 +679,146 @@ describe("production Compose allowlists (P3s review round 1)", () => {
     const literal = clone(productionReferences())
     environment(service(literal, "postgres")).POSTGRES_PASSWORD = "literal"
     assert.ok(productionReferenceErrors(literal).some((error) => /literal secret/.test(error)))
+  })
+
+  // Every form goes through the real render: one service with nothing else per field. Returns the
+  // errors about the fields of each one.
+  const probe = (fields: string[]): string[][] => {
+    const image = `image: x@sha256:${"a".repeat(64)}`
+    const services = fields.map(
+      (field, index) => `  probe-${index}:\n    ${image}\n    ${field.replaceAll("\n", "\n    ")}\n`
+    )
+    const source = productionSource().replace(/^services:\n/m, (key) => key + services.join(""))
+    const errors = productionReferenceErrors(productionReferences(source))
+    return fields.map((_field, index) =>
+      errors.filter((error) => error.startsWith(`services.probe-${index}.`))
+    )
+  }
+  const TEXT_FIELDS: Record<string, (text: string) => string> = {
+    "command as a list": (text) => `command: ["sh", "-c", ${JSON.stringify(text)}]`,
+    "command as a text": (text) => `command: ${JSON.stringify(text)}`,
+    "entrypoint as a list": (text) => `entrypoint: ["env", ${JSON.stringify(text)}]`,
+    "entrypoint as a text": (text) => `entrypoint: ${JSON.stringify(text)}`,
+    "healthcheck as a list": (text) =>
+      `healthcheck:\n  test: ["CMD-SHELL", ${JSON.stringify(text)}]`,
+    "healthcheck as a text": (text) => `healthcheck:\n  test: ${JSON.stringify(text)}`,
+    "labels as a map": (text) => `labels:\n  note: ${JSON.stringify(text)}`,
+    "labels as a list": (text) => `labels: [${JSON.stringify(text)}]`,
+    "environment as a map": (text) => `environment:\n  NOTE: ${JSON.stringify(text)}`,
+    "environment as a list": (text) => `environment: [${JSON.stringify(text)}]`,
+    "build arguments": (text) =>
+      `build:\n  context: .\n  args: [${JSON.stringify(`NOTE=${text}`)}]`,
+  }
+
+  it("refuses a literal secret in every field and form", () => {
+    const secrets: [text: string, name: string][] = [
+      ["PASSWORD=hunter2", "PASSWORD"],
+      ["ALERTS_SMTP_PASSWORD=hunter2", "ALERTS_SMTP_PASSWORD"],
+      ["TOKEN=hunter2", "TOKEN"],
+      ["HEARTBEAT_URL=https://status.example.test/x", "HEARTBEAT_URL"],
+      ["DATABASE_URL=postgres://db.example.test/portfolio", "DATABASE_URL"],
+      ["ADDRESS=postgres://portfolio:hunter2@db.example.test/portfolio", "URL credential"],
+      ["ADDRESS=https://hc-ping.com/0190d5a0", "heartbeat URL"],
+      ["PASSWORD=${INNOCENT:-hunter2}", "PASSWORD"],
+      ["ADDRESS=${SIGNOZ_ADMIN_PASSWORD:-hunter2}", "SIGNOZ_ADMIN_PASSWORD"],
+    ]
+    const cases = Object.entries(TEXT_FIELDS).flatMap(([field, write]) =>
+      secrets.map(([text, name]) => ({ field, text, name, yaml: write(text) }))
+    )
+    const errors = probe(cases.map(({ yaml }) => yaml))
+    for (const [index, { field, text, name }] of cases.entries()) {
+      assert.match(errors[index]?.join() ?? "", new RegExp(`\\(${name}`), `${text} in ${field}`)
+    }
+    assert.doesNotMatch(errors.join(), /hunter2|0190d5a0|status\.example/, "no value in the log")
+  })
+
+  it("refuses a literal secret by its key, whatever the type of the value", () => {
+    const fields = [
+      "environment:\n  PASSWORD: hunter2",
+      "environment:\n  ALERTS_SMTP_PASSWORD: 12345678",
+      "environment:\n  HEARTBEAT_URL: https://status.example.test/x",
+      "environment:\n  DATABASE_URL: postgres://db.example.test/portfolio",
+      "environment:\n  SIGNING_KEY: ${INNOCENT}suffix",
+      "labels:\n  io.portfolio.token: hunter2",
+      "build:\n  context: .\n  args:\n    TOKEN: hunter2",
+      'command: ["client", "--password", "hunter2"]',
+      "command: client --password hunter2",
+      'command: \'node -e "login({ password: \\"hunter2\\" })"\'',
+    ]
+    for (const [index, errors] of probe(fields).entries()) {
+      assert.match(errors.join(), /literal secret/, fields[index])
+    }
+  })
+
+  it("refuses a literal secret outside the services, even where Compose drops it", () => {
+    const source = productionSource()
+    for (const block of [
+      "configs:\n  probe:\n    content: PASSWORD=hunter2",
+      "secrets:\n  probe:\n    file: ./x\n    labels:\n      TOKEN: hunter2",
+      "x-probe:\n  ALERTS_SMTP_PASSWORD: hunter2",
+      "# ALERTS_SMTP_PASSWORD=hunter2",
+    ]) {
+      const errors = [
+        ...productionReferenceErrors(productionReferences(`${source}\n${block}\n`)),
+        ...productionSourceErrors(`${source}\n${block}\n`),
+      ]
+      assert.ok(
+        errors.some((error) => /literal secret/.test(error)),
+        block
+      )
+    }
+    assert.deepEqual(productionSourceErrors(source), [])
+  })
+
+  it("accepts a host variable only in the fields that the stack uses", () => {
+    const writers = Object.entries(TEXT_FIELDS).filter(
+      ([field]) => !field.startsWith("environment")
+    )
+    for (const variable of ["${SIGNOZ_ADMIN_PASSWORD}", "$ALERTS_SMTP_PASSWORD", "$$${ANY:-}"]) {
+      const errors = probe(writers.map(([, write]) => write(variable)))
+      for (const [index, [field]] of writers.entries()) {
+        const found = errors[index]?.join() ?? ""
+        assert.match(found, /must not receive a host variable/, `${variable} in ${field}`)
+      }
+    }
+    // The container reads its own variable.
+    const own = probe(writers.map(([, write]) => write("PASSWORD=$${POSTGRES_PASSWORD}")))
+    assert.deepEqual(own.flat(), [])
+    const networks = clone(productionReferences())
+    assert.ok(networks.networks?.["net-signoz"])
+    networks.networks["net-signoz"].name = "${SIGNOZ_ADMIN_PASSWORD}"
+    assert.ok(
+      productionReferenceErrors(networks).some((error) => /^networks\.net-signoz\.name/.test(error))
+    )
+  })
+
+  it("counts a variable passed without a value and one after an escaped dollar", () => {
+    for (const [key, value] of [
+      ["ALERTS_RECIPIENT", null],
+      ["NOTE", "$$${ALERTS_RECIPIENT}"],
+      ["${ALERTS_RECIPIENT}", "1"],
+      ["a list", ["ALERTS_RECIPIENT"]],
+    ] as const) {
+      const config = clone(productionReferences())
+      const target = service(config, "worker") as Record<string, unknown>
+      target.environment = Array.isArray(value)
+        ? value
+        : { ...environment(service(config, "worker")), [key]: value }
+      assert.ok(
+        productionReferenceErrors(config).some((error) =>
+          /^service worker must receive only .*got .*ALERTS_RECIPIENT/.test(error)
+        ),
+        `${key}: ${value}`
+      )
+    }
+  })
+
+  it("sees a service of any profile", () => {
+    const image = `x@sha256:${"a".repeat(64)}`
+    const hidden = productionCompose({ hidden: { image, profiles: ["debug"], ports: ["80:80"] } })
+    const errors = productionComposeErrors(hidden).join()
+    assert.match(errors, /unexpected production service hidden/)
+    assert.match(errors, /service hidden must not declare published ports/)
   })
 
   it("accepts only the reviewed temporary filesystem", () => {
