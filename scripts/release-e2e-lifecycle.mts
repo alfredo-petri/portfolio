@@ -12,12 +12,14 @@ export const runReleaseLifecycle = async <Stack extends StoppableStack, T>({
   proc = process,
 }: {
   createStack: (onCreate: (stack: Stack) => void) => Promise<Stack>
-  run: (stack: Stack) => Promise<T> | T
+  run: (stack: Stack, signal: AbortSignal) => Promise<T> | T
   proc?: SignalProcess
 }): Promise<T | undefined> => {
   let stack: Stack | undefined
   let stopPromise: Promise<void> | undefined
   let signalCode: number | undefined
+  let runPromise: Promise<T> | undefined
+  const abort = new AbortController()
   const stop = (): Promise<void> => {
     stopPromise ??= (async () => {
       try {
@@ -28,17 +30,28 @@ export const runReleaseLifecycle = async <Stack extends StoppableStack, T>({
     })()
     return stopPromise
   }
-  const handleSignal = (code: number): void => {
+  const handleSignal = (code: number, signal: NodeJS.Signals): void => {
     if (signalCode !== undefined) return
     signalCode = code
-    void stop().finally(() => proc.exit(code))
+    abort.abort(signal)
+    void (async () => {
+      try {
+        if (runPromise) await runPromise.catch(() => undefined)
+      } finally {
+        try {
+          await stop()
+        } finally {
+          proc.exit(code)
+        }
+      }
+    })()
   }
   // Persistent handlers keep repeated signals from falling back to the default action and killing
   // the process in the middle of an async cleanup.
   const listeners: { signal: NodeJS.Signals; listener: () => void }[] = [
-    { signal: "SIGINT", listener: () => handleSignal(130) },
-    { signal: "SIGTERM", listener: () => handleSignal(143) },
-    { signal: "SIGHUP", listener: () => handleSignal(129) },
+    { signal: "SIGINT", listener: () => handleSignal(130, "SIGINT") },
+    { signal: "SIGTERM", listener: () => handleSignal(143, "SIGTERM") },
+    { signal: "SIGHUP", listener: () => handleSignal(129, "SIGHUP") },
   ]
   for (const { signal, listener } of listeners) proc.on(signal, listener)
   try {
@@ -47,9 +60,15 @@ export const runReleaseLifecycle = async <Stack extends StoppableStack, T>({
     })
     if (signalCode !== undefined) return undefined
     if (stack === undefined) stack = created
-    const result = await run(created)
-    if (signalCode !== undefined) return undefined
-    return result
+    try {
+      runPromise = Promise.resolve().then(() => run(created, abort.signal))
+      const result = await runPromise
+      if (signalCode !== undefined) return undefined
+      return result
+    } catch (error) {
+      if (signalCode !== undefined) return undefined
+      throw error
+    }
   } finally {
     await stop()
     if (signalCode === undefined) {

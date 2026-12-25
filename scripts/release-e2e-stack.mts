@@ -881,7 +881,8 @@ http {
         previousHttpPort = httpPort
         previousHttpsPort = httpsPort
         const message = error instanceof Error ? error.message : String(error)
-        if (attempt < 3 && /address already in use/i.test(message)) continue
+        if (attempt < 2 && /address already in use|port is already allocated/i.test(message))
+          continue
         throw error
       }
       this.httpPort = httpPort

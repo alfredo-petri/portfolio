@@ -182,6 +182,7 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
         "text/xml",
         "image/svg+xml",
         "application/manifest+json",
+        "text/plain",
       ]) {
         assert.ok(types.split(/\s+/).includes(type), `gzip_types must include ${type}`)
       }
@@ -219,6 +220,12 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
       assertCompression({
         ...files,
         apex: files.apex.replace("gzip_types ", "gzip_types font/woff2 "),
+      })
+    )
+    assert.throws(() =>
+      assertCompression({
+        ...files,
+        apex: files.apex.replace(" text/plain;", ";"),
       })
     )
     assert.throws(() =>
