@@ -1,6 +1,10 @@
 // Validation contract for the production Compose stack (Spec 004, 3.1, 4.1, T01/T02/T07/T44).
-// It runs on `docker compose config --format json` so interpolation, profiles and YAML anchors are
-// resolved before the topology and hardening rules are checked.
+// It runs on two renders of `docker compose config --format json`, never on the text of the file, so
+// quotes, anchors, profiles and extends are resolved first: the interpolated one, for the values, and
+// the one with --no-interpolate, for the variables that they come from.
+import { isDeepStrictEqual } from "node:util"
+
+import { FIREWALL_SUBNETS } from "../firewall/validate.mts"
 
 type ComposeService = {
   image?: string
@@ -145,7 +149,11 @@ const SERVICE_MOUNTS: Record<string, Mount[]> = {
   "config-upload": [
     bind("/etc/portfolio/config-payload.json", "/run/portfolio-config/config-payload.json"),
   ],
-  heartbeat: [ALERTING, bind("/var/lib/portfolio/evidence", "/evidence")],
+  heartbeat: [
+    ALERTING,
+    bind("/run/portfolio/evidence", "/observation"),
+    bind("/var/lib/portfolio/evidence", "/evidence"),
+  ],
 }
 
 // Only these options appear in the stack. A new one, such as cap_add, devices, ipc, pid, userns_mode
@@ -213,20 +221,93 @@ const REQUIRED_SERVICES = Object.keys(SERVICE_NETWORKS)
 
 const RELEASE_SERVICES = ["api-a", "api-b", "worker", "web-a", "web-b", "rum-a", "rum-b"] as const
 
-const REQUIRED_DIGEST_IMAGE_VARS = [
-  "PORTFOLIO_API_IMAGE",
-  "PORTFOLIO_WORKER_IMAGE",
-  "PORTFOLIO_WEB_IMAGE",
-  "PORTFOLIO_RUM_GATEWAY_IMAGE",
-  "PORTFOLIO_OPERATIONS_IMAGE",
-  "SIGNOZ_COLLECTOR_IMAGE",
-  "SIGNOZ_UI_IMAGE",
-  "SIGNOZ_KEEPER_IMAGE",
-  "SIGNOZ_CLICKHOUSE_IMAGE",
-] as const
+// Variable that names the image of each service. The first group comes from the release manifest or the
+// T0 inventory and has no default; the second is pinned here.
+const REQUIRED_IMAGES: Record<string, string> = {
+  "api-a": "PORTFOLIO_API_IMAGE",
+  "api-b": "PORTFOLIO_API_IMAGE",
+  migration: "PORTFOLIO_API_IMAGE",
+  worker: "PORTFOLIO_WORKER_IMAGE",
+  "web-a": "PORTFOLIO_WEB_IMAGE",
+  "web-b": "PORTFOLIO_WEB_IMAGE",
+  "rum-a": "PORTFOLIO_RUM_GATEWAY_IMAGE",
+  "rum-b": "PORTFOLIO_RUM_GATEWAY_IMAGE",
+  "local-retention": "PORTFOLIO_OPERATIONS_IMAGE",
+  backup: "PORTFOLIO_OPERATIONS_IMAGE",
+  "erasure-export": "PORTFOLIO_OPERATIONS_IMAGE",
+  "config-upload": "PORTFOLIO_OPERATIONS_IMAGE",
+  "backup-verify": "PORTFOLIO_OPERATIONS_IMAGE",
+  heartbeat: "PORTFOLIO_OPERATIONS_IMAGE",
+  "signoz-schema-migrator": "SIGNOZ_COLLECTOR_IMAGE",
+  "signoz-otel-collector": "SIGNOZ_COLLECTOR_IMAGE",
+  "signoz-ui": "SIGNOZ_UI_IMAGE",
+  "signoz-keeper": "SIGNOZ_KEEPER_IMAGE",
+  "signoz-clickhouse": "SIGNOZ_CLICKHOUSE_IMAGE",
+}
+const PINNED_IMAGES: Record<string, string> = {
+  postgres: "PORTFOLIO_POSTGRES_IMAGE",
+  "signoz-metadata-db": "PORTFOLIO_POSTGRES_IMAGE",
+  "signoz-retention": "PORTFOLIO_NODE_IMAGE",
+  "signoz-alert-rules": "PORTFOLIO_NODE_IMAGE",
+  "signoz-ui-forwarder": "PORTFOLIO_NODE_IMAGE",
+}
 
-// Upstream images that are not part of the release manifest.
-const PINNED_IMAGE_VARS = ["PORTFOLIO_POSTGRES_IMAGE", "PORTFOLIO_NODE_IMAGE"] as const
+// Host env file of each service, under /etc/portfolio.
+const SERVICE_ENV_FILES: Record<string, string> = {
+  "api-a": "api.env",
+  "api-b": "api.env",
+  worker: "worker.env",
+  "web-a": "web.env",
+  "web-b": "web.env",
+  "rum-a": "rum.env",
+  "rum-b": "rum.env",
+  migration: "migration.env",
+  "local-retention": "local-retention.env",
+  backup: "backup.env",
+  "erasure-export": "erasure-export.env",
+  "config-upload": "config-upload.env",
+  "backup-verify": "backup-verify.env",
+  heartbeat: "heartbeat.env",
+}
+
+const RELEASE_METADATA = ["SERVICE_COMMIT_SHA", "SERVICE_VERSION"]
+const CLICKHOUSE_LOGIN = ["SIGNOZ_CLICKHOUSE_PASSWORD", "SIGNOZ_CLICKHOUSE_USER"]
+const METADATA_LOGIN = ["SIGNOZ_METADATA_DB", "SIGNOZ_METADATA_PASSWORD", "SIGNOZ_METADATA_USER"]
+const SIGNOZ_ADMIN = ["SIGNOZ_ADMIN_EMAIL", "SIGNOZ_ADMIN_PASSWORD"]
+
+// Host variables that each service receives through the Compose file: only the ones it reads.
+const SERVICE_VARIABLES: Record<string, string[]> = {
+  postgres: ["PORTFOLIO_POSTGRES_ADMIN_PASSWORD", "PORTFOLIO_POSTGRES_ADMIN_USER"],
+  "api-a": RELEASE_METADATA,
+  "api-b": RELEASE_METADATA,
+  worker: [...RELEASE_METADATA, "WORKER_CONCURRENCY", "WORKER_HEALTH_PORT"],
+  "web-a": RELEASE_METADATA,
+  "web-b": RELEASE_METADATA,
+  "rum-a": RELEASE_METADATA,
+  "rum-b": RELEASE_METADATA,
+  "signoz-schema-migrator": CLICKHOUSE_LOGIN,
+  "signoz-otel-collector": CLICKHOUSE_LOGIN,
+  "signoz-clickhouse": [...CLICKHOUSE_LOGIN, "SIGNOZ_CLICKHOUSE_DB"],
+  "signoz-retention": [
+    ...CLICKHOUSE_LOGIN,
+    "SIGNOZ_RETENTION_LOGS_DAYS",
+    "SIGNOZ_RETENTION_METRICS_DAYS",
+    "SIGNOZ_RETENTION_TRACES_DAYS",
+  ],
+  "signoz-metadata-db": METADATA_LOGIN,
+  "signoz-ui": [
+    ...CLICKHOUSE_LOGIN,
+    ...METADATA_LOGIN,
+    ...SIGNOZ_ADMIN,
+    "ALERTS_SMTP_FROM",
+    "ALERTS_SMTP_HOST",
+    "ALERTS_SMTP_PASSWORD",
+    "ALERTS_SMTP_PORT",
+    "ALERTS_SMTP_USERNAME",
+  ],
+  "signoz-alert-rules": [...SIGNOZ_ADMIN, "ALERTS_RECIPIENT", "ALERTS_SUBJECT_PREFIX"],
+  "signoz-ui-forwarder": ["SIGNOZ_UI_SOCKET_PATH"],
+}
 
 const JOB_SERVICES = [
   "migration",
@@ -353,7 +434,8 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     const { resources } = (service.deploy ?? {}) as { resources?: Record<string, unknown> }
     if (Object.keys(resources ?? {}).some((key) => key !== "limits"))
       add(`service ${name} must not reserve host resources or devices`)
-    if ((service.tmpfs ?? []).some((entry) => !/^\/tmp:rw,noexec,nosuid,nodev,/.test(entry))) {
+    const temporary = /^\/tmp:rw,noexec,nosuid,nodev,mode=1777,size=\d+m$/
+    if ((service.tmpfs ?? []).some((entry) => !temporary.test(entry))) {
       add(`service ${name} accepts only a private noexec tmpfs at /tmp`)
     }
     for (const [network, options] of Object.entries(service.networks ?? {})) {
@@ -423,50 +505,49 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
   }
 
-  // Networks: every internal network uses internal:true plus gateway_mode_ipv4=isolated and carries
-  // its role label; egress networks are not internal and carry their destination label.
+  // Networks: an internal one has no route out and no address on the host; an egress one keeps the NAT
+  // gateway. The firewall rules only cover these subnets.
   const networks = config.networks ?? {}
-  const expectedNetworkNames = [...Object.keys(INTERNAL_NETWORKS), ...Object.keys(EGRESS_NETWORKS)]
-  for (const name of expectedNetworkNames) {
-    const network = networks[name]
+  const expectedNetworks = [...Object.keys(INTERNAL_NETWORKS), ...Object.keys(EGRESS_NETWORKS)]
+  for (const name of expectedNetworks) {
+    const network = networks[name] as Record<string, unknown> | undefined
     if (!network) {
       add(`network ${name} is required`)
       continue
     }
-    if (network.driver !== "bridge") add(`network ${name} driver must be bridge`)
-    if (network.enable_ipv6 !== false) add(`network ${name} must disable IPv6`)
-    if (name in INTERNAL_NETWORKS) {
-      if (network.internal !== true) add(`network ${name} must set internal: true`)
-      if (network.driver_opts?.["com.docker.network.bridge.gateway_mode_ipv4"] !== "isolated") {
-        add(`network ${name} must set gateway_mode_ipv4=isolated`)
-      }
-      if (network.labels?.["io.portfolio.network.class"] !== "internal") {
-        add(`network ${name} must carry label io.portfolio.network.class=internal`)
-      }
-      if (network.labels?.["io.portfolio.network.function"] !== INTERNAL_NETWORKS[name]) {
+    const internal = name in INTERNAL_NETWORKS
+    const expected: Record<string, unknown> = {
+      driver: "bridge",
+      enable_ipv6: false,
+      internal: internal ? true : undefined,
+      driver_opts: internal
+        ? { "com.docker.network.bridge.gateway_mode_ipv4": "isolated" }
+        : undefined,
+      ipam: { config: [{ subnet: FIREWALL_SUBNETS[name as keyof typeof FIREWALL_SUBNETS] }] },
+      labels: internal
+        ? {
+            "io.portfolio.network.class": "internal",
+            "io.portfolio.network.function": INTERNAL_NETWORKS[name],
+          }
+        : {
+            "io.portfolio.network.class": "egress",
+            "io.portfolio.network.destination": EGRESS_NETWORKS[name],
+          },
+    }
+    for (const option of new Set([...Object.keys(expected), ...Object.keys(network)])) {
+      const found = network[option]
+      if (option === "name") continue
+      // Compose leaves out a false `internal`.
+      if (option === "internal" && !found && !expected[option]) continue
+      if (!isDeepStrictEqual(found, expected[option])) {
         add(
-          `network ${name} must carry label io.portfolio.network.function=${INTERNAL_NETWORKS[name]}`
-        )
-      }
-    } else {
-      if (network.internal === true) {
-        add(`egress network ${name} must not be internal:true (it needs the NAT gateway)`)
-      }
-      if (network.driver_opts?.["com.docker.network.bridge.gateway_mode_ipv4"] === "isolated") {
-        add(`egress network ${name} must not use gateway_mode_ipv4=isolated`)
-      }
-      if (network.labels?.["io.portfolio.network.class"] !== "egress") {
-        add(`network ${name} must carry label io.portfolio.network.class=egress`)
-      }
-      if (network.labels?.["io.portfolio.network.destination"] !== EGRESS_NETWORKS[name]) {
-        add(
-          `network ${name} must carry label io.portfolio.network.destination=${EGRESS_NETWORKS[name]}`
+          `network ${name} ${option} must be ${JSON.stringify(expected[option])} (got ${JSON.stringify(found)})`
         )
       }
     }
   }
   for (const name of Object.keys(networks)) {
-    if (!expectedNetworkNames.includes(name)) add(`unexpected network ${name} in production`)
+    if (!expectedNetworks.includes(name)) add(`unexpected network ${name} in production`)
   }
 
   // Hardened services: non-root users, read-only rootfs, dropped capabilities, no new privileges,
@@ -876,50 +957,46 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
   return errors
 }
 
-export const productionSourceErrors = (source: string): string[] => {
+// Checks the render without interpolation: which host variables each value comes from.
+export const productionReferenceErrors = (config: ComposeConfig): string[] => {
   const errors: string[] = []
-  // Comments may mention the forbidden key; only directives count.
-  const directives = source
-    .split("\n")
-    .map((line) => line.replace(/\s+#.*$/, ""))
-    .join("\n")
-  if (/^\s*ports\s*:/m.test(directives)) errors.push("production Compose must not declare ports:")
-  if (/^\s*build\s*:/m.test(directives)) errors.push("production Compose must not build images")
-  if (/^\s*expose\s*:/m.test(directives)) {
-    errors.push("production Compose must not expose ports (expose is not needed with sockets)")
-  }
-  for (const match of source.matchAll(/\b(PASSWORD|SECRET|TOKEN|PRIVATE_KEY)\s*[:=]\s*(?!\$)/g)) {
-    errors.push(`production Compose must not contain a literal secret (${match[1]})`)
-  }
-  for (const variable of REQUIRED_DIGEST_IMAGE_VARS) {
-    if (!source.includes(`\${${variable}:?`)) {
-      errors.push(`production Compose must require the pinned digest variable ${variable} with :?`)
+  const add = (message: string) => errors.push(message)
+  for (const [name, service] of Object.entries(config.services)) {
+    const image = String(service.image)
+    const required = REQUIRED_IMAGES[name]
+    // `:?` is the only form that refuses both a missing and an empty value.
+    const expected = required
+      ? new RegExp(`^\\$\\{${required}:\\?[^{}]*\\}$`)
+      : new RegExp(`^\\$\\{${PINNED_IMAGES[name]}:-[a-z0-9./:-]+@sha256:[0-9a-f]{64}\\}$`)
+    if (!expected.test(image)) {
+      add(`service ${name} must not accept the image reference ${image}`)
     }
-  }
-  // `${VAR-…}` and `${VAR:+…}` would also give an image a value that did not come from the manifest.
-  for (const [, reference = ""] of directives.matchAll(/^\s*image\s*:\s*(.*?)\s*$/gm)) {
-    const required = /^\$\{([A-Z_]+):\?[^}]*\}$/.exec(reference)?.[1]
-    const pinned = /^\$\{([A-Z_]+):-[^\s}]+@sha256:[0-9a-f]{64}\}$/.exec(reference)?.[1]
-    if (REQUIRED_DIGEST_IMAGE_VARS.some((name) => name === required)) continue
-    if (PINNED_IMAGE_VARS.some((name) => name === pinned)) continue
-    errors.push(`production Compose must not accept the image reference ${reference}`)
-  }
-  for (const path of [
-    "/etc/portfolio/api.env",
-    "/etc/portfolio/worker.env",
-    "/etc/portfolio/web.env",
-    "/etc/portfolio/rum.env",
-    "/etc/portfolio/migration.env",
-    "/etc/portfolio/local-retention.env",
-    "/etc/portfolio/backup.env",
-    "/etc/portfolio/erasure-export.env",
-    "/etc/portfolio/config-upload.env",
-    "/etc/portfolio/backup-verify.env",
-    "/etc/portfolio/heartbeat.env",
-    "/etc/portfolio/signoz.env",
-  ]) {
-    if (!source.includes(path))
-      errors.push(`production Compose must reference host env file ${path}`)
+
+    const file = SERVICE_ENV_FILES[name]
+    const files = file ? [{ path: `/etc/portfolio/${file}`, required: false }] : undefined
+    if (!isDeepStrictEqual(service.env_file, files)) {
+      add(
+        `service ${name} env_file must be ${JSON.stringify(files)} (got ${JSON.stringify(service.env_file)})`
+      )
+    }
+
+    const environment = Object.entries(service.environment ?? {})
+    const variables = new Set(
+      environment.flatMap(([, value]) =>
+        [...String(value).matchAll(/(?<!\$)\$\{?([A-Za-z_]\w*)/g)].map(([, variable]) => variable)
+      )
+    )
+    const allowed = SERVICE_VARIABLES[name] ?? []
+    if (!isDeepStrictEqual(sorted([...variables] as string[]), sorted(allowed))) {
+      add(
+        `service ${name} must receive only the host variables ${sorted(allowed).join(", ") || "of its env file"} (got ${[...variables].join(", ") || "none"})`
+      )
+    }
+    for (const [key, value] of environment) {
+      if (/PASSWORD|SECRET|TOKEN|PRIVATE_KEY/.test(key) && !String(value).startsWith("${")) {
+        add(`service ${name} must not contain a literal secret (${key})`)
+      }
+    }
   }
   return errors
 }

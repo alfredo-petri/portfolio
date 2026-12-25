@@ -4,7 +4,7 @@ import { createServer } from "node:http"
 import { resolve } from "node:path"
 import { describe, it } from "node:test"
 
-import { productionCompose, productionSource } from "../helpers/compose.mts"
+import { productionCompose } from "../helpers/compose.mts"
 import { productionComposeErrors } from "../../validate.mts"
 
 const must = <T,>(value: T | undefined | null, message = "missing item"): T => {
@@ -165,19 +165,6 @@ describe("production Compose SigNoz inventory validation (PR #29 item 6)", () =>
       productionComposeErrors(retention).some((error) => /apply-retention/.test(error)),
       "removing the retention consumer must fail"
     )
-    const retentionEnv = clone(productionCompose())
-    assert.equal(
-      (must(retentionEnv.services["signoz-retention"]).environment as Record<string, string>)[
-        "SIGNOZ_RETENTION_TRACES_DAYS"
-      ],
-      undefined,
-      "retention must come from /etc/portfolio/signoz.env instead of a hardcoded Compose override"
-    )
-    assert.match(
-      productionSource(),
-      /signoz-retention:[\s\S]*?command:\n {6}- \/app\/apply-retention\.mjs[\s\S]*?path: \/etc\/portfolio\/signoz\.env/
-    )
-
     const noAuth = clone(productionCompose())
     delete (must(noAuth.services["signoz-ui"]).environment as Record<string, string>)[
       "SIGNOZ_SQLSTORE_POSTGRES_DSN"

@@ -71,10 +71,14 @@ export type ComposeNetwork = {
   labels?: Record<string, string>
 }
 
-const runConfig = (files: readonly string[], env: Record<string, string>): RenderedCompose => {
+const runConfig = (
+  files: readonly string[],
+  env: Record<string, string>,
+  options: readonly string[] = []
+): RenderedCompose => {
   const args = ["compose", "--project-name", "portfolio-compose-test", "--profile", "jobs"]
   for (const file of files) args.push("-f", file)
-  args.push("config", "--format", "json")
+  args.push("config", "--format", "json", ...options)
   const clean = { ...process.env, ...FIXTURE_ENV, ...env }
   delete clean.DOCKER_HOST
   const result = spawnSync("docker", args, {
@@ -88,30 +92,44 @@ const runConfig = (files: readonly string[], env: Record<string, string>): Rende
   return JSON.parse(result.stdout) as RenderedCompose
 }
 
-export const productionCompose = (
-  overrides: Record<string, Partial<ComposeService> | string> = {},
-  env: Record<string, string> = {}
+// Renders a copy that is alone in its directory, so the file cannot take anything from another one.
+const renderProduction = (
+  source: string,
+  overrides: Record<string, unknown>,
+  env: Record<string, string>,
+  options: readonly string[] = []
 ): RenderedCompose => {
   const directory = mkdtempSync(join(tmpdir(), "portfolio-compose-"))
   try {
-    const files = [PRODUCTION_COMPOSE]
-    const textOverrides = Object.entries(overrides)
-    if (textOverrides.length > 0) {
-      const overrideFile = join(directory, "override.yml")
-      const services = Object.fromEntries(
-        textOverrides.map(([name, value]) => [
-          name,
-          typeof value === "string" ? `${value}\n` : value,
-        ])
-      )
-      writeFileSync(overrideFile, JSON.stringify({ services }, null, 2))
-      files.push(overrideFile)
+    const files = [join(directory, "compose.yml")]
+    writeFileSync(join(directory, "compose.yml"), source)
+    if (Object.keys(overrides).length > 0) {
+      files.push(join(directory, "override.yml"))
+      writeFileSync(join(directory, "override.yml"), JSON.stringify(overrides))
     }
-    return runConfig(files, env)
+    return runConfig(files, env, options)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
 }
+
+export const productionCompose = (
+  overrides: Record<string, Partial<ComposeService>> = {},
+  env: Record<string, string> = {},
+  networks: Record<string, unknown> = {}
+): RenderedCompose =>
+  renderProduction(
+    productionSource(),
+    {
+      ...(Object.keys(overrides).length > 0 ? { services: overrides } : {}),
+      ...(Object.keys(networks).length > 0 ? { networks } : {}),
+    },
+    env
+  )
+
+// The same file before the interpolation, with the variables that each value comes from.
+export const productionReferences = (source: string = productionSource()): RenderedCompose =>
+  renderProduction(source, {}, {}, ["--no-interpolate", "--no-env-resolution"])
 
 export const productionSource = (): string => readFileSync(PRODUCTION_COMPOSE, "utf8")
 

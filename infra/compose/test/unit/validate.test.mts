@@ -7,6 +7,7 @@ import {
   developmentCompose,
   FIXTURE_ENV,
   productionCompose,
+  productionReferences,
   productionSource,
   type ComposeNetwork,
   type ComposeService,
@@ -15,7 +16,7 @@ import {
 import {
   developmentComposeErrors,
   productionComposeErrors,
-  productionSourceErrors,
+  productionReferenceErrors,
 } from "../../validate.mts"
 
 const clone = <T,>(value: T): T => structuredClone(value)
@@ -66,13 +67,8 @@ describe("production Compose validation (T02/T07/T44)", () => {
     }
   })
 
-  it("keeps the production source free of literals, builds and exposed ports", () => {
-    const source = productionSource()
-    assert.deepEqual(productionSourceErrors(source), [])
-    assert.match(source, /PORTFOLIO_POSTGRES_ADMIN_PASSWORD:\?/)
-    assert.match(source, /PORTFOLIO_API_IMAGE:\?/)
-    assert.match(source, /SERVICE_COMMIT_SHA:\?/)
-    assert.doesNotMatch(source, /image:\s*\S+:latest\b/)
+  it("takes every image, secret and host variable from the expected reference", () => {
+    assert.deepEqual(productionReferenceErrors(productionReferences()), [])
   })
 
   it("rejects a mutable tag, a missing digest or a missing required service", () => {
@@ -316,7 +312,7 @@ describe("production Compose hardening additions (review round 1)", () => {
     assert.ok(productionComposeErrors(build).some((error) => /build/.test(error)))
     const ipv6 = clone(productionCompose())
     network(ipv6, "net-api-pg").enable_ipv6 = true
-    assert.ok(productionComposeErrors(ipv6).some((error) => /IPv6/.test(error)))
+    assert.ok(productionComposeErrors(ipv6).some((error) => /enable_ipv6/.test(error)))
     const init = clone(productionCompose())
     service(init, "worker").init = false
     assert.ok(productionComposeErrors(init).some((error) => /init/.test(error)))
@@ -480,27 +476,6 @@ describe("production Compose hardening additions (P3m review round 3)", () => {
       "worker without OTLP must fail validation"
     )
   })
-
-  it("requires :? digest variables and rejects a default digest for the worker image", () => {
-    const source = productionSource()
-    const mutated = source.replace(
-      "${PORTFOLIO_WORKER_IMAGE:?set the pinned worker image}",
-      "${PORTFOLIO_WORKER_IMAGE:-ghcr.io/alfredo-petri/portfolio-worker@sha256:" +
-        "a".repeat(64) +
-        "}"
-    )
-    assert.notEqual(mutated, source)
-    assert.ok(
-      productionSourceErrors(mutated).some((error) => /PORTFOLIO_WORKER_IMAGE/.test(error)),
-      "a default digest instead of :? must fail validation"
-    )
-    const missing = source.replace(/\$\{SIGNOZ_UI_IMAGE:\?[^}]+\}/, "")
-    assert.notEqual(missing, source)
-    assert.ok(
-      productionSourceErrors(missing).some((error) => /SIGNOZ_UI_IMAGE/.test(error)),
-      "a missing required image variable must fail validation"
-    )
-  })
 })
 
 describe("production Compose allowlists (P3s review round 1)", () => {
@@ -609,28 +584,132 @@ describe("production Compose allowlists (P3s review round 1)", () => {
     }
   })
 
-  it("accepts an image only from a required variable or a pinned upstream default", () => {
+  const workerImage = "image: ${PORTFOLIO_WORKER_IMAGE:?set the pinned worker image}"
+  const refusedSource = (replacement: string, pattern: RegExp, label: string): void => {
     const source = productionSource()
-    const required = "${PORTFOLIO_WORKER_IMAGE:?set the pinned worker image}"
+    const mutated = source.replace(workerImage, replacement)
+    assert.notEqual(mutated, source)
+    const errors = productionReferenceErrors(productionReferences(mutated))
+    assert.ok(
+      errors.some((error) => pattern.test(error)),
+      `${label} must be refused, got: ${JSON.stringify(errors)}`
+    )
+  }
+
+  it("accepts an image only from its own required variable or a pinned upstream default", () => {
     const digest = `ghcr.io/x/y@sha256:${"a".repeat(64)}`
     for (const reference of [
       `\${PORTFOLIO_WORKER_IMAGE-${digest}}`,
       `\${PORTFOLIO_WORKER_IMAGE:-${digest}}`,
       `\${PORTFOLIO_WORKER_IMAGE:+${digest}}`,
-      `\${PORTFOLIO_WORKER_IMAGE?unset only}`,
+      "${PORTFOLIO_WORKER_IMAGE?unset only}",
+      "${PORTFOLIO_API_IMAGE:?the image of another service}",
       "$PORTFOLIO_WORKER_IMAGE",
       digest,
     ]) {
-      // Another service keeps the required form, so the presence of the variable is not enough.
-      const mutated = source.replace(required, reference).concat(`# ${required}\n`)
-      assert.ok(
-        productionSourceErrors(mutated).some((error) => error.includes(reference)),
-        `${reference} must be refused`
-      )
+      const pattern = /service worker must not accept the image reference/
+      refusedSource(`image: "${reference}"`, pattern, reference)
+      // The same key in the other forms of YAML.
+      refusedSource(`"image": "${reference}"`, pattern, `quoted key with ${reference}`)
+      refusedSource(`? image\n    : "${reference}"`, pattern, `explicit key with ${reference}`)
     }
+    const source = productionSource()
     const mutable = source.replace(/(PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim)@sha256:\w+/, "$1")
     assert.notEqual(mutable, source)
-    assert.ok(productionSourceErrors(mutable).some((error) => /image reference/.test(error)))
+    assert.ok(
+      productionReferenceErrors(productionReferences(mutable)).some((error) =>
+        /signoz-retention must not accept the image/.test(error)
+      )
+    )
+  })
+
+  it("takes nothing from another file and checks what extends brings from the same one", () => {
+    const source = productionSource()
+    const extended = source.replace(
+      workerImage,
+      `${workerImage}\n    extends: {file: other.yml, service: x}`
+    )
+    assert.throws(() => productionReferences(extended), /other\.yml/)
+    const included = `include: [other.yml]\n${source}`
+    assert.throws(() => productionReferences(included), /other\.yml/)
+    refusedSource(
+      "extends: {service: api-a}",
+      /service worker must not accept the image/,
+      "extends"
+    )
+  })
+
+  it("gives each service only the host variables and the env file that it reads", () => {
+    const leaks: Array<[string, string]> = [
+      ["signoz-retention", "SIGNOZ_ADMIN_PASSWORD"],
+      ["signoz-retention", "SIGNOZ_METADATA_PASSWORD"],
+      ["signoz-otel-collector", "SIGNOZ_ADMIN_PASSWORD"],
+      ["heartbeat", "ALERTS_SMTP_PASSWORD"],
+      ["api-a", "PORTFOLIO_POSTGRES_ADMIN_PASSWORD"],
+    ]
+    for (const [name, variable] of leaks) {
+      const config = clone(productionReferences())
+      const target = service(config, name)
+      target.environment = { ...target.environment, INNOCENT: `\${${variable}:-}` }
+      assert.ok(
+        productionReferenceErrors(config).some((error) =>
+          error.startsWith(`service ${name} must receive only`)
+        ),
+        `${name} must not receive ${variable}`
+      )
+    }
+    const shared = clone(productionReferences())
+    service(shared, "signoz-retention").env_file = [
+      { path: "/etc/portfolio/signoz.env", required: false },
+    ]
+    assert.ok(
+      productionReferenceErrors(shared).some((error) => /signoz-retention env_file/.test(error))
+    )
+    const swapped = clone(productionReferences())
+    service(swapped, "worker").env_file = service(swapped, "api-a").env_file
+    assert.ok(productionReferenceErrors(swapped).some((error) => /worker env_file/.test(error)))
+    const literal = clone(productionReferences())
+    environment(service(literal, "postgres")).POSTGRES_PASSWORD = "literal"
+    assert.ok(productionReferenceErrors(literal).some((error) => /literal secret/.test(error)))
+  })
+
+  it("accepts only the reviewed temporary filesystem", () => {
+    for (const entry of [
+      "/tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m,exec,suid,dev",
+      "/tmp:rw,noexec,nosuid,nodev,exec,mode=1777,size=16m",
+      "/tmp",
+      "/etc:rw,noexec,nosuid,nodev,mode=1777,size=16m",
+    ]) {
+      const config = clone(productionCompose())
+      service(config, "worker").tmpfs = [entry]
+      assert.ok(
+        productionComposeErrors(config).some((error) =>
+          /worker accepts only a private/.test(error)
+        ),
+        `${entry} must be refused`
+      )
+    }
+  })
+
+  it("accepts only the reviewed definition of each network", () => {
+    const mode = "com.docker.network.bridge.gateway_mode_ipv4"
+    const mutations: Array<[string, Record<string, unknown>]> = [
+      ["net-egress-api", { driver_opts: { [mode]: "nat-unprotected" } }],
+      ["net-egress-api", { driver_opts: { [mode]: "routed" } }],
+      ["net-signoz", { driver_opts: { [mode]: "nat-unprotected" } }],
+      ["net-signoz", { driver_opts: { "com.docker.network.bridge.name": "eth0" } }],
+      ["net-signoz", { ipam: { config: [{ subnet: "172.31.5.0/24" }] } }],
+      ["net-egress-r2", { ipam: { config: [{ subnet: "10.0.0.0/24" }] } }],
+      ["net-egress-r2", { attachable: true }],
+      ["net-egress-alerts", { labels: { "io.portfolio.network.class": "internal" } }],
+    ]
+    for (const [name, change] of mutations) {
+      const errors = productionComposeErrors(productionCompose({}, {}, { [name]: change }))
+      assert.ok(
+        errors.some((error) => error.startsWith(`network ${name} `)),
+        `${name} ${JSON.stringify(change)} must be refused, got: ${JSON.stringify(errors)}`
+      )
+    }
   })
 
   it("keeps the product independent of the telemetry", () => {

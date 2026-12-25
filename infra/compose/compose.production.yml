@@ -443,10 +443,10 @@ services:
       - node
     command:
       - /app/apply-retention.mjs
-    env_file:
-      - path: /etc/portfolio/signoz.env
-        required: false
     environment:
+      SIGNOZ_RETENTION_TRACES_DAYS: ${SIGNOZ_RETENTION_TRACES_DAYS:-7}
+      SIGNOZ_RETENTION_METRICS_DAYS: ${SIGNOZ_RETENTION_METRICS_DAYS:-30}
+      SIGNOZ_RETENTION_LOGS_DAYS: ${SIGNOZ_RETENTION_LOGS_DAYS:-14}
       NODE_DISABLE_COMPILE_CACHE: "1"
       SIGNOZ_CLICKHOUSE_USER: ${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}
       SIGNOZ_CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
@@ -952,6 +952,7 @@ services:
       - node
     command:
       - /app/alerting/heartbeat.mjs
+      - /observation
       - /evidence
     env_file:
       - path: /etc/portfolio/heartbeat.env
@@ -961,6 +962,10 @@ services:
       - type: bind
         source: /opt/portfolio/infra/alerting
         target: /app/alerting
+        read_only: true
+      - type: bind
+        source: /run/portfolio/evidence
+        target: /observation
         read_only: true
       - type: bind
         source: /var/lib/portfolio/evidence
