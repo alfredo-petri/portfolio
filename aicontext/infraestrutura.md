@@ -139,7 +139,7 @@ Depois ele recarrega, prova a geração, sonda de novo e, só com o destino aind
 
 ### CLI de operação (P3y)
 
-`node infra/deploy/cli.mts [--config <arquivo>] <comando>` executa uma operação por processo, com a trava de deploy. Roda no host, porque precisa dos processos do Nginx: exige Node 26, o cliente Docker e `flock`, e nenhuma dependência npm.
+`node infra/deploy/cli.mts [--config <arquivo>] <comando>` executa uma operação por processo, com a trava de deploy. Roda no host, por [exceção à regra dos jobs](decisoes.md) que vale só para a CLI e para o timer do `retire`, porque precisa dos processos do Nginx: exige Node 26 instalado no host com versão fixada e verificada, fora do `PATH` geral, o cliente Docker e `flock`, e nenhuma dependência npm.
 
 | Comando | Efeito |
 | --- | --- |
@@ -188,7 +188,7 @@ O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stde
 1. Com o Nginx rodando e um só slot de cada serviço no ar, o do include, execute `init`. Ele registra o ID e o digest reais de cada contêiner e recusa slot vazio, os dois slots vivos, contêiner não pronto ou imagem sem digest. Depois executa `recover`, que recarrega o Nginx e prova que ele carregou esse include.
 2. Se `init` for interrompido antes de gravar os quatro estados, execute-o de novo: ele completa os que faltam e não altera os existentes. Se todos já existirem, ele recusa com `state_exists`; use `recover`. Enquanto a prova faltar, todo comando acusa `loaded_include_unproven`.
 
-**Contrato do timer de `retire`** (a unidade entra na segunda etapa): serviço `oneshot` que executa `retire` a cada 5 minutos, com `SuccessExitStatus=75`, porque outra operação em curso não é falha, `TimeoutStartSec=15min`, `KillMode=mixed` e `TimeoutStopSec=15min`. O padrão `KillMode=control-group` envia o `SIGTERM` a todo o cgroup e mataria o `docker` ou o reload em curso, mesmo em sessão própria. Com `mixed`, só a CLI recebe o sinal, e ela termina a operação antes de sair. Um slot além do segundo limite gera o alerta uma vez, mas o comando continua saindo com `3` até a aposentadoria terminar, para a unidade seguir falha. Como a conferência final cobre os quatro serviços, a unidade também falha se um deles estiver fora do ar. **Bloqueado** pela decisão sobre o Node no host, nas pendências abaixo.
+**Contrato do timer de `retire`** (a unidade entra na segunda etapa): serviço `oneshot` que executa `retire` a cada 5 minutos, com `SuccessExitStatus=75`, porque outra operação em curso não é falha, `TimeoutStartSec=15min`, `KillMode=mixed` e `TimeoutStopSec=15min`. O padrão `KillMode=control-group` envia o `SIGTERM` a todo o cgroup e mataria o `docker` ou o reload em curso, mesmo em sessão própria. Com `mixed`, só a CLI recebe o sinal, e ela termina a operação antes de sair. Um slot além do segundo limite gera o alerta uma vez, mas o comando continua saindo com `3` até a aposentadoria terminar, para a unidade seguir falha. Como a conferência final cobre os quatro serviços, a unidade também falha se um deles estiver fora do ar. O timer usa o Node 26 do host (pré-requisito e liberação da unidade nas pendências abaixo).
 
 **Verificar:** `pnpm test` e `PORTFOLIO_DOCKER_CONTEXT=rootless pnpm test:deploy`.
 
@@ -200,7 +200,7 @@ A CLI existe, mas **não use o orquestrador em produção** antes de fechar os i
 - **Um só serviço `worker`:** o Compose não tem os slots `a` e `b` do worker.
 - **`portfolio.service` e os slots:** a unidade executa `docker compose up -d` com os dois slots de cada serviço, então o boot e o `reload` sobem slots que o orquestrador considera aposentados. Definir quem inicia os contêineres dos slots.
 - **Timer do `retire`:** sem ele, uma aposentadoria adiada não termina e bloqueia novas promoções.
-- **Node no host (decisão pendente do proprietário):** a CLI roda com `node` direto no host, porque precisa dos processos do Nginx. A regra dos jobs é [nunca usar Node direto no host](decisoes.md), e o validador das unidades a recusa. Sem uma exceção aprovada, ou outra forma de executar, não use a CLI em produção nem crie o timer. A regra e o validador seguem inalterados.
+- **Node 26 no host:** a [exceção à regra dos jobs](decisoes.md) cobre só `infra/deploy/cli.mts` e o timer do `retire` que a executa; os demais jobs continuam em contêiner. Antes do uso em produção, instale o Node 26 no host em versão fixada e verificada, fora do `PATH` geral, e aponte a CLI e o timer para ele. Na segunda etapa, o validador das unidades (`infra/systemd/validate.mts`, outra branch) deve liberar Node apenas para a unidade do `retire`, com teste que recuse nas demais; até essa liberação, a unidade do timer não pode ser habilitada.
 - **Manifesto final selado (P3u):** a [spec 004](../specs/004-infraestrutura.md) recusa promoção sem ele, e ele ainda não é gerado. `promote` precisa exigir o manifesto e conferir o digest contra ele antes do primeiro uso em produção; até lá, só avisa.
 - **Implantação da CLI:** falta incluir `infra/deploy` e `deploy.json` nos arquivos do host.
 

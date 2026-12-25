@@ -94,7 +94,20 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     }
     assert.match(section, /`portfolio\.service` e os slots/)
     assert.match(section, /Timer do `retire`/)
-    assert.match(section, /Node no host \(decisão pendente do proprietário\)/)
+    assert.match(section, /Node 26 no host/)
+    assert.match(section, /fora do `PATH` geral/)
+    assert.match(section, /teste que recuse nas demais/)
+    assert.doesNotMatch(section, /decisão pendente do proprietário/)
     assert.match(section, /Manifesto final selado/)
+  })
+  it("registers the owner exception for Node on the host in the decisions", () => {
+    const decisions = readFileSync(
+      resolve(import.meta.dirname, "../../../../aicontext/decisoes.md"),
+      "utf8"
+    )
+    assert.match(decisions, /Exceção de Node no host para a CLI de deploy/)
+    assert.match(decisions, /infra\/deploy\/cli\.mts/)
+    assert.match(decisions, /timer do `retire`/)
+    assert.match(decisions, /Alternativa rejeitada/)
   })
 })
