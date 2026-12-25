@@ -151,6 +151,7 @@ type SignedRequestOptions = {
   query?: Record<string, string>
   body?: Uint8Array
   headers?: Record<string, string>
+  signal?: AbortSignal
 }
 
 const validateBase = (options: S3StorageOptions) => {
@@ -236,6 +237,7 @@ export const sendSignedS3Request = async (
     method: request.method,
     headers: { ...headers, authorization },
     body: request.method === "GET" || request.method === "HEAD" ? undefined : body,
+    signal: request.signal,
   })
   const responseBody = new Uint8Array(await response.arrayBuffer())
   if (!response.ok) {

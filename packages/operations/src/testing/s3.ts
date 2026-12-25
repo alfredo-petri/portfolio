@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { sendSignedS3Request } from "../s3.ts"
+import { ObjectStorageError, sendSignedS3Request, type S3StorageOptions } from "../s3.ts"
 
 // Disposable S3-compatible MinIO container for integration tests. It only uses the explicit Docker
 // context (never DOCKER_HOST), publishes a loopback port and removes everything it created.
@@ -33,6 +33,86 @@ const docker = (args: readonly string[], timeout = 120_000) => {
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+const describeError = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error)
+
+type ReadinessSettings = {
+  deadlineMs?: number
+  retryMs?: number
+  requestTimeoutMs?: number
+}
+
+// Waits for a real S3 operation instead of only the liveness endpoint: MinIO answers
+// /minio/health/live before its storage is initialized, while bucket creation returns
+// 503 XMinioServerNotInitialized until then. Only that condition is retried within a single
+// bounded deadline; every other response or transport error fails immediately.
+export const waitForTestS3Ready = async (
+  options: S3StorageOptions,
+  settings: ReadinessSettings = {}
+): Promise<void> => {
+  const deadlineMs = settings.deadlineMs ?? 60_000
+  const retryMs = settings.retryMs ?? 200
+  const requestTimeoutMs = settings.requestTimeoutMs ?? 2_000
+  const deadline = Date.now() + deadlineMs
+  let lastResponse = "no response"
+  for (;;) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      throw new Error(
+        `MinIO liveness probe timed out after ${deadlineMs}ms; last response: ${lastResponse}`
+      )
+    }
+    let response: Response
+    try {
+      response = await fetch(`${options.endpoint}/minio/health/live`, {
+        signal: AbortSignal.timeout(Math.min(requestTimeoutMs, remaining)),
+      })
+    } catch (error) {
+      lastResponse = describeError(error)
+      await sleep(Math.min(retryMs, Math.max(0, deadline - Date.now())))
+      continue
+    }
+    lastResponse = `${response.status} ${response.statusText}`.trim()
+    if (response.ok) break
+    throw new Error(`MinIO liveness probe failed; last response: ${lastResponse}`)
+  }
+  const bucketOptions: S3StorageOptions = {
+    endpoint: options.endpoint,
+    bucket: options.bucket,
+    region: options.region ?? "us-east-1",
+    accessKeyId: options.accessKeyId,
+    secretAccessKey: options.secretAccessKey,
+    checksum: options.checksum ?? "content-md5",
+  }
+  for (;;) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      throw new Error(
+        `MinIO S3 did not initialize within ${deadlineMs}ms; last response: ${lastResponse}`
+      )
+    }
+    try {
+      await sendSignedS3Request(bucketOptions, {
+        method: "PUT",
+        path: `/${bucketOptions.bucket}`,
+        signal: AbortSignal.timeout(Math.min(requestTimeoutMs, Math.max(1, remaining))),
+      })
+      return
+    } catch (error) {
+      if (error instanceof ObjectStorageError) {
+        lastResponse = `${error.status}${error.code ? ` ${error.code}` : ""}`
+        if (error.status === 503 && error.code === "XMinioServerNotInitialized") {
+          await sleep(Math.min(retryMs, Math.max(0, deadline - Date.now())))
+          continue
+        }
+        throw error
+      }
+      lastResponse = describeError(error)
+      throw error
+    }
+  }
+}
 
 export const startTestS3 = async (): Promise<TestS3> => {
   const context = process.env.PORTFOLIO_DOCKER_CONTEXT
@@ -101,19 +181,6 @@ export const startTestS3 = async (): Promise<TestS3> => {
     const port = Number(mapping.slice(mapping.lastIndexOf(":") + 1))
     assert.ok(Number.isInteger(port) && port > 0, `invalid published port: ${mapping}`)
     const endpoint = `http://127.0.0.1:${port}`
-    const deadline = Date.now() + 60_000
-    for (;;) {
-      try {
-        const response = await fetch(`${endpoint}/minio/health/live`, {
-          signal: AbortSignal.timeout(2_000),
-        })
-        if (response.ok) break
-      } catch {
-        // not ready yet
-      }
-      if (Date.now() > deadline) throw new Error("MinIO did not become ready")
-      await sleep(200)
-    }
     const options = {
       endpoint,
       bucket,
@@ -122,7 +189,7 @@ export const startTestS3 = async (): Promise<TestS3> => {
       secretAccessKey,
       checksum: "content-md5" as const,
     }
-    await sendSignedS3Request(options, { method: "PUT", path: `/${bucket}` })
+    await waitForTestS3Ready(options)
     return {
       endpoint,
       bucket,
