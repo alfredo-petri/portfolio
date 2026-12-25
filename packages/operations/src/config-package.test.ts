@@ -197,7 +197,7 @@ describe("config package rejects every private key encoding across the payload",
 })
 
 describe("config payload inspection of large ordinary secrets", () => {
-  // The cost of the inspection depends on the bytes, not only on their size. These two streams fit
+  // The cost of the inspection depends on the bytes, not only on their size. These streams fit
   // the payload limit and are ordinary random content; on the way they opened many decodings and
   // reached the old depth and window limits.
   const stream = (seed: string, size: number): Buffer =>
