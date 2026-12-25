@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import pg from "pg"
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest"
 
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
@@ -27,7 +28,7 @@ import { verifyRemoteState } from "./remote-verification.ts"
 import type { S3ObjectStorage } from "./s3.ts"
 import { decryptErasureBatch, runErasureExportCycle } from "./erasure-export.ts"
 import { parseBackupManifest, parseBaseline } from "./formats.ts"
-import { S3Storage, sendSignedS3Request } from "./s3.ts"
+import { ObjectStorageError, S3Storage, sendSignedS3Request } from "./s3.ts"
 import { createTestBucket, startTestS3, type TestS3 } from "./testing/s3.ts"
 import { createPgToolWrappers } from "./testing/pg-tools.ts"
 
@@ -261,6 +262,22 @@ const failingStorage = (
     return base.putObject(key, data, options)
   },
   getObject: (key) => base.getObject(key),
+  listKeys: (prefix) => base.listKeys(prefix),
+})
+
+const transientOnGet = (
+  base: S3ObjectStorage,
+  blocked: (key: string) => boolean,
+  onCreate?: (key: string) => void
+): S3ObjectStorage => ({
+  putObject: async (key, data, options) => {
+    await base.putObject(key, data, options)
+    onCreate?.(key)
+  },
+  getObject: async (key) => {
+    if (blocked(key)) throw new ObjectStorageError(503, "SlowDown")
+    return base.getObject(key)
+  },
   listKeys: (prefix) => base.listKeys(prefix),
 })
 
@@ -528,6 +545,219 @@ describe("external GFS copies and erasure cycles (Spec 004, 8.1/T14)", () => {
   })
 })
 
+it("fails GFS compensation when a period has daily candidates but none is valid", async () => {
+  const { test, client } = await freshStorage()
+  const age = await generateAgeIdentity()
+  const oldKey = generateEd25519KeyPair()
+  const newKey = generateEd25519KeyPair()
+  const old = await createExternalBackup(
+    await backupOptions(client, new ManualClock("2026-12-20T03:00:00.000Z"), age, oldKey, {
+      keyRef: "host-ed25519:OLD",
+    })
+  )
+  expect(old.manifestKey).toBe("daily/2026-12-20/backup-manifest.json")
+  // Remove the weekly copy so Monday compensation has only the now-revoked daily candidate.
+  const weeklyKey = "weekly/2026-W51/backup-manifest.json"
+  for (const key of await client.listKeys("weekly/2026-W51/")) {
+    await deleteForTest(test, key)
+  }
+  await expect(client.getObject(weeklyKey)).rejects.toThrow(/not found/)
+  const monday = await backupOptions(
+    client,
+    new ManualClock("2026-12-21T03:00:00.000Z"),
+    age,
+    newKey,
+    {
+      keyRef: "host-ed25519:NEW",
+      signingPublicKeys: {
+        "host-ed25519:OLD": {
+          publicKey: oldKey.publicKey,
+          revokedAt: "2026-12-19T00:00:00.000Z",
+        },
+        "host-ed25519:NEW": newKey.publicKey,
+      },
+    }
+  )
+  const alerts: string[] = []
+  await expect(
+    createExternalBackup({ ...monday, alert: (alert) => alerts.push(alert.code) })
+  ).rejects.toThrow(/latest daily backup for copy is invalid/)
+  expect(alerts).toContain("remote-backup-copy-invalid")
+  await expect(client.getObject(weeklyKey)).rejects.toThrow(/not found/)
+})
+
+it("compensates a failed Sunday week on the following Sunday, publishing both weeks", async () => {
+  const { client } = await freshStorage()
+  const age = await generateAgeIdentity()
+  const signing = generateEd25519KeyPair()
+  const keys = { "host-ed25519:test-1": signing.publicKey }
+  const sunday20 = await backupOptions(
+    client,
+    new ManualClock("2026-12-20T03:00:00.000Z"),
+    age,
+    signing,
+    {
+      storage: failingStorage(client, (key) => key === "weekly/2026-W51/backup-manifest.json"),
+    }
+  )
+  await expect(createExternalBackup(sunday20)).rejects.toThrow(/injected boundary failure/)
+  const daily20 = await verifyRemoteBackupSet({
+    storage: client,
+    manifestKey: "daily/2026-12-20/backup-manifest.json",
+    signingPublicKeys: keys,
+  })
+  await expect(client.getObject("weekly/2026-W51/backup-manifest.json")).rejects.toThrow(
+    /not found/
+  )
+  const sunday27 = await backupOptions(
+    client,
+    new ManualClock("2026-12-27T03:00:00.000Z"),
+    age,
+    signing
+  )
+  const next = await createExternalBackup(sunday27)
+  expect(next.weekly).toMatchObject({
+    period: "2026-W52",
+    manifestKey: "weekly/2026-W52/backup-manifest.json",
+    status: "created",
+  })
+  const week51 = await verifyRemoteBackupSet({
+    storage: client,
+    manifestKey: "weekly/2026-W51/backup-manifest.json",
+    signingPublicKeys: keys,
+  })
+  const week52 = await verifyRemoteBackupSet({
+    storage: client,
+    manifestKey: "weekly/2026-W52/backup-manifest.json",
+    signingPublicKeys: keys,
+  })
+  expect(week51.id).toBe(daily20.id)
+  expect(week52.id).toBe(next.manifest.id)
+  expect(await client.getObject(`weekly/2026-W51/${week51.id}/database.dump.age`)).toBeInstanceOf(
+    Uint8Array
+  )
+})
+
+it("treats transient 503 failures while rereading existing sets as storage failures without integrity alerts", async () => {
+  const { client } = await freshStorage()
+  const age = await generateAgeIdentity()
+  const signing = generateEd25519KeyPair()
+  const options = await backupOptions(
+    client,
+    new ManualClock("2026-12-24T03:00:00.000Z"),
+    age,
+    signing
+  )
+  const created = await createExternalBackup(options)
+  // Existing daily verification: manifest GET succeeds, dump GET returns 503.
+  const dumpKey = `daily/2026-12-24/${created.manifest.id}/database.dump.age`
+  const dailyAlerts: string[] = []
+  const dailyRead = await createExternalBackup({
+    ...options,
+    storage: transientOnGet(client, (key) => key === dumpKey),
+    alert: (alert) => dailyAlerts.push(alert.code),
+  }).catch((error: Error) => error)
+  expect(String(dailyRead)).toMatch(/503|SlowDown|unavailable/)
+  expect(dailyAlerts).not.toContain("remote-backup-existing-invalid")
+
+  // Existing weekly copy verification: manifest GET succeeds, copy dump GET returns 503.
+  const weeklySetup = await backupOptions(
+    client,
+    new ManualClock("2026-12-27T03:00:00.000Z"),
+    age,
+    signing
+  )
+  const withWeekly = await createExternalBackup(weeklySetup)
+  const weekly = withWeekly.weekly
+  expect(weekly).not.toBeNull()
+  const weeklyDumpKey = `weekly/${weekly!.period}/${weekly!.manifest.id}/database.dump.age`
+  const weeklyAlerts: string[] = []
+  const weeklyRead = await createExternalBackup({
+    ...weeklySetup,
+    clock: new ManualClock("2026-12-27T12:00:00.000Z"),
+    storage: transientOnGet(client, (key) => key === weeklyDumpKey),
+    alert: (alert) => weeklyAlerts.push(alert.code),
+  }).catch((error: Error) => error)
+  expect(String(weeklyRead)).toMatch(/503|SlowDown|unavailable/)
+  expect(weeklyAlerts).not.toContain("remote-backup-copy-invalid")
+
+  // Created copy verification: manifest PUT succeeds, verification GET of copy dump returns 503.
+  const { client: copyClient } = await freshStorage()
+  const copyOptions = await backupOptions(
+    copyClient,
+    new ManualClock("2026-12-20T03:00:00.000Z"),
+    age,
+    signing
+  )
+  const uploaded = new Set<string>()
+  const copyAlerts: string[] = []
+  const copyRead = await createExternalBackup({
+    ...copyOptions,
+    storage: transientOnGet(
+      copyClient,
+      (key) => key.startsWith("weekly/2026-W51/") && key.endsWith("/database.dump.age"),
+      (key) => uploaded.add(key)
+    ),
+    alert: (alert) => copyAlerts.push(alert.code),
+  }).catch((error: Error) => error)
+  expect(String(copyRead)).toMatch(/503|SlowDown|unavailable/)
+  expect(copyAlerts).not.toContain("remote-backup-copy-invalid")
+  expect(uploaded.size).toBeGreaterThan(0)
+})
+
+it("advances from 23:59:59 to 00:00 between the day check and the snapshot, including an existing next-day set", async () => {
+  const rolloverClock = (before: string, after: string) => {
+    let calls = 0
+    return {
+      now: async () => {
+        const instant = calls === 0 ? before : after
+        calls += 1
+        return new Date(instant)
+      },
+    }
+  }
+  const { client } = await freshStorage()
+  const age = await generateAgeIdentity()
+  const signing = generateEd25519KeyPair()
+  const keys = { "host-ed25519:test-1": signing.publicKey }
+  const rollover = await backupOptions(
+    client,
+    rolloverClock("2026-12-24T23:59:59.000Z", "2026-12-25T00:00:00.000Z") as ManualClock,
+    age,
+    signing
+  )
+  const created = await createExternalBackup(rollover)
+  expect(created.date).toBe("2026-12-25")
+  expect(created.manifestKey).toBe("daily/2026-12-25/backup-manifest.json")
+  expect(created.manifest.snapshotAt).toBe("2026-12-25T00:00:00.000Z")
+  await expect(client.getObject("daily/2026-12-24/backup-manifest.json")).rejects.toThrow(
+    /not found/
+  )
+  expect(
+    await verifyRemoteBackupSet({
+      storage: client,
+      manifestKey: created.manifestKey,
+      signingPublicKeys: keys,
+    })
+  ).toEqual(created.manifest)
+
+  const { client: existingClient } = await freshStorage()
+  const existing = await createExternalBackup(
+    await backupOptions(existingClient, new ManualClock("2026-12-25T00:00:00.000Z"), age, signing)
+  )
+  const before = await existingClient.listKeys("")
+  const late = await createExternalBackup(
+    await backupOptions(
+      existingClient,
+      rolloverClock("2026-12-24T23:59:59.000Z", "2026-12-25T00:00:00.000Z") as ManualClock,
+      age,
+      signing
+    )
+  )
+  expect(late.status).toBe("existing")
+  expect(late.manifest).toEqual(existing.manifest)
+  expect(await existingClient.listKeys("")).toEqual(before)
+})
 describe("encrypted versioned config package (Spec 004, 8.1)", () => {
   it("encrypts, uploads conditionally and keeps an existing version immutable", async () => {
     const { client } = await freshStorage()
@@ -701,6 +931,57 @@ describe("P3q operations CLIs", () => {
       /^external backup verified: [A-Za-z0-9-]+ \(daily\/[0-9]{4}-[0-9]{2}-[0-9]{2}\/backup-manifest\.json\)\n$/
     )
     expect(await client.listKeys("daily/")).toEqual(before)
+  })
+
+  it("runs local-retention and backup-verify CLIs with the non-superuser portfolio_backup role", async () => {
+    const { test, client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const roleClient = new pg.Client({ connectionString: database.backupUrl })
+    roleClient.on("error", () => undefined)
+    await roleClient.connect()
+    try {
+      const { rows } = await roleClient.query<{ current_user: string; rolsuper: boolean }>(
+        "select current_user, rolsuper from pg_catalog.pg_roles where rolname = current_user"
+      )
+      expect(rows).toEqual([{ current_user: "portfolio_backup", rolsuper: false }])
+    } finally {
+      await roleClient.end().catch(() => undefined)
+    }
+    const root = makeRoot()
+    const backups = join(root, "backups")
+    const pruneCli = fileURLToPath(new URL("./cli/prune-local-backups.ts", import.meta.url))
+    const prune = await runCli(pruneCli, {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_BACKUP_DIRECTORY: backups,
+      PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+        "host-ed25519:test-1": signing.publicKey,
+      }),
+    })
+    expect({ code: prune.code, stderr: prune.stderr }).toEqual({ code: 0, stderr: "" })
+    expect(prune.stdout).toMatch(
+      /^local backups pruned: removed=0 kept=0 residues=0 erasures-removed=0 erasures-kept=0\n$/
+    )
+
+    const created = await createExternalBackup(
+      await backupOptions(client, new ManualClock("2026-12-24T03:00:00.000Z"), age, signing)
+    )
+    const verifyCli = fileURLToPath(new URL("./cli/verify-backups.ts", import.meta.url))
+    const verify = await runCli(verifyCli, {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({
+        "host-ed25519:test-1": signing.publicKey,
+      }),
+      PORTFOLIO_R2_ENDPOINT: test.endpoint,
+      PORTFOLIO_R2_BUCKET: test.bucket,
+      PORTFOLIO_R2_ACCESS_KEY_ID: test.accessKeyId,
+      PORTFOLIO_R2_SECRET_ACCESS_KEY: test.secretAccessKey,
+      PORTFOLIO_MAX_BACKUP_AGE_SECONDS: "9000000",
+      PORTFOLIO_MAX_COVERAGE_DELAY_SECONDS: "9000000",
+    })
+    expect({ code: verify.code, stderr: verify.stderr }).toEqual({ code: 0, stderr: "" })
+    expect(verify.stdout).toMatch(/^remote verification ok: manifests=1 batches=1\n$/)
+    expect(created.manifest.id).toBeTruthy()
   })
 })
 

@@ -44,6 +44,7 @@ import {
   type RestorationBundleOptions,
   type RestorationSource,
   type RestorationTargetOptions,
+  type RestorationAlert,
   type TotalLossConfirmation,
   type TotalLossAuditRecord,
 } from "./restoration.ts"
@@ -964,6 +965,119 @@ describe("restoration cases (b) to (g) and union precedence", () => {
   })
 })
 
+describe("erasure fusion and job discard keep organization in the key (P3r)", () => {
+  const database = setupTestDatabase()
+
+  it("preserves the same operationId in two organizations with distinct states and discards only their jobs", async () => {
+    const world = await createWorld()
+    const orgA = await database.createOrganization()
+    const orgB = await database.createOrganization()
+    const orgC = await database.createOrganization()
+    const sharedOperationId = randomUUID()
+    const msgA = randomUUID()
+    const msgB = randomUUID()
+    await database.pool.query(
+      `insert into app.contact_message (organization_id, id, locale, name, email, message, received_at)
+       values ($1, $2, 'en', 'Person A', 'a@example.com', 'Message A', '2026-12-24T09:00:00Z'),
+              ($3, $4, 'en', 'Person B', 'b@example.com', 'Message B', '2026-12-24T09:00:00Z')`,
+      [orgA, msgA, orgB, msgB]
+    )
+    for (const [org, msg] of [
+      [orgA, msgA],
+      [orgB, msgB],
+    ] as const) {
+      await database.pool.query(
+        `insert into app.operation
+           (organization_id, id, actor_key, action, resource_type, resource_id, idempotency_key,
+            request_hash, status, response, created_at)
+         values ($1, $2, 'user:owner', 'contact-message.erase', 'contact-message', $3, $4,
+                 'hash', 'pending', '{"statusCode":202}'::jsonb, '2026-12-24T09:01:00Z')`,
+        [org, sharedOperationId, msg, randomUUID()]
+      )
+      await database.pool.query(
+        `insert into pgboss.job (name, data) values ('contact.erase', $1::jsonb)`,
+        [JSON.stringify({ organizationId: org, operationId: sharedOperationId, messageId: msg })]
+      )
+    }
+    const otherMessageId = randomUUID()
+    await database.pool.query(
+      `insert into pgboss.job (name, data) values ('contact.erase', $1::jsonb)`,
+      [
+        JSON.stringify({
+          organizationId: orgC,
+          operationId: sharedOperationId,
+          messageId: otherMessageId,
+        }),
+      ]
+    )
+    const backup = await takeBackup(world, database.backupUrl)
+    world.clock.set("2026-12-24T10:05:00.000Z")
+    await database.pool.query(
+      `update app.contact_message set name = null, email = null, message = null,
+              erased_at = clock_timestamp() where organization_id = $1 and id = $2`,
+      [orgA, msgA]
+    )
+    await database.pool.query(
+      `update app.operation set status = 'succeeded', result = '{"outcome":"erased"}'::jsonb,
+              completed_at = clock_timestamp() where organization_id = $1 and id = $2`,
+      [orgA, sharedOperationId]
+    )
+    await database.pool.query(
+      `update app.operation set status = 'denied', result = '{"reason":"grant_revoked"}'::jsonb,
+              completed_at = clock_timestamp() where organization_id = $1 and id = $2`,
+      [orgB, sharedOperationId]
+    )
+    const restored = await restoreIntoNewDatabase(
+      world,
+      database,
+      buildBundle(world, database, backup, { finalAt: "2026-12-24T10:11:00.000Z" }),
+      { bootstrap: false }
+    )
+    try {
+      await withTargetPool(restored.adminUrl, restored.name, async (pool) => {
+        const { rows: registry } = await pool.query<{
+          organization_id: string
+          operation_id: string
+          state: string
+        }>(
+          `select organization_id::text as organization_id, operation_id::text as operation_id,
+                  state
+             from app.erasure_registry
+            where operation_id = $1
+            order by organization_id`,
+          [sharedOperationId]
+        )
+        expect(Object.fromEntries(registry.map((row) => [row.organization_id, row.state]))).toEqual(
+          {
+            [orgA]: "done",
+            [orgB]: "denied",
+          }
+        )
+        expect(registry).toHaveLength(2)
+        const state = await pool.query(
+          `select
+             (select erased_at is not null from app.contact_message
+                where organization_id = $1 and id = $2) as a_erased,
+             (select name from app.contact_message
+                where organization_id = $3 and id = $4) as b_name,
+             (select count(*)::int from pgboss.job
+                where data->>'operationId' = $5::text and data->>'organizationId' = $1::text) as a_jobs,
+             (select count(*)::int from pgboss.job
+                where data->>'operationId' = $5::text and data->>'organizationId' = $3::text) as b_jobs,
+             (select count(*)::int from pgboss.job
+                where data->>'operationId' = $5::text and data->>'organizationId' = $6::text) as c_jobs`,
+          [orgA, msgA, orgB, msgB, sharedOperationId, orgC]
+        )
+        expect(state.rows).toEqual([
+          { a_erased: true, b_name: "Person B", a_jobs: 0, b_jobs: 0, c_jobs: 1 },
+        ])
+      })
+    } finally {
+      await dropDatabase(restored.adminUrl, restored.name)
+    }
+  })
+})
+
 describe("restoration reconciles pending registry entries over terminal operations (Spec 004, 8.1, P3r)", () => {
   const database = setupTestDatabase()
 
@@ -1763,6 +1877,171 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
     }
   })
 
+  it("offers audited recomposition from the union of valid batches when the final export regressed", async () => {
+    const world = await createWorld("2026-12-24T09:00:00.000Z")
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const opA = randomUUID()
+    const opB = randomUUID()
+    const entryA: ErasureEntry = {
+      organizationId,
+      operationId: opA,
+      messageId: randomUUID(),
+      occurredAt: "2026-12-24T09:50:00.000Z",
+      state: "done",
+      stateVersion: 2,
+      reason: null,
+      sequence: "5",
+    }
+    const entryB: ErasureEntry = {
+      organizationId,
+      operationId: opB,
+      messageId: randomUUID(),
+      occurredAt: "2026-12-24T09:55:00.000Z",
+      state: "pending",
+      stateVersion: 1,
+      reason: null,
+      sequence: "6",
+    }
+    const unionDestination = createLocalErasureDestination(join(world.root, "union-batches"))
+    await writeCraftedBatch(world, unionDestination, [entryA], "5", "2026-12-24T09:50:00.000Z")
+    await writeCraftedBatch(world, unionDestination, [entryB], "6", "2026-12-24T09:55:00.000Z")
+    let recompositionInput: unknown
+    const audit: unknown[] = []
+    const source: RestorationSource = {
+      kind: "available",
+      stoppedAt: new Date("2026-12-24T10:10:00.000Z"),
+      destination: world.destination,
+      exportFinal: async () =>
+        makeCraftedBatch(
+          world,
+          [
+            {
+              organizationId,
+              operationId: randomUUID(),
+              messageId: randomUUID(),
+              occurredAt: "2026-12-24T10:04:00.000Z",
+              state: "pending",
+              stateVersion: 1,
+              reason: null,
+              sequence: "3",
+            },
+          ],
+          "3",
+          "2026-12-24T10:11:00.000Z"
+        ),
+      recomposeFinal: async (input) => {
+        recompositionInput = input
+        return makeCraftedBatch(world, input.entries, input.sequence, input.coverageAt)
+      },
+      auditRecomposition: async (record) => {
+        audit.push(record)
+      },
+    }
+    const bundle = buildBundle(world, database, backup, {
+      source,
+      erasureSources: [{ kind: "erasures", destination: unionDestination }],
+    })
+    const validated = await validateRestorationBundle(bundle)
+    const finalBatch = validated.batches.find((batch) => batch.source === "final")
+    expect(finalBatch).toBeDefined()
+    expect(finalBatch!.envelope.sequence).toBe("6")
+    expect(finalBatch!.entries.map((entry) => entry.operationId).sort()).toEqual([opA, opB].sort())
+    expect(recompositionInput).toMatchObject({
+      sequence: "6",
+      exportedSequence: "3",
+      minimumSequence: "6",
+      coverageAt: "2026-12-24T10:11:00.000Z",
+    })
+    expect(audit).toEqual([
+      expect.objectContaining({
+        kind: "final-export-recomposition",
+        minimumSequence: "6",
+        exportedSequence: "3",
+        recomposedSequence: "6",
+        entries: 2,
+      }),
+    ])
+    // The audited path requires the audit callback; removing it still fails closed.
+    await expect(
+      validateRestorationBundle({
+        ...bundle,
+        source: { ...source, auditRecomposition: undefined },
+      })
+    ).rejects.toThrow(/final erasure export sequence regressed/)
+  })
+
+  it("alerts and blocks the whole union when one batch is rejected despite another valid batch", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const invalid = await writeCraftedBatch(
+      world,
+      world.destination,
+      [],
+      "0",
+      "2026-12-24T10:05:00.000Z",
+      "host-ed25519:unknown"
+    )
+    const alerts: RestorationAlert[] = []
+    const bundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+    })
+    bundle.alert = (alert) => alerts.push(alert)
+    await expect(validateRestorationBundle(bundle)).rejects.toThrow(/is invalid/)
+    expect(alerts).toEqual([
+      { code: "erasure-batch-rejected", source: "erasures", key: invalid.key },
+    ])
+    expect(await world.destination.list!()).toContain(invalid.key)
+  })
+
+  it("requires revocation evidence or an explicit no-incident declaration for a total-loss restore", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const bundle = buildBundle(world, database, backup, {
+      source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+    })
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_incident_required")
+    const targetUrl = await createEmptyDatabase(adminUrl, name)
+    const target = {
+      connectionString: targetUrl,
+      expectedMigrationsHash: await latestMigrationsHash(database.pool),
+      migrate: (connection: string) => runMigrations(connection),
+      pgRestoreBinary: world.tools.pgRestore,
+      tempRoot: join(world.root, "tmp-incident-required"),
+      bootstrapOwner: async () => undefined,
+    }
+    try {
+      await expect(restoreIsolatedDatabase({ bundle, target })).rejects.toThrow(
+        /no-incident declaration|revocation evidence/
+      )
+      const check = new pg.Pool({ connectionString: targetUrl, max: 1 })
+      listenPoolErrors(check, () => undefined)
+      try {
+        const { rows } = await check.query<{ app: string | null }>(
+          "select to_regnamespace('app')::text as app"
+        )
+        expect(rows).toEqual([{ app: null }])
+      } finally {
+        await closePool(check).catch(() => false)
+      }
+      const restored = await restoreIsolatedDatabase({
+        bundle,
+        incident: { confirmed: false, noIncident: true },
+        target,
+      })
+      expect(restored.bootstrapRan).toBe(true)
+      expect(restored.manifestId).toBe(backup.manifest.id)
+    } finally {
+      await dropDatabase(adminUrl, name)
+    }
+  })
+
   it("refuses a divergent migrations hash after restoring migrations", async () => {
     const world = await createWorld()
     const organizationId = await database.createOrganization()
@@ -2330,6 +2609,87 @@ describe("legacy 0.4.2 backup restoration (Spec 004, 8.1/8.2, T31)", () => {
             },
           ])
           expect(BigInt(rows[0]!.max_sequence)).toBeGreaterThan(0n)
+        })
+      } finally {
+        await dropDatabase(restored.adminUrl, restored.name)
+      }
+    } finally {
+      await closePool(legacyPool).catch(() => false)
+      await dropDatabase(adminUrl, legacyName)
+    }
+  })
+
+  it("assigns distinct sequences to two legacy post-snapshot requests both at sequence 0 and applies both", async () => {
+    const adminUrl = inject("adminDatabaseUrl")
+    const legacyName = uniqueTestDatabaseName("portfolio_test_legacy_two_ops")
+    const legacy = await createLegacy042Database(adminUrl, legacyName)
+    const legacyPool = new pg.Pool({ connectionString: legacy.migrationUrl, max: 1 })
+    listenPoolErrors(legacyPool, () => undefined)
+    try {
+      const organizationId = randomUUID()
+      await legacyPool.query("insert into app.organization (id, name) values ($1, 'Legacy')", [
+        organizationId,
+      ])
+      const messages = [randomUUID(), randomUUID()]
+      for (const messageId of messages) {
+        await legacyPool.query(
+          `insert into app.contact_message (organization_id, id, locale, name, email, message, received_at)
+           values ($1, $2, 'en', 'Legacy Person', 'legacy@example.com', 'Legacy message',
+                   '2026-12-24T09:00:00Z')`,
+          [organizationId, messageId]
+        )
+      }
+      const world = await createWorld()
+      const backup = await takeBackup(world, legacy.backupUrl)
+      expect(backup.manifest.erasureSequence).toBe("0")
+      const operations = [randomUUID(), randomUUID()]
+      for (let index = 0; index < operations.length; index += 1) {
+        await legacyPool.query(
+          `insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id,
+              idempotency_key, request_hash, status, response, created_at)
+           values ($1, $2, 'user:example-owner', 'contact-message.erase', 'contact-message', $3,
+                   $4, 'hash', 'pending', '{"statusCode":202}'::jsonb, '2026-12-24T09:30:00Z')`,
+          [organizationId, operations[index], messages[index], randomUUID()]
+        )
+      }
+      world.clock.set("2026-12-24T10:10:00.000Z")
+      const bundle = buildBundle(world, database, backup, {
+        sourceBackupUrl: legacy.backupUrl,
+        finalAt: "2026-12-24T10:11:00.000Z",
+      })
+      const restored = await restoreIntoNewDatabase(world, database, bundle, { bootstrap: false })
+      try {
+        await withTargetPool(restored.adminUrl, restored.name, async (pool) => {
+          const { rows } = await pool.query<{
+            operation_id: string
+            state: string
+            sequence: string
+          }>(
+            `select operation_id::text as operation_id, state, sequence::text as sequence
+               from app.erasure_registry
+              where organization_id = $1
+              order by operation_id`,
+            [organizationId]
+          )
+          expect(rows).toHaveLength(2)
+          expect(rows.map((row) => row.operation_id).sort()).toEqual([...operations].sort())
+          expect(rows.every((row) => row.state === "done")).toBe(true)
+          const sequences = rows.map((row) => row.sequence)
+          expect(new Set(sequences).size).toBe(2)
+          expect(sequences.every((sequence) => BigInt(sequence) > 0n)).toBe(true)
+          const messageState = await pool.query(
+            `select count(*)::int as total,
+                    count(*) filter (where erased_at is not null and name is null
+                      and email is null and message is null)::int as erased
+               from app.contact_message where organization_id = $1 and id = any($2::uuid[])`,
+            [organizationId, messages]
+          )
+          expect(messageState.rows).toEqual([{ total: 2, erased: 2 }])
+          const opCount = await pool.query(
+            "select count(*)::int as total from app.operation where organization_id = $1",
+            [organizationId]
+          )
+          expect(opCount.rows).toEqual([{ total: 0 }])
         })
       } finally {
         await dropDatabase(restored.adminUrl, restored.name)

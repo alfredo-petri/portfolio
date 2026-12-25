@@ -24,6 +24,8 @@ const STATE_FILE = "origin.json"
 const AUDIT_FILE = "audit.jsonl"
 const ORIGIN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/
 
+const decimalText = z.string().regex(/^(0|[1-9][0-9]*)$/)
+
 const stateSchema = z.strictObject({
   version: z.literal(1),
   originId: z.string().regex(ORIGIN_ID_PATTERN),
@@ -31,8 +33,13 @@ const stateSchema = z.strictObject({
   switchedAt: utcTimestampSchema,
   discardAfter: utcTimestampSchema,
   discardedAt: utcTimestampSchema.nullable(),
-  // Written before deleting the origin, cleared when discardedAt is recorded. A crash between the
-  // removal and the final state write is distinguishable from a target that vanished beforehand.
+  // Filesystem identity captured at registration so a replaced directory or a bind mount of the
+  // active database is refused even when the last path component is not a symlink.
+  targetDev: decimalText.optional(),
+  targetIno: decimalText.optional(),
+  // Written before deleting the origin, cleared on a failed removal while the target remains. A
+  // crash between the removal and the final state write stays distinguishable from a target that
+  // vanished beforehand.
   removalStartedAt: utcTimestampSchema.nullable().optional(),
 })
 
@@ -124,6 +131,22 @@ const pathPresent = (path: string): boolean => {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
     throw error
+  }
+}
+
+const targetIdentity = (path: string): { dev: string; ino: string } => {
+  const stat = lstatSync(path, { bigint: true })
+  return { dev: stat.dev.toString(), ino: stat.ino.toString() }
+}
+
+const identityMatches = (state: IsolatedOriginState, target: string): boolean => {
+  try {
+    const stat = lstatSync(target, { bigint: true })
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false
+    if (state.targetDev === undefined || state.targetIno === undefined) return false
+    return stat.dev.toString() === state.targetDev && stat.ino.toString() === state.targetIno
+  } catch {
+    return false
   }
 }
 
@@ -230,6 +253,7 @@ export const registerIsolatedOrigin = async (
     : await options.clock.now()
   if (Number.isNaN(switchedAt.getTime())) throw new Error("origin switch instant is invalid")
   const discardAfter = new Date(switchedAt.getTime() + retentionDays * DAY_MS)
+  const identity = targetIdentity(targetPath)
   const state: IsolatedOriginState = {
     version: 1,
     originId: options.originId,
@@ -237,6 +261,8 @@ export const registerIsolatedOrigin = async (
     switchedAt: toUtcTimestamp(switchedAt),
     discardAfter: toUtcTimestamp(discardAfter),
     discardedAt: null,
+    targetDev: identity.dev,
+    targetIno: identity.ino,
     removalStartedAt: null,
   }
   writeState(options.directory, state)
@@ -350,51 +376,76 @@ export const discardIsolatedOrigin = async ({
     return deny("target_invalid", { confirmedAt: confirmation.confirmedAt })
   }
   const allow = (): DiscardOriginResult => {
-    writeState(directory, { ...state, removalStartedAt: null, discardedAt: occurredAt })
-    appendAudit(
-      directory,
-      {
-        action: "origin.discard",
-        originId,
-        target,
-        decision: "allowed",
-        confirmedAt: confirmation.confirmedAt,
-        occurredAt,
-        result: "removed",
-      },
-      audit
-    )
+    const auditEntry: OriginAuditEntry = {
+      action: "origin.discard",
+      originId,
+      target,
+      decision: "allowed",
+      confirmedAt: confirmation.confirmedAt,
+      occurredAt,
+      result: "removed",
+    }
+    try {
+      // The durable success audit is written before the terminal state: an audit failure leaves
+      // discardedAt unset so a later confirmation records the missing success audit.
+      appendAudit(directory, auditEntry)
+    } catch {
+      return { discarded: false, reason: "audit_failed" }
+    }
+    try {
+      writeState(directory, { ...state, removalStartedAt: null, discardedAt: occurredAt })
+    } catch {
+      return { discarded: false, reason: "state_write_failed" }
+    }
+    audit?.(auditEntry)
     return { discarded: true }
   }
-  try {
-    if (isSymlink(target)) {
-      return deny("target_is_symlink", { confirmedAt: confirmation.confirmedAt })
-    }
-    if (!pathPresent(target)) {
-      const removalStarted = (state.removalStartedAt ?? null) !== null
-      if (removalStarted && !pathPresent(canonicalTarget)) {
-        // The prior attempt recorded removalStartedAt and the origin is verifiably absent: an
-        // explicit new owner confirmation completes and audits the interruption.
-        return allow()
+  const failure = (reason: string, extra: Partial<OriginAuditEntry> = {}): DiscardOriginResult => {
+    // A failed removal while the target is still present must not leave removalStartedAt behind:
+    // if the target later disappears, that is target_missing, not a completed crash recovery.
+    if (pathPresent(target)) {
+      try {
+        writeState(directory, { ...state, removalStartedAt: null })
+      } catch {
+        return deny("state_write_failed", { confirmedAt: confirmation.confirmedAt })
       }
-      return deny(removalStarted ? "removal_state_incomplete" : "target_missing", {
-        confirmedAt: confirmation.confirmedAt,
-      })
     }
+    return deny(reason, { confirmedAt: confirmation.confirmedAt, ...extra })
+  }
+  if (isSymlink(target)) {
+    return deny("target_is_symlink", { confirmedAt: confirmation.confirmedAt })
+  }
+  if (canonicalTarget !== target) {
+    return deny("target_identity_mismatch", { confirmedAt: confirmation.confirmedAt })
+  }
+  if (!pathPresent(target)) {
+    const removalStartedAt = state.removalStartedAt ?? null
+    if (removalStartedAt !== null && !pathPresent(canonicalTarget)) {
+      // The prior attempt recorded removalStartedAt and the origin is verifiably absent: an
+      // explicit confirmation newer than the removal instant completes and audits the crash.
+      if (Date.parse(confirmation.confirmedAt) <= Date.parse(removalStartedAt)) {
+        return deny("confirmation_predates_removal", {
+          confirmedAt: confirmation.confirmedAt,
+        })
+      }
+      return allow()
+    }
+    return deny(removalStartedAt !== null ? "removal_state_incomplete" : "target_missing", {
+      confirmedAt: confirmation.confirmedAt,
+    })
+  }
+  if (!identityMatches(state, target)) {
+    return deny("target_identity_mismatch", { confirmedAt: confirmation.confirmedAt })
+  }
+  try {
     writeState(directory, { ...state, removalStartedAt: occurredAt })
     if (removeOrigin) removeOrigin(target)
     else rmSync(target, { recursive: true, force: true })
     if (pathPresent(target) || pathPresent(canonicalTarget)) {
-      return deny("removal_unverified", {
-        confirmedAt: confirmation.confirmedAt,
-        result: "failed",
-      })
+      return failure("removal_unverified", { result: "failed" })
     }
   } catch {
-    return deny("removal_failed", {
-      confirmedAt: confirmation.confirmedAt,
-      result: "failed",
-    })
+    return failure("removal_failed", { result: "failed" })
   }
   return allow()
 }

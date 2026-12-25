@@ -4,7 +4,12 @@ import { join } from "node:path"
 
 import { afterEach, describe, expect, it } from "vitest"
 
-import { readConfigPayloadFile } from "./config-package.ts"
+import {
+  createConfigPackage,
+  readConfigPayloadFile,
+  uploadConfigPackage,
+} from "./config-package.ts"
+import { generateEd25519KeyPair } from "./crypto.ts"
 
 const roots: string[] = []
 afterEach(() => {
@@ -39,5 +44,41 @@ describe("config payload file ownership and privacy", () => {
     writeFileSync(path, JSON.stringify({ version: 1, secrets: {} }))
     chmodSync(path, 0o644)
     expect(() => readConfigPayloadFile(path)).toThrow(/private regular file/)
+  })
+})
+
+describe("config package never carries an Ed25519 signing private key (Spec 004, 8.1)", () => {
+  it("refuses a payload with a private key corresponding to a public key in the history before the PUT", async () => {
+    const signing = generateEd25519KeyPair()
+    const payload = {
+      version: 2,
+      secrets: { PORTFOLIO_SIGNING_PRIVATE_KEY: signing.privateKey },
+      signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+    }
+    const ageRecipient = await import("./crypto.ts").then(({ generateAgeIdentity }) =>
+      generateAgeIdentity()
+    )
+    let puts = 0
+    const storage = {
+      putObject: async () => {
+        puts += 1
+      },
+      getObject: async () => {
+        throw new Error("must not read")
+      },
+      listKeys: async () => [],
+    }
+    await expect(
+      createConfigPackage({ payload, ageRecipient: ageRecipient.recipient })
+    ).rejects.toThrow(/signing private key/)
+    await expect(
+      uploadConfigPackage({ storage, payload, ageRecipient: ageRecipient.recipient })
+    ).rejects.toThrow(/signing private key/)
+    expect(puts).toBe(0)
+    const error = await createConfigPackage({
+      payload,
+      ageRecipient: ageRecipient.recipient,
+    }).catch((caught: Error) => caught)
+    expect(String(error)).not.toContain(signing.privateKey)
   })
 })

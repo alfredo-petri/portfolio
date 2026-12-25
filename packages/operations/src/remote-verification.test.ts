@@ -570,3 +570,139 @@ describe("remote verification scalability, incomplete batches and lock deadlines
     )
   })
 })
+describe("partial lifecycle expiration after locks (Spec 004, 8.1/T14)", () => {
+  const missingKeyStorage = (
+    entries: Map<string, Uint8Array>,
+    missing: (key: string) => boolean
+  ): S3ObjectStorage => {
+    const base = fakeStorage(entries)
+    return {
+      putObject: (key, bytes, options) => base.putObject(key, bytes, options),
+      getObject: async (key) => {
+        if (missing(key)) throw new ObjectStorageError(404)
+        return base.getObject(key)
+      },
+      listKeys: (prefix) => base.listKeys(prefix),
+    }
+  }
+
+  it("does not alert an incomplete backup set after its lock expired, but alerts inside the lock", async () => {
+    const pair = generateEd25519KeyPair()
+    const manifestKey = "daily/2026-12-24/backup-manifest.json"
+    const dumpKey = "daily/2026-12-24/20261224T030000Z-abcdef/database.dump.age"
+    const baselineKey = "daily/2026-12-24/20261224T030000Z-abcdef/baseline.json.age"
+    const setupEntries = (removeDump: boolean, removeBaseline: boolean) => {
+      const entries = new Map<string, Uint8Array>()
+      addValidBackupSet(entries, pair, manifestKey, "2026-12-24T03:00:00.000Z")
+      if (removeDump) entries.delete(dumpKey)
+      if (removeBaseline) entries.delete(baselineKey)
+      return entries
+    }
+    const verify = (entries: Map<string, Uint8Array>, now: string, missing?: string) =>
+      verifyRemoteState({
+        storage: missing
+          ? missingKeyStorage(entries, (key) => key === missing)
+          : fakeStorage(entries),
+        signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+        clock: { now: async () => new Date(now) },
+        maxCoverageDelayMs: 365 * 24 * 60 * 60 * 1000,
+        maxBackupAgeMs: 365 * 24 * 60 * 60 * 1000,
+        actionDeadlineMs: 60 * 60 * 1000,
+      })
+
+    const afterLock = await verify(setupEntries(true, false), "2026-12-31T04:00:00.000Z")
+    expect(afterLock.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: manifestKey })
+    )
+    const insideLock = await verify(setupEntries(true, false), "2026-12-30T03:00:00.000Z")
+    expect(insideLock.alerts).toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: manifestKey })
+    )
+    const baselineAfterLock = await verify(setupEntries(false, true), "2026-12-31T04:00:00.000Z")
+    expect(baselineAfterLock.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: manifestKey })
+    )
+    const disappearingDumpAfterLock = await verify(
+      setupEntries(false, false),
+      "2026-12-31T04:00:00.000Z",
+      dumpKey
+    )
+    expect(disappearingDumpAfterLock.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: manifestKey })
+    )
+    const disappearingDumpInsideLock = await verify(
+      setupEntries(false, false),
+      "2026-12-30T03:00:00.000Z",
+      dumpKey
+    )
+    expect(disappearingDumpInsideLock.alerts).toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: manifestKey })
+    )
+    const disappearingManifestAfterLock = await verify(
+      setupEntries(false, false),
+      "2027-01-02T00:00:00.000Z",
+      manifestKey
+    )
+    expect(disappearingManifestAfterLock.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: manifestKey })
+    )
+    const disappearingManifestInsideLock = await verify(
+      setupEntries(false, false),
+      "2026-12-26T00:00:00.000Z",
+      manifestKey
+    )
+    expect(disappearingManifestInsideLock.alerts).toContainEqual(
+      expect.objectContaining({ code: "backup-set-invalid", subject: manifestKey })
+    )
+  })
+
+  it("does not alert an incomplete erasure pair after its lock expired, but alerts inside the lock", async () => {
+    const pair = generateEd25519KeyPair()
+    const { envelope, ciphertext } = validErasureEnvelope(pair)
+    const manifestKey = "daily/2026-12-24/backup-manifest.json"
+    const batchKey = "20261224T044500Z-complete"
+    const envelopeKey = `erasures/${batchKey}/envelope.json`
+    const ciphertextKey = `erasures/${batchKey}/ciphertext.age`
+    const cover = "2026-12-24T04:45:00.000Z"
+    const entriesFor = () => {
+      const entries = new Map<string, Uint8Array>()
+      addValidBackupSet(entries, pair, manifestKey, "2026-12-24T03:00:00.000Z")
+      entries.set(envelopeKey, new TextEncoder().encode(JSON.stringify(envelope)))
+      entries.set(ciphertextKey, ciphertext)
+      return entries
+    }
+    const verify = (entries: Map<string, Uint8Array>, now: string, missing?: string) =>
+      verifyRemoteState({
+        storage: missing
+          ? missingKeyStorage(entries, (key) => key === missing)
+          : fakeStorage(entries),
+        signingPublicKeys: { "host-ed25519:test-1": pair.publicKey },
+        clock: { now: async () => new Date(now) },
+        maxCoverageDelayMs: 365 * 24 * 60 * 60 * 1000,
+        maxBackupAgeMs: 365 * 24 * 60 * 60 * 1000,
+        actionDeadlineMs: 60 * 60 * 1000,
+      })
+    const lockEnd = Date.parse(cover) + 100 * 24 * 60 * 60 * 1000
+    const after = new Date(lockEnd + 60 * 60 * 1000).toISOString()
+    const before = new Date(lockEnd - 60 * 60 * 1000).toISOString()
+
+    const envelopeOnly = entriesFor()
+    envelopeOnly.delete(ciphertextKey)
+    const envelopeOnlyAfter = await verify(envelopeOnly, after, undefined)
+    expect(envelopeOnlyAfter.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "erasure-batch-invalid", subject: batchKey })
+    )
+    const envelopeOnlyBefore = await verify(envelopeOnly, before)
+    expect(envelopeOnlyBefore.alerts).toContainEqual(
+      expect.objectContaining({ code: "erasure-batch-invalid", subject: batchKey })
+    )
+    const disappearingCiphertextAfter = await verify(entriesFor(), after, ciphertextKey)
+    expect(disappearingCiphertextAfter.alerts).not.toContainEqual(
+      expect.objectContaining({ code: "erasure-batch-invalid", subject: batchKey })
+    )
+    const disappearingCiphertextBefore = await verify(entriesFor(), before, ciphertextKey)
+    expect(disappearingCiphertextBefore.alerts).toContainEqual(
+      expect.objectContaining({ code: "erasure-batch-invalid", subject: batchKey })
+    )
+  })
+})

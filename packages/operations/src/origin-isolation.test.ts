@@ -1,4 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -191,36 +201,56 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
       discarded: false,
     })
 
-    mkdirSync(originDirectory, { recursive: true })
-    writeFileSync(join(originDirectory, "marker"), "origin-data")
+    const crash = await setup()
+    crash.clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const crashConfirmation = {
+      kind: "origin-discard" as const,
+      originId: "origin-2026-12-24",
+      owner: "Synthetic Owner",
+      confirmedAt: "2026-12-31T10:00:00.000Z",
+    }
     expect(
       await discardIsolatedOrigin({
-        directory: stateDirectory,
+        directory: crash.stateDirectory,
         originId: "origin-2026-12-24",
-        clock,
-        activeTargetPath: activeDirectory,
-        confirmation,
+        clock: crash.clock,
+        activeTargetPath: crash.activeDirectory,
+        confirmation: crashConfirmation,
         removeOrigin: () => {
-          rmSync(originDirectory, { recursive: true, force: true })
+          rmSync(crash.originDirectory, { recursive: true, force: true })
           throw new Error("crash after removal")
         },
       })
     ).toEqual({ discarded: false, reason: "removal_failed" })
+    const staleConfirmation = await discardIsolatedOrigin({
+      directory: crash.stateDirectory,
+      originId: "origin-2026-12-24",
+      clock: crash.clock,
+      activeTargetPath: crash.activeDirectory,
+      confirmation: crashConfirmation,
+    })
+    expect(staleConfirmation).toEqual({ discarded: false, reason: "confirmation_predates_removal" })
+    crash.clock.advance(1_000)
     const recoveryAudit: unknown[] = []
     expect(
       await discardIsolatedOrigin({
-        directory: stateDirectory,
+        directory: crash.stateDirectory,
         originId: "origin-2026-12-24",
-        clock,
-        activeTargetPath: activeDirectory,
-        confirmation,
+        clock: crash.clock,
+        activeTargetPath: crash.activeDirectory,
+        confirmation: {
+          ...crashConfirmation,
+          confirmedAt: "2026-12-31T10:00:01.000Z",
+        },
         audit: (entry) => recoveryAudit.push(entry),
       })
     ).toEqual({ discarded: true })
     expect(recoveryAudit).toEqual([
       expect.objectContaining({ decision: "allowed", result: "removed" }),
     ])
-    expect(await checkIsolatedOriginExpiry({ directory: stateDirectory, clock })).toMatchObject({
+    expect(
+      await checkIsolatedOriginExpiry({ directory: crash.stateDirectory, clock: crash.clock })
+    ).toMatchObject({
       due: false,
       discarded: true,
     })
@@ -534,5 +564,243 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
     for (const entry of audit) {
       expect(JSON.stringify(entry)).not.toMatch(/Synthetic|example\.com/)
     }
+  })
+
+  it("clears removalStartedAt when removal fails with the target present so later disappearance is target_missing", async () => {
+    const { stateDirectory, originDirectory, activeDirectory, clock } = await setup()
+    clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const confirmation = {
+      kind: "origin-discard" as const,
+      originId: "origin-2026-12-24",
+      owner: "Synthetic Owner",
+      confirmedAt: "2026-12-31T10:00:00.000Z",
+    }
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation,
+        removeOrigin: () => {
+          throw new Error("volume busy")
+        },
+      })
+    ).toEqual({ discarded: false, reason: "removal_failed" })
+    const stateAfterFailure = JSON.parse(
+      readFileSync(join(stateDirectory, "origin.json"), "utf8")
+    ) as { removalStartedAt?: unknown; discardedAt: unknown }
+    expect(
+      stateAfterFailure.removalStartedAt === null ||
+        stateAfterFailure.removalStartedAt === undefined
+    ).toBe(true)
+    expect(stateAfterFailure.discardedAt).toBeNull()
+    expect(existsSync(join(originDirectory, "data"))).toBe(true)
+    rmSync(originDirectory, { recursive: true, force: true })
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation,
+      })
+    ).toEqual({ discarded: false, reason: "target_missing" })
+  })
+
+  it("refuses an ancestor symlink swap, a replaced directory or a different filesystem identity with data intact", async () => {
+    const { root, stateDirectory, originDirectory, activeDirectory, clock } = await setup()
+    clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const confirmation = {
+      kind: "origin-discard" as const,
+      originId: "origin-2026-12-24",
+      owner: "Synthetic Owner",
+      confirmedAt: "2026-12-31T10:00:00.000Z",
+    }
+
+    // Replace the registered directory by a fresh directory at the same path (different dev/ino).
+    const moved = join(root, "origin-moved")
+    renameSync(originDirectory, moved)
+    mkdirSync(originDirectory, { recursive: true })
+    writeFileSync(join(originDirectory, "marker"), "impostor")
+    const replacedAudit: unknown[] = []
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation,
+        audit: (entry) => replacedAudit.push(entry),
+      })
+    ).toEqual({ discarded: false, reason: "target_identity_mismatch" })
+    expect(existsSync(join(originDirectory, "marker"))).toBe(true)
+    expect(existsSync(join(moved, "data"))).toBe(true)
+    expect(replacedAudit).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "target_identity_mismatch" }),
+    ])
+
+    // Swap an ancestor directory for a symlink to another tree with the same basename.
+    const ancestorRoot = join(root, "ancestor-swap")
+    const container = join(ancestorRoot, "container")
+    const target = join(container, "origin-volume")
+    const active = join(root, "active-swap")
+    mkdirSync(target, { recursive: true })
+    mkdirSync(active, { recursive: true })
+    writeFileSync(join(target, "marker"), "registered")
+    const swapClock = new ManualClock("2026-12-24T10:00:00.000Z")
+    await registerIsolatedOrigin({
+      directory: join(root, "ancestor-state"),
+      originId: "ancestor-origin",
+      targetPath: target,
+      activeTargetPath: active,
+      clock: swapClock,
+    })
+    swapClock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const otherParent = join(ancestorRoot, "other-parent")
+    const otherTarget = join(otherParent, "origin-volume")
+    mkdirSync(otherTarget, { recursive: true })
+    writeFileSync(join(otherTarget, "marker"), "same-basename-other-tree")
+    const originalParent = join(ancestorRoot, "original-parent")
+    renameSync(container, originalParent)
+    symlinkSync(otherParent, container)
+    const swappedAudit: unknown[] = []
+    expect(
+      await discardIsolatedOrigin({
+        directory: join(root, "ancestor-state"),
+        originId: "ancestor-origin",
+        clock: swapClock,
+        activeTargetPath: active,
+        confirmation: {
+          kind: "origin-discard",
+          originId: "ancestor-origin",
+          owner: "Synthetic Owner",
+          confirmedAt: "2026-12-31T10:00:00.000Z",
+        },
+        audit: (entry) => swappedAudit.push(entry),
+      })
+    ).toEqual({ discarded: false, reason: "target_identity_mismatch" })
+    expect(existsSync(join(target, "marker"))).toBe(true)
+    expect(existsSync(join(otherTarget, "marker"))).toBe(true)
+    expect(swappedAudit).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "target_identity_mismatch" }),
+    ])
+  })
+
+  it("writes durable audit.jsonl with mode 0600 and no PII across refusal, failure and success", async () => {
+    const { stateDirectory, originDirectory, activeDirectory, clock } = await setup()
+    clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const confirmation = {
+      kind: "origin-discard" as const,
+      originId: "origin-2026-12-24",
+      owner: "Synthetic Owner",
+      confirmedAt: "2026-12-31T10:00:00.000Z",
+    }
+    await discardIsolatedOrigin({
+      directory: stateDirectory,
+      originId: "origin-2026-12-24",
+      clock,
+      activeTargetPath: activeDirectory,
+      confirmation: undefined,
+    })
+    await discardIsolatedOrigin({
+      directory: stateDirectory,
+      originId: "origin-2026-12-24",
+      clock,
+      activeTargetPath: activeDirectory,
+      confirmation,
+      removeOrigin: () => {
+        throw new Error("volume busy")
+      },
+    })
+    await discardIsolatedOrigin({
+      directory: stateDirectory,
+      originId: "origin-2026-12-24",
+      clock,
+      activeTargetPath: activeDirectory,
+      confirmation,
+    })
+    const auditPath = join(stateDirectory, "audit.jsonl")
+    expect(statSync(auditPath).mode & 0o777).toBe(0o600)
+    const entries = readFileSync(auditPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    expect(entries).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "confirmation_required" }),
+      expect.objectContaining({
+        decision: "denied",
+        reason: "removal_failed",
+        result: "failed",
+      }),
+      expect.objectContaining({ decision: "allowed", result: "removed" }),
+    ])
+    expect(readFileSync(auditPath, "utf8")).not.toMatch(/Synthetic|example\.com|person@example/)
+    expect(existsSync(originDirectory)).toBe(false)
+  })
+
+  it("records the success audit before discardedAt and requires a later confirmation after an audit failure", async () => {
+    const { stateDirectory, originDirectory, activeDirectory, clock } = await setup()
+    clock.advance(7 * 24 * 60 * 60 * 1000 + 1)
+    const confirmation = {
+      kind: "origin-discard" as const,
+      originId: "origin-2026-12-24",
+      owner: "Synthetic Owner",
+      confirmedAt: "2026-12-31T10:00:00.000Z",
+    }
+    const auditPath = join(stateDirectory, "audit.jsonl")
+    mkdirSync(auditPath)
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation,
+      })
+    ).toEqual({ discarded: false, reason: "audit_failed" })
+    expect(existsSync(originDirectory)).toBe(false)
+    const afterAuditFailure = JSON.parse(
+      readFileSync(join(stateDirectory, "origin.json"), "utf8")
+    ) as { discardedAt: unknown; removalStartedAt?: string | null }
+    expect(afterAuditFailure.discardedAt).toBeNull()
+    expect(afterAuditFailure.removalStartedAt).toBe("2026-12-31T10:00:00.001Z")
+    rmSync(auditPath, { recursive: true, force: true })
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation,
+      })
+    ).toEqual({ discarded: false, reason: "confirmation_predates_removal" })
+    clock.advance(1_000)
+    const successAudit: unknown[] = []
+    expect(
+      await discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: "origin-2026-12-24",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation: { ...confirmation, confirmedAt: "2026-12-31T10:00:01.000Z" },
+        audit: (entry) => successAudit.push(entry),
+      })
+    ).toEqual({ discarded: true })
+    expect(successAudit).toEqual([
+      expect.objectContaining({ decision: "allowed", result: "removed" }),
+    ])
+    const durable = readFileSync(auditPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+    expect(durable).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "confirmation_predates_removal" }),
+      expect.objectContaining({ decision: "allowed", result: "removed" }),
+    ])
+    expect(JSON.parse(readFileSync(join(stateDirectory, "origin.json"), "utf8"))).toMatchObject({
+      discardedAt: "2026-12-31T10:00:01.001Z",
+      removalStartedAt: null,
+    })
   })
 })

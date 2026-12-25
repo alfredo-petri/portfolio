@@ -32,7 +32,7 @@ const productionSources = (): Array<{ path: string; source: string }> =>
   }))
 
 const FORBIDDEN_RETENTION_MECHANISMS =
-  /DeleteObject|deleteObject|method\s*:\s*["'`]DELETE["'`]|["'`]DELETE["'`]|PutBucketLifecycle|putBucketLifecycle|PutObjectLock|putObjectLock|lifecycleConfiguration/i
+  /DeleteObject|deleteObject|method\s*:\s*["'`]DELETE["'`]|["'`]DELETE["'`]|["'`]POST["'`][\s\S]{0,200}\bdelete\b|x-amz-object-lock-mode|\?delete\b|[?&]object-lock\b|["'`]object-lock["'`]|PutBucketLifecycle|putBucketLifecycle|PutObjectLock|putObjectLock|lifecycleConfiguration/i
 
 describe("GFS retention stays exclusively in R2 bucket locks and lifecycle (T14)", () => {
   it("implements no delete, lifecycle or lock configuration in Portfolio code or CLIs", () => {
@@ -52,4 +52,20 @@ describe("GFS retention stays exclusively in R2 bucket locks and lifecycle (T14)
       .join("\n")
     expect(compose).not.toMatch(/lifecycle|bucket.?lock|object.?lock/i)
   })
+})
+
+describe("no-retention guard catches lock, lifecycle and delete request mutations", () => {
+  const mutations: readonly [string, string][] = [
+    ["x-amz-object-lock-mode header", 'headers["x-amz-object-lock-mode"] = "GOVERNANCE"'],
+    ["POST ?delete query", 'send({ method: "POST", query: { delete: "" } })'],
+    ["?object-lock query", 'send({ method: "PUT", path: `/${bucket}/${key}?object-lock` })'],
+  ]
+  for (const [label, mutation] of mutations) {
+    it(`rejects ${label}`, () => {
+      expect(mutation).toMatch(FORBIDDEN_RETENTION_MECHANISMS)
+      for (const { path, source } of productionSources()) {
+        expect(`${source}\n${mutation}`, path).toMatch(FORBIDDEN_RETENTION_MECHANISMS)
+      }
+    })
+  }
 })

@@ -3,6 +3,7 @@ import { createS3ErasureDestination } from "./erasure-destination.ts"
 import { readRemoteManifest, verifyRemoteBackupSet } from "./external-backup.ts"
 import { erasureEnvelopeSchema, parseErasureEnvelope } from "./formats.ts"
 import {
+  isObjectNotFoundError,
   isTransientObjectStorageError,
   StorageUnavailableError,
   type S3ObjectStorage,
@@ -71,6 +72,18 @@ const MANIFEST_KEY = /^(daily|weekly|monthly)\/[A-Za-z0-9._-]+\/backup-manifest\
 const BATCH_PREFIX = "erasures/"
 const ENVELOPE_FILE = "envelope.json"
 const CIPHERTEXT_FILE = "ciphertext.age"
+
+const endOfIsoWeek = (week: string): string => {
+  const match = /^(\d{4})-W(\d{2})$/.exec(week)
+  if (!match) throw new Error("ISO week key is invalid")
+  const year = Number(match[1])
+  const weekNumber = Number(match[2])
+  const fourthJanuary = new Date(Date.UTC(year, 0, 4))
+  const weekday = fourthJanuary.getUTCDay() || 7
+  const monday = new Date(fourthJanuary.getTime())
+  monday.setUTCDate(4 - (weekday - 1) + (weekNumber - 1) * 7 + 6)
+  return monday.toISOString().slice(0, 10)
+}
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -166,6 +179,41 @@ export const verifyRemoteState = async (
     return toUtcTimestamp(new Date(Math.min(proposed, latestBeforeLock)))
   }
 
+  const lockExpired = (
+    creationAtMs: number | null | undefined,
+    kind: keyof RemoteVerificationLockDays
+  ): boolean => {
+    if (creationAtMs === null || creationAtMs === undefined || !Number.isFinite(creationAtMs)) {
+      return false
+    }
+    const lockEnd = creationAtMs + lockDays[kind] * DAY_MS
+    return Number.isFinite(lockEnd) && now.getTime() >= lockEnd
+  }
+  const periodLockExpired = (key: string, kind: keyof RemoteVerificationLockDays): boolean => {
+    const [, period] = key.split("/")
+    let periodEnd: number | null = null
+    if (kind === "daily" && period && /^\d{4}-\d{2}-\d{2}$/.test(period)) {
+      periodEnd = Date.parse(`${period}T23:59:59.999Z`)
+    } else if (kind === "weekly" && period) {
+      try {
+        periodEnd = Date.parse(`${endOfIsoWeek(period)}T23:59:59.999Z`)
+      } catch {
+        periodEnd = null
+      }
+    } else if (kind === "monthly" && period && /^\d{4}-\d{2}$/.test(period)) {
+      const [year, month] = period.split("-").map(Number)
+      periodEnd = Date.UTC(year!, month!, 1) - 1
+    }
+    return lockExpired(periodEnd, kind)
+  }
+  const missingAfterList = (error: unknown): boolean => {
+    if (isObjectNotFoundError(error)) return true
+    if (typeof error === "object" && error !== null && "cause" in error) {
+      return isObjectNotFoundError((error as { cause?: unknown }).cause)
+    }
+    return false
+  }
+
   const retry = async <T>(key: string, operation: () => Promise<T>): Promise<T> => {
     for (let attempt = 1; ; attempt += 1) {
       try {
@@ -251,6 +299,14 @@ export const verifyRemoteState = async (
         snapshotAt = null
       }
       const kind = key.split("/")[0] as keyof RemoteVerificationLockDays
+      if (
+        missingAfterList(error) &&
+        (lockExpired(snapshotAt, kind) || periodLockExpired(key, kind))
+      ) {
+        // A dump/baseline or manifest removed by lifecycle after the prefix lock expired is an
+        // expected partial expiration, not an integrity failure.
+        return
+      }
       record({
         code: "backup-set-invalid",
         subject: key,
@@ -317,6 +373,11 @@ export const verifyRemoteState = async (
           coverageAt = null
         }
       }
+      if (coverageAt !== null && lockExpired(coverageAt, "erasures")) {
+        // The ciphertext expired by lifecycle after the erasure lock; the leftover envelope is
+        // not an integrity failure anymore.
+        return
+      }
       record({
         code: "erasure-batch-invalid",
         subject: key,
@@ -355,6 +416,32 @@ export const verifyRemoteState = async (
           subject: error.key,
           actionBy: actionByFor(null, null),
         })
+        return
+      }
+      if (missingAfterList(error) && coverageAt === null) {
+        try {
+          const raw = JSON.parse(
+            new TextDecoder().decode(
+              await storage.getObject(`${BATCH_PREFIX}${key}/${ENVELOPE_FILE}`)
+            )
+          )
+          const parsed = erasureEnvelopeSchema.safeParse(raw)
+          if (parsed.success) coverageAt = Date.parse(parsed.data.coverageAt)
+        } catch (readError) {
+          if (readError instanceof StorageUnavailableError) {
+            batchStorageFailed = true
+            record({
+              code: "storage-unavailable",
+              subject: readError.key,
+              actionBy: actionByFor(null, null),
+            })
+            return
+          }
+        }
+      }
+      if (missingAfterList(error) && coverageAt !== null && lockExpired(coverageAt, "erasures")) {
+        // The object disappeared between list and GET after the lock expired: partial lifecycle
+        // expiration, not corruption.
         return
       }
       record({

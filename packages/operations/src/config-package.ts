@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import { lstatSync, readFileSync } from "node:fs"
 
-import { encryptAge } from "./crypto.ts"
+import { ed25519PublicKeyFromPrivate, encryptAge } from "./crypto.ts"
 import { isObjectConflictError, isObjectNotFoundError, type S3ObjectStorage } from "./s3.ts"
 import { configPayloadSchema, type ConfigPayload } from "./restoration-config.ts"
 
@@ -65,9 +65,24 @@ export const readConfigPayloadFile = (
   }
 }
 
+const assertNoSigningPrivateKey = (secrets: Record<string, string>): void => {
+  for (const value of Object.values(secrets)) {
+    let publicKey: string
+    try {
+      publicKey = ed25519PublicKeyFromPrivate(value)
+    } catch {
+      continue
+    }
+    if (publicKey !== "") {
+      throw new Error("config payload must not contain a signing private key")
+    }
+  }
+}
+
 // Encrypts a validated configuration payload with the owner's public age recipient. Only the
 // ciphertext, its SHA-256 and size are returned; clear secrets never leave this function (Spec 004,
-// 8.1/B4).
+// 8.1/B4). The package carries only public signing keys with their history; a private key is refused
+// before any encryption or PUT.
 export const createConfigPackage = async ({
   payload,
   ageRecipient,
@@ -79,6 +94,7 @@ export const createConfigPackage = async ({
   if (!Number.isInteger(parsed.version) || parsed.version <= 0) {
     throw new Error("config version must be a positive integer")
   }
+  assertNoSigningPrivateKey(parsed.secrets)
   const clear = new TextEncoder().encode(JSON.stringify(parsed))
   const ciphertext = await encryptAge(clear, ageRecipient)
   return {
