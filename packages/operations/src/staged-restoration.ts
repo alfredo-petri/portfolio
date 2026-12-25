@@ -295,8 +295,8 @@ const proveRestoredDatabase = async (
   }
   const registry = await readRegistryEntries(client)
   const current = new Map(registry.map((entry) => [operationKey(entry), entry] as const))
-  // The merge closes a pending entry, and the registry may hold what no batch has: erasures of the
-  // snapshot inside an interval that the owner accepted as not covered.
+  // The registry may also hold what no batch has: erasures of the snapshot inside an interval that
+  // the owner accepted as not covered.
   const applied = bundle.erasures.entries.every((entry) => {
     const found = current.get(operationKey(entry))
     if (
@@ -306,10 +306,8 @@ const proveRestoredDatabase = async (
     ) {
       return false
     }
-    return (
-      found.state === (entry.state === "pending" ? "done" : entry.state) ||
-      found.stateVersion > entry.stateVersion
-    )
+    // A higher version closed this entry: the merge itself, or an erasure that only the backup has.
+    return found.state === entry.state || found.stateVersion > entry.stateVersion
   })
   if (!applied || registry.some((entry) => entry.state === "pending")) {
     throw new Error("the restored registry does not contain every known erasure")

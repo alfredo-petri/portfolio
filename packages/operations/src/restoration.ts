@@ -389,6 +389,7 @@ const loadExistingBatches = async ({
         // One rejected batch blocks the entire union, even when other cumulative batches are
         // valid: never silently drop coverage. The alert identifies the rejected key.
         alert?.({ code: "erasure-batch-rejected", source: source.kind, key })
+        if (error instanceof SyntaxError) throw new Error(`erasure batch ${key} is invalid`)
         throw error
       }
       const { envelope, entries } = parsed
