@@ -11,6 +11,7 @@ import { request, startCluster, type NginxCluster } from "../helpers/nginx.mts"
 const LARGE = "public compression payload ".repeat(140)
 const HTML_BODY = `<!doctype html><html><body><h1>Home</h1><p>${LARGE}</p></body></html>`
 const CSS_BODY = `body{color:#111}\n/* ${LARGE} */\n`
+const TEXT_BODY = `public text ${LARGE}\n`
 const JS_BODY = `export const message = "${LARGE}";\n`
 const SVG_BODY = `<svg xmlns="http://www.w3.org/2000/svg"><text>${LARGE}</text></svg>`
 const JSON_BODY = JSON.stringify({ data: LARGE })
@@ -31,6 +32,7 @@ const ASSETS: Record<
     etag: '"home-etag"',
   },
   "/app.css": { body: CSS_BODY, contentType: "text/css; charset=utf-8" },
+  "/notes.txt": { body: TEXT_BODY, contentType: "text/plain; charset=utf-8" },
   "/app.js": { body: JS_BODY, contentType: "text/javascript; charset=utf-8" },
   "/icon.svg": { body: SVG_BODY, contentType: "image/svg+xml" },
   "/data.json": { body: JSON_BODY, contentType: "application/json; charset=utf-8" },
@@ -47,6 +49,7 @@ const ASSETS: Record<
 const COMPRESSIBLE_PATHS = [
   "/",
   "/app.css",
+  "/notes.txt",
   "/app.js",
   "/icon.svg",
   "/data.json",
@@ -268,7 +271,7 @@ const expectNoCompression = async (
 
 describe("Nginx response compression for public web content only", () => {
   for (const config of ["edge", "contingency", "interim"] as const) {
-    it(`${config}: compresses public HTML, CSS, JS, SVG, JSON, XML and manifest bytes identically`, async () => {
+    it(`${config}: compresses public HTML, CSS, JS, SVG, JSON, XML, manifest and plain text bytes identically`, async () => {
       const cluster = await clusterFor(config)
       try {
         for (const path of COMPRESSIBLE_PATHS) await expectGzipIdentical(cluster, path)
@@ -365,7 +368,8 @@ describe("Nginx response compression for public web content only", () => {
       const cluster = await clusterFor(config)
       try {
         await expectNoCompression(cluster, "/v1/private/payload")
-        await expectNoCompression(cluster, "/auth/session")
+        const auth = await expectNoCompression(cluster, "/auth/session")
+        assert.match(String(auth.headers["content-type"]), /^text\/plain\b/)
         await expectNoCompression(cluster, "/rum/v1/traces", {
           method: "POST",
           body: "{}",
@@ -374,6 +378,28 @@ describe("Nginx response compression for public web content only", () => {
       } finally {
         await cluster.stop()
       }
+    }
+  })
+
+  it("fails if public text/plain compression is disabled (mutation removes text/plain)", async () => {
+    const normal = await clusterFor("edge")
+    try {
+      await expectGzipIdentical(normal, "/notes.txt")
+    } finally {
+      await normal.stop()
+    }
+    const apex = readFileSync(new URL("../../snippets/apex-common.conf", import.meta.url), "utf8")
+    assert.match(apex, /gzip_types[^;]*\btext\/plain\b/)
+    const mutated = await clusterFor("edge", {
+      "snippets/apex-common.conf": apex.replace(" text/plain;", ";"),
+    })
+    try {
+      await assert.rejects(
+        expectGzipIdentical(mutated, "/notes.txt"),
+        /\/notes\.txt must be compressed/
+      )
+    } finally {
+      await mutated.stop()
     }
   })
 
