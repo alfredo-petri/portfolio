@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { describe, it } from "node:test"
 
+import { INGESTION_QUERIES } from "../../../signoz/alert-rules.mjs"
 import { FakeHost } from "../helpers/alerting.mts"
 import type { ComposeService } from "../helpers/compose.mts"
 import {
@@ -153,6 +154,23 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
             host.sink.mails.map(({ text }) => text),
             []
           )
+
+          // Nobody visited the site, and the metrics of every service arrive all the same.
+          for (const [service, query] of Object.entries(INGESTION_QUERIES)) {
+            await waitFor(
+              () => {
+                const now = Date.now()
+                const output = stack.sql(
+                  query
+                    .replaceAll("{{.start_timestamp_ms}}", String(now - 5 * 60_000))
+                    .replaceAll("{{.end_timestamp_ms}}", String(now))
+                )
+                return Number(output.split("\t")[1]) > 0 || undefined
+              },
+              120_000,
+              `the metrics of ${service} without visits`
+            )
+          }
 
           // A job that no worker takes for more than 5 minutes: from PostgreSQL to the e-mail.
           stack.compose(["exec", "--no-TTY", "postgres", "sh", "-c", PSQL, "sh", LATE_JOB])

@@ -75,11 +75,25 @@ SELECT now() AS ts, toFloat64(
       ${samples("portfolio.queue.ready_oldest", "{{.start_timestamp_ms}}")})
 ) AS value`
 
-// Samples of the queue metric, which the worker sends every minute whatever the traffic. None means
-// that the telemetry does not arrive, and then every rule above would stay silent.
-export const INGESTION_QUERY = `
+const requestSamples = (service) => `
 SELECT now() AS ts, toFloat64(count()) AS value
-  ${samples("portfolio.queue.ready_oldest", "{{.start_timestamp_ms}}")}`
+  ${samples(`${REQUESTS}.count`, "{{.start_timestamp_ms}}")}
+      AND fingerprint IN (
+        SELECT fingerprint FROM signoz_metrics.time_series_v4
+        WHERE metric_name = '${REQUESTS}.count' AND unix_milli > {{.start_timestamp_ms}} - ${DAY_MS}
+          AND ${label("service.name")} = '${service}'
+      )`
+
+// Samples of each service whose metrics feed the rules. None means that its telemetry does not arrive,
+// and then the rules above would stay silent. They do not depend on visits: the worker measures the
+// queue every minute, and the container healthchecks are requests to the other two.
+export const INGESTION_QUERIES = {
+  "portfolio-worker": `
+SELECT now() AS ts, toFloat64(count()) AS value
+  ${samples("portfolio.queue.ready_oldest", "{{.start_timestamp_ms}}")}`,
+  "portfolio-api": requestSamples("portfolio-api"),
+  "portfolio-rum-gateway": requestSamples("portfolio-rum-gateway"),
+}
 
 // The browser resends a vital that changed, so only the last value of each page load counts. Each
 // term is the measured value over its limit.

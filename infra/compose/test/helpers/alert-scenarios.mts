@@ -2,7 +2,7 @@
 // per branch of each query. Every scenario has windows of its own in the past, so all of them share one
 // ClickHouse and none touches the windows of the running rules. The collector drops metrics older than
 // two weeks without any message.
-import { ALERT_QUERIES, INGESTION_QUERY } from "../../../signoz/alert-rules.mjs"
+import { ALERT_QUERIES, INGESTION_QUERIES } from "../../../signoz/alert-rules.mjs"
 
 export const SEND = `
 const base = "http://signoz-otel-collector:4318"
@@ -34,10 +34,32 @@ const pages = (count, values) => send("/v1/traces", { resourceSpans: Array.from(
 `
 
 type Code = keyof typeof ALERT_QUERIES
+type Service = keyof typeof INGESTION_QUERIES
+
+const INGESTION_WINDOW = "5m0s"
+// A condition of the rules, or the query that tells whether the metrics of a service arrive.
+const rules: Record<Code | Service, { query: string; above: number; window: string }> = {
+  ...ALERT_QUERIES,
+  "portfolio-worker": {
+    query: INGESTION_QUERIES["portfolio-worker"],
+    above: 0,
+    window: INGESTION_WINDOW,
+  },
+  "portfolio-api": {
+    query: INGESTION_QUERIES["portfolio-api"],
+    above: 0,
+    window: INGESTION_WINDOW,
+  },
+  "portfolio-rum-gateway": {
+    query: INGESTION_QUERIES["portfolio-rum-gateway"],
+    above: 0,
+    window: INGESTION_WINDOW,
+  },
+}
 
 export type Scenario = {
   name: string
-  code: Code | "ingestion"
+  code: Code | Service
   // The windows of the rules end this many hours ago.
   hoursAgo: number
   // Statements of the sender. `at(minutes)` moves the clock to that long before the end.
@@ -192,8 +214,37 @@ export const SCENARIOS: Scenario[] = [
     script: rum([route(202, 30, 190, "/v1/traces"), route(429, 30, 10, "/v1/traces")].join()),
     fires: false,
   },
-  { name: "a queue metric", code: "ingestion", hoursAgo: 66, script: "", fires: true },
-  { name: "no queue metric", code: "ingestion", hoursAgo: 100, script: "", fires: false },
+  // Each service counts only for itself, and the health checks of a site without visits are enough.
+  { name: "a queue metric", code: "portfolio-worker", hoursAgo: 66, script: "", fires: true },
+  { name: "no queue metric", code: "portfolio-worker", hoursAgo: 52, script: "", fires: false },
+  {
+    name: "only health checks",
+    code: "portfolio-api",
+    hoursAgo: 68,
+    script: api(route(200, 3, 6, "/health/ready")),
+    fires: true,
+  },
+  {
+    name: "only requests to the API",
+    code: "portfolio-rum-gateway",
+    hoursAgo: 68,
+    script: "",
+    fires: false,
+  },
+  {
+    name: "only health checks",
+    code: "portfolio-rum-gateway",
+    hoursAgo: 70,
+    script: `await sendMetrics("portfolio-rum-gateway", id, [requests([${route(200, 3, 6, "/health/ready")}])])`,
+    fires: true,
+  },
+  {
+    name: "only requests to the gateway",
+    code: "portfolio-api",
+    hoursAgo: 70,
+    script: "",
+    fires: false,
+  },
 ]
 
 const DAY_MS = 86_400_000
@@ -223,8 +274,7 @@ export const scenarioQuery = (
   { code, hoursAgo }: Pick<Scenario, "code" | "hoursAgo">,
   now: number
 ): string => {
-  const rule =
-    code === "ingestion" ? { query: INGESTION_QUERY, window: "5m0s" } : ALERT_QUERIES[code]
+  const rule = rules[code]
   const end = now - hoursAgo * 3_600_000
   const window = WINDOW_MS[rule.window]
   if (!window) throw new Error(`unknown window ${rule.window}`)
@@ -236,5 +286,5 @@ export const scenarioQuery = (
 export const scenarioFires = (code: Scenario["code"], output: string): boolean => {
   const value = Number(output.split("\t")[1])
   if (!Number.isFinite(value)) throw new Error(`${code} returned ${JSON.stringify(output)}`)
-  return value > (code === "ingestion" ? 0 : ALERT_QUERIES[code].above)
+  return value > rules[code].above
 }

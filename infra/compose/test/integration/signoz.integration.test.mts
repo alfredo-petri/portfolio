@@ -62,11 +62,12 @@ await sendMetrics("portfolio-api", "${API}", [
 await pages(12, [[0.01, "good"], [0.3, "poor"]])
 `
 
-const SEND_QUEUE = `${SEND}
-await sendMetrics("portfolio-worker", "${API}", [
-  gauge("portfolio.queue.ready_oldest", 0, { "messaging.destination.name": "contact.notify" }),
-])
-`
+// What each service sends without a single visit.
+const SEND_IDLE: Record<string, string> = {
+  "portfolio-worker": `gauge("portfolio.queue.ready_oldest", 0, { "messaging.destination.name": "contact.notify" })`,
+  "portfolio-api": `requests([{ route: "/health/ready", status: 200, ms: 3, count: 6 }])`,
+  "portfolio-rum-gateway": `requests([{ route: "/health/ready", status: 200, ms: 3, count: 6 }])`,
+}
 
 // From the network of the RUM gateway only OTLP may answer.
 const PROBE_PORTS = `
@@ -266,15 +267,9 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
       assert.equal(ttls(), initialTtls, `restart ${restart} changed a TTL`)
     }
 
-    // Without the queue metric of the worker every rule stays silent, so the service turns unhealthy
-    // and the host evaluator reports the degraded stack.
-    const latestQueueSample = Number(
-      stack.sql(
-        "select max(unix_milli) from signoz_metrics.samples_v4 where metric_name = 'portfolio.queue.ready_oldest'"
-      )
-    )
-    const staleAfter = latestQueueSample + 5 * 60_000 + 5_000
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, staleAfter - Date.now())))
+    // Without the metrics of a service its rules stay silent, so the container turns unhealthy and the
+    // host evaluator reports the degraded stack.
+    stack.sql("truncate table signoz_metrics.samples_v4")
     stack.configure((services) => {
       const rules = services["signoz-alert-rules"]
       if (!rules) return
@@ -294,9 +289,19 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
         120_000,
         `${expected} alert rules`
       )
-    await health("unhealthy")
-    assert.match(stack.logs("signoz-alert-rules"), /no recent queue metric/)
-    stack.runScript("net-gateway-collector", SEND_QUEUE)
+    for (const [service, metric] of Object.entries(SEND_IDLE)) {
+      await health("unhealthy")
+      await waitFor(
+        () =>
+          stack.logs("signoz-alert-rules").includes(`no recent metric of ${service}:`) || undefined,
+        60_000,
+        `the missing metric of ${service}`
+      )
+      stack.runScript(
+        "net-gateway-collector",
+        `${SEND}\nawait sendMetrics("${service}", "${API}", [${metric}])`
+      )
+    }
     await health("healthy")
   })
 })

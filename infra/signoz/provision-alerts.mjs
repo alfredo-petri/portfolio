@@ -6,7 +6,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs"
 import { setTimeout as sleep } from "node:timers/promises"
 
-import { ALERT_QUERIES, INGESTION_QUERY } from "./alert-rules.mjs"
+import { ALERT_QUERIES, INGESTION_QUERIES } from "./alert-rules.mjs"
 
 const HEALTH_FILE = "/tmp/provisioned"
 const INTERVAL_MS = 5 * 60_000
@@ -146,8 +146,10 @@ const verifyQuery = async (request, code) => {
 const startedAt = Date.now()
 const verifyIngestion = async (request) => {
   if (Date.now() - startedAt < INGESTION_GRACE_MS) return
-  if (!((await runQuery(request, INGESTION_QUERY)) > 0)) {
-    throw new Error("no recent queue metric: the telemetry of the worker does not arrive")
+  for (const [service, query] of Object.entries(INGESTION_QUERIES)) {
+    if (!((await runQuery(request, query)) > 0)) {
+      throw new Error(`no recent metric of ${service}: its telemetry does not arrive`)
+    }
   }
 }
 
