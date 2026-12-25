@@ -217,11 +217,13 @@ fi`
 
           // The slot of the dead operation is never taken as if nothing had happened.
           const started = command === "start" && when === "before"
+          const problems = JSON.stringify((await d.expectCode(3, ["status"])).out.problems)
+          const unfinished = service === "web" ? "loaded_include_unproven" : "operation_unfinished"
+          assert.match(problems, new RegExp(`"service":"${service}","code":"${unfinished}"`), label)
+          // Nothing creates it, or starts it, but the client that is still waiting.
+          const waiting = when === "before" || command === "start"
+          assert.equal(/orphan_slot_container/.test(problems), waiting, label)
           if (service === "web" || started) {
-            const { out } = await d.expectCode(3, ["status"])
-            const problems = JSON.stringify(out.problems)
-            if (service === "web") assert.match(problems, /loaded_include_unproven/, label)
-            if (started) assert.match(problems, /orphan_slot_container/, label)
             const refused = await d.expectCode(1, ["promote", service, digest(next)])
             const code = started ? "orphan_slot_container" : "recovery_required"
             assert.equal(refused.out.error?.code, code, label)

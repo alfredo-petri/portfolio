@@ -136,6 +136,10 @@ const CONDITIONS: Readonly<
     names: /"service":"worker","code":"orphan_slot_container","containerId":"second"/,
     apply: (w) => w.workerOccupants.a.push({ id: "beef", name: "second" }),
   },
+  "an operation on the worker did not end": {
+    names: /"service":"worker","code":"operation_unfinished"/,
+    apply: ({ f }) => change(f, "worker", "b", { retirementBlockedAt: LONG_AGO }),
+  },
   "a worker was created and may still be started": {
     names: /"orphan_slot_container","containerId":"unstarted","cause":"it was created/,
     apply: (w) => w.workerOccupants.b.push({ id: "beef", name: "unstarted", created: true }),

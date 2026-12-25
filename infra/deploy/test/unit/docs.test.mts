@@ -44,6 +44,12 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       assert.match(section, new RegExp(`^\\|.*${sign}.*\\|.*\\|.+\\|$`, "m"), sign)
     }
     assert.match(section, /docker kill --signal SIGTERM/)
+    // Where the CLI may die, for every command that changes something.
+    const windows = section.slice(section.indexOf("| Operação e ponto |")).split("\n\n")[0] ?? ""
+    for (const command of COMMANDS.filter((name) => name !== "status")) {
+      assert.match(windows, new RegExp(`^\\|[^|]*\`${command}\``, "m"), command)
+    }
+    assert.match(section, /^\| `loaded_include_unproven` em `status`.*\| `recover\(\)` \|$/m)
     assert.match(section, /recusa de um serviço .* interrompe o `recover\(\)` inteiro/)
     assert.match(section, /^\|.*more than one container runs in.*StartedAt.*\|$/m)
     assert.match(section, /Se só o `exec` falha.*`docker stop <id>` e `recover\(\)`/)

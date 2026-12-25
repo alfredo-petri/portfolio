@@ -322,6 +322,28 @@ export class WorkerOrchestrator {
     }
   }
 
+  // Before a container is created: from here on this process may die at any point, and the slot itself
+  // says so. The state that records the new worker replaces it.
+  private async saveIntent(slot: Slot): Promise<void> {
+    const record = (await this.options.store.readService("worker")).slots[slot]
+    const retirementBlockedAt = this.clock.now().toISOString()
+    await this.options.store.saveSlot({ ...record, retirementBlockedAt })
+  }
+
+  // Only once nothing unrecorded is seen in the slots.
+  private async clearIntent(): Promise<ServiceState> {
+    const state = await this.options.store.readService("worker")
+    if (Object.values(state.slots).every((record) => !record.retirementBlockedAt)) return state
+    await this.refuseUnrecorded(state)
+    for (const record of Object.values(state.slots)) {
+      if (!record.retirementBlockedAt) continue
+      const ended = { ...record }
+      Reflect.deleteProperty(ended, "retirementBlockedAt")
+      await this.options.store.saveSlot(ended)
+    }
+    return this.options.store.readService("worker")
+  }
+
   // The new worker may already have claimed jobs, so it is only removed once it is seen stopped.
   private async stopUnusedNew(instance: WorkerInstance): Promise<void> {
     const { containerId, slot } = instance
@@ -523,7 +545,16 @@ export class WorkerOrchestrator {
 
   private async swapTo(request: SwapRequest): Promise<WorkerDeployResult> {
     await this.refuseUnrecorded(request.state)
-    return this.closing(() => this.swap(request))
+    return this.closing(() =>
+      this.swap(request).catch(async (error: unknown) => {
+        // A container that is still there, or that cannot be looked for, keeps the intent.
+        await this.clearIntent().catch((cause: unknown) => {
+          const event = "deploy.worker.intent-kept"
+          this.options.onLog?.({ event, slot: request.targetSlot, error: String(cause) })
+        })
+        throw error
+      })
+    )
   }
 
   private async swap({
@@ -548,6 +579,7 @@ export class WorkerOrchestrator {
         : []
     // The new record replaces the retired one, so what it still names is removed first.
     await this.removeStopped()
+    await this.step("intent-save", () => this.saveIntent(targetSlot))
     const newInstance = await this.step("startup", () =>
       this.options.runtime.start({
         slot: targetSlot,
@@ -676,7 +708,10 @@ export class WorkerOrchestrator {
       // works and the previous state is still true.
       const { health, cause } = await this.observe(newInstance)
       if (health !== "ready") {
-        await this.step("state-restore", () => this.options.store.saveService(state))
+        const retirementBlockedAt = this.clock.now().toISOString()
+        const target = { ...priorTargetRecord, retirementBlockedAt }
+        const slots = { ...state.slots, [targetSlot]: target } as Record<Slot, SlotRecord>
+        await this.step("state-restore", () => this.options.store.saveService({ ...state, slots }))
         await this.stopUnusedNew(newInstance)
         throw failure(
           "readiness",
@@ -887,7 +922,8 @@ export class WorkerOrchestrator {
     return this.withLock("worker-retire", async () => {
       const state = await this.ensureState()
       await this.refuseUnrecorded(state)
-      return this.closing(() => this.retireDraining(state))
+      const settled = await this.clearIntent()
+      return this.closing(() => this.retireDraining(settled))
     })
   }
 

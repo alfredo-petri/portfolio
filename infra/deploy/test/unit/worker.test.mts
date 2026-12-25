@@ -367,7 +367,8 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     const fake = fakeWorkerRuntime()
     let renameCalls = 0
     f.setAfterRenameHook((path) => {
-      if (path.endsWith("worker-state.json") && ++renameCalls <= 2) {
+      // What is saved before the start is only the intent.
+      if (fake.started.length > 0 && path.endsWith("worker-state.json") && ++renameCalls <= 2) {
         throw new Error("injected directory fsync failure")
       }
     })
@@ -455,7 +456,8 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     const fake = fakeWorkerRuntime()
     let fail = true
     f.setWriteHook((path) => {
-      if (fail && path.endsWith("worker-state.json")) throw new Error("ENOSPC")
+      if (fail && fake.started.length > 0 && path.endsWith("worker-state.json"))
+        throw new Error("ENOSPC")
     })
     const orchestrator = new WorkerOrchestrator({
       store: f.store,
@@ -494,7 +496,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
       const newId = "worker-b-g4-fake"
       if (cause === "still draining") fake.keepAlive(newId)
       f.setWriteHook((path) => {
-        if (path.endsWith("worker-state.json")) throw new Error("ENOSPC")
+        if (fake.started.length > 0 && path.endsWith("worker-state.json")) throw new Error("ENOSPC")
       })
       const alerts: WorkerAlert[] = []
       const logs: Readonly<Record<string, unknown>>[] = []
@@ -537,6 +539,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     const before = await f.store.readService("worker")
     const fake = fakeWorkerRuntime()
     f.setAfterRenameHook(() => {
+      if (fake.started.length === 0) return
       f.setAfterRenameHook(undefined)
       fake.release("worker-b-g4-fake")
     })
@@ -870,6 +873,63 @@ describe("worker second-limit alert after signal failure (round 2 item 4)", () =
 })
 
 describe("a worker that no state records", () => {
+  it("is announced in its slot before it is created, until the operation ends or the slot is seen empty", async () => {
+    const intentOf = async (f: ReturnType<typeof fixture>) =>
+      (await f.store.readService("worker")).slots.b.retirementBlockedAt
+    const timing = { startupTimeoutMs: 50, drainTimeoutMs: 50 }
+    const f = fixture()
+    await f.initialize()
+    const fake = fakeWorkerRuntime()
+    let announced: string | undefined
+    const start = async (input: Parameters<typeof fake.runtime.start>[0]) => {
+      announced = await intentOf(f)
+      return fake.runtime.start(input)
+    }
+    const build = (runtime: Partial<typeof fake.runtime> = {}) =>
+      new WorkerOrchestrator({ store: f.store, runtime: { ...fake.runtime, ...runtime }, timing })
+    const before = JSON.stringify(await f.store.readService("worker"))
+
+    // Undone, and seen gone.
+    fake.flags.ready = false
+    await assert.rejects(() => build({ start }).promote("sha256:next"), expectStage("readiness"))
+    assert.ok(announced)
+    assert.equal(JSON.stringify(await f.store.readService("worker")), before)
+
+    // Ready at first, and not any more right before the signal, and it does not stop.
+    fake.flags.ready = true
+    let probes = 0
+    const stubborn = build({
+      waitReady: async (instance, timeoutMs) => {
+        if (++probes === 2) fake.flags.ready = false
+        return fake.runtime.waitReady(instance, timeoutMs)
+      },
+      signalTerm: async () => {
+        throw new Error("daemon error")
+      },
+    })
+    await assert.rejects(() => stubborn.promote("sha256:next"), expectStage("readiness"))
+    assert.ok(await intentOf(f), "its container is still there")
+    await assert.rejects(() => build().retire(), /does not record/)
+    fake.flags.ready = true
+    fake.release(String(fake.started.at(-1)?.containerId))
+    await build().retire()
+    assert.equal(await intentOf(f), undefined)
+
+    // Docker failed, and cannot tell what it did.
+    await assert.rejects(() =>
+      build({
+        start: async () => {
+          fake.flags.observable = false
+          throw new Error("daemon error")
+        },
+      }).promote("sha256:next")
+    )
+    assert.ok(await intentOf(f))
+    fake.flags.observable = true
+    assert.equal((await build().promote("sha256:next")).retired, true)
+    assert.equal(await intentOf(f), undefined)
+  })
+
   it("stops every operation, in either slot, before anything is started or signalled", async () => {
     for (const slot of ["a", "b"] as const) {
       const f = fixture()

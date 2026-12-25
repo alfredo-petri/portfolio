@@ -164,6 +164,12 @@ export const inspectInstallation = async (options: InspectionOptions): Promise<I
       }
     }
 
+    // Nothing routes to a worker, so this alone does not put in doubt which one works.
+    const unfinished: Problem[] =
+      service === "worker" && SLOTS.some((slot) => state.slots[slot].retirementBlockedAt)
+        ? [{ service, code: "operation_unfinished" }]
+        : []
+
     const now = store.clock.now().getTime()
     const overdue = drainingOf(state).flatMap(({ containerId, secondDeadlineAt }): Problem[] =>
       secondDeadlineAt && Date.parse(secondDeadlineAt) <= now
@@ -191,7 +197,7 @@ export const inspectInstallation = async (options: InspectionOptions): Promise<I
         },
         ...(history.length > 0 ? { draining: history.map((entry) => entry.containerId) } : {}),
       },
-      problems: [...doubts, ...overdue],
+      problems: [...doubts, ...unfinished, ...overdue],
     }
   }
 

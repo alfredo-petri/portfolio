@@ -969,6 +969,40 @@ describe("an operation says that it began before it starts anything", () => {
     assert.ok(f.logs.some((entry) => entry["event"] === "deploy.nginx.intent-kept"))
   })
 
+  it("and keeps it when the target died before the undoing failed, or never left the slot", async (t) => {
+    for (const cause of ["target died", "start failed halfway"] as const) {
+      const f = await fixture(t)
+      let reloads = 0
+      const edge = f.build(
+        (stage) => {
+          if (stage !== "after-generation") return
+          f.model.setHealth("api-b-g4", "stopped")
+          throw new Error("injected")
+        },
+        {
+          controller: {
+            ...f.model.controller,
+            reload: async () =>
+              ++reloads === 1 ? f.model.controller.reload() : { ok: false, output: "injected" },
+          },
+          runtime: {
+            ...f.model.runtime,
+            start: async (input) => {
+              const started = await f.model.runtime.start(input)
+              if (cause === "start failed halfway") throw new Error("it may still be running")
+              return started
+            },
+          },
+        }
+      )
+      await assert.rejects(() => edge.promote("api", "sha256:next"))
+      assert.ok(await intentOf(f), cause)
+      assert.deepEqual((await f.build().recover()).unavailable, [])
+      assert.deepEqual(f.model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
+      assert.equal(await intentOf(f), undefined)
+    }
+  })
+
   it("every operation refuses a container that the active or the draining slot does not record", async (t) => {
     for (const slot of ["a", "b"] as const) {
       const f = await fixture(t)
