@@ -218,15 +218,7 @@ export const inspectServiceFromLayout = (
     if (!attestation.config?.digest) {
       throw new Error("OCI attestation config is missing")
     }
-    const attestationConfig = readBlob(
-      layout,
-      attestation.config.digest,
-      attestation.config.size,
-      "OCI attestation config"
-    )
-    if (attestationConfig.toString("utf8") !== "{}") {
-      throw new Error("OCI attestation config content diverges")
-    }
+    readBlob(layout, attestation.config.digest, attestation.config.size, "OCI attestation config")
     if (
       attestation.subject?.digest !== undefined &&
       attestation.subject.digest !== imageManifestDescriptor.digest
