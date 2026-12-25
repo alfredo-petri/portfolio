@@ -144,7 +144,12 @@ export const SERVICE_NAMES = ["web", "api", "rum", "worker"] as const
 export const installation = async (
   t: TestContext,
   releases: Releases,
-  options: { readonly up?: readonly string[]; readonly init?: false } = {}
+  options: {
+    readonly up?: readonly string[]
+    readonly init?: false
+    // For the tests of the second limit, which no other test may reach on a slow machine.
+    readonly alertAfterMs?: number
+  } = {}
 ) => {
   const project = uniqueName("cli").toLowerCase()
   const environmentId = uniqueName("env")
@@ -237,7 +242,7 @@ nginx -c /tmp/other.conf`)
       reloadTimeoutMs: 5_000,
       generationTimeoutMs: 8_000,
       retireTimeoutMs: 5_000,
-      alertAfterMs: 1_000,
+      alertAfterMs: options.alertAfterMs ?? 600_000,
       terminationTimeoutMs: 8_000,
       workerDrainTimeoutMs: 5_000,
     },

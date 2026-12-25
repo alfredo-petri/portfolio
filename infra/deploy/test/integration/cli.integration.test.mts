@@ -234,7 +234,7 @@ describe("operator CLI: a service that is down is never exit 0", { timeout: 600_
   })
 
   it("keeps failing while a slot drains past the second limit, and alerts once", async (t) => {
-    const d = await installation(t, releases)
+    const d = await installation(t, releases, { alertAfterMs: 1_000 })
     await d.cli(["promote", "web", digest("1.1.0")], { shim: d.killAt(SIGNAL) })
     const { secondDeadlineAt } = (await d.store.readService("web")).slots.a
     await waitFor(() => (Date.now() > Date.parse(secondDeadlineAt ?? "") ? true : undefined))
@@ -259,10 +259,12 @@ describe(
   "operator CLI: what is down or unproven at the end is never exit 0",
   { timeout: 900_000 },
   () => {
-    const dieAfterState = {
+    const dieAfterStates = (count: number) => ({
       NODE_OPTIONS: `--import=${pathToFileURL(join(import.meta.dirname, "../helpers/die-after-state.mts")).href}`,
-      DIE_AFTER_STATES: "1",
-    }
+      DIE_AFTER_STATES: String(count),
+    })
+    // The first state that a promotion saves is its intent, and the second one is the switch.
+    const switched = dieAfterStates(2)
     const refused = async (d: Installation, args: readonly string[], cause: RegExp) => {
       const outcome = await d.cli(args)
       const printed = JSON.stringify(outcome.out)
@@ -273,7 +275,7 @@ describe(
 
     it("init looks again at the services that an interrupted one had recorded", async (t) => {
       const d = await installation(t, releases, { init: false })
-      assert.equal((await d.cli(["init"], { env: dieAfterState })).signal, "SIGKILL")
+      assert.equal((await d.cli(["init"], { env: dieAfterStates(1) })).signal, "SIGKILL")
       const web = (await d.active("web")).containerId ?? ""
       const partial = d.stateBytes()
       docker(["rm", "-f", web])
@@ -288,7 +290,7 @@ describe(
     it("no command takes ready containers for a service when Nginx is gone", async (t) => {
       const d = await installation(t, releases)
       assert.equal(
-        (await d.cli(["promote", "web", digest("1.1.0")], { env: dieAfterState })).signal,
+        (await d.cli(["promote", "web", digest("1.1.0")], { env: switched })).signal,
         "SIGKILL"
       )
       const { a, b } = (await d.store.readService("web")).slots
@@ -310,7 +312,7 @@ describe(
 
     it("status names a draining slot that Nginx may still use", async (t) => {
       const d = await installation(t, releases)
-      await d.cli(["promote", "web", digest("1.1.0")], { env: dieAfterState })
+      await d.cli(["promote", "web", digest("1.1.0")], { env: switched })
       // The rollback reloads, takes it for a failure, puts the include back and dies before reloading.
       const flag = join(d.root, "reloaded")
       const killed = await d.cli(["rollback", "web"], {
@@ -329,7 +331,7 @@ describe(
     })
 
     it("recover and retire name an overdue slot and a container that no state records", async (t) => {
-      const d = await installation(t, releases)
+      const d = await installation(t, releases, { alertAfterMs: 1_000 })
       await d.cli(["promote", "web", digest("1.1.0")], { shim: d.killAt(SIGNAL) })
       const { a } = (await d.store.readService("web")).slots
       await waitFor(() => (Date.now() > Date.parse(a.secondDeadlineAt ?? "") ? true : undefined))
@@ -342,11 +344,17 @@ describe(
 
       // What portfolio.service does today at boot: Compose starts the slot that is retired.
       d.composeUp(["api-b"])
-      for (const args of [["status"], ["retire", "api"], ["retire"], ["recover"]]) {
-        await refused(d, args, /"service":"api","code":"orphan_slot_container"/)
+      const args = ["promote", "api", digest("1.1.0")]
+      for (const command of [["status"], ["retire", "api"], ["retire"], args]) {
+        await refused(d, command, /"service":"api","code":"orphan_slot_container"/)
       }
-      docker(["rm", "-f", d.composeId("api-b")])
+      const { out } = await d.expectCode(0, ["recover"])
+      const [orphan] = out.result?.orphans as { service: string; terminated: boolean }[]
+      assert.deepEqual([orphan?.service, orphan?.terminated], ["api", true])
       await d.expectCode(0, ["status"])
+      // Compose keeps what it created, stopped.
+      docker(["rm", d.composeId("api-b")])
+      await assertSettled(d, "1.1.0")
     })
   }
 )

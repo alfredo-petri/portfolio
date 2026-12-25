@@ -72,9 +72,7 @@ describe("operator CLI: killed in the middle", { timeout: 900_000 }, () => {
   // The documented procedure after any of them: recover, then retire until it is done, sending the
   // uncertain signal by hand when the log says that it is pending.
   const repair = async (d: Installation) => {
-    const { code, out } = await d.cli(["recover"])
-    // A slot whose signal is uncertain may be past its second limit by now.
-    assert.ok(code === 0 || (code === 3 && /second_limit/.test(JSON.stringify(out.problems))))
+    await d.expectCode(0, ["recover"])
     for (const service of SERVICE_NAMES) {
       const { slots } = await d.store.readService(service)
       for (const record of Object.values(slots)) {
