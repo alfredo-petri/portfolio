@@ -1012,10 +1012,15 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     )
   }
 
-  async liveInSlot(input: { service: EdgeService; slot: Slot }): Promise<EdgeSlotInstance[]> {
+  async liveInSlot(input: {
+    service: EdgeService
+    slot: Slot
+    except?: readonly string[]
+  }): Promise<EdgeSlotInstance[]> {
     const live: EdgeSlotInstance[] = []
     for (const existing of this.instances.values()) {
       if (existing.service !== input.service || existing.slot !== input.slot) continue
+      if (input.except?.includes(existing.containerId)) continue
       if (await this.isAlive(existing)) live.push(existing)
     }
     return live

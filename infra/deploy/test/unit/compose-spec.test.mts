@@ -9,7 +9,7 @@ import {
   slotGaps,
   type ComposeModel,
 } from "../../compose-spec.mts"
-import { dockerRunArgs } from "../../runtime.mts"
+import { dockerCreateArgs } from "../../runtime.mts"
 import { SERVICES } from "../../state.mts"
 
 const production = () => productionCompose() as unknown as ComposeModel
@@ -60,7 +60,7 @@ describe("the slot containers are described by the production Compose file", () 
     })
     const spec = runSpecFromCompose(model, "api", "a")
     assert.equal(spec.env?.API_KEY, "pa$x", "Compose escapes each $ that it prints")
-    const args = dockerRunArgs("name", spec, "/env").join(" ")
+    const args = dockerCreateArgs("name", spec, "/env").join(" ")
     for (const expected of [
       "--restart unless-stopped",
       "--cpus 0.5",
@@ -92,7 +92,9 @@ describe("the slot containers are described by the production Compose file", () 
         bind: { create_host_path: false },
       })
     })
-    const args = dockerRunArgs("name", runSpecFromCompose(model, "rum", "b"), undefined).join(" ")
+    const args = dockerCreateArgs("name", runSpecFromCompose(model, "rum", "b"), undefined).join(
+      " "
+    )
     assert.ok(
       args.includes(
         "--mount type=bind,source=/run/portfolio-firewall/loaded,target=/run/portfolio-firewall,readonly"

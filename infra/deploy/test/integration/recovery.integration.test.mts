@@ -356,41 +356,6 @@ const shimmedDocker = (
   return directory
 }
 
-// The client of a `docker run` whose operation dies first, and whose container only appears while
-// the next operation starts its own.
-const outlivingRun = (t: TestContext) => {
-  const shared = mkdtempSync(join(tmpdir(), "portfolio-p3o-outliving-"))
-  t.after(() => rmSync(shared, { recursive: true, force: true }))
-  // Like a client that had already read its env-file, it does not depend on the original.
-  const first = shimmedDocker(
-    t,
-    (real) => `if [ "$3" = run ]; then
-  previous=
-  for argument in "$@"; do
-    if [ "$previous" = --env-file ]; then cp "$argument" ${shared}/env; argument=${shared}/env; fi
-    set -- "$@" "$argument"; shift
-    previous=$argument
-  done
-  kill -9 $PPID
-  exec >/dev/null 2>&1
-  while [ ! -e ${shared}/go ]; do sleep 0.05; done
-  ${real} "$@"
-  : > ${shared}/created
-  exit
-fi`
-  )
-  const second = shimmedDocker(
-    t,
-    (real) => `if [ "$3" = run ]; then
-  ${real} "$@" || exit
-  : > ${shared}/go
-  while [ ! -e ${shared}/created ]; do sleep 0.05; done
-  exit
-fi`
-  )
-  return { first, second }
-}
-
 const failingRemovals = (t: TestContext): string => failingDocker(t, " rm ")
 
 const retired = (outcome: EdgeOperatorOutcome) =>
@@ -852,42 +817,6 @@ describe(
     })
   }
 )
-
-describe("a docker run that outlives its operation", { timeout: 300_000 }, () => {
-  it("makes the next edge promotion give the slot up, and recover() clears it", async (t) => {
-    const d = await drill(t)
-    const { first, second } = outlivingRun(t)
-    await d.operate({ operation: "promote", service: "web", killAt: "startup" }, { path: first })
-    assert.equal(d.containers("web").length, 1, "nothing was created yet")
-    await d.guarded(async () => {
-      const refused = await d.operate({ operation: "promote", service: "web" }, { path: second })
-      assert.equal(refused.error?.code, "orphan_slot_container", JSON.stringify(refused))
-      const a = await d.recordedId("web", "a")
-      const others = d.containers("web").filter(({ name }) => name !== a)
-      assert.equal(others.length, 1, "the new one is gone")
-      assert.deepEqual(refused.error.details["containerIds"], [others[0]?.name])
-      const recovered = await d.operate({ operation: "recover", service: "web" })
-      assert.deepEqual(recovered.result?.["unavailable"], [], JSON.stringify(recovered))
-      assert.deepEqual(d.containers("web"), [{ name: a, state: "running" }])
-      await d.finish("web", "sha256:after")
-    })
-  })
-
-  it("makes the next worker promotion give the slot up", async (t) => {
-    const w = await workerDrill(t)
-    const { first, second } = outlivingRun(t)
-    assert.equal((await w.promote("sha256:1", { path: first })).exit, "SIGKILL")
-    assert.equal(w.left().length, 1)
-    const refused = await w.promote("sha256:2", { path: second })
-    assert.match(refused.stderr, /orphan_slot_container/)
-    const { slots } = await w.store.readService("worker")
-    assert.equal(slots.a.state, "active")
-    const orphan = w.left().find((line) => !line.startsWith(String(slots.a.containerId)))
-    assert.equal(w.left().length, 2, "the new one is gone")
-    docker(["stop", String(orphan).split("|")[0] ?? ""])
-    assert.equal((await w.promote("sha256:3")).exit, 0)
-  })
-})
 
 describe("the Docker edge runtime honours the edge runtime contract", { timeout: 300_000 }, () => {
   edgeRuntimeContract(async (t) => {

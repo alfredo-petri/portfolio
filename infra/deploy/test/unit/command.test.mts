@@ -6,8 +6,9 @@ import { describe, it, type TestContext } from "node:test"
 
 import { COMMANDS, EXIT, perform, type Installation, type Request } from "../../command.mts"
 import { observeHealth, type SlotHealth } from "../../health.mts"
-import { inspectInstallation, type SlotOccupant } from "../../inspection.mts"
+import { inspectInstallation } from "../../inspection.mts"
 import { runProcess, runProcessSync } from "../../process.mts"
+import type { SlotOccupant } from "../../runtime.mts"
 import { StateStore, type Service, type Slot, type SlotRecord } from "../../state.mts"
 import { createModelFixture, type ModelFixture } from "../helpers/model-fixture.mts"
 
@@ -134,6 +135,10 @@ const CONDITIONS: Readonly<
   "a second worker runs in the active slot": {
     names: /"service":"worker","code":"orphan_slot_container","containerId":"second"/,
     apply: (w) => w.workerOccupants.a.push({ id: "beef", name: "second" }),
+  },
+  "a worker was created and may still be started": {
+    names: /"orphan_slot_container","containerId":"unstarted","cause":"it was created/,
+    apply: (w) => w.workerOccupants.b.push({ id: "beef", name: "unstarted", created: true }),
   },
   "Docker cannot list the slots": {
     names: /"slot_unobservable"/,

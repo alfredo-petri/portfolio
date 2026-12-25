@@ -1135,7 +1135,6 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
           digest: input.digest,
           generation: input.generation,
         }),
-      healthUrl: "http://127.0.0.1:9464/health/ready",
       pollIntervalMs: 100,
     })
     try {

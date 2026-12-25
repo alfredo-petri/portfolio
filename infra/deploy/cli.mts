@@ -30,7 +30,7 @@ import type { ComposeModel } from "./compose-spec.mts"
 import { ConfigurationError, readConfig, type DeployConfig } from "./config.mts"
 import { observeHealth } from "./health.mts"
 import { HostNginxController } from "./host-nginx.mts"
-import { inspectInstallation, occupantsOf } from "./inspection.mts"
+import { inspectInstallation } from "./inspection.mts"
 import { NginxEdgeOrchestrator, type EdgeSlotInstance } from "./nginx.mts"
 import {
   composeSecrets,
@@ -39,10 +39,9 @@ import {
   releaseMetadataOf,
   releaseSpec,
   repositoryOf,
-  workerHealthUrl,
   type ReleaseMetadata,
 } from "./release.mts"
-import { DockerEdgeSlotRuntime, DockerWorkerRuntime } from "./runtime.mts"
+import { DockerEdgeSlotRuntime, DockerWorkerRuntime, occupantsOf } from "./runtime.mts"
 import {
   SERVICES,
   StateStore,
@@ -116,12 +115,11 @@ type Context = {
   readonly config: DeployConfig
   // Throws when the Compose file could not be rendered.
   readonly model: () => ComposeModel
-  readonly healthUrl: string | undefined
   readonly onLog: Report
   readonly onAlert: Report
 }
 
-const assemble = ({ config, model, healthUrl, onLog, onAlert }: Context): Installation => {
+const assemble = ({ config, model, onLog, onAlert }: Context): Installation => {
   const { dockerContext: context, environmentId, nginx, timing } = config
   const store = new HeldStateStore({ directory: config.stateDirectory })
   const metadata = new Map<string, ReleaseMetadata>()
@@ -130,9 +128,9 @@ const assemble = ({ config, model, healthUrl, onLog, onAlert }: Context): Instal
     metadata.set(digest, await releaseMetadataOf(context, image))
   }
 
+  const slots = { context, environmentId, projectName: config.compose.projectName }
   const edgeRuntime = new DockerEdgeSlotRuntime({
-    context,
-    environmentId,
+    ...slots,
     runSpec: (input) => releaseSpec(model(), input, metadata.get(input.digest)),
   })
   const startEdge = edgeRuntime.start.bind(edgeRuntime)
@@ -141,11 +139,9 @@ const assemble = ({ config, model, healthUrl, onLog, onAlert }: Context): Instal
     return startEdge(input)
   }
   const workerRuntime = new DockerWorkerRuntime({
-    context,
-    environmentId,
+    ...slots,
     runSpec: ({ slot, digest }) =>
       releaseSpec(model(), { service: "worker", slot, digest }, metadata.get(digest)),
-    ...(healthUrl ? { healthUrl } : {}),
   })
   const startWorker = workerRuntime.start.bind(workerRuntime)
   workerRuntime.start = async (input) => {
@@ -218,7 +214,6 @@ const assemble = ({ config, model, healthUrl, onLog, onAlert }: Context): Instal
           timing.startupTimeoutMs
         )
   }
-  const slots = { context, environmentId, projectName: config.compose.projectName }
   const includePath = join(nginx.portfolioDir, nginx.includeName)
   const workers = () => controller.workers(timing.reloadTimeoutMs)
   return {
@@ -315,7 +310,6 @@ const main = async (args: readonly string[]): Promise<number> => {
     installation = assemble({
       config,
       model,
-      healthUrl: compose.model && workerHealthUrl(compose.model),
       onLog: report("log"),
       onAlert: report("alert"),
     })

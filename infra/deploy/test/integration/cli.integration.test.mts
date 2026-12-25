@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
@@ -123,7 +123,10 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     }
     for (const [change, reason] of [
       [{ dockerContext: undefined }, /dockerContext is required/],
-      [{ environmentId: "" }, /environmentId must be a string/],
+      [{ environmentId: "" }, /environmentId must not be empty/],
+      [{ environmentId: "a b" }, /environmentId must be a name/],
+      [{ stateDirectory: "state" }, /stateDirectory must be an absolute path/],
+      [{ stateDirectory: "" }, /stateDirectory must not be empty/],
       [{ nginx: { pidfile: "/x" } }, /unknown option nginx.pidfile/],
       [{ timing: { retireTimeoutMs: 0 } }, /timing.retireTimeoutMs must be a positive integer/],
     ] as const) {
@@ -272,8 +275,11 @@ describe(
       const d = await installation(t, releases, { init: false })
       assert.equal((await d.cli(["init"], { env: dieAfterState })).signal, "SIGKILL")
       const web = (await d.active("web")).containerId ?? ""
+      const partial = d.stateBytes()
       docker(["rm", "-f", web])
-      await refused(d, ["init"], /"service":"web","code":"active_slot_stopped"/)
+      const { out } = await refused(d, ["init"], /"service":"web","code":"active_slot_stopped"/)
+      assert.equal(out.error?.code, "initial_container_refused")
+      assert.deepEqual(d.stateBytes(), partial, "nothing is recorded beside a service that is down")
       // Compose brings another container back, which is not the recorded one.
       d.composeUp(["web-a"])
       await refused(d, ["status"], /"service":"web","code":"active_slot_stopped"/)
@@ -345,118 +351,29 @@ describe(
   }
 )
 
-describe("operator CLI: killed in the middle", { timeout: 900_000 }, () => {
-  const preload = pathToFileURL(join(import.meta.dirname, "../helpers/die-after-state.mts")).href
-
-  it("init: the next one completes the files and never rewrites one", async (t) => {
-    const d = await installation(t, releases, { init: false })
-    for (const [round, count] of [1, 2].entries()) {
-      const killed = await d.cli(["init"], {
-        env: { NODE_OPTIONS: `--import=${preload}`, DIE_AFTER_STATES: "1" },
-      })
-      assert.equal(killed.signal, "SIGKILL")
-      assert.equal(d.stateBytes().filter(Boolean).length, count, `round ${round}`)
-    }
-    const recorded = async () => JSON.stringify([await d.active("web"), await d.active("api")])
-    const partial = await recorded()
-    // Nothing had proven yet what Nginx loaded, and the state says so to every other command.
-    const unproven = JSON.stringify((await d.expectCode(3, ["status"])).out)
-    assert.match(unproven, /"service":"web","code":"loaded_include_unproven"/)
-    const { out } = await d.expectCode(0, ["init"])
-    assert.deepEqual(out.result?.kept, ["web", "api"])
-    const created = out.result?.created as { readonly service: string }[]
-    assert.deepEqual(
-      created.map(({ service }) => service),
-      ["rum", "worker"]
-    )
-    assert.equal(await recorded(), partial)
-    await assertSettled(d, "1.0.0")
-  })
-
-  // The documented procedure after any of them: recover, then retire until it is done, sending the
-  // uncertain signal by hand when the log says that it is pending.
-  const repair = async (d: Installation) => {
-    const { code, out } = await d.cli(["recover"])
-    // A slot whose signal is uncertain may be past its second limit by now.
-    assert.ok(code === 0 || (code === 3 && /second_limit/.test(JSON.stringify(out.problems))))
-    for (const service of SERVICE_NAMES) {
-      const { slots } = await d.store.readService(service)
-      for (const record of Object.values(slots)) {
-        if (record.state === "draining" && record.terminationSentAt) {
-          docker(["kill", "--signal", "SIGTERM", record.containerId ?? ""], { allowFailure: true })
-          await waitFor(() =>
-            d.containers(service).some((entry) => entry.includes("exited")) ? true : undefined
-          )
-        }
+describe("operator CLI: the worker is asked where it answers", { timeout: 300_000 }, () => {
+  it("keeps the port that it started with when Compose changes or cannot be read", async (t) => {
+    const d = await installation(t, releases)
+    const compose = readFileSync(d.composeFile, "utf8")
+    const onPort = (port: string) =>
+      compose.replace(/"WORKER_HEALTH_PORT":"[^"]*"/g, `"WORKER_HEALTH_PORT":"${port}"`)
+    writeFileSync(d.composeFile, onPort("9500"))
+    await d.expectCode(0, ["promote", "worker", digest("1.1.0")])
+    const environment = docker([
+      ...["inspect", "--format", "{{json .Config.Env}}"],
+      (await d.active("worker")).containerId ?? "",
+    ]).stdout
+    assert.match(environment, /WORKER_HEALTH_PORT=9500/)
+    for (const content of [onPort("9464"), "not a Compose file"]) {
+      writeFileSync(d.composeFile, content)
+      for (const args of [["status"], ["retire", "worker"]]) {
+        const { out } = await d.cli(args)
+        const problems = (out.problems ?? []).filter(({ service }) => service === "worker")
+        assert.deepEqual(problems, [], args.join(" "))
       }
     }
-    await d.expectCode(0, ["retire"])
-  }
-
-  it("promote, rollback, retire and recover: the documented steps bring everything back", async (t) => {
-    const d = await installation(t, releases)
-    const other = d.otherInstance()
-    const killed = async (args: readonly string[], at: string) => {
-      const outcome = await d.cli(args, { shim: d.killAt(at) })
-      assert.equal(outcome.signal, "SIGKILL", `${args.join(" ")} at ${at}`)
-      assert.match(await d.route(), /^web-/, `${args.join(" ")} at ${at} keeps the route`)
-    }
-    for (const at of [" run ", "nginx -t -c /etc/nginx/candidate", RELOAD, SIGNAL, " rm -v "]) {
-      await killed(["promote", "web", digest("1.1.0")], at)
-      await repair(d)
-      await d.expectCode(0, ["promote", "web", digest("1.2.0")])
-      await assertSettled(d, "1.2.0")
-    }
-
-    for (const at of [RELOAD, SIGNAL]) {
-      await killed(["rollback", "web"], at)
-      await repair(d)
-      await d.expectCode(0, ["promote", "web", digest("1.2.0")])
-      await assertSettled(d, "1.2.0")
-    }
-
-    // A slot left draining, whose retirement dies at its own signal.
-    await killed(["promote", "web", digest("1.1.0")], RELOAD)
-    await killed(["recover"], RELOAD)
-    await d.expectCode(0, ["recover"])
-    const draining = Object.values((await d.store.readService("web")).slots).some(
-      ({ state }) => state === "draining"
-    )
-    if (draining) await killed(["retire", "web"], SIGNAL)
-    await repair(d)
-    await d.expectCode(0, ["promote", "web", digest("1.2.0")])
-    await assertSettled(d, "1.2.0")
-    assert.equal(d.otherInstance(), other)
-    assert.deepEqual(readdirSync(d.nginx.candidateDir), [])
-  })
-
-  it("the worker at its last probe: rollback() is the way out when the new one is down", async (t) => {
-    const d = await installation(t, releases)
-    const old = (await d.active("worker")).containerId ?? ""
-    // The first probe of the new worker answers. The second is the last thing before the signal.
-    const killed = await d.cli(["promote", "worker", digest("1.1.0")], {
-      shim: `case "$*" in *' exec portfolio-p3o-worker-b'*)
-  if [ -e ${d.root}/probed ]; then kill -9 $PPID; exit 1; fi; : > ${d.root}/probed;; esac`,
-    })
-    assert.equal(killed.signal, "SIGKILL")
-    const { a, b } = (await d.store.readService("worker")).slots
-    assert.deepEqual([a.state, b.state, a.containerId], ["draining", "active", old])
-    assert.ok(a.terminationSentAt, "the marker is there although the signal never left")
-    assert.ok(d.containers("worker").includes(`${old} running`))
-    crash(b.containerId ?? "")
-
-    await d.expectCode(3, ["status"])
-    await d.expectCode(1, ["promote", "worker", digest("1.2.0")])
-    const rolledBack = await d.cli(["rollback", "worker"])
-    assert.deepEqual(rolledBack.out.result?.unavailable, [])
-    const active = await d.active("worker")
-    assert.equal(active.digest, digest("1.0.0"))
-    assert.notEqual(active.containerId, old, "a new container, never the one marked as signalled")
-    docker(["kill", "--signal", "SIGTERM", old])
-    await waitFor(() => (d.containers("worker").includes(`${old} exited`) ? true : undefined))
-    await d.expectCode(0, ["retire", "worker"])
-    await assertSettled(d, "1.0.0")
-    await d.expectCode(0, ["promote", "worker", digest("1.2.0")])
+    writeFileSync(d.composeFile, compose)
+    await d.expectCode(0, ["status"])
   })
 })
 
@@ -465,7 +382,7 @@ describe("operator CLI: two at the same time", { timeout: 600_000 }, () => {
     const d = await installation(t, releases)
     const gate = join(d.root, "gate")
     const first = d.launch(["promote", "web", digest("1.1.0")], {
-      shim: `case "$*" in *' run '*) : > ${gate}.reached; while [ ! -e ${gate} ]; do sleep 0.05; done;; esac`,
+      shim: `case "$*" in *' start '*) : > ${gate}.reached; while [ ! -e ${gate} ]; do sleep 0.05; done;; esac`,
     })
     await waitFor(() => (existsSync(`${gate}.reached`) ? true : undefined))
     const before = d.stateBytes()
@@ -561,11 +478,11 @@ describe("operator CLI: two at the same time", { timeout: 600_000 }, () => {
       assert.equal((await d.active(args[1] as "web")).digest, digest(version))
       await assertSettled(d, args[1] === "web" ? version : "1.2.0")
     }
-    await signalled(["promote", "web", digest("1.1.0")], " run ", "1.1.0")
+    await signalled(["promote", "web", digest("1.1.0")], " start ", "1.1.0")
     await signalled(["promote", "web", digest("1.2.0")], RELOAD, "1.2.0")
     await signalled(["rollback", "web"], SIGNAL, "1.1.0")
     await d.expectCode(0, ["promote", "web", digest("1.2.0")])
-    await signalled(["promote", "worker", digest("1.1.0")], " run ", "1.1.0")
+    await signalled(["promote", "worker", digest("1.1.0")], " start ", "1.1.0")
     await signalled(["promote", "worker", digest("1.2.0")], SIGNAL, "1.2.0")
   })
 

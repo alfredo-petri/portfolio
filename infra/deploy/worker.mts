@@ -50,6 +50,9 @@ export interface WorkerRuntime {
   // Sends SIGTERM once. The orchestrator guarantees it is never called twice for one container.
   signalTerm(instance: WorkerInstance): Promise<void>
   waitExited(instance: WorkerInstance, timeoutMs: number): Promise<WorkerExit>
+  // Every container of the slot that has not ended, whoever started it, `except` the ones that these
+  // recorded IDs name. One that was created and not started yet counts.
+  liveInSlot(input: { slot: Slot; except?: readonly string[] }): Promise<string[]>
   // Throws when the container cannot be observed: that is never reported as a stopped container.
   isAlive(instance: WorkerInstance): Promise<boolean>
   // Removes the stopped worker containers except `keep`, plus the `recorded` ones. Never removes a
@@ -296,6 +299,29 @@ export class WorkerOrchestrator {
     }
   }
 
+  // The state is only true while each slot has the containers that it records and no other: a second
+  // worker would claim jobs, and no operation would ever stop it. When there is any, the ones that do
+  // not run are removed before the answer: the lock is held, so the operation that created them is
+  // dead, and what Docker removed cannot be started by a client that outlived it.
+  private async refuseUnrecorded(state: ServiceState): Promise<void> {
+    for (const { slot, ...record } of Object.values(state.slots)) {
+      const except = [
+        ...(record.state !== "retired" && record.containerId ? [record.containerId] : []),
+        ...(record.drainingProcesses ?? []).map(({ containerId }) => containerId),
+      ]
+      let containerIds = await this.options.runtime.liveInSlot({ slot, except })
+      if (containerIds.length === 0) continue
+      await this.removeStopped()
+      containerIds = await this.options.runtime.liveInSlot({ slot, except })
+      if (containerIds.length === 0) continue
+      throw new OrchestratorError(
+        ORPHAN_SLOT_CONTAINER,
+        `worker slot ${slot} has container(s) that the state does not record: ${containerIds.join(", ")}; stop them first`,
+        { service: "worker", slot, containerIds }
+      )
+    }
+  }
+
   // The new worker may already have claimed jobs, so it is only removed once it is seen stopped.
   private async stopUnusedNew(instance: WorkerInstance): Promise<void> {
     const { containerId, slot } = instance
@@ -495,7 +521,8 @@ export class WorkerOrchestrator {
     return observeHealth(runtime, instance, timing.startupTimeoutMs)
   }
 
-  private swapTo(request: SwapRequest): Promise<WorkerDeployResult> {
+  private async swapTo(request: SwapRequest): Promise<WorkerDeployResult> {
+    await this.refuseUnrecorded(request.state)
     return this.closing(() => this.swap(request))
   }
 
@@ -859,6 +886,7 @@ export class WorkerOrchestrator {
   }> {
     return this.withLock("worker-retire", async () => {
       const state = await this.ensureState()
+      await this.refuseUnrecorded(state)
       return this.closing(() => this.retireDraining(state))
     })
   }

@@ -868,3 +868,37 @@ describe("worker second-limit alert after signal failure (round 2 item 4)", () =
     assert.equal(stored.slots.b.drainingProcesses?.length, 2)
   })
 })
+
+describe("a worker that no state records", () => {
+  it("stops every operation, in either slot, before anything is started or signalled", async () => {
+    for (const slot of ["a", "b"] as const) {
+      const f = fixture()
+      await f.initialize()
+      const fake = fakeWorkerRuntime()
+      const stray = { service: "worker", slot, digest: "sha256:x", generation: 9 } as const
+      fake.instances.set("stray", { ...stray, containerId: "stray" })
+      const worker = new WorkerOrchestrator({
+        store: f.store,
+        runtime: fake.runtime,
+        timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      })
+      for (const operate of [
+        () => worker.promote("sha256:next"),
+        () => worker.rollback("sha256:next"),
+        () => worker.retire(),
+      ]) {
+        await assert.rejects(
+          operate,
+          (error: unknown) =>
+            error instanceof OrchestratorError &&
+            error.code === "orphan_slot_container" &&
+            String(error.details["containerIds"]) === "stray"
+        )
+      }
+      assert.deepEqual([fake.started, fake.signals], [[], []])
+      fake.release("stray")
+      assert.equal((await worker.promote("sha256:next")).retired, true)
+      assert.ok(fake.removed.includes("stray"))
+    }
+  })
+})

@@ -5,17 +5,19 @@ import { readFileSync } from "node:fs"
 
 import type { ComposeModel } from "./compose-spec.mts"
 import { repositoryOf } from "./release.mts"
-import { observeNginx, occupantsOf } from "./inspection.mts"
+import { observeNginx } from "./inspection.mts"
 import type { NginxWorkerGeneration } from "./nginx.mts"
-import { execDocker, slotLabels } from "./runtime.mts"
+import { execDocker, isOccupant, occupantsOf, slotLabels } from "./runtime.mts"
 import type { SlotHealth } from "./health.mts"
 import {
   OrchestratorError,
   SERVICES,
   STATE_MISSING,
+  activeSlotOf,
   otherSlotOf,
   parseActiveSlotFromUpstreams,
   type Service,
+  type ServiceState,
   type Slot,
   type StateStore,
 } from "./state.mts"
@@ -120,6 +122,49 @@ const inService = async (
   return container
 }
 
+// A service that an earlier run recorded must still be what that run saw.
+const assertStillInService = async (
+  options: BootstrapOptions,
+  state: ServiceState,
+  include: string
+): Promise<void> => {
+  const { service } = state
+  const {
+    slot,
+    digest,
+    generation,
+    containerId,
+    drainingProcesses = [],
+  } = state.slots[activeSlotOf(state)]
+  if (service !== "worker" && parseActiveSlotFromUpstreams(include, service) !== slot) {
+    refuse(service, `its state says slot ${slot} and the include names the other one`, { slot })
+  }
+  if (!containerId || !digest) return refuse(service, "its state names no container", { slot })
+  const recorded = [containerId, ...drainingProcesses.map((entry) => entry.containerId)]
+  const others = (await occupantsOf(options, service, slot)).filter(
+    (occupant) => !recorded.some((id) => isOccupant(id, occupant))
+  )
+  if (others.length > 0) {
+    refuse(service, `slot ${slot} has container(s) that its state does not record`, {
+      slot,
+      containerIds: others.map(({ name }) => name),
+    })
+  }
+  const { health, cause } = await options.observe({
+    service,
+    slot,
+    containerId,
+    digest,
+    generation,
+  })
+  if (health !== "ready") {
+    refuse(service, `its recorded container ${containerId} is not ready: ${cause}`, {
+      slot,
+      containerId,
+    })
+  }
+}
+
 // Called with the deployment lock held.
 export const recordInitialState = async (
   options: BootstrapOptions
@@ -128,16 +173,16 @@ export const recordInitialState = async (
   readonly kept: readonly Service[]
 }> => {
   const { store } = options
-  const kept: Service[] = []
+  const recorded: ServiceState[] = []
   for (const service of SERVICES) {
     try {
-      await store.readService(service)
-      kept.push(service)
+      recorded.push(await store.readService(service))
     } catch (error) {
       // A file that exists and cannot be read is a state too.
       if (!(error instanceof OrchestratorError && error.code === STATE_MISSING)) throw error
     }
   }
+  const kept = recorded.map(({ service }) => service)
   if (kept.length === SERVICES.length) {
     throw new OrchestratorError(
       STATE_EXISTS,
@@ -153,6 +198,7 @@ export const recordInitialState = async (
     )
   }
   const include = readFileSync(options.includePath, "utf8")
+  for (const state of recorded) await assertStillInService(options, state, include)
   const created: InitialContainer[] = []
   for (const service of SERVICES) {
     if (!kept.includes(service)) created.push(await inService(options, service, include))

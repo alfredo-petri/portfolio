@@ -307,12 +307,12 @@ const envSecrets = (env: Readonly<Record<string, string | undefined>> | undefine
     value !== undefined && sensitiveEnvKey.test(key) && value.length >= 6 ? [value] : []
   )
 
-export const dockerRunArgs = (
+export const dockerCreateArgs = (
   containerName: string,
   spec: DockerRunSpec,
   envFile: string | undefined
 ): string[] => {
-  const args = ["run", "-d", "--name", containerName]
+  const args = ["create", "--name", containerName]
   if (spec.init) args.push("--init")
   if (spec.readOnly) args.push("--read-only")
   if (spec.user) args.push("--user", spec.user)
@@ -368,14 +368,14 @@ const processNamespace = (): { readonly boot: string; readonly pid: string } => 
 const ENV_DIRECTORY = /^portfolio-p3o-env-([0-9a-f]{8})-(\d+)-(\d+)-(\d+)-[A-Za-z0-9]{6}$/
 
 // The directory name identifies its owner process, so a later start can tell an abandoned env-file
-// from one that another process is still handing to `docker run`.
+// from one that another process is still handing to `docker create`.
 const createEnvDirectory = (): string => {
   const { boot, pid } = processNamespace()
   const start = processStartTime(String(process.pid)) ?? "0"
   return mkdtempSync(join(tmpdir(), `portfolio-p3o-env-${boot}-${pid}-${process.pid}-${start}-`))
 }
 
-// Removes env-files left by a process killed during `docker run`. Only private directories of this
+// Removes env-files left by a process killed during `docker create`. Only private directories of this
 // user whose owner is proven dead are touched; anything undecidable stays.
 export const sweepAbandonedEnvFiles = (): string[] => {
   const current = processNamespace()
@@ -400,7 +400,7 @@ export const sweepAbandonedEnvFiles = (): string[] => {
   return removed
 }
 
-const runContainerSpec = async (
+const createContainer = async (
   context: string,
   containerName: string,
   spec: DockerRunSpec
@@ -411,7 +411,7 @@ const runContainerSpec = async (
   )
   const secrets = envSecrets(spec.env)
   if (entries.length === 0) {
-    await execDocker(context, dockerRunArgs(containerName, spec, undefined), { secrets })
+    await execDocker(context, dockerCreateArgs(containerName, spec, undefined), { secrets })
     return
   }
   for (const [key, value] of entries) {
@@ -426,7 +426,7 @@ const runContainerSpec = async (
       mode: 0o600,
     })
     chmodSync(envFile, 0o600)
-    await execDocker(context, dockerRunArgs(containerName, spec, envFile), { secrets })
+    await execDocker(context, dockerCreateArgs(containerName, spec, envFile), { secrets })
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -673,21 +673,63 @@ const waitStopped = async (
   }
 }
 
-type SlotOccupant = { readonly id: string; readonly name: string }
+export type SlotOccupant = {
+  readonly id: string
+  readonly name: string
+  // Created and never started.
+  readonly created?: boolean
+  readonly digest?: string
+  readonly generation?: number
+}
 
-const listOccupants = async (
-  context: string,
-  filters: readonly string[]
+// A recorded ID may be a name, a short ID or a full one.
+export const isOccupant = (recorded: string, { id, name }: SlotOccupant): boolean =>
+  recorded === name || id.startsWith(recorded)
+
+export type SlotLookup = {
+  readonly context: string
+  readonly environmentId: string
+  // Also counts the containers that Compose started for the slots.
+  readonly projectName?: string
+}
+
+// The only answer to who is in a slot, for the operations and for the final check: every container
+// that has not ended, whoever started it. One that was only created counts, because the client that
+// is about to start it may have outlived its operation. The single worker service of Compose stands
+// for the first slot until it has two.
+export const occupantsOf = async (
+  { context, environmentId, projectName }: SlotLookup,
+  service: Service,
+  slot: Slot
 ): Promise<readonly SlotOccupant[]> => {
-  const listed = await execDocker(context, ["ps", "--format", "{{.ID}}|{{.Names}}", ...filters])
-  return listed.stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => {
-      const [id = line, name = line] = line.split("|")
-      return { id, name }
-    })
+  const names = [`${service}-${slot}`, ...(service === "worker" && slot === "a" ? ["worker"] : [])]
+  const compose = "com.docker.compose"
+  const searches = [
+    slotFilters(environmentId, service, slot),
+    ...(projectName
+      ? names.map((name) => [
+          ...["--filter", `label=${compose}.project=${projectName}`],
+          ...["--filter", `label=${compose}.service=${name}`],
+        ])
+      : []),
+  ]
+  const format = ["{{.ID}}", "{{.Names}}", "{{.State}}"]
+    .concat(["digest", "generation"].map((label) => `{{.Label "${LABEL}.${label}"}}`))
+    .join("|")
+  const states = ["created", "running", "paused", "restarting"]
+  const found = await Promise.all(
+    searches.map((filters) =>
+      execDocker(context, [
+        ...["ps", "--no-trunc", "--format", format, ...filters],
+        ...states.flatMap((state) => ["--filter", `status=${state}`]),
+      ])
+    )
+  )
+  const lines = new Set(found.flatMap(({ stdout }) => stdout.split(/\r?\n/).filter(Boolean)))
+  return [...lines].map((line) => {
+    const [id = "", name = id, state, digest = "", generation = ""] = line.split("|")
+    return { id, name, created: state === "created", digest, generation: Number(generation) }
+  })
 }
 
 // Takes back a container that this start created. A worker may already have claimed jobs, so it gets
@@ -707,7 +749,10 @@ const withdraw = async (
   }
 }
 
-// `docker run` may fail, or give up at its limit, with the container already running.
+// The client that Docker answers late may outlive this process, and the lock does not wait for it.
+// So the container is created first, which takes neither the socket nor the queue, and is started by
+// name in a second command: an operation that finds it can remove it, and then nothing starts it any
+// more. Either command may fail, or give up at its limit, with its effect already there.
 const startContainer = async (
   context: string,
   containerName: string,
@@ -715,7 +760,8 @@ const startContainer = async (
   pollIntervalMs: number
 ): Promise<void> => {
   try {
-    await runContainerSpec(context, containerName, spec)
+    await createContainer(context, containerName, spec)
+    await execDocker(context, ["start", containerName], { secrets: envSecrets(spec.env) })
   } catch (error) {
     if (await withdraw(context, containerName, pollIntervalMs)) throw error
     throw new Error(`${errorText(error)}; container ${containerName} may still be running`, {
@@ -724,27 +770,27 @@ const startContainer = async (
   }
 }
 
-// A container created by the client of an operation that died may appear at any moment, so the slot
-// is listed again after the start. Two processes on one socket or queue are never kept: the new one,
-// which nothing uses yet, gives way.
+// The slot is listed again after the start. Two processes on one socket or queue are never kept: the
+// new one, which nothing uses yet, gives way. One that was only created meanwhile takes nothing: the
+// operation that could start it is dead.
 const startAlone = async (options: {
-  readonly context: string
+  readonly lookup: SlotLookup
   readonly containerName: string
   readonly spec: DockerRunSpec
   readonly service: Service
   readonly slot: Slot
-  readonly filters: readonly string[]
-  readonly known: ReadonlySet<string>
+  readonly known: readonly string[]
   readonly pollIntervalMs: number
   readonly onStart: () => void
 }): Promise<void> => {
-  const { context, containerName, service, slot, known } = options
-  // A recorded ID may be a name, a short ID or a full one; Docker lists the short one.
-  const isKnown = ({ id, name }: SlotOccupant): boolean =>
-    [...known].some((entry) => entry === name || entry.startsWith(id))
+  const { containerName, service, slot } = options
+  const { context } = options.lookup
+  const known = [containerName, ...options.known]
   const refuseOccupied = async (details: Record<string, unknown> = {}): Promise<void> => {
-    const others = (await listOccupants(context, options.filters)).filter(
-      (entry) => entry.name !== containerName && !isKnown(entry)
+    const others = (await occupantsOf(options.lookup, service, slot)).filter(
+      (entry) =>
+        !known.some((recorded) => isOccupant(recorded, entry)) &&
+        !(entry.created && details.startedContainerId)
     )
     if (others.length === 0) return
     throw new OrchestratorError(
@@ -771,6 +817,14 @@ const removeCreated = (context: string, containers: string[]): void => {
   }
 }
 
+// The port comes from the environment of the container that it runs in: the Compose file may have
+// changed since that worker started, or be unreadable now.
+const WORKER_PROBE = `try {
+  const url = "http://127.0.0.1:" + (process.env.WORKER_HEALTH_PORT || "9464") + "/health/ready"
+  const { status } = await fetch(url, { signal: AbortSignal.timeout(1500) })
+  process.exit(status === 200 ? 0 : 1)
+} catch { process.exit(1) }`
+
 export type DockerWorkerRuntimeOptions = {
   readonly context: string
   // Stable identity of this deployment environment. Every label and filter carries it so two
@@ -782,13 +836,12 @@ export type DockerWorkerRuntimeOptions = {
     readonly generation: number
     readonly containerName: string
   }) => DockerRunSpec
-  readonly healthUrl?: string
+  readonly projectName?: string
   readonly pollIntervalMs?: number
 }
 
 export class DockerWorkerRuntime implements WorkerRuntime {
   private readonly options: DockerWorkerRuntimeOptions
-  private readonly healthUrl: string
   private readonly pollIntervalMs: number
   // Only for removeAll(): no operation depends on what this process started.
   readonly containers: string[] = []
@@ -796,7 +849,6 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   constructor(options: DockerWorkerRuntimeOptions) {
     requireEnvironmentId(options.environmentId)
     this.options = options
-    this.healthUrl = options.healthUrl ?? "http://127.0.0.1:9464/health/ready"
     this.pollIntervalMs = options.pollIntervalMs ?? 100
   }
 
@@ -806,17 +858,16 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     generation: number
     knownContainerIds?: readonly string[]
   }): Promise<WorkerInstance> {
-    const { context, environmentId } = this.options
+    const { environmentId } = this.options
     const { slot, digest, generation } = input
     const containerName = uniqueContainerName("portfolio-p3o", `worker-${slot}-g${generation}`)
     const baseSpec = this.options.runSpec({ ...input, containerName })
     await startAlone({
-      context,
+      lookup: this.options,
       containerName,
       service: "worker",
       slot,
-      filters: slotFilters(environmentId, "worker", slot),
-      known: new Set(input.knownContainerIds ?? []),
+      known: input.knownContainerIds ?? [],
       pollIntervalMs: this.pollIntervalMs,
       onStart: () => this.containers.push(containerName),
       spec: {
@@ -831,15 +882,20 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   }
 
   async waitReady(instance: WorkerInstance, timeoutMs: number): Promise<boolean> {
-    const probe = `try { const r = await fetch(${JSON.stringify(this.healthUrl)}, { signal: AbortSignal.timeout(1500) }); process.exit(r.status === 200 ? 0 : 1) } catch { process.exit(1) }`
     return waitContainerReady({
       context: this.options.context,
       container: instance.containerId,
       kind: "worker",
-      command: async () => ["node", "--input-type=module", "-e", probe],
+      command: async () => ["node", "--input-type=module", "-e", WORKER_PROBE],
       timeoutMs,
       pollIntervalMs: this.pollIntervalMs,
     })
+  }
+
+  async liveInSlot(input: { slot: Slot; except?: readonly string[] }): Promise<string[]> {
+    return (await occupantsOf(this.options, "worker", input.slot))
+      .filter((entry) => !input.except?.some((recorded) => isOccupant(recorded, entry)))
+      .map(({ name }) => name)
   }
 
   async signalTerm(instance: WorkerInstance): Promise<void> {
@@ -895,6 +951,7 @@ export type DockerEdgeSlotRuntimeOptions = {
     readonly generation: number
     readonly containerName: string
   }) => DockerEdgeSlotRunSpec
+  readonly projectName?: string
   readonly pollIntervalMs?: number
 }
 
@@ -919,7 +976,7 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     digest: string
     generation: number
   }): Promise<EdgeSlotInstance> {
-    const { context, environmentId } = this.options
+    const { environmentId } = this.options
     const { service, slot } = input
     const containerName = uniqueContainerName(
       "portfolio-p3o",
@@ -933,12 +990,11 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
       throw new Error(`the readyCommand for ${service} slot ${slot} must not carry a secret`)
     }
     await startAlone({
-      context,
+      lookup: this.options,
       containerName,
       service,
       slot,
-      filters: slotFilters(environmentId, service, slot),
-      known: new Set(),
+      known: [],
       pollIntervalMs: this.pollIntervalMs,
       onStart: () => this.containers.push(containerName),
       spec: {
@@ -988,20 +1044,17 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     })
   }
 
-  async liveInSlot(input: { service: EdgeService; slot: Slot }): Promise<EdgeSlotInstance[]> {
-    const listed = await execDocker(this.options.context, [
-      "ps",
-      "--format",
-      `{{.Names}}|{{.Label "${LABEL}.digest"}}|{{.Label "${LABEL}.generation"}}`,
-      ...slotFilters(this.options.environmentId, input.service, input.slot),
-    ])
-    return listed.stdout
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => {
-        const [containerId = "", digest = "", generation = ""] = line.split("|")
-        return { ...input, digest, generation: Number(generation), containerId }
-      })
+  async liveInSlot(input: {
+    service: EdgeService
+    slot: Slot
+    except?: readonly string[]
+  }): Promise<EdgeSlotInstance[]> {
+    const { service, slot, except = [] } = input
+    return (await occupantsOf(this.options, service, slot))
+      .filter((entry) => !except.some((recorded) => isOccupant(recorded, entry)))
+      .map(({ name, digest = "", generation = 0 }) => ({
+        ...{ service, slot, digest, generation, containerId: name },
+      }))
   }
 
   async isAlive(instance: EdgeSlotInstance): Promise<boolean> {

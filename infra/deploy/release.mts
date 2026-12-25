@@ -1,5 +1,5 @@
 // What a slot runs in production: the rendered Compose file and the release metadata of the image.
-import { composeServiceOf, runSpecFromCompose, type ComposeModel } from "./compose-spec.mts"
+import { runSpecFromCompose, type ComposeModel } from "./compose-spec.mts"
 import type { DeployConfig } from "./config.mts"
 import { runProcess } from "./process.mts"
 import { execDocker, type DockerEdgeSlotRunSpec } from "./runtime.mts"
@@ -125,10 +125,4 @@ export const releaseSpec = (
         : {}),
     },
   }
-}
-
-export const workerHealthUrl = (model: ComposeModel): string => {
-  const service = model.services[composeServiceOf(model, "worker", "a")]
-  const { WORKER_HEALTH_PORT = "9464" } = (service?.environment ?? {}) as Record<string, string>
-  return `http://127.0.0.1:${WORKER_HEALTH_PORT}/health/ready`
 }

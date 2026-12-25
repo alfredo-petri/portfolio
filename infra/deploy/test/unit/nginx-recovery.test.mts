@@ -895,3 +895,141 @@ describe("recover() says whether something is down, also when it fails", () => {
     }
   })
 })
+
+describe("an operation says that it began before it starts anything", () => {
+  const intentOf = async (f: ModelFixture) => (await f.api()).b.retirementBlockedAt
+  const refuses = (run: () => Promise<unknown>, code: string, containerIds?: readonly string[]) =>
+    assert.rejects(run, (error: unknown) => {
+      assert.ok(error instanceof OrchestratorError)
+      assert.equal(error.code, code, error.message)
+      assert.deepEqual(error.details["containerIds"], containerIds)
+      return true
+    })
+
+  it("and nothing but recover() goes on from there, even with no container left to see", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "before-start" })
+    const model = f.reopen()
+    assert.equal(model.containersOf("api").length, 1, "it died before it started anything")
+    assert.ok(await intentOf(f))
+    const edge = f.build(undefined, model)
+    await refuses(() => edge.promote("api", "sha256:new"), RECOVERY_REQUIRED)
+    await refuses(() => edge.rollback("api", "sha256:new"), RECOVERY_REQUIRED)
+    assert.equal(model.containersOf("api").length, 1)
+    await edge.recover()
+    assert.equal(await intentOf(f), undefined)
+    assert.equal((await edge.promote("api", "sha256:new")).retired, true)
+  })
+
+  it("and keeps saying so after an undoing without proof whose target somebody stopped", async (t) => {
+    const f = await fixture(t)
+    let reloads = 0
+    const reload = async () =>
+      ++reloads === 1 ? f.model.controller.reload() : { ok: false, output: "injected" }
+    const failing = f.build(
+      (stage) => {
+        if (stage === "after-generation") throw new Error("injected")
+      },
+      { runtime: f.model.runtime, controller: { ...f.model.controller, reload } }
+    )
+    await assert.rejects(() => failing.promote("api", "sha256:next"), failsAt("worker-generation"))
+    f.model.setHealth("api-b-g4", "stopped")
+    assert.equal(f.model.answers("api"), false)
+    assert.ok(await intentOf(f))
+    await refuses(() => f.build().promote("api", "sha256:new"), RECOVERY_REQUIRED)
+    assert.deepEqual((await f.build().recover()).unavailable, [])
+    assert.equal(f.model.routedTo("api"), "a")
+    assert.equal(await intentOf(f), undefined)
+  })
+
+  it("and takes it back when it undid everything with proof, and only then", async (t) => {
+    for (const stage of [
+      "before-start",
+      "after-ready",
+      "after-rename",
+      "after-generation",
+    ] as const) {
+      const f = await fixture(t)
+      const before = JSON.stringify(await f.api())
+      const edge = f.build((current) => {
+        if (current === stage) throw new Error("injected")
+      })
+      await assert.rejects(() => edge.promote("api", "sha256:next"))
+      assert.equal(JSON.stringify(await f.api()), before, stage)
+    }
+    // Docker cannot tell whether anything is left.
+    const f = await fixture(t)
+    const edge = f.build((stage) => {
+      if (stage !== "before-start") return
+      f.model.listingFails = true
+      throw new Error("injected")
+    })
+    await assert.rejects(() => edge.promote("api", "sha256:next"))
+    assert.ok(await intentOf(f))
+    assert.ok(f.logs.some((entry) => entry["event"] === "deploy.nginx.intent-kept"))
+  })
+
+  it("every operation refuses a container that the active or the draining slot does not record", async (t) => {
+    for (const slot of ["a", "b"] as const) {
+      const f = await fixture(t)
+      f.model.keepStreams = true
+      await f.build().promote("api", "sha256:next")
+      f.model.finishStreams()
+      const stray = { service: "api", slot, digest: "sha256:x", generation: 9 } as const
+      f.model.addContainer({ ...stray, containerId: "stray" })
+      const before = [readFileSync(f.modelFile, "utf8"), JSON.stringify(await f.api())]
+      const edge = f.build()
+      for (const operate of [
+        () => edge.retire("api"),
+        () => edge.rollback("api"),
+        () => edge.recover(),
+      ]) {
+        await refuses(operate, ORPHAN_SLOT_CONTAINER, ["stray"])
+      }
+      assert.deepEqual([readFileSync(f.modelFile, "utf8"), JSON.stringify(await f.api())], before)
+      assert.equal(
+        f.logs.some((entry) => entry["event"] === "deploy.nginx.recovered"),
+        false
+      )
+      // A neighbour does not change with a reload, and is not held back.
+      assert.equal((await edge.promote("web", "sha256:web")).activeSlot, "b")
+      f.model.forgetContainer("stray")
+      f.model.finishStreams()
+      assert.equal((await edge.retire("api")).retired, true)
+    }
+  })
+
+  it("recover() does not claim success while a container that nothing records is left", async (t) => {
+    for (const when of ["kept", "late"] as const) {
+      const f = await fixture(t)
+      if (when === "kept") await crash(f, { operation: "promote", stage: "before-rename" })
+      const model = f.reopen()
+      model.keepStreams = when === "kept"
+      const stray = { service: "api", slot: "a", digest: "sha256:x", generation: 9 } as const
+      const edge = f.build(undefined, {
+        runtime: model.runtime,
+        controller: {
+          ...model.controller,
+          reload: async () => {
+            if (when === "late") model.addContainer({ ...stray, containerId: "stray" })
+            return model.controller.reload()
+          },
+        },
+      })
+      const recovered = await edge.recover()
+      const left = when === "kept" ? "api-b-g4" : "stray"
+      assert.deepEqual(
+        recovered.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+        [[left, false]]
+      )
+      assert.equal(recovered.alert, true)
+      assert.deepEqual(
+        f.alerts.map((alert) => [alert.kind, "containerId" in alert && alert.containerId]),
+        [["failed-target-left-running", left]]
+      )
+      const events = f.logs.map((entry) => entry["event"])
+      assert.ok(events.includes("deploy.nginx.recovery-incomplete"))
+      assert.equal(events.includes("deploy.nginx.recovered"), false)
+    }
+  })
+})

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs"
 
 import { messageOf, type SlotHealth } from "./health.mts"
 import type { NginxWorkerGeneration } from "./nginx.mts"
-import { execDocker, slotFilters } from "./runtime.mts"
+import { isOccupant, type SlotOccupant } from "./runtime.mts"
 import {
   OrchestratorError,
   SERVICES,
@@ -44,45 +44,6 @@ export type Inspection = {
   readonly services: readonly ServiceStatus[]
   // Empty only when everything was observed and nothing is wrong.
   readonly problems: readonly Problem[]
-}
-
-export type SlotOccupant = { readonly id: string; readonly name: string }
-
-export const isOccupant = (recorded: string, { id, name }: SlotOccupant): boolean =>
-  recorded === name || id.startsWith(recorded)
-
-// Live containers of a slot, started by the orchestrator or by Compose, whose single worker service
-// stands for the first slot until it has two.
-export const occupantsOf = async (
-  options: {
-    readonly context: string
-    readonly environmentId: string
-    readonly projectName: string
-  },
-  service: Service,
-  slot: Slot
-): Promise<readonly SlotOccupant[]> => {
-  const names = [`${service}-${slot}`, ...(service === "worker" && slot === "a" ? ["worker"] : [])]
-  const searches = [
-    slotFilters(options.environmentId, service, slot),
-    ...names.map((name) => [
-      ...["--filter", `label=com.docker.compose.project=${options.projectName}`],
-      ...["--filter", `label=com.docker.compose.service=${name}`],
-    ]),
-  ]
-  const found = await Promise.all(
-    searches.map((filters) =>
-      execDocker(options.context, [
-        ...["ps", "--no-trunc", "--format", "{{.ID}}|{{.Names}}"],
-        ...filters,
-      ])
-    )
-  )
-  const lines = new Set(found.flatMap(({ stdout }) => stdout.split(/\r?\n/).filter(Boolean)))
-  return [...lines].map((line) => {
-    const [id = "", name = ""] = line.split("|")
-    return { id, name }
-  })
 }
 
 // A worker that Nginx is replacing right now, or a process that ends while it is listed, must not
@@ -171,7 +132,10 @@ export const inspectInstallation = async (options: InspectionOptions): Promise<I
       try {
         for (const occupant of await options.occupants(service, slot)) {
           if (known.some((recorded) => isOccupant(recorded, occupant))) continue
-          doubts.push({ service, code: "orphan_slot_container", containerId: occupant.name })
+          doubts.push({
+            ...{ service, code: "orphan_slot_container", containerId: occupant.name },
+            ...(occupant.created ? { cause: "it was created and never started" } : {}),
+          })
         }
       } catch (error) {
         doubts.push({ service, code: "slot_unobservable", cause: messageOf(error) })
@@ -193,7 +157,9 @@ export const inspectInstallation = async (options: InspectionOptions): Promise<I
       if (previous.retirementBlockedAt || unlisted) {
         doubts.push({
           ...{ service, code: "loaded_include_unproven" },
-          ...(previous.containerId ? { containerId: previous.containerId } : {}),
+          ...(previous.state === "draining" && previous.containerId
+            ? { containerId: previous.containerId }
+            : {}),
         })
       }
     }

@@ -328,11 +328,15 @@ export class NginxModel {
       if (this.unobservable.has(containerId)) throw new Error("docker inspect failed: daemon error")
       return (this.find(containerId)?.health ?? "stopped") !== "stopped"
     },
-    liveInSlot: async ({ service, slot }) => {
+    liveInSlot: async ({ service, slot, except = [] }) => {
       if (this.listingFails) throw new Error("docker ps failed: daemon error")
       return this.state.containers
         .filter(
-          (entry) => entry.service === service && entry.slot === slot && entry.health !== "stopped"
+          (entry) =>
+            entry.service === service &&
+            entry.slot === slot &&
+            entry.health !== "stopped" &&
+            !except.includes(entry.containerId)
         )
         .map(({ containerId, digest, generation }) => ({
           service,

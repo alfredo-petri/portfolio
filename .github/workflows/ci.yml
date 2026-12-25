@@ -186,6 +186,17 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every suite is in exactly one of the two: `select` filters the same list of files.
+        include:
+          - suite: slots
+            select: -v /cli
+            parallel: 1
+          - suite: cli
+            select: /cli
+            parallel: 2
     env:
       ASTRO_TELEMETRY_DISABLED: "1"
       # Disposable Docker containers/network and temporary directories only; never the host
@@ -201,4 +212,6 @@ jobs:
           node-version: 26
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test:deploy
+      - run: >-
+          node --test --test-concurrency=${{ matrix.parallel }}
+          $(ls infra/deploy/test/integration/*.test.mts | grep ${{ matrix.select }})

@@ -326,6 +326,7 @@ nginx -c /tmp/other.conf`)
         ...["--filter", `label=com.docker.compose.service=${service}`],
       ]).stdout.trim(),
     otherInstance,
+    user: containerUser(),
     // Kills the CLI when its Docker client is about to run a command that contains the text.
     killAt: (text: string): string => `case "$*" in *'${text}'*) kill -9 $PPID; exit 1;; esac`,
     active: async (service: Service) => {

@@ -86,11 +86,14 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
       if (!flags.ready) throw new Error("edge container did not become ready")
       return true
     },
-    liveInSlot: async ({ service, slot }) => {
+    liveInSlot: async ({ service, slot, except = [] }) => {
       calls.push({ action: "lookup", service, slot })
       requireObservable()
       return [...instances.values()].filter(
-        (instance) => instance.service === service && instance.slot === slot
+        (instance) =>
+          instance.service === service &&
+          instance.slot === slot &&
+          !except.includes(instance.containerId)
       )
     },
     isAlive: async (instance) => {
@@ -230,6 +233,14 @@ export const fakeWorkerRuntime = (
         return { exited: true, code: flags.exitCode, signal: null }
       }
       return { exited: false, code: null, signal: null }
+    },
+    liveInSlot: async ({ slot, except = [] }) => {
+      calls.push({ action: "lookup", slot })
+      requireObservable()
+      return [...instances.values()]
+        .filter((entry) => entry.slot === slot && !exited.has(entry.containerId))
+        .map(({ containerId }) => containerId)
+        .filter((id) => !except.includes(id))
     },
     isAlive: async (instance) => {
       calls.push({ action: "alive", slot: instance.slot, containerId: instance.containerId })

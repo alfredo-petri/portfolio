@@ -49,9 +49,12 @@ export type SlotRecord = {
   readonly retireAttempts: number
   // Nginx worker PIDs of the previous generation that must disappear before SIGTERM.
   readonly retiringWorkerPids?: readonly number[]
-  // Set before a rollback points the include at this draining slot again, and cleared only together
-  // with the proof of which workers may have loaded it. While present, retire() refuses SIGTERM. The
-  // first state sets it on the empty slot, until recover() proves the include for the first time.
+  // The durable intent of an operation on this slot, which is not the active one: from now on Nginx
+  // may load it. Set before a new container is created in the retired slot, and before a rollback
+  // points the include at the draining one again. Cleared only with the proof of which workers may
+  // have loaded it and, for a retired slot, that no container is left in it. While present, retire()
+  // refuses SIGTERM and nothing new is started here. The first state sets it on the empty slot, until
+  // recover() proves the include for the first time.
   readonly retirementBlockedAt?: string
   // Set before SIGTERM is sent to this draining slot; rollback must never reactivate it.
   readonly terminationSentAt?: string

@@ -324,6 +324,7 @@ describe("the deadlines of these tests", () => {
     f.load.pauseMs = 60
     f.model.keepStreams = true
     assert.equal((await f.build().promote("api", "sha256:next")).drainingSlot, "a")
+    f.model.keepStreams = false
     f.model.finishStreams()
     assert.equal((await f.build().rollback("api")).retired, true)
     assert.deepEqual((await f.build().recover()).unavailable, [])
