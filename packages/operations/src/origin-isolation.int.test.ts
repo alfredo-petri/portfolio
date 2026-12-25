@@ -136,4 +136,41 @@ describe("isolated origin protection with real mounts (Spec 004, 8.2, T41)", () 
       leftovers: ["active", "active-alias", "state", "unrelated"],
     })
   })
+
+  it.each([
+    ["swapped-paths-running", "origin target is in use"],
+    ["swapped-paths-without-lock-file", "origin target is in use"],
+    ["volume-mounted-elsewhere", "origin target is in use"],
+    ["official-layout", "registered"],
+  ])("registers only a stopped cluster that is not the active one: %s", (name, outcome) => {
+    expect(find(name, "register").outcome).toBe(outcome)
+  })
+
+  it.each([
+    ["origin-server-running", "target_in_use"],
+    ["origin-server-killed", "target_in_use"],
+    ["origin-volume-mounted-elsewhere", "target_in_use"],
+    ["active-path-of-another-cluster", "active_target_mismatch"],
+    ["origin-is-the-connected-cluster", "target_is_active_database"],
+    ["active-server-not-visible", "active_server_not_visible"],
+    // The parent directory belongs to root: the server user could only empty the origin.
+    ["job-as-server-user", "target_not_removable"],
+    ["job-as-server-user-with-sticky-directory", "target_not_removable"],
+    ["job-as-root-without-capabilities", "target_isolation_unverifiable"],
+  ])("leaves every byte of a real PostgreSQL 18 origin: %s", (name, outcome) => {
+    expect(find(name, "discard")).toMatchObject({ outcome, intact: true })
+  })
+
+  it("refuses an origin with an immutable file, where the daemon can create one", () => {
+    const immutable = results.find(({ name }) => name === "immutable-file")
+    if (immutable)
+      expect(immutable).toMatchObject({ outcome: "target_not_removable", intact: true })
+  })
+
+  it("removes the official layout with the minimal capabilities of the job", () => {
+    expect(find("job-with-minimal-capabilities", "discard")).toMatchObject({
+      outcome: "discarded",
+      leftovers: [],
+    })
+  })
 })

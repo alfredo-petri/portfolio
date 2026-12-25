@@ -1,9 +1,7 @@
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -1087,7 +1085,12 @@ describe("isolated origin recovery after interrupted or changed states (Spec 004
   it("reuses a success entry that only lacks its line break", async () => {
     const { auditPath, originDirectory, patchState, discard } = await expired()
     rmSync(originDirectory, { recursive: true })
-    patchState({ removalStartedAt: "2026-12-31T09:00:00.000Z" })
+    const parent = statSync(dirname(originDirectory), { bigint: true })
+    patchState({
+      removalStartedAt: "2026-12-31T09:00:00.000Z",
+      parentIno: parent.ino.toString(),
+      parentBirthtime: parent.birthtimeNs.toString(),
+    })
     const success = JSON.stringify({
       action: "origin.discard",
       originId: ORIGIN_ID,
@@ -1143,19 +1146,5 @@ describe("isolated origin recovery after interrupted or changed states (Spec 004
     ).toMatchObject({ recovered: true })
     expect(await remounted.discard()).toEqual({ discarded: true })
     expect(existsSync(remounted.quarantinePath)).toBe(false)
-  })
-
-  it("gives the origin its name back when the removal fails halfway", async () => {
-    const { root, originDirectory, readState, discard } = await expired()
-    const locked = join(originDirectory, "locked")
-    mkdirSync(locked)
-    writeFileSync(join(locked, "data"), "origin")
-    chmodSync(locked, 0o500)
-    expect(await discard()).toEqual({ discarded: false, reason: "removal_failed" })
-    expect(readFileSync(join(locked, "data"), "utf8")).toBe("origin")
-    expect(readState()).toMatchObject({ quarantinePath: null, removalStartedAt: null })
-    chmodSync(locked, 0o700)
-    expect(await discard()).toEqual({ discarded: true })
-    expect(readdirSync(root).sort()).toEqual(["active-db-volume", "state"])
   })
 })

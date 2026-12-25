@@ -3,6 +3,8 @@
 import { spawn, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
+  chmodSync,
+  chownSync,
   existsSync,
   linkSync,
   lstatSync,
@@ -10,10 +12,13 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  rmSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs"
 import { join } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import {
   directoryIdentity,
@@ -22,6 +27,7 @@ import {
 } from "../filesystem-isolation.ts"
 import {
   discardIsolatedOrigin,
+  OriginClusterError,
   recoverLegacyOriginIdentity,
   registerIsolatedOrigin,
 } from "../origin-isolation.ts"
@@ -492,5 +498,185 @@ results.push({
   intact: foreignBefore === digest(foreign.origin),
 })
 container.kill("SIGKILL")
+
+// Official PostgreSQL 18 layout: the volume holds <version>/docker, and only the last directory
+// belongs to the server user.
+const POSTGRES_UID = 999
+const postgresBinary = (name: string): string => `/usr/lib/postgresql/18/bin/${name}`
+const asPostgres = (...command: string[]): void => run("gosu", "postgres", ...command)
+const createCluster = (dataDirectory: string): void => {
+  mkdirSync(dataDirectory, { recursive: true })
+  chownSync(dataDirectory, POSTGRES_UID, POSTGRES_UID)
+  chmodSync(dataDirectory, 0o700)
+  asPostgres(postgresBinary("initdb"), "-D", dataDirectory, "--auth=trust")
+}
+const startCluster = (dataDirectory: string): void =>
+  asPostgres(
+    postgresBinary("pg_ctl"),
+    ...["-D", dataDirectory, "-w", "-l", "/tmp/server.log"],
+    ...["-o", `-c listen_addresses='' -c unix_socket_directories='${dataDirectory}'`, "start"]
+  )
+const stopCluster = (dataDirectory: string): void =>
+  asPostgres(postgresBinary("pg_ctl"), "-D", dataDirectory, "-w", "-m", "fast", "stop")
+const systemIdentifier = (dataDirectory: string): string =>
+  readFileSync(join(dataDirectory, "global/pg_control")).readBigUInt64LE().toString()
+
+const layout = withPlace("official-layout")
+const originData = join(layout.origin, "18/docker")
+const activeData = join(layout.active, "18/docker")
+createCluster(originData)
+createCluster(activeData)
+startCluster(activeData)
+const activeId = systemIdentifier(activeData)
+const originId = systemIdentifier(originData)
+const layoutBase = {
+  directory: layout.state,
+  originId: ORIGIN_ID,
+  clock: clock(DISCARDED_AT),
+  activeTargetPath: layout.active,
+  activeSystemIdentifier: activeId,
+}
+const attempt = async (
+  name: string,
+  overrides: Partial<Parameters<typeof discardIsolatedOrigin>[0]> = {},
+  // A running server writes to its own files, so only the version file is compared.
+  watched = originData
+): Promise<void> => {
+  const before = digest(watched)
+  const result = await discardIsolatedOrigin({ ...layoutBase, confirmation, ...overrides })
+  results.push({
+    name,
+    phase: "discard",
+    outcome: result.discarded ? "discarded" : result.reason,
+    intact: before === digest(watched),
+  })
+}
+const registerLayout = async (
+  name: string,
+  targetPath: string,
+  overrides: Partial<Parameters<typeof registerIsolatedOrigin>[0]> = {}
+): Promise<void> => {
+  let outcome = "registered"
+  try {
+    await registerIsolatedOrigin({
+      ...layoutBase,
+      targetPath,
+      clock: clock(REGISTERED_AT),
+      ...overrides,
+    })
+  } catch (error) {
+    outcome = error instanceof OriginClusterError ? error.reason : (error as Error).message
+  }
+  results.push({
+    name,
+    phase: "register",
+    outcome,
+    stateWritten: existsSync(stateFile(layout)),
+    intact: true,
+  })
+}
+
+// Both paths swapped by the operator, with the active server running and without its lock file.
+const swapped = {
+  directory: join(layout.root, "swapped-state"),
+  activeTargetPath: layout.origin,
+}
+await registerLayout("swapped-paths-running", activeData, swapped)
+const lockFile = join(activeData, "postmaster.pid")
+const lockContent = readFileSync(lockFile)
+unlinkSync(lockFile)
+await registerLayout("swapped-paths-without-lock-file", activeData, swapped)
+writeFileSync(lockFile, lockContent, { mode: 0o600 })
+chownSync(lockFile, POSTGRES_UID, POSTGRES_UID)
+
+await registerLayout("official-layout", originData)
+
+startCluster(originData)
+await attempt("origin-server-running", {}, join(originData, "PG_VERSION"))
+stopCluster(originData)
+writeFileSync(join(originData, "postmaster.pid"), "1\n")
+await attempt("origin-server-killed")
+unlinkSync(join(originData, "postmaster.pid"))
+
+// Another container mounts the volume that contains the data directory.
+const volumeUser = spawn(
+  "unshare",
+  [
+    "--mount",
+    "sh",
+    "-c",
+    'mount --bind "$1" /mnt && umount -l /data && echo ready && exec sleep 60',
+    "sh",
+    layout.origin,
+  ],
+  { stdio: ["ignore", "pipe", "inherit"] }
+)
+await new Promise((ready) => volumeUser.stdout.once("data", ready))
+await attempt("origin-volume-mounted-elsewhere")
+await registerLayout("volume-mounted-elsewhere", originData, {
+  directory: join(layout.root, "other-state"),
+})
+volumeUser.kill("SIGKILL")
+await new Promise((ended) => volumeUser.once("exit", ended))
+
+await attempt("active-path-of-another-cluster", { activeSystemIdentifier: "1" })
+await attempt("origin-is-the-connected-cluster", { activeSystemIdentifier: originId })
+stopCluster(activeData)
+await attempt("active-server-not-visible")
+startCluster(activeData)
+
+// The same discard, run by a job with other privileges.
+const job = (name: string, ...privileges: string[]): void => {
+  const before = digest(originData)
+  const child = spawnSync(
+    "setpriv",
+    [
+      ...privileges,
+      process.execPath,
+      ...process.execArgv,
+      fileURLToPath(new URL("./discard-job.ts", import.meta.url)),
+      JSON.stringify({ ...layoutBase, clock: undefined, now: DISCARDED_AT, confirmation }),
+    ],
+    { encoding: "utf8" }
+  )
+  results.push({
+    name,
+    phase: "discard",
+    outcome: child.stdout.trim() || child.stderr,
+    intact: before === digest(originData),
+    leftovers: existsSync(join(layout.origin, "18")) ? readdirSync(join(layout.origin, "18")) : [],
+  })
+}
+// The state must be readable by the job, so only the privileges over the origin are at stake.
+chownSync(layout.state, POSTGRES_UID, POSTGRES_UID)
+for (const name of readdirSync(layout.state)) {
+  chownSync(join(layout.state, name), POSTGRES_UID, POSTGRES_UID)
+}
+job("job-as-server-user", "--reuid=999", "--regid=999", "--clear-groups")
+// With the parent directory granted, a file of root in a sticky directory still cannot be removed.
+chownSync(join(layout.origin, "18"), POSTGRES_UID, POSTGRES_UID)
+const sticky = join(originData, "sticky")
+mkdirSync(sticky)
+chmodSync(sticky, 0o1777)
+put(join(sticky, "file"), "owned by root")
+job("job-as-server-user-with-sticky-directory", "--reuid=999", "--regid=999", "--clear-groups")
+rmSync(sticky, { recursive: true })
+chownSync(join(layout.origin, "18"), 0, 0)
+// Only a rootful daemon may set the immutable attribute.
+const immutable = join(originData, "PG_VERSION")
+if (spawnSync("chattr", ["+i", immutable]).status === 0) {
+  await attempt("immutable-file")
+  run("chattr", "-i", immutable)
+}
+for (const path of [layout.state, ...readdirSync(layout.state).map((n) => join(layout.state, n))]) {
+  chownSync(path, 0, 0)
+}
+job("job-as-root-without-capabilities", "--bounding-set=-all", "--inh-caps=-all")
+job(
+  "job-with-minimal-capabilities",
+  "--bounding-set=-all,+dac_override,+sys_ptrace",
+  "--inh-caps=-all"
+)
+stopCluster(activeData)
 
 for (const result of results) console.log(JSON.stringify(result))

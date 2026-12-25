@@ -137,7 +137,9 @@ describe("origin inspection", () => {
     const target = join(root, "origin")
     mkdirSync(target)
     writeFileSync(join(target, "data"), "kept")
-    expect(() => removeTreeWithinMount(target, { dev: "1", ino: "1" })).toThrow()
+    expect(() =>
+      removeTreeWithinMount(target, { dev: "1", ino: "1", birthtime: null, fingerprint: "" })
+    ).toThrow()
     expect(
       inspectOriginIsolation({ targetPath: target, stateDirectory: join(root, "state") })
     ).toBe("isolated")
