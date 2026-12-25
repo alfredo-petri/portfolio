@@ -36,6 +36,24 @@ export type ErasureDestination = {
   // Optional listing for local restoration and verification jobs; the R2 adapter implements the
   // same contract over a prefix. Keys are opaque object identifiers.
   list?(): Promise<string[]>
+  // Keys that only hold a ciphertext: an export that was interrupted before its signed envelope.
+  // They are never batches, but whoever restores must know that they exist.
+  residues?(): Promise<string[]>
+}
+
+// Coverage instant written in the key of a batch, the only date an unsigned residue has.
+export const coverageFromBatchKey = (key: string): number | null => {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})?Z-/.exec(key)
+  if (!match) return null
+  return Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6]),
+    Number(match[7] ?? "0")
+  )
 }
 
 const ensurePrivateDirectory = (directory: string): void => {
@@ -63,9 +81,14 @@ const writePrivateFile = (
 
 // An upload interrupted before its signed envelope leaves only the ciphertext. As in the S3
 // destination, it was never a batch; every other incomplete entry stays listed and is refused.
-const isCiphertextResidue = (path: string): boolean => {
+const isCiphertextResidue = (directory: string, key: string): boolean => {
+  const path = join(directory, key)
   try {
-    return lstatSync(path).isDirectory() && readdirSync(path).join() === CIPHERTEXT_FILE
+    return (
+      KEY_PATTERN.test(key) &&
+      lstatSync(path).isDirectory() &&
+      readdirSync(path).join() === CIPHERTEXT_FILE
+    )
   } catch {
     // Unreadable entries stay listed, so reading them reports which one was refused.
     return false
@@ -121,7 +144,13 @@ export const createLocalErasureDestination = (
     list: async () => {
       ensurePrivateDirectory(directory)
       return readdirSync(directory)
-        .filter((entry) => !entry.startsWith(".") && !isCiphertextResidue(join(directory, entry)))
+        .filter((entry) => !entry.startsWith(".") && !isCiphertextResidue(directory, entry))
+        .sort()
+    },
+    residues: async () => {
+      ensurePrivateDirectory(directory)
+      return readdirSync(directory)
+        .filter((entry) => !entry.startsWith(".") && isCiphertextResidue(directory, entry))
         .sort()
     },
   }
@@ -159,6 +188,18 @@ export const createS3ErasureDestination = (
   const validPrefix = validatePrefix(prefix)
   const envelopeKey = (key: string): string => `${validPrefix}${key}/${ENVELOPE_FILE}`
   const ciphertextKey = (key: string): string => `${validPrefix}${key}/${CIPHERTEXT_FILE}`
+  const listFiles = async (): Promise<Map<string, Set<string>>> => {
+    const files = new Map<string, Set<string>>()
+    for (const objectKey of await storage.listKeys(validPrefix)) {
+      const relative = objectKey.slice(validPrefix.length)
+      const match = /^([A-Za-z0-9._-]+)\/(envelope\.json|ciphertext\.age)$/.exec(relative)
+      if (!match) continue
+      const batchKey = match[1]!
+      if (!KEY_PATTERN.test(batchKey) || batchKey.includes("..")) continue
+      files.set(batchKey, (files.get(batchKey) ?? new Set<string>()).add(match[2]!))
+    }
+    return files
+  }
   return {
     write: async (batch) => {
       const envelope = erasureEnvelopeSchema.parse(batch.envelope)
@@ -180,20 +221,14 @@ export const createS3ErasureDestination = (
       return { envelope, ciphertext }
     },
     list: async () => {
-      const keys = await storage.listKeys(validPrefix)
-      const complete = new Map<string, Set<string>>()
-      for (const objectKey of keys) {
-        const relative = objectKey.slice(validPrefix.length)
-        const match = /^([A-Za-z0-9._-]+)\/(envelope\.json|ciphertext\.age)$/.exec(relative)
-        if (!match) continue
-        const batchKey = match[1]!
-        if (!KEY_PATTERN.test(batchKey) || batchKey.includes("..")) continue
-        const files = complete.get(batchKey) ?? new Set<string>()
-        files.add(match[2]!)
-        complete.set(batchKey, files)
-      }
-      return [...complete.entries()]
+      return [...(await listFiles())]
         .filter(([, files]) => files.has(ENVELOPE_FILE) && files.has(CIPHERTEXT_FILE))
+        .map(([batchKey]) => batchKey)
+        .sort()
+    },
+    residues: async () => {
+      return [...(await listFiles())]
+        .filter(([, files]) => !files.has(ENVELOPE_FILE))
         .map(([batchKey]) => batchKey)
         .sort()
     },

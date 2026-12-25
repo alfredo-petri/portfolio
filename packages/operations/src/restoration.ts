@@ -7,7 +7,11 @@ import pg from "pg"
 
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { canonicalJson, decryptAge } from "./crypto.ts"
-import type { ErasureDestination, StoredErasureBatch } from "./erasure-destination.ts"
+import {
+  coverageFromBatchKey,
+  type ErasureDestination,
+  type StoredErasureBatch,
+} from "./erasure-destination.ts"
 import { decryptErasureBatch, type ErasureBatch } from "./erasure-export.ts"
 import { mergeErasureRegistry, type FailedErasureRequest } from "./erasure-merge.ts"
 import {
@@ -105,7 +109,7 @@ export type ValidatedErasureBatch = {
 }
 
 export type RestorationAlert = {
-  code: "erasure-batch-rejected"
+  code: "erasure-batch-rejected" | "erasure-batch-incomplete"
   source: "erasures" | "hold"
   key: string
 }
@@ -352,18 +356,36 @@ const loadExistingBatches = async ({
   return batches
 }
 
+// An export interrupted before its signed envelope proves nothing about its content. When it is
+// newer than every valid batch, erasures requested in between may exist only there.
+const listResidues = async (
+  sources: RestorationBundleOptions["erasureSources"],
+  alert?: (alert: RestorationAlert) => void
+): Promise<string[]> => {
+  const residues: string[] = []
+  for (const { kind, destination } of sources) {
+    for (const key of (await destination.residues?.()) ?? []) {
+      alert?.({ code: "erasure-batch-incomplete", source: kind, key })
+      residues.push(key)
+    }
+  }
+  return residues
+}
+
 const validateCoverage = async ({
   manifest,
   clock,
   maxCoverageGapMs,
   source,
   batches,
+  residues,
 }: {
   manifest: BackupManifest
   clock: Clock
   maxCoverageGapMs: number
   source: RestorationSource
   batches: ValidatedErasureBatch[]
+  residues: readonly string[]
 }): Promise<RestorationCoverage> => {
   if (!Number.isFinite(maxCoverageGapMs) || maxCoverageGapMs < 0) {
     throw new Error("maximum coverage gap must be a non-negative number")
@@ -389,6 +411,13 @@ const validateCoverage = async ({
     if (Date.parse(latest.envelope.coverageAt) < snapshotAt.getTime()) {
       failures.push("erasure batch coverage precedes the backup snapshot")
     }
+  }
+  const covered = latest ? Date.parse(latest.envelope.coverageAt) : -Infinity
+  const newer = residues.filter((key) => (coverageFromBatchKey(key) ?? Infinity) >= covered)
+  if (newer.length > 0) {
+    failures.push(
+      `an incomplete erasure batch is newer than the last valid one: ${newer.join(", ")}`
+    )
   }
   if (endpoint.getTime() < snapshotAt.getTime()) {
     failures.push("coverage end precedes the backup snapshot")
@@ -647,6 +676,7 @@ export const validateRestorationBundle = async (
     ageIdentity: options.ageIdentity,
     ...(options.alert ? { alert: options.alert } : {}),
   })
+  const residues = await listResidues(options.erasureSources, options.alert)
   if (options.source.kind === "available") {
     if (options.preserveCurrentState) await options.preserveCurrentState()
     const minimumSequence = batches.reduce((max, batch) => {
@@ -670,6 +700,7 @@ export const validateRestorationBundle = async (
     maxCoverageGapMs: options.maxCoverageGapMs,
     source: options.source,
     batches,
+    residues,
   })
   return { manifest, baseline, dumpCiphertext, batches, activeConfig, coverage }
 }

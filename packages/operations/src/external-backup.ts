@@ -19,6 +19,7 @@ import {
   isObjectConflictError,
   isObjectNotFoundError,
   isTransientObjectStorageError,
+  retryTransient,
   StorageUnavailableError,
   type S3ObjectStorage,
 } from "./s3.ts"
@@ -284,17 +285,13 @@ const copyObjectsMetadata = async (
 ): Promise<Record<string, string>> => {
   const metadata: Record<string, string> = {}
   if (!storage.objectModifiedAt) return metadata
-  try {
-    for (const { key, role } of objects) {
-      metadata[objectCreatedMetadataName(role)] = (
-        await storage.objectModifiedAt(key)
-      ).toISOString()
-    }
-    return metadata
-  } catch {
-    // The copy matters more than its metadata: without it the verification reports the doubt.
-    return {}
+  // A copy without dates could later hide a loss inside the lock, so it is not published: the next
+  // attempt of the day finds the objects already uploaded and only repeats this step.
+  for (const { key, role } of objects) {
+    const createdAt = await retryTransient(() => storage.objectModifiedAt!(key))
+    metadata[objectCreatedMetadataName(role)] = createdAt.toISOString()
   }
+  return metadata
 }
 
 // Verifies a remote set using only public Ed25519 keys: signature, object hashes/sizes and the age

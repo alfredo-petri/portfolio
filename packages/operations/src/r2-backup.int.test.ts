@@ -2,6 +2,8 @@ import { spawn } from "node:child_process"
 import { once } from "node:events"
 import { createHash, randomUUID } from "node:crypto"
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import http from "node:http"
+import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -1076,6 +1078,56 @@ describe("periodic remote verification with public keys only (Spec 004, 8.1/T13)
     expect(created2.manifest.id).toBeTruthy()
   })
 
+  it("prints a copy whose missing objects may be a loss or an expiration", async () => {
+    const { test, client } = await freshStorage()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const now = new ManualClock(new Date())
+    await createExternalBackup(await backupOptions(client, now, age, signing))
+    // Encrypted longer ago than the weekly lock, published now and without the dates of its objects.
+    const encryptedAt = new Date(Date.now() - 40 * 86_400_000).toISOString()
+    const file = (name: string) => ({ name, sha256: "a".repeat(64), size: "1", encryptedAt })
+    const manifest = signJson(
+      {
+        version: 1 as const,
+        id: "synthetic-copy",
+        kind: "external" as const,
+        snapshotAt: encryptedAt,
+        erasureSequence: "0",
+        configVersion: CONFIG.version,
+        configSha256: CONFIG.sha256,
+        configSize: CONFIG.size,
+        keyRef: "host-ed25519:test-1",
+        files: { dump: file("database.dump.age"), baseline: file("baseline.json.age") },
+      },
+      signing.privateKey
+    )
+    const monday = new Date(encryptedAt)
+    monday.setUTCDate(monday.getUTCDate() - ((monday.getUTCDay() + 6) % 7))
+    const thursday = new Date(monday.getTime() + 3 * 86_400_000)
+    const dayOfYear =
+      (Date.UTC(thursday.getUTCFullYear(), thursday.getUTCMonth(), thursday.getUTCDate()) -
+        Date.UTC(thursday.getUTCFullYear(), 0, 1)) /
+      86_400_000
+    const week = String(Math.floor(dayOfYear / 7) + 1).padStart(2, "0")
+    const manifestKey = `weekly/${thursday.getUTCFullYear()}-W${week}/backup-manifest.json`
+    await client.putObject(manifestKey, new TextEncoder().encode(JSON.stringify(manifest)))
+    const cli = fileURLToPath(new URL("./cli/verify-backups.ts", import.meta.url))
+    const result = await runCli(cli, {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_SIGNING_PUBLIC_KEYS: JSON.stringify({ "host-ed25519:test-1": signing.publicKey }),
+      PORTFOLIO_R2_ENDPOINT: test.endpoint,
+      PORTFOLIO_R2_BUCKET: test.bucket,
+      PORTFOLIO_R2_ACCESS_KEY_ID: test.accessKeyId,
+      PORTFOLIO_R2_SECRET_ACCESS_KEY: test.secretAccessKey,
+    })
+    expect(result.stderr).toBe("")
+    expect(result.stdout.split("\n")).toContain(
+      `remote-verification: expiration-unconfirmed ${manifestKey}`
+    )
+    expect(result.code).toBe(0)
+  })
+
   it("runs the non-decrypting backup verification CLI with only public keys", async () => {
     const { test, client } = await freshStorage()
     const age = await generateAgeIdentity()
@@ -1751,5 +1803,96 @@ describe("pre-migration gate with an R2 erasure destination (Spec 004, 6.1/8.1)"
     await expect(client.getObject("weekly/2026-W52/backup-manifest.json")).rejects.toThrow(
       /not found/
     )
+  })
+})
+
+describe("creation dates of a copy when HEAD fails (Spec 004, 8.1/T14)", () => {
+  // The real MinIO behind a proxy that answers 503 to the first HEAD requests of the weekly copy.
+  const behindFaultyHead = async (failures: number) => {
+    const upstream = new URL(s3.endpoint)
+    let remaining = failures
+    const proxy = http.createServer((request, response) => {
+      if (request.method === "HEAD" && request.url?.includes("/weekly/") && remaining > 0) {
+        remaining -= 1
+        response.writeHead(503).end()
+        return
+      }
+      const forwarded = http.request(
+        {
+          host: upstream.hostname,
+          port: upstream.port,
+          method: request.method,
+          path: request.url,
+          headers: request.headers,
+        },
+        (answer) => {
+          response.writeHead(answer.statusCode ?? 500, answer.headers)
+          answer.pipe(response)
+        }
+      )
+      request.pipe(forwarded)
+    })
+    await new Promise<void>((ready) => proxy.listen(0, "127.0.0.1", ready))
+    const bucket = await createTestBucket(s3, `portfolio-head-${randomUUID().slice(0, 8)}`)
+    const storage = new S3Storage({
+      endpoint: `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`,
+      bucket: bucket.bucket,
+      region: s3.region,
+      accessKeyId: s3.accessKeyId,
+      secretAccessKey: s3.secretAccessKey,
+    })
+    const tools = getTools()
+    const age = await generateAgeIdentity()
+    const signing = generateEd25519KeyPair()
+    const alerts: string[] = []
+    const options = {
+      storage,
+      connectionString: database.backupUrl,
+      clock: new ManualClock("2026-12-20T03:00:00.000Z"),
+      ageRecipient: age.recipient,
+      signingPrivateKey: signing.privateKey,
+      configVersion: CONFIG.version,
+      configSha256: CONFIG.sha256,
+      configSize: CONFIG.size,
+      keyRef: "host-ed25519:test-1",
+      erasureDestination: createS3ErasureDestination(storage),
+      tempRoot: join(makeRoot(), "tmp"),
+      pgDumpBinary: tools.pgDump,
+      pgRestoreBinary: tools.pgRestore,
+      alert: ({ code }: { code: string }) => alerts.push(code),
+    }
+    return {
+      storage,
+      options,
+      alerts,
+      close: () => new Promise<void>((closed) => proxy.close(() => closed())),
+    }
+  }
+  const WEEKLY_MANIFEST = "weekly/2026-W51/backup-manifest.json"
+  const dates = { "dump-created-at": expect.any(String), "baseline-created-at": expect.any(String) }
+
+  it("repeats a transient HEAD failure and publishes the copy with its dates", async () => {
+    const { storage, options, alerts, close } = await behindFaultyHead(2)
+    try {
+      expect((await createExternalBackup(options)).weekly?.status).toBe("created")
+      expect(await storage.objectMetadata(WEEKLY_MANIFEST)).toEqual(dates)
+      expect(alerts).toEqual([])
+    } finally {
+      await close()
+    }
+  })
+
+  it("never publishes a copy without dates: alerts, fails and completes it in the next attempt", async () => {
+    const { storage, options, alerts, close } = await behindFaultyHead(3)
+    try {
+      await expect(createExternalBackup(options)).rejects.toThrow(/503/)
+      expect(alerts).toEqual(["remote-backup-copy-failed"])
+      expect(await storage.listKeys(WEEKLY_MANIFEST)).toEqual([])
+      const retried = await createExternalBackup(options)
+      expect(retried).toMatchObject({ status: "existing", weekly: { status: "created" } })
+      expect(await storage.objectMetadata(WEEKLY_MANIFEST)).toEqual(dates)
+    } finally {
+      await close()
+    }
   })
 })
