@@ -18,7 +18,7 @@ export const utcTimestampSchema = z
   .refine((value) => !Number.isNaN(Date.parse(value)), "invalid UTC timestamp")
 
 const filenameSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]*$/)
-const keyRefSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/)
+export const keyRefSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/)
 
 const fileEntrySchema = z.strictObject({
   name: filenameSchema,
