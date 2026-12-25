@@ -1507,6 +1507,64 @@ sleep 30
     })
   }, 180_000)
 
+  it("still erases what only a batch knew when that batch disappears after the load", async () => {
+    const [operation] = (await readBatch((await exportErasures()).key)).filter(
+      (entry) => entry.messageId === erasedId
+    )
+    await database.adminPool.query("delete from app.erasure_registry where operation_id = $1", [
+      operation!.operationId,
+    ])
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    expect((await execute("load")).code).toBe(0)
+    await runMigrations(url)
+    // Only the latest batch stays, and it does not have the erasure.
+    for (const key of readdirSync(join(work, "erasures"))) {
+      if (key !== last.key) rmSync(join(work, "erasures", key), { recursive: true })
+    }
+    expect((await execute("merge")).code).toBe(0)
+    await restoreOwner(url)
+    expect((await run("restore-backup", ["verify"])).code).toBe(0)
+    await withPool(url, async (pool) => {
+      const { rows } = await pool.query("select message from app.contact_message where id = $1", [
+        erasedId,
+      ])
+      expect(rows).toEqual([{ message: null }])
+    })
+  }, 180_000)
+
+  it("believes a closed operation of the backup against its damaged registry", async () => {
+    const message = await insertMessage()
+    const operation = await requestErasure(message, "succeeded")
+    await database.adminPool.query(
+      "update app.erasure_registry set state = 'denied', reason = 'denied' where operation_id = $1",
+      [operation]
+    )
+    const other = await backupOfYesterday(bucketStorage())
+    backupId = other.manifest.id
+    expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
+    const url = await newTarget()
+    authorize({
+      kind: "total-loss",
+      lossAt: at(-1),
+      acceptUncovered: { reason: "synthetic", confirmedAt: at(-1) },
+    })
+    expect((await execute("load")).code).toBe(0)
+    await runMigrations(url)
+    expect((await run("restore-backup", ["merge", "--dry-run"])).stdout).toContain(
+      `conflict: terminal-state operation=${operation}`
+    )
+    expect((await execute("merge")).code).toBe(0)
+    await withPool(url, async (pool) => {
+      const { rows } = await pool.query("select message from app.contact_message where id = $1", [
+        message,
+      ])
+      expect(rows).toEqual([{ message: null }])
+    })
+  }, 180_000)
+
   it("takes a damaged batch out of the union only with its coverage and its code", async () => {
     const first = await exportErasures()
     const last = await exportErasures()

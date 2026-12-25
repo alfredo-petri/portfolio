@@ -66,7 +66,7 @@ const stateSchema = z.strictObject({
   // loss was. It stays fixed so that the simulation and the execution measure the same window.
   startedAt: utcTimestampSchema,
   updatedAt: utcTimestampSchema,
-  // Erasures that the backup knew, read as soon as it was loaded, and what the merge promised. The
+  // Erasures that the backup and the batches knew when it was loaded, and what the merge promised. The
   // proof before the traffic compares the database with them, never with its own registry.
   loaded: z
     .strictObject({
@@ -593,7 +593,9 @@ export const runRestorationStage = async (
         options.bundle.ageIdentity,
         operation
       )
-      await save({ phase: "loaded", loaded })
+      // The batches count too: one that disappears before the merge still erased its messages.
+      const { entries, erasedMessages, conflicts } = expectedErasures(bundle, [loaded])
+      await save({ phase: "loaded", loaded: { entries, erasedMessages, conflicts } })
       await audit("completed")
       return { executed, preview }
     }

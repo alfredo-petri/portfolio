@@ -335,7 +335,7 @@ open_stack() {
   [ "$(unit_state)" != not-found ] || return 0
   systemctl unmask portfolio.service
   [ ! -f "$UNIT.closed" ] || mv "$UNIT.closed" "$UNIT"
-  systemctl daemon-reload
+  systemctl enable portfolio.service # o unmask também tira a unidade do boot
 }
 origin_mode() { # origin_mode [modo]: mostra ou muda a permissão da raiz do volume da origem
   dk run --rm --user 0:0 --network none --entrypoint sh -v "$OLD:/origin" "$PG_IMAGE" \
@@ -401,6 +401,11 @@ recompose() { # restore-backup recompose; o banco novo só dá o relógio
 }
 own() { [ "$JOB_USER" = 0:0 ] || chown "$JOB_USER" "$@"; }
 VARS
+```
+
+Este bloco monta `KEYS` e cria os diretórios. Repita-o depois de um reinício do host:
+
+```sh
 . ~/portfolio-restore.sh
 install -d -m 0700 "$WORK" "$KEYS"
 mountpoint -q "$KEYS" || mount -t ramfs -o mode=0700 portfolio-keys "$KEYS"
@@ -902,7 +907,7 @@ dk run --rm --user 0:0 --network none --entrypoint rm -v "$OLD:/origin" "$OPS_IM
 | `merge` | Repita `--dry-run` e `--confirm`: ou tudo foi aplicado, ou nada. Se o owner já tinha sido recriado, recrie-o de novo |
 | `recompose` ou `erasure-recompose` | Repita `--dry-run` e `--confirm`. Uma publicação pela metade é completada com o mesmo lote; até lá, uma união diferente é recusada |
 | `discard` | Repita `--dry-run` e `--confirm`: o que resta da origem está no volume, com o nome original ou `.portfolio-discard-*`, e a remoção continua dali. Se responder `confirmation_predates_removal`, tudo já tinha sido removido, e o proprietário precisa confirmar de novo, com instante posterior |
-| Reinício do host | `KEYS` se perdeu: monte-o de novo e refaça os arquivos do passo 1. O banco novo volta sozinho. Depois do passo 2 a origem não volta; antes dele, no máximo o PostgreSQL dela, sem a API e o worker. Se o descarte responder `target_identity_mismatch`, use `recover` |
+| Reinício do host | `KEYS` se perdeu: repita o segundo bloco do passo 1 e refaça os arquivos. O banco novo volta sozinho. Depois do passo 2 a origem não volta; antes dele, no máximo o PostgreSQL dela, sem a API e o worker. Se o descarte responder `target_identity_mismatch`, use `recover` |
 
 `origin recover` só aceita o mesmo diretório. Leia a identidade pelo job:
 
