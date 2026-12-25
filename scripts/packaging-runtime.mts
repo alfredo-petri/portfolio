@@ -142,8 +142,24 @@ export const stageWorkspace = (
 // Runtime staging removes every TypeScript source and declaration (including third-party files
 // shipped by zod or better-auth), dangling links and the package self-link back to the staged
 // workspace. Nothing outside the deployed directory may be needed at runtime.
+const pruneTypePackages = (directory: string) => {
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue
+    const path = join(directory, entry.name)
+    if (
+      entry.name === "@types" ||
+      (entry.name.startsWith("@types+") && directory.endsWith(".pnpm"))
+    ) {
+      rmSync(path, { recursive: true, force: true })
+      continue
+    }
+    pruneTypePackages(path)
+  }
+}
+
 export const pruneRuntime = (target: string) => {
   const root = realpathSync(target)
+  pruneTypePackages(target)
   for (const path of walk(target)) {
     const stats = lstatSync(path)
     if (stats.isFile() && /\.(?:[cm]?ts)$/.test(path)) unlinkSync(path)

@@ -85,7 +85,9 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
     assert.match(files.apex, /location ~\* \^\/\+v1\/contact-messages\$/)
     for (const prefix of ["v1", "auth", "rum", "health", "mcp"]) {
       assert.ok(
-        files.apex.includes(`location ~* "^/+${prefix}(?:[/?#;]|\\x5c|[[:space:]]|$)" {`),
+        files.apex.includes(
+          `location ~* "^(?:/|\\x5c|%2f|%5c)+${prefix}(?:[/?#;]|\\x5c|%[0-9a-f]{2}|[[:space:]]|$)" {`
+        ),
         `${prefix} must keep every separator form local`
       )
     }
@@ -95,6 +97,41 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
     for (const config of [files.edge, files.contingency, files.interim]) {
       assert.match(config, /https:\/\/alfredopetri\.dev\.br/)
     }
+  })
+
+  const assertPinnedRateLimits = (common: string, apex: string) => {
+    assert.match(
+      common,
+      /limit_req_zone \$portfolio_client_key zone=portfolio_contact:10m rate=12r\/m;/
+    )
+    assert.match(
+      common,
+      /limit_req_zone \$portfolio_client_key zone=portfolio_rum:10m rate=60r\/m;/
+    )
+    assert.match(
+      apex,
+      /location ~\* \^\/\+v1\/contact-messages\$ \{\n\s+limit_req zone=portfolio_contact burst=5 nodelay;/
+    )
+    assert.match(
+      apex,
+      /location ~\* \^\/\+rum\/v1\/traces\$ \{[\s\S]*?limit_req zone=portfolio_rum burst=20 nodelay;/
+    )
+  }
+
+  it("pins the contact and RUM rate and burst limits", () => {
+    assertPinnedRateLimits(files.common, files.apex)
+    assert.throws(() =>
+      assertPinnedRateLimits(files.common, files.apex.replace("burst=5", "burst=8"))
+    )
+    assert.throws(() =>
+      assertPinnedRateLimits(files.common, files.apex.replace("burst=20", "burst=24"))
+    )
+    assert.throws(() =>
+      assertPinnedRateLimits(files.common.replace("rate=12r/m", "rate=20r/m"), files.apex)
+    )
+    assert.throws(() =>
+      assertPinnedRateLimits(files.common.replace("rate=60r/m", "rate=30r/m"), files.apex)
+    )
   })
 
   it("emits JSON own responses with HSTS, no-store, Retry-After on 429 and 503 for upstream timeouts", () => {

@@ -1,0 +1,985 @@
+// Disposable release-stack harness for the Playwright E2E suite (Spec 004, T17/T20/T33, Q6(i)).
+// It runs the exact images produced by the release images job behind the versioned Nginx test
+// container: web Node, API, worker, PostgreSQL, RUM gateway and a test OTLP collector. Only
+// containers, networks and directories created here are touched and they are removed on stop.
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { randomBytes } from "node:crypto"
+import {
+  chmodSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import https from "node:https"
+import { createServer } from "node:net"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+
+import type { ReleaseDescriptor } from "./release-descriptor.mts"
+import type { ReleaseService } from "./release-manifest.mts"
+import {
+  docker,
+  NODE_IMAGE,
+  POSTGRES_IMAGE,
+  socketRequestScript,
+  uniqueName,
+  waitFor,
+} from "../infra/docker/test/helpers/containers.mts"
+import { NGINX_IMAGE } from "../infra/nginx/test/helpers/nginx.mts"
+import { startSanitizer, type StartedSanitizer } from "../infra/nginx/test/helpers/sanitizer.mts"
+
+export const ROOT = resolve(import.meta.dirname, "..")
+export const CANONICAL = "https://alfredopetri.dev.br"
+export const ORG_ID = "0190d5a0-0000-7000-8000-00000000e001"
+
+export const PAGE_ORIGINS = {
+  production: CANONICAL,
+  preview: "https://preview.example.test",
+  isolated: "https://isolated.example.test",
+  development: "https://alfredopetri.dev.br",
+} as const
+
+export type ReleaseMode = keyof typeof PAGE_ORIGINS
+
+export type ImageState = {
+  descriptor: ReleaseDescriptor
+  images: Record<ReleaseService, string>
+}
+
+export const readImageState = (path = process.env.PORTFOLIO_RELEASE_IMAGE_STATE): ImageState => {
+  if (!path) {
+    throw new Error("PORTFOLIO_RELEASE_IMAGE_STATE is required to run release E2E")
+  }
+  return JSON.parse(readFileSync(path, "utf8")) as ImageState
+}
+
+const containerUser = (): string => {
+  const options = docker(["info", "--format", "{{json .SecurityOptions}}"]).stdout
+  return options.includes("rootless")
+    ? "0:0"
+    : `${process.getuid?.() ?? 0}:${process.getgid?.() ?? 0}`
+}
+
+const freePort = (): Promise<number> =>
+  new Promise((resolvePort, reject) => {
+    const server = createServer()
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address()
+      const port = typeof address === "object" && address ? address.port : 0
+      server.close(() => resolvePort(port))
+    })
+  })
+
+const envArgs = (env: Record<string, string>): string[] =>
+  Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`])
+
+const httpsRequest = ({
+  port,
+  path,
+  method = "GET",
+  headers = {},
+  body,
+}: {
+  port: number
+  path: string
+  method?: string
+  headers?: Record<string, string>
+  body?: Buffer | string
+}): Promise<{
+  status: number
+  headers: Record<string, string | string[] | undefined>
+  body: Buffer
+}> =>
+  new Promise((resolveRequest, reject) => {
+    const payload =
+      body === undefined ? undefined : Buffer.isBuffer(body) ? body : Buffer.from(body)
+    const requestHeaders: Record<string, string | number> = {
+      Host: "alfredopetri.dev.br",
+      ...headers,
+    }
+    if (payload !== undefined && requestHeaders["Content-Length"] === undefined) {
+      requestHeaders["Content-Length"] = payload.length
+    }
+    const req = https.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path,
+        method,
+        headers: requestHeaders,
+        rejectUnauthorized: false,
+        servername: "alfredopetri.dev.br",
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on("data", (chunk: Buffer) => chunks.push(chunk))
+        res.on("end", () =>
+          resolveRequest({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          })
+        )
+      }
+    )
+    req.on("error", reject)
+    if (payload !== undefined) req.write(payload)
+    req.end()
+  })
+
+export type CollectorRequest = {
+  method: string
+  url: string
+  headers: Record<string, unknown>
+  body: string
+}
+
+export class ReleaseStack {
+  readonly state: ImageState
+  readonly root: string
+  readonly runDir: string
+  readonly confDir: string
+  readonly certDir: string
+  readonly bodyDir: string
+  readonly proxyDir: string
+  readonly captureDir: string
+  readonly acmeDir: string
+  readonly sanitizedDir: string
+  readonly network: string
+  readonly containerUser: string
+  readonly apiUrl: string
+  readonly workerUrl: string
+  readonly migrationUrl: string
+  readonly postgresAdminUrl: string
+  readonly pgPassword: string
+  readonly migrationPassword: string
+  readonly apiPassword: string
+  readonly workerPassword: string
+  readonly secrets: Record<string, string>
+  httpPort = 0
+  httpsPort = 0
+  mode: ReleaseMode = "production"
+  currentWeb = ""
+  currentGateway = ""
+  nginxName = ""
+  sanitizer: StartedSanitizer | undefined
+  readonly containers: string[] = []
+
+  constructor(state: ImageState, root: string, containerUserValue: string) {
+    this.state = state
+    this.root = root
+    this.runDir = join(root, "run")
+    this.confDir = join(root, "conf")
+    this.certDir = join(root, "cert")
+    this.bodyDir = join(root, "body")
+    this.proxyDir = join(root, "proxy")
+    this.captureDir = join(root, "capture")
+    this.acmeDir = join(root, "acme")
+    this.sanitizedDir = join(root, "sanitized")
+    this.network = uniqueName("e2e-net")
+    this.containerUser = containerUserValue
+    this.pgPassword = randomBytes(16).toString("hex")
+    this.migrationPassword = randomBytes(16).toString("hex")
+    this.apiPassword = randomBytes(16).toString("hex")
+    this.workerPassword = randomBytes(16).toString("hex")
+    this.postgresAdminUrl = `postgres://postgres:${this.pgPassword}@postgres:5432/portfolio`
+    this.migrationUrl = `postgres://portfolio_migration:${this.migrationPassword}@postgres:5432/portfolio`
+    this.apiUrl = `postgres://portfolio_api:${this.apiPassword}@postgres:5432/portfolio`
+    this.workerUrl = `postgres://portfolio_worker:${this.workerPassword}@postgres:5432/portfolio`
+    this.secrets = {
+      OPERATION_HASH_SECRET: `operation-${"x".repeat(40)}`,
+      BETTER_AUTH_SECRET: `auth-${"y".repeat(40)}`,
+      CONTACT_RATE_LIMIT_SECRET: `rate-${"z".repeat(40)}`,
+    }
+  }
+
+  private track(name: string): string {
+    this.containers.push(name)
+    return name
+  }
+
+  private removeContainer(name: string): void {
+    docker(["rm", "-f", name], { allowFailure: true })
+    const index = this.containers.indexOf(name)
+    if (index >= 0) this.containers.splice(index, 1)
+  }
+
+  prepareDirectories(): void {
+    mkdirSync(this.root, { recursive: true })
+    chmodSync(this.root, 0o755)
+    cpSync(join(ROOT, "infra/nginx"), this.confDir, {
+      recursive: true,
+      filter: (source) => !source.startsWith(join(ROOT, "infra/nginx/test")),
+    })
+    // The test base URL uses 127.0.0.1; add it to the apex server_name without touching the
+    // www redirect nor the shared apex block.
+    const edgePath = join(this.confDir, "edge.conf")
+    const edge = readFileSync(edgePath, "utf8")
+      .replaceAll(
+        "server_name alfredopetri.dev.br www.alfredopetri.dev.br;",
+        "server_name alfredopetri.dev.br www.alfredopetri.dev.br 127.0.0.1;"
+      )
+      .replaceAll("server_name alfredopetri.dev.br;", "server_name alfredopetri.dev.br 127.0.0.1;")
+    writeFileSync(edgePath, edge)
+    for (const directory of [
+      this.runDir,
+      join(this.runDir, "web"),
+      join(this.runDir, "api"),
+      join(this.runDir, "rum"),
+      join(this.runDir, "log"),
+      this.bodyDir,
+      this.proxyDir,
+      this.certDir,
+      this.captureDir,
+      this.acmeDir,
+      this.sanitizedDir,
+    ]) {
+      mkdirSync(directory, { recursive: true })
+      chmodSync(directory, 0o777)
+    }
+    mkdirSync(join(this.acmeDir, ".well-known", "acme-challenge"), { recursive: true })
+    writeFileSync(join(this.acmeDir, ".well-known", "acme-challenge", "token-test"), "acme-token")
+    const openssl = spawnSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-nodes",
+        "-newkey",
+        "rsa:2048",
+        "-keyout",
+        join(this.certDir, "privkey.pem"),
+        "-out",
+        join(this.certDir, "fullchain.pem"),
+        "-days",
+        "2",
+        "-subj",
+        "/CN=alfredopetri.dev.br",
+      ],
+      { encoding: "utf8" }
+    )
+    assert.equal(openssl.status, 0, openssl.stderr)
+  }
+
+  async startCollector(): Promise<void> {
+    this.image("web") // assert state loaded
+    const script = `
+import http from "node:http"
+import fs from "node:fs"
+let sequence = 0
+const server = http.createServer((request, response) => {
+  const chunks = []
+  request.on("data", (chunk) => chunks.push(chunk))
+  request.on("end", () => {
+    const body = Buffer.concat(chunks).toString("utf8")
+    const name = String(++sequence).padStart(5, "0")
+    fs.writeFileSync(
+      "/capture/" + name + ".json",
+      JSON.stringify({ method: request.method, url: request.url, headers: request.headers, body })
+    )
+    response.writeHead(200, { "content-type": "application/json" })
+    response.end("{}")
+  })
+})
+server.listen(4318, "0.0.0.0", () => console.log("COLLECTOR_READY"))
+`
+    const name = this.track(uniqueName("e2e-collector"))
+    docker([
+      "run",
+      "-d",
+      "--name",
+      name,
+      "--network",
+      this.network,
+      "--network-alias",
+      "collector",
+      "--user",
+      this.containerUser,
+      "--read-only",
+      "--cap-drop",
+      "ALL",
+      "--security-opt",
+      "no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,mode=1777",
+      "-v",
+      `${this.captureDir}:/capture:rw`,
+      "--entrypoint",
+      "node",
+      NODE_IMAGE,
+      "--input-type=module",
+      "-e",
+      script,
+    ])
+    await waitFor(
+      () =>
+        docker(["logs", name], { allowFailure: true }).stdout.includes("COLLECTOR_READY")
+          ? true
+          : undefined,
+      15_000,
+      "collector"
+    )
+  }
+
+  async startPostgres(): Promise<void> {
+    const name = this.track(uniqueName("e2e-pg"))
+    docker([
+      "run",
+      "-d",
+      "--name",
+      name,
+      "--network",
+      this.network,
+      "--network-alias",
+      "postgres",
+      "-e",
+      `POSTGRES_PASSWORD=${this.pgPassword}`,
+      "-e",
+      "POSTGRES_DB=portfolio",
+      POSTGRES_IMAGE,
+    ])
+    await waitFor(
+      () => {
+        const ready = docker(["exec", name, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"], {
+          allowFailure: true,
+        })
+        return ready.status === 0 ? true : undefined
+      },
+      30_000,
+      "postgres"
+    )
+  }
+
+  psql(sql: string): string {
+    return docker([
+      "exec",
+      this.postgresName(),
+      "psql",
+      "-U",
+      "postgres",
+      "-d",
+      "portfolio",
+      "-tAc",
+      sql,
+    ]).stdout.trim()
+  }
+
+  private postgresName(): string {
+    const found = this.containers.find((name) => name.includes("e2e-pg"))
+    if (!found) throw new Error("postgres is not running")
+    return found
+  }
+
+  runOnce(entry: string, env: Record<string, string>, args: string[] = []): string {
+    const command = [
+      "run",
+      "--rm",
+      "--network",
+      this.network,
+      "--read-only",
+      "--cap-drop",
+      "ALL",
+      "--security-opt",
+      "no-new-privileges",
+      ...envArgs(env),
+      "--entrypoint",
+      "node",
+      this.image("api"),
+      entry,
+      ...args,
+    ]
+    return docker(command).stdout
+  }
+
+  async provisionAndMigrate(): Promise<void> {
+    this.runOnce("node_modules/@portfolio/db/dist/cli/provision-roles.js", {
+      DATABASE_ADMIN_URL: this.postgresAdminUrl,
+      PORTFOLIO_MIGRATION_PASSWORD: this.migrationPassword,
+      PORTFOLIO_API_PASSWORD: this.apiPassword,
+      PORTFOLIO_WORKER_PASSWORD: this.workerPassword,
+      PORTFOLIO_BACKUP_PASSWORD: randomBytes(16).toString("hex"),
+    })
+    const migrated = this.runOnce("node_modules/@portfolio/db/dist/cli/migrate.js", {
+      DATABASE_URL: this.migrationUrl,
+    })
+    assert.equal(migrated, "Migrations applied.\n")
+    const bootstrap = this.runOnce(
+      "node_modules/@portfolio/db/dist/cli/bootstrap-owner.js",
+      { DATABASE_URL: this.migrationUrl, PORTFOLIO_ORGANIZATION_ID: ORG_ID },
+      [
+        "--email",
+        "owner@example.com",
+        "--name",
+        "Example Owner",
+        "--organization-name",
+        "Example Organization",
+      ]
+    )
+    assert.match(bootstrap, /owner grant created/)
+  }
+
+  async startApi(): Promise<void> {
+    const name = this.track(uniqueName("e2e-api"))
+    const descriptor = this.state.descriptor
+    const env: Record<string, string> = {
+      PORTFOLIO_RUNTIME_ENV: "production",
+      NODE_ENV: "production",
+      DEPLOYMENT_ENVIRONMENT: descriptor.deploymentEnvironment,
+      SERVICE_VERSION: descriptor.version,
+      SERVICE_COMMIT_SHA: descriptor.commit,
+      PUBLIC_ORIGIN: descriptor.publicOrigin,
+      BETTER_AUTH_URL: descriptor.publicOrigin,
+      WEB_ORIGINS: descriptor.publicOrigin,
+      DATABASE_URL: this.apiUrl,
+      PORTFOLIO_ORGANIZATION_ID: ORG_ID,
+      API_SOCKET_PATH: "/run/portfolio/api/a.sock",
+      API_REPLICAS: "1",
+      SHUTDOWN_TIMEOUT_MS: "4000",
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318",
+      GITHUB_CLIENT_ID: "github-client",
+      GITHUB_CLIENT_SECRET: "github-secret",
+      ...this.secrets,
+    }
+    docker([
+      "run",
+      "-d",
+      "--name",
+      name,
+      "--network",
+      this.network,
+      "--user",
+      this.containerUser,
+      "--read-only",
+      "--cap-drop",
+      "ALL",
+      "--security-opt",
+      "no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,mode=1777",
+      "-v",
+      `${this.runDir}:/run/portfolio:rw`,
+      ...envArgs(env),
+      this.image("api"),
+    ])
+    await waitFor(
+      () => {
+        const running = docker(["inspect", "-f", "{{.State.Running}}", name]).stdout.trim()
+        if (running !== "true") {
+          throw new Error(
+            `API exited early: ${docker(["logs", name], { allowFailure: true }).stderr}`
+          )
+        }
+        const reply = docker(
+          [
+            "exec",
+            name,
+            "node",
+            "--input-type=module",
+            "-e",
+            socketRequestScript({ socket: "/run/portfolio/api/a.sock", path: "/health/ready" }),
+          ],
+          { allowFailure: true }
+        )
+        return reply.status === 0 && JSON.parse(reply.stdout).status === 200 ? true : undefined
+      },
+      25_000,
+      "API readiness"
+    )
+  }
+
+  async startWorker(): Promise<void> {
+    const name = this.track(uniqueName("e2e-worker"))
+    const descriptor = this.state.descriptor
+    const env: Record<string, string> = {
+      PORTFOLIO_RUNTIME_ENV: "production",
+      NODE_ENV: "production",
+      DEPLOYMENT_ENVIRONMENT: descriptor.deploymentEnvironment,
+      SERVICE_VERSION: descriptor.version,
+      SERVICE_COMMIT_SHA: descriptor.commit,
+      DATABASE_URL: this.workerUrl,
+      WORKER_BACKGROUND: "true",
+      WORKER_CONCURRENCY: "2",
+      WORKER_HEALTH_HOST: "127.0.0.1",
+      WORKER_HEALTH_PORT: "9464",
+      SHUTDOWN_TIMEOUT_MS: "13000",
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318",
+    }
+    docker([
+      "run",
+      "-d",
+      "--name",
+      name,
+      "--network",
+      this.network,
+      "--user",
+      this.containerUser,
+      "--read-only",
+      "--cap-drop",
+      "ALL",
+      "--security-opt",
+      "no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,mode=1777",
+      ...envArgs(env),
+      this.image("worker"),
+    ])
+    await waitFor(
+      () => {
+        const running = docker(["inspect", "-f", "{{.State.Running}}", name]).stdout.trim()
+        if (running !== "true") {
+          throw new Error(
+            `Worker exited early: ${docker(["logs", name], { allowFailure: true }).stderr}`
+          )
+        }
+        const reply = docker(
+          [
+            "exec",
+            name,
+            "node",
+            "--input-type=module",
+            "-e",
+            "const r = await fetch('http://127.0.0.1:9464/health/ready'); process.stdout.write(String(r.status));",
+          ],
+          { allowFailure: true }
+        )
+        return reply.status === 0 && reply.stdout.trim() === "200" ? true : undefined
+      },
+      25_000,
+      "worker readiness"
+    )
+  }
+
+  image(service: ReleaseService): string {
+    const image = this.state.images[service]
+    if (!image) throw new Error(`missing image for ${service}`)
+    return image
+  }
+
+  startWeb(mode: ReleaseMode): string {
+    if (this.currentWeb) this.stopService(this.currentWeb, join(this.runDir, "web", "a.sock"))
+    const name = this.track(uniqueName(`e2e-web-${mode}`))
+    const descriptor = this.state.descriptor
+    const env: Record<string, string> = {
+      PORTFOLIO_RUNTIME_ENV: mode,
+      NODE_ENV: "production",
+      DEPLOYMENT_ENVIRONMENT: descriptor.deploymentEnvironment,
+      SERVICE_VERSION: descriptor.version,
+      SERVICE_COMMIT_SHA: descriptor.commit,
+      PUBLIC_ORIGIN: descriptor.publicOrigin,
+      WEB_SOCKET_PATH: "/run/portfolio/web/a.sock",
+      SHUTDOWN_TIMEOUT_MS: "4000",
+    }
+    docker([
+      "run",
+      "-d",
+      "--name",
+      name,
+      "--network",
+      "none",
+      "--user",
+      this.containerUser,
+      "--read-only",
+      "--cap-drop",
+      "ALL",
+      "--security-opt",
+      "no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,mode=1777",
+      "-v",
+      `${this.runDir}:/run/portfolio:rw`,
+      ...envArgs(env),
+      this.image("web"),
+    ])
+    this.currentWeb = name
+    return name
+  }
+
+  startGateway(mode: ReleaseMode): string {
+    if (this.currentGateway)
+      this.stopService(this.currentGateway, join(this.runDir, "rum", "a.sock"))
+    const name = this.track(uniqueName(`e2e-rum-${mode}`))
+    const descriptor = this.state.descriptor
+    const webOrigins =
+      mode === "preview" || mode === "isolated"
+        ? `${descriptor.publicOrigin},${PAGE_ORIGINS[mode]}`
+        : descriptor.publicOrigin
+    const env: Record<string, string> = {
+      PORTFOLIO_RUNTIME_ENV: mode,
+      NODE_ENV: "production",
+      DEPLOYMENT_ENVIRONMENT: descriptor.deploymentEnvironment,
+      SERVICE_VERSION: descriptor.version,
+      SERVICE_COMMIT_SHA: descriptor.commit,
+      WEB_ORIGINS: webOrigins,
+      RUM_GATEWAY_SOCKET_PATH: "/run/portfolio/rum/a.sock",
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://collector:4318",
+      RUM_SAMPLE_RATIO: "1",
+      TRACE_SAMPLE_RATIO: "1",
+      SHUTDOWN_TIMEOUT_MS: "4000",
+    }
+    docker([
+      "run",
+      "-d",
+      "--name",
+      name,
+      "--network",
+      this.network,
+      "--user",
+      this.containerUser,
+      "--read-only",
+      "--cap-drop",
+      "ALL",
+      "--security-opt",
+      "no-new-privileges",
+      "--tmpfs",
+      "/tmp:rw,mode=1777",
+      "-v",
+      `${this.runDir}:/run/portfolio:rw`,
+      ...envArgs(env),
+      this.image("rum-gateway"),
+    ])
+    this.currentGateway = name
+    return name
+  }
+
+  async waitServiceReady(name: string, socket: string): Promise<void> {
+    await waitFor(
+      () => {
+        const running = docker(["inspect", "-f", "{{.State.Running}}", name]).stdout.trim()
+        if (running !== "true") {
+          throw new Error(
+            `${name} exited early: ${docker(["logs", name], { allowFailure: true }).stderr}`
+          )
+        }
+        const reply = docker(
+          [
+            "exec",
+            name,
+            "node",
+            "--input-type=module",
+            "-e",
+            socketRequestScript({ socket, path: "/health/ready" }),
+          ],
+          { allowFailure: true }
+        )
+        if (reply.status !== 0) return undefined
+        try {
+          return JSON.parse(reply.stdout).status === 200 ? true : undefined
+        } catch {
+          return undefined
+        }
+      },
+      25_000,
+      `${name} readiness`
+    )
+  }
+
+  stopService(name: string, socketPath: string): void {
+    if (!name) return
+    docker(["kill", "-s", "SIGTERM", name], { allowFailure: true })
+    const deadline = Date.now() + 15_000
+    for (;;) {
+      const running = docker(["inspect", "-f", "{{.State.Running}}", name], { allowFailure: true })
+      if (running.status !== 0 || running.stdout.trim() !== "true") break
+      if (Date.now() > deadline) {
+        docker(["kill", "-s", "SIGKILL", name], { allowFailure: true })
+        break
+      }
+      spawnSync("sleep", ["0.1"])
+    }
+    this.removeContainer(name)
+    try {
+      rmSync(socketPath, { force: true })
+    } catch {
+      // Socket already removed by the service.
+    }
+  }
+
+  async startNginx(): Promise<void> {
+    const mainConfigPath = join(this.root, "nginx.conf")
+    writeFileSync(
+      mainConfigPath,
+      `user root;
+worker_processes 1;
+pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events { worker_connections 1024; }
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+  client_body_temp_path /var/lib/nginx/body;
+  proxy_temp_path /var/lib/nginx/proxy;
+  access_log off;
+  include /etc/nginx/portfolio/edge.conf;
+}
+`
+    )
+    this.sanitizer = await startSanitizer({
+      socketPath: join(this.runDir, "log", "nginx-error.sock"),
+      outputPath: join(this.sanitizedDir, "error.log"),
+      auditPath: join(this.sanitizedDir, "audit.jsonl"),
+      flushIntervalMs: 50,
+    })
+    chmodSync(this.sanitizer.socketPath, 0o666)
+    this.httpPort = await freePort()
+    this.httpsPort = await freePort()
+    const name = this.track(uniqueName("e2e-nginx"))
+    this.nginxName = name
+    docker([
+      "run",
+      "-d",
+      "--rm",
+      "--name",
+      name,
+      "-p",
+      `127.0.0.1:${this.httpPort}:80`,
+      "-p",
+      `127.0.0.1:${this.httpsPort}:443`,
+      "-v",
+      `${mainConfigPath}:/etc/nginx/nginx.conf:ro`,
+      "-v",
+      `${this.confDir}:/etc/nginx/portfolio:ro`,
+      "-v",
+      `${this.runDir}:/run/portfolio:rw`,
+      "-v",
+      `${this.certDir}:/etc/letsencrypt/live/alfredopetri.dev.br:ro`,
+      "-v",
+      `${this.acmeDir}:/var/www/html:ro`,
+      "-v",
+      `${this.bodyDir}:/var/lib/nginx/body`,
+      "-v",
+      `${this.proxyDir}:/var/lib/nginx/proxy`,
+      NGINX_IMAGE,
+    ])
+    await waitFor(
+      async () => {
+        const reply = await httpsRequest({ port: this.httpsPort, path: "/" }).catch(() => undefined)
+        return reply && reply.status < 600 ? true : undefined
+      },
+      15_000,
+      "Nginx readiness"
+    )
+  }
+
+  updateOriginMap(mode: ReleaseMode): void {
+    const source = readFileSync(join(ROOT, "infra/nginx/snippets/http-common.conf"), "utf8")
+    const extra =
+      mode === "preview" || mode === "isolated" ? `    "${PAGE_ORIGINS[mode]}" 0;\n` : ""
+    const map = `map $http_origin $portfolio_rum_origin_rejected {
+    default 1;
+    "" 0;
+    "https://alfredopetri.dev.br" 0;
+${extra}}`
+    const updated = source.replace(
+      /map \$http_origin \$portfolio_rum_origin_rejected \{[\s\S]*?\n\}/,
+      map
+    )
+    assert.match(updated, /map \$http_origin \$portfolio_rum_origin_rejected/)
+    writeFileSync(join(this.confDir, "snippets/http-common.conf"), updated)
+    this.nginxCommand("nginx -t")
+    this.nginxCommand("nginx -s reload")
+  }
+
+  nginxCommand(command: string): void {
+    docker(["exec", this.nginxName, "sh", "-c", command])
+  }
+
+  async waitNginxServing(): Promise<void> {
+    await waitFor(
+      async () => {
+        const reply = await httpsRequest({ port: this.httpsPort, path: "/" }).catch(() => undefined)
+        return reply && reply.status === 200 ? true : undefined
+      },
+      10_000,
+      "Nginx serving"
+    )
+  }
+
+  async start(): Promise<void> {
+    this.prepareDirectories()
+    assert.ok(this.containerUser)
+    docker(["network", "create", this.network])
+    await this.startCollector()
+    await this.startPostgres()
+    await this.provisionAndMigrate()
+    await this.startApi()
+    await this.startWorker()
+    this.startWeb("production")
+    await this.waitServiceReady(this.currentWeb, "/run/portfolio/web/a.sock")
+    this.startGateway("production")
+    await this.waitServiceReady(this.currentGateway, "/run/portfolio/rum/a.sock")
+    await this.startNginx()
+    this.mode = "production"
+  }
+
+  async setMode(mode: ReleaseMode): Promise<void> {
+    this.mode = mode
+    this.stopService(this.currentWeb, join(this.runDir, "web", "a.sock"))
+    this.currentWeb = ""
+    this.startWeb(mode)
+    await this.waitServiceReady(this.currentWeb, "/run/portfolio/web/a.sock")
+    this.startGateway(mode)
+    await this.waitServiceReady(this.currentGateway, "/run/portfolio/rum/a.sock")
+    this.updateOriginMap(mode)
+    await this.waitNginxServing()
+  }
+
+  collectorRequests(): CollectorRequest[] {
+    if (!existsSync(this.captureDir)) return []
+    return readdirSync(this.captureDir)
+      .filter((name) => name.endsWith(".json"))
+      .sort()
+      .flatMap((name) => {
+        try {
+          return [JSON.parse(readFileSync(join(this.captureDir, name), "utf8")) as CollectorRequest]
+        } catch {
+          return []
+        }
+      })
+  }
+
+  clearCollector(): void {
+    if (!existsSync(this.captureDir)) return
+    for (const name of readdirSync(this.captureDir)) {
+      if (name.endsWith(".json")) rmSync(join(this.captureDir, name), { force: true })
+    }
+  }
+
+  async stopGatewayAndAssertMetric(mode: ReleaseMode): Promise<void> {
+    const name = this.currentGateway
+    this.currentGateway = ""
+    if (name) this.stopService(name, join(this.runDir, "rum", "a.sock"))
+    await waitFor(
+      () => {
+        const requests = this.collectorRequests().filter((entry) => entry.url === "/v1/metrics")
+        return requests.some((entry) => {
+          try {
+            const payload = JSON.parse(entry.body) as {
+              resourceMetrics?: {
+                resource?: { attributes?: { key: string; value?: { stringValue?: string } }[] }
+                scopeMetrics?: {
+                  metrics?: { name?: string; sum?: { dataPoints?: { asInt?: string }[] } }[]
+                }[]
+              }[]
+            }
+            return ((payload.resourceMetrics ?? []) as Record<string, unknown>[]).some((entry) => {
+              const resource = entry.resource as
+                | { attributes?: { key: string; value?: { stringValue?: string } }[] }
+                | undefined
+              const environment = resource?.attributes?.find(
+                (attr) => attr.key === "deployment.environment"
+              )?.value?.stringValue
+              if (environment !== (mode === "production" ? "production" : mode)) return false
+              const scopes = entry.scopeMetrics as
+                | { metrics?: { name?: string; sum?: { dataPoints?: { asInt?: string }[] } }[] }[]
+                | undefined
+              return (scopes ?? []).some((scope) =>
+                (scope.metrics ?? []).some(
+                  (metric) =>
+                    metric.name === "portfolio.rum.deployment_environment_replaced" &&
+                    (metric.sum?.dataPoints ?? []).some((point) => Number(point.asInt ?? "0") > 0)
+                )
+              )
+            })
+          } catch {
+            return false
+          }
+        }) as boolean | undefined
+      },
+      10_000,
+      "RUM deployment.environment substitution metric"
+    )
+  }
+
+  async verifyContactFlow(): Promise<void> {
+    const messageName = `E2E Contact Person ${Date.now()}`
+    const idempotencyKey = crypto.randomUUID()
+    const response = await httpsRequest({
+      port: this.httpsPort,
+      method: "POST",
+      path: "/v1/contact-messages",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: CANONICAL,
+        "Idempotency-Key": idempotencyKey,
+      },
+      body: JSON.stringify({
+        name: messageName,
+        email: "e2e-contact@example.com",
+        message: "Release image E2E contact flow through the real API and worker.",
+        locale: "en",
+      }),
+    })
+    assert.equal(response.status, 202, response.body.toString("utf8"))
+    await waitFor(
+      () =>
+        this.psql(
+          `select count(*) from app.contact_notification n join app.contact_message m on m.id = n.message_id where m.name = '${messageName}'`
+        ) === "1"
+          ? true
+          : undefined,
+      25_000,
+      "contact notification by worker"
+    )
+    assert.equal(
+      this.psql("select count(*) from app.contact_message where name = '" + messageName + "'"),
+      "1"
+    )
+    await waitFor(
+      () =>
+        Number(
+          this.psql(
+            "select count(*) from pgboss.job where name = 'contact.notify' and state = 'completed'"
+          )
+        ) >= 1
+          ? true
+          : undefined,
+      10_000,
+      "contact.notify job completed"
+    )
+  }
+
+  async fetchReferenceHtml(): Promise<Record<string, { status: number; bodyBase64: string }>> {
+    const reference: Record<string, { status: number; bodyBase64: string }> = {}
+    for (const path of ["/", "/pt-br", "/missing-page"]) {
+      const response = await httpsRequest({ port: this.httpsPort, path })
+      reference[path] = {
+        status: response.status,
+        bodyBase64: response.body.toString("base64"),
+      }
+    }
+    return reference
+  }
+
+  async stop(): Promise<void> {
+    for (const name of [...this.containers].reverse()) {
+      docker(["rm", "-f", name], { allowFailure: true })
+    }
+    this.containers.length = 0
+    if (this.network) docker(["network", "rm", this.network], { allowFailure: true })
+    if (this.sanitizer) await this.sanitizer.stop()
+    this.sanitizer = undefined
+    rmSync(this.root, { recursive: true, force: true })
+  }
+}
+
+export const createReleaseStack = async (): Promise<ReleaseStack> => {
+  const state = readImageState()
+  const root = mkdtempSync(join(tmpdir(), "portfolio-release-e2e-"))
+  const stack = new ReleaseStack(state, root, containerUser())
+  try {
+    await stack.start()
+    return stack
+  } catch (error) {
+    await stack.stop()
+    throw error
+  }
+}
+
+export { docker, httpsRequest, uniqueName, waitFor }

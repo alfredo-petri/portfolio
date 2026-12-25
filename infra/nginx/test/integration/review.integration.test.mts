@@ -201,7 +201,8 @@ describe("P3n review reproductions and security matrix", () => {
       new URL("../../snippets/apex-common.conf", import.meta.url),
       "utf8"
     )
-    const guard = 'location ~* "^/+v1(?:[/?#;]|\\x5c|[[:space:]]|$)" {'
+    const guard =
+      'location ~* "^(?:/|\\x5c|%2f|%5c)+v1(?:[/?#;]|\\x5c|%[0-9a-f]{2}|[[:space:]]|$)" {'
     assert.ok(original.includes(guard))
     const mutation = original.replace(guard, "location ~* ^/+v1(?:/|$) {")
     assert.notEqual(mutation, original)
@@ -232,6 +233,50 @@ describe("P3n review reproductions and security matrix", () => {
       try {
         await assertSmuggling(cluster, "rum", config)
         await assertSmuggling(cluster, "api", config)
+      } finally {
+        await cluster.stop()
+      }
+    }
+  })
+
+  it("rejects mixed double-encoded dot segments after decoded %3f before any upstream", async () => {
+    const paths = [
+      "/foo%3f/%25%32%65%25%32%65/bar",
+      "/v1%3f/%25%32%65%25%32%65/x",
+      "/v1/a%3Fb/%25%32%65%25%32%65/x",
+    ]
+    for (const config of ["edge", "contingency", "interim"] as const) {
+      const cluster = await startCluster({ config, withSanitizer: false })
+      try {
+        const before = {
+          web: cluster.requests.web.length,
+          api: cluster.requests.api.length,
+          rum: cluster.requests.rum.length,
+          external: cluster.requests.external.length,
+        }
+        for (const path of paths) {
+          const response = await request({
+            port: cluster.httpsPort,
+            path,
+            localAddress: "127.0.0.70",
+          })
+          assertOwnResponse(response, 400, "bad_request")
+          assert.equal(JSON.parse(response.body).error.code, "bad_request", `${config} ${path}`)
+        }
+        assert.equal(cluster.requests.web.length, before.web, `${config} web upstream request`)
+        assert.equal(cluster.requests.api.length, before.api, `${config} api upstream request`)
+        assert.equal(cluster.requests.rum.length, before.rum, `${config} rum upstream request`)
+        assert.equal(
+          cluster.requests.external.length,
+          before.external,
+          `${config} external upstream request`
+        )
+        const callback = await request({
+          port: cluster.httpsPort,
+          path: "/auth/callback?next=/../x",
+          localAddress: "127.0.0.70",
+        })
+        assert.equal(callback.status, 200, `${config} callback query must stay allowed`)
       } finally {
         await cluster.stop()
       }
@@ -281,6 +326,12 @@ describe("P3n review reproductions and security matrix", () => {
       { method: "GET", path: "/%2Fv1%2Fcontact-messages" },
       { method: "GET", path: "/%2F%2Fhealth%2Fready" },
       { method: "GET", path: "/v1%5ccontact-messages" },
+      { method: "GET", path: "/v1%252fcontact-messages" },
+      { method: "GET", path: "/%5cv1/contact-messages" },
+      { method: "GET", path: "/%255cv1/contact-messages" },
+      { method: "POST", path: "/v1%252fcontact-messages", body: "{}" },
+      { method: "GET", path: "/%5cAuth/session" },
+      { method: "POST", path: "/%5cRUM/v1/traces", body: JSON.stringify({ resourceSpans: [] }) },
       { method: "GET", path: "/V1\\contact-messages" },
       { method: "GET", path: "/v1;foo/contact-messages" },
       { method: "GET", path: "/v1%3bfoo/contact-messages" },

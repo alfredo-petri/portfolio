@@ -1,18 +1,21 @@
 // OCI layout helpers for preserving the exact release image digests, SBOM/provenance
 // attestations and labels (Spec 004, T01/T02/T33).
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
 
 import {
   COMMIT_PATTERN,
   PRODUCT_REPOSITORY,
   RELEASE_VERSION_PATTERN,
+  readReleaseDescriptor,
   type ReleaseDescriptor,
 } from "./release-descriptor.mts"
 import {
   RELEASE_SERVICES,
   parseImageReference,
   serializeReleaseArtifact,
+  validateIntermediateManifest,
   type IntermediateManifest,
   type ReleaseImages,
   type ReleaseService,
@@ -57,18 +60,27 @@ const blobPath = (layout: string, digest: string): string => {
   return join(layout, "blobs", "sha256", digest.slice(7))
 }
 
-const readBlob = (layout: string, digest: string): Buffer => {
+// Every referenced blob (metadata, config, image layers and attestation layers) is checked for
+// presence, declared length and SHA-256 content, refusing truncated or altered OCI artifacts.
+const readBlob = (layout: string, digest: string, size?: number, label = "OCI"): Buffer => {
   const path = blobPath(layout, digest)
-  if (!existsSync(path)) throw new Error(`OCI blob ${digest} is missing`)
-  return readFileSync(path)
+  if (!existsSync(path)) throw new Error(`${label} blob ${digest} is missing`)
+  const bytes = readFileSync(path)
+  if (size !== undefined && bytes.length !== size) {
+    throw new Error(`${label} blob ${digest} size diverges`)
+  }
+  if (manifestDigestOf(bytes) !== digest) {
+    throw new Error(`${label} blob ${digest} content does not match its digest`)
+  }
+  return bytes
 }
 
-// Metadata blobs are checked against their content digest; large layers are checked by presence.
-const readJsonBlob = <T,>(layout: string, digest: string): T => {
-  const bytes = readBlob(layout, digest)
-  if (manifestDigestOf(bytes) !== digest) {
-    throw new Error(`OCI blob ${digest} content does not match its digest`)
-  }
+const readJsonBlob = <T,>(
+  layout: string,
+  descriptor: { digest: string; size?: number },
+  label = "OCI"
+): T => {
+  const bytes = readBlob(layout, descriptor.digest, descriptor.size, label)
   return JSON.parse(bytes.toString("utf8")) as T
 }
 
@@ -89,7 +101,7 @@ const loadIndex = (layout: string): OciIndex => {
 }
 
 const readLayoutDescriptor = (layout: string, descriptor: OciDescriptor): OciIndex => {
-  const blob = readJsonBlob<unknown>(layout, descriptor.digest)
+  const blob = readJsonBlob<unknown>(layout, descriptor, "OCI descriptor")
   if (descriptor.mediaType === OCI_INDEX) {
     const index = blob as OciIndex
     if (index.schemaVersion !== 2 || !Array.isArray(index.manifests)) {
@@ -157,6 +169,13 @@ export const inspectServiceFromLayout = (
   if (!rootDescriptor || rootDescriptor.digest !== expectedDigest) {
     throw new Error(`OCI layout digest is missing or diverges for ${service ?? expectedDigest}`)
   }
+  if (
+    service !== undefined &&
+    rootDescriptor.annotations?.["io.portfolio.service"] !== undefined &&
+    rootDescriptor.annotations["io.portfolio.service"] !== service
+  ) {
+    throw new Error(`OCI service annotation diverges for ${service}`)
+  }
   const imageIndex = readLayoutDescriptor(layout, rootDescriptor)
   const imageManifestDescriptor = imageIndex.manifests.find(
     (descriptor) =>
@@ -168,13 +187,18 @@ export const inspectServiceFromLayout = (
     throw new Error("OCI image manifest is missing from the image index")
   }
   const imageManifest = readJsonBlob<{
-    config?: { digest?: string }
-    layers?: { digest?: string }[]
-  }>(layout, imageManifestDescriptor.digest)
-  if (!imageManifest.config?.digest) throw new Error("OCI image config is missing")
+    config?: { digest?: string; size?: number; mediaType?: string }
+    layers?: { digest?: string; size?: number; mediaType?: string }[]
+  }>(layout, imageManifestDescriptor, "OCI image manifest")
+  const configDescriptor = imageManifest.config
+  if (!configDescriptor?.digest) throw new Error("OCI image config is missing")
   const config = readJsonBlob<{
     config?: { Labels?: Record<string, string> }
-  }>(layout, imageManifest.config.digest)
+  }>(layout, { ...configDescriptor, digest: configDescriptor.digest }, "OCI image config")
+  for (const [index, layer] of (imageManifest.layers ?? []).entries()) {
+    if (!layer.digest) throw new Error(`OCI image layer ${index} digest is missing`)
+    readBlob(layout, layer.digest, layer.size, `OCI image layer ${index}`)
+  }
   const labels = config.config?.Labels ?? {}
 
   const attestations = imageIndex.manifests.filter(
@@ -185,24 +209,20 @@ export const inspectServiceFromLayout = (
   for (const descriptor of attestations) {
     const attestation = readJsonBlob<{
       subject?: { digest?: string }
-      layers?: { digest?: string; annotations?: Record<string, string> }[]
-    }>(layout, descriptor.digest)
+      layers?: { digest?: string; size?: number; annotations?: Record<string, string> }[]
+    }>(layout, descriptor, "OCI attestation manifest")
     if (
       attestation.subject?.digest !== undefined &&
       attestation.subject.digest !== imageManifestDescriptor.digest
     ) {
       throw new Error("attestation subject diverges from the image manifest")
     }
-    for (const layer of attestation.layers ?? []) {
+    for (const [index, layer] of (attestation.layers ?? []).entries()) {
       const predicate = layer.annotations?.["in-toto.io/predicate-type"]
-      if (!layer.digest) continue
+      if (!layer.digest) throw new Error(`OCI attestation layer ${index} digest is missing`)
+      readBlob(layout, layer.digest, layer.size, `OCI attestation layer ${index}`)
       if (predicate === SPDX_PREDICATE) sbom = layer.digest
       if (predicate === SLSA_PREDICATE) provenance = layer.digest
-      if (predicate === SPDX_PREDICATE || predicate === SLSA_PREDICATE) {
-        if (!existsSync(blobPath(layout, layer.digest))) {
-          throw new Error(`OCI attestation blob ${layer.digest} is missing`)
-        }
-      }
     }
   }
   if (!sbom || !provenance) {
@@ -228,17 +248,40 @@ const requireLabel = (labels: Record<string, string>, name: string, expected: st
 export const validateOciLayout = (
   layout: string,
   manifest: IntermediateManifest,
-  descriptor?: ReleaseDescriptor
+  descriptor: ReleaseDescriptor
 ): Record<ReleaseService, InspectedImage> => {
+  if (!descriptor) {
+    throw new Error("release descriptor is required to validate the OCI layout")
+  }
   const index = loadIndex(layout)
   const expected = manifest.images
   const expectedDigests = new Set(RELEASE_SERVICES.map((service) => expected[service].digest))
-  const rootDigests = new Set(index.manifests.map((descriptor) => descriptor.digest))
+  if (expectedDigests.size !== RELEASE_SERVICES.length) {
+    throw new Error("release manifest must name five distinct image digests")
+  }
+  const rootDigests = new Set(index.manifests.map((entry) => entry.digest))
   if (
     rootDigests.size !== RELEASE_SERVICES.length ||
     [...expectedDigests].some((digest) => !rootDigests.has(digest))
   ) {
     throw new Error("OCI layout digests diverge from the release manifest")
+  }
+  const annotatedServices = new Set<string>()
+  for (const root of index.manifests) {
+    const service = root.annotations?.["io.portfolio.service"]
+    if (
+      service === undefined ||
+      !(RELEASE_SERVICES as readonly string[]).includes(service) ||
+      annotatedServices.has(service)
+    ) {
+      throw new Error(`OCI layout service annotation is missing or duplicated for ${root.digest}`)
+    }
+    if (expected[service as ReleaseService].digest !== root.digest) {
+      throw new Error(
+        `OCI layout service annotation diverges from the release manifest for ${service}`
+      )
+    }
+    annotatedServices.add(service)
   }
   const inspected = {} as Record<ReleaseService, InspectedImage>
   for (const service of RELEASE_SERVICES) {
@@ -263,14 +306,12 @@ export const validateOciLayout = (
     }
     requireLabel(labels, "org.opencontainers.image.source", PRODUCT_REPOSITORY)
     requireLabel(labels, DESCRIPTION_LABEL, manifest.descriptorSha256)
-    if (descriptor) {
-      requireLabel(labels, "org.opencontainers.image.version", descriptor.version)
-      requireLabel(labels, "org.opencontainers.image.revision", descriptor.commit)
-      requireLabel(labels, "org.opencontainers.image.created", descriptor.createdAt)
-      requireLabel(labels, "io.portfolio.public-origin", descriptor.publicOrigin)
-      requireLabel(labels, "io.portfolio.deployment.environment", descriptor.deploymentEnvironment)
-      requireLabel(labels, "org.opencontainers.image.title", `portfolio-${service}`)
-    }
+    requireLabel(labels, "org.opencontainers.image.version", descriptor.version)
+    requireLabel(labels, "org.opencontainers.image.revision", descriptor.commit)
+    requireLabel(labels, "org.opencontainers.image.created", descriptor.createdAt)
+    requireLabel(labels, "io.portfolio.public-origin", descriptor.publicOrigin)
+    requireLabel(labels, "io.portfolio.deployment.environment", descriptor.deploymentEnvironment)
+    requireLabel(labels, "org.opencontainers.image.title", `portfolio-${service}`)
     inspected[service] = inspect
   }
   const referenceLabels = inspected[RELEASE_SERVICES[0]].labels
@@ -310,3 +351,39 @@ export const manifestImagesFromLayouts = (layouts: Record<ReleaseService, string
       ]
     })
   ) as ReleaseImages
+
+const CLI = () => {
+  const [command, ...rest] = process.argv.slice(2)
+  const args = new Map<string, string>()
+  for (let index = 0; index < rest.length; index += 2) {
+    const key = rest[index]
+    const value = rest[index + 1]
+    if (!key?.startsWith("--") || value === undefined) throw new Error("invalid argument list")
+    args.set(key.slice(2), value)
+  }
+  const required = (name: string): string => {
+    const value = args.get(name)
+    if (value === undefined || value === "") throw new Error(`--${name} is required`)
+    return value
+  }
+  if (command !== "verify")
+    throw new Error(
+      "usage: release-oci.mts verify --layout <dir> --manifest <path> --descriptor <path>"
+    )
+  const descriptorFile = readReleaseDescriptor(resolve(required("descriptor")))
+  const manifest = validateIntermediateManifest(
+    JSON.parse(readFileSync(resolve(required("manifest")), "utf8")),
+    { descriptorText: descriptorFile.text }
+  )
+  validateOciLayout(resolve(required("layout")), manifest, descriptorFile.descriptor)
+  process.stdout.write("OCI layout verified\n")
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  try {
+    CLI()
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    process.exit(1)
+  }
+}

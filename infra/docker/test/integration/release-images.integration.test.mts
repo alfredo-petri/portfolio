@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -17,6 +18,7 @@ import { after, before, describe, it } from "node:test"
 
 import {
   buildArgsFromDescriptor,
+  createReleaseDescriptor,
   descriptorDigest,
   escapeRegExp,
   readReleaseDescriptor,
@@ -28,6 +30,7 @@ import {
 import {
   createFinalManifest,
   createIntermediateManifest,
+  manifestDigest,
   promotionReferences,
   serializeReleaseArtifact,
   validateFinalManifest,
@@ -87,6 +90,72 @@ const NETWORKS: string[] = []
 const VOLUMES: string[] = []
 const ORG_ID = "0190d5a0-0000-7000-8000-00000000e001"
 const CANONICAL = "https://alfredopetri.dev.br"
+
+const SERVICE_PACKAGES: Record<ReleaseService, string> = {
+  web: "@portfolio/web",
+  api: "@portfolio/api",
+  worker: "@portfolio/worker",
+  "rum-gateway": "@portfolio/rum-gateway",
+  operations: "@portfolio/operations",
+}
+
+const productionDependencyNames = (service: ReleaseService): Set<string> => {
+  const result = spawnSync(
+    "pnpm",
+    ["--filter", SERVICE_PACKAGES[service], "list", "--prod", "--depth", "Infinity", "--json"],
+    { cwd: ROOT, encoding: "utf8", env: { ...process.env }, maxBuffer: 64 * 1024 * 1024 }
+  )
+  assert.equal(result.status, 0, result.stderr)
+  const names = new Set<string>()
+  const visit = (dependencies: Record<string, { dependencies?: Record<string, unknown> }>) => {
+    for (const [name, dependency] of Object.entries(dependencies ?? {})) {
+      names.add(name)
+      visit(
+        (dependency.dependencies ?? {}) as Record<
+          string,
+          { dependencies?: Record<string, unknown> }
+        >
+      )
+    }
+  }
+  for (const entry of JSON.parse(result.stdout) as {
+    dependencies?: Record<string, { dependencies?: Record<string, unknown> }>
+  }[]) {
+    visit(entry.dependencies ?? {})
+  }
+  return names
+}
+
+const workspaceDevOnlyDependencies = (service: ReleaseService): Set<string> => {
+  const development = new Set<string>()
+  const manifests: Record<string, unknown>[] = [
+    JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as Record<string, unknown>,
+  ]
+  for (const group of ["apps", "packages"]) {
+    const directory = join(ROOT, group)
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const path = join(directory, entry.name, "package.json")
+      if (!existsSync(path)) continue
+      manifests.push(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>)
+    }
+  }
+  for (const manifest of manifests) {
+    const values = manifest.devDependencies
+    if (values && typeof values === "object") {
+      for (const name of Object.keys(values as Record<string, unknown>)) development.add(name)
+    }
+  }
+  const production = productionDependencyNames(service)
+  const forbidden = new Set<string>()
+  for (const name of development) {
+    if (!production.has(name) || name.startsWith("@types/")) forbidden.add(name)
+  }
+  for (const explicit of ["msw", "happy-dom"]) {
+    if (!production.has(explicit)) forbidden.add(explicit)
+  }
+  return forbidden
+}
 
 const cleanupContainers = () => {
   for (const container of CONTAINERS.splice(0)) {
@@ -254,6 +323,9 @@ describe(
     const built = {} as Record<ReleaseService, BuiltImage>
 
     before(async () => {
+      previousDescriptor = existsSync(buildDescriptorPath)
+        ? readFileSync(buildDescriptorPath)
+        : undefined
       const product = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
         version: string
       }
@@ -308,9 +380,6 @@ describe(
         assert.equal(descriptor.createdAt, FIXTURE_CREATED_AT)
         assert.equal(descriptor.ciRunRef, FIXTURE_CI_RUN_REF)
       }
-      previousDescriptor = existsSync(buildDescriptorPath)
-        ? readFileSync(buildDescriptorPath)
-        : undefined
       writeFileSync(buildDescriptorPath, readFileSync(descriptorPath))
 
       for (const service of SERVICES) {
@@ -437,6 +506,18 @@ describe(
     })
 
     after(() => {
+      const statePath = process.env.PORTFOLIO_RELEASE_IMAGE_STATE
+      if (statePath && built.web !== undefined) {
+        const images = Object.fromEntries(
+          SERVICES.map((service) => {
+            const inspect = first(
+              dockerJson<{ Id: string }[]>(["image", "inspect", built[service].ref])
+            )
+            return [service, inspect.Id]
+          })
+        )
+        writeFileSync(statePath, `${JSON.stringify({ descriptor, images }, null, 2)}\n`)
+      }
       cleanupContainers()
       registry?.stop()
       rmSync(sandbox, { recursive: true, force: true })
@@ -502,7 +583,21 @@ describe(
         assert.ok(inspect.RepoDigests.some((entry) => entry.endsWith(`@${image.digest}`)))
       }
 
-      // Promotion resolves only digest references from the validated manifest.
+      // The previous release has its own intermediate manifest and digest; promotion advances to
+      // the new intermediate and rollback returns to the previous manifest digest without rebuild.
+      const previousRelease = createIntermediateManifest({
+        descriptor: createReleaseDescriptor({
+          ...descriptor,
+          createdAt: "2026-12-23T12:00:00Z",
+          ciRunRef: "github-actions:alfredo-petri/portfolio:41:attempt-1",
+        }),
+        images: intermediate.images,
+      })
+      const previousText = serializeReleaseArtifact(previousRelease)
+      const previousSha = manifestDigest(previousRelease)
+      const currentSha = manifestDigest(intermediate)
+      assert.notEqual(previousSha, currentSha)
+      assert.notEqual(previousText, intermediateText)
       const refs = promotionReferences(intermediate)
       const active = join(sandbox, "active-release.json")
       writeFileSync(active, serializeReleaseArtifact(intermediate))
@@ -511,10 +606,8 @@ describe(
         assert.match(refs[service], new RegExp(`@sha256:[0-9a-f]{64}$`))
         assert.ok(refs[service].endsWith(`@${previouslyBuilt.get(service)}`))
       }
-      // Roll back to the previous manifest without rebuilding: the pinned digests are still present
-      // and unchanged.
       const previous = join(sandbox, "previous-release.json")
-      writeFileSync(previous, intermediateText)
+      writeFileSync(previous, previousText)
       const rollback = promotionReferences(
         validateIntermediateManifest(JSON.parse(readFileSync(previous, "utf8")))
       )
@@ -671,9 +764,12 @@ describe(
             "sh",
             ref,
             "-c",
-            "test -x /opt/pg-tools/bin/pg_dump && test -x /opt/pg-tools/bin/pg_restore && echo pg-tools",
+            "test -x /opt/pg-tools/bin/pg_dump && test -x /opt/pg-tools/bin/pg_restore && echo pg-tools; grep -E '^Package: (postgresql-client-18|libpq5|libssl3)$' /var/lib/dpkg/status | sort",
           ]).stdout
           assert.match(tools, /pg-tools/)
+          assert.match(tools, /Package: libpq5/)
+          assert.match(tools, /Package: libssl3/)
+          assert.match(tools, /Package: postgresql-client-18/)
         }
 
         const inventory = JSON.parse(
@@ -690,8 +786,16 @@ describe(
           ]).stdout
         ) as { name: string; version: string }[]
         const names = new Set(inventory.map((entry) => entry.name))
-        for (const forbidden of ["typescript", "vitest", "drizzle-kit", "@types/node"]) {
-          assert.equal(names.has(forbidden), false, `${service} ships devDependency ${forbidden}`)
+        const forbiddenDev = workspaceDevOnlyDependencies(service)
+        assert.ok(forbiddenDev.has("happy-dom"))
+        assert.ok([...forbiddenDev].some((name) => name.startsWith("@types/")))
+        for (const name of names) {
+          assert.equal(name.startsWith("@types/"), false, `${service} ships type package ${name}`)
+          assert.equal(
+            forbiddenDev.has(name),
+            false,
+            `${service} ships workspace devDependency ${name}`
+          )
         }
         if (service === "web" || service === "operations") {
           assert.deepEqual(
@@ -757,7 +861,7 @@ describe(
           run: (args) => docker(args, { allowFailure: true }),
         })
         assert.match(outputs[0] ?? "", /Report Summary/)
-        assert.doesNotMatch(outputs[0] ?? "", /CVE-/)
+        assert.doesNotMatch(outputs[0] ?? "", /CVE-/, service)
       }
     })
 
@@ -1268,7 +1372,9 @@ describe(
             traceparent: null,
           })}'::jsonb)`
         )
-        await new Promise((resolveWait) => setTimeout(resolveWait, 300))
+        // pg-boss polls every 2 s by default; wait past a full poll interval so a worker that
+        // kept acquiring jobs during drain would move this job to active/completed here.
+        await new Promise((resolveWait) => setTimeout(resolveWait, 2_500))
         assert.equal(
           psql(
             `select state::text from pgboss.job where name = 'contact.notify' and data->>'messageId' = '${queuedMessageId}'`
