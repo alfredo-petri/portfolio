@@ -224,6 +224,7 @@ export interface HttpResponse {
   readonly status: number
   readonly headers: IncomingHttpHeaders
   readonly body: string
+  readonly bodyBytes: Buffer
 }
 
 export const request = ({
@@ -272,13 +273,15 @@ export const request = ({
     const req = transport.request(options, (res) => {
       const chunks: Buffer[] = []
       res.on("data", (chunk: Buffer) => chunks.push(chunk))
-      res.on("end", () =>
+      res.on("end", () => {
+        const bodyBytes = Buffer.concat(chunks)
         resolve({
           status: res.statusCode ?? 0,
           headers: res.headers,
-          body: Buffer.concat(chunks).toString("utf8"),
+          body: bodyBytes.toString("utf8"),
+          bodyBytes,
         })
-      )
+      })
     })
     req.on("error", reject)
     if (payload !== undefined) req.write(payload)
@@ -290,13 +293,15 @@ export const requestUnix = (socketPath: string, path: string): Promise<HttpRespo
     const req = http.request({ socketPath, path, method: "GET" }, (res) => {
       const chunks: Buffer[] = []
       res.on("data", (chunk: Buffer) => chunks.push(chunk))
-      res.on("end", () =>
+      res.on("end", () => {
+        const bodyBytes = Buffer.concat(chunks)
         resolve({
           status: res.statusCode ?? 0,
           headers: res.headers,
-          body: Buffer.concat(chunks).toString("utf8"),
+          body: bodyBytes.toString("utf8"),
+          bodyBytes,
         })
-      )
+      })
     })
     req.on("error", reject)
     req.end()

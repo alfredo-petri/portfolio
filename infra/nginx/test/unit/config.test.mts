@@ -45,6 +45,7 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
     external: read("snippets/external-proxy.conf"),
     local: read("snippets/local-proxy.conf"),
     api: read("snippets/api-proxy.conf"),
+    auth: read("snippets/auth-proxy.conf"),
     rum: read("snippets/rum-proxy.conf"),
     clientKey: read("snippets/client-key.conf"),
     externalTarget: read("external-target.conf"),
@@ -132,6 +133,69 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
     assert.throws(() =>
       assertPinnedRateLimits(files.common.replace("rate=60r/m", "rate=30r/m"), files.apex)
     )
+  })
+
+  it("pins public-web gzip compression and explicit gzip off on private routes", () => {
+    const assertCompression = (config: typeof files) => {
+      assert.match(config.common, /gzip on;/)
+      assert.match(config.common, /gzip_vary on;/)
+      assert.match(config.common, /gzip_proxied any;/)
+      assert.match(config.common, /gzip_comp_level 5;/)
+      assert.match(config.common, /gzip_min_length 1024;/)
+      const types = /gzip_types ([^;]+);/.exec(config.common)?.[1] ?? ""
+      for (const type of [
+        "text/css",
+        "text/javascript",
+        "application/javascript",
+        "application/json",
+        "application/xml",
+        "text/xml",
+        "image/svg+xml",
+        "application/manifest+json",
+      ]) {
+        assert.ok(types.split(/\s+/).includes(type), `gzip_types must include ${type}`)
+      }
+      for (const excluded of [
+        "text/html",
+        "font/woff2",
+        "font/woff",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/x-icon",
+      ]) {
+        assert.equal(
+          types.split(/\s+/).includes(excluded),
+          false,
+          `gzip_types excludes ${excluded}`
+        )
+      }
+      for (const [name, snippet] of [
+        ["api", config.api],
+        ["auth", config.auth],
+        ["rum", config.rum],
+        ["own", config.own],
+      ] as const) {
+        assert.match(snippet, /gzip off;/, `${name} must explicitly disable gzip`)
+      }
+      assert.match(config.external, /proxy_set_header Accept-Encoding \$http_accept_encoding;/)
+      assert.doesNotMatch(config.external, /proxy_hide_header\s+Content-Encoding/i)
+    }
+    assertCompression(files)
+    assert.throws(() =>
+      assertCompression({ ...files, common: files.common.replace("gzip on;", "gzip off;") })
+    )
+    assert.throws(() =>
+      assertCompression({
+        ...files,
+        common: files.common.replace("gzip_types ", "gzip_types font/woff2 "),
+      })
+    )
+    assert.throws(() =>
+      assertCompression({ ...files, api: files.api.replace("gzip off;", "gzip on;") })
+    )
+    assert.throws(() => assertCompression({ ...files, auth: files.auth.replace("gzip off;", "") }))
+    assert.throws(() => assertCompression({ ...files, rum: files.rum.replace("gzip off;", "") }))
   })
 
   it("emits JSON own responses with HSTS, no-store, Retry-After on 429 and 503 for upstream timeouts", () => {
