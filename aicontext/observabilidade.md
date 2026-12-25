@@ -94,7 +94,7 @@ O intervalo é o de `portfolio-heartbeat.timer` (5 minutos). Para mudá-lo, crie
 
 ### Quem avalia cada alerta
 
-O [catálogo](../infra/alerting/catalog.json) lista os 15 códigos, a condição e o avaliador. As regras que dependem de telemetria ficam no SigNoz; o resto, que ele não alcança, fica no host.
+O [catálogo](../infra/alerting/catalog.json) lista os 15 códigos, a condição e o avaliador. As 4 regras que dependem de telemetria ficam no SigNoz; as outras 11 ficam no host, fora de contêiner, para avisar mesmo com o Docker ou o SigNoz parados ([spec 004](../specs/004-infraestrutura.md), 3.1 e 10.2; [motivo](decisoes.md)).
 
 | Código | Fonte | Avaliador |
 | --- | --- | --- |
@@ -115,7 +115,7 @@ O [catálogo](../infra/alerting/catalog.json) lista os 15 códigos, a condição
 - **Sem repetição:** cada alerta gera um e-mail ao começar, um lembrete a cada 24 horas e um aviso de recuperação após 5 minutos normais. Um problema novo em um alerta já aberto (outro contêiner, por exemplo) também gera e-mail, no máximo um a cada 15 minutos por código. O mesmo problema com outro valor ou estado não conta como novo, e um que volta em menos de 6 horas também não. Uma falha de envio é tentada de novo no minuto seguinte. Um estado que não pode ser observado conta como `stack-degraded` e não encerra os outros alertas.
 - **Quem vigia o avaliador:** o heartbeat externo. O ping só sai se o avaliador concluiu nos últimos 15 minutos, com os e-mails entregues, e se o PostgreSQL responde a `SELECT 1` com prazo, há um slot da API pronto e o último backup válido não venceu. Sem o ping, o provedor externo avisa.
 - **Data do último backup:** o job só registra sucesso quando o CLI informa o conjunto `daily/<data>` verificado. A data tem de ser o dia UTC do início ou do fim da execução; qualquer outra é recusada. Ele vale até 36 horas depois das 03:00 UTC dessa data. Antes do primeiro backup, o heartbeat não envia: execute o backup na implantação.
-- **Tempos das regras:** em produção o SigNoz mantém os padrões: `eval_delay` de 2 minutos, avaliação a cada 1 minuto e `group_wait` de 1 minuto antes de entregar. Só os testes trocam para 0 e 5 segundos. O worker coleta a idade da fila a cada 30 segundos e a exporta a cada 60; por isso o e-mail de `queue-error-delay` chega alguns minutos depois de o job passar de 5 minutos (no máximo uns 4 minutos após a métrica chegar ao coletor, mais a coleta e a exportação).
+- **Em quanto tempo o e-mail de fila sai:** em até cerca de 5 min 40 s depois de o job completar 5 minutos pronto. São até 30 s da coleta no worker, 60 s da exportação e poucos segundos do coletor; depois, os padrões do SigNoz, que a produção mantém: 2 min de `eval_delay`, até 1 min para a próxima avaliação e 1 min de `group_wait`. Da amostra ao e-mail, uma medição com esses padrões deu 3 min 22 s. Os testes usam `eval_delay` 0 e `group_wait` 5 s.
 - **Ausência de telemetria:** o SigNoz não alerta sobre o que não recebe. Sem a métrica de fila por 5 minutos, `signoz-alert-rules` fica `unhealthy` e o avaliador envia `stack-degraded`. Há 10 minutos de carência depois que ele inicia, porque o SigNoz sobe separado do produto.
 - **Eliminações esgotadas:** cada aumento conta, mesmo que o total siga abaixo de um valor anterior (2, 0 e depois 1). Se a telemetria ficar mais de 24 horas sem a métrica, o total pendente alerta de novo ao voltar.
 - **Limites conhecidos:** a recusa por taxa do Nginx (`429` em `/rum/`) não chega ao SigNoz nem ao avaliador, e os erros `5xx` da web e do Nginx só aparecem como `availability`. Os contêineres criados pelo orquestrador da P3o ainda não têm os rótulos do Compose que o avaliador usa.
@@ -132,9 +132,5 @@ Com poucas visitas, uma única requisição lenta já é uma porcentagem alta. P
 | `rum-limits`, recusas do gateway | 24 horas | 10 recusas |
 
 O preço é o silêncio abaixo do mínimo: quatro requisições muito lentas em 15 minutos não alertam. Reveja os valores se o tráfego crescer.
-
-#### Avaliadores e privilégios
-
-O proprietário aprovou em 2026-12-25 a divisão dos 15 códigos: 4 são avaliados no SigNoz e 11 por um avaliador no host, fora de contêiner, para avisar também quando o Docker ou o SigNoz caem. A [spec 004](../specs/004-infraestrutura.md) 10.2 foi emendada para esse desenho. No host, só a observação (`docker`, `systemctl`, `df`) roda como root; a avaliação e o envio de e-mail rodam sem privilégio, com um usuário transitório que recebe só `alerts.env`.
 
 **Verificar:** `pnpm test` cobre cada código do host com condição sintética e normal contra um SMTP local; `pnpm test:compose` cobre cada ramo dos quatro códigos do SigNoz, a entrega por um relay TLS local, as unidades sob um systemd descartável e o início do produto com cada falha da telemetria. A entrega ao destinatário real e a conta do provedor de heartbeat são confirmadas no corte.
