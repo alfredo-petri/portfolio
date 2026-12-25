@@ -539,10 +539,15 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
 `
   )
 
-  const httpPort = await freePort()
-  const httpsPort = await freePort()
+  const allocatePorts = async (): Promise<[number, number]> => {
+    const http = await freePort()
+    let https = await freePort()
+    while (https === http) https = await freePort()
+    return [http, https]
+  }
+  let [httpPort, httpsPort] = await allocatePorts()
   const containerName = newContainerName()
-  const dockerArgs = [
+  const dockerArgsFor = () => [
     "run",
     "-d",
     "--rm",
@@ -591,10 +596,22 @@ ${includeOtherSite ? "  include /etc/nginx/portfolio/test-other-site.conf;\n" : 
   }
 
   try {
-    const result = runDocker(dockerArgs, true)
-    if (result.status !== 0) {
+    let result: ReturnType<typeof runDocker> | undefined
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt > 0) [httpPort, httpsPort] = await allocatePorts()
+      result = runDocker(dockerArgsFor(), true)
+      if (result.status === 0) break
+      if (
+        !/port is already allocated|address already in use/i.test(
+          `${result.stderr}${result.stdout}`
+        )
+      ) {
+        break
+      }
+    }
+    if (!result || result.status !== 0) {
       throw new Error(
-        `Nginx container did not start: ${result.stderr || result.stdout || result.error?.message}`
+        `Nginx container did not start: ${result?.stderr || result?.stdout || result?.error?.message}`
       )
     }
     started = true
