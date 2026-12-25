@@ -173,12 +173,17 @@ export type HostState = {
 export class FakeHost {
   readonly directory = mkdtempSync(join(tmpdir(), "portfolio-alerting-"))
   readonly evidence = join(this.directory, "evidence")
+  readonly observation = join(this.directory, "observation")
   readonly origins = join(this.directory, "origins")
   private readonly servers: Server[] = []
   private readonly ports: Record<number, number> = {}
   private cpuTotal = 1_000_000
   private cpuBusy = 0
   now = Date.now() / 1000
+  // Output of the last healthcheck, which `docker inspect` prints without escaping.
+  healthOutput = ""
+  // Context that the operator chose in portfolio.env.
+  context = "default"
   // Observes the containers of a real Compose project instead of the ones in the state.
   dockerProject?: { context: string; project: string }
   sink!: SmtpSink
@@ -216,7 +221,7 @@ export class FakeHost {
   static async start(behavior: SmtpBehavior = {}): Promise<FakeHost> {
     const host = new FakeHost()
     host.sink = await startSmtpSink(behavior)
-    for (const name of ["bin", "evidence", "origins", "proc", "state"]) {
+    for (const name of ["bin", "evidence", "memory", "observation", "origins", "proc", "state"]) {
       mkdirSync(join(host.directory, name))
     }
     for (const days of [90, 10]) {
@@ -289,14 +294,17 @@ export class FakeHost {
         state: {
           Status: container.status,
           ExitCode: container.exit_code,
-          ...(container.health ? { Health: { Status: container.health, Log: [] } } : {}),
+          ...(container.health
+            ? { Health: { Status: container.health, Log: [{ Output: this.healthOutput }] } }
+            : {}),
         },
       })
     )
     writeFileSync(join(this.directory, "containers"), `${inspected.join("\n")}\n`)
     this.program(
       "docker",
-      `case "$*" in *" ps "*) echo id;; *) cat ${join(this.directory, "containers")};; esac`
+      `case "$*" in "--context ${this.context} "*) ;; *) exit 1;; esac
+case "$*" in *" ps "*) echo id;; *) cat ${join(this.directory, "containers")};; esac`
     )
   }
 
@@ -322,16 +330,25 @@ export class FakeHost {
 
   async observe(): Promise<ProcessResult> {
     this.writeHostPrograms()
-    const target = this.dockerProject
-      ? ["--context", this.dockerProject.context, "--project", this.dockerProject.project]
-      : []
+    const { context, project } = this.dockerProject ?? {
+      context: this.context,
+      project: "portfolio",
+    }
+    const environment = join(this.directory, "portfolio.env")
+    writeFileSync(
+      environment,
+      `PORTFOLIO_POSTGRES_ADMIN_PASSWORD=x\nPORTFOLIO_DOCKER_CONTEXT="${context}"\n`
+    )
     const result = await runProcess(
       "python3",
-      [EVALUATOR, "--evidence", this.evidence, "observe", "--origins", this.origins, ...target],
+      [
+        ...[EVALUATOR, "--observation", this.observation, "observe", "--origins", this.origins],
+        ...["--environment", environment, "--project", project],
+      ],
       this.environment({ HOME: process.env.HOME })
     )
     // The observation carries the real clock; the evaluation below runs on the clock of the test.
-    const path = join(this.evidence, "host.json")
+    const path = join(this.observation, "host.json")
     const observation = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>
     writeFileSync(path, JSON.stringify({ ...observation, observed_at: this.now }))
     return result
@@ -346,7 +363,8 @@ export class FakeHost {
     return runProcess(
       "python3",
       [
-        ...[EVALUATOR, "--evidence", this.evidence, "evaluate"],
+        ...[EVALUATOR, "--evidence", this.evidence, "--observation", this.observation, "evaluate"],
+        ...["--memory", join(this.directory, "memory")],
         ...["--state", join(this.directory, "state"), "--proc", join(this.directory, "proc")],
         ...["--origin", `https://${ORIGIN}`],
         ...["--address", `127.0.0.1:${this.ports[this.state.certificateDays]}`],
@@ -367,8 +385,8 @@ export class FakeHost {
     return result
   }
 
-  touchEvidence(name: string, ageSeconds: number): void {
-    const path = join(this.evidence, name)
+  touchEvaluator(ageSeconds: number): void {
+    const path = join(this.observation, "evaluator.ok")
     writeFileSync(path, "", { flag: "a" })
     const instant = this.now - ageSeconds
     utimesSync(path, instant, instant)

@@ -1,7 +1,7 @@
 # Evaluates the host alerts and sends the e-mails (Spec 004, 10.2, D-036). Only the observation runs
-# as root, like the other units that call Docker; the evaluation and the SMTP delivery run as a
-# transient user. Neither needs Docker to be up. When this unit stops succeeding, the external
-# heartbeat stops too and its provider alerts.
+# as root, like the other units that call Docker, and without the SMTP password; the evaluation and
+# the delivery run as a transient user that only receives alerts.env. Neither needs Docker to be up.
+# When this unit stops succeeding, the external heartbeat stops too and its provider alerts.
 [Unit]
 Description=Portfolio host alert evaluation
 Documentation=https://github.com/alfredo-petri/portfolio
@@ -10,14 +10,16 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-Environment=PORTFOLIO_DOCKER_CONTEXT=default PYTHONDONTWRITEBYTECODE=1
-EnvironmentFile=-/etc/portfolio/portfolio.env
+Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=-/etc/portfolio/alerts.env
-ExecStartPre=-+/usr/bin/python3 /opt/portfolio/infra/alerting/evaluator.py observe
+ExecStartPre=-+/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -B /opt/portfolio/infra/alerting/evaluator.py observe
 ExecStart=/usr/bin/python3 /opt/portfolio/infra/alerting/evaluator.py evaluate
-ExecStartPost=+/usr/bin/touch /var/lib/portfolio/evidence/evaluator.ok
+ExecStartPost=+/usr/bin/env -i /usr/bin/touch /run/portfolio/evidence/evaluator.ok
 DynamicUser=yes
 StateDirectory=portfolio-alerting
+# Holds the state while the disk is full.
+RuntimeDirectory=portfolio-alerting
+RuntimeDirectoryPreserve=yes
 CapabilityBoundingSet=
 NoNewPrivileges=yes
 PrivateDevices=yes

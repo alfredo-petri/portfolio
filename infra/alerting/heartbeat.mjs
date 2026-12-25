@@ -39,17 +39,18 @@ const holds = (check) => {
   }
 }
 
-const problems = (evidence, now) => {
-  const read = (name) => JSON.parse(readFileSync(join(evidence, name), "utf8"))
+// The observation lives in memory, so a full disk does not make it stale; the job outcomes persist.
+const problems = (observation, evidence, now) => {
+  const read = (directory, name) => JSON.parse(readFileSync(join(directory, name), "utf8"))
+  const host = () => read(observation, "host.json")
   const checks = {
     "alert evaluator is not running": () =>
-      isFresh(statSync(join(evidence, "evaluator.ok")).mtimeMs, EVALUATOR_MAX_AGE_MS, now),
-    "host state is stale": () =>
-      isFresh(read("host.json").observed_at * 1000, OBSERVATION_MAX_AGE_MS, now),
+      isFresh(statSync(join(observation, "evaluator.ok")).mtimeMs, EVALUATOR_MAX_AGE_MS, now),
+    "host state is stale": () => isFresh(host().observed_at * 1000, OBSERVATION_MAX_AGE_MS, now),
     // The container healthcheck runs SELECT 1 with a deadline.
-    "database does not answer": () => isHealthy(read("host.json").containers, ["postgres"]),
-    "API is not ready": () => isHealthy(read("host.json").containers, ["api-a", "api-b"]),
-    "backup is overdue": () => now <= read("backup.json").valid_until * 1000,
+    "database does not answer": () => isHealthy(host().containers, ["postgres"]),
+    "API is not ready": () => isHealthy(host().containers, ["api-a", "api-b"]),
+    "backup is overdue": () => now <= read(evidence, "backup.json").valid_until * 1000,
   }
   return Object.keys(checks).filter((name) => !holds(checks[name]))
 }
@@ -74,7 +75,7 @@ const ping = async ({ url }) => {
 
 try {
   const config = loadConfig(process.env)
-  const found = problems(process.argv[2] ?? "", Date.now())
+  const found = problems(process.argv[2], process.argv[3], Date.now())
   if (found.length > 0) {
     process.stdout.write(`heartbeat skipped: ${found.join("; ")}\n`)
   } else {

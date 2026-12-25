@@ -98,7 +98,8 @@ export const TELEMETRY_SERVICES = [
 
 // Jobs whose outcome feeds the alerts and the heartbeat.
 const RECORDED_JOBS = new Set(["backup", "backup-verify", "erasure-export"])
-const EVALUATOR = "/usr/bin/python3 /opt/portfolio/infra/alerting/evaluator.py"
+const EVALUATOR_SCRIPT = "/opt/portfolio/infra/alerting/evaluator.py"
+const EVALUATOR = `/usr/bin/python3 ${EVALUATOR_SCRIPT}`
 
 export const REQUIRED_UNITS = [
   "portfolio.service",
@@ -255,6 +256,14 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     if (!values(telemetry, "[Unit]", "PartOf").includes("portfolio.service")) {
       add("portfolio-telemetry.service must stop with the product stack")
     }
+    if (/signoz-ui-forwarder/.test(values(telemetry, "[Service]", "ExecStop").join())) {
+      add("portfolio-telemetry.service must leave the forwarder container to its own unit")
+    }
+    if (
+      !hasAllTokens(values(telemetry, "[Unit]", "Wants"), ["portfolio-signoz-ui-forwarder.service"])
+    ) {
+      add("portfolio-telemetry.service must start the SigNoz UI forwarder again")
+    }
     // The schema migrator gives up after 480 s, and its failure must be reported by this unit.
     if (!(Number(values(telemetry, "[Service]", "TimeoutStartSec")[0]) > 480)) {
       add("portfolio-telemetry.service must outlast the schema migrator limit")
@@ -266,8 +275,20 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     if (values(alerting, "[Service]", "ExecStart").join() !== `${EVALUATOR} evaluate`) {
       add("portfolio-alerting.service must run the versioned evaluator")
     }
-    if (!values(alerting, "[Service]", "ExecStartPre").join().endsWith(`+${EVALUATOR} observe`)) {
+    const observe = values(alerting, "[Service]", "ExecStartPre").join()
+    if (!observe.endsWith(` ${EVALUATOR_SCRIPT} observe`)) {
       add("portfolio-alerting.service must observe the host before the evaluation")
+    }
+    // The delivery process talks to the network, and the observation runs as root: each one only
+    // receives what it reads.
+    if (!observe.startsWith("-+/usr/bin/env -i ")) {
+      add("portfolio-alerting.service must observe the host without the SMTP credentials")
+    }
+    if (values(alerting, "[Service]", "EnvironmentFile").join() !== "-/etc/portfolio/alerts.env") {
+      add("portfolio-alerting.service must load only alerts.env")
+    }
+    if (!values(alerting, "[Service]", "RuntimeDirectoryPreserve").includes("yes")) {
+      add("portfolio-alerting.service must keep the state in memory while the disk is full")
     }
     if (!values(alerting, "[Service]", "DynamicUser").includes("yes")) {
       add("portfolio-alerting.service must evaluate and send e-mails without root")
@@ -281,7 +302,7 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     if (
       !values(alerting, "[Service]", "ExecStartPost")
         .join()
-        .endsWith("/var/lib/portfolio/evidence/evaluator.ok")
+        .endsWith("/run/portfolio/evidence/evaluator.ok")
     ) {
       add("portfolio-alerting.service must prove its runs to the external heartbeat")
     }
@@ -340,6 +361,9 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
   if (forwarder) {
     if (!hasAllTokens(values(forwarder, "[Unit]", "Requires"), ["portfolio.service"])) {
       add("SigNoz UI forwarder must require the stack")
+    }
+    if (!hasAllTokens(values(forwarder, "[Unit]", "PartOf"), ["portfolio-telemetry.service"])) {
+      add("SigNoz UI forwarder must stop and restart with portfolio-telemetry.service")
     }
     if (!values(forwarder, "[Service]", "ExecStart").join(" ").includes("signoz-ui-forwarder")) {
       add("SigNoz UI forwarder unit must start the forwarder service")

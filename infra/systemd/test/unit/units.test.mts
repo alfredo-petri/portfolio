@@ -425,6 +425,39 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
     )
   })
 
+  it("restarts the UI forwarder with the telemetry", () => {
+    const forwarder = "portfolio-signoz-ui-forwarder.service"
+    refused(
+      forwarder,
+      (text) => text.replace(/^PartOf=.*\n/m, ""),
+      /forwarder must stop and restart/
+    )
+    refused(
+      "portfolio-telemetry.service",
+      (text) => text.replace(/^Wants=portfolio-signoz.*\n/m, ""),
+      /start the SigNoz UI forwarder again/
+    )
+    refused(
+      "portfolio-telemetry.service",
+      (text) => text.replace(" stop signoz-alert-rules", " stop signoz-ui-forwarder"),
+      /leave the forwarder/
+    )
+  })
+
+  it("gives the observation and the delivery only what each one reads", () => {
+    refused(
+      "portfolio-alerting.service",
+      (text) =>
+        text.replace("[Service]\n", "[Service]\nEnvironmentFile=-/etc/portfolio/portfolio.env\n"),
+      /only alerts\.env/
+    )
+    refused(
+      "portfolio-alerting.service",
+      (text) => text.replace("-+/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin ", "-+"),
+      /without the SMTP credentials/
+    )
+  })
+
   it("evaluates the alerts every minute without root, Docker or the stack", () => {
     refused("portfolio-alerting.service", (text) => text.replace("DynamicUser=yes\n", ""), /root/)
     refused(

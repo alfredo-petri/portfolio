@@ -4,7 +4,7 @@
 It covers what SigNoz cannot see and reports SigNoz itself, so it depends on neither SigNoz nor
 Docker to deliver an e-mail. Only the Python standard library is used, as in the Nginx sanitizer.
 
-  observe   (root)          writes the container and unit states to the evidence directory
+  observe   (root)          writes the container, unit and disk states to a memory filesystem
   run JOB   (root)          runs a one-shot job and records its outcome as evidence
   evaluate  (unprivileged)  reads the evidence and the host, and e-mails state changes
 """
@@ -63,6 +63,10 @@ HOLD = {
 }
 RESOLVE_AFTER = 5 * MINUTE
 REMIND_AFTER = DAY
+# A detail that appears while its alert is open gets its own e-mail, with this pause between them. One
+# that was already sent only counts as new again after being absent for a while.
+NEW_DETAIL_PAUSE = 15 * MINUTE
+DETAIL_FORGET_AFTER = 6 * HOUR
 
 CPU_WINDOW = 5 * MINUTE
 RESTART_WINDOW = 10 * MINUTE
@@ -90,11 +94,20 @@ class ConfigError(Exception):
     pass
 
 
-def read_json(path):
+def read_object(path):
+    """The JSON object of a file, or None when it does not exist."""
     try:
-        return json.loads(path.read_text("utf8"))
+        value = json.loads(path.read_text("utf8"))
     except FileNotFoundError:
         return None
+    if not isinstance(value, dict):
+        raise ValueError("not a JSON object")
+    return value
+
+
+def is_number(value):
+    # The range also refuses NaN and infinity, which Python reads from JSON.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 1e15
 
 
 def write_json(path, value, mode=0o644):
@@ -161,7 +174,9 @@ def observe_containers(context, project):
     ).split()
     if not listed:
         return []
-    lines = capture([*docker, "inspect", "--format", CONTAINER_FORMAT, *listed], 20).splitlines()
+    # splitlines() would also break at characters such as U+0085, which the output of a healthcheck
+    # may contain and JSON does not escape.
+    lines = capture([*docker, "inspect", "--format", CONTAINER_FORMAT, *listed], 20).split("\n")
     return [container_state(line) for line in lines if line]
 
 
@@ -178,7 +193,7 @@ def observe_units():
         10,
     )
     for block in output.split("\n\n"):
-        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        fields = dict(line.split("=", 1) for line in block.split("\n") if "=" in line)
         if "Id" in fields:
             units[fields["Id"]] = {
                 "load": fields.get("LoadState"),
@@ -194,7 +209,7 @@ def observe_disks():
     options = [f"--exclude-type={name}" for name in excluded]
     # df also fails when a single mount, such as a user's FUSE one, is not accessible.
     output = capture(["df", "--local", "--output=pcent,target", *options], 10, check=False)
-    rows = [line.split(None, 1) for line in output.splitlines()[1:]]
+    rows = [line.split(None, 1) for line in output.split("\n")[1:] if line]
     return [{"target": row[1], "percent": int(row[0].rstrip("%"))} for row in rows if row[0] != "-"]
 
 
@@ -210,10 +225,21 @@ def observe_origins(directory):
     return origins
 
 
+def docker_context(path):
+    """The only value that the observation needs from the host file, which also holds secrets."""
+    context = "default"
+    for line in path.read_text("utf8").split("\n") if path.exists() else ():
+        if match := re.fullmatch(r"PORTFOLIO_DOCKER_CONTEXT=([\"']?)([\w.-]+)\1\s*", line):
+            context = match[2]
+    return context
+
+
 def observe(arguments):
     observation = {"observed_at": time.time()}
     for name, probe in {
-        "containers": lambda: observe_containers(arguments.context, arguments.project),
+        "containers": lambda: observe_containers(
+            docker_context(arguments.environment), arguments.project
+        ),
         "units": observe_units,
         "disks": observe_disks,
         "origins": lambda: observe_origins(arguments.origins),
@@ -223,20 +249,26 @@ def observe(arguments):
         except (LookupError, OSError, TypeError, ValueError, subprocess.SubprocessError):
             observation[name] = None
             print(f"observe: {name} are not observable", file=sys.stderr)
-    write_json(arguments.evidence / "host.json", observation)
+    write_json(arguments.observation / "host.json", observation)
     return 0
 
 
 # --- run -----------------------------------------------------------------------------------------
 
 
-def valid_until(job, finished_at, backup_day):
-    """Instant after which the last success of a job no longer counts."""
-    if job == "backup":
-        # The CLI only succeeds with a verified set of this UTC day; the schedule is 03:00 UTC.
-        day = dt.datetime.fromisoformat(f"{backup_day}T03:00:00+00:00")
-        return day.timestamp() + 36 * HOUR
-    return finished_at + {"backup-verify": 30 * HOUR, "erasure-export": HOUR}[job]
+def utc_day(instant):
+    return dt.datetime.fromtimestamp(instant, dt.timezone.utc).date().isoformat()
+
+
+def valid_until(job, started_at, finished_at, backup_day):
+    """Instant after which this success no longer counts, or None when it proves nothing."""
+    if job != "backup":
+        return finished_at + {"backup-verify": 30 * HOUR, "erasure-export": HOUR}[job]
+    # The CLI verifies the set of the UTC day in which it runs, and a run may cross midnight.
+    if backup_day not in (utc_day(started_at), utc_day(finished_at)):
+        return None
+    # The daily schedule is 03:00 UTC.
+    return dt.datetime.fromisoformat(f"{backup_day}T03:00:00+00:00").timestamp() + 36 * HOUR
 
 
 def record(path, evidence):
@@ -250,10 +282,10 @@ def record(path, evidence):
 def run_job(arguments):
     path = arguments.evidence / f"{arguments.job}.json"
     try:
-        evidence = read_json(path) or {}
+        evidence = read_object(path) or {}
     except (OSError, ValueError):
         evidence = {}
-    evidence["started_at"] = time.time()
+    started_at = evidence["started_at"] = time.time()
     record(path, evidence)
     codes = set()
     backup_day = None
@@ -270,10 +302,11 @@ def run_job(arguments):
             backup_day = match[1]
     exit_code = process.wait()
     finished_at = time.time()
-    succeeded = exit_code == 0 and (arguments.job != "backup" or backup_day is not None)
+    validity = valid_until(arguments.job, started_at, finished_at, backup_day)
+    succeeded = exit_code == 0 and validity is not None
     evidence.update(finished_at=finished_at, succeeded=succeeded, codes=sorted(codes))
     if succeeded:
-        evidence["valid_until"] = valid_until(arguments.job, finished_at, backup_day)
+        evidence["valid_until"] = validity
     record(path, evidence)
     return exit_code if exit_code >= 0 else 128 - exit_code
 
@@ -285,12 +318,13 @@ class Findings:
     """Problems per code. A code that could not be observed keeps its previous state."""
 
     def __init__(self):
-        self.problems = {code: [] for code, rule in CATALOG.items() if rule["evaluator"] == "host"}
+        self.problems = {code: {} for code, rule in CATALOG.items() if rule["evaluator"] == "host"}
         self.critical = set()
         self.unknown = set()
 
-    def add(self, code, detail, critical=False):
-        self.problems[code].append(detail)
+    def add(self, code, detail, critical=False, subject=None):
+        """`subject` identifies a problem whose text varies, such as a percentage."""
+        self.problems[code][subject or detail] = detail
         if critical:
             self.critical.add(code)
 
@@ -308,23 +342,24 @@ def check_containers(findings, state, containers, now):
 
     for service in SERVICES:
         if service not in by_service:
-            findings.add("stack-degraded", f"container {service} is missing")
+            findings.add("stack-degraded", f"container {service} is missing", subject=service)
         elif reason := problem(by_service[service]):
-            findings.add("stack-degraded", f"container {service} is {reason}")
+            findings.add("stack-degraded", f"container {service} is {reason}", subject=service)
     for service in ONE_SHOTS:
         container = by_service.get(service)
         if container is None:
-            findings.add("stack-degraded", f"one-shot {service} did not run")
+            findings.add("stack-degraded", f"one-shot {service} did not run", subject=service)
         elif container["status"] != "exited" or container["exit_code"] != 0:
-            findings.add("stack-degraded", f"one-shot {service} did not succeed")
+            findings.add("stack-degraded", f"one-shot {service} did not succeed", subject=service)
     if not healthy("postgres"):
         findings.add("availability", "PostgreSQL does not answer SELECT 1")
     for label, slots in SLOTS.items():
         if not any(healthy(slot) for slot in slots):
             findings.add("availability", f"no {label} slot is ready")
         for slot in slots:
-            if slot in by_service and problem(by_service[slot]) in ("unhealthy", "restarting"):
-                findings.add("stack-degraded", f"container {slot} is {problem(by_service[slot])}")
+            reason = problem(by_service[slot]) if slot in by_service else None
+            if reason in ("unhealthy", "restarting"):
+                findings.add("stack-degraded", f"container {slot} is {reason}", subject=slot)
 
     known = state.get("restarts", {})
     counts = {}
@@ -347,61 +382,60 @@ def check_units(findings, units):
             findings.add("certificate-expiry", f"unit {name} failed")
 
 
-def check_host(findings, state, evidence, now):
-    observation = read_json(evidence / "host.json") or {}
-    age = now - observation.get("observed_at", 0)
-    if not -MINUTE <= age <= OBSERVATION_MAX_AGE:
-        observation = {}
-    if observation.get("containers") is None:
-        findings.add("stack-degraded", "container states are not observable")
-        findings.unknown |= {"availability", "container-restart"}
-    else:
-        check_containers(findings, state, observation["containers"], now)
-    if observation.get("units") is None:
-        findings.add("stack-degraded", "unit states are not observable")
-        findings.unknown.add("certificate-expiry")
-    else:
-        check_units(findings, observation["units"])
-    if not observation.get("disks"):
-        findings.add("stack-degraded", "disk usage is not observable")
-        findings.unknown.add("disk-usage")
-    for disk in observation.get("disks") or []:
+def read_observation(directory, now):
+    observation = read_object(directory / "host.json") or {}
+    observed_at = observation.get("observed_at")
+    if not is_number(observed_at) or not -MINUTE <= now - observed_at <= OBSERVATION_MAX_AGE:
+        return {}
+    return observation
+
+
+def check_disks(findings, disks):
+    if not disks:
+        raise ValueError("no filesystem")
+    for disk in disks:
         if disk["percent"] >= 70:
             detail = f"{disk['target']} at {disk['percent']}%"
-            findings.add("disk-usage", detail, critical=disk["percent"] >= 85)
-    if observation.get("origins") is None:
-        findings.add("stack-degraded", "isolated origins are not observable")
-        findings.unknown.add("erasure-origin-expiry")
-    for origin in observation.get("origins") or []:
+            critical = disk["percent"] >= 85
+            findings.add("disk-usage", detail, critical=critical, subject=disk["target"])
+
+
+def check_origins(findings, origins, now):
+    for origin in origins:
         if origin["due_at"] is None:
             findings.add("erasure-origin-expiry", "an isolated origin state is not readable")
         elif not origin["discarded"] and origin["due_at"] <= now:
             findings.add("erasure-origin-expiry", "an isolated origin is due for discard")
 
 
-def check_jobs(findings, state, evidence, now):
-    # A fresh host has no evidence yet: its jobs get one validity period from the first evaluation.
+JOBS = {
+    # Job: the code of its failure and the time a fresh host gets before its first success.
+    "backup": ("backup-failed", 39 * HOUR),
+    "backup-verify": ("backup-failed", 39 * HOUR),
+    "erasure-export": ("erasure-coverage-delay", HOUR),
+}
+
+
+def check_job(findings, state, evidence, job, now):
     first_seen = state.setdefault("first_seen", now)
-    grace = {"backup": 39 * HOUR, "backup-verify": 39 * HOUR, "erasure-export": HOUR}
-    for job, code in {
-        "backup": "backup-failed",
-        "backup-verify": "backup-failed",
-        "erasure-export": "erasure-coverage-delay",
-    }.items():
-        record = read_json(evidence / f"{job}.json") or {}
-        codes = set(record.get("codes", []))
-        if codes & INVALID_SET_CODES:
-            findings.add("backup-set-invalid", f"{job} found an invalid backup set")
-        if codes & COVERAGE_CODES:
-            findings.add("erasure-coverage-delay", f"{job} found missing or delayed batches")
-        started, finished = record.get("started_at"), record.get("finished_at")
-        explained = codes and codes <= INVALID_SET_CODES | COVERAGE_CODES
-        if record.get("succeeded") is False and not (job == "backup-verify" and explained):
-            findings.add(code, f"the last {job} attempt failed")
-        elif started and started > (finished or 0) and now - started > JOB_MAX_RUNTIME:
-            findings.add(code, f"the last {job} attempt never finished")
-        elif now > record.get("valid_until", first_seen + grace[job]) and not explained:
-            findings.add(code, f"no recent successful {job}")
+    code, grace = JOBS[job]
+    record = read_object(evidence / f"{job}.json") or {}
+    for name in ("started_at", "finished_at", "valid_until"):
+        if name in record and not is_number(record[name]):
+            raise ValueError(f"{name} is not a number")
+    codes = set(record.get("codes", []))
+    if codes & INVALID_SET_CODES:
+        findings.add("backup-set-invalid", f"{job} found an invalid backup set")
+    if codes & COVERAGE_CODES:
+        findings.add("erasure-coverage-delay", f"{job} found missing or delayed batches")
+    started, finished = record.get("started_at"), record.get("finished_at")
+    explained = codes and codes <= INVALID_SET_CODES | COVERAGE_CODES
+    if record.get("succeeded") is False and not (job == "backup-verify" and explained):
+        findings.add(code, f"the last {job} attempt failed", subject=job)
+    elif started and started > (finished or 0) and now - started > JOB_MAX_RUNTIME:
+        findings.add(code, f"the last {job} attempt never finished", subject=job)
+    elif now > record.get("valid_until", first_seen + grace) and not explained:
+        findings.add(code, f"no recent successful {job}", subject=job)
 
 
 def check_cpu(findings, state, proc, now):
@@ -418,7 +452,7 @@ def check_cpu(findings, state, proc, now):
         since = baseline[-1]
         used = 100 * (busy - since["busy"]) / (total - since["total"])
         if used > 85:
-            findings.add("cpu-usage", f"CPU at {used:.0f}%")
+            findings.add("cpu-usage", f"CPU at {used:.0f}%", subject="CPU")
     state["cpu"] = [*samples, {"at": now, "total": total, "busy": busy}]
 
 
@@ -429,7 +463,7 @@ def check_memory(findings, proc):
     total, available = (int(fields[key].split()[0]) for key in ("MemTotal", "MemAvailable"))
     used = 100 * (total - available) / total
     if used > 85:
-        findings.add("memory-usage", f"RAM at {used:.0f}%")
+        findings.add("memory-usage", f"RAM at {used:.0f}%", subject="RAM")
 
 
 def check_origin(findings, origin, address, now):
@@ -452,7 +486,8 @@ def check_origin(findings, origin, address, now):
                     findings.add("availability", f"public route {path} failed")
         days = (expires_at - now) / DAY
         if days <= CERTIFICATE_MIN_DAYS:
-            findings.add("certificate-expiry", f"certificate expires in {max(days, 0):.0f} days")
+            detail = f"certificate expires in {max(days, 0):.0f} days"
+            findings.add("certificate-expiry", detail, subject="certificate")
     except ssl.SSLCertVerificationError:
         findings.add("certificate-expiry", "certificate is not trusted", critical=True)
         findings.add("availability", "public origin certificate is not trusted")
@@ -461,42 +496,163 @@ def check_origin(findings, origin, address, now):
         findings.unknown.add("certificate-expiry")
 
 
+def update_details(alert, problems, now):
+    """Follows each problem of an alert and returns the ones that were not in any e-mail yet."""
+    details = alert.setdefault("details", {})
+    for subject in [*details]:
+        seen = details[subject]
+        if subject in problems:
+            seen["seen_at"] = now
+        elif seen["sent"] and now - seen["seen_at"] < DETAIL_FORGET_AFTER:
+            seen["since"] = None
+        else:
+            del details[subject]
+    for subject in problems:
+        seen = details.setdefault(subject, {"since": now, "seen_at": now, "sent": False})
+        if seen["since"] is None:
+            seen["since"] = now
+    return {subject for subject in problems if not details[subject]["sent"]}
+
+
 def transitions(findings, alerts, now):
     """Updates the conditions and returns the notifications due, without marking them as sent."""
     due = []
-    for code, details in findings.problems.items():
+    for code, problems in findings.problems.items():
         alert = alerts.setdefault(code, {})
-        if details:
+        hold = HOLD.get(code, 0)
+        if problems:
             critical = code in findings.critical or CATALOG[code]["severity"] == "critical"
             severity = "critical" if critical else "warning"
             alert.pop("ok_since", None)
             held = now - alert.setdefault("bad_since", now)
+            unsent = update_details(alert, problems, now)
             notified_at = alert.get("notified_at")
-            if (
-                (notified_at is None and held >= HOLD.get(code, 0))
-                or (notified_at is not None and now - notified_at >= REMIND_AFTER)
-                or (notified_at is not None and critical and alert["severity"] != "critical")
-            ):
-                due.append({"code": code, "state": "firing", "severity": severity, "details": details})
+            if notified_at is None:
+                notify = held >= hold
+            else:
+                fresh = any(now - alert["details"][subject]["since"] >= hold for subject in unsent)
+                notify = (
+                    now - notified_at >= REMIND_AFTER
+                    or (critical and alert["severity"] != "critical")
+                    or (fresh and now - notified_at >= NEW_DETAIL_PAUSE)
+                )
+            if notify:
+                due.append(
+                    {"code": code, "state": "firing", "severity": severity, "details": problems}
+                )
         elif code not in findings.unknown:
             alert.pop("bad_since", None)
             if "notified_at" not in alert:
+                alert.pop("details", None)
                 continue
             if now - alert.setdefault("ok_since", now) >= RESOLVE_AFTER:
                 due.append(
-                    {"code": code, "state": "resolved", "severity": alert["severity"], "details": []}
+                    {"code": code, "state": "resolved", "severity": alert["severity"], "details": {}}
                 )
     return due
 
 
 def mark_sent(alerts, due, now):
     for notification in due:
+        code = notification["code"]
         if notification["state"] == "resolved":
-            alerts[notification["code"]] = {}
-        else:
-            alerts[notification["code"]].update(
-                notified_at=now, severity=notification["severity"]
-            )
+            alerts[code] = {}
+            continue
+        alerts[code].update(notified_at=now, severity=notification["severity"])
+        for subject in notification["details"]:
+            alerts[code]["details"][subject]["sent"] = True
+
+
+# --- state ---------------------------------------------------------------------------------------
+
+
+def valid_detail(detail):
+    return (
+        isinstance(detail, dict)
+        and is_number(detail.get("seen_at"))
+        and (detail.get("since") is None or is_number(detail["since"]))
+        and isinstance(detail.get("sent"), bool)
+    )
+
+
+def valid_alert(alert):
+    return (
+        isinstance(alert, dict)
+        and all(
+            is_number(alert[name])
+            for name in ("bad_since", "ok_since", "notified_at")
+            if name in alert
+        )
+        and ("notified_at" not in alert or alert.get("severity") in ("warning", "critical"))
+        and isinstance(alert.get("details", {}), dict)
+        and all(valid_detail(detail) for detail in alert.get("details", {}).values())
+    )
+
+
+def valid_restart(restart):
+    return (
+        isinstance(restart, dict)
+        and is_number(restart.get("count"))
+        and (restart.get("at") is None or is_number(restart["at"]))
+    )
+
+
+def valid_sample(sample):
+    return isinstance(sample, dict) and all(
+        is_number(sample.get(name)) for name in ("at", "total", "busy")
+    )
+
+
+def usable_state(raw):
+    """Keeps what has the expected shape: a damaged entry must not cost the others."""
+
+    def entries(name, valid):
+        value = raw.get(name, {})
+        items = value.items() if isinstance(value, dict) else ()
+        return {key: entry for key, entry in items if valid(entry)}
+
+    cpu = raw.get("cpu", [])
+    state = {
+        "alerts": entries("alerts", valid_alert),
+        "restarts": entries("restarts", valid_restart),
+        "cpu": [sample for sample in cpu if valid_sample(sample)] if isinstance(cpu, list) else [],
+    }
+    if is_number(raw.get("first_seen")):
+        state["first_seen"] = raw["first_seen"]
+    return state
+
+
+class StateFile:
+    """The state on disk or, while the disk does not accept it, in memory.
+
+    Without the second place a full disk would either stop the alerts or repeat them every minute.
+    """
+
+    def __init__(self, disk, memory):
+        self.paths = [memory / "state.json", disk / "state.json"]
+
+    def load(self):
+        # The copy in memory only exists when it is newer.
+        for path in self.paths:
+            try:
+                if (raw := read_object(path)) is not None:
+                    return usable_state(raw)
+            except (OSError, ValueError):
+                print("alerts: a previous state is not readable", file=sys.stderr)
+        return usable_state({})
+
+    def save(self, state):
+        memory, disk = self.paths
+        for path in (disk, memory):
+            try:
+                write_json(path, state, 0o600)
+            except OSError as error:
+                print(f"alerts: the state was not saved ({error.strerror})", file=sys.stderr)
+                continue
+            if path is disk:
+                memory.unlink(missing_ok=True)
+            return True
+        return False
 
 
 # --- delivery ------------------------------------------------------------------------------------
@@ -546,6 +702,10 @@ def load_mail_config(env):
     config["password"] = env.get("ALERTS_SMTP_PASSWORD", "")
     if bool(config["username"]) != bool(config["password"]):
         raise ConfigError("ALERTS_SMTP_USERNAME and ALERTS_SMTP_PASSWORD must be provided together")
+    # The protocol sends both in ASCII; the refusal must not quote any character of them.
+    for name in ("username", "password"):
+        if not (config[name].isascii() and config[name].isprintable()):
+            raise ConfigError(f"ALERTS_SMTP_{name.upper()} must have only printable ASCII characters")
     timeout = env.get("ALERTS_SMTP_TIMEOUT_MS", "10000")
     config["timeout"] = integer("ALERTS_SMTP_TIMEOUT_MS", timeout, 1000, 30000) / 1000
     config["prefix"] = env.get("ALERTS_SUBJECT_PREFIX", "").strip() or "[portfolio]"
@@ -573,7 +733,7 @@ def render(config, due, now):
             f"severity: {item['severity']}",
             f"summary: {rule['summary']}",
             f"condition: {rule['condition']}",
-            *(f"detail: {detail}" for detail in item["details"]),
+            *(f"detail: {detail}" for detail in item["details"].values()),
             "",
         ]
     message.set_content("\n".join(lines))
@@ -608,54 +768,71 @@ def evaluate(arguments):
     except ConfigError as error:
         print(f"alerts: {error}", file=sys.stderr)
         return 1
-    state_path = arguments.state / "state.json"
-    try:
-        state = read_json(state_path) or {}
-    except ValueError:
-        state = {}
-        print("alerts: the previous state is not readable and starts over", file=sys.stderr)
+    state_file = StateFile(arguments.state, arguments.memory)
+    state = state_file.load()
     findings = Findings()
-    host = (
-        "availability",
-        "certificate-expiry",
-        "container-restart",
-        "disk-usage",
-        "erasure-origin-expiry",
-    )
-    jobs = ("backup-failed", "backup-set-invalid", "erasure-coverage-delay")
+    try:
+        observation = read_observation(arguments.observation, now)
+    except (OSError, ValueError):
+        observation = {}
+
+    def observed(name):
+        if (value := observation.get(name)) is None:
+            raise LookupError(name)
+        return value
+
     checks = (
-        ("host", host, lambda: check_host(findings, state, arguments.evidence, now)),
-        ("jobs", jobs, lambda: check_jobs(findings, state, arguments.evidence, now)),
+        (
+            "container",
+            ("availability", "container-restart"),
+            lambda: check_containers(findings, state, observed("containers"), now),
+        ),
+        ("unit", ("certificate-expiry",), lambda: check_units(findings, observed("units"))),
+        ("disk", ("disk-usage",), lambda: check_disks(findings, observed("disks"))),
+        (
+            "isolated origin",
+            ("erasure-origin-expiry",),
+            lambda: check_origins(findings, observed("origins"), now),
+        ),
+        *(
+            (
+                job,
+                (JOBS[job][0], "backup-set-invalid", "erasure-coverage-delay"),
+                lambda job=job: check_job(findings, state, arguments.evidence, job, now),
+            )
+            for job in JOBS
+        ),
         ("CPU", ("cpu-usage",), lambda: check_cpu(findings, state, arguments.proc, now)),
         ("RAM", ("memory-usage",), lambda: check_memory(findings, arguments.proc)),
-        ("origin", host[:2], lambda: check_origin(findings, arguments.origin, arguments.address, now)),
+        (
+            "public origin",
+            ("availability", "certificate-expiry"),
+            lambda: check_origin(findings, arguments.origin, arguments.address, now),
+        ),
     )
     for name, codes, check in checks:
         try:
             check()
-        except (LookupError, OSError, TypeError, ValueError, subprocess.SubprocessError):
-            # A check that breaks is itself a problem, and says nothing about its codes.
+        except Exception as error:  # Any defect in one check must leave the others working.
+            # A check without an answer is itself a problem, and says nothing about its codes.
             findings.unknown.update(codes)
-            findings.add("stack-degraded", f"the {name} check failed")
-            print(f"alerts: the {name} check failed", file=sys.stderr)
-    alerts = state.setdefault("alerts", {})
-    due = transitions(findings, alerts, now)
-    write_json(state_path, state, 0o600)
-    if not due:
-        return 0
-    try:
-        deliver(config, render(config, due, now))
-    except (OSError, smtplib.SMTPException) as error:
-        # The reply text may echo the credentials, so only the type and code are reported. The
-        # notification stays due and the next run tries again.
-        code = getattr(error, "smtp_code", None)
-        suffix = f" {code}" if code else ""
-        print(f"alerts: delivery failed ({type(error).__name__}{suffix})", file=sys.stderr)
-        return 1
-    mark_sent(alerts, due, now)
-    write_json(state_path, state, 0o600)
-    print("alerts delivered: " + ",".join(f"{item['code']}={item['state']}" for item in due))
-    return 0
+            findings.add("stack-degraded", f"the {name} check has no usable data")
+            print(f"alerts: the {name} check failed ({type(error).__name__})", file=sys.stderr)
+    due = transitions(findings, state["alerts"], now)
+    delivered = True
+    if due:
+        try:
+            deliver(config, render(config, due, now))
+            mark_sent(state["alerts"], due, now)
+            print("alerts delivered: " + ",".join(f"{item['code']}={item['state']}" for item in due))
+        except (OSError, ValueError, smtplib.SMTPException) as error:
+            # The reply text may echo the credentials, so only the type and code are reported. The
+            # notification stays due and the next run tries again.
+            code = getattr(error, "smtp_code", None)
+            suffix = f" {code}" if code else ""
+            print(f"alerts: delivery failed ({type(error).__name__}{suffix})", file=sys.stderr)
+            delivered = False
+    return 0 if state_file.save(state) and delivered else 1
 
 
 def parse_address(value):
@@ -666,9 +843,12 @@ def parse_address(value):
 def main():
     parser = argparse.ArgumentParser(description="Portfolio host alert evaluator")
     parser.add_argument("--evidence", type=Path, default=Path("/var/lib/portfolio/evidence"))
+    parser.add_argument("--observation", type=Path, default=Path("/run/portfolio/evidence"))
     commands = parser.add_subparsers(dest="action", required=True)
     observer = commands.add_parser("observe")
-    observer.add_argument("--context", default=os.environ.get("PORTFOLIO_DOCKER_CONTEXT", "default"))
+    observer.add_argument(
+        "--environment", type=Path, default=Path("/etc/portfolio/portfolio.env")
+    )
     observer.add_argument("--project", default="portfolio")
     observer.add_argument("--origins", type=Path, default=Path("/var/lib/portfolio/origins"))
     observer.set_defaults(handler=observe)
@@ -679,6 +859,9 @@ def main():
     evaluator = commands.add_parser("evaluate")
     evaluator.add_argument(
         "--state", type=Path, default=Path(os.environ.get("STATE_DIRECTORY", "/nonexistent"))
+    )
+    evaluator.add_argument(
+        "--memory", type=Path, default=Path(os.environ.get("RUNTIME_DIRECTORY", "/nonexistent"))
     )
     evaluator.add_argument("--origin", default="https://alfredopetri.dev.br")
     evaluator.add_argument("--address", type=parse_address, default=("127.0.0.1", 443))
