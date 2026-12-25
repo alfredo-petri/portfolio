@@ -1,3 +1,4 @@
+import { createPrivateKey } from "node:crypto"
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -80,5 +81,116 @@ describe("config package never carries an Ed25519 signing private key (Spec 004,
       ageRecipient: ageRecipient.recipient,
     }).catch((caught: Error) => caught)
     expect(String(error)).not.toContain(signing.privateKey)
+  })
+})
+
+describe("config package rejects every private key encoding across the payload", () => {
+  const fakeStorage = () => {
+    let puts = 0
+    const objects = new Map<string, Uint8Array>()
+    return {
+      puts: () => puts,
+      storage: {
+        putObject: async (key: string, data: Uint8Array) => {
+          puts += 1
+          objects.set(key, data)
+        },
+        getObject: async (key: string) => {
+          const value = objects.get(key)
+          if (!value) throw new Error("not found")
+          return value
+        },
+        listKeys: async () => [...objects.keys()].sort(),
+      },
+    }
+  }
+  const fixture = () => {
+    const signing = generateEd25519KeyPair()
+    const der = Buffer.from(signing.privateKey, "base64")
+    const seed = der.subarray(der.length - 32)
+    const pem = createPrivateKey({ key: der, format: "der", type: "pkcs8" })
+      .export({ format: "pem", type: "pkcs8" })
+      .toString()
+    const jwk = createPrivateKey({ key: der, format: "der", type: "pkcs8" }).export({
+      format: "jwk",
+    })
+    const rawSeed = String.fromCharCode(...seed)
+    const base = {
+      version: 3,
+      signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+    }
+    const cases: Array<[string, unknown]> = [
+      ["PEM in secrets", { ...base, secrets: { PORTFOLIO_SIGNING_PRIVATE_KEY: pem } }],
+      [
+        "PEM in signingPublicKeys string",
+        { ...base, secrets: {}, signingPublicKeys: { "host-ed25519:test-1": pem } },
+      ],
+      [
+        "PEM in signingPublicKeys object",
+        { ...base, secrets: {}, signingPublicKeys: { "host-ed25519:test-1": { publicKey: pem } } },
+      ],
+      ["PKCS8 DER base64", { ...base, secrets: { KEY: signing.privateKey } }],
+      ["PKCS8 DER base64url", { ...base, secrets: { KEY: der.toString("base64url") } }],
+      ["PKCS8 DER hex", { ...base, secrets: { KEY: der.toString("hex") } }],
+      ["JWK", { ...base, secrets: { KEY: JSON.stringify(jwk) } }],
+      ["raw seed", { ...base, secrets: { KEY: rawSeed } }],
+      ["seed base64", { ...base, secrets: { KEY: seed.toString("base64") } }],
+    ]
+    return { signing, cases }
+  }
+
+  it.each([
+    "PEM in secrets",
+    "PEM in signingPublicKeys string",
+    "PEM in signingPublicKeys object",
+    "PKCS8 DER base64",
+    "PKCS8 DER base64url",
+    "PKCS8 DER hex",
+    "JWK",
+    "raw seed",
+    "seed base64",
+  ])("refuses before PUT without echoing the value: %s", async (label) => {
+    const { cases } = fixture()
+    const payload = cases.find(([name]) => name === label)![1] as {
+      version: number
+      secrets: Record<string, string>
+      signingPublicKeys: Record<string, unknown>
+    }
+    const age = await import("./crypto.ts").then(({ generateAgeIdentity }) => generateAgeIdentity())
+    const fake = fakeStorage()
+    const secretValue =
+      payload.secrets.KEY ??
+      payload.secrets.PORTFOLIO_SIGNING_PRIVATE_KEY ??
+      String(Object.values(payload.signingPublicKeys)[0])
+    const error = await uploadConfigPackage({
+      storage: fake.storage,
+      payload,
+      ageRecipient: age.recipient,
+    }).catch((caught: Error) => caught)
+    expect(String(error)).toMatch(/signing private key/)
+    expect(String(error)).not.toContain(secretValue)
+    expect(fake.puts()).toBe(0)
+  })
+
+  it("accepts public keys and ordinary secrets", async () => {
+    const signing = generateEd25519KeyPair()
+    const age = await import("./crypto.ts").then(({ generateAgeIdentity }) => generateAgeIdentity())
+    const payload = {
+      version: 4,
+      secrets: {
+        BETTER_AUTH_SECRET: "synthetic-secret-value-0000000000000000",
+        SHORT: "short",
+        THIRTY_TWO: "12345678901234567890123456789012",
+      },
+      signingPublicKeys: { "host-ed25519:test-1": signing.publicKey },
+    }
+    const fake = fakeStorage()
+    const result = await uploadConfigPackage({
+      storage: fake.storage,
+      payload,
+      ageRecipient: age.recipient,
+    }).catch((error: Error) => error)
+    expect(result).toMatchObject({ version: 4, status: "created" })
+    expect(fake.puts()).toBe(1)
   })
 })

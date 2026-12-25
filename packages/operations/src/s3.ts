@@ -21,6 +21,9 @@ export type S3ObjectStorage = {
   ): Promise<void>
   getObject(key: string): Promise<Uint8Array>
   listKeys(prefix: string): Promise<string[]>
+  // Creation time of the stored object (S3 Last-Modified), used to measure prefix lock expiry from
+  // the actual copy creation instead of the original snapshot date.
+  objectModifiedAt?(key: string): Promise<Date>
 }
 
 const KEY_PATTERN = /^[A-Za-z0-9._/-]+$/
@@ -184,7 +187,7 @@ const validateBase = (options: S3StorageOptions) => {
 export const sendSignedS3Request = async (
   options: S3StorageOptions,
   request: SignedRequestOptions
-): Promise<{ status: number; body: Uint8Array }> => {
+): Promise<{ status: number; body: Uint8Array; headers: Headers }> => {
   const { endpoint, region } = validateBase(options)
   const body = request.body ?? new Uint8Array()
   const payloadHash = body.byteLength === 0 ? SHA256_EMPTY : sha256Hex(body)
@@ -238,7 +241,7 @@ export const sendSignedS3Request = async (
   if (!response.ok) {
     throw new ObjectStorageError(response.status, parseErrorCode(responseBody))
   }
-  return { status: response.status, body: responseBody }
+  return { status: response.status, body: responseBody, headers: response.headers }
 }
 
 export class S3Storage implements S3ObjectStorage {
@@ -288,6 +291,17 @@ export class S3Storage implements S3ObjectStorage {
       path: this.objectPath(key),
     })
     return response.body
+  }
+
+  async objectModifiedAt(key: string): Promise<Date> {
+    const response = await sendSignedS3Request(this.options, {
+      method: "HEAD",
+      path: this.objectPath(key),
+    })
+    const raw = response.headers.get("last-modified")
+    const date = raw ? new Date(raw) : new Date(Number.NaN)
+    if (Number.isNaN(date.getTime())) throw new Error("object storage last-modified is invalid")
+    return date
   }
 
   async listKeys(prefix: string): Promise<string[]> {

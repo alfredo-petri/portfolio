@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto"
+import { createHash, createPrivateKey, createPublicKey } from "node:crypto"
 import { lstatSync, readFileSync } from "node:fs"
 
 import { ed25519PublicKeyFromPrivate, encryptAge } from "./crypto.ts"
@@ -65,18 +65,153 @@ export const readConfigPayloadFile = (
   }
 }
 
-const assertNoSigningPrivateKey = (secrets: Record<string, string>): void => {
-  for (const value of Object.values(secrets)) {
-    let publicKey: string
+const PKCS8_ED25519_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex")
+
+const canonicalPublicKey = (value: string): string | null => {
+  const attempts: Array<() => ReturnType<typeof createPublicKey>> = [
+    () =>
+      createPublicKey({
+        key: Buffer.from(value, "base64"),
+        format: "der",
+        type: "spki",
+      }),
+    () => createPublicKey(value),
+  ]
+  for (const attempt of attempts) {
     try {
-      publicKey = ed25519PublicKeyFromPrivate(value)
+      const key = attempt()
+      if (key.asymmetricKeyType !== "ed25519") continue
+      return key.export({ format: "der", type: "spki" }).toString("base64")
     } catch {
-      continue
-    }
-    if (publicKey !== "") {
-      throw new Error("config payload must not contain a signing private key")
+      // Try the next public key encoding.
     }
   }
+  return null
+}
+
+const publicKeyFromPkcs8 = (der: Buffer): string | null => {
+  try {
+    const key = createPrivateKey({ key: der, format: "der", type: "pkcs8" })
+    if (key.asymmetricKeyType !== "ed25519") return null
+    return createPublicKey(key).export({ format: "der", type: "spki" }).toString("base64")
+  } catch {
+    return null
+  }
+}
+
+const publicKeyFromSeed = (seed: Buffer): string | null => {
+  if (seed.length !== 32) return null
+  return publicKeyFromPkcs8(Buffer.concat([PKCS8_ED25519_PREFIX, seed]))
+}
+
+const historyPublicKeys = (payload: ConfigPayload): Set<string> => {
+  const keys = new Set<string>()
+  const add = (value: unknown): void => {
+    if (typeof value !== "string" || value === "") return
+    keys.add(value)
+    const canonical = canonicalPublicKey(value)
+    if (canonical) keys.add(canonical)
+  }
+  for (const entry of Object.values(payload.signingPublicKeys ?? {})) {
+    if (typeof entry === "string") add(entry)
+    else add(entry.publicKey)
+  }
+  return keys
+}
+
+const looksLikePrivateKey = (
+  value: string,
+  historyKeys: ReadonlySet<string>,
+  rejectAnyPkcs8: boolean
+): boolean => {
+  const rejects = (publicKey: string | null): boolean => {
+    if (publicKey === null) return false
+    if (rejectAnyPkcs8 || historyKeys.has(publicKey)) return true
+    const canonical = canonicalPublicKey(publicKey)
+    return canonical !== null && historyKeys.has(canonical)
+  }
+  if (value.includes("PRIVATE KEY")) {
+    try {
+      const key = createPrivateKey(value)
+      if (key.asymmetricKeyType === "ed25519") {
+        return rejects(
+          createPublicKey(key).export({ format: "der", type: "spki" }).toString("base64")
+        )
+      }
+    } catch {
+      // Not a PEM private key.
+    }
+    return false
+  }
+  if (value.trimStart().startsWith("{")) {
+    try {
+      const raw = JSON.parse(value) as Record<string, unknown>
+      if (raw.kty === "OKP" && raw.crv === "Ed25519" && typeof raw.d === "string") {
+        const seed = Buffer.from(raw.d, "base64url")
+        const derived = publicKeyFromSeed(seed)
+        if (derived !== null) {
+          if (typeof raw.x !== "string") return rejects(derived)
+          const x = raw.x
+          const derivedUrl = Buffer.from(derived, "base64").toString("base64url")
+          if (x === derivedUrl || rejects(derived)) return true
+        }
+      }
+    } catch {
+      // Not a JWK JSON string.
+    }
+  }
+  const decoded: Buffer[] = []
+  const tryDecode = (buffer: Buffer): void => {
+    if (buffer.length === 0) return
+    const publicKey = publicKeyFromPkcs8(buffer)
+    if (publicKey !== null && rejectAnyPkcs8) {
+      decoded.push(buffer)
+      return
+    }
+    if (publicKey !== null && historyKeys.has(publicKey)) {
+      decoded.push(buffer)
+      return
+    }
+    if (buffer.length === 32) {
+      const seedKey = publicKeyFromSeed(buffer)
+      if (seedKey !== null) {
+        const canonical = canonicalPublicKey(seedKey)
+        if (historyKeys.has(seedKey) || (canonical !== null && historyKeys.has(canonical))) {
+          decoded.push(buffer)
+        }
+      }
+    }
+  }
+  tryDecode(Buffer.from(value, "base64"))
+  tryDecode(Buffer.from(value, "base64url"))
+  if (/^[0-9a-fA-F]+$/.test(value) && value.length % 2 === 0) {
+    tryDecode(Buffer.from(value, "hex"))
+  }
+  if (value.length === 32 && [...value].every((character) => character.charCodeAt(0) <= 255)) {
+    tryDecode(Buffer.from(value, "latin1"))
+  }
+  if (Buffer.byteLength(value, "utf8") === 32) tryDecode(Buffer.from(value, "utf8"))
+  return decoded.length > 0
+}
+
+const assertNoSigningPrivateKey = (payload: ConfigPayload): void => {
+  const historyKeys = historyPublicKeys(payload)
+  const visit = (value: unknown): void => {
+    if (typeof value === "string") {
+      if (looksLikePrivateKey(value, historyKeys, true)) {
+        throw new Error("config payload must not contain a signing private key")
+      }
+      return
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item)
+      return
+    }
+    if (value !== null && typeof value === "object") {
+      for (const nested of Object.values(value as Record<string, unknown>)) visit(nested)
+    }
+  }
+  visit(payload)
 }
 
 // Encrypts a validated configuration payload with the owner's public age recipient. Only the
@@ -94,7 +229,7 @@ export const createConfigPackage = async ({
   if (!Number.isInteger(parsed.version) || parsed.version <= 0) {
     throw new Error("config version must be a positive integer")
   }
-  assertNoSigningPrivateKey(parsed.secrets)
+  assertNoSigningPrivateKey(parsed)
   const clear = new TextEncoder().encode(JSON.stringify(parsed))
   const ciphertext = await encryptAge(clear, ageRecipient)
   return {

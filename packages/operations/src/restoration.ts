@@ -559,13 +559,23 @@ const persistFinalExport = async ({
     if (!source.recomposeFinal || !source.auditRecomposition) {
       throw new Error("final erasure export sequence regressed")
     }
+    // The regressed export final is still evidence from the accessible original database: union
+    // it with every valid batch by the same stateVersion and sequence rules, never dropping an
+    // entry that exists only in the regressed export.
     const union = mergeErasureRegistry(
       [],
-      existingBatches.map((existing) => ({
-        entries: existing.entries,
-        sequence: existing.envelope.sequence,
-        coverageAt: existing.envelope.coverageAt,
-      }))
+      [
+        ...existingBatches.map((existing) => ({
+          entries: existing.entries,
+          sequence: existing.envelope.sequence,
+          coverageAt: existing.envelope.coverageAt,
+        })),
+        {
+          entries: parsed.entries,
+          sequence: parsed.envelope.sequence,
+          coverageAt: parsed.envelope.coverageAt,
+        },
+      ]
     )
     if (BigInt(union.maxSequence) < minimumSequence) {
       throw new Error("final erasure export sequence regressed")

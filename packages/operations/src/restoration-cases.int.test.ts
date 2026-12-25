@@ -1909,28 +1909,22 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
     await writeCraftedBatch(world, unionDestination, [entryB], "6", "2026-12-24T09:55:00.000Z")
     let recompositionInput: unknown
     const audit: unknown[] = []
+    const regressedEntry: ErasureEntry = {
+      organizationId,
+      operationId: randomUUID(),
+      messageId: randomUUID(),
+      occurredAt: "2026-12-24T10:04:00.000Z",
+      state: "pending",
+      stateVersion: 1,
+      reason: null,
+      sequence: "3",
+    }
     const source: RestorationSource = {
       kind: "available",
       stoppedAt: new Date("2026-12-24T10:10:00.000Z"),
       destination: world.destination,
       exportFinal: async () =>
-        makeCraftedBatch(
-          world,
-          [
-            {
-              organizationId,
-              operationId: randomUUID(),
-              messageId: randomUUID(),
-              occurredAt: "2026-12-24T10:04:00.000Z",
-              state: "pending",
-              stateVersion: 1,
-              reason: null,
-              sequence: "3",
-            },
-          ],
-          "3",
-          "2026-12-24T10:11:00.000Z"
-        ),
+        makeCraftedBatch(world, [regressedEntry], "3", "2026-12-24T10:11:00.000Z"),
       recomposeFinal: async (input) => {
         recompositionInput = input
         return makeCraftedBatch(world, input.entries, input.sequence, input.coverageAt)
@@ -1947,7 +1941,9 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
     const finalBatch = validated.batches.find((batch) => batch.source === "final")
     expect(finalBatch).toBeDefined()
     expect(finalBatch!.envelope.sequence).toBe("6")
-    expect(finalBatch!.entries.map((entry) => entry.operationId).sort()).toEqual([opA, opB].sort())
+    expect(finalBatch!.entries.map((entry) => entry.operationId).sort()).toEqual(
+      [opA, opB, regressedEntry.operationId].sort()
+    )
     expect(recompositionInput).toMatchObject({
       sequence: "6",
       exportedSequence: "3",
@@ -1960,9 +1956,36 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
         minimumSequence: "6",
         exportedSequence: "3",
         recomposedSequence: "6",
-        entries: 2,
+        entries: 3,
       }),
     ])
+    const omittedSource: RestorationSource = {
+      ...source,
+      recomposeFinal: async (input) =>
+        makeCraftedBatch(world, [entryB, regressedEntry], input.sequence, input.coverageAt),
+    }
+    await expect(
+      validateRestorationBundle({
+        ...bundle,
+        source: omittedSource,
+      })
+    ).rejects.toThrow(/does not match the valid batch union/)
+    const changedSequenceSource: RestorationSource = {
+      ...source,
+      recomposeFinal: async (input) =>
+        makeCraftedBatch(
+          world,
+          [{ ...entryA, sequence: "4" }, entryB, regressedEntry],
+          input.sequence,
+          input.coverageAt
+        ),
+    }
+    await expect(
+      validateRestorationBundle({
+        ...bundle,
+        source: changedSequenceSource,
+      })
+    ).rejects.toThrow(/does not match the valid batch union/)
     // The audited path requires the audit callback; removing it still fails closed.
     await expect(
       validateRestorationBundle({
@@ -1970,6 +1993,119 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
         source: { ...source, auditRecomposition: undefined },
       })
     ).rejects.toThrow(/final erasure export sequence regressed/)
+  })
+
+  it("keeps an erasure present only in the regressed final export after audited recomposition restore", async () => {
+    const world = await createWorld("2026-12-24T09:00:00.000Z")
+    const organizationId = await database.createOrganization()
+    const targetA = await insertMessageAndOperation(database.pool, organizationId)
+    const targetB = await insertMessageAndOperation(database.pool, organizationId)
+    const targetC = { messageId: randomUUID(), operationId: randomUUID() }
+    await database.pool.query(
+      `insert into app.contact_message
+         (organization_id, id, locale, name, email, message, received_at)
+       values ($1, $2, 'en', 'Synthetic Person', 'person@example.com', 'Synthetic message',
+               '2026-12-24T09:00:00Z')`,
+      [organizationId, targetC.messageId]
+    )
+    const backup = await takeBackup(world, database.backupUrl)
+    const baseSequence = BigInt(backup.manifest.erasureSequence)
+    const seqA = (baseSequence + 1n).toString()
+    const seqB = (baseSequence + 2n).toString()
+    const seqC = baseSequence.toString()
+    const unionDestination = createLocalErasureDestination(join(world.root, "union-restore"))
+    await writeCraftedBatch(
+      world,
+      unionDestination,
+      [
+        {
+          organizationId,
+          operationId: targetA.operationId,
+          messageId: targetA.messageId,
+          occurredAt: "2026-12-24T09:50:00.000Z",
+          state: "done",
+          stateVersion: 2,
+          reason: null,
+          sequence: seqA,
+        },
+      ],
+      seqA,
+      "2026-12-24T09:50:00.000Z"
+    )
+    await writeCraftedBatch(
+      world,
+      unionDestination,
+      [
+        {
+          organizationId,
+          operationId: targetB.operationId,
+          messageId: targetB.messageId,
+          occurredAt: "2026-12-24T09:55:00.000Z",
+          state: "done",
+          stateVersion: 2,
+          reason: null,
+          sequence: seqB,
+        },
+      ],
+      seqB,
+      "2026-12-24T09:55:00.000Z"
+    )
+    const audit: unknown[] = []
+    const source: RestorationSource = {
+      kind: "available",
+      stoppedAt: new Date("2026-12-24T10:10:00.000Z"),
+      destination: world.destination,
+      exportFinal: async () =>
+        makeCraftedBatch(
+          world,
+          [
+            {
+              organizationId,
+              operationId: targetC.operationId,
+              messageId: targetC.messageId,
+              occurredAt: "2026-12-24T10:04:00.000Z",
+              state: "done",
+              stateVersion: 2,
+              reason: null,
+              sequence: seqC,
+            },
+          ],
+          seqC,
+          "2026-12-24T10:11:00.000Z"
+        ),
+      recomposeFinal: async (input) =>
+        makeCraftedBatch(world, input.entries, input.sequence, input.coverageAt),
+      auditRecomposition: async (record) => {
+        audit.push(record)
+      },
+    }
+    const restored = await restoreIntoNewDatabase(
+      world,
+      database,
+      buildBundle(world, database, backup, {
+        source,
+        erasureSources: [{ kind: "erasures", destination: unionDestination }],
+      }),
+      { bootstrap: false }
+    )
+    try {
+      expect(audit).toHaveLength(1)
+      await withTargetPool(restored.adminUrl, restored.name, async (pool) => {
+        const { rows } = await pool.query(
+          `select
+             (select name is null and email is null and message is null
+                from app.contact_message where organization_id = $1 and id = $2) as cleared,
+             (select erased_at is not null from app.contact_message
+                where organization_id = $1 and id = $2) as erased,
+             (select state from app.erasure_registry
+                where organization_id = $1 and operation_id = $3) as registered`,
+          [organizationId, targetC.messageId, targetC.operationId]
+        )
+        expect(rows).toEqual([{ cleared: true, erased: true, registered: "done" }])
+      })
+    } finally {
+      await dropDatabase(restored.adminUrl, restored.name)
+    }
   })
 
   it("alerts and blocks the whole union when one batch is rejected despite another valid batch", async () => {

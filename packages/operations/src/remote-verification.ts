@@ -73,16 +73,18 @@ const BATCH_PREFIX = "erasures/"
 const ENVELOPE_FILE = "envelope.json"
 const CIPHERTEXT_FILE = "ciphertext.age"
 
-const endOfIsoWeek = (week: string): string => {
-  const match = /^(\d{4})-W(\d{2})$/.exec(week)
-  if (!match) throw new Error("ISO week key is invalid")
-  const year = Number(match[1])
-  const weekNumber = Number(match[2])
-  const fourthJanuary = new Date(Date.UTC(year, 0, 4))
-  const weekday = fourthJanuary.getUTCDay() || 7
-  const monday = new Date(fourthJanuary.getTime())
-  monday.setUTCDate(4 - (weekday - 1) + (weekNumber - 1) * 7 + 6)
-  return monday.toISOString().slice(0, 10)
+const coverageFromBatchKey = (key: string): number | null => {
+  const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(\d{3})?Z-/.exec(key)
+  if (!match) return null
+  return Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    Number(match[6]),
+    Number(match[7] ?? "0")
+  )
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
@@ -189,23 +191,6 @@ export const verifyRemoteState = async (
     const lockEnd = creationAtMs + lockDays[kind] * DAY_MS
     return Number.isFinite(lockEnd) && now.getTime() >= lockEnd
   }
-  const periodLockExpired = (key: string, kind: keyof RemoteVerificationLockDays): boolean => {
-    const [, period] = key.split("/")
-    let periodEnd: number | null = null
-    if (kind === "daily" && period && /^\d{4}-\d{2}-\d{2}$/.test(period)) {
-      periodEnd = Date.parse(`${period}T23:59:59.999Z`)
-    } else if (kind === "weekly" && period) {
-      try {
-        periodEnd = Date.parse(`${endOfIsoWeek(period)}T23:59:59.999Z`)
-      } catch {
-        periodEnd = null
-      }
-    } else if (kind === "monthly" && period && /^\d{4}-\d{2}$/.test(period)) {
-      const [year, month] = period.split("-").map(Number)
-      periodEnd = Date.UTC(year!, month!, 1) - 1
-    }
-    return lockExpired(periodEnd, kind)
-  }
   const missingAfterList = (error: unknown): boolean => {
     if (isObjectNotFoundError(error)) return true
     if (typeof error === "object" && error !== null && "cause" in error) {
@@ -229,6 +214,23 @@ export const verifyRemoteState = async (
     putObject: (key, data, putOptions) => options.storage.putObject(key, data, putOptions),
     getObject: (key) => retry(key, () => options.storage.getObject(key)),
     listKeys: (prefix) => retry("storage/", () => options.storage.listKeys(prefix)),
+    ...(options.storage.objectModifiedAt
+      ? {
+          objectModifiedAt: (key: string) =>
+            retry(key, () => options.storage.objectModifiedAt!(key)),
+        }
+      : {}),
+  }
+  const modifiedAtFor = async (key: string): Promise<number | null> => {
+    if (!storage.objectModifiedAt) return null
+    try {
+      const date = await storage.objectModifiedAt(key)
+      const time = date.getTime()
+      return Number.isNaN(time) ? null : time
+    } catch (error) {
+      if (isObjectNotFoundError(error)) return null
+      throw error
+    }
   }
 
   let allKeys: string[]
@@ -254,7 +256,9 @@ export const verifyRemoteState = async (
     latestBatch: { sequence: bigint; coverageAt: string } | null
   } = { latestDaily: null, latestBatch: null }
   await mapLimit(manifestKeys, manifestConcurrency, async (key) => {
+    let createdAt: number | null = null
     try {
+      createdAt = await modifiedAtFor(key)
       const manifest = await verifyRemoteBackupSet({
         storage,
         manifestKey: key,
@@ -298,19 +302,33 @@ export const verifyRemoteState = async (
         }
         snapshotAt = null
       }
+      if (createdAt === null) {
+        try {
+          createdAt = await modifiedAtFor(key)
+        } catch (metadataError) {
+          if (metadataError instanceof StorageUnavailableError) {
+            manifestStorageFailed = true
+            record({
+              code: "storage-unavailable",
+              subject: metadataError.key,
+              actionBy: actionByFor(null, null),
+            })
+            return
+          }
+        }
+      }
       const kind = key.split("/")[0] as keyof RemoteVerificationLockDays
-      if (
-        missingAfterList(error) &&
-        (lockExpired(snapshotAt, kind) || periodLockExpired(key, kind))
-      ) {
-        // A dump/baseline or manifest removed by lifecycle after the prefix lock expired is an
-        // expected partial expiration, not an integrity failure.
+      // The lock of a weekly/monthly copy starts when the copy object is created, not at the
+      // original snapshot date. Without object metadata, never treat weekly/monthly as expired;
+      // only daily can conservatively use its snapshot day as a fallback.
+      const lockAnchor = createdAt ?? (kind === "daily" && snapshotAt !== null ? snapshotAt : null)
+      if (missingAfterList(error) && lockExpired(lockAnchor, kind)) {
         return
       }
       record({
         code: "backup-set-invalid",
         subject: key,
-        actionBy: actionByFor(snapshotAt, kind),
+        actionBy: actionByFor(lockAnchor, kind),
       })
     }
   })
@@ -370,7 +388,7 @@ export const verifyRemoteState = async (
             })
             return
           }
-          coverageAt = null
+          coverageAt = missingAfterList(error) ? coverageFromBatchKey(key) : null
         }
       }
       if (coverageAt !== null && lockExpired(coverageAt, "erasures")) {
@@ -438,6 +456,9 @@ export const verifyRemoteState = async (
             return
           }
         }
+      }
+      if (coverageAt === null && missingAfterList(error)) {
+        coverageAt = coverageFromBatchKey(key)
       }
       if (missingAfterList(error) && coverageAt !== null && lockExpired(coverageAt, "erasures")) {
         // The object disappeared between list and GET after the lock expired: partial lifecycle

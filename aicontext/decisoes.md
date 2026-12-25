@@ -1,5 +1,13 @@
 # Decisões de engenharia
 
+## 2026-12-25 — Rodada 1 do PR #32 (correções da revisão)
+
+- **Recomposição e união:** a recomposição auditada agora une também as entradas do export final regredido, aplicando as regras de `stateVersion` e `(sequence, coverageAt)`; eliminação legítima que só exista no export regredido continua aplicada após a restauração. Testes cobrem entrada omitida e sequência alterada no lote recomposto, que falham fechado.
+- **Chave privada no `config/`:** a varredura percorre todo o payload e reconhece PEM, DER base64/base64url/hex, JWK privado e seed bruto/encodado correspondente ao histórico; chaves públicas e segredos comuns com 32 bytes continuam aceitos. Recusa antes de cifrar/PUT sem ecoar valor.
+- **Lock real das cópias:** a verificação usa `objectModifiedAt` (`HEAD`/`Last-Modified`) como instante de criação do objeto; semanário/mensal compensados usam a data real da cópia (W51 publicado em 27/12 vence em 24/01), com `action_by` antes do lock; sem metadado, semanal/mensal nunca é declarado expirado. Envelope ou envelope+ciphertext que desaparece entre list e GET após o lock não gera `erasure-batch-invalid`, e dentro do lock gera; o fallback usa a data UTC codificada na chave do lote.
+- **Identidade e recuperação da origem:** registro e descarte comparam `dev`/`ino` do alvo com o banco ativo e seus ancestrais, recusando bind mount do banco ativo/ancestral (`target_is_active_database`), provado em contêiner rootless privilegiado descartável. Estado legado sem `dev`/`ino` nunca é descartado; `recoverLegacyOriginIdentity` com confirmação nova `origin-identity` audita e grava a identidade após os checks. Retomada entre audit de sucesso e `writeState` reutiliza o audit existente e não duplica a entrada.
+- **Teste e texto:** os testes novos foram exercitados com mutação (11/11 detectadas nesta rodada); `infraestrutura.md`/`seguranca.md`/`testes.md` registram as regras. Nenhuma migration ou mudança de `packages/db` foi necessária; R2 real continua pendente de credenciais.
+
 ## 2026-12-25 — Correções obrigatórias da revisão (P3q/T13/T14 e P3r/T31/T41)
 
 - **Descarte de origem:** o estado registra `targetDev`/`targetIno` no registro; o descarte recusa identidade diferente (diretório substituído, ancestral symlink ou bind mount do banco ativo) com `target_identity_mismatch` e dados intactos. Falha de remoção com alvo presente limpa `removalStartedAt`; queda real com alvo ausente exige `confirmedAt` posterior a `removalStartedAt` (`confirmation_predates_removal` caso contrário). O audit durável `audit.jsonl` `0600` é escrito antes de `discardedAt`; falha de audit retorna `audit_failed` sem marcar descartado e a nova confirmação grava o audit de sucesso.
