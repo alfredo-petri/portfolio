@@ -1,11 +1,14 @@
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { afterAll, describe, expect, it } from "vitest"
+import { afterAll, describe, expect, inject, it } from "vitest"
+
+import { runMigrations } from "@portfolio/db"
+import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
 
 import { setupTestDatabase } from "../../db/src/testing/test-database.ts"
 import { ManualClock } from "./clock.ts"
@@ -16,18 +19,27 @@ import { createPgToolWrappers } from "./testing/pg-tools.ts"
 // About 13 months of hourly exports.
 const BATCHES = 9_700
 const ENTRIES = 1_000
-// Memory of the job in the operator guide, and a heap well below it.
-const DOCUMENTED_MB = 1_024
-const HEAP_MB = 512
 const KEY_REF = "host-ed25519:test-1"
+const GUIDE = fileURLToPath(new URL("../../../aicontext/infraestrutura.md", import.meta.url))
 const PACKAGE = fileURLToPath(new URL("..", import.meta.url))
 
-// A process of its own isolates the measurement. Each batch is encrypted and signed when it is read:
-// no two ciphertexts are equal, as in real exports, and 2.6 GB never reach the disk of the runner.
+// The operator plans the memory of the job and the authorized window with these numbers.
+const documentedLimits = (): { megabytes: number; seconds: number } => {
+  const match =
+    /Com 9\.700 lotes de mil pedidos, cada etapa usa no máximo (\d+) MB e (\d+) minutos/.exec(
+      readFileSync(GUIDE, "utf8")
+    )
+  if (!match) throw new Error("the guide does not say the limits of a stage")
+  return { megabytes: Number(match[1]), seconds: Number(match[2]) * 60 }
+}
+
+// A process of its own isolates the measurement of each stage. Each batch is encrypted and signed
+// when it is read: no two ciphertexts are equal, as in real exports, and 2.6 GB never reach the disk.
 const CHILD = `
-const fixture = JSON.parse(process.env.FIXTURE)
+const { batches, ...fixture } = JSON.parse(process.env.FIXTURE)
 const { createHash } = await import("node:crypto")
-const { encryptAge, signJson, validateRestorationBundle } = await import("./src/index.ts")
+const { encryptAge, signJson } = await import("./src/index.ts")
+const { runRestorationStage } = await import("./src/staged-restoration.ts")
 const id = (prefix, index) => prefix + "0000000-0000-4000-8000-" + String(index + 1).padStart(12, "0")
 const entries = Array.from({ length: fixture.entries }, (_value, index) => ({
   organizationId: fixture.organizationId,
@@ -41,9 +53,17 @@ const entries = Array.from({ length: fixture.entries }, (_value, index) => ({
 }))
 const clear = new TextEncoder().encode(JSON.stringify({ version: 1, entries }))
 const firstAt = Date.parse("2026-12-24T10:05:00.000Z")
+const kept = new Map()
 const destination = {
-  list: async () => Array.from({ length: fixture.batches }, (_value, index) => String(index)),
+  list: async () => Array.from({ length: batches }, (_value, index) => String(index)),
   read: async (key) => {
+    // The execution reads the same batches as its simulation; nothing else needs them twice.
+    const stored = kept.get(key) ?? (await encrypt(key))
+    if (fixture.execute) kept.set(key, stored)
+    return stored
+  },
+}
+const encrypt = async (key) => {
     const ciphertext = await encryptAge(clear, fixture.recipient)
     return {
       ciphertext,
@@ -56,22 +76,25 @@ const destination = {
         keyRef: fixture.keyRef,
       }, fixture.privateKey),
     }
-  },
 }
-const started = Date.now()
-const bundle = await validateRestorationBundle({
-  ...fixture.bundle,
-  clock: { now: async () => new Date("2026-12-25T12:00:00.000Z") },
-  erasureSources: [{ kind: "erasures", destination }],
-  source: { kind: "total-loss", lossAt: new Date("2026-12-25T12:00:00.000Z") },
+const run = (confirmationCode) => runRestorationStage(fixture.stage, {
+  ...fixture.options,
+  confirmationCode,
+  bundle: {
+    ...fixture.bundle,
+    clock: { now: async () => new Date("2026-12-25T12:00:00.000Z") },
+    erasureSources: [{ kind: "erasures", destination }],
+    source: { kind: "total-loss", lossAt: new Date("2026-12-25T12:00:00.000Z") },
+  },
 })
+const started = Date.now()
+const { preview } = await run()
+if (fixture.execute) await run(preview.confirmationCode)
 console.log(JSON.stringify({
-  batches: bundle.batches.length,
-  entries: bundle.erasures.entries.length,
-  failed: bundle.erasures.failedRequests.length,
-  maxSequence: bundle.erasures.maxSequence,
+  erasures: preview.erasures,
+  sequence: preview.coverage.latestSequence,
   seconds: Math.round((Date.now() - started) / 1000),
-  peakMB: Math.round(process.resourceUsage().maxRSS / 1024),
+  megabytes: Math.round(process.resourceUsage().maxRSS / 1024),
 }))
 `
 
@@ -79,12 +102,16 @@ describe("union of a year of cumulative batches (Spec 004, 8.1, T31)", () => {
   const database = setupTestDatabase()
   const tools = createPgToolWrappers()
   const root = mkdtempSync(join(tmpdir(), "portfolio-union-memory-"))
-  afterAll(() => {
+  const memory = mkdtempSync("/dev/shm/portfolio-union-memory-")
+  const target = uniqueTestDatabaseName("portfolio_test_union")
+  afterAll(async () => {
     tools.cleanup()
-    rmSync(root, { recursive: true, force: true })
+    for (const path of [root, memory]) rmSync(path, { recursive: true, force: true })
+    await dropDatabase(inject("adminDatabaseUrl"), target)
   })
 
-  it("unites 9,700 batches of 1,000 entries inside the documented memory", async () => {
+  it("plans the load and the merge inside the documented memory and time", async () => {
+    const limits = documentedLimits()
     const age = await generateAgeIdentity()
     const signing = generateEd25519KeyPair()
     const keys = { [KEY_REF]: signing.publicKey }
@@ -117,13 +144,24 @@ describe("union of a year of cumulative batches (Spec 004, 8.1, T31)", () => {
       pgDumpBinary: tools.pgDump,
       pgRestoreBinary: tools.pgRestore,
     })
+    const url = await createEmptyDatabase(inject("adminDatabaseUrl"), target)
+    const { rows } = await database.pool.query<{ hash: string }>(
+      "select md5(string_agg(hash, ',' order by id)) as hash from drizzle.__drizzle_migrations"
+    )
     const fixture = {
-      batches: BATCHES,
       entries: ENTRIES,
       organizationId,
       recipient: age.recipient,
       privateKey: signing.privateKey,
       keyRef: KEY_REF,
+      options: {
+        directory: root,
+        connectionString: url,
+        expectedMigrationsHash: rows[0]!.hash,
+        incident: { noIncident: true },
+        tempRoot: memory,
+        pgRestoreBinary: tools.pgRestore,
+      },
       bundle: {
         backupDirectory: backup.backupDirectory,
         signingPublicKeys: keys,
@@ -144,31 +182,45 @@ describe("union of a year of cumulative batches (Spec 004, 8.1, T31)", () => {
         },
       },
     }
-    const child = spawnSync(
-      process.execPath,
-      [
-        `--max-old-space-size=${HEAP_MB}`,
-        "--conditions=development",
-        "--input-type=module",
-        "-e",
-        CHILD,
-      ],
-      {
-        cwd: PACKAGE,
-        encoding: "utf8",
-        timeout: 900_000,
-        env: { PATH: process.env.PATH, FIXTURE: JSON.stringify(fixture) },
+    const run = (stage: "load" | "merge", batches: number, execute = false) => {
+      const child = spawnSync(
+        process.execPath,
+        ["--conditions=development", "--input-type=module", "-e", CHILD],
+        {
+          cwd: PACKAGE,
+          encoding: "utf8",
+          timeout: 900_000,
+          env: { ...process.env, FIXTURE: JSON.stringify({ ...fixture, stage, batches, execute }) },
+        }
+      )
+      expect(child.status, child.stderr).toBe(0)
+      return JSON.parse(child.stdout) as {
+        erasures: Record<string, number>
+        sequence: string
+        seconds: number
+        megabytes: number
       }
-    )
-    expect(child.status, child.stderr).toBe(0)
-    const { seconds, peakMB, ...union } = JSON.parse(child.stdout) as Record<string, number>
-    expect(union).toEqual({
-      batches: BATCHES,
-      entries: ENTRIES,
-      failed: ENTRIES / 10,
-      maxSequence: String(ENTRIES),
-    })
-    process.stderr.write(`union: ${peakMB} MB, ${seconds} s\n`)
-    expect(peakMB).toBeLessThan(DOCUMENTED_MB)
+    }
+    const measure = (stage: "load" | "merge"): void => {
+      const { seconds, megabytes, ...union } = run(stage, BATCHES)
+      process.stderr.write(`plan of ${stage}: ${megabytes} MB, ${seconds} s\n`)
+      expect(union).toEqual({
+        erasures: {
+          erase: ENTRIES * 0.9,
+          keep: ENTRIES / 10,
+          failed: ENTRIES / 10,
+          conflicts: 0,
+          pendingOperations: 0,
+        },
+        sequence: String(ENTRIES),
+      })
+      expect(megabytes, stage).toBeLessThanOrEqual(limits.megabytes)
+      expect(seconds, stage).toBeLessThanOrEqual(limits.seconds)
+    }
+    measure("load")
+    // The load itself does not depend on how many batches there are.
+    run("load", 1, true)
+    await runMigrations(url)
+    measure("merge")
   }, 950_000)
 })

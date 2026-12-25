@@ -486,6 +486,8 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     start(names.origin)
     dockerOk("stop", names.origin)
     dockerOk("rm", names.origin)
+    // The guide closes the volume to PostgreSQL; the job still reads and removes the origin.
+    inVolume(names.origin, "chmod 0 /data")
     start(names.third)
     query(names.third, `create role portfolio_backup login password '${PASSWORD}'`)
     fixture(
@@ -519,8 +521,35 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
         },
       }
     )
+    const days = (value: string) =>
+      cli(["register", "--dry-run"], {
+        switchedAt,
+        env: { PORTFOLIO_ORIGIN_RETENTION_DAYS: value },
+      })
+    expect(days("366").code).toBe(0)
+    for (const value of ["367", "9999", "0", "1.5"]) {
+      expect(days(value).stderr, value).toContain(
+        "PORTFOLIO_ORIGIN_RETENTION_DAYS must be a whole number of days, at most 366"
+      )
+    }
     const registered = cli(["register", "--confirm", registerCode], { switchedAt })
     expect(registered.code, registered.stderr).toBe(0)
+    // A state written before the limit is read, reported and still protects the origin.
+    editState("s.discardAfter = '2099-01-01T00:00:00.000Z'")
+    const overlong = cli(["status"])
+    expect(overlong.code).toBe(1)
+    expect(overlong.stdout).toContain("discard_after=2099-01-01")
+    expect(overlong.stderr).toContain("more than 366 days after the switch")
+    expect(
+      cli(["discard", "--dry-run"], {
+        confirmation: {
+          kind: "origin-discard",
+          originId: ORIGIN_ID,
+          owner: "Synthetic Owner",
+          confirmedAt: switchedAt,
+        },
+      }).stderr
+    ).toContain("retention_period_not_elapsed")
 
     const confirmedAt = new Date(Date.now() - 1_000).toISOString()
     const owned = { originId: ORIGIN_ID, owner: "Synthetic Owner", confirmedAt }

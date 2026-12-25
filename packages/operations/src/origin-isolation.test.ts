@@ -83,6 +83,57 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
     expect(existsSync(originDirectory)).toBe(true)
   })
 
+  it("limits the retention to 366 days and still protects a state recorded with more", async () => {
+    const { root, originDirectory, activeDirectory, clock } = await setup()
+    const register = (directory: string, retentionDays: number) =>
+      registerIsolatedOrigin({
+        directory,
+        originId: "origin-limit",
+        targetPath: originDirectory,
+        activeTargetPath: activeDirectory,
+        retentionDays,
+        clock,
+      })
+    const refused = join(root, "refused")
+    await expect(register(refused, 367)).rejects.toThrow(
+      "origin retention days must be at most 366"
+    )
+    expect(existsSync(refused)).toBe(false)
+    const accepted = join(root, "accepted")
+    const state = await register(accepted, 366)
+    expect(state.discardAfter).toBe("2027-12-25T10:00:00.000Z")
+    expect(await checkIsolatedOriginExpiry({ directory: accepted, clock })).toMatchObject({
+      due: false,
+      overlong: false,
+    })
+
+    // Written by a version without the limit.
+    writeFileSync(
+      join(accepted, "origin.json"),
+      JSON.stringify({ ...state, discardAfter: "2028-12-24T10:00:00.000Z" })
+    )
+    expect(await checkIsolatedOriginExpiry({ directory: accepted, clock })).toMatchObject({
+      due: false,
+      overlong: true,
+    })
+    clock.advance(400 * 24 * 60 * 60 * 1000)
+    expect(
+      await discardIsolatedOrigin({
+        directory: accepted,
+        originId: "origin-limit",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation: {
+          kind: "origin-discard",
+          originId: "origin-limit",
+          owner: "owner",
+          confirmedAt: "2027-12-26T10:00:00.000Z",
+        },
+      })
+    ).toEqual({ discarded: false, reason: "retention_period_not_elapsed" })
+    expect(existsSync(originDirectory)).toBe(true)
+  })
+
   it("discards only the tree and the state that the simulation showed", async () => {
     const { stateDirectory, originDirectory, activeDirectory, clock, origin } = await setup()
     // Below the first level, where the recorded identity does not see the change.

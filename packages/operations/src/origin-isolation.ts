@@ -30,6 +30,8 @@ import {
 
 const DAY_MS = 24 * 60 * 60 * 1000
 export const DEFAULT_ORIGIN_RETENTION_DAYS = 7
+// Spec 004, 8.2: a longer period would keep erased data readable with no real deadline.
+export const MAX_ORIGIN_RETENTION_DAYS = 366
 const STATE_FILE = "origin.json"
 const AUDIT_FILE = "audit.jsonl"
 const ORIGIN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/
@@ -382,6 +384,9 @@ export const registerIsolatedOrigin = async (
   if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
     throw new Error("origin retention days must be positive")
   }
+  if (retentionDays > MAX_ORIGIN_RETENTION_DAYS) {
+    throw new Error(`origin retention days must be at most ${MAX_ORIGIN_RETENTION_DAYS}`)
+  }
   const targetPath = checkedTargetPath(options.directory, options.targetPath)
   if (
     options.activeTargetPath !== undefined &&
@@ -453,7 +458,8 @@ export const registerIsolatedOrigin = async (
   return state
 }
 
-// The timer path: alerts when the deadline has passed, but never removes the origin.
+// The timer path: alerts when the deadline has passed, but never removes the origin. A state written
+// before the maximum existed keeps its deadline, which only protects the origin, and is reported.
 export const checkIsolatedOriginExpiry = async ({
   directory,
   clock,
@@ -461,13 +467,16 @@ export const checkIsolatedOriginExpiry = async ({
 }: CheckOriginExpiryOptions): Promise<{
   due: boolean
   discarded: boolean
+  overlong: boolean
   state: IsolatedOriginState
 }> => {
   const state = readState(directory)
-  if (state.discardedAt !== null) return { due: false, discarded: true, state }
+  const retention = Date.parse(state.discardAfter) - Date.parse(state.switchedAt)
+  const overlong = state.discardedAt === null && retention > MAX_ORIGIN_RETENTION_DAYS * DAY_MS
+  if (state.discardedAt !== null) return { due: false, discarded: true, overlong, state }
   const now = await clock.now()
   if (now.getTime() < Date.parse(state.discardAfter)) {
-    return { due: false, discarded: false, state }
+    return { due: false, discarded: false, overlong, state }
   }
   const event: IsolatedOriginAlert = {
     code: "origin-isolation-expired",
@@ -476,7 +485,7 @@ export const checkIsolatedOriginExpiry = async ({
   }
   if (alert) alert(event)
   else process.stderr.write(`origin-isolation: ${event.code} ${event.originId}\n`)
-  return { due: true, discarded: false, state }
+  return { due: true, discarded: false, overlong, state }
 }
 
 const validInstant = (value: unknown): value is string => {

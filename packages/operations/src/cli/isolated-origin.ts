@@ -10,6 +10,7 @@ import { acquireOperationLock } from "../lock.ts"
 import {
   checkIsolatedOriginExpiry,
   DEFAULT_ORIGIN_RETENTION_DAYS,
+  MAX_ORIGIN_RETENTION_DAYS,
   discardIsolatedOrigin,
   originPlanCode,
   OriginClusterError,
@@ -30,14 +31,16 @@ import {
 
 const USAGE = `Usage: isolated-origin <register | status | discard | recover> --origin-id <id> [--dry-run | --confirm <code>]
   register  records the stopped origin and its discard deadline, from the switch instant
-  status    exits with 1 while the deadline is over and the origin was not discarded
+  status    exits with 1 while the deadline is over and the origin was not discarded, or when the
+            recorded deadline is longer than the maximum
   discard   removes the registered origin
   recover   records the identity of the origin: after a reboot changed the device number
             (origin-identity-change) or when the state has none (origin-identity)
 register, discard and recover show their plan with --dry-run and only act with the code printed there.
 Required: DATABASE_URL of the active database (login portfolio_backup) and, except for status,
 PORTFOLIO_ORIGIN_STATE_DIRECTORY and PORTFOLIO_ACTIVE_DATA_PATH. register also needs
-PORTFOLIO_ORIGIN_DATA_PATH and PORTFOLIO_ORIGIN_SWITCHED_AT (UTC, when traffic left the origin);
+PORTFOLIO_ORIGIN_DATA_PATH and PORTFOLIO_ORIGIN_SWITCHED_AT (UTC, when traffic left the origin), and
+accepts PORTFOLIO_ORIGIN_RETENTION_DAYS (${DEFAULT_ORIGIN_RETENTION_DAYS} by default, at most ${MAX_ORIGIN_RETENTION_DAYS});
 discard and recover need PORTFOLIO_ORIGIN_CONFIRMATION_FILE.
 `
 
@@ -206,7 +209,7 @@ const main = async (): Promise<void> => {
     const clock = new PostgresClock(client)
 
     if (command === "status") {
-      const { state, due, discarded } = await checkIsolatedOriginExpiry({
+      const { state, due, discarded, overlong } = await checkIsolatedOriginExpiry({
         directory,
         clock,
         alert: () => undefined,
@@ -214,6 +217,11 @@ const main = async (): Promise<void> => {
       if (state.originId !== originId) throw new Refusal("origin_mismatch")
       await write(process.stdout, describeState(state))
       if (due) throw new Error("origin deadline is over and it was not discarded")
+      if (overlong) {
+        throw new Error(
+          `origin deadline is more than ${MAX_ORIGIN_RETENTION_DAYS} days after the switch; it is kept until then, and must be registered again with a shorter one`
+        )
+      }
       await write(
         process.stdout,
         discarded ? `origin discarded at ${state.discardedAt}\n` : "origin isolated\n"
@@ -239,8 +247,13 @@ const main = async (): Promise<void> => {
         throw new Error("origin switch instant precedes the active database cluster")
       }
       const days = env.PORTFOLIO_ORIGIN_RETENTION_DAYS
-      if (days !== undefined && !/^[1-9][0-9]{0,3}$/.test(days)) {
-        throw new Error("PORTFOLIO_ORIGIN_RETENTION_DAYS must be a whole number of days")
+      if (
+        days !== undefined &&
+        (!/^[1-9][0-9]{0,8}$/.test(days) || Number(days) > MAX_ORIGIN_RETENTION_DAYS)
+      ) {
+        throw new Error(
+          `PORTFOLIO_ORIGIN_RETENTION_DAYS must be a whole number of days, at most ${MAX_ORIGIN_RETENTION_DAYS}`
+        )
       }
       const retentionDays = days === undefined ? DEFAULT_ORIGIN_RETENTION_DAYS : Number(days)
       const registration = {
