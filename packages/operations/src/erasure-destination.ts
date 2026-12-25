@@ -61,6 +61,17 @@ const writePrivateFile = (
   durability.syncFile(path)
 }
 
+// An upload interrupted before its signed envelope leaves only the ciphertext. As in the S3
+// destination, it was never a batch; every other incomplete entry stays listed and is refused.
+const isCiphertextResidue = (path: string): boolean => {
+  try {
+    return lstatSync(path).isDirectory() && readdirSync(path).join() === CIPHERTEXT_FILE
+  } catch {
+    // Unreadable entries stay listed, so reading them reports which one was refused.
+    return false
+  }
+}
+
 const validateKey = (key: string): string => {
   if (!KEY_PATTERN.test(key) || key.includes("..")) throw new Error("erasure object key is invalid")
   return key
@@ -110,7 +121,7 @@ export const createLocalErasureDestination = (
     list: async () => {
       ensurePrivateDirectory(directory)
       return readdirSync(directory)
-        .filter((entry) => !entry.startsWith("."))
+        .filter((entry) => !entry.startsWith(".") && !isCiphertextResidue(join(directory, entry)))
         .sort()
     },
   }

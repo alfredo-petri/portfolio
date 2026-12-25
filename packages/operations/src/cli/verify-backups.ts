@@ -168,6 +168,9 @@ const main = async (): Promise<void> => {
         process.stderr.write(formatAlert(alert))
       },
     })
+    for (const subject of result.unconfirmedExpirations ?? []) {
+      await write(process.stdout, `remote-verification: expiration-unconfirmed ${subject}\n`)
+    }
     if (result.alerts.length > 0) {
       process.exitCode = 1
     } else {
