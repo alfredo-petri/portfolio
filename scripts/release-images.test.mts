@@ -14,6 +14,7 @@ import { join, resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { pruneRuntime } from "./packaging-runtime.mts"
+import { escapeRegExp } from "./release-descriptor.mts"
 import { RELEASE_SERVICES } from "./release-manifest.mts"
 
 const ROOT = resolve(import.meta.dirname, "..")
@@ -29,6 +30,8 @@ const POSTGRES_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 const TRIVY_IMAGE =
   "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+const POSTGRES_TOOLS_IMAGE =
+  "postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774"
 
 describe("minimal release images (T02/T03/T26/T33/T39)", () => {
   it("declares four service targets with pinned Node and distinct non-root users", () => {
@@ -102,6 +105,11 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
   it("links the Docker build to the exact descriptor file and its migration/CI metadata", () => {
     const dockerfile = read("docker/Dockerfile")
     assert.match(dockerfile, /COPY release-descriptor\.json/)
+    assert.match(dockerfile, /WEB_ADAPTER=node \\\n\s+WEB_RUM=true/)
+    assert.doesNotMatch(
+      dockerfile.replace(/WEB_ADAPTER=node \\\n\s+WEB_RUM=true/, ""),
+      /WEB_RUM=true/
+    )
     assert.match(dockerfile, /ARG MIGRATIONS_HASH/)
     assert.match(dockerfile, /ARG CI_RUN_REF/)
     assert.match(dockerfile, /--descriptor release-descriptor\.json/)
@@ -116,12 +124,35 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
       const runtime = join(directory, "runtime")
       const outside = join(directory, "outside.js")
       mkdirSync(join(runtime, "node_modules", "pkg"), { recursive: true })
+      mkdirSync(join(runtime, "node_modules", "@types", "hast"), { recursive: true })
+      mkdirSync(
+        join(runtime, "node_modules", ".pnpm", "@types+foo@1.0.0", "node_modules", "@types", "foo"),
+        {
+          recursive: true,
+        }
+      )
+      writeFileSync(join(runtime, "node_modules", "@types", "hast", "index.d.ts"), "export {}\n")
+      writeFileSync(
+        join(
+          runtime,
+          "node_modules",
+          ".pnpm",
+          "@types+foo@1.0.0",
+          "node_modules",
+          "@types",
+          "foo",
+          "index.d.ts"
+        ),
+        "export {}\n"
+      )
       for (const name of ["a.ts", "b.mts", "c.cts", "keep.js"]) {
         writeFileSync(join(runtime, "node_modules", "pkg", name), "export {}\n")
       }
       writeFileSync(outside, "export {}\n")
       symlinkSync(outside, join(runtime, "node_modules", "pkg", "external.js"))
       pruneRuntime(runtime)
+      assert.equal(existsSync(join(runtime, "node_modules", "@types")), false)
+      assert.equal(existsSync(join(runtime, "node_modules", ".pnpm", "@types+foo@1.0.0")), false)
       for (const removed of ["a.ts", "b.mts", "c.cts", "external.js"]) {
         assert.equal(
           existsSync(join(runtime, "node_modules", "pkg", removed)),
@@ -175,14 +206,26 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.match(imagesJob, /downloaded-release-artifacts\/oci-layout\/index\.json/)
     assert.match(imagesJob, /downloaded-release-artifacts\/release-descriptor\.json/)
     assert.match(imagesJob, /downloaded-release-artifacts\/release-manifest\.intermediate\.json/)
+    assert.match(imagesJob, /release-manifest\.mts verify/)
+    assert.match(imagesJob, /release-oci\.mts verify/)
     for (const image of [REGISTRY_IMAGE, POSTGRES_IMAGE, TRIVY_IMAGE]) {
       assert.ok(existsSync(join(ROOT, "package.json")))
       assert.ok(image.includes("@sha256:"))
     }
     const client = read("infra/docker/test/helpers/containers.mts")
-    for (const image of [REGISTRY_IMAGE, POSTGRES_IMAGE, TRIVY_IMAGE]) {
+    for (const image of [REGISTRY_IMAGE, POSTGRES_IMAGE, TRIVY_IMAGE, POSTGRES_TOOLS_IMAGE]) {
       assert.ok(client.includes(image), `test helper must pin ${image}`)
     }
+    const integration = read("infra/docker/test/integration/release-images.integration.test.mts")
+    assert.match(integration, /for \(const name of names\)[\s\S]*forbiddenDev\.has\(name\)/)
+    assert.match(integration, /name\.startsWith\("@types\/"\)/)
+    const dockerfile = read("docker/Dockerfile")
+    assert.match(dockerfile, /dpkg-status/)
+    assert.match(dockerfile, /postgresql-client-18/)
+    assert.match(dockerfile, /\/var\/lib\/dpkg\/status/)
+    assert.throws(() =>
+      assert.match(dockerfile.replaceAll("dpkg-status", "removed"), /dpkg-status/)
+    )
     const pkg = JSON.parse(read("package.json")) as { scripts?: Record<string, string> }
     assert.equal(typeof pkg.scripts?.["test:images"], "string")
   })
@@ -202,11 +245,32 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
   })
 
   it("keeps the image inventory and web metadata assertions dynamic for future versions", () => {
+    const product = JSON.parse(read("package.json")) as { version: string }
     const integration = read("infra/docker/test/integration/release-images.integration.test.mts")
+    const assertNoHardcodedVersion = (source: string, version: string) => {
+      const pattern = version
+        .split(".")
+        .map((part) => escapeRegExp(part))
+        .join("\\\\?\\.")
+      assert.doesNotMatch(
+        source,
+        new RegExp(pattern),
+        "integration test must derive the version from package.json"
+      )
+    }
     assert.match(integration, /-name '\*\.ts'/)
     assert.match(integration, /-name '\*\.mts'/)
     assert.match(integration, /-name '\*\.cts'/)
-    assert.doesNotMatch(integration, /0\\\.4\\\.2\+/)
     assert.match(integration, /webMetaVersion\(descriptor\)/)
+    assertNoHardcodedVersion(integration, product.version)
+    const escapedVersion = product.version.split(".").join("\\.")
+    for (const stale of [
+      `const stale = "${product.version}"`,
+      `const stale = "${product.version}+sha"`,
+      `const stale = /${escapedVersion}\\+/`,
+    ]) {
+      const mutated = `${integration}\n${stale}\n`
+      assert.throws(() => assertNoHardcodedVersion(mutated, product.version))
+    }
   })
 })

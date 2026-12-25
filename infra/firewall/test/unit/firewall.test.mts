@@ -221,6 +221,23 @@ describe("firewall review round 2 invariants (T44)", () => {
     )
   })
 
+  it("verifies Debian snapshot package signatures with the base keyring", () => {
+    const dockerfile = readFileSync(
+      resolve(import.meta.dirname, "../../../compose/test/fixtures/nft/Dockerfile"),
+      "utf8"
+    )
+    assert.doesNotMatch(dockerfile, /trusted=yes/)
+    assert.match(
+      dockerfile,
+      /deb \[signed-by=\/usr\/share\/keyrings\/debian-archive-keyring\.gpg\] http:\/\/snapshot\.debian\.org\/archive\/debian\/20250101T000000Z bookworm main/
+    )
+    assert.match(
+      dockerfile,
+      /deb \[signed-by=\/usr\/share\/keyrings\/debian-archive-keyring\.gpg\] http:\/\/snapshot\.debian\.org\/archive\/debian-security\/20250101T000000Z bookworm-security main/
+    )
+    assert.match(dockerfile, /Acquire::Check-Valid-Until=false/)
+  })
+
   it("documents the loopback DNS resolver prerequisite for T0/T44", () => {
     assert.deepEqual(dnsPrerequisiteErrors(source, guide), [])
     assert.ok(

@@ -256,6 +256,128 @@ describe("immutable release descriptor (T01/T33)", () => {
       writeReleaseDescriptor(originalPath, realDescriptor)
       assert.equal(cli(originalPath, written.digest).status, 0)
       assert.equal(cli(originalPath, `sha256:${"f".repeat(64)}`).status, 1)
+
+      // The CLI must compare SERVICE_VERSION with the product manifest, not with the descriptor:
+      // a coherent descriptor and digest with a divergent CLI --version still fails closed.
+      const divergentCli = spawnSync(
+        process.execPath,
+        [
+          new URL("./release-descriptor.mts", import.meta.url).pathname,
+          "verify-build",
+          "--descriptor",
+          originalPath,
+          "--version",
+          DIVERGENT_VERSION,
+          "--commit",
+          metadata.commit,
+          "--origin",
+          metadata.publicOrigin,
+          "--deployment-environment",
+          metadata.deploymentEnvironment,
+          "--created-at",
+          metadata.createdAt,
+          "--migrations-hash",
+          metadata.migrationsHash,
+          "--ci-run-ref",
+          metadata.ciRunRef,
+          "--descriptor-sha256",
+          written.digest,
+        ],
+        { encoding: "utf8" }
+      )
+      assert.equal(divergentCli.status, 1)
+      assert.match(divergentCli.stderr, /SERVICE_VERSION must equal the product version/)
+
+      // Each descriptor field is compared with its metadata counterpart with a valid but
+      // divergent value, so no comparison can silently pass by format validation alone.
+      const divergentVersionDescriptor = createReleaseDescriptor({
+        ...realDescriptor,
+        version: ELEVATED_VERSION,
+      })
+      const divergentVersionPath = join(directory, "divergent-version-descriptor.json")
+      const divergentVersionWritten = writeReleaseDescriptor(
+        divergentVersionPath,
+        divergentVersionDescriptor
+      )
+      const mismatchCases: {
+        name: string
+        descriptorPath: string
+        digest: string
+        version: string
+        commit: string
+        deploymentEnvironment: string
+        createdAt: string
+      }[] = [
+        {
+          name: "SERVICE_VERSION",
+          descriptorPath: divergentVersionPath,
+          digest: divergentVersionWritten.digest,
+          version: PRODUCT_VERSION,
+          commit: metadata.commit,
+          deploymentEnvironment: metadata.deploymentEnvironment,
+          createdAt: metadata.createdAt,
+        },
+        {
+          name: "SERVICE_COMMIT_SHA",
+          descriptorPath: originalPath,
+          digest: written.digest,
+          version: metadata.version,
+          commit: "b".repeat(40),
+          deploymentEnvironment: metadata.deploymentEnvironment,
+          createdAt: metadata.createdAt,
+        },
+        {
+          name: "DEPLOYMENT_ENVIRONMENT",
+          descriptorPath: originalPath,
+          digest: written.digest,
+          version: metadata.version,
+          commit: metadata.commit,
+          deploymentEnvironment: "development",
+          createdAt: metadata.createdAt,
+        },
+        {
+          name: "CREATED_AT",
+          descriptorPath: originalPath,
+          digest: written.digest,
+          version: metadata.version,
+          commit: metadata.commit,
+          deploymentEnvironment: metadata.deploymentEnvironment,
+          createdAt: "2026-12-25T12:00:00Z",
+        },
+      ]
+      for (const mismatch of mismatchCases) {
+        const result = spawnSync(
+          process.execPath,
+          [
+            new URL("./release-descriptor.mts", import.meta.url).pathname,
+            "verify-build",
+            "--descriptor",
+            mismatch.descriptorPath,
+            "--version",
+            mismatch.version,
+            "--commit",
+            mismatch.commit,
+            "--origin",
+            metadata.publicOrigin,
+            "--deployment-environment",
+            mismatch.deploymentEnvironment,
+            "--created-at",
+            mismatch.createdAt,
+            "--migrations-hash",
+            metadata.migrationsHash,
+            "--ci-run-ref",
+            metadata.ciRunRef,
+            "--descriptor-sha256",
+            mismatch.digest,
+          ],
+          { encoding: "utf8" }
+        )
+        assert.equal(result.status, 1, `${mismatch.name} mutation must fail`)
+        assert.match(
+          result.stderr,
+          new RegExp(`${mismatch.name} does not match the release descriptor`)
+        )
+      }
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
