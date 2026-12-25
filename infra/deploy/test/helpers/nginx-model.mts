@@ -20,6 +20,7 @@ import {
   type EdgeService,
   type Slot,
 } from "../../state.mts"
+import type { VirtualTime } from "./virtual-time.mts"
 
 const EDGE_SERVICES = ["web", "api", "rum"] as const
 
@@ -52,6 +53,7 @@ type ModelState = {
 
 export type NginxModelOptions = {
   readonly includePath: string
+  readonly time: VirtualTime
   readonly file?: string
   readonly workerCount?: number
   // Duration of the n-th configuration cycle (from 1), between reading the include and creating the
@@ -144,7 +146,7 @@ export class NginxModel {
       const slots = this.readInclude()
       const cycle = ++this.cycles
       const duration = this.options.cycleMs?.(cycle) ?? 0
-      if (duration > 0) await new Promise((resolve) => setTimeout(resolve, duration))
+      if (duration > 0) await this.options.time.sleep(duration)
       if (this.disposed) return
       if (this.options.cycleApplies?.(cycle) !== false) this.finishCycle(slots)
     }
@@ -305,20 +307,21 @@ export class NginxModel {
       return instance
     },
     waitReady: async (instance, timeoutMs) => {
-      const deadline = Date.now() + timeoutMs
+      const { time } = this.options
+      const deadline = time.now() + timeoutMs
       for (;;) {
         const health = this.unobservable.has(instance.containerId)
           ? "unavailable"
           : (this.find(instance.containerId)?.health ?? "stopped")
         if (health === "stopped") throw new Error("edge container exited before readiness")
         if (health === "ready") return true
-        if (Date.now() >= deadline) {
+        if (time.now() >= deadline) {
           if (health !== "unavailable") {
             throw new Error(`edge container did not become ready: ${health}`)
           }
           throw new OrchestratorError(SLOT_OBSERVATION_FAILED, "could not probe the edge container")
         }
-        await new Promise((resolve) => setTimeout(resolve, 5))
+        await time.spend(5)
       }
     },
     isAlive: async ({ containerId }) => {

@@ -28,8 +28,10 @@ import {
   READINESS_DIAGNOSTIC_ALLOWANCE_MS,
   messageOf,
   observeHealth,
+  realTime,
   withTimeout,
   type SlotHealth,
+  type Time,
   type Unavailable,
   type UnavailableAlert,
 } from "./health.mts"
@@ -221,6 +223,8 @@ export type NginxEdgeOptions = {
   readonly runtime: EdgeSlotRuntime
   readonly timing: DeployTiming
   readonly pollIntervalMs?: number
+  // For tests: what the deadlines of `timing` run on.
+  readonly time?: Time
   readonly hook?: (stage: DeployStage) => Promise<void> | void
   readonly atomicWriteHook?: (phase: "before-rename" | "after-rename", path: string) => void
   readonly onAlert?: (alert: NginxAlert) => void
@@ -233,8 +237,6 @@ const failure = (stage: string, error: unknown, details: Record<string, unknown>
     `deploy failed at ${stage}: ${error instanceof Error ? error.message : String(error)}`,
     { stage, cause: error instanceof Error ? error.message : String(error), ...details }
   )
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
 const writeBytesRaw = (path: string, bytes: Buffer): void => {
   const temporary = `${path}.${process.pid}.${randomBytes(5).toString("hex")}.tmp`
@@ -441,9 +443,11 @@ const isReported = (error: unknown): error is OrchestratorError =>
 export class NginxEdgeOrchestrator {
   private readonly options: NginxEdgeOptions
   private readonly pollIntervalMs: number
+  private readonly time: Time
 
   constructor(options: NginxEdgeOptions) {
     this.options = options
+    this.time = options.time ?? realTime
     this.pollIntervalMs = options.pollIntervalMs ?? 100
   }
 
@@ -643,10 +647,14 @@ export class NginxEdgeOrchestrator {
     this.emptyCandidateDirectory()
   }
 
+  private nextPoll(): Promise<void> {
+    return new Promise((resolve) => this.time.after(this.pollIntervalMs, resolve))
+  }
+
   // Every Nginx command respects the configured limit, in the adapter and here.
   private command<T>(label: string, run: (timeoutMs: number) => Promise<T>): Promise<T> {
     const { reloadTimeoutMs } = this.options.timing
-    return withTimeout(run(reloadTimeoutMs), reloadTimeoutMs, label)
+    return withTimeout(run(reloadTimeoutMs), reloadTimeoutMs, label, this.time)
   }
 
   private observeWorkers(): Promise<NginxWorkerGeneration> {
@@ -666,7 +674,7 @@ export class NginxEdgeOrchestrator {
   // Waits for an idle master in two consecutive readings: a worker told to leave right before the
   // first one still looks active until it handles the message.
   private async settledWorkers(): Promise<NginxWorkerGeneration | undefined> {
-    const deadline = Date.now() + this.settleTimeoutMs
+    const deadline = this.time.now() + this.settleTimeoutMs
     let previous: NginxWorkerGeneration | undefined
     for (;;) {
       try {
@@ -683,8 +691,8 @@ export class NginxEdgeOrchestrator {
         // An observability failure proves nothing.
         previous = undefined
       }
-      if (Date.now() >= deadline) return undefined
-      await sleep(this.pollIntervalMs)
+      if (this.time.now() >= deadline) return undefined
+      await this.nextPoll()
     }
   }
 
@@ -695,7 +703,7 @@ export class NginxEdgeOrchestrator {
     retiring: ReadonlySet<number>
   ): Promise<LoadedIncludeProof | undefined> {
     const expectedWorkers = Math.max(1, activeWorkerPidsOf(settled, retiring).length)
-    const deadline = Date.now() + timeoutMs
+    const deadline = this.time.now() + timeoutMs
     for (;;) {
       try {
         const current = await this.observeWorkers()
@@ -715,8 +723,8 @@ export class NginxEdgeOrchestrator {
       } catch {
         // Observability failure follows the same timeout path as an unobserved new generation.
       }
-      if (Date.now() >= deadline) return undefined
-      await sleep(this.pollIntervalMs)
+      if (this.time.now() >= deadline) return undefined
+      await this.nextPoll()
     }
   }
 
@@ -798,7 +806,7 @@ export class NginxEdgeOrchestrator {
     previousWorkerPids: readonly number[],
     timeoutMs: number
   ): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs
+    const deadline = this.time.now() + timeoutMs
     for (;;) {
       try {
         const current = await this.observeWorkers()
@@ -806,8 +814,8 @@ export class NginxEdgeOrchestrator {
       } catch {
         // Without an observation the PIDs are not proven absent.
       }
-      if (Date.now() >= deadline) return false
-      await sleep(this.pollIntervalMs)
+      if (this.time.now() >= deadline) return false
+      await this.nextPoll()
     }
   }
 
@@ -827,7 +835,10 @@ export class NginxEdgeOrchestrator {
       return { instance: undefined, health: "stopped", cause: "no container" }
     }
     const { runtime, timing } = this.options
-    return { instance, ...(await observeHealth(runtime, instance, timing.startupTimeoutMs)) }
+    return {
+      instance,
+      ...(await observeHealth(runtime, instance, timing.startupTimeoutMs, this.time)),
+    }
   }
 
   // The last word of every operation: whatever was checked on the way may have changed since, and
@@ -1278,7 +1289,8 @@ export class NginxEdgeOrchestrator {
             withTimeout(
               this.options.runtime.waitReady(started, this.options.timing.startupTimeoutMs),
               this.options.timing.startupTimeoutMs + READINESS_DIAGNOSTIC_ALLOWANCE_MS,
-              "slot readiness"
+              "slot readiness",
+              this.time
             )
           )
         } catch (error) {

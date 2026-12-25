@@ -18,10 +18,8 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup()
 })
 
-const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-
 const fixture = (
-  modelOptions?: Omit<NginxModelOptions, "includePath" | "file">,
+  modelOptions?: Omit<NginxModelOptions, "includePath" | "file" | "time">,
   timing?: Partial<DeployTiming>,
   pollIntervalMs?: number
 ) => createModelFixture((cleanup) => cleanups.push(cleanup), modelOptions, timing, pollIntervalMs)
@@ -44,7 +42,7 @@ describe("a reload applied after its deadline never leads to SIGTERM in a slot i
 
     // The late cycle now creates workers on the failed target, then the pending restore replaces
     // them, but one still finishes a stream on it.
-    await delay(450)
+    await f.time.sleep(450)
     assert.equal(f.model.routedTo("api"), "a")
     assert.ok(f.model.usersOf("api", "b").length > 0, "the late generation did load the target")
     const early = await orchestrator.recover()
@@ -74,7 +72,7 @@ describe("a reload applied after its deadline never leads to SIGTERM in a slot i
     f.model.keepStreams = true
     const promotion = f.build().promote("api", "sha256:next")
     const rejected = assert.rejects(promotion, failsAt("worker-generation"))
-    await delay(800)
+    await f.time.sleep(800)
     assert.equal(f.model.routedTo("api"), "a", "the restored include is in force")
     assert.ok(f.model.usersOf("api", "b").length > 0)
     assert.deepEqual(f.model.signals, [])
@@ -121,15 +119,15 @@ describe("a reload applied after its deadline never leads to SIGTERM in a slot i
       })
       .promote("api", "sha256:next")
     const rejected = assert.rejects(promotion, failsAt("worker-generation"))
-    while (f.model.reloadCalls < 2) await delay(1)
+    while (f.model.reloadCalls < 2) await f.time.sleep(1)
     f.model.finishStreams()
     f.model.crashWorkers()
     f.model.leavingLooksActive = true
-    await delay(350)
+    await f.time.sleep(350)
     assert.equal(f.model.routedTo("api"), "a")
     assert.deepEqual(f.model.signals, [])
     f.model.leavingLooksActive = false
-    await delay(150)
+    await f.time.sleep(150)
     assert.ok(f.model.usersOf("api", "b").length > 0, "the recreated workers finish a stream on b")
     assert.deepEqual(f.model.signals, [])
     f.model.finishStreams()
@@ -170,7 +168,7 @@ describe("a reload applied after its deadline never leads to SIGTERM in a slot i
       assert.equal((await orchestrator.retire("api")).retired, false)
     }
     assert.deepEqual(f.model.signals, [])
-    await delay(200)
+    await f.time.sleep(200)
     assert.ok(f.model.usersOf("api", "a").length > 0, "the late generation did load the slot")
     assert.equal((await orchestrator.retire("api")).retired, false)
     assert.deepEqual(f.model.signals, [])
@@ -276,7 +274,7 @@ describe("a reload applied after its deadline never leads to SIGTERM in a slot i
       if (stage !== "before-reload") return
       f.model.hangup()
       f.model.leavingLooksActive = true
-      setTimeout(() => (f.model.leavingLooksActive = false), 20)
+      f.time.after(20, () => (f.model.leavingLooksActive = false))
     })
     assert.equal((await orchestrator.promote("api", "sha256:next")).activeSlot, "b")
     assertUninterrupted(f)
@@ -316,6 +314,20 @@ describe("a reload applied after its deadline never leads to SIGTERM in a slot i
     )
     assert.deepEqual(f.model.signals, [])
     assert.match(readFileSync(f.includePath, "utf8"), /api\/a\.sock/)
+    assertUninterrupted(f)
+  })
+})
+
+describe("the deadlines of these tests", () => {
+  it("do not depend on how long the machine takes to answer", async () => {
+    const f = await fixture()
+    f.load.pauseMs = 60
+    f.model.keepStreams = true
+    assert.equal((await f.build().promote("api", "sha256:next")).drainingSlot, "a")
+    f.model.finishStreams()
+    assert.equal((await f.build().rollback("api")).retired, true)
+    assert.deepEqual((await f.build().recover()).unavailable, [])
+    assert.deepEqual(f.alerts, [])
     assertUninterrupted(f)
   })
 })
