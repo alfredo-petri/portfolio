@@ -15,7 +15,7 @@ const USAGE =
   "Usage: DATABASE_URL=... PORTFOLIO_ORGANIZATION_ID=<uuid> bootstrap-owner [--email <email> --name <name> --organization-name <name>] [--connect-timeout-ms <ms>]\n" +
   '  or set PORTFOLIO_OWNER_FILE to a private 0600 JSON file {"email", "name", "organizationName"}, which keeps personal data out of the arguments.\n'
 const INVALID_ARGUMENTS =
-  "bootstrap-owner: invalid arguments. Use --email, --name and --organization-name, or PORTFOLIO_OWNER_FILE.\n"
+  "bootstrap-owner: invalid arguments. Use --email, --name and --organization-name.\n"
 const OWNER_FILE_INVALID =
   "bootstrap-owner: PORTFOLIO_OWNER_FILE must be a private 0600 regular JSON file with email, name and organizationName.\n"
 const OWNER_FILE_CONFLICT =
