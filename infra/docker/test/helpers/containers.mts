@@ -117,6 +117,12 @@ const parsePublishedPort = (container: string, privatePort: string): number => {
   return Number(port)
 }
 
+export type FatalProbeError = Error & { readonly portfolioFatalProbe: true }
+
+// A probe failure that must stop waitFor immediately instead of being retried until the timeout.
+export const fatalProbeError = (message: string): FatalProbeError =>
+  Object.assign(new Error(message), { portfolioFatalProbe: true as const })
+
 export const waitFor = async <T,>(
   probe: () => T | undefined | Promise<T | undefined>,
   timeoutMs = 15_000,
@@ -126,7 +132,15 @@ export const waitFor = async <T,>(
   for (;;) {
     const value = await Promise.resolve()
       .then(probe)
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        if (
+          error instanceof Error &&
+          (error as Partial<FatalProbeError>).portfolioFatalProbe === true
+        ) {
+          throw error
+        }
+        return undefined
+      })
     if (value !== undefined) return value
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
     await new Promise((resolveWait) => setTimeout(resolveWait, 100))

@@ -37,8 +37,10 @@ import {
   validateIntermediateManifest,
   type FinalManifest,
   type IntermediateManifest,
+  type ReleaseImages,
   type ReleaseService,
 } from "../../../../scripts/release-manifest.mts"
+import { runReleaseCleanup } from "../../../../scripts/release-cleanup.mts"
 import { scanImage } from "../../../../scripts/release-scan.mts"
 import {
   inspectServiceFromLayout,
@@ -50,6 +52,7 @@ import {
   dockerJson,
   dockerSocketPath,
   extractOciArchive,
+  fatalProbeError,
   NODE_IMAGE,
   POSTGRES_IMAGE,
   pullPinned,
@@ -263,8 +266,8 @@ const waitForWebReady = async (container: string) => {
     async () => {
       const running = docker(["inspect", "-f", "{{.State.Running}}", container]).stdout.trim()
       if (running !== "true") {
-        throw new Error(
-          `web container exited early: ${docker(["logs", container], { allowFailure: true }).stderr}`
+        throw fatalProbeError(
+          `web container exited early: ${docker(["logs", container], { allowFailure: true }).stdout}${docker(["logs", container], { allowFailure: true }).stderr}`
         )
       }
       const response = fetchWebSocket(container, "/health/ready")
@@ -315,10 +318,14 @@ describe(
     let previousDescriptor: Buffer | undefined
     let descriptor: ReleaseDescriptor
     let descriptorSha256: string
+    let previousReleaseDescriptor: ReleaseDescriptor
+    let previousDescriptorSha256: string
     let registry: Registry
     let intermediate: IntermediateManifest
     let intermediateText: string
+    let previousImages: ReleaseImages
     const built = {} as Record<ReleaseService, BuiltImage>
+    const previousBuilt = {} as Record<ReleaseService, BuiltImage>
 
     before(async () => {
       previousDescriptor = existsSync(buildDescriptorPath)
@@ -356,7 +363,6 @@ describe(
       )
       assert.equal(generate.status, 0, generate.stderr)
       const before = readReleaseDescriptor(descriptorPath)
-      const args = buildArgsFromDescriptor(before.descriptor)
       descriptor = before.descriptor
       descriptorSha256 = before.digest
       assert.equal(descriptorSha256, descriptorDigest(descriptor))
@@ -379,52 +385,84 @@ describe(
         assert.equal(descriptor.ciRunRef, FIXTURE_CI_RUN_REF)
       }
       writeFileSync(buildDescriptorPath, readFileSync(descriptorPath))
-
-      for (const service of SERVICES) {
-        const ociArchive = join(sandbox, `${service}.oci.tar`)
-        const metadataPath = join(sandbox, `${service}.metadata.json`)
-        const layout = join(sandbox, "layouts", service)
-        docker([
-          "buildx",
-          "build",
-          "--sbom=true",
-          "--provenance=mode=max",
-          "--output",
-          `type=oci,dest=${ociArchive}`,
-          "--metadata-file",
-          metadataPath,
-          "--target",
-          TARGETS[service],
-          "--build-arg",
-          `SERVICE_VERSION=${args.version}`,
-          "--build-arg",
-          `SERVICE_COMMIT_SHA=${args.commit}`,
-          "--build-arg",
-          `PUBLIC_ORIGIN=${args.publicOrigin}`,
-          "--build-arg",
-          `DEPLOYMENT_ENVIRONMENT=${args.deploymentEnvironment}`,
-          "--build-arg",
-          `CREATED_AT=${args.createdAt}`,
-          "--build-arg",
-          `MIGRATIONS_HASH=${args.migrationsHash}`,
-          "--build-arg",
-          `CI_RUN_REF=${args.ciRunRef}`,
-          "--build-arg",
-          `DESCRIPTOR_SHA256=${descriptorSha256}`,
-          "-f",
-          join(ROOT, "docker/Dockerfile"),
-          ROOT,
-        ])
-        extractOciArchive(ociArchive, layout)
-        const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as Record<string, unknown>
-        const digest = String(metadata["containerimage.digest"] ?? "")
-        assert.match(digest, /^sha256:[0-9a-f]{64}$/)
-        built[service] = { service, layout, digest, ref: "", metadata }
+      const buildSet = (
+        releaseDescriptor: ReleaseDescriptor,
+        releaseDescriptorSha256: string,
+        layoutRoot: string,
+        archivePrefix: string
+      ): Record<ReleaseService, BuiltImage> => {
+        const buildArgs = buildArgsFromDescriptor(releaseDescriptor)
+        const images = {} as Record<ReleaseService, BuiltImage>
+        for (const service of SERVICES) {
+          const ociArchive = join(sandbox, `${archivePrefix}${service}.oci.tar`)
+          const metadataPath = join(sandbox, `${archivePrefix}${service}.metadata.json`)
+          const layout = join(sandbox, layoutRoot, service)
+          docker([
+            "buildx",
+            "build",
+            "--sbom=true",
+            "--provenance=mode=max",
+            "--output",
+            `type=oci,dest=${ociArchive}`,
+            "--metadata-file",
+            metadataPath,
+            "--target",
+            TARGETS[service],
+            "--build-arg",
+            `SERVICE_VERSION=${buildArgs.version}`,
+            "--build-arg",
+            `SERVICE_COMMIT_SHA=${buildArgs.commit}`,
+            "--build-arg",
+            `PUBLIC_ORIGIN=${buildArgs.publicOrigin}`,
+            "--build-arg",
+            `DEPLOYMENT_ENVIRONMENT=${buildArgs.deploymentEnvironment}`,
+            "--build-arg",
+            `CREATED_AT=${buildArgs.createdAt}`,
+            "--build-arg",
+            `MIGRATIONS_HASH=${buildArgs.migrationsHash}`,
+            "--build-arg",
+            `CI_RUN_REF=${buildArgs.ciRunRef}`,
+            "--build-arg",
+            `DESCRIPTOR_SHA256=${releaseDescriptorSha256}`,
+            "-f",
+            join(ROOT, "docker/Dockerfile"),
+            ROOT,
+          ])
+          extractOciArchive(ociArchive, layout)
+          const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as Record<string, unknown>
+          const digest = String(metadata["containerimage.digest"] ?? "")
+          assert.match(digest, /^sha256:[0-9a-f]{64}$/)
+          images[service] = { service, layout, digest, ref: "", metadata }
+        }
+        return images
       }
+      Object.assign(built, buildSet(descriptor, descriptorSha256, "layouts", ""))
       // The descriptor is immutable across the build and keeps the same bytes and digest.
       assert.equal(readReleaseDescriptor(descriptorPath).digest, descriptorSha256)
       assert.equal(readReleaseDescriptor(buildDescriptorPath).digest, descriptorSha256)
       assert.equal(readFileSync(descriptorPath, "utf8"), serializeReleaseDescriptor(descriptor))
+
+      // Build a distinct previous release with its own descriptor-bound image digests so rollback
+      // returns to genuinely different manifests and pulls the previous digests without rebuild.
+      previousReleaseDescriptor = createReleaseDescriptor({
+        ...descriptor,
+        createdAt: "2026-12-23T12:00:00Z",
+        ciRunRef: "github-actions:alfredo-petri/portfolio:41:attempt-1",
+      })
+      const previousDescriptorPath = join(sandbox, "previous-release-descriptor.json")
+      writeFileSync(previousDescriptorPath, serializeReleaseDescriptor(previousReleaseDescriptor))
+      previousDescriptorSha256 = descriptorDigest(previousReleaseDescriptor)
+      writeFileSync(buildDescriptorPath, readFileSync(previousDescriptorPath))
+      Object.assign(
+        previousBuilt,
+        buildSet(
+          previousReleaseDescriptor,
+          previousDescriptorSha256,
+          "previous-layouts",
+          "previous-"
+        )
+      )
+      writeFileSync(buildDescriptorPath, readFileSync(descriptorPath))
 
       registry = await startRegistry()
       for (const service of SERVICES) {
@@ -432,6 +470,15 @@ describe(
         const repository = `portfolio-${service}`
         await pushOciLayout(image.layout, image.digest, registry, repository, TAG)
         image.ref = `${registry.address}/${repository}@${image.digest}`
+        const previousImage = previousBuilt[service]
+        await pushOciLayout(
+          previousImage.layout,
+          previousImage.digest,
+          registry,
+          repository,
+          `${TAG}-previous`
+        )
+        previousImage.ref = `${registry.address}/${repository}@${previousImage.digest}`
       }
       const images = Object.fromEntries(
         SERVICES.map((service) => {
@@ -447,7 +494,22 @@ describe(
             },
           ]
         })
-      )
+      ) as ReleaseImages
+      previousImages = Object.fromEntries(
+        SERVICES.map((service) => {
+          const image = previousBuilt[service]
+          const inspected = inspectServiceFromLayout(image.layout, service, image.digest)
+          return [
+            service,
+            {
+              repository: `${registry.address}/portfolio-${service}`,
+              digest: image.digest,
+              sbom: inspected.sbom,
+              provenance: inspected.provenance,
+            },
+          ]
+        })
+      ) as ReleaseImages
       intermediate = createIntermediateManifest({ descriptor, descriptorSha256, images })
       intermediateText = serializeReleaseArtifact(intermediate)
 
@@ -503,24 +565,49 @@ describe(
       }
     })
 
-    after(() => {
+    after(async () => {
       const statePath = process.env.PORTFOLIO_RELEASE_IMAGE_STATE
-      if (statePath && built.web !== undefined) {
-        const images = Object.fromEntries(
-          SERVICES.map((service) => {
-            const inspect = first(
-              dockerJson<{ Id: string }[]>(["image", "inspect", built[service].ref])
-            )
-            return [service, inspect.Id]
-          })
-        )
-        writeFileSync(statePath, `${JSON.stringify({ descriptor, images }, null, 2)}\n`)
-      }
-      cleanupContainers()
-      registry?.stop()
-      rmSync(sandbox, { recursive: true, force: true })
-      if (previousDescriptor === undefined) rmSync(buildDescriptorPath, { force: true })
-      else writeFileSync(buildDescriptorPath, previousDescriptor)
+      const allCurrentImagesBuilt = SERVICES.every((service) => Boolean(built[service]?.ref))
+      const tasks = [
+        ...(statePath && allCurrentImagesBuilt
+          ? [
+              {
+                name: "write image state",
+                run: () => {
+                  const images = Object.fromEntries(
+                    SERVICES.map((service) => {
+                      const inspect = first(
+                        dockerJson<{ Id: string }[]>(["image", "inspect", built[service].ref])
+                      )
+                      return [service, inspect.Id]
+                    })
+                  )
+                  writeFileSync(statePath, `${JSON.stringify({ descriptor, images }, null, 2)}\n`)
+                },
+              },
+            ]
+          : []),
+        {
+          name: "cleanup containers",
+          run: () => cleanupContainers(),
+        },
+        {
+          name: "stop registry",
+          run: () => registry?.stop(),
+        },
+        {
+          name: "remove sandbox",
+          run: () => rmSync(sandbox, { recursive: true, force: true }),
+        },
+        {
+          name: "restore descriptor",
+          run: () => {
+            if (previousDescriptor === undefined) rmSync(buildDescriptorPath, { force: true })
+            else writeFileSync(buildDescriptorPath, previousDescriptor)
+          },
+        },
+      ]
+      await runReleaseCleanup(tasks)
     })
 
     it("T01: pushes exact digests and attestations, resolves and pulls only by digest, and keeps promotion/rollback pinned without rebuild", async () => {
@@ -581,15 +668,13 @@ describe(
         assert.ok(inspect.RepoDigests.some((entry) => entry.endsWith(`@${image.digest}`)))
       }
 
-      // The previous release has its own intermediate manifest and digest; promotion advances to
-      // the new intermediate and rollback returns to the previous manifest digest without rebuild.
+      // The previous release has genuinely different image digests and its own intermediate
+      // manifest; promotion advances to the current release and rollback returns to the previous
+      // digest references without rebuilding anything.
       const previousRelease = createIntermediateManifest({
-        descriptor: createReleaseDescriptor({
-          ...descriptor,
-          createdAt: "2026-12-23T12:00:00Z",
-          ciRunRef: "github-actions:alfredo-petri/portfolio:41:attempt-1",
-        }),
-        images: intermediate.images,
+        descriptor: previousReleaseDescriptor,
+        descriptorSha256: previousDescriptorSha256,
+        images: previousImages,
       })
       const previousText = serializeReleaseArtifact(previousRelease)
       const previousSha = manifestDigest(previousRelease)
@@ -603,13 +688,35 @@ describe(
       for (const service of SERVICES) {
         assert.match(refs[service], new RegExp(`@sha256:[0-9a-f]{64}$`))
         assert.ok(refs[service].endsWith(`@${previouslyBuilt.get(service)}`))
+        assert.notEqual(previousBuilt[service].digest, built[service].digest)
       }
       const previous = join(sandbox, "previous-release.json")
       writeFileSync(previous, previousText)
       const rollback = promotionReferences(
         validateIntermediateManifest(JSON.parse(readFileSync(previous, "utf8")))
       )
-      assert.deepEqual(rollback, refs)
+      const assertRollbackIsPrevious = (
+        candidate: Record<string, string>,
+        current: Record<string, string>
+      ): void => {
+        for (const service of SERVICES) {
+          assert.match(candidate[service] ?? "", new RegExp(`@sha256:[0-9a-f]{64}$`))
+          assert.ok(
+            candidate[service]?.endsWith(`@${previousBuilt[service].digest}`),
+            `${service} rollback must pin the previous digest`
+          )
+          assert.notEqual(
+            candidate[service],
+            current[service],
+            `${service} rollback must not return the current release`
+          )
+        }
+      }
+      assert.doesNotThrow(() => assertRollbackIsPrevious(rollback, refs))
+      assert.throws(
+        () => assertRollbackIsPrevious(refs, refs),
+        /rollback must pin the previous digest|rollback must not return the current release/
+      )
       for (const service of SERVICES) {
         assert.equal(built[service].digest, previouslyBuilt.get(service))
         const stillThere = await registryManifest(
@@ -619,6 +726,39 @@ describe(
         )
         assert.equal(stillThere.status, 200)
         assert.equal(stillThere.digest, built[service].digest)
+        const previousStillThere = await registryManifest(
+          registry,
+          `portfolio-${service}`,
+          previousBuilt[service].digest
+        )
+        assert.equal(previousStillThere.status, 200)
+        assert.equal(previousStillThere.digest, previousBuilt[service].digest)
+        const pulledPrevious = docker(["pull", previousBuilt[service].ref], {
+          env: registry.dockerEnv,
+        })
+        assert.match(pulledPrevious.stdout + pulledPrevious.stderr, /Digest: sha256:[0-9a-f]{64}/)
+        const previousInspect = first(
+          dockerJson<
+            { Id: string; RepoDigests: string[]; Config: { Labels?: Record<string, string> } }[]
+          >(["image", "inspect", previousBuilt[service].ref])
+        )
+        assert.equal(
+          previousInspect.Config.Labels?.["org.opencontainers.image.version"],
+          previousReleaseDescriptor.version
+        )
+        assert.equal(
+          previousInspect.Config.Labels?.["io.portfolio.descriptor.sha256"],
+          previousDescriptorSha256
+        )
+        assert.equal(
+          previousInspect.Config.Labels?.["org.opencontainers.image.created"],
+          previousReleaseDescriptor.createdAt
+        )
+        assert.ok(
+          previousInspect.RepoDigests.some((entry) =>
+            entry.endsWith(`@${previousBuilt[service].digest}`)
+          )
+        )
       }
       // A fixture final manifest binds the intermediate hash and every evidence kind to the digests;
       // it is a disposable test fixture, not a production seal.
@@ -1209,7 +1349,7 @@ describe(
       await waitFor(
         () => {
           const running = docker(["inspect", "-f", "{{.State.Running}}", apiName]).stdout.trim()
-          if (running !== "true") throw new Error(`API exited early: ${logsOf(apiName)}`)
+          if (running !== "true") throw fatalProbeError(`API exited early: ${logsOf(apiName)}`)
           const reply = JSON.parse(
             docker([
               "exec",
@@ -1263,7 +1403,7 @@ describe(
           async () => {
             if (apiRequestFinished) {
               const done = await apiRequest.done
-              throw new Error(
+              throw fatalProbeError(
                 `API request returned before draining: code=${done.code} stdout=${done.stdout} stderr=${done.stderr} logs=${logsOf(apiName)}`
               )
             }
@@ -1341,7 +1481,8 @@ describe(
       await waitFor(
         async () => {
           const running = docker(["inspect", "-f", "{{.State.Running}}", workerName]).stdout.trim()
-          if (running !== "true") throw new Error(`Worker exited early: ${logsOf(workerName)}`)
+          if (running !== "true")
+            throw fatalProbeError(`Worker exited early: ${logsOf(workerName)}`)
           const blocked = psql(
             "select count(*) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and wait_event_type = 'Lock' and query like '%contact_notification%'"
           )
@@ -1488,7 +1629,8 @@ server.listen(4318, "0.0.0.0", () => console.log("COLLECTOR_READY"))
       await waitFor(
         () => {
           const running = docker(["inspect", "-f", "{{.State.Running}}", gatewayName]).stdout.trim()
-          if (running !== "true") throw new Error(`Gateway exited early: ${logsOf(gatewayName)}`)
+          if (running !== "true")
+            throw fatalProbeError(`Gateway exited early: ${logsOf(gatewayName)}`)
           const reply = JSON.parse(
             docker([
               "exec",
