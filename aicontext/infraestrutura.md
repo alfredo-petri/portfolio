@@ -157,7 +157,7 @@ Depois ele recarrega, prova a geração, sonda de novo e, só com o destino aind
 | `3` | Terminou, mas exige atenção: `unavailable` não vazio, `alert: true`, slot além do segundo limite ou órfão ainda vivo |
 | `75` | Outra operação tem a trava; nada foi feito, e `error.details.owner` diz qual |
 
-O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stderr. Os segredos do Compose são redigidos, e a mensagem de um `docker compose config` que falha é omitida, porque cita linhas dos arquivos de ambiente. `SIGINT`, `SIGTERM` e `SIGHUP` não interrompem uma operação em curso. Só `SIGKILL` interrompe, e a [recuperação](#recuperação-do-orquestrador) cobre esse caso.
+`retired: false` com o serviço no ar sai com `0`: o slot anterior segue em `draining`, novas promoções do serviço são recusadas e `retire` conclui depois. O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stderr. Os segredos do Compose são redigidos, e a mensagem de um `docker compose config` que falha é omitida, porque cita linhas dos arquivos de ambiente. `SIGINT`, `SIGTERM` e `SIGHUP` não interrompem uma operação em curso. Só `SIGKILL` interrompe, e a [recuperação](#recuperação-do-orquestrador) cobre esse caso.
 
 **Configuração:** `/etc/portfolio/deploy.json`. `dockerContext` e `environmentId` são obrigatórios; os demais padrões, com os caminhos de produção e os prazos, estão em [`config.mts`](../infra/deploy/config.mts). Opção desconhecida é recusada. Nunca mude `environmentId` depois da instalação: os contêineres existentes deixariam de ser reconhecidos. Um vhost com include relativo exige o diretório dele em `nginx.stagedDirs`.
 
