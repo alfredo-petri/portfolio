@@ -210,7 +210,7 @@ export const scenarioSender = (now: number): string =>
   ${script}
 }`
     ),
-    // Sent last, so its arrival means that every scenario reached ClickHouse.
+    // Sent last, so its arrival means that the metrics of every scenario reached ClickHouse.
     "clock = () => Date.now()",
     'await sendMetrics("portfolio-worker", random(32), [gauge("portfolio.test.sentinel", 1)])',
   ].join("\n")

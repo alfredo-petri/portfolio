@@ -198,21 +198,20 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
     ])
     assert.notEqual(stack.runScript("net-signoz", PROBE_AUTHENTICATION).trim(), "200")
 
-    const normalSentAt = Date.now()
     const now = Date.now()
-    const samples = rows("signoz_metrics.samples_v4")
     stack.runScript("net-gateway-collector", scenarioSender(now))
-    await ingested("signoz_metrics.samples_v4", samples + 15)
-    await ingested("signoz_traces.signoz_index_v3", 80)
-    const sentinel = (): number =>
-      Number(
-        stack.sql(
-          "select count() from signoz_metrics.samples_v4 where metric_name = 'portfolio.test.sentinel'"
-        )
-      )
-    await waitFor(() => sentinel() > 0 || undefined, 60_000, "the last scenario")
-    // The last scenarios may still be in a batch of the collector.
-    await new Promise((resolve) => setTimeout(resolve, 3_000))
+    // The spans of the normal data and of the scenarios.
+    await ingested("signoz_traces.signoz_index_v3", 9 + 72)
+    await waitFor(
+      () =>
+        Number(
+          stack.sql(
+            "select count() from signoz_metrics.samples_v4 where metric_name = 'portfolio.test.sentinel'"
+          )
+        ) || undefined,
+      60_000,
+      "the last scenario"
+    )
     const wrong = SCENARIOS.filter(
       (scenario) =>
         scenarioFires(scenario.code, stack.sql(scenarioQuery(scenario, now))) !== scenario.fires
@@ -223,7 +222,7 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
     )
 
     // The rules run every minute, so this covers a full evaluation of the normal data.
-    const remaining = normalSentAt + 150_000 - Date.now()
+    const remaining = now + 150_000 - Date.now()
     await new Promise((resolve) => setTimeout(resolve, Math.max(0, remaining)))
     assert.deepEqual(stack.mails(), [], "normal telemetry must not alert")
     stack.runScript("net-gateway-collector", SEND_PROBLEMS)

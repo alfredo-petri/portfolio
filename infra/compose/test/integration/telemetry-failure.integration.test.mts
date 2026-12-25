@@ -101,6 +101,8 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
 
     for (const { name, change, detail } of FAULTS) {
       await t.test(name, async (subtest) => {
+        // Containers left by the previous case would answer for this one.
+        assert.equal(stack.compose(["ps", "--all", "--quiet"]).stdout, "", "the stack is not empty")
         stack.configure(change)
         const host = await FakeHost.start()
         host.dockerProject = { context: dockerContext(), project: stack.project }
@@ -160,13 +162,9 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
                 "select coalesce(max(value), 0) from signoz_metrics.samples_v4 where metric_name = 'portfolio.queue.ready_oldest'"
               )
             )
-          // Deadlines taken from the production configuration: the worker collects the age every
-          // 30 s and the metric reader exports every 60 s; one collector batch and slack add 30 s,
-          // for 120 s to see the sample. SigNoz then keeps its default eval delay of 2 min, evaluates
-          // every 1 min and waits 1 min before delivering, so the e-mail takes at most 240 s after
-          // the sample is visible. The tests shorten the last two delays, but the deadline stays the
-          // production one.
-          const metricDeadlineMs = 30_000 + 60_000 + 10_000 + 20_000
+          // The limits of production: collection every 30 s, export every 60 s and 30 s for the
+          // collector; then eval_delay of 2 min, evaluation every minute and group_wait of 1 min.
+          const metricDeadlineMs = 30_000 + 60_000 + 30_000
           const emailDeadlineMs = 2 * 60_000 + 60_000 + 60_000
           await waitFor(
             () => lateMetric() > 300 || undefined,
