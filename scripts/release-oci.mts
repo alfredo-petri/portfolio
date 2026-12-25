@@ -47,6 +47,7 @@ export type InspectedImage = {
 
 const OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 const OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+const OCI_EMPTY_CONFIG = "application/vnd.oci.empty.v1+json"
 const SPDX_PREDICATE = "https://spdx.dev/Document"
 const SLSA_PREDICATE = "https://slsa.dev/provenance/v1"
 const DESCRIPTION_LABEL = "io.portfolio.descriptor.sha256"
@@ -63,10 +64,13 @@ const blobPath = (layout: string, digest: string): string => {
 // Every referenced blob (metadata, config, image layers and attestation layers) is checked for
 // presence, declared length and SHA-256 content, refusing truncated or altered OCI artifacts.
 const readBlob = (layout: string, digest: string, size?: number, label = "OCI"): Buffer => {
+  if (typeof size !== "number" || !Number.isInteger(size) || size < 0) {
+    throw new Error(`${label} blob ${digest} size is missing`)
+  }
   const path = blobPath(layout, digest)
   if (!existsSync(path)) throw new Error(`${label} blob ${digest} is missing`)
   const bytes = readFileSync(path)
-  if (size !== undefined && bytes.length !== size) {
+  if (bytes.length !== size) {
     throw new Error(`${label} blob ${digest} size diverges`)
   }
   if (manifestDigestOf(bytes) !== digest) {
@@ -208,9 +212,25 @@ export const inspectServiceFromLayout = (
   let provenance: string | undefined
   for (const descriptor of attestations) {
     const attestation = readJsonBlob<{
+      config?: { digest?: string; size?: number; mediaType?: string }
       subject?: { digest?: string }
       layers?: { digest?: string; size?: number; annotations?: Record<string, string> }[]
     }>(layout, descriptor, "OCI attestation manifest")
+    if (!attestation.config?.digest) {
+      throw new Error("OCI attestation config is missing")
+    }
+    if (attestation.config.mediaType !== OCI_EMPTY_CONFIG) {
+      throw new Error("OCI attestation config media type diverges")
+    }
+    const attestationConfig = readBlob(
+      layout,
+      attestation.config.digest,
+      attestation.config.size,
+      "OCI attestation config"
+    )
+    if (attestationConfig.toString("utf8") !== "{}") {
+      throw new Error("OCI attestation config content diverges")
+    }
     if (
       attestation.subject?.digest !== undefined &&
       attestation.subject.digest !== imageManifestDescriptor.digest

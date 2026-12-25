@@ -248,9 +248,13 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     const product = JSON.parse(read("package.json")) as { version: string }
     const integration = read("infra/docker/test/integration/release-images.integration.test.mts")
     const assertNoHardcodedVersion = (source: string, version: string) => {
+      const pattern = version
+        .split(".")
+        .map((part) => escapeRegExp(part))
+        .join("\\\\?\\.")
       assert.doesNotMatch(
         source,
-        new RegExp(`["'\`]${escapeRegExp(version)}["'\`]`),
+        new RegExp(pattern),
         "integration test must derive the version from package.json"
       )
     }
@@ -259,7 +263,14 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.match(integration, /-name '\*\.cts'/)
     assert.match(integration, /webMetaVersion\(descriptor\)/)
     assertNoHardcodedVersion(integration, product.version)
-    const mutated = `${integration}\nconst stale = "${product.version}"\n`
-    assert.throws(() => assertNoHardcodedVersion(mutated, product.version))
+    const escapedVersion = product.version.split(".").join("\\.")
+    for (const stale of [
+      `const stale = "${product.version}"`,
+      `const stale = "${product.version}+sha"`,
+      `const stale = /${escapedVersion}\\+/`,
+    ]) {
+      const mutated = `${integration}\n${stale}\n`
+      assert.throws(() => assertNoHardcodedVersion(mutated, product.version))
+    }
   })
 })

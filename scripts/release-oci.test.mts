@@ -96,13 +96,14 @@ const makeServiceLayout = (
   const provenanceBytes = Buffer.from(`provenance-${service}`)
   const sbomDigest = blob(layout, sbomBytes)
   const provenanceDigest = blob(layout, provenanceBytes)
+  const emptyConfigDigest = blob(layout, "{}")
   const attestationManifest = JSON.stringify({
     schemaVersion: 2,
     mediaType: "application/vnd.oci.image.manifest.v1+json",
     artifactType: "application/vnd.docker.attestation.manifest.v1+json",
     config: {
       mediaType: "application/vnd.oci.empty.v1+json",
-      digest: digestOf("{}"),
+      digest: emptyConfigDigest,
       size: 2,
     },
     layers: [
@@ -304,7 +305,90 @@ describe("OCI layout preserved with the same five digests (T01)", () => {
           /content does not match|size|digest/i,
           `${label} alteration for ${service}`
         )
+        // Same-length corruption must still be caught by the SHA-256 comparison, not by size.
+        const sameSize = join(root, `same-size-${label}-${service}`)
+        cpSync(merged, sameSize, { recursive: true })
+        const tampered = Buffer.from(content)
+        tampered[tampered.length - 1] = tampered[tampered.length - 1] === 0x78 ? 0x79 : 0x78
+        writeFileSync(join(sameSize, "blobs", "sha256", digest.slice(7)), tampered)
+        assert.throws(
+          () => validateOciLayout(sameSize, manifest, descriptorValue),
+          /content does not match|digest/i,
+          `${label} same-size alteration for ${service}`
+        )
       }
+
+      // The attestation config blob (empty JSON) must be present, complete and unchanged.
+      const emptyConfigDigest = digestOf("{}")
+      for (const [label, mutate] of [
+        ["removal", (path: string) => rmSync(path)],
+        ["truncation", (path: string) => writeFileSync(path, "{")],
+        ["alteration", (path: string) => writeFileSync(path, "[]")],
+      ] as const) {
+        const mutatedConfig = join(root, `attestation-config-${label}`)
+        cpSync(merged, mutatedConfig, { recursive: true })
+        mutate(join(mutatedConfig, "blobs", "sha256", emptyConfigDigest.slice(7)))
+        assert.throws(
+          () => validateOciLayout(mutatedConfig, manifest, descriptorValue),
+          /missing|size|content|config/i,
+          `attestation config ${label}`
+        )
+      }
+
+      // Every index descriptor must declare its size.
+      const missingRootSize = join(root, "missing-size-root")
+      cpSync(merged, missingRootSize, { recursive: true })
+      const rootIndex = JSON.parse(readFileSync(join(missingRootSize, "index.json"), "utf8")) as {
+        manifests: { size?: number }[]
+      }
+      delete rootIndex.manifests[0]?.size
+      writeFileSync(join(missingRootSize, "index.json"), serializeReleaseArtifact(rootIndex))
+      assert.throws(
+        () => validateOciLayout(missingRootSize, manifest, descriptorValue),
+        /size/i,
+        "missing root index descriptor size"
+      )
+
+      const missingNestedSize = join(root, "missing-size-nested")
+      cpSync(merged, missingNestedSize, { recursive: true })
+      const nestedRootIndex = JSON.parse(
+        readFileSync(join(missingNestedSize, "index.json"), "utf8")
+      ) as { manifests: { digest: string; size?: number }[] }
+      const webRoot = nestedRootIndex.manifests.find(
+        (entry) => entry === nestedRootIndex.manifests[0]
+      )
+      assert.ok(webRoot)
+      const nestedPath = join(missingNestedSize, "blobs", "sha256", webRoot.digest.slice(7))
+      const nested = JSON.parse(readFileSync(nestedPath, "utf8")) as {
+        manifests: { size?: number }[]
+      }
+      delete nested.manifests[0]?.size
+      // Keep the nested blob digest valid so only the missing size is refused.
+      const nestedBytes = Buffer.from(JSON.stringify(nested))
+      const newNestedDigest = digestOf(nestedBytes)
+      writeFileSync(
+        join(missingNestedSize, "blobs", "sha256", newNestedDigest.slice(7)),
+        nestedBytes
+      )
+      webRoot.digest = newNestedDigest
+      webRoot.size = nestedBytes.byteLength
+      writeFileSync(
+        join(missingNestedSize, "index.json"),
+        serializeReleaseArtifact(nestedRootIndex)
+      )
+      const nestedManifest = createIntermediateManifest({
+        descriptor: descriptorValue,
+        descriptorSha256,
+        images: {
+          ...manifest.images,
+          web: { ...manifest.images.web, digest: newNestedDigest },
+        },
+      })
+      assert.throws(
+        () => validateOciLayout(missingNestedSize, nestedManifest, descriptorValue),
+        /size/i,
+        "missing nested index descriptor size"
+      )
 
       // The CLI verifies the downloaded OCI layout and rejects truncated content.
       const filesDir = join(root, "files")
