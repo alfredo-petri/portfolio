@@ -1,0 +1,118 @@
+import assert from "node:assert/strict"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, it, type TestContext } from "node:test"
+
+import { ConfigurationError, parseConfig } from "../../config.mts"
+import { composeSecrets, loadComposeModel, redact } from "../../release.mts"
+
+const SENTINEL = "SENTINEL_RELEASE_123456"
+
+const composeProject = (t: TestContext, env: string) => {
+  const root = mkdtempSync(join(tmpdir(), "portfolio-release-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const file = join(root, "compose.json")
+  const envFile = join(root, "portfolio.env")
+  writeFileSync(
+    file,
+    JSON.stringify({
+      services: {
+        "web-a": { image: "x", profiles: ["slots"], environment: { VALUE: "${VALUE:?set it}" } },
+      },
+    })
+  )
+  writeFileSync(envFile, env)
+  return parseConfig(
+    JSON.stringify({
+      dockerContext: "default",
+      environmentId: "test",
+      compose: { file, envFile, projectDirectory: root },
+    })
+  )
+}
+
+describe("the rendered Compose file", () => {
+  it("depends on the env-file and not on the shell of the operator, and includes every profile", async (t) => {
+    const config = composeProject(t, "VALUE=from-file\n")
+    process.env.VALUE = "from-shell"
+    t.after(() => delete process.env.VALUE)
+    const model = await loadComposeModel(config)
+    assert.deepEqual(model.services["web-a"]?.environment, { VALUE: "from-file" })
+  })
+
+  it("names a missing variable, and never quotes a line that it could not read", async (t) => {
+    await assert.rejects(
+      () => loadComposeModel(composeProject(t, "OTHER=1\n")),
+      /VALUE is not set in .*portfolio\.env/
+    )
+    await assert.rejects(
+      () => loadComposeModel(composeProject(t, `A B=${SENTINEL}\n${SENTINEL} x\n`)),
+      (error: unknown) => !String(error).includes(SENTINEL) && /run the command/.test(String(error))
+    )
+  })
+})
+
+describe("redaction of what the CLI prints", () => {
+  const secrets = composeSecrets({
+    services: {
+      api: {
+        environment: {
+          DATABASE_URL: `postgres://api:${SENTINEL}@postgres:5432/app`,
+          AUTH_SECRET: 'quo"ted$$secret',
+          BETTER_AUTH_URL: "https://alfredopetri.dev.br",
+          SERVICE_VERSION: "1.0.0",
+        },
+      },
+    },
+  })
+
+  it("covers a value anywhere in an entry, also a password alone or one that JSON escapes", () => {
+    const entry = {
+      message: `password ${SENTINEL} refused`,
+      details: { list: ['quo"ted$secret'], url: `postgres://api:${SENTINEL}@postgres:5432/app` },
+      count: 1,
+      none: null,
+    }
+    const printed = JSON.stringify(redact(entry, secrets))
+    assert.equal(printed.includes(SENTINEL) || printed.includes("ted$secret"), false, printed)
+    assert.match(printed, /"count":1,"none":null/)
+  })
+
+  it("covers a credential that the Compose file does not know, and keeps public values", () => {
+    assert.equal(
+      redact("redis://user:other@host GITHUB_TOKEN=abc https://alfredopetri.dev.br 1.0.0", secrets),
+      "redis://[redacted]@host GITHUB_TOKEN=[redacted] https://alfredopetri.dev.br 1.0.0"
+    )
+  })
+})
+
+describe("configuration of the CLI", () => {
+  const minimal = { dockerContext: "default", environmentId: "production" }
+
+  it("needs only the context and the environment, and keeps the other defaults of a group", () => {
+    const config = parseConfig(
+      JSON.stringify({ ...minimal, nginx: { pidFile: "/x.pid" }, timing: { alertAfterMs: 5 } })
+    )
+    assert.deepEqual(
+      [config.nginx.pidFile, config.nginx.binary, config.nginx.cgroup, config.timing.alertAfterMs],
+      ["/x.pid", "/usr/sbin/nginx", "/system.slice/nginx.service", 5]
+    )
+    assert.ok(config.timing.retireTimeoutMs > 0)
+  })
+
+  it("refuses anything that it would have to guess", () => {
+    for (const content of [
+      "{",
+      "[]",
+      JSON.stringify({ environmentId: "x" }),
+      JSON.stringify({ ...minimal, dockerContext: "" }),
+      JSON.stringify({ ...minimal, statedirectory: "/x" }),
+      JSON.stringify({ ...minimal, nginx: { stagedDirs: "/x" } }),
+      JSON.stringify({ ...minimal, nginx: null }),
+      JSON.stringify({ ...minimal, timing: { alertAfterMs: "5" } }),
+    ]) {
+      assert.throws(() => parseConfig(content), ConfigurationError, content)
+    }
+  })
+})

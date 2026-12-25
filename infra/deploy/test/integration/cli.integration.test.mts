@@ -5,6 +5,7 @@ import { after, before, describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
 
 import {
+  SECRET,
   SERVICE_NAMES,
   installation,
   publishReleases,
@@ -140,6 +141,12 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     assert.match(JSON.stringify((await d.expectCode(3, ["status"])).out), /slot_unobservable/)
     writeFileSync(d.envFile, env)
 
+    // A message of Docker itself may quote a secret, and `launch` checks that nobody sees it.
+    const quoted = await d.expectCode(0, ["retire", "web"], {
+      shim: `case "$*" in *' ps -a '*) echo "the daemon quotes ${SECRET}" >&2; exit 1;; esac`,
+    })
+    assert.match(JSON.stringify(quoted.logs), /the daemon quotes \[redacted\]/)
+
     const absent = `sha256:${"0".repeat(64)}`
     const unknown = await d.expectCode(1, ["promote", "web", absent])
     assert.match(unknown.out.error?.message ?? "", /is not on this machine; pull it/)
@@ -257,6 +264,11 @@ describe("operator CLI: killed in the middle", { timeout: 900_000 }, () => {
     const partial = d.stateBytes()
     const { out } = await d.expectCode(0, ["init"])
     assert.deepEqual(out.result?.kept, ["web", "api"])
+    const created = out.result?.created as { readonly service: string }[]
+    assert.deepEqual(
+      created.map(({ service }) => service),
+      ["rum", "worker"]
+    )
     assert.deepEqual(d.stateBytes().slice(0, 2), partial.slice(0, 2))
     await assertSettled(d, "1.0.0")
   })

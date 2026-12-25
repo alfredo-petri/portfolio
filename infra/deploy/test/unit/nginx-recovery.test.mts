@@ -853,6 +853,29 @@ describe("recover() says whether something is down, also when it fails", () => {
     assert.deepEqual(outages(f), ["web"])
   })
 
+  it("alerts when the slot that the include names is down, although the recorded one is ready", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "after-generation" })
+    const model = f.reopen()
+    model.setHealth("api-b-g4", "stopped")
+    const controller = refusing(f).controller
+    const edge = f.build(undefined, { runtime: model.runtime, controller })
+    await assert.rejects(() => edge.recover(), failsAt("active-test"))
+    assert.equal(model.answers("api"), false)
+    assert.deepEqual(outages(f), ["api"])
+  })
+
+  it("does not alert for a service that it had already brought back when it failed", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "before-reload" })
+    const model = f.reopen()
+    model.setHealth("api-a-g3", "stopped")
+    f.failSaves((path) => path.endsWith("api-state.json") && model.routedTo("api") === "b")
+    await assert.rejects(() => f.build(undefined, model).recover(), /ENOSPC/)
+    assert.equal(model.routedTo("api"), "b")
+    assert.deepEqual(outages(f), [])
+  })
+
   it("alerts when it could not prove the slot that it chose for a service that was down", async (t) => {
     for (const failure of ["active-test", "recover-generation"] as const) {
       const f = await fixture(t)

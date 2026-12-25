@@ -55,6 +55,7 @@ describe("workers of one instance", () => {
         process(21, 20, "worker process"),
         process(30, 1, "master process nginx -c /etc/nginx/nginx.conf", { depth: 2 }),
         process(31, 30, "worker process", { depth: 2 }),
+        process(32, 1, "worker process", { depth: 2 }),
         process(12, 10, "cache manager process")
       ),
       [11]

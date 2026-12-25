@@ -61,7 +61,7 @@ export const EXIT = {
 type Outcome = keyof typeof EXIT
 
 const DEFAULT_CONFIG = "/etc/portfolio/deploy.json"
-const COMMANDS = ["status", "init", "promote", "rollback", "retire", "recover"] as const
+export const COMMANDS = ["status", "init", "promote", "rollback", "retire", "recover"] as const
 
 type Request = { readonly config: string } & (
   | { readonly command: "status" | "init" | "recover" }

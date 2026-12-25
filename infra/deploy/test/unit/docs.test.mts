@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, it } from "node:test"
 
+import { COMMANDS, EXIT } from "../../cli.mts"
+
 const GUIDE = resolve(import.meta.dirname, "../../../../aicontext/infraestrutura.md")
 
 describe("P3o infrastructure guide formatting (item 15)", () => {
@@ -55,29 +57,26 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     )
   })
 
-  it("registers the mandatory P3o pendings before the CLI and production use", () => {
+  it("documents every exit code and command of the CLI", () => {
     const guide = readFileSync(GUIDE, "utf8")
-    const start = guide.indexOf(
-      "### Pendências obrigatórias antes da CLI e do uso em produção (P3o)"
-    )
+    const start = guide.indexOf("### CLI de operação (P3y)")
+    assert.ok(start >= 0)
+    const section = guide.slice(start, guide.indexOf("\n### Pendências", start))
+    for (const code of Object.values(EXIT))
+      assert.match(section, new RegExp(`^\\| \`${code}\` \\|`, "m"))
+    for (const command of COMMANDS) assert.match(section, new RegExp(`^\\| \`${command}\\b`, "m"))
+  })
+
+  it("registers what is still mandatory before production use", () => {
+    const guide = readFileSync(GUIDE, "utf8")
+    const start = guide.indexOf("### Pendências obrigatórias antes do uso em produção (P3o)")
     assert.ok(start >= 0)
     const section = guide.slice(start, guide.indexOf("\n**Troca borda", start))
-    assert.match(section, /CLI para `promote`, `rollback`, `retire` e `recover`/)
-    assert.match(
-      section,
-      /código diferente de zero em todo resultado em que o serviço não esteja no ar/
-    )
-    assert.match(section, /restart policy, limites/)
-    assert.match(section, /`restarting`, que o Docker e o orquestrador contam como vivo/)
-    assert.match(section, /rotação de log/)
-    assert.match(section, /múltiplas redes/)
+    assert.match(section, /não use o orquestrador em produção/)
     for (const service of ["web-a", "api-a", "rum-a", "worker"]) {
       assert.match(section, new RegExp(`\`${service}\`.*rótulos`))
     }
-    assert.match(section, /Estado inicial/)
-    assert.match(section, /`retire\(\)` periódico/)
     assert.match(section, /`portfolio\.service` e os slots/)
-    assert.match(section, /Adaptador do Nginx do host/)
-    assert.match(section, /título `nginx: worker process`/)
+    assert.match(section, /Timer do `retire`/)
   })
 })
