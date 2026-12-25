@@ -16,29 +16,68 @@ import { pathToFileURL } from "node:url"
 
 const e2eUrl = pathToFileURL(new URL("./release-e2e.mts", import.meta.url).pathname).href
 
+// Fake Playwright processes run for at most 15 s, and each leader spawns at most one worker.
+const FAKE_PROCESS_LIFETIME_MS = "15000"
+const PROCESS_TEST_TIMEOUT_MS = 10_000
+const STAGE_DELAY_MS = 1_500
+const STOP_WAIT_MS = 800
+
 const fakePnpmSource = `#!/usr/bin/env node
 const fs = require("node:fs")
-const mode = process.env.FAKE_PLAYWRIGHT_MODE || "slow"
-if (mode === "fail") process.exit(1)
-fs.writeFileSync(process.env.FAKE_PLAYWRIGHT_PID_FILE, String(process.pid))
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-  process.on(signal, () => {
-    fs.appendFileSync(process.env.FAKE_PLAYWRIGHT_SIGNALS_FILE, signal + "\\n")
-    if (mode !== "ignore") process.exit(0)
+const { spawn } = require("node:child_process")
+const mode = process.env.FAKE_PLAYWRIGHT_MODE || "plain"
+const role = process.env.FAKE_PLAYWRIGHT_ROLE || "leader"
+if (role === "worker") {
+  fs.writeFileSync(process.env.FAKE_WORKER_PID_FILE, String(process.pid))
+  fs.appendFileSync(process.env.FAKE_WORKER_PIDS_FILE, String(process.pid) + "\\n")
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(signal, () => {
+      fs.appendFileSync(process.env.FAKE_WORKER_SIGNALS_FILE, signal + "\\n")
+    })
+  }
+  process.stdout.write("ready\\n")
+  setTimeout(() => process.exit(0), Number(process.env.FAKE_PROCESS_LIFETIME_MS || "15000"))
+  setInterval(() => {}, 1000)
+} else if (mode === "plain") {
+  process.exit(0)
+} else {
+  const worker = spawn(process.execPath, [__filename], {
+    env: { ...process.env, FAKE_PLAYWRIGHT_ROLE: "worker" },
+    stdio: ["ignore", "pipe", "ignore"],
   })
+  worker.stdout.setEncoding("utf8")
+  worker.stdout.once("data", () => {
+    fs.writeFileSync(process.env.FAKE_PLAYWRIGHT_PID_FILE, String(process.pid))
+    fs.appendFileSync(process.env.FAKE_PLAYWRIGHT_GROUPS_FILE, String(process.pid) + "\\n")
+    if (mode === "success") process.exit(0)
+    if (mode === "fail") process.exit(1)
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+      process.on(signal, () => {
+        fs.appendFileSync(process.env.FAKE_PLAYWRIGHT_SIGNALS_FILE, signal + "\\n")
+        if (mode !== "ignore") process.exit(0)
+      })
+    }
+    fs.writeFileSync(process.env.FAKE_PLAYWRIGHT_READY_FILE, "ready")
+  })
+  setTimeout(() => process.exit(0), Number(process.env.FAKE_PROCESS_LIFETIME_MS || "15000"))
+  setInterval(() => {}, 1000)
 }
-fs.writeFileSync(process.env.FAKE_PLAYWRIGHT_READY_FILE, "ready")
-setInterval(() => {}, 1000)
 `
 
 const harnessSource = `
-import { appendFileSync, mkdirSync, rmSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { runReleaseE2E } from ${JSON.stringify(e2eUrl)}
 
 const base = process.env.TEST_BASE
 const root = join(base, "stack-root")
 const captureDir = join(base, "capture")
+const groupsFile = join(base, "playwright-groups")
+const slowStage = process.env.TEST_SLOW_STAGE || ""
+const stageDelayMs = Number(process.env.TEST_STAGE_DELAY_MS || "1500")
+const sleep = (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms))
+const record = (name, text = "1") => appendFileSync(join(base, name), text + "\\n")
+let stopped = false
 const stack = {
   root,
   httpsPort: 8443,
@@ -54,15 +93,43 @@ const stack = {
   async fetchReferenceHtml() {
     return { "/": { status: 200, bodyBase64: "" } }
   },
-  async verifyContactFlow() {},
+  async verifyContactFlow() {
+    if (slowStage === "verify") {
+      record("stage-enter", "verify")
+      await sleep(stageDelayMs)
+      if (!stopped) record("stage-resume", "verify")
+    }
+  },
   clearCollector() {},
-  async stopGatewayAndAssertMetric() {},
-  async setMode() {
-    appendFileSync(join(base, "set-mode"), "set\\n")
+  async stopGatewayAndAssertMetric(mode) {
+    if (slowStage === "gateway" && mode === "production") {
+      record("stage-enter", "gateway")
+      await sleep(stageDelayMs)
+      if (!stopped) record("stage-resume", "gateway")
+    }
+  },
+  async setMode(mode) {
+    record("enter-mode", mode)
+    if (slowStage === "set-mode" && mode === "preview") {
+      record("stage-enter", "set-mode")
+      await sleep(stageDelayMs)
+      if (!stopped) record("container-created", mode)
+    }
   },
   async stop() {
-    appendFileSync(join(base, "stop-calls"), "stop\\n")
-    await new Promise((resolveSleep) => setTimeout(resolveSleep, 80))
+    stopped = true
+    let groupAlive = false
+    if (existsSync(groupsFile)) {
+      for (const line of readFileSync(groupsFile, "utf8").trim().split("\\n").filter(Boolean)) {
+        try {
+          process.kill(-Number(line), 0)
+          groupAlive = true
+        } catch {}
+      }
+    }
+    record("stop-order", groupAlive ? "group-alive" : "group-empty")
+    record("stop-calls", "stop")
+    await sleep(80)
     rmSync(root, { recursive: true, force: true })
     rmSync(captureDir, { recursive: true, force: true })
   },
@@ -103,38 +170,60 @@ const isAlive = (pid: number): boolean => {
   }
 }
 
+const isGroupAlive = (pgid: number): boolean => {
+  try {
+    process.kill(-pgid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH"
+  }
+}
+
+const linesOf = (path: string): string[] =>
+  existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean) : []
+
 type FakeCase = {
   base: string
   env: NodeJS.ProcessEnv
-  playwrightPidFile: string
-  signalsFile: string
+  groupsFile: string
+  workerPidsFile: string
+  stopCallsFile: string
+  stopOrderFile: string
 }
 
 const setupCase = (
-  mode: "slow" | "ignore" | "fail",
+  mode: "plain" | "slow" | "ignore" | "success" | "fail",
   extra: Record<string, string> = {}
 ): FakeCase => {
   const base = mkdtempSync(join(tmpdir(), "p3z-e2e-"))
   const bin = join(base, "bin")
   const pnpmPath = join(bin, "pnpm")
-  const playwrightPidFile = join(base, "playwright.pid")
-  const signalsFile = join(base, "playwright-signals")
+  const groupsFile = join(base, "playwright-groups")
+  const workerPidsFile = join(base, "worker-pids")
   mkdirSync(bin, { recursive: true })
   writeFileSync(pnpmPath, fakePnpmSource)
   chmodSync(pnpmPath, 0o755)
   return {
     base,
-    playwrightPidFile,
-    signalsFile,
+    groupsFile,
+    workerPidsFile,
+    stopCallsFile: join(base, "stop-calls"),
+    stopOrderFile: join(base, "stop-order"),
     env: {
       ...process.env,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
       TEST_BASE: base,
       FAKE_PLAYWRIGHT_MODE: mode,
-      FAKE_PLAYWRIGHT_PID_FILE: playwrightPidFile,
+      FAKE_PLAYWRIGHT_PID_FILE: join(base, "playwright.pid"),
       FAKE_PLAYWRIGHT_READY_FILE: join(base, "playwright-ready"),
-      FAKE_PLAYWRIGHT_SIGNALS_FILE: signalsFile,
-      TEST_KILL_GRACE_MS: "400",
+      FAKE_PLAYWRIGHT_SIGNALS_FILE: join(base, "playwright-signals"),
+      FAKE_PLAYWRIGHT_GROUPS_FILE: groupsFile,
+      FAKE_WORKER_PID_FILE: join(base, "worker.pid"),
+      FAKE_WORKER_PIDS_FILE: workerPidsFile,
+      FAKE_WORKER_SIGNALS_FILE: join(base, "worker-signals"),
+      FAKE_PROCESS_LIFETIME_MS,
+      TEST_KILL_GRACE_MS: "300",
+      TEST_STAGE_DELAY_MS: String(STAGE_DELAY_MS),
       ...extra,
     },
   }
@@ -180,16 +269,30 @@ const awaitClosed = async (
   }
 }
 
+const cleanupCase = (fake: FakeCase, child: ChildProcess, finished: boolean): void => {
+  if (!finished && child.pid) {
+    killPid(child.pid, true)
+    killPid(child.pid)
+  }
+  for (const line of linesOf(fake.groupsFile)) killPid(Number(line), true)
+  for (const line of linesOf(fake.workerPidsFile)) killPid(Number(line))
+  rmSync(fake.base, { recursive: true, force: true })
+}
+
 const assertZeroResidue = (fake: FakeCase): void => {
   assert.equal(existsSync(join(fake.base, "stack-root")), false, "stack root must be removed")
   assert.equal(existsSync(join(fake.base, "capture")), false, "capture dir must be removed")
-  assert.equal(existsSync(join(fake.base, "set-mode")), false, "execution must not continue")
-  const stops = readFileSync(join(fake.base, "stop-calls"), "utf8").trim().split("\n")
-  assert.deepEqual(stops, ["stop"], "stack.stop must be called once")
-  if (existsSync(fake.playwrightPidFile)) {
-    const pid = Number(readFileSync(fake.playwrightPidFile, "utf8"))
-    assert.ok(Number.isInteger(pid) && pid > 0)
-    assert.equal(isAlive(pid), false, "Playwright child must be terminated")
+  assert.deepEqual(linesOf(fake.stopCallsFile), ["stop"], "stack.stop must be called once")
+  assert.deepEqual(
+    linesOf(fake.stopOrderFile),
+    ["group-empty"],
+    "the Playwright group must be empty before stop()"
+  )
+  for (const line of linesOf(fake.groupsFile)) {
+    assert.equal(isGroupAlive(Number(line)), false, `process group ${line} must be empty`)
+  }
+  for (const line of linesOf(fake.workerPidsFile)) {
+    assert.equal(isAlive(Number(line)), false, `worker ${line} must be terminated`)
   }
 }
 
@@ -200,67 +303,92 @@ describe("release E2E Playwright child lifecycle", () => {
     ["SIGHUP", 129],
   ] as const) {
     for (const target of ["pid", "group"] as const) {
-      it(`forwards ${signal} sent to the ${target} and stops once with code ${expectedCode}`, async () => {
-        const fake = setupCase("slow")
-        const { child, closed, stderr } = spawnHarness(fake.env)
-        let finished = false
-        try {
-          await waitForFile(join(fake.base, "playwright-ready"))
-          assert.ok(child.pid)
-          if (target === "pid") child.kill(signal)
-          else process.kill(-child.pid, signal)
-          const exit = await awaitClosed(child, closed)
-          finished = true
-          assert.equal(exit.code, expectedCode, stderr())
-          assert.equal(exit.signal, null, stderr())
-          const pid = Number(readFileSync(fake.playwrightPidFile, "utf8"))
-          assert.equal(isAlive(pid), false, "Playwright child must be terminated")
-          assert.equal(
-            readFileSync(fake.signalsFile, "utf8"),
-            `${signal}\n`,
-            "the received signal must be forwarded to Playwright"
-          )
-          assertZeroResidue(fake)
-        } finally {
-          if (!finished && child.pid) killPid(child.pid, true)
-          if (existsSync(fake.playwrightPidFile)) {
-            const pid = Number(readFileSync(fake.playwrightPidFile, "utf8"))
-            if (Number.isInteger(pid) && pid > 0) killPid(pid)
+      it(
+        `forwards ${signal} sent to the ${target} to a worker that ignores it and stops once with code ${expectedCode}`,
+        { timeout: PROCESS_TEST_TIMEOUT_MS },
+        async () => {
+          const fake = setupCase("slow")
+          const { child, closed, stderr } = spawnHarness(fake.env)
+          let finished = false
+          try {
+            await waitForFile(join(fake.base, "playwright-ready"))
+            assert.ok(child.pid)
+            const startedAt = Date.now()
+            if (target === "pid") child.kill(signal)
+            else process.kill(-child.pid, signal)
+            const exit = await awaitClosed(child, closed)
+            const elapsed = Date.now() - startedAt
+            finished = true
+            assert.equal(exit.code, expectedCode, stderr())
+            assert.equal(exit.signal, null, stderr())
+            assert.ok(elapsed >= 250, `expected grace before SIGKILL, elapsed ${elapsed} ms`)
+            assert.equal(
+              readFileSync(join(fake.base, "playwright-signals"), "utf8"),
+              `${signal}\n`,
+              "leader must receive the forwarded signal"
+            )
+            assert.equal(
+              readFileSync(join(fake.base, "worker-signals"), "utf8"),
+              `${signal}\n`,
+              "the grandchild must receive the forwarded signal"
+            )
+            assertZeroResidue(fake)
+          } finally {
+            cleanupCase(fake, child, finished)
           }
-          rmSync(fake.base, { recursive: true, force: true })
         }
-      })
+      )
     }
   }
 
-  it("kills a Playwright child that ignores the signal after the grace period", async () => {
-    const fake = setupCase("ignore", { TEST_KILL_GRACE_MS: "300" })
-    const { child, closed, stderr } = spawnHarness(fake.env)
-    let finished = false
-    try {
-      await waitForFile(join(fake.base, "playwright-ready"))
-      const startedAt = Date.now()
-      child.kill("SIGTERM")
-      const exit = await awaitClosed(child, closed, 5_000)
-      const elapsed = Date.now() - startedAt
-      finished = true
-      assert.equal(exit.code, 143, stderr())
-      assert.equal(exit.signal, null, stderr())
-      assert.ok(elapsed >= 250, `expected the grace period before SIGKILL, elapsed ${elapsed} ms`)
-      assert.ok(elapsed < 4_000, `expected a deadline termination, elapsed ${elapsed} ms`)
-      assert.equal(readFileSync(fake.signalsFile, "utf8"), "SIGTERM\n")
-      assertZeroResidue(fake)
-    } finally {
-      if (!finished && child.pid) killPid(child.pid, true)
-      if (existsSync(fake.playwrightPidFile)) {
-        const pid = Number(readFileSync(fake.playwrightPidFile, "utf8"))
-        if (Number.isInteger(pid) && pid > 0) killPid(pid)
+  it(
+    "kills a leader and worker that ignore the signal after the grace period",
+    { timeout: PROCESS_TEST_TIMEOUT_MS },
+    async () => {
+      const fake = setupCase("ignore")
+      const { child, closed, stderr } = spawnHarness(fake.env)
+      let finished = false
+      try {
+        await waitForFile(join(fake.base, "playwright-ready"))
+        const startedAt = Date.now()
+        child.kill("SIGTERM")
+        const exit = await awaitClosed(child, closed, 5_000)
+        const elapsed = Date.now() - startedAt
+        finished = true
+        assert.equal(exit.code, 143, stderr())
+        assert.equal(exit.signal, null, stderr())
+        assert.ok(elapsed >= 250, `expected the grace period before SIGKILL, elapsed ${elapsed} ms`)
+        assert.ok(elapsed < 4_000, `expected a deadline termination, elapsed ${elapsed} ms`)
+        assert.equal(readFileSync(join(fake.base, "playwright-signals"), "utf8"), "SIGTERM\n")
+        assert.equal(readFileSync(join(fake.base, "worker-signals"), "utf8"), "SIGTERM\n")
+        assertZeroResidue(fake)
+      } finally {
+        cleanupCase(fake, child, finished)
       }
-      rmSync(fake.base, { recursive: true, force: true })
     }
-  })
+  )
 
-  it("keeps the Playwright failure red and stops the stack once", async () => {
+  it(
+    "cleans the worker when the leader exits successfully",
+    { timeout: PROCESS_TEST_TIMEOUT_MS },
+    async () => {
+      const fake = setupCase("success")
+      const { child, closed, stderr } = spawnHarness(fake.env)
+      let finished = false
+      try {
+        const exit = await awaitClosed(child, closed)
+        finished = true
+        assert.equal(exit.code, 0, stderr())
+        assert.equal(exit.signal, null, stderr())
+        assert.equal(linesOf(fake.groupsFile).length, 4, "each Playwright run uses one group")
+        assertZeroResidue(fake)
+      } finally {
+        cleanupCase(fake, child, finished)
+      }
+    }
+  )
+
+  it("cleans the worker when the leader fails", { timeout: PROCESS_TEST_TIMEOUT_MS }, async () => {
     const fake = setupCase("fail")
     const { child, closed, stderr } = spawnHarness(fake.env)
     let finished = false
@@ -270,10 +398,64 @@ describe("release E2E Playwright child lifecycle", () => {
       assert.equal(exit.code, 1, stderr())
       assert.equal(exit.signal, null, stderr())
       assert.match(stderr(), /Playwright failed for production \(exit 1\)/)
+      assert.equal(linesOf(fake.groupsFile).length, 1, "production was the only mode reached")
       assertZeroResidue(fake)
     } finally {
-      if (!finished && child.pid) killPid(child.pid, true)
-      rmSync(fake.base, { recursive: true, force: true })
+      cleanupCase(fake, child, finished)
     }
   })
+})
+
+describe("release E2E signals outside Playwright", () => {
+  const stages = [
+    { stage: "verify", expectedModes: [] },
+    { stage: "gateway", expectedModes: [] },
+    { stage: "set-mode", expectedModes: ["preview"] },
+  ] as const
+
+  for (const [signal, expectedCode] of [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const) {
+    for (const { stage, expectedModes } of stages) {
+      it(
+        `stops promptly on ${signal} during ${stage} without starting another mode`,
+        { timeout: PROCESS_TEST_TIMEOUT_MS },
+        async () => {
+          const fake = setupCase("plain", { TEST_SLOW_STAGE: stage })
+          const { child, closed, stderr } = spawnHarness(fake.env)
+          let finished = false
+          try {
+            await waitForFile(join(fake.base, "stage-enter"))
+            assert.match(readFileSync(join(fake.base, "stage-enter"), "utf8"), new RegExp(stage))
+            child.kill(signal)
+            await waitForFile(fake.stopCallsFile, STOP_WAIT_MS)
+            const exit = await awaitClosed(child, closed, 2_000)
+            finished = true
+            assert.equal(exit.code, expectedCode, stderr())
+            assert.equal(exit.signal, null, stderr())
+            assert.deepEqual(
+              linesOf(join(fake.base, "enter-mode")),
+              [...expectedModes],
+              "no new mode may start after the signal"
+            )
+            assert.equal(
+              existsSync(join(fake.base, "container-created")),
+              false,
+              "the interrupted stage must not create a container"
+            )
+            assert.equal(
+              existsSync(join(fake.base, "stage-resume")),
+              false,
+              "the interrupted stage must not resume"
+            )
+            assertZeroResidue(fake)
+          } finally {
+            cleanupCase(fake, child, finished)
+          }
+        }
+      )
+    }
+  }
 })

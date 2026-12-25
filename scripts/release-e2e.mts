@@ -1,8 +1,9 @@
 // CI/local entrypoint for the release-image Playwright E2E (Spec 004, T17/T20/T33, Q6(i)).
 // Reuses the images built once by the release images job (state file written by
 // release-images.integration.test.mts) and never starts astro preview.
-import { spawn, type ChildProcess } from "node:child_process"
-import { writeFileSync } from "node:fs"
+import { spawn } from "node:child_process"
+import { randomBytes } from "node:crypto"
+import { readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
@@ -16,16 +17,103 @@ import {
 import { runReleaseLifecycle } from "./release-e2e-lifecycle.mts"
 
 const PLAYWRIGHT_KILL_GRACE_MS = 5_000
+const PLAYWRIGHT_GROUP_TOKEN_ENV = "PORTFOLIO_E2E_PROCESS_GROUP_TOKEN"
+const GROUP_CLEANUP_MARGIN_MS = 2_000
+const GROUP_EMPTY_POLL_MS = 20
 
 type PlaywrightSignal = "SIGINT" | "SIGTERM" | "SIGHUP"
 
-const killProcessGroup = (child: ChildProcess, signal: NodeJS.Signals): void => {
-  if (!child.pid) return
+type GroupEntry = {
+  readonly pid: number
+  readonly owned: boolean
+  readonly zombie: boolean
+}
+
+const scanProcessGroup = (pgid: number, token: string): GroupEntry[] => {
+  if (pgid <= 0) return []
+  const entries: GroupEntry[] = []
+  for (const name of readdirSync("/proc")) {
+    if (!/^\d+$/.test(name)) continue
+    const pid = Number(name)
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+      const closeIndex = stat.lastIndexOf(")")
+      if (closeIndex < 0) continue
+      const fields = stat.slice(closeIndex + 2).split(" ")
+      if (Number(fields[2]) !== pgid) continue
+      const zombie = fields[0] === "Z"
+      let owned = false
+      if (!zombie) {
+        const environ = readFileSync(`/proc/${pid}/environ`, "utf8")
+        owned = environ.split("\0").includes(`${PLAYWRIGHT_GROUP_TOKEN_ENV}=${token}`)
+      }
+      entries.push({ pid, owned, zombie })
+    } catch {
+      // Processes that exit during the scan or are not readable cannot be proved ours.
+    }
+  }
+  return entries
+}
+
+// Signals only a group that currently contains a live member carrying the run's token, so a
+// recycled process-group ID from another run is never targeted.
+const signalOwnedProcessGroup = (pgid: number, token: string, signal: NodeJS.Signals): void => {
+  if (!scanProcessGroup(pgid, token).some((entry) => entry.owned)) return
   try {
-    process.kill(-child.pid, signal)
+    process.kill(-pgid, signal)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error
   }
+}
+
+const waitForProcessGroupEmpty = async (
+  pgid: number,
+  token: string,
+  timeoutMs: number
+): Promise<void> => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const entries = scanProcessGroup(pgid, token)
+    if (entries.length === 0) return
+    if (!entries.some((entry) => entry.owned) && entries.some((entry) => !entry.zombie)) return
+    if (Date.now() >= deadline) {
+      throw new Error(`Playwright process group ${pgid} did not exit`)
+    }
+    await new Promise((resolveWait) => setTimeout(resolveWait, GROUP_EMPTY_POLL_MS))
+  }
+}
+
+const abortError = (signal?: AbortSignal): Error => {
+  const reason = signal?.reason
+  return new Error(
+    `release E2E interrupted by ${reason === "SIGINT" || reason === "SIGTERM" || reason === "SIGHUP" ? reason : "signal"}`
+  )
+}
+
+const runStage = <T,>(signal: AbortSignal, stage: () => Promise<T> | T): Promise<T> => {
+  if (signal.aborted) return Promise.reject(abortError(signal))
+  return new Promise<T>((resolveStage, rejectStage) => {
+    let settled = false
+    const onAbort = () => finish(() => rejectStage(abortError(signal)))
+    const finish = (action: () => void) => {
+      if (settled) return
+      settled = true
+      signal.removeEventListener("abort", onAbort)
+      action()
+    }
+    signal.addEventListener("abort", onAbort, { once: true })
+    let result: Promise<T>
+    try {
+      result = Promise.resolve(stage())
+    } catch (error) {
+      finish(() => rejectStage(error))
+      return
+    }
+    result.then(
+      (value) => finish(() => resolveStage(value)),
+      (error) => finish(() => rejectStage(error))
+    )
+  })
 }
 
 const runPlaywright = (
@@ -39,6 +127,7 @@ const runPlaywright = (
   if (signal.aborted) {
     return Promise.reject(new Error(`Playwright interrupted for ${mode}`))
   }
+  const token = randomBytes(16).toString("hex")
   const env: NodeJS.ProcessEnv = { ...process.env }
   delete env.VERCEL_ENV
   delete env.WEB_RUM
@@ -51,6 +140,7 @@ const runPlaywright = (
         cwd: ROOT,
         env: {
           ...env,
+          [PLAYWRIGHT_GROUP_TOKEN_ENV]: token,
           ASTRO_TELEMETRY_DISABLED: "1",
           PORTFOLIO_E2E_BASE_URL: `https://127.0.0.1:${stack.httpsPort}`,
           PORTFOLIO_E2E_NGINX_PORT: String(stack.httpsPort),
@@ -67,44 +157,81 @@ const runPlaywright = (
         detached: true,
       }
     )
+    const pgid = child.pid ?? 0
     let settled = false
     let aborted = false
+    let finalizing = false
+    let exitStatus: { code: number | null; signal: NodeJS.Signals | null } | undefined
     let killTimer: ReturnType<typeof setTimeout> | undefined
-    const settle = (action: () => void) => {
+    const finish = (action: () => void) => {
       if (settled) return
       settled = true
       if (killTimer) clearTimeout(killTimer)
-      signal.removeEventListener("abort", forwardSignal)
+      signal.removeEventListener("abort", onAbort)
       action()
     }
-    const forwardSignal = () => {
-      if (aborted) return
+    const finalize = () => {
+      if (finalizing || settled) return
+      finalizing = true
+      void (async () => {
+        try {
+          if (!aborted) signalOwnedProcessGroup(pgid, token, "SIGKILL")
+          await waitForProcessGroupEmpty(
+            pgid,
+            token,
+            aborted ? killGraceMs + GROUP_CLEANUP_MARGIN_MS : GROUP_CLEANUP_MARGIN_MS
+          )
+        } catch (error) {
+          finish(() => rejectRun(error))
+          return
+        }
+        if (aborted) {
+          finish(() => rejectRun(new Error(`Playwright interrupted for ${mode}`)))
+          return
+        }
+        const status = exitStatus
+        if (status?.code === 0) {
+          finish(resolveRun)
+          return
+        }
+        finish(() =>
+          rejectRun(
+            new Error(
+              `Playwright failed for ${mode} (exit ${status?.code ?? status?.signal ?? "unknown"})`
+            )
+          )
+        )
+      })()
+    }
+    const onAbort = () => {
+      if (aborted || settled) return
       aborted = true
       const reason = signal.reason
       const forwarded: PlaywrightSignal =
         reason === "SIGINT" || reason === "SIGTERM" || reason === "SIGHUP" ? reason : "SIGTERM"
-      killProcessGroup(child, forwarded)
+      try {
+        signalOwnedProcessGroup(pgid, token, forwarded)
+      } catch (error) {
+        finish(() => rejectRun(error))
+        return
+      }
       killTimer = setTimeout(() => {
-        killProcessGroup(child, "SIGKILL")
+        killTimer = undefined
+        if (settled) return
+        try {
+          signalOwnedProcessGroup(pgid, token, "SIGKILL")
+        } catch (error) {
+          finish(() => rejectRun(error))
+        }
       }, killGraceMs)
+      finalize()
     }
-    if (signal.aborted) forwardSignal()
-    else signal.addEventListener("abort", forwardSignal, { once: true })
-    child.once("error", (error) => settle(() => rejectRun(error)))
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+    child.once("error", (error) => finish(() => rejectRun(error)))
     child.once("exit", (code, exitSignal) => {
-      if (aborted) {
-        settle(() => rejectRun(new Error(`Playwright interrupted for ${mode}`)))
-        return
-      }
-      if (code === 0) {
-        settle(resolveRun)
-        return
-      }
-      settle(() =>
-        rejectRun(
-          new Error(`Playwright failed for ${mode} (exit ${code ?? exitSignal ?? "unknown"})`)
-        )
-      )
+      exitStatus = { code, signal: exitSignal }
+      finalize()
     })
   })
 }
@@ -119,26 +246,28 @@ export const runReleaseE2E = async ({
   await runReleaseLifecycle({
     createStack,
     run: async (stack, signal) => {
-      const reference = await stack.fetchReferenceHtml()
+      const reference = await runStage(signal, () => stack.fetchReferenceHtml())
       const referencePath = join(stack.root, "reference-html.json")
       writeFileSync(referencePath, `${JSON.stringify(reference, null, 2)}\n`)
 
       // T17 also covers the contact flow through the real API, pg-boss and worker without any UI.
-      await stack.verifyContactFlow()
+      await runStage(signal, () => stack.verifyContactFlow())
 
       stack.clearCollector()
       await runPlaywright(stack, "production", referencePath, [], signal, playwrightKillGraceMs)
-      await stack.stopGatewayAndAssertMetric("production")
+      await runStage(signal, () => stack.stopGatewayAndAssertMetric("production"))
 
       for (const mode of ["preview", "isolated", "development"] as const) {
-        await stack.setMode(mode)
+        await runStage(signal, () => stack.setMode(mode))
         stack.clearCollector()
         const args =
           mode === "development"
             ? ["e2e/release-t33.spec.ts", "--project=desktop"]
             : ["e2e/release-rum.spec.ts", "e2e/release-t33.spec.ts", "--project=desktop"]
         await runPlaywright(stack, mode, referencePath, args, signal, playwrightKillGraceMs)
-        if (mode !== "development") await stack.stopGatewayAndAssertMetric(mode)
+        if (mode !== "development") {
+          await runStage(signal, () => stack.stopGatewayAndAssertMetric(mode))
+        }
       }
     },
   })
