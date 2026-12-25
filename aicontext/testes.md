@@ -54,6 +54,7 @@
   - `origin-isolation.int.test.ts` sobe dois clusters no layout oficial dentro do contêiner descartável: caminhos trocados, servidor em execução ou morto, volume montado por outro processo, e o descarte como UID do servidor, root sem capacidades e root com as duas do roteiro.
   - `restore-cli.int.test.ts` cobre `fetch-backup` e `restore-backup`: perda total, export final obrigatório, URL do banco ativo no lugar do alvo, adulteração antes do `verify`, download interrompido e entradas inválidas, sempre conferindo que nenhum segredo ou dado pessoal sai. `isolated-origin-cli.int.test.ts` usa dois contêineres PostgreSQL e volumes próprios.
   - `config-package-limit.int.test.ts` roda `upload-config` com 256 MB no maior payload aceito e no seguinte. `r2-backup.int.test.ts` põe um proxy que responde 503 ao HEAD diante do MinIO e confere a linha `expiration-unconfirmed` do CLI.
+  - O prazo padrão dos testes de integração do pacote é 90 s, porque cada um usa PostgreSQL, MinIO e Docker reais e os arquivos rodam em paralelo; testes com espera maior declaram o próprio prazo.
   - O [roteiro](infraestrutura.md#roteiro-de-restauração-e-descarte-da-origem-p3x) foi ensaiado a partir do texto, com as imagens de release, inclusive com `SIGKILL` no `load` e no descarte. Ao mudar um bloco dele, repita o ensaio.
 
 ## Contrato de produto
