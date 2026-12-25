@@ -239,11 +239,15 @@ describe("P3n review reproductions and security matrix", () => {
     }
   })
 
-  it("rejects mixed double-encoded dot segments after decoded %3f before any upstream", async () => {
+  it("rejects mixed double-encoded dot segments after decoded %3f or %0a before any upstream", async () => {
     const paths = [
       "/foo%3f/%25%32%65%25%32%65/bar",
       "/v1%3f/%25%32%65%25%32%65/x",
       "/v1/a%3Fb/%25%32%65%25%32%65/x",
+      "/foo%0a/%25%32%65%25%32%65/bar",
+      "/foo%0a%3f/%25%32%65%25%32%65/bar",
+      "/v1%0a/%25%32%65%25%32%65/x",
+      "/v1%0a%3f/%25%32%65%25%32%65/x",
     ]
     for (const config of ["edge", "contingency", "interim"] as const) {
       const cluster = await startCluster({ config, withSanitizer: false })
@@ -277,6 +281,16 @@ describe("P3n review reproductions and security matrix", () => {
           localAddress: "127.0.0.70",
         })
         assert.equal(callback.status, 200, `${config} callback query must stay allowed`)
+        const doubleEncodedSlash = await request({
+          port: cluster.httpsPort,
+          path: "/v1%252f/contact-messages",
+          localAddress: "127.0.0.70",
+        })
+        assert.equal(
+          doubleEncodedSlash.body.startsWith("external "),
+          false,
+          `${config} /v1%252f must stay local`
+        )
       } finally {
         await cluster.stop()
       }
