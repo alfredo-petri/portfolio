@@ -1,12 +1,20 @@
 // Real SigNoz stack (Spec 004, 6.1, 10.1, 10.2, DP-01/D-044, T18/T21): the telemetry services of the
-// production Compose file with pinned images. It covers ingestion, retention, limits, the alert
-// e-mails of the four telemetry codes and a restart over the same volumes.
+// production Compose file with pinned images. It covers ingestion, retention, limits, every branch of
+// the alert queries, the alert e-mails of the four telemetry codes, the repair of the rules and a
+// restart over the same volumes.
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
 import { TELEMETRY_SERVICES } from "../../../systemd/validate.mts"
+import {
+  SCENARIOS,
+  scenarioFires,
+  scenarioQuery,
+  scenarioSender,
+  SEND,
+} from "../helpers/alert-scenarios.mts"
 import { ROOT } from "../helpers/compose.mts"
 import { waitFor } from "../helpers/fixture.mts"
 import { CREDENTIALS, ProductionStack } from "../helpers/production-stack.mts"
@@ -22,33 +30,6 @@ const UNIT_LIMIT_MS =
   ) * 1000
 
 const CODES = ["http-5xx", "latency", "queue-error-delay", "rum-limits"]
-
-const SEND = `
-const base = "http://signoz-otel-collector:4318"
-const attribute = (key, value) => ({ key, value: typeof value === "number" ? { doubleValue: value } : { stringValue: value } })
-const attributes = (values) => Object.entries(values).map(([key, value]) => attribute(key, value))
-const random = (size) => Array.from({ length: size }, () => Math.floor(Math.random() * 16).toString(16)).join("")
-const nano = (offset = 0) => String(BigInt(Date.now() + offset) * 1000000n)
-const send = async (path, body) => {
-  const response = await fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
-  if (response.status !== 200) throw new Error(path + " returned " + response.status)
-}
-const resource = (service, instance) => ({ attributes: attributes({ "service.name": service, "service.version": "0.4.2", "deployment.environment": "isolated", "service.instance.id": instance }) })
-const sendMetrics = (service, instance, metrics) => send("/v1/metrics", { resourceMetrics: [{ resource: resource(service, instance), scopeMetrics: [{ scope: { name: "portfolio" }, metrics }] }] })
-const BOUNDS = [0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000]
-// Cumulative histogram, as the OTLP exporter of the services sends it.
-const requests = (series) => ({ name: "http.server.request.duration", unit: "ms", histogram: { aggregationTemporality: 2, dataPoints: series.map(({ route, status, ms, count }) => {
-  const bucket = BOUNDS.findIndex((bound) => ms <= bound)
-  return { attributes: attributes({ "http.request.method": "POST", "http.route": route, "http.response.status_code": String(status) }), startTimeUnixNano: nano(-60000), timeUnixNano: nano(), count: String(count), sum: ms * count, min: ms, max: ms, explicitBounds: BOUNDS, bucketCounts: [...BOUNDS, 0].map((_, index) => String(index === bucket ? count : 0)) }
-}) } })
-const gauge = (name, value, values = {}) => ({ name, gauge: { dataPoints: [{ attributes: attributes(values), timeUnixNano: nano(), asDouble: value }] } })
-const counter = (name, value) => ({ name, sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints: [{ attributes: attributes({ "messaging.destination.name": "contact.notify" }), startTimeUnixNano: nano(-60000), timeUnixNano: nano(), asInt: String(value) }] } })
-const page = (values) => {
-  const span = ([value, rating], index) => ({ traceId: random(32), spanId: random(16), name: "web_vitals", kind: 1, startTimeUnixNano: nano(index - 10), endTimeUnixNano: nano(index - 10), attributes: attributes({ "page.route": "home_en", "web_vital.name": "CLS", "web_vital.value": value, "web_vital.rating": rating }) })
-  return { resource: resource("portfolio-web", random(32)), scopeSpans: [{ scope: { name: "portfolio.web.rum", version: "1" }, spans: values.map(span) }] }
-}
-const pages = (count, values) => send("/v1/traces", { resourceSpans: Array.from({ length: count }, () => page(values)) })
-`
 
 const API = "a".repeat(32)
 
@@ -81,6 +62,12 @@ await sendMetrics("portfolio-api", "${API}", [
 await pages(12, [[0.01, "good"], [0.3, "poor"]])
 `
 
+const SEND_QUEUE = `${SEND}
+await sendMetrics("portfolio-worker", "${API}", [
+  gauge("portfolio.queue.ready_oldest", 0, { "messaging.destination.name": "contact.notify" }),
+])
+`
+
 // From the network of the RUM gateway only OTLP may answer.
 const PROBE_PORTS = `
 import net from "node:net"
@@ -97,32 +84,50 @@ const response = await fetch("http://signoz-clickhouse:8123/?query=select%201")
 console.log(response.status)
 `
 
-const DELETE_RULE = `
+const RULES = `
 const url = "http://signoz-ui:8080"
 const call = async (method, path, body, token) => {
   const response = await fetch(url + path, { method, headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
   const text = await response.text()
+  if (!response.ok) throw new Error(method + " " + path + " returned " + response.status + " " + text)
   return text ? JSON.parse(text).data : undefined
 }
 const email = "${CREDENTIALS.SIGNOZ_ADMIN_EMAIL}"
 const { orgs } = await call("GET", "/api/v2/sessions/context?email=" + email + "&ref=" + url)
 const { accessToken } = await call("POST", "/api/v2/sessions/email_password", { email, password: "${CREDENTIALS.SIGNOZ_ADMIN_PASSWORD}", orgId: orgs[0].id })
-const { rules } = await call("GET", "/api/v3/rules?limit=200", undefined, accessToken)
-await call("DELETE", "/api/v2/rules/" + rules.find(({ alert }) => alert === "http-5xx").id, undefined, accessToken)
-console.log(rules.length)
+const list = async () => {
+  const { rules } = await call("GET", "/api/v3/rules?limit=200", undefined, accessToken)
+  return Promise.all(rules.map(({ id }) => call("GET", "/api/v2/rules/" + id, undefined, accessToken)))
+}
+const FIELDS = ["alert", "alertType", "description", "ruleType", "condition", "labels", "annotations", "disabled", "evaluation", "schemaVersion", "notificationSettings"]
+const put = (rule) => call("PUT", "/api/v2/rules/" + rule.id, Object.fromEntries(FIELDS.map((field) => [field, rule[field]])), accessToken)
 `
+
+// What decides whether a rule fires and where it sends.
+const LIST_RULES = `${RULES}
+const rules = await list()
+console.log(JSON.stringify(rules.map(({ alert, disabled, evaluation, condition, notificationSettings }) => ({ alert, disabled, evaluation: evaluation.spec, query: condition.compositeQuery.queries[0].spec.query, thresholds: condition.thresholds, renotify: notificationSettings.renotify })).sort((a, b) => a.alert.localeCompare(b.alert))))
+`
+
+// The three ways in which someone may silence the rules in the UI, each applied to the four codes.
+const SILENCES = {
+  deleted: `for (const { id } of await list()) await call("DELETE", "/api/v2/rules/" + id, undefined, accessToken)`,
+  disabled: `for (const rule of await list()) await put({ ...rule, disabled: true })`,
+  changed: `
+for (const rule of await list()) {
+  const [threshold] = rule.condition.thresholds.spec
+  if (rule.alert === "http-5xx") threshold.target = 100
+  else if (rule.alert === "latency") rule.evaluation.spec.evalWindow = "1m0s"
+  else if (rule.alert === "queue-error-delay") rule.condition.compositeQuery.queries[0].spec.query = "SELECT now() AS ts, toFloat64(0) AS value"
+  else threshold.name = "info"
+  await put(rule)
+}`,
+}
 
 describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
   it("ingests, limits, alerts by e-mail and restarts over the same volumes", async (t) => {
     const stack = new ProductionStack({
       services: (name) => TELEMETRY_SERVICES.includes(name),
-      environment: {
-        "signoz-retention": {
-          SIGNOZ_RETENTION_TRACES_DAYS: "7",
-          SIGNOZ_RETENTION_METRICS_DAYS: "30",
-          SIGNOZ_RETENTION_LOGS_DAYS: "14",
-        },
-      },
     })
     t.after(() => stack.remove())
     const start = () => {
@@ -133,13 +138,21 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
       assert.ok(elapsed < UNIT_LIMIT_MS, `the start took ${elapsed} ms`)
       return elapsed
     }
-    const verified = (changes: number) =>
-      waitFor(
-        () =>
-          stack.logs("signoz-alert-rules").includes(`rules=4 changes=${changes}\n`) || undefined,
+    // Waits for the next verification of the rules and compares what it had to repair.
+    let verifications = 0
+    const verified = async (changes: number) => {
+      const found = await waitFor(
+        () => {
+          const logs = stack.logs("signoz-alert-rules")
+          const lines = [...logs.matchAll(/rules=4 changes=(\d+)\n/g)]
+          return lines.length > verifications ? lines : undefined
+        },
         90_000,
         `alert rules with ${changes} changes`
       )
+      assert.equal(Number(found[verifications]?.[1]), changes)
+      verifications = found.length
+    }
     const rows = (table: string) => Number(stack.sql(`select count() from ${table}`))
     const ingested = (table: string, minimum: number) =>
       waitFor(() => rows(table) >= minimum || undefined, 60_000, `rows in ${table}`)
@@ -185,9 +198,26 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
     ])
     assert.notEqual(stack.runScript("net-signoz", PROBE_AUTHENTICATION).trim(), "200")
 
-    // The rules look 2 minutes back and the notification waits 1 minute, so 5 minutes cover a full
-    // evaluation of the normal data.
-    await new Promise((resolve) => setTimeout(resolve, 5 * 60_000))
+    const normalSentAt = Date.now()
+    const now = Date.now()
+    const samples = rows("signoz_metrics.samples_v4")
+    stack.runScript("net-gateway-collector", scenarioSender(now))
+    await ingested("signoz_metrics.samples_v4", samples + 15)
+    await ingested("signoz_traces.signoz_index_v3", 60)
+    // The last scenarios may still be in a batch of the collector.
+    await new Promise((resolve) => setTimeout(resolve, 10_000))
+    const wrong = SCENARIOS.filter(
+      (scenario) =>
+        scenarioFires(scenario.code, stack.sql(scenarioQuery(scenario, now))) !== scenario.fires
+    )
+    assert.deepEqual(
+      wrong.map(({ code, name, fires }) => `${code}: ${name} must ${fires ? "" : "not "}fire`),
+      []
+    )
+
+    // The rules run every minute, so this covers a full evaluation of the normal data.
+    const remaining = normalSentAt + 150_000 - Date.now()
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, remaining)))
     assert.deepEqual(stack.mails(), [], "normal telemetry must not alert")
     stack.runScript("net-gateway-collector", SEND_PROBLEMS)
     const subjects = await waitFor(
@@ -205,14 +235,23 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
     assert.equal(new Set(subjects).size, subjects.length, "one e-mail per alert")
     assert.ok(stack.mails().every(({ authenticated }) => authenticated))
 
-    // A rule removed in the UI comes back.
-    assert.equal(stack.runScript("net-signoz", DELETE_RULE).trim(), "4")
-    stack.compose(["restart", "signoz-alert-rules"])
-    await verified(1)
+    const original = JSON.parse(stack.runScript("net-signoz", LIST_RULES)) as { alert: string }[]
+    assert.deepEqual(
+      original.map(({ alert }) => alert),
+      CODES
+    )
+    for (const [name, script] of Object.entries(SILENCES)) {
+      stack.runScript("net-signoz", `${RULES}${script}`)
+      assert.notDeepEqual(JSON.parse(stack.runScript("net-signoz", LIST_RULES)), original, name)
+      stack.compose(["restart", "signoz-alert-rules"])
+      await verified(4)
+      assert.deepEqual(JSON.parse(stack.runScript("net-signoz", LIST_RULES)), original, name)
+    }
 
     const counted = TABLES.map(rows)
     for (let restart = 1; restart <= RESTARTS; restart += 1) {
       stack.compose(["down", "--timeout", "15"])
+      verifications = 0
       t.diagnostic(`restart ${restart}: ${start()} ms`)
       await verified(0)
       for (const [index, table] of TABLES.entries()) {
@@ -220,5 +259,23 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
       }
       assert.equal(ttls(), initialTtls, `restart ${restart} changed a TTL`)
     }
+
+    // Without the queue metric of the worker every rule stays silent, so the service turns unhealthy
+    // and the host evaluator reports the degraded stack.
+    stack.configure((services) => {
+      const rules = services["signoz-alert-rules"]
+      if (rules) rules.environment = { ...rules.environment, INGESTION_GRACE_MS: "0" }
+    })
+    stack.compose(["up", "--detach", "--no-deps", "signoz-alert-rules"])
+    const health = (expected: string) =>
+      waitFor(
+        () => stack.state("signoz-alert-rules") === `running 0 ${expected}` || undefined,
+        120_000,
+        `${expected} alert rules`
+      )
+    await health("unhealthy")
+    assert.match(stack.logs("signoz-alert-rules"), /no recent queue metric/)
+    stack.runScript("net-gateway-collector", SEND_QUEUE)
+    await health("healthy")
   })
 })

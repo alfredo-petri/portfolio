@@ -80,6 +80,27 @@ tls.createServer(options, (socket) => {
 }).listen(465)
 `
 
+// Subnets of the disposable networks, all free in this Docker: the ones of production may belong to
+// another stack of the same machine, or to production itself.
+const freeSubnets = (count: number): string[] => {
+  const ids = docker(["network", "ls", "--quiet"]).stdout.split("\n").filter(Boolean)
+  // A network may disappear between the two commands.
+  const inspected = docker(
+    ["network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", ...ids],
+    { allowFailure: true }
+  ).stdout
+  const used = inspected.split(/\s+/).filter(Boolean)
+  const free = new Set<string>()
+  while (free.size < count) {
+    const prefix = `10.${64 + Math.floor(Math.random() * 64)}.${Math.floor(Math.random() * 256)}`
+    // Docker gives /16 or smaller networks out of 10.0.0.0/8, so the first two octets decide.
+    if (!used.some((subnet) => subnet.startsWith(`${prefix.split(".", 2).join(".")}.`))) {
+      free.add(`${prefix}.0/24`)
+    }
+  }
+  return [...free]
+}
+
 const MIGRATION_PASSWORD = "synthetic-migration-password"
 const API_PASSWORD = "synthetic-api-password"
 const WORKER_PASSWORD = "synthetic-worker-password"
@@ -146,6 +167,11 @@ export class ProductionStack {
         ALERTS_SMTP_PASSWORD: "relay-password",
       }
     )
+    const networks = Object.values(this.rendered.networks ?? {}) as { ipam?: unknown }[]
+    const subnets = freeSubnets(networks.length)
+    for (const [index, network] of networks.entries()) {
+      network.ipam = { config: [{ subnet: subnets[index] }] }
+    }
     const relay = join(this.directory, "relay")
     mkdirSync(relay)
     writeFileSync(join(relay, "relay.mjs"), RELAY_SCRIPT)
@@ -190,7 +216,13 @@ export class ProductionStack {
     }
     const ui = services["signoz-ui"]
     if (ui) {
-      ui.environment = { ...ui.environment, SSL_CERT_FILE: "/relay/relay.pem" }
+      ui.environment = {
+        ...ui.environment,
+        SSL_CERT_FILE: "/relay/relay.pem",
+        // Production keeps the defaults of SigNoz, which look 2 minutes back and wait 1 minute.
+        SIGNOZ_RULER_EVAL__DELAY: "0s",
+        SIGNOZ_ALERTMANAGER_SIGNOZ_ROUTE_GROUP__WAIT: "5s",
+      }
       ;(ui.volumes as unknown[]).push({
         type: "bind",
         source: relay,

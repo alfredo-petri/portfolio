@@ -20,6 +20,13 @@ const PRODUCT = ["postgres", "api-a", "api-b", "worker", "web-a", "web-b", "rum-
 // Far below any wait of the telemetry: the migrator alone may take 480 s.
 const READY_LIMIT_MS = 90_000
 
+const PSQL = `PGPASSWORD="$POSTGRES_PASSWORD" psql --username "$POSTGRES_USER" --dbname portfolio --set ON_ERROR_STOP=1 --command "$1"`
+const LATE_JOB = `
+update pgboss.queue set paused_on = now() where name = 'contact.notify';
+insert into pgboss.job (name, data, created_on, start_after)
+  values ('contact.notify', '{}', now() - interval '301 s', now() - interval '301 s');
+`
+
 type Fault = {
   name: string
   change?: (services: Record<string, ComposeService>) => void
@@ -143,6 +150,18 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
           assert.deepEqual(
             host.sink.mails.map(({ text }) => text),
             []
+          )
+
+          // A job that no worker takes for more than 5 minutes: from PostgreSQL to the e-mail.
+          stack.compose(["exec", "--no-TTY", "postgres", "sh", "-c", PSQL, "sh", LATE_JOB])
+          await waitFor(
+            () =>
+              stack
+                .mails()
+                .some(({ subject }) => subject.endsWith("[warning] queue-error-delay")) ||
+              undefined,
+            240_000,
+            "the e-mail about the late job"
           )
           return
         }

@@ -1,17 +1,19 @@
 // Keeps the versioned alert rules and the e-mail channel in SigNoz (Spec 004, 10.2, T18). It runs
 // as a small service instead of a one-shot: it waits for SigNoz, repairs what was changed or
-// removed in the UI, runs each query and watches the e-mail failures of SigNoz. When something is
-// wrong the healthcheck fails and the host evaluator, which has its own delivery, reports the
-// degraded stack. Credentials never enter logs or errors.
+// removed in the UI, runs each query and watches the ingestion and the e-mail failures. When
+// something is wrong the healthcheck fails and the host evaluator, which has its own delivery,
+// reports the degraded stack. Credentials never enter logs or errors.
 import { readFileSync, rmSync, writeFileSync } from "node:fs"
 import { setTimeout as sleep } from "node:timers/promises"
 
-import { ALERT_QUERIES } from "./alert-rules.mjs"
+import { ALERT_QUERIES, INGESTION_QUERY } from "./alert-rules.mjs"
 
 const HEALTH_FILE = "/tmp/provisioned"
 const INTERVAL_MS = 5 * 60_000
 const RETRY_MS = 10_000
 const DELIVERY_ALERT_MS = 60 * 60_000
+// SigNoz starts apart from the product, which may still be on its way.
+const INGESTION_GRACE_MS = Number(process.env.INGESTION_GRACE_MS ?? 10 * 60_000)
 const CHANNEL = "portfolio-email"
 const OWNER = { managed_by: "portfolio" }
 const FAILED_EMAILS =
@@ -121,10 +123,9 @@ const createClient = (token) => async (method, path, body) => {
   throw new Error(`${method} ${path.split("?")[0]} failed (status ${response.status})`)
 }
 
-// A query that SigNoz cannot run never fires, and nothing else would tell.
-const verifyQuery = async (request, code) => {
+const runQuery = async (request, query) => {
   const end = Date.now()
-  const spec = { name: "A", query: ALERT_QUERIES[code].query, disabled: false }
+  const spec = { name: "A", query, disabled: false }
   const result = await request("POST", "/api/v5/query_range", {
     schemaVersion: "v1",
     start: end - 5 * 60_000,
@@ -132,8 +133,21 @@ const verifyQuery = async (request, code) => {
     requestType: "scalar",
     compositeQuery: { queries: [{ type: "clickhouse_sql", spec }] },
   })
-  if (!Number.isFinite(result.data.results[0]?.data?.[0]?.[1])) {
+  return result.data.results[0]?.data?.[0]?.[1]
+}
+
+// A query that SigNoz cannot run never fires, and nothing else would tell.
+const verifyQuery = async (request, code) => {
+  if (!Number.isFinite(await runQuery(request, ALERT_QUERIES[code].query))) {
     throw new Error(`rule ${code} returned no value`)
+  }
+}
+
+const startedAt = Date.now()
+const verifyIngestion = async (request) => {
+  if (Date.now() - startedAt < INGESTION_GRACE_MS) return
+  if (!((await runQuery(request, INGESTION_QUERY)) > 0)) {
+    throw new Error("no recent queue metric: the telemetry of the worker does not arrive")
   }
 }
 
@@ -203,6 +217,7 @@ const reconcile = async () => {
       }
     }
     for (const { alert } of rules) await verifyQuery(request, alert)
+    await verifyIngestion(request)
     await verifyDelivery()
     return { rules: rules.length, changes }
   } finally {

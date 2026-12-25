@@ -18,7 +18,7 @@
     "evaluator": "signoz",
     "severity": "warning",
     "summary": "Request latency above threshold",
-    "condition": "p95 latency > 1000 ms or p99 latency > 2500 ms over 5 minutes, health checks excluded"
+    "condition": "p95 latency > 1000 ms or p99 latency > 2500 ms over 15 minutes, with 5 or more requests over the limit, health checks excluded"
   },
   {
     "code": "queue-error-delay",
@@ -81,7 +81,7 @@
     "evaluator": "signoz",
     "severity": "warning",
     "summary": "RUM limits or Web Vitals degraded",
-    "condition": "p75 CLS > 0.1, poor Web Vitals share > 25% or RUM gateway rejection share > 10% over 24 hours"
+    "condition": "over 24 hours, p75 CLS > 0.1 or poor Web Vitals share > 25% in 10 or more page loads, or RUM gateway rejection share > 10% with 10 or more rejections"
   },
   {
     "code": "erasure-origin-expiry",

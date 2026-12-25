@@ -5,6 +5,10 @@
 // zero when no earlier sample exists. The builder's rate would miss that first 5xx or failed job.
 const DAY_MS = 86_400_000
 
+// On a site with little traffic one slow login or one bad visit is a large share of the total, so a
+// share only counts from these many cases. HTTP errors have no minimum: a single 5xx matters.
+export const MINIMUMS = { slowRequests: 5, pages: 10, rejections: 10 }
+
 const increases = (metric, labels, filter = "1") => `
   SELECT ${labels.map((label) => `${label.sql} AS ${label.name}`).join(", ") || "1 AS one"}, delta
   FROM (
@@ -31,17 +35,19 @@ const NOT_HEALTH = `NOT startsWith(${label("http.route")}, '/health')`
 
 const share = (part, whole) => `if(${whole} > 0, 100 * ${part} / ${whole}, 0)`
 
+const shareFrom = (minimum, part, whole) => `if(${part} >= ${minimum}, ${share(part, whole)}, 0)`
+
 // The p95 exceeds 1000 ms when more than 5% of the requests took longer; the same for 1% and 2500 ms.
 // Both limits are bounds of the histogram, so no interpolation is needed.
 const latency = `
 SELECT now() AS ts, toFloat64(greatest(
-  ifNull(${share("(total - within_1000)", "total")}, 0) / 5,
-  ifNull(${share("(total - within_2500)", "total")}, 0) / 1
+  ${shareFrom(MINIMUMS.slowRequests, "over_1000", "total")} / 5,
+  ${shareFrom(MINIMUMS.slowRequests, "over_2500", "total")} / 1
 )) AS value
 FROM (
   SELECT sumIf(delta, le = '+Inf') AS total,
-    sumIf(delta, le != '+Inf' AND toFloat64OrZero(le) = 1000) AS within_1000,
-    sumIf(delta, le != '+Inf' AND toFloat64OrZero(le) = 2500) AS within_2500
+    total - sumIf(delta, le != '+Inf' AND toFloat64OrZero(le) = 1000) AS over_1000,
+    total - sumIf(delta, le != '+Inf' AND toFloat64OrZero(le) = 2500) AS over_2500
   FROM (${increases(`${REQUESTS}.bucket`, [{ name: "le", sql: label("le") }], NOT_HEALTH)})
 )`
 
@@ -49,19 +55,31 @@ const errors = `
 SELECT now() AS ts, toFloat64(${share("sumIf(delta, startsWith(status, '5'))", "sum(delta)")}) AS value
 FROM (${increases(`${REQUESTS}.count`, [STATUS], NOT_HEALTH)})`
 
-// The exhausted erasures stay pending until the owner decides, so only new ones count.
+const samples = (metric, since) => `
+    FROM signoz_metrics.samples_v4
+    WHERE metric_name = '${metric}'
+      AND unix_milli > ${since} AND unix_milli <= {{.end_timestamp_ms}}`
+
+// The exhausted erasures stay pending until the owner decides, so each rise counts, not the value.
+// Every worker reads the same count from the database, so their samples form one series.
 const queue = `
 SELECT now() AS ts, toFloat64(
   (SELECT sum(delta) FROM (${increases("portfolio.job.definitive_failures", [])}))
-  + (SELECT greatest(0, maxIf(value, unix_milli > {{.start_timestamp_ms}})
-      - maxIf(value, unix_milli <= {{.start_timestamp_ms}}))
-    FROM signoz_metrics.samples_v4
-    WHERE metric_name = 'portfolio.erasure.exhausted_pending'
-      AND unix_milli > {{.start_timestamp_ms}} - ${DAY_MS} AND unix_milli <= {{.end_timestamp_ms}})
-  + (SELECT max(value) > 300 FROM signoz_metrics.samples_v4
-    WHERE metric_name = 'portfolio.queue.ready_oldest'
-      AND unix_milli > {{.start_timestamp_ms}} AND unix_milli <= {{.end_timestamp_ms}})
+  + (SELECT sumIf(greatest(0, value - previous), unix_milli > {{.start_timestamp_ms}}) FROM (
+      SELECT unix_milli, value, lagInFrame(value, 1, 0) OVER (
+        ORDER BY unix_milli ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+      ) AS previous
+      ${samples("portfolio.erasure.exhausted_pending", `{{.start_timestamp_ms}} - ${DAY_MS}`)}
+    ))
+  + (SELECT max(value) > 300
+      ${samples("portfolio.queue.ready_oldest", "{{.start_timestamp_ms}}")})
 ) AS value`
+
+// Samples of the queue metric, which the worker sends every minute whatever the traffic. None means
+// that the telemetry does not arrive, and then every rule above would stay silent.
+export const INGESTION_QUERY = `
+SELECT now() AS ts, toFloat64(count()) AS value
+  ${samples("portfolio.queue.ready_oldest", "{{.start_timestamp_ms}}")}`
 
 // The browser resends a vital that changed, so only the last value of each page load counts. Each
 // term is the measured value over its limit.
@@ -79,9 +97,11 @@ WITH vitals AS (
   GROUP BY page, vital
 )
 SELECT now() AS ts, toFloat64(greatest(
-  (SELECT if(count() > 0, quantileExact(0.75)(measured), 0) FROM vitals WHERE vital = 'CLS') / 0.1,
-  (SELECT ${share("countIf(rating = 'poor')", "count()")} FROM vitals) / 25,
-  (SELECT ${share("sumIf(delta, status >= '400')", "sum(delta)")}
+  (SELECT if(count() >= ${MINIMUMS.pages}, quantileExact(0.75)(measured), 0)
+    FROM vitals WHERE vital = 'CLS') / 0.1,
+  (SELECT if(uniqExact(page) >= ${MINIMUMS.pages}, ${share("countIf(rating = 'poor')", "count()")}, 0)
+    FROM vitals) / 25,
+  (SELECT ${shareFrom(MINIMUMS.rejections, "sumIf(delta, status >= '400')", "sum(delta)")}
     FROM (${increases(
       `${REQUESTS}.count`,
       [STATUS],
@@ -91,7 +111,7 @@ SELECT now() AS ts, toFloat64(greatest(
 
 export const ALERT_QUERIES = {
   "http-5xx": { query: errors, above: 5, window: "5m0s" },
-  latency: { query: latency, above: 1, window: "5m0s" },
+  latency: { query: latency, above: 1, window: "15m0s" },
   "queue-error-delay": { query: queue, above: 0, window: "5m0s" },
   "rum-limits": { query: rum, above: 1, window: "24h0m0s" },
 }
