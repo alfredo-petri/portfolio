@@ -5,6 +5,7 @@ import { NginxEdgeOrchestrator, type NginxPaths } from "../../nginx.mts"
 import {
   DockerEdgeSlotRuntime,
   DockerNginxController,
+  runDocker,
   type DockerEdgeSlotRunSpec,
 } from "../../runtime.mts"
 import { OrchestratorError, StateStore, type EdgeService, type Slot } from "../../state.mts"
@@ -16,8 +17,11 @@ export type EdgeOperatorRequest = {
   readonly operation: "promote" | "rollback" | "retire" | "recover"
   readonly service: EdgeService
   readonly digest?: string
+  // A hook stage or, for the effects of recover(), "state-saved", "include-written" or "reload-sent".
   readonly killAt?: string
   readonly failAt?: string
+  // Stops a container with SIGKILL at a stage: the given one, or the last that this process started.
+  readonly stopAt?: { readonly stage: string; readonly containerId?: string }
   // Reload calls of this process, from 1, that Nginx refuses.
   readonly failReloads?: readonly number[]
   readonly context: string
@@ -98,24 +102,38 @@ if (process.argv[1] === import.meta.filename) {
     context: request.context,
     container: request.nginxContainer,
   })
+  const reach = (stage: string) => {
+    if (stage === request.killAt) process.kill(process.pid, "SIGKILL")
+  }
   const reload = controller.reload.bind(controller)
   let reloads = 0
-  controller.reload = async (timeoutMs) =>
-    request.failReloads?.includes(++reloads)
-      ? { ok: false, output: "injected reload failure" }
-      : reload(timeoutMs)
+  controller.reload = async (timeoutMs) => {
+    if (request.failReloads?.includes(++reloads)) {
+      return { ok: false, output: "injected reload failure" }
+    }
+    const result = await reload(timeoutMs)
+    reach("reload-sent")
+    return result
+  }
+  const runtime = new DockerEdgeSlotRuntime({
+    context: request.context,
+    environmentId: request.environmentId,
+    runSpec: slotRunSpec(request.runDir, request.user),
+  })
   const orchestrator = new NginxEdgeOrchestrator({
-    store: new StateStore({ directory: request.stateDirectory }),
-    controller,
-    runtime: new DockerEdgeSlotRuntime({
-      context: request.context,
-      environmentId: request.environmentId,
-      runSpec: slotRunSpec(request.runDir, request.user),
+    store: new StateStore({
+      directory: request.stateDirectory,
+      afterRename: () => reach("state-saved"),
     }),
+    controller,
+    runtime,
+    atomicWriteHook: (phase) => {
+      if (phase === "after-rename") reach("include-written")
+    },
     paths: request.paths,
     pollIntervalMs: 50,
     timing: {
-      startupTimeoutMs: 6_000,
+      startupTimeoutMs: 4_000,
       reloadTimeoutMs: 5_000,
       generationTimeoutMs: 5_000,
       retireTimeoutMs: 5_000,
@@ -123,7 +141,11 @@ if (process.argv[1] === import.meta.filename) {
       terminationTimeoutMs: 5_000,
     },
     hook: (stage) => {
-      if (stage === request.killAt) process.kill(process.pid, "SIGKILL")
+      reach(stage)
+      if (stage === request.stopAt?.stage) {
+        const id = request.stopAt.containerId ?? runtime.containers.at(-1) ?? ""
+        runDocker(request.context, ["kill", "--signal", "SIGKILL", id])
+      }
       if (stage === request.failAt) throw new Error(`injected ${stage}`)
     },
     onLog: (entry) => logs.push(entry),

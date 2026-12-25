@@ -1,6 +1,6 @@
 // Runs one worker operation with the real Docker adapter and exits, like edge-operator.mts.
 // `killAt: "removal"` ends the process with SIGKILL when it is about to remove the retired worker.
-import { DockerWorkerRuntime, type DockerRunSpec } from "../../runtime.mts"
+import { DockerWorkerRuntime, runDocker, type DockerRunSpec } from "../../runtime.mts"
 import { StateStore } from "../../state.mts"
 import { WorkerOrchestrator } from "../../worker.mts"
 import { NODE_IMAGE } from "./deploy-env.mts"
@@ -8,6 +8,8 @@ import { NODE_IMAGE } from "./deploy-env.mts"
 export type WorkerOperatorRequest = {
   readonly digest: string
   readonly killAt?: "removal"
+  // Stops the new worker with SIGKILL right after the old one was signalled.
+  readonly stopNewAfterSignal?: true
   readonly context: string
   readonly environmentId: string
   readonly stateDirectory: string
@@ -34,6 +36,13 @@ if (process.argv[1] === import.meta.filename) {
   runtime.removeStopped = async (input) => {
     if (request.killAt && old && input.recorded.includes(old)) process.kill(process.pid, "SIGKILL")
     return removeStopped(input)
+  }
+  const signalTerm = runtime.signalTerm.bind(runtime)
+  runtime.signalTerm = async (instance) => {
+    await signalTerm(instance)
+    if (request.stopNewAfterSignal) {
+      runDocker(context, ["kill", "--signal", "SIGKILL", runtime.containers.at(-1) ?? ""])
+    }
   }
   const result = await new WorkerOrchestrator({
     store,

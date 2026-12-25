@@ -520,10 +520,79 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
       assert.deepEqual(fake.removed, [])
       assert.deepEqual(
         alerts.map(({ kind, containerId }) => [kind, containerId]),
-        [["failed-target-left-running", newId]]
+        [
+          ["failed-target-left-running", newId],
+          // Docker answers nothing about the old worker either.
+          ...(cause === "unobservable" ? [["service-unavailable", "worker-a-live"]] : []),
+        ]
       )
       const log = logs.find((entry) => entry["event"] === "deploy.worker.unused-left-running")
       assert.equal(log?.["container_id"], newId)
+    }
+  })
+
+  it("signals the old worker only while the new one is ready, and restores the state otherwise", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const before = await f.store.readService("worker")
+    const fake = fakeWorkerRuntime()
+    f.setAfterRenameHook(() => {
+      f.setAfterRenameHook(undefined)
+      fake.release("worker-b-g4-fake")
+    })
+    const alerts: WorkerAlert[] = []
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 50, drainTimeoutMs: 50 },
+      pollIntervalMs: 5,
+      onAlert: (alert) => alerts.push(alert),
+    })
+    await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("readiness"))
+    assert.deepEqual(fake.signals, [])
+    assert.deepEqual((await f.store.readService("worker")).slots, before.slots)
+    assert.deepEqual(alerts, [], "the old worker never stopped working")
+    assert.deepEqual((await orchestrator.promote("sha256:next")).unavailable, [])
+  })
+
+  it("alerts when the new worker stops after the old one was signalled, also in retire()", async () => {
+    for (const old of ["exits", "keeps draining"] as const) {
+      const f = fixture()
+      await f.initialize("a")
+      const fake = fakeWorkerRuntime()
+      if (old === "keeps draining") fake.keepAlive("worker-a-live")
+      const alerts: WorkerAlert[] = []
+      const orchestrator = new WorkerOrchestrator({
+        store: f.store,
+        runtime: {
+          ...fake.runtime,
+          signalTerm: async (instance) => {
+            await fake.runtime.signalTerm(instance)
+            fake.release("worker-b-g4-fake")
+          },
+        },
+        timing: { startupTimeoutMs: 50, drainTimeoutMs: 50 },
+        pollIntervalMs: 5,
+        onAlert: (alert) => alerts.push(alert),
+      })
+      const entry = {
+        service: "worker",
+        slot: "b",
+        containerId: "worker-b-g4-fake",
+        reason: "stopped",
+      }
+      const promoted = await orchestrator.promote("sha256:next")
+      assert.deepEqual([promoted.alert, promoted.unavailable], [true, [entry]])
+      assert.equal(promoted.retired, old === "exits")
+      const retired = await orchestrator.retire()
+      assert.deepEqual([retired.alert, retired.unavailable], [true, [entry]])
+      assert.deepEqual(
+        alerts.map(({ kind }) => kind),
+        ["service-unavailable", "service-unavailable"]
+      )
+      fake.release("worker-a-live")
+      await orchestrator.retire()
+      assert.deepEqual((await orchestrator.promote("sha256:fix")).unavailable, [])
     }
   })
 

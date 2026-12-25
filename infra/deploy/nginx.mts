@@ -25,6 +25,15 @@ import { randomBytes } from "node:crypto"
 import { join, relative } from "node:path"
 
 import {
+  READINESS_DIAGNOSTIC_ALLOWANCE_MS,
+  messageOf,
+  observeHealth,
+  withTimeout,
+  type SlotHealth,
+  type Unavailable,
+  type UnavailableAlert,
+} from "./health.mts"
+import {
   activeContainerIdFor,
   activeSlotOf,
   assertPromotionAllowed,
@@ -156,8 +165,12 @@ export type EdgeDeployResult = {
   readonly activeSlot: Slot
   readonly retired: boolean
   readonly drainingSlot: Slot | null
+  // True when this operation raised an alert.
   readonly alert: boolean
   readonly generation: number
+  // Not empty when the active slot of the service, or of another one that the reload may have moved,
+  // was not ready at the very end.
+  readonly unavailable: readonly Unavailable<EdgeService>[]
 }
 
 export type LeftRunningReason =
@@ -165,8 +178,6 @@ export type LeftRunningReason =
   | "suspect_workers_alive"
   | "termination_failed"
   | "previous_slot_not_ready"
-
-export type UnavailableReason = Exclude<SlotHealth, "ready">
 
 export type NginxAlert =
   | {
@@ -187,27 +198,15 @@ export type NginxAlert =
       readonly reason: LeftRunningReason
       readonly observedAt: string
     }
-  | {
-      // recover() finished, but nothing serves this service: a new version must be promoted.
-      readonly service: EdgeService
-      readonly slot: Slot
-      readonly kind: "service-unavailable"
-      readonly containerId: string | null
-      readonly reason: UnavailableReason
-      readonly observedAt: string
-    }
+  // Nothing serves this service at the end of an operation, whatever the operation returned.
+  | UnavailableAlert<EdgeService>
 
 export type EdgeRecoveryResult = {
   readonly includeRestored: boolean
   // Slots that became active because they were ready and the recorded one was not on the air.
   readonly adopted: readonly EdgeSlotInstance[]
   // Services that no ready slot serves. Never empty when some active slot is not ready.
-  readonly unavailable: readonly {
-    readonly service: EdgeService
-    readonly slot: Slot
-    readonly containerId: string | null
-    readonly reason: UnavailableReason
-  }[]
+  readonly unavailable: readonly Unavailable<EdgeService>[]
   // Containers that no state file records, found in slots that are not in use.
   readonly orphans: readonly (EdgeSlotInstance & { readonly terminated: boolean })[]
 }
@@ -233,32 +232,6 @@ const failure = (stage: string, error: unknown, details: Record<string, unknown>
   )
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
-
-// Long enough to tell a stable container from one that keeps restarting.
-const READINESS_WINDOW_MS = 15_000
-
-// Runtime readiness diagnostics run after the readiness deadline; the outer safety timeout must
-// leave room for them to finish before it wins with a generic error.
-const READINESS_DIAGNOSTIC_ALLOWANCE_MS = 30_000
-
-const withTimeout = async <T,>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  label: string
-): Promise<T> => {
-  let timer: NodeJS.Timeout | undefined
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${label} timed out after ${timeoutMs} ms`)),
-      timeoutMs
-    )
-  })
-  try {
-    return await Promise.race([promise, timeout])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
 
 const writeBytesRaw = (path: string, bytes: Buffer): void => {
   const temporary = `${path}.${process.pid}.${randomBytes(5).toString("hex")}.tmp`
@@ -337,10 +310,6 @@ type Deferral = {
   readonly blockingService?: string
 }
 
-// Taken from the readiness probe now. "not_ready" is a container that exists and does not serve:
-// it fails the probe, is paused or keeps restarting.
-type SlotHealth = "ready" | "not_ready" | "stopped" | "unobservable"
-
 type ObservedSlot = {
   readonly instance: EdgeSlotInstance | undefined
   readonly health: SlotHealth
@@ -359,9 +328,6 @@ type RoutePlan = {
   // A running container of the other slot that no state records and the plan does not use.
   readonly orphan: EdgeSlotInstance | undefined
 }
-
-const messageOf = (error: unknown): string =>
-  error instanceof Error ? error.message : String(error)
 
 const includeSlotOf = (include: string, service: EdgeService): Slot | undefined => {
   try {
@@ -446,6 +412,28 @@ const copyTreeRewritten = (
     }
   }
 }
+
+type SwapRequest =
+  | {
+      readonly mode: "promotion" | "rollback"
+      readonly targetSlot: Slot
+      readonly startNew: true
+      readonly digest: string
+      readonly generation: number
+    }
+  | {
+      readonly mode: "rollback"
+      readonly targetSlot: Slot
+      readonly startNew: false
+      readonly existingInstance: EdgeSlotInstance
+      readonly generation: number
+      readonly digest: string
+    }
+
+// Errors that already say what happened and keep their code for the operator.
+const isReported = (error: unknown): error is OrchestratorError =>
+  error instanceof OrchestratorError &&
+  ["deployment_failed", ORPHAN_SLOT_CONTAINER, RECOVERY_REQUIRED].includes(error.code)
 
 export class NginxEdgeOrchestrator {
   private readonly options: NginxEdgeOptions
@@ -722,11 +710,14 @@ export class NginxEdgeOrchestrator {
   }
 
   // Proves that the include already on disk is the one loaded. Must be called after writing it.
+  // `confirm` checks again, right before the reload, what the caller decided from; it may throw.
   private async proveLoadedInclude(
-    retiring: ReadonlySet<number>
+    retiring: ReadonlySet<number>,
+    confirm: () => Promise<void>
   ): Promise<LoadedIncludeProof | undefined> {
     const settled = await this.settledWorkers()
     if (!settled) return undefined
+    await confirm()
     const reload = await this.reloadNginx("nginx reload")
     if (!reload.ok) return undefined
     return this.waitForReplacement(settled, this.settleTimeoutMs, retiring)
@@ -811,31 +802,63 @@ export class NginxEdgeOrchestrator {
     }
   }
 
-  // Readiness at this moment. A container that restarts again and again is given the time that the
-  // probe needs to tell it apart from a stable one.
   private async observeSlot(instance: EdgeSlotInstance | undefined): Promise<ObservedSlot> {
-    if (!instance?.containerId)
+    if (!instance?.containerId) {
       return { instance: undefined, health: "stopped", cause: "no container" }
-    const window = Math.min(this.options.timing.startupTimeoutMs, READINESS_WINDOW_MS)
-    let cause = "the readiness probe failed"
-    try {
-      const ready = await withTimeout(
-        this.options.runtime.waitReady(instance, window),
-        window + READINESS_DIAGNOSTIC_ALLOWANCE_MS,
-        "readiness observation"
-      )
-      if (ready) return { instance, health: "ready", cause: "" }
-    } catch (error) {
-      cause = messageOf(error)
-      if (error instanceof OrchestratorError && error.code === SLOT_OBSERVATION_FAILED) {
-        return { instance, health: "unobservable", cause }
-      }
     }
+    const { runtime, timing } = this.options
+    return { instance, ...(await observeHealth(runtime, instance, timing.startupTimeoutMs)) }
+  }
+
+  // The last word of every operation: whatever was checked on the way may have changed since, and
+  // the last probe before a reload or a signal always leaves a window. `touched` are the services
+  // whose traffic the operation may have moved. After a failure that left a target running, another
+  // alert already names it, and which slot is on the air is unknown.
+  private async closing<T extends { readonly alert: boolean }>(
+    touched: ReadonlySet<EdgeService>,
+    run: () => Promise<T>
+  ): Promise<T & { readonly unavailable: readonly Unavailable<EdgeService>[] }> {
+    let result: T
     try {
-      const alive = await this.options.runtime.isAlive(instance)
-      return { instance, health: alive ? "not_ready" : "stopped", cause }
+      result = await run()
     } catch (error) {
-      return { instance, health: "unobservable", cause: messageOf(error) }
+      try {
+        const include = readFileSync(this.activeIncludePath, "utf8")
+        for (const service of touched) {
+          const state = await this.options.store.readService(service)
+          if (!(await this.loadedRoute(service, state, include)).certain) continue
+          this.alertUnavailable(await this.unavailableNow([service]))
+        }
+      } catch {
+        // The original failure is what matters.
+      }
+      throw error
+    }
+    const unavailable = await this.unavailableNow([...touched])
+    this.alertUnavailable(unavailable)
+    return { ...result, alert: result.alert || unavailable.length > 0, unavailable }
+  }
+
+  private async unavailableNow(
+    services: readonly EdgeService[]
+  ): Promise<readonly Unavailable<EdgeService>[]> {
+    const found = await Promise.all(
+      services.map(async (service) => {
+        const state = await this.options.store.readService(service)
+        const instance = this.instanceFromRecord(service, state.slots[activeSlotOf(state)])
+        const { slot, containerId } = instance
+        const { health } = await this.observeSlot(instance)
+        return health === "ready" ? [] : [{ service, slot, containerId, reason: health }]
+      })
+    )
+    return found.flat()
+  }
+
+  private alertUnavailable(entries: readonly Unavailable<EdgeService>[]): void {
+    for (const entry of entries) {
+      const observedAt = this.clock.now().toISOString()
+      this.options.onLog?.({ event: "deploy.nginx.service-unavailable", ...entry })
+      this.options.onAlert?.({ ...entry, kind: "service-unavailable", observedAt })
     }
   }
 
@@ -952,19 +975,24 @@ export class NginxEdgeOrchestrator {
   }
 
   // Nginx loads the include for every service at once. Before a reload, each service must either be
-  // known not to change or already have its traffic planned to where the include sends it.
+  // known not to change or already have its traffic planned to where the include sends it. Returns
+  // the services of the second kind, whose traffic the reload may move.
   private async assertReloadIsSafe(
     states: Record<EdgeService, ServiceState>,
     except?: EdgeService
-  ): Promise<void> {
+  ): Promise<readonly EdgeService[]> {
     const include = readFileSync(this.activeIncludePath, "utf8")
+    const moved: EdgeService[] = []
     for (const service of EDGE_SERVICES) {
       if (service === except) continue
       let cause = "its traffic must first go to the slot that is ready"
       try {
         if ((await this.loadedRoute(service, states[service], include)).certain) continue
         const plan = await this.planRoute(service, states[service], include)
-        if (plan.destination === plan.includeSlot) continue
+        if (plan.destination === plan.includeSlot) {
+          moved.push(service)
+          continue
+        }
       } catch (error) {
         cause = messageOf(error)
       }
@@ -974,6 +1002,19 @@ export class NginxEdgeOrchestrator {
         { service }
       )
     }
+    return moved
+  }
+
+  // The client of an operation that died may create its container at any moment.
+  private async assertAlone({ service, slot, containerId }: EdgeSlotInstance): Promise<void> {
+    const live = await this.options.runtime.liveInSlot({ service, slot })
+    const others = live.filter((entry) => entry.containerId !== containerId)
+    if (others.length === 0) return
+    throw new OrchestratorError(
+      ORPHAN_SLOT_CONTAINER,
+      `another container appeared in ${service} slot ${slot} during the start`,
+      { service, slot, containerIds: others.map((entry) => entry.containerId) }
+    )
   }
 
   private observationFailure(instance: EdgeSlotInstance, error: unknown): OrchestratorError {
@@ -1049,7 +1090,6 @@ export class NginxEdgeOrchestrator {
       const active = activeSlotOf(state)
       const target = otherSlotOf(active)
       assertPromotionAllowed(state, { kind: "promotion", targetSlot: target })
-      await this.assertReloadIsSafe(states, service)
       return this.swapTo(service, states, {
         mode: "promotion",
         targetSlot: target,
@@ -1104,7 +1144,6 @@ export class NginxEdgeOrchestrator {
             { service, slot: target, containerId: instance.containerId }
           )
         }
-        await this.assertReloadIsSafe(states, service)
         return this.swapTo(service, states, {
           mode: "rollback",
           targetSlot: target,
@@ -1116,7 +1155,6 @@ export class NginxEdgeOrchestrator {
       }
       const target = otherSlotOf(active)
       assertPromotionAllowed(state, { kind: "rollback", targetSlot: target })
-      await this.assertReloadIsSafe(states, service)
       const targetRecord = state.slots[target]
       const rollbackDigest = digest ?? targetRecord.digest
       if (!rollbackDigest) {
@@ -1139,23 +1177,18 @@ export class NginxEdgeOrchestrator {
   private async swapTo(
     service: EdgeService,
     states: Record<EdgeService, ServiceState>,
-    request:
-      | {
-          readonly mode: "promotion" | "rollback"
-          readonly targetSlot: Slot
-          readonly startNew: true
-          readonly digest: string
-          readonly generation: number
-        }
-      | {
-          readonly mode: "rollback"
-          readonly targetSlot: Slot
-          readonly startNew: false
-          readonly existingInstance: EdgeSlotInstance
-          readonly generation: number
-          readonly digest: string
-        }
+    request: SwapRequest
   ): Promise<EdgeDeployResult> {
+    const touched = new Set([service, ...(await this.assertReloadIsSafe(states, service))])
+    return this.closing(touched, () => this.switchTraffic(service, states, request, touched))
+  }
+
+  private async switchTraffic(
+    service: EdgeService,
+    states: Record<EdgeService, ServiceState>,
+    request: SwapRequest,
+    touched: Set<EdgeService>
+  ): Promise<Omit<EdgeDeployResult, "unavailable">> {
     const state = states[service]
     const activeSlot = activeSlotOf(state)
     const previousActiveRecord = state.slots[activeSlot]
@@ -1182,12 +1215,7 @@ export class NginxEdgeOrchestrator {
       try {
         return await run()
       } catch (error) {
-        if (
-          error instanceof OrchestratorError &&
-          (error.code === "deployment_failed" || error.code === ORPHAN_SLOT_CONTAINER)
-        ) {
-          throw error
-        }
+        if (isReported(error)) throw error
         throw failure(stage, error, { service, mode: request.mode, targetSlot, activeSlot })
       }
     }
@@ -1233,17 +1261,6 @@ export class NginxEdgeOrchestrator {
             }
           )
         }
-        // The client of an operation that died may have created another container meanwhile.
-        await step("startup", async () => {
-          const live = await this.options.runtime.liveInSlot({ service, slot: targetSlot })
-          const others = live.filter(({ containerId }) => containerId !== started.containerId)
-          if (others.length === 0) return
-          throw new OrchestratorError(
-            ORPHAN_SLOT_CONTAINER,
-            `another container appeared in ${service} slot ${targetSlot} during the start`,
-            { service, slot: targetSlot, containerIds: others.map((entry) => entry.containerId) }
-          )
-        })
       }
 
       const candidateContent = this.renderCandidate(service, states, targetSlot)
@@ -1316,6 +1333,16 @@ export class NginxEdgeOrchestrator {
           { service, mode: request.mode, targetSlot, activeSlot }
         )
       }
+      // Whatever was checked before the target started may have changed since. The target comes
+      // last, closest to the reload.
+      await step("readiness", async () => {
+        if (createdTarget) await this.assertAlone(createdTarget)
+        for (const moved of await this.assertReloadIsSafe(states, service)) touched.add(moved)
+        const { health, cause } = await this.observeSlot(targetInstance)
+        if (health !== "ready") {
+          throw new Error(`${service} slot ${targetSlot} is no longer ready: ${cause}`)
+        }
+      })
       reloadAttempted = true
       const reload = await step("reload", () => this.reloadNginx("nginx reload"))
       await step("reload", () => this.stage("after-reload"))
@@ -1432,7 +1459,13 @@ export class NginxEdgeOrchestrator {
           : { kind: "unexposed" }
       this.safeClearCandidate({ service, mode: request.mode, stage: currentStage })
       if (request.startNew) {
-        if (createdTarget) await this.stopFailedTarget(createdTarget, request.mode, outcome)
+        if (createdTarget) {
+          const replaced =
+            error instanceof OrchestratorError && error.code === ORPHAN_SLOT_CONTAINER
+              ? undefined
+              : this.instanceFromRecord(service, previousActiveRecord)
+          await this.stopFailedTarget(createdTarget, replaced, request.mode, outcome)
+        }
       } else if (workersBefore) {
         await this.settleFailedRollback(
           request.existingInstance,
@@ -1440,12 +1473,7 @@ export class NginxEdgeOrchestrator {
           unprovenBefore ? workersBefore.workerPids : undefined
         )
       }
-      if (
-        error instanceof OrchestratorError &&
-        (error.code === "deployment_failed" || error.code === ORPHAN_SLOT_CONTAINER)
-      ) {
-        throw error
-      }
+      if (isReported(error)) throw error
       throw failure(currentStage, error, {
         service,
         mode: request.mode,
@@ -1461,85 +1489,100 @@ export class NginxEdgeOrchestrator {
     readonly retired: boolean
     readonly alert: boolean
     readonly retireAttempts: number
+    readonly unavailable: readonly Unavailable<EdgeService>[]
   }> {
     return this.withLock("retire", async () => {
       const state = await this.ensureServiceCoherent(service)
-      await this.removeStopped(service)
-      const draining = (["a", "b"] as const).filter(
-        (slot) => state.slots[slot].state === "draining"
-      )
-      if (draining.length === 0) {
-        return { service, slot: null, retired: true, alert: false, retireAttempts: 0 }
-      }
-      const slot = draining[0]
-      if (!slot) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
-      let record = state.slots[slot]
-      let gone = false
-      let deferral: Deferral = {}
-      try {
-        const recordedPids = record.retiringWorkerPids ?? []
-        if (record.terminationSentAt) {
-          // The workers were proven absent before the marker was written.
-          gone = true
-        } else if (record.retirementBlockedAt || recordedPids.length === 0) {
-          // Nothing proves which workers may use this slot. The proof lists every living worker that
-          // is not of the coherent include just loaded, so it replaces any older list.
-          const states = await this.ensureStates()
-          await this.assertReloadIsSafe(states)
-          const proof = await this.proveLoadedInclude(retiringPidsOf(states))
-          if (proof) {
-            const proven: SlotRecord = {
-              ...withoutGuard(record),
-              retiringWorkerPids: proof.suspectPids,
-              updatedAt: this.clock.now().toISOString(),
-            }
-            await this.options.store.saveSlot(proven)
-            record = proven
-            gone = await this.waitForOldWorkersGone(
-              proof.suspectPids,
-              this.options.timing.retireTimeoutMs
-            )
-          }
-        } else {
-          const current = await this.observeWorkers()
-          gone = !current.workerPids.some((pid) => recordedPids.includes(pid))
-        }
-      } catch (error) {
-        gone = false
-        if (
-          error instanceof OrchestratorError &&
-          (error.code === RECOVERY_REQUIRED || error.code === STATE_CORRUPT)
-        ) {
-          deferral = {
-            reason: "recovery_required",
-            blockingService: String(error.details["service"]),
-          }
-        }
-      }
-      if (gone) {
-        const retirement = await this.retireOldSlot(service, slot, {
-          ...record,
-          retireAttempts: record.retireAttempts + 1,
+      const touched = new Set([service])
+      return this.closing(touched, () => this.retireDraining(service, state, touched))
+    })
+  }
+
+  private async retireDraining(
+    service: EdgeService,
+    state: ServiceState,
+    touched: Set<EdgeService>
+  ): Promise<{
+    readonly service: EdgeService
+    readonly slot: Slot | null
+    readonly retired: boolean
+    readonly alert: boolean
+    readonly retireAttempts: number
+  }> {
+    await this.removeStopped(service)
+    const draining = (["a", "b"] as const).filter((slot) => state.slots[slot].state === "draining")
+    if (draining.length === 0) {
+      return { service, slot: null, retired: true, alert: false, retireAttempts: 0 }
+    }
+    const slot = draining[0]
+    if (!slot) throw new OrchestratorError("invalid_slot_state", "draining slot is missing")
+    let record = state.slots[slot]
+    let gone = false
+    let deferral: Deferral = {}
+    try {
+      const recordedPids = record.retiringWorkerPids ?? []
+      if (record.terminationSentAt) {
+        // The workers were proven absent before the marker was written.
+        gone = true
+      } else if (record.retirementBlockedAt || recordedPids.length === 0) {
+        // Nothing proves which workers may use this slot. The proof lists every living worker that
+        // is not of the coherent include just loaded, so it replaces any older list.
+        const states = await this.ensureStates()
+        const proof = await this.proveLoadedInclude(retiringPidsOf(states), async () => {
+          for (const moved of await this.assertReloadIsSafe(states)) touched.add(moved)
         })
-        return {
-          service,
-          slot,
-          retired: retirement.retired,
-          alert: retirement.alert,
-          retireAttempts: record.retireAttempts + 1,
+        if (proof) {
+          const proven: SlotRecord = {
+            ...withoutGuard(record),
+            retiringWorkerPids: proof.suspectPids,
+            updatedAt: this.clock.now().toISOString(),
+          }
+          await this.options.store.saveSlot(proven)
+          record = proven
+          gone = await this.waitForOldWorkersGone(
+            proof.suspectPids,
+            this.options.timing.retireTimeoutMs
+          )
+        }
+      } else {
+        const current = await this.observeWorkers()
+        gone = !current.workerPids.some((pid) => recordedPids.includes(pid))
+      }
+    } catch (error) {
+      gone = false
+      if (
+        error instanceof OrchestratorError &&
+        (error.code === RECOVERY_REQUIRED || error.code === STATE_CORRUPT)
+      ) {
+        deferral = {
+          reason: "recovery_required",
+          blockingService: String(error.details["service"]),
         }
       }
-      const attempt = this.recordRetireAttempt(service, slot, record, deferral)
-      await this.options.store.saveSlot(attempt.record)
-      if (!attempt.alert) this.logDeferred(service, slot, attempt.record, deferral)
+    }
+    if (gone) {
+      const retirement = await this.retireOldSlot(service, slot, {
+        ...record,
+        retireAttempts: record.retireAttempts + 1,
+      })
       return {
         service,
         slot,
-        retired: false,
-        alert: attempt.alert,
-        retireAttempts: attempt.record.retireAttempts,
+        retired: retirement.retired,
+        alert: retirement.alert,
+        retireAttempts: record.retireAttempts + 1,
       }
-    })
+    }
+    const attempt = this.recordRetireAttempt(service, slot, record, deferral)
+    await this.options.store.saveSlot(attempt.record)
+    if (!attempt.alert) this.logDeferred(service, slot, attempt.record, deferral)
+    return {
+      service,
+      slot,
+      retired: false,
+      alert: attempt.alert,
+      retireAttempts: attempt.record.retireAttempts,
+    }
   }
 
   // Repairs what a killed or failed operation left behind. All services are observed and planned
@@ -1592,7 +1635,18 @@ export class NginxEdgeOrchestrator {
         this.options.controller.testActive(timeoutMs)
       )
       if (!test.ok) throw failure("active-test", new Error(test.output))
-      const proof = await this.proveLoadedInclude(retiringPidsOf(states))
+      const proof = await this.proveLoadedInclude(retiringPidsOf(states), async () => {
+        for (const { service, certain, health, instance } of plans) {
+          if (certain || health !== "ready") continue
+          const { health: current, cause } = await this.observeSlot(instance)
+          if (current === "ready") continue
+          throw new OrchestratorError(
+            RECOVERY_REQUIRED,
+            `the slot chosen for ${service} stopped being ready before the reload; run recover() again: ${cause}`,
+            { service }
+          )
+        }
+      })
       if (!proof) {
         throw failure(
           "recover-generation",
@@ -1614,15 +1668,7 @@ export class NginxEdgeOrchestrator {
       }
 
       const orphans: (EdgeSlotInstance & { terminated: boolean })[] = []
-      const unavailable: EdgeRecoveryResult["unavailable"][number][] = []
-      for (const plan of plans) {
-        const { service, orphan } = plan
-        const health =
-          plan.health === "ready" ? (await this.observeSlot(plan.instance)).health : plan.health
-        if (health !== "ready") {
-          const containerId = plan.instance?.containerId ?? null
-          unavailable.push({ service, slot: plan.destination, containerId, reason: health })
-        }
+      for (const { service, orphan, health, instance } of plans) {
         if (orphan) {
           const terminated =
             health === "ready" &&
@@ -1630,6 +1676,8 @@ export class NginxEdgeOrchestrator {
               proof.suspectPids,
               this.options.timing.retireTimeoutMs
             )) &&
+            // The wait may be long, and the orphan may be all that is left.
+            (await this.observeSlot(instance)).health === "ready" &&
             (await this.options.runtime
               .terminate(orphan, this.terminationTimeout())
               .catch(() => false))
@@ -1646,6 +1694,22 @@ export class NginxEdgeOrchestrator {
         }
         await this.removeStopped(service)
       }
+      const chosen = plans.filter(({ health }) => health === "ready").map(({ service }) => service)
+      const unavailable = [
+        ...plans.flatMap(({ service, destination, instance, health }) =>
+          health === "ready"
+            ? []
+            : [
+                {
+                  service,
+                  slot: destination,
+                  containerId: instance?.containerId ?? null,
+                  reason: health,
+                },
+              ]
+        ),
+        ...(await this.unavailableNow(chosen)),
+      ]
       this.options.onLog?.({
         event:
           unavailable.length > 0 ? "deploy.nginx.recovery-incomplete" : "deploy.nginx.recovered",
@@ -1654,13 +1718,7 @@ export class NginxEdgeOrchestrator {
         orphans: orphans.map(({ containerId, terminated }) => ({ containerId, terminated })),
         unavailable,
       })
-      for (const entry of unavailable) {
-        this.options.onAlert?.({
-          ...entry,
-          kind: "service-unavailable",
-          observedAt: this.clock.now().toISOString(),
-        })
-      }
+      this.alertUnavailable(unavailable)
       return { includeRestored, adopted, orphans, unavailable }
     })
   }
@@ -1691,8 +1749,11 @@ export class NginxEdgeOrchestrator {
     })
   }
 
+  // `previous` is the slot that keeps the traffic. If it stopped being ready meanwhile and the target
+  // is, the target is the only way back: recover() adopts it.
   private async stopFailedTarget(
     target: EdgeSlotInstance,
+    previous: EdgeSlotInstance | undefined,
     mode: "promotion" | "rollback",
     outcome: RestoreOutcome
   ): Promise<void> {
@@ -1705,6 +1766,14 @@ export class NginxEdgeOrchestrator {
       !(await this.waitForOldWorkersGone(outcome.suspectPids, this.options.timing.retireTimeoutMs))
     ) {
       this.reportLeftRunning(target, mode, "suspect_workers_alive", outcome.suspectPids)
+      return
+    }
+    if (
+      previous &&
+      (await this.observeSlot(previous)).health !== "ready" &&
+      (await this.observeSlot(target)).health === "ready"
+    ) {
+      this.reportLeftRunning(target, mode, "previous_slot_not_ready", [])
       return
     }
     const terminated = await this.options.runtime
@@ -1934,14 +2003,14 @@ export class NginxEdgeOrchestrator {
       }
     }
 
-    const hold = await this.retirementHold(service, instance)
-    if (hold) return this.deferRetirement(service, slot, hold)
-
     try {
       await this.stage("before-terminate")
     } catch (error) {
       throw failure("before-terminate", error, { service, slot })
     }
+    const hold = await this.retirementHold(service, instance)
+    if (hold) return this.deferRetirement(service, slot, hold)
+
     const signaledAt = this.clock.now().toISOString()
     const marked: SlotRecord = {
       ...initialRecord,

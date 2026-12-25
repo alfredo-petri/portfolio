@@ -1,12 +1,14 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { describe, it, type TestContext } from "node:test"
 
 import {
   ORPHAN_SLOT_CONTAINER,
   OrchestratorError,
+  RECOVERY_REQUIRED,
   RECOVERY_SLOT_NOT_READY,
   SLOT_OBSERVATION_FAILED,
+  renderUpstreams,
 } from "../../state.mts"
 import { crash, createModelFixture, failsAt, type ModelFixture } from "../helpers/model-fixture.mts"
 
@@ -351,6 +353,151 @@ describe("a failed switch is not undone towards a slot that is not ready", () =>
       )
       assert.equal(f.model.reloadCalls, reloads)
     }
+  })
+})
+
+describe("what was checked early is checked again before it is used", () => {
+  // The API is on the air in slot b, while the include and the state say a.
+  const apiOnTheOtherSlot = async (t: TestContext) => {
+    const f = await fixture(t)
+    let reloads = 0
+    const reload = async () =>
+      ++reloads === 1 ? f.model.controller.reload() : { ok: false, output: "injected" }
+    const failing = f.build(
+      (stage) => {
+        if (stage === "after-generation") throw new Error("injected")
+      },
+      { runtime: f.model.runtime, controller: { ...f.model.controller, reload } }
+    )
+    await assert.rejects(() => failing.promote("api", "sha256:next"))
+    assert.equal(f.model.routedTo("api"), "b")
+    return f
+  }
+
+  it("does not reload when the target stopped after its readiness", async (t) => {
+    for (const operation of ["promote", "rollback"] as const) {
+      const f = await fixture(t)
+      const [from, target] =
+        operation === "promote" ? (["a", "api-b-g4"] as const) : (["b", "api-a-g3"] as const)
+      if (operation === "rollback") {
+        f.model.keepStreams = true
+        await f.build().promote("api", "sha256:next")
+        f.model.finishStreams()
+      }
+      const reloads = f.model.reloadCalls
+      const edge = f.build((stage) => {
+        if (stage === "before-reload") f.model.setHealth(target, "stopped")
+      })
+      await assert.rejects(
+        () => (operation === "promote" ? edge.promote("api", "sha256:new") : edge.rollback("api")),
+        failsAt("readiness")
+      )
+      assert.equal(f.model.reloadCalls, reloads)
+      assert.equal(f.model.routedTo("api"), from)
+      assert.deepEqual([...f.model.violations, ...f.model.signals], [])
+      assert.deepEqual(f.alerts, [], "the service was never off the air")
+    }
+  })
+
+  it("refuses without switching when a neighbour stops while the target starts", async (t) => {
+    const f = await apiOnTheOtherSlot(t)
+    const include = readFileSync(f.includePath, "utf8")
+    const reloads = f.model.reloadCalls
+    const edge = f.build((stage) => {
+      if (stage === "after-ready") f.model.setHealth("api-a-g3", "stopped")
+    })
+    await assert.rejects(
+      () => edge.promote("web", "sha256:new"),
+      (error: unknown) =>
+        error instanceof OrchestratorError &&
+        error.code === RECOVERY_REQUIRED &&
+        error.details["service"] === "api"
+    )
+    assert.equal(f.model.reloadCalls, reloads)
+    assert.equal(readFileSync(f.includePath, "utf8"), include)
+    assert.deepEqual([f.model.routedTo("api"), f.model.routedTo("web")], ["b", "a"])
+    assert.deepEqual(f.model.containersOf("web"), [{ containerId: "web-a-g3", alive: true }])
+    assert.deepEqual(f.model.violations, [])
+  })
+
+  it("rollback() refuses before touching anything while a neighbour needs recover()", async (t) => {
+    for (const previous of ["draining", "retired"] as const) {
+      const f = await fixture(t)
+      f.model.keepStreams = previous === "draining"
+      await f.build().promote("web", "sha256:next")
+      f.model.finishStreams()
+      await crash(f, { operation: "promote", stage: "after-generation" })
+      const model = f.reopen()
+      model.finishStreams()
+      const route = model.routedTo("web")
+      // The state and the include of the API agree again, but it is on the air in slot b.
+      writeFileSync(
+        f.includePath,
+        renderUpstreams({
+          web: await f.store.readService("web"),
+          api: await f.store.readService("api"),
+          rum: await f.store.readService("rum"),
+        })
+      )
+      model.setHealth("api-a-g3", "stopped")
+      const web = async () => JSON.stringify(await f.store.readService("web"))
+      const before = [await web(), readFileSync(f.modelFile, "utf8")]
+      await assertUntouchedBy(
+        f,
+        () => model.signals,
+        () => f.build(undefined, model).rollback("web"),
+        { code: RECOVERY_REQUIRED }
+      )
+      assert.deepEqual([await web(), readFileSync(f.modelFile, "utf8")], before, previous)
+      assert.deepEqual([model.routedTo("web"), model.routedTo("api")], [route, "b"])
+    }
+  })
+})
+
+describe("a service that is down at the end is reported, whatever the operation did", () => {
+  it("promote() and retire() say so for any health of the previous slot", async (t) => {
+    for (const previous of ["ready", "unready", "stopped"] as const) {
+      const f = await fixture(t)
+      const edge = f.build((stage) => {
+        if (stage !== "before-wait-workers") return
+        f.model.setHealth("api-b-g4", "stopped")
+        f.model.setHealth("api-a-g3", previous)
+      })
+      const entry = { service: "api", slot: "b", containerId: "api-b-g4", reason: "stopped" }
+      const promoted = await edge.promote("api", "sha256:next")
+      assert.deepEqual([promoted.alert, promoted.unavailable], [true, [entry]], previous)
+      assert.equal(promoted.retired, previous !== "ready")
+      const alerts = f.alerts.splice(0)
+      assert.deepEqual(
+        alerts.map(({ kind }) => kind),
+        ["service-unavailable"]
+      )
+      const retired = await f.build().retire("api")
+      assert.deepEqual([retired.alert, retired.unavailable], [true, [entry]])
+      assert.equal(f.alerts[0]?.kind, "service-unavailable")
+
+      // The documented way out.
+      const recovered = await f.build().recover()
+      assert.equal(recovered.unavailable.length, previous === "ready" ? 0 : 1)
+      assert.equal((await f.build().retire("api")).retired, true)
+      assert.deepEqual((await f.build().promote("api", "sha256:fix")).unavailable, [])
+      assert.equal(f.model.answers("api"), true)
+    }
+  })
+
+  it("keeps the ready target of a failed switch when the previous slot stops meanwhile", async (t) => {
+    const f = await fixture(t)
+    const edge = f.build((stage) => {
+      if (stage !== "after-candidate-test") return
+      f.model.setHealth("api-a-g3", "stopped")
+      throw new Error("injected")
+    })
+    await assert.rejects(() => edge.promote("api", "sha256:next"))
+    assert.deepEqual(f.model.signals, [])
+    const alert = f.alerts.find(({ kind }) => kind === "failed-target-left-running")
+    assert.equal(alert && "reason" in alert && alert.reason, "previous_slot_not_ready")
+    assert.deepEqual((await f.build().recover()).unavailable, [])
+    assert.equal(f.model.routedTo("api"), "b")
   })
 })
 

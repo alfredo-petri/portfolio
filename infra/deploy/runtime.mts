@@ -501,23 +501,6 @@ const requireEnvironmentId = (environmentId: string): void => {
   }
 }
 
-const startContainer = async (
-  context: string,
-  containerName: string,
-  spec: DockerRunSpec
-): Promise<void> => {
-  try {
-    await runContainerSpec(context, containerName, spec)
-  } catch (error) {
-    try {
-      await execDocker(context, ["rm", "-f", "-v", containerName], { allowFailure: true })
-    } catch {
-      // keep the original start failure
-    }
-    throw error
-  }
-}
-
 // True when the probe itself could not run, as opposed to running and reporting an unready slot.
 const probeDidNotRun = (result: DockerResult): boolean =>
   result.status === null ||
@@ -706,6 +689,40 @@ const listOccupants = async (
     })
 }
 
+// Takes back a container that this start created. A worker may already have claimed jobs, so it gets
+// SIGTERM and time to drain, and is only removed once Docker sees it stopped. False when it stays.
+const withdraw = async (
+  context: string,
+  container: string,
+  pollIntervalMs: number
+): Promise<boolean> => {
+  try {
+    await signalContainer(context, container)
+    await waitStopped(context, container, 15_000, pollIntervalMs)
+    const removal = await execDocker(context, ["rm", "-v", container], { allowFailure: true })
+    return removal.status === 0 || /No such container|No such object/i.test(removal.stderr)
+  } catch {
+    return false
+  }
+}
+
+// `docker run` may fail, or give up at its limit, with the container already running.
+const startContainer = async (
+  context: string,
+  containerName: string,
+  spec: DockerRunSpec,
+  pollIntervalMs: number
+): Promise<void> => {
+  try {
+    await runContainerSpec(context, containerName, spec)
+  } catch (error) {
+    if (await withdraw(context, containerName, pollIntervalMs)) throw error
+    throw new Error(`${errorText(error)}; container ${containerName} may still be running`, {
+      cause: error,
+    })
+  }
+}
+
 // A container created by the client of an operation that died may appear at any moment, so the slot
 // is listed again after the start. Two processes on one socket or queue are never kept: the new one,
 // which nothing uses yet, gives way.
@@ -721,9 +738,12 @@ const startAlone = async (options: {
   readonly onStart: () => void
 }): Promise<void> => {
   const { context, containerName, service, slot, known } = options
+  // A recorded ID may be a name, a short ID or a full one; Docker lists the short one.
+  const isKnown = ({ id, name }: SlotOccupant): boolean =>
+    [...known].some((entry) => entry === name || entry.startsWith(id))
   const refuseOccupied = async (details: Record<string, unknown> = {}): Promise<void> => {
     const others = (await listOccupants(context, options.filters)).filter(
-      ({ id, name }) => name !== containerName && !known.has(id) && !known.has(name)
+      (entry) => entry.name !== containerName && !isKnown(entry)
     )
     if (others.length === 0) return
     throw new OrchestratorError(
@@ -734,18 +754,12 @@ const startAlone = async (options: {
   }
   await refuseOccupied()
   options.onStart()
-  await startContainer(context, containerName, options.spec)
+  await startContainer(context, containerName, options.spec, options.pollIntervalMs)
   try {
     await refuseOccupied({ startedContainerId: containerName })
   } catch (error) {
     // Without a confirmed exit it stays, and the refusal above names it.
-    try {
-      await signalContainer(context, containerName)
-      await waitStopped(context, containerName, 15_000, options.pollIntervalMs)
-      await execDocker(context, ["rm", "-v", containerName], { allowFailure: true })
-    } catch {
-      // The labels keep the container visible.
-    }
+    await withdraw(context, containerName, options.pollIntervalMs)
     throw error
   }
 }

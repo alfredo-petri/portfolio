@@ -112,6 +112,8 @@ fi
 if [ "$FAKE_DOCKER_MODE" = "runfail" ]; then
   case "$3" in
     run) echo "Error response from daemon: No such image: portfolio-missing:sentinel" >&2; exit 1;;
+    kill) echo "Error response from daemon: container is not running" >&2; exit 1;;
+    inspect) echo 'created|0|0|0001-01-01T00:00:00Z'; exit 0;;
     rm) exit 0;;
   esac
 fi
@@ -447,7 +449,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
       const log = readFileSync(logPath, "utf8")
       const name = /CALL:.* run -d --name (\S+)/.exec(log)?.[1]
       assert.ok(name, log)
-      assert.match(log, new RegExp(`CALL:.* rm -f -v ${name}`))
+      assert.match(log, new RegExp(`CALL:.* rm -v ${name}`))
       if (kind === "worker") {
         assert.match(log, /--label io\.portfolio\.p3o\.service=worker/)
         assert.match(log, /--label io\.portfolio\.p3o\.slot=b/)
@@ -986,6 +988,42 @@ exit 0`)
           false
         )
       }
+    }
+  })
+
+  it("lets a container drain when its docker run gave up with it already running", async () => {
+    for (const exits of [true, false]) {
+      const docker = programmed(`case "$1" in
+  run) echo 'timeout waiting for the daemon' >&2; exit 125;;
+  kill) ${exits ? "exit 0" : "echo daemon error >&2; exit 1"};;
+  inspect) [ "$count" -lt 3 ] && status=running || status=${exits ? "exited" : "running"}
+    echo "$status|0|0|2026-01-01T00:00:00Z";;
+esac
+exit 0`)
+      const worker = new DockerWorkerRuntime({
+        environmentId: "test-env",
+        context: "rootless",
+        runSpec: () => workerRunSpec,
+        pollIntervalMs: 5,
+      })
+      const error: unknown = await worker
+        .start({ slot: "b", digest: "sha256:next", generation: 4 })
+        .then(
+          () => undefined,
+          (caught: unknown) => caught
+        )
+      const calls = docker.calls()
+      const name = / --name (\S+)/.exec(String(calls.find((call) => call.startsWith("run "))))?.[1]
+      assert.match(String(error), /timeout waiting for the daemon/)
+      const steps = calls.filter((call) => /^(kill|rm) /.test(call))
+      assert.deepEqual(
+        steps,
+        exits
+          ? [`kill --signal SIGTERM ${name}`, `rm -v ${name}`]
+          : [`kill --signal SIGTERM ${name}`]
+      )
+      if (exits) assert.ok(calls.findLastIndex((call) => call.startsWith("inspect ")) >= 3)
+      assert.equal(String(error).includes(`container ${name} may still be running`), !exits)
     }
   })
 

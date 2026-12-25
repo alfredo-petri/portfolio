@@ -21,6 +21,8 @@ export type RuntimeUnderTest = {
 
 export type WorkerRuntimeUnderTest = {
   readonly another: () => WorkerRuntime
+  // The ID that Docker gives to the container, as another tool may have recorded it.
+  readonly fullId: (instance: WorkerInstance) => string
   readonly exists: (instance: WorkerInstance) => boolean
   readonly breakObservation: (instance: WorkerInstance) => void
 }
@@ -146,13 +148,14 @@ export const workerRuntimeContract = (
   })
 
   it("starts beside a known draining worker and refuses an unknown one", async (t) => {
-    const { start } = await setup(t)
+    const { start, fullId } = await setup(t)
     const first = await start("a", 1)
     await assert.rejects(
       () => start("a", 2),
       (error: unknown) => error instanceof OrchestratorError && error.code === ORPHAN_SLOT_CONTAINER
     )
-    await start("a", 3, [first.containerId])
+    const second = await start("a", 3, [first.containerId])
+    await start("a", 4, [fullId(first), fullId(second)])
   })
 
   it("never takes a failed observation for a stopped worker", async (t) => {

@@ -3,6 +3,13 @@
 // starts a new container with the previous digest and its own container ID/generation; the
 // previously signalled process is never reactivated or signalled again.
 import {
+  READINESS_DIAGNOSTIC_ALLOWANCE_MS,
+  observeHealth,
+  withTimeout,
+  type Unavailable,
+  type UnavailableAlert,
+} from "./health.mts"
+import {
   activeContainerIdFor,
   activeSlotOf,
   assertPromotionAllowed,
@@ -78,6 +85,8 @@ export type WorkerAlert =
       readonly kind: "failed-target-left-running"
       readonly observedAt: string
     }
+  // No ready worker is registered at the end of an operation, whatever the operation returned.
+  | UnavailableAlert<"worker">
 
 export type WorkerDeployResult = {
   readonly service: "worker"
@@ -88,7 +97,10 @@ export type WorkerDeployResult = {
   readonly retired: boolean
   readonly drainingSlots: readonly Slot[]
   readonly drainFailures: number
+  // True when this operation raised an alert.
   readonly alert: boolean
+  // Not empty when the active worker was not ready at the very end.
+  readonly unavailable: readonly Unavailable<"worker">[]
 }
 
 export type WorkerOrchestratorOptions = {
@@ -108,34 +120,19 @@ const failure = (stage: string, error: unknown, details: Record<string, unknown>
     { stage, cause: error instanceof Error ? error.message : String(error), ...details }
   )
 
-const withTimeout = async <T,>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  label: string
-): Promise<T> => {
-  let timer: NodeJS.Timeout | undefined
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${label} timed out after ${timeoutMs} ms`)),
-      timeoutMs
-    )
-  })
-  try {
-    return await Promise.race([promise, timeout])
-  } finally {
-    if (timer) clearTimeout(timer)
-  }
-}
-
-// Runtime readiness diagnostics run after the readiness deadline; the outer safety timeout must
-// leave room for them to finish before it wins with a generic error.
-const READINESS_DIAGNOSTIC_ALLOWANCE_MS = 30_000
-
 const stripDraining = (record: SlotRecord): SlotRecord => {
   if (record.drainingProcesses === undefined) return record
   const copy = { ...record }
   Reflect.deleteProperty(copy, "drainingProcesses")
   return copy
+}
+
+type SwapRequest = {
+  readonly state: ServiceState
+  readonly mode: "promotion" | "rollback"
+  readonly targetSlot: Slot
+  readonly digest: string
+  readonly generation: number
 }
 
 export class WorkerOrchestrator {
@@ -393,7 +390,7 @@ export class WorkerOrchestrator {
       const active = activeSlotOf(state)
       const target = otherSlotOf(active)
       assertPromotionAllowed(state, { kind: "promotion", targetSlot: target })
-      return this.swap({
+      return this.swapTo({
         state,
         mode: "promotion",
         targetSlot: target,
@@ -421,7 +418,7 @@ export class WorkerOrchestrator {
             { service: "worker", slot: target }
           )
         }
-        return this.swap({
+        return this.swapTo({
           state,
           mode: "rollback",
           targetSlot: target,
@@ -440,7 +437,7 @@ export class WorkerOrchestrator {
           { service: "worker", slot: target }
         )
       }
-      return this.swap({
+      return this.swapTo({
         state,
         mode: "rollback",
         targetSlot: target,
@@ -464,19 +461,51 @@ export class WorkerOrchestrator {
     }
   }
 
+  // The last word of every operation: the new worker may stop at any moment after its last probe,
+  // also while the old one drains.
+  private async closing<T extends { readonly alert: boolean }>(
+    run: () => Promise<T>
+  ): Promise<T & { readonly unavailable: readonly Unavailable<"worker">[] }> {
+    let result: T
+    try {
+      result = await run()
+    } catch (error) {
+      await this.reportUnavailable().catch(() => undefined)
+      throw error
+    }
+    const unavailable = await this.reportUnavailable()
+    return { ...result, alert: result.alert || unavailable.length > 0, unavailable }
+  }
+
+  private async reportUnavailable(): Promise<readonly Unavailable<"worker">[]> {
+    const state = await this.options.store.readService("worker")
+    const instance = this.instanceFromRecord(state.slots[activeSlotOf(state)])
+    const { health } = await this.observe(instance)
+    if (health === "ready") return []
+    const { slot, containerId } = instance
+    const entry = { service: "worker", slot, containerId, reason: health } as const
+    this.options.onLog?.({ event: "deploy.worker.service-unavailable", ...entry })
+    const observedAt = this.clock.now().toISOString()
+    this.options.onAlert?.({ ...entry, kind: "service-unavailable", observedAt })
+    return [entry]
+  }
+
+  private observe(instance: WorkerInstance) {
+    const { runtime, timing } = this.options
+    return observeHealth(runtime, instance, timing.startupTimeoutMs)
+  }
+
+  private swapTo(request: SwapRequest): Promise<WorkerDeployResult> {
+    return this.closing(() => this.swap(request))
+  }
+
   private async swap({
     state,
     mode,
     targetSlot,
     digest,
     generation,
-  }: {
-    state: ServiceState
-    mode: "promotion" | "rollback"
-    targetSlot: Slot
-    digest: string
-    generation: number
-  }): Promise<WorkerDeployResult> {
+  }: SwapRequest): Promise<Omit<WorkerDeployResult, "unavailable">> {
     const activeSlot = activeSlotOf(state)
     const previousActiveRecord = state.slots[activeSlot]
     const priorTargetRecord = state.slots[targetSlot]
@@ -616,6 +645,20 @@ export class WorkerOrchestrator {
       // State already records the new active worker and the old draining marker before SIGTERM.
       // If signalling fails, the new worker stays registered as active (never an unregistered
       // orphan) and a retry/retire never sends a second SIGTERM.
+      // The new worker is probed as the last thing before the signal: until then the old one still
+      // works and the previous state is still true.
+      const { health, cause } = await this.observe(newInstance)
+      if (health !== "ready") {
+        await this.step("state-restore", () => this.options.store.saveService(state))
+        await this.stopUnusedNew(newInstance)
+        throw failure(
+          "readiness",
+          new Error(
+            `worker slot ${targetSlot} is no longer ready, so slot ${activeSlot} was not signalled: ${cause}`
+          ),
+          { service: "worker", mode, targetSlot, activeSlot }
+        )
+      }
       await this.step("shutdown", () => this.options.runtime.signalTerm(oldInstance))
     }
     this.options.onLog?.({
@@ -812,136 +855,144 @@ export class WorkerOrchestrator {
     readonly retired: boolean
     readonly drainingSlots: readonly Slot[]
     readonly alert: boolean
+    readonly unavailable: readonly Unavailable<"worker">[]
   }> {
     return this.withLock("worker-retire", async () => {
       const state = await this.ensureState()
-      const activeSlot = activeSlotOf(state)
-      const now = this.clock.now()
-      const exitedIds = new Set<string>()
-      let alertNow = false
-      for (const slot of ["a", "b"] as const) {
-        const record = state.slots[slot]
-        if (record.state === "draining") {
-          const instance = this.instanceFromRecord(record)
-          const alive = await this.options.runtime.isAlive(instance).catch(() => true)
-          if (!alive) exitedIds.add(instance.containerId)
-        }
-        for (const process of record.drainingProcesses ?? []) {
-          const instance = this.instanceFromProcess(slot, process)
-          const alive = await this.options.runtime.isAlive(instance).catch(() => true)
-          if (!alive) {
-            exitedIds.add(process.containerId)
-            continue
-          }
-          this.options.onLog?.({
-            event: "deploy.worker.retire-deferred",
-            reason: "termination_pending",
-            slot,
-            container_id: process.containerId,
-            kind: "history",
-            attempt: process.retireAttempts + 1,
-          })
-        }
+      return this.closing(() => this.retireDraining(state))
+    })
+  }
+
+  private async retireDraining(state: ServiceState): Promise<{
+    readonly service: "worker"
+    readonly retired: boolean
+    readonly drainingSlots: readonly Slot[]
+    readonly alert: boolean
+  }> {
+    const activeSlot = activeSlotOf(state)
+    const now = this.clock.now()
+    const exitedIds = new Set<string>()
+    let alertNow = false
+    for (const slot of ["a", "b"] as const) {
+      const record = state.slots[slot]
+      if (record.state === "draining") {
+        const instance = this.instanceFromRecord(record)
+        const alive = await this.options.runtime.isAlive(instance).catch(() => true)
+        if (!alive) exitedIds.add(instance.containerId)
       }
-      const updated: ServiceState = {
-        service: "worker",
-        slots: {
-          ...state.slots,
-          ...Object.fromEntries(
-            (["a", "b"] as const).map((slot) => {
-              const record = state.slots[slot]
-              const recordId =
-                record.containerId ?? activeContainerIdFor("worker", slot, record.generation)
-              const alertHistory = (entries: readonly DrainingProcessRecord[]) =>
-                entries.map((entry) => {
-                  const result = this.emitProcessAlert(slot, entry, now)
-                  if (result.alert) alertNow = true
-                  return result.record
-                })
-              const aliveHistory = alertHistory(
-                (record.drainingProcesses ?? []).filter(
-                  (entry) => !exitedIds.has(entry.containerId)
-                )
-              )
-              if (record.state === "draining" && exitedIds.has(recordId)) {
-                const retired: SlotRecord = {
-                  service: "worker",
-                  slot,
-                  state: "retired",
-                  digest: record.digest,
-                  generation: record.generation,
-                  containerId: record.containerId,
-                  updatedAt: now.toISOString(),
-                  retireAttempts: record.retireAttempts + 1,
-                  ...(record.terminationSentAt
-                    ? { terminationSentAt: record.terminationSentAt }
-                    : {}),
-                  ...(aliveHistory.length > 0 ? { drainingProcesses: aliveHistory } : {}),
-                }
-                this.options.onLog?.({
-                  event: "deploy.worker.retired",
-                  slot,
-                  container_id: record.containerId,
-                  kind: "slot",
-                  outcome: "retired",
-                  attempt: retired.retireAttempts,
-                })
-                return [slot, retired]
+      for (const process of record.drainingProcesses ?? []) {
+        const instance = this.instanceFromProcess(slot, process)
+        const alive = await this.options.runtime.isAlive(instance).catch(() => true)
+        if (!alive) {
+          exitedIds.add(process.containerId)
+          continue
+        }
+        this.options.onLog?.({
+          event: "deploy.worker.retire-deferred",
+          reason: "termination_pending",
+          slot,
+          container_id: process.containerId,
+          kind: "history",
+          attempt: process.retireAttempts + 1,
+        })
+      }
+    }
+    const updated: ServiceState = {
+      service: "worker",
+      slots: {
+        ...state.slots,
+        ...Object.fromEntries(
+          (["a", "b"] as const).map((slot) => {
+            const record = state.slots[slot]
+            const recordId =
+              record.containerId ?? activeContainerIdFor("worker", slot, record.generation)
+            const alertHistory = (entries: readonly DrainingProcessRecord[]) =>
+              entries.map((entry) => {
+                const result = this.emitProcessAlert(slot, entry, now)
+                if (result.alert) alertNow = true
+                return result.record
+              })
+            const aliveHistory = alertHistory(
+              (record.drainingProcesses ?? []).filter((entry) => !exitedIds.has(entry.containerId))
+            )
+            if (record.state === "draining" && exitedIds.has(recordId)) {
+              const retired: SlotRecord = {
+                service: "worker",
+                slot,
+                state: "retired",
+                digest: record.digest,
+                generation: record.generation,
+                containerId: record.containerId,
+                updatedAt: now.toISOString(),
+                retireAttempts: record.retireAttempts + 1,
+                ...(record.terminationSentAt
+                  ? { terminationSentAt: record.terminationSentAt }
+                  : {}),
+                ...(aliveHistory.length > 0 ? { drainingProcesses: aliveHistory } : {}),
               }
-              if (record.state === "draining") {
-                const alerted = this.emitSlotAlert(slot, record, now)
-                if (alerted.alert) alertNow = true
-                this.options.onLog?.({
-                  event: "deploy.worker.retire-deferred",
-                  reason: "termination_pending",
-                  slot,
-                  container_id: record.containerId,
-                  kind: "slot",
-                  attempt: record.retireAttempts + 1,
-                  alert: alerted.alert,
-                })
-                const next: SlotRecord = {
-                  ...alerted.record,
-                  updatedAt: now.toISOString(),
-                  retireAttempts: record.retireAttempts + 1,
-                  ...(aliveHistory.length > 0 ? { drainingProcesses: aliveHistory } : {}),
-                }
-                if (aliveHistory.length === 0) {
-                  Reflect.deleteProperty(next, "drainingProcesses")
-                }
-                return [slot, next]
-              }
-              if (aliveHistory.length === 0 && record.drainingProcesses === undefined) {
-                return [slot, record]
+              this.options.onLog?.({
+                event: "deploy.worker.retired",
+                slot,
+                container_id: record.containerId,
+                kind: "slot",
+                outcome: "retired",
+                attempt: retired.retireAttempts,
+              })
+              return [slot, retired]
+            }
+            if (record.state === "draining") {
+              const alerted = this.emitSlotAlert(slot, record, now)
+              if (alerted.alert) alertNow = true
+              this.options.onLog?.({
+                event: "deploy.worker.retire-deferred",
+                reason: "termination_pending",
+                slot,
+                container_id: record.containerId,
+                kind: "slot",
+                attempt: record.retireAttempts + 1,
+                alert: alerted.alert,
+              })
+              const next: SlotRecord = {
+                ...alerted.record,
+                updatedAt: now.toISOString(),
+                retireAttempts: record.retireAttempts + 1,
+                ...(aliveHistory.length > 0 ? { drainingProcesses: aliveHistory } : {}),
               }
               if (aliveHistory.length === 0) {
-                return [slot, stripDraining(record)]
+                Reflect.deleteProperty(next, "drainingProcesses")
               }
-              return [
-                slot,
-                {
-                  ...record,
-                  updatedAt: now.toISOString(),
-                  drainingProcesses: aliveHistory,
-                },
-              ]
-            })
-          ),
-        } as Record<Slot, SlotRecord>,
-      }
-      await this.options.store.saveService(updated)
-      await this.removeStopped([...exitedIds])
-      void activeSlot
-      const drainingSlots = this.drainingSlotsOf(updated)
-      if (drainingSlots.length === 0) {
-        this.options.onLog?.({ event: "deploy.worker.retire-complete" })
-      }
-      return {
-        service: "worker",
-        retired: drainingSlots.length === 0,
-        drainingSlots,
-        alert: alertNow,
-      }
-    })
+              return [slot, next]
+            }
+            if (aliveHistory.length === 0 && record.drainingProcesses === undefined) {
+              return [slot, record]
+            }
+            if (aliveHistory.length === 0) {
+              return [slot, stripDraining(record)]
+            }
+            return [
+              slot,
+              {
+                ...record,
+                updatedAt: now.toISOString(),
+                drainingProcesses: aliveHistory,
+              },
+            ]
+          })
+        ),
+      } as Record<Slot, SlotRecord>,
+    }
+    await this.options.store.saveService(updated)
+    await this.removeStopped([...exitedIds])
+    void activeSlot
+    const drainingSlots = this.drainingSlotsOf(updated)
+    if (drainingSlots.length === 0) {
+      this.options.onLog?.({ event: "deploy.worker.retire-complete" })
+    }
+    return {
+      service: "worker",
+      retired: drainingSlots.length === 0,
+      drainingSlots,
+      alert: alertNow,
+    }
   }
 }

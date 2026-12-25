@@ -31,6 +31,7 @@ import { edgeRuntimeContract, workerRuntimeContract } from "../helpers/edge-runt
 import { workerSpec, type WorkerOperatorRequest } from "../helpers/worker-operator.mts"
 
 const SERVICES = ["web", "api", "rum"] as const
+const OPERATION_DEADLINE_MS = 120_000
 
 const lossOf = (
   samples: readonly { readonly at: number; readonly got: string }[]
@@ -103,9 +104,10 @@ const drill = async (t: TestContext, options: { readonly unlabelled?: true } = {
   const operate = async (
     request: Pick<
       EdgeOperatorRequest,
-      "operation" | "service" | "digest" | "killAt" | "failAt" | "failReloads"
+      "operation" | "service" | "digest" | "killAt" | "failAt" | "failReloads" | "stopAt"
     >,
-    options: { readonly path?: string; readonly killAfterMs?: number } = {}
+    // `mayEnd`: the operation may end before it reaches killAt.
+    options: { readonly path?: string; readonly mayEnd?: true } = {}
   ): Promise<EdgeOperatorOutcome> => {
     const child = spawn(
       process.execPath,
@@ -141,17 +143,19 @@ const drill = async (t: TestContext, options: { readonly unlabelled?: true } = {
     let stderr = ""
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
-    const killer =
-      options.killAfterMs === undefined
-        ? undefined
-        : setTimeout(() => child.kill("SIGKILL"), options.killAfterMs)
+    // No operation takes this long, not even with every slot failing its probes.
+    let hung = false
+    const deadline = setTimeout(() => {
+      hung = true
+      child.kill("SIGKILL")
+    }, OPERATION_DEADLINE_MS)
     const signal = await new Promise((resolve) =>
       child.once("close", (_code, killed) => resolve(killed))
     )
-    clearTimeout(killer)
-    if (killer && signal === "SIGKILL") return { logs: [], alerts: [] }
+    clearTimeout(deadline)
+    assert.equal(hung, false, `${JSON.stringify(request)} hung: ${stderr}`)
     assert.equal(stdout.includes(SLOT_SECRET) || stderr.includes(SLOT_SECRET), false)
-    if (request.killAt) {
+    if (request.killAt && !(options.mayEnd && signal === null)) {
       assert.equal(signal, "SIGKILL", stderr || stdout)
       return { logs: [], alerts: [] }
     }
@@ -289,31 +293,37 @@ const workerDrill = async (t: TestContext) => {
     activeContainerId: first.containerId,
     generation: 1,
   })
-  const promote = async (digest: string, options: { killAt?: "removal"; path?: string } = {}) => {
+  const promote = async (
+    digest: string,
+    options: { killAt?: "removal"; stopNewAfterSignal?: true; path?: string } = {}
+  ) => {
     const request: WorkerOperatorRequest = {
       digest,
       context,
       environmentId,
       stateDirectory,
       ...(options.killAt ? { killAt: options.killAt } : {}),
+      ...(options.stopNewAfterSignal ? { stopNewAfterSignal: true } : {}),
     }
     const child = spawn(
       process.execPath,
       [join(import.meta.dirname, "../helpers/worker-operator.mts"), JSON.stringify(request)],
       {
-        stdio: ["ignore", "ignore", "pipe"],
+        stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,
           PATH: [options.path, process.env.PATH].filter(Boolean).join(delimiter),
         },
       }
     )
+    let stdout = ""
     let stderr = ""
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
     const exit = await new Promise((resolve) =>
       child.once("close", (code, signal) => resolve(signal ?? code))
     )
-    return { exit, stderr }
+    return { exit, stdout, stderr }
   }
   return { store, left, promote }
 }
@@ -619,106 +629,226 @@ describe("recovery in new processes with real slot containers", { timeout: 600_0
   })
 })
 
-// Random kills, failures and slot healths from a fixed seed, so that a failure can be repeated. The
-// route is measured during every operation; what happens between them is the accident, not ours.
+describe("a slot that stops during the operation", { timeout: 300_000 }, () => {
+  it("never gets the traffic when it stops before the reload", async (t) => {
+    const d = await drill(t)
+    const a = await d.recordedId("web", "a")
+    const failed = await d.guarded(() =>
+      d.operate({ operation: "promote", service: "web", stopAt: { stage: "before-reload" } })
+    )
+    assert.equal(failed.error?.details["stage"], "readiness", JSON.stringify(failed))
+    assert.deepEqual(failed.alerts, [])
+    assert.equal(await d.route(), "web-a sha256:previous")
+    assert.deepEqual(d.containers("web"), [{ name: a, state: "running" }])
+    await d.guarded(() => d.finish("web", "sha256:after"))
+  })
+
+  it("is reported when it stops after the switch, for any health of the previous slot", async (t) => {
+    const d = await drill(t)
+    for (const previous of ["ready", "unready", "stopped"] as const) {
+      const { slots } = await d.store.readService("web")
+      const old = slots.a.state === "active" ? slots.a : slots.b
+      if (previous === "unready") d.setUnready("web", old.slot)
+      if (previous === "stopped") d.crash(String(old.containerId))
+      const promoted = await d.operate({
+        operation: "promote",
+        service: "web",
+        stopAt: { stage: "before-wait-workers" },
+      })
+      const label = `${previous}: ${JSON.stringify(promoted)}`
+      assert.deepEqual(
+        promoted.alerts.map(({ kind, service, reason }) => [kind, service, reason]),
+        [["service-unavailable", "web", "stopped"]],
+        label
+      )
+      assert.equal(promoted.result?.["alert"], true, label)
+      assert.equal((promoted.result["unavailable"] as unknown[]).length, 1, label)
+      assert.equal(promoted.result["retired"], previous !== "ready", label)
+      const retired = await d.operate({ operation: "retire", service: "web" })
+      assert.equal(retired.result?.["alert"], true, JSON.stringify(retired))
+
+      const recovered = await d.operate({ operation: "recover", service: "web" })
+      assert.equal(
+        (recovered.result?.["unavailable"] as unknown[]).length,
+        previous === "ready" ? 0 : 1
+      )
+      d.setReady("web", old.slot)
+      await d.finish("web", `sha256:after-${previous}`)
+    }
+  })
+
+  it("stops the promotion of a neighbour whose reload would take the service away", async (t) => {
+    const d = await drill(t)
+    await d.operate({
+      operation: "promote",
+      service: "web",
+      failAt: "after-generation",
+      failReloads: [2],
+    })
+    assert.equal(await d.route(), "web-b sha256:next")
+    const containerId = await d.recordedId("web", "a")
+    await d.guarded(async () => {
+      const refused = await d.operate({
+        operation: "promote",
+        service: "rum",
+        stopAt: { stage: "after-ready", containerId },
+      })
+      assert.equal(refused.error?.code, "recovery_required", JSON.stringify(refused))
+      assert.equal(refused.error.details["service"], "web")
+      const recovered = await d.operate({ operation: "recover", service: "web" })
+      assert.deepEqual(recovered.result?.["unavailable"], [], JSON.stringify(recovered))
+    })
+    assert.equal(await d.route(), "web-b sha256:next")
+  })
+
+  it("is reported by the worker when it stops while the old one drains", async (t) => {
+    const w = await workerDrill(t)
+    const { exit, stdout, stderr } = await w.promote("sha256:1", { stopNewAfterSignal: true })
+    assert.equal(exit, 0, stderr)
+    const result = JSON.parse(stdout) as Record<string, unknown>
+    assert.equal(result["alert"], true, stdout)
+    assert.equal((result["unavailable"] as unknown[]).length, 1, stdout)
+    assert.equal((await w.promote("sha256:2")).exit, 0)
+  })
+})
+
+// Kills, failures and slot healths drawn from a seed. Operations die at a drawn stage and not at a
+// drawn time, so a seed always tells the same story, which is what a failure prints. The route is
+// measured during every operation; what happens between them is the accident, not ours.
 //   PORTFOLIO_DEPLOY_CHAOS_ROUNDS=60 PORTFOLIO_DEPLOY_CHAOS_SEED=7 pnpm test:deploy
+const CHAOS_STAGES = {
+  promote: ["before-start", "after-ready", "after-candidate-test"],
+  rollback: ["before-candidate-test"],
+  retire: ["before-terminate", "state-saved", "after-terminate", "after-retired"],
+  recover: ["state-saved", "include-written", "reload-sent"],
+} as const
+const SWITCH_STAGES = [
+  "before-rename",
+  "include-written",
+  "after-active-test",
+  "reload-sent",
+  "after-generation",
+  "before-wait-workers",
+  "before-terminate",
+  "after-terminate",
+] as const
+
+const playChaos = async (t: TestContext, seed: number, rounds: number): Promise<string[]> => {
+  const randomFrom = (state: number) => () => {
+    state = (state + 0x6d2b79f5) | 0
+    let mixed = Math.imul(state ^ (state >>> 15), 1 | state)
+    mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed
+    return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32
+  }
+  const d = await drill(t)
+  const service = "web" as const
+  // Container names carry the time and the process; the slot and the generation do not.
+  const short = (name: string) => /-(web-[ab]-g\d+)-/.exec(name)?.[1] ?? name
+  const stories: string[] = []
+  for (let round = 1; round <= rounds; round++) {
+    const random = randomFrom(seed + round)
+    const pick = <T,>(values: readonly T[]): T => values[Math.floor(random() * values.length)] as T
+    const story: string[] = []
+    const harmed = new Set<string>()
+    type Request = Parameters<typeof d.operate>[0]
+    const during = async (request: Request) => {
+      const { operation, killAt } = request
+      const what = `${operation}(${request.service})${killAt ? ` killed at ${killAt}` : ""}`
+      const outcome = await d
+        .guarded(() => d.operate(request, { mayEnd: true }))
+        .catch((error: unknown) => {
+          story.push(`${what}: failed`)
+          throw error
+        })
+      story.push(`${what}: ${outcome.error?.code ?? (outcome.result ? "done" : "killed")}`)
+      return outcome
+    }
+    const killed = (request: Request): Request => {
+      const { operation } = request
+      const switches = operation === "promote" || operation === "rollback"
+      const stages = [...CHAOS_STAGES[operation], ...(switches ? SWITCH_STAGES : [])]
+      return { ...request, killAt: pick(stages) }
+    }
+    const accident = async () => {
+      const health = pick(["none", "crash", "pause", "unready", "restarting"] as const)
+      const live = d
+        .containers(service)
+        .filter(({ name, state }) => state !== "exited" && !harmed.has(name))
+        .map(({ name }) => name)
+        .sort((left, right) => short(left).localeCompare(short(right)))
+      if (health === "none" || live.length === 0) return
+      const name = pick(live)
+      const slot: Slot = short(name).startsWith("web-a") ? "a" : "b"
+      harmed.add(name)
+      story.push(`${health} ${short(name)}`)
+      if (health === "crash") d.crash(name)
+      else if (health === "pause") d.pause(name)
+      else if (health === "unready") d.setUnready(service, slot)
+      else await d.crashLoop(service, slot, name)
+    }
+    try {
+      const operation = pick(["promote", "rollback"] as const)
+      if (operation === "rollback") {
+        await during({ operation: "promote", service, killAt: "before-wait-workers" })
+      }
+      if (random() < 0.5) await accident()
+      await during(
+        random() < 0.3
+          ? { operation, service, failAt: "after-generation", failReloads: [2] }
+          : killed({ operation, service })
+      )
+      await accident()
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (random() < 0.5) continue
+        const request = pick([
+          { operation: "retire", service },
+          { operation: "rollback", service },
+          { operation: "recover", service },
+          { operation: "promote", service: "rum" },
+        ] as const)
+        await during(random() < 0.5 ? killed(request) : request)
+      }
+
+      // From here on, only what the guide says.
+      for (let attempt = 1; ; attempt++) {
+        const { error } = await during({ operation: "recover", service })
+        if (!error) break
+        assert.ok(attempt < 5, JSON.stringify(error))
+        const { containerId } = error.details
+        assert.match(error.code, /^(recovery_slot_not_ready|slot_observation_failed)$/)
+        d.stop(String(containerId))
+        story.push(`docker stop ${short(String(containerId))}`)
+      }
+      for (let attempt = 1; ; attempt++) {
+        const { result, logs } = await during({ operation: "retire", service })
+        if (result?.["retired"] === true) break
+        assert.ok(attempt < 5, JSON.stringify(logs))
+        const pending = logs.find((entry) => entry["reason"] === "termination_pending")
+        if (pending) docker(["kill", "--signal", "SIGTERM", String(pending["container_id"])])
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+      d.setReady(service, "a")
+      d.setReady(service, "b")
+      await d.guarded(() => d.finish(service, `sha256:round-${round}`))
+    } catch (error) {
+      throw new Error(`round ${round} of seed ${seed}:\n${story.join("\n")}`, { cause: error })
+    }
+    stories.push(`round ${round}: ${story.join("; ")}`)
+  }
+  return stories
+}
+
+const chaosRounds = Number(process.env["PORTFOLIO_DEPLOY_CHAOS_ROUNDS"] ?? 2)
 describe(
   "chaos: no operation takes the route away, and every round ends in service",
-  {
-    timeout: 7_200_000,
-  },
+  { timeout: 300_000 * (chaosRounds + 1) },
   () => {
-    const rounds = Number(process.env["PORTFOLIO_DEPLOY_CHAOS_ROUNDS"] ?? 4)
     const seed = Number(process.env["PORTFOLIO_DEPLOY_CHAOS_SEED"] ?? 20_261_225)
-    const randomFrom = (state: number) => () => {
-      state = (state + 0x6d2b79f5) | 0
-      let mixed = Math.imul(state ^ (state >>> 15), 1 | state)
-      mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed
-      return ((mixed ^ (mixed >>> 14)) >>> 0) / 2 ** 32
-    }
 
-    it(`${rounds} rounds from seed ${seed}`, async (t) => {
-      const d = await drill(t)
-      const service = "web" as const
-      for (let round = 1; round <= rounds; round++) {
-        const random = randomFrom(seed + round)
-        const pick = <T,>(values: readonly T[]): T =>
-          values[Math.floor(random() * values.length)] as T
-        const story: string[] = []
-        const during = async (
-          request: Parameters<typeof d.operate>[0],
-          options?: Parameters<typeof d.operate>[1]
-        ) => {
-          const outcome = await d.guarded(() => d.operate(request, options))
-          const end = outcome.error?.code ?? (outcome.result ? "done" : "killed")
-          story.push(
-            `${request.operation}(${request.service}) ${JSON.stringify(options ?? {})}: ${end}`
-          )
-          return outcome
-        }
-        const slotOf = (name: string): Slot => (name.includes("-web-a-") ? "a" : "b")
-        const accident = async () => {
-          const health = pick(["none", "crash", "pause", "unready", "restarting"] as const)
-          const live = d.containers(service).filter(({ state }) => state === "running")
-          if (health === "none" || live.length === 0) return
-          const { name } = pick(live)
-          story.push(`${health} ${name}`)
-          if (health === "crash") d.crash(name)
-          else if (health === "pause") d.pause(name)
-          else if (health === "unready") d.setUnready(service, slotOf(name))
-          else await d.crashLoop(service, slotOf(name), name)
-        }
-        try {
-          const operation = pick(["promote", "rollback"] as const)
-          if (operation === "rollback") {
-            await during({ operation: "promote", service, killAt: "before-wait-workers" })
-          }
-          if (random() < 0.5) await accident()
-          if (random() < 0.3) {
-            await during({ operation, service, failAt: "after-generation", failReloads: [2] })
-          } else {
-            await during({ operation, service }, { killAfterMs: Math.floor(random() * 3_500) })
-          }
-          await accident()
-          for (let attempt = 0; attempt < 2; attempt++) {
-            if (random() < 0.5) continue
-            await during(
-              pick([
-                { operation: "retire", service },
-                { operation: "rollback", service },
-                { operation: "recover", service },
-                { operation: "promote", service: "rum" },
-              ] as const),
-              random() < 0.5 ? { killAfterMs: Math.floor(random() * 2_500) } : {}
-            )
-          }
-
-          // From here on, only what the guide says.
-          for (let attempt = 1; ; attempt++) {
-            const { error } = await during({ operation: "recover", service })
-            if (!error) break
-            assert.ok(attempt < 5, JSON.stringify(error))
-            const { containerId } = error.details
-            assert.match(error.code, /^(recovery_slot_not_ready|slot_observation_failed)$/)
-            d.stop(String(containerId))
-            story.push(`docker stop ${String(containerId)}`)
-          }
-          for (let attempt = 1; ; attempt++) {
-            const { result, logs } = await during({ operation: "retire", service })
-            if (result?.["retired"] === true) break
-            assert.ok(attempt < 5, JSON.stringify(logs))
-            const pending = logs.find((entry) => entry["reason"] === "termination_pending")
-            if (pending) docker(["kill", "--signal", "SIGTERM", String(pending["container_id"])])
-            await new Promise((resolve) => setTimeout(resolve, 500))
-          }
-          d.setReady(service, "a")
-          d.setReady(service, "b")
-          await d.guarded(() => d.finish(service, `sha256:round-${round}`))
-        } catch (error) {
-          throw new Error(`round ${round} of seed ${seed}:\n${story.join("\n")}`, { cause: error })
-        }
-        if (rounds > 4) t.diagnostic(`round ${round}: ${story.join("; ")}`)
-      }
+    it(`${chaosRounds} rounds from seed ${seed}, and the same story again`, async (t) => {
+      const stories = await playChaos(t, seed, chaosRounds)
+      if (chaosRounds > 2) for (const story of stories) t.diagnostic(story)
+      assert.deepEqual(await playChaos(t, seed, 2), stories.slice(0, 2))
     })
   }
 )
@@ -862,6 +992,8 @@ describe(
           started.push(runtime)
           return runtime
         },
+        fullId: ({ containerId }) =>
+          docker(["inspect", "--format", "{{.Id}}", containerId]).stdout.trim(),
         exists: ({ containerId }) =>
           docker(["inspect", containerId], { allowFailure: true }).status === 0,
         breakObservation: () => {

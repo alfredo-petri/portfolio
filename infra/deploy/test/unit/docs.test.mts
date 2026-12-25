@@ -42,6 +42,8 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       assert.match(section, new RegExp(`^\\|.*${sign}.*\\|.*\\|.+\\|$`, "m"), sign)
     }
     assert.match(section, /docker kill --signal SIGTERM/)
+    assert.match(section, /recusa de um serviço .* interrompe o `recover\(\)` inteiro/)
+    assert.match(section, /^\|.*more than one container runs in.*StartedAt.*\|$/m)
     assert.match(section, /Se só o `exec` falha.*`docker stop <id>` e `recover\(\)`/)
     assert.match(section, /`nginx -T` lê os arquivos do disco/)
     const steps = ["recover()", "rollback(", "retire(", "promote("].map((step) =>
@@ -61,7 +63,10 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     assert.ok(start >= 0)
     const section = guide.slice(start, guide.indexOf("\n**Troca borda", start))
     assert.match(section, /CLI para `promote`, `rollback`, `retire` e `recover`/)
-    assert.match(section, /código diferente de zero quando `recover\(\)` devolver `unavailable`/)
+    assert.match(
+      section,
+      /código diferente de zero em todo resultado em que o serviço não esteja no ar/
+    )
     assert.match(section, /restart policy, limites/)
     assert.match(section, /`restarting`, que o Docker e o orquestrador contam como vivo/)
     assert.match(section, /rotação de log/)

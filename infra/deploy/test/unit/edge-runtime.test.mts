@@ -45,6 +45,7 @@ describe("the fake worker runtime honours the worker runtime contract", () => {
     const fake = fakeWorkerRuntime()
     return {
       another: () => fake.runtime,
+      fullId: ({ containerId }) => containerId,
       exists: ({ containerId }) => !fake.removed.includes(containerId),
       breakObservation: () => {
         fake.flags.observable = false
