@@ -287,7 +287,7 @@ export class DockerNginxController implements NginxController {
 // sigsuspend(), after acting on everything it had received. An empty blocked mask without a pending
 // signal therefore proves that each SIGHUP sent before this reading was fully applied (or rejected),
 // including the fork of its workers. A slow or late reload shows a blocked mask or a pending SIGHUP.
-const masterIsIdle = (status: string): boolean =>
+export const masterIsIdle = (status: string): boolean =>
   ["SigPnd", "ShdPnd", "SigBlk"].every((field) => new RegExp(`^${field}:\\s*0+$`, "m").test(status))
 
 export type DockerFileMount = {
@@ -303,7 +303,18 @@ export type DockerRunSpec = {
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly mounts?: readonly DockerFileMount[]
   readonly tmpfs?: readonly string[]
-  readonly network?: string
+  // More than one is accepted by Docker 25 or later.
+  readonly network?: string | readonly string[]
+  // For example "unless-stopped". A SIGTERM sent through Docker also ends the restarts.
+  readonly restart?: string
+  readonly cpus?: number
+  // Bytes, or a number with a unit that Docker accepts.
+  readonly memory?: string
+  readonly logging?: {
+    readonly driver: string
+    readonly options: Readonly<Record<string, string>>
+  }
+  readonly stopTimeoutSeconds?: number
   readonly workdir?: string
   readonly user?: string
   readonly init?: boolean
@@ -323,7 +334,7 @@ const envSecrets = (env: Readonly<Record<string, string | undefined>> | undefine
     value !== undefined && sensitiveEnvKey.test(key) && value.length >= 6 ? [value] : []
   )
 
-const dockerRunArgs = (
+export const dockerRunArgs = (
   containerName: string,
   spec: DockerRunSpec,
   envFile: string | undefined
@@ -333,12 +344,29 @@ const dockerRunArgs = (
   if (spec.readOnly) args.push("--read-only")
   if (spec.user) args.push("--user", spec.user)
   if (spec.workdir) args.push("--workdir", spec.workdir)
-  if (spec.network) args.push("--network", spec.network)
+  for (const network of [spec.network ?? []].flat()) args.push("--network", network)
+  if (spec.restart) args.push("--restart", spec.restart)
+  if (spec.cpus !== undefined) args.push("--cpus", String(spec.cpus))
+  if (spec.memory) args.push("--memory", spec.memory)
+  if (spec.logging) {
+    args.push("--log-driver", spec.logging.driver)
+    for (const [key, value] of Object.entries(spec.logging.options)) {
+      args.push("--log-opt", `${key}=${value}`)
+    }
+  }
+  if (spec.stopTimeoutSeconds !== undefined) {
+    args.push("--stop-timeout", String(spec.stopTimeoutSeconds))
+  }
   if (spec.entrypoint) args.push("--entrypoint", spec.entrypoint)
   for (const cap of spec.capDrop ?? []) args.push("--cap-drop", cap)
   for (const option of spec.securityOpt ?? []) args.push("--security-opt", option)
   for (const mount of spec.mounts ?? []) {
-    args.push("-v", `${mount.source}:${mount.target}${mount.readOnly ? ":ro" : ""}`)
+    // Unlike -v, it fails when the source is missing instead of creating an empty directory.
+    const { source, target, readOnly } = mount
+    args.push(
+      "--mount",
+      `type=bind,source=${source},target=${target}${readOnly ? ",readonly" : ""}`
+    )
   }
   for (const tmpfs of spec.tmpfs ?? []) args.push("--tmpfs", tmpfs)
   if (envFile) args.push("--env-file", envFile)
@@ -475,9 +503,9 @@ const isStopped = (state: ContainerState | undefined): boolean =>
   !state || (STOPPED_STATES as readonly string[]).includes(state.status)
 
 const LABEL = "io.portfolio.p3o"
-const READY_COMMAND_LABEL = `${LABEL}.ready-command`
+export const READY_COMMAND_LABEL = `${LABEL}.ready-command`
 
-const slotLabels = (
+export const slotLabels = (
   environmentId: string,
   input: { service: Service; slot: Slot; digest: string; generation: number }
 ): Record<string, string> => ({
@@ -488,7 +516,7 @@ const slotLabels = (
   [`${LABEL}.generation`]: String(input.generation),
 })
 
-const slotFilters = (environmentId: string, service: Service, slot?: Slot): string[] =>
+export const slotFilters = (environmentId: string, service: Service, slot?: Slot): string[] =>
   [
     `label=${LABEL}.environment=${environmentId}`,
     `label=${LABEL}.service=${service}`,
