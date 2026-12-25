@@ -6,6 +6,8 @@ Documentation=https://github.com/alfredo-petri/portfolio
 Requires=docker.service portfolio-firewall.service systemd-tmpfiles-setup.service
 After=docker.service portfolio-firewall.service systemd-tmpfiles-setup.service portfolio.service
 PartOf=portfolio.service
+# PartOf in the forwarder stops it with this unit, and only this line starts it again.
+Wants=portfolio-signoz-ui-forwarder.service
 
 [Service]
 Type=oneshot
@@ -16,7 +18,7 @@ EnvironmentFile=-/etc/portfolio/signoz.env
 EnvironmentFile=-/etc/portfolio/alerts.env
 WorkingDirectory=/opt/portfolio
 ExecStart=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml up -d --wait signoz-keeper signoz-metadata-db signoz-clickhouse signoz-schema-migrator signoz-retention signoz-ui signoz-otel-collector signoz-alert-rules
-ExecStop=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml stop signoz-alert-rules signoz-ui-forwarder signoz-otel-collector signoz-ui signoz-clickhouse signoz-keeper signoz-metadata-db
+ExecStop=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml stop signoz-alert-rules signoz-otel-collector signoz-ui signoz-clickhouse signoz-keeper signoz-metadata-db
 TimeoutStartSec=600
 TimeoutStopSec=90
 
