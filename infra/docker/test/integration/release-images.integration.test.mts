@@ -151,9 +151,7 @@ const workspaceDevOnlyDependencies = (service: ReleaseService): Set<string> => {
   for (const name of development) {
     if (!production.has(name) || name.startsWith("@types/")) forbidden.add(name)
   }
-  for (const explicit of ["msw", "happy-dom"]) {
-    if (!production.has(explicit)) forbidden.add(explicit)
-  }
+  for (const explicit of ["msw", "happy-dom"]) forbidden.add(explicit)
   return forbidden
 }
 
