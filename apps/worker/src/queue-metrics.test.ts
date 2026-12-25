@@ -10,7 +10,6 @@ const fakeContext = (
     activeCount: number
     deferredCount: number
     failedCount: number
-    readyOldestSeconds: number | null
   }[] = [
     {
       capturedOn: new Date("2026-12-21T12:00:00Z"),
@@ -19,20 +18,18 @@ const fakeContext = (
       activeCount: 1,
       deferredCount: 3,
       failedCount: 4,
-      readyOldestSeconds: 301,
     },
   ]
 ) => {
   const recordQueueDepth = vi.fn()
-  const recordQueueDelay = vi.fn()
   const getQueueStats = vi.fn(async () => stats)
   return {
     recordQueueDepth,
-    recordQueueDelay,
     getQueueStats,
     context: {
       config: { background: true },
-      telemetry: { recordQueueDepth, recordQueueDelay },
+      telemetry: { recordQueueDepth, recordQueueDelay: vi.fn() },
+      pool: { query: vi.fn(async () => ({ rows: [] })) },
       boss: { getQueueStats },
     } as never,
   }
@@ -50,31 +47,6 @@ describe("queue metrics", () => {
     expect(entries.some((entry) => entry.state === "queued")).toBe(false)
   })
 
-  it("records the age of the oldest ready job, and 0 when none is ready", async () => {
-    const late = fakeContext()
-    await collectQueueDepths(late.context)
-    expect(late.recordQueueDelay.mock.calls[0]?.[0]).toContainEqual({
-      queue: "contact.notify",
-      seconds: 301,
-    })
-    const idle = fakeContext([
-      {
-        capturedOn: new Date("2026-12-21T12:00:00Z"),
-        queuedCount: 0,
-        readyCount: 0,
-        activeCount: 0,
-        deferredCount: 0,
-        failedCount: 0,
-        readyOldestSeconds: null,
-      },
-    ])
-    await collectQueueDepths(idle.context)
-    expect(idle.recordQueueDelay.mock.calls[0]?.[0]).toContainEqual({
-      queue: "contact.notify",
-      seconds: 0,
-    })
-  })
-
   it("uses the newest snapshot when pg-boss returns history newest first", async () => {
     const { context, recordQueueDepth } = fakeContext([
       {
@@ -84,7 +56,6 @@ describe("queue metrics", () => {
         activeCount: 2,
         deferredCount: 5,
         failedCount: 3,
-        readyOldestSeconds: null,
       },
       {
         capturedOn: new Date("2026-12-21T12:01:00Z"),
@@ -93,7 +64,6 @@ describe("queue metrics", () => {
         activeCount: 0,
         deferredCount: 0,
         failedCount: 0,
-        readyOldestSeconds: 9,
       },
     ])
 

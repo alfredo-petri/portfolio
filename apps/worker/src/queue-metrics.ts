@@ -1,4 +1,4 @@
-import { QUEUE_DEFINITIONS } from "@portfolio/db"
+import { QUEUE_DEFINITIONS, readReadyQueueDelays } from "@portfolio/db"
 
 import type { WorkerContext } from "./context.ts"
 
@@ -7,7 +7,6 @@ export const QUEUE_METRICS_INTERVAL_MS = 30_000
 // Samples bounded queue names and states from pg-boss stats; never records job IDs.
 export const collectQueueDepths = async (context: WorkerContext): Promise<number> => {
   const entries: { queue: string; state: string; value: number }[] = []
-  const delays: { queue: string; seconds: number }[] = []
   for (const definition of QUEUE_DEFINITIONS) {
     const stats = await context.boss.getQueueStats(definition.name, { force: true })
     let current: (typeof stats)[number] | undefined
@@ -22,19 +21,30 @@ export const collectQueueDepths = async (context: WorkerContext): Promise<number
       { queue: definition.name, state: "deferred", value: current.deferredCount },
       { queue: definition.name, state: "failed", value: current.failedCount }
     )
-    delays.push({ queue: definition.name, seconds: current.readyOldestSeconds ?? 0 })
   }
   context.telemetry.recordQueueDepth(entries)
-  context.telemetry.recordQueueDelay(delays)
   return entries.length
+}
+
+// Exports how long the oldest ready job waits. After a failure nothing is exported: an old value, or a
+// zero, would pass for a queue that is known to be on time.
+export const collectQueueDelays = async (context: WorkerContext): Promise<void> => {
+  try {
+    context.telemetry.recordQueueDelay(await readReadyQueueDelays(context.pool))
+  } catch (error) {
+    context.telemetry.recordQueueDelay([])
+    throw error
+  }
 }
 
 export const startQueueMetrics = (context: WorkerContext): (() => void) | null => {
   if (!context.config.background) return null
-  void collectQueueDepths(context).catch(() => undefined)
-  const timer = setInterval(() => {
+  const collect = () => {
     void collectQueueDepths(context).catch(() => undefined)
-  }, QUEUE_METRICS_INTERVAL_MS)
+    void collectQueueDelays(context).catch(() => undefined)
+  }
+  collect()
+  const timer = setInterval(collect, QUEUE_METRICS_INTERVAL_MS)
   timer.unref()
   return () => clearInterval(timer)
 }
