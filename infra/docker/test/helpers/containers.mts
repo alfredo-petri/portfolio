@@ -18,6 +18,8 @@ export const REGISTRY_IMAGE =
   "registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04"
 export const POSTGRES_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
+export const POSTGRES_TOOLS_IMAGE =
+  "postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774"
 export const TRIVY_IMAGE =
   "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
 export const NODE_IMAGE =
@@ -115,6 +117,12 @@ const parsePublishedPort = (container: string, privatePort: string): number => {
   return Number(port)
 }
 
+export type FatalProbeError = Error & { readonly portfolioFatalProbe: true }
+
+// A probe failure that must stop waitFor immediately instead of being retried until the timeout.
+export const fatalProbeError = (message: string): FatalProbeError =>
+  Object.assign(new Error(message), { portfolioFatalProbe: true as const })
+
 export const waitFor = async <T,>(
   probe: () => T | undefined | Promise<T | undefined>,
   timeoutMs = 15_000,
@@ -124,7 +132,15 @@ export const waitFor = async <T,>(
   for (;;) {
     const value = await Promise.resolve()
       .then(probe)
-      .catch(() => undefined)
+      .catch((error: unknown) => {
+        if (
+          error instanceof Error &&
+          (error as Partial<FatalProbeError>).portfolioFatalProbe === true
+        ) {
+          throw error
+        }
+        return undefined
+      })
     if (value !== undefined) return value
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
     await new Promise((resolveWait) => setTimeout(resolveWait, 100))

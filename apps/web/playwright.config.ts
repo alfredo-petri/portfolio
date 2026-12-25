@@ -1,15 +1,16 @@
 import { defineConfig, devices } from "@playwright/test"
 
-const PORT = 4321
+/** Runs against the release images behind the test Nginx, supplied by scripts/release-e2e.mts. */
+const baseURL = process.env.PORTFOLIO_E2E_BASE_URL ?? "https://127.0.0.1:8443"
 
-/** Runs against the built static site (`pnpm build` first), as served by `astro preview`. */
 export default defineConfig({
   testDir: "e2e",
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
-  retries: process.env.CI ? 1 : 0,
+  // Fail without retries so a real browser or harness failure is never hidden.
+  retries: 0,
   reporter: process.env.CI ? [["github"], ["list"]] : "list",
-  use: { baseURL: `http://127.0.0.1:${PORT}`, trace: "retain-on-failure" },
+  use: { baseURL, ignoreHTTPSErrors: true, trace: "retain-on-failure" },
   projects: [
     {
       name: "desktop",
@@ -29,9 +30,4 @@ export default defineConfig({
       use: { browserName: "webkit", ...devices["Desktop Safari"] },
     },
   ],
-  webServer: {
-    command: `pnpm exec astro preview --ignore-lock --host 127.0.0.1 --port ${PORT}`,
-    url: `http://127.0.0.1:${PORT}`,
-    reuseExistingServer: !process.env.CI,
-  },
 })

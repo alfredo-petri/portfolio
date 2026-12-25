@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Minimal release images for web, API, worker and the RUM gateway (Spec 004, 4.1/T02/T03/T26).
-# The four targets share the deps/build stages so a release build compiles the workspace once.
+# Minimal release images for web, API, worker, the RUM gateway and operations (Spec 004,
+# 4.1/T02/T03/T26). Shared deps/build stages compile the workspace once for every target.
 
 ARG NODE_IMAGE=node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 ARG POSTGRES_TOOLS_IMAGE=postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774
@@ -18,7 +18,16 @@ RUN mkdir -p /opt/pg-tools/bin /opt/pg-tools/lib \
          ldd "$binary" | awk '{print $3}' | grep '^/' \
            | grep -Ev '/(lib|usr/lib)/x86_64-linux-gnu/(libc\.so|libm\.so|libresolv\.so|ld-linux)' \
            | sort -u | while read -r library; do cp -L "$library" /opt/pg-tools/lib/; done; \
-       done
+       done \
+    && packages="$(for binary in /usr/lib/postgresql/18/bin/pg_dump /usr/lib/postgresql/18/bin/pg_restore; do ldd "$binary"; done \
+         | awk '{print $3}' | grep '^/' \
+         | grep -Ev '/(lib|usr/lib)/x86_64-linux-gnu/(libc\.so|libm\.so|libresolv\.so|ld-linux)' \
+         | sort -u | while read -r library; do \
+             (dpkg -S "$library" 2>/dev/null || dpkg -S "$(readlink -f "$library")" 2>/dev/null) | cut -d: -f1; \
+           done; echo postgresql-client-18)" \
+    && packages="$(printf '%s\n' $packages | sort -u | tr '\n' ' ')" \
+    && awk -v names="$packages" 'BEGIN { n=split(names, a, " "); for (i=1;i<=n;i++) want[a[i]]=1 } BEGIN { RS=""; FS="\n" } { pkg=""; for (i=1;i<=NF;i++) if ($i ~ /^Package: /) pkg=substr($i,10); if (pkg in want) print $0 "\n" }' /var/lib/dpkg/status > /opt/pg-tools/dpkg-status \
+    && test -s /opt/pg-tools/dpkg-status
 
 FROM base AS deps
 COPY docker/install-pnpm.mjs /tmp/install-pnpm.mjs
@@ -62,6 +71,7 @@ RUN node scripts/release-descriptor.mts verify-build \
     --descriptor-sha256 "$DESCRIPTOR_SHA256"
 # Vercel variables are deliberately absent; only descriptor metadata reaches the web build.
 RUN WEB_ADAPTER=node \
+    WEB_RUM=true \
     PUBLIC_ORIGIN="$PUBLIC_ORIGIN" \
     SERVICE_VERSION="$SERVICE_VERSION" \
     SERVICE_COMMIT_SHA="$SERVICE_COMMIT_SHA" \
@@ -210,6 +220,9 @@ RUN groupadd --system --gid 10005 portfolio \
     && useradd --system --uid 10005 --gid 10005 --no-create-home --home-dir /app --shell /usr/sbin/nologin portfolio
 WORKDIR /app
 COPY --from=postgres-tools /opt/pg-tools /opt/pg-tools
+# Preserve the dpkg package metadata for the copied PostgreSQL tools and shared libraries so
+# Trivy and the image SBOM associate their vulnerabilities with the operations runtime.
+RUN node -e 'const fs = require("node:fs"); const blocks = (text) => text.split(/\n\n/).map((entry) => entry.trim()).filter(Boolean); const name = (entry) => /^Package: (.+)$/m.exec(entry)?.[1]; const merged = new Map(); for (const entry of blocks(fs.readFileSync("/var/lib/dpkg/status", "utf8"))) merged.set(name(entry), entry); for (const entry of blocks(fs.readFileSync("/opt/pg-tools/dpkg-status", "utf8"))) merged.set(name(entry), entry); fs.writeFileSync("/var/lib/dpkg/status", `${[...merged.values()].join("\n\n")}\n`)'
 ENV PATH="/opt/pg-tools/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
     LD_LIBRARY_PATH=/opt/pg-tools/lib
 COPY --from=export-operations /runtime/operations /app
