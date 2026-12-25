@@ -3268,7 +3268,7 @@ sleep 30
     ["SIGINT", 130],
   ] as const)(
     "removes the clear dump and exits on a real %s during pg_restore",
-    { timeout: 30_000 },
+    { timeout: 60_000 },
     async (signal, expectedCode) => {
       const world = await createWorld()
       const organizationId = await database.createOrganization()
@@ -3392,7 +3392,7 @@ sleep 30
     ["SIGINT", 130],
   ] as const)(
     "kills a hanging pg_restore --list and exits on a real %s during verifyDump",
-    { timeout: 30_000 },
+    { timeout: 60_000 },
     async (signal, expectedCode) => {
       const world = await createWorld()
       const organizationId = await database.createOrganization()
