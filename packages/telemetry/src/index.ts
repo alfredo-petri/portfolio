@@ -104,6 +104,8 @@ export type Telemetry = {
   }) => void
   runWithSpan: <T>(span: Span, fn: () => T) => T
   recordQueueDepth: (depths: readonly { queue: string; state: string; value: number }[]) => void
+  // Age of the oldest job ready to run, in seconds; 0 when the queue has none.
+  recordQueueDelay: (delays: readonly { queue: string; seconds: number }[]) => void
   recordExhaustedPending: (count: number) => void
   recordRumDeploymentEnvironmentReplaced: () => void
   forceFlush: () => Promise<void>
@@ -415,6 +417,16 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
       )
     }
   })
+  const delays = new Map<string, number>()
+  const delayGauge = meter.createObservableGauge("portfolio.queue.ready_oldest", {
+    unit: "s",
+    description: "Age of the oldest job ready to run per queue",
+  })
+  delayGauge.addCallback((result) => {
+    for (const [queue, seconds] of delays) {
+      result.observe(seconds, exportedAttributes({ "messaging.destination.name": queue }))
+    }
+  })
   let exhaustedPending: number | undefined
   const exhaustedGauge = meter.createObservableGauge("portfolio.erasure.exhausted_pending", {
     description: "Pending erasure operations that used up their attempts",
@@ -494,6 +506,9 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
       for (const entry of entries) {
         depths.set(`${entry.queue}:${entry.state}`, entry)
       }
+    },
+    recordQueueDelay: (entries) => {
+      for (const { queue, seconds } of entries) delays.set(queue, seconds)
     },
     recordExhaustedPending: (count) => {
       exhaustedPending = count

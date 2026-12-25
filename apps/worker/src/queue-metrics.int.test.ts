@@ -9,11 +9,15 @@ describe("collectQueueDepths with real pg-boss (low cardinality)", () => {
   it("reads real queue fields including ready and never emits overlapping queued state", async () => {
     await harness.submitMessage()
     const entries: { queue: string; state: string; value: number }[] = []
+    const delays: { queue: string; seconds: number }[] = []
     const collector = Object.assign(
       Object.create(Object.getPrototypeOf(harness.context)),
       harness.context,
       {
-        telemetry: { recordQueueDepth: (value: typeof entries) => entries.push(...value) },
+        telemetry: {
+          recordQueueDepth: (value: typeof entries) => entries.push(...value),
+          recordQueueDelay: (value: typeof delays) => delays.push(...value),
+        },
       }
     )
     expect(await collectQueueDepths(collector as never)).toBeGreaterThan(0)
@@ -21,6 +25,7 @@ describe("collectQueueDepths with real pg-boss (low cardinality)", () => {
     expect(entries).toContainEqual(
       expect.objectContaining({ queue: "contact.notify", state: "ready", value: 1 })
     )
+    expect(delays).toContainEqual({ queue: "contact.notify", seconds: expect.any(Number) })
     expect(new Set(entries.map((entry) => entry.queue))).toEqual(
       new Set([
         "contact.notify",
