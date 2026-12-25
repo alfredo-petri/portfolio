@@ -167,7 +167,7 @@ Depois ele recarrega, prova a geração, sonda de novo e, só com o destino aind
 | `include_diverges_from_state`, `include_without_slot`, `loaded_include_unproven` | Não há prova de que o Nginx usa o slot ativo: `recover` |
 | `orphan_slot_container` | Contêiner vivo que o estado não registra, criado pelo orquestrador ou pelo Compose |
 | `second_limit_exceeded` | Slot ou processo antigo além do segundo limite: `retire` |
-| `state_missing`, `state_corrupt`, `slot_unobservable`, `inspection_failed` | Estado ou Docker não puderam ser lidos |
+| `state_missing`, `state_corrupt`, `state_unreadable`, `slot_unobservable`, `inspection_failed` | Estado ou Docker não puderam ser lidos |
 
 O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stderr. `retired: false` sem nada em `problems` sai com `0`: o slot anterior segue em `draining` dentro do prazo, novas promoções do serviço são recusadas e `retire` conclui depois. `retire` sem serviço mantém a trava do primeiro ao último. Se um serviço falhar, os demais são percorridos, `error` traz a primeira falha e `result` traz todos. Os segredos do Compose são redigidos, e a mensagem de um `docker compose config` que falha é omitida, porque cita linhas dos arquivos de ambiente.
 

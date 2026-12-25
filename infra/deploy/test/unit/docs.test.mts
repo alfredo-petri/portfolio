@@ -73,7 +73,12 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     const source = readFileSync(resolve(import.meta.dirname, "../../inspection.mts"), "utf8")
     const codes = [...source.matchAll(/code: "(\w+)"/g)].map(([, code = ""]) => code)
     assert.ok(codes.length > 6)
-    for (const code of new Set([...codes, "active_slot_stopped", "inspection_failed"])) {
+    for (const code of new Set([
+      ...codes,
+      "active_slot_stopped",
+      "state_unreadable",
+      "inspection_failed",
+    ])) {
       assert.match(guide, new RegExp(`^\\|.*\`${code}\`.*\\|$`, "m"), code)
     }
   })

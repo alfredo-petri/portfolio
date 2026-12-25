@@ -114,7 +114,7 @@ const OPERATIONS: {
         results.push(result)
       } catch (error) {
         const { code, message, details } = failureOf(error)
-        const failure = { code, message, details: { service: entry, ...details } }
+        const failure = { code, message, details: { ...details, service: entry } }
         failures.push(failure)
         results.push({ service: entry, error: failure })
       }
