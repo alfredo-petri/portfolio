@@ -280,7 +280,19 @@ export class FakeHost {
       `MemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: ${1000 - memoryUsed * 10} kB\n`
     )
     if (this.dockerProject) return
-    const inspected = Object.values(containers).map((container) => JSON.stringify(container))
+    // Like Docker, a container without a healthcheck has no Health.
+    const inspected = Object.values(containers).map((container) =>
+      JSON.stringify({
+        id: container.id,
+        service: container.service,
+        restarts: container.restarts,
+        state: {
+          Status: container.status,
+          ExitCode: container.exit_code,
+          ...(container.health ? { Health: { Status: container.health, Log: [] } } : {}),
+        },
+      })
+    )
     writeFileSync(join(this.directory, "containers"), `${inspected.join("\n")}\n`)
     this.program(
       "docker",

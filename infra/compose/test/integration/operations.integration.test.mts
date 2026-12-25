@@ -260,6 +260,8 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           signingPublicKeys: { "test-key": generated.publicKey },
         }
         writeFileSync(configPayloadFile, JSON.stringify(configPayload), { mode: 0o600 })
+        // These jobs only mount the firewall gate, which has its own test.
+        const withoutGate: unknown[] = []
         const fixture = writeComposeFixture(directory, {
           name: project,
           services: {
@@ -345,6 +347,7 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
             "erasure-export": {
               ...erasureExportTemplate,
               image,
+              volumes: withoutGate,
               user: containerUser,
               environment: {
                 ...erasureExportTemplate.environment,
@@ -399,6 +402,7 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
             "backup-verify": {
               ...backupVerifyTemplate,
               image,
+              volumes: withoutGate,
               user: containerUser,
               environment: {
                 ...backupVerifyTemplate.environment,

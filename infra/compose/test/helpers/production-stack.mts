@@ -4,7 +4,13 @@ import { spawnSync } from "node:child_process"
 import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
-import { type ComposeService, productionCompose, type RenderedCompose, ROOT } from "./compose.mts"
+import {
+  type ComposeService,
+  FIXTURE_ENV,
+  productionCompose,
+  type RenderedCompose,
+  ROOT,
+} from "./compose.mts"
 import {
   compose,
   docker,
@@ -167,8 +173,8 @@ export class ProductionStack {
       if (original.profiles && name !== "migration") continue
       if (!include(name)) continue
       const service = structuredClone(original)
-      const local = Object.entries(images).find(([variable]) =>
-        String(service.image).includes(variable)
+      const local = Object.entries(images).find(
+        ([variable]) => service.image === FIXTURE_ENV[variable]
       )
       if (local) service.image = local[1]
       service.environment = {

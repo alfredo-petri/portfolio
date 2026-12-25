@@ -123,12 +123,24 @@ def capture(command, timeout, check=True):
 
 # --- observe -------------------------------------------------------------------------------------
 
-# Only these fields leave Docker: the full inspection carries the environment, with its secrets.
+# The full inspection carries the environment, with its secrets, so only these fields are read. A
+# container without a healthcheck has no State.Health, and naming it in the template would fail.
 CONTAINER_FORMAT = (
-    '{"id":{{json .Id}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},'
-    '"status":{{json .State.Status}},"exit_code":{{.State.ExitCode}},"restarts":{{.RestartCount}},'
-    '"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}}}'
+    '{"id":{{json .Id}},"restarts":{{json .RestartCount}},"state":{{json .State}},'
+    '"service":{{json (index .Config.Labels "com.docker.compose.service")}}}'
 )
+
+
+def container_state(line):
+    container = json.loads(line)
+    state = container.pop("state")
+    health = (state.get("Health") or {}).get("Status")
+    # Docker reports "none" for a healthcheck disabled in the image.
+    return container | {
+        "status": state["Status"],
+        "exit_code": state["ExitCode"],
+        "health": None if health == "none" else health,
+    }
 
 
 def observe_containers(context, project):
@@ -150,7 +162,7 @@ def observe_containers(context, project):
     if not listed:
         return []
     lines = capture([*docker, "inspect", "--format", CONTAINER_FORMAT, *listed], 20).splitlines()
-    return [json.loads(line) for line in lines if line]
+    return [container_state(line) for line in lines if line]
 
 
 def observe_units():
@@ -208,7 +220,7 @@ def observe(arguments):
     }.items():
         try:
             observation[name] = probe()
-        except (OSError, ValueError, subprocess.SubprocessError):
+        except (LookupError, OSError, TypeError, ValueError, subprocess.SubprocessError):
             observation[name] = None
             print(f"observe: {name} are not observable", file=sys.stderr)
     write_json(arguments.evidence / "host.json", observation)

@@ -146,12 +146,14 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
           )
           return
         }
-        const [mail, ...others] = host.sink.mails
+        // A crash loop also raises container-restart, which is right.
+        const degraded = host.sink.mails.filter(({ text }) => text.includes("code: stack-degraded"))
+        const [mail] = degraded
         assert.ok(mail, "no e-mail about the degraded stack")
-        assert.match(mail.subject, /\[critical\] stack-degraded/)
+        assert.equal(degraded.length, 1, "one e-mail per failure")
+        assert.match(mail.subject, /\[critical\] /)
         assert.match(mail.text, detail)
-        assert.doesNotMatch(mail.text, /code: availability/)
-        assert.ok(others.every(({ subject }) => !/stack-degraded/.test(subject)))
+        assert.ok(host.sink.mails.every(({ text }) => !text.includes("code: availability")))
         assert.deepEqual(pending(), [], "the product stays ready")
       })
     }
