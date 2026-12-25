@@ -176,3 +176,22 @@ jobs:
           node-version: 26
           package-manager-cache: false
       - run: pnpm test:compose
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      # Disposable Docker containers/network and temporary directories only; never the host
+      # Nginx, systemd, firewall or host network.
+      PORTFOLIO_DOCKER_CONTEXT: default
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:deploy

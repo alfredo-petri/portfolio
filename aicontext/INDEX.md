@@ -15,7 +15,7 @@ Abra os guias **Geral** e apenas os assuntos pertinentes. Caminhos relativos a `
 | Alterar idioma, URL, conteúdo ou SEO | [Internacionalização](internacionalizacao.md) | Inglês, português, revisão e descoberta |
 | Autorizar pessoas, agentes ou MCP | [Segurança](seguranca.md) | Atores, delegação, escopo e auditoria |
 | Escolher testes e interpretar resultados | [Testes](testes.md) | Ambientes e critérios verificáveis |
-| Preparar máquina, container, domínio, imagens de release e OCI | [Infraestrutura](infraestrutura.md) | VPS, DNS, TLS, Docker, UID/rootfs, descritor/manifesto/OCI, SBOM/scan, operações, backups locais/R2, GFS e recuperação |
+| Preparar máquina, container, domínio, imagens de release e OCI | [Infraestrutura](infraestrutura.md) | VPS, DNS, TLS, Docker, UID/rootfs, descritor/manifesto/OCI, SBOM/scan, operações, orquestração de slots, backups locais/R2, GFS e recuperação |
 | Instrumentar e investigar produção | [Observabilidade](observabilidade.md) | SigNoz, logs, métricas e traces |
 | Alterar versões, CI/CD ou notas | [Releases](releases.md) | Changesets, GitHub, GHCR e rollback |
 | Integrar editor de aparência | [Morpheus](integracoes/morpheus.md) | Contrato visual, revisões e MCP |
