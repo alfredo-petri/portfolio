@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
 
+import type { EdgeSlotInstance } from "../../nginx.mts"
 import { DockerEdgeSlotRuntime, DockerWorkerRuntime } from "../../runtime.mts"
 import { StateStore, renderUpstreams, type EdgeService, type Slot } from "../../state.mts"
 import {
@@ -32,7 +33,7 @@ import { workerSpec, type WorkerOperatorRequest } from "../helpers/worker-operat
 const SERVICES = ["web", "api", "rum"] as const
 
 // Real Nginx, real slot containers and one new process per operation.
-const drill = async (t: TestContext) => {
+const drill = async (t: TestContext, options: { readonly unlabelled?: true } = {}) => {
   const context = dockerContext()
   const environmentId = uniqueName("env")
   const nginx = await startNginxFixture(undefined)
@@ -49,19 +50,27 @@ const drill = async (t: TestContext) => {
     await nginx.stop()
     rmSync(stateDirectory, { recursive: true, force: true })
   })
-  // The initial containers come from a runtime that is never used again.
-  const installer = new DockerEdgeSlotRuntime({
-    context,
-    environmentId,
-    runSpec: slotRunSpec(nginx.runDir, containerUser()),
-  })
+  // The initial containers come from a runtime that is never used again. Without labels they stand
+  // for containers that the orchestrator did not create.
+  const spec = slotRunSpec(nginx.runDir, containerUser())
+  const installer = new DockerEdgeSlotRuntime({ context, environmentId, runSpec: spec })
+  const installUnlabelled = (service: EdgeService): EdgeSlotInstance => {
+    const input = { service, slot: "a" as const, digest: "sha256:previous", generation: 3 }
+    const { image, command = [], env = {} } = spec(input)
+    const containerId = uniqueName(`unlabelled-${service}`)
+    docker([
+      ...["run", "-d", "--name", containerId, "--network", "none", "--user", containerUser()],
+      ...["-v", `${nginx.runDir}:/run/portfolio`, "--entrypoint", "node"],
+      ...Object.entries(env).flatMap(([key, value]) => ["-e", `${key}=${value}`]),
+      ...[image, ...command],
+    ])
+    t.after(() => docker(["rm", "-f", "-v", containerId], { allowFailure: true }))
+    return { ...input, containerId }
+  }
   for (const service of SERVICES) {
-    const instance = await installer.start({
-      service,
-      slot: "a",
-      digest: "sha256:previous",
-      generation: 3,
-    })
+    const instance = options.unlabelled
+      ? installUnlabelled(service)
+      : await installer.start({ service, slot: "a", digest: "sha256:previous", generation: 3 })
     assert.equal(await installer.waitReady(instance, 15_000), true)
     await store.ensureService(service, {
       activeSlot: "a",
@@ -229,6 +238,16 @@ describe("recovery in new processes with real slot containers", { timeout: 600_0
     assert.deepEqual(d.containers("web"), [{ name: a, state: "running" }])
     retired(await d.operate({ operation: "retire", service: "web" }))
     await d.finish("web", "sha256:after")
+  })
+
+  it("adopts, and later removes, an initial container that carries no label", async (t) => {
+    const d = await drill(t, { unlabelled: true })
+    const { a } = await interruptedRollback(d)
+    const recovered = await d.operate({ operation: "recover", service: "web" })
+    assert.equal(recovered.error, undefined, JSON.stringify(recovered))
+    assert.equal(await d.route(), "web-a sha256:previous")
+    await d.finish("web", "sha256:after")
+    assert.notEqual(docker(["inspect", a], { allowFailure: true }).status, 0)
   })
 
   it("adopts the target of an interrupted promotion from its labels when the active container stopped", async (t) => {

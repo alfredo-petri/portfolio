@@ -437,12 +437,13 @@ type ContainerState = { readonly status: string; readonly exitCode: number | nul
 // not being able to look is never evidence that a container stopped.
 const inspectContainer = async (
   context: string,
-  container: string
+  container: string,
+  timeout = 60_000
 ): Promise<ContainerState | undefined> => {
   const result = await execDocker(
     context,
     ["inspect", "--format", "{{.State.Status}}|{{.State.ExitCode}}", container],
-    { allowFailure: true }
+    { allowFailure: true, timeout }
   )
   if (result.status !== 0) {
     if (/No such object|No such container/i.test(result.stderr)) return undefined
@@ -513,7 +514,7 @@ const waitContainerReady = async (options: {
   readonly context: string
   readonly container: string
   readonly kind: "edge" | "worker"
-  readonly command: () => Promise<readonly string[]>
+  readonly command: (timeoutMs: number) => Promise<readonly string[]>
   readonly timeoutMs: number
   readonly pollIntervalMs: number
 }): Promise<boolean> => {
@@ -527,9 +528,9 @@ const waitContainerReady = async (options: {
     let state: ContainerState | undefined
     let probe: DockerResult | undefined
     try {
-      state = await inspectContainer(context, container)
+      state = await inspectContainer(context, container, probeTimeout(deadline))
       if (!isStopped(state)) {
-        const command = await options.command()
+        const command = await options.command(probeTimeout(deadline))
         probe = await execDocker(context, ["exec", container, ...command], {
           allowFailure: true,
           timeout: probeTimeout(deadline),
@@ -538,7 +539,9 @@ const waitContainerReady = async (options: {
           else obstacle = errorText(error)
           return undefined
         })
-        if (probe?.status === 0) state = await inspectContainer(context, container)
+        if (probe?.status === 0) {
+          state = await inspectContainer(context, container, probeTimeout(deadline))
+        }
       }
     } catch (error) {
       if (error instanceof OrchestratorError) throw error
@@ -560,7 +563,7 @@ const waitContainerReady = async (options: {
   if (!reportedUnready && (obstacle !== undefined || !timedOut)) {
     throw new OrchestratorError(
       SLOT_OBSERVATION_FAILED,
-      `could not probe the ${kind} container ${container}: ${obstacle ?? "no probe finished"}: ${await diagnostic()}`,
+      `could not probe the ${kind} container ${container}: ${obstacle ?? "no probe finished"}`,
       { containerId: container }
     )
   }
@@ -842,13 +845,16 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
 
   // The label written when the container was created is immutable and available to any process. A
   // container created without it falls back to the configured probe for the same slot and digest.
-  private async readyCommandOf(instance: EdgeSlotInstance): Promise<readonly string[]> {
-    const result = await execDocker(this.options.context, [
-      "inspect",
-      "--format",
-      `{{index .Config.Labels "${READY_COMMAND_LABEL}"}}`,
-      instance.containerId,
-    ])
+  private async readyCommandOf(
+    instance: EdgeSlotInstance,
+    timeout: number
+  ): Promise<readonly string[]> {
+    const format = `{{index .Config.Labels "${READY_COMMAND_LABEL}"}}`
+    const result = await execDocker(
+      this.options.context,
+      ["inspect", "--format", format, instance.containerId],
+      { timeout }
+    )
     const label = result.stdout.trim()
     const command: unknown = label
       ? JSON.parse(label)
@@ -866,7 +872,7 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
       context: this.options.context,
       container: instance.containerId,
       kind: "edge",
-      command: () => this.readyCommandOf(instance),
+      command: (timeout) => this.readyCommandOf(instance, timeout),
       timeoutMs,
       pollIntervalMs: this.pollIntervalMs,
     })

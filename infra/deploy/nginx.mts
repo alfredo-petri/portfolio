@@ -1359,7 +1359,7 @@ export class NginxEdgeOrchestrator {
         const { slots } = await this.options.store.readService(service)
         const other = slots[otherSlotOf(activeSlotOf(states[service]))]
         if (other.state === "retired") {
-          orphans.push(...(await this.options.runtime.liveInSlot({ service, slot: other.slot })))
+          orphans.push(...(await this.unrecordedInstances(service, other)))
         } else if (!other.terminationSentAt) {
           await this.options.store.saveSlot({
             ...withoutGuard(other),
@@ -1461,12 +1461,7 @@ export class NginxEdgeOrchestrator {
       const instance = this.instanceFromRecord(service, record)
       return (await this.observeAlive(instance)) ? instance : undefined
     }
-    let live: EdgeSlotInstance[]
-    try {
-      live = await this.options.runtime.liveInSlot({ service, slot: record.slot })
-    } catch (error) {
-      throw this.observationFailure(this.instanceFromRecord(service, record), error)
-    }
+    const live = await this.unrecordedInstances(service, record)
     if (live.length > 1) {
       throw new OrchestratorError(
         ORPHAN_SLOT_CONTAINER,
@@ -1475,6 +1470,17 @@ export class NginxEdgeOrchestrator {
       )
     }
     return live[0]
+  }
+
+  private async unrecordedInstances(
+    service: EdgeService,
+    record: SlotRecord
+  ): Promise<EdgeSlotInstance[]> {
+    try {
+      return await this.options.runtime.liveInSlot({ service, slot: record.slot })
+    } catch (error) {
+      throw this.observationFailure(this.instanceFromRecord(service, record), error)
+    }
   }
 
   private async saveAdoption(

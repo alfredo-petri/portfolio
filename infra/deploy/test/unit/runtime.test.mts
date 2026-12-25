@@ -872,6 +872,16 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
     scripted({ "State.Status": { code: 1, err: "Cannot connect to the Docker daemon" } })
     await assert.rejects(() => edgeRuntime().waitReady(instance, 120), /could not probe/)
     await assert.rejects(() => edgeRuntime().isAlive(instance), /docker inspect .* failed/)
+    // Docker hangs: the limit is the caller's, and the slot is not blamed for it.
+    setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "slow"
+    const startedAt = Date.now()
+    await assert.rejects(
+      () => edgeRuntime().waitReady(instance, 300),
+      (error: unknown) =>
+        error instanceof OrchestratorError && error.code === "slot_observation_failed"
+    )
+    assert.ok(Date.now() - startedAt < 2_000)
     scripted({ "State.Status": { code: 1, err: "Error: No such object: x" } })
     assert.equal(await edgeRuntime().isAlive(instance), false)
   })

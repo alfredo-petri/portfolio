@@ -161,6 +161,24 @@ describe("recover() decides only from what it could observe", () => {
   })
 })
 
+describe("the previous version is not stopped while the new one is down", () => {
+  it("defers the retirement inside the promotion itself, and rollback() takes the traffic back", async (t) => {
+    const f = await fixture(t)
+    const orchestrator = f.build((stage) => {
+      if (stage === "before-wait-workers") f.model.stopContainer("api-b-g4")
+    })
+    const promoted = await orchestrator.promote("api", "sha256:next")
+    assert.deepEqual([promoted.retired, promoted.drainingSlot], [false, "a"])
+    assert.deepEqual(f.model.signals, [])
+    const deferred = f.logs.findLast((entry) => entry["event"] === "deploy.nginx.retire-deferred")
+    assert.equal(deferred?.["reason"], "active_slot_not_alive")
+    assert.equal((await orchestrator.rollback("api")).retired, true)
+    assert.equal(f.model.routedTo("api"), "a")
+    assert.deepEqual(f.model.signals, [])
+    assert.deepEqual(f.model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
+  })
+})
+
 describe("stopped containers do not stay behind", () => {
   it("removes the target of a failed promotion at any stage and keeps its diagnostic", async (t) => {
     for (const stage of ["after-ready", "before-active-test", "after-generation"] as const) {
