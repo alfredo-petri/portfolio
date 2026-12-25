@@ -210,6 +210,9 @@ export const scenarioSender = (now: number): string =>
   ${script}
 }`
     ),
+    // Sent last, so its arrival means that every scenario reached ClickHouse.
+    "clock = () => Date.now()",
+    'await sendMetrics("portfolio-worker", random(32), [gauge("portfolio.test.sentinel", 1)])',
   ].join("\n")
 
 const WINDOW_MS: Record<string, number> = { "5m0s": 300_000, "15m0s": 900_000, "24h0m0s": DAY_MS }

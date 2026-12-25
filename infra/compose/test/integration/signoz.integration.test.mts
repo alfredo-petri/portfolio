@@ -15,7 +15,7 @@ import {
   scenarioSender,
   SEND,
 } from "../helpers/alert-scenarios.mts"
-import { ROOT } from "../helpers/compose.mts"
+import { type ComposeService, ROOT } from "../helpers/compose.mts"
 import { waitFor } from "../helpers/fixture.mts"
 import { CREDENTIALS, ProductionStack } from "../helpers/production-stack.mts"
 
@@ -203,9 +203,16 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
     const samples = rows("signoz_metrics.samples_v4")
     stack.runScript("net-gateway-collector", scenarioSender(now))
     await ingested("signoz_metrics.samples_v4", samples + 15)
-    await ingested("signoz_traces.signoz_index_v3", 60)
+    await ingested("signoz_traces.signoz_index_v3", 80)
+    const sentinel = (): number =>
+      Number(
+        stack.sql(
+          "select count() from signoz_metrics.samples_v4 where metric_name = 'portfolio.test.sentinel'"
+        )
+      )
+    await waitFor(() => sentinel() > 0 || undefined, 60_000, "the last scenario")
     // The last scenarios may still be in a batch of the collector.
-    await new Promise((resolve) => setTimeout(resolve, 10_000))
+    await new Promise((resolve) => setTimeout(resolve, 3_000))
     const wrong = SCENARIOS.filter(
       (scenario) =>
         scenarioFires(scenario.code, stack.sql(scenarioQuery(scenario, now))) !== scenario.fires
@@ -262,9 +269,24 @@ describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
 
     // Without the queue metric of the worker every rule stays silent, so the service turns unhealthy
     // and the host evaluator reports the degraded stack.
+    const latestQueueSample = Number(
+      stack.sql(
+        "select max(unix_milli) from signoz_metrics.samples_v4 where metric_name = 'portfolio.queue.ready_oldest'"
+      )
+    )
+    const staleAfter = latestQueueSample + 5 * 60_000 + 5_000
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, staleAfter - Date.now())))
     stack.configure((services) => {
       const rules = services["signoz-alert-rules"]
-      if (rules) rules.environment = { ...rules.environment, INGESTION_GRACE_MS: "0" }
+      if (!rules) return
+      rules.environment = { ...rules.environment, INGESTION_GRACE_MS: "0" }
+      // The production healthcheck gives the container 3 minutes to start and as many retries.
+      rules.healthcheck = {
+        ...rules.healthcheck,
+        start_period: "0s",
+        interval: "5s",
+        retries: 1,
+      } as ComposeService["healthcheck"]
     })
     stack.compose(["up", "--detach", "--no-deps", "signoz-alert-rules"])
     const health = (expected: string) =>
