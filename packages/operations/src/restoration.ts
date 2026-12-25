@@ -33,12 +33,33 @@ import {
 import { readMigrationsHash, readTableCounts } from "./snapshot.ts"
 import { scanResiduals, cleanupActiveTempDirectories, withTempDirectory } from "./temp.ts"
 
+export type FinalExportRecompositionInput = {
+  entries: ErasureEntry[]
+  sequence: string
+  coverageAt: string
+  exportedSequence: string
+  minimumSequence: string
+}
+
+export type RecompositionAuditRecord = {
+  kind: "final-export-recomposition"
+  minimumSequence: string
+  exportedSequence: string
+  recomposedSequence: string
+  entries: number
+  occurredAt: string
+}
+
 export type RestorationSource =
   | {
       kind: "available"
       // Runs in the elimination job that owns the host signing key. The restoration never receives
       // the Ed25519 private key (Spec 004, 8.1/T31).
       exportFinal: () => Promise<ErasureBatch>
+      // Optional audited recovery when the accessible source registry regressed: the callback
+      // receives the union of all valid existing batches and signs it as the final export.
+      recomposeFinal?: (input: FinalExportRecompositionInput) => Promise<ErasureBatch>
+      auditRecomposition?: (record: RecompositionAuditRecord) => void | Promise<void>
       destination: ErasureDestination
       stoppedAt: Date
     }
@@ -83,6 +104,12 @@ export type ValidatedErasureBatch = {
   entries: ErasureEntry[]
 }
 
+export type RestorationAlert = {
+  code: "erasure-batch-rejected"
+  source: "erasures" | "hold"
+  key: string
+}
+
 export type RestorationCoverage = {
   latestSequence: string | null
   latestCoverageAt: string | null
@@ -113,6 +140,7 @@ export type RestorationBundleOptions = {
   source: RestorationSource
   authorization: RestorationAuthorization
   preserveCurrentState?: () => Promise<void>
+  alert?: (alert: RestorationAlert) => void
 }
 
 export type RestorationMergeReport = {
@@ -145,8 +173,10 @@ export type RestorationTargetOptions = {
 }
 
 export type GithubRevocationEvidence = {
-  confirmed: boolean
-  evidence: string
+  confirmed?: boolean
+  evidence?: string
+  // Explicit declaration that the host had no security incident requiring GitHub revocation.
+  noIncident?: boolean
 }
 
 export type RestoreIsolatedDatabaseOptions = {
@@ -287,10 +317,12 @@ const loadExistingBatches = async ({
   sources,
   signingPublicKeys,
   ageIdentity,
+  alert,
 }: {
   sources: RestorationBundleOptions["erasureSources"]
   signingPublicKeys: SigningPublicKeys
   ageIdentity: string
+  alert?: (alert: RestorationAlert) => void
 }): Promise<ValidatedErasureBatch[]> => {
   const batches: ValidatedErasureBatch[] = []
   for (const source of sources) {
@@ -299,13 +331,21 @@ const loadExistingBatches = async ({
     }
     const keys = await source.destination.list()
     for (const key of keys) {
-      const stored = await source.destination.read(key)
-      const parsed = await parseStoredBatch({
-        stored,
-        signingPublicKeys,
-        ageIdentity,
-        label: `erasure batch ${key}`,
-      })
+      let parsed: { envelope: ErasureEnvelope; entries: ErasureEntry[] }
+      try {
+        const stored = await source.destination.read(key)
+        parsed = await parseStoredBatch({
+          stored,
+          signingPublicKeys,
+          ageIdentity,
+          label: `erasure batch ${key}`,
+        })
+      } catch (error) {
+        // One rejected batch blocks the entire union, even when other cumulative batches are
+        // valid: never silently drop coverage. The alert identifies the rejected key.
+        alert?.({ code: "erasure-batch-rejected", source: source.kind, key })
+        throw error
+      }
       batches.push({ source: source.kind, key, ...parsed })
     }
   }
@@ -446,35 +486,23 @@ const readDumpCiphertext = (manifest: BackupManifest, backupDirectory: string): 
   return bytes
 }
 
-const persistFinalExport = async ({
+const persistFinalBatch = async ({
   source,
   signingPublicKeys,
   ageIdentity,
-  minimumSequence,
+  batch,
 }: {
   source: Extract<RestorationSource, { kind: "available" }>
   signingPublicKeys: SigningPublicKeys
   ageIdentity: string
-  minimumSequence: bigint
+  batch: ErasureBatch
 }): Promise<ValidatedErasureBatch> => {
-  let batch: ErasureBatch
-  try {
-    batch = await source.exportFinal()
-  } catch (error) {
-    throw new Error("final erasure export from the original database failed", { cause: error })
-  }
   const parsed = await parseStoredBatch({
     stored: { envelope: batch.envelope, ciphertext: batch.ciphertext },
     signingPublicKeys,
     ageIdentity,
     label: "final erasure batch",
   })
-  if (BigInt(parsed.envelope.sequence) < minimumSequence) {
-    throw new Error("final erasure export sequence regressed")
-  }
-  if (Date.parse(parsed.envelope.coverageAt) < source.stoppedAt.getTime()) {
-    throw new Error("final erasure export coverage precedes the write stop")
-  }
   let storedKey: string
   try {
     storedKey = (await source.destination.write(batch)).key
@@ -495,6 +523,100 @@ const persistFinalExport = async ({
     throw new Error("persisted final erasure batch ciphertext differs")
   }
   return { source: "final", key: storedKey, ...verified }
+}
+
+const persistFinalExport = async ({
+  source,
+  signingPublicKeys,
+  ageIdentity,
+  minimumSequence,
+  existingBatches,
+  clock,
+}: {
+  source: Extract<RestorationSource, { kind: "available" }>
+  signingPublicKeys: SigningPublicKeys
+  ageIdentity: string
+  minimumSequence: bigint
+  existingBatches: readonly ValidatedErasureBatch[]
+  clock: Clock
+}): Promise<ValidatedErasureBatch> => {
+  let batch: ErasureBatch
+  try {
+    batch = await source.exportFinal()
+  } catch (error) {
+    throw new Error("final erasure export from the original database failed", { cause: error })
+  }
+  let parsed = await parseStoredBatch({
+    stored: { envelope: batch.envelope, ciphertext: batch.ciphertext },
+    signingPublicKeys,
+    ageIdentity,
+    label: "final erasure batch",
+  })
+  if (Date.parse(parsed.envelope.coverageAt) < source.stoppedAt.getTime()) {
+    throw new Error("final erasure export coverage precedes the write stop")
+  }
+  if (BigInt(parsed.envelope.sequence) < minimumSequence) {
+    if (!source.recomposeFinal || !source.auditRecomposition) {
+      throw new Error("final erasure export sequence regressed")
+    }
+    // The regressed export final is still evidence from the accessible original database: union
+    // it with every valid batch by the same stateVersion and sequence rules, never dropping an
+    // entry that exists only in the regressed export.
+    const union = mergeErasureRegistry(
+      [],
+      [
+        ...existingBatches.map((existing) => ({
+          entries: existing.entries,
+          sequence: existing.envelope.sequence,
+          coverageAt: existing.envelope.coverageAt,
+        })),
+        {
+          entries: parsed.entries,
+          sequence: parsed.envelope.sequence,
+          coverageAt: parsed.envelope.coverageAt,
+        },
+      ]
+    )
+    if (BigInt(union.maxSequence) < minimumSequence) {
+      throw new Error("final erasure export sequence regressed")
+    }
+    const exportedSequence = parsed.envelope.sequence
+    const recomposed = await source.recomposeFinal({
+      entries: union.entries,
+      sequence: union.maxSequence,
+      coverageAt: parsed.envelope.coverageAt,
+      exportedSequence,
+      minimumSequence: minimumSequence.toString(),
+    })
+    parsed = await parseStoredBatch({
+      stored: { envelope: recomposed.envelope, ciphertext: recomposed.ciphertext },
+      signingPublicKeys,
+      ageIdentity,
+      label: "recomposed final erasure batch",
+    })
+    if (
+      canonicalJson(parsed.entries) !== canonicalJson(union.entries) ||
+      parsed.envelope.sequence !== union.maxSequence
+    ) {
+      throw new Error("recomposed final erasure batch does not match the valid batch union")
+    }
+    if (BigInt(parsed.envelope.sequence) < minimumSequence) {
+      throw new Error("final erasure export sequence regressed")
+    }
+    if (Date.parse(parsed.envelope.coverageAt) < source.stoppedAt.getTime()) {
+      throw new Error("final erasure export coverage precedes the write stop")
+    }
+    await source.auditRecomposition({
+      kind: "final-export-recomposition",
+      minimumSequence: minimumSequence.toString(),
+      exportedSequence,
+      recomposedSequence: parsed.envelope.sequence,
+      entries: parsed.entries.length,
+      occurredAt: toUtcTimestamp(await clock.now()),
+    })
+    batch = recomposed
+  }
+  return persistFinalBatch({ source, signingPublicKeys, ageIdentity, batch })
 }
 
 // Validates the signed manifest, baseline, dump, historical config integrity, owner inventory,
@@ -523,6 +645,7 @@ export const validateRestorationBundle = async (
     sources: options.erasureSources,
     signingPublicKeys: options.signingPublicKeys,
     ageIdentity: options.ageIdentity,
+    ...(options.alert ? { alert: options.alert } : {}),
   })
   if (options.source.kind === "available") {
     if (options.preserveCurrentState) await options.preserveCurrentState()
@@ -536,6 +659,8 @@ export const validateRestorationBundle = async (
         signingPublicKeys: options.signingPublicKeys,
         ageIdentity: options.ageIdentity,
         minimumSequence,
+        existingBatches: batches,
+        clock: options.clock,
       })
     )
   }
@@ -974,14 +1099,26 @@ export const restoreIsolatedDatabase = async (
       throw new Error("restoration requires an explicit owner bootstrap")
     }
     if (options.incident) {
-      if (
-        !options.incident.confirmed ||
-        requireNonEmpty(options.incident.evidence, "revocation evidence") === ""
+      const incident = options.incident
+      if (incident.noIncident === true) {
+        if (incident.confirmed === true) {
+          throw new Error(
+            "GitHub application revocation evidence is required before restoring an incident"
+          )
+        }
+      } else if (
+        incident.confirmed !== true ||
+        typeof incident.evidence !== "string" ||
+        incident.evidence.trim() === ""
       ) {
         throw new Error(
           "GitHub application revocation evidence is required before restoring an incident"
         )
       }
+    } else if (options.bundle.source.kind === "total-loss") {
+      throw new Error(
+        "GitHub application revocation evidence or an explicit no-incident declaration is required before a total-loss restoration"
+      )
     }
     const target = options.target
     const controller = new AbortController()

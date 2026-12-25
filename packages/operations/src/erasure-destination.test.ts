@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { chmodSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -90,5 +90,27 @@ describe("local erasure destination", () => {
     await expect(
       verifyStoredErasureBatch({ destination, key, signingPublicKey: pair.publicKey })
     ).rejects.toThrow(/signature|ciphertext/)
+  })
+
+  it("lists like the S3 destination: ignores a ciphertext-only residue and nothing else", async () => {
+    const directory = join(makeRoot(), "erasures")
+    const destination = createLocalErasureDestination(directory)
+    const ciphertext = new Uint8Array([1, 2, 3])
+    const { key } = await destination.write(makeBatch(generateEd25519KeyPair(), ciphertext))
+    const add = (name: string, files: string[]): void => {
+      mkdirSync(join(directory, name), { mode: 0o700 })
+      for (const file of files) writeFileSync(join(directory, name, file), "x", { mode: 0o600 })
+    }
+    add("a-ciphertext-residue", ["ciphertext.age"])
+    add("b-envelope-only", ["envelope.json"])
+    add("c-renamed-envelope", ["ciphertext.age", "envelope.json.partial"])
+    add("d-empty", [])
+    writeFileSync(join(directory, "e-file"), "x", { mode: 0o600 })
+    expect(await destination.list!()).toEqual(
+      [key, "b-envelope-only", "c-renamed-envelope", "d-empty", "e-file"].sort()
+    )
+    for (const name of ["b-envelope-only", "c-renamed-envelope", "d-empty", "e-file"]) {
+      await expect(destination.read(name), name).rejects.toThrow()
+    }
   })
 })
