@@ -132,8 +132,8 @@ Com poucas visitas, uma única requisição lenta já é uma porcentagem alta. P
 
 O preço é o silêncio abaixo do mínimo: quatro requisições muito lentas em 15 minutos não alertam. Reveja os valores se o tráfego crescer.
 
-#### Decisão pendente do proprietário
+#### Avaliadores e privilégios
 
-As linhas 95 e 446 da [spec 004](../specs/004-infraestrutura.md) pedem os alertas em contêiner e definidos no SigNoz. Hoje 4 dos 15 códigos ficam no SigNoz e 11 rodam no host, fora de contêiner, para avisar também quando o Docker ou o SigNoz caem. A spec não foi alterada: o proprietário precisa aceitar a divergência ou pedir a mudança.
+O proprietário aprovou em 2026-12-25 a divisão dos 15 códigos: 4 são avaliados no SigNoz e 11 por um avaliador no host, fora de contêiner, para avisar também quando o Docker ou o SigNoz caem. A [spec 004](../specs/004-infraestrutura.md) 10.2 foi emendada para esse desenho. No host, só a observação (`docker`, `systemctl`, `df`) roda como root; a avaliação e o envio de e-mail rodam sem privilégio, com um usuário transitório que recebe só `alerts.env`.
 
 **Verificar:** `pnpm test` cobre cada código do host com condição sintética e normal contra um SMTP local; `pnpm test:compose` cobre cada ramo dos quatro códigos do SigNoz, a entrega por um relay TLS local, as unidades sob um systemd descartável e o início do produto com cada falha da telemetria. A entrega ao destinatário real e a conta do provedor de heartbeat são confirmadas no corte.
