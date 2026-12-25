@@ -42,6 +42,9 @@ describe("production deployment of the operations package", () => {
         ["upload-config.js", "PORTFOLIO_CONFIG_PAYLOAD_FILE"],
         ["verify-backups.js", "PORTFOLIO_SIGNING_PUBLIC_KEYS"],
         ["mark-pre-migration.js", "PORTFOLIO_BACKUP_DIRECTORY"],
+        ["fetch-backup.js", "PORTFOLIO_R2_ENDPOINT"],
+        ["restore-backup.js", "PORTFOLIO_RESTORATION_DIRECTORY"],
+        ["isolated-origin.js", "PORTFOLIO_ORIGIN_STATE_DIRECTORY"],
       ] as const
       for (const [file, expectedEnv] of entrypoints) {
         const cli = join(target, "dist", "cli", file)

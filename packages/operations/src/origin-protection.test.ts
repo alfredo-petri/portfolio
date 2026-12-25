@@ -157,6 +157,23 @@ describe("proof required before an origin is reported as discarded", () => {
   )
 })
 
+describe("simulation of a discard", () => {
+  it("answers like the real attempt without changing or auditing anything", async () => {
+    const { target, active, base, readState } = await expired()
+    const simulate = (activeTargetPath = active) =>
+      discardIsolatedOrigin({ ...base, activeTargetPath, simulate: true })
+    const before = readState()
+    expect(await simulate()).toEqual({ discarded: false, reason: "simulated" })
+    expect(await simulate(target)).toEqual({
+      discarded: false,
+      reason: "target_is_active_database",
+    })
+    expect(readState()).toEqual(before)
+    expect(existsSync(join(base.directory, "audit.jsonl"))).toBe(false)
+    expect(readFileSync(join(target, "base/rows"), "utf8")).toBe("origin")
+  })
+})
+
 describe("identity of the registered origin", () => {
   const recreate = async () => {
     const context = await expired()

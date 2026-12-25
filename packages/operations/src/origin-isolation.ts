@@ -1,15 +1,5 @@
-import { randomBytes } from "node:crypto"
-import {
-  appendFileSync,
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
+import { createHash, randomBytes } from "node:crypto"
+import { existsSync, lstatSync, readFileSync } from "node:fs"
 import { dirname, isAbsolute, join, resolve, sep } from "node:path"
 
 import { z } from "zod"
@@ -28,6 +18,12 @@ import {
 } from "./filesystem-isolation.ts"
 import { sha256Schema, utcTimestampSchema } from "./formats.ts"
 import { proveActiveCluster } from "./postgres-data.ts"
+import {
+  appendPrivateLine,
+  assertPrivateFile,
+  ensurePrivateDirectory,
+  writePrivateJson,
+} from "./private-files.ts"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 export const DEFAULT_ORIGIN_RETENTION_DAYS = 7
@@ -143,6 +139,9 @@ export type DiscardOriginOptions = {
   // Replaces the removal through the quarantine. The same checks run right before it, but only the
   // default removal repeats them under the private name and stays inside the mount.
   removeOrigin?: (targetPath: string) => void
+  // Runs every check and stops before the first change, without state or audit. The answer of an
+  // attempt that would succeed is `simulated`; the confirmation is only checked when given.
+  simulate?: boolean
   audit?: (entry: OriginAuditEntry) => void
 } & OriginSafeguards
 
@@ -264,43 +263,14 @@ const isSymlink = (path: string): boolean => {
   }
 }
 
-const ensurePrivateDirectory = (directory: string): void => {
-  mkdirSync(directory, { recursive: true, mode: 0o700 })
-  chmodSync(directory, 0o700)
-}
-
-const privateStat = (path: string): void => {
-  const stat = lstatSync(path)
-  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("origin state is not a regular file")
-  if ((stat.mode & 0o077) !== 0) throw new Error("origin state permissions are too broad")
-}
-
 const readState = (directory: string): IsolatedOriginState => {
   const path = join(directory, STATE_FILE)
-  privateStat(path)
+  assertPrivateFile(path, "origin state")
   return stateSchema.parse(JSON.parse(readFileSync(path, "utf8")))
 }
 
-// Flushed to disk before returning: after a power loss, a rename or removal that followed must never
-// be found without the state that announced it.
-const writeState = (
-  directory: string,
-  state: IsolatedOriginState,
-  durability: Durability
-): void => {
-  ensurePrivateDirectory(directory)
-  const temp = join(directory, `.origin-${randomBytes(6).toString("hex")}.tmp`)
-  writeFileSync(temp, JSON.stringify(state), { mode: 0o600, flag: "wx" })
-  chmodSync(temp, 0o600)
-  try {
-    durability.syncFile(temp)
-    renameSync(temp, join(directory, STATE_FILE))
-  } catch (error) {
-    rmSync(temp, { force: true })
-    throw error
-  }
-  durability.syncDirectory(directory)
-}
+const writeState = (directory: string, state: IsolatedOriginState, durability: Durability): void =>
+  writePrivateJson(directory, STATE_FILE, state, durability)
 
 const parentFields = (target: string): Partial<IsolatedOriginState> => {
   const stat = lstatSync(dirname(target), { bigint: true })
@@ -325,20 +295,7 @@ const appendAudit = (
   durability: Durability,
   report?: (entry: OriginAuditEntry) => void
 ): void => {
-  ensurePrivateDirectory(directory)
-  const path = join(directory, AUDIT_FILE)
-  let separator = ""
-  if (existsSync(path)) {
-    privateStat(path)
-    // A partial write (for example, a full disk) leaves a fragment without its line break. The
-    // fragment stays as evidence and the new entry starts on its own line.
-    const bytes = readFileSync(path)
-    if (bytes.length > 0 && bytes.at(-1) !== 0x0a) separator = "\n"
-  }
-  appendFileSync(path, `${separator}${JSON.stringify(entry)}\n`, { mode: 0o600 })
-  chmodSync(path, 0o600)
-  durability.syncFile(path)
-  durability.syncDirectory(directory)
+  appendPrivateLine(directory, AUDIT_FILE, entry, durability)
   report?.(entry)
 }
 
@@ -349,7 +306,7 @@ const previousSuccessAudit = (
 ): OriginAuditEntry | null => {
   const path = join(directory, AUDIT_FILE)
   if (!existsSync(path)) return null
-  privateStat(path)
+  assertPrivateFile(path, "origin state")
   const lines = readFileSync(path, "utf8").trim().split("\n")
   let previous: OriginAuditEntry | null = null
   for (const line of lines) {
@@ -504,6 +461,30 @@ const validInstant = (value: unknown): value is string => {
   return parsed.success && !Number.isNaN(Date.parse(value))
 }
 
+export const SIMULATED: DiscardOriginResult = { discarded: false, reason: "simulated" }
+
+export const readIsolatedOrigin = (directory: string): IsolatedOriginState => readState(directory)
+
+// Short code that ties the confirmation typed by the operator to the exact origin and active
+// database shown before it. Another target, or the same path with another directory, has another.
+export const originConfirmationCode = (
+  state: IsolatedOriginState,
+  activeSystemIdentifier: string
+): string =>
+  createHash("sha256")
+    .update(
+      JSON.stringify([
+        "origin-discard",
+        state.originId,
+        state.targetPath,
+        state.targetIno ?? null,
+        state.targetBirthtime ?? null,
+        activeSystemIdentifier,
+      ])
+    )
+    .digest("hex")
+    .slice(0, 12)
+
 // Discards only the registered origin volume after the retention deadline, with an explicit owner
 // confirmation specific to this origin and distinct from the restoration authorization (another
 // `kind`). The active database path is always protected, and every refusal or outcome is audited.
@@ -514,6 +495,7 @@ export const discardIsolatedOrigin = async ({
   activeTargetPath,
   confirmation,
   removeOrigin,
+  simulate = false,
   audit,
   activeSystemIdentifier,
   durability = fsDurability,
@@ -522,6 +504,7 @@ export const discardIsolatedOrigin = async ({
   const now = await clock.now()
   const occurredAt = toUtcTimestamp(now) as UtcTimestamp
   const deny = (reason: string, extra: Partial<OriginAuditEntry> = {}): DiscardOriginResult => {
+    if (simulate) return { discarded: false, reason }
     appendAudit(
       directory,
       {
@@ -540,7 +523,11 @@ export const discardIsolatedOrigin = async ({
   }
   if (state.originId !== originId) return deny("origin_mismatch")
   if (state.discardedAt !== null) return deny("already_discarded")
-  if (
+  const confirmedAt = confirmation?.confirmedAt
+  const unconfirmedSimulation = simulate && confirmation === undefined
+  if (unconfirmedSimulation) {
+    // Shows what would happen before the owner confirms it.
+  } else if (
     !confirmation ||
     confirmation.kind !== "origin-discard" ||
     confirmation.originId !== state.originId ||
@@ -553,24 +540,24 @@ export const discardIsolatedOrigin = async ({
     if (confirmation.originId !== state.originId) return deny("confirmation_origin_mismatch")
     return deny("confirmation_invalid")
   }
-  if (Date.parse(confirmation.confirmedAt) > now.getTime()) {
-    return deny("confirmation_in_future", { confirmedAt: confirmation.confirmedAt })
+  if (confirmedAt !== undefined && Date.parse(confirmedAt) > now.getTime()) {
+    return deny("confirmation_in_future", { confirmedAt })
   }
   if (now.getTime() < Date.parse(state.discardAfter)) {
-    return deny("retention_period_not_elapsed", { confirmedAt: confirmation.confirmedAt })
+    return deny("retention_period_not_elapsed", { confirmedAt })
   }
   if (typeof activeTargetPath !== "string" || activeTargetPath.trim() === "") {
-    return deny("active_target_unavailable", { confirmedAt: confirmation.confirmedAt })
+    return deny("active_target_unavailable", { confirmedAt })
   }
   const active = resolve(activeTargetPath)
   if (!existsSync(active)) {
-    return deny("active_target_unavailable", { confirmedAt: confirmation.confirmedAt })
+    return deny("active_target_unavailable", { confirmedAt })
   }
   const target = resolve(state.targetPath)
   const location = originLocation(state, target)
   const canonicalTarget = canonicalPath(target)
   if (pathsOverlap(active, target) || pathsOverlap(active, location.path)) {
-    return deny("target_is_active_database", { confirmedAt: confirmation.confirmedAt })
+    return deny("target_is_active_database", { confirmedAt })
   }
   if (
     target === sep ||
@@ -580,20 +567,20 @@ export const discardIsolatedOrigin = async ({
     canonicalTarget === canonicalPath(directory) ||
     canonicalPath(directory).startsWith(`${canonicalTarget}${sep}`)
   ) {
-    return deny("target_invalid", { confirmedAt: confirmation.confirmedAt })
+    return deny("target_invalid", { confirmedAt })
   }
   const allow = (): DiscardOriginResult => {
     try {
       durability.syncDirectory(dirname(target))
     } catch {
-      return deny("removal_not_durable", { confirmedAt: confirmation.confirmedAt })
+      return deny("removal_not_durable", { confirmedAt })
     }
     const freshAuditEntry: OriginAuditEntry = {
       action: "origin.discard",
       originId,
       target,
       decision: "allowed",
-      confirmedAt: confirmation.confirmedAt,
+      confirmedAt,
       occurredAt,
       result: "removed",
     }
@@ -656,19 +643,19 @@ export const discardIsolatedOrigin = async ({
           ...(quarantined ? {} : { quarantinePath: null }),
         })
       } catch {
-        return deny("state_write_failed", { confirmedAt: confirmation.confirmedAt })
+        return deny("state_write_failed", { confirmedAt })
       }
     }
-    return deny(reason, { confirmedAt: confirmation.confirmedAt, ...extra })
+    return deny(reason, { confirmedAt, ...extra })
   }
   if (isSymlink(target)) {
-    return deny("target_is_symlink", { confirmedAt: confirmation.confirmedAt })
+    return deny("target_is_symlink", { confirmedAt })
   }
   if (canonicalTarget !== target || canonicalPath(location.path) !== location.path) {
-    return deny("target_identity_mismatch", { confirmedAt: confirmation.confirmedAt })
+    return deny("target_identity_mismatch", { confirmedAt })
   }
   if (location.ambiguous) {
-    return deny("removal_state_incomplete", { confirmedAt: confirmation.confirmedAt })
+    return deny("removal_state_incomplete", { confirmedAt })
   }
   const clusterRefusal = (path: string | null): string | null =>
     activeSystemIdentifier === undefined
@@ -683,23 +670,24 @@ export const discardIsolatedOrigin = async ({
     if (removalStartedAt !== null) {
       // Without a recorded identity nothing proves that what was removed was the origin.
       if (recordedInode(state) === null) {
-        return deny("target_identity_unavailable", { confirmedAt: confirmation.confirmedAt })
+        return deny("target_identity_unavailable", { confirmedAt })
       }
       if (!missingFromSameParent(state, target)) {
-        return deny("removal_unproven", { confirmedAt: confirmation.confirmedAt })
+        return deny("removal_unproven", { confirmedAt })
       }
       const refusal = clusterRefusal(null)
-      if (refusal !== null) return deny(refusal, { confirmedAt: confirmation.confirmedAt })
+      if (refusal !== null) return deny(refusal, { confirmedAt })
       // The prior attempt recorded removalStartedAt and the origin is verifiably absent: an
       // explicit confirmation newer than the removal instant completes and audits the crash.
-      if (Date.parse(confirmation.confirmedAt) <= Date.parse(removalStartedAt)) {
+      if (confirmedAt !== undefined && Date.parse(confirmedAt) <= Date.parse(removalStartedAt)) {
         return deny("confirmation_predates_removal", {
-          confirmedAt: confirmation.confirmedAt,
+          confirmedAt,
         })
       }
+      if (simulate) return SIMULATED
       return allow()
     }
-    return deny("target_missing", { confirmedAt: confirmation.confirmedAt })
+    return deny("target_missing", { confirmedAt })
   }
   const refusalAt = (path: string): string | null =>
     isolationRefusal({
@@ -710,17 +698,18 @@ export const discardIsolatedOrigin = async ({
     }) ?? clusterRefusal(path)
   if (lstatSync(location.path).isDirectory()) {
     const refusal = refusalAt(location.path)
-    if (refusal !== null) return deny(refusal, { confirmedAt: confirmation.confirmedAt })
+    if (refusal !== null) return deny(refusal, { confirmedAt })
   }
   if (identity === null) {
-    return deny("target_identity_unavailable", { confirmedAt: confirmation.confirmedAt })
+    return deny("target_identity_unavailable", { confirmedAt })
   }
   if (!identityMatches(state, location.path)) {
-    return deny("target_identity_mismatch", { confirmedAt: confirmation.confirmedAt })
+    return deny("target_identity_mismatch", { confirmedAt })
   }
   if (!removeOrigin && !canRemoveTree(location.path)) {
-    return deny("target_not_removable", { confirmedAt: confirmation.confirmedAt })
+    return deny("target_not_removable", { confirmedAt })
   }
+  if (simulate) return SIMULATED
   try {
     if (removeOrigin) {
       persist({ ...parentFields(target), removalStartedAt: occurredAt })
