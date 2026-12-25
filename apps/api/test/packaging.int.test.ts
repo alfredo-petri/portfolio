@@ -56,23 +56,41 @@ const readHealth = async (url: string) => {
   }
 }
 
+const INTEGRATION_PACKAGES = [
+  "apps/api",
+  "apps/worker",
+  "packages/access",
+  "packages/contact",
+  "packages/db",
+  "packages/runtime-config",
+  "packages/shared-kernel",
+  "packages/telemetry",
+  "packages/unix-socket",
+] as const
+
 describe("packaged runtime against PostgreSQL (T26)", () => {
   const database = setupTestDatabase()
   const sandbox = mkdtempSync(join(tmpdir(), "portfolio-packaging-int-"))
   const api = join(sandbox, "apps/api")
   const worker = join(sandbox, "apps/worker")
-  const db = join(sandbox, "packages/db")
+  // The API image already carries the packaged database package and its CLIs; deploying it a
+  // third time only duplicated pnpm's workspace resolution and made the hook lose the race with
+  // the other integration packages on a two-core runner.
+  const db = join(api, "node_modules/@portfolio/db")
   const children: ChildProcess[] = []
   const outputs = new Map<ChildProcess, () => { stdout: string; stderr: string }>()
 
   beforeAll(async () => {
-    buildRuntime()
-    await deployIntoTemporaryWorkspace(sandbox, [
-      ["@portfolio/api", api],
-      ["@portfolio/worker", worker],
-      ["@portfolio/db", db],
-    ])
-  }, 120_000)
+    buildRuntime(["@portfolio/api", "@portfolio/worker", "@portfolio/db"])
+    await deployIntoTemporaryWorkspace(
+      sandbox,
+      [
+        ["@portfolio/api", api],
+        ["@portfolio/worker", worker],
+      ],
+      INTEGRATION_PACKAGES
+    )
+  }, 180_000)
 
   afterAll(async () => {
     for (const child of children) {

@@ -45,6 +45,7 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
     external: read("snippets/external-proxy.conf"),
     local: read("snippets/local-proxy.conf"),
     api: read("snippets/api-proxy.conf"),
+    auth: read("snippets/auth-proxy.conf"),
     rum: read("snippets/rum-proxy.conf"),
     clientKey: read("snippets/client-key.conf"),
     externalTarget: read("external-target.conf"),
@@ -85,7 +86,9 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
     assert.match(files.apex, /location ~\* \^\/\+v1\/contact-messages\$/)
     for (const prefix of ["v1", "auth", "rum", "health", "mcp"]) {
       assert.ok(
-        files.apex.includes(`location ~* "^/+${prefix}(?:[/?#;]|\\x5c|[[:space:]]|$)" {`),
+        files.apex.includes(
+          `location ~* "^(?:/|\\x5c|%2f|%5c)+${prefix}(?:[/?#;]|\\x5c|%[0-9a-f]{2}|[[:space:]]|$)" {`
+        ),
         `${prefix} must keep every separator form local`
       )
     }
@@ -95,6 +98,140 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
     for (const config of [files.edge, files.contingency, files.interim]) {
       assert.match(config, /https:\/\/alfredopetri\.dev\.br/)
     }
+  })
+
+  const assertPinnedRateLimits = (common: string, apex: string) => {
+    assert.match(
+      common,
+      /limit_req_zone \$portfolio_client_key zone=portfolio_contact:10m rate=12r\/m;/
+    )
+    assert.match(
+      common,
+      /limit_req_zone \$portfolio_client_key zone=portfolio_rum:10m rate=60r\/m;/
+    )
+    assert.match(
+      apex,
+      /location ~\* \^\/\+v1\/contact-messages\$ \{\n\s+limit_req zone=portfolio_contact burst=5 nodelay;/
+    )
+    assert.match(
+      apex,
+      /location ~\* \^\/\+rum\/v1\/traces\$ \{[\s\S]*?limit_req zone=portfolio_rum burst=20 nodelay;/
+    )
+  }
+
+  it("pins the contact and RUM rate and burst limits", () => {
+    assertPinnedRateLimits(files.common, files.apex)
+    assert.throws(() =>
+      assertPinnedRateLimits(files.common, files.apex.replace("burst=5", "burst=8"))
+    )
+    assert.throws(() =>
+      assertPinnedRateLimits(files.common, files.apex.replace("burst=20", "burst=24"))
+    )
+    assert.throws(() =>
+      assertPinnedRateLimits(files.common.replace("rate=12r/m", "rate=20r/m"), files.apex)
+    )
+    assert.throws(() =>
+      assertPinnedRateLimits(files.common.replace("rate=60r/m", "rate=30r/m"), files.apex)
+    )
+  })
+
+  it("pins public-web gzip compression and explicit gzip off on private routes", () => {
+    const assertCompression = (config: typeof files) => {
+      assert.doesNotMatch(config.common, /^\s*gzip\b/m)
+      assert.doesNotMatch(
+        config.common,
+        /^\s*(?:client_\w+|proxy_\w+|access_log|error_log|sendfile|tcp_nopush|tcp_nodelay|keepalive_timeout|types_hash_max_size|ssl_\w+|add_header|server|location|upstream|if)\b/m
+      )
+      // http-common.conf may only carry namespaced http-context definitions; response, proxy,
+      // compression and logging directives belong to the host or apex server blocks.
+      const topLevel = config.common
+        .split("\n")
+        .map((line) => line.replace(/#.*$/, "").trim())
+        .filter(Boolean)
+      let insideMap = false
+      for (const line of topLevel) {
+        if (insideMap) {
+          if (line === "}") insideMap = false
+          else assert.match(line, /^(?:default|""|"https:\/\/alfredopetri\.dev\.br") (?:0|1);$/)
+          continue
+        }
+        if (line.startsWith("map $http_origin $portfolio_rum_origin_rejected")) {
+          assert.match(line, /^map \$http_origin \$portfolio_rum_origin_rejected \{$/)
+          insideMap = true
+          continue
+        }
+        assert.match(
+          line,
+          /^(?:include \/etc\/nginx\/portfolio\/(?:snippets\/redirects\.conf|snippets\/client-key\.conf|upstreams\.conf);|limit_req_zone \$portfolio_client_key zone=portfolio_(?:contact|rum):10m rate=(?:12r\/m|60r\/m);)$/,
+          `unexpected http-common directive: ${line}`
+        )
+      }
+      assert.equal(insideMap, false, "unterminated Origin map")
+      assert.match(config.apex, /gzip on;/)
+      assert.match(config.apex, /gzip_vary on;/)
+      assert.match(config.apex, /gzip_proxied any;/)
+      assert.match(config.apex, /gzip_comp_level 5;/)
+      assert.match(config.apex, /gzip_min_length 1024;/)
+      const types = /gzip_types ([^;]+);/.exec(config.apex)?.[1] ?? ""
+      for (const type of [
+        "text/css",
+        "text/javascript",
+        "application/javascript",
+        "application/json",
+        "application/xml",
+        "text/xml",
+        "image/svg+xml",
+        "application/manifest+json",
+      ]) {
+        assert.ok(types.split(/\s+/).includes(type), `gzip_types must include ${type}`)
+      }
+      for (const excluded of [
+        "text/html",
+        "font/woff2",
+        "font/woff",
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/x-icon",
+      ]) {
+        assert.equal(
+          types.split(/\s+/).includes(excluded),
+          false,
+          `gzip_types excludes ${excluded}`
+        )
+      }
+      for (const [name, snippet] of [
+        ["api", config.api],
+        ["auth", config.auth],
+        ["rum", config.rum],
+        ["own", config.own],
+      ] as const) {
+        assert.match(snippet, /gzip off;/, `${name} must explicitly disable gzip`)
+      }
+      assert.match(config.external, /proxy_set_header Accept-Encoding \$http_accept_encoding;/)
+      assert.doesNotMatch(config.external, /proxy_hide_header\s+Content-Encoding/i)
+    }
+    assertCompression(files)
+    assert.throws(() =>
+      assertCompression({ ...files, apex: files.apex.replace("gzip on;", "gzip off;") })
+    )
+    assert.throws(() =>
+      assertCompression({
+        ...files,
+        apex: files.apex.replace("gzip_types ", "gzip_types font/woff2 "),
+      })
+    )
+    assert.throws(() =>
+      assertCompression({
+        ...files,
+        common: `${files.common}\ngzip on;\n`,
+      })
+    )
+    assert.throws(() =>
+      assertCompression({ ...files, api: files.api.replace("gzip off;", "gzip on;") })
+    )
+    assert.throws(() => assertCompression({ ...files, auth: files.auth.replace("gzip off;", "") }))
+    assert.throws(() => assertCompression({ ...files, rum: files.rum.replace("gzip off;", "") }))
   })
 
   it("emits JSON own responses with HSTS, no-store, Retry-After on 429 and 503 for upstream timeouts", () => {

@@ -616,6 +616,21 @@ describe("real Nginx IPv6 /64 rate-limit key map", () => {
     assert.equal((await rum("192.0.2.21")).status, 200)
   })
 
+  it("keeps distinct compressed /64 networks apart after :: expansion", async () => {
+    const first = "2600::5:a:b:c:d"
+    const second = "2600::6:a:b:c:d"
+    const statuses: number[] = []
+    for (let index = 0; index < 8; index++) statuses.push((await postContact(first)).status)
+    assert.ok(statuses.some((status) => status === 200))
+    assert.ok(statuses.some((status) => status === 429))
+    assert.equal((await postContact(first)).status, 429)
+    assert.equal((await postContact(second)).status, 200)
+    const sameSecond = []
+    for (let index = 0; index < 8; index++) sameSecond.push((await postContact(second)).status)
+    assert.ok(sameSecond.some((status) => status === 429))
+    assert.equal((await postContact("2600::5:ffff:1:2:3")).status, 429)
+  })
+
   it("groups IPv6 clients by /64 while keeping /64 networks apart", async () => {
     const samePrefix = ["2001:db8:abcd:12::1", "2001:db8:abcd:12::2", "2001:db8:abcd:12:ffff::3"]
     const statuses: number[] = []
