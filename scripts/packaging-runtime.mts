@@ -89,21 +89,16 @@ export const walk = (root: string): string[] => {
   return files.sort()
 }
 
-export const buildRuntime = () => {
-  run("pnpm", [
-    "-r",
-    "--if-present",
-    "--filter",
-    "./packages/*",
-    "--filter",
+export const buildRuntime = (
+  packages: readonly string[] = [
     "@portfolio/api",
-    "--filter",
     "@portfolio/worker",
-    "--filter",
     "@portfolio/rum-gateway",
-    "run",
-    "build",
-  ])
+    "@portfolio/db",
+  ]
+) => {
+  const filters = packages.flatMap((name) => ["--filter", `${name}...`])
+  run("pnpm", ["-r", "--if-present", ...filters, "run", "build"])
 }
 
 export const RUNTIME_PACKAGES = [
