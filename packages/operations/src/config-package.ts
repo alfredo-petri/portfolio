@@ -2,6 +2,8 @@ import { createHash } from "node:crypto"
 import { lstatSync, readFileSync } from "node:fs"
 
 import { encryptAge } from "./crypto.ts"
+import { keyRefSchema } from "./formats.ts"
+import { assertNoSigningPrivateKey, canonicalSigningPublicKey } from "./private-key-guard.ts"
 import { isObjectConflictError, isObjectNotFoundError, type S3ObjectStorage } from "./s3.ts"
 import { configPayloadSchema, type ConfigPayload } from "./restoration-config.ts"
 
@@ -65,9 +67,27 @@ export const readConfigPayloadFile = (
   }
 }
 
+// signingPublicKeys has a closed format: every key is read as an Ed25519 public key and written back
+// from the parsed key, under a reference with the same syntax the signed manifests use.
+const withCanonicalPublicKeys = (payload: ConfigPayload): ConfigPayload => {
+  if (payload.signingPublicKeys === undefined) return payload
+  const signingPublicKeys: NonNullable<ConfigPayload["signingPublicKeys"]> = {}
+  for (const [keyRef, entry] of Object.entries(payload.signingPublicKeys)) {
+    if (!keyRefSchema.safeParse(keyRef).success) {
+      throw new Error("config payload signing public key reference is invalid")
+    }
+    signingPublicKeys[keyRef] =
+      typeof entry === "string"
+        ? canonicalSigningPublicKey(entry)
+        : { ...entry, publicKey: canonicalSigningPublicKey(entry.publicKey) }
+  }
+  return { ...payload, signingPublicKeys }
+}
+
 // Encrypts a validated configuration payload with the owner's public age recipient. Only the
 // ciphertext, its SHA-256 and size are returned; clear secrets never leave this function (Spec 004,
-// 8.1/B4).
+// 8.1/B4). The package carries only public signing keys with their history; a private key is refused
+// before any encryption or PUT.
 export const createConfigPackage = async ({
   payload,
   ageRecipient,
@@ -75,10 +95,12 @@ export const createConfigPackage = async ({
   payload: unknown
   ageRecipient: string
 }): Promise<ConfigPackage> => {
-  const parsed: ConfigPayload = configPayloadSchema.parse(payload)
-  if (!Number.isInteger(parsed.version) || parsed.version <= 0) {
+  const received: ConfigPayload = configPayloadSchema.parse(payload)
+  if (!Number.isInteger(received.version) || received.version <= 0) {
     throw new Error("config version must be a positive integer")
   }
+  assertNoSigningPrivateKey(received)
+  const parsed = withCanonicalPublicKeys(received)
   const clear = new TextEncoder().encode(JSON.stringify(parsed))
   const ciphertext = await encryptAge(clear, ageRecipient)
   return {

@@ -14,6 +14,9 @@ const USAGE = `upload-config: ${REQUIRED_ENV.join(", ")} are required.\n`
 
 const SAFE_FAILURE_PREFIXES = [
   "config payload file ",
+  "config payload must not contain a signing private key",
+  "config payload signing public key",
+  "config payload is too large to inspect",
   "config package version already exists",
   "config package ",
   "config version must be a positive integer",
