@@ -152,13 +152,28 @@ Depois ele recarrega, prova a geração, sonda de novo e, só com o destino aind
 
 | Saída | Significado |
 | --- | --- |
-| `0` | Concluído, e os serviços que a operação podia afetar respondem |
+| `0` | Concluído, e a conferência final não achou nada errado na instalação |
 | `1` | Falhou ou foi recusado; `error.code` é o sinal da tabela de recuperação |
 | `2` | Argumento ou configuração inválida; nada foi feito |
-| `3` | Terminou, mas exige atenção: `unavailable` não vazio, `alert: true`, slot além do segundo limite ou órfão ainda vivo |
+| `3` | Terminou, mas gerou alerta ou a conferência final achou algo, listado em `problems` |
 | `75` | Outra operação tem a trava; nada foi feito, e `error.details.owner` diz qual |
 
-`retired: false` com o serviço no ar sai com `0`: o slot anterior segue em `draining`, novas promoções do serviço são recusadas e `retire` conclui depois. O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stderr. Os segredos do Compose são redigidos, e a mensagem de um `docker compose config` que falha é omitida, porque cita linhas dos arquivos de ambiente. `SIGINT`, `SIGTERM` e `SIGHUP` não interrompem uma operação em curso. Só `SIGKILL` interrompe, e a [recuperação](#recuperação-do-orquestrador) cobre esse caso.
+**Conferência final:** todo comando termina nela, ainda com a trava, e é ela que decide entre `0` e `3` ([`command.mts`](../infra/deploy/command.mts)). Ela não confia no retorno da operação: observa de novo o Nginx, o include, os quatro estados, os contêineres, os prazos e os órfãos. O que não pode ser observado conta como problema. Por isso, uma promoção correta de um serviço sai com `3` se outro estiver fora do ar; `problems` diz qual.
+
+| `problems[].code` | Significado |
+| --- | --- |
+| `nginx_unobservable`, `nginx_without_workers` | O master não foi identificado, ou não há worker atendendo |
+| `active_slot_stopped`, `active_slot_not_ready`, `active_slot_unobservable` | O slot ativo não responde, ou não pôde ser sondado |
+| `include_diverges_from_state`, `include_without_slot`, `loaded_include_unproven` | Não há prova de que o Nginx usa o slot ativo: `recover` |
+| `orphan_slot_container` | Contêiner vivo que o estado não registra, criado pelo orquestrador ou pelo Compose |
+| `second_limit_exceeded` | Slot ou processo antigo além do segundo limite: `retire` |
+| `state_missing`, `state_corrupt`, `slot_unobservable`, `inspection_failed` | Estado ou Docker não puderam ser lidos |
+
+O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stderr. `retired: false` sem nada em `problems` sai com `0`: o slot anterior segue em `draining` dentro do prazo, novas promoções do serviço são recusadas e `retire` conclui depois. `retire` sem serviço mantém a trava do primeiro ao último. Se um serviço falhar, os demais são percorridos, `error` traz a primeira falha e `result` traz todos. Os segredos do Compose são redigidos, e a mensagem de um `docker compose config` que falha é omitida, porque cita linhas dos arquivos de ambiente.
+
+**Interrupção:** `SIGINT`, `SIGTERM`, `SIGHUP` e `SIGQUIT` não interrompem uma operação em curso, nem quando atingem o grupo de processos, como no Ctrl-C ou na queda do SSH: todo comando filho roda em sessão própria ([`process.mts`](../infra/deploy/process.mts), único lugar que cria processos). Só `SIGKILL` interrompe, e a [recuperação](#recuperação-do-orquestrador) cobre esse caso.
+
+**Digest não verificado:** `promote` confere só os rótulos de versão e commit da imagem. Ele avisa em `warnings` (`release_manifest_not_verified`) que o digest não foi comparado com o manifesto final selado, que ainda não é gerado. Compare-o à mão com a release aprovada.
 
 **Configuração:** `/etc/portfolio/deploy.json`. `dockerContext` e `environmentId` são obrigatórios; os demais padrões, com os caminhos de produção e os prazos, estão em [`config.mts`](../infra/deploy/config.mts). Opção desconhecida é recusada. Nunca mude `environmentId` depois da instalação: os contêineres existentes deixariam de ser reconhecidos. Um vhost com include relativo exige o diretório dele em `nginx.stagedDirs`.
 
@@ -170,23 +185,24 @@ Depois ele recarrega, prova a geração, sonda de novo e, só com o destino aind
 
 **Primeira instalação:**
 
-1. Com um só slot de cada serviço no ar, o do include, execute `init`. Ele registra o ID e o digest reais de cada contêiner e recusa slot vazio, os dois slots vivos, contêiner não pronto ou imagem sem digest. Um arquivo existente nunca é alterado, e uma execução interrompida é completada pela seguinte.
-2. Execute `recover`, que prova que o Nginx carregou esse include.
-3. Confira com `status`.
+1. Com o Nginx rodando e um só slot de cada serviço no ar, o do include, execute `init`. Ele registra o ID e o digest reais de cada contêiner e recusa slot vazio, os dois slots vivos, contêiner não pronto ou imagem sem digest. Depois executa `recover`, que recarrega o Nginx e prova que ele carregou esse include.
+2. Se `init` for interrompido antes de gravar os quatro estados, execute-o de novo: ele completa os que faltam e não altera os existentes. Se todos já existirem, ele recusa com `state_exists`; use `recover`. Enquanto a prova faltar, todo comando acusa `loaded_include_unproven`.
 
-**Contrato do timer de `retire`** (a unidade entra na segunda etapa): serviço `oneshot` que executa `retire` a cada 5 minutos, com `SuccessExitStatus=75`, porque outra operação em curso não é falha, e `TimeoutStartSec=15min`. Um slot além do segundo limite gera o alerta uma vez, mas o comando continua saindo com `3` até a aposentadoria terminar, para a unidade seguir falha.
+**Contrato do timer de `retire`** (a unidade entra na segunda etapa): serviço `oneshot` que executa `retire` a cada 5 minutos, com `SuccessExitStatus=75`, porque outra operação em curso não é falha, `TimeoutStartSec=15min`, `KillMode=mixed` e `TimeoutStopSec=15min`. O padrão `KillMode=control-group` envia o `SIGTERM` a todo o cgroup e mataria o `docker` ou o reload em curso, mesmo em sessão própria. Com `mixed`, só a CLI recebe o sinal, e ela termina a operação antes de sair. Um slot além do segundo limite gera o alerta uma vez, mas o comando continua saindo com `3` até a aposentadoria terminar, para a unidade seguir falha. Como a conferência final cobre os quatro serviços, a unidade também falha se um deles estiver fora do ar. **Bloqueado** pela decisão sobre o Node no host, nas pendências abaixo.
 
 **Verificar:** `pnpm test` e `PORTFOLIO_DOCKER_CONTEXT=rootless pnpm test:deploy`.
 
 ### Pendências obrigatórias antes do uso em produção (P3o)
 
-A CLI existe, mas **não use o orquestrador em produção** antes de fechar os itens abaixo, que dependem do Compose e das unidades systemd:
+A CLI existe, mas **não use o orquestrador em produção** antes de fechar os itens abaixo:
 
 - **Rótulos no Compose:** `web-a`/`web-b`, `api-a`/`api-b`, `rum-a`/`rum-b` e `worker` não têm os rótulos de ambiente, serviço, slot, digest, geração e sonda. Um contêiner vivo sem rótulos no slot alvo não é visto como órfão.
 - **Um só serviço `worker`:** o Compose não tem os slots `a` e `b` do worker.
 - **`portfolio.service` e os slots:** a unidade executa `docker compose up -d` com os dois slots de cada serviço, então o boot e o `reload` sobem slots que o orquestrador considera aposentados. Definir quem inicia os contêineres dos slots.
 - **Timer do `retire`:** sem ele, uma aposentadoria adiada não termina e bloqueia novas promoções.
-- **Implantação da CLI:** falta incluir `infra/deploy` e `deploy.json` nos arquivos do host e confirmar o Node 26 nele.
+- **Node no host (decisão pendente do proprietário):** a CLI roda com `node` direto no host, porque precisa dos processos do Nginx. A regra dos jobs é [nunca usar Node direto no host](decisoes.md), e o validador das unidades a recusa. Sem uma exceção aprovada, ou outra forma de executar, não use a CLI em produção nem crie o timer. A regra e o validador seguem inalterados.
+- **Manifesto final selado (P3u):** a [spec 004](../specs/004-infraestrutura.md) recusa promoção sem ele, e ele ainda não é gerado. `promote` precisa exigir o manifesto e conferir o digest contra ele antes do primeiro uso em produção; até lá, só avisa.
+- **Implantação da CLI:** falta incluir `infra/deploy` e `deploy.json` nos arquivos do host.
 
 `compose-spec.test.mts` mantém a lista exata das divergências do Compose: fechar uma, ou criar outra, reprova o teste.
 

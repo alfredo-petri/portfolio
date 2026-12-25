@@ -1,5 +1,17 @@
 # Decisões de engenharia
 
+## 2026-12-25 — CLI de operação dos slots (Spec 004, P3y)
+
+- **Uma só descrição dos contêineres:** a CLI deriva o `docker run` do Compose renderizado em vez de manter uma segunda especificação. Uma cópia divergiria sem aviso, e a primeira mudança prevista, a montagem que condiciona a rede ao firewall, seria perdida nela. O preço é recusar toda opção do Compose ainda não mapeada.
+- **Saída `3` separada de `1`:** uma operação pode chegar ao fim com o serviço fora do ar, e isso não é o mesmo que uma recusa sem efeito. Trava ocupada tem código próprio (`75`) para que o timer não a trate como falha.
+- **`rollback` sem digest na CLI:** durante `draining` o método ignora o digest recebido e volta ao anterior. Para outra versão, use `promote`.
+- **Uma conferência final para todos os comandos:** o código de saída vinha do retorno de cada método, e cada um tinha um ponto cego próprio: `status` não olhava o Nginx, `recover` não olhava prazos, `retire` engolia a falha de observação. A decisão passou para uma leitura única da instalação inteira, depois da operação e com a mesma trava. Descartado limitar a conferência ao serviço da operação: um `0` com outro serviço fora do ar esconderia o que o reload pode ter causado. O preço é uma promoção correta sair com `3` por um problema alheio, sempre nomeado.
+- **Trava por comando:** a CLI toma a trava uma vez e a mantém até a conferência; os orquestradores recebem um estado que já a tem. Com uma trava por operação, `retire` podia parar no meio com `75`, e a conferência veria a operação de outro.
+- **Primeiro include sem prova:** `init` grava `retirementBlockedAt` no slot vazio, e só a prova de `recover()` o remove. É o mesmo rastro que as demais operações deixam quando não sabem o que o Nginx carregou.
+- **Sinais ignorados:** cada passo tem prazo e falha de forma coerente. Interromper no meio trocaria um fim conhecido por uma recuperação. Os filhos rodam em sessão própria, porque Ctrl-C e queda do SSH atingem o grupo inteiro: sem isso, o `docker kill` morria depois do marcador `terminationSentAt`, e duas versões do worker consumiam jobs.
+- **Identidade do Nginx por processo:** título, namespace de PID, cgroup e arquivo de configuração do master. O ambiente foi descartado porque o Nginx o sobrescreve com o título, e a data do PID file porque depende do relógio do boot. O worker órfão do mesmo cgroup conta como nosso: errar para esse lado adia uma aposentadoria, e errar para o outro sinalizaria um slot em uso.
+- **Desfazer sem derrubar o vizinho:** se a troca falhou antes de recarregar o Nginx e a restauração tiraria outro serviço do ar, ela não recarrega e deixa o caso para `recover()`. Se a troca já recarregou, o vizinho já foi movido: a restauração segue e o alerta o nomeia.
+
 ## 2026-12-25 — E2E sobre imagens de release, revisões e topologia de teste (Spec 004, P3t/T17/T20/T33/Q6(i))
 
 - **Sem reconstruir no E2E:** o job `images` grava os IDs das cinco imagens construídas uma vez em `PORTFOLIO_RELEASE_IMAGE_STATE`; `scripts/release-e2e*.mts` sobe essas imagens atrás do Nginx versionado de teste e reaproveita o fluxo do contato real API→pg-boss→worker sem UI. O `verify` deixa de instalar navegadores/rodar Playwright; os testes do build Vercel/robots ficam nele (`indexing.build.test.ts`) e o Playwright de containers não lê `VERCEL_ENV`. O build de release define `WEB_RUM=true` (padrão Vercel continua desligado).
