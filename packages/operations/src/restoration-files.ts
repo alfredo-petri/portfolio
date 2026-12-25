@@ -12,7 +12,11 @@ export const restorationPaths = (directory: string) => ({
   config: join(directory, "config"),
   erasures: join(directory, "erasures"),
   hold: join(directory, "hold"),
+  // Batches that the operator set aside because they do not verify and the storage lost them.
+  rejected: join(directory, "rejected"),
   recompose: join(directory, "recompose"),
+  // The only part that every stage writes: lock, sealed state and audit.
+  state: join(directory, "state"),
 })
 
 const positive = z.number().int().positive()

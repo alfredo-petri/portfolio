@@ -99,6 +99,21 @@ const rowToEntry = (row: EntryRow, legacy: boolean): ErasureEntry =>
     sequence: legacy ? "0" : (row.sequence ?? "0"),
   })
 
+export const readErasureRegistry = async (queryable: Queryable): Promise<ErasureEntry[]> => {
+  const { rows: existsRows } = await queryable.query<{ exists: boolean }>(
+    "select to_regclass('app.erasure_registry') is not null as exists"
+  )
+  if (existsRows[0]?.exists !== true) return []
+  const { rows } = await queryable.query<EntryRow>(REGISTRY_ENTRIES_SQL)
+  return parseErasureEntries(rows.map((row) => rowToEntry(row, false)))
+}
+
+// The same erasures, as told by the operations and events instead of the registry.
+export const readErasureEvidence = async (queryable: Queryable): Promise<ErasureEntry[]> => {
+  const { rows } = await queryable.query<EntryRow>(LEGACY_ENTRIES_SQL)
+  return parseErasureEntries(rows.map((row) => rowToEntry(row, true)))
+}
+
 const readEntries = async (
   queryable: Queryable
 ): Promise<{ entries: ErasureEntry[]; legacy: boolean }> => {

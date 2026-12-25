@@ -4,6 +4,15 @@ import { fileURLToPath } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
+import {
+  commandOf,
+  COMMANDS,
+  inputsOf,
+  type Command,
+  type CommandInputs,
+  type InputOf,
+} from "./testing/command-inputs.ts"
+
 const POSTGRES =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 // Any glibc image serves the node binary of the test; the job never uses its PostgreSQL.
@@ -39,7 +48,19 @@ type JobOptions = {
   user?: string
   confirmation?: object
   switchedAt?: string
-  script?: string
+  originId?: string
+  env?: Record<string, string>
+  // Container whose network, and so whose database, the job uses.
+  network?: string
+}
+
+// One way of changing each input between the simulation and the confirmation.
+type Change = {
+  apply?: () => unknown
+  undo?: () => unknown
+  options?: JobOptions
+  // Refused before the code is compared, or, for an input that is not in it, by the simulation.
+  refusal?: RegExp
 }
 
 // Two real PostgreSQL 18 servers in the official layout, each with its own volume, and the CLI in a
@@ -51,6 +72,8 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     active: `portfolio-origin-cli-${id}-active`,
     state: `portfolio-origin-cli-${id}-state`,
     other: `portfolio-origin-cli-${id}-other`,
+    third: `portfolio-origin-cli-${id}-third`,
+    recorded: `portfolio-origin-cli-${id}-recorded`,
   }
 
   const start = (name: string): void => {
@@ -85,6 +108,8 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       PORTFOLIO_ORIGIN_CONFIRMATION_FILE: "/tmp/confirmation.json",
       PORTFOLIO_ORIGIN_SWITCHED_AT: switchedAt,
       CONFIRMATION: JSON.stringify(confirmation ?? null),
+      RECORD_INPUTS_FILE: "/recorded/inputs.jsonl",
+      ...options.env,
     }
     const result = docker(
       ...["run", "--rm", "--read-only", "--tmpfs", "/tmp", "--user", options.user ?? "0:0"],
@@ -94,8 +119,9 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
         name,
       ]),
       ...(options.hostProcesses === false ? [] : ["--pid", "host"]),
-      ...["--network", `container:${names.active}`],
+      ...["--network", `container:${options.network ?? names.active}`],
       ...["-v", `${origin}:/origin`, "-v", `${active}:/active:ro`, "-v", `${names.state}:/state`],
+      ...["-v", `${names.recorded}:/recorded`, "-v", `${active}:/elsewhere:ro`],
       ...["-v", `${ROOT}:/work:ro`, "-v", `${process.execPath}:/usr/local/bin/node:ro`],
       ...["-v", `${LIBATOMIC}:${LIBATOMIC}:ro`],
       ...Object.entries(environment).flatMap(([name, value]) => ["-e", `${name}=${value}`]),
@@ -112,10 +138,12 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       [
         "node",
         "--conditions=development",
+        "--import",
+        "/work/packages/operations/src/testing/record-inputs.ts",
         "/work/packages/operations/src/cli/isolated-origin.ts",
         ...args,
         "--origin-id",
-        ORIGIN_ID,
+        options?.originId ?? ORIGIN_ID,
       ],
       options
     )
@@ -131,6 +159,78 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     const code = codeOf(cli(["register", "--dry-run"], options))
     return cli(["register", "--confirm", code], options)
   }
+  const inVolume = (volume: string, script: string): string =>
+    dockerOk(
+      ...["run", "--rm", "--network", "none", "--user", "0:0", "-v", `${volume}:/data`],
+      ...["--entrypoint", "sh", JOB, "-c", script]
+    )
+  // Changes one input at a time. What the table puts in the code must be refused, and what it leaves
+  // out must keep the code or be refused by the simulation itself.
+  const proveInputs = <C extends Command>(
+    command: C,
+    base: JobOptions,
+    changes: Record<InputOf<C>, Change>
+  ): string => {
+    const verb = command.split(" ")[1]!
+    const code = codeOf(cli([verb, "--dry-run"], base))
+    const rows = inputsOf(command)
+    expect(Object.keys(changes).sort()).toEqual(rows.map(({ id: row }) => row).sort())
+    for (const { id: row, input } of rows) {
+      const { apply, undo, options, refusal } = changes[row as InputOf<C>]
+      apply?.()
+      const merged = { ...base, ...options, env: { ...base.env, ...options?.env } }
+      const label = `${command} ${row}`
+      if (input.digest || refusal !== undefined) {
+        const args = input.digest ? [verb, "--confirm", code] : [verb, "--dry-run"]
+        const attempt = cli(args, merged)
+        expect(attempt.code, label).toBe(1)
+        expect(attempt.stderr, label).toMatch(refusal ?? /confirmation code does not match/)
+      } else expect(codeOf(cli([verb, "--dry-run"], merged)), label).toBe(code)
+      undo?.()
+    }
+    expect(codeOf(cli([verb, "--dry-run"], base))).toBe(code)
+    return code
+  }
+  // The rows that every verb shares.
+  const sharedChanges = () => ({
+    // Another cluster in the same place, and the same cluster in another place.
+    "env:DATABASE_URL": {
+      options: { network: names.third },
+      refusal: /active_target_mismatch|active_server_not_visible/,
+    },
+    "env:PORTFOLIO_ORIGIN_STATE_DIRECTORY": {
+      options: { env: { PORTFOLIO_ORIGIN_STATE_DIRECTORY: "/state/." } },
+    },
+    "env:PORTFOLIO_ACTIVE_DATA_PATH": {
+      options: { env: { PORTFOLIO_ACTIVE_DATA_PATH: "/elsewhere" } },
+    },
+    "world:active cluster": { options: { network: names.third, active: names.third } },
+    "world:origin tree": {
+      apply: () =>
+        inVolume(names.origin, "cd /data/18/docker && touch -r base /data/when && echo > base/new"),
+      undo: () =>
+        inVolume(names.origin, "cd /data/18/docker && rm base/new && touch -r /data/when base"),
+    },
+    "world:active tree": {
+      apply: () => query(names.active, "create table if not exists grown as select 1 as x"),
+    },
+    "world:host processes": {
+      apply: () =>
+        dockerOk(
+          ...["run", "-d", "--name", names.other, "-v", `${names.origin}:/data:ro`],
+          ...["--entrypoint", "sleep", JOB, "300"]
+        ),
+      undo: () => dockerOk("rm", "-f", names.other),
+      refusal: /in use|target_in_use/,
+    },
+    "world:clock": { apply: () => spawnSync("sleep", ["1.1"]) },
+  })
+  const editState = (script: string): void => {
+    const edited = fixture(`const fs = require("node:fs"); const p = "/state/origin.json"
+      const s = JSON.parse(fs.readFileSync(p, "utf8")); ${script}
+      fs.writeFileSync(p, JSON.stringify(s))`)
+    expect(edited.code, edited.stderr).toBe(0)
+  }
   const digest = (volume: string): string =>
     dockerOk(
       ...["run", "--rm", "--network", "none", "-v", `${volume}:/data:ro`, "--entrypoint", "sh"],
@@ -143,8 +243,12 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     query(names.active, `create role portfolio_backup login password '${PASSWORD}'`)
   }, 180_000)
   afterAll(() => {
-    for (const name of [names.other, names.origin, names.active]) docker("rm", "-f", "-v", name)
-    for (const name of [names.origin, names.active, names.state]) docker("volume", "rm", name)
+    for (const name of [names.other, names.origin, names.active, names.third]) {
+      docker("rm", "-f", "-v", name)
+    }
+    for (const name of [names.origin, names.active, names.state, names.third, names.recorded]) {
+      docker("volume", "rm", name)
+    }
   })
 
   it("registers, waits, shows and discards only the stopped origin", () => {
@@ -377,4 +481,124 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     expect(completed.code, completed.stderr).toBe(0)
     expect(cli(["status"])).toMatchObject({ code: 0 })
   }, 300_000)
+
+  it("requires a new simulation when any input of register, recover or discard changes", () => {
+    start(names.origin)
+    dockerOk("stop", names.origin)
+    dockerOk("rm", names.origin)
+    start(names.third)
+    query(names.third, `create role portfolio_backup login password '${PASSWORD}'`)
+    fixture(
+      `for (const f of ["origin.json", "audit.jsonl"]) { try { require("node:fs").rmSync("/state/" + f) } catch {} }`
+    )
+    const switchedAt = new Date(Date.now() - 1_000).toISOString()
+    const registerCode = proveInputs(
+      "isolated-origin register",
+      { switchedAt },
+      {
+        ...sharedChanges(),
+        "arguments:origin-id": { options: { originId: "origin-other" } },
+        "env:PORTFOLIO_ORIGIN_DATA_PATH": {
+          apply: () => inVolume(names.origin, "cp -a /data/18/docker /data/18/other"),
+          undo: () => inVolume(names.origin, "rm -r /data/18/other"),
+          options: { env: { PORTFOLIO_ORIGIN_DATA_PATH: "/origin/18/other" } },
+        },
+        "env:PORTFOLIO_ORIGIN_SWITCHED_AT": {
+          options: { switchedAt: new Date(Date.parse(switchedAt) + 1).toISOString() },
+        },
+        "env:PORTFOLIO_ORIGIN_RETENTION_DAYS": {
+          options: { env: { PORTFOLIO_ORIGIN_RETENTION_DAYS: "8" } },
+        },
+        "work:origin": {
+          apply: () =>
+            fixture(
+              `require("node:fs").writeFileSync("/state/origin.json", "{}", { mode: 0o600 })`
+            ),
+          undo: () => fixture(`require("node:fs").rmSync("/state/origin.json")`),
+          refusal: /already registered here/,
+        },
+      }
+    )
+    const registered = cli(["register", "--confirm", registerCode], { switchedAt })
+    expect(registered.code, registered.stderr).toBe(0)
+
+    const confirmedAt = new Date(Date.now() - 1_000).toISOString()
+    const owned = { originId: ORIGIN_ID, owner: "Synthetic Owner", confirmedAt }
+    const another = { confirmation: { ...owned, owner: "Another Owner" } }
+    editState(`s.discardAfter = s.switchedAt; s.targetDev = "999999"`)
+    const [targetDev, targetIno] = inVolume(names.origin, "stat -c '%d %i' /data/18/docker").split(
+      " "
+    )
+    const change = { kind: "origin-identity-change", targetDev, targetIno }
+    const stateChange = {
+      apply: () =>
+        editState("s.discardAfter = new Date(Date.parse(s.discardAfter) + 1).toISOString()"),
+      undo: () =>
+        editState("s.discardAfter = new Date(Date.parse(s.discardAfter) - 1).toISOString()"),
+    }
+    const recoverCode = proveInputs(
+      "isolated-origin recover",
+      { confirmation: { ...owned, ...change } },
+      {
+        ...sharedChanges(),
+        "arguments:origin-id": {
+          options: { originId: "origin-other" },
+          refusal: /origin_mismatch/,
+        },
+        "env:PORTFOLIO_ORIGIN_CONFIRMATION_FILE": {
+          options: { confirmation: { ...another.confirmation, ...change } },
+        },
+        "work:origin": stateChange,
+      }
+    )
+    const recovered = cli(["recover", "--confirm", recoverCode], {
+      confirmation: { ...owned, ...change },
+    })
+    expect(recovered.code, recovered.stderr).toBe(0)
+
+    const discard = { kind: "origin-discard" }
+    const before = digest(names.origin)
+    const discardCode = proveInputs(
+      "isolated-origin discard",
+      { confirmation: { ...owned, ...discard } },
+      {
+        ...sharedChanges(),
+        "arguments:origin-id": {
+          options: { originId: "origin-other" },
+          refusal: /origin_mismatch/,
+        },
+        "env:PORTFOLIO_ORIGIN_CONFIRMATION_FILE": {
+          options: { confirmation: { ...another.confirmation, ...discard } },
+        },
+        "work:origin": stateChange,
+      }
+    )
+    expect(digest(names.origin)).toBe(before)
+    const discarded = cli(["discard", "--confirm", discardCode], {
+      confirmation: { ...owned, ...discard },
+    })
+    expect(discarded.code, discarded.stderr).toBe(0)
+    expect(cli(["status"]).code).toBe(0)
+  }, 600_000)
+
+  // Runs last: every process of this file wrote down what it read.
+  it("reads no variable that the table of inputs does not have", () => {
+    const seen = new Map<Command, Set<string>>()
+    for (const line of inVolume(names.recorded, "cat /data/inputs.jsonl").split("\n")) {
+      const { argv, kind, name } = JSON.parse(line) as {
+        argv: string[]
+        kind: string
+        name: string
+      }
+      const command = commandOf("isolated-origin", argv.slice(1))
+      if (kind !== "env" || command === null) continue
+      seen.set(command, (seen.get(command) ?? new Set()).add(name))
+    }
+    for (const command of (Object.keys(COMMANDS) as Command[]).filter((name) =>
+      name.startsWith("isolated-origin")
+    )) {
+      const declared = Object.keys((COMMANDS[command] as CommandInputs).env).sort()
+      expect([...(seen.get(command) ?? [])].sort(), command).toEqual(declared)
+    }
+  })
 })

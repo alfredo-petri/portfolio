@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { lstatSync, readFileSync } from "node:fs"
+import { lstatSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 
 import { z } from "zod"
@@ -15,58 +15,90 @@ import {
 import { fsDurability } from "./durability.ts"
 import {
   createS3ErasureDestination,
+  newErasureBatchKey,
   verifyStoredErasureBatch,
-  type ErasureBatch,
 } from "./erasure-destination.ts"
 import { directoryIdentity } from "./filesystem-isolation.ts"
-import { decimalSchema, parseErasureEnvelope, sha256Schema, utcTimestampSchema } from "./formats.ts"
+import {
+  decimalSchema,
+  erasureEntrySchema,
+  erasureEnvelopeSchema,
+  parseErasureEnvelope,
+  sha256Schema,
+  utcTimestampSchema,
+} from "./formats.ts"
 import { acquireOperationLock } from "./lock.ts"
-import { appendPrivateLine, writePrivateFile, writePrivateJson } from "./private-files.ts"
+import { appendPrivateLine, writePrivateJson } from "./private-files.ts"
+import { restorationPaths } from "./restoration-files.ts"
 import { planFinalRecomposition, type FinalRecompositionOptions } from "./restoration.ts"
-import type { S3ObjectStorage } from "./s3.ts"
+import { isObjectConflictError, type S3ObjectStorage } from "./s3.ts"
 
 const REQUEST_FILE = "request.json"
-const CIPHERTEXT_FILE = "ciphertext.age"
+const SIGNED_FILE = "signed.json"
 const AUDIT_FILE = "audit.jsonl"
 
-// Written by the restoration job, which has the age identity of the owner but not the signing key.
-// The job that has the signing key only reads this request and its ciphertext.
-const requestSchema = z.strictObject({
+const contentSchema = z.strictObject({
   version: z.literal(1),
   backupId: z.string().min(1),
   sequence: decimalSchema,
   coverageAt: utcTimestampSchema,
   exportedSequence: decimalSchema,
   minimumSequence: decimalSchema,
-  entries: z.number().int().positive(),
+  // Public key of the owner who confirmed the union. The batch is encrypted to this key only.
+  ageRecipient: z.string().min(1),
   entriesSha256: sha256Schema,
-  ciphertextSha256: sha256Schema,
-  ciphertextSize: decimalSchema,
-  requestedAt: utcTimestampSchema,
 })
 
+// Written by the restoration job, which has the age identity of the owner but not the signing key.
+// The job that has the signing key reads only this request. The entries are identifiers, instants
+// and states, without personal data, so it can check and encrypt them itself.
+const requestSchema = contentSchema.extend({
+  entries: z.array(erasureEntrySchema).min(1),
+  requestedAt: utcTimestampSchema,
+})
 type RecompositionRequest = z.infer<typeof requestSchema>
+
+// The exact batch, recorded before the first upload: an interrupted publication is completed with
+// the same name and bytes instead of leaving half a batch behind and starting another one.
+const signedSchema = z.strictObject({
+  version: z.literal(1),
+  key: z.string().regex(/^[A-Za-z0-9_-]{1,160}$/),
+  request: sha256Schema,
+  target: z.strictObject({ endpoint: z.string(), bucket: z.string() }),
+  envelope: erasureEnvelopeSchema,
+  ciphertext: z.base64(),
+  publishedAt: utcTimestampSchema.nullable(),
+})
+type SignedBatch = z.infer<typeof signedSchema>
 
 const sha256 = (value: string | Uint8Array): string =>
   createHash("sha256").update(value).digest("hex")
 const codeOf = (plan: unknown): string => sha256(canonicalJson(plan)).slice(0, 12)
+const contentOf = (request: RecompositionRequest): z.infer<typeof contentSchema> => {
+  const { entries: _entries, requestedAt: _requestedAt, ...content } = request
+  return content
+}
 
-const summarize = (
-  request: Pick<
-    RecompositionRequest,
-    | "backupId"
-    | "sequence"
-    | "coverageAt"
-    | "exportedSequence"
-    | "minimumSequence"
-    | "entries"
-    | "entriesSha256"
-  >
-): string[] => [
+const summarize = (request: RecompositionRequest): string[] => [
   `recomposition: backup=${request.backupId}`,
-  `union: sequence=${request.sequence} coverage=${request.coverageAt} entries=${request.entries} sha256=${request.entriesSha256}`,
+  `union: sequence=${request.sequence} coverage=${request.coverageAt} entries=${request.entries.length} sha256=${request.entriesSha256}`,
   `regressed export: sequence=${request.exportedSequence} required=${request.minimumSequence}`,
+  `owner key: ${request.ageRecipient}`,
 ]
+
+const readPrivateJson = <T>(directory: string, name: string, schema: z.ZodType<T>): T | null => {
+  const path = join(directory, name)
+  const stat = lstatSync(path, { throwIfNoEntry: false })
+  if (stat === undefined) return null
+  if (!stat.isFile() || (stat.mode & 0o077) !== 0) {
+    throw new Error("recomposition request is not a private regular file")
+  }
+  try {
+    return schema.parse(JSON.parse(readFileSync(path, "utf8")))
+  } catch {
+    throw new Error("recomposition request is invalid")
+  }
+}
 
 export type RecompositionStep = {
   summary: string[]
@@ -76,42 +108,49 @@ export type RecompositionStep = {
 
 export type RequestRecompositionOptions = {
   directory: string
-  // Shared with the job that has the signing key; nothing else of the working directory is.
-  requestDirectory: string
   bundle: FinalRecompositionOptions
   confirmationCode?: string
 }
 
 // First half, without the signing key: unites the regressed export with every valid batch. Nothing
-// is written without the code of the same plan. A repeated request replaces the previous one.
+// is written without the code of the same plan.
 export const requestRecomposition = async ({
   directory,
-  requestDirectory,
   bundle,
   confirmationCode,
 }: RequestRecompositionOptions): Promise<RecompositionStep> => {
-  const lock = await acquireOperationLock(directory)
+  const { state, recompose } = restorationPaths(directory)
+  const lock = await acquireOperationLock(state)
   try {
     const plan = await planFinalRecomposition(bundle)
     if (plan === null) {
       throw new Error("recomposition is not needed: the final export is not behind the batches")
     }
-    const content = {
-      version: 1 as const,
+    const request: RecompositionRequest = {
+      version: 1,
       backupId: plan.manifestId,
       sequence: plan.sequence,
       coverageAt: plan.coverageAt,
       exportedSequence: plan.exportedSequence,
       minimumSequence: plan.minimumSequence,
-      entries: plan.entries.length,
+      ageRecipient: await ageRecipientOf(bundle.ageIdentity),
       entriesSha256: sha256(canonicalJson(plan.entries)),
+      entries: plan.entries,
+      requestedAt: toUtcTimestamp(await bundle.clock.now()),
     }
-    const summary = summarize(content)
-    const { dev, ino, birthtime } = directoryIdentity(directory)!
+    const content = contentOf(request)
+    const summary = [
+      ...summarize(request),
+      ...plan.conflicts.map(
+        ({ kind, operationId }) => `conflict: ${kind} operation=${operationId}`
+      ),
+    ]
+    const { dev, ino, birthtime } = directoryIdentity(state)!
     const code = codeOf({
       version: 1,
       action: "recomposition.request",
-      directory: { path: directory, dev, ino, birthtime },
+      directory: { path: state, dev, ino, birthtime },
+      signingPublicKeys: bundle.signingPublicKeys,
       authorization: bundle.authorization,
       stoppedAt: toUtcTimestamp(bundle.source.stoppedAt),
       finalEnvelope: plan.finalEnvelope,
@@ -123,37 +162,31 @@ export const requestRecomposition = async ({
     if (confirmationCode !== code) {
       throw new Error("recomposition confirmation code does not match; run --dry-run again")
     }
-    const ciphertext = await encryptAge(
-      new TextEncoder().encode(JSON.stringify({ version: 1, entries: plan.entries })),
-      await ageRecipientOf(bundle.ageIdentity)
-    )
-    const requestedAt = toUtcTimestamp(await bundle.clock.now())
-    const request = requestSchema.parse({
-      ...content,
-      ciphertextSha256: sha256(ciphertext),
-      ciphertextSize: String(ciphertext.byteLength),
-      requestedAt,
-    })
     // The signing job locks only the directory it can see.
-    const requestLock = await acquireOperationLock(requestDirectory)
+    const requestLock = await acquireOperationLock(recompose)
     try {
-      writePrivateFile(requestDirectory, CIPHERTEXT_FILE, ciphertext, fsDurability)
-      writePrivateJson(requestDirectory, REQUEST_FILE, request, fsDurability)
+      const signed = readPrivateJson(recompose, SIGNED_FILE, signedSchema)
+      if (signed !== null && signed.request !== sha256(canonicalJson(content))) {
+        // Its first object may already be in the storage, where nothing removes it.
+        if (signed.publishedAt === null) {
+          throw new Error(
+            "recomposition of another union is half published; run erasure-recompose again to complete it"
+          )
+        }
+        rmSync(join(recompose, SIGNED_FILE))
+      }
+      writePrivateJson(recompose, REQUEST_FILE, requestSchema.parse(request), fsDurability)
     } finally {
       requestLock.release()
     }
     appendPrivateLine(
-      directory,
+      state,
       AUDIT_FILE,
       {
         action: "restoration.recompose",
-        backupId: plan.manifestId,
-        exportedSequence: plan.exportedSequence,
-        minimumSequence: plan.minimumSequence,
-        recomposedSequence: plan.sequence,
-        ciphertextSha256: request.ciphertextSha256,
+        ...content,
         result: "requested",
-        occurredAt: requestedAt,
+        occurredAt: request.requestedAt,
       },
       fsDurability
     )
@@ -163,35 +196,34 @@ export const requestRecomposition = async ({
   }
 }
 
-const readRequest = (
-  directory: string
-): { request: RecompositionRequest; ciphertext: Uint8Array } => {
-  const read = (name: string): Buffer => {
-    const path = join(directory, name)
-    const stat = lstatSync(path, { throwIfNoEntry: false })
-    if (stat === undefined) throw new Error("recomposition request is missing")
-    if (!stat.isFile() || (stat.mode & 0o077) !== 0) {
-      throw new Error("recomposition request is not a private regular file")
-    }
-    return readFileSync(path)
-  }
-  const ciphertext = new Uint8Array(read(CIPHERTEXT_FILE))
-  let request: RecompositionRequest
-  try {
-    request = requestSchema.parse(JSON.parse(read(REQUEST_FILE).toString("utf8")))
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("recomposition ")) throw error
-    throw new Error("recomposition request is invalid")
-  }
+const readRequest = (directory: string): RecompositionRequest => {
+  const request = readPrivateJson(directory, REQUEST_FILE, requestSchema)
+  if (request === null) throw new Error("recomposition request is missing")
+  const highest = request.entries.reduce(
+    (max, { sequence }) => (BigInt(sequence) > max ? BigInt(sequence) : max),
+    0n
+  )
   if (
-    String(ciphertext.byteLength) !== request.ciphertextSize ||
-    sha256(ciphertext) !== request.ciphertextSha256 ||
-    BigInt(request.sequence) < BigInt(request.minimumSequence) ||
+    sha256(canonicalJson(request.entries)) !== request.entriesSha256 ||
+    highest !== BigInt(request.sequence) ||
+    highest < BigInt(request.minimumSequence) ||
     BigInt(request.exportedSequence) >= BigInt(request.minimumSequence)
   ) {
     throw new Error("recomposition request does not match its content")
   }
-  return { request, ciphertext }
+  return request
+}
+
+// Conditional upload that accepts an object left by an earlier attempt only when it is the same.
+const putOnce = async (storage: S3ObjectStorage, key: string, bytes: Uint8Array): Promise<void> => {
+  try {
+    await storage.putObject(key, bytes, { condition: true })
+  } catch (error) {
+    if (!isObjectConflictError(error)) throw error
+    if (Buffer.compare(await storage.getObject(key), bytes) !== 0) {
+      throw new Error("recomposition found another object under the name of its batch")
+    }
+  }
 }
 
 export type SignRecompositionOptions = {
@@ -201,27 +233,53 @@ export type SignRecompositionOptions = {
   target: { endpoint: string; bucket: string }
   signingPrivateKey: string
   keyRef: string
+  // Key of the owner known by this job, the same one that every export uses.
+  ageRecipient: string
   clock: Clock
   confirmationCode?: string
 }
 
-// Second half, in the job that has the signing key and no age identity: it signs and publishes
-// exactly the ciphertext covered by its own code. The restoration downloads the batch and still
-// checks it against every other one.
+// Second half, in the job that has the signing key and no age identity. It cannot decrypt a batch to
+// check it, so it accepts none: it encrypts the confirmed entries itself, to the key of the owner
+// that it already knows, and refuses a request made for any other.
 export const signRecomposition = async ({
   requestDirectory,
   storage,
   target,
   signingPrivateKey,
   keyRef,
+  ageRecipient,
   clock,
   confirmationCode,
 }: SignRecompositionOptions): Promise<RecompositionStep & { key: string | null }> => {
   const lock = await acquireOperationLock(requestDirectory)
   try {
-    const { request, ciphertext } = readRequest(requestDirectory)
+    const request = readRequest(requestDirectory)
+    if (request.ageRecipient !== ageRecipient) {
+      throw new Error(
+        "recomposition request is for another owner key; the batch would be unreadable"
+      )
+    }
     const signingPublicKey = ed25519PublicKeyFromPrivate(signingPrivateKey)
-    const summary = [...summarize(request), `publish: bucket=${target.bucket} key_ref=${keyRef}`]
+    const contentSha256 = sha256(canonicalJson(contentOf(request)))
+    const previous = readPrivateJson(requestDirectory, SIGNED_FILE, signedSchema)
+    // An attempt for the same union and place is completed, whatever stopped it.
+    const resumed =
+      previous !== null &&
+      previous.request === contentSha256 &&
+      canonicalJson(previous.target) === canonicalJson(target) &&
+      previous.envelope.keyRef === keyRef
+        ? previous
+        : null
+    if (previous !== null && resumed === null && previous.publishedAt === null) {
+      throw new Error(
+        "recomposition is half published to another place or with another key; complete it first"
+      )
+    }
+    const summary = [
+      ...summarize(request),
+      `publish: bucket=${target.bucket} key_ref=${keyRef}${resumed === null ? "" : ` resuming=${resumed.key}`}`,
+    ]
     const { dev, ino, birthtime } = directoryIdentity(requestDirectory)!
     const code = codeOf({
       version: 1,
@@ -229,6 +287,7 @@ export const signRecomposition = async ({
       directory: { path: requestDirectory, dev, ino, birthtime },
       target,
       request,
+      resumed: resumed?.key ?? null,
       keyRef,
       signingPublicKey,
       summary,
@@ -239,47 +298,71 @@ export const signRecomposition = async ({
     if (confirmationCode !== code) {
       throw new Error("recomposition confirmation code does not match; run --dry-run again")
     }
-    const batch: ErasureBatch = {
-      ciphertext,
-      envelope: parseErasureEnvelope(
-        signJson(
-          {
-            version: 1 as const,
-            sequence: request.sequence,
-            coverageAt: request.coverageAt,
-            ciphertextSha256: request.ciphertextSha256,
-            ciphertextSize: request.ciphertextSize,
-            keyRef,
-          },
-          signingPrivateKey
-        ),
-        signingPublicKey,
-        ciphertext
-      ),
+    const save = (batch: SignedBatch): void =>
+      writePrivateJson(requestDirectory, SIGNED_FILE, batch, fsDurability)
+    const sign = async (): Promise<SignedBatch> => {
+      const ciphertext = await encryptAge(
+        new TextEncoder().encode(JSON.stringify({ version: 1, entries: request.entries })),
+        ageRecipient
+      )
+      const envelope = signJson(
+        {
+          version: 1 as const,
+          sequence: request.sequence,
+          coverageAt: request.coverageAt,
+          ciphertextSha256: sha256(ciphertext),
+          ciphertextSize: String(ciphertext.byteLength),
+          keyRef,
+        },
+        signingPrivateKey
+      )
+      const batch: SignedBatch = {
+        version: 1,
+        key: newErasureBatchKey(request.coverageAt),
+        request: contentSha256,
+        target,
+        envelope,
+        ciphertext: Buffer.from(ciphertext).toString("base64"),
+        publishedAt: null,
+      }
+      save(batch)
+      return batch
     }
-    const audit = async (result: "started" | "completed", key?: string): Promise<void> =>
+    const batch = resumed ?? (await sign())
+    const ciphertext = new Uint8Array(Buffer.from(batch.ciphertext, "base64"))
+    const envelope = parseErasureEnvelope(batch.envelope, signingPublicKey, ciphertext)
+    const audit = async (result: "started" | "completed"): Promise<void> =>
       appendPrivateLine(
         requestDirectory,
         AUDIT_FILE,
         {
           action: "erasure.recompose",
-          ...request,
+          ...contentOf(request),
           keyRef,
-          ...(key === undefined ? {} : { key }),
+          key: batch.key,
           result,
           occurredAt: toUtcTimestamp(await clock.now()),
         },
         fsDurability
       )
     await audit("started")
-    const destination = createS3ErasureDestination(storage)
-    const { key } = await destination.write(batch)
-    const stored = await verifyStoredErasureBatch({ destination, key, signingPublicKey })
-    if (canonicalJson(stored) !== canonicalJson(batch.envelope)) {
+    await putOnce(storage, `erasures/${batch.key}/ciphertext.age`, ciphertext)
+    await putOnce(
+      storage,
+      `erasures/${batch.key}/envelope.json`,
+      new TextEncoder().encode(JSON.stringify(envelope))
+    )
+    const stored = await verifyStoredErasureBatch({
+      destination: createS3ErasureDestination(storage),
+      key: batch.key,
+      signingPublicKey,
+    })
+    if (canonicalJson(stored) !== canonicalJson(envelope)) {
       throw new Error("recomposition batch in the storage differs from the signed one")
     }
-    await audit("completed", key)
-    return { summary, confirmationCode: code, executed: true, key }
+    save({ ...batch, publishedAt: toUtcTimestamp(await clock.now()) })
+    await audit("completed")
+    return { summary, confirmationCode: code, executed: true, key: batch.key }
   } finally {
     lock.release()
   }

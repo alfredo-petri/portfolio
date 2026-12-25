@@ -101,7 +101,7 @@ const validateKey = (key: string): string => {
   return key
 }
 
-const objectKey = (coverageAt: string): string => {
+export const newErasureBatchKey = (coverageAt: string): string => {
   const compact = coverageAt.replace(/[^A-Za-z0-9]/g, "")
   return `${compact}-${randomBytes(8).toString("hex")}`
 }
@@ -126,7 +126,7 @@ export const createLocalErasureDestination = (
   return {
     write: async (batch) => {
       const envelope = erasureEnvelopeSchema.parse(batch.envelope)
-      const key = validateKey(objectKey(envelope.coverageAt))
+      const key = validateKey(newErasureBatchKey(envelope.coverageAt))
       ensure()
       const target = join(directory, key)
       mkdirSync(target, { mode: 0o700 })
@@ -206,7 +206,7 @@ export const createS3ErasureDestination = (
   return {
     write: async (batch) => {
       const envelope = erasureEnvelopeSchema.parse(batch.envelope)
-      const key = validateKey(objectKey(envelope.coverageAt))
+      const key = validateKey(newErasureBatchKey(envelope.coverageAt))
       await storage.putObject(ciphertextKey(key), batch.ciphertext, { condition: true })
       await storage.putObject(
         envelopeKey(key),

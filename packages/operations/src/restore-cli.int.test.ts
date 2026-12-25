@@ -16,6 +16,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
+import { Encrypter } from "age-encryption"
 import pg from "pg"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it } from "vitest"
 
@@ -32,16 +33,43 @@ import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 import { testDatabaseUrlForRole } from "../../db/src/roles.ts"
 import { ManualClock } from "./clock.ts"
 import { uploadConfigPackage } from "./config-package.ts"
-import { generateAgeIdentity, generateEd25519KeyPair } from "./crypto.ts"
+import {
+  canonicalJson,
+  decryptAge,
+  generateAgeIdentity,
+  generateEd25519KeyPair,
+  signJson,
+} from "./crypto.ts"
 import { createS3ErasureDestination } from "./erasure-destination.ts"
 import { createExternalBackup } from "./external-backup.ts"
+import type { ErasureEntry } from "./formats.ts"
+import { signRecomposition } from "./recomposition.ts"
 import { S3Storage } from "./s3.ts"
+import {
+  commandOf,
+  COMMANDS,
+  inputsOf,
+  type Command,
+  type CommandInputs,
+  type InputOf,
+} from "./testing/command-inputs.ts"
 import { createTestBucket, startTestS3, type TestS3 } from "./testing/s3.ts"
 import { createPgToolWrappers } from "./testing/pg-tools.ts"
 
 const KEY_REF = "host-ed25519:test-1"
 const HOUR = 3_600_000
 const at = (offset: number): string => new Date(Date.now() + offset).toISOString()
+
+// One way of changing each input of a command between its simulation and its confirmation.
+type Change = {
+  apply?: () => unknown
+  // Arguments of the attempt, when they are what changes.
+  args?: string[]
+  // Most changes are found by the code. Some are refused even earlier, for a reason of their own.
+  refusal?: RegExp
+}
+type Changes<C extends Command> = Record<InputOf<C>, Change>
+const MISMATCH = /confirmation code does not match/
 
 type Outcome = { code: number | null; stdout: string; stderr: string }
 
@@ -59,6 +87,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
   let organizationId: string
   let erasedId: string
   let keptId: string
+  const recorded = join(mkdtempSync(join(tmpdir(), "portfolio-recorded-inputs-")), "inputs.jsonl")
 
   beforeAll(async () => {
     s3 = await startTestS3()
@@ -67,6 +96,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     s3?.cleanup()
     tools.cleanup()
     for (const name of databases) await dropDatabase(inject("adminDatabaseUrl"), name)
+    rmSync(join(recorded, ".."), { recursive: true, force: true })
   })
 
   const run = async (
@@ -78,11 +108,15 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
       process.execPath,
       [
         "--conditions=development",
+        "--import",
+        fileURLToPath(new URL("./testing/record-inputs.ts", import.meta.url)),
         fileURLToPath(new URL(`./cli/${cli}.ts`, import.meta.url)),
         ...args,
       ],
       {
         env: {
+          RECORD_INPUTS_FILE: recorded,
+          RECORD_INPUTS_ROOT: overrides.PORTFOLIO_RESTORATION_DIRECTORY ?? work,
           PATH: `${tools.directory}:${process.env.PATH}`,
           HOME: process.env.HOME,
           TMPDIR: process.env.TMPDIR,
@@ -151,8 +185,12 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     )
     return id
   }
-  const requestErasure = (messageId: string, status: "pending" | "succeeded" | "denied") =>
-    database.pool.query(
+  const requestErasure = async (
+    messageId: string,
+    status: "pending" | "succeeded" | "denied"
+  ): Promise<string> => {
+    const operationId = randomUUID()
+    await database.pool.query(
       `insert into app.operation
          (organization_id, id, actor_key, action, resource_type, resource_id, idempotency_key,
           request_hash, status, result, created_at, completed_at)
@@ -160,13 +198,15 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
                'hash', $5, $6::jsonb, now(), case when $5 = 'pending' then null else now() end)`,
       [
         organizationId,
-        randomUUID(),
+        operationId,
         messageId,
         randomUUID(),
         status,
         status === "denied" ? '{"reason":"grant_revoked"}' : null,
       ]
     )
+    return operationId
+  }
   const exportErasures = async (): Promise<{ key: string; coverageAt: string }> => {
     const result = await run("erasure-export", [], { DATABASE_URL: database.backupUrl })
     expect(result.code, result.stderr).toBe(0)
@@ -177,6 +217,35 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     expect(outcome.code, outcome.stderr).toBe(0)
     expect(outcome.stdout).toContain("nothing was changed")
     return / --confirm ([0-9a-f]{12})/.exec(outcome.stdout)![1]!
+  }
+  // Changes one input at a time. What the table puts in the code must be refused without effect, and
+  // what it leaves out must keep the code: both columns of the table are proved.
+  const proveInputs = async <C extends Command>(
+    command: C,
+    args: string[],
+    changes: Changes<C>,
+    { restore, unchanged }: { restore: () => unknown; unchanged: () => Promise<unknown> }
+  ): Promise<string> => {
+    const cli = command.split(" ")[0]!
+    const plan = async (): Promise<string> => codeOf(await run(cli, [...args, "--dry-run"]))
+    const code = await plan()
+    const before = await unchanged()
+    const rows = inputsOf(command)
+    expect(Object.keys(changes).sort()).toEqual(rows.map(({ id }) => id).sort())
+    for (const { id, input } of rows) {
+      const { apply, args: otherArgs, refusal } = changes[id as InputOf<C>]
+      await apply?.()
+      if (input.digest) {
+        const attempt = await run(cli, [...(otherArgs ?? args), "--confirm", code])
+        expect(attempt.code, `${command} ${id}`).toBe(1)
+        expect(attempt.stderr, `${command} ${id}`).toMatch(refusal ?? MISMATCH)
+      } else expect(await plan(), `${command} ${id}`).toBe(code)
+      await restore()
+      expect(await unchanged(), `${command} ${id}`).toEqual(before)
+    }
+    // With everything back as it was the code still works, so each refusal had a single cause.
+    expect(await plan()).toBe(code)
+    return code
   }
   const execute = async (stage: "load" | "merge"): Promise<Outcome> => {
     const code = codeOf(await run("restore-backup", [stage, "--dry-run"]))
@@ -326,9 +395,14 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     expect(fetched.stdout).toContain(`latest erasure batch: key=${last.key}`)
     expect(statSync(join(work, "backup", "database.dump.age")).mode & 0o777).toBe(0o600)
 
-    const clear = join(root, "clear")
-    mkdirSync(clear, { mode: 0o700 })
-    env.PORTFOLIO_RESTORED_CONFIG_FILE = join(clear, "config.json")
+    const onDisk = mkdtempSync("/var/tmp/portfolio-restore-cli-")
+    env.PORTFOLIO_RESTORED_CONFIG_FILE = join(onDisk, "config.json")
+    expect((await run("restore-backup", ["config"])).stderr).toContain(
+      "PORTFOLIO_RESTORED_CONFIG_FILE must be in memory"
+    )
+    expect(readdirSync(onDisk)).toEqual([])
+    rmSync(onDisk, { recursive: true })
+    env.PORTFOLIO_RESTORED_CONFIG_FILE = join(memory(), "config.json")
     const config = await run("restore-backup", ["config"])
     expect(config).toEqual({
       code: 0,
@@ -386,16 +460,13 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
       ])
       expect(rows).toEqual([{ erased_at: null }])
     })
+    const loadedState = readFileSync(join(work, "state", "restoration.json"))
     const merged = await execute("merge")
     expect(merged.code, merged.stderr).toBe(0)
     expect(merged.stdout).toContain("erased=1")
 
     // The process died between the commit and its own record: repeating changes nothing else.
-    const statePath = join(work, "restoration.json")
-    writeFileSync(
-      statePath,
-      JSON.stringify({ ...JSON.parse(readFileSync(statePath, "utf8")), phase: "merging" })
-    )
+    writeFileSync(join(work, "state", "restoration.json"), loadedState)
     const remerged = await execute("merge")
     expect(remerged.code, remerged.stderr).toBe(0)
 
@@ -407,12 +478,12 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
       [
         "update app.contact_message set erased_at = null, name = 'n', email = 'e', message = 'm' where id = $1",
         "update app.contact_message set erased_at = now(), name = null, email = null, message = null where id = $1",
-        "an erased message still has its content",
+        "an erased message has its content",
       ],
       [
         "update app.erasure_registry set state = 'denied', reason = 'denied' where message_id = $1",
         "update app.erasure_registry set state = 'done', reason = null where message_id = $1",
-        "does not contain every known erasure",
+        "the registry does not contain a known erasure",
       ],
     ]
     for (const [breakIt, undo, message] of tampered) {
@@ -441,7 +512,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     const repeated = await run("restore-backup", ["merge", "--dry-run"])
     expect(repeated.stderr).toContain("already merged")
     expect(readdirSync(join(work, ".tmp"))).toEqual([])
-    const audit = readFileSync(join(work, "audit.jsonl"), "utf8")
+    const audit = readFileSync(join(work, "state", "audit.jsonl"), "utf8")
     for (const secret of secrets) expect(audit).not.toContain(secret)
   }, 180_000)
 
@@ -565,7 +636,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     const batch = join(work, "erasures", last.key, "ciphertext.age")
     writeFileSync(batch, "tampered")
     await refused(`erasure batch ${last.key} is invalid`)
-    expect(existsSync(join(work, "restoration.json"))).toBe(false)
+    expect(existsSync(join(work, "state", "restoration.json"))).toBe(false)
   }, 180_000)
 
   it("resumes an interrupted download and refuses to mix two backups", async () => {
@@ -606,7 +677,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     expect(refused.code).toBe(1)
   }, 180_000)
 
-  it("downloads again what an interruption truncated and keeps what the storage lost", async () => {
+  it("downloads again what an interruption truncated and replaces the copies", async () => {
     const last = await exportErasures()
     expect((await fetchBackup()).code).toBe(0)
     const damaged = [
@@ -623,21 +694,6 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     expect(repaired.code, repaired.stderr).toBe(0)
     expect(damaged.map((path) => readFileSync(path))).toEqual(complete)
     expect(readdirSync(join(work, ".tmp"))).toEqual([])
-
-    // A batch that does not verify and that the storage does not have is evidence of a loss.
-    await newTarget()
-    authorize({ kind: "total-loss", lossAt: last.coverageAt })
-    for (const envelope of ["{}", "{"]) {
-      const orphan = join(work, "erasures", "20260101T000000000Z-local")
-      mkdirSync(orphan, { mode: 0o700, recursive: true })
-      writeFileSync(join(orphan, "envelope.json"), envelope, { mode: 0o600 })
-      writeFileSync(join(orphan, "ciphertext.age"), "partial", { mode: 0o600 })
-      expect((await fetchBackup()).code).toBe(0)
-      expect(readFileSync(join(orphan, "ciphertext.age"), "utf8")).toBe("partial")
-      expect((await run("restore-backup", ["load", "--dry-run"])).stderr).toContain(
-        "erasure batch 20260101T000000000Z-local is invalid"
-      )
-    }
   }, 180_000)
 
   it("releases a database whose erasures were pending or only known by the backup", async () => {
@@ -727,125 +783,280 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     return url
   }
 
-  it("requires a new simulation when any part of the plan changes before the confirmation", async () => {
+  it("requires a new simulation when any input of the load or of the merge changes", async () => {
     const first = await exportErasures()
     await requestErasure(await insertMessage(), "succeeded")
     const last = await exportErasures()
     expect((await fetchBackup()).code).toBe(0)
     const url = await newTarget()
+    const otherUrl = await newTarget()
     const loss = { kind: "total-loss", lossAt: last.coverageAt }
     const fixed = { confirmedAt: at(-60_000), window: { from: at(-HOUR), to: at(HOUR) } }
-    const inventoryFile = env.PORTFOLIO_CONFIG_INVENTORY_FILE!
-    const inventory = JSON.parse(readFileSync(inventoryFile, "utf8")) as { packages: object }
-    const held = join(work, "hold", first.key)
-    // The plan shown by the simulation; each case changes one part of it.
-    const restorePlan = (): void => {
-      authorize(loss, fixed)
-      env.PORTFOLIO_RESTORE_DATABASE_URL = url
-      env.PORTFOLIO_CONFIG_INVENTORY_FILE = inventoryFile
-      delete env.PORTFOLIO_MAX_COVERAGE_GAP_SECONDS
-      rmSync(held, { recursive: true, force: true })
+    authorize(loss, fixed)
+    env.PORTFOLIO_RESTORE_DATABASE_URL = url
+    const plannedEnv = { ...env }
+    const pristine = join(root, "pristine")
+    // The state directory stays the same one: its identity is part of the plan.
+    const save = (): void => {
+      rmSync(pristine, { recursive: true, force: true })
+      cpSync(work, pristine, { recursive: true, preserveTimestamps: true })
     }
-    const otherUrl = await newTarget()
-    const later = new Date(Date.parse(last.coverageAt) + 1_000).toISOString()
-    const changes: ReadonlyArray<readonly [string, () => void]> = [
-      [
-        "authorized window",
-        () => authorize(loss, { ...fixed, window: { from: at(-2 * HOUR), to: at(2 * HOUR) } }),
-      ],
-      ["confirmation instant", () => authorize(loss, { ...fixed, confirmedAt: at(-90_000) })],
-      ["owner", () => authorize(loss, { ...fixed, owner: "other-alias" })],
-      [
-        "incident",
-        () => authorize(loss, { ...fixed, incident: { confirmed: true, evidence: "revoked" } }),
-      ],
-      ["uncovered interval", () => authorize({ ...loss, lossAt: later }, fixed)],
-      [
-        "accepted interval",
-        () =>
-          authorize(
-            { ...loss, acceptUncovered: { reason: "synthetic", confirmedAt: at(-90_000) } },
-            fixed
-          ),
-      ],
-      [
-        "accessible original database",
-        () =>
-          authorize({ kind: "available", stoppedAt: last.coverageAt, finalBatch: last.key }, fixed),
-      ],
-      ["coverage limit", () => (env.PORTFOLIO_MAX_COVERAGE_GAP_SECONDS = "7200")],
-      [
-        "configuration inventory",
-        () => {
+    const restore = (): void => {
+      env = { ...plannedEnv }
+      authorize(loss, fixed)
+      for (const name of new Set([...readdirSync(work), ...readdirSync(pristine)])) {
+        if (name === "state") continue
+        rmSync(join(work, name), { recursive: true, force: true })
+        if (existsSync(join(pristine, name))) {
+          cpSync(join(pristine, name), join(work, name), { recursive: true })
+        }
+      }
+      for (const name of ["restoration.json", "restoration-preview.json"]) {
+        rmSync(join(work, "state", name), { force: true })
+        if (existsSync(join(pristine, "state", name))) {
+          cpSync(join(pristine, "state", name), join(work, "state", name))
+        }
+      }
+    }
+    const inventory = JSON.parse(readFileSync(env.PORTFOLIO_CONFIG_INVENTORY_FILE!, "utf8")) as {
+      packages: object
+    }
+    const other = await generateAgeIdentity()
+    const older = join(work, "erasures", first.key)
+    // The manifest with another harmless field, signed again: everything else still verifies.
+    const resignManifest = (): void => {
+      const path = join(work, "backup", "backup-manifest.json")
+      const { signature: _signature, ...manifest } = JSON.parse(readFileSync(path, "utf8")) as {
+        signature: string
+        files: { dump: { encryptedAt: string } }
+      }
+      manifest.files.dump.encryptedAt = "2026-01-01T00:00:00.000Z"
+      const signed = signJson(manifest, env.PORTFOLIO_SIGNING_PRIVATE_KEY!)
+      writeFileSync(path, JSON.stringify(signed), { mode: 0o600 })
+    }
+    const rejectCovered = (): void => {
+      const directory = join(work, "rejected", "erasures", "20260101T000000000Z-damaged")
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      writeFileSync(join(directory, "ciphertext.age"), "partial", { mode: 0o600 })
+    }
+    const shared = {
+      "env:PORTFOLIO_RESTORATION_DIRECTORY": {
+        apply: () => {
+          const copy = join(root, "copy")
+          rmSync(copy, { recursive: true, force: true })
+          cpSync(work, copy, { recursive: true, preserveTimestamps: true })
+          env.PORTFOLIO_RESTORATION_DIRECTORY = copy
+        },
+      },
+      "env:PORTFOLIO_SIGNING_PUBLIC_KEYS": {
+        apply: () => {
+          const keys = JSON.parse(env.PORTFOLIO_SIGNING_PUBLIC_KEYS!) as object
+          env.PORTFOLIO_SIGNING_PUBLIC_KEYS = JSON.stringify({
+            ...keys,
+            "other:1": generateEd25519KeyPair().publicKey,
+          })
+        },
+      },
+      // Another identity cannot even open the state that the first one sealed.
+      "env:PORTFOLIO_AGE_IDENTITY_FILE": {
+        apply: () => {
+          env.PORTFOLIO_AGE_IDENTITY_FILE = privateFile("other-identity.txt", other.identity)
+        },
+        refusal: /restoration state was not written with this age identity/,
+      },
+      "env:PORTFOLIO_CONFIG_INVENTORY_FILE": {
+        apply: () => {
           env.PORTFOLIO_CONFIG_INVENTORY_FILE = privateFile("inventory-other.json", {
             ...inventory,
             packages: { ...inventory.packages, "5": { sha256: "b".repeat(64), size: "1" } },
           })
         },
-      ],
-      ["database", () => (env.PORTFOLIO_RESTORE_DATABASE_URL = otherUrl)],
-      // An older batch changes neither the union nor what the summary shows.
-      ["batches", () => cpSync(join(work, "erasures", first.key), held, { recursive: true })],
-    ]
-    const refuseEveryChange = async (stage: "load" | "merge", code: string): Promise<void> => {
-      for (const [part, change] of changes) {
-        if (stage === "merge" && part === "database") continue
-        change()
-        const attempt = await run("restore-backup", [stage, "--confirm", code])
-        expect(attempt.code, part).toBe(1)
-        expect(attempt.stderr, part).toContain("the confirmation code does not match this backup")
-        restorePlan()
-      }
+      },
+      "env:PORTFOLIO_RESTORATION_AUTHORIZATION_FILE": {
+        apply: () => authorize(loss, { ...fixed, owner: "other-alias" }),
+      },
+      "env:PORTFOLIO_MAX_COVERAGE_GAP_SECONDS": {
+        apply: () => {
+          env.PORTFOLIO_MAX_COVERAGE_GAP_SECONDS = "7200"
+        },
+      },
+      "work:backup": { apply: resignManifest },
+      "work:config": {
+        apply: () => {
+          const path = join(work, "config", "config-v4.json.enc")
+          writeFileSync(path, `${readFileSync(path, "latin1")}x`, { mode: 0o600 })
+        },
+        refusal: /config/,
+      },
+      // An older batch under another name changes neither the union nor the text shown.
+      "work:erasures": {
+        apply: () => cpSync(older, `${older}-copy`, { recursive: true }),
+      },
+      "work:hold": {
+        apply: () => cpSync(older, join(work, "hold", first.key), { recursive: true }),
+      },
+      "work:rejected": { apply: rejectCovered },
+      "world:clock": { apply: () => new Promise((resolve) => setTimeout(resolve, 1_100)) },
     }
 
-    restorePlan()
-    const loadCode = codeOf(await run("restore-backup", ["load", "--dry-run"]))
-    await refuseEveryChange("load", loadCode)
-    expect(await relations(url)).toBe(0)
-    expect(await relations(otherUrl)).toBe(0)
-    // With the plan back as it was, the same code is still valid: each refusal had one cause.
+    codeOf(await run("restore-backup", ["load", "--dry-run"]))
+    save()
+    const name = new URL(url).pathname.slice(1)
+    const rename = (from: string, to: string): Promise<boolean> =>
+      withPool(inject("adminDatabaseUrl"), (pool) =>
+        pool.query(`alter database "${from}" rename to "${to}"`).then(
+          () => true,
+          () => false
+        )
+      )
+    const empty = async () => [await relations(url), await relations(otherUrl)]
+    const loadCode = await proveInputs(
+      "restore-backup load",
+      ["load"],
+      {
+        ...shared,
+        "arguments:stage": { args: ["merge"], refusal: /run load first/ },
+        "env:PORTFOLIO_EXPECTED_MIGRATIONS_HASH": {
+          apply: () => {
+            env.PORTFOLIO_EXPECTED_MIGRATIONS_HASH = "0".repeat(32)
+          },
+        },
+        "env:PORTFOLIO_RESTORE_DATABASE_URL": {
+          apply: () => {
+            env.PORTFOLIO_RESTORE_DATABASE_URL = otherUrl
+          },
+        },
+        "env:PORTFOLIO_TEMP_DIRECTORY": {
+          apply: () => {
+            env.PORTFOLIO_TEMP_DIRECTORY = memory()
+          },
+        },
+        // The start of the restoration, which may be the end of the coverage.
+        "work:state": {
+          apply: () => rmSync(join(work, "state", "restoration-preview.json")),
+        },
+        // The same address, but not the same database.
+        "world:target database": {
+          apply: async () => {
+            await rename(name, `${name}_first`)
+            await createEmptyDatabase(inject("adminDatabaseUrl"), name)
+          },
+        },
+      },
+      {
+        restore: async () => {
+          restore()
+          if ((await rename(`${name}_first`, `${name}_back`)) === false) return
+          await dropDatabase(inject("adminDatabaseUrl"), name)
+          await rename(`${name}_back`, name)
+        },
+        unchanged: empty,
+      }
+    )
     const loaded = await run("restore-backup", ["load", "--confirm", loadCode])
     expect(loaded.code, loaded.stderr).toBe(0)
-
     await runMigrations(url)
-    const registry = () =>
+    save()
+
+    const erasures = () =>
       withPool(url, async (pool) => {
         const { rows } = await pool.query(
           `select (select count(*)::int from app.erasure_registry) as entries,
+                  (select count(*)::int from app.operation) as operations,
                   (select erased_at is not null from app.contact_message where id = $1) as erased`,
           [erasedId]
         )
-        return rows[0]
+        return rows[0] as object
       })
-    const beforeMerge = await registry()
-    expect(beforeMerge).toMatchObject({ erased: false })
-    const mergeCode = codeOf(await run("restore-backup", ["merge", "--dry-run"]))
-    await refuseEveryChange("merge", mergeCode)
-    expect(await registry()).toEqual(beforeMerge)
+    expect(await erasures()).toMatchObject({ erased: false })
+    const planted = randomUUID()
+    const restoreMerge = async (): Promise<void> => {
+      restore()
+      await withPool(url, async (pool) => {
+        await pool.query("delete from app.operation where id = $1", [planted])
+        await pool.query("delete from app.erasure_registry where operation_id = $1", [planted])
+      })
+    }
+    const mergeCode = await proveInputs(
+      "restore-backup merge",
+      ["merge"],
+      {
+        ...shared,
+        "arguments:stage": { args: ["load"], refusal: /not empty/ },
+        "env:PORTFOLIO_EXPECTED_MIGRATIONS_HASH": {
+          apply: () => {
+            env.PORTFOLIO_EXPECTED_MIGRATIONS_HASH = "0".repeat(32)
+          },
+          refusal: /migrations did not reach the expected hash/,
+        },
+        "env:PORTFOLIO_RESTORE_DATABASE_URL": {
+          apply: () => {
+            env.PORTFOLIO_RESTORE_DATABASE_URL = otherUrl
+          },
+          refusal: /is not the one that this restoration loaded/,
+        },
+        "work:state": {
+          apply: () => {
+            const path = join(work, "state", "restoration.json")
+            const text = readFileSync(path, "utf8")
+            expect(text).toContain('"phase":"loaded"')
+            writeFileSync(path, text.replace('"phase":"loaded"', '"phase":"merging"'))
+          },
+          refusal: /restoration state was not written with this age identity, or was changed/,
+        },
+        "world:target database": {
+          apply: () => {
+            env.PORTFOLIO_RESTORE_DATABASE_URL = otherUrl
+          },
+          refusal: /is not the one that this restoration loaded/,
+        },
+        "world:known erasures": {
+          apply: () =>
+            withPool(url, (pool) =>
+              pool.query(
+                `insert into app.operation (organization_id, id, actor_key, action, resource_type,
+                   resource_id, idempotency_key, request_hash, status, created_at)
+                 values ($1, $2, 'user:x', 'contact-message.erase', 'contact-message', $3, $4, 'h',
+                   'pending', now())`,
+                [organizationId, planted, keptId, randomUUID()]
+              )
+            ),
+        },
+      },
+      { restore: restoreMerge, unchanged: erasures }
+    )
     const merged = await run("restore-backup", ["merge", "--confirm", mergeCode])
     expect(merged.code, merged.stderr).toBe(0)
-  }, 240_000)
+  }, 300_000)
 
   it("shares one lock on the working directory between download and restoration", async () => {
     expect((await exportErasures()).key).toBeTruthy()
     const sets = await run("fetch-backup", ["--list"])
     expect(sets.code, sets.stderr).toBe(0)
     const daily = sets.stdout.split("\n").find((set) => set.startsWith("daily/"))!
-    authorize({ kind: "total-loss", lossAt: at(-60_000) })
+    authorize({ kind: "available", stoppedAt: at(-60_000), finalBatch: "none" })
     await newTarget()
     rmSync(work, { recursive: true, force: true })
     mkdirSync(work, { mode: 0o700 })
     const { acquireOperationLock } = await import("./lock.ts")
-    const lock = await acquireOperationLock(work)
-    const before = readdirSync(work)
+    const state = join(work, "state")
+    const lock = await acquireOperationLock(state)
+    env.PORTFOLIO_RESTORED_CONFIG_FILE = join(memory(), "config.json")
+    const listed = () => [readdirSync(work), readdirSync(state)]
+    const before = listed()
     try {
       const fetch = await run("fetch-backup", ["--set", daily])
       expect(fetch.code).toBe(1)
       expect(fetch.stderr).toContain("already running")
-      const restore = await run("restore-backup", ["load", "--dry-run"])
-      expect(restore.code).toBe(1)
-      expect(restore.stderr).toContain("already running")
-      expect(readdirSync(work)).toEqual(before)
+      for (const args of [["load", "--dry-run"], ["recompose", "--dry-run"], ["config"]]) {
+        const refused = await run("restore-backup", args)
+        expect(refused.code, args[0]).toBe(1)
+        expect(refused.stderr, args[0]).toContain("already running")
+      }
+      const aside = ["--set-aside", "erasures/20260101T000000000Z-local", "--dry-run"]
+      expect((await run("fetch-backup", aside)).stderr).toContain("already running")
+      expect(existsSync(env.PORTFOLIO_RESTORED_CONFIG_FILE)).toBe(false)
+      expect(listed()).toEqual(before)
     } finally {
       lock.release()
     }
@@ -991,7 +1202,7 @@ sleep 30
          values ('${organizationId}', '${tamperId}', 'user:x', 'contact-message.submit', 'contact-message',
            '${erasedId}', '${randomUUID()}', 'h', 'succeeded', now())`,
         `delete from app.operation where id = '${tamperId}'`,
-        /an erased message still has its submission record/,
+        /an erased message has its submission record/,
       ],
       [
         "pending operation",
@@ -1000,7 +1211,7 @@ sleep 30
          values ('${organizationId}', '${tamperId}', 'user:x', 'contact-message.erase', 'contact-message',
            '${keptId}', '${randomUUID()}', 'h', 'pending', now())`,
         `delete from app.operation where id = '${tamperId}'; delete from app.erasure_registry where operation_id = '${tamperId}'`,
-        /an inherited erasure is still pending/,
+        /the registry has an operation that no source knows: operation=/,
       ],
       [
         "erasure job",
@@ -1022,7 +1233,7 @@ sleep 30
            email = 'person@example.com', message = 'back' where id = '${erasedId}'`,
         `update app.contact_message set erased_at = now(), name = null, email = null, message = null
            where id = '${erasedId}'`,
-        /an erased message still has its content/,
+        /an erased message has its content/,
       ],
       [
         "denied message erased",
@@ -1039,7 +1250,7 @@ sleep 30
            state, state_version, reason, sequence)
          select '${one.organization_id}', '${one.operation_id}', '${one.message_id}', now(),
            'done', 2, null, nextval('app.erasure_registry_sequence')`,
-        /does not contain every known erasure/,
+        /the registry does not contain a known erasure/,
       ],
       [
         "owner grant",
@@ -1066,6 +1277,385 @@ sleep 30
     }
   }, 300_000)
 
+  // Writes a signed batch as the host would, also with entries that no healthy registry has.
+  const craftBatch = async (
+    entries: ErasureEntry[],
+    coverageAt: string,
+    recipients = [env.PORTFOLIO_AGE_RECIPIENT!]
+  ): Promise<{ envelope: string; ciphertext: Uint8Array }> => {
+    const encrypter = new Encrypter()
+    for (const recipient of recipients) encrypter.addRecipient(recipient)
+    const ciphertext = await encrypter.encrypt(JSON.stringify({ version: 1, entries }))
+    const sequence = entries.reduce(
+      (max, entry) => (BigInt(entry.sequence) > BigInt(max) ? entry.sequence : max),
+      "0"
+    )
+    const envelope = signJson(
+      {
+        version: 1,
+        sequence,
+        coverageAt,
+        ciphertextSha256: createHash("sha256").update(ciphertext).digest("hex"),
+        ciphertextSize: String(ciphertext.byteLength),
+        keyRef: KEY_REF,
+      },
+      env.PORTFOLIO_SIGNING_PRIVATE_KEY!
+    )
+    return { envelope: JSON.stringify(envelope), ciphertext }
+  }
+  const readBatch = async (key: string): Promise<ErasureEntry[]> => {
+    const identity = readFileSync(env.PORTFOLIO_AGE_IDENTITY_FILE!, "utf8").split("\n")[1]!
+    const clear = await decryptAge(
+      new Uint8Array(await bucketStorage().getObject(`erasures/${key}/ciphertext.age`)),
+      identity
+    )
+    return (JSON.parse(new TextDecoder().decode(clear)) as { entries: ErasureEntry[] }).entries
+  }
+
+  it("does not bring back a message whose erasure a later export denies", async () => {
+    const first = await exportErasures()
+    const operation = (await readBatch(first.key)).find((entry) => entry.messageId === erasedId)!
+    expect(operation.state).toBe("done")
+    // The registry was damaged after the export, and the next one signed what it found.
+    await database.adminPool.query(
+      "update app.erasure_registry set state = 'denied', reason = 'denied' where operation_id = $1",
+      [operation.operationId]
+    )
+    const second = await exportErasures()
+    expect(
+      (await readBatch(second.key)).find((entry) => entry.messageId === erasedId)
+    ).toMatchObject({ state: "denied", sequence: operation.sequence })
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "available", stoppedAt: second.coverageAt, finalBatch: second.key })
+    const shown = await run("restore-backup", ["load", "--dry-run"])
+    expect(shown.stdout).toContain(`conflict: terminal-state operation=${operation.operationId}`)
+    expect(shown.stderr).toContain("restoration: erasure-conflict terminal-state")
+    await completeRestoration(url)
+    await withPool(url, async (pool) => {
+      const { rows } = await pool.query(
+        `select (select message from app.contact_message where id = $1) as message,
+                (select state from app.erasure_registry where operation_id = $2) as state`,
+        [erasedId, operation.operationId]
+      )
+      expect(rows).toEqual([{ message: null, state: "done" }])
+    })
+  }, 180_000)
+
+  // Every table that says something about an erasure. A column that points to a message or to an
+  // operation in a table that is not here fails the test below.
+  const WITNESSES: Record<string, { knows: true } | { knows: false; why: string }> = {
+    erasure_registry: { knows: true },
+    operation: { knows: true },
+    domain_event: { knows: true },
+    contact_message: { knows: true },
+    audit_entry: { knows: false, why: "written with the operation, and only repeats its decision" },
+    contact_notification: { knows: false, why: "records a message that arrived, never an erasure" },
+  }
+
+  it("proves the erasures that only the backup knew, whichever table knew them", async () => {
+    const { rows: columns } = await database.pool.query<{ table_name: string }>(
+      `select distinct table_name from information_schema.columns
+        where table_schema = 'app' and (table_name = 'contact_message'
+          or column_name in ('message_id', 'operation_id', 'resource_id', 'subject_id'))`
+    )
+    expect(columns.map(({ table_name }) => table_name).sort()).toEqual(
+      Object.keys(WITNESSES).sort()
+    )
+
+    const forget = (operationId: string) =>
+      database.adminPool.query("delete from app.erasure_registry where operation_id = $1", [
+        operationId,
+      ])
+    // One message for each witness. The other tables forgot it before the backup.
+    const known: Record<string, { message: string; operation?: string }> = {}
+    const pending = await insertMessage()
+    known.erasure_registry = {
+      message: pending,
+      operation: await requestErasure(pending, "pending"),
+    }
+    const closed = await insertMessage()
+    known.operation = { message: closed, operation: await requestErasure(closed, "succeeded") }
+    await forget(known.operation.operation!)
+    const announced = await insertMessage()
+    known.domain_event = { message: announced, operation: randomUUID() }
+    await database.pool.query(
+      `insert into app.domain_event (organization_id, id, type, version, occurred_at, actor_type,
+         subject_type, subject_id, operation_id, payload)
+       values ($1, $2, 'contact.message-erased', 1, now(), 'system', 'contact-message', $3, $4,
+         '{}'::jsonb)`,
+      [organizationId, randomUUID(), announced, known.domain_event.operation]
+    )
+    const cleared = await insertMessage()
+    known.contact_message = { message: cleared }
+    await database.pool.query(
+      `update app.contact_message set name = null, email = null, message = null, erased_at = now()
+        where id = $1`,
+      [cleared]
+    )
+    expect(Object.keys(known).sort()).toEqual(
+      Object.entries(WITNESSES)
+        .filter(([, witness]) => witness.knows)
+        .map(([table]) => table)
+        .sort()
+    )
+
+    // No batch survived the loss: only the backup knows them, and the owner accepted the interval.
+    const other = await backupOfYesterday(bucketStorage())
+    backupId = other.manifest.id
+    expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
+    rmSync(join(work, "erasures"), { recursive: true, force: true })
+    const url = await newTarget()
+    authorize({
+      kind: "total-loss",
+      lossAt: at(-1),
+      acceptUncovered: { reason: "synthetic loss of every batch", confirmedAt: at(-1) },
+    })
+    await completeRestoration(url)
+
+    // The registry says done, but the worker would find the request open again.
+    const reopen = (status: string) =>
+      withPool(url, (pool) =>
+        pool.query("update app.operation set status = $2 where id = $1", [
+          known.erasure_registry!.operation,
+          status,
+        ])
+      )
+    await reopen("pending")
+    expect((await run("restore-backup", ["verify"])).stderr).toContain(
+      `an inherited erasure is still pending: operation=${known.erasure_registry.operation}`
+    )
+    await reopen("succeeded")
+
+    const bringBack = (message: string) =>
+      withPool(url, (pool) =>
+        pool.query(
+          `update app.contact_message set name = 'Synthetic Person', email = 'person@example.com',
+             message = 'back', erased_at = null where id = $1`,
+          [message]
+        )
+      )
+    for (const [table, { message, operation }] of Object.entries(known)) {
+      const rows = await withPool(url, async (pool) => {
+        const found = await pool.query<{ row: object }>(
+          "delete from app.erasure_registry r where message_id = $1 returning to_jsonb(r) as row",
+          [message]
+        )
+        return found.rows
+      })
+      expect(rows, table).toHaveLength(operation === undefined ? 0 : 1)
+      const named = operation === undefined ? `message=${message}` : `operation=${operation}`
+      if (operation !== undefined) {
+        const missing = await run("restore-backup", ["verify"])
+        expect({ code: missing.code, named: missing.stderr.includes(named) }, table).toEqual({
+          code: 1,
+          named: true,
+        })
+      }
+      await bringBack(message)
+      const returned = await run("restore-backup", ["verify"])
+      expect(returned.code, table).toBe(1)
+      expect(returned.stderr, table).toContain(named)
+      // The registry alone does not hide the content either.
+      await withPool(url, async (pool) => {
+        for (const { row } of rows) {
+          await pool.query(
+            "insert into app.erasure_registry select * from jsonb_populate_record(null::app.erasure_registry, $1)",
+            [JSON.stringify(row)]
+          )
+        }
+      })
+      expect((await run("restore-backup", ["verify"])).stderr, table).toContain(named)
+      await withPool(url, (pool) =>
+        pool.query(
+          `update app.contact_message set name = null, email = null, message = null,
+             erased_at = now() where id = $1`,
+          [message]
+        )
+      )
+      expect((await run("restore-backup", ["verify"])).code, table).toBe(0)
+    }
+  }, 300_000)
+
+  it("erases again what changed in the database between the load and the merge", async () => {
+    const message = await insertMessage()
+    const operation = await requestErasure(message, "pending")
+    const other = await backupOfYesterday(bucketStorage())
+    backupId = other.manifest.id
+    expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
+    rmSync(join(work, "erasures"), { recursive: true, force: true })
+    const url = await newTarget()
+    authorize({
+      kind: "total-loss",
+      lossAt: at(-1),
+      acceptUncovered: { reason: "synthetic loss of every batch", confirmedAt: at(-1) },
+    })
+    expect((await execute("load")).code).toBe(0)
+    await runMigrations(url)
+    await withPool(url, async (pool) => {
+      await pool.query("delete from app.erasure_registry where operation_id = $1", [operation])
+      await pool.query("delete from app.operation where id = $1", [operation])
+    })
+    const merged = await execute("merge")
+    expect(merged.code, merged.stderr).toBe(0)
+    await withPool(url, async (pool) => {
+      const { rows } = await pool.query(
+        "select message from app.contact_message where id = $1 and erased_at is not null",
+        [message]
+      )
+      expect(rows).toEqual([{ message: null }])
+    })
+  }, 180_000)
+
+  it("takes a damaged batch out of the union only with its coverage and its code", async () => {
+    const first = await exportErasures()
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    const damage = (coverageAt: string, sequence: string, kind = "erasures"): string => {
+      const key = `${coverageAt.replace(/[-:.]/g, "")}-local`
+      const directory = join(work, kind, key)
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      const envelope = JSON.parse(
+        readFileSync(join(work, "erasures", first.key, "envelope.json"), "utf8")
+      ) as object
+      writeFileSync(
+        join(directory, "envelope.json"),
+        JSON.stringify({ ...envelope, coverageAt, sequence }),
+        { mode: 0o600 }
+      )
+      writeFileSync(join(directory, "ciphertext.age"), "partial", { mode: 0o600 })
+      return `${kind}/${key}`
+    }
+    const aside = (name: string, ...args: string[]) =>
+      run("fetch-backup", ["--set-aside", name, ...args])
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+
+    // Kept by another download, and it blocks the restoration.
+    const covered = damage("2026-01-01T00:00:00.000Z", "1")
+    const key = covered.split("/")[1]!
+    expect((await fetchBackup()).code).toBe(0)
+    const blocked = await run("restore-backup", ["load", "--dry-run"])
+    expect(blocked.stderr).toMatch(
+      new RegExp(`erasure batch ${key} is invalid[\\s\\S]*--set-aside`)
+    )
+
+    // A valid batch, one that the storage has and one that needs another key are not damaged.
+    expect((await aside(`erasures/${first.key}`, "--dry-run")).stderr).toContain("is not damaged")
+    const keys = env.PORTFOLIO_SIGNING_PUBLIC_KEYS!
+    env.PORTFOLIO_SIGNING_PUBLIC_KEYS = JSON.stringify({
+      "other:1": generateEd25519KeyPair().publicKey,
+    })
+    expect((await aside(`erasures/${first.key}`, "--dry-run")).stderr).toContain(
+      "signing key is not in the inventory"
+    )
+    env.PORTFOLIO_SIGNING_PUBLIC_KEYS = keys
+    const stored = join(work, "erasures", first.key, "ciphertext.age")
+    const bytes = readFileSync(stored)
+    writeFileSync(stored, "partial")
+    expect((await aside(`erasures/${first.key}`, "--dry-run")).stderr).toContain(
+      "is still in the storage"
+    )
+    writeFileSync(stored, bytes)
+
+    const plannedEnv = { ...env }
+    const evidence = join(work, "erasures", key, "ciphertext.age")
+    const extra = join(work, "hold", first.key)
+    const copy = join(root, "copy")
+    const code = await proveInputs(
+      "fetch-backup --set-aside",
+      ["--set-aside", covered],
+      {
+        "arguments:batch": {
+          args: ["--set-aside", `hold/${key}`],
+          refusal: /is not in the working directory/,
+        },
+        "env:PORTFOLIO_R2_ENDPOINT": {
+          apply: () => {
+            env.PORTFOLIO_R2_ENDPOINT = env.PORTFOLIO_R2_ENDPOINT!.replace("127.0.0.1", "localhost")
+          },
+        },
+        "env:PORTFOLIO_R2_BUCKET": {
+          apply: () => {
+            env.PORTFOLIO_R2_BUCKET = `${env.PORTFOLIO_R2_BUCKET}-other`
+          },
+          refusal: /object storage/,
+        },
+        "env:PORTFOLIO_R2_ACCESS_KEY_ID": {},
+        "env:PORTFOLIO_R2_SECRET_ACCESS_KEY": {},
+        "env:PORTFOLIO_R2_REGION": {},
+        "env:PORTFOLIO_R2_CHECKSUM": {
+          apply: () => {
+            env.PORTFOLIO_R2_CHECKSUM = "sha256"
+          },
+        },
+        "env:PORTFOLIO_RESTORATION_DIRECTORY": {
+          apply: () => {
+            cpSync(work, copy, { recursive: true })
+            env.PORTFOLIO_RESTORATION_DIRECTORY = copy
+          },
+        },
+        "env:PORTFOLIO_SIGNING_PUBLIC_KEYS": {
+          apply: () => {
+            env.PORTFOLIO_SIGNING_PUBLIC_KEYS = JSON.stringify({
+              ...(JSON.parse(keys) as object),
+              "other:1": generateEd25519KeyPair().publicKey,
+            })
+          },
+        },
+        "work:erasures": { apply: () => writeFileSync(evidence, "partial, changed") },
+        // A newer valid batch changes what covers the damaged one.
+        "work:hold": {
+          apply: async () => {
+            const newer = await craftBatch(await readBatch(last.key), at(HOUR))
+            mkdirSync(extra, { recursive: true, mode: 0o700 })
+            writeFileSync(join(extra, "envelope.json"), newer.envelope, { mode: 0o600 })
+            writeFileSync(join(extra, "ciphertext.age"), newer.ciphertext, { mode: 0o600 })
+          },
+        },
+        "work:rejected": {
+          apply: () => mkdirSync(join(work, "rejected", "hold"), { recursive: true }),
+        },
+        "work:state": {},
+        "world:bucket": {},
+        "world:clock": {},
+      },
+      {
+        restore: () => {
+          env = { ...plannedEnv }
+          writeFileSync(evidence, "partial")
+          for (const path of [extra, copy]) rmSync(path, { recursive: true, force: true })
+        },
+        unchanged: async () => readFileSync(evidence, "utf8"),
+      }
+    )
+    const done = await aside(covered, "--confirm", code)
+    expect(done.code, done.stderr).toBe(0)
+    expect(done.stdout).toContain("covered: the latest valid batch")
+    expect(readFileSync(join(work, "rejected", covered, "ciphertext.age"), "utf8")).toBe("partial")
+    const audit = readFileSync(join(work, "state", "audit.jsonl"), "utf8")
+    expect(audit).toContain(`"batch":"${covered}"`)
+    codeOf(await run("restore-backup", ["load", "--dry-run"]))
+
+    // What a valid batch does not reach is still an interval without coverage, by date or sequence.
+    for (const claims of [
+      ["2098-01-01T00:00:00.000Z", "1"],
+      ["2026-01-02T00:00:00.000Z", "999999"],
+    ] as const) {
+      const name = damage(claims[0], claims[1])
+      const shown = await aside(name, "--dry-run")
+      expect(shown.stdout).toContain("NOT covered")
+      expect((await aside(name, "--confirm", codeOf(shown))).code).toBe(0)
+      const uncovered = await run("restore-backup", ["load", "--dry-run"])
+      expect(uncovered.code).toBe(1)
+      expect(uncovered.stderr).toContain(name)
+      rmSync(join(work, "rejected", name), { recursive: true })
+    }
+    // The bucket never had them, so another download does not bring them back.
+    expect((await fetchBackup()).code).toBe(0)
+    await completeRestoration(url)
+  }, 300_000)
+
   it("replaces a regressed final export only with the confirmations of both jobs", async () => {
     const complete = await exportErasures()
     const extraMessage = await insertMessage()
@@ -1085,54 +1675,240 @@ sleep 30
       /sequence regressed\nThe original [\s\S]*restore-backup recompose/
     )
 
-    const mismatch = "recomposition confirmation code does not match"
-    const code = codeOf(await run("restore-backup", ["recompose", "--dry-run"]))
-    expect(existsSync(join(work, "recompose"))).toBe(false)
-    authorize(source, { ...fixed, window: { from: at(-2 * HOUR), to: at(2 * HOUR) } })
-    expect((await run("restore-backup", ["recompose", "--confirm", code])).stderr).toContain(
-      mismatch
+    // Batches that a second key of the owner also opens: nothing but the code can tell the two
+    // identities apart.
+    const second = await generateAgeIdentity()
+    for (const key of readdirSync(join(work, "erasures"))) {
+      const path = (file: string): string => join(work, "erasures", key, file)
+      const { coverageAt } = JSON.parse(readFileSync(path("envelope.json"), "utf8")) as {
+        coverageAt: string
+      }
+      const batch = await craftBatch(await readBatch(key), coverageAt, [
+        env.PORTFOLIO_AGE_RECIPIENT!,
+        second.recipient,
+      ])
+      writeFileSync(path("envelope.json"), batch.envelope)
+      writeFileSync(path("ciphertext.age"), batch.ciphertext)
+    }
+    secrets.push(second.identity)
+    const pristine = join(root, "pristine")
+    cpSync(join(work, "erasures"), join(pristine, "erasures"), { recursive: true })
+    cpSync(join(work, "backup"), join(pristine, "backup"), { recursive: true })
+    const plannedEnv = { ...env }
+    const request = join(work, "recompose", "request.json")
+    const code = await proveInputs(
+      "restore-backup recompose",
+      ["recompose"],
+      {
+        "env:PORTFOLIO_RESTORATION_DIRECTORY": {
+          apply: () => {
+            cpSync(work, join(root, "copy"), { recursive: true })
+            env.PORTFOLIO_RESTORATION_DIRECTORY = join(root, "copy")
+          },
+        },
+        "env:PORTFOLIO_SIGNING_PUBLIC_KEYS": {
+          apply: () => {
+            env.PORTFOLIO_SIGNING_PUBLIC_KEYS = JSON.stringify({
+              ...(JSON.parse(env.PORTFOLIO_SIGNING_PUBLIC_KEYS!) as object),
+              "other:1": generateEd25519KeyPair().publicKey,
+            })
+          },
+        },
+        "env:PORTFOLIO_AGE_IDENTITY_FILE": {
+          apply: () => {
+            env.PORTFOLIO_AGE_IDENTITY_FILE = privateFile("second.txt", second.identity)
+          },
+        },
+        "env:PORTFOLIO_RESTORATION_AUTHORIZATION_FILE": {
+          apply: () =>
+            authorize(source, { ...fixed, window: { from: at(-2 * HOUR), to: at(2 * HOUR) } }),
+        },
+        "env:PORTFOLIO_RESTORE_DATABASE_URL": {
+          apply: async () => {
+            await newTarget()
+          },
+        },
+        "work:backup": {
+          apply: () => {
+            const path = join(work, "backup", "backup-manifest.json")
+            const manifest = JSON.parse(readFileSync(path, "utf8")) as { id: string }
+            writeFileSync(path, JSON.stringify({ ...manifest, id: "other" }))
+          },
+          refusal: /backup manifest/,
+        },
+        "work:erasures": {
+          apply: () =>
+            cpSync(
+              join(work, "erasures", complete.key),
+              join(work, "erasures", `${complete.key}-copy`),
+              { recursive: true }
+            ),
+        },
+        "work:hold": {
+          apply: () =>
+            cpSync(join(work, "erasures", complete.key), join(work, "hold", complete.key), {
+              recursive: true,
+            }),
+        },
+        "work:recompose": { apply: () => mkdirSync(join(work, "recompose"), { recursive: true }) },
+        "work:state": {},
+        "world:clock": {},
+      },
+      {
+        restore: () => {
+          env = { ...plannedEnv }
+          authorize(source, fixed)
+          for (const name of ["erasures", "backup"]) {
+            rmSync(join(work, name), { recursive: true, force: true })
+            cpSync(join(pristine, name), join(work, name), { recursive: true })
+          }
+          rmSync(join(work, "hold"), { recursive: true, force: true })
+          mkdirSync(join(work, "hold"), { mode: 0o700 })
+        },
+        unchanged: async () => existsSync(request),
+      }
     )
-    authorize(source, fixed)
+    expect(existsSync(request)).toBe(false)
     const requested = await run("restore-backup", ["recompose", "--confirm", code])
     expect(requested.code, requested.stderr).toBe(0)
+    expect(statSync(request).mode & 0o777).toBe(0o600)
 
     // The job that signs sees neither the age identity nor the rest of the working directory.
-    const sign = (args: string[]) =>
-      run("erasure-recompose", args, {
-        PORTFOLIO_RECOMPOSITION_DIRECTORY: join(work, "recompose"),
-        PORTFOLIO_RESTORATION_DIRECTORY: undefined,
-        PORTFOLIO_AGE_IDENTITY_FILE: undefined,
-        PORTFOLIO_AGE_RECIPIENT: undefined,
-        PORTFOLIO_RESTORE_DATABASE_URL: undefined,
-      })
+    env = { ...env, PORTFOLIO_RECOMPOSITION_DIRECTORY: join(work, "recompose") }
+    for (const name of [
+      "PORTFOLIO_RESTORATION_DIRECTORY",
+      "PORTFOLIO_AGE_IDENTITY_FILE",
+      "PORTFOLIO_RESTORE_DATABASE_URL",
+      "PORTFOLIO_RESTORATION_AUTHORIZATION_FILE",
+    ]) {
+      delete env[name]
+    }
+    const signerEnv = { ...env }
     const storage = bucketStorage()
     const batches = await storage.listKeys("erasures/")
-    const firstCode = codeOf(await sign(["--dry-run"]))
-    // An interrupted or repeated request replaces the previous one, and its code no longer signs.
-    expect((await run("restore-backup", ["recompose", "--confirm", code])).code).toBe(0)
-    expect((await sign(["--confirm", firstCode])).stderr).toContain(mismatch)
-    const signCode = codeOf(await sign(["--dry-run"]))
-    const ciphertext = join(work, "recompose", "ciphertext.age")
-    const bytes = readFileSync(ciphertext)
-    writeFileSync(
-      ciphertext,
-      Uint8Array.from(bytes, (byte, index) => (index === 0 ? byte ^ 1 : byte))
+    const original = readFileSync(request)
+    const signCode = await proveInputs(
+      "erasure-recompose",
+      [],
+      {
+        "env:PORTFOLIO_R2_ENDPOINT": {
+          apply: () => {
+            env.PORTFOLIO_R2_ENDPOINT = env.PORTFOLIO_R2_ENDPOINT!.replace("127.0.0.1", "localhost")
+          },
+        },
+        "env:PORTFOLIO_R2_BUCKET": {
+          apply: () => {
+            env.PORTFOLIO_R2_BUCKET = `${env.PORTFOLIO_R2_BUCKET}-other`
+          },
+        },
+        "env:PORTFOLIO_R2_ACCESS_KEY_ID": {
+          apply: () => {
+            env.PORTFOLIO_R2_ACCESS_KEY_ID = "rotated"
+          },
+        },
+        "env:PORTFOLIO_R2_SECRET_ACCESS_KEY": {
+          apply: () => {
+            env.PORTFOLIO_R2_SECRET_ACCESS_KEY = "rotated"
+          },
+        },
+        "env:PORTFOLIO_R2_REGION": {
+          apply: () => {
+            env.PORTFOLIO_R2_REGION = "other"
+          },
+        },
+        "env:PORTFOLIO_R2_CHECKSUM": {
+          apply: () => {
+            env.PORTFOLIO_R2_CHECKSUM = "sha256"
+          },
+        },
+        "env:PORTFOLIO_RECOMPOSITION_DIRECTORY": {
+          apply: () => {
+            cpSync(join(work, "recompose"), join(root, "recompose-copy"), { recursive: true })
+            env.PORTFOLIO_RECOMPOSITION_DIRECTORY = join(root, "recompose-copy")
+          },
+        },
+        "env:PORTFOLIO_AGE_RECIPIENT": {
+          apply: () => {
+            env.PORTFOLIO_AGE_RECIPIENT = second.recipient
+          },
+          refusal: /another owner key/,
+        },
+        "env:PORTFOLIO_SIGNING_PRIVATE_KEY": {
+          apply: () => {
+            env.PORTFOLIO_SIGNING_PRIVATE_KEY = generateEd25519KeyPair().privateKey
+          },
+        },
+        "env:PORTFOLIO_SIGNING_KEY_REF": {
+          apply: () => {
+            env.PORTFOLIO_SIGNING_KEY_REF = "host-ed25519:test-2"
+          },
+        },
+        "work:recompose": {
+          apply: () => {
+            const value = JSON.parse(original.toString()) as { entries: ErasureEntry[] }
+            writeFileSync(request, JSON.stringify({ ...value, entries: value.entries.slice(1) }))
+          },
+          refusal: /recomposition request does not match its content/,
+        },
+        "world:bucket": {},
+        "world:clock": {},
+      },
+      {
+        restore: () => {
+          env = { ...signerEnv }
+          writeFileSync(request, original)
+        },
+        unchanged: () => storage.listKeys("erasures/"),
+      }
     )
-    expect((await sign(["--confirm", signCode])).stderr).toContain(
-      "recomposition request does not match its content"
-    )
-    writeFileSync(ciphertext, bytes)
     expect(await storage.listKeys("erasures/")).toEqual(batches)
-    const signed = await sign(["--confirm", signCode])
+
+    // The network fails between the two uploads, and the ciphertext alone reaches the storage.
+    const failing = new Proxy(storage, {
+      get: (target, name) =>
+        name === "putObject"
+          ? async (key: string, ...rest: [Uint8Array, object]) => {
+              if (key.endsWith("envelope.json")) throw new Error("connection lost")
+              return target.putObject(key, ...rest)
+            }
+          : (Reflect.get(target, name) as (...args: unknown[]) => unknown).bind(target),
+    })
+    const direct = {
+      requestDirectory: join(work, "recompose"),
+      storage: failing,
+      target: { endpoint: env.PORTFOLIO_R2_ENDPOINT!, bucket: env.PORTFOLIO_R2_BUCKET! },
+      signingPrivateKey: env.PORTFOLIO_SIGNING_PRIVATE_KEY!,
+      keyRef: KEY_REF,
+      ageRecipient: env.PORTFOLIO_AGE_RECIPIENT!,
+      clock: new ManualClock(Date.now()),
+      confirmationCode: signCode,
+    }
+    await expect(signRecomposition(direct)).rejects.toThrow("connection lost")
+    const half = (await storage.listKeys("erasures/")).filter((key) => !batches.includes(key))
+    expect(half).toEqual([expect.stringMatching(/ciphertext\.age$/)])
+    const newKey = half[0]!.split("/")[1]!
+    // The interrupted publication is part of the plan: completing it is a new simulation.
+    expect((await run("erasure-recompose", ["--confirm", signCode])).stderr).toMatch(MISMATCH)
+    const resume = await run("erasure-recompose", ["--dry-run"])
+    expect(resume.stdout).toContain(`resuming=${newKey}`)
+    const signed = await run("erasure-recompose", ["--confirm", codeOf(resume)])
     expect(signed.code, signed.stderr).toBe(0)
-    const newKey = /final batch published: key=(\S+)/.exec(signed.stdout)![1]!
-    const audit = readFileSync(join(work, "recompose", "audit.jsonl"), "utf8")
-    expect(
-      audit
-        .trim()
-        .split("\n")
-        .map((line) => (JSON.parse(line) as { result: string }).result)
-    ).toEqual(["started", "completed"])
+    expect(signed.stdout).toContain(`final batch published: key=${newKey}`)
+    // Repeating it again publishes nothing else.
+    const again = await run("erasure-recompose", [
+      "--confirm",
+      codeOf(await run("erasure-recompose", ["--dry-run"])),
+    ])
+    expect(again.stdout).toContain(`final batch published: key=${newKey}`)
+    expect((await storage.listKeys("erasures/")).filter((key) => !batches.includes(key))).toEqual([
+      `erasures/${newKey}/ciphertext.age`,
+      `erasures/${newKey}/envelope.json`,
+    ])
+    // The owner can read it: it was encrypted to the confirmed key.
+    env = { ...plannedEnv }
+    expect(canonicalJson(await readBatch(newKey))).toBe(
+      canonicalJson((JSON.parse(original.toString()) as { entries: unknown }).entries)
+    )
 
     expect((await fetchBackup()).stdout).toContain(`latest erasure batch: key=${newKey}`)
     authorize({ ...source, finalBatch: newKey }, fixed)
@@ -1153,6 +1929,42 @@ sleep 30
       )
       expect(rows).toEqual([{ done: 2, message: null }])
     })
-    expect(complete.key).not.toBe(newKey)
   }, 300_000)
+
+  // Runs last: every process of this file wrote down what it read.
+  it("reads nothing that the table of inputs does not have", () => {
+    const seen = new Map<Command, Set<string>>()
+    for (const line of readFileSync(recorded, "utf8").trim().split("\n")) {
+      const { argv, kind, name } = JSON.parse(line) as {
+        argv: string[]
+        kind: "env" | "read" | "write"
+        name: string
+      }
+      const cli = /([a-z-]+)\.ts$/.exec(argv[0]!)![1]!
+      const command = commandOf(cli, argv.slice(1))
+      // The PostgreSQL tools of the tests run in Docker, and only they use these two.
+      const wrapper = ["PORTFOLIO_DOCKER_CONTEXT", "PORTFOLIO_BACKUP_POSTGRES_IMAGE"]
+      if (command === null || wrapper.includes(name)) continue
+      const inputs: CommandInputs = COMMANDS[command]
+      if (kind === "env") {
+        expect(Object.keys(inputs.env), `${command} reads ${name}`).toContain(name)
+      } else if (command !== "erasure-recompose") {
+        expect(Object.keys(inputs.work), `${command} uses ${name}`).toContain(name)
+        if (kind === "write") {
+          expect(inputs.work[name]!.access, `${command} writes ${name}`).toBe("rw")
+        }
+      }
+      seen.set(command, (seen.get(command) ?? new Set()).add(`${kind}:${name}`))
+    }
+    const restoring = (Object.keys(COMMANDS) as Command[]).filter(
+      (command) => !command.startsWith("isolated-origin")
+    )
+    expect([...seen.keys()].sort()).toEqual(restoring.sort())
+    // And the table has nothing that no process reads.
+    for (const [command, names] of seen) {
+      for (const name of Object.keys((COMMANDS[command] as CommandInputs).env)) {
+        expect([...names], `${command} never reads ${name}`).toContain(`env:${name}`)
+      }
+    }
+  })
 })

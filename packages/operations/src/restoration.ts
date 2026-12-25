@@ -15,13 +15,12 @@ import {
 import { decryptErasureBatch, type ErasureBatch } from "./erasure-export.ts"
 import {
   createErasureUnion,
-  mergeErasureRegistry,
+  type ErasureConflict,
   type ErasureMergeResult,
   type ErasureUnion,
   type FailedErasureRequest,
 } from "./erasure-merge.ts"
 import {
-  erasureEntrySchema,
   erasureEnvelopeSchema,
   parseBaseline,
   parseErasureEnvelope,
@@ -31,9 +30,11 @@ import {
   type ErasureEntry,
   type ErasureEnvelope,
 } from "./formats.ts"
+import { readKnownErasures, uniteKnownErasures, type KnownErasures } from "./known-erasures.ts"
 import { acquireOperationLock } from "./lock.ts"
 import { verifyLocalBackup, type SigningPublicKeys } from "./local-retention.ts"
 import { runPgRestore, verifyDump } from "./pg-tools.ts"
+import { isUncovered, type BatchResidue } from "./residues.ts"
 import { resolveSigningPublicKey } from "./signing-keys.ts"
 import {
   validateConfigForRestoration,
@@ -119,11 +120,13 @@ export type ValidatedErasureBatch = {
 
 export type FinalErasureBatch = ValidatedErasureBatch & { entries: ErasureEntry[] }
 
-export type RestorationAlert = {
-  code: "erasure-batch-rejected" | "erasure-batch-incomplete"
-  source: "erasures" | "hold"
-  key: string
-}
+export type RestorationAlert =
+  | {
+      code: "erasure-batch-rejected" | "erasure-batch-incomplete"
+      source: "erasures" | "hold"
+      key: string
+    }
+  | { code: "erasure-conflict"; conflict: ErasureConflict }
 
 export type RestorationCoverage = {
   latestSequence: string | null
@@ -145,8 +148,8 @@ export type ValidatedRestorationBundle = {
   maxEnvelopeSequence: string
   // One hash over every batch (source, key and signed envelope) as read from the disk.
   erasuresDigest: string
-  // Names of ciphertext-only batches on the disk, as reported to the operator.
-  residues: string[]
+  // Batches that prove nothing: ciphertext-only uploads and damaged copies that were set aside.
+  residues: BatchResidue[]
   // Exception of the owner for a total-loss restoration, audited only when it takes effect.
   totalLossAudit: TotalLossAuditRecord | null
   activeConfig: ActiveRestoredConfig & { sha256: string; size: string }
@@ -163,6 +166,8 @@ export type RestorationBundleOptions = {
     kind: "erasures" | "hold"
     destination: ErasureDestination
   }[]
+  // Damaged copies that the operator set aside; what they claimed still needs coverage.
+  rejectedBatches?: readonly BatchResidue[]
   maxCoverageGapMs: number
   source: RestorationSource
   authorization: RestorationAuthorization
@@ -173,12 +178,17 @@ export type RestorationBundleOptions = {
   performEffects?: boolean
 }
 
+// What the database must contain after the merge, proved again before any traffic.
+export type ExpectedErasures = Pick<KnownErasures, "entries" | "erasedMessages">
+
 export type RestorationMergeReport = {
   mergedEntries: number
   erasedMessages: number
   completedOperations: number
   discardedJobs: number
   failedRequests: FailedErasureRequest[]
+  // Sources that contradicted each other about one operation, resolved towards the erasure.
+  conflicts: ErasureConflict[]
   maxSequence: string
 }
 
@@ -395,7 +405,12 @@ const loadExistingBatches = async ({
       const { envelope, entries } = parsed
       references.push({ source: source.kind, key, envelope })
       digest.update(canonicalJson({ source: source.kind, key, envelope })).update("\n")
-      union.add({ entries, sequence: envelope.sequence, coverageAt: envelope.coverageAt })
+      union.add({
+        entries,
+        sequence: envelope.sequence,
+        coverageAt: envelope.coverageAt,
+        label: `${source.kind}/${key}`,
+      })
       if (BigInt(envelope.sequence) > BigInt(maxEnvelopeSequence)) {
         maxEnvelopeSequence = envelope.sequence
       }
@@ -407,17 +422,16 @@ const loadExistingBatches = async ({
   return { references, maxEnvelopeSequence, latest, digest: digest.digest("hex") }
 }
 
-// An export interrupted before its signed envelope proves nothing about its content. When it is
-// newer than every valid batch, erasures requested in between may exist only there.
+// An export interrupted before its signed envelope proves nothing about its content.
 const listResidues = async (
   sources: RestorationBundleOptions["erasureSources"],
   alert?: (alert: RestorationAlert) => void
-): Promise<string[]> => {
-  const residues: string[] = []
+): Promise<BatchResidue[]> => {
+  const residues: BatchResidue[] = []
   for (const { kind, destination } of sources) {
     for (const key of (await destination.residues?.()) ?? []) {
       alert?.({ code: "erasure-batch-incomplete", source: kind, key })
-      residues.push(key)
+      residues.push({ source: kind, key, coverageAt: coverageFromBatchKey(key), sequence: null })
     }
   }
   return residues
@@ -436,7 +450,7 @@ const validateCoverage = async ({
   maxCoverageGapMs: number
   source: RestorationSource
   latest: ErasureEnvelope | null
-  residues: readonly string[]
+  residues: readonly BatchResidue[]
 }): Promise<{ coverage: RestorationCoverage; audit: TotalLossAuditRecord | null }> => {
   if (!Number.isFinite(maxCoverageGapMs) || maxCoverageGapMs < 0) {
     throw new Error("maximum coverage gap must be a non-negative number")
@@ -462,11 +476,10 @@ const validateCoverage = async ({
       failures.push("erasure batch coverage precedes the backup snapshot")
     }
   }
-  const covered = latest ? Date.parse(latest.coverageAt) : -Infinity
-  const newer = residues.filter((key) => (coverageFromBatchKey(key) ?? Infinity) >= covered)
-  if (newer.length > 0) {
+  const uncovered = residues.filter((residue) => isUncovered(residue, latest))
+  if (uncovered.length > 0) {
     failures.push(
-      `an incomplete erasure batch is newer than the last valid one: ${newer.join(", ")}`
+      `an incomplete erasure batch is newer than the last valid one: ${uncovered.map(({ key }) => key).join(", ")}`
     )
   }
   if (endpoint.getTime() < snapshotAt.getTime()) {
@@ -639,6 +652,7 @@ const persistFinalExport = async ({
       entries: parsed.entries,
       sequence: parsed.envelope.sequence,
       coverageAt: parsed.envelope.coverageAt,
+      label: "the final export",
     })
     const united = union.result()
     if (BigInt(united.maxSequence) < minimumSequence) {
@@ -685,6 +699,7 @@ const persistFinalExport = async ({
     entries: final.entries,
     sequence: final.envelope.sequence,
     coverageAt: final.envelope.coverageAt,
+    label: "the final export",
   })
   return final
 }
@@ -707,6 +722,7 @@ export type FinalRecompositionPlan = {
   sequence: string
   coverageAt: string
   entries: ErasureEntry[]
+  conflicts: ErasureConflict[]
 }
 
 const minimumFinalSequence = (existing: ExistingBatches, manifest: BackupManifest): bigint => {
@@ -763,7 +779,12 @@ export const planFinalRecomposition = async (
   const minimumSequence = minimumFinalSequence(existing, manifest)
   const { envelope, entries } = await readFinalExport(options)
   if (BigInt(envelope.sequence) >= minimumSequence) return null
-  union.add({ entries, sequence: envelope.sequence, coverageAt: envelope.coverageAt })
+  union.add({
+    entries,
+    sequence: envelope.sequence,
+    coverageAt: envelope.coverageAt,
+    label: "the final export",
+  })
   const united = union.result()
   if (BigInt(united.maxSequence) < minimumSequence) {
     throw new Error("final erasure export sequence regressed")
@@ -777,6 +798,7 @@ export const planFinalRecomposition = async (
     sequence: united.maxSequence,
     coverageAt: envelope.coverageAt,
     entries: united.entries,
+    conflicts: united.conflicts,
   }
 }
 
@@ -810,7 +832,10 @@ export const validateRestorationBundle = async (
     union,
     ...(options.alert ? { alert: options.alert } : {}),
   })
-  const residues = await listResidues(options.erasureSources, options.alert)
+  const residues = [
+    ...(await listResidues(options.erasureSources, options.alert)),
+    ...(options.rejectedBatches ?? []),
+  ]
   let finalBatch: FinalErasureBatch | null = null
   const effects = options.performEffects !== false
   if (options.source.kind === "available") {
@@ -847,6 +872,8 @@ export const validateRestorationBundle = async (
     // Audited before any change; a failure here stops the restoration.
     await options.source.confirmation!.audit(totalLossAudit)
   }
+  const erasures = union.result()
+  for (const conflict of erasures.conflicts) options.alert?.({ code: "erasure-conflict", conflict })
   const activePackage = options.config.inventory.packages[String(activeConfig.version)]!
   return {
     manifest,
@@ -859,7 +886,7 @@ export const validateRestorationBundle = async (
         ]
       : existing.references,
     finalBatch,
-    erasures: union.result(),
+    erasures,
     latestCoverageAt: latest?.coverageAt ?? null,
     latestSequence: latest?.sequence ?? null,
     maxEnvelopeSequence,
@@ -978,54 +1005,25 @@ const verifyTriggerOwner = async (client: pg.Client): Promise<void> => {
   }
 }
 
-export const readRegistryEntries = async (client: pg.Client): Promise<ErasureEntry[]> => {
-  const { rows } = await client.query<{
-    organization_id: string
-    operation_id: string
-    message_id: string
-    occurred_at: Date | string
-    state: string
-    state_version: number | string
-    reason: string | null
-    sequence: string
-  }>(
-    `select organization_id::text as organization_id, operation_id::text as operation_id,
-            message_id::text as message_id, occurred_at, state, state_version, reason,
-            sequence::text as sequence
-       from app.erasure_registry
-      order by sequence, organization_id, operation_id`
+// Everything that must be erased or kept in the restored database, with its sources united.
+export const expectedErasures = (
+  bundle: ValidatedRestorationBundle,
+  databases: readonly KnownErasures[]
+): ReturnType<typeof uniteKnownErasures> =>
+  uniteKnownErasures(
+    { ...bundle.erasures, coverageAt: bundle.latestCoverageAt ?? bundle.manifest.snapshotAt },
+    databases
   )
-  return rows.map((row) =>
-    erasureEntrySchema.parse({
-      organizationId: row.organization_id,
-      operationId: row.operation_id,
-      messageId: row.message_id,
-      occurredAt: toUtcTimestamp(new Date(row.occurred_at)),
-      state: row.state,
-      stateVersion: Number(row.state_version),
-      reason: row.reason,
-      sequence: row.sequence,
-    })
-  )
-}
 
 const applyRestorationMerge = async (
   client: pg.Client,
   bundle: ValidatedRestorationBundle,
+  loaded: KnownErasures,
   clock: Clock
-): Promise<RestorationMergeReport> => {
+): Promise<{ report: RestorationMergeReport; expected: ExpectedErasures }> => {
   const now = await clock.now()
   await client.query("lock table app.erasure_registry in exclusive mode")
-  const snapshotEntries = await readRegistryEntries(client)
-  // The union of every batch already applied the rule between batches; against the snapshot it
-  // takes part as the batch of highest (sequence, coverageAt), which wins a stateVersion tie.
-  const merged = mergeErasureRegistry(snapshotEntries, [
-    {
-      entries: bundle.erasures.entries,
-      sequence: bundle.erasures.maxSequence,
-      coverageAt: bundle.latestCoverageAt ?? bundle.manifest.snapshotAt,
-    },
-  ])
+  const merged = expectedErasures(bundle, [loaded, await readKnownErasures(client)])
   const externalMax =
     BigInt(bundle.maxEnvelopeSequence) > BigInt(bundle.manifest.erasureSequence)
       ? bundle.maxEnvelopeSequence
@@ -1213,15 +1211,38 @@ const applyRestorationMerge = async (
     )
     discardedJobs += discarded.rowCount ?? 0
   }
+  // Already without content in the backup, whatever the registry says about them.
+  await client.query(
+    `update app.contact_message
+        set name = null, email = null, message = null, erased_at = coalesce(erased_at, $2)
+      where organization_id::text || ':' || id::text = any($1::text[])
+        and (erased_at is null or name is not null or email is not null or message is not null)`,
+    [merged.erasedMessages, now]
+  )
   return {
-    mergedEntries: rowsToInsert.length,
-    erasedMessages: erasedMessages.size,
-    completedOperations,
-    discardedJobs,
-    failedRequests: merged.failedRequests,
-    maxSequence: maxUsed.toString(),
+    report: {
+      mergedEntries: rowsToInsert.length,
+      erasedMessages: erasedMessages.size,
+      completedOperations,
+      discardedJobs,
+      failedRequests: merged.failedRequests,
+      conflicts: merged.conflicts,
+      maxSequence: maxUsed.toString(),
+    },
+    expected: {
+      entries: closePending(merged.entries),
+      erasedMessages: merged.erasedMessages,
+    },
   }
 }
+
+// Every request is closed by the merge: a pending one erases its message and becomes done.
+export const closePending = (entries: readonly ErasureEntry[]): ErasureEntry[] =>
+  entries.map((entry) =>
+    entry.state === "pending"
+      ? { ...entry, state: "done" as const, stateVersion: 2 as const }
+      : entry
+  )
 
 // Deletes every session, verification and OAuth token of auth.account and revokes all grants
 // (Spec 004, 8.2). The owner only returns through an explicit bootstrap after this step.
@@ -1248,19 +1269,26 @@ const sanitizeRestoredAuth = async (client: pg.Client, now: Date): Promise<Sanit
   }
 }
 
+type FusionResult = {
+  merge: RestorationMergeReport
+  sanitized: SanitizedAuthResult
+  expected: ExpectedErasures
+}
+
 // One transaction: a restored database is never seen with the old erasures applied and the old
 // access still valid, and an interruption leaves it as it was before.
 const fuseAndSanitize = async (
   client: pg.Client,
   bundle: ValidatedRestorationBundle,
+  loaded: KnownErasures,
   clock: Clock
-): Promise<{ merge: RestorationMergeReport; sanitized: SanitizedAuthResult }> => {
+): Promise<FusionResult> => {
   await client.query("begin")
   try {
-    const merge = await applyRestorationMerge(client, bundle, clock)
+    const { report, expected } = await applyRestorationMerge(client, bundle, loaded, clock)
     const sanitized = await sanitizeRestoredAuth(client, await clock.now())
     await client.query("commit")
-    return { merge, sanitized }
+    return { merge: report, sanitized, expected }
   } catch (error) {
     await client.query("rollback").catch(() => undefined)
     throw error
@@ -1288,14 +1316,14 @@ export const withRestorationLock = async <T>(
     signal,
   }: {
     // One lock for the working directory: the download and every restoration stage take it here.
-    lockDirectory?: string
-    // Where the clear dump lives while pg_restore reads it; the lock does not need it any more.
-    tempRoot: string
+    lockDirectory: string
+    // Where the clear dump lives while pg_restore reads it. Only a load has one.
+    tempRoot?: string
     signal?: AbortSignal
   },
   work: (operation: { signal: AbortSignal; abortIfRequested: () => void }) => Promise<T>
 ): Promise<T> => {
-  const restoreLock = await acquireOperationLock(lockDirectory ?? tempRoot)
+  const restoreLock = await acquireOperationLock(lockDirectory)
   const controller = new AbortController()
   let termination: RestorationTerminationSignal | null = null
   let watchdog: NodeJS.Timeout | undefined
@@ -1319,7 +1347,7 @@ export const withRestorationLock = async <T>(
     // Scan residuals only while holding the temp-root lock, before any refusal (authorization,
     // target state or validation), like local backup: a SIGKILL/OOM never leaves a clear dump
     // indefinitely, and a concurrent restore can never sweep an active dump.
-    scanResiduals(tempRoot, "portfolio-restore-")
+    if (tempRoot !== undefined) scanResiduals(tempRoot, "portfolio-restore-")
     if (signal?.aborted) controller.abort()
     else signal?.addEventListener("abort", onExternalAbort, { once: true })
     process.on("SIGHUP", onSighup)
@@ -1385,13 +1413,13 @@ export const assertRestoreTargetIsEmpty = (connectionString: string): Promise<vo
 type RestorationTools = Pick<RestorationTargetOptions, "connectionString" | "pgRestoreBinary">
 
 // Loads the validated dump into the empty target and compares it with the signed baseline before
-// anything changes.
+// anything changes. Answers with the erasures that the backup itself knows.
 export const loadBackup = async (
   target: RestorationTools & { tempRoot: string },
   bundle: ValidatedRestorationBundle,
   ageIdentity: string,
   { signal, abortIfRequested }: { signal: AbortSignal; abortIfRequested: () => void }
-): Promise<void> => {
+): Promise<KnownErasures> => {
   await assertRestoreTargetIsEmpty(target.connectionString)
   abortIfRequested()
   await withTempDirectory(
@@ -1420,7 +1448,7 @@ export const loadBackup = async (
     }
   )
   abortIfRequested()
-  await withDatabase(target.connectionString, async (client) => {
+  return withDatabase(target.connectionString, async (client) => {
     compareBaselineCounts(await readTableCounts(client), bundle.baseline.counts)
     if ((await readMigrationsHash(client)) !== bundle.baseline.migrationsHash) {
       throw new Error("restored migration hash differs from the backup baseline")
@@ -1429,6 +1457,7 @@ export const loadBackup = async (
     if (bundle.baseline.counts["app.contact_rate_limit"] !== undefined) {
       throw new Error("the rate-limit table never enters the backup baseline")
     }
+    return readKnownErasures(client)
   })
 }
 
@@ -1448,11 +1477,12 @@ export const assertMigrated = async (
 export const mergeErasures = (
   target: Pick<RestorationTargetOptions, "connectionString" | "expectedMigrationsHash">,
   bundle: ValidatedRestorationBundle,
+  loaded: KnownErasures,
   clock: Clock
-): Promise<{ merge: RestorationMergeReport; sanitized: SanitizedAuthResult }> =>
+): Promise<FusionResult> =>
   withDatabase(target.connectionString, async (client) => {
     await assertMigrated(client, target.expectedMigrationsHash)
-    return fuseAndSanitize(client, bundle, clock)
+    return fuseAndSanitize(client, bundle, loaded, clock)
   })
 
 // Restores a validated local backup into a new, empty, already provisioned database through the
@@ -1477,12 +1507,17 @@ export const restoreIsolatedDatabase = async (
       operation.abortIfRequested()
       const bundle = await traceStage("validate", () => validateRestorationBundle(options.bundle))
       operation.abortIfRequested()
-      await loadBackup({ ...target, tempRoot }, bundle, options.bundle.ageIdentity, operation)
+      const loaded = await loadBackup(
+        { ...target, tempRoot },
+        bundle,
+        options.bundle.ageIdentity,
+        operation
+      )
       operation.abortIfRequested()
       await traceStage("migrate", () => target.migrate(target.connectionString))
       operation.abortIfRequested()
       const { merge, sanitized } = await traceStage("merge", () =>
-        mergeErasures(target, bundle, options.bundle.clock)
+        mergeErasures(target, bundle, loaded, options.bundle.clock)
       )
       operation.abortIfRequested()
       await traceStage("bootstrap-owner", () => target.bootstrapOwner())

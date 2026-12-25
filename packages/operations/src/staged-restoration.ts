@@ -1,32 +1,31 @@
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
-import { join } from "node:path"
 
 import type pg from "pg"
 import { z } from "zod"
 
 import { toUtcTimestamp } from "./clock.ts"
-import { canonicalJson } from "./crypto.ts"
+import { ageRecipientOf, canonicalJson } from "./crypto.ts"
 import { fsDurability } from "./durability.ts"
-import { mergeErasureRegistry } from "./erasure-merge.ts"
+import { readErasureRegistry } from "./erasure-export.ts"
+import type { ErasureConflict, ErasureMergeResult } from "./erasure-merge.ts"
 import { directoryIdentity } from "./filesystem-isolation.ts"
-import { utcTimestampSchema, type ErasureEntry } from "./formats.ts"
-import {
-  appendPrivateLine,
-  assertPrivateFile,
-  ensurePrivateDirectory,
-  writePrivateJson,
-} from "./private-files.ts"
+import { erasureEntrySchema, utcTimestampSchema, type ErasureEntry } from "./formats.ts"
+import { readKnownErasures } from "./known-erasures.ts"
+import { appendPrivateLine, ensurePrivateDirectory } from "./private-files.ts"
+import { restorationPaths } from "./restoration-files.ts"
+import { createSealedState } from "./restoration-state.ts"
 import {
   assertIncident,
   assertMigrated,
   assertRestoreTargetIsEmpty,
+  closePending,
+  expectedErasures,
   loadBackup,
   mergeErasures,
-  readRegistryEntries,
   validateRestorationBundle,
   withDatabase,
   withRestorationLock,
+  type ExpectedErasures,
   type GithubRevocationEvidence,
   type RestorationBundleOptions,
   type RestorationCoverage,
@@ -51,6 +50,13 @@ const targetSchema = z.strictObject({
   databaseName: z.string().min(1),
 })
 
+const erasedMessagesSchema = z.array(z.string().regex(/^[0-9a-f-]{36}:[0-9a-f-]{36}$/))
+const conflictSchema = z.strictObject({
+  kind: z.enum(["terminal-state", "regression", "organization"]),
+  organizationId: z.string(),
+  operationId: z.string(),
+})
+
 const stateSchema = z.strictObject({
   version: z.literal(1),
   phase: z.enum(["loading", "loaded", "merging", "merged", "verified"]),
@@ -60,6 +66,18 @@ const stateSchema = z.strictObject({
   // loss was. It stays fixed so that the simulation and the execution measure the same window.
   startedAt: utcTimestampSchema,
   updatedAt: utcTimestampSchema,
+  // Erasures that the backup knew, read as soon as it was loaded, and what the merge promised. The
+  // proof before the traffic compares the database with them, never with its own registry.
+  loaded: z
+    .strictObject({
+      entries: z.array(erasureEntrySchema),
+      erasedMessages: erasedMessagesSchema,
+      conflicts: z.array(conflictSchema),
+    })
+    .nullable(),
+  expected: z
+    .strictObject({ entries: z.array(erasureEntrySchema), erasedMessages: erasedMessagesSchema })
+    .nullable(),
 })
 
 const previewSchema = stateSchema.pick({
@@ -74,7 +92,7 @@ export type StagedRestorationState = z.infer<typeof stateSchema>
 export type RestorationStage = "load" | "merge" | "verify"
 
 export type StagedRestorationOptions = {
-  // Private directory with the state, the audit and the temporary files of this restoration.
+  // Working directory. Only its state directory, with the lock and the audit, is written here.
   directory: string
   bundle: RestorationBundleOptions
   incident: GithubRevocationEvidence
@@ -93,8 +111,14 @@ export type StagePreview = {
   target: RestoreTarget
   confirmationCode: string
   coverage: RestorationCoverage
-  // Decisions of the union of every valid batch, and what the merge changes in this database.
-  erasures: { erase: number; keep: number; failed: number; pendingOperations: number }
+  // Decisions of the union of every source known so far, and what the merge changes.
+  erasures: {
+    erase: number
+    keep: number
+    failed: number
+    conflicts: number
+    pendingOperations: number
+  }
   // Exactly what the simulation shows, line by line, before the code.
   summary: string[]
 }
@@ -120,15 +144,6 @@ export type StageResult = {
 }
 
 const sha256 = (value: string): string => createHash("sha256").update(value).digest("hex")
-
-const readPrivateState = <T>(directory: string, name: string, schema: z.ZodType<T>): T | null => {
-  const path = join(directory, name)
-  if (!existsSync(path)) return null
-  assertPrivateFile(path, "restoration state")
-  const parsed = schema.safeParse(JSON.parse(readFileSync(path, "utf8")))
-  if (!parsed.success) throw new Error("restoration state is invalid")
-  return parsed.data
-}
 
 export const readRestoreTarget = (connectionString: string): Promise<RestoreTarget> =>
   withDatabase(connectionString, async (client) => {
@@ -205,73 +220,129 @@ const count = async (client: pg.Client, query: string, values: unknown[] = []): 
   return rows[0]!.total
 }
 
-// Decisions of the union, and the pending operations that the merge closes in this database.
-const previewEffect = async (
-  connectionString: string,
-  bundle: ValidatedRestorationBundle,
-  stage: RestorationStage
+type UnitedErasures = ErasureMergeResult & { erasedMessages: string[] }
+
+const countEffect = async (
+  client: pg.Client | null,
+  { entries, failedRequests, conflicts }: UnitedErasures
 ): Promise<StagePreview["erasures"]> => {
-  const { entries, failedRequests } = bundle.erasures
   const keep = entries.filter((entry) => entry.state === "denied").length
   return {
     erase: entries.length - keep,
     keep,
     failed: failedRequests.length,
+    conflicts: conflicts.length,
     // Before the load there is no database to read it from.
     pendingOperations:
-      stage === "load"
+      client === null
         ? 0
-        : await withDatabase(connectionString, (client) =>
-            count(
-              client,
-              `from app.operation o
-                 join unnest($1::uuid[], $2::uuid[]) as u(organization_id, operation_id)
-                   on o.organization_id = u.organization_id and o.id = u.operation_id
-                where o.action = 'contact-message.erase' and o.status = 'pending'`,
-              [
-                entries.map((entry) => entry.organizationId),
-                entries.map((entry) => entry.operationId),
-              ]
-            )
+        : await count(
+            client,
+            `from app.operation o
+               join unnest($1::uuid[], $2::uuid[]) as u(organization_id, operation_id)
+                 on o.organization_id = u.organization_id and o.id = u.operation_id
+              where o.action = 'contact-message.erase' and o.status = 'pending'`,
+            [
+              entries.map((entry) => entry.organizationId),
+              entries.map((entry) => entry.operationId),
+            ]
           ),
   }
 }
 
-// Reads the database that is about to receive traffic instead of trusting the report of the merge.
+const operationKey = (entry: { organizationId: string; operationId: string }): string =>
+  `${entry.organizationId}:${entry.operationId}`
+const messageKey = (entry: { organizationId: string; messageId: string }): string =>
+  `${entry.organizationId}:${entry.messageId}`
+
+const refuse = (failure: string, operationId?: string): never => {
+  throw new Error(
+    `restoration check failed: ${failure}${operationId === undefined ? "" : `: operation=${operationId}`}`
+  )
+}
+
+// Compares the database that is about to receive traffic with everything that was promised, entry
+// by entry. What the database says about itself is never the reference.
+const proveErasures = async (client: pg.Client, expected: ExpectedErasures): Promise<string> => {
+  const registry = await readErasureRegistry(client)
+  const registered = new Map(registry.map((entry) => [operationKey(entry), entry]))
+  const alreadyErased = new Set(expected.erasedMessages)
+  const doneBy = new Map<string, string>()
+  const deniedBy = new Map<string, string>()
+  for (const entry of expected.entries) {
+    const found = registered.get(operationKey(entry))
+    registered.delete(operationKey(entry))
+    if (
+      found === undefined ||
+      found.state !== entry.state ||
+      found.messageId !== entry.messageId ||
+      BigInt(found.sequence) < BigInt(entry.sequence)
+    ) {
+      refuse("the registry does not contain a known erasure", entry.operationId)
+    }
+    ;(entry.state === "done" ? doneBy : deniedBy).set(messageKey(entry), entry.operationId)
+  }
+  for (const entry of registered.values()) {
+    refuse("the registry has an operation that no source knows", entry.operationId)
+  }
+
+  const watched = [...new Set([...doneBy.keys(), ...deniedBy.keys(), ...alreadyErased])]
+  const { rows: messages } = await client.query<{ key: string; clear: boolean }>(
+    `select organization_id::text || ':' || id::text as key,
+            erased_at is not null and name is null and email is null and message is null as clear
+       from app.contact_message where organization_id::text || ':' || id::text = any($1::text[])`,
+    [watched]
+  )
+  for (const { key, clear } of messages) {
+    const done = doneBy.get(key)
+    if (!clear && done !== undefined) refuse("an erased message has its content", done)
+    if (!clear && alreadyErased.has(key)) {
+      refuse(`a message erased before the backup has its content: message=${key.split(":")[1]}`)
+    }
+    if (clear && done === undefined && !alreadyErased.has(key)) {
+      refuse("a denied request erased its message", deniedBy.get(key))
+    }
+  }
+  const erased = [...new Set([...doneBy.keys(), ...alreadyErased])]
+  const { rows: submissions } = await client.query<{ key: string }>(
+    `select organization_id::text || ':' || resource_id::text as key from app.operation
+      where action = 'contact-message.submit'
+        and organization_id::text || ':' || resource_id::text = any($1::text[]) limit 1`,
+    [erased]
+  )
+  for (const { key } of submissions) {
+    refuse("an erased message has its submission record", doneBy.get(key))
+  }
+  const { rows: jobs } = await client.query<{ operation: string }>(
+    `select data->>'operationId' as operation from pgboss.job
+      where name in ('contact.erase', 'contact.erase.dead')
+        and (data->>'organizationId') || ':' || (data->>'operationId') = any($1::text[]) limit 1`,
+    [expected.entries.map(operationKey)]
+  )
+  for (const { operation } of jobs) refuse("an inherited erasure job is still queued", operation)
+  const { rows: pending } = await client.query<{ operation: string }>(
+    `select id::text as operation from app.operation
+      where action = 'contact-message.erase' and status = 'pending' limit 1`
+  )
+  for (const { operation } of pending) refuse("an inherited erasure is still pending", operation)
+
+  return registry.reduce(
+    (max, { sequence }) => (BigInt(sequence) > BigInt(max) ? sequence : max),
+    "0"
+  )
+}
+
 const proveRestoredDatabase = async (
   client: pg.Client,
-  bundle: ValidatedRestorationBundle
+  bundle: ValidatedRestorationBundle,
+  united: UnitedErasures
 ): Promise<RestorationProof> => {
-  const checks: ReadonlyArray<readonly [string, string]> = [
-    [
-      "an erased message still has its content",
-      `from app.erasure_registry r
-         join app.contact_message m on m.organization_id = r.organization_id and m.id = r.message_id
-        where r.state = 'done' and (m.erased_at is null or m.name is not null
-                      or m.email is not null or m.message is not null)`,
-    ],
-    [
-      "an erased message still has its submission record",
-      `from app.operation o
-        where o.action = 'contact-message.submit'
-          and (exists (select 1 from app.erasure_registry r
-                        where r.organization_id = o.organization_id
-                          and r.message_id = o.resource_id and r.state = 'done')
-            or exists (select 1 from app.contact_message m
-                        where m.organization_id = o.organization_id
-                          and m.id = o.resource_id and m.erased_at is not null))`,
-    ],
-    [
-      "an inherited erasure is still pending",
-      "from app.operation where action = 'contact-message.erase' and status = 'pending'",
-    ],
-    [
-      "an inherited erasure job is still queued",
-      `from pgboss.job j join app.erasure_registry r
-           on j.data->>'organizationId' = r.organization_id::text
-          and j.data->>'operationId' = r.operation_id::text
-        where j.name in ('contact.erase', 'contact.erase.dead')`,
-    ],
+  const expected = {
+    entries: closePending(united.entries),
+    erasedMessages: united.erasedMessages,
+  }
+  const registeredSequence = await proveErasures(client, expected)
+  const access: ReadonlyArray<readonly [string, string]> = [
     ["an old session is still valid", "from auth.session"],
     ["an old verification is still valid", "from auth.verification"],
     [
@@ -281,78 +352,31 @@ const proveRestoredDatabase = async (
            or password is not null`,
     ],
   ]
-  for (const [failure, query] of checks) {
-    if ((await count(client, query)) > 0) throw new Error(`restoration check failed: ${failure}`)
-  }
+  for (const [failure, query] of access) if ((await count(client, query)) > 0) refuse(failure)
   const { rows: grants } = await client.query<{ role: string; expires: boolean }>(
     `select role, (expires_at is not null and expires_at <= now()) as expires
        from app.access_grant where revoked_at is null`
   )
   if (grants.length !== 1 || grants[0]!.role !== "owner" || grants[0]!.expires) {
-    throw new Error(
-      "restoration check failed: exactly one active owner grant is required; run bootstrap-owner"
-    )
+    refuse("exactly one active owner grant is required; run bootstrap-owner")
   }
-  const registry = await readRegistryEntries(client)
-  const current = new Map(registry.map((entry) => [operationKey(entry), entry] as const))
-  // The registry may also hold what no batch has: erasures of the snapshot inside an interval that
-  // the owner accepted as not covered.
-  const applied = bundle.erasures.entries.every((entry) => {
-    const found = current.get(operationKey(entry))
-    if (
-      found === undefined ||
-      found.messageId !== entry.messageId ||
-      BigInt(found.sequence) < BigInt(entry.sequence)
-    ) {
-      return false
-    }
-    // A higher version closed this entry: the merge itself, or an erasure that only the backup has.
-    return found.state === entry.state || found.stateVersion > entry.stateVersion
-  })
-  if (!applied || registry.some((entry) => entry.state === "pending")) {
-    throw new Error("the restored registry does not contain every known erasure")
-  }
-
-  const known = [
+  const maxSequence = [
     bundle.manifest.erasureSequence,
     bundle.maxEnvelopeSequence,
-    ...registry.map((entry) => entry.sequence),
-  ]
-  const maxSequence = known.reduce((max, value) => (BigInt(value) > BigInt(max) ? value : max))
-  if (
-    (await count(client, "from app.erasure_registry_sequence where last_value < $1::bigint", [
-      maxSequence,
-    ])) > 0
-  ) {
-    throw new Error("restoration check failed: the erasure sequence went back")
-  }
-
-  // A message whose requests were all denied stays as it was in the backup.
-  const erased = `from app.erasure_registry r
-    join app.contact_message m on m.organization_id = r.organization_id and m.id = r.message_id
-   where r.state = 'done'`
-  const wronglyErased = await count(
-    client,
-    `from app.contact_message m
-      where m.erased_at is not null
-        and exists (select 1 from app.erasure_registry r
-                     where r.organization_id = m.organization_id and r.message_id = m.id)
-        and not exists (select 1 from app.erasure_registry r
-                         where r.organization_id = m.organization_id and r.message_id = m.id
-                           and r.state = 'done')`
-  )
-  if (wronglyErased > 0) {
-    throw new Error("restoration check failed: a denied request erased its message")
-  }
+    united.maxSequence,
+    registeredSequence,
+  ].reduce((max, value) => (BigInt(value) > BigInt(max) ? value : max))
+  const behind = "from app.erasure_registry_sequence where last_value < $1::bigint"
+  if ((await count(client, behind, [maxSequence])) > 0) refuse("the erasure sequence went back")
   return {
-    registryEntries: registry.length,
-    erasedMessages: await count(client, erased),
+    registryEntries: expected.entries.length,
+    erasedMessages: new Set(
+      expected.entries.filter((entry) => entry.state === "done").map(messageKey)
+    ).size,
     maxSequence,
-    failedRequests: mergeErasureRegistry(registry, []).failedRequests,
+    failedRequests: united.failedRequests,
   }
 }
-
-const operationKey = (entry: ErasureEntry): string => `${entry.organizationId}:${entry.operationId}`
 
 const sourceDescriptor = (bundle: RestorationBundleOptions) =>
   bundle.source.kind === "available"
@@ -373,14 +397,26 @@ const sourceDescriptor = (bundle: RestorationBundleOptions) =>
               },
       }
 
+const SHOWN_CONFLICTS = 20
+
+const describeConflicts = (conflicts: readonly ErasureConflict[]): string[] => [
+  ...conflicts
+    .slice(0, SHOWN_CONFLICTS)
+    .map(({ kind, operationId }) => `conflict: ${kind} operation=${operationId}`),
+  ...(conflicts.length > SHOWN_CONFLICTS
+    ? [`conflict: ${conflicts.length - SHOWN_CONFLICTS} more`]
+    : []),
+]
+
 // Everything that determines the effect of the stage, and everything the simulation shows. Its
-// digest is the confirmation code: any change to a batch, the configuration, the authorization,
-// the coverage window, the target, the directory or the summary invalidates the code.
+// digest is the confirmation code, so any change requires a new simulation. The inputs of each
+// command, and the reason of each one left out, are in testing/command-inputs.ts.
 const buildPlan = (
   stage: RestorationStage,
   bundle: ValidatedRestorationBundle,
+  united: UnitedErasures,
   target: RestoreTarget,
-  directory: string,
+  ageRecipient: string,
   startedAt: string,
   options: StagedRestorationOptions,
   effect: StagePreview["erasures"]
@@ -389,54 +425,31 @@ const buildPlan = (
   const summary = [
     `restoration ${stage}: backup=${manifest.id}`,
     `target: database=${target.databaseName} oid=${target.databaseOid} cluster=${target.systemIdentifier}`,
+    `owner key: ${ageRecipient}`,
     `coverage: sequence=${coverage.latestSequence ?? "none"} at=${coverage.latestCoverageAt ?? "none"} residual_seconds=${Math.ceil(coverage.residualWindowMs / 1_000)} total_loss_exception=${coverage.totalLossException}`,
-    `erasures: erase=${effect.erase} keep=${effect.keep} failed=${effect.failed} pending_operations=${effect.pendingOperations}`,
+    `erasures: erase=${effect.erase} keep=${effect.keep} failed=${effect.failed} conflicts=${effect.conflicts} pending_operations=${effect.pendingOperations}`,
+    ...describeConflicts(united.conflicts),
   ]
-  const { dev, ino, birthtime } = directoryIdentity(directory)!
+  const state = restorationPaths(options.directory).state
+  const { dev, ino, birthtime } = directoryIdentity(state)!
   const evidence = {
     version: 1,
     stage,
-    directory: { path: directory, dev, ino, birthtime },
+    directory: { path: state, dev, ino, birthtime },
     target,
+    ageRecipient,
     migrationsHash: options.expectedMigrationsHash,
     maxCoverageGapMs: options.bundle.maxCoverageGapMs,
     signingPublicKeys: options.bundle.signingPublicKeys,
-    authorization: {
-      ownerConfirmation: options.bundle.authorization.ownerConfirmation,
-      window: options.bundle.authorization.window,
-    },
+    authorization: options.bundle.authorization,
     source: sourceDescriptor(options.bundle),
     incident: options.incident ?? null,
     startedAt,
     manifest,
     baseline: bundle.baseline,
-    config: {
-      inventory: options.bundle.config.inventory,
-      historical: {
-        version: manifest.configVersion,
-        sha256: manifest.configSha256,
-        size: manifest.configSize,
-      },
-      active: {
-        version: bundle.activeConfig.version,
-        sha256: bundle.activeConfig.sha256,
-        size: bundle.activeConfig.size,
-        payload: bundle.activeConfig.payload,
-      },
-    },
-    erasures: {
-      digest: bundle.erasuresDigest,
-      batches: bundle.batches,
-      union: bundle.erasures,
-      residues: bundle.residues,
-      finalEntries:
-        bundle.finalBatch === null
-          ? null
-          : {
-              count: bundle.finalBatch.entries.length,
-              sha256: sha256(canonicalJson(bundle.finalBatch.entries)),
-            },
-    },
+    config: { inventory: options.bundle.config.inventory, active: bundle.activeConfig },
+    batches: { digest: bundle.erasuresDigest, final: bundle.finalBatch, residues: bundle.residues },
+    erasures: united,
     coverage,
     totalLossAudit: bundle.totalLossAudit,
     summary,
@@ -459,16 +472,17 @@ export const runRestorationStage = async (
   stage: RestorationStage,
   options: StagedRestorationOptions
 ): Promise<StageResult> => {
-  const { directory, connectionString, expectedMigrationsHash } = options
+  const { connectionString, expectedMigrationsHash, tempRoot } = options
+  const directory = restorationPaths(options.directory).state
   ensurePrivateDirectory(directory)
-  const tempRoot = options.tempRoot ?? join(directory, ".tmp")
-  if (stage === "load" && !isMemoryBacked(tempRoot)) {
+  if (stage === "load" && (tempRoot === undefined || !isMemoryBacked(tempRoot))) {
     throw new Error("restoration temporary directory must be in memory (tmpfs)")
   }
   return withRestorationLock({ lockDirectory: directory, tempRoot }, async (operation) => {
     assertIncident(options.incident, options.bundle.source)
     const target = await readRestoreTarget(connectionString)
-    const state = readPrivateState(directory, STATE_FILE, stateSchema)
+    const sealed = createSealedState(directory, options.bundle.ageIdentity)
+    const state = sealed.read(STATE_FILE, stateSchema)
     const backupId = options.bundle.authorization.ownerConfirmation.backupId
     assertStage(stage, state, backupId, target)
     if (stage === "load") {
@@ -481,7 +495,7 @@ export const runRestorationStage = async (
     const executed = stage === "verify" || options.confirmationCode !== undefined
     const sameRun = (record: Pick<StagedRestorationState, "backupId" | "target"> | null): boolean =>
       record !== null && record.backupId === backupId && sameTarget(record.target, target)
-    const simulated = readPrivateState(directory, PREVIEW_FILE, previewSchema)
+    const simulated = sealed.read(PREVIEW_FILE, previewSchema)
     const known = [state, simulated].find(sameRun)
     const startedAt = known?.startedAt ?? toUtcTimestamp(await options.bundle.clock.now())
     const requested = withKnownEnd(options.bundle, startedAt)
@@ -489,9 +503,36 @@ export const runRestorationStage = async (
     // after the code is checked.
     const bundle = await validateRestorationBundle({ ...requested, performEffects: false })
     operation.abortIfRequested()
-    const effect = await previewEffect(connectionString, bundle, stage)
+    const { united, effect } =
+      stage === "load"
+        ? await (async () => {
+            const known = { ...bundle.erasures, erasedMessages: [] }
+            return { united: known, effect: await countEffect(null, known) }
+          })()
+        : await withDatabase(connectionString, async (client) => {
+            const { loaded, expected } = state!
+            if (loaded === null || (stage === "verify" && expected === null)) {
+              throw new Error("restoration state is incomplete")
+            }
+            const known = expectedErasures(
+              bundle,
+              stage === "merge"
+                ? [loaded, await readKnownErasures(client)]
+                : [loaded, { ...expected!, conflicts: [] }]
+            )
+            return { united: known, effect: await countEffect(client, known) }
+          })
     operation.abortIfRequested()
-    const plan = buildPlan(stage, bundle, target, directory, startedAt, options, effect)
+    const plan = buildPlan(
+      stage,
+      bundle,
+      united,
+      target,
+      await ageRecipientOf(options.bundle.ageIdentity),
+      startedAt,
+      options,
+      effect
+    )
     const preview: StagePreview = {
       stage,
       backupId,
@@ -502,22 +543,25 @@ export const runRestorationStage = async (
       summary: plan.summary,
     }
     const now = async () => toUtcTimestamp(await options.bundle.clock.now())
-    const save = async (phase: StagedRestorationState["phase"]): Promise<void> => {
-      writePrivateJson(
-        directory,
-        STATE_FILE,
-        { version: 1, phase, backupId, target, startedAt, updatedAt: await now() },
-        fsDurability
-      )
+    let saved: StagedRestorationState = {
+      version: 1,
+      phase: "loading",
+      backupId,
+      target,
+      startedAt,
+      updatedAt: startedAt,
+      loaded: stage === "load" ? null : state!.loaded,
+      expected: stage === "load" ? null : state!.expected,
+    }
+    const save = async (
+      change: Partial<StagedRestorationState> & Pick<StagedRestorationState, "phase">
+    ): Promise<void> => {
+      saved = { ...saved, ...change, updatedAt: await now() }
+      sealed.write(STATE_FILE, saved)
     }
     if (!executed) {
       if (known === undefined) {
-        writePrivateJson(
-          directory,
-          PREVIEW_FILE,
-          { version: 1, backupId, target, startedAt },
-          fsDurability
-        )
+        sealed.write(PREVIEW_FILE, { version: 1, backupId, target, startedAt })
       }
       return { executed, preview }
     }
@@ -542,37 +586,38 @@ export const runRestorationStage = async (
     }
     await audit("started")
     if (stage === "load") {
-      await save("loading")
-      await loadBackup(
-        { connectionString, tempRoot, pgRestoreBinary: options.pgRestoreBinary },
+      await save({ phase: "loading" })
+      const loaded = await loadBackup(
+        { connectionString, tempRoot: tempRoot!, pgRestoreBinary: options.pgRestoreBinary },
         bundle,
         options.bundle.ageIdentity,
         operation
       )
-      await save("loaded")
+      await save({ phase: "loaded", loaded })
       await audit("completed")
       return { executed, preview }
     }
     if (stage === "merge") {
-      await save("merging")
-      const { merge, sanitized } = await mergeErasures(
+      await save({ phase: "merging" })
+      const { merge, sanitized, expected } = await mergeErasures(
         { connectionString, expectedMigrationsHash },
         bundle,
+        state!.loaded!,
         options.bundle.clock
       )
-      await save("merged")
+      await save({ phase: "merged", expected })
       await audit("completed")
       return { executed, preview, merge, sanitized }
     }
     const proof = await withDatabase(connectionString, async (client) => {
       await assertMigrated(client, expectedMigrationsHash)
-      return proveRestoredDatabase(client, bundle)
+      return proveRestoredDatabase(client, bundle, united)
     })
-    await save("verified")
+    await save({ phase: "verified" })
     await audit("completed")
     return { executed, preview, proof }
   })
 }
 
 export const appendRestorationAudit = (directory: string, record: Record<string, unknown>): void =>
-  appendPrivateLine(directory, AUDIT_FILE, record, fsDurability)
+  appendPrivateLine(restorationPaths(directory).state, AUDIT_FILE, record, fsDurability)

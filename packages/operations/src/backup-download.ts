@@ -27,6 +27,7 @@ import {
   verifyConfigIntegrity,
   type ConfigInventory,
 } from "./restoration-config.ts"
+import { isUncovered } from "./residues.ts"
 import { restorationPaths } from "./restoration-files.ts"
 import {
   isObjectNotFoundError,
@@ -208,7 +209,7 @@ const parseEnvelope = (bytes: Uint8Array): unknown => {
   }
 }
 
-const verifiedEnvelope = (
+export const verifiedEnvelope = (
   raw: unknown,
   signingPublicKeys: SigningPublicKeys,
   ciphertext?: Uint8Array
@@ -230,7 +231,7 @@ const verifiedEnvelope = (
 
 type Latest = { key: string; envelope: ErasureEnvelope } | null
 
-const isNewer = (left: ErasureEnvelope, right: ErasureEnvelope): boolean => {
+export const isNewerEnvelope = (left: ErasureEnvelope, right: ErasureEnvelope): boolean => {
   const sequence = BigInt(left.sequence) - BigInt(right.sequence)
   return sequence === 0n
     ? Date.parse(left.coverageAt) > Date.parse(right.coverageAt)
@@ -302,7 +303,7 @@ const downloadBatches = async (
       const envelope = verifiedEnvelope(stored.envelope, signingPublicKeys, stored.ciphertext)
       if (!envelope) throw new Error(`erasure batch ${key} is invalid`)
       count += 1
-      if (latest === null || isNewer(envelope, latest.envelope)) latest = { key, envelope }
+      if (latest === null || isNewerEnvelope(envelope, latest.envelope)) latest = { key, envelope }
     }
   }
   await Promise.all(Array.from({ length: BATCH_CONCURRENCY }, () => work()))
@@ -341,16 +342,23 @@ export const downloadRestoration = async ({
   const latest = [erasures.latest, hold.latest]
     .filter((batch) => batch !== null)
     .reduce<Latest>(
-      (max, batch) => (max === null || isNewer(batch.envelope, max.envelope) ? batch : max),
+      (max, batch) => (max === null || isNewerEnvelope(batch.envelope, max.envelope) ? batch : max),
       null
     )
   // Batches are cumulative: one whose ciphertext expired says nothing that a newer one does not.
   // Any other envelope without ciphertext is kept, and the restoration refuses it.
   const expired: string[] = []
-  const covered = latest === null ? -Infinity : Date.parse(latest.envelope.coverageAt)
   const incomplete = [...erasures.partial, ...hold.partial].map((key) => ({
     key,
-    blocking: (coverageFromBatchKey(key.slice(key.indexOf("/") + 1)) ?? Infinity) >= covered,
+    blocking: isUncovered(
+      {
+        source: "erasures",
+        key,
+        coverageAt: coverageFromBatchKey(key.slice(key.indexOf("/") + 1)),
+        sequence: null,
+      },
+      latest?.envelope ?? null
+    ),
   }))
   for (const [kind, { orphans }] of [
     ["erasures", erasures],
@@ -358,7 +366,8 @@ export const downloadRestoration = async ({
   ] as const) {
     for (const [key, bytes] of orphans) {
       const envelope = verifiedEnvelope(parseEnvelope(bytes), signingPublicKeys)
-      if (envelope && latest && isNewer(latest.envelope, envelope)) expired.push(`${kind}/${key}`)
+      if (envelope && latest && isNewerEnvelope(latest.envelope, envelope))
+        expired.push(`${kind}/${key}`)
       else {
         incomplete.push({ key: `${kind}/${key}`, blocking: true })
         writeDirectory(directory, join(restorationPaths(directory)[kind], key), [

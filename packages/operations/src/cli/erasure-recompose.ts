@@ -14,14 +14,16 @@ import {
 const USAGE = `Usage: erasure-recompose <--dry-run | --confirm <code>>
 Signs and publishes the final batch requested by restore-backup recompose. --confirm takes the code
 printed by --dry-run.
+An interrupted publication is completed by running it again.
 Required: PORTFOLIO_RECOMPOSITION_DIRECTORY (the recompose/ directory of the restoration),
-PORTFOLIO_SIGNING_PRIVATE_KEY, PORTFOLIO_SIGNING_KEY_REF, PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET,
+PORTFOLIO_AGE_RECIPIENT, PORTFOLIO_SIGNING_PRIVATE_KEY, PORTFOLIO_SIGNING_KEY_REF, PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET,
 PORTFOLIO_R2_ACCESS_KEY_ID and PORTFOLIO_R2_SECRET_ACCESS_KEY.
 `
 
 const SAFE_FAILURE_PREFIXES = [
   ...INPUT_PREFIXES,
   ...S3_PREFIXES,
+  "age encryption failed",
   "erasure envelope ",
   "recomposition ",
 ] as const
@@ -49,6 +51,7 @@ const main = async (): Promise<void> => {
       target: { endpoint: env.PORTFOLIO_R2_ENDPOINT!, bucket: env.PORTFOLIO_R2_BUCKET! },
       signingPrivateKey: requireEnv(env, "PORTFOLIO_SIGNING_PRIVATE_KEY"),
       keyRef: requireEnv(env, "PORTFOLIO_SIGNING_KEY_REF"),
+      ageRecipient: requireEnv(env, "PORTFOLIO_AGE_RECIPIENT"),
       // This job has no database; the instant only dates its own audit.
       clock: { now: async () => new Date() },
       ...(confirm === undefined ? {} : { confirmationCode: confirm }),

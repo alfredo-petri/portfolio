@@ -1,3 +1,4 @@
+import { dirname } from "node:path"
 import { parseArgs } from "node:util"
 
 import pg from "pg"
@@ -6,6 +7,8 @@ import { PostgresClock, type Clock } from "../clock.ts"
 import { createLocalErasureDestination } from "../erasure-destination.ts"
 import { verifyLocalBackup } from "../local-retention.ts"
 import { requestRecomposition, type RecompositionStep } from "../recomposition.ts"
+import { acquireOperationLock } from "../lock.ts"
+import { listRejectedBatches } from "../rejected-batches.ts"
 import { validateConfigForRestoration } from "../restoration-config.ts"
 import {
   configInventorySchema,
@@ -17,6 +20,7 @@ import {
 } from "../restoration-files.ts"
 import type { RestorationBundleOptions, RestorationSource } from "../restoration.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
+import { isMemoryBacked } from "../tmpfs.ts"
 import {
   appendRestorationAudit,
   runRestorationStage,
@@ -36,7 +40,7 @@ import {
 } from "./support.ts"
 
 const USAGE = `Usage: restore-backup <config | recompose | load | merge | verify> [--dry-run | --confirm <code>]
-  config     writes the clear active configuration to PORTFOLIO_RESTORED_CONFIG_FILE
+  config     writes the clear active configuration to PORTFOLIO_RESTORED_CONFIG_FILE, in memory
   recompose  requests a new final export when the one of the original database went back
   load       restores the backup into a new, empty and provisioned database
   merge      applies the erasures and removes the restored access, after the migrations
@@ -63,6 +67,7 @@ const SAFE_FAILURE_PREFIXES = [
   "connection string ",
   "dump ",
   "erasure batch ",
+  "erasure operation ",
   "erasure envelope ",
   "erasure object ",
   "erasure registry ",
@@ -113,7 +118,19 @@ const HINTS: ReadonlyArray<readonly [string, string]> = [
   ],
   [
     "erasure batch ",
-    "One rejected batch blocks the restoration. Compare it with the storage and download it again.",
+    "One rejected batch blocks the restoration. Download it again; if the storage no longer has it, see fetch-backup --set-aside.",
+  ],
+  [
+    "erasure operation ",
+    "The sources disagree about which message was erased, and choosing one could bring the other back. Investigate with the owner before anything else.",
+  ],
+  [
+    "restoration state was not written",
+    "The state is only accepted with the age identity that wrote it. Check PORTFOLIO_AGE_IDENTITY_FILE; if it is right, the file was changed: start again in a new working directory and database.",
+  ],
+  [
+    "restoration check failed",
+    "Do not release traffic. Find out what changed the database and restore again into a new one.",
   ],
   [
     "the confirmation code does not match",
@@ -161,7 +178,11 @@ const authorizationFrom = ({
 })
 
 const reportAlert: NonNullable<RestorationBundleOptions["alert"]> = (alert) => {
-  process.stderr.write(`restoration: ${alert.code} ${alert.source}/${printableName(alert.key)}\n`)
+  const subject =
+    alert.code === "erasure-conflict"
+      ? `${alert.conflict.kind} operation=${alert.conflict.operationId}`
+      : `${alert.source}/${printableName(alert.key)}`
+  process.stderr.write(`restoration: ${alert.code} ${subject}\n`)
 }
 
 // The final export ran where the signing key lives (erasure-export) and was already verified in
@@ -230,7 +251,6 @@ const recompose = async ({
   return withClock(requireEnv(env, "PORTFOLIO_RESTORE_DATABASE_URL"), (clock) =>
     requestRecomposition({
       directory,
-      requestDirectory: paths.recompose,
       bundle: {
         backupDirectory: paths.backup,
         signingPublicKeys,
@@ -330,10 +350,18 @@ const main = async (): Promise<void> => {
 
     if (command === "config") {
       const output = requireEnv(env, "PORTFOLIO_RESTORED_CONFIG_FILE")
-      const manifest = await verifyLocalBackup({ directory: paths.backup, signingPublicKeys })
-      const active = await validateConfigForRestoration({ manifest, config, ageIdentity })
-      writeClearConfig(output, JSON.stringify(active.payload))
-      await write(process.stdout, `active configuration written: version=${active.version}\n`)
+      if (!isMemoryBacked(dirname(output))) {
+        throw new Error("PORTFOLIO_RESTORED_CONFIG_FILE must be in memory (ramfs or tmpfs)")
+      }
+      const lock = await acquireOperationLock(paths.state)
+      try {
+        const manifest = await verifyLocalBackup({ directory: paths.backup, signingPublicKeys })
+        const active = await validateConfigForRestoration({ manifest, config, ageIdentity })
+        writeClearConfig(output, JSON.stringify(active.payload))
+        await write(process.stdout, `active configuration written: version=${active.version}\n`)
+      } finally {
+        lock.release()
+      }
       return
     }
 
@@ -357,6 +385,7 @@ const main = async (): Promise<void> => {
         clock,
         config,
         erasureSources: erasureSources(directory),
+        rejectedBatches: listRejectedBatches(directory),
         maxCoverageGapMs: maxCoverageGapSeconds * 1_000,
         source: sourceFrom(authorization, directory),
         authorization: authorizationFrom(authorization),

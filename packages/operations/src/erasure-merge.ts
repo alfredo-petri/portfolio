@@ -4,6 +4,8 @@ export type ErasureMergeBatch = {
   entries: readonly ErasureEntry[]
   sequence: string
   coverageAt: string
+  // Where the entries came from, to name both sides of a refused conflict.
+  label?: string
 }
 
 export type FailedErasureRequest = {
@@ -13,53 +15,91 @@ export type FailedErasureRequest = {
   occurredAt: string
 }
 
+// Two sources that no healthy registry can produce, because a terminal state never changes:
+// - terminal-state: `done` and `denied`, or two reasons of `denied`, for the same operation;
+// - regression: a later sequence with an earlier version of the state;
+// - organization: the same operation and message under two organizations.
+export type ErasureConflict = {
+  kind: "terminal-state" | "regression" | "organization"
+  organizationId: string
+  operationId: string
+}
+
 export type ErasureMergeResult = {
   entries: ErasureEntry[]
   failedRequests: FailedErasureRequest[]
+  conflicts: ErasureConflict[]
   maxSequence: string
 }
 
-// Position of a batch: the highest (sequence, coverageAt) decides between equal versions.
+// Position of a batch. It only chooses between entries that say the same thing.
 type Rank = { sequence: bigint; coverageAt: number }
 
 type Winner = {
   entry: ErasureEntry
+  label: string
   // Highest sequence among every entry of this operation, whichever state won.
   sequence: string
-  // Null for the snapshot, which loses to any batch of the same version.
+  // Null for the snapshot, which loses to any batch of the same state.
   rank: Rank | null
+  // What every source said, to report conflicts whatever the order in which they were read.
+  terminals: Set<number>
+  lowestTerminal: bigint | null
+  highestPending: bigint | null
 }
 
-const keyOf = (entry: ErasureEntry): string => `${entry.organizationId}:${entry.operationId}`
+const keyOf = (entry: { organizationId: string; operationId: string }): string =>
+  `${entry.organizationId}:${entry.operationId}`
 
 const maxDecimal = (left: string, right: string): string =>
   left === right || BigInt(left) >= BigInt(right) ? left : right
 
-const compareRanks = (left: Rank, right: Rank): number =>
-  left.sequence === right.sequence
+const compareRanks = (left: Rank | null, right: Rank | null): number => {
+  if (left === null || right === null) return Number(left !== null) - Number(right !== null)
+  return left.sequence === right.sequence
     ? left.coverageAt - right.coverageAt
     : left.sequence > right.sequence
       ? 1
       : -1
+}
 
-const rankOf = (batch: Pick<ErasureMergeBatch, "sequence" | "coverageAt">): Rank => ({
-  sequence: BigInt(batch.sequence),
-  coverageAt: Date.parse(batch.coverageAt),
-})
+// How far a state protects the erased person. It decides every conflict, never a date: `done` is
+// absorbing, and a failed request stays visible to the owner instead of becoming a plain denial.
+const STRENGTH = { pending: 0, denied: 1, failed: 2, done: 3 } as const
+const strengthOf = ({ state, reason }: ErasureEntry): number =>
+  STRENGTH[state === "denied" && reason === "failed" ? "failed" : state]
+
+const observe = (winner: Winner, entry: ErasureEntry): void => {
+  const sequence = BigInt(entry.sequence)
+  if (entry.state === "pending") {
+    if (winner.highestPending === null || sequence > winner.highestPending) {
+      winner.highestPending = sequence
+    }
+    return
+  }
+  winner.terminals.add(strengthOf(entry))
+  // Sources from before the registry have no sequence and carry 0.
+  if (sequence === 0n) return
+  if (winner.lowestTerminal === null || sequence < winner.lowestTerminal) {
+    winner.lowestTerminal = sequence
+  }
+}
 
 export type ErasureUnion = {
+  addSnapshot(entries: readonly ErasureEntry[], label: string): void
   add(batch: ErasureMergeBatch): void
   result(): ErasureMergeResult
 }
 
-// Union rule of Spec 004, 8.1: highest stateVersion wins; on equal stateVersion the batch wins over
-// the snapshot even if older than it. Among batches the same stateVersion is decided by the
-// highest (sequence, coverageAt) batch. The resulting sequence never regresses: it is the maximum
-// sequence among every entry that contributed to the operation.
+// Union rule of Spec 004, 8.1: highest stateVersion wins, and a terminal state never changes. Two
+// terminal states for one operation are therefore evidence of a damaged registry: `done` is kept
+// and the conflict is reported. Two messages for one operation cannot be kept in one entry, so they
+// are refused. Between entries of the same state, the batch wins over the snapshot and the highest
+// (sequence, coverageAt) over the others. The resulting sequence is the maximum of every entry.
 //
-// Batches are folded one at a time, in any order, and only the winner of each operation is kept:
+// Sources are folded one at a time, in any order, and only the winner of each operation is kept:
 // thousands of cumulative batches need the memory of one.
-export const createErasureUnion = (snapshotEntries: readonly ErasureEntry[] = []): ErasureUnion => {
+export const createErasureUnion = (): ErasureUnion => {
   const winners = new Map<string, Winner>()
   const fold = (entries: readonly ErasureEntry[], rank: Rank | null, label: string): void => {
     const seen = new Set<string>()
@@ -67,24 +107,62 @@ export const createErasureUnion = (snapshotEntries: readonly ErasureEntry[] = []
       const key = keyOf(entry)
       if (seen.has(key)) throw new Error(`${label} has duplicate erasure entries for one operation`)
       seen.add(key)
-      const current = winners.get(key)
-      if (current === undefined) {
-        winners.set(key, { entry, sequence: entry.sequence, rank })
-        continue
+      let winner = winners.get(key)
+      if (winner === undefined) {
+        winner = {
+          entry,
+          label,
+          sequence: entry.sequence,
+          rank,
+          terminals: new Set(),
+          lowestTerminal: null,
+          highestPending: null,
+        }
+        winners.set(key, winner)
       }
-      const sequence = maxDecimal(current.sequence, entry.sequence)
-      const wins =
-        entry.stateVersion > current.entry.stateVersion ||
-        (entry.stateVersion === current.entry.stateVersion &&
-          rank !== null &&
-          (current.rank === null || compareRanks(rank, current.rank) >= 0))
-      if (wins) winners.set(key, { entry, sequence, rank })
-      else current.sequence = sequence
+      observe(winner, entry)
+      if (winner.entry.messageId !== entry.messageId) {
+        throw new Error(
+          `erasure operation ${entry.operationId} names two messages, in ${winner.label} and in ${label}`
+        )
+      }
+      winner.sequence = maxDecimal(winner.sequence, entry.sequence)
+      const order =
+        entry.stateVersion - winner.entry.stateVersion ||
+        strengthOf(entry) - strengthOf(winner.entry) ||
+        compareRanks(rank, winner.rank) ||
+        Date.parse(entry.occurredAt) - Date.parse(winner.entry.occurredAt)
+      if (order > 0) Object.assign(winner, { entry, label, rank })
     }
   }
-  fold(snapshotEntries, null, "snapshot erasure registry")
+  const conflicts = (): ErasureConflict[] => {
+    const found: ErasureConflict[] = []
+    const organizations = new Map<string, ErasureEntry[]>()
+    for (const { entry, terminals, lowestTerminal, highestPending } of winners.values()) {
+      const { organizationId, operationId, messageId } = entry
+      if (terminals.size > 1) found.push({ kind: "terminal-state", organizationId, operationId })
+      if (lowestTerminal !== null && highestPending !== null && highestPending > lowestTerminal) {
+        found.push({ kind: "regression", organizationId, operationId })
+      }
+      const pair = `${operationId}:${messageId}`
+      organizations.set(pair, [...(organizations.get(pair) ?? []), entry])
+    }
+    for (const entries of organizations.values()) {
+      if (entries.length < 2) continue
+      for (const { organizationId, operationId } of entries) {
+        found.push({ kind: "organization", organizationId, operationId })
+      }
+    }
+    return sortConflicts(found)
+  }
   return {
-    add: (batch) => fold(batch.entries, rankOf(batch), "erasure batch"),
+    addSnapshot: (entries, label) => fold(entries, null, label),
+    add: (batch) =>
+      fold(
+        batch.entries,
+        { sequence: BigInt(batch.sequence), coverageAt: Date.parse(batch.coverageAt) },
+        batch.label ?? "erasure batch"
+      ),
     result: () => {
       const entries = [...winners.values()].map(({ entry, sequence }) => ({ ...entry, sequence }))
       entries.sort((left, right) => {
@@ -97,8 +175,6 @@ export const createErasureUnion = (snapshotEntries: readonly ErasureEntry[] = []
           .filter((merged) => merged.state === "done" || merged.state === "pending")
           .map((merged) => `${merged.organizationId}:${merged.messageId}`)
       )
-      const requestKey = (request: { organizationId: string; operationId: string }): string =>
-        `${request.organizationId}:${request.operationId}`
       const failedRequests = entries
         .filter(
           (merged) =>
@@ -112,18 +188,27 @@ export const createErasureUnion = (snapshotEntries: readonly ErasureEntry[] = []
           messageId,
           occurredAt,
         }))
-        .sort((left, right) => requestKey(left).localeCompare(requestKey(right)))
+        .sort((left, right) => keyOf(left).localeCompare(keyOf(right)))
       const maxSequence = entries.reduce((max, entry) => maxDecimal(max, entry.sequence), "0")
-      return { entries, failedRequests, maxSequence }
+      return { entries, failedRequests, conflicts: conflicts(), maxSequence }
     },
   }
+}
+
+export const sortConflicts = (conflicts: Iterable<ErasureConflict>): ErasureConflict[] => {
+  const unique = new Map<string, ErasureConflict>()
+  for (const conflict of conflicts) unique.set(`${keyOf(conflict)}:${conflict.kind}`, conflict)
+  return [...unique.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([, conflict]) => conflict)
 }
 
 export const mergeErasureRegistry = (
   snapshotEntries: readonly ErasureEntry[],
   batches: readonly ErasureMergeBatch[]
 ): ErasureMergeResult => {
-  const union = createErasureUnion(snapshotEntries)
+  const union = createErasureUnion()
+  union.addSnapshot(snapshotEntries, "snapshot erasure registry")
   for (const batch of batches) union.add(batch)
   return union.result()
 }

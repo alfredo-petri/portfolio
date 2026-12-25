@@ -2,7 +2,8 @@ import { parseArgs } from "node:util"
 
 import { downloadRestoration, listRemoteBackupSets } from "../backup-download.ts"
 import { acquireOperationLock } from "../lock.ts"
-import { configInventorySchema } from "../restoration-files.ts"
+import { setAsideBatch } from "../rejected-batches.ts"
+import { configInventorySchema, restorationPaths } from "../restoration-files.ts"
 import { s3StorageFromEnv } from "../s3.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
 import {
@@ -17,9 +18,12 @@ import {
 } from "./support.ts"
 
 const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period>
+       fetch-backup --set-aside <erasures|hold>/<key> <--dry-run | --confirm <code>>
+  --set        downloads and verifies one backup, its config packages and every erasure batch
+  --set-aside  takes a damaged batch that the storage no longer has out of the union
 Required: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and
-PORTFOLIO_R2_SECRET_ACCESS_KEY of a read-only token and, with --set, PORTFOLIO_RESTORATION_DIRECTORY,
-PORTFOLIO_SIGNING_PUBLIC_KEYS and PORTFOLIO_CONFIG_INVENTORY_FILE.
+PORTFOLIO_R2_SECRET_ACCESS_KEY of a read-only token and, except for --list, PORTFOLIO_RESTORATION_DIRECTORY and
+PORTFOLIO_SIGNING_PUBLIC_KEYS. --set also needs PORTFOLIO_CONFIG_INVENTORY_FILE.
 `
 
 const SAFE_FAILURE_PREFIXES = [
@@ -45,17 +49,27 @@ const main = async (): Promise<void> => {
     let values
     try {
       values = parseArgs({
-        options: { list: { type: "boolean" }, set: { type: "string" } },
+        options: {
+          list: { type: "boolean" },
+          set: { type: "string" },
+          "set-aside": { type: "string" },
+          "dry-run": { type: "boolean" },
+          confirm: { type: "string" },
+        },
       }).values
     } catch {
       throw new UsageError()
     }
-    if ((values.list === true) === (values.set !== undefined)) throw new UsageError()
+    const { list, set, "set-aside": setAside, "dry-run": dryRun, confirm } = values
+    const chosen = [list === true, set !== undefined, setAside !== undefined].filter(Boolean).length
+    const confirmed = (dryRun === true) !== (confirm !== undefined)
+    const plain = dryRun !== true && confirm === undefined
+    if (chosen !== 1 || (setAside === undefined ? !plain : !confirmed)) throw new UsageError()
     for (const name of ["ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"]) {
       requireEnv(env, `PORTFOLIO_R2_${name}`)
     }
     const storage = s3StorageFromEnv(env)
-    if (values.set === undefined) {
+    if (list === true) {
       const sets = await listRemoteBackupSets(storage)
       if (sets.length === 0) throw new Error("remote backup storage has no backup set")
       await write(process.stdout, `${sets.join("\n")}\n`)
@@ -64,11 +78,26 @@ const main = async (): Promise<void> => {
     const directory = requireEnv(env, "PORTFOLIO_RESTORATION_DIRECTORY")
     const signingPublicKeys = readSigningPublicKeys(env)
     if (!signingPublicKeys) throw new UsageError("Missing: PORTFOLIO_SIGNING_PUBLIC_KEYS\n")
+    if (setAside !== undefined) {
+      const result = await setAsideBatch({
+        storage,
+        target: { endpoint: env.PORTFOLIO_R2_ENDPOINT!, bucket: env.PORTFOLIO_R2_BUCKET! },
+        directory,
+        name: setAside,
+        signingPublicKeys,
+        ...(confirm === undefined ? {} : { confirmationCode: confirm }),
+      })
+      const outcome = result.executed
+        ? "batch set aside; its files are in rejected/"
+        : `nothing was changed; to execute: fetch-backup --set-aside ${setAside} --confirm ${result.confirmationCode}`
+      await write(process.stdout, `${[...result.summary, outcome].join("\n")}\n`)
+      return
+    }
     const inventory = readPrivateJson(env, "PORTFOLIO_CONFIG_INVENTORY_FILE", configInventorySchema)
-    lock = await acquireOperationLock(directory)
+    lock = await acquireOperationLock(restorationPaths(directory).state)
     const report = await downloadRestoration({
       storage,
-      set: values.set,
+      set: set!,
       directory,
       signingPublicKeys,
       inventory,
