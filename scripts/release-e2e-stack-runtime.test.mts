@@ -96,9 +96,25 @@ if (command === "run") {
       append("nginx-fail-other:" + attempt)
       fail("Error response from daemon: injected other failure\\n", 125)
     }
-    if (mode === "port-once" && attempt === 1) {
+    if (mode === "address-once" && attempt === 1) {
       fs.writeFileSync(path.join(containers, name), "created")
-      append("nginx-fail-port:" + attempt + ":" + name + ":" + args.join(" "))
+      append("nginx-fail-address:" + attempt + ":" + name + ":" + args.join(" "))
+      fail(
+        "docker: Error response from daemon: driver failed programming external connectivity: Bind for 0.0.0.0:80 failed: address already in use\\n",
+        125
+      )
+    }
+    if (mode === "allocated-once" && attempt === 1) {
+      fs.writeFileSync(path.join(containers, name), "created")
+      append("nginx-fail-allocated:" + attempt + ":" + name + ":" + args.join(" "))
+      fail(
+        "docker: Error response from daemon: driver failed programming external connectivity on endpoint e2e: Bind for 127.0.0.1:80 failed: port is already allocated\\n",
+        125
+      )
+    }
+    if (mode === "address-always") {
+      fs.writeFileSync(path.join(containers, name), "created")
+      append("nginx-fail-address:" + attempt + ":" + name + ":" + args.join(" "))
       fail(
         "docker: Error response from daemon: driver failed programming external connectivity: Bind for 0.0.0.0:80 failed: address already in use\\n",
         125
@@ -232,10 +248,10 @@ const imageState = {
 }
 
 const setupFake = () => {
-  const base = mkdtempSync(join(tmpdir(), "portfolio-fake-docker-"))
+  const base = mkdtempSync(join(tmpdir(), "p3z-"))
   const bin = join(base, "bin")
   const state = join(base, "state")
-  const tmp = join(base, "tmp")
+  const tmp = join(base, "t")
   mkdirSync(bin, { recursive: true })
   mkdirSync(state, { recursive: true })
   mkdirSync(tmp, { recursive: true })
@@ -383,10 +399,14 @@ process.exit(0)
     })
   }
 
-  it("retries nginx startup once on address already in use with new ports and no residue", async () => {
-    const fake = setupFake()
-    try {
-      const childSource = `
+  for (const [mode, eventPrefix, message] of [
+    ["address-once", "nginx-fail-address:", "address already in use"],
+    ["allocated-once", "nginx-fail-allocated:", "port is already allocated"],
+  ] as const) {
+    it(`retries nginx startup once on ${message} with new ports and no residue`, async () => {
+      const fake = setupFake()
+      try {
+        const childSource = `
 import { writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { createReleaseStack } from ${JSON.stringify(stackUrl)}
@@ -402,35 +422,77 @@ try {
 }
 process.exit(0)
 `
+        const child = spawn(process.execPath, ["--input-type=module", "-e", childSource], {
+          env: childEnv(fake, { TEST_BASE: fake.base, FAKE_DOCKER_NGINX_FAIL: mode }),
+          stdio: "pipe",
+        })
+        const exit = await stopChild(child)
+        assert.equal(exit.code, 0, exit.stderr)
+        const rejectedPath = join(fake.base, "rejected")
+        assert.equal(
+          existsSync(join(fake.base, "started")),
+          true,
+          existsSync(rejectedPath) ? readFileSync(rejectedPath, "utf8") : "no rejection marker"
+        )
+        assert.equal(existsSync(join(fake.base, "stopped")), true)
+        assert.equal(existsSync(join(fake.base, "rejected")), false)
+        const events = readFileSync(join(fake.state, "events.log"), "utf8").trim().split("\n")
+        const runs = events.filter((line) => line.startsWith("run:nginx:"))
+        assert.equal(runs.length, 1, events.join("\n"))
+        const failed = events.find((line) => line.startsWith(eventPrefix))
+        assert.ok(failed, events.join("\n"))
+        const failedFields = failed?.split(":")
+        const failedName = failedFields?.[2] ?? ""
+        assert.ok(failedName)
+        const failedArgs = failed?.slice(failed.indexOf(":") + 1)
+        const failedHttp = /127\.0\.0\.1:(\d+):80/.exec(failedArgs ?? "")?.[1]
+        const failedHttps = /127\.0\.0\.1:(\d+):443/.exec(failedArgs ?? "")?.[1]
+        const runHttp = /127\.0\.0\.1:(\d+):80/.exec(runs[0] ?? "")?.[1]
+        const runHttps = /127\.0\.0\.1:(\d+):443/.exec(runs[0] ?? "")?.[1]
+        assert.notEqual(failedHttp, runHttp, "retry must allocate a new HTTP port")
+        assert.notEqual(failedHttps, runHttps, "retry must allocate a new HTTPS port")
+        assert.ok(events.includes(`rm:${failedName}`), "failed container must be removed")
+        assertNoFakeResidues(fake)
+      } finally {
+        killLeftoverTls(fake.state)
+        rmSync(fake.base, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it("retries nginx startup only once when the port collision persists", async () => {
+    const fake = setupFake()
+    try {
+      const childSource = `
+import { writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { createReleaseStack } from ${JSON.stringify(stackUrl)}
+const base = process.env.TEST_BASE
+const write = (name, text = "1") => writeFileSync(join(base, name), text)
+try {
+  await createReleaseStack()
+  write("started")
+} catch (error) {
+  write("rejected", error instanceof Error ? error.message : String(error))
+}
+process.exit(0)
+`
       const child = spawn(process.execPath, ["--input-type=module", "-e", childSource], {
-        env: childEnv(fake, { TEST_BASE: fake.base, FAKE_DOCKER_NGINX_FAIL: "port-once" }),
+        env: childEnv(fake, { TEST_BASE: fake.base, FAKE_DOCKER_NGINX_FAIL: "address-always" }),
         stdio: "pipe",
       })
       const exit = await stopChild(child)
       assert.equal(exit.code, 0, exit.stderr)
-      const rejectedPath = join(fake.base, "rejected")
-      assert.equal(
-        existsSync(join(fake.base, "started")),
-        true,
-        existsSync(rejectedPath) ? readFileSync(rejectedPath, "utf8") : "no rejection marker"
-      )
-      assert.equal(existsSync(join(fake.base, "stopped")), true)
-      assert.equal(existsSync(join(fake.base, "rejected")), false)
+      assert.equal(existsSync(join(fake.base, "started")), false)
+      assert.match(readFileSync(join(fake.base, "rejected"), "utf8"), /address already in use/)
       const events = readFileSync(join(fake.state, "events.log"), "utf8").trim().split("\n")
-      const runs = events.filter((line) => line.startsWith("run:nginx:"))
-      assert.equal(runs.length, 1, events.join("\n"))
-      const failed = events.find((line) => line.startsWith("nginx-fail-port:"))
-      assert.ok(failed, events.join("\n"))
-      const failedFields = failed?.split(":")
-      const failedName = failedFields?.[2] ?? ""
-      assert.ok(failedName)
-      const portOf = (line: string) => {
-        const match = /127\.0\.0\.1:(\d+):443/.exec(line)
-        assert.ok(match, line)
-        return match?.[1]
+      const failures = events.filter((line) => line.startsWith("nginx-fail-address:"))
+      assert.equal(failures.length, 2, "one startup retry matches the documented limit")
+      assert.equal(events.filter((line) => line.startsWith("run:nginx:")).length, 0)
+      for (const failure of failures) {
+        const failedName = failure.split(":")[2] ?? ""
+        assert.ok(events.includes(`rm:${failedName}`), "each failed container must be removed")
       }
-      assert.notEqual(portOf(failed ?? ""), portOf(runs[0] ?? ""), "retry must allocate new ports")
-      assert.ok(events.includes(`rm:${failedName}`), "failed container must be removed")
       assertNoFakeResidues(fake)
     } finally {
       killLeftoverTls(fake.state)
