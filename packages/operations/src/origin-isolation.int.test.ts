@@ -128,7 +128,7 @@ if (phase === "register") {
         IMAGE,
         "sh",
         "-c",
-        "mkdir -p /run-test/state /run-test/active-parent/active /run-test/origin-register /run-test/origin-parent /run-test/origin-discard && mount --bind /run-test/active-parent/active /run-test/origin-register && mount --bind /run-test/active-parent /run-test/origin-parent && node --conditions=development /run-test/check.mts register",
+        "mkdir -p /run-test/state /run-test/active-parent/active /run-test/origin-register /run-test/origin-parent /run-test/origin-discard && mount --bind /run-test/active-parent/active /run-test/origin-register && mount --bind /run-test/active-parent /run-test/origin-parent; node --conditions=development /run-test/check.mts register; status=$?; find /run-test -type d -exec chmod 0777 {} +; exit $status",
       ])
       expect(register.status, `${register.stderr}\n${register.stdout}`).toBe(0)
       expect(register.stdout).toContain("REGISTER_OK")
@@ -137,7 +137,7 @@ if (phase === "register") {
         IMAGE,
         "sh",
         "-c",
-        "mount --bind /run-test/active-parent/active /run-test/origin-discard && node --conditions=development /run-test/check.mts discard",
+        "mount --bind /run-test/active-parent/active /run-test/origin-discard; node --conditions=development /run-test/check.mts discard; status=$?; find /run-test -type d -exec chmod 0777 {} +; exit $status",
       ])
       expect(discard.status, `${discard.stderr}\n${discard.stdout}`).toBe(0)
       expect(discard.stdout).toContain("DISCARD_OK")
