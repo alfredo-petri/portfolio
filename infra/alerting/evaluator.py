@@ -227,11 +227,22 @@ def valid_until(job, finished_at, backup_day):
     return finished_at + {"backup-verify": 30 * HOUR, "erasure-export": HOUR}[job]
 
 
+def record(path, evidence):
+    # The job matters more than its evidence, whose absence already raises an alert.
+    try:
+        write_json(path, evidence)
+    except OSError:
+        print("run: the evidence could not be written", file=sys.stderr)
+
+
 def run_job(arguments):
     path = arguments.evidence / f"{arguments.job}.json"
-    evidence = read_json(path) or {}
+    try:
+        evidence = read_json(path) or {}
+    except (OSError, ValueError):
+        evidence = {}
     evidence["started_at"] = time.time()
-    write_json(path, evidence)
+    record(path, evidence)
     codes = set()
     backup_day = None
     process = subprocess.Popen(
@@ -251,7 +262,7 @@ def run_job(arguments):
     evidence.update(finished_at=finished_at, succeeded=succeeded, codes=sorted(codes))
     if succeeded:
         evidence["valid_until"] = valid_until(arguments.job, finished_at, backup_day)
-    write_json(path, evidence)
+    record(path, evidence)
     return exit_code if exit_code >= 0 else 128 - exit_code
 
 

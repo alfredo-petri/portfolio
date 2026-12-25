@@ -295,6 +295,19 @@ describe("job evidence (Spec 004, 10.2, T18)", () => {
     assert.equal(evidence(host, "backup").succeeded, false, "a success without a set is no proof")
   })
 
+  it("runs the job even when the evidence cannot be read or written", async (t) => {
+    const host = await startHost(t)
+    writeFileSync(join(host.evidence, "erasure-export.json"), "{")
+    assert.equal((await runJob(host, "erasure-export", "exit 0")).status, 0)
+    assert.equal(evidence(host, "erasure-export").succeeded, true)
+
+    rmSync(host.evidence, { recursive: true })
+    const result = await runJob(host, "erasure-export", "echo exported")
+    assert.equal(result.status, 0)
+    assert.match(result.stdout, /exported/)
+    assert.match(result.stderr, /evidence could not be written/)
+  })
+
   it("matches the output of the backup and verification CLIs", () => {
     const cli = (name: string) =>
       readFileSync(
