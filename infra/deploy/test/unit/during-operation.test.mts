@@ -342,6 +342,8 @@ describe("worker: a container that stops during the operation", () => {
             fake.keepAlive("worker-a-live")
             assert.equal((await worker.promote("sha256:next")).retired, false)
           }
+          // On a slow disk the preparation itself may reach the second limit.
+          alerts.splice(0)
           recording = true
           const outcome = await operation(worker).then(
             (result) => ({ result, error: undefined }),
