@@ -4,8 +4,8 @@ import pg from "pg"
 import { z } from "zod"
 
 import { PostgresClock } from "../clock.ts"
+import type { TreeSummary } from "../filesystem-isolation.ts"
 import { utcTimestampSchema } from "../formats.ts"
-import { summarizeTree } from "../filesystem-isolation.ts"
 import { acquireOperationLock } from "../lock.ts"
 import {
   checkIsolatedOriginExpiry,
@@ -16,16 +16,25 @@ import {
   readIsolatedOrigin,
   recoverLegacyOriginIdentity,
   registerIsolatedOrigin,
+  summarizeOrigin,
   type IsolatedOriginState,
 } from "../origin-isolation.ts"
-import { describeSafely, INPUT_PREFIXES, readPrivateJson, UsageError, write } from "./support.ts"
+import {
+  describeSafely,
+  INPUT_PREFIXES,
+  readPrivateJson,
+  requireEnv,
+  UsageError,
+  write,
+} from "./support.ts"
 
 const USAGE = `Usage: isolated-origin <register | status | discard | recover> --origin-id <id> [--dry-run | --confirm <code>]
   register  records the stopped origin and its discard deadline, from the switch instant
   status    exits with 1 while the deadline is over and the origin was not discarded
   discard   removes the registered origin
-  recover   records again the identity of the origin after a reboot changed the device number
-Every verb that changes state shows its plan with --dry-run and only acts with the code printed there.
+  recover   records the identity of the origin: after a reboot changed the device number
+            (origin-identity-change) or when the state has none (origin-identity)
+register, discard and recover show their plan with --dry-run and only act with the code printed there.
 Required: DATABASE_URL of the active database (login portfolio_backup) and, except for status,
 PORTFOLIO_ORIGIN_STATE_DIRECTORY and PORTFOLIO_ACTIVE_DATA_PATH. register also needs
 PORTFOLIO_ORIGIN_DATA_PATH and PORTFOLIO_ORIGIN_SWITCHED_AT (UTC, when traffic left the origin);
@@ -88,6 +97,7 @@ const HINTS: Readonly<Record<string, string>> = {
     "The origin is absent, but the directory that held it is not the recorded one. Mount the volume of the origin and repeat. A state written before that directory was recorded stays pending: nothing proves the discard.",
   removal_unverified: "The origin is still there. Check the permissions of the job and repeat.",
   retention_period_not_elapsed: "Wait for the deadline shown above.",
+  target_changed: "The origin changed after the simulation and was kept. Find out what changed it.",
   state_write_failed: "The state directory could not be written. Fix it and repeat.",
   target_contains_mount:
     "Something is mounted inside the origin, or the origin is itself a mount point. Mount the volume one level above it, and unmount the rest.",
@@ -108,8 +118,8 @@ const HINTS: Readonly<Record<string, string>> = {
     "The job user cannot remove everything, so nothing was removed. Use the job user of the operator guide (root with only DAC_OVERRIDE and SYS_PTRACE).",
 }
 
-// Refusals of the registration, which come as errors, and a changed plan.
-Object.assign(HINTS, {
+// Refusals of the registration, which come as errors.
+const REGISTRATION_HINTS: Readonly<Record<string, string | undefined>> = {
   "origin target cannot be a symbolic link": HINTS.target_is_symlink,
   "origin target cannot contain the isolation state": HINTS.target_invalid,
   "origin target contains or shares a mount": HINTS.target_contains_mount,
@@ -117,7 +127,7 @@ Object.assign(HINTS, {
   "origin target is in use": HINTS.target_in_use,
   "origin target is the active database": HINTS.target_is_active_database,
   "origin target isolation cannot be verified": HINTS.target_isolation_unverifiable,
-})
+}
 
 class Refusal extends Error {
   readonly reason: string
@@ -138,9 +148,15 @@ const readActiveSystemIdentifier = async (client: pg.Client): Promise<string> =>
 const describeState = (state: IsolatedOriginState): string =>
   `origin: id=${state.originId} path=${JSON.stringify(state.targetPath)} switched_at=${state.switchedAt} discard_after=${state.discardAfter}\n`
 
-const treeOf = (path: string): string => {
-  const tree = summarizeTree(path)
-  return `tree: entries=${tree.entries} bytes=${tree.bytes} digest=${tree.digest.slice(0, 16)}\n`
+const describeTree = (tree: TreeSummary | null): string =>
+  tree === null
+    ? "tree: absent, removed by an interrupted attempt\n"
+    : `tree: entries=${tree.entries} bytes=${tree.bytes} digest=${tree.digest.slice(0, 16)}\n`
+
+const confirmPlan = (confirm: string, code: string): void => {
+  if (confirm !== code) {
+    throw new Error("origin confirmation code does not match this plan; run --dry-run again")
+  }
 }
 
 const main = async (): Promise<void> => {
@@ -208,6 +224,8 @@ const main = async (): Promise<void> => {
     const activeSystemIdentifier = await readActiveSystemIdentifier(client)
     const activeDescription = `active database: path=${JSON.stringify(activeTargetPath)} cluster=${activeSystemIdentifier}\n`
     const active = { path: activeTargetPath, cluster: activeSystemIdentifier }
+    const nothingChanged = (verb: string, code: string): string =>
+      `nothing was changed; to execute: isolated-origin ${verb} --origin-id ${originId} --confirm ${code}\n`
 
     if (command === "register") {
       if (!utcTimestampSchema.safeParse(switchedAtRaw).success) {
@@ -225,48 +243,7 @@ const main = async (): Promise<void> => {
         throw new Error("PORTFOLIO_ORIGIN_RETENTION_DAYS must be a whole number of days")
       }
       const retentionDays = days === undefined ? DEFAULT_ORIGIN_RETENTION_DAYS : Number(days)
-      const plan = async (): Promise<{
-        state: IsolatedOriginState
-        code: string
-        text: string
-      }> => {
-        const state = await registerIsolatedOrigin({
-          directory,
-          originId,
-          targetPath: targetPath!,
-          activeTargetPath,
-          activeSystemIdentifier,
-          clock,
-          retentionDays,
-          switchedAt,
-          simulate: true,
-        })
-        const code = originPlanCode({
-          action: "register",
-          directory,
-          state,
-          active,
-          tree: summarizeTree(state.targetPath),
-          confirmation: null,
-        })
-        return {
-          state,
-          code,
-          text: `${describeState(state)}${activeDescription}${treeOf(state.targetPath)}`,
-        }
-      }
-      const current = await plan()
-      if (confirm === undefined) {
-        await write(
-          process.stdout,
-          `${current.text}nothing was changed; to register this origin: isolated-origin register --origin-id ${originId} --confirm ${current.code}\n`
-        )
-        return
-      }
-      if (confirm !== current.code) {
-        throw new Error("origin confirmation code does not match this plan; run --dry-run again")
-      }
-      const state = await registerIsolatedOrigin({
+      const registration = {
         directory,
         originId,
         targetPath: targetPath!,
@@ -275,14 +252,33 @@ const main = async (): Promise<void> => {
         clock,
         retentionDays,
         switchedAt,
+      }
+      const state = await registerIsolatedOrigin({ ...registration, simulate: true })
+      const tree = summarizeOrigin(state)
+      const summary = `${describeState(state)}${activeDescription}${describeTree(tree)}`
+      const code = originPlanCode({
+        action: "register",
+        directory,
+        state,
+        active,
+        tree,
+        confirmation: null,
+        summary,
       })
-      await write(process.stdout, `${describeState(state)}${activeDescription}origin registered\n`)
+      await write(process.stdout, summary)
+      if (confirm === undefined) {
+        await write(process.stdout, nothingChanged("register", code))
+        return
+      }
+      confirmPlan(confirm, code)
+      await registerIsolatedOrigin({ ...registration, expected: state })
+      await write(process.stdout, "origin registered\n")
       return
     }
 
     const state = readIsolatedOrigin(directory)
     if (state.originId !== originId) throw new Refusal("origin_mismatch")
-    await write(process.stdout, `${describeState(state)}${activeDescription}`)
+    const header = `${describeState(state)}${activeDescription}`
 
     if (command === "recover") {
       const confirmation = readPrivateJson(
@@ -290,52 +286,39 @@ const main = async (): Promise<void> => {
         "PORTFOLIO_ORIGIN_CONFIRMATION_FILE",
         identityConfirmationSchema
       )
-      const location = (current: IsolatedOriginState): string => {
-        if (current.quarantinePath && summarizeTreeExists(current.quarantinePath)) {
-          return current.quarantinePath
-        }
-        return current.targetPath
-      }
-      const plan = async () => {
-        const result = await recoverLegacyOriginIdentity({
-          directory,
-          originId,
-          clock,
-          activeTargetPath,
-          activeSystemIdentifier,
-          confirmation,
-          simulate: true,
-        })
-        if (!result.recovered) throw new Refusal(result.reason)
-        const code = originPlanCode({
-          action: "recover",
-          directory,
-          state,
-          active,
-          tree: summarizeTree(location(result.state)),
-          confirmation,
-        })
-        return { next: result.state, code, text: treeOf(location(result.state)) }
-      }
-      const current = await plan()
-      if (confirm === undefined) {
-        await write(
-          process.stdout,
-          `${current.text}identity would be recorded: dev=${current.next.targetDev} ino=${current.next.targetIno}\nnothing was changed; to record it: isolated-origin recover --origin-id ${originId} --confirm ${current.code}\n`
-        )
-        return
-      }
-      if (confirm !== current.code) {
-        throw new Error("origin confirmation code does not match this plan; run --dry-run again")
-      }
-      const result = await recoverLegacyOriginIdentity({
+      const recovery = {
         directory,
         originId,
         clock,
         activeTargetPath,
         activeSystemIdentifier,
         confirmation,
+      }
+      const simulated = await recoverLegacyOriginIdentity({ ...recovery, simulate: true })
+      if (!simulated.recovered) {
+        await write(process.stdout, header)
+        throw new Refusal(simulated.reason)
+      }
+      const next = simulated.state
+      const tree = summarizeOrigin(state)
+      const summary = `${header}${describeTree(tree)}identity: dev=${next.targetDev} ino=${next.targetIno}\n`
+      const code = originPlanCode({
+        action: "recover",
+        directory,
+        state,
+        next,
+        active,
+        tree,
+        confirmation,
+        summary,
       })
+      await write(process.stdout, summary)
+      if (confirm === undefined) {
+        await write(process.stdout, nothingChanged("recover", code))
+        return
+      }
+      confirmPlan(confirm, code)
+      const result = await recoverLegacyOriginIdentity({ ...recovery, expected: next })
       if (!result.recovered) throw new Refusal(result.reason)
       await write(process.stdout, "origin identity recorded\n")
       return
@@ -346,56 +329,37 @@ const main = async (): Promise<void> => {
       "PORTFOLIO_ORIGIN_CONFIRMATION_FILE",
       discardConfirmationSchema
     )
-    const location = (): string => {
-      const quarantined = state.quarantinePath
-      if (quarantined !== null && quarantined !== undefined && summarizeTreeExists(quarantined)) {
-        return quarantined
-      }
-      return state.targetPath
-    }
-    const plan = async () => {
-      const simulated = await discardIsolatedOrigin({
-        directory,
-        originId,
-        clock,
-        activeTargetPath,
-        activeSystemIdentifier,
-        confirmation,
-        simulate: true,
-      })
-      if (!simulated.discarded && simulated.reason !== "simulated") {
-        throw new Refusal(simulated.reason)
-      }
-      const tree = summarizeTree(location())
-      const code = originPlanCode({
-        action: "discard",
-        directory,
-        state,
-        active,
-        tree,
-        confirmation,
-      })
-      return { code, text: treeOf(location()) }
-    }
-    const current = await plan()
-    if (confirm === undefined) {
-      await write(
-        process.stdout,
-        `${current.text}nothing was changed; to remove this origin: isolated-origin discard --origin-id ${originId} --confirm ${current.code}\n`
-      )
-      return
-    }
-    if (confirm !== current.code) {
-      throw new Error("origin confirmation code does not match this plan; run --dry-run again")
-    }
-    const result = await discardIsolatedOrigin({
+    const discard = {
       directory,
       originId,
       clock,
       activeTargetPath,
       activeSystemIdentifier,
       confirmation,
+    }
+    const simulated = await discardIsolatedOrigin({ ...discard, simulate: true })
+    if (!simulated.discarded && simulated.reason !== "simulated") {
+      await write(process.stdout, header)
+      throw new Refusal(simulated.reason)
+    }
+    const tree = summarizeOrigin(state)
+    const summary = `${header}${describeTree(tree)}`
+    const code = originPlanCode({
+      action: "discard",
+      directory,
+      state,
+      active,
+      tree,
+      confirmation,
+      summary,
     })
+    await write(process.stdout, summary)
+    if (confirm === undefined) {
+      await write(process.stdout, nothingChanged("discard", code))
+      return
+    }
+    confirmPlan(confirm, code)
+    const result = await discardIsolatedOrigin({ ...discard, expectedTree: tree })
     if (!result.discarded) throw new Refusal(result.reason)
     await write(process.stdout, "origin discarded\n")
   } catch (error) {
@@ -407,7 +371,7 @@ const main = async (): Promise<void> => {
     const reason =
       error instanceof Refusal || error instanceof OriginClusterError ? error.reason : null
     const cause = reason ?? describeSafely(error, SAFE_FAILURE_PREFIXES)
-    const hint = HINTS[reason ?? cause ?? ""]
+    const hint = HINTS[cause ?? ""] ?? REGISTRATION_HINTS[cause ?? ""]
     await write(
       process.stderr,
       `isolated origin failed${cause === null ? "" : `: ${cause}`}\n${hint === undefined ? "" : `${hint}\n`}`
@@ -416,21 +380,6 @@ const main = async (): Promise<void> => {
     await client?.end().catch(() => undefined)
     lock?.release()
   }
-}
-
-function summarizeTreeExists(path: string): boolean {
-  try {
-    summarizeTree(path)
-    return true
-  } catch {
-    return false
-  }
-}
-
-const requireEnv = (env: NodeJS.ProcessEnv, name: string): string => {
-  const value = env[name]
-  if (!value) throw new UsageError(`Missing: ${name}\n`)
-  return value
 }
 
 await main()

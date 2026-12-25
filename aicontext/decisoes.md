@@ -5,12 +5,17 @@
 | Decisão | Alternativa avaliada | Motivo |
 | --- | --- | --- |
 | Restauração em etapas, com estado que prende todas ao banco carregado | Um comando único | Migrações e `bootstrap-owner` pertencem à imagem da API, que não tem `pg_restore`; juntar as duas ampliaria a imagem e os privilégios |
-| Código de confirmação derivado do alvo e mostrado só na simulação | `--yes` ou pergunta interativa | O job não tem terminal, e o código deixa de valer se o banco, o backup ou o diretório mudar |
+| Código de confirmação derivado de um digest canônico do plano inteiro e do texto mostrado, recalculado sob a trava | `--yes`, pergunta interativa ou código só do alvo | O job não tem terminal, e o código deixa de valer se um lote, a configuração, a autorização, a janela, o banco ou a origem mudar depois da simulação |
+| Unir os lotes um a um, guardando só o vencedor de cada pedido | Carregar todos e unir no fim | 9.700 lotes cumulativos de mil pedidos não cabem em 1 GB; com a dobra, o pico fica perto de 200 MB |
+| Recomposição em dois jobs, cada um com a própria confirmação | Um job com as duas chaves | A chave `age` do proprietário e a de assinatura do host nunca ficam no mesmo processo; quem assina recebe só o pedido e o ciphertext |
+| Dump em claro só em `tmpfs`, conferido pelo comando | Limpeza no processo seguinte | `SIGKILL` seguido de desistência deixaria o dump em disco sem ninguém para apagar |
+| Prazo da origem contado do instante da troca, informado no registro | Contar do registro | É o que a Spec 004, 8.2, define; o instante não pode anteceder o cluster ativo |
 | Comparar o identificador do cluster conectado com `pg_control` dos dois caminhos | Confiar no caminho declarado | Pega volumes trocados, que nenhuma comparação de caminhos percebe |
 | Job de descarte como root do contêiner, só com `DAC_OVERRIDE` e `SYS_PTRACE` | UID do servidor (70 ou 999) | No layout do PostgreSQL 18 o diretório pai é do root: o UID do servidor esvazia a origem e não conclui |
 | Exigir que o PostgreSQL ativo esteja visível ao job | Documentar `--pid host` | Quem não vê o ativo também não veria um servidor usando a origem |
 | Instante de criação mais impressão do conteúdo | Só o instante de criação | Há filesystem sem ele, e o inode é reaproveitado |
 | Não publicar cópia sem as datas dos objetos | Publicar e avisar | A perda posterior dentro do lock viraria só um aviso; a tentativa seguinte completa a cópia |
+| Rastro das etapas por `diagnostics_channel`, impresso só quando um teste falha | Prazo de 90 s | O prazo maior esconderia a espera; o rastro mostra em qual etapa ela aconteceu |
 | Payload de configuração limitado a 48 KiB | Aumentar a memória do job | O pacote real tem poucos KiB, e o custo da guarda cresce com o tamanho |
 
 ## 2026-12-25 — E2E sobre imagens de release, revisões e topologia de teste (Spec 004, P3t/T17/T20/T33/Q6(i))

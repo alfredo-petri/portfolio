@@ -354,5 +354,27 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     const legacyRecovered = cli(["recover", "--confirm", legacyCode], { confirmation: legacy })
     expect(legacyRecovered.code, legacyRecovered.stderr).toBe(0)
     expect(legacyRecovered.stdout).toContain("origin identity recorded")
+
+    // The job was killed after the removal and before its final record. The origin is absent, and
+    // only a newer confirmation, with its own simulation, completes the discard.
+    const killed = fixture(`const fs = require("node:fs"); const p = "/state/origin.json"
+      const s = JSON.parse(fs.readFileSync(p, "utf8"))
+      const parent = fs.statSync("/origin/18", { bigint: true })
+      fs.rmSync("/origin/18/docker", { recursive: true })
+      fs.writeFileSync(p, JSON.stringify({ ...s, removalStartedAt: new Date(Date.now() - 1000).toISOString(),
+        parentIno: String(parent.ino), parentBirthtime: String(parent.birthtimeNs) }))`)
+    expect(killed.code, killed.stderr).toBe(0)
+    const confirmation = {
+      kind: "origin-discard",
+      originId: ORIGIN_ID,
+      owner: "Synthetic Owner",
+      confirmedAt: new Date().toISOString(),
+    }
+    const resumed = cli(["discard", "--dry-run"], { confirmation })
+    const resumeCode = codeOf(resumed)
+    expect(resumed.stdout).toContain("tree: absent")
+    const completed = cli(["discard", "--confirm", resumeCode], { confirmation })
+    expect(completed.code, completed.stderr).toBe(0)
+    expect(cli(["status"])).toMatchObject({ code: 0 })
   }, 300_000)
 })

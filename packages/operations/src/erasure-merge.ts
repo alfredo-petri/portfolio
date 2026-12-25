@@ -35,14 +35,14 @@ const keyOf = (entry: ErasureEntry): string => `${entry.organizationId}:${entry.
 const maxDecimal = (left: string, right: string): string =>
   left === right || BigInt(left) >= BigInt(right) ? left : right
 
-export const compareRanks = (left: Rank, right: Rank): number =>
+const compareRanks = (left: Rank, right: Rank): number =>
   left.sequence === right.sequence
     ? left.coverageAt - right.coverageAt
     : left.sequence > right.sequence
       ? 1
       : -1
 
-export const rankOf = (batch: Pick<ErasureMergeBatch, "sequence" | "coverageAt">): Rank => ({
+const rankOf = (batch: Pick<ErasureMergeBatch, "sequence" | "coverageAt">): Rank => ({
   sequence: BigInt(batch.sequence),
   coverageAt: Date.parse(batch.coverageAt),
 })

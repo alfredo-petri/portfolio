@@ -26,6 +26,7 @@ import {
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
 import { openSnapshot } from "./snapshot.ts"
 import { scanResiduals, withTempDirectory } from "./temp.ts"
+import { traceStage } from "./trace.ts"
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 
 const TEMP_PREFIX = "portfolio-remote-backup-"
@@ -741,19 +742,23 @@ export const createExternalBackup = async (
           throwIfAborted(options.signal)
 
           const clearDumpPath = join(tempDirectory, "database.dump")
-          await runPgDump({
-            connectionString: options.connectionString,
-            snapshotId: snapshot.snapshotId,
-            outputPath: clearDumpPath,
-            binary: options.pgDumpBinary,
-            signal: options.signal,
-          })
+          await traceStage("pg_dump", () =>
+            runPgDump({
+              connectionString: options.connectionString,
+              snapshotId: snapshot.snapshotId,
+              outputPath: clearDumpPath,
+              binary: options.pgDumpBinary,
+              signal: options.signal,
+            })
+          )
           throwIfAborted(options.signal)
-          await verifyDump({
-            path: clearDumpPath,
-            binary: options.pgRestoreBinary,
-            signal: options.signal,
-          })
+          await traceStage("pg_restore --list", () =>
+            verifyDump({
+              path: clearDumpPath,
+              binary: options.pgRestoreBinary,
+              signal: options.signal,
+            })
+          )
           throwIfAborted(options.signal)
           const baselineDraft = {
             snapshotAt: toUtcTimestamp(snapshot.snapshotAt),

@@ -191,7 +191,7 @@ const downloadConfig = async (
       ) {
         throw new Error(`config package v${version} integrity check failed`)
       }
-      const temp = join(root, ".tmp", `config-${randomBytes(6).toString("hex")}.tmp`)
+      const temp = join(root, ".tmp", `${TEMP_PREFIX}${randomBytes(8).toString("hex")}`)
       writePrivate(temp, bytes)
       renameSync(temp, path)
       fsDurability.syncDirectory(config)
@@ -244,6 +244,7 @@ const downloadBatches = async (
   signingPublicKeys: SigningPublicKeys
 ) => {
   const directory = restorationPaths(root)[kind]
+  ensurePrivateDirectory(directory)
   const local = createLocalErasureDestination(directory)
   // A batch is reused only when both files exist and it verifies; otherwise it is downloaded again.
   const present = new Set<string>()
@@ -253,9 +254,8 @@ const downloadBatches = async (
       const stored = await local.read(key)
       const envelope = verifiedEnvelope(stored.envelope, signingPublicKeys, stored.ciphertext)
       if (envelope !== null) present.add(key)
-      else rmSync(join(directory, key), { recursive: true, force: true })
     } catch {
-      rmSync(join(directory, key), { recursive: true, force: true })
+      // Kept: the storage may no longer have it, and the restoration refuses what does not verify.
     }
   }
   const keys = await retryTransient(() => storage.listKeys(`${kind}/`))

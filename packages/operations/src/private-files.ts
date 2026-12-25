@@ -25,17 +25,17 @@ export const assertPrivateFile = (path: string, label: string): void => {
   if ((stat.mode & 0o077) !== 0) throw new Error(`${label} permissions are too broad`)
 }
 
-// Replaces a private JSON file and flushes it to disk before returning: after a power loss, an
-// effect that followed must never be found without the state that announced it.
-export const writePrivateJson = (
+// Replaces a private file and flushes it to disk before returning: after a power loss, an effect
+// that followed must never be found without the state that announced it.
+export const writePrivateFile = (
   directory: string,
   name: string,
-  value: unknown,
+  content: string | Uint8Array,
   durability: Durability
 ): void => {
   ensurePrivateDirectory(directory)
   const temp = join(directory, `.${name}-${randomBytes(6).toString("hex")}.tmp`)
-  writeFileSync(temp, JSON.stringify(value), { mode: 0o600, flag: "wx" })
+  writeFileSync(temp, content, { mode: 0o600, flag: "wx" })
   chmodSync(temp, 0o600)
   try {
     durability.syncFile(temp)
@@ -46,6 +46,13 @@ export const writePrivateJson = (
   }
   durability.syncDirectory(directory)
 }
+
+export const writePrivateJson = (
+  directory: string,
+  name: string,
+  value: unknown,
+  durability: Durability
+): void => writePrivateFile(directory, name, JSON.stringify(value), durability)
 
 export const appendPrivateLine = (
   directory: string,

@@ -257,8 +257,8 @@ O pacote [`@portfolio/operations`](../packages/operations/src/restoration.ts) co
   - **Identidade:** o registro grava `dev`, `ino`, instante de criação e uma impressão do conteúdo do primeiro nível, e outro diretório no mesmo caminho é recusado (`target_identity_mismatch`), mesmo que reaproveite o inode. Sem instante de criação no filesystem, vale a impressão. `recoverLegacyOriginIdentity` cobre três casos, todos auditados: estado antigo sem identidade (`origin-identity`), estado com `dev`/`ino` mas sem instante de criação e `st_dev` alterado por reboot ou remontagem (ambos `origin-identity-change`). Nos dois últimos, o inode precisa ser o registrado e o owner confirma `targetDev`/`targetIno`, lidos com `stat -c '%d %i' <origem>`. Recuperar limpa `removalStartedAt`.
   - **Queda e auditoria:** estado, auditoria e remoção passam por `fsync` (arquivo e diretório) antes do efeito seguinte. Com a origem ausente, o descarte só conclui se `removalStartedAt` estiver gravado (senão, `target_missing`), se houver identidade registrada (`target_identity_unavailable`), se o diretório que a continha for o mesmo (`removal_unproven`, por exemplo com o volume desmontado) e se a confirmação for posterior a ele. O audit de sucesso (`audit.jsonl`, `0600`) vem antes de `discardedAt` e não se repete na retomada. Fragmento deixado por escrita parcial é mantido, e a entrada nova começa em linha própria.
   - **Limites:** `activeTargetPath` é declarado pelo operador; sem `activeSystemIdentifier`, o módulo não o confere com o banco em uso. Execute com permissão de leitura nas duas árvores e com os processos do host visíveis: contêiner parado não aparece, e um processo que o job não pode inspecionar só é visto pelas montagens ou, se for PostgreSQL do mesmo dono da origem, recusado como dúvida. Um processo privilegiado que descubra o nome aleatório e monte a origem durante a remoção não é impedido. Tablespaces externos da própria origem não são apagados. O parâmetro `removeOrigin` substitui a remoção padrão e perde a quarentena.
-- **CLI (P3x):** `fetch-backup`, `restore-backup` e `isolated-origin`, no [roteiro abaixo](#roteiro-de-restauração-e-descarte-da-origem-p3x). A restauração é dividida em `load`, `merge` e `verify` porque as migrações e o `bootstrap-owner` pertencem à imagem da API; `restoration.json` prende as etapas ao mesmo banco, por identificador do cluster e OID. Fusão e limpeza de acesso ficam em uma só transação.
-- **Pendente em outras fatias:** jobs versionados no Compose para estes comandos, diretórios `restoration/` e `origin/` no `tmpfiles.d`, timer que alerte com `isolated-origin status`, troca do volume ativo no Compose de produção e recomposição do export final por CLI.
+- **CLI (P3x):** `fetch-backup`, `restore-backup`, `erasure-recompose` e `isolated-origin`, no [roteiro abaixo](#roteiro-de-restauração-e-descarte-da-origem-p3x). A restauração é dividida em `load`, `merge` e `verify` porque as migrações e o `bootstrap-owner` pertencem à imagem da API; `restoration.json` prende as etapas ao mesmo banco, por identificador do cluster e OID. Fusão e limpeza de acesso ficam em uma só transação. Os lotes entram na união um a um, então a memória não cresce com a quantidade deles.
+- **Pendente em outras fatias:** jobs versionados no Compose para estes comandos, diretórios `restoration/` e `origin/` no `tmpfiles.d`, timer que alerte com `isolated-origin status` e troca do volume ativo no Compose de produção, sem a qual `portfolio.service` não pode voltar depois de uma restauração.
 - **Worker (P3r):** o worker consulta `app.erasure_registry_state(uuid, uuid)` (`SECURITY DEFINER`, dono `portfolio_erasure_trigger`, execução só para worker e migração) e recusa, sem eliminar nem reabrir, operação `pending` cujo registro já esteja `done`/`denied` (`outcome: "refused"`, `reason: "registry_closed"`); a recuperação de eliminações sem job também ignora esses pedidos para não reenfileirar um registro encerrado. API e worker continuam sem privilégio direto na tabela e na sequência do registro.
 
 **Verificar:** `pnpm --filter @portfolio/operations test:integration` cobre `restoration*.int.test.ts` com PostgreSQL real e chaves de teste distintas, `pg_restore`/`pg_dump` da imagem fixada por digest, casos (a) a (g), precedência/tie/sequência, configuração v4→v5, falhas fechadas e `hold/` antigo, backup legado 0.4.2 restaurado após migração, duas restaurações com relógio injetado compartilhado e limpeza do dump claro em interrupção; `pnpm --filter @portfolio/worker test:integration` cobre a recusa do worker e da recuperação com registro encerrado; `pnpm --filter @portfolio/db db:check` e `src/roles.int.test.ts` confirmam a nova função e os privilégios exatos.
@@ -279,18 +279,19 @@ Siga na ordem. Cada bloco roda em um shell novo e começa carregando `~/portfoli
 
 | Comando | Efeito |
 | --- | --- |
-| `fetch-backup --list` e `--set <prefixo>/<período>` | Baixa e confere um conjunto, os pacotes `config/` necessários e todos os lotes de `erasures/` e `hold/`. Só precisa do token de leitura. Repita para completar ou trazer o lote final |
+| `fetch-backup --list` e `--set <prefixo>/<período>` | Baixa e confere um conjunto, os pacotes `config/` necessários e todos os lotes de `erasures/` e `hold/`. Só precisa do token de leitura. Repita para completar, reparar ou trazer o lote final |
 | `restore-backup config` | Grava a configuração vigente decifrada em um arquivo `0600` novo |
 | `restore-backup load` | Restaura em banco novo, vazio e provisionado |
 | `restore-backup merge` | Aplica as eliminações e remove sessões, tokens e concessões, em uma só transação |
 | `restore-backup verify` | Confere o banco antes do tráfego |
+| `restore-backup recompose` e `erasure-recompose` | Refazem a exportação final que regrediu: o primeiro une os lotes e grava o pedido; o segundo, no job que tem a chave de assinatura, assina e publica |
 | `isolated-origin register`, `status`, `discard`, `recover` | Registro, prazo, descarte e identidade da origem |
 
-`load`, `merge` e `discard` exigem `--dry-run` (mostra o alvo e o código, sem mudar nada) ou `--confirm <código>`. O código muda com o backup, o banco ou o diretório.
+`load`, `merge`, `recompose`, `erasure-recompose`, `register`, `discard` e `recover` exigem `--dry-run` (mostra o plano e o código, sem mudar nada) ou `--confirm <código>`. O código resume tudo o que determina o efeito: diretório de trabalho, backup, lotes e união, configuração, autorização, janela sem cobertura, banco ou árvore de destino e o texto mostrado. Ele é recalculado sob a trava, sobre os mesmos bytes que serão usados; qualquer mudança exige outra simulação. A trava fica na raiz de `WORK`: um segundo processo sai com erro sem tocar em nada.
 
 #### 1. Preparar
 
-Quem executa precisa de acesso ao Docker, do token R2 **somente leitura**, da chave privada `age`, do inventário de configuração e das chaves públicas de assinatura, todos do proprietário. `WORK` guarda só arquivos cifrados, o estado e a auditoria. `KEYS` guarda segredos em claro e precisa estar em memória (`tmpfs`).
+Quem executa precisa de acesso ao Docker, do token R2 **somente leitura**, da chave privada `age`, do inventário de configuração e das chaves públicas de assinatura, todos do proprietário. `WORK` guarda só arquivos cifrados, o estado e a auditoria. `KEYS` guarda segredos em claro e precisa estar em memória (`tmpfs`). Use `bash`.
 
 ```sh
 umask 077
@@ -303,25 +304,56 @@ KEYS=/run/portfolio-restore
 OPS_IMAGE='<imagem operations por digest>'
 API_IMAGE='<imagem api por digest>'
 PG_IMAGE='postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5'
-R2_NET=bridge                     # no host de produção, portfolio-net-egress-r2
+R2_NET=portfolio-net-egress-r2    # sem o stack do portfolio no host, bridge
+STACK=portfolio                   # projeto do Compose que usa a origem
+OLD=portfolio_postgres-data       # volume da origem
 NEW=portfolio-restored            # contêiner, volume e rede do banco novo
+MEMORY=1g                         # memória de cada job
+TMP_SIZE=256m                     # parte dela que pode guardar o dump em claro
 dk() { docker --context "$CTX" "$@"; }
-job() { # job <rede> <imagem> <arquivo de ambiente> <comando...>
-  net=$1; image=$2; vars=$3; shift 3
-  dk run --rm --init --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-    --cap-drop ALL --security-opt no-new-privileges:true --memory 1g \
-    --user "$JOB_USER" --network "$net" --env-file "$KEYS/$vars" \
-    -v "$WORK:/restore" -v "$KEYS:/keys" "$image" "$@"
+service() { # contêineres de um serviço do Compose, inclusive parados
+  dk ps -aq --filter "label=com.docker.compose.project=$STACK" \
+    --filter "label=com.docker.compose.service=$1"
+}
+job() { # job <rede> <imagem> "<ambientes>" "<montagens>" <comando...>
+  local net=$1 image=$2 vars=$3 mounts=$4 name
+  shift 4
+  set -- "$image" "$@"
+  for name in $vars; do set -- --env-file "$KEYS/$name.env" "$@"; done
+  for name in $mounts; do
+    case $name in
+      work) set -- --mount "type=bind,src=$WORK,dst=/restore" "$@" ;;
+      recompose) set -- --mount "type=bind,src=$WORK/recompose,dst=/restore/recompose" "$@" ;;
+      clear) set -- --mount "type=bind,src=$KEYS/clear,dst=/clear" "$@" ;;
+      work/*) set -- --mount "type=bind,src=$WORK/${name#work/},dst=/restore/${name#work/},readonly" "$@" ;;
+      *) set -- --mount "type=bind,src=$KEYS/$name,dst=/keys/$name,readonly" "$@" ;;
+    esac
+  done
+  dk run --rm --init --read-only --tmpfs "/tmp:rw,noexec,nosuid,nodev,size=$TMP_SIZE" \
+    --cap-drop ALL --security-opt no-new-privileges:true \
+    --memory "$MEMORY" --memory-swap "$MEMORY" --user "$JOB_USER" --network "$net" "$@"
+}
+stage() { # restore-backup sobre o banco novo; só o estado e a auditoria são graváveis
+  job "$NEW" "$OPS_IMAGE" "restore target" \
+    "work work/backup work/config work/erasures work/hold identity.txt inventory.json authorization.json" \
+    dist/cli/restore-backup.js "$@"
+}
+recompose() { # restore-backup recompose; o banco novo só dá o relógio
+  job "$NEW" "$OPS_IMAGE" "restore target" \
+    "work work/backup work/erasures work/hold identity.txt authorization.json" \
+    dist/cli/restore-backup.js recompose "$@"
 }
 own() { [ "$JOB_USER" = 0:0 ] || chown "$JOB_USER" "$@"; }
 VARS
 . ~/portfolio-restore.sh
-install -d -m 0700 "$WORK" "$KEYS"
-own "$WORK" "$KEYS"
+install -d -m 0700 "$WORK" "$KEYS" "$KEYS/clear"
+own "$WORK" "$KEYS" "$KEYS/clear"
 stat -f -c %T "$KEYS"             # precisa responder tmpfs
 ```
 
-Copie para `KEYS` a chave privada (`identity.txt`, como o `age-keygen` a gera) e o inventário (`inventory.json`), e crie `restore.env`:
+Cada job recebe só os arquivos e as variáveis que lê, somente leitura quando não grava neles. Não junte os arquivos de ambiente nem monte `KEYS` ou `WORK` inteiros.
+
+Copie para `KEYS` a chave privada (`identity.txt`, como o `age-keygen` a gera) e o inventário (`inventory.json`), e crie `r2.env` e `restore.env`:
 
 ```json
 {
@@ -340,12 +372,16 @@ PORTFOLIO_R2_ENDPOINT=https://<conta>.r2.cloudflarestorage.com
 PORTFOLIO_R2_BUCKET=<bucket de backups>
 PORTFOLIO_R2_ACCESS_KEY_ID=<token somente leitura>
 PORTFOLIO_R2_SECRET_ACCESS_KEY=<segredo do token>
+```
+
+```dotenv
 PORTFOLIO_SIGNING_PUBLIC_KEYS={"<keyRef>":"<pública Ed25519>"}
 PORTFOLIO_RESTORATION_DIRECTORY=/restore
+PORTFOLIO_TEMP_DIRECTORY=/tmp/restore
 PORTFOLIO_CONFIG_INVENTORY_FILE=/keys/inventory.json
 PORTFOLIO_AGE_IDENTITY_FILE=/keys/identity.txt
 PORTFOLIO_RESTORATION_AUTHORIZATION_FILE=/keys/authorization.json
-PORTFOLIO_RESTORED_CONFIG_FILE=/keys/config.json
+PORTFOLIO_RESTORED_CONFIG_FILE=/clear/config.json
 PORTFOLIO_EXPECTED_MIGRATIONS_HASH=<migrationsHash do manifesto da release de destino>
 ```
 
@@ -353,56 +389,88 @@ O inventário precisa listar a versão gravada no backup e a vigente. Se houve r
 
 ```sh
 . ~/portfolio-restore.sh
-chmod 0600 "$KEYS"/*
-own "$KEYS"/*
+chmod 0600 "$KEYS"/*.*
+own "$KEYS"/*.*
 ```
 
 #### 2. Fechar a origem
 
+**Impeça que um reinício a traga de volta.** `portfolio.service` sobe o stack no boot, com a API, o worker e o PostgreSQL sobre o volume antigo. Desabilite-o antes de tudo; o stack em execução não muda:
+
+```sh
+systemctl disable portfolio.service
+systemctl is-enabled portfolio.service || true   # precisa responder disabled
+```
+
 **Banco original acessível.** A exportação final é obrigatória, sem exceção. Pare a API e o worker, anote o instante e só então exporte, com o job `erasure-export` de sempre, que é quem tem a chave de assinatura. Anote também a `key` que ele imprime.
 
 ```sh
+. ~/portfolio-restore.sh
+for name in api-a api-b worker; do for id in $(service "$name"); do dk stop "$id"; done; done
 date -u +%FT%TZ                   # no host do banco: é o mesmo relógio
+```
+
+```sh
 systemctl start portfolio-erasure-export.service
 journalctl -u portfolio-erasure-export.service -n 5 --no-pager
 ```
 
-O `systemctl` acima exige `portfolio.service` ativo: pare só os contêineres da API e do worker, não a unidade. Faça também um backup do estado atual, se ele ainda for possível.
+O job exige `portfolio.service` ativo: não pare a unidade antes dele. Faça também um backup do estado atual, se ele ainda for possível.
 
-**Perda total.** Vale quando o banco original não existe mais ou não pode ser lido. Falha temporária do R2 não é perda total. Anote o instante da perda, se for conhecido.
+**Perda total.** Vale quando o banco original não existe mais ou não pode ser lido. Falha temporária do R2 não é perda total. Anote o instante da perda, se for conhecido, e pare a API e o worker do mesmo modo.
 
 **Incidente de segurança.** Antes de seguir, revogue as autorizações do aplicativo no GitHub e gire as credenciais ([Spec 004, 8.2](../specs/004-infraestrutura.md)). Guarde a evidência, sem tokens.
 
 Pare o contêiner da origem com `docker stop`, nunca com `docker kill`, e remova só o contêiner. O volume fica para o passo 9.
 
+```sh
+. ~/portfolio-restore.sh
+for id in $(service postgres); do dk stop "$id" && dk rm "$id"; done
+```
+
 #### 3. Baixar
 
 ```sh
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" restore.env dist/cli/fetch-backup.js --list
+job "$R2_NET" "$OPS_IMAGE" r2 "" dist/cli/fetch-backup.js --list
 ```
 
 Escolha o conjunto e baixe-o. Prefira o `daily/` mais recente:
 
 ```sh
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" restore.env dist/cli/fetch-backup.js --set <daily/AAAA-MM-DD>
+job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work inventory.json" \
+  dist/cli/fetch-backup.js --set <daily/AAAA-MM-DD>
 ```
 
 Confira na saída o `id` do backup e a última `coverage`. Com o banco original acessível, a `key` do lote mais recente é a que o passo 2 imprimiu.
 
-Para um backup local (`pre-migration` ou `manual`) ou um conjunto guardado em `hold/`, que o comando não baixa, copie `<id>/` como `$WORK/backup`, os pacotes `config-v<N>.json.enc` para `$WORK/config` e os lotes para `$WORK/erasures`, com diretórios `0700`, arquivos `0600` e o dono `JOB_USER`.
+Compare `TMP_SIZE` com o tamanho de `$WORK/backup/database.dump.age`: ele precisa ser maior, e `MEMORY` precisa de três vezes o tamanho do dump mais 512 MB. Ajuste os dois em `~/portfolio-restore.sh` se for preciso. O dump em claro só existe nesse `tmpfs` e some com o contêiner, mesmo com `SIGKILL`; `load` recusa um diretório em disco.
+
+Para um backup local (`pre-migration` ou `manual`) ou um conjunto guardado em `hold/`, que o comando não baixa, copie `<id>/` como `$WORK/backup`, os pacotes `config-v<N>.json.enc` para `$WORK/config` e os lotes para `$WORK/erasures`, e crie `$WORK/hold`, com diretórios `0700`, arquivos `0600` e o dono `JOB_USER`.
 
 #### 4. Obter a configuração vigente
 
 ```sh
 . ~/portfolio-restore.sh
-job none "$OPS_IMAGE" restore.env dist/cli/restore-backup.js config
+job none "$OPS_IMAGE" restore "work/backup work/config identity.txt inventory.json clear" \
+  dist/cli/restore-backup.js config
 ```
 
-`$KEYS/config.json` tem os segredos em claro. Use-o para refazer `/etc/portfolio/*.env` em um host novo e as senhas do próximo passo. Não o copie para fora da memória.
+`$KEYS/clear/config.json` tem os segredos em claro. Use-o para refazer `/etc/portfolio/*.env` em um host novo e as senhas do próximo passo. Não o copie para fora da memória.
 
 #### 5. Criar o banco novo
+
+**Antes, prove que nada traz a origem de volta.** Só siga se o bloco responder `origem protegida`:
+
+```sh
+. ~/portfolio-restore.sh
+[ "$(systemctl is-enabled portfolio.service)" = disabled ] || { echo "portfolio.service volta no boot"; exit 1; }
+[ -z "$(dk ps -aq --filter "volume=$OLD")" ] || { echo "um contêiner ainda usa a origem"; exit 1; }
+echo "origem protegida"
+```
+
+Até a liberação, não inicie nem recarregue `portfolio.service`: os dois recriariam o PostgreSQL antigo. Para desfazer, veja "Abandonar".
 
 Sempre um contêiner, um volume e uma rede novos, em um cluster próprio: no mesmo servidor da origem, o descarte seria recusado. Crie `$KEYS/pg.env` e `$KEYS/provision.env`:
 
@@ -425,15 +493,20 @@ PORTFOLIO_BACKUP_PASSWORD=<da configuração vigente>
 dk network create --internal "$NEW"
 dk volume create "$NEW"
 dk run -d --name "$NEW" --network "$NEW" --network-alias restored-db --env-file "$KEYS/pg.env" \
-  --security-opt no-new-privileges:true -v "$NEW:/var/lib/postgresql" "$PG_IMAGE"
+  --restart unless-stopped --security-opt no-new-privileges:true \
+  -v "$NEW:/var/lib/postgresql" "$PG_IMAGE"
 until dk exec "$NEW" pg_isready -q -h 127.0.0.1 -U postgres -d portfolio; do sleep 1; done
-job "$NEW" "$API_IMAGE" provision.env node_modules/@portfolio/db/dist/cli/provision-roles.js
+job "$NEW" "$API_IMAGE" provision "" node_modules/@portfolio/db/dist/cli/provision-roles.js
 ```
 
-Acrescente a `restore.env` a URL do login de migração, e crie `$KEYS/migration.env` com a mesma URL em `DATABASE_URL`:
+Crie `$KEYS/target.env` e `$KEYS/migration.env`, com a mesma URL do login de migração:
 
 ```dotenv
 PORTFOLIO_RESTORE_DATABASE_URL=postgres://portfolio_migration:<senha>@restored-db:5432/portfolio
+```
+
+```dotenv
+DATABASE_URL=postgres://portfolio_migration:<senha>@restored-db:5432/portfolio
 ```
 
 Caracteres especiais da senha precisam de codificação percentual na URL.
@@ -457,55 +530,74 @@ Crie `$KEYS/authorization.json`. Os instantes são UTC (`date -u +%FT%TZ` neste 
 | Situação | Campo |
 | --- | --- |
 | Banco original acessível | `"source": { "kind": "available", "stoppedAt": "<instante do passo 2>", "finalBatch": "<key do passo 2>" }` |
-| Perda em instante desconhecido | omita `lossAt`; a cobertura é medida até agora |
+| Perda em instante desconhecido | omita `lossAt`; a cobertura é medida até a primeira simulação do `load` |
 | Perda total com intervalo sem cobertura, que o proprietário aceita | acrescente a `source`: `"acceptUncovered": { "reason": "<motivo>", "confirmedAt": "<instante>" }` |
 | Houve incidente | `"incident": { "confirmed": true, "evidence": "<referência da revogação no GitHub, sem token>" }` |
 
 ```sh
 . ~/portfolio-restore.sh
-chmod 0600 "$KEYS"/*
-own "$KEYS"/*
-job "$NEW" "$OPS_IMAGE" restore.env dist/cli/restore-backup.js load --dry-run
+chmod 0600 "$KEYS"/*.*
+own "$KEYS"/*.*
+stage load --dry-run
 ```
 
-Confira o banco, o backup e a cobertura mostrados. `residual_seconds` é o tempo sem cobertura de eliminações: informe-o ao proprietário. Depois confirme com o código impresso:
+Confira o banco, o backup e a cobertura mostrados. `residual_seconds` é o tempo sem cobertura de eliminações: informe-o ao proprietário. Se responder `final erasure export sequence regressed`, siga "Exportação final que regrediu". Senão, confirme com o código impresso:
 
 ```sh
 . ~/portfolio-restore.sh
-job "$NEW" "$OPS_IMAGE" restore.env dist/cli/restore-backup.js load --confirm <código>
+stage load --confirm <código>
 ```
+
+Cada etapa relê todos os lotes. Com 9.700 lotes de mil pedidos, são de 1 a 4 minutos e menos de 200 MB por etapa.
 
 #### 7. Migrar, aplicar as eliminações e recriar o owner
 
 ```sh
 . ~/portfolio-restore.sh
-job "$NEW" "$API_IMAGE" migration.env node_modules/@portfolio/db/dist/cli/migrate.js
-job "$NEW" "$OPS_IMAGE" restore.env dist/cli/restore-backup.js merge --dry-run
+job "$NEW" "$API_IMAGE" migration "" node_modules/@portfolio/db/dist/cli/migrate.js
+stage merge --dry-run
 ```
 
 `erase` e `keep` são os pedidos conhecidos que eliminam ou preservam mensagens. Confirme:
 
 ```sh
 . ~/portfolio-restore.sh
-job "$NEW" "$OPS_IMAGE" restore.env dist/cli/restore-backup.js merge --confirm <código>
+stage merge --confirm <código>
 ```
 
-Leve ao proprietário cada linha `owner decision`: é um pedido que falhou e não eliminou a mensagem. Depois acrescente `PORTFOLIO_ORGANIZATION_ID=<o mesmo da API>` a `migration.env` e recrie o owner:
+Leve ao proprietário cada linha `owner decision`: é um pedido que falhou e não eliminou a mensagem. Depois crie `$KEYS/owner.env` e `$KEYS/owner.json`, com os dados do owner, que nunca entram por argumento:
+
+```dotenv
+PORTFOLIO_ORGANIZATION_ID=<o mesmo da API>
+PORTFOLIO_OWNER_FILE=/keys/owner.json
+```
+
+```json
+{
+  "email": "<e-mail do owner>",
+  "name": "<nome>",
+  "organizationName": "<organização>"
+}
+```
 
 ```sh
 . ~/portfolio-restore.sh
-job "$NEW" "$API_IMAGE" migration.env node_modules/@portfolio/db/dist/cli/bootstrap-owner.js \
-  --email <e-mail do owner> --name <nome> --organization-name <organização>
+chmod 0600 "$KEYS"/*.*
+own "$KEYS"/*.*
+job "$NEW" "$API_IMAGE" "migration owner" owner.json \
+  node_modules/@portfolio/db/dist/cli/bootstrap-owner.js
 ```
 
 #### 8. Conferir e liberar
 
 ```sh
 . ~/portfolio-restore.sh
-job "$NEW" "$OPS_IMAGE" restore.env dist/cli/restore-backup.js verify
+stage verify
 ```
 
-Só libere tráfego depois de `restoration verify completed`. Então aponte a API e o worker para o banco novo, confira a prontidão, um cookie antigo (`401`) e o login do owner, e faça um backup externo novo. **Pendente em `infra/compose`:** o Compose de produção fixa o volume `postgres-data`, e ainda não há arquivo versionado que o troque pelo volume restaurado. Não suba o stack antigo depois da troca, porque ele voltaria a usar a origem.
+Só libere tráfego depois de `restoration verify completed`. Então aponte a API e o worker para o banco novo e anote o instante da troca (`date -u +%FT%TZ`): é dele que correm os 7 dias da origem. Confira a prontidão, um cookie antigo (`401`) e o login do owner, e faça um backup externo novo.
+
+**Pré-requisito da liberação em produção (`infra/compose`, ainda pendente):** o Compose de produção fixa o volume `postgres-data`, e não há arquivo versionado que o troque pelo volume restaurado. Sem isso, `portfolio.service` continua desabilitado, porque subir o stack voltaria a usar a origem. Só o reabilite (`systemctl enable`) com o Compose já apontado para o volume novo, conferido com `docker compose config`.
 
 Por fim, apague os segredos em claro:
 
@@ -514,28 +606,32 @@ Por fim, apague os segredos em claro:
 rm -rf "$KEYS"
 ```
 
-Guarde `$WORK/audit.jsonl` com a evidência e apague o resto de `$WORK` quando não precisar mais repetir a restauração.
+Guarde `$WORK/audit.jsonl` (e `$WORK/recompose/audit.jsonl`, se existir) com a evidência e apague o resto de `$WORK` quando não precisar mais repetir a restauração.
 
 #### 9. Registrar a origem
 
-A origem fica parada, sem contêiner e fora de rotas e backups. O registro começa o prazo de 7 dias (`PORTFOLIO_ORIGIN_RETENTION_DAYS` muda o padrão). Acrescente a `~/portfolio-restore.sh`:
+A origem fica parada, sem contêiner e fora de rotas e backups. O prazo é de 7 dias a partir da troca, não do registro (`PORTFOLIO_ORIGIN_RETENTION_DAYS` muda o padrão). Acrescente a `~/portfolio-restore.sh`:
 
 ```sh
 cat >> ~/portfolio-restore.sh <<'VARS'
-OLD=portfolio_postgres-data       # volume da origem
 ACTIVE=portfolio-restored         # contêiner do banco ativo
 ACTIVE_VOLUME=portfolio-restored  # volume do banco ativo
 ORIGIN_ID=origin-2026-12-25
 ORIGIN=/var/lib/portfolio/origin/2026-12-25
-origin() {
+origin() { # origin <verbo> [opções]; só discard grava no volume da origem
+  local verb=$1 access=ro
+  shift
   # O Docker criaria um volume vazio no lugar de um nome errado ou já removido.
   dk volume inspect "$OLD" "$ACTIVE_VOLUME" >/dev/null || return 1
+  [ "$verb" != discard ] || access=rw
+  set -- "$OPS_IMAGE" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"
+  if [ "$verb" != status ]; then
+    set -- --pid host --cap-add SYS_PTRACE \
+      -v "$OLD:/origin:$access" -v "$ACTIVE_VOLUME:/active:ro" "$@"
+  fi
   dk run --rm --init --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
-    --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE --cap-add SYS_PTRACE \
-    --security-opt no-new-privileges:true --pid host --network "container:$ACTIVE" \
-    --env-file "$ORIGIN/origin.env" -v "$ORIGIN:/state" \
-    -v "$OLD:/origin" -v "$ACTIVE_VOLUME:/active:ro" \
-    "$OPS_IMAGE" dist/cli/isolated-origin.js "$@" --origin-id "$ORIGIN_ID"
+    --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE --security-opt no-new-privileges:true \
+    --network "container:$ACTIVE" --env-file "$ORIGIN/origin.env" -v "$ORIGIN:/state" "$@"
 }
 VARS
 . ~/portfolio-restore.sh
@@ -549,17 +645,25 @@ DATABASE_URL=postgres://portfolio_backup:<senha>@127.0.0.1:5432/portfolio
 PORTFOLIO_ORIGIN_STATE_DIRECTORY=/state
 PORTFOLIO_ORIGIN_DATA_PATH=/origin/18/docker
 PORTFOLIO_ACTIVE_DATA_PATH=/active
+PORTFOLIO_ORIGIN_SWITCHED_AT=<instante da troca, do passo 8>
 PORTFOLIO_ORIGIN_CONFIRMATION_FILE=/state/confirmation.json
 ```
 
 ```sh
 . ~/portfolio-restore.sh
-origin register
+origin register --dry-run
+```
+
+Confira caminho, datas e cluster, e confirme:
+
+```sh
+. ~/portfolio-restore.sh
+origin register --confirm <código>
 ```
 
 Se o banco ativo tiver tablespaces ou `pg_wal` em outro volume, monte cada um também neste job, no mesmo caminho em que o PostgreSQL o vê.
 
-**Usuário do job.** Na imagem oficial do PostgreSQL 18, o volume fica em `/var/lib/postgresql`, os dados em `18/docker`, e `18` pertence ao root. O usuário do servidor (UID 70 no Alpine, 999 no Debian) esvaziaria a origem e só então falharia ao removê-la. O job roda como root do contêiner, sem nenhuma capacidade além de `DAC_OVERRIDE`, para ler e remover arquivos de outro dono, e `SYS_PTRACE`, para ver se outro processo usa a origem. O volume ativo entra somente leitura. `--pid host` é obrigatório: se o job não enxergar o PostgreSQL ativo, também não enxergaria um que usasse a origem, e recusa. Qualquer usuário que não possa concluir é recusado antes da primeira remoção.
+**Usuário do job.** Na imagem oficial do PostgreSQL 18, o volume fica em `/var/lib/postgresql`, os dados em `18/docker`, e `18` pertence ao root. O usuário do servidor (UID 70 no Alpine, 999 no Debian) esvaziaria a origem e só então falharia ao removê-la. O job roda como root do contêiner, sem nenhuma capacidade além de `DAC_OVERRIDE`, para ler e remover arquivos de outro dono, e `SYS_PTRACE`, para ver se outro processo usa a origem. `--pid host` é obrigatório: se o job não enxergar o PostgreSQL ativo, também não enxergaria um que usasse a origem, e recusa. Qualquer usuário que não possa concluir é recusado antes da primeira remoção.
 
 #### 10. Descartar a origem
 
@@ -570,14 +674,7 @@ Acompanhe o prazo com `status`. Ele sai com 1 depois do vencimento, até o desca
 origin status
 ```
 
-Vencido o prazo, mostre o alvo:
-
-```sh
-. ~/portfolio-restore.sh
-origin discard --dry-run
-```
-
-Confira caminho, datas e cluster. O proprietário confirma esta origem, em arquivo próprio, distinto da autorização da restauração. Crie `$ORIGIN/confirmation.json`, `0600`:
+Vencido o prazo, o proprietário confirma esta origem, em arquivo próprio, distinto da autorização da restauração. Crie `$ORIGIN/confirmation.json`, `0600`:
 
 ```json
 {
@@ -587,6 +684,13 @@ Confira caminho, datas e cluster. O proprietário confirma esta origem, em arqui
   "confirmedAt": "2027-01-01T12:00:00Z"
 }
 ```
+
+```sh
+. ~/portfolio-restore.sh
+origin discard --dry-run
+```
+
+Confira caminho, datas, cluster e o tamanho da árvore. Nada é removido sem o código; se a origem ou a confirmação mudar, simule de novo:
 
 ```sh
 . ~/portfolio-restore.sh
@@ -606,20 +710,83 @@ tail -n 1 "$ORIGIN/audit.jsonl"
 
 `find` só pode listar `/origin/18`. `status` responde `origin discarded`, e a última linha da auditoria tem `"result":"removed"`. Backups locais e cópias no R2 têm prazos próprios ([Spec 004, 8.1](../specs/004-infraestrutura.md)).
 
+#### Exportação final que regrediu
+
+O registro do banco original acessível perdeu entradas que os lotes têm, e exportar de novo dá o mesmo resultado. A recomposição une os lotes válidos com essa exportação, e o resultado vira a exportação final. O primeiro job tem a chave `age` e não a de assinatura:
+
+```sh
+. ~/portfolio-restore.sh
+recompose --dry-run
+```
+
+Investigue com o proprietário por que o registro regrediu e confira `entries`, `regressed export` e `required`. Depois:
+
+```sh
+. ~/portfolio-restore.sh
+recompose --confirm <código>
+```
+
+O segundo job tem a chave de assinatura e o token de escrita, e não vê a chave `age` nem o resto de `WORK`. No host do banco original, separe só o que ele lê:
+
+```sh
+. ~/portfolio-restore.sh
+grep -E '^PORTFOLIO_(SIGNING_PRIVATE_KEY|SIGNING_KEY_REF|R2_[A-Z_]+)=' \
+  /etc/portfolio/erasure-export.env > "$KEYS/signing.env"
+echo PORTFOLIO_RECOMPOSITION_DIRECTORY=/restore/recompose >> "$KEYS/signing.env"
+job "$R2_NET" "$OPS_IMAGE" signing recompose dist/cli/erasure-recompose.js --dry-run
+```
+
+O `sha256` da união precisa ser igual ao do primeiro job. Confirme e apague a chave:
+
+```sh
+. ~/portfolio-restore.sh
+job "$R2_NET" "$OPS_IMAGE" signing recompose dist/cli/erasure-recompose.js --confirm <código>
+rm "$KEYS/signing.env"
+```
+
+Repita o download do passo 3, troque `finalBatch` pela `key` impressa e volte ao `load --dry-run`. Um job interrompido pode ser repetido: outro lote com a mesma união não muda o resultado.
+
+#### Abandonar a restauração
+
+Vale até a liberação do tráfego. Depois dela, o banco novo tem dados que a origem não tem.
+
+O dump em claro já sumiu com o contêiner do `load`. Restam os segredos em `KEYS` e o banco novo, que tem dados pessoais, mesmo com o `load` incompleto. Apague os dois:
+
+```sh
+. ~/portfolio-restore.sh
+rm -rf "$KEYS"
+dk rm -f "$NEW" || true
+dk volume rm "$NEW"
+dk network rm "$NEW"
+[ -z "$(dk volume ls -q --filter "name=^$NEW\$")" ] && [ ! -e "$KEYS" ] && echo "restauração abandonada"
+```
+
+`WORK` só tem arquivos cifrados e a auditoria: guarde-a e apague o resto. Se a origem ainda serve, traga o stack de volta com o volume antigo, que não foi alterado:
+
+```sh
+systemctl enable portfolio.service
+systemctl reload-or-restart portfolio.service
+systemctl is-enabled portfolio.service
+```
+
 #### Falhas comuns
 
 A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 
 | Mensagem | O que fazer |
 | --- | --- |
+| `confirmation code does not match` | Algo do plano mudou depois da simulação, e nada foi feito. Descubra o que mudou e simule de novo |
+| `another local backup operation is already running` | Outro processo usa `WORK` ou `ORIGIN`. Espere-o terminar |
 | `restore target database is not empty` | A URL aponta para outro banco, ou um `load` anterior parou no meio. Confira a URL; no segundo caso, veja "Retomar" |
 | `is not the one that this restoration loaded` ou `the API or the worker is connected` | Suspeite da URL primeiro: pode ser o banco ativo. Nada foi alterado |
 | `an incomplete erasure batch is newer than the last valid one` | Um envio parou antes do envelope assinado, e o conteúdo dele não é confiável. Com o banco original acessível, exporte de novo e baixe. Em perda total, só `acceptUncovered` do proprietário aceita o intervalo |
-| `final erasure export sequence regressed` | O registro do banco original perdeu entradas. Pare: a recomposição auditada existe só na biblioteca, porque precisa da chave de assinatura |
-| `erasure batch <key> is invalid` | Compare com o R2. Se só a cópia local está ruim, apague o diretório dela em `$WORK/erasures` e baixe de novo |
+| `final erasure export sequence regressed` | Siga "Exportação final que regrediu" |
+| `erasure batch <key> is invalid` | Baixe de novo: um lote truncado é trocado pelo do R2. Se a mensagem continuar, o R2 não o tem, e a cópia local fica como evidência. Compare com `hold/` e decida com o proprietário |
+| `the filesystem refused the operation (ENOSPC)` no `load` | O dump não coube no `tmpfs`. Aumente `TMP_SIZE` e `MEMORY` |
 | `PORTFOLIO_... is not readable by the job user` | O arquivo não pertence a `JOB_USER`. Repita o `chmod` e o `own` do passo 6 |
 | `target_in_use` ou `origin target is in use` | Veja abaixo |
 | `target_identity_mismatch` depois de reiniciar o host | O número do disco pode ter mudado. Veja "Retomar" |
+| `target_identity_unavailable` | O registro é de uma versão que não gravava a identidade. Veja "Retomar" |
 
 **Origem em uso.** Liste quem usa o volume, inclusive contêineres parados, e remova só os da origem:
 
@@ -640,14 +807,15 @@ dk run --rm --user 0:0 --network none --entrypoint rm -v "$OLD:/origin" "$OPS_IM
 
 | Parou em | Como continuar |
 | --- | --- |
-| Download | Repita o mesmo comando; só falta o que não chegou inteiro |
+| Download | Repita o mesmo comando: ele completa o que falta e troca o que ficou truncado |
 | `load` | O banco parcial não serve. Mude `NEW` em `~/portfolio-restore.sh` (por exemplo, `portfolio-restored-2`), repita os passos 5 e 6 e só depois remova o contêiner, a rede e o volume parciais |
 | Migrações, `bootstrap-owner` ou `verify` | Repita |
 | `merge` | Repita `--dry-run` e `--confirm`: ou tudo foi aplicado, ou nada. Se o owner já tinha sido recriado, recrie-o de novo |
+| `recompose` ou `erasure-recompose` | Repita `--dry-run` e `--confirm`. Um pedido novo substitui o anterior e invalida o código dele |
 | `discard` | Repita `--dry-run` e `--confirm`: o que resta da origem está no volume, com o nome original ou `.portfolio-discard-*`, e a remoção continua dali. Se responder `confirmation_predates_removal`, tudo já tinha sido removido, e o proprietário precisa confirmar de novo, com instante posterior |
-| Reinício do host | `KEYS` se perdeu: refaça os arquivos do passo 1. Se o descarte responder `target_identity_mismatch`, use `recover` |
+| Reinício do host | `KEYS` se perdeu: refaça os arquivos do passo 1. O banco novo volta sozinho; a origem não, por causa do passo 2. Se o descarte responder `target_identity_mismatch`, use `recover` |
 
-`origin recover` só aceita o mesmo diretório. Leia a identidade pelo job e crie `confirmation.json` com `"kind": "origin-identity-change"`, `targetDev` e `targetIno` com esses valores, além de `originId`, `owner` e `confirmedAt`:
+`origin recover` só aceita o mesmo diretório. Leia a identidade pelo job:
 
 ```sh
 . ~/portfolio-restore.sh
@@ -655,14 +823,26 @@ dk run --rm --user 0:0 --network none --entrypoint stat -v "$OLD:/origin:ro" "$O
   -c '%d %i' /origin/18/docker
 ```
 
+O proprietário confirma em `confirmation.json`, com `originId`, `owner`, `confirmedAt` e o tipo:
+
+| Situação | `kind` |
+| --- | --- |
+| O registro tem identidade, e o número do disco mudou (`target_identity_mismatch`) | `origin-identity-change`, com `targetDev` e `targetIno` lidos acima, como texto |
+| Registro de versão anterior, sem identidade (`target_identity_unavailable`) | `origin-identity`, sem outros campos. Só confirme se tiver certeza de que o diretório é a origem: não há registro com que comparar |
+
 ```sh
 . ~/portfolio-restore.sh
-origin recover
+origin recover --dry-run
+```
+
+```sh
+. ~/portfolio-restore.sh
+origin recover --confirm <código>
 ```
 
 Se a origem sumiu sem que o descarte tenha sido concluído, o estado continua pendente de propósito: nada prova onde os dados estão. Investigue antes de apagar o registro.
 
-**Limites.** O job vê as montagens de todo processo em execução no host, mas um contêiner parado não aparece, por isso a lista do `docker ps -a`. O `bootstrap-owner` ainda recebe e-mail e nome por argumento. `systemd-tmpfiles` ainda não cria `restoration/` e `origin/`; o passo a passo os cria.
+**Limites.** O job vê as montagens de todo processo em execução no host, mas um contêiner parado não aparece, por isso a lista do `docker ps -a`. `KEYS` fica em `tmpfs`, que o host pode mandar para o swap; os jobs não usam swap. Contêineres da API e do worker criados fora do Compose não aparecem em `service`: confira com `dk ps`. `systemd-tmpfiles` ainda não cria `restoration/` e `origin/`; o passo a passo os cria.
 
 ### Envio ao R2, GFS, pacote de configuração e verificação (P3q)
 

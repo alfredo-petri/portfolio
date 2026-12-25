@@ -42,6 +42,7 @@ import {
 } from "./restoration-config.ts"
 import { readMigrationsHash, readTableCounts } from "./snapshot.ts"
 import { scanResiduals, cleanupActiveTempDirectories, withTempDirectory } from "./temp.ts"
+import { traceStage } from "./trace.ts"
 
 export type FinalExportRecompositionInput = {
   entries: ErasureEntry[]
@@ -285,21 +286,16 @@ const validateEntriesAgainstEnvelope = (
   }
 }
 
-// Decryption of a ciphertext seen again: cycles without new erasures export the same content.
-type EntryCache = Map<string, ErasureEntry[]>
-
 const parseStoredBatch = async ({
   stored,
   signingPublicKeys,
   ageIdentity,
   label,
-  cache,
 }: {
   stored: StoredErasureBatch
   signingPublicKeys: SigningPublicKeys
   ageIdentity: string
   label: string
-  cache?: EntryCache
 }): Promise<{ envelope: ErasureEnvelope; entries: ErasureEntry[] }> => {
   let parsedEnvelope: ErasureEnvelope
   try {
@@ -327,33 +323,18 @@ const parseStoredBatch = async ({
   } catch {
     throw new Error(`${label} is invalid`)
   }
-  const content = createHash("sha256").update(stored.ciphertext).digest("hex")
-  let entries = cache?.get(content)
-  if (entries === undefined) {
-    try {
-      entries = await decryptErasureBatch({
-        envelope,
-        ciphertext: stored.ciphertext,
-        ageIdentity,
-        signingPublicKey: publicKey,
-      })
-      validateEntriesAgainstEnvelope(entries, envelope)
-    } catch {
-      throw new Error(`${label} is invalid`)
-    }
-    if (cache) {
-      if (cache.size >= 2) cache.clear()
-      cache.set(content, entries)
-    }
-    return { envelope, entries }
-  }
   try {
-    // The same content seen with another envelope must still match this envelope's sequence.
+    const entries = await decryptErasureBatch({
+      envelope,
+      ciphertext: stored.ciphertext,
+      ageIdentity,
+      signingPublicKey: publicKey,
+    })
     validateEntriesAgainstEnvelope(entries, envelope)
+    return { envelope, entries }
   } catch {
     throw new Error(`${label} is invalid`)
   }
-  return { envelope, entries }
 }
 
 const compareBatchCoverage = (
@@ -370,7 +351,6 @@ type ExistingBatches = {
   maxEnvelopeSequence: string
   latest: ErasureEnvelope | null
   digest: string
-  cache: EntryCache
 }
 
 const loadExistingBatches = async ({
@@ -388,7 +368,6 @@ const loadExistingBatches = async ({
 }): Promise<ExistingBatches> => {
   const references: ValidatedErasureBatch[] = []
   const digest = createHash("sha256")
-  const cache: EntryCache = new Map()
   let maxEnvelopeSequence = "0"
   let latest: ErasureEnvelope | null = null
   for (const source of sources) {
@@ -405,7 +384,6 @@ const loadExistingBatches = async ({
           signingPublicKeys,
           ageIdentity,
           label: `erasure batch ${key}`,
-          cache,
         })
       } catch (error) {
         // One rejected batch blocks the entire union, even when other cumulative batches are
@@ -425,7 +403,7 @@ const loadExistingBatches = async ({
       }
     }
   }
-  return { references, maxEnvelopeSequence, latest, digest: digest.digest("hex"), cache }
+  return { references, maxEnvelopeSequence, latest, digest: digest.digest("hex") }
 }
 
 // An export interrupted before its signed envelope proves nothing about its content. When it is
@@ -476,14 +454,14 @@ const validateCoverage = async ({
   if (!latest) {
     failures.push("erasure batch is missing")
   } else {
-    if (BigInt(latest!.sequence) < BigInt(manifest.erasureSequence)) {
+    if (BigInt(latest.sequence) < BigInt(manifest.erasureSequence)) {
       failures.push("erasure batch sequence is older than the backup")
     }
-    if (Date.parse(latest!.coverageAt) < snapshotAt.getTime()) {
+    if (Date.parse(latest.coverageAt) < snapshotAt.getTime()) {
       failures.push("erasure batch coverage precedes the backup snapshot")
     }
   }
-  const covered = latest ? Date.parse(latest!.coverageAt) : -Infinity
+  const covered = latest ? Date.parse(latest.coverageAt) : -Infinity
   const newer = residues.filter((key) => (coverageFromBatchKey(key) ?? Infinity) >= covered)
   if (newer.length > 0) {
     failures.push(
@@ -493,7 +471,7 @@ const validateCoverage = async ({
   if (endpoint.getTime() < snapshotAt.getTime()) {
     failures.push("coverage end precedes the backup snapshot")
   }
-  const latestCoverage = latest ? Date.parse(latest!.coverageAt) : snapshotAt.getTime()
+  const latestCoverage = latest ? Date.parse(latest.coverageAt) : snapshotAt.getTime()
   const residualWindowMs = Math.max(0, endpoint.getTime() - latestCoverage)
   if (failures.length === 0 && residualWindowMs > maxCoverageGapMs) {
     failures.push("erasure coverage gap exceeds the configured limit")
@@ -646,21 +624,9 @@ const persistFinalExport = async ({
   union: ErasureUnion
   clock: Clock
 }): Promise<FinalErasureBatch> => {
-  let batch: ErasureBatch
-  try {
-    batch = await source.exportFinal()
-  } catch (error) {
-    throw new Error("final erasure export from the original database failed", { cause: error })
-  }
-  let parsed = await parseStoredBatch({
-    stored: { envelope: batch.envelope, ciphertext: batch.ciphertext },
-    signingPublicKeys,
-    ageIdentity,
-    label: "final erasure batch",
-  })
-  if (Date.parse(parsed.envelope.coverageAt) < source.stoppedAt.getTime()) {
-    throw new Error("final erasure export coverage precedes the write stop")
-  }
+  const exported = await readFinalExport({ source, signingPublicKeys, ageIdentity })
+  let batch = exported.batch
+  let parsed = { envelope: exported.envelope, entries: exported.entries }
   if (BigInt(parsed.envelope.sequence) < minimumSequence) {
     if (!source.recomposeFinal || !source.auditRecomposition) {
       throw new Error("final erasure export sequence regressed")
@@ -722,24 +688,64 @@ const persistFinalExport = async ({
   return final
 }
 
+export type FinalRecompositionOptions = Pick<
+  RestorationBundleOptions,
+  "backupDirectory" | "signingPublicKeys" | "ageIdentity" | "clock" | "erasureSources" | "alert"
+> & {
+  authorization: RestorationAuthorization
+  source: Pick<Extract<RestorationSource, { kind: "available" }>, "stoppedAt" | "exportFinal">
+}
+
 export type FinalRecompositionPlan = {
   manifestId: string
-  // The regressed export of the accessible original database and the union that replaces it.
+  finalEnvelope: ErasureEnvelope
+  erasuresDigest: string
   exportedSequence: string
   minimumSequence: string
+  // Union of every valid batch with the regressed export, which stays as evidence.
   sequence: string
   coverageAt: string
   entries: ErasureEntry[]
 }
 
-// Plans the audited recomposition of a regressed final export from the accessible original
-// database: the union of every valid batch with the export it produced. It changes nothing; the
-// caller asks the owner for the own confirmation, and a job holding the signing key signs it.
-export const planFinalRecomposition = async (
-  options: Omit<RestorationBundleOptions, "source"> & {
-    source: Extract<RestorationSource, { kind: "available" }>
+const minimumFinalSequence = (existing: ExistingBatches, manifest: BackupManifest): bigint => {
+  const batches = BigInt(existing.maxEnvelopeSequence)
+  const backup = BigInt(manifest.erasureSequence)
+  return batches > backup ? batches : backup
+}
+
+const readFinalExport = async ({
+  source,
+  signingPublicKeys,
+  ageIdentity,
+}: Pick<FinalRecompositionOptions, "source" | "signingPublicKeys" | "ageIdentity">): Promise<{
+  batch: ErasureBatch
+  envelope: ErasureEnvelope
+  entries: ErasureEntry[]
+}> => {
+  let batch: ErasureBatch
+  try {
+    batch = await source.exportFinal()
+  } catch (error) {
+    throw new Error("final erasure export from the original database failed", { cause: error })
   }
-): Promise<FinalRecompositionPlan | { regressed: false }> => {
+  const parsed = await parseStoredBatch({
+    stored: { envelope: batch.envelope, ciphertext: batch.ciphertext },
+    signingPublicKeys,
+    ageIdentity,
+    label: "final erasure batch",
+  })
+  if (Date.parse(parsed.envelope.coverageAt) < source.stoppedAt.getTime()) {
+    throw new Error("final erasure export coverage precedes the write stop")
+  }
+  return { batch, ...parsed }
+}
+
+// The same union that `recomposeFinal` receives, for a restoration whose signing key lives in
+// another job. It changes nothing; null means that the export did not regress.
+export const planFinalRecomposition = async (
+  options: FinalRecompositionOptions
+): Promise<FinalRecompositionPlan | null> => {
   const manifest = await verifyLocalBackup({
     directory: options.backupDirectory,
     signingPublicKeys: options.signingPublicKeys,
@@ -751,44 +757,24 @@ export const planFinalRecomposition = async (
     signingPublicKeys: options.signingPublicKeys,
     ageIdentity: options.ageIdentity,
     union,
+    ...(options.alert ? { alert: options.alert } : {}),
   })
-  const minimumSequence = [existing.maxEnvelopeSequence, manifest.erasureSequence].reduce(
-    (max, value) => (BigInt(value) > max ? BigInt(value) : max),
-    0n
-  )
-  let batch: ErasureBatch
-  try {
-    batch = await options.source.exportFinal()
-  } catch (error) {
-    throw new Error("final erasure export from the original database failed", { cause: error })
-  }
-  const parsed = await parseStoredBatch({
-    stored: { envelope: batch.envelope, ciphertext: batch.ciphertext },
-    signingPublicKeys: options.signingPublicKeys,
-    ageIdentity: options.ageIdentity,
-    label: "final erasure batch",
-  })
-  if (Date.parse(parsed.envelope.coverageAt) < options.source.stoppedAt.getTime()) {
-    throw new Error("final erasure export coverage precedes the write stop")
-  }
-  if (BigInt(parsed.envelope.sequence) >= minimumSequence) return { regressed: false }
-  // The regressed export is already one of the listed batches when it was published; adding it
-  // again with the same rank and content changes nothing in the union.
-  union.add({
-    entries: parsed.entries,
-    sequence: parsed.envelope.sequence,
-    coverageAt: parsed.envelope.coverageAt,
-  })
+  const minimumSequence = minimumFinalSequence(existing, manifest)
+  const { envelope, entries } = await readFinalExport(options)
+  if (BigInt(envelope.sequence) >= minimumSequence) return null
+  union.add({ entries, sequence: envelope.sequence, coverageAt: envelope.coverageAt })
   const united = union.result()
   if (BigInt(united.maxSequence) < minimumSequence) {
     throw new Error("final erasure export sequence regressed")
   }
   return {
     manifestId: manifest.id,
-    exportedSequence: parsed.envelope.sequence,
+    finalEnvelope: envelope,
+    erasuresDigest: existing.digest,
+    exportedSequence: envelope.sequence,
     minimumSequence: minimumSequence.toString(),
     sequence: united.maxSequence,
-    coverageAt: parsed.envelope.coverageAt,
+    coverageAt: envelope.coverageAt,
     entries: united.entries,
   }
 }
@@ -828,15 +814,11 @@ export const validateRestorationBundle = async (
   const effects = options.performEffects !== false
   if (options.source.kind === "available") {
     if (effects && options.preserveCurrentState) await options.preserveCurrentState()
-    const minimumSequence = [existing.maxEnvelopeSequence, manifest.erasureSequence].reduce(
-      (max, value) => (BigInt(value) > max ? BigInt(value) : max),
-      0n
-    )
     finalBatch = await persistFinalExport({
       source: options.source,
       signingPublicKeys: options.signingPublicKeys,
       ageIdentity: options.ageIdentity,
-      minimumSequence,
+      minimumSequence: minimumFinalSequence(existing, manifest),
       union,
       clock: options.clock,
     })
@@ -1419,14 +1401,18 @@ export const loadBackup = async (
       const clearDumpPath = join(tempDirectory, "database.dump")
       writeClearDump(clearDumpPath, clearDump)
       try {
-        await verifyDump({ path: clearDumpPath, binary: target.pgRestoreBinary, signal })
+        await traceStage("pg_restore --list", () =>
+          verifyDump({ path: clearDumpPath, binary: target.pgRestoreBinary, signal })
+        )
         abortIfRequested()
-        await runPgRestore({
-          connectionString: target.connectionString,
-          inputPath: clearDumpPath,
-          binary: target.pgRestoreBinary,
-          signal,
-        })
+        await traceStage("pg_restore", () =>
+          runPgRestore({
+            connectionString: target.connectionString,
+            inputPath: clearDumpPath,
+            binary: target.pgRestoreBinary,
+            signal,
+          })
+        )
       } finally {
         rmSync(clearDumpPath, { force: true })
       }
@@ -1488,15 +1474,17 @@ export const restoreIsolatedDatabase = async (
       }
       assertIncident(options.incident, options.bundle.source)
       operation.abortIfRequested()
-      const bundle = await validateRestorationBundle(options.bundle)
+      const bundle = await traceStage("validate", () => validateRestorationBundle(options.bundle))
       operation.abortIfRequested()
       await loadBackup({ ...target, tempRoot }, bundle, options.bundle.ageIdentity, operation)
       operation.abortIfRequested()
-      await target.migrate(target.connectionString)
+      await traceStage("migrate", () => target.migrate(target.connectionString))
       operation.abortIfRequested()
-      const { merge, sanitized } = await mergeErasures(target, bundle, options.bundle.clock)
+      const { merge, sanitized } = await traceStage("merge", () =>
+        mergeErasures(target, bundle, options.bundle.clock)
+      )
       operation.abortIfRequested()
-      await target.bootstrapOwner()
+      await traceStage("bootstrap-owner", () => target.bootstrapOwner())
       operation.abortIfRequested()
       return {
         manifestId: bundle.manifest.id,

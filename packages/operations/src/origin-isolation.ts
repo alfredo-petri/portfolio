@@ -127,6 +127,8 @@ export type RegisterOriginOptions = {
   switchedAt?: Date
   // Runs every check and returns the state that would be written, without writing it.
   simulate?: boolean
+  // State shown by the simulation: anything else is refused before it is written.
+  expected?: IsolatedOriginState
 } & OriginSafeguards
 
 export type CheckOriginExpiryOptions = {
@@ -147,6 +149,8 @@ export type DiscardOriginOptions = {
   // Runs every check and stops before the first change, without state or audit. The answer of an
   // attempt that would succeed is `simulated`; the confirmation is only checked when given.
   simulate?: boolean
+  // Tree shown by the simulation, checked again under the quarantine name right before the removal.
+  expectedTree?: TreeSummary | null
   audit?: (entry: OriginAuditEntry) => void
 } & OriginSafeguards
 
@@ -159,6 +163,8 @@ export type RecoverOriginIdentityOptions = {
   audit?: (entry: OriginAuditEntry) => void
   // Runs every check and returns the recovered state without writing state or audit.
   simulate?: boolean
+  // State shown by the simulation: anything else is refused before it is written.
+  expected?: IsolatedOriginState
 } & OriginSafeguards
 
 export type RecoverOriginIdentityResult =
@@ -269,6 +275,9 @@ const isSymlink = (path: string): boolean => {
     throw error
   }
 }
+
+const sameState = (left: IsolatedOriginState, right: IsolatedOriginState): boolean =>
+  canonicalJson(left) === canonicalJson(right)
 
 const readState = (directory: string): IsolatedOriginState => {
   const path = join(directory, STATE_FILE)
@@ -437,6 +446,9 @@ export const registerIsolatedOrigin = async (
     removalStartedAt: null,
   }
   if (options.simulate === true) return state
+  if (options.expected !== undefined && !sameState(state, options.expected)) {
+    throw new Error("origin target changed after the simulation")
+  }
   writeState(options.directory, state, durability)
   return state
 }
@@ -477,31 +489,36 @@ export const SIMULATED: DiscardOriginResult = { discarded: false, reason: "simul
 
 export const readIsolatedOrigin = (directory: string): IsolatedOriginState => readState(directory)
 
+// The origin as it is now, also under its quarantine name; null when it is absent, as after a removal
+// interrupted before its final record.
+export const summarizeOrigin = (state: IsolatedOriginState): TreeSummary | null => {
+  const { path } = originLocation(state, resolve(state.targetPath))
+  return pathPresent(path) ? summarizeTree(path) : null
+}
+
 // Short code, shown by the simulation and required to act, over everything that determines the
-// effect of a verb of the origin: the directory, the recorded state, the tree as it is, the
-// confirmed active database and the owner confirmation. Any change requires a new simulation.
-export const originPlanCode = (input: {
+// effect: the state directory, the recorded state and the next one, the tree as it is, the active
+// database, the owner confirmation and the text shown. Any change requires a new simulation.
+export const originPlanCode = (plan: {
   action: "register" | "discard" | "recover"
   directory: string
   state: IsolatedOriginState
+  next?: IsolatedOriginState
   active: { path: string; cluster: string }
   tree: TreeSummary | null
   confirmation: unknown
+  summary: string
 }): string => {
-  const directory = directoryIdentity(input.directory)
+  const directory = directoryIdentity(plan.directory)
+  if (directory === null) throw new Error("origin state directory is not a directory")
+  const { dev, ino, birthtime } = directory
   return createHash("sha256")
     .update(
       canonicalJson({
+        ...plan,
         version: 1,
-        action: input.action,
-        directory:
-          directory === null
-            ? null
-            : { dev: directory.dev, ino: directory.ino, birthtime: directory.birthtime },
-        state: input.state,
-        active: input.active,
-        tree: input.tree,
-        confirmation: input.confirmation,
+        next: plan.next ?? null,
+        directory: { path: plan.directory, dev, ino, birthtime },
       })
     )
     .digest("hex")
@@ -519,6 +536,7 @@ export const discardIsolatedOrigin = async ({
   confirmation,
   removeOrigin,
   simulate = false,
+  expectedTree,
   audit,
   activeSystemIdentifier,
   durability = fsDurability,
@@ -689,6 +707,7 @@ export const discardIsolatedOrigin = async ({
           systemIdentifier: activeSystemIdentifier,
         })
   if (!pathPresent(location.path)) {
+    if (expectedTree) return deny("target_changed", { confirmedAt })
     const removalStartedAt = state.removalStartedAt ?? null
     if (removalStartedAt !== null) {
       // Without a recorded identity nothing proves that what was removed was the origin.
@@ -753,7 +772,11 @@ export const discardIsolatedOrigin = async ({
         identity,
         verify: (path) => {
           if (!identityMatches(state, path)) return "target_identity_mismatch"
-          return refusalAt(path) ?? (canRemoveTree(path) ? null : "target_not_removable")
+          const refusal = refusalAt(path) ?? (canRemoveTree(path) ? null : "target_not_removable")
+          if (refusal !== null || expectedTree === undefined) return refusal
+          return canonicalJson(summarizeTree(path)) === canonicalJson(expectedTree)
+            ? null
+            : "target_changed"
         },
         onVerified: () => persist({ ...parentFields(target), removalStartedAt: occurredAt }),
       })
@@ -780,6 +803,7 @@ export const recoverLegacyOriginIdentity = async ({
   confirmation,
   audit,
   simulate = false,
+  expected,
   activeSystemIdentifier,
   durability = fsDurability,
 }: RecoverOriginIdentityOptions): Promise<RecoverOriginIdentityResult> => {
@@ -933,6 +957,9 @@ export const recoverLegacyOriginIdentity = async ({
     result: "identity-recorded",
   }
   if (simulate) return { recovered: true, state: nextState }
+  if (expected !== undefined && !sameState(nextState, expected)) {
+    return deny("target_changed", { confirmedAt: confirmation.confirmedAt })
+  }
   try {
     appendAudit(directory, auditEntry, durability)
   } catch {

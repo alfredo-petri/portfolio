@@ -15,11 +15,13 @@ import { dirname, join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { ManualClock } from "./clock.ts"
+import { directoryIdentity, type TreeSummary } from "./filesystem-isolation.ts"
 import {
   checkIsolatedOriginExpiry,
   discardIsolatedOrigin,
   recoverLegacyOriginIdentity,
   registerIsolatedOrigin,
+  summarizeOrigin,
   type IsolatedOriginAlert,
 } from "./origin-isolation.ts"
 
@@ -79,6 +81,43 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
       expect.objectContaining({ code: "origin-isolation-expired", originId: "origin-2026-12-24" }),
     ])
     expect(existsSync(originDirectory)).toBe(true)
+  })
+
+  it("discards only the tree and the state that the simulation showed", async () => {
+    const { stateDirectory, originDirectory, activeDirectory, clock, origin } = await setup()
+    // Below the first level, where the recorded identity does not see the change.
+    const nested = join(originDirectory, "base", "1")
+    mkdirSync(join(originDirectory, "base"))
+    writeFileSync(nested, "before")
+    writeFileSync(
+      join(stateDirectory, "origin.json"),
+      JSON.stringify({
+        ...origin,
+        targetFingerprint: directoryIdentity(originDirectory)!.fingerprint,
+      })
+    )
+    clock.advance(7 * 24 * 60 * 60 * 1000)
+    const discard = (expectedTree: TreeSummary | null) =>
+      discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: origin.originId,
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation: {
+          kind: "origin-discard",
+          originId: origin.originId,
+          owner: "owner",
+          confirmedAt: "2026-12-31T10:00:00.000Z",
+        },
+        expectedTree,
+      })
+    const shown = summarizeOrigin(origin)
+    writeFileSync(nested, "after!")
+    expect(await discard(shown)).toEqual({ discarded: false, reason: "target_changed" })
+    expect(await discard(null)).toEqual({ discarded: false, reason: "target_changed" })
+    expect(readFileSync(nested, "utf8")).toBe("after!")
+    expect(await discard(summarizeOrigin(origin))).toEqual({ discarded: true })
+    expect(existsSync(originDirectory)).toBe(false)
   })
 
   it("honors configured retentionDays and the exact discard deadline", async () => {

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto"
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -100,22 +101,28 @@ const validateKey = (key: string): string => {
   return key
 }
 
-export const erasureObjectKey = (coverageAt: string): string => {
+const objectKey = (coverageAt: string): string => {
   const compact = coverageAt.replace(/[^A-Za-z0-9]/g, "")
   return `${compact}-${randomBytes(8).toString("hex")}`
 }
-const objectKey = erasureObjectKey
 
 export const createLocalErasureDestination = (
   directory: string,
   durability: Durability = fsDurability
 ): ErasureDestination => {
-  // The directory is created on the first operation, so opening a destination has no effect.
+  // The directory is created on the first write, so opening a destination has no effect.
   const ensure = (): void => {
     mkdirSync(directory, { recursive: true, mode: 0o700 })
     ensurePrivateDirectory(directory)
     durability.syncDirectory(dirname(directory))
   }
+  // Reading changes nothing, so a job may receive this directory read-only.
+  const entries = (): string[] =>
+    existsSync(directory)
+      ? readdirSync(directory)
+          .filter((entry) => !entry.startsWith("."))
+          .sort()
+      : []
   return {
     write: async (batch) => {
       const envelope = erasureEnvelopeSchema.parse(batch.envelope)
@@ -147,18 +154,8 @@ export const createLocalErasureDestination = (
       const ciphertext = new Uint8Array(readPrivateFile(join(target, CIPHERTEXT_FILE)))
       return { envelope, ciphertext }
     },
-    list: async () => {
-      ensure()
-      return readdirSync(directory)
-        .filter((entry) => !entry.startsWith(".") && !isCiphertextResidue(directory, entry))
-        .sort()
-    },
-    residues: async () => {
-      ensure()
-      return readdirSync(directory)
-        .filter((entry) => !entry.startsWith(".") && isCiphertextResidue(directory, entry))
-        .sort()
-    },
+    list: async () => entries().filter((entry) => !isCiphertextResidue(directory, entry)),
+    residues: async () => entries().filter((entry) => isCiphertextResidue(directory, entry)),
   }
 }
 

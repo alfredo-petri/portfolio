@@ -286,6 +286,31 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     await requestErasure(keptId, "denied")
   }, 120_000)
 
+  const bucketStorage = (): S3Storage =>
+    new S3Storage({
+      endpoint: env.PORTFOLIO_R2_ENDPOINT!,
+      bucket: env.PORTFOLIO_R2_BUCKET!,
+      region: env.PORTFOLIO_R2_REGION!,
+      accessKeyId: env.PORTFOLIO_R2_ACCESS_KEY_ID!,
+      secretAccessKey: env.PORTFOLIO_R2_SECRET_ACCESS_KEY!,
+    })
+  // Another set of the same bucket, with the database as it is now.
+  const backupOfYesterday = (storage: S3Storage) =>
+    createExternalBackup({
+      storage,
+      connectionString: database.backupUrl,
+      clock: new ManualClock(Date.now() - 24 * HOUR),
+      ageRecipient: env.PORTFOLIO_AGE_RECIPIENT!,
+      signingPrivateKey: env.PORTFOLIO_SIGNING_PRIVATE_KEY!,
+      keyRef: KEY_REF,
+      configVersion: 4,
+      configSha256: env.PORTFOLIO_CONFIG_SHA256!,
+      configSize: env.PORTFOLIO_CONFIG_SIZE!,
+      erasureDestination: createS3ErasureDestination(storage),
+      tempRoot: memory(),
+      pgDumpBinary: tools.pgDump,
+      pgRestoreBinary: tools.pgRestore,
+    })
   const fetchBackup = async (): Promise<Outcome> => {
     const sets = await run("fetch-backup", ["--list"])
     expect(sets.code, sets.stderr).toBe(0)
@@ -316,14 +341,16 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     authorize({ kind: "total-loss", lossAt: last.coverageAt })
     // Without the code of the simulation, or with another one, nothing is loaded.
     expect((await run("restore-backup", ["load"])).code).toBe(1)
+    // Not under tmpdir(), which may itself be in memory.
+    const disk = join("/var/tmp", `portfolio-restore-cli-${randomUUID()}`)
     expect(
       (
         await run("restore-backup", ["load", "--dry-run"], {
-          PORTFOLIO_TEMP_DIRECTORY: join(root, "disk"),
+          PORTFOLIO_TEMP_DIRECTORY: disk,
         })
       ).stderr
     ).toContain("must be in memory (tmpfs)")
-    expect(existsSync(join(root, "disk"))).toBe(false)
+    expect(existsSync(disk)).toBe(false)
     const wrong = await run("restore-backup", ["load", "--confirm", "000000000000"])
     expect(wrong.stderr).toContain("the confirmation code does not match")
     const early = await run("restore-backup", ["merge", "--dry-run"])
@@ -374,14 +401,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     // Without the bootstrap, and with a session that came back, the database is not released.
     const ownerless = await run("restore-backup", ["verify"])
     expect(ownerless.stderr).toContain("run bootstrap-owner")
-    await withPool(url, (pool) =>
-      bootstrapOwner(createDatabase({ client: pool }), {
-        organizationId,
-        organizationName: "Synthetic Organization",
-        email: "owner@example.com",
-        name: "Synthetic Owner",
-      })
-    )
+    await restoreOwner(url)
     const tampered: ReadonlyArray<readonly [string, string, string]> = [
       [
         "update app.contact_message set erased_at = null, name = 'n', email = 'e', message = 'm' where id = $1",
@@ -564,13 +584,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     expect(existsSync(join(work, "erasures", last.key, "envelope.json"))).toBe(true)
     expect(digest()).toBe(before)
 
-    const storage = new S3Storage({
-      endpoint: env.PORTFOLIO_R2_ENDPOINT!,
-      bucket: env.PORTFOLIO_R2_BUCKET!,
-      region: env.PORTFOLIO_R2_REGION!,
-      accessKeyId: env.PORTFOLIO_R2_ACCESS_KEY_ID!,
-      secretAccessKey: env.PORTFOLIO_R2_SECRET_ACCESS_KEY!,
-    })
+    const storage = bucketStorage()
     await storage.putObject(
       "erasures/20990101T000000000Z-interrupted/ciphertext.age",
       new Uint8Array([1])
@@ -578,22 +592,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     const incomplete = await fetchBackup()
     expect(incomplete.code).toBe(1)
     expect(incomplete.stderr).toContain("erasures/20990101T000000000Z-interrupted (newer than")
-    const yesterday = new ManualClock(Date.now() - 24 * HOUR)
-    const other = await createExternalBackup({
-      storage,
-      connectionString: database.backupUrl,
-      clock: yesterday,
-      ageRecipient: env.PORTFOLIO_AGE_RECIPIENT!,
-      signingPrivateKey: env.PORTFOLIO_SIGNING_PRIVATE_KEY!,
-      keyRef: KEY_REF,
-      configVersion: 4,
-      configSha256: env.PORTFOLIO_CONFIG_SHA256!,
-      configSize: env.PORTFOLIO_CONFIG_SIZE!,
-      erasureDestination: createS3ErasureDestination(storage),
-      tempRoot: memory(),
-      pgDumpBinary: tools.pgDump,
-      pgRestoreBinary: tools.pgRestore,
-    })
+    const other = await backupOfYesterday(storage)
     const mixed = await run("fetch-backup", ["--set", `daily/${other.date}`])
     expect(mixed.stderr).toContain("the working directory already holds another backup")
     expect(mixed.code).toBe(1)
@@ -606,6 +605,85 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     expect(refused.code).toBe(1)
   }, 180_000)
 
+  it("downloads again what an interruption truncated and keeps what the storage lost", async () => {
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const damaged = [
+      "config/config-v4.json.enc",
+      "backup/database.dump.age",
+      `erasures/${last.key}/ciphertext.age`,
+    ].map((name) => join(work, name))
+    const complete = damaged.map((path) => readFileSync(path))
+    for (const [index, path] of damaged.entries()) {
+      writeFileSync(path, complete[index]!.subarray(0, 100), { mode: 0o600 })
+    }
+    writeFileSync(join(work, ".tmp", "download-package"), "partial", { mode: 0o600 })
+    const repaired = await fetchBackup()
+    expect(repaired.code, repaired.stderr).toBe(0)
+    expect(damaged.map((path) => readFileSync(path))).toEqual(complete)
+    expect(readdirSync(join(work, ".tmp"))).toEqual([])
+
+    // A batch that does not verify and that the storage does not have is evidence of a loss.
+    const orphan = join(work, "erasures", "20260101T000000000Z-local")
+    mkdirSync(orphan, { mode: 0o700 })
+    writeFileSync(join(orphan, "envelope.json"), "{}", { mode: 0o600 })
+    writeFileSync(join(orphan, "ciphertext.age"), "partial", { mode: 0o600 })
+    expect((await fetchBackup()).code).toBe(0)
+    expect(readFileSync(join(orphan, "ciphertext.age"), "utf8")).toBe("partial")
+    await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    expect((await run("restore-backup", ["load", "--dry-run"])).stderr).toContain(
+      "erasure batch 20260101T000000000Z-local is invalid"
+    )
+  }, 180_000)
+
+  it("releases a database whose erasures were pending or only known by the backup", async () => {
+    const pendingId = await insertMessage()
+    await requestErasure(pendingId, "pending")
+    const url = await readyForVerify()
+    const outcome = (target: string) =>
+      withPool(target, async (pool) => {
+        const { rows } = await pool.query<{ messages: number; pending: number }>(
+          `select (select count(*)::int from app.contact_message
+                    where id = any($1::uuid[]) and message is not null) as messages,
+                  (select count(*)::int from app.erasure_registry where state = 'pending') as pending`,
+          [[erasedId, pendingId]]
+        )
+        return rows[0]
+      })
+    expect(await outcome(url)).toEqual({ messages: 0, pending: 0 })
+
+    // No batch survived: the owner accepts the interval, and the registry of the backup decides.
+    const storage = bucketStorage()
+    const other = await backupOfYesterday(storage)
+    backupId = other.manifest.id
+    rmSync(work, { recursive: true, force: true })
+    expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
+    rmSync(join(work, "erasures"), { recursive: true, force: true })
+    const target = await newTarget()
+    authorize({
+      kind: "total-loss",
+      lossAt: at(-1),
+      acceptUncovered: { reason: "synthetic loss of every batch", confirmedAt: at(-1) },
+    })
+    await completeRestoration(target)
+    expect(await outcome(target)).toEqual({ messages: 0, pending: 0 })
+  }, 240_000)
+
+  it("keeps the loaded database when the load of another one is only simulated", async () => {
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    expect((await execute("load")).code).toBe(0)
+    await runMigrations(url)
+    await newTarget()
+    codeOf(await run("restore-backup", ["load", "--dry-run"]))
+    env.PORTFOLIO_RESTORE_DATABASE_URL = url
+    const merged = await execute("merge")
+    expect(merged.code, merged.stderr).toBe(0)
+  }, 180_000)
+
   const relations = async (url: string): Promise<number> =>
     withPool(url, async (pool) => {
       const { rows } = await pool.query<{ total: number }>(
@@ -615,19 +693,8 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
       return rows[0]!.total
     })
 
-  // Load, migrate, merge, bootstrap and verify, for the checks that must refuse a tampered database.
-  const readyForVerify = async (options: { migrat: boolean } = { migrat: true }) => {
-    const last = await exportErasures()
-    expect((await fetchBackup()).code).toBe(0)
-    const url = await newTarget()
-    authorize({ kind: "total-loss", lossAt: last.coverageAt })
-    const loaded = await execute("load")
-    expect(loaded.code, loaded.stderr).toBe(0)
-    await runMigrations(url)
-    if (!options.migrat) return { url, last }
-    const merged = await execute("merge")
-    expect(merged.code, merged.stderr).toBe(0)
-    await withPool(url, (pool) =>
+  const restoreOwner = (url: string) =>
+    withPool(url, (pool) =>
       bootstrapOwner(createDatabase({ client: pool }), {
         organizationId,
         organizationName: "Synthetic Organization",
@@ -635,8 +702,26 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
         name: "Synthetic Owner",
       })
     )
-    expect((await run("restore-backup", ["verify"])).code).toBe(0)
-    return { url, last }
+  // Every stage after the authorization, up to the release of the database.
+  const completeRestoration = async (url: string): Promise<void> => {
+    const loaded = await execute("load")
+    expect(loaded.code, loaded.stderr).toBe(0)
+    await runMigrations(url)
+    const merged = await execute("merge")
+    expect(merged.code, merged.stderr).toBe(0)
+    await restoreOwner(url)
+    const verified = await run("restore-backup", ["verify"])
+    expect(verified.code, verified.stderr).toBe(0)
+  }
+
+  // Load, migrate, merge, bootstrap and verify, for the checks that must refuse a tampered database.
+  const readyForVerify = async (): Promise<string> => {
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    await completeRestoration(url)
+    return url
   }
 
   it("requires a new simulation when any part of the plan changes before the confirmation", async () => {
@@ -870,9 +955,8 @@ sleep 30
   }, 180_000)
 
   it("refuses a database tampered in each check before releasing traffic", async () => {
-    const { url } = await readyForVerify()
-    const { randomUUID: uuid } = await import("node:crypto")
-    const tamperId = uuid()
+    const url = await readyForVerify()
+    const tamperId = randomUUID()
     const registry = await withPool(url, async (pool) => {
       const { rows } = await pool.query<{
         operation_id: string
@@ -918,7 +1002,7 @@ sleep 30
         `insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id,
            idempotency_key, request_hash, status, created_at)
          values ('${organizationId}', '${tamperId}', 'user:x', 'contact-message.submit', 'contact-message',
-           '${erasedId}', '${uuid()}', 'h', 'succeeded', now())`,
+           '${erasedId}', '${randomUUID()}', 'h', 'succeeded', now())`,
         `delete from app.operation where id = '${tamperId}'`,
         /an erased message still has its submission record/,
       ],
@@ -927,7 +1011,7 @@ sleep 30
         `insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id,
            idempotency_key, request_hash, status, created_at)
          values ('${organizationId}', '${tamperId}', 'user:x', 'contact-message.erase', 'contact-message',
-           '${keptId}', '${uuid()}', 'h', 'pending', now())`,
+           '${keptId}', '${randomUUID()}', 'h', 'pending', now())`,
         `delete from app.operation where id = '${tamperId}'; delete from app.erasure_registry where operation_id = '${tamperId}'`,
         /an inherited erasure is still pending/,
       ],
@@ -995,110 +1079,90 @@ sleep 30
     }
   }, 300_000)
 
-  it("recomposes a regressed final export with the owner's confirmation and the holding job", async () => {
-    const first = await exportErasures()
+  it("replaces a regressed final export only with the confirmations of both jobs", async () => {
+    const complete = await exportErasures()
     const extraMessage = await insertMessage()
-    // The accessible original database lost its registry history and exported only the new request.
+    // The accessible original database lost its registry and only knows the later request.
     await database.adminPool.query("delete from app.erasure_registry")
     await database.adminPool.query("select setval('app.erasure_registry_sequence', 1, false)")
     await requestErasure(extraMessage, "succeeded")
     const regressed = await exportErasures()
     expect((await fetchBackup()).code).toBe(0)
     const url = await newTarget()
-    const stoppedAt = regressed.coverageAt
-    const confirmedAt = at(-60_000)
-    const window = { from: at(-HOUR), to: at(HOUR) }
-    authorize({ kind: "available", stoppedAt, finalBatch: regressed.key }, { confirmedAt, window })
+    const source = { kind: "available", stoppedAt: regressed.coverageAt, finalBatch: regressed.key }
+    const fixed = { confirmedAt: at(-60_000), window: { from: at(-HOUR), to: at(HOUR) } }
+    authorize(source, fixed)
     const refused = await run("restore-backup", ["load", "--dry-run"])
     expect(refused.code).toBe(1)
     expect(refused.stderr).toMatch(
-      /final erasure export sequence regressed\nExport again[\s\S]*restore-backup recompose/
+      /sequence regressed\nThe original [\s\S]*restore-backup recompose/
     )
-    // The owner confirms the recomposition itself; another authorization changes the code.
+
+    const mismatch = "recomposition confirmation code does not match"
     const code = codeOf(await run("restore-backup", ["recompose", "--dry-run"]))
-    authorize(
-      { kind: "available", stoppedAt, finalBatch: regressed.key },
-      { confirmedAt, window: { from: at(-2 * HOUR), to: at(2 * HOUR) } }
+    expect(existsSync(join(work, "recompose"))).toBe(false)
+    authorize(source, { ...fixed, window: { from: at(-2 * HOUR), to: at(2 * HOUR) } })
+    expect((await run("restore-backup", ["recompose", "--confirm", code])).stderr).toContain(
+      mismatch
     )
-    expect((await run("restore-backup", ["recompose", "--confirm", code])).stderr).toMatch(
-      /the recomposition confirmation code does not match/
-    )
-    authorize({ kind: "available", stoppedAt, finalBatch: regressed.key }, { confirmedAt, window })
-    const planned = await run("restore-backup", ["recompose", "--confirm", code])
-    expect(planned.code, planned.stderr).toBe(0)
-    expect(planned.stdout).toContain("recomposition request written")
-    expect(statSync(join(work, "recompose", "request.json")).mode & 0o777).toBe(0o600)
-    expect(statSync(join(work, "recompose", "ciphertext.age")).mode & 0o777).toBe(0o600)
+    authorize(source, fixed)
+    const requested = await run("restore-backup", ["recompose", "--confirm", code])
+    expect(requested.code, requested.stderr).toBe(0)
 
-    // The job that holds the signing key has its own confirmation.
-    const signer = (args: string[], overrides: Record<string, string> = {}) =>
+    // The job that signs sees neither the age identity nor the rest of the working directory.
+    const sign = (args: string[]) =>
       run("erasure-recompose", args, {
-        PORTFOLIO_RESTORATION_DIRECTORY: work,
-        PORTFOLIO_RECOMPOSE_DIRECTORY: join(work, "recompose"),
-        ...overrides,
+        PORTFOLIO_RECOMPOSITION_DIRECTORY: join(work, "recompose"),
+        PORTFOLIO_RESTORATION_DIRECTORY: undefined,
+        PORTFOLIO_AGE_IDENTITY_FILE: undefined,
+        PORTFOLIO_AGE_RECIPIENT: undefined,
+        PORTFOLIO_RESTORE_DATABASE_URL: undefined,
       })
-    const signDry = await signer(["--dry-run"])
-    expect(signDry.code, signDry.stderr).toBe(0)
-    expect(signDry.stdout).toContain("nothing was changed")
-    const signCode = /--confirm ([0-9a-f]{12})/.exec(signDry.stdout)![1]!
-    const signed = await signer(["--confirm", signCode])
-    expect(signed.code, signed.stderr).toBe(0)
-    const newKey = /recomposed final batch: key=(\S+)/.exec(signed.stdout)![1]!
-    expect(signed.stdout).toMatch(/recomposed final batch: key=\S+ sequence=\d+ coverage=/)
-    // Published to the bucket and written to the working directory.
-    const storage = new S3Storage({
-      endpoint: env.PORTFOLIO_R2_ENDPOINT!,
-      bucket: env.PORTFOLIO_R2_BUCKET!,
-      region: env.PORTFOLIO_R2_REGION!,
-      accessKeyId: env.PORTFOLIO_R2_ACCESS_KEY_ID!,
-      secretAccessKey: env.PORTFOLIO_R2_SECRET_ACCESS_KEY!,
-    })
-    expect(await storage.listKeys(`erasures/${newKey}/`)).toEqual([
-      `erasures/${newKey}/ciphertext.age`,
-      `erasures/${newKey}/envelope.json`,
-    ])
-    expect(existsSync(join(work, "erasures", newKey, "envelope.json"))).toBe(true)
-    expect(readFileSync(join(work, "audit.jsonl"), "utf8")).toContain("final-export-recomposition")
-
-    // The restoration now uses the recomposed batch as its final export.
-    authorize({ kind: "available", stoppedAt, finalBatch: newKey }, { confirmedAt, window })
-    const loaded = await execute("load")
-    expect(loaded.code, loaded.stderr).toBe(0)
-    await runMigrations(url)
-    const merged = await execute("merge")
-    expect(merged.code, merged.stderr).toBe(0)
-    await withPool(url, (pool) =>
-      bootstrapOwner(createDatabase({ client: pool }), {
-        organizationId,
-        organizationName: "Synthetic Organization",
-        email: "owner@example.com",
-        name: "Synthetic Owner",
-      })
+    const storage = bucketStorage()
+    const batches = await storage.listKeys("erasures/")
+    const firstCode = codeOf(await sign(["--dry-run"]))
+    // An interrupted or repeated request replaces the previous one, and its code no longer signs.
+    expect((await run("restore-backup", ["recompose", "--confirm", code])).code).toBe(0)
+    expect((await sign(["--confirm", firstCode])).stderr).toContain(mismatch)
+    const signCode = codeOf(await sign(["--dry-run"]))
+    const ciphertext = join(work, "recompose", "ciphertext.age")
+    const bytes = readFileSync(ciphertext)
+    writeFileSync(ciphertext, bytes.subarray(1))
+    expect((await sign(["--confirm", signCode])).stderr).toContain(
+      "recomposition request does not match its content"
     )
-    const verified = await run("restore-backup", ["verify"])
-    expect(verified.code, verified.stderr).toBe(0)
-    const extraOperation = await database.pool
-      .query<{
-        id: string
-      }>(
-        "select id::text as id from app.operation where resource_id = $1 and action = 'contact-message.erase'",
-        [extraMessage]
-      )
-      .then(({ rows }) => rows[0]!.id)
+    writeFileSync(ciphertext, bytes)
+    expect(await storage.listKeys("erasures/")).toEqual(batches)
+    const signed = await sign(["--confirm", signCode])
+    expect(signed.code, signed.stderr).toBe(0)
+    const newKey = /final batch published: key=(\S+)/.exec(signed.stdout)![1]!
+    const audit = readFileSync(join(work, "recompose", "audit.jsonl"), "utf8")
     expect(
-      await withPool(url, async (pool) => {
-        // The post-snapshot request only existed in the regressed export: it was applied and
-        // audited without creating an operation, and the message is absent from the snapshot.
-        const { rows } = await pool.query(
-          `select (select state from app.erasure_registry where operation_id = $1) as state,
-                  (select count(*)::int from app.audit_entry
-                    where operation_id = $1 and action = 'contact-message.erase') as audited,
-                  (select count(*)::int from app.contact_message where id = $2) as messages`,
-          [extraOperation, extraMessage]
-        )
-        return rows[0]
-      })
-    ).toEqual({ state: "done", audited: 1, messages: 0 })
-    expect(first.key).toBeTruthy()
+      audit
+        .trim()
+        .split("\n")
+        .map((line) => (JSON.parse(line) as { result: string }).result)
+    ).toEqual(["started", "completed"])
+
+    expect((await fetchBackup()).stdout).toContain(`latest erasure batch: key=${newKey}`)
+    authorize({ ...source, finalBatch: newKey }, fixed)
+    await completeRestoration(url)
+    const { rows: known } = await database.pool.query<{ id: string }>(
+      `select id::text as id from app.operation
+        where resource_id = any($1::uuid[]) and action = 'contact-message.erase'`,
+      [[erasedId, extraMessage]]
+    )
+    expect(known).toHaveLength(2)
+    // The erasure forgotten by the original database and the one that only it knew.
+    await withPool(url, async (pool) => {
+      const { rows } = await pool.query(
+        `select (select count(*)::int from app.erasure_registry
+                  where state = 'done' and operation_id = any($1::uuid[])) as done,
+                (select message from app.contact_message where id = $2) as message`,
+        [known.map(({ id }) => id), erasedId]
+      )
+      expect(rows).toEqual([{ done: 2, message: null }])
+    })
+    expect(complete.key).not.toBe(newKey)
   }, 300_000)
 })
