@@ -239,6 +239,34 @@ describe("recovery tells the operator what it could not repair", () => {
     assert.deepEqual(model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
   })
 
+  it("keeps the other running container when the chosen slot stops during the recovery itself", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "before-rename" })
+    const model = f.reopen()
+    const orchestrator = f.build(undefined, {
+      runtime: model.runtime,
+      controller: {
+        ...model.controller,
+        reload: async () => {
+          model.setHealth("api-a-g3", "stopped")
+          return model.controller.reload()
+        },
+      },
+    })
+    const interrupted = await orchestrator.recover()
+    assert.deepEqual(
+      interrupted.unavailable.map(({ containerId, reason }) => [containerId, reason]),
+      [["api-a-g3", "stopped"]]
+    )
+    assert.deepEqual(
+      interrupted.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+      [["api-b-g4", false]]
+    )
+    assert.deepEqual(model.signals, [])
+    assert.deepEqual((await f.build(undefined, model).recover()).unavailable, [])
+    assert.equal(model.routedTo("api"), "b")
+  })
+
   it("names the service whose repair a retirement waits for", async (t) => {
     const f = await fixture(t)
     f.model.keepStreams = true

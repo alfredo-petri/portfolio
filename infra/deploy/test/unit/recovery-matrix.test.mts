@@ -149,6 +149,15 @@ const observe = async (f: ModelFixture, model: NginxModel) => {
   return { active, other, otherId: others[0]?.containerId }
 }
 
+// A slot that is ready and was not signalled can serve now, or after rollback() or recover().
+const hasReadySlot = async (f: ModelFixture, model: NginxModel): Promise<boolean> => {
+  const { active, other, otherId } = await observe(f, model)
+  return (
+    model.healthOf(String(active.containerId)) === "ready" ||
+    (!!otherId && model.healthOf(otherId) === "ready" && !other.terminationSentAt)
+  )
+}
+
 // Follows the guide until recover() is done, and checks its decision against the health of the slots.
 const recoverAsExpected = async (
   f: ModelFixture,
@@ -265,9 +274,13 @@ describe(
                 model.setHealth(String(slots.active.containerId), active)
                 if (slots.otherId) model.setHealth(slots.otherId, other)
                 if (neighbour) model.setHealth("rum-a-g3", "stopped")
+                const hadReadySlot = await hasReadySlot(f, model)
                 await attempt(f.build(undefined, model)).catch((error: unknown) => {
                   assert.ok(error instanceof OrchestratorError, String(error))
                 })
+                if (hadReadySlot) {
+                  assert.ok(await hasReadySlot(f, model), `${name} stopped the only ready slot`)
+                }
                 await runToTheEnd(f, model)
                 assert.deepEqual(model.violations, [], `after ${name}`)
 
