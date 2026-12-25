@@ -6,7 +6,19 @@ import type {
   NginxWorkerGeneration,
 } from "../../nginx.mts"
 import type { WorkerInstance, WorkerRuntime } from "../../worker.mts"
-import type { EdgeService, Slot } from "../../state.mts"
+import {
+  ORPHAN_SLOT_CONTAINER,
+  OrchestratorError,
+  SLOT_OBSERVATION_FAILED,
+  type ContainerCleanup,
+  type EdgeService,
+  type Slot,
+} from "../../state.mts"
+
+const cleanupOf = (ids: readonly string[]): ContainerCleanup => ({
+  removed: ids.map((containerId) => ({ containerId, diagnostic: `output of ${containerId}` })),
+  failures: [],
+})
 
 export type FakeRuntimeCall = {
   readonly action: "start" | "ready" | "alive" | "terminate" | "lookup"
@@ -18,6 +30,7 @@ export type FakeRuntimeCall = {
 export type FakeRuntimeOptions = {
   ready?: boolean
   alive?: boolean
+  observable?: boolean
   terminateExits?: boolean
 }
 
@@ -26,15 +39,28 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
   const started: EdgeSlotInstance[] = []
   const terminated: EdgeSlotInstance[] = []
   const removed: string[] = []
+  // Containers that this runtime started and did not see stop. Any other ID stands for a container
+  // of the initial state, alive while flags.alive holds.
   const instances = new Map<string, EdgeSlotInstance>()
+  const stopped = new Set<string>()
+  const requireObservable = () => {
+    if (!flags.observable) throw new Error("docker failed: daemon error")
+  }
+  const alive = (containerId: string) => flags.alive && !stopped.has(containerId)
   const flags = {
     ready: options.ready ?? true,
     alive: options.alive ?? true,
+    // False when Docker answers nothing about any container.
+    observable: options.observable ?? true,
     terminateExits: options.terminateExits ?? true,
   }
   const runtime: EdgeSlotRuntime = {
     start: async ({ service, slot, digest, generation }) => {
       calls.push({ action: "start", service, slot })
+      const occupied = [...instances.values()].some(
+        (entry) => entry.service === service && entry.slot === slot
+      )
+      if (occupied) throw new OrchestratorError(ORPHAN_SLOT_CONTAINER, "slot already in use")
       const instance: EdgeSlotInstance = {
         service,
         slot,
@@ -53,10 +79,16 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
         slot: instance.slot,
         containerId: instance.containerId,
       })
-      return flags.ready
+      if (!flags.observable) {
+        throw new OrchestratorError(SLOT_OBSERVATION_FAILED, "could not probe the edge container")
+      }
+      if (!alive(instance.containerId)) throw new Error("edge container exited before readiness")
+      if (!flags.ready) throw new Error("edge container did not become ready")
+      return true
     },
     liveInSlot: async ({ service, slot }) => {
       calls.push({ action: "lookup", service, slot })
+      requireObservable()
       return [...instances.values()].filter(
         (instance) => instance.service === service && instance.slot === slot
       )
@@ -68,7 +100,8 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
         slot: instance.slot,
         containerId: instance.containerId,
       })
-      return flags.alive
+      requireObservable()
+      return alive(instance.containerId)
     },
     terminate: async (instance) => {
       calls.push({
@@ -78,18 +111,26 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
         containerId: instance.containerId,
       })
       terminated.push(instance)
-      if (flags.terminateExits) instances.delete(instance.containerId)
+      requireObservable()
+      if (flags.terminateExits) {
+        instances.delete(instance.containerId)
+        stopped.add(instance.containerId)
+      }
       return flags.terminateExits
     },
-    diagnose: async (instance) => `container=${instance.containerId}`,
-    // Started instances leave the map only when they stop, so the ones still there are running.
     removeStopped: async ({ keep, recorded }) => {
-      const stopped = recorded.filter((id) => !keep.includes(id) && !instances.has(id))
-      removed.push(...stopped)
-      return { removed: stopped, failures: [] }
+      const targets = [...new Set([...stopped, ...recorded])].filter(
+        (id) => !keep.includes(id) && stopped.has(id) && !removed.includes(id)
+      )
+      removed.push(...targets)
+      return cleanupOf(targets)
     },
   }
-  return { runtime, calls, started, terminated, removed, instances, flags }
+  const crash = (containerId: string) => {
+    instances.delete(containerId)
+    stopped.add(containerId)
+  }
+  return { runtime, calls, started, terminated, removed, instances, flags, crash }
 }
 
 export type FakeNginxOptions = {
@@ -117,7 +158,6 @@ export const fakeWorkerRuntime = (
   const calls: { action: string; slot?: Slot; containerId?: string }[] = []
   const started: WorkerInstance[] = []
   const signals: WorkerInstance[] = []
-  const discarded: WorkerInstance[] = []
   const removed: string[] = []
   const instances = new Map<string, WorkerInstance>()
   const exited = new Set<string>()
@@ -128,10 +168,22 @@ export const fakeWorkerRuntime = (
     exitOnSignal: options.exitOnSignal ?? true,
     exitCode: options.exitCode ?? 0,
     signalFailureOnce: options.signalFailureOnce ?? false,
+    // False when Docker answers nothing about any container.
+    observable: true,
+  }
+  const requireObservable = () => {
+    if (!flags.observable) throw new Error("docker failed: daemon error")
   }
   const runtime: WorkerRuntime = {
-    start: async ({ slot, digest, generation }) => {
+    start: async ({ slot, digest, generation, knownContainerIds = [] }) => {
       calls.push({ action: "start", slot })
+      const occupied = [...instances.values()].some(
+        (entry) =>
+          entry.slot === slot &&
+          !exited.has(entry.containerId) &&
+          !knownContainerIds.includes(entry.containerId)
+      )
+      if (occupied) throw new OrchestratorError(ORPHAN_SLOT_CONTAINER, "slot already in use")
       const instance: WorkerInstance = {
         service: "worker",
         slot,
@@ -141,15 +193,26 @@ export const fakeWorkerRuntime = (
       }
       started.push(instance)
       instances.set(instance.containerId, instance)
+      exited.delete(instance.containerId)
+      gone.delete(instance.containerId)
       return instance
     },
     waitReady: async (instance, timeoutMs) => {
       void timeoutMs
       calls.push({ action: "ready", slot: instance.slot, containerId: instance.containerId })
-      return flags.ready
+      if (!flags.observable) {
+        throw new OrchestratorError(SLOT_OBSERVATION_FAILED, "could not probe the worker container")
+      }
+      if (exited.has(instance.containerId)) {
+        throw new Error("worker container exited before readiness")
+      }
+      if (!flags.ready) throw new Error("worker container did not become ready")
+      return true
     },
     signalTerm: async (instance) => {
       calls.push({ action: "signal", slot: instance.slot, containerId: instance.containerId })
+      if (exited.has(instance.containerId)) return
+      requireObservable()
       signals.push(instance)
       if (flags.signalFailureOnce) {
         flags.signalFailureOnce = false
@@ -162,6 +225,7 @@ export const fakeWorkerRuntime = (
     waitExited: async (instance, timeoutMs) => {
       void timeoutMs
       calls.push({ action: "wait-exit", slot: instance.slot, containerId: instance.containerId })
+      requireObservable()
       if (exited.has(instance.containerId)) {
         return { exited: true, code: flags.exitCode, signal: null }
       }
@@ -169,20 +233,19 @@ export const fakeWorkerRuntime = (
     },
     isAlive: async (instance) => {
       calls.push({ action: "alive", slot: instance.slot, containerId: instance.containerId })
+      requireObservable()
       return !exited.has(instance.containerId)
-    },
-    discard: async (instance) => {
-      calls.push({ action: "discard", slot: instance.slot, containerId: instance.containerId })
-      discarded.push(instance)
-      exited.add(instance.containerId)
     },
     removeStopped: async ({ keep, recorded }) => {
       const stopped = [...new Set([...exited, ...recorded])].filter(
         (id) => !keep.includes(id) && exited.has(id) && !gone.has(id)
       )
-      for (const id of stopped) gone.add(id)
+      for (const id of stopped) {
+        calls.push({ action: "remove", containerId: id })
+        gone.add(id)
+      }
       removed.push(...stopped)
-      return { removed: stopped, failures: [] }
+      return cleanupOf(stopped)
     },
   }
   return {
@@ -190,7 +253,6 @@ export const fakeWorkerRuntime = (
     calls,
     started,
     signals,
-    discarded,
     removed,
     instances,
     flags,

@@ -979,7 +979,6 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
               isAlive: (instance) => real.isAlive(instance),
               liveInSlot: (input) => real.liveInSlot(input),
               terminate: (instance, timeoutMs) => real.terminate(instance, timeoutMs),
-              diagnose: (instance) => real.diagnose(instance),
               removeStopped: (input) => real.removeStopped(input),
             }
           },
@@ -1126,7 +1125,7 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
     postgres.psql("truncate table app.contact_rate_limit")
     postgres.psql("delete from app.contact_message")
     const workerRuntime = new DockerWorkerRuntime({
-      environmentId: "integration",
+      environmentId: uniqueName("env"),
       context: dockerContext(),
       runSpec: (input) =>
         workerRunSpec({
@@ -1958,6 +1957,7 @@ const runtime = {
   start: async () => { throw new Error("unexpected start") },
   waitReady: async () => true,
   isAlive: async () => true,
+  liveInSlot: async () => [],
   terminate: async () => { throw new Error("unexpected terminate") },
 }
 const orchestrator = new NginxEdgeOrchestrator({
@@ -2040,17 +2040,21 @@ await orchestrator.rollback("web")
 
         const recovered = await orchestrator.recover()
         assert.deepEqual(recovered, {
-          includeRestored: true,
-          adopted: [],
+          includeRestored: false,
+          adopted: [webA],
           orphans: [],
           unavailable: [],
         })
         const routed = await requestHttps({ port: fixture.httpsPort, path: "/" })
-        assert.equal(routed.body, "web-b /", "the persisted active slot serves again")
-        assert.equal(await runtimeBase.isAlive(webA), true, "recover() leaves it to retire()")
+        assert.equal(routed.body, "web-a /", "the interrupted rollback is completed")
+        const webB = runtimeBase.startCalls.find(
+          (entry) => entry.service === "web" && entry.slot === "b"
+        )
+        assert.ok(webB)
+        assert.equal(await runtimeBase.isAlive(webB), true, "recover() leaves it to retire()")
         assert.equal((await orchestrator.retire("web")).retired, true)
         const next = await orchestrator.promote("web", "sha256:after-crash")
-        assert.equal(next.activeSlot, "a")
+        assert.equal(next.activeSlot, "b")
         assert.equal(next.retired, true)
       } finally {
         if (child && child.exitCode === null) child.kill("SIGKILL")

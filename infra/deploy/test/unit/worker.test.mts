@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
 
 import { DEPLOYMENT_LOCKED, OrchestratorError, STATE_MISSING, StateStore } from "../../state.mts"
-import { WorkerOrchestrator } from "../../worker.mts"
+import { WorkerOrchestrator, type WorkerAlert } from "../../worker.mts"
 import { fakeWorkerRuntime } from "../helpers/fakes.mts"
 
 const directories: string[] = []
@@ -150,7 +150,10 @@ describe("worker promotion/rollback protocol (T43)", () => {
           attempts.push(...recorded)
           return first
             ? { removed: [], failures: [{ containerId: "worker-a-live", error: "daemon error" }] }
-            : { removed: recorded, failures: [] }
+            : {
+                removed: recorded.map((containerId) => ({ containerId, diagnostic: "" })),
+                failures: [],
+              }
         },
       },
       timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
@@ -207,16 +210,13 @@ describe("worker promotion/rollback protocol (T43)", () => {
       false,
       "the old active worker must never be signalled"
     )
-    assert.equal(fake.discarded.length, 1)
-    const discarded = fake.discarded[0]
-    assert.ok(discarded)
-    assert.equal(discarded.slot, "b")
+    assert.ok(fake.removed.includes("worker-b-g4-fake"))
     assert.deepEqual(
       fake.calls
         .filter((call) => call.containerId === "worker-b-g4-fake" && call.action !== "ready")
         .map((call) => call.action),
-      ["alive", "signal", "wait-exit", "discard"],
-      "stopUnusedNew must signal, wait for exit, and only then discard"
+      ["alive", "signal", "wait-exit", "remove"],
+      "stopUnusedNew must signal, wait for exit, and only then remove"
     )
     const state = await f.store.readService("worker")
     assert.equal(state.slots.a.state, "active")
@@ -353,7 +353,7 @@ describe("worker promotion/rollback protocol (T43)", () => {
     assert.ok(failedTargetSignal)
     assert.equal(failedTargetSignal.slot, "a")
     assert.notEqual(failedTargetSignal.containerId, "worker-a-live")
-    assert.equal(fake.discarded.length, 1)
+    assert.ok(fake.removed.includes(failedTargetSignal.containerId))
     const state = await f.store.readService("worker")
     assert.equal(state.slots.a.state, "draining")
     assert.equal(state.slots.b.state, "active")
@@ -387,7 +387,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
       fake.calls
         .filter((call) => call.containerId === "worker-b-g4-fake" && call.action !== "ready")
         .map((call) => call.action),
-      ["alive", "signal", "wait-exit", "discard"],
+      ["alive", "signal", "wait-exit", "remove"],
       "the unused new worker must be stopped in graceful order"
     )
     const state = await f.store.readService("worker")
@@ -466,10 +466,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("state-save"))
     const newId = "worker-b-g4-fake"
     assert.equal(fake.started.length, 1)
-    assert.equal(
-      fake.discarded.some((entry) => entry.containerId === newId),
-      true
-    )
+    assert.ok(fake.removed.includes(newId))
     assert.equal(
       fake.signals.some((entry) => entry.containerId === "worker-a-live"),
       false,
@@ -489,6 +486,76 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     )
   })
 
+  it("never removes the new worker without a confirmed exit, and reports its ID", async () => {
+    for (const cause of ["unobservable", "still draining"] as const) {
+      const f = fixture()
+      await f.initialize("a")
+      const fake = fakeWorkerRuntime()
+      const newId = "worker-b-g4-fake"
+      if (cause === "still draining") fake.keepAlive(newId)
+      f.setWriteHook((path) => {
+        if (path.endsWith("worker-state.json")) throw new Error("ENOSPC")
+      })
+      const alerts: WorkerAlert[] = []
+      const logs: Readonly<Record<string, unknown>>[] = []
+      const orchestrator = new WorkerOrchestrator({
+        store: f.store,
+        runtime: {
+          ...fake.runtime,
+          waitExited: async (instance, timeoutMs) => {
+            if (cause === "unobservable") fake.flags.observable = false
+            return fake.runtime.waitExited(instance, timeoutMs)
+          },
+        },
+        timing: { startupTimeoutMs: 50, drainTimeoutMs: 50 },
+        pollIntervalMs: 5,
+        onAlert: (alert) => alerts.push(alert),
+        onLog: (entry) => logs.push(entry),
+      })
+      await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("state-save"))
+      assert.deepEqual(
+        fake.signals.map(({ containerId }) => containerId),
+        [newId]
+      )
+      assert.deepEqual(fake.removed, [])
+      assert.deepEqual(
+        alerts.map(({ kind, containerId }) => [kind, containerId]),
+        [["failed-target-left-running", newId]]
+      )
+      const log = logs.find((entry) => entry["event"] === "deploy.worker.unused-left-running")
+      assert.equal(log?.["container_id"], newId)
+    }
+  })
+
+  it("says that a worker which did not exit has its termination pending", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    fake.keepAlive("worker-a-live")
+    const logs: Readonly<Record<string, unknown>>[] = []
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: fake.runtime,
+      timing: { startupTimeoutMs: 50, drainTimeoutMs: 10 },
+      pollIntervalMs: 5,
+      onLog: (entry) => logs.push(entry),
+    })
+    const pending = () =>
+      logs
+        .splice(0)
+        .filter((entry) => entry["event"] === "deploy.worker.retire-deferred")
+        .map((entry) => [entry["reason"], entry["container_id"], entry["kind"]])
+    await orchestrator.promote("sha256:next")
+    assert.deepEqual(pending(), [["termination_pending", "worker-a-live", "slot"]])
+    await orchestrator.retire()
+    assert.deepEqual(pending(), [["termination_pending", "worker-a-live", "slot"]])
+    // The slot is reused by the rollback, and the old process becomes part of its history.
+    await orchestrator.rollback()
+    pending()
+    await orchestrator.retire()
+    assert.deepEqual(pending(), [["termination_pending", "worker-a-live", "history"]])
+  })
+
   it("keeps the new worker registered as active when signalling the old worker fails, without orphaning or a second signal", async () => {
     const f = fixture()
     await f.initialize("a")
@@ -501,7 +568,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     })
     await assert.rejects(() => orchestrator.promote("sha256:next"), expectStage("shutdown"))
     assert.equal(fake.started.length, 1)
-    assert.equal(fake.discarded.length, 0, "the registered active new worker must not be discarded")
+    assert.deepEqual(fake.removed, [], "the registered active new worker must not be removed")
     const state = await f.store.readService("worker")
     assert.equal(state.slots.b.state, "active")
     assert.equal(state.slots.a.state, "draining")

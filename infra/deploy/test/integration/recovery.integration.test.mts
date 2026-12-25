@@ -27,7 +27,7 @@ import {
   type EdgeOperatorRequest,
 } from "../helpers/edge-operator.mts"
 
-import { edgeRuntimeContract } from "../helpers/edge-runtime-contract.mts"
+import { edgeRuntimeContract, workerRuntimeContract } from "../helpers/edge-runtime-contract.mts"
 import { workerSpec, type WorkerOperatorRequest } from "../helpers/worker-operator.mts"
 
 const SERVICES = ["web", "api", "rum"] as const
@@ -89,7 +89,10 @@ const drill = async (t: TestContext, options: { readonly unlabelled?: true } = {
     })
   )
   const operate = async (
-    request: Pick<EdgeOperatorRequest, "operation" | "service" | "digest" | "killAt" | "failAt">,
+    request: Pick<
+      EdgeOperatorRequest,
+      "operation" | "service" | "digest" | "killAt" | "failAt" | "failReloads"
+    >,
     options: { readonly path?: string } = {}
   ): Promise<EdgeOperatorOutcome> => {
     const child = spawn(
@@ -154,8 +157,48 @@ const drill = async (t: TestContext, options: { readonly unlabelled?: true } = {
         const [name = "", state = ""] = line.split("|")
         return { name, state }
       })
+  const flag = (service: EdgeService, slot: Slot, name: string) =>
+    join(nginx.runDir, `${service}-${slot}.${name}`)
+  // Measures the web route without pause from before the action until after it, and fails if it ever
+  // goes from answering to not answering.
+  const guarded = async <T,>(action: () => Promise<T>): Promise<T> => {
+    const samples: string[] = []
+    let sampling = true
+    const samplers = Array.from({ length: 3 }, async () => {
+      while (sampling) {
+        const sample = await requestHttps({
+          port: nginx.httpsPort,
+          path: "/",
+          timeoutMs: 1_000,
+        }).then(
+          ({ status, body }) => (status === 200 ? body : `status ${status}`),
+          (error: unknown) => `failed: ${String(error)}`
+        )
+        samples.push(sample)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    })
+    const answered = (sample: string) => sample.startsWith("web-")
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 200))
+      const result = await action()
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      return result
+    } finally {
+      sampling = false
+      await Promise.all(samplers)
+      const first = samples.findIndex(answered)
+      const lost = first < 0 ? undefined : samples.slice(first).find((sample) => !answered(sample))
+      assert.equal(
+        lost,
+        undefined,
+        `the route stopped answering: ${[...new Set(samples)].join(", ")}`
+      )
+    }
+  }
   return {
     store,
+    guarded,
     operate,
     containers,
     includePath,
@@ -166,10 +209,26 @@ const drill = async (t: TestContext, options: { readonly unlabelled?: true } = {
     },
     crash: (id: string) => docker(["kill", "--signal", "SIGKILL", id]),
     stop: (id: string) => docker(["stop", id]),
+    pause: (id: string) => docker(["pause", id]),
+    // Exits again right after every start, under a restart policy.
+    crashLoop: async (service: EdgeService, slot: Slot, id: string) => {
+      docker(["update", "--restart", "always", id])
+      writeFileSync(flag(service, slot, "crash"), "")
+      await waitFor(
+        () =>
+          Number(docker(["inspect", "--format", "{{.RestartCount}}", id]).stdout) > 1
+            ? true
+            : undefined,
+        20_000,
+        "restart loop"
+      )
+    },
     setUnready: (service: EdgeService, slot: Slot) =>
-      writeFileSync(join(nginx.runDir, `${service}-${slot}.unready`), ""),
-    setReady: (service: EdgeService, slot: Slot) =>
-      rmSync(join(nginx.runDir, `${service}-${slot}.unready`)),
+      writeFileSync(flag(service, slot, "unready"), ""),
+    // Later containers of the slot behave normally again.
+    setReady: (service: EdgeService, slot: Slot) => {
+      for (const name of ["unready", "crash"]) rmSync(flag(service, slot, name), { force: true })
+    },
     route: async () => {
       const response = await requestHttps({ port: nginx.httpsPort, path: "/" })
       return response.status === 200 ? response.body : `status ${response.status}`
@@ -194,23 +253,119 @@ const drill = async (t: TestContext, options: { readonly unlabelled?: true } = {
   }
 }
 
+// Real worker containers and one new process per promotion.
+const workerDrill = async (t: TestContext) => {
+  const context = dockerContext()
+  const environmentId = uniqueName("env")
+  const stateDirectory = mkdtempSync(join(tmpdir(), "portfolio-p3o-worker-"))
+  const installer = new DockerWorkerRuntime({ context, environmentId, runSpec: workerSpec })
+  const filter = ["--filter", `label=io.portfolio.p3o.environment=${environmentId}`]
+  const left = () =>
+    docker(["ps", "-a", "--format", "{{.Names}}|{{.State}}", ...filter])
+      .stdout.split("\n")
+      .filter(Boolean)
+  t.after(() => {
+    for (const entry of left()) docker(["rm", "-f", "-v", entry.split("|")[0] ?? ""])
+    rmSync(stateDirectory, { recursive: true, force: true })
+  })
+  const first = await installer.start({ slot: "a", digest: "sha256:0", generation: 1 })
+  const store = new StateStore({ directory: stateDirectory })
+  await store.ensureService("worker", {
+    activeSlot: "a",
+    activeDigest: "sha256:0",
+    activeContainerId: first.containerId,
+    generation: 1,
+  })
+  const promote = async (digest: string, options: { killAt?: "removal"; path?: string } = {}) => {
+    const request: WorkerOperatorRequest = {
+      digest,
+      context,
+      environmentId,
+      stateDirectory,
+      ...(options.killAt ? { killAt: options.killAt } : {}),
+    }
+    const child = spawn(
+      process.execPath,
+      [join(import.meta.dirname, "../helpers/worker-operator.mts"), JSON.stringify(request)],
+      {
+        stdio: ["ignore", "ignore", "pipe"],
+        env: {
+          ...process.env,
+          PATH: [options.path, process.env.PATH].filter(Boolean).join(delimiter),
+        },
+      }
+    )
+    let stderr = ""
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+    const exit = await new Promise((resolve) =>
+      child.once("close", (code, signal) => resolve(signal ?? code))
+    )
+    return { exit, stderr }
+  }
+  return { store, left, promote }
+}
+
 // A Docker CLI that answers everything except the commands with the given fragment.
-const failingDocker = (t: TestContext, fragment: string): string => {
+const failingDocker = (t: TestContext, fragment: string): string =>
+  shimmedDocker(
+    t,
+    () =>
+      `case "$*" in *'${fragment}'*) echo "Error response from daemon: injected" >&2; exit 1;; esac`
+  )
+
+// A Docker CLI that runs the given shell commands before the real one, which `real` names.
+const shimmedDocker = (
+  t: TestContext,
+  before: (real: string, directory: string) => string
+): string => {
   const directory = mkdtempSync(join(tmpdir(), "portfolio-p3o-shim-"))
   t.after(() => rmSync(directory, { recursive: true, force: true }))
   const real = (process.env.PATH ?? "")
     .split(delimiter)
     .map((entry) => join(entry, "docker"))
     .find((path) => existsSync(path))
+  assert.ok(real)
   writeFileSync(
     join(directory, "docker"),
-    `#!/bin/sh
-case "$*" in *'${fragment}'*) echo "Error response from daemon: injected" >&2; exit 1;; esac
-exec ${real} "$@"
-`,
+    `#!/bin/sh\n${before(real, directory)}\nexec ${real} "$@"\n`,
     { mode: 0o755 }
   )
   return directory
+}
+
+// The client of a `docker run` whose operation dies first, and whose container only appears while
+// the next operation starts its own.
+const outlivingRun = (t: TestContext) => {
+  const shared = mkdtempSync(join(tmpdir(), "portfolio-p3o-outliving-"))
+  t.after(() => rmSync(shared, { recursive: true, force: true }))
+  // Like a client that had already read its env-file, it does not depend on the original.
+  const first = shimmedDocker(
+    t,
+    (real) => `if [ "$3" = run ]; then
+  previous=
+  for argument in "$@"; do
+    if [ "$previous" = --env-file ]; then cp "$argument" ${shared}/env; argument=${shared}/env; fi
+    set -- "$@" "$argument"; shift
+    previous=$argument
+  done
+  kill -9 $PPID
+  exec >/dev/null 2>&1
+  while [ ! -e ${shared}/go ]; do sleep 0.05; done
+  ${real} "$@"
+  : > ${shared}/created
+  exit
+fi`
+  )
+  const second = shimmedDocker(
+    t,
+    (real) => `if [ "$3" = run ]; then
+  ${real} "$@" || exit
+  : > ${shared}/go
+  while [ ! -e ${shared}/created ]; do sleep 0.05; done
+  exit
+fi`
+  )
+  return { first, second }
 }
 
 const failingRemovals = (t: TestContext): string => failingDocker(t, " rm ")
@@ -227,12 +382,71 @@ const interruptedRollback = async (d: Awaited<ReturnType<typeof drill>>) => {
   return { a, b }
 }
 
+// What is on the air is not what the state says, or not what the include says: a switch that failed
+// after its reload and could not be undone, or one that was killed before saving the state.
+describe("recovery never takes a ready slot off the air", { timeout: 900_000 }, () => {
+  for (const operation of ["promote", "rollback"] as const) {
+    const [onAir, broken] = operation === "promote" ? (["b", "a"] as const) : (["a", "b"] as const)
+    const prepare = async (t: TestContext) => {
+      const d = await drill(t)
+      if (operation === "rollback") {
+        await d.operate({ operation: "promote", service: "web", killAt: "before-wait-workers" })
+      }
+      return { d, recorded: await d.recordedId("web", broken) }
+    }
+
+    it(`${operation}: keeps the target that a failed switch left on the air when the recorded slot stops`, async (t) => {
+      const { d, recorded } = await prepare(t)
+      const failed = await d.operate({
+        operation,
+        service: "web",
+        failAt: "after-generation",
+        failReloads: [2],
+      })
+      assert.equal(failed.error?.details["stage"], "worker-generation")
+      assert.match(JSON.stringify(failed.alerts), /failed-target-left-running/)
+      assert.match(await d.route(), new RegExp(`^web-${onAir} `))
+      d.crash(recorded)
+      await d.guarded(() => d.operate({ operation: "retire", service: "web" }))
+      const recovered = await d.guarded(() => d.operate({ operation: "recover", service: "web" }))
+      assert.deepEqual(recovered.result?.["unavailable"], [], JSON.stringify(recovered))
+      assert.match(await d.route(), new RegExp(`^web-${onAir} `))
+      await d.guarded(async () => {
+        retired(await d.operate({ operation: "retire", service: "web" }))
+        await d.finish("web", "sha256:after")
+      })
+    })
+
+    for (const health of ["restarting", "paused", "unready"] as const) {
+      it(`${operation}: keeps the target of an interrupted switch when the recorded slot is ${health}`, async (t) => {
+        const { d, recorded } = await prepare(t)
+        if (health === "restarting") await d.crashLoop("web", broken, recorded)
+        else if (health === "paused") d.pause(recorded)
+        else d.setUnready("web", broken)
+        await d.operate({ operation, service: "web", killAt: "after-generation" })
+        assert.match(await d.route(), new RegExp(`^web-${onAir} `))
+        const recovered = await d.guarded(() => d.operate({ operation: "recover", service: "web" }))
+        assert.deepEqual(recovered.result?.["unavailable"], [], JSON.stringify(recovered))
+        await d.guarded(async () => {
+          retired(await d.operate({ operation: "retire", service: "web" }))
+          d.setReady("web", broken)
+          await d.finish("web", "sha256:after")
+        })
+      })
+    }
+  }
+})
+
 describe("recovery in new processes with real slot containers", { timeout: 600_000 }, () => {
   it("adopts the ready slot of an interrupted rollback whose active container stopped", async (t) => {
     const d = await drill(t)
     const { a } = await interruptedRollback(d)
+    const crashed = await d.recordedId("web", "b")
     const recovered = await d.operate({ operation: "recover", service: "web" })
     assert.equal(recovered.error, undefined, JSON.stringify(recovered))
+    const removed = recovered.logs.find((entry) => entry["container_id"] === crashed)
+    assert.equal(removed?.["event"], "deploy.nginx.container-removed")
+    assert.match(String(removed?.["diagnostic"]), /exited.*slot started with \[redacted\]/s)
     assert.equal(await d.route(), "web-a sha256:previous")
     assert.equal((await d.store.readService("web")).slots.a.state, "active")
     assert.deepEqual(d.containers("web"), [{ name: a, state: "running" }])
@@ -295,6 +509,10 @@ describe("recovery in new processes with real slot containers", { timeout: 600_0
       (recovered.result?.["unavailable"] as { service: string }[]).map(({ service }) => service),
       ["web"]
     )
+    assert.deepEqual(
+      recovered.alerts.map(({ kind, service }) => [kind, service]),
+      [["service-unavailable", "web"]]
+    )
     retired(await d.operate({ operation: "retire", service: "web" }))
     await d.finish("web", "sha256:fix")
   })
@@ -306,7 +524,7 @@ describe("recovery in new processes with real slot containers", { timeout: 600_0
     d.crash(await d.recordedId("web", "b"))
     const held = await d.operate({ operation: "retire", service: "web" })
     assert.equal(held.result?.["retired"], false, JSON.stringify(held))
-    assert.ok(held.logs.some((entry) => entry["reason"] === "active_slot_not_alive"))
+    assert.ok(held.logs.some((entry) => entry["reason"] === "active_slot_not_ready"))
     const rolled = await d.operate({ operation: "rollback", service: "web" })
     assert.equal(rolled.result?.["activeSlot"], "a", JSON.stringify(rolled))
     assert.equal(await d.route(), "web-a sha256:previous")
@@ -332,7 +550,12 @@ describe("recovery in new processes with real slot containers", { timeout: 600_0
     d.crash(rum)
     const recovered = await d.operate({ operation: "recover", service: "web" })
     assert.equal(recovered.error, undefined, JSON.stringify(recovered))
-    assert.equal(await d.route(), "web-a sha256:previous")
+    assert.equal(
+      await d.route(),
+      "web-b sha256:next",
+      "the include decides between two ready slots"
+    )
+    retired(await d.operate({ operation: "retire", service: "web" }))
     assert.deepEqual(d.containers("rum"), [{ name: rum, state: "exited" }])
     await d.finish("rum", "sha256:rum-fix")
     await d.finish("web", "sha256:web-fix")
@@ -354,7 +577,7 @@ describe("recovery in new processes with real slot containers", { timeout: 600_0
     assert.ok(
       failed.logs.some(
         (entry) =>
-          entry["event"] === "deploy.nginx.failed-target-stopped" &&
+          entry["event"] === "deploy.nginx.container-removed" &&
           /slot started with \[redacted\]/.test(String(entry["diagnostic"]))
       )
     )
@@ -383,142 +606,163 @@ describe("recovery in new processes with real slot containers", { timeout: 600_0
   })
 })
 
+describe("a docker run that outlives its operation", { timeout: 300_000 }, () => {
+  it("makes the next edge promotion give the slot up, and recover() clears it", async (t) => {
+    const d = await drill(t)
+    const { first, second } = outlivingRun(t)
+    await d.operate({ operation: "promote", service: "web", killAt: "startup" }, { path: first })
+    assert.equal(d.containers("web").length, 1, "nothing was created yet")
+    await d.guarded(async () => {
+      const refused = await d.operate({ operation: "promote", service: "web" }, { path: second })
+      assert.equal(refused.error?.code, "orphan_slot_container", JSON.stringify(refused))
+      const a = await d.recordedId("web", "a")
+      const others = d.containers("web").filter(({ name }) => name !== a)
+      assert.equal(others.length, 1, "the new one is gone")
+      assert.deepEqual(refused.error.details["containerIds"], [others[0]?.name])
+      const recovered = await d.operate({ operation: "recover", service: "web" })
+      assert.deepEqual(recovered.result?.["unavailable"], [], JSON.stringify(recovered))
+      assert.deepEqual(d.containers("web"), [{ name: a, state: "running" }])
+      await d.finish("web", "sha256:after")
+    })
+  })
+
+  it("makes the next worker promotion give the slot up", async (t) => {
+    const w = await workerDrill(t)
+    const { first, second } = outlivingRun(t)
+    assert.equal((await w.promote("sha256:1", { path: first })).exit, "SIGKILL")
+    assert.equal(w.left().length, 1)
+    const refused = await w.promote("sha256:2", { path: second })
+    assert.match(refused.stderr, /orphan_slot_container/)
+    const { slots } = await w.store.readService("worker")
+    assert.equal(slots.a.state, "active")
+    const orphan = w.left().find((line) => !line.startsWith(String(slots.a.containerId)))
+    assert.equal(w.left().length, 2, "the new one is gone")
+    docker(["stop", String(orphan).split("|")[0] ?? ""])
+    assert.equal((await w.promote("sha256:3")).exit, 0)
+  })
+})
+
 describe("the Docker edge runtime honours the edge runtime contract", { timeout: 300_000 }, () => {
-  edgeRuntimeContract(
-    async (t) => {
-      const runDir = mkdtempSync(join(tmpdir(), "portfolio-p3o-contract-"))
-      chmodSync(runDir, 0o777)
-      mkdirSync(join(runDir, "web"))
-      chmodSync(join(runDir, "web"), 0o777)
+  edgeRuntimeContract(async (t) => {
+    const runDir = mkdtempSync(join(tmpdir(), "portfolio-p3o-contract-"))
+    chmodSync(runDir, 0o777)
+    mkdirSync(join(runDir, "web"))
+    chmodSync(join(runDir, "web"), 0o777)
+    const environmentId = uniqueName("env")
+    const started: DockerEdgeSlotRuntime[] = []
+    const path = process.env.PATH
+    t.after(() => {
+      // The removal needs the real Docker CLI again.
+      process.env.PATH = path
+      for (const runtime of started) runtime.removeAll()
+      rmSync(runDir, { recursive: true, force: true })
+    })
+    return {
+      another: () => {
+        const runtime = new DockerEdgeSlotRuntime({
+          context: dockerContext(),
+          environmentId,
+          runSpec: slotRunSpec(runDir, containerUser()),
+        })
+        started.push(runtime)
+        return runtime
+      },
+      crash: async ({ containerId }) => {
+        docker(["kill", "--signal", "SIGKILL", containerId])
+        await waitFor(
+          () =>
+            docker(["inspect", "--format", "{{.State.Status}}", containerId]).stdout.trim() ===
+            "exited"
+              ? true
+              : undefined,
+          10_000,
+          "stopped container"
+        )
+      },
+      exists: ({ containerId }) =>
+        docker(["inspect", containerId], { allowFailure: true }).status === 0,
+      setUnready: ({ service, slot }) =>
+        writeFileSync(join(runDir, `${service}-${slot}.unready`), ""),
+      breakObservation: () => {
+        const shim = join(runDir, "bin")
+        mkdirSync(shim)
+        writeFileSync(
+          join(shim, "docker"),
+          '#!/bin/sh\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n',
+          { mode: 0o755 }
+        )
+        process.env.PATH = `${shim}${delimiter}${path ?? ""}`
+      },
+    }
+  })
+})
+
+describe("the in-process fixture honours the edge runtime contract", () => {
+  edgeRuntimeContract(async (t) => {
+    const runDir = mkdtempSync(join(tmpdir(), "portfolio-p3o-contract-"))
+    mkdirSync(join(runDir, "web"))
+    // Web slots of the fixture need neither PostgreSQL nor Nginx.
+    const runtime = new EdgeFixtureRuntime(
+      dockerContext(),
+      {} as DisposablePostgres,
+      { runDir } as NginxFixture
+    )
+    t.after(async () => {
+      await runtime.removeAll()
+      rmSync(runDir, { recursive: true, force: true })
+    })
+    return {
+      another: () => runtime,
+      crash: async (instance) => {
+        await runtime.terminate(instance, 1_000)
+      },
+      exists: (instance) => runtime.exists(instance),
+      setUnready: (instance) => runtime.setFault(instance, "unready"),
+      breakObservation: (instance) => runtime.setFault(instance, "unobservable"),
+    }
+  })
+})
+
+describe(
+  "the Docker worker runtime honours the worker runtime contract",
+  { timeout: 300_000 },
+  () => {
+    workerRuntimeContract(async (t) => {
       const environmentId = uniqueName("env")
-      const started: DockerEdgeSlotRuntime[] = []
+      const started: DockerWorkerRuntime[] = []
       const path = process.env.PATH
       t.after(() => {
-        // The removal needs the real Docker CLI again.
         process.env.PATH = path
         for (const runtime of started) runtime.removeAll()
-        rmSync(runDir, { recursive: true, force: true })
       })
       return {
         another: () => {
-          const runtime = new DockerEdgeSlotRuntime({
+          const runtime = new DockerWorkerRuntime({
             context: dockerContext(),
             environmentId,
-            runSpec: slotRunSpec(runDir, containerUser()),
+            runSpec: workerSpec,
           })
           started.push(runtime)
           return runtime
         },
-        crash: async ({ containerId }) => {
-          docker(["kill", "--signal", "SIGKILL", containerId])
-          await waitFor(
-            () =>
-              docker(["inspect", "--format", "{{.State.Status}}", containerId]).stdout.trim() ===
-              "exited"
-                ? true
-                : undefined,
-            10_000,
-            "stopped container"
-          )
-        },
         exists: ({ containerId }) =>
           docker(["inspect", containerId], { allowFailure: true }).status === 0,
-        setUnready: ({ service, slot }) =>
-          writeFileSync(join(runDir, `${service}-${slot}.unready`), ""),
         breakObservation: () => {
-          const shim = join(runDir, "bin")
-          mkdirSync(shim)
-          writeFileSync(
-            join(shim, "docker"),
-            '#!/bin/sh\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n',
-            { mode: 0o755 }
-          )
-          process.env.PATH = `${shim}${delimiter}${path ?? ""}`
+          process.env.PATH = `${failingDocker(t, "")}${delimiter}${path ?? ""}`
         },
       }
-    },
-    { readiness: true }
-  )
-})
-
-describe("the in-process fixture honours the edge runtime contract", () => {
-  edgeRuntimeContract(
-    async (t) => {
-      const runDir = mkdtempSync(join(tmpdir(), "portfolio-p3o-contract-"))
-      mkdirSync(join(runDir, "web"))
-      // Web slots of the fixture need neither PostgreSQL nor Nginx.
-      const runtime = new EdgeFixtureRuntime(
-        dockerContext(),
-        {} as DisposablePostgres,
-        { runDir } as NginxFixture
-      )
-      t.after(async () => {
-        await runtime.removeAll()
-        rmSync(runDir, { recursive: true, force: true })
-      })
-      return {
-        another: () => runtime,
-        crash: async (instance) => {
-          await runtime.terminate(instance, 1_000)
-        },
-        exists: (instance) => runtime.isServing(instance),
-      }
-    },
-    { readiness: false }
-  )
-})
+    })
+  }
+)
 
 describe("worker containers left behind", { timeout: 120_000 }, () => {
   it("are removed by later promotions after a kill or a failed removal", async (t) => {
-    const context = dockerContext()
-    const environmentId = uniqueName("env")
-    const stateDirectory = mkdtempSync(join(tmpdir(), "portfolio-p3o-worker-"))
-    const installer = new DockerWorkerRuntime({ context, environmentId, runSpec: workerSpec })
-    const filter = ["--filter", `label=io.portfolio.p3o.environment=${environmentId}`]
-    const left = () =>
-      docker(["ps", "-a", "--format", "{{.Names}}|{{.State}}", ...filter])
-        .stdout.split("\n")
-        .filter(Boolean)
-    t.after(() => {
-      for (const entry of left()) docker(["rm", "-f", "-v", entry.split("|")[0] ?? ""])
-      rmSync(stateDirectory, { recursive: true, force: true })
-    })
-    const first = await installer.start({ slot: "a", digest: "sha256:0", generation: 1 })
-    const store = new StateStore({ directory: stateDirectory })
-    await store.ensureService("worker", {
-      activeSlot: "a",
-      activeDigest: "sha256:0",
-      activeContainerId: first.containerId,
-      generation: 1,
-    })
-    const promote = async (digest: string, options: { killAt?: "removal"; path?: string } = {}) => {
-      const request: WorkerOperatorRequest = {
-        digest,
-        context,
-        environmentId,
-        stateDirectory,
-        ...(options.killAt ? { killAt: options.killAt } : {}),
-      }
-      const child = spawn(
-        process.execPath,
-        [join(import.meta.dirname, "../helpers/worker-operator.mts"), JSON.stringify(request)],
-        {
-          stdio: ["ignore", "ignore", "inherit"],
-          env: {
-            ...process.env,
-            PATH: [options.path, process.env.PATH].filter(Boolean).join(delimiter),
-          },
-        }
-      )
-      return new Promise((resolve) =>
-        child.once("close", (code, signal) => resolve(signal ?? code))
-      )
-    }
-    assert.equal(await promote("sha256:1", { killAt: "removal" }), "SIGKILL")
+    const { store, left, promote } = await workerDrill(t)
+    assert.equal((await promote("sha256:1", { killAt: "removal" })).exit, "SIGKILL")
     assert.equal(left().length, 2)
-    assert.equal(await promote("sha256:2", { path: failingRemovals(t) }), 0)
+    assert.equal((await promote("sha256:2", { path: failingRemovals(t) })).exit, 0)
     assert.equal(left().length, 3)
-    assert.equal(await promote("sha256:3"), 0)
+    assert.equal((await promote("sha256:3")).exit, 0)
     const { slots } = await store.readService("worker")
     assert.deepEqual(left(), [`${slots.b.containerId}|running`])
   })

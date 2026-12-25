@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
-import { describe, it, type TestContext } from "node:test"
+import { after, describe, it } from "node:test"
 
 import {
   OrchestratorError,
@@ -10,226 +10,281 @@ import {
   parseActiveSlotFromUpstreams,
 } from "../../state.mts"
 import type { CrashRequest } from "../helpers/crash-child.mts"
-import { crash, createModelFixture } from "../helpers/model-fixture.mts"
-import type { ProbeOutcome } from "../helpers/nginx-model.mts"
+import {
+  cloneModelFixture,
+  crash,
+  createModelFixture,
+  failsAt,
+  type ModelFixture,
+} from "../helpers/model-fixture.mts"
+import type { ContainerHealth, NginxModel } from "../helpers/nginx-model.mts"
 
-// Every row starts with a real SIGKILL, then changes the health of the slots, and is taken to the
-// end by one operator that only follows the guide. What is expected comes from the health alone:
-// new requests reach the healthy slot, or nothing is signalled when there is none, and in both
-// cases a new version ends up serving. There is no row whose expected result is a dead end.
+// Every point leaves something behind: a real SIGKILL in the middle of an operation, or a switch
+// that failed after its reload and could not be undone. From a copy of it, for every health of both
+// slots, one operator that only follows the guide takes the service to the end. What is expected
+// comes from the health alone. The model measures the route at every change: a service that answered
+// and stopped answering because of an operation is a violation, whatever the operation returned.
 
-type Row = {
-  readonly crash: Pick<CrashRequest, "operation" | "stage">
+type Interruption = Pick<CrashRequest, "operation" | "stage">
+
+type Point = {
+  readonly crash?: Interruption
   // Killed before `crash`, to give recover() something to repair.
-  readonly before?: Pick<CrashRequest, "operation" | "stage">
+  readonly before?: Interruption
   // The recorded active container stops between both, so that recover() adopts the other slot.
   readonly adopting?: true
-  readonly active: "running" | "stopped"
-  readonly other: "ready" | "unready" | "stopped"
-  readonly neighbour: "running" | "stopped"
+  // Instead of a crash: the switch and its undoing fail, and the target stays on the air while the
+  // include and the state agree on the previous slot.
+  readonly undoneInVain?: "promote" | "rollback"
 }
 
-const POINTS: readonly (Pick<Row, "crash" | "before" | "adopting"> & {
-  readonly otherStopped?: true
-})[] = [
+const HEALTHS = [
+  "ready",
+  "unready",
+  "restarting",
+  "paused",
+  "stopped",
+] as const satisfies readonly ContainerHealth[]
+
+const at = (operation: Interruption["operation"], stages: readonly string[]): Interruption[] =>
+  stages.map((stage) => ({ operation, stage }))
+
+const SWITCH = [
+  "before-rename",
+  "after-rename",
+  "after-reload",
+  "after-generation",
+  "before-wait-workers",
+]
+
+const POINTS: readonly Point[] = [
+  { undoneInVain: "promote" },
+  { undoneInVain: "rollback" },
   ...[
-    "after-ready",
-    "before-rename",
-    "after-rename",
-    "after-reload",
-    "after-generation",
-    "before-wait-workers",
-  ].map((stage) => ({ crash: { operation: "promote" as const, stage } })),
-  ...[
-    "before-rename",
-    "after-rename",
-    "after-reload",
-    "after-generation",
-    "before-wait-workers",
-  ].map((stage) => ({ crash: { operation: "rollback" as const, stage } })),
-  ...["before-terminate", "marker-saved"].map((stage) => ({
-    crash: { operation: "retire" as const, stage },
-  })),
-  ...["after-terminate", "after-retired"].map((stage) => ({
-    crash: { operation: "retire" as const, stage },
-    otherStopped: true as const,
-  })),
-  // recover() dies while undoing an interrupted rollback and an interrupted promotion.
-  ...["state-saved", "include-written", "reload-sent"].map((stage) => ({
-    before: { operation: "rollback" as const, stage: "after-generation" },
-    crash: { operation: "recover" as const, stage },
-  })),
-  ...["include-written", "reload-sent"].map((stage) => ({
-    before: { operation: "promote" as const, stage: "after-generation" },
-    crash: { operation: "recover" as const, stage },
-  })),
-  ...(["rollback", "promote"] as const).flatMap((operation) =>
-    ["state-saved", "reload-sent", "containers-removed"].map((stage) => ({
-      before: { operation, stage: "after-generation" },
-      adopting: true as const,
-      crash: { operation: "recover" as const, stage },
-      otherStopped: true as const,
-    }))
-  ),
-  ...["orphan-signalled", "containers-removed"].map((stage) => ({
-    before: { operation: "promote" as const, stage: "after-generation" },
-    crash: { operation: "recover" as const, stage },
-    otherStopped: true as const,
+    ...at("promote", ["after-ready", ...SWITCH]),
+    ...at("rollback", SWITCH),
+    ...at("retire", ["before-terminate", "marker-saved", "after-terminate", "after-retired"]),
+  ].map((crash) => ({ crash })),
+  // recover() dies while completing an interrupted rollback and an interrupted promotion.
+  ...(["rollback", "promote"] as const).flatMap((operation) => {
+    const before = { operation, stage: "after-generation" }
+    return [
+      ...at("recover", ["state-saved", "reload-sent"]).map((crash) => ({ before, crash })),
+      ...at("recover", ["state-saved", "reload-sent"]).map((crash) => ({
+        before,
+        crash,
+        adopting: true as const,
+      })),
+    ]
+  }),
+  // recover() dies while undoing a promotion that never reached the include.
+  ...at("recover", ["reload-sent", "orphan-signalled", "containers-removed"]).map((crash) => ({
+    before: { operation: "promote" as const, stage: "before-rename" },
+    crash,
   })),
 ]
 
-const rows: readonly Row[] = POINTS.flatMap(({ otherStopped, ...point }) =>
-  (["running", "stopped"] as const).flatMap((active) =>
-    (otherStopped ? (["stopped"] as const) : (["ready", "unready", "stopped"] as const)).flatMap(
-      (other) =>
-        (["running", "stopped"] as const).map((neighbour) => ({
-          ...point,
-          active,
-          other,
-          neighbour,
-        }))
-    )
-  )
-)
+const nameOf = ({ before, crash, adopting, undoneInVain }: Point): string => {
+  if (undoneInVain) return `${undoneInVain} undone in vain`
+  const killed = `${crash?.operation}@${crash?.stage}`
+  return before
+    ? `${before.operation}@${before.stage}, ${adopting ? "adopting " : ""}${killed}`
+    : killed
+}
 
-const run = async (t: TestContext, row: Row) => {
-  const f = await createModelFixture((cleanup) => t.after(cleanup))
-  if (row.crash.operation === "retire" || (row.before ?? row.crash).operation === "rollback") {
+const reach = async (
+  onCleanup: (cleanup: () => void) => void,
+  point: Point
+): Promise<ModelFixture> => {
+  const f = await createModelFixture(onCleanup)
+  const first = point.undoneInVain ?? (point.before ?? point.crash)?.operation
+  if (first === "retire" || first === "rollback") {
     f.model.keepStreams = true
     assert.equal((await f.build().promote("api", "sha256:next")).drainingSlot, "a")
-    if (row.crash.operation === "retire") f.model.finishStreams()
+    if (first === "retire") f.model.finishStreams()
   }
-  if (row.before) await crash(f, row.before)
-  if (row.adopting) {
+  if (point.undoneInVain) {
+    let reloads = 0
+    const reload = async () =>
+      ++reloads === 1 ? f.model.controller.reload() : { ok: false, output: "injected" }
+    const orchestrator = f.build(
+      (stage) => {
+        if (stage === "after-generation") throw new Error("injected")
+      },
+      { runtime: f.model.runtime, controller: { ...f.model.controller, reload } }
+    )
+    await assert.rejects(
+      () =>
+        point.undoneInVain === "promote"
+          ? orchestrator.promote("api", "sha256:next")
+          : orchestrator.rollback("api"),
+      failsAt("worker-generation")
+    )
+    assert.equal(f.alerts.at(-1)?.kind, "failed-target-left-running")
+    const recorded = activeSlotOf(await f.store.readService("api"))
+    assert.equal(includeSlotOf(f), recorded)
+    assert.equal(f.model.routedTo("api"), otherSlotOf(recorded))
+  }
+  if (point.before) await crash(f, point.before)
+  if (point.adopting) {
     const { slots } = await f.store.readService("api")
     const recorded = slots.a.state === "active" ? slots.a : slots.b
-    f.reopen().stopContainer(String(recorded.containerId))
+    f.reopen().setHealth(String(recorded.containerId), "stopped")
   }
-  await crash(f, row.crash)
+  if (point.crash) await crash(f, point.crash)
+  return f
+}
 
-  const model = f.reopen()
-  const orchestrator = f.build(undefined, model)
-  const state = async () => f.store.readService("api")
-  const before = await state()
-  const activeSlot = activeSlotOf(before)
-  const activeId = before.slots[activeSlot].containerId
-  assert.ok(activeId)
-  const otherContainers = model
+const includeSlotOf = (f: ModelFixture) =>
+  parseActiveSlotFromUpstreams(readFileSync(f.includePath, "utf8"), "api")
+
+const observe = async (f: ModelFixture, model: NginxModel) => {
+  const state = await f.store.readService("api")
+  const active = state.slots[activeSlotOf(state)]
+  const other = state.slots[otherSlotOf(active.slot)]
+  const others = model
     .containersOf("api")
-    .filter(({ containerId, alive }) => alive && containerId !== activeId)
-  assert.ok(otherContainers.length <= 1)
-  const otherId = otherContainers[0]?.containerId
-  assert.equal(otherId === undefined, row.other === "stopped" && otherContainers.length === 0)
-  if (otherId) {
-    if (row.other === "stopped") model.stopContainer(otherId)
-    else model.setProbe(otherId, row.other satisfies ProbeOutcome)
-  }
-  if (row.active === "stopped") model.stopContainer(activeId)
-  if (row.neighbour === "stopped") model.stopContainer("rum-a-g3")
-  const signalsBefore = [...model.signals]
+    .filter(({ containerId, alive }) => alive && containerId !== active.containerId)
+  assert.ok(others.length <= 1)
+  return { active, other, otherId: others[0]?.containerId }
+}
 
-  // Expected from the health of the slots, before anything runs.
-  const otherRecord = before.slots[otherSlotOf(activeSlot)]
-  const uncertainSignal = otherRecord.state === "draining" && !!otherRecord.terminationSentAt
-  const serving = parseActiveSlotFromUpstreams(readFileSync(f.includePath, "utf8"), "api")
-  const diverged = serving !== activeSlot
-  const otherCanServe =
-    row.other !== "stopped" &&
-    !uncertainSignal &&
-    // Traffic already goes there, or it is the previous version waiting to retire.
-    (diverged ? row.other === "ready" : otherRecord.state === "draining")
-  const expected =
-    row.active === "running" ? activeId : otherCanServe && otherId ? otherId : undefined
-  const expectRefusal = row.active === "stopped" && diverged && row.other === "unready"
+// Follows the guide until recover() is done, and checks its decision against the health of the slots.
+const recoverAsExpected = async (
+  f: ModelFixture,
+  model: NginxModel
+): Promise<string | undefined> => {
+  const orchestrator = f.build(undefined, model)
+  const { active, other, otherId } = await observe(f, model)
+  const activeId = String(active.containerId)
+  const includeSlot = includeSlotOf(f)
+  const signalled = other.state === "draining" && !!other.terminationSentAt
+  const activeServes = model.healthOf(activeId) === "ready"
+  const otherServes = !!otherId && model.healthOf(otherId) === "ready" && !signalled
+  const [first, second] =
+    includeSlot === active.slot
+      ? [activeServes && activeId, otherServes && otherId]
+      : [otherServes && otherId, activeServes && activeId]
+  const expected = first || second || undefined
+  // Nothing is ready, and a container that runs without being ready may be on the air.
+  const uncertain =
+    includeSlot !== active.slot || other.state === "retired" || !!other.retirementBlockedAt
+  const refusal = !expected && !!otherId && uncertain ? otherId : undefined
 
-  // recover(), and the documented answer to its only refusal.
-  let refused = false
-  let recovery: Awaited<ReturnType<typeof orchestrator.recover>> | undefined
-  while (!recovery) {
-    const untouched = [readFileSync(f.includePath, "utf8"), JSON.stringify(await state())]
-    try {
-      recovery = await orchestrator.recover()
-    } catch (error) {
-      assert.ok(error instanceof OrchestratorError && error.code === RECOVERY_SLOT_NOT_READY)
-      assert.equal(refused, false, "stopping the refused container must be enough")
-      refused = true
-      assert.deepEqual(model.signals, signalsBefore, "a refusal signals nothing")
-      assert.deepEqual(
-        [readFileSync(f.includePath, "utf8"), JSON.stringify(await state())],
-        untouched,
-        "a refusal changes nothing"
-      )
-      assert.equal(error.details["containerId"], otherId)
-      model.stopContainer(String(error.details["containerId"]))
-    }
+  const untouched = async () =>
+    [f.includePath, f.modelFile]
+      .map((path) => readFileSync(path, "utf8"))
+      .concat(JSON.stringify(await f.store.readService("api")))
+  if (refusal) {
+    const before = await untouched()
+    await assert.rejects(
+      () => orchestrator.recover(),
+      (error: unknown) =>
+        error instanceof OrchestratorError &&
+        error.code === RECOVERY_SLOT_NOT_READY &&
+        error.details["containerId"] === refusal
+    )
+    assert.deepEqual(await untouched(), before, "a refusal changes nothing")
+    model.setHealth(refusal, "stopped")
   }
-  assert.equal(refused, expectRefusal)
+  const recovery = await orchestrator.recover()
   model.finishStreams()
-
-  // A service without a running slot is reported. Its draining slot is one rollback() away.
-  const unavailable = recovery.unavailable.map(({ service }) => service)
-  assert.equal(unavailable.includes("rum"), row.neighbour === "stopped")
-  if (unavailable.includes("api")) {
-    const { slots } = await state()
-    const draining = slots[otherSlotOf(activeSlotOf(await state()))]
-    if (draining.state === "draining" && !draining.terminationSentAt && draining.containerId) {
-      const running = model
-        .containersOf("api")
-        .some(({ containerId, alive }) => alive && containerId === draining.containerId)
-      if (running) {
-        const held = await orchestrator.retire("api")
-        assert.equal(held.retired, false, "retire() must not stop the only running slot")
-        await orchestrator.rollback("api")
-      }
-    }
-  }
+  assert.equal(
+    recovery.unavailable.some(({ service }) => service === "api"),
+    expected === undefined,
+    "a service is reported exactly when no slot of it is ready"
+  )
   const route = model.routedTo("api")
-  const routed = route && (await state()).slots[route].containerId
-  assert.equal(routed, expected, "new requests must reach the healthy slot, and only it")
-  if (expected) assert.equal(model.signals.includes(expected), false)
+  const { slots } = await f.store.readService("api")
+  assert.equal(route && slots[route].containerId, expected, "the ready slot gets the requests")
+  return expected
+}
 
+const runToTheEnd = async (f: ModelFixture, model: NginxModel) => {
+  const signalled = model.signals.length
+  const expected = await recoverAsExpected(f, model)
+  const orchestrator = f.build(undefined, model)
+  const route = model.routedTo("api")
   let retired = await orchestrator.retire("api")
   if (!retired.retired) {
     const deferred = f.logs.findLast((entry) => entry["event"] === "deploy.nginx.retire-deferred")
     assert.equal(deferred?.["reason"], "termination_pending")
-    assert.ok(uncertainSignal)
     model.signal(String(deferred["container_id"]))
     retired = await orchestrator.retire("api")
   }
   assert.equal(retired.retired, true)
-  if (expected) assert.equal(model.signals.includes(expected), false)
+  if (expected) assert.equal(model.signals.slice(signalled).includes(expected), false)
   assert.equal(model.routedTo("api"), route, "retiring changes no route")
 
   assert.equal((await orchestrator.promote("api", "sha256:fix")).retired, true)
-  const final = await state()
-  const active = final.slots[activeSlotOf(final)]
+  const { active } = await observe(f, model)
   assert.equal(active.digest, "sha256:fix")
   assert.equal(model.routedTo("api"), active.slot)
   assert.deepEqual(model.containersOf("api"), [{ containerId: active.containerId, alive: true }])
-  assert.deepEqual(model.violations, [])
-
-  // The neighbour was never touched, not even its stopped container, and is promoted like any other.
-  assert.deepEqual(model.containersOf("rum"), [
-    { containerId: "rum-a-g3", alive: row.neighbour === "running" },
-  ])
-  assert.equal(
-    model.signals.some((id) => id.startsWith("rum") || id.startsWith("web")),
-    false
-  )
-  assert.equal((await orchestrator.promote("rum", "sha256:rum")).retired, true)
-  assert.equal(model.routedTo("rum"), "b")
-  assert.deepEqual(
-    model.containersOf("rum").map(({ alive }) => alive),
-    [true]
-  )
 }
 
-describe("crash matrix: every row ends in service", { concurrency: 8 }, () => {
-  for (const row of rows) {
-    const point = row.before
-      ? `${row.before.operation}@${row.before.stage}, ${row.adopting ? "adopting " : ""}${row.crash.operation}@${row.crash.stage}`
-      : `${row.crash.operation}@${row.crash.stage}`
-    it(`${point}: active ${row.active}, other ${row.other}, neighbour ${row.neighbour}`, (t) =>
-      run(t, row))
+// What an operator may try before thinking of recover(). Refusing is fine; harm is not.
+const ATTEMPTS = {
+  "no other operation": async () => {},
+  "retire()": (edge) => edge.retire("api"),
+  "rollback()": (edge) => edge.rollback("api"),
+  "promote()": (edge) => edge.promote("api", "sha256:hurry"),
+  "promote() of a neighbour": (edge) => edge.promote("web", "sha256:web"),
+} satisfies Record<string, (edge: ReturnType<ModelFixture["build"]>) => Promise<unknown>>
+
+describe(
+  "crash matrix: every row ends in service, and nothing takes a service off the air",
+  { concurrency: 8 },
+  () => {
+    POINTS.forEach((point, index) => {
+      describe(nameOf(point), { concurrency: 8 }, () => {
+        const cleanups: (() => void)[] = []
+        after(() => cleanups.forEach((cleanup) => cleanup()))
+        let origin: Promise<ModelFixture> | undefined
+        for (const active of HEALTHS) {
+          for (const other of HEALTHS) {
+            it(`active ${active}, other ${other}`, async (t) => {
+              const source = await (origin ??= reach((cleanup) => cleanups.push(cleanup), point))
+              const { otherId } = await observe(source, source.reopen())
+              if (!otherId && other !== "stopped") return
+              const neighbour = (index + HEALTHS.indexOf(active) + HEALTHS.indexOf(other)) % 2 === 0
+              // Each attempt meets every health, and each point meets every attempt.
+              const row = index + HEALTHS.indexOf(active) * HEALTHS.length + HEALTHS.indexOf(other)
+              const attempts = Object.entries(ATTEMPTS).filter(
+                (_attempt, position) =>
+                  point.undoneInVain ||
+                  position === 0 ||
+                  position === 1 + (row % (Object.keys(ATTEMPTS).length - 1))
+              )
+              for (const [name, attempt] of attempts) {
+                const f = cloneModelFixture((cleanup) => t.after(cleanup), source, {
+                  timing: { startupTimeoutMs: 20 },
+                })
+                const { model } = f
+                const slots = await observe(f, model)
+                model.setHealth(String(slots.active.containerId), active)
+                if (slots.otherId) model.setHealth(slots.otherId, other)
+                if (neighbour) model.setHealth("rum-a-g3", "stopped")
+                await attempt(f.build(undefined, model)).catch((error: unknown) => {
+                  assert.ok(error instanceof OrchestratorError, String(error))
+                })
+                await runToTheEnd(f, model)
+                assert.deepEqual(model.violations, [], `after ${name}`)
+
+                // The neighbour was never touched, not even its stopped container.
+                assert.deepEqual(model.containersOf("rum"), [
+                  { containerId: "rum-a-g3", alive: !neighbour },
+                ])
+                assert.equal(
+                  (await f.build(undefined, model).promote("rum", "sha256:r")).retired,
+                  true
+                )
+                assert.equal(model.routedTo("rum"), "b")
+              }
+            })
+          }
+        }
+      })
+    })
   }
-})
+)

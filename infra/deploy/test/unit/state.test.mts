@@ -4,6 +4,7 @@ import { once } from "node:events"
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -334,6 +335,80 @@ describe("atomic state writes and abandoned deployment locks (round 2 items 5-7)
       [],
       "failed temporary state files must be cleaned"
     )
+  })
+
+  it("fails and keeps the previous state and include when the disk takes only part of a write", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const store = new StateStore({ directory: join(directory, "state") })
+    for (const service of ["web", "api", "rum"] as const) {
+      await store.ensureService(service, {
+        activeSlot: "a",
+        activeDigest: "sha256:old",
+        activeContainerId: `${service}-a-real`,
+        generation: 3,
+      })
+    }
+    mkdirSync(join(directory, "portfolio"))
+    const include = join(directory, "portfolio", "upstreams.conf")
+    writeFileSync(include, "# previous include\n")
+    const script = join(directory, "write.mts")
+    const url = (path: string) =>
+      JSON.stringify(pathToFileURL(join(import.meta.dirname, path)).href)
+    writeFileSync(
+      script,
+      `import { NginxEdgeOrchestrator } from ${url("../../nginx.mts")}
+import { StateStore } from ${url("../../state.mts")}
+import { fakeEdgeRuntime, fakeNginxController } from ${url("../helpers/fakes.mts")}
+const [root, target] = process.argv.slice(2)
+const store = new StateStore({ directory: root + "/state" })
+if (target === "state") {
+  const { slots } = await store.readService("api")
+  await store.saveService({ service: "api", slots: { ...slots, b: { ...slots.b, digest: "sha256:new" } } })
+} else {
+  const paths = {
+    portfolioDir: root + "/portfolio",
+    portfolioVirtualDir: "/etc/nginx/portfolio",
+    activeIncludeName: "upstreams.conf",
+    mainConfigPath: root + "/nginx.conf",
+    candidateDir: root + "/candidate",
+    candidateVirtualDir: "/etc/nginx/candidate",
+  }
+  const ms = 200
+  const timing = { startupTimeoutMs: ms, reloadTimeoutMs: ms, generationTimeoutMs: ms, retireTimeoutMs: ms, alertAfterMs: ms }
+  const { runtime } = fakeEdgeRuntime()
+  const { controller } = fakeNginxController()
+  await new NginxEdgeOrchestrator({ store, paths, runtime, controller, timing }).recover()
+}
+process.stdout.write("written")
+`
+    )
+    const run = async (target: string, limit: number | "unlimited") => {
+      const child = spawn("prlimit", [
+        `--fsize=${limit}`,
+        process.execPath,
+        script,
+        directory,
+        target,
+      ])
+      let output = ""
+      for (const stream of [child.stdout, child.stderr]) {
+        stream.setEncoding("utf8").on("data", (chunk: string) => (output += chunk))
+      }
+      await once(child, "close")
+      return output
+    }
+    const state = join(directory, "state", "api-state.json")
+    for (const [target, path] of [
+      ["state", state],
+      ["include", include],
+    ] as const) {
+      const before = readFileSync(path)
+      assert.match(await run(target, 200), /EFBIG/, target)
+      assert.deepEqual(readFileSync(path), before, target)
+      assert.equal(await run(target, "unlimited"), "written")
+      assert.notDeepEqual(readFileSync(path), before, target)
+    }
   })
 
   it("preserves coherence when directory fsync fails after the state rename", async () => {

@@ -18,6 +18,8 @@ export type EdgeOperatorRequest = {
   readonly digest?: string
   readonly killAt?: string
   readonly failAt?: string
+  // Reload calls of this process, from 1, that Nginx refuses.
+  readonly failReloads?: readonly number[]
   readonly context: string
   readonly environmentId: string
   readonly nginxContainer: string
@@ -38,17 +40,21 @@ export type EdgeOperatorOutcome = {
   readonly alerts: readonly Readonly<Record<string, unknown>>[]
 }
 
-// A small slot server on the real socket path. `<service>-<slot>.unready` in the shared run
-// directory makes its readiness fail while it keeps serving, as a degraded process does.
+// A small slot server on the real socket path. In the shared run directory, `<service>-<slot>.unready`
+// makes it answer 503 while it keeps running, and `<service>-<slot>.crash` makes it exit, also when
+// it starts again.
 const server = `
 const http = require("node:http"), fs = require("node:fs")
 const { SLOT_SERVICE: service, SLOT_NAME: slot, SLOT_DIGEST: digest } = process.env
 const socket = "/run/portfolio/" + service + "/" + slot + ".sock"
 fs.rmSync(socket, { force: true })
 console.log("slot started with " + process.env.API_TOKEN)
+const flag = (name) => fs.existsSync("/run/portfolio/" + service + "-" + slot + "." + name)
+const crash = () => flag("crash") && process.exit(1)
+crash()
+setInterval(crash, 20)
 const app = http.createServer((request, response) => {
-  const ready = !fs.existsSync("/run/portfolio/" + service + "-" + slot + ".unready")
-  response.writeHead(request.url === "/ready" && !ready ? 503 : 200)
+  response.writeHead(flag("unready") ? 503 : 200)
   response.end(service + "-" + slot + " " + digest)
 })
 app.listen(socket, () => fs.chmodSync(socket, 0o666))
@@ -88,12 +94,19 @@ if (process.argv[1] === import.meta.filename) {
   const request = JSON.parse(process.argv[2] ?? "{}") as EdgeOperatorRequest
   const logs: Readonly<Record<string, unknown>>[] = []
   const alerts: Readonly<Record<string, unknown>>[] = []
+  const controller = new DockerNginxController({
+    context: request.context,
+    container: request.nginxContainer,
+  })
+  const reload = controller.reload.bind(controller)
+  let reloads = 0
+  controller.reload = async (timeoutMs) =>
+    request.failReloads?.includes(++reloads)
+      ? { ok: false, output: "injected reload failure" }
+      : reload(timeoutMs)
   const orchestrator = new NginxEdgeOrchestrator({
     store: new StateStore({ directory: request.stateDirectory }),
-    controller: new DockerNginxController({
-      context: request.context,
-      container: request.nginxContainer,
-    }),
+    controller,
     runtime: new DockerEdgeSlotRuntime({
       context: request.context,
       environmentId: request.environmentId,

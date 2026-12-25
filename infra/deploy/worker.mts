@@ -45,8 +45,6 @@ export interface WorkerRuntime {
   waitExited(instance: WorkerInstance, timeoutMs: number): Promise<WorkerExit>
   // Throws when the container cannot be observed: that is never reported as a stopped container.
   isAlive(instance: WorkerInstance): Promise<boolean>
-  // Stops a newly started container that failed readiness before it ever received traffic.
-  discard(instance: WorkerInstance): Promise<void>
   // Removes the stopped worker containers except `keep`, plus the `recorded` ones. Never removes a
   // container that is not stopped.
   removeStopped(input: {
@@ -61,16 +59,25 @@ export type WorkerTiming = {
   readonly alertAfterMs?: number
 }
 
-export type WorkerAlert = {
-  readonly service: "worker"
-  readonly slot: Slot
-  readonly containerId?: string
-  readonly kind: "second-limit-exceeded"
-  readonly drainingSince?: string
-  readonly secondDeadlineAt: string
-  readonly observedAt: string
-  readonly retireAttempts: number
-}
+export type WorkerAlert =
+  | {
+      readonly service: "worker"
+      readonly slot: Slot
+      readonly containerId?: string
+      readonly kind: "second-limit-exceeded"
+      readonly drainingSince?: string
+      readonly secondDeadlineAt: string
+      readonly observedAt: string
+      readonly retireAttempts: number
+    }
+  | {
+      // The new worker of a failed switch did not stop. Its ID must be handled by the operator.
+      readonly service: "worker"
+      readonly slot: Slot
+      readonly containerId: string
+      readonly kind: "failed-target-left-running"
+      readonly observedAt: string
+    }
 
 export type WorkerDeployResult = {
   readonly service: "worker"
@@ -276,8 +283,12 @@ export class WorkerOrchestrator {
         ],
       }
     }
-    for (const containerId of cleanup.removed) {
-      this.options.onLog?.({ event: "deploy.worker.container-removed", container_id: containerId })
+    for (const { containerId, diagnostic } of cleanup.removed) {
+      this.options.onLog?.({
+        event: "deploy.worker.container-removed",
+        container_id: containerId,
+        diagnostic,
+      })
     }
     for (const { containerId, error } of cleanup.failures) {
       this.options.onLog?.({
@@ -288,22 +299,37 @@ export class WorkerOrchestrator {
     }
   }
 
+  // The new worker may already have claimed jobs, so it is only removed once it is seen stopped.
   private async stopUnusedNew(instance: WorkerInstance): Promise<void> {
+    const { containerId, slot } = instance
+    let stopped = false
+    let cause = "it did not exit in time"
     try {
-      const alive = await this.options.runtime.isAlive(instance).catch(() => true)
-      if (alive) {
+      if (await this.options.runtime.isAlive(instance)) {
         await this.options.runtime.signalTerm(instance)
-        await this.options.runtime.waitExited(instance, this.options.timing.drainTimeoutMs)
       }
-    } catch {
-      // discard still removes the container below
-    } finally {
-      try {
-        await this.options.runtime.discard(instance)
-      } catch {
-        // keep the original failure
-      }
+      const { drainTimeoutMs } = this.options.timing
+      stopped = (await this.options.runtime.waitExited(instance, drainTimeoutMs)).exited
+    } catch (error) {
+      cause = error instanceof Error ? error.message : String(error)
     }
+    if (stopped) {
+      await this.removeStopped([containerId])
+      return
+    }
+    this.options.onLog?.({
+      event: "deploy.worker.unused-left-running",
+      slot,
+      container_id: containerId,
+      error: cause,
+    })
+    this.options.onAlert?.({
+      service: "worker",
+      slot,
+      kind: "failed-target-left-running",
+      containerId,
+      observedAt: this.clock.now().toISOString(),
+    })
   }
 
   private nextGeneration(state: ServiceState): number {
@@ -694,6 +720,8 @@ export class WorkerOrchestrator {
       } else {
         this.options.onLog?.({
           event: "deploy.worker.retire-deferred",
+          // Every worker that drains was signalled when it left the active slot.
+          reason: "termination_pending",
           slot: entry.slot,
           container_id: entry.containerId,
           kind: entry.kind,
@@ -801,7 +829,18 @@ export class WorkerOrchestrator {
         for (const process of record.drainingProcesses ?? []) {
           const instance = this.instanceFromProcess(slot, process)
           const alive = await this.options.runtime.isAlive(instance).catch(() => true)
-          if (!alive) exitedIds.add(process.containerId)
+          if (!alive) {
+            exitedIds.add(process.containerId)
+            continue
+          }
+          this.options.onLog?.({
+            event: "deploy.worker.retire-deferred",
+            reason: "termination_pending",
+            slot,
+            container_id: process.containerId,
+            kind: "history",
+            attempt: process.retireAttempts + 1,
+          })
         }
       }
       const updated: ServiceState = {
@@ -854,6 +893,7 @@ export class WorkerOrchestrator {
                 if (alerted.alert) alertNow = true
                 this.options.onLog?.({
                   event: "deploy.worker.retire-deferred",
+                  reason: "termination_pending",
                   slot,
                   container_id: record.containerId,
                   kind: "slot",

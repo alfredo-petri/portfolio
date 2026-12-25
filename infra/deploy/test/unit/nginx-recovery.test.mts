@@ -19,7 +19,7 @@ const interruptedRollback = async (t: TestContext) => {
   await f.build().promote("api", "sha256:next")
   await crash(f, { operation: "rollback", stage: "after-rename" })
   const model = f.reopen()
-  model.stopContainer("api-b-g4")
+  model.setHealth("api-b-g4", "stopped")
   return { f, model, orchestrator: f.build(undefined, model) }
 }
 
@@ -46,28 +46,67 @@ const assertUntouchedBy = async (
 }
 
 describe("recover() decides only from what it could observe", () => {
-  it("refuses while Docker cannot tell whether the recorded active container runs", async (t) => {
+  it("refuses while Docker cannot tell whether a slot that the decision needs is ready", async (t) => {
     const { f, model, orchestrator } = await interruptedRollback(t)
-    model.unobservable.add("api-b-g4")
-    await assertUntouchedBy(
-      f,
-      () => model.signals,
-      () => orchestrator.recover(),
-      {
-        code: SLOT_OBSERVATION_FAILED,
-        containerId: "api-b-g4",
-      }
-    )
+    const refuses = (containerId: string) =>
+      assertUntouchedBy(
+        f,
+        () => model.signals,
+        () => orchestrator.recover(),
+        { code: SLOT_OBSERVATION_FAILED, containerId }
+      )
+    // The include names slot a, so it comes first; slot b only matters while a is not ready.
+    model.unobservable.add("api-a-g3")
+    await refuses("api-a-g3")
     model.unobservable.clear()
+    model.unobservable.add("api-b-g4")
+    model.setHealth("api-a-g3", "unready")
+    await refuses("api-b-g4")
+    model.setHealth("api-a-g3", "ready")
     assert.deepEqual(
       (await orchestrator.recover()).adopted.map(({ containerId }) => containerId),
       ["api-a-g3"]
     )
   })
 
+  it("changes nothing when the containers of a slot cannot be listed", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "after-generation" })
+    const model = f.reopen()
+    model.listingFails = true
+    const orchestrator = f.build(undefined, model)
+    await assertUntouchedBy(
+      f,
+      () => model.signals,
+      () => orchestrator.recover(),
+      { code: SLOT_OBSERVATION_FAILED }
+    )
+    model.listingFails = false
+    assert.deepEqual((await orchestrator.recover()).unavailable, [])
+    assert.deepEqual(model.violations, [])
+  })
+
+  it("leaves the operator a way out when the probe never runs in a container that Docker reports", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "after-generation" })
+    const model = f.reopen()
+    model.setHealth("api-b-g4", "unavailable")
+    const orchestrator = f.build(undefined, model)
+    await assertUntouchedBy(
+      f,
+      () => model.signals,
+      () => orchestrator.recover(),
+      { code: SLOT_OBSERVATION_FAILED, containerId: "api-b-g4" }
+    )
+    // docker stop api-b-g4
+    model.setHealth("api-b-g4", "stopped")
+    assert.deepEqual((await orchestrator.recover()).unavailable, [])
+    assert.equal(model.routedTo("api"), "a")
+  })
+
   it("tells a probe that failed from a probe that could not run", async (t) => {
     const { f, model, orchestrator } = await interruptedRollback(t)
-    model.setProbe("api-a-g3", "unavailable")
+    model.setHealth("api-a-g3", "unavailable")
     await assertUntouchedBy(
       f,
       () => model.signals,
@@ -77,7 +116,7 @@ describe("recover() decides only from what it could observe", () => {
         containerId: "api-a-g3",
       }
     )
-    model.setProbe("api-a-g3", "unready")
+    model.setHealth("api-a-g3", "unready")
     await assertUntouchedBy(
       f,
       () => model.signals,
@@ -116,7 +155,7 @@ describe("recover() decides only from what it could observe", () => {
     const f = await fixture(t)
     await crash(f, { operation: "promote", stage: "after-rename" })
     const model = f.reopen()
-    model.stopContainer("api-a-g3")
+    model.setHealth("api-a-g3", "stopped")
     model.addContainer({
       service: "api",
       slot: "b",
@@ -161,17 +200,187 @@ describe("recover() decides only from what it could observe", () => {
   })
 })
 
+describe("recovery tells the operator what it could not repair", () => {
+  it("alerts, and does not log a success, when no slot of a service is ready", async (t) => {
+    for (const health of ["stopped", "unready", "restarting", "paused", "unavailable"] as const) {
+      const f = await fixture(t)
+      f.model.setHealth("rum-a-g3", health)
+      const reason = { stopped: "stopped", unavailable: "unobservable" }[String(health)]
+      const { unavailable } = await f.build().recover()
+      const entry = {
+        service: "rum",
+        slot: "a",
+        containerId: "rum-a-g3",
+        reason: reason ?? "not_ready",
+      }
+      assert.deepEqual(unavailable, [entry])
+      assert.deepEqual(
+        f.alerts.map(({ observedAt, ...alert }) => [typeof observedAt, alert]),
+        [["string", { ...entry, kind: "service-unavailable" }]]
+      )
+      const events = f.logs.map((log) => log["event"])
+      assert.ok(events.includes("deploy.nginx.recovery-incomplete"))
+      assert.equal(events.includes("deploy.nginx.recovered"), false)
+    }
+    const healthy = await fixture(t)
+    assert.deepEqual((await healthy.build().recover()).unavailable, [])
+    assert.deepEqual(healthy.alerts, [])
+    assert.ok(healthy.logs.some((log) => log["event"] === "deploy.nginx.recovered"))
+  })
+
+  it("logs the output of the crashed container that it replaces before removing it", async (t) => {
+    const { f, model, orchestrator } = await interruptedRollback(t)
+    await orchestrator.recover()
+    const log = f.logs.find((entry) => entry["event"] === "deploy.nginx.container-removed")
+    assert.deepEqual(
+      [log?.["container_id"], log?.["diagnostic"]],
+      ["api-b-g4", "output of api-b-g4"]
+    )
+    assert.deepEqual(model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
+  })
+
+  it("names the service whose repair a retirement waits for", async (t) => {
+    const f = await fixture(t)
+    f.model.keepStreams = true
+    await f.build().promote("web", "sha256:next")
+    await f.store.saveSlot({
+      ...(await f.store.readService("web")).slots.a,
+      retirementBlockedAt: "2026-12-24T12:00:00.000Z",
+    })
+    await crash(f, { operation: "promote", stage: "after-generation" })
+    const model = f.reopen()
+    model.finishStreams()
+    const orchestrator = f.build(undefined, model)
+    assert.equal((await orchestrator.retire("web")).retired, false)
+    const deferred = f.logs.findLast((entry) => entry["event"] === "deploy.nginx.retire-deferred")
+    assert.deepEqual(
+      [deferred?.["reason"], deferred?.["service"], deferred?.["blocking_service"]],
+      ["recovery_required", "web", "api"]
+    )
+    await orchestrator.recover()
+    assert.equal((await orchestrator.retire("web")).retired, true)
+    assert.deepEqual(model.violations, [])
+  })
+})
+
+describe("a failed switch is not undone towards a slot that is not ready", () => {
+  for (const operation of ["promote", "rollback"] as const) {
+    it(`${operation}: leaves the ready target on the air and lets recover() complete the switch`, async (t) => {
+      for (const target of ["ready", "unavailable"] as const) {
+        const f = await fixture(t)
+        const [from, to] =
+          operation === "promote" ? ["api-a-g3", "api-b-g4"] : ["api-b-g4", "api-a-g3"]
+        if (operation === "rollback") {
+          f.model.keepStreams = true
+          await f.build().promote("api", "sha256:next")
+          f.model.finishStreams()
+        }
+        const orchestrator = f.build((stage) => {
+          if (stage !== "after-generation") return
+          f.model.setHealth(from, "unready")
+          f.model.setHealth(to, target)
+          throw new Error("injected")
+        })
+        await assert.rejects(
+          () =>
+            operation === "promote"
+              ? orchestrator.promote("api", "sha256:next")
+              : orchestrator.rollback("api"),
+          failsAt("worker-generation")
+        )
+        const alert = f.alerts.at(-1)
+        assert.equal(alert?.kind, "failed-target-left-running")
+        assert.equal("reason" in alert && alert.reason, "previous_slot_not_ready")
+        assert.equal(f.model.answers("api"), true)
+        assert.deepEqual(f.model.signals, [])
+
+        f.model.setHealth(to, "ready")
+        const recovered = await f.build().recover()
+        assert.deepEqual(recovered.unavailable, [])
+        assert.deepEqual(
+          recovered.adopted.map(({ containerId }) => containerId),
+          [to]
+        )
+        f.model.finishStreams()
+        assert.equal((await f.build().retire("api")).retired, true)
+        assert.deepEqual(f.model.violations, [])
+      }
+    })
+  }
+
+  it("rollback() refuses a previous slot that runs without being ready, before touching anything", async (t) => {
+    for (const health of ["unready", "restarting", "paused"] as const) {
+      const f = await fixture(t)
+      f.model.keepStreams = true
+      await f.build().promote("api", "sha256:next")
+      f.model.setHealth("api-a-g3", health)
+      const reloads = f.model.reloadCalls
+      await assertUntouchedBy(
+        f,
+        () => f.model.signals,
+        () => f.build().rollback("api"),
+        { code: "rollback_slot_not_ready", containerId: "api-a-g3" }
+      )
+      assert.equal(f.model.reloadCalls, reloads)
+    }
+  })
+})
+
+describe("a promotion never shares its slot nor its proof", () => {
+  it("gives way to a container that appears in the slot while the new one becomes ready", async (t) => {
+    const f = await fixture(t)
+    const late = { service: "api", slot: "b", digest: "sha256:late", generation: 4 } as const
+    const orchestrator = f.build((stage) => {
+      if (stage === "after-ready") f.model.addContainer({ ...late, containerId: "api-b-late" })
+    })
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      (error: unknown) =>
+        error instanceof OrchestratorError &&
+        error.code === ORPHAN_SLOT_CONTAINER &&
+        String(error.details["containerIds"]) === "api-b-late"
+    )
+    assert.equal(f.model.reloadCalls, 0)
+    assert.deepEqual(f.model.signals, ["api-b-g4"])
+    assert.equal(f.model.routedTo("api"), "a")
+  })
+
+  it("does not take the workers of another master for the generation that it reloaded", async (t) => {
+    const f = await fixture(t)
+    let replaced = false
+    const orchestrator = f.build(undefined, {
+      runtime: f.model.runtime,
+      controller: {
+        ...f.model.controller,
+        reload: async () => {
+          const result = await f.model.controller.reload()
+          if (!replaced) f.model.replaceMaster()
+          replaced = true
+          return result
+        },
+      },
+    })
+    await assert.rejects(
+      () => orchestrator.promote("api", "sha256:next"),
+      failsAt("worker-generation")
+    )
+    assert.equal(f.model.routedTo("api"), "a")
+    assert.deepEqual(f.model.signals, ["api-b-g4"])
+    assert.deepEqual(f.model.violations, [])
+  })
+})
+
 describe("the previous version is not stopped while the new one is down", () => {
   it("defers the retirement inside the promotion itself, and rollback() takes the traffic back", async (t) => {
     const f = await fixture(t)
     const orchestrator = f.build((stage) => {
-      if (stage === "before-wait-workers") f.model.stopContainer("api-b-g4")
+      if (stage === "before-wait-workers") f.model.setHealth("api-b-g4", "stopped")
     })
     const promoted = await orchestrator.promote("api", "sha256:next")
     assert.deepEqual([promoted.retired, promoted.drainingSlot], [false, "a"])
     assert.deepEqual(f.model.signals, [])
     const deferred = f.logs.findLast((entry) => entry["event"] === "deploy.nginx.retire-deferred")
-    assert.equal(deferred?.["reason"], "active_slot_not_alive")
+    assert.equal(deferred?.["reason"], "active_slot_not_ready")
     assert.equal((await orchestrator.rollback("api")).retired, true)
     assert.equal(f.model.routedTo("api"), "a")
     assert.deepEqual(f.model.signals, [])
@@ -188,15 +397,15 @@ describe("stopped containers do not stay behind", () => {
       })
       await assert.rejects(() => orchestrator.promote("api", "sha256:next"))
       assert.deepEqual(f.model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
-      const log = f.logs.find((entry) => entry["event"] === "deploy.nginx.failed-target-stopped")
-      assert.equal(log?.["diagnostic"], "container=api-b-g4", stage)
+      const log = f.logs.find((entry) => entry["event"] === "deploy.nginx.container-removed")
+      assert.equal(log?.["diagnostic"], "output of api-b-g4", stage)
     }
   })
 
   it("keeps an unready target's cause in the error after removing it", async (t) => {
     const f = await fixture(t)
     const orchestrator = f.build((stage) => {
-      if (stage === "before-start") f.model.nextProbe = "unready"
+      if (stage === "before-start") f.model.nextHealth = "unready"
     })
     await assert.rejects(
       () => orchestrator.promote("api", "sha256:next"),

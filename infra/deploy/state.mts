@@ -16,7 +16,6 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
-  writeSync,
 } from "node:fs"
 import { randomBytes } from "node:crypto"
 import { hostname } from "node:os"
@@ -74,7 +73,8 @@ export type DrainingProcessRecord = {
 // Result of removing the stopped containers that no state needs. A failure changes nothing: the
 // containers are found again by their labels in the next operation.
 export type ContainerCleanup = {
-  readonly removed: readonly string[]
+  // The diagnostic is the redacted status and last output, taken before the removal.
+  readonly removed: readonly { readonly containerId: string; readonly diagnostic: string }[]
   readonly failures: readonly { readonly containerId: string | null; readonly error: string }[]
 }
 
@@ -94,6 +94,7 @@ export const ROLLBACK_SLOT_SIGNALED = "rollback_slot_signaled"
 export const ORPHAN_SLOT_CONTAINER = "orphan_slot_container"
 export const RECOVERY_SLOT_NOT_READY = "recovery_slot_not_ready"
 export const SLOT_OBSERVATION_FAILED = "slot_observation_failed"
+export const RECOVERY_REQUIRED = "recovery_required"
 
 export class OrchestratorError extends Error {
   readonly code: string
@@ -355,6 +356,18 @@ export type StateStoreOptions = {
   readonly beforeLockClose?: () => void | Promise<void>
 }
 
+// Creates the file with all the content on disk, or throws. A single writeSync() may stop halfway,
+// for example at a size limit, and only report the shorter count.
+export const writeDurably = (path: string, content: string | Buffer): void => {
+  const descriptor = openSync(path, "wx", 0o644)
+  try {
+    writeFileSync(descriptor, content)
+    fsyncSync(descriptor)
+  } finally {
+    closeSync(descriptor)
+  }
+}
+
 export class StateStore {
   readonly directory: string
   readonly clock: Clock
@@ -393,13 +406,7 @@ export class StateStore {
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     let renamed = false
     try {
-      const descriptor = openSync(temporary, "wx", 0o644)
-      try {
-        writeSync(descriptor, content)
-        fsyncSync(descriptor)
-      } finally {
-        closeSync(descriptor)
-      }
+      writeDurably(temporary, content)
       renameSync(temporary, path)
       renamed = true
       this.afterRename?.(path)
@@ -422,13 +429,7 @@ export class StateStore {
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     let renamed = false
     try {
-      const descriptor = openSync(temporary, "wx", 0o644)
-      try {
-        writeSync(descriptor, content)
-        fsyncSync(descriptor)
-      } finally {
-        closeSync(descriptor)
-      }
+      writeDurably(temporary, content)
       this.beforeRename?.(path)
       renameSync(temporary, path)
       renamed = true

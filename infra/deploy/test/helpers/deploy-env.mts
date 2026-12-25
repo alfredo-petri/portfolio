@@ -25,6 +25,7 @@ import type { EdgeSlotInstance, EdgeSlotRuntime } from "../../nginx.mts"
 import {
   ORPHAN_SLOT_CONTAINER,
   OrchestratorError,
+  SLOT_OBSERVATION_FAILED,
   type ContainerCleanup,
   type EdgeService,
   type Slot,
@@ -437,6 +438,7 @@ export const requestHttps = ({
   body,
   localAddress,
   host = "alfredopetri.dev.br",
+  timeoutMs,
 }: {
   port: number
   path?: string
@@ -445,6 +447,7 @@ export const requestHttps = ({
   body?: Buffer | string
   localAddress?: string
   host?: string
+  timeoutMs?: number
 }): Promise<HttpResult> =>
   new Promise((resolveRequest, reject) => {
     const payload =
@@ -465,6 +468,7 @@ export const requestHttps = ({
         method,
         headers: requestHeaders,
         ...(localAddress ? { localAddress } : {}),
+        ...(timeoutMs !== undefined ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
         servername: host,
         rejectUnauthorized: false,
       },
@@ -840,7 +844,7 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
   }
 
   // Synthetic active records used by tests that do not need the real service socket; they are
-  // treated as live until terminated or removed, like fixture containers of the other services.
+  // treated as live and ready until terminated or removed, like fixture containers of the other services.
   registerFixtureInstance(instance: EdgeSlotInstance): void {
     this.instances.set(instance.containerId, instance)
     this.staticFixtures.add(instance.containerId)
@@ -939,7 +943,21 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     return instance
   }
 
+  // What the Docker adapter reports about a container, in this process: "unready" fails the probe,
+  // and "unobservable" stands for a daemon that does not answer.
+  private readonly faults = new Map<string, "unready" | "unobservable">()
+
+  setFault(instance: EdgeSlotInstance, fault: "unready" | "unobservable"): void {
+    this.faults.set(instance.containerId, fault)
+  }
+
   async waitReady(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
+    const fault = this.faults.get(instance.containerId)
+    if (fault === "unobservable") {
+      throw new OrchestratorError(SLOT_OBSERVATION_FAILED, "could not probe the fixture container")
+    }
+    if (fault === "unready") throw new Error("edge container did not become ready")
+    if (this.staticFixtures.has(instance.containerId)) return true
     if (instance.service !== "api") {
       if (!(await this.isAlive(instance))) {
         throw new Error("edge container exited before readiness")
@@ -1004,60 +1022,65 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
   }
 
   async isAlive(instance: EdgeSlotInstance): Promise<boolean> {
+    if (this.faults.get(instance.containerId) === "unobservable") {
+      throw new Error("docker inspect failed: daemon error")
+    }
     if (this.staticFixtures.has(instance.containerId)) return true
     const local = this.servers.get(instance.containerId)
     if (local) return local.server.listening
     const result = docker(["inspect", "--format", "{{.State.Status}}", instance.containerId], {
       allowFailure: true,
     })
-    if (result.status !== 0) return false
-    return result.stdout.trim() === "running"
+    if (result.status !== 0) {
+      if (/No such object|No such container/i.test(result.stderr)) return false
+      throw new Error(`docker inspect failed: ${result.stderr.trim()}`)
+    }
+    return !["exited", "dead", "created"].includes(result.stdout.trim())
   }
 
-  isServing(instance: EdgeSlotInstance): boolean {
-    return this.servers.get(instance.containerId)?.server.listening ?? false
+  // Whether the container still exists, running or not, as `docker inspect` would tell.
+  exists(instance: EdgeSlotInstance): boolean {
+    return this.instances.has(instance.containerId)
   }
 
-  async diagnose(instance: EdgeSlotInstance): Promise<string> {
-    return `container=${instance.containerId}`
-  }
-
-  // Slots served by this process disappear when they stop; only API containers are left to remove.
   async removeStopped(input: {
     service: EdgeService
     keep: readonly string[]
     recorded: readonly string[]
   }): Promise<ContainerCleanup> {
-    const removed: string[] = []
+    const removed: { containerId: string; diagnostic: string }[] = []
     const failures: { containerId: string; error: string }[] = []
-    if (input.service !== "api") return { removed, failures }
-    for (const containerId of this.containers) {
-      if (input.keep.includes(containerId)) continue
-      const instance = this.instances.get(containerId)
-      if (instance && (await this.isAlive(instance))) continue
-      const result = docker(["rm", "-v", containerId], { allowFailure: true })
-      if (result.status === 0) removed.push(containerId)
-      else if (!/No such container/i.test(result.stderr)) {
-        failures.push({ containerId, error: result.stderr.trim() })
+    for (const instance of [...this.instances.values()]) {
+      const { containerId, service } = instance
+      if (service !== input.service || input.keep.includes(containerId)) continue
+      if (await this.isAlive(instance)) {
+        if (input.recorded.includes(containerId))
+          failures.push({ containerId, error: "is running" })
         continue
       }
-      this.containers.delete(containerId)
+      if (this.containers.has(containerId)) {
+        const result = docker(["rm", "-v", containerId], { allowFailure: true })
+        if (result.status !== 0 && !/No such container/i.test(result.stderr)) {
+          failures.push({ containerId, error: result.stderr.trim() })
+          continue
+        }
+        this.containers.delete(containerId)
+      }
+      this.servers.delete(containerId)
+      this.fakes.delete(containerId)
       this.instances.delete(containerId)
+      removed.push({ containerId, diagnostic: `output of ${containerId}` })
     }
     return { removed, failures }
   }
 
   async terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
     this.terminateCalls.push(instance)
-    if (this.staticFixtures.delete(instance.containerId)) {
-      this.instances.delete(instance.containerId)
-      return true
-    }
+    // A stopped one keeps existing until removeStopped(), like a container.
+    if (this.staticFixtures.delete(instance.containerId)) return true
     const local = this.fakes.get(instance.containerId)
     if (local) {
-      await local.close()
-      this.servers.delete(instance.containerId)
-      this.instances.delete(instance.containerId)
+      if (await this.isAlive(instance)) await local.close()
       return true
     }
     const state = docker(["inspect", "--format", "{{.State.Status}}", instance.containerId], {

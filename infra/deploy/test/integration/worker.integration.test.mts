@@ -27,7 +27,7 @@ const createWorkerRuntime = (postgres: DisposablePostgres) => {
   let badNextStart = false
   let badFlag = false
   const raw = new DockerWorkerRuntime({
-    environmentId: "integration",
+    environmentId: uniqueContainerName("env", "worker"),
     context: dockerContext(),
     runSpec: (input) => {
       const spec = workerRunSpec({
@@ -71,7 +71,6 @@ const createWorkerRuntime = (postgres: DisposablePostgres) => {
     },
     waitExited: async (instance, timeoutMs) => raw.waitExited(instance, timeoutMs),
     isAlive: async (instance) => raw.isAlive(instance),
-    discard: async (instance) => raw.discard(instance),
     removeStopped: async (input) => raw.removeStopped(input),
   }
   return {
@@ -742,7 +741,7 @@ describe(
     it("removes the container when docker run fails after creating it", async () => {
       const testLabel = uniqueContainerName("test", "runfail")
       const runtime = new DockerWorkerRuntime({
-        environmentId: "integration",
+        environmentId: uniqueContainerName("env", "worker"),
         context: dockerContext(),
         runSpec: (input) => {
           const base = workerRunSpec({

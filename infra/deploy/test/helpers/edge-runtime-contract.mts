@@ -5,25 +5,31 @@ import assert from "node:assert/strict"
 import { it, type TestContext } from "node:test"
 
 import type { EdgeSlotInstance, EdgeSlotRuntime } from "../../nginx.mts"
+import type { WorkerInstance, WorkerRuntime } from "../../worker.mts"
 import { ORPHAN_SLOT_CONTAINER, OrchestratorError, SLOT_OBSERVATION_FAILED } from "../../state.mts"
 
 export type RuntimeUnderTest = {
   // A runtime that did not start anything, as in a new process.
   readonly another: () => EdgeSlotRuntime
   readonly crash: (instance: EdgeSlotInstance) => void | Promise<void>
+  // Whether the container still exists, running or stopped: only its removal makes this false.
   readonly exists: (instance: EdgeSlotInstance) => boolean
-  readonly setUnready?: (instance: EdgeSlotInstance) => void
+  readonly setUnready: (instance: EdgeSlotInstance) => void
   // Makes Docker fail to answer about containers.
-  readonly breakObservation?: (instance: EdgeSlotInstance) => void
+  readonly breakObservation: (instance: EdgeSlotInstance) => void
+}
+
+export type WorkerRuntimeUnderTest = {
+  readonly another: () => WorkerRuntime
+  readonly exists: (instance: WorkerInstance) => boolean
+  readonly breakObservation: (instance: WorkerInstance) => void
 }
 
 const isObservationFailure = (error: unknown) =>
   error instanceof OrchestratorError && error.code === SLOT_OBSERVATION_FAILED
 
 export const edgeRuntimeContract = (
-  create: (t: TestContext) => Promise<RuntimeUnderTest>,
-  // False only for a double whose tests never depend on a running slot being unready.
-  options: { readonly readiness: boolean }
+  create: (t: TestContext) => Promise<RuntimeUnderTest>
 ): void => {
   const setup = async (t: TestContext) => {
     const subject = await create(t)
@@ -62,9 +68,8 @@ export const edgeRuntimeContract = (
     await assert.rejects(() => another().waitReady(instance, 1_000), /exited before readiness/)
   })
 
-  const readinessCase = async (t: TestContext) => {
+  it("tells a failed probe from one that could not run", async (t) => {
     const { another, setUnready, breakObservation, start } = await setup(t)
-    assert.ok(setUnready && breakObservation)
     const instance = await start("a", 1)
     assert.equal(await another().waitReady(instance, 15_000), true)
     setUnready(instance)
@@ -75,8 +80,8 @@ export const edgeRuntimeContract = (
     breakObservation(instance)
     await assert.rejects(() => another().waitReady(instance, 700), isObservationFailure)
     await assert.rejects(() => another().isAlive(instance))
-  }
-  if (options.readiness) it("tells a failed probe from one that could not run", readinessCase)
+    await assert.rejects(() => another().terminate(instance, 200))
+  })
 
   it("removes only stopped containers that are not kept, and tolerates absent ones", async (t) => {
     const { another, crash, exists, start } = await setup(t)
@@ -89,14 +94,74 @@ export const edgeRuntimeContract = (
       recorded: [stopped.containerId],
     })
     assert.deepEqual(kept.removed, [])
+    assert.equal(exists(stopped), true, "stopping does not remove, and a kept one stays")
     const cleanup = await another().removeStopped({
       service: "web",
       keep: [],
       recorded: [running.containerId, "portfolio-p3o-absent"],
     })
-    assert.equal(cleanup.removed.includes(running.containerId), false)
+    assert.deepEqual(
+      cleanup.removed.map(({ containerId }) => containerId),
+      [stopped.containerId]
+    )
+    assert.ok(cleanup.removed[0]?.diagnostic, "what it had to say outlives it")
     assert.equal(exists(running), true, "a running container must survive")
     assert.equal(await another().isAlive(running), true)
     assert.equal(exists(stopped), false)
+  })
+}
+
+export const workerRuntimeContract = (
+  create: (t: TestContext) => Promise<WorkerRuntimeUnderTest>
+): void => {
+  const setup = async (t: TestContext) => {
+    const subject = await create(t)
+    const start = (slot: "a" | "b", generation: number, knownContainerIds: string[] = []) =>
+      subject
+        .another()
+        .start({ slot, digest: `sha256:g${generation}`, generation, knownContainerIds })
+    return { ...subject, start }
+  }
+
+  it("a process that did not start the worker can probe, signal, await and remove it", async (t) => {
+    const { another, exists, start } = await setup(t)
+    const instance = await start("a", 1)
+    assert.equal(await another().waitReady(instance, 15_000), true)
+    assert.equal(await another().isAlive(instance), true)
+    assert.equal((await another().waitExited(instance, 0)).exited, false)
+    await another().signalTerm(instance)
+    assert.equal((await another().waitExited(instance, 10_000)).exited, true)
+    assert.equal(await another().isAlive(instance), false)
+    await another().signalTerm(instance)
+    await assert.rejects(() => another().waitReady(instance, 1_000), /exited before readiness/)
+    const { containerId } = instance
+    await another().removeStopped({ keep: [containerId], recorded: [containerId] })
+    assert.equal(exists(instance), true)
+    const cleanup = await another().removeStopped({ keep: [], recorded: [containerId] })
+    assert.deepEqual(
+      cleanup.removed.map((entry) => entry.containerId),
+      [containerId]
+    )
+    assert.equal(exists(instance), false)
+  })
+
+  it("starts beside a known draining worker and refuses an unknown one", async (t) => {
+    const { start } = await setup(t)
+    const first = await start("a", 1)
+    await assert.rejects(
+      () => start("a", 2),
+      (error: unknown) => error instanceof OrchestratorError && error.code === ORPHAN_SLOT_CONTAINER
+    )
+    await start("a", 3, [first.containerId])
+  })
+
+  it("never takes a failed observation for a stopped worker", async (t) => {
+    const { another, breakObservation, start } = await setup(t)
+    const instance = await start("a", 1)
+    breakObservation(instance)
+    await assert.rejects(() => another().waitReady(instance, 700), isObservationFailure)
+    await assert.rejects(() => another().isAlive(instance))
+    await assert.rejects(() => another().signalTerm(instance))
+    await assert.rejects(() => another().waitExited(instance, 100))
   })
 }

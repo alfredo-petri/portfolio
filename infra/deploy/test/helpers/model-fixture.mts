@@ -2,7 +2,7 @@
 // or real process deaths.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -18,16 +18,75 @@ import { NginxModel, type NginxModelOptions } from "./nginx-model.mts"
 
 const SERVICES = ["web", "api", "rum"] as const
 
+type FixtureOptions = {
+  readonly model?: Omit<NginxModelOptions, "includePath" | "file">
+  readonly timing?: Partial<DeployTiming>
+  readonly pollIntervalMs?: number
+}
+
+const newRoot = (onCleanup: (cleanup: () => void) => void): string => {
+  const root = mkdtempSync(join(tmpdir(), "portfolio-deploy-proof-"))
+  onCleanup(() => rmSync(root, { recursive: true, force: true }))
+  return root
+}
+
 export const createModelFixture = async (
   onCleanup: (cleanup: () => void) => void,
   modelOptions: Omit<NginxModelOptions, "includePath" | "file"> = {},
   timing: Partial<DeployTiming> = {},
   pollIntervalMs = 2
 ) => {
-  const root = mkdtempSync(join(tmpdir(), "portfolio-deploy-proof-"))
-  onCleanup(() => rmSync(root, { recursive: true, force: true }))
+  const root = newRoot(onCleanup)
   const portfolioDir = join(root, "portfolio")
   mkdirSync(portfolioDir, { recursive: true })
+  const store = new StateStore({ directory: join(root, "state") })
+  for (const service of SERVICES) {
+    await store.ensureService(service, {
+      activeSlot: "a",
+      activeDigest: "sha256:previous",
+      activeContainerId: `${service}-a-g3`,
+      generation: 3,
+    })
+  }
+  writeFileSync(
+    join(portfolioDir, "upstreams.conf"),
+    renderUpstreams({
+      web: await store.readService("web"),
+      api: await store.readService("api"),
+      rum: await store.readService("rum"),
+    })
+  )
+  writeFileSync(join(root, "nginx.conf"), "http { include /etc/nginx/portfolio/upstreams.conf; }\n")
+  const fixture = openModelFixture(onCleanup, root, { model: modelOptions, timing, pollIntervalMs })
+  for (const service of SERVICES) {
+    fixture.model.addContainer({
+      service,
+      slot: "a",
+      digest: "sha256:previous",
+      generation: 3,
+      containerId: `${service}-a-g3`,
+    })
+  }
+  return fixture
+}
+
+// An independent copy of everything that outlives a process: state, include, Nginx and containers.
+export const cloneModelFixture = (
+  onCleanup: (cleanup: () => void) => void,
+  source: ModelFixture,
+  options: FixtureOptions = {}
+): ModelFixture => {
+  const root = newRoot(onCleanup)
+  cpSync(source.root, root, { recursive: true })
+  return openModelFixture(onCleanup, root, options)
+}
+
+const openModelFixture = (
+  onCleanup: (cleanup: () => void) => void,
+  root: string,
+  { model: modelOptions = {}, timing = {}, pollIntervalMs = 2 }: FixtureOptions
+) => {
+  const portfolioDir = join(root, "portfolio")
   const includePath = join(portfolioDir, "upstreams.conf")
   const stateDirectory = join(root, "state")
   let failSave: ((path: string) => boolean) | undefined
@@ -37,32 +96,6 @@ export const createModelFixture = async (
       if (failSave?.(path)) throw new Error("ENOSPC")
     },
   })
-  const containers = []
-  for (const service of SERVICES) {
-    const containerId = `${service}-a-g3`
-    await store.ensureService(service, {
-      activeSlot: "a",
-      activeDigest: "sha256:previous",
-      activeContainerId: containerId,
-      generation: 3,
-    })
-    containers.push({
-      service,
-      slot: "a" as const,
-      digest: "sha256:previous",
-      generation: 3,
-      containerId,
-    })
-  }
-  writeFileSync(
-    includePath,
-    renderUpstreams({
-      web: await store.readService("web"),
-      api: await store.readService("api"),
-      rum: await store.readService("rum"),
-    })
-  )
-  writeFileSync(join(root, "nginx.conf"), "http { include /etc/nginx/portfolio/upstreams.conf; }\n")
   const paths = {
     portfolioDir,
     portfolioVirtualDir: "/etc/nginx/portfolio",
@@ -74,7 +107,6 @@ export const createModelFixture = async (
   const modelFile = join(root, "model.json")
   const model = new NginxModel({ ...modelOptions, includePath, file: modelFile })
   onCleanup(() => model.dispose())
-  for (const container of containers) model.addContainer(container)
   const alerts: NginxAlert[] = []
   const logs: Readonly<Record<string, unknown>>[] = []
   const build = (
@@ -101,7 +133,8 @@ export const createModelFixture = async (
     })
   // Samples where new API requests go for the whole test: undefined would be a 502.
   const routes: (string | undefined)[] = []
-  const sampler = setInterval(() => routes.push(model.routedTo("api")), 1)
+  let sampled = model
+  const sampler = setInterval(() => routes.push(sampled.routedTo("api")), 1)
   onCleanup(() => clearInterval(sampler))
   return {
     root,
@@ -119,11 +152,12 @@ export const createModelFixture = async (
       failSave = when
     },
     api: async () => (await store.readService("api")).slots,
-    reopen: () => new NginxModel({ includePath, file: modelFile }),
+    // The routes are sampled from the last one opened: the older ones no longer see the changes.
+    reopen: () => (sampled = new NginxModel({ includePath, file: modelFile })),
   }
 }
 
-export type ModelFixture = Awaited<ReturnType<typeof createModelFixture>>
+export type ModelFixture = ReturnType<typeof openModelFixture>
 
 export const assertUninterrupted = (f: ModelFixture) => {
   assert.deepEqual(f.model.violations, [], "no slot may be signalled while a worker can use it")

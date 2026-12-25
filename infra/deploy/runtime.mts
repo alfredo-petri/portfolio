@@ -431,7 +431,12 @@ const runContainerSpec = async (
   }
 }
 
-type ContainerState = { readonly status: string; readonly exitCode: number | null }
+type ContainerState = {
+  readonly status: string
+  readonly exitCode: number | null
+  readonly restartCount: number
+  readonly startedAt: number
+}
 
 // Undefined only when Docker answers that the container does not exist. Any other failure throws:
 // not being able to look is never evidence that a container stopped.
@@ -442,19 +447,30 @@ const inspectContainer = async (
 ): Promise<ContainerState | undefined> => {
   const result = await execDocker(
     context,
-    ["inspect", "--format", "{{.State.Status}}|{{.State.ExitCode}}", container],
+    [
+      "inspect",
+      "--format",
+      "{{.State.Status}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.State.StartedAt}}",
+      container,
+    ],
     { allowFailure: true, timeout }
   )
   if (result.status !== 0) {
     if (/No such object|No such container/i.test(result.stderr)) return undefined
     throw new Error(`docker inspect ${container} failed: ${result.stderr.trim()}`)
   }
-  const [status = "", exit = ""] = result.stdout.trim().split("|")
-  return { status, exitCode: /^-?\d+$/.test(exit) ? Number(exit) : null }
+  const [status = "", exit = "", restarts = "", started = ""] = result.stdout.trim().split("|")
+  return {
+    status,
+    exitCode: /^-?\d+$/.test(exit) ? Number(exit) : null,
+    restartCount: Number(restarts) || 0,
+    startedAt: Date.parse(started) || 0,
+  }
 }
 
 const STOPPED_STATES = ["exited", "dead", "created"] as const
 
+// Paused and restarting containers are not stopped: they hold the slot and may come back.
 const isStopped = (state: ContainerState | undefined): boolean =>
   !state || (STOPPED_STATES as readonly string[]).includes(state.status)
 
@@ -510,6 +526,9 @@ const probeDidNotRun = (result: DockerResult): boolean =>
     result.stderr
   )
 
+// Docker itself takes a container that has run for this long as recovered from its restarts.
+const STABLE_UPTIME_MS = 10_000
+
 const waitContainerReady = async (options: {
   readonly context: string
   readonly container: string
@@ -520,47 +539,61 @@ const waitContainerReady = async (options: {
 }): Promise<boolean> => {
   const { context, container, kind, timeoutMs } = options
   const deadline = Date.now() + timeoutMs
-  const diagnostic = () => collectDiagnostics(context, container)
-  let reportedUnready = false
-  let timedOut = false
+  // What fails with less time than this failed because the window was ending, and proves nothing.
+  const conclusiveMs = Math.min(1_000, timeoutMs / 2)
+  let notReady: string | undefined
   let obstacle: string | undefined
-  while (Date.now() < deadline) {
-    let state: ContainerState | undefined
-    let probe: DockerResult | undefined
+  const observe = async (): Promise<"ready" | "stopped" | "pending"> => {
+    const state = await inspectContainer(context, container, probeTimeout(deadline))
+    if (!state || isStopped(state)) return "stopped"
+    if (state.status !== "running") {
+      notReady = `it is ${state.status}`
+      return "pending"
+    }
+    const command = await options.command(probeTimeout(deadline))
+    const limit = probeTimeout(deadline)
+    let probe: DockerResult
     try {
-      state = await inspectContainer(context, container, probeTimeout(deadline))
-      if (!isStopped(state)) {
-        const command = await options.command(probeTimeout(deadline))
-        probe = await execDocker(context, ["exec", container, ...command], {
-          allowFailure: true,
-          timeout: probeTimeout(deadline),
-        }).catch((error: unknown) => {
-          if (/timed out/.test(errorText(error))) timedOut = true
-          else obstacle = errorText(error)
-          return undefined
-        })
-        if (probe?.status === 0) {
-          state = await inspectContainer(context, container, probeTimeout(deadline))
-        }
-      }
+      probe = await execDocker(context, ["exec", container, ...command], {
+        allowFailure: true,
+        timeout: limit,
+      })
+    } catch (error) {
+      if (!/timed out/.test(errorText(error))) throw error
+      if (limit >= conclusiveMs) notReady = "the probe did not answer"
+      return "pending"
+    }
+    if (probeDidNotRun(probe)) throw new Error(`the probe did not run (${probe.status})`)
+    if (probe.status !== 0) {
+      notReady = `the probe failed (${probe.status})`
+      return "pending"
+    }
+    const after = await inspectContainer(context, container, probeTimeout(deadline))
+    if (!after || isStopped(after)) return "stopped"
+    if (after.restartCount > 0 && Date.now() - after.startedAt < STABLE_UPTIME_MS) {
+      notReady = `it restarted ${after.restartCount} time(s) and has not been stable yet`
+      return "pending"
+    }
+    return "ready"
+  }
+  while (Date.now() < deadline) {
+    const conclusive = deadline - Date.now() >= conclusiveMs
+    let outcome: "ready" | "stopped" | "pending" = "pending"
+    try {
+      outcome = await observe()
     } catch (error) {
       if (error instanceof OrchestratorError) throw error
-      obstacle = errorText(error)
-      await sleep(options.pollIntervalMs)
-      continue
+      if (conclusive) obstacle = errorText(error)
     }
-    if (isStopped(state)) {
-      throw new Error(`${kind} container exited before readiness: ${await diagnostic()}`)
-    }
-    if (probe?.status === 0) return true
-    if (probe) {
-      if (probeDidNotRun(probe)) obstacle = `probe did not run (${probe.status})`
-      else reportedUnready = true
+    if (outcome === "ready") return true
+    if (outcome === "stopped") {
+      throw new Error(
+        `${kind} container exited before readiness: ${await collectDiagnostics(context, container)}`
+      )
     }
     await sleep(options.pollIntervalMs)
   }
-  // A running container that never answers in time is not ready, unless Docker itself also failed.
-  if (!reportedUnready && (obstacle !== undefined || !timedOut)) {
+  if (notReady === undefined) {
     throw new OrchestratorError(
       SLOT_OBSERVATION_FAILED,
       `could not probe the ${kind} container ${container}: ${obstacle ?? "no probe finished"}`,
@@ -568,7 +601,7 @@ const waitContainerReady = async (options: {
     )
   }
   throw new Error(
-    `${kind} container did not become ready in ${timeoutMs} ms: ${await diagnostic()}`
+    `${kind} container did not become ready in ${timeoutMs} ms, ${notReady}: ${await collectDiagnostics(context, container)}`
   )
 }
 
@@ -580,7 +613,7 @@ const removeStoppedContainers = async (
   filters: readonly string[],
   input: { readonly keep: readonly string[]; readonly recorded: readonly string[] }
 ): Promise<ContainerCleanup> => {
-  const removed: string[] = []
+  const removed: { containerId: string; diagnostic: string }[] = []
   const failures: { containerId: string | null; error: string }[] = []
   const kept = (id: string, name: string) =>
     input.keep.some((entry) => entry === name || entry.startsWith(id))
@@ -603,8 +636,9 @@ const removeStoppedContainers = async (
   }
   for (const containerId of targets) {
     try {
+      const diagnostic = await collectDiagnostics(context, containerId)
       const result = await execDocker(context, ["rm", "-v", containerId], { allowFailure: true })
-      if (result.status === 0) removed.push(containerId)
+      if (result.status === 0) removed.push({ containerId, diagnostic })
       else if (!/No such container|No such object/i.test(result.stderr)) {
         failures.push({ containerId, error: redactDiagnosticText(result.stderr.trim(), []) })
       }
@@ -628,6 +662,92 @@ const signalContainer = async (context: string, container: string): Promise<void
         : "output omitted: the container secrets could not be read to redact it"
     }`
   )
+}
+
+// Waits until the container is seen stopped. A failed observation in between is not an answer; if
+// the last one failed too, the caller must not take the container for stopped.
+const waitStopped = async (
+  context: string,
+  container: string,
+  timeoutMs: number,
+  pollIntervalMs: number
+): Promise<{ readonly stopped: boolean; readonly exitCode: number | null }> => {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    let failed: unknown
+    try {
+      const state = await inspectContainer(context, container)
+      if (isStopped(state)) return { stopped: true, exitCode: state?.exitCode ?? null }
+    } catch (error) {
+      failed = error
+    }
+    if (Date.now() >= deadline) {
+      if (failed) throw failed
+      return { stopped: false, exitCode: null }
+    }
+    await sleep(pollIntervalMs)
+  }
+}
+
+type SlotOccupant = { readonly id: string; readonly name: string }
+
+const listOccupants = async (
+  context: string,
+  filters: readonly string[]
+): Promise<readonly SlotOccupant[]> => {
+  const listed = await execDocker(context, ["ps", "--format", "{{.ID}}|{{.Names}}", ...filters])
+  return listed.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const [id = line, name = line] = line.split("|")
+      return { id, name }
+    })
+}
+
+// A container created by the client of an operation that died may appear at any moment, so the slot
+// is listed again after the start. Two processes on one socket or queue are never kept: the new one,
+// which nothing uses yet, gives way.
+const startAlone = async (options: {
+  readonly context: string
+  readonly containerName: string
+  readonly spec: DockerRunSpec
+  readonly service: Service
+  readonly slot: Slot
+  readonly filters: readonly string[]
+  readonly known: ReadonlySet<string>
+  readonly pollIntervalMs: number
+  readonly onStart: () => void
+}): Promise<void> => {
+  const { context, containerName, service, slot, known } = options
+  const refuseOccupied = async (details: Record<string, unknown> = {}): Promise<void> => {
+    const others = (await listOccupants(context, options.filters)).filter(
+      ({ id, name }) => name !== containerName && !known.has(id) && !known.has(name)
+    )
+    if (others.length === 0) return
+    throw new OrchestratorError(
+      ORPHAN_SLOT_CONTAINER,
+      `refusing to start ${service} slot ${slot}: live container(s) already hold the slot`,
+      { service, slot, containerIds: others.map(({ name }) => name), ...details }
+    )
+  }
+  await refuseOccupied()
+  options.onStart()
+  await startContainer(context, containerName, options.spec)
+  try {
+    await refuseOccupied({ startedContainerId: containerName })
+  } catch (error) {
+    // Without a confirmed exit it stays, and the refusal above names it.
+    try {
+      await signalContainer(context, containerName)
+      await waitStopped(context, containerName, 15_000, options.pollIntervalMs)
+      await execDocker(context, ["rm", "-v", containerName], { allowFailure: true })
+    } catch {
+      // The labels keep the container visible.
+    }
+    throw error
+  }
 }
 
 const removeCreated = (context: string, containers: string[]): void => {
@@ -675,38 +795,23 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     const { slot, digest, generation } = input
     const containerName = uniqueContainerName("portfolio-p3o", `worker-${slot}-g${generation}`)
     const baseSpec = this.options.runSpec({ ...input, containerName })
-    const known = new Set(input.knownContainerIds ?? [])
-    const listed = await execDocker(context, [
-      "ps",
-      "--format",
-      "{{.ID}}|{{.Names}}",
-      ...slotFilters(environmentId, "worker", slot),
-    ])
-    const orphans = listed.stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean)
-      .map((line) => {
-        const [id = line, name = line] = line.split("|")
-        return { id, name }
-      })
-      .filter((entry) => !known.has(entry.id) && !known.has(entry.name))
-      .map((entry) => entry.id)
-    if (orphans.length > 0) {
-      throw new OrchestratorError(
-        ORPHAN_SLOT_CONTAINER,
-        `refusing to start worker slot ${slot}: live container(s) already hold the slot`,
-        { service: "worker", slot, containerIds: orphans }
-      )
-    }
-    await startContainer(context, containerName, {
-      ...baseSpec,
-      labels: {
-        ...baseSpec.labels,
-        ...slotLabels(environmentId, { service: "worker", slot, digest, generation }),
+    await startAlone({
+      context,
+      containerName,
+      service: "worker",
+      slot,
+      filters: slotFilters(environmentId, "worker", slot),
+      known: new Set(input.knownContainerIds ?? []),
+      pollIntervalMs: this.pollIntervalMs,
+      onStart: () => this.containers.push(containerName),
+      spec: {
+        ...baseSpec,
+        labels: {
+          ...baseSpec.labels,
+          ...slotLabels(environmentId, { service: "worker", slot, digest, generation }),
+        },
       },
     })
-    this.containers.push(containerName)
     return { service: "worker", slot, digest, generation, containerId: containerName }
   }
 
@@ -728,23 +833,17 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   }
 
   async waitExited(instance: WorkerInstance, timeoutMs: number): Promise<WorkerExit> {
-    const deadline = Date.now() + timeoutMs
-    for (;;) {
-      const state = await inspectContainer(this.options.context, instance.containerId)
-      if (isStopped(state)) return { exited: true, code: state?.exitCode ?? null, signal: null }
-      if (Date.now() >= deadline) return { exited: false, code: null, signal: null }
-      await sleep(this.pollIntervalMs)
-    }
+    const { stopped, exitCode } = await waitStopped(
+      this.options.context,
+      instance.containerId,
+      timeoutMs,
+      this.pollIntervalMs
+    )
+    return { exited: stopped, code: exitCode, signal: null }
   }
 
   async isAlive(instance: WorkerInstance): Promise<boolean> {
     return !isStopped(await inspectContainer(this.options.context, instance.containerId))
-  }
-
-  async discard(instance: WorkerInstance): Promise<void> {
-    await execDocker(this.options.context, ["rm", "-f", "-v", instance.containerId], {
-      allowFailure: true,
-    })
   }
 
   async removeStopped(input: {
@@ -818,28 +917,24 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     if (envSecrets(baseSpec.env).some((secret) => readyCommand.join("\n").includes(secret))) {
       throw new Error(`the readyCommand for ${service} slot ${slot} must not carry a secret`)
     }
-    const listed = await execDocker(context, [
-      "ps",
-      "-q",
-      ...slotFilters(environmentId, service, slot),
-    ])
-    const orphans = listed.stdout.split(/\s+/).filter(Boolean)
-    if (orphans.length > 0) {
-      throw new OrchestratorError(
-        ORPHAN_SLOT_CONTAINER,
-        `refusing to start ${service} slot ${slot}: live container(s) already hold the slot`,
-        { service, slot, containerIds: orphans }
-      )
-    }
-    await startContainer(context, containerName, {
-      ...baseSpec,
-      labels: {
-        ...baseSpec.labels,
-        ...slotLabels(environmentId, input),
-        [READY_COMMAND_LABEL]: JSON.stringify(readyCommand),
+    await startAlone({
+      context,
+      containerName,
+      service,
+      slot,
+      filters: slotFilters(environmentId, service, slot),
+      known: new Set(),
+      pollIntervalMs: this.pollIntervalMs,
+      onStart: () => this.containers.push(containerName),
+      spec: {
+        ...baseSpec,
+        labels: {
+          ...baseSpec.labels,
+          ...slotLabels(environmentId, input),
+          [READY_COMMAND_LABEL]: JSON.stringify(readyCommand),
+        },
       },
     })
-    this.containers.push(containerName)
     return { ...input, containerId: containerName }
   }
 
@@ -898,10 +993,6 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     return !isStopped(await inspectContainer(this.options.context, instance.containerId))
   }
 
-  async diagnose(instance: EdgeSlotInstance): Promise<string> {
-    return collectDiagnostics(this.options.context, instance.containerId)
-  }
-
   async removeStopped(input: {
     service: EdgeService
     keep: readonly string[]
@@ -916,15 +1007,11 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
 
   async terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
     const { context } = this.options
-    const initial = await inspectContainer(context, instance.containerId)
-    if (isStopped(initial)) return true
-    if (initial?.status === "running") await signalContainer(context, instance.containerId)
-    const deadline = Date.now() + timeoutMs
-    for (;;) {
-      if (isStopped(await inspectContainer(context, instance.containerId))) return true
-      if (Date.now() >= deadline) return false
-      await sleep(this.pollIntervalMs)
-    }
+    if (isStopped(await inspectContainer(context, instance.containerId))) return true
+    // Docker resumes a paused container to deliver it, and cancels a pending restart.
+    await signalContainer(context, instance.containerId)
+    return (await waitStopped(context, instance.containerId, timeoutMs, this.pollIntervalMs))
+      .stopped
   }
 
   removeAll(): void {

@@ -248,7 +248,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     assert.equal(error.code, "orphan_slot_container")
     assertNoSentinels(error.message, "orphan refusal")
     const log = readFileSync(logPath, "utf8")
-    assert.match(log, /CALL:.* ps -q /)
+    assert.match(log, /CALL:.* ps --format /)
     assert.doesNotMatch(log, /CALL:run /)
     assert.doesNotMatch(log, /ENV_FILE:/)
   })
@@ -886,14 +886,145 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
     assert.equal(await edgeRuntime().isAlive(instance), false)
   })
 
-  it("redacts the output of a container it did not start, and omits it when that is impossible", async () => {
+  // A Docker whose answers depend on what happened before, written as the body of a shell script.
+  // `$log` holds the calls, and `$count` how many had the same subcommand, including this one.
+  const programmed = (body: string) => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-programmed-docker-"))
+    tempDirectories.push(directory)
+    const logPath = join(directory, "argv.log")
+    writeFileSync(logPath, "")
+    writeFileSync(
+      join(directory, "docker"),
+      `#!/bin/sh\nshift 2\nlog='${logPath}'\nprintf '%s\\n' "$*" >> "$log"\ncount=$(grep -c "^$1 " "$log")\n${body}\n`,
+      { mode: 0o755 }
+    )
+    process.env.PATH = `${directory}:${originalPath ?? ""}`
+    return { calls: () => readFileSync(logPath, "utf8").split("\n").filter(Boolean) }
+  }
+
+  it("takes a probe that hangs for a slot that is not ready, whatever the limit", async () => {
+    programmed(`case "$*" in
+  exec*) exec sleep 30;;
+  *ready-command*) sleep 0.05; echo '["probe"]';;
+  inspect*State.Status*) sleep 0.05; echo 'running|0|0|2026-01-01T00:00:00Z';;
+esac`)
+    const limits = [700, 1_500, 5_000, 5_230, 5_260, 5_290, 6_050]
+    const errors = await Promise.all(
+      limits.map((limit) =>
+        edgeRuntime()
+          .waitReady(instance, limit)
+          .then(
+            () => undefined,
+            (error: unknown) => error
+          )
+      )
+    )
+    errors.forEach((error, index) => {
+      assert.match(
+        String(error),
+        /did not become ready .* the probe did not answer/,
+        `${limits[index]}`
+      )
+      assert.equal(error instanceof OrchestratorError, false)
+    })
+  })
+
+  it("does not call ready a container that keeps restarting or is paused", async () => {
+    const answer = (state: string) =>
+      programmed(`case "$*" in
+  *ready-command*) echo '["probe"]';;
+  inspect*State.Status*) echo "${state}";;
+esac`)
+    const recently = "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    for (const [state, cause] of [
+      [`running|0|3|${recently}`, /restarted 3 time/],
+      ["restarting|1|3|2026-01-01T00:00:00Z", /it is restarting/],
+      ["paused|0|0|2026-01-01T00:00:00Z", /it is paused/],
+    ] as const) {
+      answer(state)
+      await assert.rejects(() => edgeRuntime().waitReady(instance, 300), cause)
+      assert.equal(await edgeRuntime().isAlive(instance), true)
+    }
+    // It restarted once, long ago: as stable as any other.
+    answer("running|0|1|2026-01-01T00:00:00Z")
+    assert.equal(await edgeRuntime().waitReady(instance, 300), true)
+  })
+
+  it("gives the slot up when another container appears in it during the start", async () => {
+    const spec = { environmentId: "test-env", context: "rootless", pollIntervalMs: 5 }
+    const starts = {
+      edge: () => edgeRuntime().start({ ...instance, slot: "b" }),
+      worker: () =>
+        new DockerWorkerRuntime({ ...spec, runSpec: () => workerRunSpec }).start({
+          slot: "b",
+          digest: "sha256:next",
+          generation: 4,
+        }),
+    }
+    for (const [kind, start] of Object.entries(starts)) {
+      for (const stops of [true, false]) {
+        const docker = programmed(`case "$1" in
+  ps) [ "$count" -gt 1 ] && echo '0123456789ab|late-one';;
+  inspect) echo '${stops ? "exited" : "running"}|0|0|2026-01-01T00:00:00Z';;
+esac
+${stops ? "" : `[ "$1" = kill ] && { echo daemon error >&2; exit 1; }`}
+exit 0`)
+        const error: unknown = await start().then(
+          () => undefined,
+          (caught: unknown) => caught
+        )
+        assert.ok(error instanceof OrchestratorError, kind)
+        assert.equal(error.code, "orphan_slot_container")
+        assert.deepEqual(error.details["containerIds"], ["late-one"])
+        const started = String(error.details["startedContainerId"])
+        const calls = docker.calls().filter((call) => !call.startsWith("inspect"))
+        assert.ok(calls.some((call) => call.startsWith(`run -d --name ${started} `)))
+        assert.ok(calls.includes(`kill --signal SIGTERM ${started}`))
+        assert.equal(calls.includes(`rm -v ${started}`), stops, "removed only once it stopped")
+        assert.equal(
+          calls.some((call) => call.includes("late-one")),
+          false
+        )
+      }
+    }
+  })
+
+  it("waits through a failed inspection, and never takes it for an exit", async () => {
+    const worker = new DockerWorkerRuntime({
+      environmentId: "test-env",
+      context: "rootless",
+      runSpec: () => workerRunSpec,
+      pollIntervalMs: 5,
+    })
+    const target = { ...instance, service: "worker" as const }
+    programmed(`[ "$count" -lt 3 ] && { echo daemon error >&2; exit 1; }
+echo 'exited|0|0|2026-01-01T00:00:00Z'`)
+    assert.deepEqual(await worker.waitExited(target, 5_000), {
+      exited: true,
+      code: 0,
+      signal: null,
+    })
+    programmed("echo daemon error >&2; exit 1")
+    await assert.rejects(() => worker.waitExited(target, 50), /docker inspect .* failed/)
+  })
+
+  it("keeps the redacted output of a container that it removes, and omits it when that is impossible", async () => {
     const logs = { " logs ": { out: `boot with ${sentinels[2]}\n` } }
-    scripted({ ...logs, ...secretEnv, ...running })
-    const redacted = await edgeRuntime().diagnose(instance)
+    const diagnosticOf = async () => {
+      const input = { service: "api", keep: [], recorded: [instance.containerId] } as const
+      return (await edgeRuntime().removeStopped(input)).removed[0]?.diagnostic ?? ""
+    }
+    const docker = scripted({ ...logs, ...secretEnv, ...running })
+    const redacted = await diagnosticOf()
+    const calls = docker.calls()
+    assert.ok(
+      calls.findIndex((call) => call.includes(" logs ")) <
+        calls.findIndex((call) => call.includes(" rm "))
+    )
     assert.match(redacted, /boot with \[redacted\]/)
     assertNoSentinels(redacted, "diagnostic")
     scripted({ ...logs, "Config.Env": { code: 1, err: "daemon error" }, ...running })
-    const omitted = await edgeRuntime().diagnose(instance)
+    const omitted = await diagnosticOf()
     assert.match(omitted, /logs omitted/)
     assertNoSentinels(omitted, "diagnostic without secrets")
   })
@@ -915,7 +1046,10 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
               context: "rootless",
               runSpec: () => workerRunSpec,
             }).removeStopped(input)
-      assert.deepEqual(cleanup.removed, ["recorded-one"])
+      assert.deepEqual(
+        cleanup.removed.map(({ containerId }) => containerId),
+        ["recorded-one"]
+      )
       assert.deepEqual(cleanup.failures, [
         { containerId: "old-one", error: "container is running: stop the container" },
       ])

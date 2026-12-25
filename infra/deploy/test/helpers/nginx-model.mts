@@ -29,15 +29,25 @@ type ModelWorker = {
   leaving: boolean
 }
 
-// "unavailable" is a probe that cannot run, as when the Docker daemon fails.
-export type ProbeOutcome = "ready" | "unready" | "unavailable"
+// Every one but "stopped" is alive for Docker. "unavailable" is a container that serves while the
+// daemon fails to run the probe.
+export type ContainerHealth =
+  | "ready"
+  | "unready"
+  | "restarting"
+  | "paused"
+  | "unavailable"
+  | "stopped"
 
 type ModelState = {
   workers: ModelWorker[]
   nextPid: number
-  containers: (EdgeSlotInstance & { alive: boolean; probe: ProbeOutcome })[]
+  masterPid: number
+  containers: (EdgeSlotInstance & { health: ContainerHealth })[]
   signals: string[]
   violations: string[]
+  // Services whose new requests are answered at this moment.
+  serving: EdgeService[]
 }
 
 export type NginxModelOptions = {
@@ -61,11 +71,12 @@ export class NginxModel {
   private disposed = false
   // While true, a worker that is told to leave keeps serving its open streams.
   keepStreams = false
-  // Containers whose state Docker fails to report, and whether it fails to remove any.
+  // Containers whose state Docker fails to report, and whether it fails to remove or list any.
   readonly unobservable = new Set<string>()
   removalFails = false
-  // Readiness of the containers created from now on.
-  nextProbe: ProbeOutcome = "ready"
+  listingFails = false
+  // Health of the containers created from now on.
+  nextHealth: ContainerHealth = "ready"
   // While true, a worker told to leave has not handled the message yet and still looks active.
   leavingLooksActive = false
   reloadCalls = 0
@@ -75,9 +86,17 @@ export class NginxModel {
     this.state =
       options.file && existsSync(options.file)
         ? (JSON.parse(readFileSync(options.file, "utf8")) as ModelState)
-        : { workers: [], nextPid: 100, containers: [], signals: [], violations: [] }
+        : {
+            workers: [],
+            nextPid: 100,
+            masterPid: 1,
+            containers: [],
+            signals: [],
+            violations: [],
+            serving: [],
+          }
     if (this.state.workers.length === 0) this.forkWorkers(this.readInclude())
-    this.save()
+    this.save("test")
   }
 
   // Ignores whatever a cycle still running would do after the test.
@@ -85,7 +104,16 @@ export class NginxModel {
     this.disposed = true
   }
 
-  private save(): void {
+  // Every change passes here, so the route is measured at each transition and not only sampled.
+  // A service that stops answering is a violation unless the test itself broke it.
+  private save(cause: "orchestrator" | "test" = "orchestrator"): void {
+    const serving = EDGE_SERVICES.filter((service) => this.answers(service))
+    if (cause === "orchestrator") {
+      for (const service of this.state.serving) {
+        if (!serving.includes(service)) this.state.violations.push(`${service} stopped answering`)
+      }
+    }
+    this.state.serving = serving
     if (this.options.file) writeFileSync(this.options.file, JSON.stringify(this.state))
   }
 
@@ -136,7 +164,16 @@ export class NginxModel {
   // For tests of the containers alone.
   detachWorkers(): void {
     this.state.workers = []
-    this.save()
+    this.save("test")
+  }
+
+  // Another master took over, as after a restart of the Nginx service: its workers loaded the
+  // include that was on disk at that moment.
+  replaceMaster(): void {
+    this.state.masterPid = this.state.nextPid++
+    this.state.workers = []
+    this.forkWorkers(this.readInclude())
+    this.save("test")
   }
 
   // Reproduces the master replacing a crashed worker: a new PID with the configuration in force.
@@ -147,8 +184,8 @@ export class NginxModel {
   }
 
   addContainer(instance: EdgeSlotInstance): void {
-    this.state.containers.push({ ...instance, alive: true, probe: this.nextProbe })
-    this.save()
+    this.state.containers.push({ ...instance, health: this.nextHealth })
+    this.save("test")
   }
 
   private find(containerId: string) {
@@ -161,15 +198,14 @@ export class NginxModel {
     return container
   }
 
-  // Crash, or `docker stop` by the operator: the process ends and the container stays.
-  stopContainer(containerId: string): void {
-    this.require(containerId).alive = false
-    this.save()
+  healthOf(containerId: string): ContainerHealth {
+    return this.find(containerId)?.health ?? "stopped"
   }
 
-  setProbe(containerId: string, probe: ProbeOutcome): void {
-    this.require(containerId).probe = probe
-    this.save()
+  // What happens to a container without the orchestrator: a crash, `docker pause`, `docker stop`.
+  setHealth(containerId: string, health: ContainerHealth): void {
+    this.require(containerId).health = health
+    this.save("test")
   }
 
   // `docker rm -f` by someone else.
@@ -177,14 +213,14 @@ export class NginxModel {
     this.state.containers = this.state.containers.filter(
       (entry) => entry.containerId !== containerId
     )
-    this.save()
+    this.save("test")
   }
 
   // Containers of a service, as `docker ps -a` lists them.
   containersOf(service: EdgeService): { readonly containerId: string; readonly alive: boolean }[] {
     return this.state.containers
       .filter((entry) => entry.service === service)
-      .map(({ containerId, alive }) => ({ containerId, alive }))
+      .map(({ containerId, health }) => ({ containerId, alive: health !== "stopped" }))
   }
 
   signal(containerId: string): void {
@@ -194,7 +230,7 @@ export class NginxModel {
       this.state.violations.push(`${containerId} signalled while loaded by ${users.join(",")}`)
     }
     this.state.signals.push(containerId)
-    container.alive = false
+    container.health = "stopped"
     this.save()
   }
 
@@ -204,17 +240,24 @@ export class NginxModel {
       .map((worker) => worker.pid)
   }
 
-  // Slot that a new request reaches, or undefined when it would get a 502.
+  // Slot that answers every new request, or undefined when some get no answer.
   routedTo(service: EdgeService): Slot | undefined {
     const slots = new Set(
       this.state.workers.filter((worker) => !worker.leaving).map((worker) => worker.slots[service])
     )
-    const served = [...slots].every((slot) =>
+    const answered = [...slots].every((slot) =>
       this.state.containers.some(
-        (entry) => entry.service === service && entry.slot === slot && entry.alive
+        (entry) =>
+          entry.service === service &&
+          entry.slot === slot &&
+          (entry.health === "ready" || entry.health === "unavailable")
       )
     )
-    return served && slots.size === 1 ? [...slots][0] : undefined
+    return answered && slots.size === 1 ? [...slots][0] : undefined
+  }
+
+  answers(service: EdgeService): boolean {
+    return this.routedTo(service) !== undefined
   }
 
   get signals(): readonly string[] {
@@ -237,7 +280,7 @@ export class NginxModel {
       return { ok: true, output: "signal process started" }
     },
     workers: async (): Promise<NginxWorkerGeneration> => ({
-      masterPid: 1,
+      masterPid: this.state.masterPid,
       masterIdle: !this.hangupPending && !this.cycling,
       workerPids: this.state.workers.map((worker) => worker.pid),
       activeWorkerPids: this.state.workers
@@ -264,12 +307,15 @@ export class NginxModel {
     waitReady: async (instance, timeoutMs) => {
       const deadline = Date.now() + timeoutMs
       for (;;) {
-        const container = this.find(instance.containerId)
-        if (!container?.alive) throw new Error("edge container exited before readiness")
-        const { probe } = container
-        if (probe === "ready") return true
+        const health = this.unobservable.has(instance.containerId)
+          ? "unavailable"
+          : (this.find(instance.containerId)?.health ?? "stopped")
+        if (health === "stopped") throw new Error("edge container exited before readiness")
+        if (health === "ready") return true
         if (Date.now() >= deadline) {
-          if (probe === "unready") throw new Error("edge container did not become ready")
+          if (health !== "unavailable") {
+            throw new Error(`edge container did not become ready: ${health}`)
+          }
           throw new OrchestratorError(SLOT_OBSERVATION_FAILED, "could not probe the edge container")
         }
         await new Promise((resolve) => setTimeout(resolve, 5))
@@ -277,25 +323,29 @@ export class NginxModel {
     },
     isAlive: async ({ containerId }) => {
       if (this.unobservable.has(containerId)) throw new Error("docker inspect failed: daemon error")
-      return this.find(containerId)?.alive ?? false
+      return (this.find(containerId)?.health ?? "stopped") !== "stopped"
     },
-    liveInSlot: async ({ service, slot }) =>
-      this.state.containers
-        .filter((entry) => entry.service === service && entry.slot === slot && entry.alive)
+    liveInSlot: async ({ service, slot }) => {
+      if (this.listingFails) throw new Error("docker ps failed: daemon error")
+      return this.state.containers
+        .filter(
+          (entry) => entry.service === service && entry.slot === slot && entry.health !== "stopped"
+        )
         .map(({ containerId, digest, generation }) => ({
           service,
           slot,
           containerId,
           digest,
           generation,
-        })),
-    diagnose: async ({ containerId }) => `container=${containerId}`,
+        }))
+    },
     terminate: async ({ containerId }) => {
-      if (this.find(containerId)?.alive) this.signal(containerId)
+      if (this.unobservable.has(containerId)) throw new Error("docker inspect failed: daemon error")
+      if ((this.find(containerId)?.health ?? "stopped") !== "stopped") this.signal(containerId)
       return true
     },
     removeStopped: async ({ service, keep, recorded }) => {
-      const removed: string[] = []
+      const removed: { containerId: string; diagnostic: string }[] = []
       const failures: { containerId: string; error: string }[] = []
       const listed = this.containersOf(service)
         .filter((entry) => !entry.alive)
@@ -303,12 +353,14 @@ export class NginxModel {
       for (const containerId of new Set([...listed, ...recorded])) {
         const container = this.find(containerId)
         if (keep.includes(containerId) || !container) continue
-        if (container.alive || this.removalFails) {
-          failures.push({ containerId, error: container.alive ? "is running" : "daemon error" })
+        const alive = container.health !== "stopped"
+        if (alive || this.removalFails) {
+          failures.push({ containerId, error: alive ? "is running" : "daemon error" })
           continue
         }
-        this.forgetContainer(containerId)
-        removed.push(containerId)
+        this.state.containers = this.state.containers.filter((entry) => entry !== container)
+        this.save()
+        removed.push({ containerId, diagnostic: `output of ${containerId}` })
       }
       return { removed, failures }
     },
