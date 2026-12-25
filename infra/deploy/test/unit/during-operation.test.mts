@@ -49,9 +49,9 @@ type Scenario = {
   readonly service: EdgeService
   readonly prepare: (f: ModelFixture) => Promise<void>
   readonly run: (edge: Edge) => Promise<Outcome>
-  // First call before which a change counts. A neighbour that stopped before the operation looked at
-  // it is not its business.
-  readonly from?: number
+  // The operation is of another service. A neighbour that stopped before the operation looked at it
+  // is not its business.
+  readonly neighbour?: true
 }
 
 const failAfterReload = async (f: ModelFixture) => {
@@ -129,7 +129,28 @@ const SCENARIOS: readonly Scenario[] = [
     service: "api",
     prepare: failAfterReload,
     run: (edge) => edge.promote("web", "sha256:new"),
-    from: 2,
+    neighbour: true,
+  },
+  {
+    name: "promote() beside a coherent neighbour",
+    service: "web",
+    prepare: async () => {},
+    run: (edge) => edge.promote("api", "sha256:new"),
+    neighbour: true,
+  },
+  {
+    name: "rollback() beside a coherent neighbour",
+    service: "web",
+    prepare: draining,
+    run: (edge) => edge.rollback("api"),
+    neighbour: true,
+  },
+  {
+    name: "retire() beside a coherent neighbour",
+    service: "web",
+    prepare: draining,
+    run: (edge) => edge.retire("api"),
+    neighbour: true,
   },
 ]
 
@@ -220,15 +241,21 @@ describe("edge: a slot that changes during the operation", { concurrency: 8 }, (
             : calls.findLastIndex(
                 ({ name, id }) => name === "waitReady" && id?.startsWith(`${service}-`)
               )
-          // A neighbour that is where the include says is not looked at: the reload changes nothing.
-          if (scenario.from && last < 0) return
+          // A neighbour that is down from the start and has no such container cannot change.
+          if (scenario.neighbour && !containerIn(source.model, service, victim)) return
           assert.ok(last > 0)
+          // The operation of another service first probes a neighbour that is where the include says
+          // right before its first effect.
+          const effect = calls.findIndex(({ name }) =>
+            ["removeStopped", "testCandidate"].includes(name)
+          )
+          const first = scenario.neighbour ? Math.max(effect + 1, 2) : 1
           assert.deepEqual(
             calls.slice(last).filter(({ name }) => !["waitReady", "isAlive"].includes(name)),
             [],
             "the operation does nothing after its last probe"
           )
-          for (let at = scenario.from ?? 1; at <= last + 1; at++) {
+          for (let at = first; at <= last + 1; at++) {
             for (const health of ["stopped", "unready"] as const) {
               const run = await play(at, health)
               const { f, model, outcome, changed } = run
