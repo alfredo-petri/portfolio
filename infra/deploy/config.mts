@@ -49,13 +49,41 @@ export type DeployConfig = typeof DEFAULTS & {
 
 export class ConfigurationError extends Error {}
 
+const NAME = /^[A-Za-z0-9][A-Za-z0-9_.+-]*$/
+const NAMES = ["dockerContext", "environmentId", "compose.projectName", "nginx.includeName"]
+// A bare name is looked up in PATH.
+const PROGRAMS = ["nginx.binary", "nginx.command"]
+// Where an empty value means something: any control group, or the same path as here.
+const MAY_BE_EMPTY = [
+  "nginx.cgroup",
+  "nginx.configFile",
+  "nginx.portfolioVirtualDir",
+  "nginx.candidateVirtualDir",
+]
+
+// Whatever is not a name is a path, and a relative one would depend on where the operator is.
+const checkText = (name: string, value: string): string => {
+  if (value === "" && MAY_BE_EMPTY.includes(name)) return value
+  if (value === "" || /^\s|\s$|\p{Cc}/u.test(value)) {
+    throw new ConfigurationError(`${name} must not be empty nor have spaces around it`)
+  }
+  const isName = NAME.test(value)
+  if (NAMES.includes(name) && !isName) {
+    throw new ConfigurationError(`${name} must be a name of letters, digits and . _ + -`)
+  }
+  if (!NAMES.includes(name) && !value.startsWith("/") && !(PROGRAMS.includes(name) && isName)) {
+    throw new ConfigurationError(`${name} must be an absolute path`)
+  }
+  return value
+}
+
 const merge = (defaults: object, given: unknown, path: string): object => {
   if (typeof given !== "object" || given === null || Array.isArray(given)) {
     throw new ConfigurationError(`${path || "the configuration"} must be an object`)
   }
   const known = defaults as Readonly<Record<string, unknown>>
   for (const key of Object.keys(given)) {
-    if (!(key in known)) throw new ConfigurationError(`unknown option ${path}${key}`)
+    if (!Object.hasOwn(known, key)) throw new ConfigurationError(`unknown option ${path}${key}`)
   }
   return Object.fromEntries(
     Object.entries(known).map(([key, fallback]) => {
@@ -66,9 +94,12 @@ const merge = (defaults: object, given: unknown, path: string): object => {
         return [key, fallback]
       }
       if (Array.isArray(fallback)) {
-        if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string" && entry)) {
+        if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
           throw new ConfigurationError(`${name} must be a list of strings`)
         }
+        // The first word of a command is a program, and the others are its own business.
+        const checked = PROGRAMS.includes(name) ? value.slice(0, 1) : value
+        for (const entry of checked) checkText(name, entry)
         return [key, value]
       }
       if (typeof fallback === "object") return [key, merge(fallback as object, value, `${name}.`)]
@@ -78,10 +109,8 @@ const merge = (defaults: object, given: unknown, path: string): object => {
         }
         return [key, value]
       }
-      if (typeof value !== "string" || (value === "" && fallback === undefined)) {
-        throw new ConfigurationError(`${name} must be a string`)
-      }
-      return [key, value]
+      if (typeof value !== "string") throw new ConfigurationError(`${name} must be a string`)
+      return [key, checkText(name, value)]
     })
   )
 }

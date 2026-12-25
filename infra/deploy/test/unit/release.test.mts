@@ -127,8 +127,58 @@ describe("configuration of the CLI", () => {
       JSON.stringify({ ...minimal, nginx: { stagedDirs: "/x" } }),
       JSON.stringify({ ...minimal, nginx: null }),
       JSON.stringify({ ...minimal, timing: { alertAfterMs: "5" } }),
+      // Names that every object inherits are not options.
+      ...["toString", "constructor", "__proto__"].flatMap((name) => [
+        `{"dockerContext":"default","environmentId":"x","${name}":{}}`,
+        `{"dockerContext":"default","environmentId":"x","nginx":{"${name}":"/x"}}`,
+      ]),
     ]) {
       assert.throws(() => parseConfig(content), ConfigurationError, content)
     }
+  })
+
+  it("refuses an empty, blank or relative value in every field, except where empty has a meaning", () => {
+    const defaults = parseConfig(JSON.stringify(minimal))
+    const refusal = (path: readonly string[], value: unknown) => {
+      const [first = "", second] = path
+      const change = second ? { [first]: { [second]: value } } : { [first]: value }
+      try {
+        parseConfig(JSON.stringify({ ...minimal, ...change }))
+        return undefined
+      } catch (error) {
+        assert.ok(error instanceof ConfigurationError)
+        assert.ok(error.message.startsWith(path.join(".")), error.message)
+        return error.message
+      }
+    }
+    const fields = Object.entries(defaults).flatMap(([name, value]) =>
+      typeof value === "string"
+        ? [[name]]
+        : Object.entries(value).flatMap(([inner, entry]) =>
+            typeof entry === "string" ? [[name, inner]] : []
+          )
+    )
+    assert.ok(fields.length >= 15)
+    const optional = ["cgroup", "configFile", "portfolioVirtualDir", "candidateVirtualDir"]
+    for (const path of fields) {
+      const name = path.at(-1) ?? ""
+      assert.equal(refusal(path, "") === undefined, optional.includes(name), name)
+      for (const blank of [" ", " x", "x ", "/x\n", "\t"]) assert.ok(refusal(path, blank), name)
+      for (const relative of ["./x", "../x", "a/b"]) assert.ok(refusal(path, relative), name)
+    }
+    for (const path of [
+      ["nginx", "command"],
+      ["nginx", "stagedDirs"],
+    ]) {
+      for (const value of [[""], [" "], ["./x"]]) assert.ok(refusal(path, value), path.join("."))
+    }
+    assert.ok(refusal(["nginx", "stagedDirs"], ["sites"]))
+    for (const name of ["dockerContext", "environmentId"]) {
+      for (const value of ["a b", "-x", "a,b", "a=b"]) assert.ok(refusal([name], value), value)
+      assert.equal(refusal([name], "root-less_1.x"), undefined)
+    }
+    // Found in PATH, and never in the current directory.
+    assert.equal(refusal(["nginx", "binary"], "nginx"), undefined)
+    assert.equal(refusal(["nginx", "command"], ["docker", "exec", "a/b"]), undefined)
   })
 })
