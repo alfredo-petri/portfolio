@@ -1,0 +1,14 @@
+[Unit]
+Description=Portfolio alert e-mail delivery (%i)
+Documentation=https://github.com/alfredo-petri/portfolio
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PORTFOLIO_DOCKER_CONTEXT=default
+EnvironmentFile=-/etc/portfolio/portfolio.env
+EnvironmentFile=-/etc/portfolio/signoz.env
+EnvironmentFile=-/etc/portfolio/alerts.env
+WorkingDirectory=/opt/portfolio
+ExecStart=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env --env-file /etc/portfolio/signoz.env -f /opt/portfolio/infra/compose/compose.production.yml --profile jobs run --rm --no-deps -e ALERTS_CODES=%i alerts
+TimeoutStartSec=60

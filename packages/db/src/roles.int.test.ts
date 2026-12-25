@@ -722,6 +722,49 @@ describe("PostgreSQL roles and privileges", () => {
     }
   })
 
+  it("revokes EXECUTE from PUBLIC and every managed role on a preexisting function", async () => {
+    const migration = new pg.Client({ connectionString: database.url })
+    migration.on("error", () => undefined)
+    await migration.connect()
+    try {
+      await migration.query(`
+        create function app.legacy_public_fn() returns integer language sql as 'select 1';
+        revoke all on function app.legacy_public_fn() from public;
+        grant execute on function app.legacy_public_fn() to public;
+      `)
+      const publicGrant = await database.adminPool.query<{ executes: boolean }>(
+        `select exists (
+           select 1 from pg_catalog.pg_proc p
+             join pg_catalog.pg_namespace n on n.oid = p.pronamespace,
+             lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+            where n.nspname = 'app' and p.proname = 'legacy_public_fn'
+              and a.grantee = 0 and a.privilege_type = 'EXECUTE'
+         ) as executes`
+      )
+      expect(publicGrant.rows).toEqual([{ executes: true }])
+      await applyDatabasePrivileges(migration)
+      const after = await database.adminPool.query<{ executes: boolean }>(
+        `select exists (
+           select 1 from pg_catalog.pg_proc p
+             join pg_catalog.pg_namespace n on n.oid = p.pronamespace,
+             lateral aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
+            where n.nspname = 'app' and p.proname = 'legacy_public_fn'
+              and a.grantee = 0 and a.privilege_type = 'EXECUTE'
+         ) as executes`
+      )
+      expect(after.rows).toEqual([{ executes: false }])
+      for (const role of [ROLES.api, ROLES.worker, ROLES.backup, ROLES.trigger]) {
+        expect(
+          await catalogHelpers.function(role, "app.legacy_public_fn"),
+          `${role} must lose EXECUTE on the unreviewed function`
+        ).toBe(false)
+      }
+    } finally {
+      await migration.query("drop function if exists app.legacy_public_fn()").catch(() => undefined)
+      await migration.end().catch(() => undefined)
+    }
+  })
+
   it("denies direct registry and sequence access while the trigger registers erasures from API and worker", async () => {
     for (const role of [api, worker]) {
       await expect(role.query("select * from app.erasure_registry")).rejects.toMatchObject({

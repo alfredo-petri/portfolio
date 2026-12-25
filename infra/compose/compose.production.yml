@@ -390,15 +390,89 @@ services:
     deploy: *limits-tiny
     logging: *default-logging
 
+  signoz-schema-migrator:
+    # One-shot ClickHouse schema migration from the official SigNoz Compose inventory; the stack
+    # waits for it before the UI, collector and retention job start.
+    image: ${SIGNOZ_COLLECTOR_IMAGE:?set the pinned SigNoz collector image}
+    entrypoint:
+      - /bin/sh
+    command:
+      - -c
+      - |
+        /signoz-otel-collector migrate ready &&
+        /signoz-otel-collector migrate bootstrap &&
+        /signoz-otel-collector migrate sync up &&
+        /signoz-otel-collector migrate async up
+    environment:
+      SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN: tcp://${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}:${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}@signoz-clickhouse:9000
+      SIGNOZ_OTEL_COLLECTOR_TIMEOUT: 10m
+    networks:
+      net-signoz: {}
+    depends_on:
+      signoz-clickhouse:
+        condition: service_healthy
+      signoz-keeper:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+    deploy: *limits-medium
+    logging: *default-logging
+
+  signoz-retention:
+    # Applies SIGNOZ_RETENTION_TRACES_DAYS/METRICS_DAYS/LOGS_DAYS (7/30/14 defaults) through the
+    # ClickHouse HTTP interface after the schema exists; credentials come only from host env.
+    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - /app/apply-retention.mjs
+    env_file:
+      - path: /etc/portfolio/signoz.env
+        required: false
+    environment:
+      NODE_DISABLE_COMPILE_CACHE: "1"
+      SIGNOZ_CLICKHOUSE_USER: ${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}
+      SIGNOZ_CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
+    volumes:
+      - type: bind
+        source: /opt/portfolio/infra/signoz/apply-retention.mjs
+        target: /app/apply-retention.mjs
+        read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-signoz: {}
+    depends_on:
+      signoz-schema-migrator:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    init: true
+    restart: "no"
+    deploy: *limits-tiny
+    logging: *default-logging
+
   signoz-otel-collector:
     image: ${SIGNOZ_COLLECTOR_IMAGE:?set the pinned SigNoz collector image}
     env_file:
       - path: /etc/portfolio/signoz.env
         required: false
+    command:
+      - --config=/etc/otel-collector-config.yaml
     environment:
-      SIGNOZ_RETENTION_TRACES_DAYS: ${SIGNOZ_RETENTION_TRACES_DAYS:-7}
-      SIGNOZ_RETENTION_METRICS_DAYS: ${SIGNOZ_RETENTION_METRICS_DAYS:-30}
-      SIGNOZ_RETENTION_LOGS_DAYS: ${SIGNOZ_RETENTION_LOGS_DAYS:-14}
+      SIGNOZ_CLICKHOUSE_USER: ${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}
+      SIGNOZ_CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
+      LOW_CARDINAL_EXCEPTION_GROUPING: "false"
+    volumes:
+      - type: bind
+        source: /opt/portfolio/infra/signoz/collector.yaml
+        target: /etc/otel-collector-config.yaml
+        read_only: true
     networks:
       net-api-pg: {}
       net-worker-pg: {}
@@ -406,9 +480,13 @@ services:
       net-signoz: {}
     depends_on:
       signoz-clickhouse:
-        condition: service_started
+        condition: service_healthy
       signoz-keeper:
-        condition: service_started
+        condition: service_healthy
+      signoz-schema-migrator:
+        condition: service_completed_successfully
+      signoz-retention:
+        condition: service_completed_successfully
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -421,13 +499,33 @@ services:
     env_file:
       - path: /etc/portfolio/signoz.env
         required: false
+    environment:
+      SIGNOZ_SQLSTORE_PROVIDER: postgres
+      SIGNOZ_SQLSTORE_POSTGRES_DSN: postgres://${SIGNOZ_METADATA_USER:?set the SigNoz metadata database user}:${SIGNOZ_METADATA_PASSWORD:?set the SigNoz metadata database password}@signoz-metadata-db:5432/${SIGNOZ_METADATA_DB:-signoz}?sslmode=disable
+      SIGNOZ_TELEMETRYSTORE_PROVIDER: clickhouse
+      SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN: tcp://${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}:${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}@signoz-clickhouse:9000
     networks:
       net-signoz: {}
     depends_on:
-      signoz-otel-collector:
-        condition: service_started
+      signoz-retention:
+        condition: service_completed_successfully
       signoz-metadata-db:
         condition: service_healthy
+      signoz-clickhouse:
+        condition: service_healthy
+      signoz-keeper:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - --spider
+        - -q
+        - http://localhost:8080/api/v1/health
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -465,20 +563,38 @@ services:
       net-signoz: {}
     depends_on:
       signoz-ui:
-        condition: service_started
+        condition: service_healthy
     restart: unless-stopped
     deploy: *limits-tiny
     logging: *default-logging
 
   signoz-keeper:
     image: ${SIGNOZ_KEEPER_IMAGE:?set the pinned SigNoz Keeper image}
-    env_file:
-      - path: /etc/portfolio/signoz.env
-        required: false
+    entrypoint:
+      - /usr/bin/clickhouse-keeper
+      - --config-file=/etc/clickhouse-keeper/keeper.yaml
     volumes:
       - signoz-keeper-data:/var/lib/clickhouse_keeper
+      - type: bind
+        source: /opt/portfolio/infra/signoz/keeper/keeper.yaml
+        target: /etc/clickhouse-keeper/keeper.yaml
+        read_only: true
     networks:
       net-signoz: {}
+    healthcheck:
+      test:
+        - CMD
+        - clickhouse-keeper-client
+        - -h
+        - localhost
+        - -p
+        - "9181"
+        - -q
+        - ls
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -518,10 +634,29 @@ services:
       CLICKHOUSE_USER: ${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}
       CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
       CLICKHOUSE_DB: ${SIGNOZ_CLICKHOUSE_DB:-signoz}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     volumes:
       - signoz-clickhouse-data:/var/lib/clickhouse
+      - type: bind
+        source: /opt/portfolio/infra/signoz/clickhouse/config.xml
+        target: /etc/clickhouse-server/config.d/zz-portfolio.xml
+        read_only: true
     networks:
       net-signoz: {}
+    depends_on:
+      signoz-keeper:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - --spider
+        - -q
+        - http://localhost:8123/ping
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -713,7 +848,8 @@ services:
     logging: *default-logging
 
   heartbeat:
-    # Disabled timer until P3s provides the heartbeat CLI; the service is versioned scaffolding.
+    # External heartbeat ping (D-037); pings only while the PostgreSQL condition holds and never
+    # exposes the provider URL in logs, errors or arguments.
     <<: *hardening
     profiles:
       - jobs
@@ -722,21 +858,27 @@ services:
     entrypoint:
       - node
     command:
-      - dist/cli/heartbeat.js
+      - /app/alerting/heartbeat.mjs
     working_dir: /app
     env_file:
       - path: /etc/portfolio/heartbeat.env
         required: false
+    volumes:
+      - type: bind
+        source: /opt/portfolio/infra/alerting
+        target: /app/alerting
+        read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
     networks:
+      net-migration-pg: {}
       net-egress-heartbeat: {}
     restart: "no"
     deploy: *limits-tiny
     logging: *default-logging
 
   alerts:
-    # Disabled future job (P3s) for SMTP/relay alert delivery; versioned scaffolding only.
+    # SMTP/relay alert email delivery (D-036) for the catalog rules and failure hooks.
     <<: *hardening
     profiles:
       - jobs
@@ -745,11 +887,16 @@ services:
     entrypoint:
       - node
     command:
-      - dist/cli/alerts.js
+      - /app/alerting/alerts.mjs
     working_dir: /app
     env_file:
       - path: /etc/portfolio/alerts.env
         required: false
+    volumes:
+      - type: bind
+        source: /opt/portfolio/infra/alerting
+        target: /app/alerting
+        read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
     networks:

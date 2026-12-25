@@ -3,7 +3,7 @@ Description=Portfolio host firewall (nftables)
 Documentation=https://github.com/alfredo-petri/portfolio
 DefaultDependencies=no
 After=local-fs.target
-Before=network-pre.target portfolio.service nginx.service
+Before=network-pre.target docker.service portfolio.service nginx.service
 Wants=network-pre.target
 AssertPathExists=/etc/portfolio/firewall/portfolio.nft
 

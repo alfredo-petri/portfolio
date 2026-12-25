@@ -224,6 +224,7 @@ describe("production Compose hardening additions (review round 1)", () => {
       "config-upload",
       "backup-verify",
       "heartbeat",
+      "alerts",
     ]) {
       assert.equal(
         service(config, job).image,
@@ -428,6 +429,77 @@ describe("production Compose hardening additions (review round 2)", () => {
     assert.ok(
       productionComposeErrors(postgres).some((error) => /postgres.*no-new-privileges/i.test(error)),
       "removing no-new-privileges from postgres must fail validation"
+    )
+  })
+})
+describe("production Compose hardening additions (P3m review round 3)", () => {
+  it("rejects a mounted docker socket, added capabilities, host PID and unconfined seccomp", () => {
+    const dockerSocket = clone(productionCompose())
+    service(dockerSocket, "api-a").volumes = [
+      {
+        type: "bind",
+        source: "/var/run/docker.sock",
+        target: "/var/run/docker.sock",
+        read_only: true,
+      },
+    ]
+    assert.ok(
+      productionComposeErrors(dockerSocket).some((error) => /docker\.sock/i.test(error)),
+      "mounting the Docker daemon socket must fail validation"
+    )
+    const capAdd = clone(productionCompose())
+    ;(service(capAdd, "worker") as Record<string, unknown>).cap_add = ["NET_ADMIN"]
+    assert.ok(
+      productionComposeErrors(capAdd).some((error) => /cap_add/i.test(error)),
+      "cap_add must fail validation"
+    )
+    const pid = clone(productionCompose())
+    ;(service(pid, "api-a") as Record<string, unknown>).pid = "host"
+    assert.ok(
+      productionComposeErrors(pid).some((error) => /pid/i.test(error)),
+      "pid: host must fail validation"
+    )
+    const seccomp = clone(productionCompose())
+    service(seccomp, "worker").security_opt = ["no-new-privileges:true", "seccomp:unconfined"]
+    assert.ok(
+      productionComposeErrors(seccomp).some((error) => /seccomp/i.test(error)),
+      "seccomp:unconfined must fail validation"
+    )
+  })
+
+  it("requires a persistent postgres volume and a worker OTLP endpoint", () => {
+    const postgres = clone(productionCompose())
+    service(postgres, "postgres").volumes = []
+    assert.ok(
+      productionComposeErrors(postgres).some((error) => /postgres.*volume/i.test(error)),
+      "postgres without a volume must fail validation"
+    )
+    const worker = clone(productionCompose())
+    delete environment(service(worker, "worker"))["OTEL_EXPORTER_OTLP_ENDPOINT"]
+    assert.ok(
+      productionComposeErrors(worker).some((error) => /worker.*OTLP/i.test(error)),
+      "worker without OTLP must fail validation"
+    )
+  })
+
+  it("requires :? digest variables and rejects a default digest for the worker image", () => {
+    const source = productionSource()
+    const mutated = source.replace(
+      "${PORTFOLIO_WORKER_IMAGE:?set the pinned worker image}",
+      "${PORTFOLIO_WORKER_IMAGE:-ghcr.io/alfredo-petri/portfolio-worker@sha256:" +
+        "a".repeat(64) +
+        "}"
+    )
+    assert.notEqual(mutated, source)
+    assert.ok(
+      productionSourceErrors(mutated).some((error) => /PORTFOLIO_WORKER_IMAGE/.test(error)),
+      "a default digest instead of :? must fail validation"
+    )
+    const missing = source.replace(/\$\{SIGNOZ_UI_IMAGE:\?[^}]+\}/, "")
+    assert.notEqual(missing, source)
+    assert.ok(
+      productionSourceErrors(missing).some((error) => /SIGNOZ_UI_IMAGE/.test(error)),
+      "a missing required image variable must fail validation"
     )
   })
 })

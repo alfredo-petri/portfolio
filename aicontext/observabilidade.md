@@ -34,3 +34,31 @@
 Propagar trace entre HTTP, job e worker. Associar `service.name`, `service.version`, ambiente e release. Não usar slugs, IDs individuais ou URLs brutas como dimensões de métricas. Aplicar redação de PII e segredos antes da exportação. Excluir prompts e respostas. Auditoria editorial tem retenção e permissões próprias.
 
 Antes do deploy, dimensionar [SigNoz em Docker](https://signoz.io/docs/install/docker/) com inventário completo (UI, coletor, Keeper, banco de metadados, ClickHouse), persistência, autenticação, limites e orçamento de disco para os 7/30/14 dias de retenção; a UI do SigNoz é exposta somente por um encaminhador mínimo na rede `net-signoz` em socket Unix com ACL do operador, acessado por SSH, e ClickHouse, Keeper e banco de metadados somente por `docker exec`, nunca por IP. Validar com fluxo sintético de sucesso e erro, correlação por versão, log correlacionado no SigNoz isolado sem dados pessoais e alerta de indisponibilidade. Documentar canal, limites e responsáveis na spec de operação. Uma falha do coletor não deve bloquear publicação de conteúdo.
+
+## SigNoz, retenção, alertas e heartbeat (P3s)
+
+O Compose de produção em `infra/compose/compose.production.yml` sobe o inventário oficial do SigNoz — UI, coletor OTLP geral, Keeper, banco de metadados PostgreSQL e ClickHouse — em `net-signoz`/redes internas, sem porta publicada e com autenticação própria. A configuração versionada fica em `infra/signoz/collector.yaml` (pipelines OTLP para traces, métricas, logs e meter/metadata), `infra/signoz/clickhouse/config.xml` (topologia de cluster de nó único, Keeper e limites conservadores de memória) e `infra/signoz/keeper/keeper.yaml`. O serviço one-shot `signoz-schema-migrator` roda `migrate ready`, `bootstrap`, `sync up` e `async up` antes da UI e do coletor; `signoz-retention` executa `infra/signoz/apply-retention.mjs`, valida os dias de retenção e aplica `ALTER TABLE ... MODIFY TTL` nas tabelas de traces, métricas e logs (padrões 7/30/14 dias, faixa 1–90). A UI continua exposta apenas pelo encaminhador em socket Unix com ACL do operador.
+
+### Variáveis de `/etc/portfolio/signoz.env`
+
+Modelo fictício em `infra/env/signoz.env.example` (copiar para o host, `root:root` `0600`; credenciais URL-safe porque entram nos DSNs internos; os units systemd carregam o arquivo para a interpolação do Compose):
+
+| Variável | Para que serve | Exemplo fictício |
+| --- | --- | --- |
+| `SIGNOZ_METADATA_USER` | Usuário do banco de metadados PostgreSQL do SigNoz (obrigatório) | `signoz_metadata` |
+| `SIGNOZ_METADATA_PASSWORD` | Senha do banco de metadados (obrigatória, segredo do host) | `synthetic-signoz-metadata-password` |
+| `SIGNOZ_METADATA_DB` | Nome do banco de metadados (padrão `signoz`) | `signoz` |
+| `SIGNOZ_CLICKHOUSE_USER` | Usuário do ClickHouse (obrigatório; o coletor, a UI e a retenção usam) | `signoz_telemetry` |
+| `SIGNOZ_CLICKHOUSE_PASSWORD` | Senha do ClickHouse (obrigatória, segredo do host) | `synthetic-clickhouse-password` |
+| `SIGNOZ_CLICKHOUSE_DB` | Banco padrão do ClickHouse (padrão `signoz`) | `signoz` |
+| `SIGNOZ_RETENTION_TRACES_DAYS` | Retenção de traces em dias (1–90, padrão 7) | `7` |
+| `SIGNOZ_RETENTION_METRICS_DAYS` | Retenção de métricas em dias (1–90, padrão 30) | `30` |
+| `SIGNOZ_RETENTION_LOGS_DAYS` | Retenção de logs em dias (1–90, padrão 14) | `14` |
+
+### Alertas por e-mail e heartbeat externo
+
+- **Catálogo:** `infra/alerting/rules.mjs` define códigos estáveis para disponibilidade, `http-5xx`, latência, fila, backup falho/atraso/corrupção, disco 70/85%, CPU, RAM, reinícios de contêiner, certificado, limites de RUM/Web Vitals, vencimento da origem isolada, atraso de cobertura de eliminações e `stack-degraded`. Nenhum destinatário ou endereço fixo existe no código ou na spec.
+- **Transporte:** `infra/alerting/alerts.mjs` (com `smtp.mjs`, sem dependência npm) valida a configuração antes de conectar: `ALERTS_RECIPIENT` é obrigatório e recusado primeiro (teste que falha sem destinatário), `ALERTS_SMTP_HOST`, `ALERTS_SMTP_PORT` (1–65535; o firewall permite 25/465/587), `ALERTS_SMTP_TLS` (`none` só em teste isolado, `starttls`/`tls` no host), `ALERTS_SMTP_FROM`, `ALERTS_SMTP_USERNAME`/`ALERTS_SMTP_PASSWORD` (par opcional), `ALERTS_SMTP_TIMEOUT_MS` (1000–60000) e `ALERTS_CODES`. O envio usa diálogo SMTP real (AUTH PLAIN com fallback LOGIN) e nunca grava credenciais ou o corpo fora do serviço SMTP configurado. Modelo em `infra/env/alerts.env.example`.
+- **Heartbeat:** `infra/alerting/heartbeat.mjs` valida `HEARTBEAT_PROVIDER` (identificador em minúsculas; padrão configurável `healthchecks`), `HEARTBEAT_URL` (URL secreta; HTTPS, exceto loopback em teste), `HEARTBEAT_INTERVAL_SECONDS` (60–3600, padrão 300) e `DATABASE_URL`. O ping só é enviado quando a porta PostgreSQL indicada em `DATABASE_URL` está alcançável; caso contrário registra `heartbeat skipped: database unreachable` sem enviar. A URL nunca aparece em log, erro, saída ou argumento de processo. Modelo em `infra/env/heartbeat.env.example`.
+- **Gatilhos do host:** `portfolio.service` usa `OnFailure=portfolio-alert@stack-degraded.service` (alerta quando o boot do stack falha, por exemplo com SigNoz indisponível, sem depender de `Requisite` nos backups); `portfolio-backup.service`/`portfolio-backup-verify.service` disparam `backup-failed`; `portfolio-erasure-export.service` dispara `erasure-coverage-delay`. O template `portfolio-alert@.service` roda o job `alerts` com `-e ALERTS_CODES=%i` e lê `/etc/portfolio/{portfolio,signoz,alerts}.env`. O timer de heartbeat está habilitado (`WantedBy=timers.target`).
+- **Observação operacional:** no ensaio isolado use sink SMTP local descartável e endpoint de heartbeat local (nunca a URL real); a entrega ao destinatário e a conta/check Healthchecks.io (ou provedor configurado) reais continuam pendentes do T0/corte. Modelo de alertas em `infra/env/*.env.example`; exemplos são fictícios.

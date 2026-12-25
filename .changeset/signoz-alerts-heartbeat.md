@@ -1,0 +1,8 @@
+---
+"@portfolio/api": minor
+"@portfolio/web": minor
+"@portfolio/worker": minor
+"@portfolio/db": minor
+---
+
+Complete the production SigNoz stack configuration with collector, ClickHouse, Keeper and schema migration settings, a one-shot ClickHouse schema migrator and a retention job that applies `SIGNOZ_RETENTION_TRACES_DAYS`/`METRICS_DAYS`/`LOGS_DAYS` (1-90, defaults 7/30/14) with authenticated ClickHouse/PostgreSQL stores and persistence. Add the versioned alert catalog and SMTP/relay email delivery job with an obligatory configurable recipient and no fixed address, the external heartbeat job that pings only while its PostgreSQL condition holds and never exposes the secret URL, and host env examples/validation for `/etc/portfolio/{alerts,heartbeat,signoz}.env`. Enable the heartbeat timer and add failure-hook alert units for stack-boot, backup and erasure failures. Address the PR #29 review items: reject Docker socket mounts, added capabilities, host PID, unconfined seccomp, PostgreSQL without a volume, worker without OTLP and default digest image variables in Compose validation; require `RemainAfterExit=yes` on the firewall unit and a Docker drop-in requiring the firewall before restarting containers after a failed boot firewall; order and retry local retention against the daily backup; and add the regression for revoking `EXECUTE` from `PUBLIC` on pre-existing functions. Tests cover real OTLP trace/metric/log ingestion and retention in the SigNoz stack, local disposable SMTP and heartbeat sinks, env validation and the review mutations. Real capacity measurement for the SigNoz stack and real recipient/Healthchecks.io delivery remain pending for T0/cutover.

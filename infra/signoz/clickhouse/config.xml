@@ -1,0 +1,55 @@
+<!-- ClickHouse overlay for the SigNoz telemetry store (Spec 004, 10.1/T06). It adds the single-node
+     replicated cluster topology that the SigNoz collector, UI and schema migrator expect, with
+     conservative memory limits for the shared VPS and the CI runner. Authentication comes from
+     ClickHouse user/password environment variables injected by the host env file. -->
+<clickhouse>
+  <http_port>8123</http_port>
+  <tcp_port>9000</tcp_port>
+  <interserver_http_port>9009</interserver_http_port>
+  <path>/var/lib/clickhouse/</path>
+  <tmp_path>/var/lib/clickhouse/tmp/</tmp_path>
+  <user_files_path>/var/lib/clickhouse/user_files/</user_files_path>
+  <format_schema_path>/var/lib/clickhouse/format_schemas/</format_schema_path>
+  <user_scripts_path>/var/lib/clickhouse/user_scripts/</user_scripts_path>
+
+  <macros>
+    <shard>00</shard>
+    <replica>00</replica>
+  </macros>
+
+  <remote_servers>
+    <cluster>
+      <shard>
+        <replica>
+          <host>signoz-clickhouse</host>
+          <port>9000</port>
+        </replica>
+      </shard>
+    </cluster>
+  </remote_servers>
+
+  <zookeeper>
+    <node>
+      <host>signoz-keeper</host>
+      <port>9181</port>
+    </node>
+  </zookeeper>
+
+  <max_server_memory_usage>805306368</max_server_memory_usage>
+  <mark_cache_size>134217728</mark_cache_size>
+  <uncompressed_cache_size>0</uncompressed_cache_size>
+  <background_schedule_pool_size>4</background_schedule_pool_size>
+  <background_message_broker_schedule_pool_size>4</background_message_broker_schedule_pool_size>
+  <background_distributed_schedule_pool_size>4</background_distributed_schedule_pool_size>
+  <profiles>
+    <default>
+      <max_memory_usage>536870912</max_memory_usage>
+      <max_memory_usage_for_user>536870912</max_memory_usage_for_user>
+      <log_queries>1</log_queries>
+    </default>
+  </profiles>
+  <logger>
+    <level>information</level>
+    <console>1</console>
+  </logger>
+</clickhouse>

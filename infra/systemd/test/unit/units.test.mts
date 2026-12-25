@@ -56,7 +56,7 @@ describe("versioned systemd units and timers (T44)", () => {
     assert.match(must(files["portfolio-firewall.service"]), /DefaultDependencies=no/)
     assert.match(
       must(files["portfolio-firewall.service"]),
-      /Before=network-pre\.target portfolio\.service nginx\.service/
+      /Before=network-pre\.target docker\.service portfolio\.service nginx\.service/
     )
   })
 
@@ -177,32 +177,21 @@ describe("systemd review round 1 invariants", () => {
     }
   })
 
-  it("leaves timers whose CLIs are not shipped yet explicitly disabled", () => {
-    for (const timer of ["portfolio-heartbeat.timer"]) {
-      const text = must(files[timer])
-      assert.doesNotMatch(text, /^WantedBy=timers\.target$/m, `${timer} must not be enabled`)
-      assert.doesNotMatch(text, /^\[Install\]$/m, `${timer} must not be installed yet`)
-      const enabled = {
-        ...files,
-        [timer]: `${text}\n[Install]\nWantedBy=timers.target\n`,
-      }
-      assert.ok(
-        systemdInventoryErrors(enabled).some((error) =>
-          /disabled|not enabled|timers\.target/.test(error)
-        ),
-        `${timer} enabled mutation must fail`
-      )
-      assert.match(text, /P3q|P3s|disabled/i, `${timer} must document why it is disabled`)
-    }
+  it("enables all five timers once their CLIs ship and rejects a disabled timer", () => {
     for (const timer of [
       "portfolio-backup.timer",
       "portfolio-erasure-export.timer",
       "portfolio-backup-verify.timer",
       "portfolio-local-retention.timer",
+      "portfolio-heartbeat.timer",
     ]) {
       assert.match(must(files[timer]), /^WantedBy=timers\.target$/m)
     }
-    for (const timer of ["portfolio-erasure-export.timer", "portfolio-backup-verify.timer"]) {
+    for (const timer of [
+      "portfolio-erasure-export.timer",
+      "portfolio-backup-verify.timer",
+      "portfolio-heartbeat.timer",
+    ]) {
       const disabled = {
         ...files,
         [timer]: must(files[timer]).replace(/\n\[Install\]\nWantedBy=timers\.target\n/, "\n"),
@@ -315,5 +304,140 @@ describe("systemd review round 2 invariants", () => {
       ),
       "the backup unit must use Restart=on-failure, not a restart loop on success"
     )
+  })
+})
+describe("systemd review round 3 invariants (P3s)", () => {
+  const files = readUnits()
+
+  it("keeps the firewall unit active after loading so ExecStop does not remove the table", () => {
+    const firewall = must(files["portfolio-firewall.service"])
+    assert.match(firewall, /^RemainAfterExit=yes$/m)
+    const mutated = {
+      ...files,
+      "portfolio-firewall.service": firewall.replace(/^RemainAfterExit=yes\n/m, ""),
+    }
+    assert.ok(
+      systemdInventoryErrors(mutated).some((error) => /RemainAfterExit/.test(error)),
+      "removing RemainAfterExit=yes from the firewall unit must fail validation"
+    )
+  })
+
+  it("requires the firewall before Docker starts so unless-stopped containers wait for it", () => {
+    const dropIn = must(files["docker.service.d/portfolio.conf"])
+    assert.match(dropIn, /^Requires=portfolio-firewall\.service$/m)
+    assert.match(dropIn, /^After=portfolio-firewall\.service$/m)
+    assert.match(must(files["portfolio-firewall.service"]), /Before=.*docker\.service/)
+    for (const mutatedText of [
+      dropIn.replace(/^Requires=portfolio-firewall\.service\n/m, ""),
+      dropIn.replace(/^After=portfolio-firewall\.service\n/m, ""),
+    ]) {
+      const mutated = { ...files, "docker.service.d/portfolio.conf": mutatedText }
+      assert.ok(
+        systemdInventoryErrors(mutated).some((error) => /docker|firewall/i.test(error)),
+        "the Docker drop-in without Requires/After firewall must fail validation"
+      )
+    }
+    const firewall = {
+      ...files,
+      "portfolio-firewall.service": must(files["portfolio-firewall.service"]).replace(
+        /^Before=.*docker\.service.*$/m,
+        "Before=network-pre.target portfolio.service nginx.service"
+      ),
+    }
+    assert.ok(
+      systemdInventoryErrors(firewall).some((error) =>
+        /firewall.*before.*docker|docker/i.test(error)
+      ),
+      "the firewall unit must order before docker.service"
+    )
+  })
+
+  it("orders local retention after the daily backup and retries it after a lock collision", () => {
+    const serviceText = must(files["portfolio-local-retention.service"])
+    assert.match(serviceText, /^After=.*portfolio-backup\.service/m)
+    assert.match(serviceText, /^Restart=on-failure$/m)
+    assert.match(serviceText, /^RestartSec=\d+min$/m)
+    const unordered = {
+      ...files,
+      "portfolio-local-retention.service": serviceText.replace(
+        /^After=.*portfolio-backup\.service.*$/m,
+        "After=network-online.target portfolio.service"
+      ),
+    }
+    assert.ok(
+      systemdInventoryErrors(unordered).some((error) =>
+        /local-retention.*after.*backup|backup.*order/i.test(error)
+      ),
+      "local retention without ordering after backup must fail validation"
+    )
+    const withoutRetry = {
+      ...files,
+      "portfolio-local-retention.service": serviceText
+        .replace(/^Restart=on-failure\n/m, "")
+        .replace(/^RestartSec=.*\n/m, ""),
+    }
+    assert.ok(
+      systemdInventoryErrors(withoutRetry).some((error) =>
+        /local-retention.*Restart|retry/i.test(error)
+      ),
+      "local retention without retry policy must fail validation"
+    )
+  })
+})
+describe("systemd review round 3 alerting and heartbeat (P3s, item 7)", () => {
+  const files = readUnits()
+
+  it("alerts on stack boot failure and backup/erasure timer failure through the alerts job", () => {
+    assert.match(
+      must(files["portfolio.service"]),
+      /^OnFailure=portfolio-alert@stack-degraded\.service$/m
+    )
+    assert.match(
+      must(files["portfolio-backup.service"]),
+      /^OnFailure=portfolio-alert@backup-failed\.service$/m
+    )
+    assert.match(
+      must(files["portfolio-backup-verify.service"]),
+      /^OnFailure=portfolio-alert@backup-failed\.service$/m
+    )
+    assert.match(
+      must(files["portfolio-erasure-export.service"]),
+      /^OnFailure=portfolio-alert@erasure-coverage-delay\.service$/m
+    )
+    const alertUnit = must(files["portfolio-alert@.service"])
+    assert.match(
+      alertUnit,
+      /^ExecStart=.*--profile jobs run --rm --no-deps -e ALERTS_CODES=%i alerts$/m
+    )
+    assert.match(alertUnit, /EnvironmentFile=-\/etc\/portfolio\/alerts\.env/)
+    assert.match(alertUnit, /EnvironmentFile=-\/etc\/portfolio\/signoz\.env/)
+    for (const [name, mutate] of [
+      ["portfolio.service", (text: string) => text.replace(/^OnFailure=.*\n/m, "")],
+      ["portfolio-backup.service", (text: string) => text.replace(/^OnFailure=.*\n/m, "")],
+      ["portfolio-alert@.service", (text: string) => text.replace("-e ALERTS_CODES=%i ", "")],
+      [
+        "portfolio-alert@.service",
+        (text: string) => text.replace(/^EnvironmentFile=-\/etc\/portfolio\/signoz\.env\n/m, ""),
+      ],
+    ] as const) {
+      const mutated = { ...files, [name]: mutate(must(files[name])) }
+      assert.ok(
+        systemdInventoryErrors(mutated).some((error) =>
+          /OnFailure|ALERTS_CODES|signoz\.env|alert/i.test(error)
+        ),
+        `${name} mutation must fail validation`
+      )
+    }
+  })
+
+  it("loads signoz.env for Compose interpolation and enables the heartbeat timer now that its CLI ships", () => {
+    for (const name of Object.keys(files)) {
+      const text = must(files[name])
+      if (!text.includes("/usr/bin/docker")) continue
+      assert.match(text, /EnvironmentFile=-\/etc\/portfolio\/signoz\.env/, name)
+    }
+    const timer = must(files["portfolio-heartbeat.timer"])
+    assert.match(timer, /^WantedBy=timers\.target$/m)
+    assert.match(files["portfolio-heartbeat.service"] ?? "", /--no-deps heartbeat$/m)
   })
 })

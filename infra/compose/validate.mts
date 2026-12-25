@@ -9,6 +9,8 @@ type ComposeService = {
   network_mode?: string
   environment?: Record<string, string | null | undefined>
   volumes?: unknown
+  pid?: string
+  cap_add?: string[]
   healthcheck?: { test?: string[] | string }
   restart?: string
   user?: string
@@ -73,6 +75,8 @@ const SERVICE_NETWORKS: Record<string, string[]> = {
   "signoz-ui": ["net-signoz"],
   "signoz-ui-forwarder": ["net-signoz"],
   "signoz-keeper": ["net-signoz"],
+  "signoz-schema-migrator": ["net-signoz"],
+  "signoz-retention": ["net-signoz"],
   "signoz-metadata-db": ["net-signoz"],
   "signoz-clickhouse": ["net-signoz"],
   migration: ["net-migration-pg"],
@@ -81,13 +85,25 @@ const SERVICE_NETWORKS: Record<string, string[]> = {
   "erasure-export": ["net-migration-pg", "net-egress-r2"],
   "config-upload": ["net-egress-r2"],
   "backup-verify": ["net-migration-pg", "net-egress-r2"],
-  heartbeat: ["net-egress-heartbeat"],
+  heartbeat: ["net-migration-pg", "net-egress-heartbeat"],
   alerts: ["net-egress-alerts"],
 }
 
 const REQUIRED_SERVICES = Object.keys(SERVICE_NETWORKS)
 
 const RELEASE_SERVICES = ["api-a", "api-b", "worker", "web-a", "web-b", "rum-a", "rum-b"] as const
+
+const REQUIRED_DIGEST_IMAGE_VARS = [
+  "PORTFOLIO_API_IMAGE",
+  "PORTFOLIO_WORKER_IMAGE",
+  "PORTFOLIO_WEB_IMAGE",
+  "PORTFOLIO_RUM_GATEWAY_IMAGE",
+  "PORTFOLIO_OPERATIONS_IMAGE",
+  "SIGNOZ_COLLECTOR_IMAGE",
+  "SIGNOZ_UI_IMAGE",
+  "SIGNOZ_KEEPER_IMAGE",
+  "SIGNOZ_CLICKHOUSE_IMAGE",
+] as const
 
 const JOB_SERVICES = [
   "migration",
@@ -100,7 +116,12 @@ const JOB_SERVICES = [
   "alerts",
 ] as const
 
-const HARDENED_SERVICES = [...RELEASE_SERVICES, ...JOB_SERVICES, "signoz-ui-forwarder"] as const
+const HARDENED_SERVICES = [
+  ...RELEASE_SERVICES,
+  ...JOB_SERVICES,
+  "signoz-ui-forwarder",
+  "signoz-retention",
+] as const
 
 const HEALTHCHECKED_SERVICES = [...RELEASE_SERVICES, "postgres", "signoz-metadata-db"] as const
 
@@ -121,6 +142,7 @@ const SERVICE_USERS: Record<string, string> = {
   heartbeat: "10005:10005",
   alerts: "10005:10005",
   "signoz-ui-forwarder": "10006:10006",
+  "signoz-retention": "10005:10005",
 }
 
 const SOCKET_DIRECTORIES: Record<string, string> = {
@@ -184,6 +206,25 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
     if (service.network_mode === "host") add(`service ${name} must not use host networking`)
     if (service.privileged === true) add(`service ${name} must not be privileged`)
+    if (service.pid !== undefined) {
+      add(`service ${name} must not set pid (the host PID namespace is forbidden)`)
+    }
+    if (Array.isArray(service.cap_add) && service.cap_add.length > 0) {
+      add(`service ${name} must not add Linux capabilities (cap_add is forbidden)`)
+    }
+    if (service.security_opt?.some((option) => /^seccomp(?::|=)unconfined$/i.test(option))) {
+      add(`service ${name} must not disable syscall filtering (seccomp:unconfined)`)
+    }
+    const serviceMounts = Array.isArray(service.volumes)
+      ? (service.volumes as Array<string | { source?: unknown; target?: unknown }>)
+      : []
+    for (const mount of serviceMounts) {
+      const source = typeof mount === "string" ? mount : String(mount?.source ?? "")
+      const target = typeof mount === "string" ? mount : String(mount?.target ?? "")
+      if (/docker\.sock/i.test(source) || /docker\.sock/i.test(target)) {
+        add(`service ${name} must not mount docker.sock (the Docker daemon socket)`)
+      }
+    }
     if (service.build !== undefined) add(`service ${name} must not build images in production`)
     if (typeof service.image !== "string" || !DIGEST_IMAGE.test(service.image)) {
       add(`service ${name} image must be pinned by @sha256 digest`)
@@ -329,6 +370,20 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
   }
 
+  const postgresVolumes = services["postgres"]?.volumes
+  const postgresMounts = Array.isArray(postgresVolumes)
+    ? (postgresVolumes as Array<string | { type?: string; source?: unknown; target?: unknown }>)
+    : []
+  if (
+    !postgresMounts.some((mount) => {
+      const target = typeof mount === "string" ? mount.split(":")[1] : String(mount?.target ?? "")
+      const source = typeof mount === "string" ? mount.split(":")[0] : String(mount?.source ?? "")
+      return target === "/var/lib/postgresql" && source.length > 0
+    })
+  ) {
+    add("postgres must persist its data in a volume mounted at /var/lib/postgresql")
+  }
+
   const postgresHealthy = (name: string, service: ComposeService | undefined) => {
     if (!service) return
     const depends = service.depends_on?.["postgres"] as { condition?: string } | undefined
@@ -430,6 +485,9 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
 
   const worker = services["worker"]
   if (worker) {
+    if (envString(worker, "OTEL_EXPORTER_OTLP_ENDPOINT") !== OTLP_ENDPOINT) {
+      add("worker must export OTLP to the internal collector")
+    }
     if (envString(worker, "WORKER_BACKGROUND") !== "true") {
       add("worker must set WORKER_BACKGROUND=true")
     }
@@ -543,6 +601,200 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
   }
 
+  // SigNoz self-hosted inventory (Spec 004, 6.1, 10.1, item 6 of PR #29 review): collector and
+  // ClickHouse configuration, schema migration, retention consumer and authenticated metadata DB.
+  const mountsFor = (service: ComposeService | undefined) =>
+    Array.isArray(service?.volumes)
+      ? (service.volumes as Array<
+          string | { type?: string; source?: string; target?: string; read_only?: boolean }
+        >)
+      : []
+  const hasBindMount = (
+    name: string,
+    service: ComposeService | undefined,
+    source: string,
+    target: string
+  ) => {
+    const found = mountsFor(service).some((mount) => {
+      if (typeof mount === "string") return false
+      return (
+        mount.type === "bind" &&
+        mount.source === source &&
+        mount.target === target &&
+        mount.read_only === true
+      )
+    })
+    if (!found) add(`service ${name} must bind-mount ${source} read-only at ${target}`)
+  }
+  const signozCollector = services["signoz-otel-collector"]
+  if (signozCollector) {
+    hasBindMount(
+      "signoz-otel-collector",
+      signozCollector,
+      "/opt/portfolio/infra/signoz/collector.yaml",
+      "/etc/otel-collector-config.yaml"
+    )
+    const command = Array.isArray(signozCollector.command)
+      ? signozCollector.command.join(" ")
+      : String(signozCollector.command ?? "")
+    if (!command.includes("--config=/etc/otel-collector-config.yaml")) {
+      add("signoz-otel-collector must use the versioned collector configuration")
+    }
+    for (const key of ["SIGNOZ_CLICKHOUSE_USER", "SIGNOZ_CLICKHOUSE_PASSWORD"]) {
+      if (!envString(signozCollector, key)) {
+        add(`signoz-otel-collector must set ${key} for authenticated ClickHouse access`)
+      }
+    }
+    for (const dependency of ["signoz-schema-migrator", "signoz-retention"]) {
+      const depends = signozCollector.depends_on?.[dependency] as { condition?: string } | undefined
+      if (depends?.condition !== "service_completed_successfully") {
+        add(`signoz-otel-collector must wait for ${dependency} to complete`)
+      }
+    }
+    for (const dependency of ["signoz-clickhouse", "signoz-keeper"]) {
+      const depends = signozCollector.depends_on?.[dependency] as { condition?: string } | undefined
+      if (depends?.condition !== "service_healthy") {
+        add(`signoz-otel-collector must wait for healthy ${dependency}`)
+      }
+    }
+  }
+  const signozMigrator = services["signoz-schema-migrator"]
+  if (signozMigrator) {
+    const command = Array.isArray(signozMigrator.command)
+      ? signozMigrator.command.join(" ")
+      : String(signozMigrator.command ?? "")
+    for (const token of [
+      "migrate ready",
+      "migrate bootstrap",
+      "migrate sync up",
+      "migrate async up",
+    ]) {
+      if (!command.includes(token)) add(`signoz-schema-migrator must run ${token}`)
+    }
+    if (signozMigrator.restart !== "no" && signozMigrator.restart !== undefined) {
+      add("signoz-schema-migrator must be a one-shot service")
+    }
+    const dsn = envString(signozMigrator, "SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN") ?? ""
+    if (!/^tcp:\/\/[^:@\s]+:[^@\s]+@signoz-clickhouse:9000/.test(dsn)) {
+      add("signoz-schema-migrator must use the authenticated internal ClickHouse DSN")
+    }
+  }
+  const signozRetention = services["signoz-retention"]
+  if (signozRetention) {
+    const command = Array.isArray(signozRetention.command)
+      ? signozRetention.command.join(" ")
+      : String(signozRetention.command ?? "")
+    if (!command.includes("/app/apply-retention.mjs")) {
+      add("signoz-retention must execute the versioned apply-retention.mjs applier")
+    }
+    hasBindMount(
+      "signoz-retention",
+      signozRetention,
+      "/opt/portfolio/infra/signoz/apply-retention.mjs",
+      "/app/apply-retention.mjs"
+    )
+    for (const key of ["SIGNOZ_CLICKHOUSE_USER", "SIGNOZ_CLICKHOUSE_PASSWORD"]) {
+      if (!envString(signozRetention, key)) {
+        add(`signoz-retention must set ${key} for authenticated ClickHouse access`)
+      }
+    }
+    const depends = signozRetention.depends_on?.["signoz-schema-migrator"] as
+      | { condition?: string }
+      | undefined
+    if (depends?.condition !== "service_completed_successfully") {
+      add("signoz-retention must wait for signoz-schema-migrator to complete")
+    }
+    if (signozRetention.restart !== "no" && signozRetention.restart !== undefined) {
+      add("signoz-retention must be a one-shot service")
+    }
+  }
+  const signozUi = services["signoz-ui"]
+  if (signozUi) {
+    if (envString(signozUi, "SIGNOZ_SQLSTORE_PROVIDER") !== "postgres") {
+      add("signoz-ui must use the authenticated PostgreSQL metadata store")
+    }
+    if (envString(signozUi, "SIGNOZ_TELEMETRYSTORE_PROVIDER") !== "clickhouse") {
+      add("signoz-ui must use the ClickHouse telemetry store")
+    }
+    const metadataDsn = envString(signozUi, "SIGNOZ_SQLSTORE_POSTGRES_DSN") ?? ""
+    if (!/^postgres:\/\/[^:@\s]+:[^@\s]+@signoz-metadata-db:5432\/signoz/.test(metadataDsn)) {
+      add("signoz-ui must use the authenticated metadata PostgreSQL DSN")
+    }
+    const clickhouseDsn = envString(signozUi, "SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN") ?? ""
+    if (!/^tcp:\/\/[^:@\s]+:[^@\s]+@signoz-clickhouse:9000/.test(clickhouseDsn)) {
+      add("signoz-ui must use the authenticated internal ClickHouse DSN")
+    }
+    if (!healthcheckText(signozUi).includes("/api/v1/health")) {
+      add("signoz-ui must define the /api/v1/health healthcheck")
+    }
+  }
+  const signozClickhouse = services["signoz-clickhouse"]
+  if (signozClickhouse) {
+    hasBindMount(
+      "signoz-clickhouse",
+      signozClickhouse,
+      "/opt/portfolio/infra/signoz/clickhouse/config.xml",
+      "/etc/clickhouse-server/config.d/zz-portfolio.xml"
+    )
+    if (!healthcheckText(signozClickhouse).includes("/ping")) {
+      add("signoz-clickhouse must define the /ping healthcheck")
+    }
+    for (const key of ["CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD"]) {
+      if (!envString(signozClickhouse, key)) {
+        add(`signoz-clickhouse must set ${key} (rendering must fail without credentials)`)
+      }
+    }
+    const volume = mountsFor(signozClickhouse).some((mount) => {
+      if (typeof mount === "string") return mount.split(":")[1] === "/var/lib/clickhouse"
+      return mount.target === "/var/lib/clickhouse"
+    })
+    if (!volume) add("signoz-clickhouse must persist its data in a volume")
+  }
+  const signozKeeper = services["signoz-keeper"]
+  if (signozKeeper) {
+    hasBindMount(
+      "signoz-keeper",
+      signozKeeper,
+      "/opt/portfolio/infra/signoz/keeper/keeper.yaml",
+      "/etc/clickhouse-keeper/keeper.yaml"
+    )
+    if (!healthcheckText(signozKeeper).includes("clickhouse-keeper-client")) {
+      add("signoz-keeper must define the clickhouse-keeper-client healthcheck")
+    }
+  }
+  const signozMetadata = services["signoz-metadata-db"]
+  if (signozMetadata) {
+    for (const key of ["POSTGRES_USER", "POSTGRES_PASSWORD"]) {
+      if (!envString(signozMetadata, key)) {
+        add(`signoz-metadata-db must set ${key}`)
+      }
+    }
+    if (!healthcheckText(signozMetadata).includes("pg_isready")) {
+      add("signoz-metadata-db must define the pg_isready healthcheck")
+    }
+  }
+
+  const alerts = services["alerts"]
+  if (alerts) {
+    const command = Array.isArray(alerts.command)
+      ? alerts.command.join(" ")
+      : String(alerts.command ?? "")
+    if (!command.includes("/app/alerting/alerts.mjs")) {
+      add("alerts must execute the versioned alert email CLI")
+    }
+    hasBindMount("alerts", alerts, "/opt/portfolio/infra/alerting", "/app/alerting")
+  }
+  const heartbeat = services["heartbeat"]
+  if (heartbeat) {
+    const command = Array.isArray(heartbeat.command)
+      ? heartbeat.command.join(" ")
+      : String(heartbeat.command ?? "")
+    if (!command.includes("/app/alerting/heartbeat.mjs")) {
+      add("heartbeat must execute the versioned heartbeat CLI")
+    }
+    hasBindMount("heartbeat", heartbeat, "/opt/portfolio/infra/alerting", "/app/alerting")
+  }
+
   // Logging rotation defaults: json-file 10 MB x 5.
   for (const name of [...RELEASE_SERVICES, "postgres"]) {
     const logging = services[name]?.logging
@@ -614,6 +866,14 @@ export const productionSourceErrors = (source: string): string[] => {
   }
   for (const match of source.matchAll(/\b(PASSWORD|SECRET|TOKEN|PRIVATE_KEY)\s*[:=]\s*(?!\$)/g)) {
     errors.push(`production Compose must not contain a literal secret (${match[1]})`)
+  }
+  for (const variable of REQUIRED_DIGEST_IMAGE_VARS) {
+    if (!source.includes(`\${${variable}:?`)) {
+      errors.push(`production Compose must require the pinned digest variable ${variable} with :?`)
+    }
+    if (source.includes(`\${${variable}:-`)) {
+      errors.push(`production Compose must not provide a default digest for ${variable}`)
+    }
   }
   for (const path of [
     "/etc/portfolio/api.env",

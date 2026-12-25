@@ -76,8 +76,10 @@ export const REQUIRED_UNITS = [
   "portfolio.service",
   "portfolio-firewall.service",
   "nginx.service.d/portfolio.conf",
+  "docker.service.d/portfolio.conf",
   "portfolio-nginx-error-sanitizer.service",
   "portfolio-signoz-ui-forwarder.service",
+  "portfolio-alert@.service",
   ...TIMERS.flatMap(({ timer, service }) => [timer, service]),
 ]
 
@@ -150,13 +152,22 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
 
   const firewall = files["portfolio-firewall.service"]
   if (firewall) {
+    if (!values(firewall, "[Service]", "RemainAfterExit").includes("yes")) {
+      add(
+        "portfolio-firewall.service must set RemainAfterExit=yes so ExecStop does not remove the table"
+      )
+    }
     if (!values(firewall, "[Unit]", "DefaultDependencies").includes("no")) {
       add("portfolio-firewall.service must not wait for default boot dependencies")
     }
     if (
-      !hasAllTokens(values(firewall, "[Unit]", "Before"), ["portfolio.service", "nginx.service"])
+      !hasAllTokens(values(firewall, "[Unit]", "Before"), [
+        "docker.service",
+        "portfolio.service",
+        "nginx.service",
+      ])
     ) {
-      add("firewall must load before portfolio.service and nginx.service")
+      add("firewall must load before docker.service, portfolio.service and nginx.service")
     }
     if (
       !values(firewall, "[Unit]", "AssertPathExists").includes(
@@ -176,6 +187,18 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     }
     if (!values(firewall, "[Install]", "WantedBy").includes("multi-user.target")) {
       add("firewall unit must be enabled at boot")
+    }
+  }
+
+  const dockerDropIn = files["docker.service.d/portfolio.conf"]
+  if (dockerDropIn) {
+    if (!hasAllTokens(values(dockerDropIn, "[Unit]", "Requires"), ["portfolio-firewall.service"])) {
+      add(
+        "docker drop-in must Require=portfolio-firewall.service so a firewall failure stops Docker"
+      )
+    }
+    if (!hasAllTokens(values(dockerDropIn, "[Unit]", "After"), ["portfolio-firewall.service"])) {
+      add("docker drop-in must start After=portfolio-firewall.service")
     }
   }
 
@@ -229,7 +252,7 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     }
   }
 
-  const DISABLED_TIMERS = new Set(["portfolio-heartbeat.timer"])
+  const DISABLED_TIMERS = new Set<string>()
   for (const { timer, service, job, calendar } of TIMERS) {
     const timerUnit = files[timer]
     const serviceUnit = files[service]
@@ -306,6 +329,22 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       if (!hasAllTokens(values(serviceUnit, "[Unit]", "After"), ["portfolio.service"])) {
         add(`${service} must run after portfolio.service`)
       }
+      if (
+        service === "portfolio-local-retention.service" &&
+        !hasAllTokens(values(serviceUnit, "[Unit]", "After"), ["portfolio-backup.service"])
+      ) {
+        add(`${service} must run after portfolio-backup.service when both timers fire on boot`)
+      }
+      if (service === "portfolio-local-retention.service") {
+        const restart = values(serviceUnit, "[Service]", "Restart")
+        const restartSec = values(serviceUnit, "[Service]", "RestartSec")
+        if (!restart.includes("on-failure")) {
+          add(`${service} must set Restart=on-failure to retry after a lock collision`)
+        }
+        if (restartSec.length === 0 || restartSec.includes("0") || restartSec.includes("0s")) {
+          add(`${service} must set a positive RestartSec retry delay`)
+        }
+      }
       if (service === "portfolio-backup.service") {
         const description = values(serviceUnit, "[Unit]", "Description").join(" ")
         if (!/\bexternal\b/i.test(description) || /\blocal\b/i.test(description)) {
@@ -327,6 +366,43 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       ) {
         add(`${service} must load the host environment file`)
       }
+    }
+  }
+  const alertTemplate = files["portfolio-alert@.service"]
+  if (alertTemplate) {
+    const exec = values(alertTemplate, "[Service]", "ExecStart").join(" ")
+    for (const token of ["--profile", "jobs", "run", "--rm", "--no-deps", "alerts"]) {
+      if (!exec.split(/\s+/).includes(token)) {
+        add(`portfolio-alert@.service must run the alerts job (${token})`)
+      }
+    }
+    if (!exec.includes("-e ALERTS_CODES=%i")) {
+      add("portfolio-alert@.service must pass ALERTS_CODES=%i to the alerts job")
+    }
+    if (/\bnode\b/.test(exec)) add("portfolio-alert@.service must not run Node on the host")
+    for (const envFile of ["portfolio.env", "signoz.env"]) {
+      if (
+        !values(alertTemplate, "[Service]", "EnvironmentFile").some((path) =>
+          path.includes(envFile)
+        )
+      ) {
+        add(`portfolio-alert@.service must load the host ${envFile} file`)
+      }
+    }
+  }
+  const onFailure = (unitName: string, expected: string) => {
+    const unit = files[unitName]
+    if (unit && !values(unit, "[Unit]", "OnFailure").includes(expected)) {
+      add(`${unitName} must set OnFailure=${expected}`)
+    }
+  }
+  onFailure("portfolio.service", "portfolio-alert@stack-degraded.service")
+  onFailure("portfolio-backup.service", "portfolio-alert@backup-failed.service")
+  onFailure("portfolio-backup-verify.service", "portfolio-alert@backup-failed.service")
+  onFailure("portfolio-erasure-export.service", "portfolio-alert@erasure-coverage-delay.service")
+  for (const [name, unit] of Object.entries(files)) {
+    if (unit.includes("/usr/bin/docker") && !unit.includes("/etc/portfolio/signoz.env")) {
+      add(`${name} must load /etc/portfolio/signoz.env for Compose interpolation`)
     }
   }
   return errors
