@@ -154,13 +154,32 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
 
           // A job that no worker takes for more than 5 minutes: from PostgreSQL to the e-mail.
           stack.compose(["exec", "--no-TTY", "postgres", "sh", "-c", PSQL, "sh", LATE_JOB])
+          const lateMetric = (): number =>
+            Number(
+              stack.sql(
+                "select coalesce(max(value), 0) from signoz_metrics.samples_v4 where metric_name = 'portfolio.queue.ready_oldest'"
+              )
+            )
+          // Deadlines taken from the production configuration: the worker collects the age every
+          // 30 s and the metric reader exports every 60 s; one collector batch and slack add 30 s,
+          // for 120 s to see the sample. SigNoz then keeps its default eval delay of 2 min, evaluates
+          // every 1 min and waits 1 min before delivering, so the e-mail takes at most 240 s after
+          // the sample is visible. The tests shorten the last two delays, but the deadline stays the
+          // production one.
+          const metricDeadlineMs = 30_000 + 60_000 + 10_000 + 20_000
+          const emailDeadlineMs = 2 * 60_000 + 60_000 + 60_000
+          await waitFor(
+            () => lateMetric() > 300 || undefined,
+            metricDeadlineMs,
+            "the late job metric in ClickHouse"
+          )
           await waitFor(
             () =>
               stack
                 .mails()
                 .some(({ subject }) => subject.endsWith("[warning] queue-error-delay")) ||
               undefined,
-            240_000,
+            emailDeadlineMs,
             "the e-mail about the late job"
           )
           return
