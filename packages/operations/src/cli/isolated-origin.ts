@@ -83,7 +83,7 @@ const HINTS: Readonly<Record<string, string>> = {
   removal_state_incomplete:
     "A directory was recreated at the path of the origin while its data is in quarantine. Move the recreated directory away and repeat.",
   removal_unproven:
-    "The origin is absent, but the directory that held it is not the recorded one. Mount the volume of the origin and repeat.",
+    "The origin is absent, but the directory that held it is not the recorded one. Mount the volume of the origin and repeat. A state written before that directory was recorded stays pending: nothing proves the discard.",
   removal_unverified: "The origin is still there. Check the permissions of the job and repeat.",
   retention_period_not_elapsed: "Wait for the deadline shown above.",
   state_write_failed: "The state directory could not be written. Fix it and repeat.",

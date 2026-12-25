@@ -51,6 +51,8 @@ const stateSchema = z.strictObject({
   phase: z.enum(["loading", "loaded", "merging", "merged", "verified"]),
   backupId: z.string().min(1),
   target: targetSchema,
+  // Start of the first load: end of the coverage when the owner does not know when the loss was.
+  startedAt: utcTimestampSchema,
   updatedAt: utcTimestampSchema,
 })
 
@@ -271,6 +273,14 @@ const proveRestoredDatabase = async (
   }
 }
 
+const withKnownEnd = (
+  bundle: RestorationBundleOptions,
+  startedAt: string
+): RestorationBundleOptions =>
+  bundle.source.kind === "total-loss" && bundle.source.lossAt === undefined
+    ? { ...bundle, source: { ...bundle.source, lossAt: new Date(startedAt) } }
+    : bundle
+
 const withoutRepeatedAudit = (bundle: RestorationBundleOptions): RestorationBundleOptions => {
   const { source } = bundle
   if (source.kind !== "total-loss" || !source.confirmation) return bundle
@@ -306,8 +316,10 @@ export const runRestorationStage = async (
     if (stage !== "verify" && executed && options.confirmationCode !== confirmationCode) {
       throw new Error("the confirmation code does not match this backup and database")
     }
+    const startedAt = state?.startedAt ?? toUtcTimestamp(await options.bundle.clock.now())
+    const requested = withKnownEnd(options.bundle, startedAt)
     const bundle = await validateRestorationBundle(
-      executed && stage !== "verify" ? options.bundle : withoutRepeatedAudit(options.bundle)
+      executed && stage !== "verify" ? requested : withoutRepeatedAudit(requested)
     )
     operation.abortIfRequested()
     const { entries } = mergeErasureRegistry(
@@ -336,6 +348,7 @@ export const runRestorationStage = async (
         phase,
         backupId,
         target,
+        startedAt,
         updatedAt: await now(),
       }
       writePrivateJson(directory, STATE_FILE, next, fsDurability)

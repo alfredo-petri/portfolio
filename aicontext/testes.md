@@ -49,6 +49,13 @@
   - `origin-isolation.test.ts`, `origin-isolation-race.test.ts`, `erasure-destination.test.ts`, `restoration-cases.int.test.ts` e `testing/s3.test.ts` cobrem quarentena interrompida, identidade alterada, auditoria com fragmento, resíduo de envio e prazo vencido durante o PUT.
   - Mutações desta rodada: 39/39 detectadas.
 
+- Na P3x, cada item do grupo A do PR #32 tem teste que falhava antes, e as CLIs rodam em processo novo contra PostgreSQL 18 e MinIO reais:
+  - `origin-protection.test.ts` cobre prova de descarte, `fsync` com falha injetada, inode reaproveitado com e sem instante de criação, volume desmontado, link quebrado, `postmaster.pid`, árvore não removível, dispositivo desconhecido e inode errado com `dev` certo.
+  - `origin-isolation.int.test.ts` sobe dois clusters no layout oficial dentro do contêiner descartável: caminhos trocados, servidor em execução ou morto, volume montado por outro processo, e o descarte como UID do servidor, root sem capacidades e root com as duas do roteiro.
+  - `restore-cli.int.test.ts` cobre `fetch-backup` e `restore-backup`: perda total, export final obrigatório, URL do banco ativo no lugar do alvo, adulteração antes do `verify`, download interrompido e entradas inválidas, sempre conferindo que nenhum segredo ou dado pessoal sai. `isolated-origin-cli.int.test.ts` usa dois contêineres PostgreSQL e volumes próprios.
+  - `config-package-limit.int.test.ts` roda `upload-config` com 256 MB no maior payload aceito e no seguinte. `r2-backup.int.test.ts` põe um proxy que responde 503 ao HEAD diante do MinIO e confere a linha `expiration-unconfirmed` do CLI.
+  - O [roteiro](infraestrutura.md#roteiro-de-restauração-e-descarte-da-origem-p3x) foi ensaiado a partir do texto, com as imagens de release, inclusive com `SIGKILL` no `load` e no descarte. Ao mudar um bloco dele, repita o ensaio.
+
 ## Contrato de produto
 
 | Camada | Técnica e critérios |

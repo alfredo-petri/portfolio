@@ -1,5 +1,18 @@
 # Decisões de engenharia
 
+## 2026-12-25 — CLI de restauração e de descarte da origem (Spec 004, P3x)
+
+| Decisão | Alternativa avaliada | Motivo |
+| --- | --- | --- |
+| Restauração em etapas, com estado que prende todas ao banco carregado | Um comando único | Migrações e `bootstrap-owner` pertencem à imagem da API, que não tem `pg_restore`; juntar as duas ampliaria a imagem e os privilégios |
+| Código de confirmação derivado do alvo e mostrado só na simulação | `--yes` ou pergunta interativa | O job não tem terminal, e o código deixa de valer se o banco, o backup ou o diretório mudar |
+| Comparar o identificador do cluster conectado com `pg_control` dos dois caminhos | Confiar no caminho declarado | Pega volumes trocados, que nenhuma comparação de caminhos percebe |
+| Job de descarte como root do contêiner, só com `DAC_OVERRIDE` e `SYS_PTRACE` | UID do servidor (70 ou 999) | No layout do PostgreSQL 18 o diretório pai é do root: o UID do servidor esvazia a origem e não conclui |
+| Exigir que o PostgreSQL ativo esteja visível ao job | Documentar `--pid host` | Quem não vê o ativo também não veria um servidor usando a origem |
+| Instante de criação mais impressão do conteúdo | Só o instante de criação | Há filesystem sem ele, e o inode é reaproveitado |
+| Não publicar cópia sem as datas dos objetos | Publicar e avisar | A perda posterior dentro do lock viraria só um aviso; a tentativa seguinte completa a cópia |
+| Payload de configuração limitado a 48 KiB | Aumentar a memória do job | O pacote real tem poucos KiB, e o custo da guarda cresce com o tamanho |
+
 ## 2026-12-25 — Rodada 2 do PR #32 (redesenho por invariante)
 
 As regras de origem e de chave privada abaixo substituem as da rodada 1, que comparavam só o inode da origem e só chaves legíveis pelo Node.

@@ -187,18 +187,30 @@ const readForeignMounts = (): MountEntry[][] => {
 const rootMount = (table: readonly MountEntry[]): MountEntry | undefined =>
   table.findLast(({ mountPoint }) => mountPoint === sep)
 
-// A process of the host reaches every directory through the root filesystem, which says nothing
-// about the origin. Any narrower mount that contains the origin is a volume handed to someone.
+// Root filesystem of the host, seen through its first process. Without permission to read it, or
+// when the job already runs on the host, the own root stands for it.
+const readHostRoot = (own: readonly MountEntry[]): MountEntry | undefined => {
+  try {
+    return rootMount(parseMountInfo(readFileSync("/proc/1/mountinfo", "utf8")))
+  } catch {
+    return rootMount(own)
+  }
+}
+
+// Services of the host reach every directory through the host filesystem, also with a namespace of
+// their own (systemd, snap), which says nothing about the origin. Any other mount that contains the
+// origin is a volume handed to someone.
 export const isVolumeMount = (
   mount: MountEntry,
   table: readonly MountEntry[],
-  own: readonly MountEntry[]
+  host: MountEntry | undefined
 ): boolean => {
+  if (!host) return true
+  const onHostDisk = mount.device === host.device
+  if (onHostDisk && mount.root === host.root) return false
   const root = rootMount(table)
-  if (!root || !LOCAL_TYPES.has(root.fsType)) return true
-  if (mount.root === sep) return root.root !== sep
-  const ownRoot = rootMount(own)
-  return mount !== root || root.device !== ownRoot?.device || root.root !== ownRoot.root
+  if (root?.device !== host.device || root.root !== host.root) return true
+  return mount.root !== sep && !(onHostDisk && mount.root === join(host.root, mount.mountPoint))
 }
 
 const mountIdOf = (descriptor: number): string => {
@@ -465,6 +477,7 @@ export const inspectOriginIsolation = ({
       const state = locate(stateDirectory, mounts)
       if (state.device === target.device && containsPath(target.path, state.path)) return "state"
       const foreign = readForeignMounts()
+      const host = readHostRoot(mounts)
       const mountedElsewhere = foreign.some((table) =>
         table.some(
           ({ device, root }) => device === target.device && containsPath(target.path, root)
@@ -476,7 +489,7 @@ export const inspectOriginIsolation = ({
           (mount) =>
             mount.device === target.device &&
             containsPath(mount.root, target.path) &&
-            isVolumeMount(mount, table, mounts)
+            isVolumeMount(mount, table, host)
         )
       )
       if (volumeInUse) return "in-use"

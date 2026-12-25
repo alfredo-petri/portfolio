@@ -377,6 +377,20 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     for (const secret of secrets) expect(audit).not.toContain(secret)
   }, 180_000)
 
+  it("measures an unknown loss up to the start of the restoration, not of each stage", async () => {
+    await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "total-loss" })
+    env.PORTFOLIO_MAX_COVERAGE_GAP_SECONDS = "20"
+    const loaded = await execute("load")
+    expect(loaded.code, loaded.stderr).toBe(0)
+    await runMigrations(url)
+    await new Promise((resolve) => setTimeout(resolve, 20_000))
+    const merged = await execute("merge")
+    expect(merged.code, merged.stderr).toBe(0)
+  }, 180_000)
+
   it("requires the final export while the original database is accessible", async () => {
     const before = await exportErasures()
     await requestErasure(keptId, "succeeded")
