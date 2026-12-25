@@ -55,6 +55,34 @@ Modelo fictício em `infra/env/signoz.env.example` (copiar para o host, `root:ro
 | `SIGNOZ_RETENTION_METRICS_DAYS` | Retenção de métricas em dias (1–90, padrão 30) | `30` |
 | `SIGNOZ_RETENTION_LOGS_DAYS` | Retenção de logs em dias (1–90, padrão 14) | `14` |
 
+### Variáveis de `/etc/portfolio/alerts.env`
+
+Modelo fictício em `infra/env/alerts.env.example` (copiar para o host como `root:root` `0600`; exemplos não são credenciais reais):
+
+| Variável | Para que serve | Exemplo fictício |
+| --- | --- | --- |
+| `ALERTS_RECIPIENT` | Destinatário configurável dos alertas (obrigatório; sem endereço fixo na spec/código; ausência recusada antes de qualquer conexão) | `owner@example.test` |
+| `ALERTS_SMTP_HOST` | Host/relay SMTP configurado fora da imagem (obrigatório) | `smtp.example.test` |
+| `ALERTS_SMTP_PORT` | Porta SMTP (obrigatória, 1–65535; o firewall libera 25/465/587) | `587` |
+| `ALERTS_SMTP_TLS` | Modo TLS: `none` só em teste isolado, `starttls` ou `tls` no host (padrão `starttls`) | `starttls` |
+| `ALERTS_SMTP_FROM` | Remetente configurado (obrigatório, e-mail válido) | `portfolio-alerts@example.test` |
+| `ALERTS_SMTP_USERNAME` | Usuário do relay (opcional; se definido, exige senha) | `synthetic-relay-user` |
+| `ALERTS_SMTP_PASSWORD` | Senha do relay (opcional, segredo do host; nunca em log/imagem/Git) | `synthetic-relay-password` |
+| `ALERTS_SMTP_TIMEOUT_MS` | Prazo de cada diálogo SMTP em ms (1000–60000, padrão 10000) | `10000` |
+| `ALERTS_SUBJECT_PREFIX` | Prefixo fixo do assunto (padrão `[portfolio]`, sem CRLF) | `[portfolio]` |
+| `ALERTS_CODES` | Códigos do catálogo separados por vírgula para a invocação (obrigatório; hooks systemd sobrescrevem com `-e ALERTS_CODES=<código>`) | `availability` |
+
+### Variáveis de `/etc/portfolio/heartbeat.env`
+
+Modelo fictício em `infra/env/heartbeat.env.example` (`root:root` `0600`; `HEARTBEAT_URL` é segredo do host e nunca deve ir para log, erro, argv ou Git):
+
+| Variável | Para que serve | Exemplo fictício |
+| --- | --- | --- |
+| `HEARTBEAT_PROVIDER` | Identificador do provedor externo configurável (padrão `healthchecks`; qualquer provedor exige autorização/validação) | `healthchecks` |
+| `HEARTBEAT_URL` | URL secreta de ping do provedor (obrigatória; HTTPS, exceto loopback em teste isolado; sem credenciais/fragmento) | `https://heartbeat.example.test/ping/synthetic-check-token-0001` |
+| `HEARTBEAT_INTERVAL_SECONDS` | Intervalo esperado do timer em segundos (60–3600, padrão 300) | `300` |
+| `DATABASE_URL` | URL PostgreSQL usada apenas para verificar a condição de porta alcançável antes de pingar (obrigatória; credenciais do host, nunca logadas) | `postgres://portfolio_backup:synthetic-db-password@postgres:5432/portfolio` |
+
 ### Alertas por e-mail e heartbeat externo
 
 - **Catálogo:** `infra/alerting/rules.mjs` define códigos estáveis para disponibilidade, `http-5xx`, latência, fila, backup falho/atraso/corrupção, disco 70/85%, CPU, RAM, reinícios de contêiner, certificado, limites de RUM/Web Vitals, vencimento da origem isolada, atraso de cobertura de eliminações e `stack-degraded`. Nenhum destinatário ou endereço fixo existe no código ou na spec.

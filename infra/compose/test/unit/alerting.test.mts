@@ -117,6 +117,23 @@ const alertsEnv = (port: number): Record<string, string> => ({
   ALERTS_CODES: "availability,backup-failed,rum-limits",
 })
 
+describe("alert configuration validation (D-036, T18)", () => {
+  it("fails first: refuses a configuration without recipient before connecting to SMTP", async () => {
+    const sink = await startSmtpSink()
+    try {
+      const env = alertsEnv(sink.port)
+      delete env.ALERTS_RECIPIENT
+      const result = await run(ALERTS_SCRIPT, env)
+      assert.equal(result.status, 1)
+      assert.match(result.stderr, /ALERTS_RECIPIENT|recipient/i)
+      assert.equal(sink.connections(), 0, "nothing may connect to SMTP without a recipient")
+      assert.equal(sink.messages.length, 0)
+    } finally {
+      await sink.close()
+    }
+  })
+})
+
 describe("alert rules catalog (Spec 004, 10.1, T18)", () => {
   it("defines every required alert category without a fixed address", () => {
     const codes = new Set(ALERT_RULES.map((rule) => rule.code))
@@ -151,21 +168,6 @@ describe("alert rules catalog (Spec 004, 10.1, T18)", () => {
 })
 
 describe("alert email delivery and SMTP configuration (D-036, T18)", () => {
-  it("fails first: refuses a configuration without recipient before connecting to SMTP", async () => {
-    const sink = await startSmtpSink()
-    try {
-      const env = alertsEnv(sink.port)
-      delete env.ALERTS_RECIPIENT
-      const result = await run(ALERTS_SCRIPT, env)
-      assert.equal(result.status, 1)
-      assert.match(result.stderr, /ALERTS_RECIPIENT|recipient/i)
-      assert.equal(sink.connections(), 0, "nothing may connect to SMTP without a recipient")
-      assert.equal(sink.messages.length, 0)
-    } finally {
-      await sink.close()
-    }
-  })
-
   it("delivers configured alert codes to the configured recipient through a real SMTP dialogue", async () => {
     const sink = await startSmtpSink()
     try {
