@@ -719,6 +719,8 @@ describe("production Compose allowlists (P3s review round 1)", () => {
       ["DATABASE_URL=postgres://db.example.test/portfolio", "DATABASE_URL"],
       ["ADDRESS=postgres://portfolio:hunter2@db.example.test/portfolio", "URL credential"],
       ["ADDRESS=https://hc-ping.com/0190d5a0", "heartbeat URL"],
+      ["SMTP_PASS=hunter2", "SMTP_PASS"],
+      ["HEADER=Bearer hunter2hunter2", "authorization header"],
       ["PASSWORD=${INNOCENT:-hunter2}", "PASSWORD"],
       ["ADDRESS=${SIGNOZ_ADMIN_PASSWORD:-hunter2}", "SIGNOZ_ADMIN_PASSWORD"],
     ]

@@ -2,7 +2,7 @@
 // name the key and never carry the value, because they reach the log of the CI.
 
 const SECRET_NAME =
-  /pass(?:word|wd|phrase)|secret|token|credential|(?:private|api|access|signing)[_-]?key/i
+  /pass(?:word|wd|phrase)|secret|token|credential|(?:private|api|access|signing)[_-]?key|(?:^|[_-])(?:pass|pwd)$/i
 // Secrets by what they give access to, although their names do not say so.
 const SECRET_URL_NAME = /(?:database|heartbeat|webhook)\w*_url$/i
 // An option of PostgreSQL, and names that hold a path instead of the secret.
@@ -11,6 +11,7 @@ const PUBLIC_NAME = /^password_encryption$|_(?:file|path)$/i
 const SECRET_VALUES: [name: string, pattern: RegExp][] = [
   ["private key", /-----BEGIN [A-Z ]*PRIVATE KEY-----|AGE-SECRET-KEY-1/],
   ["access token", /\b(?:gh[pousr]_|github_pat_)\w{20}|\bAKIA[0-9A-Z]{16}\b/],
+  ["authorization header", /\b(?:Bearer|Basic)\s+[\w.~+/-]{6}/],
   ["heartbeat URL", /https?:\/\/(?:hc-ping\.com\/|[^\s"'`]*\/ping\/[\w-]{8})/i],
 ]
 
