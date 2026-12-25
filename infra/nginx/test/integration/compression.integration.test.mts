@@ -1,8 +1,11 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
+import { join } from "node:path"
 import { gunzipSync, gzipSync } from "node:zlib"
 import { describe, it } from "node:test"
 
+import { NginxEdgeOrchestrator, type NginxEdgeOptions } from "../../../deploy/nginx.mts"
+import { DockerNginxController } from "../../../deploy/runtime.mts"
 import { request, startCluster, type NginxCluster } from "../helpers/nginx.mts"
 
 const LARGE = "public compression payload ".repeat(140)
@@ -393,6 +396,109 @@ describe("Nginx response compression for public web content only", () => {
       )
     } finally {
       await mutated.stop()
+    }
+  })
+})
+
+const hostClusterFor = (
+  config: "edge" | "contingency" | "interim",
+  hostInstance: { gzip: boolean; portfolio?: boolean }
+) =>
+  startCluster({
+    config,
+    withSanitizer: false,
+    includeOtherSite: true,
+    handlers: createHandlers(),
+    hostInstance,
+  })
+
+describe("Ubuntu host instance with global gzip on (Nginx 1.28.3 fixture)", () => {
+  for (const config of ["edge", "contingency", "interim"] as const) {
+    it(`${config}: passes nginx -t with host gzip on and the real deployment candidate`, async () => {
+      const cluster = await hostClusterFor(config, { gzip: true })
+      try {
+        assert.match(cluster.nginxConfigTest(), /syntax is ok/)
+        assert.match(cluster.nginxConfigTest(), /test is successful/)
+        for (const path of ["/", "/app.css", "/app.js"]) {
+          await expectGzipIdentical(cluster, path)
+        }
+        const orchestrator = new NginxEdgeOrchestrator({
+          paths: {
+            portfolioDir: cluster.confDir,
+            portfolioVirtualDir: "/etc/nginx/portfolio",
+            activeIncludeName: "upstreams.conf",
+            mainConfigPath: join(cluster.root, "nginx.conf"),
+            candidateDir: cluster.candidateDir,
+            candidateVirtualDir: "/etc/nginx/candidate",
+          },
+        } as unknown as NginxEdgeOptions)
+        const staged = (
+          orchestrator as unknown as { stageCandidate(content: string): string }
+        ).stageCandidate(readFileSync(join(cluster.confDir, "upstreams.conf"), "utf8"))
+        const controller = new DockerNginxController({
+          context: process.env.PORTFOLIO_DOCKER_CONTEXT ?? "",
+          container: cluster.containerName,
+        })
+        const tested = await controller.testCandidate(staged)
+        assert.equal(tested.ok, true, tested.output)
+        assert.match(tested.output, /syntax is ok/)
+      } finally {
+        await cluster.stop()
+      }
+    })
+
+    it(`${config}: still passes nginx -t without global gzip on`, async () => {
+      const cluster = await hostClusterFor(config, { gzip: false })
+      try {
+        assert.match(cluster.nginxConfigTest(), /syntax is ok/)
+        await expectGzipIdentical(cluster, "/")
+      } finally {
+        await cluster.stop()
+      }
+    })
+  }
+
+  it("leaves a second site on the same instance byte- and header-identical to the baseline with JSON uncompressed", async () => {
+    const baseline = await hostClusterFor("edge", { gzip: true, portfolio: false })
+    const instance = await hostClusterFor("edge", { gzip: true })
+    try {
+      const normalize = (headers: Record<string, string | string[] | undefined>) =>
+        Object.fromEntries(
+          Object.entries(headers)
+            .filter(([name]) => name !== "date")
+            .map(([name, value]) => [name, value])
+        )
+      for (const path of ["/large.html", "/data.json"]) {
+        const expected = await request({
+          port: baseline.httpsPort,
+          path,
+          hostHeader: "other.example",
+          servername: "other.example",
+          headers: { "Accept-Encoding": "gzip" },
+        })
+        const actual = await request({
+          port: instance.httpsPort,
+          path,
+          hostHeader: "other.example",
+          servername: "other.example",
+          headers: { "Accept-Encoding": "gzip" },
+        })
+        assert.equal(actual.status, expected.status, path)
+        assert.deepEqual(actual.bodyBytes, expected.bodyBytes, path)
+        assert.deepEqual(normalize(actual.headers), normalize(expected.headers), path)
+        if (path === "/large.html") {
+          assert.equal(actual.headers["content-encoding"], "gzip")
+          assert.equal(expected.headers["content-encoding"], "gzip")
+        }
+        if (path === "/data.json") {
+          assert.equal(actual.headers["content-encoding"], undefined)
+          assert.equal(actual.headers.vary, undefined)
+          assert.ok(actual.bodyBytes.length > 1024)
+        }
+      }
+    } finally {
+      await baseline.stop()
+      await instance.stop()
     }
   })
 })

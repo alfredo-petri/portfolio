@@ -133,11 +133,13 @@ test.describe("release image RUM browser flow", () => {
       test.info().project.name !== "desktop",
       "RUM release harness runs in the desktop project"
     )
-    for (const value of [RESERVED_SENTINEL, 42] as const) {
+    const stamped = []
+    for (const [index, value] of ([RESERVED_SENTINEL, 42] as const).entries()) {
+      const instanceId = (index === 0 ? "e" : "a").repeat(32)
       const payload = validRumPayload({
         version: VERSION,
         commit: COMMIT,
-        instanceId: "e".repeat(32),
+        instanceId,
         deploymentEnvironmentValue: value,
       })
       const response = await request.post("/rum/v1/traces", {
@@ -146,28 +148,40 @@ test.describe("release image RUM browser flow", () => {
       })
       expect(response.status()).toBe(200)
       expect(await response.text()).toBe("{}")
-      await waitForCollector((entry) => {
-        if (entry.method !== "POST" || entry.url !== "/v1/traces") return false
+      const entry = await waitForCollector((candidate) => {
+        if (candidate.method !== "POST" || candidate.url !== "/v1/traces") return false
         try {
-          const forwarded = JSON.parse(entry.body) as OtlpTrace
+          const forwarded = JSON.parse(candidate.body) as OtlpTrace
           return forwarded.resourceSpans.some((resourceSpan) => {
             const attrs = resourceSpan.resource.attributes
             const environment = attrString(attrs, "deployment.environment")
             return (
               attrString(attrs, "service.name") === "portfolio-web" &&
-              attrString(attrs, "service.instance.id") === "e".repeat(32) &&
-              environment === STAMPED &&
-              entry.body !== undefined
+              attrString(attrs, "service.instance.id") === instanceId &&
+              environment === STAMPED
             )
           })
         } catch {
           return false
         }
       })
-      expect(collectorRequests().some((entry) => entry.body.includes(RESERVED_SENTINEL))).toBe(
-        false
-      )
+      stamped.push({ instanceId, entry })
     }
+    expect(stamped).toHaveLength(2)
+    expect(new Set(stamped.map(({ instanceId }) => instanceId)).size).toBe(2)
+    for (const { instanceId, entry } of stamped) {
+      const forwarded = JSON.parse(entry.body) as OtlpTrace
+      const resource = forwarded.resourceSpans.find((resourceSpan) =>
+        resourceSpan.resource.attributes.some(
+          (attr) => attr.key === "service.instance.id" && attr.value.stringValue === instanceId
+        )
+      )
+      expect(resource).toBeDefined()
+      const attrs = resource?.resource.attributes ?? []
+      expect(attrString(attrs, "service.instance.id")).toBe(instanceId)
+      expect(attrString(attrs, "deployment.environment")).toBe(STAMPED)
+    }
+    expect(collectorRequests().some((entry) => entry.body.includes(RESERVED_SENTINEL))).toBe(false)
   })
 
   test("rejects malformed payloads, forbidden fields, PII, transport headers and Origin generically", async ({

@@ -4,6 +4,7 @@ import { describe, it } from "node:test"
 import { fatalProbeError, waitFor } from "../infra/docker/test/helpers/containers.mts"
 import {
   collectorHasSubstitutionMetric,
+  collectorSubstitutionMetricCount,
   waitForQuietState,
   waitForSubstitutionMetric,
   type CollectorRequest,
@@ -81,6 +82,14 @@ describe("release E2E stack helpers", () => {
       /timed out waiting for RUM deployment.environment substitution metric/
     )
     assert.equal(await waitForSubstitutionMetric(() => [matching], "production", 1_000), true)
+    assert.equal(collectorSubstitutionMetricCount([matching], "production"), 1)
+    assert.equal(
+      collectorSubstitutionMetricCount(
+        [metricRequest("production", { asInt: "1" }), metricRequest("production", { asInt: "2" })],
+        "production"
+      ),
+      2
+    )
   })
 
   it("waits for the host network state to stay quiet after container swaps", async () => {

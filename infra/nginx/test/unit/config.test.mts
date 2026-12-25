@@ -137,12 +137,42 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
 
   it("pins public-web gzip compression and explicit gzip off on private routes", () => {
     const assertCompression = (config: typeof files) => {
-      assert.match(config.common, /gzip on;/)
-      assert.match(config.common, /gzip_vary on;/)
-      assert.match(config.common, /gzip_proxied any;/)
-      assert.match(config.common, /gzip_comp_level 5;/)
-      assert.match(config.common, /gzip_min_length 1024;/)
-      const types = /gzip_types ([^;]+);/.exec(config.common)?.[1] ?? ""
+      assert.doesNotMatch(config.common, /^\s*gzip\b/m)
+      assert.doesNotMatch(
+        config.common,
+        /^\s*(?:client_\w+|proxy_\w+|access_log|error_log|sendfile|tcp_nopush|tcp_nodelay|keepalive_timeout|types_hash_max_size|ssl_\w+|add_header|server|location|upstream|if)\b/m
+      )
+      // http-common.conf may only carry namespaced http-context definitions; response, proxy,
+      // compression and logging directives belong to the host or apex server blocks.
+      const topLevel = config.common
+        .split("\n")
+        .map((line) => line.replace(/#.*$/, "").trim())
+        .filter(Boolean)
+      let insideMap = false
+      for (const line of topLevel) {
+        if (insideMap) {
+          if (line === "}") insideMap = false
+          else assert.match(line, /^(?:default|""|"https:\/\/alfredopetri\.dev\.br") (?:0|1);$/)
+          continue
+        }
+        if (line.startsWith("map $http_origin $portfolio_rum_origin_rejected")) {
+          assert.match(line, /^map \$http_origin \$portfolio_rum_origin_rejected \{$/)
+          insideMap = true
+          continue
+        }
+        assert.match(
+          line,
+          /^(?:include \/etc\/nginx\/portfolio\/(?:snippets\/redirects\.conf|snippets\/client-key\.conf|upstreams\.conf);|limit_req_zone \$portfolio_client_key zone=portfolio_(?:contact|rum):10m rate=(?:12r\/m|60r\/m);)$/,
+          `unexpected http-common directive: ${line}`
+        )
+      }
+      assert.equal(insideMap, false, "unterminated Origin map")
+      assert.match(config.apex, /gzip on;/)
+      assert.match(config.apex, /gzip_vary on;/)
+      assert.match(config.apex, /gzip_proxied any;/)
+      assert.match(config.apex, /gzip_comp_level 5;/)
+      assert.match(config.apex, /gzip_min_length 1024;/)
+      const types = /gzip_types ([^;]+);/.exec(config.apex)?.[1] ?? ""
       for (const type of [
         "text/css",
         "text/javascript",
@@ -183,12 +213,18 @@ describe("versioned Nginx configuration invariants (P3n review round)", () => {
     }
     assertCompression(files)
     assert.throws(() =>
-      assertCompression({ ...files, common: files.common.replace("gzip on;", "gzip off;") })
+      assertCompression({ ...files, apex: files.apex.replace("gzip on;", "gzip off;") })
     )
     assert.throws(() =>
       assertCompression({
         ...files,
-        common: files.common.replace("gzip_types ", "gzip_types font/woff2 "),
+        apex: files.apex.replace("gzip_types ", "gzip_types font/woff2 "),
+      })
+    )
+    assert.throws(() =>
+      assertCompression({
+        ...files,
+        common: `${files.common}\ngzip on;\n`,
       })
     )
     assert.throws(() =>

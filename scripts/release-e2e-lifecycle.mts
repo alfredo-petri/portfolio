@@ -1,7 +1,8 @@
 export type StoppableStack = { stop(): Promise<void> }
 
 type SignalProcess = {
-  once(signal: NodeJS.Signals, listener: () => void): unknown
+  on(signal: NodeJS.Signals, listener: () => void): unknown
+  removeListener(signal: NodeJS.Signals, listener: () => void): unknown
   exit(code: number): never
 }
 
@@ -32,8 +33,14 @@ export const runReleaseLifecycle = async <Stack extends StoppableStack, T>({
     signalCode = code
     void stop().finally(() => proc.exit(code))
   }
-  proc.once("SIGINT", () => handleSignal(130))
-  proc.once("SIGTERM", () => handleSignal(143))
+  // Persistent handlers keep repeated signals from falling back to the default action and killing
+  // the process in the middle of an async cleanup.
+  const listeners: { signal: NodeJS.Signals; listener: () => void }[] = [
+    { signal: "SIGINT", listener: () => handleSignal(130) },
+    { signal: "SIGTERM", listener: () => handleSignal(143) },
+    { signal: "SIGHUP", listener: () => handleSignal(129) },
+  ]
+  for (const { signal, listener } of listeners) proc.on(signal, listener)
   try {
     const created = await createStack((value) => {
       stack = value
@@ -45,5 +52,8 @@ export const runReleaseLifecycle = async <Stack extends StoppableStack, T>({
     return result
   } finally {
     await stop()
+    if (signalCode === undefined) {
+      for (const { signal, listener } of listeners) proc.removeListener(signal, listener)
+    }
   }
 }

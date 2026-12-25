@@ -197,44 +197,50 @@ export type CollectorRequest = {
   body: string
 }
 
+export const collectorSubstitutionMetricCount = (
+  requests: readonly CollectorRequest[],
+  mode: ReleaseMode
+): number => {
+  let total = 0
+  for (const entry of requests.filter((candidate) => candidate.url === "/v1/metrics")) {
+    try {
+      const payload = JSON.parse(entry.body) as {
+        resourceMetrics?: {
+          resource?: { attributes?: { key: string; value?: { stringValue?: string } }[] }
+          scopeMetrics?: {
+            metrics?: {
+              name?: string
+              sum?: { dataPoints?: { asInt?: string; asDouble?: number }[] }
+            }[]
+          }[]
+        }[]
+      }
+      for (const resourceEntry of payload.resourceMetrics ?? []) {
+        const environment = resourceEntry.resource?.attributes?.find(
+          (attr) => attr.key === "deployment.environment"
+        )?.value?.stringValue
+        if (environment !== (mode === "production" ? "production" : mode)) continue
+        for (const scope of resourceEntry.scopeMetrics ?? []) {
+          for (const metric of scope.metrics ?? []) {
+            if (metric.name !== "portfolio.rum.deployment_environment_replaced") continue
+            for (const point of metric.sum?.dataPoints ?? []) {
+              const value = Number(point.asInt ?? point.asDouble ?? 0)
+              if (Number.isFinite(value)) total = Math.max(total, value)
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore partial or unrelated collector captures.
+    }
+  }
+  return total
+}
+
 export const collectorHasSubstitutionMetric = (
   requests: readonly CollectorRequest[],
   mode: ReleaseMode
-): boolean =>
-  requests
-    .filter((entry) => entry.url === "/v1/metrics")
-    .some((entry) => {
-      try {
-        const payload = JSON.parse(entry.body) as {
-          resourceMetrics?: {
-            resource?: { attributes?: { key: string; value?: { stringValue?: string } }[] }
-            scopeMetrics?: {
-              metrics?: {
-                name?: string
-                sum?: { dataPoints?: { asInt?: string; asDouble?: number }[] }
-              }[]
-            }[]
-          }[]
-        }
-        return (payload.resourceMetrics ?? []).some((resourceEntry) => {
-          const environment = resourceEntry.resource?.attributes?.find(
-            (attr) => attr.key === "deployment.environment"
-          )?.value?.stringValue
-          if (environment !== (mode === "production" ? "production" : mode)) return false
-          return (resourceEntry.scopeMetrics ?? []).some((scope) =>
-            (scope.metrics ?? []).some(
-              (metric) =>
-                metric.name === "portfolio.rum.deployment_environment_replaced" &&
-                (metric.sum?.dataPoints ?? []).some(
-                  (point) => Number(point.asInt ?? point.asDouble ?? 0) > 0
-                )
-            )
-          )
-        })
-      } catch {
-        return false
-      }
-    })
+): boolean => collectorSubstitutionMetricCount(requests, mode) > 0
 
 export const waitForSubstitutionMetric = async (
   requests: () => readonly CollectorRequest[],
@@ -835,36 +841,54 @@ http {
       signal: this.abort.signal,
     })
     chmodSync(this.sanitizer.socketPath, 0o666)
-    this.httpPort = await freePort()
-    this.httpsPort = await freePort()
-    const name = this.track(uniqueName("e2e-nginx"))
-    this.nginxName = name
-    docker([
-      "run",
-      "-d",
-      "--rm",
-      "--name",
-      name,
-      "-p",
-      `127.0.0.1:${this.httpPort}:80`,
-      "-p",
-      `127.0.0.1:${this.httpsPort}:443`,
-      "-v",
-      `${mainConfigPath}:/etc/nginx/nginx.conf:ro`,
-      "-v",
-      `${this.confDir}:/etc/nginx/portfolio:ro`,
-      "-v",
-      `${this.runDir}:/run/portfolio:rw`,
-      "-v",
-      `${this.certDir}:/etc/letsencrypt/live/alfredopetri.dev.br:ro`,
-      "-v",
-      `${this.acmeDir}:/var/www/html:ro`,
-      "-v",
-      `${this.bodyDir}:/var/lib/nginx/body`,
-      "-v",
-      `${this.proxyDir}:/var/lib/nginx/proxy`,
-      NGINX_IMAGE,
-    ])
+    let previousHttpPort = this.httpPort
+    let previousHttpsPort = this.httpsPort
+    for (let attempt = 1; ; attempt += 1) {
+      let httpPort = await freePort()
+      while (httpPort === previousHttpPort) httpPort = await freePort()
+      let httpsPort = await freePort()
+      while (httpsPort === httpPort || httpsPort === previousHttpsPort) httpsPort = await freePort()
+      const name = this.track(uniqueName("e2e-nginx"))
+      try {
+        docker([
+          "run",
+          "-d",
+          "--rm",
+          "--name",
+          name,
+          "-p",
+          `127.0.0.1:${httpPort}:80`,
+          "-p",
+          `127.0.0.1:${httpsPort}:443`,
+          "-v",
+          `${mainConfigPath}:/etc/nginx/nginx.conf:ro`,
+          "-v",
+          `${this.confDir}:/etc/nginx/portfolio:ro`,
+          "-v",
+          `${this.runDir}:/run/portfolio:rw`,
+          "-v",
+          `${this.certDir}:/etc/letsencrypt/live/alfredopetri.dev.br:ro`,
+          "-v",
+          `${this.acmeDir}:/var/www/html:ro`,
+          "-v",
+          `${this.bodyDir}:/var/lib/nginx/body`,
+          "-v",
+          `${this.proxyDir}:/var/lib/nginx/proxy`,
+          NGINX_IMAGE,
+        ])
+      } catch (error) {
+        this.removeContainer(name)
+        previousHttpPort = httpPort
+        previousHttpsPort = httpsPort
+        const message = error instanceof Error ? error.message : String(error)
+        if (attempt < 3 && /address already in use/i.test(message)) continue
+        throw error
+      }
+      this.httpPort = httpPort
+      this.httpsPort = httpsPort
+      this.nginxName = name
+      break
+    }
     await waitFor(
       async () => {
         const reply = await httpsRequest({ port: this.httpsPort, path: "/" }).catch(() => undefined)
@@ -983,6 +1007,11 @@ ${extra}}`
     this.currentGateway = ""
     if (name) this.stopService(name, join(this.runDir, "rum", "a.sock"))
     await waitForSubstitutionMetric(() => this.collectorRequests(), mode, 10_000)
+    assert.equal(
+      collectorSubstitutionMetricCount(this.collectorRequests(), mode),
+      2,
+      `expected two deployment.environment replacements in ${mode}`
+    )
   }
 
   async verifyContactFlow(): Promise<void> {
