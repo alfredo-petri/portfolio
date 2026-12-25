@@ -6,16 +6,24 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path"
+import { dirname, isAbsolute, join, resolve, sep } from "node:path"
 
 import { z } from "zod"
 
 import { toUtcTimestamp, type Clock, type UtcTimestamp } from "./clock.ts"
+import {
+  canonicalPath,
+  containsPath,
+  directoryIdentity,
+  inspectOriginIsolation,
+  removeThroughQuarantine,
+  type DirectoryIdentity,
+  type OriginIsolation,
+} from "./filesystem-isolation.ts"
 import { utcTimestampSchema } from "./formats.ts"
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -41,6 +49,9 @@ const stateSchema = z.strictObject({
   // crash between the removal and the final state write stays distinguishable from a target that
   // vanished beforehand.
   removalStartedAt: utcTimestampSchema.nullable().optional(),
+  // Private name given to the origin right before its removal, recorded before the rename so an
+  // interrupted removal can always find the data again.
+  quarantinePath: z.string().min(1).nullable().optional(),
 })
 
 export type IsolatedOriginState = z.infer<typeof stateSchema>
@@ -63,6 +74,17 @@ export type OriginIdentityConfirmation = {
   originId: string
   owner: string
   confirmedAt: string
+}
+
+// The owner confirms the exact identity now on disk, read independently (`stat -c '%d %i'`). It only
+// covers a new device number for the same inode, as after a reboot or remount.
+export type OriginIdentityChangeConfirmation = {
+  kind: "origin-identity-change"
+  originId: string
+  owner: string
+  confirmedAt: string
+  targetDev: string
+  targetIno: string
 }
 
 export type OriginAuditEntry = {
@@ -109,34 +131,13 @@ export type RecoverOriginIdentityOptions = {
   originId: string
   clock: Clock
   activeTargetPath: string
-  confirmation?: OriginIdentityConfirmation
+  confirmation?: OriginIdentityConfirmation | OriginIdentityChangeConfirmation
   audit?: (entry: OriginAuditEntry) => void
 }
 
 export type RecoverOriginIdentityResult =
   | { recovered: true; state: IsolatedOriginState }
   | { recovered: false; reason: string }
-
-// Resolves symlinks and aliases through the deepest existing ancestor, so a path that does not
-// exist yet still compares against the real active database directory.
-const canonicalPath = (path: string): string => {
-  let current = resolve(path)
-  const missing: string[] = []
-  for (;;) {
-    try {
-      const real = realpathSync(current)
-      return missing.length === 0 ? real : join(real, ...missing.reverse())
-    } catch {
-      const parent = dirname(current)
-      if (parent === current) return resolve(path)
-      missing.push(basename(current))
-      current = parent
-    }
-  }
-}
-
-const containsPath = (parent: string, child: string): boolean =>
-  child === parent || child.startsWith(parent.endsWith(sep) ? parent : `${parent}${sep}`)
 
 const pathsOverlap = (left: string, right: string): boolean => {
   const canonicalLeft = canonicalPath(left)
@@ -154,56 +155,50 @@ const pathPresent = (path: string): boolean => {
   }
 }
 
-const targetIdentity = (path: string): { dev: string; ino: string } => {
-  const stat = lstatSync(path, { bigint: true })
-  return { dev: stat.dev.toString(), ino: stat.ino.toString() }
-}
+const recordedIdentity = (state: IsolatedOriginState): DirectoryIdentity | null =>
+  state.targetDev === undefined || state.targetIno === undefined
+    ? null
+    : { dev: state.targetDev, ino: state.targetIno }
 
 const identityMatches = (state: IsolatedOriginState, target: string): boolean => {
+  const recorded = recordedIdentity(state)
   try {
-    const stat = lstatSync(target, { bigint: true })
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return false
-    if (state.targetDev === undefined || state.targetIno === undefined) return false
-    return stat.dev.toString() === state.targetDev && stat.ino.toString() === state.targetIno
+    const current = directoryIdentity(target)
+    return (
+      recorded !== null &&
+      current !== null &&
+      current.dev === recorded.dev &&
+      current.ino === recorded.ino
+    )
   } catch {
     return false
   }
 }
 
-const identityKey = (stat: { dev: bigint; ino: bigint }): string =>
-  `${stat.dev.toString()}:${stat.ino.toString()}`
-
-const activeIdentityKeys = (activePath: string): Set<string> => {
-  const keys = new Set<string>()
-  const walk = (start: string): void => {
-    let current = resolve(start)
-    for (;;) {
-      try {
-        const stat = lstatSync(current, { bigint: true })
-        if (stat.isDirectory()) keys.add(identityKey(stat))
-      } catch {
-        // Missing ancestors do not contribute identities.
-      }
-      const parent = dirname(current)
-      if (parent === current) break
-      current = parent
-    }
-  }
-  walk(activePath)
-  walk(canonicalPath(activePath))
-  return keys
+const ISOLATION_REASONS: Record<Exclude<OriginIsolation, "isolated">, string> = {
+  active: "target_is_active_database",
+  state: "target_invalid",
+  mount: "target_contains_mount",
+  unverifiable: "target_isolation_unverifiable",
 }
 
-const sharesIdentityWithActive = (targetPath: string, activePath: string): boolean => {
-  if (!pathPresent(targetPath)) return false
-  let targetStat
-  try {
-    targetStat = lstatSync(targetPath, { bigint: true })
-  } catch {
-    return false
+const isolationRefusal = (options: Parameters<typeof inspectOriginIsolation>[0]): string | null => {
+  const isolation = inspectOriginIsolation(options)
+  return isolation === "isolated" ? null : ISOLATION_REASONS[isolation]
+}
+
+// During an interrupted removal the origin lives under its quarantine name.
+const originLocation = (
+  state: IsolatedOriginState,
+  target: string
+): { path: string; quarantined: boolean; ambiguous: boolean } => {
+  const quarantine = state.quarantinePath ?? null
+  const quarantined = quarantine !== null && pathPresent(quarantine)
+  return {
+    path: quarantined ? quarantine : target,
+    quarantined,
+    ambiguous: quarantined && pathPresent(target),
   }
-  if (!targetStat.isDirectory() || targetStat.isSymbolicLink()) return false
-  return activeIdentityKeys(activePath).has(identityKey(targetStat))
 }
 
 const isSymlink = (path: string): boolean => {
@@ -252,8 +247,15 @@ const appendAudit = (
 ): void => {
   ensurePrivateDirectory(directory)
   const path = join(directory, AUDIT_FILE)
-  if (existsSync(path)) privateStat(path)
-  appendFileSync(path, `${JSON.stringify(entry)}\n`, { mode: 0o600 })
+  let separator = ""
+  if (existsSync(path)) {
+    privateStat(path)
+    // A partial write (for example, a full disk) leaves a fragment without its line break. The
+    // fragment stays as evidence and the new entry starts on its own line.
+    const bytes = readFileSync(path)
+    if (bytes.length > 0 && bytes.at(-1) !== 0x0a) separator = "\n"
+  }
+  appendFileSync(path, `${separator}${JSON.stringify(entry)}\n`, { mode: 0o600 })
   chmodSync(path, 0o600)
   report?.(entry)
 }
@@ -335,12 +337,15 @@ export const registerIsolatedOrigin = async (
     throw new Error("origin target cannot be a symbolic link")
   }
   if (!targetStat.isDirectory()) throw new Error("origin target is not a directory")
-  if (
-    options.activeTargetPath !== undefined &&
-    sharesIdentityWithActive(targetPath, options.activeTargetPath)
-  ) {
-    throw new Error("origin target is the active database")
-  }
+  const isolation = inspectOriginIsolation({
+    targetPath,
+    stateDirectory: options.directory,
+    ...(options.activeTargetPath === undefined ? {} : { activePath: options.activeTargetPath }),
+  })
+  if (isolation === "active") throw new Error("origin target is the active database")
+  if (isolation === "state") throw new Error("origin target cannot contain the isolation state")
+  if (isolation === "mount") throw new Error("origin target contains or shares a mount")
+  if (isolation === "unverifiable") throw new Error("origin target isolation cannot be verified")
   ensurePrivateDirectory(options.directory)
   const existing = join(options.directory, STATE_FILE)
   if (existsSync(existing)) throw new Error("an isolated origin is already registered here")
@@ -349,7 +354,8 @@ export const registerIsolatedOrigin = async (
     : await options.clock.now()
   if (Number.isNaN(switchedAt.getTime())) throw new Error("origin switch instant is invalid")
   const discardAfter = new Date(switchedAt.getTime() + retentionDays * DAY_MS)
-  const identity = targetIdentity(targetPath)
+  const identity = directoryIdentity(targetPath)
+  if (identity === null) throw new Error("origin target is not a directory")
   const state: IsolatedOriginState = {
     version: 1,
     originId: options.originId,
@@ -457,8 +463,9 @@ export const discardIsolatedOrigin = async ({
     return deny("active_target_unavailable", { confirmedAt: confirmation.confirmedAt })
   }
   const target = resolve(state.targetPath)
+  const location = originLocation(state, target)
   const canonicalTarget = canonicalPath(target)
-  if (pathsOverlap(active, target)) {
+  if (pathsOverlap(active, target) || pathsOverlap(active, location.path)) {
     return deny("target_is_active_database", { confirmedAt: confirmation.confirmedAt })
   }
   if (
@@ -470,9 +477,6 @@ export const discardIsolatedOrigin = async ({
     canonicalPath(directory).startsWith(`${canonicalTarget}${sep}`)
   ) {
     return deny("target_invalid", { confirmedAt: confirmation.confirmedAt })
-  }
-  if (sharesIdentityWithActive(target, active)) {
-    return deny("target_is_active_database", { confirmedAt: confirmation.confirmedAt })
   }
   const allow = (): DiscardOriginResult => {
     const freshAuditEntry: OriginAuditEntry = {
@@ -500,19 +504,31 @@ export const discardIsolatedOrigin = async ({
     }
     const discardedAt = auditEntry.occurredAt ?? occurredAt
     try {
-      writeState(directory, { ...state, removalStartedAt: null, discardedAt })
+      writeState(directory, {
+        ...state,
+        removalStartedAt: null,
+        quarantinePath: null,
+        discardedAt,
+      })
     } catch {
       return { discarded: false, reason: "state_write_failed" }
     }
     audit?.(auditEntry)
     return { discarded: true }
   }
+  let current = state
+  const persist = (change: Partial<IsolatedOriginState>): void => {
+    const next = { ...current, ...change }
+    writeState(directory, next)
+    current = next
+  }
   const failure = (reason: string, extra: Partial<OriginAuditEntry> = {}): DiscardOriginResult => {
-    // A failed removal while the target is still present must not leave removalStartedAt behind:
-    // if the target later disappears, that is target_missing, not a completed crash recovery.
-    if (pathPresent(target)) {
+    // A failed removal while the origin is still present must not leave removalStartedAt behind:
+    // if it later disappears, that is target_missing, not a completed crash recovery.
+    const { quarantined } = originLocation(current, target)
+    if (quarantined || pathPresent(target)) {
       try {
-        writeState(directory, { ...state, removalStartedAt: null })
+        persist({ removalStartedAt: null, ...(quarantined ? {} : { quarantinePath: null }) })
       } catch {
         return deny("state_write_failed", { confirmedAt: confirmation.confirmedAt })
       }
@@ -522,12 +538,15 @@ export const discardIsolatedOrigin = async ({
   if (isSymlink(target)) {
     return deny("target_is_symlink", { confirmedAt: confirmation.confirmedAt })
   }
-  if (canonicalTarget !== target) {
+  if (canonicalTarget !== target || canonicalPath(location.path) !== location.path) {
     return deny("target_identity_mismatch", { confirmedAt: confirmation.confirmedAt })
   }
-  if (!pathPresent(target)) {
+  if (location.ambiguous) {
+    return deny("removal_state_incomplete", { confirmedAt: confirmation.confirmedAt })
+  }
+  if (!pathPresent(location.path)) {
     const removalStartedAt = state.removalStartedAt ?? null
-    if (removalStartedAt !== null && !pathPresent(canonicalTarget)) {
+    if (removalStartedAt !== null) {
       // The prior attempt recorded removalStartedAt and the origin is verifiably absent: an
       // explicit confirmation newer than the removal instant completes and audits the crash.
       if (Date.parse(confirmation.confirmedAt) <= Date.parse(removalStartedAt)) {
@@ -537,21 +556,48 @@ export const discardIsolatedOrigin = async ({
       }
       return allow()
     }
-    return deny(removalStartedAt !== null ? "removal_state_incomplete" : "target_missing", {
-      confirmedAt: confirmation.confirmedAt,
-    })
+    return deny("target_missing", { confirmedAt: confirmation.confirmedAt })
   }
-  if (state.targetDev === undefined || state.targetIno === undefined) {
+  const refusalAt = (path: string): string | null =>
+    isolationRefusal({
+      targetPath: path,
+      formerPath: target,
+      activePath: active,
+      stateDirectory: directory,
+    })
+  const identity = recordedIdentity(state)
+  if (lstatSync(location.path).isDirectory()) {
+    const refusal = refusalAt(location.path)
+    if (refusal !== null) return deny(refusal, { confirmedAt: confirmation.confirmedAt })
+  }
+  if (identity === null) {
     return deny("target_identity_unavailable", { confirmedAt: confirmation.confirmedAt })
   }
-  if (!identityMatches(state, target)) {
+  if (!identityMatches(state, location.path)) {
     return deny("target_identity_mismatch", { confirmedAt: confirmation.confirmedAt })
   }
   try {
-    writeState(directory, { ...state, removalStartedAt: occurredAt })
-    if (removeOrigin) removeOrigin(target)
-    else rmSync(target, { recursive: true, force: true })
-    if (pathPresent(target) || pathPresent(canonicalTarget)) {
+    if (removeOrigin) {
+      persist({ removalStartedAt: occurredAt })
+      removeOrigin(location.path)
+    } else {
+      const quarantinePath = location.quarantined
+        ? location.path
+        : join(dirname(target), `.portfolio-discard-${randomBytes(16).toString("hex")}`)
+      // removalStartedAt only follows a verified quarantine: until then an absent origin was moved
+      // by someone else and is never reported as removed.
+      persist({ quarantinePath, removalStartedAt: null })
+      const removal = removeThroughQuarantine({
+        targetPath: target,
+        quarantinePath,
+        identity,
+        verify: (path) =>
+          identityMatches(state, path) ? refusalAt(path) : "target_identity_mismatch",
+        onVerified: () => persist({ removalStartedAt: occurredAt }),
+      })
+      if (!removal.removed) return failure(removal.refusal)
+    }
+    if (pathPresent(target) || pathPresent(location.path)) {
       return failure("removal_unverified", { result: "failed" })
     }
   } catch {
@@ -560,9 +606,10 @@ export const discardIsolatedOrigin = async ({
   return allow()
 }
 
-// Audited recovery for a legacy state file written before filesystem identity fields existed:
-// a new explicit owner confirmation records the current target dev/ino only after the same active
-// database and alias checks. It never bypasses identity validation at discard time.
+// Audited recovery of the filesystem identity after the same active database and mount checks of the
+// discard, which are repeated there. It covers a legacy state without identity ("origin-identity")
+// and a device number that changed after a reboot or remount ("origin-identity-change"), where the
+// inode must be the recorded one and the owner confirms the identity now on disk.
 export const recoverLegacyOriginIdentity = async ({
   directory,
   originId,
@@ -595,19 +642,22 @@ export const recoverLegacyOriginIdentity = async ({
   }
   if (state.originId !== originId) return deny("origin_mismatch")
   if (state.discardedAt !== null) return deny("already_discarded")
-  if (state.targetDev !== undefined && state.targetIno !== undefined) {
+  const recorded = recordedIdentity(state)
+  const recordedAt = originLocation(state, resolve(state.targetPath)).path
+  if (recorded !== null && (!pathPresent(recordedAt) || identityMatches(state, recordedAt))) {
     return deny("identity_already_recorded")
   }
+  const requiredKind = recorded === null ? "origin-identity" : "origin-identity-change"
   if (
     !confirmation ||
-    confirmation.kind !== "origin-identity" ||
+    confirmation.kind !== requiredKind ||
     confirmation.originId !== state.originId ||
     typeof confirmation.owner !== "string" ||
     confirmation.owner.trim() === "" ||
     !validInstant(confirmation.confirmedAt)
   ) {
     if (!confirmation) return deny("confirmation_required")
-    if (confirmation.kind !== "origin-identity") return deny("confirmation_kind_invalid")
+    if (confirmation.kind !== requiredKind) return deny("confirmation_kind_invalid")
     if (confirmation.originId !== state.originId) return deny("confirmation_origin_mismatch")
     return deny("confirmation_invalid")
   }
@@ -622,8 +672,9 @@ export const recoverLegacyOriginIdentity = async ({
     return deny("active_target_unavailable", { confirmedAt: confirmation.confirmedAt })
   }
   const target = resolve(state.targetPath)
+  const location = originLocation(state, target)
   const canonicalTarget = canonicalPath(target)
-  if (pathsOverlap(active, target)) {
+  if (pathsOverlap(active, target) || pathsOverlap(active, location.path)) {
     return deny("target_is_active_database", { confirmedAt: confirmation.confirmedAt })
   }
   if (
@@ -636,31 +687,63 @@ export const recoverLegacyOriginIdentity = async ({
   ) {
     return deny("target_invalid", { confirmedAt: confirmation.confirmedAt })
   }
-  if (isSymlink(target) || canonicalTarget !== target) {
+  if (
+    isSymlink(target) ||
+    canonicalTarget !== target ||
+    canonicalPath(location.path) !== location.path
+  ) {
     return deny("target_is_symlink", { confirmedAt: confirmation.confirmedAt })
   }
-  if (!pathPresent(target)) {
+  if (location.ambiguous) {
+    return deny("removal_state_incomplete", { confirmedAt: confirmation.confirmedAt })
+  }
+  if (!pathPresent(location.path)) {
     return deny("target_missing", { confirmedAt: confirmation.confirmedAt })
   }
-  if (sharesIdentityWithActive(target, active)) {
-    return deny("target_is_active_database", { confirmedAt: confirmation.confirmedAt })
-  }
-  let identity
+  const refusal = isolationRefusal({
+    targetPath: location.path,
+    formerPath: target,
+    activePath: active,
+    stateDirectory: directory,
+  })
+  if (refusal !== null) return deny(refusal, { confirmedAt: confirmation.confirmedAt })
+  let identity: DirectoryIdentity | null
   try {
-    identity = targetIdentity(target)
+    identity = directoryIdentity(location.path)
   } catch {
+    identity = null
+  }
+  if (identity === null) {
     return deny("target_identity_unavailable", { confirmedAt: confirmation.confirmedAt })
   }
+  if (recorded !== null) {
+    // Another inode is another directory: no confirmation turns it into the registered origin.
+    if (identity.ino !== recorded.ino) {
+      return deny("target_identity_mismatch", { confirmedAt: confirmation.confirmedAt })
+    }
+    if (
+      confirmation.kind !== "origin-identity-change" ||
+      confirmation.targetDev !== identity.dev ||
+      confirmation.targetIno !== identity.ino
+    ) {
+      return deny("confirmation_identity_mismatch", { confirmedAt: confirmation.confirmedAt })
+    }
+  }
+  // The origin is present, so whatever an earlier attempt started did not finish: a later
+  // disappearance must be target_missing.
   const nextState: IsolatedOriginState = {
     ...state,
     targetDev: identity.dev,
     targetIno: identity.ino,
+    removalStartedAt: null,
+    ...(state.quarantinePath && !location.quarantined ? { quarantinePath: null } : {}),
   }
   const auditEntry: OriginAuditEntry = {
     action: "origin.identity",
     originId,
     target,
     decision: "allowed",
+    ...(recorded === null ? {} : { reason: "filesystem_device_changed" }),
     confirmedAt: confirmation.confirmedAt,
     occurredAt,
     result: "identity-recorded",

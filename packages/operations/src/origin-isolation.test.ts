@@ -1,7 +1,9 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -944,5 +946,216 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
       discardedAt: "2026-12-31T10:00:00.001Z",
       removalStartedAt: null,
     })
+  })
+})
+
+describe("isolated origin recovery after interrupted or changed states (Spec 004, 8.2, T41)", () => {
+  const ORIGIN_ID = "origin-2026-12-24"
+  const discardConfirmation = {
+    kind: "origin-discard" as const,
+    originId: ORIGIN_ID,
+    owner: "Synthetic Owner",
+    confirmedAt: "2026-12-31T10:00:01.000Z",
+  }
+  const expired = async () => {
+    const context = await setup()
+    context.clock.advance(7 * 24 * 60 * 60 * 1000 + 2_000)
+    const statePath = join(context.stateDirectory, "origin.json")
+    const auditPath = join(context.stateDirectory, "audit.jsonl")
+    const base = {
+      directory: context.stateDirectory,
+      originId: ORIGIN_ID,
+      clock: context.clock,
+      activeTargetPath: context.activeDirectory,
+    }
+    return {
+      ...context,
+      auditPath,
+      base,
+      readState: () => JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>,
+      patchState: (change: Record<string, unknown>) => {
+        const state = { ...JSON.parse(readFileSync(statePath, "utf8")), ...change }
+        writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 })
+      },
+      discard: () => discardIsolatedOrigin({ ...base, confirmation: discardConfirmation }),
+    }
+  }
+
+  it("clears an old removal attempt when the identity is recovered, so a moved origin is target_missing", async () => {
+    const { root, originDirectory, base, patchState, readState, discard } = await expired()
+    patchState({
+      targetDev: undefined,
+      targetIno: undefined,
+      removalStartedAt: "2026-12-31T09:00:00.000Z",
+    })
+    expect(
+      await recoverLegacyOriginIdentity({
+        ...base,
+        confirmation: { ...discardConfirmation, kind: "origin-identity" },
+      })
+    ).toMatchObject({ recovered: true })
+    expect(readState().removalStartedAt).toBeNull()
+    const moved = join(root, "origin-moved")
+    renameSync(originDirectory, moved)
+    expect(await discard()).toEqual({ discarded: false, reason: "target_missing" })
+    expect(readFileSync(join(moved, "data"), "utf8")).toBe("origin")
+  })
+
+  it("recovers a changed device number only for the same inode and the identity the owner confirms", async () => {
+    const { originDirectory, activeDirectory, auditPath, base, patchState, readState, discard } =
+      await expired()
+    const { targetDev, targetIno } = readState() as { targetDev: string; targetIno: string }
+    patchState({ targetDev: "999999", removalStartedAt: "2026-12-31T09:00:00.000Z" })
+    expect(await discard()).toEqual({ discarded: false, reason: "target_identity_mismatch" })
+    const recover = (confirmation: object | undefined, activeTargetPath = activeDirectory) =>
+      recoverLegacyOriginIdentity({
+        ...base,
+        activeTargetPath,
+        confirmation: confirmation as never,
+      })
+    const change = {
+      ...discardConfirmation,
+      kind: "origin-identity-change",
+      targetDev,
+      targetIno,
+    }
+    expect(await recover(undefined)).toMatchObject({ reason: "confirmation_required" })
+    expect(await recover({ ...discardConfirmation, kind: "origin-identity" })).toMatchObject({
+      reason: "confirmation_kind_invalid",
+    })
+    expect(await recover({ ...change, targetDev: "999998" })).toMatchObject({
+      reason: "confirmation_identity_mismatch",
+    })
+    expect(await recover(change, originDirectory)).toMatchObject({
+      reason: "target_is_active_database",
+    })
+    // The active database reaches the origin through a tablespace link.
+    symlinkSync(originDirectory, join(activeDirectory, "tablespace"))
+    expect(await recover(change)).toMatchObject({ reason: "target_is_active_database" })
+    rmSync(join(activeDirectory, "tablespace"))
+    expect(await recover(change)).toMatchObject({
+      recovered: true,
+      state: { targetDev, targetIno, removalStartedAt: null },
+    })
+    expect(readFileSync(auditPath, "utf8").trim().split("\n").at(-1)).toContain(
+      '"reason":"filesystem_device_changed"'
+    )
+    expect(await recover(change)).toEqual({
+      recovered: false,
+      reason: "identity_already_recorded",
+    })
+    expect(await discard()).toEqual({ discarded: true })
+    expect(existsSync(originDirectory)).toBe(false)
+  })
+
+  it("never recovers another directory as the registered origin, even with the owner confirmation", async () => {
+    const { root, originDirectory, base, patchState, discard } = await expired()
+    renameSync(originDirectory, join(root, "origin-moved"))
+    mkdirSync(originDirectory)
+    writeFileSync(join(originDirectory, "data"), "someone else")
+    patchState({ targetDev: "999999" })
+    const stat = statSync(originDirectory, { bigint: true })
+    expect(
+      await recoverLegacyOriginIdentity({
+        ...base,
+        confirmation: {
+          ...discardConfirmation,
+          kind: "origin-identity-change",
+          targetDev: stat.dev.toString(),
+          targetIno: stat.ino.toString(),
+        },
+      })
+    ).toEqual({ recovered: false, reason: "target_identity_mismatch" })
+    expect(await discard()).toEqual({ discarded: false, reason: "target_identity_mismatch" })
+    expect(readFileSync(join(originDirectory, "data"), "utf8")).toBe("someone else")
+  })
+
+  it.each([
+    ["an unfinished entry", '{"action":"origin.discard","originId":"origin-2026'],
+    ["a denied entry without its line break", '{"action":"origin.discard","decision":"denied"}'],
+  ])("keeps the success audit readable and unique after %s", async (_label, fragment) => {
+    const { auditPath, discard } = await expired()
+    writeFileSync(auditPath, fragment, { mode: 0o600 })
+    expect(await discard()).toEqual({ discarded: true })
+    const lines = readFileSync(auditPath, "utf8").split("\n")
+    expect(lines).toHaveLength(3)
+    expect(lines[0]).toBe(fragment)
+    expect(JSON.parse(lines[1]!)).toMatchObject({ decision: "allowed", result: "removed" })
+    expect(lines[2]).toBe("")
+  })
+
+  it("reuses a success entry that only lacks its line break", async () => {
+    const { auditPath, originDirectory, patchState, discard } = await expired()
+    rmSync(originDirectory, { recursive: true })
+    patchState({ removalStartedAt: "2026-12-31T09:00:00.000Z" })
+    const success = JSON.stringify({
+      action: "origin.discard",
+      originId: ORIGIN_ID,
+      target: originDirectory,
+      decision: "allowed",
+      confirmedAt: "2026-12-31T09:00:00.000Z",
+      occurredAt: "2026-12-31T09:00:00.000Z",
+      result: "removed",
+    })
+    writeFileSync(auditPath, success, { mode: 0o600 })
+    expect(await discard()).toEqual({ discarded: true })
+    expect(readFileSync(auditPath, "utf8")).toBe(success)
+  })
+
+  it("resumes an interrupted removal from its quarantine and never reports moved data as removed", async () => {
+    const interrupted = async () => {
+      const context = await expired()
+      const quarantinePath = join(context.root, ".portfolio-discard-test")
+      renameSync(context.originDirectory, quarantinePath)
+      context.patchState({ quarantinePath, removalStartedAt: null })
+      return { ...context, quarantinePath }
+    }
+    const resumed = await interrupted()
+    expect(await resumed.discard()).toEqual({ discarded: true })
+    expect(existsSync(resumed.quarantinePath)).toBe(false)
+    expect(resumed.readState()).toMatchObject({ quarantinePath: null, removalStartedAt: null })
+
+    const moved = await interrupted()
+    renameSync(moved.quarantinePath, join(moved.root, "moved"))
+    expect(await moved.discard()).toEqual({ discarded: false, reason: "target_missing" })
+
+    const recreated = await interrupted()
+    mkdirSync(recreated.originDirectory)
+    expect(await recreated.discard()).toEqual({
+      discarded: false,
+      reason: "removal_state_incomplete",
+    })
+    expect(existsSync(join(recreated.quarantinePath, "data"))).toBe(true)
+
+    const remounted = await interrupted()
+    const { targetDev, targetIno } = remounted.readState() as Record<string, string>
+    remounted.patchState({ targetDev: "999999" })
+    expect(
+      await recoverLegacyOriginIdentity({
+        ...remounted.base,
+        confirmation: {
+          ...discardConfirmation,
+          kind: "origin-identity-change",
+          targetDev: targetDev!,
+          targetIno: targetIno!,
+        },
+      })
+    ).toMatchObject({ recovered: true })
+    expect(await remounted.discard()).toEqual({ discarded: true })
+    expect(existsSync(remounted.quarantinePath)).toBe(false)
+  })
+
+  it("gives the origin its name back when the removal fails halfway", async () => {
+    const { root, originDirectory, readState, discard } = await expired()
+    const locked = join(originDirectory, "locked")
+    mkdirSync(locked)
+    writeFileSync(join(locked, "data"), "origin")
+    chmodSync(locked, 0o500)
+    expect(await discard()).toEqual({ discarded: false, reason: "removal_failed" })
+    expect(readFileSync(join(locked, "data"), "utf8")).toBe("origin")
+    expect(readState()).toMatchObject({ quarantinePath: null, removalStartedAt: null })
+    chmodSync(locked, 0o700)
+    expect(await discard()).toEqual({ discarded: true })
+    expect(readdirSync(root).sort()).toEqual(["active-db-volume", "state"])
   })
 })

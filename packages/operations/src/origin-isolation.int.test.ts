@@ -1,146 +1,134 @@
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { afterEach, describe, expect, it } from "vitest"
+import { beforeAll, describe, expect, it } from "vitest"
 
 const IMAGE =
   "postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774"
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url))
-const NODE_BIN = process.execPath
 const LIBATOMIC = "/usr/lib/x86_64-linux-gnu/libatomic.so.1"
-const roots: string[] = []
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
-})
 
-const docker = (args: readonly string[], timeout = 120_000) => {
+type Result = {
+  name: string
+  phase: "register" | "recover" | "discard" | "race"
+  outcome: string
+  intact: boolean
+  stateWritten?: boolean
+  originRestored?: boolean
+  leftovers?: string[]
+}
+
+// Mounts happen only inside one disposable container without network. Its data lives in an
+// anonymous volume that --rm deletes; the repository is mounted read-only.
+const runContainer = (): Result[] => {
   const context = process.env.PORTFOLIO_DOCKER_CONTEXT
   if (!context) throw new Error("PORTFOLIO_DOCKER_CONTEXT is required for the bind mount test")
   const env = { ...process.env }
   delete env.DOCKER_HOST
-  return spawnSync("docker", ["--context", context, ...args], {
-    encoding: "utf8",
-    env,
-    timeout,
-  })
+  const result = spawnSync(
+    "docker",
+    [
+      "--context",
+      context,
+      "run",
+      "--rm",
+      "--privileged",
+      "--network",
+      "none",
+      "-v",
+      "/data",
+      "-v",
+      `${ROOT}:/work:ro`,
+      "-v",
+      `${process.execPath}:/usr/local/bin/node:ro`,
+      "-v",
+      `${LIBATOMIC}:${LIBATOMIC}:ro`,
+      IMAGE,
+      "node",
+      "--conditions=development",
+      "/work/packages/operations/src/testing/origin-isolation-container.ts",
+    ],
+    { encoding: "utf8", env, timeout: 240_000 }
+  )
+  expect(result.status, `${result.stderr}\n${result.stdout}`).toBe(0)
+  return result.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Result)
 }
 
-describe("isolated origin bind mount protection (Spec 004, 8.2, T41)", () => {
-  it(
-    "refuses a bind mount of the active database at registration and discard without deleting data",
-    { timeout: 120_000 },
-    () => {
-      expect(existsSync(LIBATOMIC)).toBe(true)
-      const root = mkdtempSync(join(tmpdir(), "portfolio-origin-bind-"))
-      roots.push(root)
-      const script = join(root, "check.mts")
-      writeFileSync(
-        script,
-        `import { existsSync, mkdirSync, writeFileSync } from "node:fs"
-import {
-  discardIsolatedOrigin,
-  originStatePath,
-  registerIsolatedOrigin,
-} from "file:///work/packages/operations/src/origin-isolation.ts"
-const phase = process.argv[2]
-const active = "/run-test/active-parent/active"
-const state = "/run-test/state"
-const originRegister = "/run-test/origin-register"
-const originParent = "/run-test/origin-parent"
-const originDiscard = "/run-test/origin-discard"
-const clock = (instant: string) => ({ now: async () => new Date(instant) })
-if (phase === "register") {
-  mkdirSync(active, { recursive: true })
-  mkdirSync(state, { recursive: true })
-  writeFileSync(active + "/active-data", "active")
-  let refused = 0
-  for (const [originId, targetPath] of [
-    ["bind-register", originRegister],
-    ["bind-parent", originParent],
-  ] as const) {
-    try {
-      await registerIsolatedOrigin({
-        directory: state,
-        originId,
-        targetPath,
-        activeTargetPath: active,
-        clock: clock("2026-12-24T10:00:00.000Z"),
-      })
-    } catch (error) {
-      if (String(error).includes("active database")) refused += 1
-    }
+const ACTIVE = "origin target is the active database"
+const MOUNT = "origin target contains or shares a mount"
+
+// Each alias is refused at registration, recovery and discard, with every byte preserved.
+const aliases: ReadonlyArray<readonly [string, string, string]> = [
+  ["active-is-bind-of-origin-subdirectory", ACTIVE, "target_is_active_database"],
+  ["active-mounted-inside-origin", ACTIVE, "target_is_active_database"],
+  ["origin-is-bind-of-active-descendant", ACTIVE, "target_is_active_database"],
+  ["origin-is-bind-of-active", ACTIVE, "target_is_active_database"],
+  ["origin-is-bind-of-active-ancestor", ACTIVE, "target_is_active_database"],
+  ["active-submount-is-bind-of-origin-subdirectory", ACTIVE, "target_is_active_database"],
+  ["active-tablespace-link-into-origin", ACTIVE, "target_is_active_database"],
+  ["active-tablespace-link-to-bind-of-origin-subdirectory", ACTIVE, "target_is_active_database"],
+  ["active-file-hard-linked-into-origin", ACTIVE, "target_is_active_database"],
+  ["covered-mount-inside-origin", ACTIVE, "target_is_active_database"],
+  [
+    "active-is-overlay-with-layer-inside-origin",
+    "origin target isolation cannot be verified",
+    "target_isolation_unverifiable",
+  ],
+  ["unrelated-mount-inside-origin", MOUNT, "target_contains_mount"],
+  ["origin-is-a-mount-point", MOUNT, "target_contains_mount"],
+  [
+    "state-directory-is-bind-of-origin-subdirectory",
+    "origin target cannot contain the isolation state",
+    "target_invalid",
+  ],
+]
+
+describe("isolated origin protection with real mounts (Spec 004, 8.2, T41)", () => {
+  let results: Result[] = []
+  const find = (name: string, phase: Result["phase"]): Result => {
+    const result = results.find((entry) => entry.name === name && entry.phase === phase)
+    if (!result) throw new Error(`missing result: ${name} ${phase}`)
+    return result
   }
-  if (refused !== 2 || existsSync(originStatePath(state))) {
-    throw new Error("registration was not refused for active directory or ancestor")
-  }
-  mkdirSync(originDiscard, { recursive: true })
-  writeFileSync(originDiscard + "/origin-data", "origin")
-  await registerIsolatedOrigin({
-    directory: state,
-    originId: "bind-discard",
-    targetPath: originDiscard,
-    activeTargetPath: active,
-    clock: clock("2026-12-24T10:00:00.000Z"),
+  beforeAll(() => {
+    expect(existsSync(LIBATOMIC)).toBe(true)
+    results = runContainer()
+  }, 300_000)
+
+  it.each(aliases)("refuses %s in every phase", (name, registration, refusal) => {
+    expect(find(name, "register")).toMatchObject({
+      outcome: registration,
+      stateWritten: false,
+      intact: true,
+    })
+    expect(find(name, "recover")).toMatchObject({ outcome: refusal, intact: true })
+    expect(find(name, "discard")).toMatchObject({ outcome: refusal, intact: true })
   })
-  console.log("REGISTER_OK")
-} else if (phase === "discard") {
-  const result = await discardIsolatedOrigin({
-    directory: state,
-    originId: "bind-discard",
-    clock: clock("2027-01-02T10:00:00.000Z"),
-    activeTargetPath: active,
-    confirmation: {
-      kind: "origin-discard",
-      originId: "bind-discard",
-      owner: "Synthetic Owner",
-      confirmedAt: "2027-01-02T09:00:00.000Z",
-    },
+
+  it.each([
+    ["race-active-bound-from-origin-after-rename", "active"],
+    ["race-active-mounted-inside-origin-after-rename", "active"],
+    ["race-active-linked-to-former-origin-name", "active"],
+    ["race-active-mounted-inside-origin-during-removal", "MountCrossingError"],
+  ])("stops %s and gives the origin its name back", (name, outcome) => {
+    expect(find(name, "race")).toMatchObject({ outcome, originRestored: true, intact: true })
   })
-  if (result.discarded !== false || result.reason !== "target_is_active_database") {
-    throw new Error("discard was not refused: " + JSON.stringify(result))
-  }
-  if (!existsSync(active + "/active-data")) throw new Error("active database data was deleted")
-  if (!existsSync(originDiscard + "/active-data")) throw new Error("bind mounted data was deleted")
-  console.log("DISCARD_OK")
-} else {
-  throw new Error("unknown phase")
-}
-`,
-        { mode: 0o600 }
-      )
-      const base = [
-        "run",
-        "--rm",
-        "--privileged",
-        "-v",
-        `${ROOT}:/work:ro`,
-        "-v",
-        `${root}:/run-test:rw`,
-        "-v",
-        `${NODE_BIN}:/usr/local/bin/node:ro`,
-        "-v",
-        `${LIBATOMIC}:${LIBATOMIC}:ro`,
-      ]
-      const register = docker([
-        ...base,
-        IMAGE,
-        "sh",
-        "-c",
-        "mkdir -p /run-test/state /run-test/active-parent/active /run-test/origin-register /run-test/origin-parent /run-test/origin-discard && mount --bind /run-test/active-parent/active /run-test/origin-register && mount --bind /run-test/active-parent /run-test/origin-parent; node --conditions=development /run-test/check.mts register; status=$?; find /run-test -type d -exec chmod 0777 {} +; exit $status",
-      ])
-      expect(register.status, `${register.stderr}\n${register.stdout}`).toBe(0)
-      expect(register.stdout).toContain("REGISTER_OK")
-      const discard = docker([
-        ...base,
-        IMAGE,
-        "sh",
-        "-c",
-        "mount --bind /run-test/active-parent/active /run-test/origin-discard; node --conditions=development /run-test/check.mts discard; status=$?; find /run-test -type d -exec chmod 0777 {} +; exit $status",
-      ])
-      expect(discard.status, `${discard.stderr}\n${discard.stdout}`).toBe(0)
-      expect(discard.stdout).toContain("DISCARD_OK")
-    }
-  )
+
+  it("refuses an origin mounted by a process in another mount namespace", () => {
+    expect(find("origin-mounted-in-another-namespace", "discard")).toMatchObject({
+      outcome: "target_contains_mount",
+      intact: true,
+    })
+  })
+
+  it("still discards an isolated origin next to unrelated mounts, unlinking links without following them", () => {
+    expect(find("legitimate", "discard")).toMatchObject({
+      outcome: "discarded",
+      intact: true,
+      leftovers: ["active", "active-alias", "state", "unrelated"],
+    })
+  })
 })
