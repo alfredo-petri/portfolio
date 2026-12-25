@@ -330,53 +330,6 @@ describe("edge slot failure injection (T32)", () => {
     assert.equal(state.slots.b.state, "retired")
   })
 
-  it("removes a retired container after saving retired, keeps the state on removal failure and retries later", async () => {
-    const f = fixture()
-    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
-    const fakeRuntime = fakeEdgeRuntime()
-    let failRemoval = true
-    const runtime: EdgeSlotRuntime = {
-      ...fakeRuntime.runtime,
-      removeContainer: async (containerId) => {
-        if (failRemoval && containerId === "api-a-live") {
-          failRemoval = false
-          throw new Error("injected remove failure")
-        }
-        return fakeRuntime.runtime.removeContainer(containerId)
-      },
-    }
-    const fakeNginx = fakeNginxController()
-    const logs: Record<string, unknown>[] = []
-    const orchestrator = new NginxEdgeOrchestrator({
-      store: f.store,
-      paths: f.paths,
-      runtime,
-      controller: fakeNginx.controller,
-      pollIntervalMs: 5,
-      timing: {
-        startupTimeoutMs: 120,
-        reloadTimeoutMs: 120,
-        generationTimeoutMs: 120,
-        retireTimeoutMs: 120,
-        alertAfterMs: 120,
-      },
-      onLog: (entry) => logs.push(entry),
-    })
-    const promoted = await orchestrator.promote("api", "sha256:next")
-    assert.equal(promoted.retired, true)
-    assert.deepEqual(fakeRuntime.removed, [])
-    const state = await f.store.readService("api")
-    assert.equal(state.slots.b.state, "active")
-    assert.equal(state.slots.a.state, "retired")
-    const failed = logs.find((entry) => entry["event"] === "deploy.nginx.container-remove-failed")
-    assert.equal(failed?.["container_id"], "api-a-live")
-    const retried = await orchestrator.retire("api")
-    assert.equal(retried.retired, true)
-    assert.deepEqual(fakeRuntime.removed, ["api-a-live"])
-    assert.equal((await f.store.readService("api")).slots.a.state, "retired")
-    assert.equal((await f.store.readService("api")).slots.b.state, "active")
-  })
-
   it("does not confirm a generation with only one new PID when two workers existed; restores and terminates only after a full new generation", async () => {
     const f = fixture()
     for (const service of ["web", "api", "rum"] as const) await f.initialize(service)

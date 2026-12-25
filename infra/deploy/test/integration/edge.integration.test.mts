@@ -979,7 +979,8 @@ describe("edge slot promotion/rollback with real Nginx (P3o T15/T32)", { timeout
               isAlive: (instance) => real.isAlive(instance),
               liveInSlot: (input) => real.liveInSlot(input),
               terminate: (instance, timeoutMs) => real.terminate(instance, timeoutMs),
-              removeContainer: (containerId) => real.removeContainer(containerId),
+              diagnose: (instance) => real.diagnose(instance),
+              removeStopped: (input) => real.removeStopped(input),
             }
           },
         },
@@ -2038,7 +2039,12 @@ await orchestrator.rollback("web")
         assert.equal(await runtimeBase.isAlive(webA), true)
 
         const recovered = await orchestrator.recover()
-        assert.deepEqual(recovered, { includeRestored: true, orphans: [] })
+        assert.deepEqual(recovered, {
+          includeRestored: true,
+          adopted: [],
+          orphans: [],
+          unavailable: [],
+        })
         const routed = await requestHttps({ port: fixture.httpsPort, path: "/" })
         assert.equal(routed.body, "web-b /", "the persisted active slot serves again")
         assert.equal(await runtimeBase.isAlive(webA), true, "recover() leaves it to retire()")

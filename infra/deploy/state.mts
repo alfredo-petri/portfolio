@@ -57,8 +57,6 @@ export type SlotRecord = {
   // Worker rollback while an older process is still draining can keep that process attached to
   // the same slot record without reusing or signaling it again.
   readonly drainingProcesses?: readonly DrainingProcessRecord[]
-  // Retired containers whose removal failed; a later retire()/promote cleanup retries them.
-  readonly pendingRemovals?: readonly string[]
 }
 
 export type DrainingProcessRecord = {
@@ -71,6 +69,13 @@ export type DrainingProcessRecord = {
   readonly secondDeadlineAt?: string
   readonly alertedAt?: string | null
   readonly retireAttempts: number
+}
+
+// Result of removing the stopped containers that no state needs. A failure changes nothing: the
+// containers are found again by their labels in the next operation.
+export type ContainerCleanup = {
+  readonly removed: readonly string[]
+  readonly failures: readonly { readonly containerId: string | null; readonly error: string }[]
 }
 
 export type ServiceState = {
@@ -87,7 +92,8 @@ export const DEPLOYMENT_LOCKED = "deployment_locked"
 export const DEPLOYMENT_LOCK_UNAVAILABLE = "deployment_lock_unavailable"
 export const ROLLBACK_SLOT_SIGNALED = "rollback_slot_signaled"
 export const ORPHAN_SLOT_CONTAINER = "orphan_slot_container"
-export const RECOVERY_SLOT_NOT_ALIVE = "recovery_slot_not_alive"
+export const RECOVERY_SLOT_NOT_READY = "recovery_slot_not_ready"
+export const SLOT_OBSERVATION_FAILED = "slot_observation_failed"
 
 export class OrchestratorError extends Error {
   readonly code: string
@@ -272,20 +278,6 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
     }
     retiringWorkerPids = [...(retiringWorkerPidsRaw as number[])]
   }
-  const pendingRemovalsRaw = record["pendingRemovals"]
-  let pendingRemovals: string[] | undefined
-  if (pendingRemovalsRaw !== undefined) {
-    if (
-      !Array.isArray(pendingRemovalsRaw) ||
-      !pendingRemovalsRaw.every((entry) => typeof entry === "string" && entry !== "")
-    ) {
-      throw new OrchestratorError(
-        STATE_CORRUPT,
-        "pendingRemovals must be a list of non-empty container IDs"
-      )
-    }
-    pendingRemovals = [...new Set(pendingRemovalsRaw as string[])]
-  }
   return {
     service,
     slot,
@@ -313,7 +305,6 @@ export const validateSlotRecord = (value: unknown): SlotRecord => {
       ? { terminationSentAt: String(record["terminationSentAt"]) }
       : {}),
     ...(processes ? { drainingProcesses: processes } : {}),
-    ...(pendingRemovals && pendingRemovals.length > 0 ? { pendingRemovals } : {}),
   }
 }
 

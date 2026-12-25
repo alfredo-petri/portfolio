@@ -12,7 +12,14 @@ import type {
   NginxController,
   NginxWorkerGeneration,
 } from "../../nginx.mts"
-import { parseActiveSlotFromUpstreams, type EdgeService, type Slot } from "../../state.mts"
+import {
+  ORPHAN_SLOT_CONTAINER,
+  OrchestratorError,
+  SLOT_OBSERVATION_FAILED,
+  parseActiveSlotFromUpstreams,
+  type EdgeService,
+  type Slot,
+} from "../../state.mts"
 
 const EDGE_SERVICES = ["web", "api", "rum"] as const
 
@@ -22,10 +29,13 @@ type ModelWorker = {
   leaving: boolean
 }
 
+// "unavailable" is a probe that cannot run, as when the Docker daemon fails.
+export type ProbeOutcome = "ready" | "unready" | "unavailable"
+
 type ModelState = {
   workers: ModelWorker[]
   nextPid: number
-  containers: (EdgeSlotInstance & { alive: boolean })[]
+  containers: (EdgeSlotInstance & { alive: boolean; probe: ProbeOutcome })[]
   signals: string[]
   violations: string[]
 }
@@ -51,6 +61,11 @@ export class NginxModel {
   private disposed = false
   // While true, a worker that is told to leave keeps serving its open streams.
   keepStreams = false
+  // Containers whose state Docker fails to report, and whether it fails to remove any.
+  readonly unobservable = new Set<string>()
+  removalFails = false
+  // Readiness of the containers created from now on.
+  nextProbe: ProbeOutcome = "ready"
   // While true, a worker told to leave has not handled the message yet and still looks active.
   leavingLooksActive = false
   reloadCalls = 0
@@ -118,6 +133,12 @@ export class NginxModel {
     this.save()
   }
 
+  // For tests of the containers alone.
+  detachWorkers(): void {
+    this.state.workers = []
+    this.save()
+  }
+
   // Reproduces the master replacing a crashed worker: a new PID with the configuration in force.
   crashWorkers(): void {
     this.state.workers = this.state.workers.map((worker) =>
@@ -126,19 +147,48 @@ export class NginxModel {
   }
 
   addContainer(instance: EdgeSlotInstance): void {
-    this.state.containers.push({ ...instance, alive: true })
+    this.state.containers.push({ ...instance, alive: true, probe: this.nextProbe })
     this.save()
   }
 
-  failContainer(containerId: string): void {
-    const container = this.state.containers.find((entry) => entry.containerId === containerId)
-    if (container) container.alive = false
+  private find(containerId: string) {
+    return this.state.containers.find((entry) => entry.containerId === containerId)
+  }
+
+  private require(containerId: string) {
+    const container = this.find(containerId)
+    if (!container) throw new Error(`unknown container ${containerId}`)
+    return container
+  }
+
+  // Crash, or `docker stop` by the operator: the process ends and the container stays.
+  stopContainer(containerId: string): void {
+    this.require(containerId).alive = false
     this.save()
+  }
+
+  setProbe(containerId: string, probe: ProbeOutcome): void {
+    this.require(containerId).probe = probe
+    this.save()
+  }
+
+  // `docker rm -f` by someone else.
+  forgetContainer(containerId: string): void {
+    this.state.containers = this.state.containers.filter(
+      (entry) => entry.containerId !== containerId
+    )
+    this.save()
+  }
+
+  // Containers of a service, as `docker ps -a` lists them.
+  containersOf(service: EdgeService): { readonly containerId: string; readonly alive: boolean }[] {
+    return this.state.containers
+      .filter((entry) => entry.service === service)
+      .map(({ containerId, alive }) => ({ containerId, alive }))
   }
 
   signal(containerId: string): void {
-    const container = this.state.containers.find((entry) => entry.containerId === containerId)
-    if (!container) throw new Error(`unknown container ${containerId}`)
+    const container = this.require(containerId)
     const users = this.usersOf(container.service, container.slot)
     if (users.length > 0) {
       this.state.violations.push(`${containerId} signalled while loaded by ${users.join(",")}`)
@@ -202,13 +252,33 @@ export class NginxModel {
         ...input,
         containerId: `${input.service}-${input.slot}-g${input.generation}`,
       }
-      if ((await this.runtime.liveInSlot(input)).length > 0) throw new Error("slot already in use")
+      const live = await this.runtime.liveInSlot(input)
+      if (live.length > 0) {
+        throw new OrchestratorError(ORPHAN_SLOT_CONTAINER, "slot already in use", {
+          containerIds: live.map((entry) => entry.containerId),
+        })
+      }
       this.addContainer(instance)
       return instance
     },
-    waitReady: async () => true,
-    isAlive: async ({ containerId }) =>
-      this.state.containers.some((entry) => entry.containerId === containerId && entry.alive),
+    waitReady: async (instance, timeoutMs) => {
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        const container = this.find(instance.containerId)
+        if (!container?.alive) throw new Error("edge container exited before readiness")
+        const { probe } = container
+        if (probe === "ready") return true
+        if (Date.now() >= deadline) {
+          if (probe === "unready") throw new Error("edge container did not become ready")
+          throw new OrchestratorError(SLOT_OBSERVATION_FAILED, "could not probe the edge container")
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+    },
+    isAlive: async ({ containerId }) => {
+      if (this.unobservable.has(containerId)) throw new Error("docker inspect failed: daemon error")
+      return this.find(containerId)?.alive ?? false
+    },
     liveInSlot: async ({ service, slot }) =>
       this.state.containers
         .filter((entry) => entry.service === service && entry.slot === slot && entry.alive)
@@ -219,16 +289,28 @@ export class NginxModel {
           digest,
           generation,
         })),
+    diagnose: async ({ containerId }) => `container=${containerId}`,
     terminate: async ({ containerId }) => {
-      const container = this.state.containers.find((entry) => entry.containerId === containerId)
-      if (container?.alive) this.signal(containerId)
+      if (this.find(containerId)?.alive) this.signal(containerId)
       return true
     },
-    removeContainer: async (containerId) => {
-      this.state.containers = this.state.containers.filter(
-        (entry) => entry.containerId !== containerId
-      )
-      this.save()
+    removeStopped: async ({ service, keep, recorded }) => {
+      const removed: string[] = []
+      const failures: { containerId: string; error: string }[] = []
+      const listed = this.containersOf(service)
+        .filter((entry) => !entry.alive)
+        .map((entry) => entry.containerId)
+      for (const containerId of new Set([...listed, ...recorded])) {
+        const container = this.find(containerId)
+        if (keep.includes(containerId) || !container) continue
+        if (container.alive || this.removalFails) {
+          failures.push({ containerId, error: container.alive ? "is running" : "daemon error" })
+          continue
+        }
+        this.forgetContainer(containerId)
+        removed.push(containerId)
+      }
+      return { removed, failures }
     },
   }
 }

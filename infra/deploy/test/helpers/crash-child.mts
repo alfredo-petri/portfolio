@@ -4,6 +4,8 @@ import { NginxEdgeOrchestrator, type NginxPaths } from "../../nginx.mts"
 import { StateStore } from "../../state.mts"
 import { NginxModel } from "./nginx-model.mts"
 
+// Besides the hook stages, `recover` may die after each of its own effects:
+//   state-saved, include-written, reload-sent, orphan-signalled, containers-removed.
 export type CrashRequest = {
   readonly operation: "promote" | "rollback" | "recover" | "retire"
   readonly stage: string
@@ -17,16 +19,28 @@ export type CrashRequest = {
 const request = JSON.parse(process.argv[2] ?? "{}") as CrashRequest
 const die = () => process.kill(process.pid, "SIGKILL")
 const model = new NginxModel({ includePath: request.includePath, file: request.modelFile })
-model.keepStreams = request.stage !== "marker-saved" && request.operation !== "retire"
+model.keepStreams =
+  request.stage !== "marker-saved" &&
+  request.operation !== "retire" &&
+  request.operation !== "recover"
 let reloads = 0
 const orchestrator = new NginxEdgeOrchestrator({
-  store: new StateStore({ directory: request.stateDirectory }),
+  store: new StateStore({
+    directory: request.stateDirectory,
+    afterRename: () => {
+      if (request.stage === "state-saved") die()
+    },
+  }),
+  atomicWriteHook: (phase) => {
+    if (request.stage === "include-written" && phase === "after-rename") die()
+  },
   paths: request.paths,
   controller: {
     ...model.controller,
     reload: async () => {
       const result = await model.controller.reload()
       if (++reloads === 2 && request.stage === "restore-reload") die()
+      if (request.stage === "reload-sent") die()
       return result
     },
   },
@@ -34,7 +48,14 @@ const orchestrator = new NginxEdgeOrchestrator({
     ...model.runtime,
     terminate: async (instance, timeoutMs) => {
       if (request.stage === "marker-saved") die()
-      return model.runtime.terminate(instance, timeoutMs)
+      const terminated = await model.runtime.terminate(instance, timeoutMs)
+      if (request.stage === "orphan-signalled") die()
+      return terminated
+    },
+    removeStopped: async (input) => {
+      const cleanup = await model.runtime.removeStopped(input)
+      if (request.stage === "containers-removed" && cleanup.removed.length > 0) die()
+      return cleanup
     },
   },
   pollIntervalMs: 2,

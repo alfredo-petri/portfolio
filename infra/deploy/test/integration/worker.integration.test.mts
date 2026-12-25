@@ -72,7 +72,7 @@ const createWorkerRuntime = (postgres: DisposablePostgres) => {
     waitExited: async (instance, timeoutMs) => raw.waitExited(instance, timeoutMs),
     isAlive: async (instance) => raw.isAlive(instance),
     discard: async (instance) => raw.discard(instance),
-    removeContainer: async (containerId) => raw.removeContainer(containerId),
+    removeStopped: async (input) => raw.removeStopped(input),
   }
   return {
     runtime,

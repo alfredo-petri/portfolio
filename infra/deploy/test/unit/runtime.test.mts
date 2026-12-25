@@ -61,6 +61,13 @@ const setupFakeDocker = () => {
     `#!/bin/sh
 LOG="$FAKE_DOCKER_LOG"
 printf 'CALL:%s\\n' "$*" >> "$LOG"
+case "$*" in
+  *"{{json .Config.Env}}"*)
+    printf '%s\\n' '["API_TOKEN=SENTINEL_TOKEN_VALUE_123456","NODE_ENV=production"]'
+    exit 0;;
+  *"ready-command"*)
+    if [ "$3" = "inspect" ]; then echo '["true"]'; exit 0; fi;;
+esac
 if [ "$FAKE_DOCKER_MODE" = "readiness" ]; then
   case "$3" in
     ps) exit 0;;
@@ -766,6 +773,152 @@ SigBlk:\t${blocked}
     }
     writeFileSync(join(directory, "workers.txt"), "MASTER:7\n   30     7 nginx: worker process\n")
     assert.equal((await controller.workers()).masterIdle, false, "no evidence is not idleness")
+  })
+})
+
+describe("Docker runtimes depend on nothing that another process kept in memory (round 6)", () => {
+  // A scripted Docker whose answers come from a JSON table keyed by a fragment of the arguments.
+  const scripted = (answers: Record<string, { out?: string; err?: string; code?: number }>) => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-scripted-docker-"))
+    tempDirectories.push(directory)
+    const logPath = join(directory, "argv.log")
+    writeFileSync(logPath, "")
+    const cases = Object.entries(answers)
+      .map(([fragment, { out = "", err = "", code = 0 }], index) => {
+        writeFileSync(join(directory, `out-${index}`), out)
+        writeFileSync(join(directory, `err-${index}`), err)
+        return `  *'${fragment}'*) cat '${directory}/out-${index}'; cat '${directory}/err-${index}' >&2; exit ${code};;`
+      })
+      .join("\n")
+    writeFileSync(
+      join(directory, "docker"),
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${logPath}'\ncase "$*" in\n${cases}\nesac\nexit 0\n`,
+      { mode: 0o755 }
+    )
+    process.env.PATH = `${directory}:${originalPath ?? ""}`
+    return { calls: () => readFileSync(logPath, "utf8").split("\n").filter(Boolean) }
+  }
+  const instance = {
+    service: "api" as const,
+    slot: "a" as const,
+    digest: "sha256:previous",
+    generation: 3,
+    containerId: "api-a-other-process",
+  }
+  const edgeRuntime = (readyCommand: readonly string[] = ["configured-probe"]) =>
+    new DockerEdgeSlotRuntime({
+      environmentId: "test-env",
+      context: "rootless",
+      runSpec: () => ({ ...edgeRunSpec, readyCommand }),
+      pollIntervalMs: 5,
+    })
+  const running = { "State.Status": { out: "running|0\n" } }
+  const secretEnv = { "Config.Env": { out: `["API_TOKEN=${sentinels[2]}"]\n` } }
+
+  it("probes with the command stored in the container, or the configured one when it has none", async () => {
+    for (const [label, expected] of [
+      ['["stored-probe","--flag"]', "stored-probe --flag"],
+      ["", "configured-probe"],
+    ] as const) {
+      const docker = scripted({ "ready-command": { out: `${label}\n` }, ...running })
+      assert.equal(await edgeRuntime().waitReady(instance, 500), true)
+      assert.ok(
+        docker.calls().some((call) => call.endsWith(`exec ${instance.containerId} ${expected}`))
+      )
+    }
+  })
+
+  it("stores the readiness command in a label and refuses one that carries a secret", async () => {
+    const { logPath } = setupFakeDocker()
+    process.env.FAKE_DOCKER_MODE = "terminate"
+    const input = { service: "api", slot: "b", digest: "sha256:next", generation: 4 } as const
+    await edgeRuntime(["probe", "--ready"]).start(input)
+    assert.match(
+      readFileSync(logPath, "utf8"),
+      /--label io\.portfolio\.p3o\.ready-command=\["probe","--ready"\]/
+    )
+    writeFileSync(logPath, "")
+    await assert.rejects(
+      () => edgeRuntime(["probe", `--token=${sentinels[1]}`]).start(input),
+      (error: unknown) => {
+        assertNoSentinels(String(error), "refusal")
+        return /must not carry a secret/.test(String(error))
+      }
+    )
+    assert.equal(readFileSync(logPath, "utf8"), "", "nothing may be started")
+  })
+
+  it("distinguishes a slot that is not ready from one that could not be probed", async () => {
+    const label = { "ready-command": { out: '["probe"]\n' } }
+    const cases = [
+      { probe: { code: 1 }, unready: true },
+      { probe: { code: 127, err: "OCI runtime exec failed" }, unready: false },
+      { probe: { code: 1, err: "Error response from daemon: timeout" }, unready: false },
+    ]
+    for (const { probe, unready } of cases) {
+      scripted({ " exec ": probe, ...label, ...secretEnv, ...running })
+      const error: unknown = await edgeRuntime()
+        .waitReady(instance, 120)
+        .then(
+          () => undefined,
+          (caught: unknown) => caught
+        )
+      assert.ok(error instanceof Error)
+      const unobserved =
+        error instanceof OrchestratorError && error.code === "slot_observation_failed"
+      assert.equal(unobserved, !unready, error.message)
+      assert.match(error.message, unready ? /did not become ready/ : /could not probe/)
+    }
+    scripted({ "State.Status": { code: 1, err: "Cannot connect to the Docker daemon" } })
+    await assert.rejects(() => edgeRuntime().waitReady(instance, 120), /could not probe/)
+    await assert.rejects(() => edgeRuntime().isAlive(instance), /docker inspect .* failed/)
+    scripted({ "State.Status": { code: 1, err: "Error: No such object: x" } })
+    assert.equal(await edgeRuntime().isAlive(instance), false)
+  })
+
+  it("redacts the output of a container it did not start, and omits it when that is impossible", async () => {
+    const logs = { " logs ": { out: `boot with ${sentinels[2]}\n` } }
+    scripted({ ...logs, ...secretEnv, ...running })
+    const redacted = await edgeRuntime().diagnose(instance)
+    assert.match(redacted, /boot with \[redacted\]/)
+    assertNoSentinels(redacted, "diagnostic")
+    scripted({ ...logs, "Config.Env": { code: 1, err: "daemon error" }, ...running })
+    const omitted = await edgeRuntime().diagnose(instance)
+    assert.match(omitted, /logs omitted/)
+    assertNoSentinels(omitted, "diagnostic without secrets")
+  })
+
+  it("never forces a removal, lists by label and reports what Docker refused", async () => {
+    const listing = { " ps -a ": { out: "0123456789ab|old-one\nba9876543210|active-one\n" } }
+    for (const kind of ["edge", "worker"] as const) {
+      const docker = scripted({
+        ...listing,
+        "rm -v old-one": { code: 1, err: "container is running: stop the container" },
+        "rm -v absent": { code: 1, err: "Error: No such container: absent" },
+      })
+      const input = { keep: ["active-one"], recorded: ["absent", "recorded-one", "active-one"] }
+      const cleanup =
+        kind === "edge"
+          ? await edgeRuntime().removeStopped({ service: "api", ...input })
+          : await new DockerWorkerRuntime({
+              environmentId: "test-env",
+              context: "rootless",
+              runSpec: () => workerRunSpec,
+            }).removeStopped(input)
+      assert.deepEqual(cleanup.removed, ["recorded-one"])
+      assert.deepEqual(cleanup.failures, [
+        { containerId: "old-one", error: "container is running: stop the container" },
+      ])
+      const calls = docker.calls()
+      assert.equal(
+        calls.some((call) => / rm .*-f/.test(call) || call.includes("rm -v active-one")),
+        false
+      )
+      const listed = calls.find((call) => call.includes(" ps -a "))
+      assert.match(String(listed), /environment=test-env/)
+      assert.match(String(listed), new RegExp(`service=${kind === "edge" ? "api" : "worker"}`))
+      assert.match(String(listed), /status=exited .*status=dead .*status=created/)
+    }
   })
 })
 

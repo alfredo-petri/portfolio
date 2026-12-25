@@ -25,6 +25,7 @@ import type { EdgeSlotInstance, EdgeSlotRuntime } from "../../nginx.mts"
 import {
   ORPHAN_SLOT_CONTAINER,
   OrchestratorError,
+  type ContainerCleanup,
   type EdgeService,
   type Slot,
 } from "../../state.mts"
@@ -570,7 +571,7 @@ upstream portfolio_rum {
 `
 
 export const startNginxFixture = async (
-  postgres: DisposablePostgres,
+  _postgres: DisposablePostgres | undefined,
   options: {
     contactRatePerMinute?: number
     forwardedFor?: string
@@ -824,7 +825,6 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
   private readonly postgres: DisposablePostgres
   private readonly nginx: NginxFixture
   private readonly instances = new Map<string, EdgeSlotInstance>()
-  private readonly fixtures = new Set<string>()
   private readonly fakes = new Map<string, FakeUpstream>()
   private readonly containers = new Set<string>()
   private readonly servers = new Map<string, { server: http.Server; socketPath: string }>()
@@ -940,7 +940,13 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
   }
 
   async waitReady(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {
-    if (instance.service !== "api") return true
+    if (instance.service !== "api") {
+      if (!(await this.isAlive(instance))) {
+        throw new Error("edge container exited before readiness")
+      }
+      const local = this.servers.get(instance.containerId)
+      return !local || (await requestUnix(local.socketPath, "/")).status === 200
+    }
     const deadline = Date.now() + timeoutMs
     const socketPath = join(this.nginx.runDir, "api", `${instance.slot}.sock`)
     let lastError = "socket not ready"
@@ -1008,25 +1014,37 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     return result.stdout.trim() === "running"
   }
 
-  async removeContainer(containerId: string): Promise<void> {
-    if (this.staticFixtures.delete(containerId)) {
+  isServing(instance: EdgeSlotInstance): boolean {
+    return this.servers.get(instance.containerId)?.server.listening ?? false
+  }
+
+  async diagnose(instance: EdgeSlotInstance): Promise<string> {
+    return `container=${instance.containerId}`
+  }
+
+  // Slots served by this process disappear when they stop; only API containers are left to remove.
+  async removeStopped(input: {
+    service: EdgeService
+    keep: readonly string[]
+    recorded: readonly string[]
+  }): Promise<ContainerCleanup> {
+    const removed: string[] = []
+    const failures: { containerId: string; error: string }[] = []
+    if (input.service !== "api") return { removed, failures }
+    for (const containerId of this.containers) {
+      if (input.keep.includes(containerId)) continue
+      const instance = this.instances.get(containerId)
+      if (instance && (await this.isAlive(instance))) continue
+      const result = docker(["rm", "-v", containerId], { allowFailure: true })
+      if (result.status === 0) removed.push(containerId)
+      else if (!/No such container/i.test(result.stderr)) {
+        failures.push({ containerId, error: result.stderr.trim() })
+        continue
+      }
+      this.containers.delete(containerId)
       this.instances.delete(containerId)
-      return
     }
-    const local = this.fakes.get(containerId)
-    if (local) {
-      await local.close()
-      this.fakes.delete(containerId)
-      this.servers.delete(containerId)
-      this.instances.delete(containerId)
-      return
-    }
-    const result = docker(["rm", "-f", "-v", containerId], { allowFailure: true })
-    if (result.status !== 0 && !/No such container|No such object/i.test(result.stderr)) {
-      throw new Error(`docker rm -f -v ${containerId} failed: ${result.stderr}`)
-    }
-    this.containers.delete(containerId)
-    this.instances.delete(containerId)
+    return { removed, failures }
   }
 
   async terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {

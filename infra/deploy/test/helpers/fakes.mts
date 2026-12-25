@@ -78,12 +78,15 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
         containerId: instance.containerId,
       })
       terminated.push(instance)
-      instances.delete(instance.containerId)
+      if (flags.terminateExits) instances.delete(instance.containerId)
       return flags.terminateExits
     },
-    removeContainer: async (containerId) => {
-      removed.push(containerId)
-      instances.delete(containerId)
+    diagnose: async (instance) => `container=${instance.containerId}`,
+    // Started instances leave the map only when they stop, so the ones still there are running.
+    removeStopped: async ({ keep, recorded }) => {
+      const stopped = recorded.filter((id) => !keep.includes(id) && !instances.has(id))
+      removed.push(...stopped)
+      return { removed: stopped, failures: [] }
     },
   }
   return { runtime, calls, started, terminated, removed, instances, flags }
@@ -118,6 +121,7 @@ export const fakeWorkerRuntime = (
   const removed: string[] = []
   const instances = new Map<string, WorkerInstance>()
   const exited = new Set<string>()
+  const gone = new Set<string>()
   const keepAlive = new Set<string>()
   const flags = {
     ready: options.ready ?? true,
@@ -172,9 +176,13 @@ export const fakeWorkerRuntime = (
       discarded.push(instance)
       exited.add(instance.containerId)
     },
-    removeContainer: async (containerId) => {
-      removed.push(containerId)
-      exited.add(containerId)
+    removeStopped: async ({ keep, recorded }) => {
+      const stopped = [...new Set([...exited, ...recorded])].filter(
+        (id) => !keep.includes(id) && exited.has(id) && !gone.has(id)
+      )
+      for (const id of stopped) gone.add(id)
+      removed.push(...stopped)
+      return { removed: stopped, failures: [] }
     },
   }
   return {

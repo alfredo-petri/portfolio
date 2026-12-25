@@ -85,50 +85,107 @@ describe("worker promotion/rollback protocol (T43)", () => {
     assert.equal(state.slots.a.containerId, "worker-a-live")
   })
 
-  it("removes a retired worker after saving retired, keeps the state on removal failure and retries later", async () => {
+  it("keeps the outcome when a removal fails, and later promotions leave no old container behind", async () => {
     const f = fixture()
     await f.initialize("a")
     const fake = fakeWorkerRuntime()
-    let failRemoval = true
+    let failing = true
+    const requests: { keep: readonly string[]; recorded: readonly string[] }[] = []
     const logs: Record<string, unknown>[] = []
-    const runtime: typeof fake.runtime = {
-      ...fake.runtime,
-      removeContainer: async (containerId) => {
-        if (failRemoval && containerId === "worker-a-live") {
-          failRemoval = false
-          throw new Error("injected remove failure")
-        }
-        return fake.runtime.removeContainer(containerId)
-      },
-    }
     const orchestrator = new WorkerOrchestrator({
       store: f.store,
-      runtime,
+      runtime: {
+        ...fake.runtime,
+        removeStopped: async (input) => {
+          requests.push(input)
+          if (!failing) return fake.runtime.removeStopped(input)
+          return {
+            removed: [],
+            failures: input.recorded.map((containerId) => ({ containerId, error: "daemon error" })),
+          }
+        },
+      },
       timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
       pollIntervalMs: 5,
       onLog: (entry) => logs.push(entry),
     })
-    const promoted = await orchestrator.promote("sha256:next")
-    assert.equal(promoted.retired, true)
-    assert.deepEqual(fake.removed, [])
-    let state = await f.store.readService("worker")
-    assert.equal(state.slots.b.state, "active")
-    assert.equal(state.slots.a.state, "retired")
-    assert.deepEqual(state.slots.a.pendingRemovals, ["worker-a-live"])
-    const failed = logs.find((entry) => entry["event"] === "deploy.worker.container-remove-failed")
-    assert.equal(failed?.["container_id"], "worker-a-live")
-    const retried = await orchestrator.retire()
-    assert.equal(retried.retired, true)
-    assert.deepEqual(fake.removed, ["worker-a-live"])
-    state = await f.store.readService("worker")
-    assert.equal(state.slots.a.pendingRemovals, undefined)
-    assert.equal(state.slots.a.state, "retired")
-    assert.equal(state.slots.b.state, "active")
-    assert.equal(
-      fake.signals.filter((entry) => entry.containerId === "worker-a-live").length,
-      1,
-      "retrying removal never sends another SIGTERM"
+    assert.equal((await orchestrator.promote("sha256:next")).retired, true)
+    assert.ok(
+      logs.some(
+        (entry) =>
+          entry["event"] === "deploy.worker.container-remove-failed" &&
+          entry["container_id"] === "worker-a-live"
+      )
     )
+    // The next promotion overwrites the record that still named worker-a-live.
+    assert.equal((await orchestrator.promote("sha256:second")).retired, true)
+    failing = false
+    assert.equal((await orchestrator.promote("sha256:third")).retired, true)
+    const state = await f.store.readService("worker")
+    assert.equal(state.slots.b.containerId, "worker-b-g6-fake")
+    assert.deepEqual([...fake.removed].sort(), [
+      "worker-a-g5-fake",
+      "worker-a-live",
+      "worker-b-g4-fake",
+    ])
+    for (const { keep, recorded } of requests) {
+      assert.equal(
+        recorded.some((id) => keep.includes(id)),
+        false
+      )
+    }
+  })
+
+  it("retries by recorded ID, before the record is replaced, a container that no label lists", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    const attempts: string[] = []
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: {
+        ...fake.runtime,
+        removeStopped: async ({ recorded }) => {
+          const first = !attempts.includes("worker-a-live") && recorded.includes("worker-a-live")
+          attempts.push(...recorded)
+          return first
+            ? { removed: [], failures: [{ containerId: "worker-a-live", error: "daemon error" }] }
+            : { removed: recorded, failures: [] }
+        },
+      },
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    await orchestrator.promote("sha256:next")
+    assert.equal(attempts.filter((id) => id === "worker-a-live").length, 1)
+    await orchestrator.promote("sha256:second")
+    assert.equal(attempts.filter((id) => id === "worker-a-live").length, 2)
+  })
+
+  it("never removes a worker that is active, draining or in the draining history", async () => {
+    const f = fixture()
+    await f.initialize("a")
+    const fake = fakeWorkerRuntime()
+    fake.keepAlive("worker-a-live")
+    const keeps: (readonly string[])[] = []
+    const orchestrator = new WorkerOrchestrator({
+      store: f.store,
+      runtime: {
+        ...fake.runtime,
+        removeStopped: async (input) => {
+          keeps.push(input.keep)
+          return fake.runtime.removeStopped(input)
+        },
+      },
+      timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      pollIntervalMs: 5,
+    })
+    await orchestrator.promote("sha256:next")
+    await orchestrator.rollback()
+    const state = await f.store.readService("worker")
+    assert.equal(state.slots.a.drainingProcesses?.[0]?.containerId, "worker-a-live")
+    assert.deepEqual([...(keeps.at(-1) ?? [])].sort(), ["worker-a-g5-fake", "worker-a-live"])
+    assert.equal(fake.removed.includes("worker-a-live"), false)
   })
 
   it("gracefully stops the new worker when it is not ready and never signals the old one", async () => {
@@ -371,10 +428,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     assert.equal(promoted.activeSlot, "b")
     assert.equal(promoted.retired, true)
     assert.deepEqual(fake.signals, [])
-    assert.equal(
-      fake.discarded.some((entry) => entry.containerId === "worker-a-live"),
-      true
-    )
+    assert.equal(fake.removed.includes("worker-a-live"), true)
     const stateAfterPromotion = await f.store.readService("worker")
     assert.equal(stateAfterPromotion.slots.b.state, "active")
     assert.equal(stateAfterPromotion.slots.a.state, "retired")
@@ -387,10 +441,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     assert.equal(rolled.generation, 5)
     assert.equal(rolled.digest, "sha256:previous")
     assert.equal(fake.signals.length, 0)
-    assert.equal(
-      fake.discarded.some((entry) => entry.containerId === "worker-b-g4-fake"),
-      true
-    )
+    assert.equal(fake.removed.includes("worker-b-g4-fake"), true)
     const state = await f.store.readService("worker")
     assert.equal(state.slots.a.state, "active")
     assert.equal(state.slots.a.containerId, "worker-a-g5-fake")

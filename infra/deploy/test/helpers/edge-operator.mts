@@ -1,0 +1,135 @@
+// Runs exactly one edge operation with the real Docker adapters and exits, as an operator command
+// would. Every step of a recovery drill therefore starts without anything the previous process kept
+// in memory. The outcome is printed as one JSON line; `killAt` ends the process with SIGKILL.
+import { NginxEdgeOrchestrator, type NginxPaths } from "../../nginx.mts"
+import {
+  DockerEdgeSlotRuntime,
+  DockerNginxController,
+  type DockerEdgeSlotRunSpec,
+} from "../../runtime.mts"
+import { OrchestratorError, StateStore, type EdgeService, type Slot } from "../../state.mts"
+import { NODE_IMAGE } from "./deploy-env.mts"
+
+export const SLOT_SECRET = "SENTINEL_SLOT_TOKEN_123456"
+
+export type EdgeOperatorRequest = {
+  readonly operation: "promote" | "rollback" | "retire" | "recover"
+  readonly service: EdgeService
+  readonly digest?: string
+  readonly killAt?: string
+  readonly failAt?: string
+  readonly context: string
+  readonly environmentId: string
+  readonly nginxContainer: string
+  readonly stateDirectory: string
+  readonly runDir: string
+  readonly user: string
+  readonly paths: NginxPaths
+}
+
+export type EdgeOperatorOutcome = {
+  readonly result?: Record<string, unknown>
+  readonly error?: {
+    readonly code: string
+    readonly message: string
+    readonly details: Readonly<Record<string, unknown>>
+  }
+  readonly logs: readonly Readonly<Record<string, unknown>>[]
+  readonly alerts: readonly Readonly<Record<string, unknown>>[]
+}
+
+// A small slot server on the real socket path. `<service>-<slot>.unready` in the shared run
+// directory makes its readiness fail while it keeps serving, as a degraded process does.
+const server = `
+const http = require("node:http"), fs = require("node:fs")
+const { SLOT_SERVICE: service, SLOT_NAME: slot, SLOT_DIGEST: digest } = process.env
+const socket = "/run/portfolio/" + service + "/" + slot + ".sock"
+fs.rmSync(socket, { force: true })
+console.log("slot started with " + process.env.API_TOKEN)
+const app = http.createServer((request, response) => {
+  const ready = !fs.existsSync("/run/portfolio/" + service + "-" + slot + ".unready")
+  response.writeHead(request.url === "/ready" && !ready ? 503 : 200)
+  response.end(service + "-" + slot + " " + digest)
+})
+app.listen(socket, () => fs.chmodSync(socket, 0o666))
+process.on("SIGTERM", () => process.exit(0))
+`
+
+const probe = `
+require("node:http")
+  .get({ socketPath: process.argv[1], path: "/ready", timeout: 1500 }, (response) =>
+    process.exit(response.statusCode === 200 ? 0 : 1))
+  .on("error", () => process.exit(1))
+`
+
+export const slotRunSpec =
+  (runDir: string, user: string) =>
+  (input: {
+    readonly service: EdgeService
+    readonly slot: Slot
+    readonly digest: string
+  }): DockerEdgeSlotRunSpec => ({
+    image: NODE_IMAGE,
+    entrypoint: "node",
+    command: ["-e", server],
+    network: "none",
+    user,
+    mounts: [{ source: runDir, target: "/run/portfolio" }],
+    env: {
+      SLOT_SERVICE: input.service,
+      SLOT_NAME: input.slot,
+      SLOT_DIGEST: input.digest,
+      API_TOKEN: SLOT_SECRET,
+    },
+    readyCommand: ["node", "-e", probe, `/run/portfolio/${input.service}/${input.slot}.sock`],
+  })
+
+if (process.argv[1] === import.meta.filename) {
+  const request = JSON.parse(process.argv[2] ?? "{}") as EdgeOperatorRequest
+  const logs: Readonly<Record<string, unknown>>[] = []
+  const alerts: Readonly<Record<string, unknown>>[] = []
+  const orchestrator = new NginxEdgeOrchestrator({
+    store: new StateStore({ directory: request.stateDirectory }),
+    controller: new DockerNginxController({
+      context: request.context,
+      container: request.nginxContainer,
+    }),
+    runtime: new DockerEdgeSlotRuntime({
+      context: request.context,
+      environmentId: request.environmentId,
+      runSpec: slotRunSpec(request.runDir, request.user),
+    }),
+    paths: request.paths,
+    pollIntervalMs: 50,
+    timing: {
+      startupTimeoutMs: 6_000,
+      reloadTimeoutMs: 5_000,
+      generationTimeoutMs: 5_000,
+      retireTimeoutMs: 5_000,
+      alertAfterMs: 1_000,
+      terminationTimeoutMs: 5_000,
+    },
+    hook: (stage) => {
+      if (stage === request.killAt) process.kill(process.pid, "SIGKILL")
+      if (stage === request.failAt) throw new Error(`injected ${stage}`)
+    },
+    onLog: (entry) => logs.push(entry),
+    onAlert: (alert) => alerts.push(alert),
+  })
+  const run = (): Promise<unknown> => {
+    if (request.operation === "recover") return orchestrator.recover()
+    if (request.operation === "retire") return orchestrator.retire(request.service)
+    if (request.operation === "rollback") return orchestrator.rollback(request.service)
+    return orchestrator.promote(request.service, request.digest ?? "sha256:next")
+  }
+  const outcome = await run().then(
+    (result) => ({ result }),
+    (error: unknown) => ({
+      error:
+        error instanceof OrchestratorError
+          ? { code: error.code, message: error.message, details: error.details }
+          : { code: "unexpected", message: String(error), details: {} },
+    })
+  )
+  process.stdout.write(`${JSON.stringify({ ...outcome, logs, alerts })}\n`)
+}
