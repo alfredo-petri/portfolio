@@ -224,7 +224,6 @@ describe("production Compose hardening additions (review round 1)", () => {
       "config-upload",
       "backup-verify",
       "heartbeat",
-      "alerts",
     ]) {
       assert.equal(
         service(config, job).image,
@@ -500,6 +499,182 @@ describe("production Compose hardening additions (P3m review round 3)", () => {
     assert.ok(
       productionSourceErrors(missing).some((error) => /SIGNOZ_UI_IMAGE/.test(error)),
       "a missing required image variable must fail validation"
+    )
+  })
+})
+
+describe("production Compose allowlists (P3s review round 1)", () => {
+  const rejected = (
+    overrides: Record<string, Partial<ComposeService>>,
+    pattern: RegExp,
+    label: string
+  ): void => {
+    const errors = productionComposeErrors(productionCompose(overrides))
+    assert.ok(
+      errors.some((error) => pattern.test(error)),
+      `${label} must be refused, got: ${JSON.stringify(errors)}`
+    )
+  }
+
+  it("refuses every mount that is not in the reviewed list", () => {
+    for (const source of ["/var/run", "/run", "/", "/var/run/docker.sock"]) {
+      rejected(
+        { worker: { volumes: [{ type: "bind", source, target: "/host", read_only: true }] } },
+        new RegExp(`worker must not mount bind ${source} at /host`),
+        `bind of ${source}`
+      )
+    }
+    rejected(
+      {
+        "api-a": {
+          volumes: [
+            {
+              type: "bind",
+              source: "/run/portfolio/api",
+              target: "/run/portfolio/api",
+              bind: { propagation: "shared" },
+            },
+          ],
+        },
+      },
+      /api-a must not mount .* with extra options/,
+      "shared propagation"
+    )
+  })
+
+  it("refuses a known volume that points to the host through its driver options", () => {
+    const config = clone(productionCompose())
+    assert.ok(config.volumes)
+    config.volumes["postgres-data"] = {
+      name: "portfolio_postgres-data",
+      driver: "local",
+      driver_opts: { type: "none", o: "bind", device: "/var/run/docker.sock" },
+    }
+    assert.ok(
+      productionComposeErrors(config).some((error) => /postgres-data.*driver_opts/.test(error))
+    )
+    const extra = clone(productionCompose())
+    assert.ok(extra.volumes)
+    extra.volumes["host-data"] = {}
+    assert.ok(productionComposeErrors(extra).some((error) => /unexpected volume/.test(error)))
+  })
+
+  it("refuses service options outside the reviewed list", () => {
+    const options: Record<string, unknown> = {
+      use_api_socket: true,
+      ipc: "host",
+      pid: "host",
+      uts: "host",
+      userns_mode: "host",
+      cgroup: "host",
+      devices: ["/dev/kmsg:/dev/kmsg"],
+      cap_add: ["SYS_ADMIN"],
+      group_add: ["docker"],
+      volumes_from: ["postgres"],
+      extra_hosts: ["host.docker.internal:host-gateway"],
+      dns: ["192.0.2.1"],
+      sysctls: { "net.ipv4.ip_forward": "1" },
+    }
+    for (const [option, value] of Object.entries(options)) {
+      rejected(
+        { worker: { [option]: value } },
+        new RegExp(`worker must not set ${option}\\b`),
+        option
+      )
+    }
+    rejected(
+      {
+        worker: {
+          deploy: {
+            resources: { reservations: { devices: [{ capabilities: ["gpu"], count: 1 }] } },
+          },
+        },
+      },
+      /worker must not reserve host resources or devices/,
+      "device reservation"
+    )
+  })
+
+  it("refuses every security option but no-new-privileges", () => {
+    for (const option of [
+      "seccomp:unconfined",
+      "seccomp=unconfined",
+      "apparmor:unconfined",
+      "apparmor=unconfined",
+      "systempaths=unconfined",
+      "label:disable",
+      "no-new-privileges:false",
+    ]) {
+      rejected({ worker: { security_opt: [option] } }, /worker security_opt accepts only/, option)
+    }
+  })
+
+  it("accepts an image only from a required variable or a pinned upstream default", () => {
+    const source = productionSource()
+    const required = "${PORTFOLIO_WORKER_IMAGE:?set the pinned worker image}"
+    const digest = `ghcr.io/x/y@sha256:${"a".repeat(64)}`
+    for (const reference of [
+      `\${PORTFOLIO_WORKER_IMAGE-${digest}}`,
+      `\${PORTFOLIO_WORKER_IMAGE:-${digest}}`,
+      `\${PORTFOLIO_WORKER_IMAGE:+${digest}}`,
+      `\${PORTFOLIO_WORKER_IMAGE?unset only}`,
+      "$PORTFOLIO_WORKER_IMAGE",
+      digest,
+    ]) {
+      // Another service keeps the required form, so the presence of the variable is not enough.
+      const mutated = source.replace(required, reference).concat(`# ${required}\n`)
+      assert.ok(
+        productionSourceErrors(mutated).some((error) => error.includes(reference)),
+        `${reference} must be refused`
+      )
+    }
+    const mutable = source.replace(/(PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim)@sha256:\w+/, "$1")
+    assert.notEqual(mutable, source)
+    assert.ok(productionSourceErrors(mutable).some((error) => /image reference/.test(error)))
+  })
+
+  it("keeps the product independent of the telemetry", () => {
+    for (const condition of ["service_started", "service_healthy"]) {
+      rejected(
+        { "api-a": { depends_on: { "signoz-otel-collector": { condition } } } },
+        /api-a must not depend on the telemetry/,
+        `api-a waiting for ${condition}`
+      )
+    }
+    rejected(
+      {
+        "signoz-otel-collector": {
+          depends_on: { "signoz-clickhouse": { condition: "service_healthy", required: true } },
+        },
+      },
+      /signoz-otel-collector must depend on signoz-clickhouse with required: false/,
+      "a required telemetry dependency"
+    )
+  })
+
+  it("requires the firewall gate in every networked container", () => {
+    const config = productionCompose()
+    for (const [name, target] of Object.entries(config.services)) {
+      if (Object.keys(target.networks ?? {}).length === 0) continue
+      const mutated = clone(config)
+      service(mutated, name).volumes = (target.volumes as { target: string }[]).filter(
+        (mount) => mount.target !== "/run/portfolio-firewall"
+      )
+      assert.ok(
+        productionComposeErrors(mutated).some((error) => error.includes("portfolio-firewall")),
+        `${name} without the firewall gate must be refused`
+      )
+    }
+  })
+
+  it("runs SELECT 1 with a deadline on postgres and gives the heartbeat no database credential", () => {
+    const weak = clone(productionCompose())
+    service(weak, "postgres").healthcheck = { test: ["CMD-SHELL", "pg_isready -h 127.0.0.1"] }
+    assert.ok(productionComposeErrors(weak).some((error) => /postgres.*SELECT 1/.test(error)))
+    const heartbeat = clone(productionCompose())
+    service(heartbeat, "heartbeat").environment = { DATABASE_URL: "postgres://user:x@postgres/db" }
+    assert.ok(
+      productionComposeErrors(heartbeat).some((error) => /heartbeat.*credential/.test(error))
     )
   })
 })

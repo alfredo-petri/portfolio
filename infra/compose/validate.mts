@@ -9,8 +9,6 @@ type ComposeService = {
   network_mode?: string
   environment?: Record<string, string | null | undefined>
   volumes?: unknown
-  pid?: string
-  cap_add?: string[]
   healthcheck?: { test?: string[] | string }
   restart?: string
   user?: string
@@ -72,7 +70,8 @@ const SERVICE_NETWORKS: Record<string, string[]> = {
   "rum-a": ["net-gateway-collector"],
   "rum-b": ["net-gateway-collector"],
   "signoz-otel-collector": ["net-api-pg", "net-worker-pg", "net-gateway-collector", "net-signoz"],
-  "signoz-ui": ["net-signoz"],
+  "signoz-ui": ["net-signoz", "net-egress-alerts"],
+  "signoz-alert-rules": ["net-signoz"],
   "signoz-ui-forwarder": ["net-signoz"],
   "signoz-keeper": ["net-signoz"],
   "signoz-schema-migrator": ["net-signoz"],
@@ -85,8 +84,129 @@ const SERVICE_NETWORKS: Record<string, string[]> = {
   "erasure-export": ["net-migration-pg", "net-egress-r2"],
   "config-upload": ["net-egress-r2"],
   "backup-verify": ["net-migration-pg", "net-egress-r2"],
-  heartbeat: ["net-migration-pg", "net-egress-heartbeat"],
-  alerts: ["net-egress-alerts"],
+  heartbeat: ["net-egress-heartbeat"],
+}
+
+type Mount = { type: "bind" | "volume"; source: string; target: string; read_only?: boolean }
+
+const bind = (source: string, target = source, read_only = true): Mount => ({
+  type: "bind",
+  source,
+  target,
+  read_only,
+})
+const volume = (source: string, target: string): Mount => ({ type: "volume", source, target })
+
+// Exists only while the host firewall is loaded, so no networked container starts without it.
+export const FIREWALL_GATE = bind("/run/portfolio-firewall/loaded", "/run/portfolio-firewall")
+
+const BACKUPS = bind("/var/lib/portfolio/backups", undefined, false)
+const ALERTING = bind("/opt/portfolio/infra/alerting", "/app/alerting")
+
+// Every mount of each service, besides the firewall gate. Anything else is refused, which covers the
+// Docker socket under any path and named volumes that point to the host.
+const SERVICE_MOUNTS: Record<string, Mount[]> = {
+  postgres: [volume("postgres-data", "/var/lib/postgresql")],
+  "api-a": [bind("/run/portfolio/api", undefined, false)],
+  "api-b": [bind("/run/portfolio/api", undefined, false)],
+  "web-a": [bind("/run/portfolio/web", undefined, false)],
+  "web-b": [bind("/run/portfolio/web", undefined, false)],
+  "rum-a": [bind("/run/portfolio/rum", undefined, false)],
+  "rum-b": [bind("/run/portfolio/rum", undefined, false)],
+  "signoz-otel-collector": [
+    bind("/opt/portfolio/infra/signoz/collector.yaml", "/etc/otel-collector-config.yaml"),
+  ],
+  "signoz-alert-rules": [bind("/opt/portfolio/infra/signoz", "/app/signoz"), ALERTING],
+  "signoz-ui-forwarder": [
+    bind("/opt/portfolio/infra/compose/signoz-ui-forwarder.mjs", "/app/signoz-ui-forwarder.mjs"),
+    bind("/run/portfolio/signoz-ui", undefined, false),
+  ],
+  "signoz-keeper": [
+    volume("signoz-keeper-data", "/var/lib/clickhouse_keeper"),
+    bind("/opt/portfolio/infra/signoz/keeper/keeper.yaml", "/etc/clickhouse-keeper/keeper.yaml"),
+  ],
+  "signoz-retention": [
+    bind("/opt/portfolio/infra/signoz/apply-retention.mjs", "/app/apply-retention.mjs"),
+  ],
+  "signoz-metadata-db": [volume("signoz-metadata-data", "/var/lib/postgresql")],
+  "signoz-clickhouse": [
+    volume("signoz-clickhouse-data", "/var/lib/clickhouse"),
+    bind(
+      "/opt/portfolio/infra/signoz/clickhouse/config.xml",
+      "/etc/clickhouse-server/config.d/zz-portfolio.xml"
+    ),
+    bind(
+      "/opt/portfolio/infra/signoz/clickhouse/users.xml",
+      "/etc/clickhouse-server/users.d/zz-portfolio.xml"
+    ),
+  ],
+  "local-retention": [BACKUPS, bind("/var/lib/portfolio/erasures", undefined, false)],
+  backup: [BACKUPS],
+  "config-upload": [
+    bind("/etc/portfolio/config-payload.json", "/run/portfolio-config/config-payload.json"),
+  ],
+  heartbeat: [ALERTING, bind("/var/lib/portfolio/evidence", "/evidence")],
+}
+
+// Only these options appear in the stack. A new one, such as cap_add, devices, ipc, pid, userns_mode
+// or use_api_socket, needs a review here before it is accepted.
+const SERVICE_OPTIONS = new Set([
+  "cap_drop",
+  "command",
+  "depends_on",
+  "deploy",
+  "entrypoint",
+  "environment",
+  "healthcheck",
+  "image",
+  "init",
+  "logging",
+  "network_mode",
+  "networks",
+  "profiles",
+  "read_only",
+  "restart",
+  "security_opt",
+  "stop_grace_period",
+  "tmpfs",
+  "user",
+  "volumes",
+  "working_dir",
+])
+const TOP_LEVEL_OPTIONS = new Set(["name", "networks", "services", "volumes"])
+
+const describeMount = (mount: Mount): string =>
+  `${mount.type} ${mount.source} at ${mount.target}${mount.read_only ? " read-only" : ""}`
+
+const isEmpty = (value: unknown): boolean =>
+  value === undefined || value === null || Object.keys(value).length === 0
+
+// Compares the rendered mounts with the expected ones, including the options that change what a
+// mount reaches, such as the propagation.
+const mountErrors = (name: string, service: ComposeService, expected: Mount[]): string[] => {
+  const mounts = Array.isArray(service.volumes) ? (service.volumes as unknown[]) : []
+  const found = mounts.map((entry) => {
+    if (typeof entry !== "object" || entry === null) return String(entry)
+    const { type, source, target, read_only, bind, volume, ...others } = entry as Mount & {
+      bind?: Record<string, unknown>
+      volume?: unknown
+    }
+    const plain =
+      isEmpty(others) &&
+      isEmpty(volume) &&
+      Object.entries(bind ?? {}).every(([key, value]) => key === "create_host_path" && !value)
+    const text = describeMount({ type, source, target, read_only })
+    return plain ? text : `${text} with extra options`
+  })
+  const wanted = expected.map(describeMount)
+  return [
+    ...wanted
+      .filter((mount) => !found.includes(mount))
+      .map((mount) => `service ${name} must bind-mount or attach the volume: ${mount}`),
+    ...found
+      .filter((mount) => !wanted.includes(mount))
+      .map((mount) => `service ${name} must not mount ${mount}`),
+  ]
 }
 
 const REQUIRED_SERVICES = Object.keys(SERVICE_NETWORKS)
@@ -105,6 +225,9 @@ const REQUIRED_DIGEST_IMAGE_VARS = [
   "SIGNOZ_CLICKHOUSE_IMAGE",
 ] as const
 
+// Upstream images that are not part of the release manifest.
+const PINNED_IMAGE_VARS = ["PORTFOLIO_POSTGRES_IMAGE", "PORTFOLIO_NODE_IMAGE"] as const
+
 const JOB_SERVICES = [
   "migration",
   "local-retention",
@@ -113,17 +236,37 @@ const JOB_SERVICES = [
   "config-upload",
   "backup-verify",
   "heartbeat",
-  "alerts",
 ] as const
 
 const HARDENED_SERVICES = [
   ...RELEASE_SERVICES,
   ...JOB_SERVICES,
+  "signoz-alert-rules",
   "signoz-ui-forwarder",
   "signoz-retention",
 ] as const
 
-const HEALTHCHECKED_SERVICES = [...RELEASE_SERVICES, "postgres", "signoz-metadata-db"] as const
+const HEALTHCHECKED_SERVICES = [
+  ...RELEASE_SERVICES,
+  "postgres",
+  "signoz-alert-rules",
+  "signoz-clickhouse",
+  "signoz-keeper",
+  "signoz-metadata-db",
+  "signoz-otel-collector",
+  "signoz-ui",
+] as const
+
+const HEALTH_PROBES: Record<string, string> = {
+  // The heartbeat relies on a real query with a deadline.
+  postgres: "statement_timeout",
+  "signoz-alert-rules": "/tmp/provisioned",
+  "signoz-clickhouse": "/ping",
+  "signoz-keeper": "clickhouse-keeper-client",
+  "signoz-metadata-db": "pg_isready",
+  "signoz-otel-collector": "13133",
+  "signoz-ui": "/api/v1/health",
+}
 
 const SERVICE_USERS: Record<string, string> = {
   "api-a": "10002:10002",
@@ -140,18 +283,9 @@ const SERVICE_USERS: Record<string, string> = {
   "config-upload": "10005:10005",
   "backup-verify": "10005:10005",
   heartbeat: "10005:10005",
-  alerts: "10005:10005",
+  "signoz-alert-rules": "10005:10005",
   "signoz-ui-forwarder": "10006:10006",
   "signoz-retention": "10005:10005",
-}
-
-const SOCKET_DIRECTORIES: Record<string, string> = {
-  "api-a": "/run/portfolio/api",
-  "api-b": "/run/portfolio/api",
-  "web-a": "/run/portfolio/web",
-  "web-b": "/run/portfolio/web",
-  "rum-a": "/run/portfolio/rum",
-  "rum-b": "/run/portfolio/rum",
 }
 
 const SOCKET_ENV: Record<string, [string, string]> = {
@@ -206,30 +340,34 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
     if (service.network_mode === "host") add(`service ${name} must not use host networking`)
     if (service.privileged === true) add(`service ${name} must not be privileged`)
-    if (service.pid !== undefined) {
-      add(`service ${name} must not set pid (the host PID namespace is forbidden)`)
+    for (const [option, value] of Object.entries(service)) {
+      if (!SERVICE_OPTIONS.has(option) && value !== undefined)
+        add(`service ${name} must not set ${option}`)
     }
-    if (Array.isArray(service.cap_add) && service.cap_add.length > 0) {
-      add(`service ${name} must not add Linux capabilities (cap_add is forbidden)`)
+    const securityOptions = service.security_opt ?? []
+    if (securityOptions.some((option) => option !== "no-new-privileges:true")) {
+      add(
+        `service ${name} security_opt accepts only no-new-privileges:true (got ${securityOptions.join(", ")})`
+      )
     }
-    if (service.security_opt?.some((option) => /^seccomp(?::|=)unconfined$/i.test(option))) {
-      add(`service ${name} must not disable syscall filtering (seccomp:unconfined)`)
+    const { resources } = (service.deploy ?? {}) as { resources?: Record<string, unknown> }
+    if (Object.keys(resources ?? {}).some((key) => key !== "limits"))
+      add(`service ${name} must not reserve host resources or devices`)
+    if ((service.tmpfs ?? []).some((entry) => !/^\/tmp:rw,noexec,nosuid,nodev,/.test(entry))) {
+      add(`service ${name} accepts only a private noexec tmpfs at /tmp`)
     }
-    const serviceMounts = Array.isArray(service.volumes)
-      ? (service.volumes as Array<string | { source?: unknown; target?: unknown }>)
-      : []
-    for (const mount of serviceMounts) {
-      const source = typeof mount === "string" ? mount : String(mount?.source ?? "")
-      const target = typeof mount === "string" ? mount : String(mount?.target ?? "")
-      if (/docker\.sock/i.test(source) || /docker\.sock/i.test(target)) {
-        add(`service ${name} must not mount docker.sock (the Docker daemon socket)`)
-      }
+    for (const [network, options] of Object.entries(service.networks ?? {})) {
+      if (!isEmpty(options)) add(`service ${name} must use network ${network} without options`)
     }
+    const mounts = SERVICE_MOUNTS[name] ?? []
+    errors.push(
+      ...mountErrors(name, service, isEmpty(service.networks) ? mounts : [FIREWALL_GATE, ...mounts])
+    )
     if (service.build !== undefined) add(`service ${name} must not build images in production`)
     if (typeof service.image !== "string" || !DIGEST_IMAGE.test(service.image)) {
       add(`service ${name} image must be pinned by @sha256 digest`)
     }
-    if (!service.security_opt?.some((option) => /^no-new-privileges(?::true)?$/i.test(option))) {
+    if (!securityOptions.includes("no-new-privileges:true")) {
       add(`service ${name} must set no-new-privileges`)
     }
     const expectedNetworks = SERVICE_NETWORKS[name]
@@ -251,6 +389,36 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
         add(
           `service ${name} networks must be exactly ${sorted(expectedNetworks).join(", ")} (got ${sorted(attached).join(", ") || "none"})`
         )
+      }
+    }
+  }
+
+  for (const option of Object.keys(config)) {
+    if (!TOP_LEVEL_OPTIONS.has(option) && !option.startsWith("x-")) {
+      add(`production Compose must not declare ${option}`)
+    }
+  }
+  const mountedVolumes = Object.values(SERVICE_MOUNTS)
+    .flat()
+    .filter(({ type }) => type === "volume")
+    .map(({ source }) => source)
+  for (const [name, definition] of Object.entries(config.volumes ?? {})) {
+    if (!mountedVolumes.includes(name)) add(`unexpected volume ${name} in production`)
+    const options = Object.keys(definition ?? {}).filter((option) => option !== "name")
+    if (options.length > 0) {
+      add(`volume ${name} must be a plain local volume (got ${options.join(", ")})`)
+    }
+  }
+
+  // The product starts and stays up without the telemetry (T18), and a required dependency that
+  // fails makes Compose abandon the services still waiting.
+  for (const [name, service] of Object.entries(services)) {
+    for (const [dependency, options] of Object.entries(service.depends_on ?? {})) {
+      if (!dependency.startsWith("signoz-")) continue
+      if (!name.startsWith("signoz-")) {
+        add(`service ${name} must not depend on the telemetry service ${dependency}`)
+      } else if ((options as { required?: boolean }).required !== false) {
+        add(`service ${name} must depend on ${dependency} with required: false`)
       }
     }
   }
@@ -351,8 +519,12 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
       add(`service ${name} must define a healthcheck`)
       continue
     }
-    if (name === "postgres" || name === "signoz-metadata-db") {
-      if (!test.includes("pg_isready")) add(`service ${name} healthcheck must use pg_isready`)
+    const probe = HEALTH_PROBES[name]
+    if (probe) {
+      if (!test.includes(probe)) add(`service ${name} healthcheck must probe ${probe}`)
+      if (name === "postgres" && !test.includes("SELECT 1")) {
+        add("service postgres healthcheck must run SELECT 1")
+      }
     } else if (name === "worker") {
       if (!test.includes("/health/ready"))
         add(`service ${name} healthcheck must probe /health/ready`)
@@ -368,20 +540,6 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
         add(`service ${name} healthcheck must probe its own Unix socket`)
       }
     }
-  }
-
-  const postgresVolumes = services["postgres"]?.volumes
-  const postgresMounts = Array.isArray(postgresVolumes)
-    ? (postgresVolumes as Array<string | { type?: string; source?: unknown; target?: unknown }>)
-    : []
-  if (
-    !postgresMounts.some((mount) => {
-      const target = typeof mount === "string" ? mount.split(":")[1] : String(mount?.target ?? "")
-      const source = typeof mount === "string" ? mount.split(":")[0] : String(mount?.source ?? "")
-      return target === "/var/lib/postgresql" && source.length > 0
-    })
-  ) {
-    add("postgres must persist its data in a volume mounted at /var/lib/postgresql")
   }
 
   const postgresHealthy = (name: string, service: ComposeService | undefined) => {
@@ -525,19 +683,6 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
   }
 
-  // Socket bind mounts: the service writes only its own slot directory, which tmpfiles.d owns.
-  for (const [name, directory] of Object.entries(SOCKET_DIRECTORIES)) {
-    const service = services[name]
-    if (!service) continue
-    const mounts = Array.isArray(service.volumes)
-      ? (service.volumes as { type?: string; source?: string; target?: string }[])
-      : []
-    const mount = mounts.find((entry) => entry.target === directory)
-    if (!mount || mount.type !== "bind" || mount.source !== directory) {
-      add(`service ${name} must bind-mount ${directory} at the same path`)
-    }
-  }
-
   // Local retention is a one-shot container on the PostgreSQL network only; no host Node process
   // and no published port (Spec 004, 8.1; P3p requirement).
   const retention = services["local-retention"]
@@ -580,60 +725,12 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     ) {
       add("config-upload must point PORTFOLIO_CONFIG_PAYLOAD_FILE at the read-only payload mount")
     }
-    const mounts = Array.isArray(configUpload.volumes)
-      ? (configUpload.volumes as {
-          type?: string
-          source?: string
-          target?: string
-          read_only?: boolean
-        }[])
-      : []
-    const mount = mounts.find(
-      (entry) => entry.target === "/run/portfolio-config/config-payload.json"
-    )
-    if (
-      !mount ||
-      mount.type !== "bind" ||
-      mount.source !== "/etc/portfolio/config-payload.json" ||
-      mount.read_only !== true
-    ) {
-      add("config-upload must mount /etc/portfolio/config-payload.json read-only")
-    }
   }
 
   // SigNoz self-hosted inventory (Spec 004, 6.1, 10.1, item 6 of PR #29 review): collector and
   // ClickHouse configuration, schema migration, retention consumer and authenticated metadata DB.
-  const mountsFor = (service: ComposeService | undefined) =>
-    Array.isArray(service?.volumes)
-      ? (service.volumes as Array<
-          string | { type?: string; source?: string; target?: string; read_only?: boolean }
-        >)
-      : []
-  const hasBindMount = (
-    name: string,
-    service: ComposeService | undefined,
-    source: string,
-    target: string
-  ) => {
-    const found = mountsFor(service).some((mount) => {
-      if (typeof mount === "string") return false
-      return (
-        mount.type === "bind" &&
-        mount.source === source &&
-        mount.target === target &&
-        mount.read_only === true
-      )
-    })
-    if (!found) add(`service ${name} must bind-mount ${source} read-only at ${target}`)
-  }
   const signozCollector = services["signoz-otel-collector"]
   if (signozCollector) {
-    hasBindMount(
-      "signoz-otel-collector",
-      signozCollector,
-      "/opt/portfolio/infra/signoz/collector.yaml",
-      "/etc/otel-collector-config.yaml"
-    )
     const command = Array.isArray(signozCollector.command)
       ? signozCollector.command.join(" ")
       : String(signozCollector.command ?? "")
@@ -643,18 +740,6 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     for (const key of ["SIGNOZ_CLICKHOUSE_USER", "SIGNOZ_CLICKHOUSE_PASSWORD"]) {
       if (!envString(signozCollector, key)) {
         add(`signoz-otel-collector must set ${key} for authenticated ClickHouse access`)
-      }
-    }
-    for (const dependency of ["signoz-schema-migrator", "signoz-retention"]) {
-      const depends = signozCollector.depends_on?.[dependency] as { condition?: string } | undefined
-      if (depends?.condition !== "service_completed_successfully") {
-        add(`signoz-otel-collector must wait for ${dependency} to complete`)
-      }
-    }
-    for (const dependency of ["signoz-clickhouse", "signoz-keeper"]) {
-      const depends = signozCollector.depends_on?.[dependency] as { condition?: string } | undefined
-      if (depends?.condition !== "service_healthy") {
-        add(`signoz-otel-collector must wait for healthy ${dependency}`)
       }
     }
   }
@@ -687,12 +772,6 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (!command.includes("/app/apply-retention.mjs")) {
       add("signoz-retention must execute the versioned apply-retention.mjs applier")
     }
-    hasBindMount(
-      "signoz-retention",
-      signozRetention,
-      "/opt/portfolio/infra/signoz/apply-retention.mjs",
-      "/app/apply-retention.mjs"
-    )
     for (const key of ["SIGNOZ_CLICKHOUSE_USER", "SIGNOZ_CLICKHOUSE_PASSWORD"]) {
       if (!envString(signozRetention, key)) {
         add(`signoz-retention must set ${key} for authenticated ClickHouse access`)
@@ -724,42 +803,16 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (!/^tcp:\/\/[^:@\s]+:[^@\s]+@signoz-clickhouse:9000/.test(clickhouseDsn)) {
       add("signoz-ui must use the authenticated internal ClickHouse DSN")
     }
-    if (!healthcheckText(signozUi).includes("/api/v1/health")) {
-      add("signoz-ui must define the /api/v1/health healthcheck")
+    if (envString(signozUi, "SIGNOZ_ALERTMANAGER_SIGNOZ_GLOBAL_SMTP__REQUIRE__TLS") !== "true") {
+      add("signoz-ui must require TLS to send alert e-mails")
     }
   }
   const signozClickhouse = services["signoz-clickhouse"]
   if (signozClickhouse) {
-    hasBindMount(
-      "signoz-clickhouse",
-      signozClickhouse,
-      "/opt/portfolio/infra/signoz/clickhouse/config.xml",
-      "/etc/clickhouse-server/config.d/zz-portfolio.xml"
-    )
-    if (!healthcheckText(signozClickhouse).includes("/ping")) {
-      add("signoz-clickhouse must define the /ping healthcheck")
-    }
     for (const key of ["CLICKHOUSE_USER", "CLICKHOUSE_PASSWORD"]) {
       if (!envString(signozClickhouse, key)) {
         add(`signoz-clickhouse must set ${key} (rendering must fail without credentials)`)
       }
-    }
-    const volume = mountsFor(signozClickhouse).some((mount) => {
-      if (typeof mount === "string") return mount.split(":")[1] === "/var/lib/clickhouse"
-      return mount.target === "/var/lib/clickhouse"
-    })
-    if (!volume) add("signoz-clickhouse must persist its data in a volume")
-  }
-  const signozKeeper = services["signoz-keeper"]
-  if (signozKeeper) {
-    hasBindMount(
-      "signoz-keeper",
-      signozKeeper,
-      "/opt/portfolio/infra/signoz/keeper/keeper.yaml",
-      "/etc/clickhouse-keeper/keeper.yaml"
-    )
-    if (!healthcheckText(signozKeeper).includes("clickhouse-keeper-client")) {
-      add("signoz-keeper must define the clickhouse-keeper-client healthcheck")
     }
   }
   const signozMetadata = services["signoz-metadata-db"]
@@ -769,21 +822,8 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
         add(`signoz-metadata-db must set ${key}`)
       }
     }
-    if (!healthcheckText(signozMetadata).includes("pg_isready")) {
-      add("signoz-metadata-db must define the pg_isready healthcheck")
-    }
   }
 
-  const alerts = services["alerts"]
-  if (alerts) {
-    const command = Array.isArray(alerts.command)
-      ? alerts.command.join(" ")
-      : String(alerts.command ?? "")
-    if (!command.includes("/app/alerting/alerts.mjs")) {
-      add("alerts must execute the versioned alert email CLI")
-    }
-    hasBindMount("alerts", alerts, "/opt/portfolio/infra/alerting", "/app/alerting")
-  }
   const heartbeat = services["heartbeat"]
   if (heartbeat) {
     const command = Array.isArray(heartbeat.command)
@@ -792,7 +832,10 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (!command.includes("/app/alerting/heartbeat.mjs")) {
       add("heartbeat must execute the versioned heartbeat CLI")
     }
-    hasBindMount("heartbeat", heartbeat, "/opt/portfolio/infra/alerting", "/app/alerting")
+    // The job reaches the internet, so it must hold no database credential.
+    if (Object.keys(heartbeat.environment ?? {}).some((key) => /DATABASE|POSTGRES/.test(key))) {
+      add("heartbeat must not receive a database credential")
+    }
   }
 
   // Logging rotation defaults: json-file 10 MB x 5.
@@ -804,14 +847,6 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
       logging.options?.["max-file"] !== "5"
     ) {
       add(`service ${name} must keep local stdout logs at 10 MB x 5`)
-    }
-  }
-
-  // Every service uses the Docker default bridge with no host address only when internal; ensure
-  // volume definitions are not accidentally declaring the sockets.
-  for (const [volumeName] of Object.entries(config.volumes ?? {})) {
-    if (/socket|portfolio-web|portfolio-api|portfolio-rum/i.test(volumeName)) {
-      add(`named volume ${volumeName} must not be used for the socket directories`)
     }
   }
 
@@ -835,17 +870,6 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
       limits.memory === ""
     ) {
       add(`service ${name} must declare CPU and memory resource limits`)
-    }
-    const volumes = Array.isArray(entry.volumes) ? entry.volumes : []
-    if (
-      volumes.some(
-        (mount) =>
-          typeof mount === "object" &&
-          mount !== null &&
-          (mount as { source?: string }).source === "/opt/portfolio/operations"
-      )
-    ) {
-      add(`service ${name} must not mount host operations code (/opt/portfolio/operations)`)
     }
   }
 
@@ -871,9 +895,14 @@ export const productionSourceErrors = (source: string): string[] => {
     if (!source.includes(`\${${variable}:?`)) {
       errors.push(`production Compose must require the pinned digest variable ${variable} with :?`)
     }
-    if (source.includes(`\${${variable}:-`)) {
-      errors.push(`production Compose must not provide a default digest for ${variable}`)
-    }
+  }
+  // `${VAR-…}` and `${VAR:+…}` would also give an image a value that did not come from the manifest.
+  for (const [, reference = ""] of directives.matchAll(/^\s*image\s*:\s*(.*?)\s*$/gm)) {
+    const required = /^\$\{([A-Z_]+):\?[^}]*\}$/.exec(reference)?.[1]
+    const pinned = /^\$\{([A-Z_]+):-[^\s}]+@sha256:[0-9a-f]{64}\}$/.exec(reference)?.[1]
+    if (REQUIRED_DIGEST_IMAGE_VARS.some((name) => name === required)) continue
+    if (PINNED_IMAGE_VARS.some((name) => name === pinned)) continue
+    errors.push(`production Compose must not accept the image reference ${reference}`)
   }
   for (const path of [
     "/etc/portfolio/api.env",
@@ -887,7 +916,6 @@ export const productionSourceErrors = (source: string): string[] => {
     "/etc/portfolio/config-upload.env",
     "/etc/portfolio/backup-verify.env",
     "/etc/portfolio/heartbeat.env",
-    "/etc/portfolio/alerts.env",
     "/etc/portfolio/signoz.env",
   ]) {
     if (!source.includes(path))

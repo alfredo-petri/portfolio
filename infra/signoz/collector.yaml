@@ -124,9 +124,8 @@ exporters:
 
 extensions:
   signoz_health_check:
-    endpoint: 0.0.0.0:13133
-  pprof:
-    endpoint: 0.0.0.0:1777
+    # Only the container healthcheck reads it; the collector shares networks with the product.
+    endpoint: 127.0.0.1:13133
 
 service:
   telemetry:
@@ -134,7 +133,6 @@ service:
       encoding: json
   extensions:
     - signoz_health_check
-    - pprof
   pipelines:
     traces:
       receivers: [otlp]

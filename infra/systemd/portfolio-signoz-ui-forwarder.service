@@ -2,7 +2,7 @@
 Description=Portfolio SigNoz UI Unix-socket forwarder
 Documentation=https://github.com/alfredo-petri/portfolio
 Requires=portfolio.service systemd-tmpfiles-setup.service
-After=portfolio.service systemd-tmpfiles-setup.service network-online.target
+After=portfolio.service portfolio-telemetry.service systemd-tmpfiles-setup.service network-online.target
 Wants=network-online.target
 
 [Service]

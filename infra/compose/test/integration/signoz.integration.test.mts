@@ -1,263 +1,224 @@
-// Real SigNoz stack (Spec 004, 6.1, 10.1, DP-01/D-044, T18/T21 and item 6 of the PR #29 review):
-// renders the production Compose SignNoz services with pinned auxiliary digests, applies the
-// schema migration and retention policy, sends OTLP trace/metric/log payloads and verifies them
-// in the authenticated ClickHouse store. Only disposable rootless/CI containers and volumes are used.
+// Real SigNoz stack (Spec 004, 6.1, 10.1, 10.2, DP-01/D-044, T18/T21): the telemetry services of the
+// production Compose file with pinned images. It covers ingestion, retention, limits, the alert
+// e-mails of the four telemetry codes and a restart over the same volumes.
 import assert from "node:assert/strict"
-import { writeFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
-import { productionCompose, ROOT } from "../helpers/compose.mts"
-import {
-  compose,
-  docker,
-  removeDirectory,
-  sandbox,
-  uniqueName,
-  waitFor,
-  writeComposeFixture,
-} from "../helpers/fixture.mts"
+import { TELEMETRY_SERVICES } from "../../../systemd/validate.mts"
+import { ROOT } from "../helpers/compose.mts"
+import { waitFor } from "../helpers/fixture.mts"
+import { CREDENTIALS, ProductionStack } from "../helpers/production-stack.mts"
 
-const DIGESTS = {
-  SIGNOZ_COLLECTOR_IMAGE:
-    "signoz/signoz-otel-collector@sha256:c18e4cbb4f34dfef01523ca0f796c2d4967bc86c9dfde61da62c1b48b9f4eb88",
-  SIGNOZ_UI_IMAGE:
-    "signoz/signoz@sha256:d07c7c4192faa404a0638cfd1709d6063bd278f8292e91357c8d03637906b3ce",
-  SIGNOZ_KEEPER_IMAGE:
-    "clickhouse/clickhouse-keeper@sha256:525b8b0f93ccb371131c46f22a066ea43d33d74aba314203e8044609945d8524",
-  SIGNOZ_CLICKHOUSE_IMAGE:
-    "clickhouse/clickhouse-server@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a",
-} as const
+// Longer runs repeat the restart; the CI does it once.
+const RESTARTS = Number(process.env.PORTFOLIO_SIGNOZ_RESTARTS ?? "1")
+// TimeoutStartSec of the unit that starts these services.
+const UNIT_LIMIT_MS =
+  Number(
+    /^TimeoutStartSec=(\d+)$/m.exec(
+      readFileSync(join(ROOT, "infra/systemd/portfolio-telemetry.service"), "utf8")
+    )?.[1]
+  ) * 1000
 
-const must = <T,>(value: T | undefined | null, message = "missing item"): T => {
-  if (value === undefined || value === null) throw new Error(message)
-  return value
+const CODES = ["http-5xx", "latency", "queue-error-delay", "rum-limits"]
+
+const SEND = `
+const base = "http://signoz-otel-collector:4318"
+const attribute = (key, value) => ({ key, value: typeof value === "number" ? { doubleValue: value } : { stringValue: value } })
+const attributes = (values) => Object.entries(values).map(([key, value]) => attribute(key, value))
+const random = (size) => Array.from({ length: size }, () => Math.floor(Math.random() * 16).toString(16)).join("")
+const nano = (offset = 0) => String(BigInt(Date.now() + offset) * 1000000n)
+const send = async (path, body) => {
+  const response = await fetch(base + path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) })
+  if (response.status !== 200) throw new Error(path + " returned " + response.status)
 }
-
-const NODE_IMAGE =
-  "node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214"
-const CH_USER = "signoz-test-client"
-const CH_PASSWORD = "synthetic-clickhouse-password"
-const META_USER = "signoz-test-meta"
-const META_PASSWORD = "synthetic-metadata-password"
-
-const DSN_METADATA = `postgres://${META_USER}:${META_PASSWORD}@signoz-metadata-db:5432/signoz?sslmode=disable`
-const DSN_CLICKHOUSE = `tcp://${CH_USER}:${CH_PASSWORD}@signoz-clickhouse:9000`
-
-const sendScript = (): string => `
-const base = "http://signoz-otel-collector:4318";
-const now = BigInt(Date.now()) * 1000000n;
-const start = now - 1000000n;
-const traceId = "1234567890abcdef1234567890abcdef";
-const spanId = "1234567890abcdef";
-const resource = {attributes:[
-  {key:"service.name",value:{stringValue:"portfolio-api"}},
-  {key:"service.version",value:{stringValue:"0.4.2"}},
-  {key:"deployment.environment",value:{stringValue:"isolated"}}
-]};
-const trace = {resourceSpans:[{resource,scopeSpans:[{scope:{name:"synthetic",version:"1"},spans:[{traceId,spanId,name:"synthetic.request",kind:2,startTimeUnixNano:String(start),endTimeUnixNano:String(now),attributes:[{key:"http.route",value:{stringValue:"/health/live"}}]}]}]}]};
-const metric = {resourceMetrics:[{resource,scopeMetrics:[{scope:{name:"synthetic",version:"1"},metrics:[{name:"portfolio.synthetic.counter",unit:"1",sum:{dataPoints:[{attributes:[{key:"env",value:{stringValue:"isolated"}}],startTimeUnixNano:String(start),timeUnixNano:String(now),asInt:"1"}],aggregationTemporality:1,isMonotonic:true}}]}]}]};
-const log = {resourceLogs:[{resource,scopeLogs:[{scope:{name:"synthetic",version:"1"},logRecords:[{timeUnixNano:String(now),observedTimeUnixNano:String(now),severityNumber:9,severityText:"INFO",body:{stringValue:"synthetic event"},attributes:[{key:"event.name",value:{stringValue:"synthetic.event"}}],traceId,spanId}]}]}]};
-for (const [path, body] of [["/v1/traces",trace],["/v1/metrics",metric],["/v1/logs",log]]) {
-  const response = await fetch(base+path,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
-  if (response.status !== 200) throw new Error(path + " returned " + response.status);
-  const text = await response.text();
-  if (!text.includes("partialSuccess")) throw new Error(path + " unexpected response");
+const resource = (service, instance) => ({ attributes: attributes({ "service.name": service, "service.version": "0.4.2", "deployment.environment": "isolated", "service.instance.id": instance }) })
+const sendMetrics = (service, instance, metrics) => send("/v1/metrics", { resourceMetrics: [{ resource: resource(service, instance), scopeMetrics: [{ scope: { name: "portfolio" }, metrics }] }] })
+const BOUNDS = [0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000]
+// Cumulative histogram, as the OTLP exporter of the services sends it.
+const requests = (series) => ({ name: "http.server.request.duration", unit: "ms", histogram: { aggregationTemporality: 2, dataPoints: series.map(({ route, status, ms, count }) => {
+  const bucket = BOUNDS.findIndex((bound) => ms <= bound)
+  return { attributes: attributes({ "http.request.method": "POST", "http.route": route, "http.response.status_code": String(status) }), startTimeUnixNano: nano(-60000), timeUnixNano: nano(), count: String(count), sum: ms * count, min: ms, max: ms, explicitBounds: BOUNDS, bucketCounts: [...BOUNDS, 0].map((_, index) => String(index === bucket ? count : 0)) }
+}) } })
+const gauge = (name, value, values = {}) => ({ name, gauge: { dataPoints: [{ attributes: attributes(values), timeUnixNano: nano(), asDouble: value }] } })
+const counter = (name, value) => ({ name, sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints: [{ attributes: attributes({ "messaging.destination.name": "contact.notify" }), startTimeUnixNano: nano(-60000), timeUnixNano: nano(), asInt: String(value) }] } })
+const page = (values) => {
+  const span = ([value, rating], index) => ({ traceId: random(32), spanId: random(16), name: "web_vitals", kind: 1, startTimeUnixNano: nano(index - 10), endTimeUnixNano: nano(index - 10), attributes: attributes({ "page.route": "home_en", "web_vital.name": "CLS", "web_vital.value": value, "web_vital.rating": rating }) })
+  return { resource: resource("portfolio-web", random(32)), scopeSpans: [{ scope: { name: "portfolio.web.rum", version: "1" }, spans: values.map(span) }] }
 }
-// Unauthenticated ClickHouse access must fail (own authentication inside the internal network).
-const unauthorized = await fetch("http://signoz-clickhouse:8123/?query=select%201");
-if (unauthorized.status === 200) throw new Error("ClickHouse accepted unauthenticated HTTP access");
-await unauthorized.body?.cancel();
-const authorized = await fetch("http://signoz-clickhouse:8123/?query=select%201", {
-  headers: { authorization: "Basic " + Buffer.from(${JSON.stringify(CH_USER)} + ":" + ${JSON.stringify(CH_PASSWORD)}).toString("base64") }
-});
-if (authorized.status !== 200) throw new Error("ClickHouse rejected authenticated HTTP access");
-console.log("ingested");
+const pages = (count, values) => send("/v1/traces", { resourceSpans: Array.from({ length: count }, () => page(values)) })
 `
 
-describe(
-  "SigNoz self-hosted stack, schema migration, retention and ingestion (T18/T21)",
-  { timeout: 600_000 },
-  () => {
-    it("ingests trace, metric and log through the collector and applies 7/30/14 day retention", async () => {
-      const prefix = uniqueName("signoznet")
-      const project = uniqueName("signoz")
-      const directory = sandbox("signoz-stack")
-      const rendered = productionCompose(
-        {},
-        {
-          PORTFOLIO_NET_PREFIX: prefix,
-          ...DIGESTS,
-          SIGNOZ_CLICKHOUSE_USER: CH_USER,
-          SIGNOZ_CLICKHOUSE_PASSWORD: CH_PASSWORD,
-          SIGNOZ_METADATA_USER: META_USER,
-          SIGNOZ_METADATA_PASSWORD: META_PASSWORD,
+const API = "a".repeat(32)
+
+// A healthy product: slow and failing health checks and a layout shift later corrected are normal.
+const SEND_NORMAL = `${SEND}
+await sendMetrics("portfolio-api", "${API}", [
+  requests([
+    { route: "/v1/contact-messages", status: 202, ms: 30, count: 40 },
+    { route: "/health/ready", status: 503, ms: 3000, count: 90 },
+  ]),
+  gauge("portfolio.queue.ready_oldest", 299, { "messaging.destination.name": "contact.notify" }),
+  gauge("portfolio.erasure.exhausted_pending", 0),
+])
+await pages(4, [[0.5, "poor"], [0.01, "good"]])
+const now = nano()
+await send("/v1/traces", { resourceSpans: [{ resource: resource("portfolio-api", "${API}"), scopeSpans: [{ scope: { name: "synthetic" }, spans: [{ traceId: "${"1".repeat(32)}", spanId: "${"2".repeat(16)}", name: "synthetic.request", kind: 2, startTimeUnixNano: now, endTimeUnixNano: now }] }] }] })
+await send("/v1/logs", { resourceLogs: [{ resource: resource("portfolio-api", "${API}"), scopeLogs: [{ scope: { name: "synthetic" }, logRecords: [{ timeUnixNano: now, observedTimeUnixNano: now, severityNumber: 9, severityText: "INFO", body: { stringValue: "synthetic.event" }, traceId: "${"1".repeat(32)}", spanId: "${"2".repeat(16)}" }] }] }] })
+`
+
+// The first 5xx and the first failed job of a process create their series.
+const SEND_PROBLEMS = `${SEND}
+await sendMetrics("portfolio-api", "${API}", [
+  requests([
+    { route: "/v1/contact-messages", status: 202, ms: 30, count: 41 },
+    { route: "/v1/contact-messages", status: 500, ms: 1800, count: 5 },
+    { route: "/health/ready", status: 503, ms: 3000, count: 95 },
+  ]),
+  counter("portfolio.job.definitive_failures", 1),
+])
+await pages(12, [[0.01, "good"], [0.3, "poor"]])
+`
+
+// From the network of the RUM gateway only OTLP may answer.
+const PROBE_PORTS = `
+import net from "node:net"
+const open = (port) => new Promise((resolve) => {
+  const socket = net.connect({ host: "signoz-otel-collector", port, timeout: 2000 })
+  const finish = (result) => { socket.destroy(); resolve(result) }
+  socket.on("connect", () => finish(true)).on("error", () => finish(false)).on("timeout", () => finish(false))
+})
+console.log(JSON.stringify(await Promise.all([1777, 13133, 8888, 4318].map(open))))
+`
+
+const PROBE_AUTHENTICATION = `
+const response = await fetch("http://signoz-clickhouse:8123/?query=select%201")
+console.log(response.status)
+`
+
+const DELETE_RULE = `
+const url = "http://signoz-ui:8080"
+const call = async (method, path, body, token) => {
+  const response = await fetch(url + path, { method, headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
+  const text = await response.text()
+  return text ? JSON.parse(text).data : undefined
+}
+const email = "${CREDENTIALS.SIGNOZ_ADMIN_EMAIL}"
+const { orgs } = await call("GET", "/api/v2/sessions/context?email=" + email + "&ref=" + url)
+const { accessToken } = await call("POST", "/api/v2/sessions/email_password", { email, password: "${CREDENTIALS.SIGNOZ_ADMIN_PASSWORD}", orgId: orgs[0].id })
+const { rules } = await call("GET", "/api/v3/rules?limit=200", undefined, accessToken)
+await call("DELETE", "/api/v2/rules/" + rules.find(({ alert }) => alert === "http-5xx").id, undefined, accessToken)
+console.log(rules.length)
+`
+
+describe("SigNoz telemetry stack (T18/T21)", { timeout: 3_600_000 }, () => {
+  it("ingests, limits, alerts by e-mail and restarts over the same volumes", async (t) => {
+    const stack = new ProductionStack({
+      services: (name) => TELEMETRY_SERVICES.includes(name),
+      environment: {
+        "signoz-retention": {
           SIGNOZ_RETENTION_TRACES_DAYS: "7",
           SIGNOZ_RETENTION_METRICS_DAYS: "30",
           SIGNOZ_RETENTION_LOGS_DAYS: "14",
-        }
-      )
-      const serviceNames = [
-        "signoz-keeper",
-        "signoz-metadata-db",
-        "signoz-clickhouse",
-        "signoz-schema-migrator",
-        "signoz-retention",
-        "signoz-ui",
-        "signoz-otel-collector",
-      ] as const
-      const services: Record<string, Record<string, unknown>> = {}
-      for (const name of serviceNames) {
-        const template = structuredClone(rendered.services[name])
-        assert.ok(template, `production Compose must define ${name}`)
-        delete template.env_file
-        delete template.profiles
-        // The fixture mounts the versioned repository files directly instead of /opt/portfolio.
-        if (Array.isArray(template.volumes)) {
-          template.volumes = (template.volumes as Array<Record<string, unknown> | string>).map(
-            (mount) => {
-              if (
-                typeof mount === "string" ||
-                !String(mount.source ?? "").startsWith("/opt/portfolio/")
-              ) {
-                return mount
-              }
-              return {
-                ...mount,
-                source: String(mount.source).replace("/opt/portfolio/", `${ROOT}/`),
-              }
-            }
-          )
-        }
-        services[name] = template
-      }
-      // Use test-local credentials in the rendered environment (never host credentials).
-      for (const name of ["signoz-otel-collector", "signoz-retention", "signoz-clickhouse"]) {
-        const env = must(services[name]).environment as Record<string, string>
-        if (env.CLICKHOUSE_USER) env.CLICKHOUSE_USER = CH_USER
-        if (env.CLICKHOUSE_PASSWORD) env.CLICKHOUSE_PASSWORD = CH_PASSWORD
-        if (env.SIGNOZ_CLICKHOUSE_USER) env.SIGNOZ_CLICKHOUSE_USER = CH_USER
-        if (env.SIGNOZ_CLICKHOUSE_PASSWORD) env.SIGNOZ_CLICKHOUSE_PASSWORD = CH_PASSWORD
-      }
-      const migratorEnv = must(services["signoz-schema-migrator"]).environment as Record<
-        string,
-        string
-      >
-      migratorEnv.SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN = DSN_CLICKHOUSE
-      const uiEnv = must(services["signoz-ui"]).environment as Record<string, string>
-      uiEnv.SIGNOZ_SQLSTORE_POSTGRES_DSN = DSN_METADATA
-      uiEnv.SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN = DSN_CLICKHOUSE
-      const metadataEnv = must(services["signoz-metadata-db"]).environment as Record<string, string>
-      metadataEnv.POSTGRES_USER = META_USER
-      metadataEnv.POSTGRES_PASSWORD = META_PASSWORD
-      for (const name of ["signoz-schema-migrator", "signoz-ui", "signoz-otel-collector"]) {
-        services[name] = {
-          ...must(services[name]),
-          depends_on: structuredClone(must(rendered.services[name]).depends_on),
-        }
-      }
-      const fixture = writeComposeFixture(directory, {
-        name: project,
-        services,
-        networks: rendered.networks,
-        volumes: rendered.volumes,
-      })
-      const env = { PORTFOLIO_NET_PREFIX: prefix }
-      const network = `${prefix}-net-signoz`
-      try {
-        const up = compose(fixture, project, ["up", "-d", "--wait"], {
-          env,
-          timeout: 600_000,
-        })
-        assert.equal(up.status, 0, `${up.stderr}\n${up.stdout}`)
-        for (const name of ["signoz-schema-migrator", "signoz-retention"]) {
-          const id = compose(fixture, project, ["ps", "-a", "-q", name], { env }).stdout.trim()
-          assert.ok(id, `missing one-shot container ${name}`)
-          assert.equal(
-            docker(["inspect", "--format", "{{.State.ExitCode}}", id]).stdout.trim(),
-            "0",
-            `${name} must complete successfully`
-          )
-        }
-        const scriptPath = join(directory, "send.mjs")
-        writeFileSync(scriptPath, sendScript())
-        const run = docker(
-          [
-            "run",
-            "--rm",
-            "--network",
-            network,
-            "-v",
-            `${scriptPath}:/send.mjs:ro`,
-            NODE_IMAGE,
-            "node",
-            "/send.mjs",
-          ],
-          { timeout: 120_000, allowFailure: true }
-        )
-        assert.equal(run.status, 0, `${run.stderr}\n${run.stdout}`)
-        assert.match(run.stdout, /ingested/)
-        const clickhouse = compose(fixture, project, ["ps", "-q", "signoz-clickhouse"], {
-          env,
-        }).stdout.trim()
-        assert.ok(clickhouse)
-        const sql = (query: string): string =>
-          docker(
-            [
-              "exec",
-              clickhouse,
-              "clickhouse-client",
-              "--user",
-              CH_USER,
-              "--password",
-              CH_PASSWORD,
-              "--query",
-              query,
-            ],
-            { timeout: 30_000 }
-          ).stdout.trim()
-        await waitFor(
-          () =>
-            Number(sql("select count() from signoz_traces.signoz_index_v3")) > 0 ? true : undefined,
-          60_000,
-          "trace ingestion"
-        )
-        await waitFor(
-          () =>
-            Number(sql("select count() from signoz_metrics.samples_v4")) > 0 ? true : undefined,
-          60_000,
-          "metric ingestion"
-        )
-        await waitFor(
-          () => (Number(sql("select count() from signoz_logs.logs_v2")) > 0 ? true : undefined),
-          60_000,
-          "log ingestion"
-        )
-        assert.equal(Number(sql("select count() from signoz_traces.signoz_index_v3")), 1)
-        assert.equal(Number(sql("select count() from signoz_metrics.samples_v4")), 1)
-        assert.equal(Number(sql("select count() from signoz_logs.logs_v2")), 1)
-        const ttl = (qualified: string): string => {
-          const [database, table] = qualified.split(".")
-          return sql(
-            `select extract(engine_full, 'TTL (.*?) SETTINGS') from system.tables where database='${database}' and name='${table}'`
-          )
-        }
-        assert.match(ttl("signoz_traces.signoz_index_v3"), /toIntervalSecond\(604800\)/)
-        assert.match(ttl("signoz_logs.logs_v2"), /toIntervalSecond\(1209600\)/)
-        assert.match(ttl("signoz_metrics.samples_v4"), /toIntervalSecond\(2592000\)/)
-        assert.match(ttl("signoz_metrics.time_series_v4_1week"), /toIntervalSecond\(2592000\)/)
-        assert.match(ttl("signoz_logs.logs_v2_resource"), /1209600/)
-        const retentionId = compose(fixture, project, ["ps", "-a", "-q", "signoz-retention"], {
-          env,
-        }).stdout.trim()
-        assert.match(
-          docker(["logs", retentionId]).stdout + docker(["logs", retentionId]).stderr,
-          /retention applied: traces=7d metrics=30d logs=14d/
-        )
-      } finally {
-        compose(fixture, project, ["down", "-v", "--remove-orphans"], { allowFailure: true })
-        removeDirectory(directory)
-      }
+        },
+      },
     })
-  }
-)
+    t.after(() => stack.remove())
+    const start = () => {
+      const startedAt = Date.now()
+      const up = stack.compose(["up", "--detach", "--wait"], { allowFailure: true })
+      assert.equal(up.status, 0, up.stderr)
+      const elapsed = Date.now() - startedAt
+      assert.ok(elapsed < UNIT_LIMIT_MS, `the start took ${elapsed} ms`)
+      return elapsed
+    }
+    const verified = (changes: number) =>
+      waitFor(
+        () =>
+          stack.logs("signoz-alert-rules").includes(`rules=4 changes=${changes}\n`) || undefined,
+        90_000,
+        `alert rules with ${changes} changes`
+      )
+    const rows = (table: string) => Number(stack.sql(`select count() from ${table}`))
+    const ingested = (table: string, minimum: number) =>
+      waitFor(() => rows(table) >= minimum || undefined, 60_000, `rows in ${table}`)
+    const TABLES = [
+      "signoz_traces.signoz_index_v3",
+      "signoz_metrics.samples_v4",
+      "signoz_logs.logs_v2",
+    ]
+    const ttls = () =>
+      stack.sql(
+        `select database, name, extract(engine_full, 'TTL (.*?) SETTINGS') from system.tables
+         where startsWith(database, 'signoz_') and engine like '%MergeTree' order by 1, 2`
+      )
+
+    t.diagnostic(`first start: ${start()} ms`)
+    await verified(5)
+    stack.runScript("net-gateway-collector", SEND_NORMAL)
+    for (const table of TABLES) await ingested(table, 1)
+    assert.equal(rows("signoz_logs.logs_v2"), 1)
+    const initialTtls = ttls()
+    assert.match(initialTtls, /signoz_index_v3\t.*toIntervalSecond\(604800\)/)
+    assert.match(initialTtls, /logs_v2\t.*toIntervalSecond\(1209600\)/)
+    assert.match(initialTtls, /samples_v4\t.*toIntervalSecond\(2592000\)/)
+
+    assert.equal(
+      stack.sql(
+        "select groupArray(value) from system.settings where name in ('max_memory_usage', 'max_memory_usage_for_user')"
+      ),
+      "['536870912','536870912']"
+    )
+    assert.equal(
+      stack.sql(
+        "select name from system.tables where database = 'system' and engine like '%MergeTree' and not match(engine_full, 'TTL')"
+      ),
+      "",
+      "a system table without TTL grows until the disk is full"
+    )
+    assert.deepEqual(JSON.parse(stack.runScript("net-gateway-collector", PROBE_PORTS)), [
+      false,
+      false,
+      false,
+      true,
+    ])
+    assert.notEqual(stack.runScript("net-signoz", PROBE_AUTHENTICATION).trim(), "200")
+
+    // The rules look 2 minutes back and the notification waits 1 minute, so 5 minutes cover a full
+    // evaluation of the normal data.
+    await new Promise((resolve) => setTimeout(resolve, 5 * 60_000))
+    assert.deepEqual(stack.mails(), [], "normal telemetry must not alert")
+    stack.runScript("net-gateway-collector", SEND_PROBLEMS)
+    const subjects = await waitFor(
+      () => {
+        const found = stack.mails().map(({ subject }) => subject)
+        return CODES.every((code) => found.some((subject) => subject.endsWith(` ${code}`)))
+          ? found
+          : undefined
+      },
+      8 * 60_000,
+      "the alert e-mail of the four telemetry codes"
+    )
+    assert.ok(subjects.includes("[portfolio] [critical] http-5xx"), subjects.join())
+    assert.ok(subjects.includes("[portfolio] [warning] latency"), subjects.join())
+    assert.equal(new Set(subjects).size, subjects.length, "one e-mail per alert")
+    assert.ok(stack.mails().every(({ authenticated }) => authenticated))
+
+    // A rule removed in the UI comes back.
+    assert.equal(stack.runScript("net-signoz", DELETE_RULE).trim(), "4")
+    stack.compose(["restart", "signoz-alert-rules"])
+    await verified(1)
+
+    const counted = TABLES.map(rows)
+    for (let restart = 1; restart <= RESTARTS; restart += 1) {
+      stack.compose(["down", "--timeout", "15"])
+      t.diagnostic(`restart ${restart}: ${start()} ms`)
+      await verified(0)
+      for (const [index, table] of TABLES.entries()) {
+        assert.ok(rows(table) >= (counted[index] ?? 0), `restart ${restart} lost rows of ${table}`)
+      }
+      assert.equal(ttls(), initialTtls, `restart ${restart} changed a TTL`)
+    }
+  })
+})

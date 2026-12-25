@@ -1,0 +1,10 @@
+<!-- ClickHouse query limits for the shared VPS (Spec 004, 10.1). Profiles are only read from
+     users.d; the entrypoint creates the authenticated user with this default profile. -->
+<clickhouse>
+  <profiles>
+    <default>
+      <max_memory_usage>536870912</max_memory_usage>
+      <max_memory_usage_for_user>536870912</max_memory_usage_for_user>
+    </default>
+  </profiles>
+</clickhouse>

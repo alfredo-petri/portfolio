@@ -3,7 +3,6 @@ Description=Portfolio non-decrypting backup verification one-shot
 Documentation=https://github.com/alfredo-petri/portfolio
 Requisite=portfolio.service
 After=network-online.target portfolio.service
-OnFailure=portfolio-alert@backup-failed.service
 
 [Service]
 Type=oneshot
@@ -11,5 +10,6 @@ Environment=PORTFOLIO_DOCKER_CONTEXT=default
 EnvironmentFile=-/etc/portfolio/portfolio.env
 EnvironmentFile=-/etc/portfolio/signoz.env
 WorkingDirectory=/opt/portfolio
-ExecStart=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml --profile jobs run --rm --no-deps backup-verify
+# The recorded outcome feeds the alerts and the heartbeat.
+ExecStart=/usr/bin/python3 /opt/portfolio/infra/alerting/evaluator.py run backup-verify -- /usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml --profile jobs run --rm --no-deps backup-verify
 TimeoutStartSec=600

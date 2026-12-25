@@ -1,464 +1,549 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
-import { createServer as createHttpServer } from "node:http"
-import { createServer as createNetServer } from "node:net"
-import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
-import { describe, it } from "node:test"
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { createServer } from "node:http"
+import type { AddressInfo } from "node:net"
+import { join, resolve } from "node:path"
+import { describe, it, type TestContext } from "node:test"
 
-import { ALERT_RULES } from "../../../alerting/rules.mjs"
+import {
+  ALERTING,
+  type Container,
+  EVALUATOR,
+  FakeHost,
+  type ProcessResult,
+  runProcess,
+  type SmtpBehavior,
+} from "../helpers/alerting.mts"
+import { productionCompose } from "../helpers/compose.mts"
 
-const ALERTS_SCRIPT = resolve(import.meta.dirname, "../../../alerting/alerts.mjs")
-const HEARTBEAT_SCRIPT = resolve(import.meta.dirname, "../../../alerting/heartbeat.mjs")
+type Rule = { code: string; evaluator: "host" | "signoz"; severity: string }
+
+const CATALOG = JSON.parse(readFileSync(join(ALERTING, "catalog.json"), "utf8")) as Rule[]
+const ENV_EXAMPLES = resolve(import.meta.dirname, "../../../env")
+const HOUR = 3_600
+const DAY = 24 * HOUR
 
 const must = <T,>(value: T | undefined | null, message = "missing item"): T => {
   if (value === undefined || value === null) throw new Error(message)
   return value
 }
 
-type SpawnResult = { status: number | null; stdout: string; stderr: string }
-
-const run = (script: string, env: Record<string, string | undefined>): Promise<SpawnResult> =>
-  new Promise((resolveRun, reject) => {
-    const child = spawn(process.execPath, [script], {
-      env: { PATH: process.env.PATH, ...env },
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()))
-    child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()))
-    child.on("error", reject)
-    child.on("close", (status) => resolveRun({ status, stdout, stderr }))
-  })
-
-type SmtpSink = {
-  port: number
-  connections: () => number
-  messages: { from: string; to: string; data: string; auth: string[] }[]
-  close: () => Promise<void>
+const startHost = async (t: TestContext, behavior?: SmtpBehavior): Promise<FakeHost> => {
+  const host = await FakeHost.start(behavior)
+  t.after(() => host.close())
+  return host
 }
 
-const startSmtpSink = (options: { rejectAuth?: boolean } = {}): Promise<SmtpSink> =>
-  new Promise((resolveSink, reject) => {
-    const messages: SmtpSink["messages"] = []
-    let connections = 0
-    const server = createNetServer((socket) => {
-      socket.on("error", () => undefined)
-      connections += 1
-      let buffer = ""
-      let inData = false
-      let data = ""
-      const auth: string[] = []
-      let current = { from: "", to: "" }
-      socket.write("220 local.test ESMTP\r\n")
-      socket.on("data", (chunk) => {
-        buffer += chunk.toString("utf8")
-        for (;;) {
-          if (inData) {
-            const end = buffer.indexOf("\r\n.\r\n")
-            if (end < 0) break
-            data += buffer.slice(0, end)
-            buffer = buffer.slice(end + 5)
-            inData = false
-            messages.push({ ...current, data, auth: [...auth] })
-            data = ""
-            socket.write("250 queued\r\n")
-            continue
-          }
-          const index = buffer.indexOf("\r\n")
-          if (index < 0) break
-          const line = buffer.slice(0, index)
-          buffer = buffer.slice(index + 2)
-          if (line.startsWith("EHLO") || line.startsWith("HELO")) {
-            socket.write("250-local.test\r\n250 AUTH PLAIN LOGIN\r\n")
-          } else if (line.startsWith("AUTH PLAIN ")) {
-            const token = line.slice("AUTH PLAIN ".length)
-            auth.push(token)
-            if (options.rejectAuth) socket.write("535 authentication rejected\r\n")
-            else socket.write("235 authenticated\r\n")
-          } else if (line.startsWith("MAIL FROM:")) {
-            current = { from: line.slice("MAIL FROM:".length).replace(/[<>]/g, ""), to: "" }
-            socket.write("250 ok\r\n")
-          } else if (line.startsWith("RCPT TO:")) {
-            current.to = line.slice("RCPT TO:".length).replace(/[<>]/g, "")
-            socket.write("250 ok\r\n")
-          } else if (line === "DATA") {
-            inData = true
-            socket.write("354 end with .\r\n")
-          } else if (line === "QUIT") {
-            socket.write("221 bye\r\n")
-            socket.end()
-          } else {
-            socket.write("250 ok\r\n")
-          }
-        }
-      })
-    })
-    server.once("error", reject)
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address()
-      assert.ok(address && typeof address === "object")
-      resolveSink({
-        port: address.port,
-        connections: () => connections,
-        messages,
-        close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose())),
-      })
-    })
+const container = (host: FakeHost, service: string): Container =>
+  must(host.state.containers[service], service)
+
+const subjects = (host: FakeHost): string[] => host.sink.mails.map(({ subject }) => subject)
+
+// Synthetic condition of every code evaluated on the host. A test below requires one per code.
+const CONDITIONS: Record<string, Record<string, (host: FakeHost) => void>> = {
+  availability: {
+    "origin answers 503": (host) => (host.state.routes["/"] = 503),
+    "API route answers 503": (host) => (host.state.routes["/v1/"] = 503),
+    "PostgreSQL does not answer SELECT 1": (host) =>
+      (container(host, "postgres").health = "unhealthy"),
+    "PostgreSQL is paused": (host) => (container(host, "postgres").status = "paused"),
+    "no API slot is ready": (host) => {
+      container(host, "api-a").health = "unhealthy"
+      delete host.state.containers["api-b"]
+    },
+  },
+  "backup-failed": {
+    "last attempt failed": (host) => host.recordJob("backup", { succeeded: false }),
+    "no recent backup": (host) => host.recordJob("backup", { valid_until: host.now - 1 }),
+    "attempt killed before its end": (host) =>
+      host.recordJob("backup", { started_at: host.now - 2 * HOUR, finished_at: host.now - DAY }),
+    "verification failed": (host) =>
+      host.recordJob("backup-verify", { succeeded: false, codes: ["storage-unavailable"] }),
+  },
+  "backup-set-invalid": {
+    "verification finds an invalid set": (host) =>
+      host.recordJob("backup-verify", { succeeded: false, codes: ["backup-set-invalid"] }),
+  },
+  "disk-usage": { "disk at 70%": (host) => (host.state.disk = 70) },
+  "cpu-usage": { "CPU at 95%": (host) => (host.state.cpu = 95) },
+  "memory-usage": { "RAM at 90%": (host) => (host.state.memoryUsed = 90) },
+  "container-restart": {
+    "restart count increases": (host) => (container(host, "worker").restarts += 1),
+  },
+  "certificate-expiry": {
+    "certificate expires in 10 days": (host) => (host.state.certificateDays = 10),
+    "renewal failed": (host) => (host.state.units["certbot.service"] = "failed"),
+  },
+  "erasure-origin-expiry": {
+    "origin past its deadline": (host) => registerOrigin(host, { due: host.now - 60 }),
+  },
+  "erasure-coverage-delay": {
+    "last export failed": (host) => host.recordJob("erasure-export", { succeeded: false }),
+    "no export within the limit": (host) =>
+      host.recordJob("erasure-export", { valid_until: host.now - 1 }),
+    "delayed batches in storage": (host) =>
+      host.recordJob("backup-verify", { succeeded: false, codes: ["erasure-coverage-delayed"] }),
+  },
+  "stack-degraded": {
+    "ClickHouse stopped": (host) => (container(host, "signoz-clickhouse").status = "exited"),
+    "migrator failed": (host) => (container(host, "signoz-schema-migrator").exit_code = 1),
+    "retention refused": (host) => (container(host, "signoz-retention").exit_code = 1),
+    "alert rules not provisioned": (host) =>
+      (container(host, "signoz-alert-rules").health = "unhealthy"),
+    "firewall not loaded": (host) => (host.state.units["portfolio-firewall.service"] = "failed"),
+  },
+}
+
+const registerOrigin = (host: FakeHost, options: { due: number; discarded?: boolean }): void => {
+  const directory = join(host.origins, "restore-1")
+  mkdirSync(directory, { recursive: true })
+  const instant = new Date(options.due * 1000).toISOString()
+  writeFileSync(
+    join(directory, "origin.json"),
+    JSON.stringify({ discardAfter: instant, discardedAt: options.discarded ? instant : null })
+  )
+}
+
+describe("host alert evaluator (Spec 004, 10.2, D-036, T18)", { concurrency: 4 }, () => {
+  it("fails first: refuses a missing recipient before connecting to SMTP", async (t) => {
+    const host = await startHost(t)
+    const result = await host.evaluate({ ALERTS_RECIPIENT: undefined })
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /ALERTS_RECIPIENT is required/)
+    assert.equal(host.sink.connections(), 0)
   })
 
-const alertsEnv = (port: number): Record<string, string> => ({
-  ALERTS_RECIPIENT: "owner@example.test",
-  ALERTS_SMTP_HOST: "127.0.0.1",
-  ALERTS_SMTP_PORT: String(port),
-  ALERTS_SMTP_TLS: "none",
-  ALERTS_SMTP_FROM: "portfolio@example.test",
-  ALERTS_CODES: "availability,backup-failed,rum-limits",
-})
-
-describe("alert configuration validation (D-036, T18)", () => {
-  it("fails first: refuses a configuration without recipient before connecting to SMTP", async () => {
-    const sink = await startSmtpSink()
-    try {
-      const env = alertsEnv(sink.port)
-      delete env.ALERTS_RECIPIENT
-      const result = await run(ALERTS_SCRIPT, env)
-      assert.equal(result.status, 1)
-      assert.match(result.stderr, /ALERTS_RECIPIENT|recipient/i)
-      assert.equal(sink.connections(), 0, "nothing may connect to SMTP without a recipient")
-      assert.equal(sink.messages.length, 0)
-    } finally {
-      await sink.close()
-    }
+  it("assigns each code of the catalog to an evaluator with a synthetic condition", () => {
+    const codes = CATALOG.map(({ code }) => code)
+    assert.equal(new Set(codes).size, 15)
+    const onHost = CATALOG.filter(({ evaluator }) => evaluator === "host").map(({ code }) => code)
+    assert.deepEqual(Object.keys(CONDITIONS).sort(), onHost.sort())
+    assert.doesNotMatch(JSON.stringify(CATALOG), /@/, "no fixed address")
   })
-})
 
-describe("alert rules catalog (Spec 004, 10.1, T18)", () => {
-  it("defines every required alert category without a fixed address", () => {
-    const codes = new Set(ALERT_RULES.map((rule) => rule.code))
-    assert.equal(codes.size, ALERT_RULES.length, "codes must be unique")
-    const text = ALERT_RULES.map(
-      (rule) => `${rule.code} ${rule.signal} ${rule.summary} ${rule.condition}`
-    ).join("\n")
-    for (const category of [
-      /availability/i,
-      /5xx/i,
-      /latency/i,
-      /queue/i,
-      /backup/i,
-      /disk/i,
-      /cpu/i,
-      /ram|memory/i,
-      /restart/i,
-      /certificate/i,
-      /rum/i,
-    ]) {
-      assert.match(text, category, `alert catalog must cover ${category}`)
-    }
-    assert.match(text, /stack-degraded|production stack/i)
-    assert.match(text, /erasure/i)
-    assert.ok(codes.has("availability"))
-    const rulesSource = readFileSync(
-      resolve(import.meta.dirname, "../../../alerting/rules.mjs"),
-      "utf8"
+  it("knows every long-running service and one-shot of the production Compose", async () => {
+    const { services } = productionCompose()
+    const expected = Object.keys(services).filter((name) => !services[name]?.profiles)
+    const listed = await runProcess(
+      "python3",
+      [
+        "-c",
+        "import json, evaluator as e; print(json.dumps([*e.SERVICES, *e.ONE_SHOTS, *sum(e.SLOTS.values(), ())]))",
+      ],
+      { PATH: process.env.PATH, PYTHONPATH: ALERTING, PYTHONDONTWRITEBYTECODE: "1" }
     )
-    assert.doesNotMatch(rulesSource, /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/)
+    assert.deepEqual((JSON.parse(listed.stdout) as string[]).sort(), expected.sort())
+  })
+
+  it("sends nothing while every signal is normal", async (t) => {
+    const host = await startHost(t)
+    registerOrigin(host, { due: host.now - DAY, discarded: true })
+    const result = await host.run(12)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(result.stderr, "")
+    assert.equal(host.sink.connections(), 0)
+  })
+
+  for (const [code, conditions] of Object.entries(CONDITIONS)) {
+    for (const [condition, apply] of Object.entries(conditions)) {
+      it(`sends ${code} when ${condition}`, async (t) => {
+        const host = await startHost(t)
+        await host.run(1)
+        assert.deepEqual(subjects(host), [])
+        apply(host)
+        await host.run(7)
+        const mail = host.sink.mails.find(({ text }) => text.includes(`code: ${code}\r\n`))
+        assert.ok(mail, `no ${code} in ${JSON.stringify(subjects(host))}`)
+        const { severity } = must(CATALOG.find((rule) => rule.code === code))
+        assert.match(mail.subject, new RegExp(`^\\[portfolio\\] \\[(critical|${severity})\\] `))
+      })
+    }
+  }
+
+  it("waits for the second consecutive failure before reporting the availability", async (t) => {
+    const host = await startHost(t)
+    host.state.routes["/"] = 503
+    await host.run(1)
+    host.state.routes["/"] = 200
+    await host.run(1)
+    host.state.routes["/"] = 503
+    await host.run(1)
+    assert.deepEqual(subjects(host), [])
+    await host.run(1)
+    assert.deepEqual(subjects(host), ["[portfolio] [critical] availability"])
+  })
+
+  it("sends one alert during a day of failed attempts, a daily reminder and the recovery", async (t) => {
+    const host = await startHost(t)
+    for (let attempt = 0; attempt < 95; attempt += 1) {
+      host.advance(15 * 60)
+      host.recordJob("backup", { succeeded: false })
+      await host.observe()
+      assert.equal((await host.evaluate()).status, 0)
+    }
+    assert.deepEqual(subjects(host), ["[portfolio] [critical] backup-failed"])
+    await host.run(30)
+    assert.equal(host.sink.mails.length, 2, "one reminder after 24 hours")
+    host.recordJob("backup", {})
+    await host.run(10)
+    assert.deepEqual(subjects(host).slice(2), ["[portfolio] [resolved] backup-failed"])
+    assert.match(must(host.sink.mails[2]).text, /state: resolved/)
+  })
+
+  it("raises a disk warning to critical at 85%", async (t) => {
+    const host = await startHost(t)
+    host.state.disk = 70
+    await host.run(2)
+    host.state.disk = 85
+    await host.run(3)
+    assert.deepEqual(subjects(host), [
+      "[portfolio] [warning] disk-usage",
+      "[portfolio] [critical] disk-usage",
+    ])
+  })
+
+  it("reports a host state that cannot be observed instead of taking it for healthy", async (t) => {
+    const host = await startHost(t)
+    container(host, "worker").restarts = 1
+    await host.run(1)
+    // Docker is down: no container state, and the e-mail does not depend on it.
+    for (let minute = 0; minute < 12; minute += 1) {
+      host.advance(60)
+      await host.observe()
+      const path = join(host.evidence, "host.json")
+      const observation = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>
+      writeFileSync(path, JSON.stringify({ ...observation, containers: null }))
+      assert.equal((await host.evaluate()).status, 0)
+    }
+    assert.deepEqual(subjects(host), [
+      "[portfolio] [warning] container-restart",
+      "[portfolio] [critical] stack-degraded",
+    ])
+    assert.match(must(host.sink.mails[1]).text, /container states are not observable/)
+
+    const stale = await startHost(t)
+    await stale.observe()
+    for (let minute = 0; minute < 10; minute += 1) {
+      stale.advance(60)
+      await stale.evaluate()
+    }
+    assert.match(subjects(stale).join(), /stack-degraded/)
+  })
+
+  it("records the failure of a Docker client that does not answer", async (t) => {
+    const host = await startHost(t)
+    await host.observe()
+    host.program("docker", "exit 1")
+    const result = await runProcess(
+      "python3",
+      [EVALUATOR, "--evidence", host.evidence, "observe", "--origins", host.origins],
+      { PATH: `${join(host.directory, "bin")}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" }
+    )
+    assert.equal(result.status, 0)
+    assert.match(result.stderr, /containers are not observable/)
+    const observation = JSON.parse(readFileSync(join(host.evidence, "host.json"), "utf8"))
+    assert.equal(observation.containers, null)
+    assert.equal(observation.disks.length, 1)
+  })
+
+  it("reads the state written by the isolated origin library", async (t) => {
+    const { registerIsolatedOrigin } =
+      await import("../../../../packages/operations/src/origin-isolation.ts")
+    const host = await startHost(t)
+    const target = join(host.directory, "old-database")
+    mkdirSync(target)
+    const switchedAt = new Date((host.now - 8 * DAY) * 1000)
+    await registerIsolatedOrigin({
+      directory: join(host.origins, "restore-1"),
+      originId: "restore-1",
+      targetPath: target,
+      clock: { now: async () => switchedAt },
+    })
+    await host.run(1)
+    assert.deepEqual(subjects(host), ["[portfolio] [warning] erasure-origin-expiry"])
   })
 })
 
-describe("alert email delivery and SMTP configuration (D-036, T18)", () => {
-  it("delivers configured alert codes to the configured recipient through a real SMTP dialogue", async () => {
-    const sink = await startSmtpSink()
-    try {
-      const result = await run(ALERTS_SCRIPT, {
-        ...alertsEnv(sink.port),
-        ALERTS_SMTP_USERNAME: "synthetic-user",
-        ALERTS_SMTP_PASSWORD: "synthetic-password-sentinel",
-      })
+describe("job evidence (Spec 004, 10.2, T18)", () => {
+  const runJob = (host: FakeHost, job: string, script: string): Promise<ProcessResult> =>
+    runProcess(
+      "python3",
+      [EVALUATOR, "--evidence", host.evidence, "run", job, "--", "/bin/sh", "-c", script],
+      { PATH: process.env.PATH, PYTHONDONTWRITEBYTECODE: "1" }
+    )
+  const evidence = (host: FakeHost, job: string) =>
+    JSON.parse(readFileSync(join(host.evidence, `${job}.json`), "utf8")) as Record<string, unknown>
+
+  it("dates the last valid backup by the daily set that the job verified", async (t) => {
+    const host = await startHost(t)
+    rmSync(join(host.evidence, "backup.json"))
+    const line = "external backup verified: some-id (daily/2026-12-24/backup-manifest.json)"
+    const result = await runJob(host, "backup", `echo '${line}'`)
+    assert.equal(result.status, 0, result.stderr)
+    assert.match(result.stdout, /external backup verified/, "the journal keeps the output")
+    // 36 hours after the 03:00 UTC schedule of that day, however late the job ran.
+    assert.equal(evidence(host, "backup").valid_until, Date.parse("2026-12-25T15:00:00Z") / 1000)
+
+    const failed = await runJob(host, "backup", "echo 'external backup failed' >&2; exit 3")
+    assert.equal(failed.status, 3, "systemd retries by the exit code")
+    const after = evidence(host, "backup")
+    assert.equal(after.succeeded, false)
+    assert.equal(after.valid_until, Date.parse("2026-12-25T15:00:00Z") / 1000)
+
+    const silent = await runJob(host, "backup", "true")
+    assert.equal(silent.status, 0)
+    assert.equal(evidence(host, "backup").succeeded, false, "a success without a set is no proof")
+  })
+
+  it("matches the output of the backup and verification CLIs", () => {
+    const cli = (name: string) =>
+      readFileSync(
+        resolve(import.meta.dirname, `../../../../packages/operations/src/cli/${name}.ts`),
+        "utf8"
+      )
+    assert.ok(
+      cli("external-backup").includes(
+        "`external backup ${verb}: ${result.manifest.id} (${result.manifestKey})\\n`"
+      )
+    )
+    assert.ok(cli("external-backup").includes("`remote-backup: ${alert.code}\\n`"))
+    assert.ok(cli("verify-backups").includes("`remote-verification: ${alert.code} "))
+  })
+
+  it("keeps the alert codes of the verification", async (t) => {
+    const host = await startHost(t)
+    const result = await runJob(
+      host,
+      "backup-verify",
+      "echo 'remote-verification: backup-set-invalid daily/x action_by=y' >&2; exit 1"
+    )
+    assert.equal(result.status, 1)
+    assert.deepEqual(evidence(host, "backup-verify").codes, ["backup-set-invalid"])
+  })
+})
+
+describe("alert e-mail delivery (D-036, T18)", { concurrency: 4 }, () => {
+  const degraded = async (t: TestContext, behavior?: SmtpBehavior): Promise<FakeHost> => {
+    const host = await startHost(t, behavior)
+    host.state.disk = 90
+    await host.observe()
+    return host
+  }
+
+  it("refuses an invalid or unsafe configuration before connecting", async (t) => {
+    const host = await degraded(t)
+    const credentials = { ALERTS_SMTP_USERNAME: "user", ALERTS_SMTP_PASSWORD: "secret-sentinel" }
+    const cases: Array<[Record<string, string>, RegExp]> = [
+      [{ ALERTS_SMTP_HOST: "" }, /ALERTS_SMTP_HOST is required/],
+      [{ ALERTS_SMTP_HOST: "bad host" }, /ALERTS_SMTP_HOST must be/],
+      [{ ALERTS_SMTP_PORT: "70000" }, /ALERTS_SMTP_PORT must be/],
+      [{ ALERTS_SMTP_TLS: "ssl" }, /ALERTS_SMTP_TLS must be/],
+      [{ ALERTS_SMTP_FROM: "not-an-email" }, /ALERTS_SMTP_FROM must be/],
+      [{ ALERTS_RECIPIENT: "a@b.test\r\nBcc: evil@example.test" }, /ALERTS_RECIPIENT must be/],
+      [{ ALERTS_SMTP_USERNAME: "user" }, /must be provided together/],
+      [{ ALERTS_SMTP_PASSWORD: "secret-sentinel" }, /must be provided together/],
+      [{ ALERTS_SMTP_TIMEOUT_MS: "60000" }, /ALERTS_SMTP_TIMEOUT_MS must be/],
+      [{ ALERTS_SUBJECT_PREFIX: "a\nBcc: x" }, /ALERTS_SUBJECT_PREFIX is invalid/],
+      [{ ALERTS_SMTP_HOST: "192.0.2.1", ...credentials }, /none is only allowed on loopback/],
+      [{ ALERTS_SMTP_HOST: "127.0.0.1.example.test" }, /none is only allowed on loopback/],
+      [
+        { ALERTS_SMTP_HOST: "smtp.example.test", ALERTS_SMTP_TLS: "tls", ALERTS_SMTP_PORT: "587" },
+        /requires port 465/,
+      ],
+    ]
+    for (const [extra, message] of cases) {
+      const result = await host.evaluate(extra)
+      assert.equal(result.status, 1, JSON.stringify(extra))
+      assert.match(result.stderr, message)
+      assert.doesNotMatch(result.stderr, /secret-sentinel/)
+    }
+    assert.equal(host.sink.connections(), 0)
+  })
+
+  it("authenticates and never prints the password, not even when the server echoes it", async (t) => {
+    const credentials = {
+      ALERTS_SMTP_USERNAME: "synthetic-user",
+      ALERTS_SMTP_PASSWORD: "synthetic-password-sentinel",
+    }
+    const token = Buffer.from("\u0000synthetic-user\u0000synthetic-password-sentinel")
+    const accepted = await degraded(t)
+    const sent = await accepted.evaluate(credentials)
+    assert.equal(sent.status, 0, sent.stderr)
+    assert.deepEqual(must(accepted.sink.mails[0]).auth, [token.toString("base64")])
+
+    const rejected = await degraded(t, { rejectAuth: true })
+    const refused = await rejected.evaluate(credentials)
+    assert.equal(refused.status, 1)
+    assert.match(refused.stderr, /delivery failed \(SMTPAuthenticationError 535\)/)
+    assert.ok(!refused.stderr.includes(token.toString("base64")))
+    assert.doesNotMatch(refused.stderr + sent.stdout, /password-sentinel/)
+  })
+
+  it("exits 0 when the server resets the connection after accepting the message", async (t) => {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const host = await degraded(t, { resetAfterQuit: true })
+      const result = await host.evaluate()
       assert.equal(result.status, 0, result.stderr)
-      assert.match(result.stdout, /alert delivered: codes=availability,backup-failed,rum-limits/)
-      assert.equal(sink.messages.length, 1)
-      const message = must(sink.messages[0])
-      assert.equal(message.from, "portfolio@example.test")
-      assert.equal(message.to, "owner@example.test")
-      assert.match(
-        message.data,
-        /Subject: \[portfolio\] \[critical\] availability,backup-failed,rum-limits/
-      )
-      for (const code of ["availability", "backup-failed", "rum-limits"]) {
-        assert.match(message.data, new RegExp(`code: ${code}`))
-      }
-      assert.ok(message.auth.length > 0, "AUTH PLAIN must be used when credentials are configured")
-      assert.equal(
-        Buffer.from(must(message.auth[0]), "base64").toString("utf8"),
-        "\u0000synthetic-user\u0000synthetic-password-sentinel"
-      )
-      assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /synthetic-password-sentinel/)
-    } finally {
-      await sink.close()
+      assert.equal(host.sink.mails.length, 1)
     }
   })
 
-  it("validates every SMTP field and alert code before connecting", async () => {
-    const sink = await startSmtpSink()
-    try {
-      const base = alertsEnv(sink.port)
-      const cases: Array<[Record<string, string>, RegExp]> = [
-        [{ ...base, ALERTS_SMTP_HOST: "" }, /ALERTS_SMTP_HOST/],
-        [{ ...base, ALERTS_SMTP_PORT: "70000" }, /ALERTS_SMTP_PORT/],
-        [{ ...base, ALERTS_SMTP_TLS: "ssl" }, /ALERTS_SMTP_TLS/],
-        [{ ...base, ALERTS_SMTP_FROM: "not-an-email" }, /ALERTS_SMTP_FROM/],
-        [{ ...base, ALERTS_RECIPIENT: "a@b.test\r\nBcc:evil@example.test" }, /ALERTS_RECIPIENT/],
-        [{ ...base, ALERTS_SMTP_USERNAME: "user" }, /USERNAME and ALERTS_SMTP_PASSWORD/],
-        [{ ...base, ALERTS_SMTP_PASSWORD: "only-password" }, /USERNAME and ALERTS_SMTP_PASSWORD/],
-        [{ ...base, ALERTS_CODES: "unknown-code" }, /ALERTS_CODES/],
-      ]
-      for (const [env, message] of cases) {
-        const result = await run(ALERTS_SCRIPT, env)
-        assert.equal(result.status, 1, `expected failure for ${Object.keys(env).join(",")}`)
-        assert.match(result.stderr, message)
-      }
-      assert.equal(sink.connections(), 0, "invalid configuration must not open SMTP connections")
-    } finally {
-      await sink.close()
-    }
-  })
+  it("delivers through a slow server and again after a transient failure, once", async (t) => {
+    const slow = await degraded(t, { delayMs: 400 })
+    assert.equal((await slow.evaluate({ ALERTS_SMTP_TIMEOUT_MS: "1000" })).status, 0)
+    assert.equal(slow.sink.mails.length, 1)
 
-  it("rejects SMTP authentication without leaking the password in the error", async () => {
-    const sink = await startSmtpSink({ rejectAuth: true })
-    try {
-      const result = await run(ALERTS_SCRIPT, {
-        ...alertsEnv(sink.port),
-        ALERTS_SMTP_USERNAME: "synthetic-user",
-        ALERTS_SMTP_PASSWORD: "synthetic-password-sentinel",
-      })
-      assert.equal(result.status, 1)
-      assert.match(result.stderr, /SMTP authentication rejected/)
-      assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /synthetic-password-sentinel/)
-      assert.equal(sink.messages.length, 0)
-    } finally {
-      await sink.close()
-    }
+    const failing = await degraded(t, { failFirst: 2 })
+    assert.equal((await failing.evaluate()).status, 1)
+    await failing.run(1)
+    assert.equal(failing.sink.mails.length, 0)
+    await failing.run(3)
+    assert.deepEqual(subjects(failing), ["[portfolio] [critical] disk-usage"])
   })
 })
 
-describe("external heartbeat job (D-037, T18)", () => {
-  const startHttpSink = (
+describe("external heartbeat (D-037, T18)", { concurrency: 4 }, () => {
+  const SECRET = "secret-token-sentinel"
+  const heartbeat = async (
+    host: FakeHost,
     status = 200
-  ): Promise<{
-    port: number
-    requests: { method: string; url: string; headers: Record<string, string> }[]
-    close: () => Promise<void>
-  }> =>
-    new Promise((resolveSink, reject) => {
-      const requests: { method: string; url: string; headers: Record<string, string> }[] = []
-      const server = createHttpServer((request, response) => {
-        requests.push({
-          method: request.method ?? "",
-          url: request.url ?? "",
-          headers: Object.fromEntries(
-            Object.entries(request.headers).map(([key, value]) => [key, String(value)])
-          ),
-        })
-        response.writeHead(status)
-        response.end("ok")
-      })
-      server.once("error", reject)
-      server.listen(0, "127.0.0.1", () => {
-        const address = server.address()
-        assert.ok(address && typeof address === "object")
-        resolveSink({
-          port: address.port,
-          requests,
-          close: () => new Promise<void>((resolveClose) => server.close(() => resolveClose())),
-        })
-      })
+  ): Promise<ProcessResult & { pings: string[] }> => {
+    const pings: string[] = []
+    const server = createServer((request, response) => {
+      pings.push(request.url ?? "")
+      response.writeHead(status).end("ok")
     })
-
-  const startTcpSink = (): Promise<{ port: number; close: () => Promise<void> }> =>
-    new Promise((resolveSink, reject) => {
-      const sockets = new Set<import("node:net").Socket>()
-      const server = createNetServer((socket) => {
-        socket.on("error", () => undefined)
-        sockets.add(socket)
-        socket.on("close", () => sockets.delete(socket))
-      })
-      server.once("error", reject)
-      server.listen(0, "127.0.0.1", () => {
-        const address = server.address()
-        assert.ok(address && typeof address === "object")
-        resolveSink({
-          port: address.port,
-          close: () => {
-            for (const socket of sockets) socket.destroy()
-            return new Promise<void>((resolveClose) => server.close(() => resolveClose()))
-          },
-        })
-      })
-    })
-
-  it("validates the provider URL as a secret and never echoes it", async () => {
-    const secretUrl = "https://heartbeat.example.test/ping/secret-token-sentinel"
-    const missing = await run(HEARTBEAT_SCRIPT, {
-      HEARTBEAT_URL: "",
-      DATABASE_URL: "postgres://user:pass@127.0.0.1:5432/portfolio",
-    })
-    assert.equal(missing.status, 1)
-    assert.match(missing.stderr, /HEARTBEAT_URL is required/)
-    const insecure = await run(HEARTBEAT_SCRIPT, {
-      HEARTBEAT_URL: secretUrl.replace("https:", "http:"),
-      DATABASE_URL: "postgres://user:pass@127.0.0.1:5432/portfolio",
-    })
-    assert.equal(insecure.status, 1)
-    assert.match(insecure.stderr, /HEARTBEAT_URL must use HTTPS unless it targets loopback/)
-    assert.doesNotMatch(`${insecure.stdout}\n${insecure.stderr}`, /secret-token-sentinel/)
-    const bad = await run(HEARTBEAT_SCRIPT, {
-      HEARTBEAT_URL: "not a url secret-token-sentinel",
-      DATABASE_URL: "postgres://user:pass@127.0.0.1:5432/portfolio",
-    })
-    assert.equal(bad.status, 1)
-    assert.doesNotMatch(`${bad.stdout}\n${bad.stderr}`, /secret-token-sentinel/)
-    const invalidProvider = await run(HEARTBEAT_SCRIPT, {
-      HEARTBEAT_PROVIDER: "Bad Provider",
-      HEARTBEAT_URL: secretUrl,
-      DATABASE_URL: "postgres://user:pass@127.0.0.1:5432/portfolio",
-    })
-    assert.equal(invalidProvider.status, 1)
-    assert.doesNotMatch(
-      `${invalidProvider.stdout}\n${invalidProvider.stderr}`,
-      /secret-token-sentinel/
-    )
-  })
-
-  it("does not ping when the PostgreSQL condition is unreachable", async () => {
-    const http = await startHttpSink()
-    // Reserve a port and close it so the PostgreSQL TCP condition cannot be met.
-    const closed = await startTcpSink()
-    const closedPort = closed.port
-    await closed.close()
+    await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen))
+    const { port } = server.address() as AddressInfo
     try {
-      const secret = "secret-token-sentinel"
-      const result = await run(HEARTBEAT_SCRIPT, {
-        HEARTBEAT_PROVIDER: "healthchecks",
-        HEARTBEAT_URL: `http://127.0.0.1:${http.port}/ping/${secret}`,
-        DATABASE_URL: `postgres://user:database-password-sentinel@127.0.0.1:${closedPort}/portfolio`,
-      })
-      assert.equal(result.status, 0, result.stderr)
-      assert.match(result.stdout, /heartbeat skipped: database unreachable/)
-      assert.equal(http.requests.length, 0)
-      assert.doesNotMatch(
-        `${result.stdout}\n${result.stderr}`,
-        new RegExp(`${secret}|database-password-sentinel`)
+      const result = await runProcess(
+        process.execPath,
+        [join(ALERTING, "heartbeat.mjs"), host.evidence],
+        { HEARTBEAT_URL: `http://127.0.0.1:${port}/ping/${SECRET}` }
       )
-      assert.doesNotMatch(http.requests.map((request) => request.url).join(" "), new RegExp(secret))
+      assert.ok(!`${result.stdout}${result.stderr}`.includes(SECRET))
+      return { ...result, pings }
     } finally {
-      await http.close()
+      server.close()
     }
+  }
+  const healthyHost = async (t: TestContext): Promise<FakeHost> => {
+    const host = await startHost(t)
+    await host.observe()
+    host.touchEvidence("evaluator.ok", 30)
+    return host
+  }
+
+  it("pings only while the database, the API, the backups and the evaluator are healthy", async (t) => {
+    const healthy = await heartbeat(await healthyHost(t))
+    assert.equal(healthy.status, 0, healthy.stderr)
+    assert.deepEqual(healthy.pings, [`/ping/${SECRET}`])
+
+    const problems: Array<[string, (host: FakeHost) => unknown, RegExp]> = [
+      ["paused database", (host) => (container(host, "postgres").status = "paused"), /database/],
+      [
+        "database refusing connections",
+        (host) => (container(host, "postgres").health = "unhealthy"),
+        /database/,
+      ],
+      [
+        "API not ready",
+        (host) => {
+          container(host, "api-a").health = "unhealthy"
+          container(host, "api-b").status = "exited"
+        },
+        /API/,
+      ],
+      [
+        "overdue backup",
+        (host) => host.recordJob("backup", { valid_until: host.now - 1 }),
+        /backup/,
+      ],
+      ["no backup yet", (host) => rmSync(join(host.evidence, "backup.json")), /backup/],
+      ["evaluator stopped", (host) => host.touchEvidence("evaluator.ok", 1_000), /evaluator/],
+    ]
+    for (const [name, apply, reason] of problems) {
+      const host = await healthyHost(t)
+      apply(host)
+      await host.observe()
+      const result = await heartbeat(host)
+      assert.equal(result.status, 0, name)
+      assert.deepEqual(result.pings, [], name)
+      assert.match(result.stdout, reason, name)
+    }
+
+    const one = await healthyHost(t)
+    container(one, "api-b").status = "exited"
+    await one.observe()
+    assert.equal((await heartbeat(one)).pings.length, 1, "one ready slot is enough")
   })
 
-  it("pings the test endpoint only when the condition holds and never leaks the URL", async () => {
-    const http = await startHttpSink()
-    const database = await startTcpSink()
-    try {
-      const secret = "secret-token-sentinel"
-      const url = `http://127.0.0.1:${http.port}/ping/${secret}`
-      const result = await run(HEARTBEAT_SCRIPT, {
-        HEARTBEAT_PROVIDER: "healthchecks",
-        HEARTBEAT_URL: url,
-        DATABASE_URL: `postgres://user:database-password-sentinel@127.0.0.1:${database.port}/portfolio`,
-      })
-      assert.equal(result.status, 0, result.stderr)
-      assert.match(result.stdout, /heartbeat ping sent: provider=healthchecks/)
-      assert.equal(http.requests.length, 1)
-      const request = must(http.requests[0])
-      assert.equal(request.method, "GET")
-      assert.equal(request.url, `/ping/${secret}`)
-      assert.doesNotMatch(
-        `${result.stdout}\n${result.stderr}`,
-        new RegExp(`${secret}|database-password-sentinel`)
+  it("does not ping on stale, missing or malformed evidence", async (t) => {
+    const stale = await healthyHost(t)
+    stale.now -= 1_000
+    await stale.observe()
+    assert.match((await heartbeat(stale)).stdout, /host state is stale/)
+    const malformed = await healthyHost(t)
+    writeFileSync(join(malformed.evidence, "host.json"), "{")
+    assert.deepEqual((await heartbeat(malformed)).pings, [])
+  })
+
+  it("validates the provider URL, reports a rejection and never prints the secret", async (t) => {
+    const host = await healthyHost(t)
+    const rejected = await heartbeat(host, 503)
+    assert.equal(rejected.status, 1)
+    assert.match(rejected.stderr, /rejected \(status 503\)/)
+    for (const [env, message] of [
+      [{}, /HEARTBEAT_URL is required/],
+      [{ HEARTBEAT_URL: `http://heartbeat.example.test/${SECRET}` }, /must use HTTPS/],
+      [{ HEARTBEAT_URL: `https://user:x@example.test/${SECRET}` }, /HEARTBEAT_URL is invalid/],
+      [{ HEARTBEAT_URL: `not a url ${SECRET}` }, /HEARTBEAT_URL is invalid/],
+      [{ HEARTBEAT_URL: "https://example.test", HEARTBEAT_PROVIDER: "Bad Name" }, /PROVIDER/],
+    ] as const) {
+      const result = await runProcess(
+        process.execPath,
+        [join(ALERTING, "heartbeat.mjs"), host.evidence],
+        env
       )
-    } finally {
-      await http.close()
-      await database.close()
-    }
-  })
-
-  it("fails safely when the heartbeat provider rejects the ping without exposing the URL", async () => {
-    const http = await startHttpSink(503)
-    const database = await startTcpSink()
-    try {
-      const secret = "secret-token-sentinel"
-      const result = await run(HEARTBEAT_SCRIPT, {
-        HEARTBEAT_URL: `http://127.0.0.1:${http.port}/ping/${secret}`,
-        DATABASE_URL: `postgres://user:database-password-sentinel@127.0.0.1:${database.port}/portfolio`,
-      })
       assert.equal(result.status, 1)
-      assert.match(result.stderr, /heartbeat rejected \(status 503\)/)
-      assert.doesNotMatch(
-        `${result.stdout}\n${result.stderr}`,
-        new RegExp(`${secret}|database-password-sentinel`)
-      )
-    } finally {
-      await http.close()
-      await database.close()
+      assert.match(result.stderr, message)
+      assert.ok(!`${result.stdout}${result.stderr}`.includes(SECRET))
     }
   })
 })
-describe("host env examples for alerts, heartbeat and SigNoz (P3s)", () => {
-  it("documents every required variable without a fixed recipient or real secret", () => {
-    const alerts = readFileSync(
-      resolve(import.meta.dirname, "../../../env/alerts.env.example"),
+
+describe("host env examples (P3s)", () => {
+  const names = (file: string): string[] =>
+    [...readFileSync(join(ENV_EXAMPLES, file), "utf8").matchAll(/^([A-Z0-9_]+)=/gm)].map(
+      ([, name]) => must(name)
+    )
+
+  it("documents exactly the variables that the evaluator and the heartbeat read", () => {
+    const read = (file: string, pattern: RegExp): string[] => [
+      ...new Set(readFileSync(join(ALERTING, file), "utf8").match(pattern)),
+    ]
+    assert.deepEqual(
+      names("alerts.env.example").sort(),
+      read("evaluator.py", /(?<=")ALERTS_[A-Z_]+(?=")/g).sort()
+    )
+    assert.deepEqual(
+      names("heartbeat.env.example").sort(),
+      read("heartbeat.mjs", /(?<=env\.)HEARTBEAT_[A-Z_]+/g).sort()
+    )
+  })
+
+  it("documents every variable that the SigNoz services and the retention job read", () => {
+    const documented = names("signoz.env.example")
+    const compose = readFileSync(
+      resolve(import.meta.dirname, "../../compose.production.yml"),
       "utf8"
     )
-    for (const name of [
-      "ALERTS_RECIPIENT",
-      "ALERTS_SMTP_HOST",
-      "ALERTS_SMTP_PORT",
-      "ALERTS_SMTP_TLS",
-      "ALERTS_SMTP_FROM",
-      "ALERTS_SMTP_USERNAME",
-      "ALERTS_SMTP_PASSWORD",
-      "ALERTS_SMTP_TIMEOUT_MS",
-      "ALERTS_SUBJECT_PREFIX",
-      "ALERTS_CODES",
-    ]) {
-      assert.match(alerts, new RegExp(`^${name}=`, "m"), `alerts.env.example must document ${name}`)
-    }
-    assert.match(alerts, /ALERTS_RECIPIENT=owner@example\.test/)
-    const heartbeat = readFileSync(
-      resolve(import.meta.dirname, "../../../env/heartbeat.env.example"),
-      "utf8"
-    )
-    for (const name of [
-      "HEARTBEAT_PROVIDER",
-      "HEARTBEAT_URL",
-      "HEARTBEAT_INTERVAL_SECONDS",
-      "DATABASE_URL",
-    ]) {
-      assert.match(
-        heartbeat,
-        new RegExp(`^${name}=`, "m"),
-        `heartbeat.env.example must document ${name}`
-      )
-    }
-    assert.match(heartbeat, /HEARTBEAT_URL=https:\/\/heartbeat\.example\.test\//)
-    const signoz = readFileSync(
-      resolve(import.meta.dirname, "../../../env/signoz.env.example"),
-      "utf8"
-    )
-    for (const name of [
-      "SIGNOZ_METADATA_USER",
-      "SIGNOZ_METADATA_PASSWORD",
-      "SIGNOZ_METADATA_DB",
-      "SIGNOZ_CLICKHOUSE_USER",
-      "SIGNOZ_CLICKHOUSE_PASSWORD",
-      "SIGNOZ_CLICKHOUSE_DB",
-      "SIGNOZ_RETENTION_TRACES_DAYS",
-      "SIGNOZ_RETENTION_METRICS_DAYS",
-      "SIGNOZ_RETENTION_LOGS_DAYS",
-    ]) {
-      assert.match(signoz, new RegExp(`^${name}=`, "m"), `signoz.env.example must document ${name}`)
-    }
+    const retention = readFileSync(join(ALERTING, "../signoz/apply-retention.mjs"), "utf8")
+    const used = new Set([
+      ...[...compose.matchAll(/\$\{(SIGNOZ_[A-Z_]+)/g)].map(([, name]) => must(name)),
+      ...must(retention.match(/SIGNOZ_RETENTION_[A-Z]+_DAYS/g)),
+    ])
+    const internal = /_IMAGE$|^SIGNOZ_UI_SOCKET_PATH$/
+    assert.deepEqual(documented.sort(), [...used].filter((name) => !internal.test(name)).sort())
   })
 })

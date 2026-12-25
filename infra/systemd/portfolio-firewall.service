@@ -11,8 +11,12 @@ AssertPathExists=/etc/portfolio/firewall/portfolio.nft
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/portfolio/firewall/portfolio.nft
+ExecStartPost=/usr/bin/touch /run/portfolio-firewall/loaded
 ExecReload=/usr/sbin/nft -f /etc/portfolio/firewall/portfolio.nft
 ExecStop=/usr/sbin/nft delete table inet portfolio
+# systemd removes the directory when the unit stops or fails, and with it the file that every
+# networked Portfolio container mounts. Apply a new ruleset with reload: a restart stops the stack.
+RuntimeDirectory=portfolio-firewall
 CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=CAP_NET_ADMIN
 NoNewPrivileges=yes

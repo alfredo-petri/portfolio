@@ -99,6 +99,17 @@ x-socket-mount: &api-socket-mount
   target: /run/portfolio/api
   read_only: false
 
+# portfolio-firewall.service creates this file only after the ruleset loads. Without it Docker cannot
+# start a networked Portfolio container, not even one it restarts by itself at boot, and the other
+# containers of the host are not affected.
+x-firewall-gate: &firewall-gate
+  type: bind
+  source: /run/portfolio-firewall/loaded
+  target: /run/portfolio-firewall
+  read_only: true
+  bind:
+    create_host_path: false
+
 services:
   postgres:
     image: ${PORTFOLIO_POSTGRES_IMAGE:-postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5}
@@ -116,6 +127,7 @@ services:
       - -c
       - max_connections=64
     volumes:
+      - *firewall-gate
       - postgres-data:/var/lib/postgresql
     networks:
       net-api-pg: {}
@@ -124,7 +136,11 @@ services:
     healthcheck:
       test:
         - CMD-SHELL
-        - pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+        # A real query: the heartbeat relies on it, and pg_isready accepts a server that cannot
+        # answer. Rotating the administrative password requires the new value here too.
+        - >-
+          PGPASSWORD="$${POSTGRES_PASSWORD}" PGCONNECT_TIMEOUT=2 PGOPTIONS="-c statement_timeout=2000"
+          psql -h 127.0.0.1 -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}" -AtXqc "SELECT 1"
       interval: 5s
       timeout: 3s
       retries: 12
@@ -159,9 +175,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      signoz-otel-collector:
-        condition: service_started
     volumes:
+      - *firewall-gate
       - *api-socket-mount
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m
@@ -197,9 +212,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      signoz-otel-collector:
-        condition: service_started
     volumes:
+      - *firewall-gate
       - *api-socket-mount
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m
@@ -234,10 +248,10 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      signoz-otel-collector:
-        condition: service_started
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m
+    volumes:
+      - *firewall-gate
     networks:
       net-worker-pg: {}
     healthcheck:
@@ -336,10 +350,8 @@ services:
       RUM_GATEWAY_SOCKET_PATH: /run/portfolio/rum/a.sock
       SHUTDOWN_TIMEOUT_MS: "4000"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-otel-collector:4318
-    depends_on:
-      signoz-otel-collector:
-        condition: service_started
     volumes:
+      - *firewall-gate
       - type: bind
         source: /run/portfolio/rum
         target: /run/portfolio/rum
@@ -372,10 +384,8 @@ services:
       RUM_GATEWAY_SOCKET_PATH: /run/portfolio/rum/b.sock
       SHUTDOWN_TIMEOUT_MS: "4000"
       OTEL_EXPORTER_OTLP_ENDPOINT: http://signoz-otel-collector:4318
-    depends_on:
-      signoz-otel-collector:
-        condition: service_started
     volumes:
+      - *firewall-gate
       - type: bind
         source: /run/portfolio/rum
         target: /run/portfolio/rum
@@ -390,29 +400,34 @@ services:
     deploy: *limits-tiny
     logging: *default-logging
 
+  # Telemetry (portfolio-telemetry.service). No product service depends on it, and every dependency
+  # here is optional: a required one that fails makes `up` abandon the services still waiting, which
+  # may include the API and the worker.
   signoz-schema-migrator:
-    # One-shot ClickHouse schema migration from the official SigNoz Compose inventory; the stack
-    # waits for it before the UI, collector and retention job start.
+    # One-shot ClickHouse schema migration from the official SigNoz Compose inventory, limited to
+    # less than the start limit of the unit.
     image: ${SIGNOZ_COLLECTOR_IMAGE:?set the pinned SigNoz collector image}
     entrypoint:
       - /bin/sh
     command:
       - -c
       - |
-        /signoz-otel-collector migrate ready &&
-        /signoz-otel-collector migrate bootstrap &&
-        /signoz-otel-collector migrate sync up &&
-        /signoz-otel-collector migrate async up
+        exec timeout 480 /bin/sh -c '
+          /signoz-otel-collector migrate ready &&
+          /signoz-otel-collector migrate bootstrap &&
+          /signoz-otel-collector migrate sync up &&
+          /signoz-otel-collector migrate async up'
     environment:
       SIGNOZ_OTEL_COLLECTOR_CLICKHOUSE_DSN: tcp://${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}:${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}@signoz-clickhouse:9000
-      SIGNOZ_OTEL_COLLECTOR_TIMEOUT: 10m
+      SIGNOZ_OTEL_COLLECTOR_TIMEOUT: 8m
+    volumes:
+      - *firewall-gate
     networks:
       net-signoz: {}
     depends_on:
       signoz-clickhouse:
         condition: service_healthy
-      signoz-keeper:
-        condition: service_healthy
+        required: false
     security_opt:
       - no-new-privileges:true
     restart: "no"
@@ -436,6 +451,7 @@ services:
       SIGNOZ_CLICKHOUSE_USER: ${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}
       SIGNOZ_CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
     volumes:
+      - *firewall-gate
       - type: bind
         source: /opt/portfolio/infra/signoz/apply-retention.mjs
         target: /app/apply-retention.mjs
@@ -447,6 +463,7 @@ services:
     depends_on:
       signoz-schema-migrator:
         condition: service_completed_successfully
+        required: false
     read_only: true
     cap_drop:
       - ALL
@@ -459,9 +476,6 @@ services:
 
   signoz-otel-collector:
     image: ${SIGNOZ_COLLECTOR_IMAGE:?set the pinned SigNoz collector image}
-    env_file:
-      - path: /etc/portfolio/signoz.env
-        required: false
     command:
       - --config=/etc/otel-collector-config.yaml
     environment:
@@ -469,6 +483,7 @@ services:
       SIGNOZ_CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
       LOW_CARDINAL_EXCEPTION_GROUPING: "false"
     volumes:
+      - *firewall-gate
       - type: bind
         source: /opt/portfolio/infra/signoz/collector.yaml
         target: /etc/otel-collector-config.yaml
@@ -479,14 +494,19 @@ services:
       net-gateway-collector: {}
       net-signoz: {}
     depends_on:
-      signoz-clickhouse:
-        condition: service_healthy
-      signoz-keeper:
-        condition: service_healthy
-      signoz-schema-migrator:
-        condition: service_completed_successfully
       signoz-retention:
         condition: service_completed_successfully
+        required: false
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/127.0.0.1/13133 && printf 'GET / HTTP/1.0\r\n\r\n' >&3 && read -r line <&3 && [[ $$line == *' 200 '* ]]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -496,25 +516,35 @@ services:
 
   signoz-ui:
     image: ${SIGNOZ_UI_IMAGE:?set the pinned SigNoz UI image}
-    env_file:
-      - path: /etc/portfolio/signoz.env
-        required: false
     environment:
       SIGNOZ_SQLSTORE_PROVIDER: postgres
       SIGNOZ_SQLSTORE_POSTGRES_DSN: postgres://${SIGNOZ_METADATA_USER:?set the SigNoz metadata database user}:${SIGNOZ_METADATA_PASSWORD:?set the SigNoz metadata database password}@signoz-metadata-db:5432/${SIGNOZ_METADATA_DB:-signoz}?sslmode=disable
       SIGNOZ_TELEMETRYSTORE_PROVIDER: clickhouse
       SIGNOZ_TELEMETRYSTORE_CLICKHOUSE_DSN: tcp://${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}:${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}@signoz-clickhouse:9000
+      SIGNOZ_STATSREPORTER_ENABLED: "false"
+      SIGNOZ_USER_ROOT_ENABLED: "true"
+      SIGNOZ_USER_ROOT_EMAIL: ${SIGNOZ_ADMIN_EMAIL:-}
+      SIGNOZ_USER_ROOT_PASSWORD: ${SIGNOZ_ADMIN_PASSWORD:-}
+      # E-mail channel transport, from /etc/portfolio/alerts.env. TLS is always required: implicit on
+      # port 465 and STARTTLS on the others.
+      SIGNOZ_ALERTMANAGER_SIGNOZ_GLOBAL_SMTP__SMARTHOST: ${ALERTS_SMTP_HOST:-localhost}:${ALERTS_SMTP_PORT:-587}
+      SIGNOZ_ALERTMANAGER_SIGNOZ_GLOBAL_SMTP__FROM: ${ALERTS_SMTP_FROM:-}
+      SIGNOZ_ALERTMANAGER_SIGNOZ_GLOBAL_SMTP__AUTH__USERNAME: ${ALERTS_SMTP_USERNAME:-}
+      SIGNOZ_ALERTMANAGER_SIGNOZ_GLOBAL_SMTP__AUTH__PASSWORD: ${ALERTS_SMTP_PASSWORD:-}
+      SIGNOZ_ALERTMANAGER_SIGNOZ_GLOBAL_SMTP__REQUIRE__TLS: "true"
+    volumes:
+      - *firewall-gate
     networks:
       net-signoz: {}
+      # Only to send alert e-mails: the firewall limits this network to the SMTP ports.
+      net-egress-alerts: {}
     depends_on:
       signoz-retention:
         condition: service_completed_successfully
+        required: false
       signoz-metadata-db:
         condition: service_healthy
-      signoz-clickhouse:
-        condition: service_healthy
-      signoz-keeper:
-        condition: service_healthy
+        required: false
     healthcheck:
       test:
         - CMD
@@ -532,6 +562,53 @@ services:
     deploy: *limits-small
     logging: *default-logging
 
+  signoz-alert-rules:
+    # Keeps the versioned alert rules and the e-mail channel in SigNoz.
+    <<: *hardening
+    image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - /app/signoz/provision-alerts.mjs
+    environment:
+      NODE_DISABLE_COMPILE_CACHE: "1"
+      SIGNOZ_URL: http://signoz-ui:8080
+      SIGNOZ_METRICS_URL: http://signoz-ui:9090/metrics
+      CATALOG_FILE: /app/alerting/catalog.json
+      SIGNOZ_ADMIN_EMAIL: ${SIGNOZ_ADMIN_EMAIL:-}
+      SIGNOZ_ADMIN_PASSWORD: ${SIGNOZ_ADMIN_PASSWORD:-}
+      ALERTS_RECIPIENT: ${ALERTS_RECIPIENT:-}
+      ALERTS_SUBJECT_PREFIX: ${ALERTS_SUBJECT_PREFIX:-}
+    volumes:
+      - *firewall-gate
+      - type: bind
+        source: /opt/portfolio/infra/signoz
+        target: /app/signoz
+        read_only: true
+      - type: bind
+        source: /opt/portfolio/infra/alerting
+        target: /app/alerting
+        read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    networks:
+      net-signoz: {}
+    healthcheck:
+      # The rules are verified every 5 minutes.
+      test:
+        - CMD
+        - node
+        - -e
+        - if (Date.now() - fs.statSync("/tmp/provisioned").mtimeMs > 720000) process.exit(1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
+    restart: unless-stopped
+    deploy: *limits-tiny
+    logging: *default-logging
+
   signoz-ui-forwarder:
     image: ${PORTFOLIO_NODE_IMAGE:-node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214}
     user: "10006:10006"
@@ -543,6 +620,7 @@ services:
       SIGNOZ_UI_UPSTREAM: http://signoz-ui:8080
       SIGNOZ_UI_SOCKET_PATH: ${SIGNOZ_UI_SOCKET_PATH:-/run/portfolio/signoz-ui/ui.sock}
     volumes:
+      - *firewall-gate
       - type: bind
         source: /opt/portfolio/infra/compose/signoz-ui-forwarder.mjs
         target: /app/signoz-ui-forwarder.mjs
@@ -564,6 +642,7 @@ services:
     depends_on:
       signoz-ui:
         condition: service_healthy
+        required: false
     restart: unless-stopped
     deploy: *limits-tiny
     logging: *default-logging
@@ -574,6 +653,7 @@ services:
       - /usr/bin/clickhouse-keeper
       - --config-file=/etc/clickhouse-keeper/keeper.yaml
     volumes:
+      - *firewall-gate
       - signoz-keeper-data:/var/lib/clickhouse_keeper
       - type: bind
         source: /opt/portfolio/infra/signoz/keeper/keeper.yaml
@@ -608,6 +688,7 @@ services:
       POSTGRES_PASSWORD: ${SIGNOZ_METADATA_PASSWORD:?set the SigNoz metadata database password}
       POSTGRES_DB: ${SIGNOZ_METADATA_DB:-signoz}
     volumes:
+      - *firewall-gate
       - signoz-metadata-data:/var/lib/postgresql
     networks:
       net-signoz: {}
@@ -627,25 +708,28 @@ services:
 
   signoz-clickhouse:
     image: ${SIGNOZ_CLICKHOUSE_IMAGE:?set the pinned SigNoz ClickHouse image}
-    env_file:
-      - path: /etc/portfolio/signoz.env
-        required: false
     environment:
       CLICKHOUSE_USER: ${SIGNOZ_CLICKHOUSE_USER:?set the ClickHouse user}
       CLICKHOUSE_PASSWORD: ${SIGNOZ_CLICKHOUSE_PASSWORD:?set the ClickHouse password}
       CLICKHOUSE_DB: ${SIGNOZ_CLICKHOUSE_DB:-signoz}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     volumes:
+      - *firewall-gate
       - signoz-clickhouse-data:/var/lib/clickhouse
       - type: bind
         source: /opt/portfolio/infra/signoz/clickhouse/config.xml
         target: /etc/clickhouse-server/config.d/zz-portfolio.xml
+        read_only: true
+      - type: bind
+        source: /opt/portfolio/infra/signoz/clickhouse/users.xml
+        target: /etc/clickhouse-server/users.d/zz-portfolio.xml
         read_only: true
     networks:
       net-signoz: {}
     depends_on:
       signoz-keeper:
         condition: service_healthy
+        required: false
     healthcheck:
       test:
         - CMD
@@ -683,6 +767,8 @@ services:
         condition: service_healthy
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    volumes:
+      - *firewall-gate
     networks:
       net-migration-pg: {}
     restart: "no"
@@ -707,6 +793,7 @@ services:
       PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
       PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: /var/lib/portfolio/erasures
     volumes:
+      - *firewall-gate
       - type: bind
         source: /var/lib/portfolio/backups
         target: /var/lib/portfolio/backups
@@ -746,6 +833,7 @@ services:
       PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
       PORTFOLIO_TEMP_DIRECTORY: /var/lib/portfolio/backups/.tmp
     volumes:
+      - *firewall-gate
       - type: bind
         source: /var/lib/portfolio/backups
         target: /var/lib/portfolio/backups
@@ -782,6 +870,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    volumes:
+      - *firewall-gate
     networks:
       net-migration-pg: {}
       net-egress-r2: {}
@@ -808,6 +898,7 @@ services:
     environment:
       PORTFOLIO_CONFIG_PAYLOAD_FILE: /run/portfolio-config/config-payload.json
     volumes:
+      - *firewall-gate
       - type: bind
         source: /etc/portfolio/config-payload.json
         target: /run/portfolio-config/config-payload.json
@@ -840,6 +931,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    volumes:
+      - *firewall-gate
     networks:
       net-migration-pg: {}
       net-egress-r2: {}
@@ -848,8 +941,8 @@ services:
     logging: *default-logging
 
   heartbeat:
-    # External heartbeat ping (D-037); pings only while the PostgreSQL condition holds and never
-    # exposes the provider URL in logs, errors or arguments.
+    # External heartbeat ping (D-037), sent only while the evidence shows a healthy product. It has no
+    # database credential and never exposes the provider URL in logs, errors or arguments.
     <<: *hardening
     profiles:
       - jobs
@@ -859,48 +952,24 @@ services:
       - node
     command:
       - /app/alerting/heartbeat.mjs
-    working_dir: /app
+      - /evidence
     env_file:
       - path: /etc/portfolio/heartbeat.env
         required: false
     volumes:
+      - *firewall-gate
       - type: bind
         source: /opt/portfolio/infra/alerting
         target: /app/alerting
         read_only: true
+      - type: bind
+        source: /var/lib/portfolio/evidence
+        target: /evidence
+        read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
     networks:
-      net-migration-pg: {}
       net-egress-heartbeat: {}
-    restart: "no"
-    deploy: *limits-tiny
-    logging: *default-logging
-
-  alerts:
-    # SMTP/relay alert email delivery (D-036) for the catalog rules and failure hooks.
-    <<: *hardening
-    profiles:
-      - jobs
-    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
-    user: "10005:10005"
-    entrypoint:
-      - node
-    command:
-      - /app/alerting/alerts.mjs
-    working_dir: /app
-    env_file:
-      - path: /etc/portfolio/alerts.env
-        required: false
-    volumes:
-      - type: bind
-        source: /opt/portfolio/infra/alerting
-        target: /app/alerting
-        read_only: true
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
-    networks:
-      net-egress-alerts: {}
     restart: "no"
     deploy: *limits-tiny
     logging: *default-logging

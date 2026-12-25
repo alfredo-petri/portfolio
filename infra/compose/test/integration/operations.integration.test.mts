@@ -11,7 +11,7 @@ import { describe, it } from "node:test"
 import { productionCompose } from "../helpers/compose.mts"
 import {
   bindMountUser,
-  buildOperationsImage,
+  buildReleaseImages,
   compose,
   docker,
   dockerText,
@@ -143,7 +143,7 @@ describe(
   () => {
     it("runs the external backup job against MinIO, verifies it remotely and prunes local residue", async () => {
       const image = `portfolio-p3q-operations:${process.pid}`
-      buildOperationsImage(image)
+      buildReleaseImages({ "runtime-operations": image })
       const project = uniqueName("backup")
       const directory = sandbox("backup-service")
       const containerUser = bindMountUser()

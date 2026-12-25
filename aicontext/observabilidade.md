@@ -14,7 +14,8 @@
 - **`job.discarded`:** job que perdeu o prazo enquanto esperava vaga, com `queue`, `definitive` e `dead_letter`. Conta em `portfolio.job.discarded` e nas métricas de falha.
 - **`telemetry.export-failed`:** o coletor não aceitou um sinal (`traces`, `metrics` ou `logs`). Aparece uma vez por série de falhas; os dados desse intervalo se perdem.
 - **`contact.erase-requeued` e `contact.erase-exhausted`:** quantidades inteiras dos pedidos que voltaram à fila ou esgotaram tentativas, também exportadas sem IDs.
-- **`portfolio.erasure.exhausted_pending`:** gauge sem atributos com a quantidade de pedidos de eliminação `pending` já esgotados, para o alerta da P3s. O `job.failed` leva `error_name` e `error_code` seguros, sem mensagem nem SQL.
+- **`portfolio.queue.ready_oldest`:** gauge por fila com a idade, em segundos, do job pronto mais antigo (0 sem job pronto), usada pelo alerta `queue-error-delay`.
+- **`portfolio.erasure.exhausted_pending`:** gauge sem atributos com a quantidade de pedidos de eliminação `pending` já esgotados, usada pelo mesmo alerta quando aumenta. O `job.failed` leva `error_name` e `error_code` seguros, sem mensagem nem SQL.
 
 **Implementado na P3i (gateway RUM, [spec 004, 10.2 e 10.3](../specs/004-infraestrutura.md#103-matriz-única-rum-t20-t30-e-t35)):** o gateway `@portfolio/rum-gateway` exporta os próprios sinais por `@portfolio/telemetry` com `service.name=portfolio-rum-gateway`, `service.version`/`vcs.revision` e `deployment.environment` pela regra única; seus logs locais e exportados carregam `trace_id`/`span_id` do span HTTP e passam pela lista fechada de campos antes de sair, sem corpo, cabeçalhos, URL ou IP. Cada lote RUM validado é reconstruído com o recurso `service.name=portfolio-web` e `deployment.environment` carimbado pelo gateway (`preview`/`isolated` é o modo de runtime; `production` é o `deployment.environment` do descritor; demais modos usam `DEPLOYMENT_ENVIRONMENT`), sem repasse do payload original. O campo reservado `deployment.environment` recebido (qualquer valor ou tipo) é removido/substituído antes da validação e contado no medidor `portfolio.rum.deployment_environment_replaced` (sem atributos); nunca causa `400` por si só. `RUM_SAMPLE_RATIO` é aplicado por lote no gateway, porque o navegador não conhece o valor; lote descartado não chega ao coletor. O repasse ao coletor tem 1 s de prazo, uma tentativa, sem fila e com limite de encaminhamentos simultâneos; falha ou resposta não-2xx vira `503` sem afetar os healthchecks e sem expor o endereço do coletor. A recusa por excesso de conexões responde `503` curto e conta em `http.server.request.duration` com método `OTHER`, rota `unmatched` e status `503`, sem dados do cliente. O gateway não cria exporter próprio extra: usa o mesmo endpoint interno e allowlist/redação da P3g; o span HTTP do gateway usa o início real da requisição (`startTime`) e o fim pelo relógio monotônico, e sua duração acompanha a métrica `http.server.request.duration` inclusive sob salto do relógio de parede. Rejeições de timestamp fora da janela de 24 h no passado a 5 min no futuro (`RUM_TIMESTAMP_PAST_WINDOW_MS`/`RUM_TIMESTAMP_FUTURE_WINDOW_MS`) não exportam nem logam conteúdo, e cabeçalhos automáticos descartados (inclusive não ASCII/repetidos) nunca chegam a atributos, logs ou coletor.
 
@@ -37,7 +38,12 @@ Antes do deploy, dimensionar [SigNoz em Docker](https://signoz.io/docs/install/d
 
 ## SigNoz, retenção, alertas e heartbeat (P3s)
 
-O Compose de produção em `infra/compose/compose.production.yml` sobe o inventário oficial do SigNoz — UI, coletor OTLP geral, Keeper, banco de metadados PostgreSQL e ClickHouse — em `net-signoz`/redes internas, sem porta publicada e com autenticação própria. A configuração versionada fica em `infra/signoz/collector.yaml` (pipelines OTLP para traces, métricas, logs e meter/metadata), `infra/signoz/clickhouse/config.xml` (topologia de cluster de nó único, Keeper e limites conservadores de memória) e `infra/signoz/keeper/keeper.yaml`. O serviço one-shot `signoz-schema-migrator` roda `migrate ready`, `bootstrap`, `sync up` e `async up` antes da UI e do coletor; `signoz-retention` executa `infra/signoz/apply-retention.mjs`, valida os dias de retenção e aplica `ALTER TABLE ... MODIFY TTL` nas tabelas de traces, métricas e logs (padrões 7/30/14 dias, faixa 1–90). A UI continua exposta apenas pelo encaminhador em socket Unix com ACL do operador.
+O Compose de produção sobe o inventário oficial do SigNoz (UI, coletor OTLP, Keeper, banco de metadados PostgreSQL e ClickHouse) em redes internas, sem porta publicada e com autenticação própria. A UI só é acessível pelo encaminhador em socket Unix. A configuração versionada fica em [`infra/signoz`](../infra/signoz).
+
+- **A telemetria nunca segura o produto:** nenhum serviço de produto tem `depends_on` da telemetria, e toda dependência entre serviços do SigNoz usa `required: false`. Uma dependência obrigatória que falha faz o `docker compose up` abandonar os serviços que ainda esperavam, inclusive a API. `portfolio.service` sobe só o produto; `portfolio-telemetry.service` sobe o SigNoz depois, e sua falha aparece no alerta `stack-degraded`.
+- **ClickHouse:** não reduza `background_*_schedule_pool_size`. Cada tabela replicada e cada DDL distribuído ocupa uma vaga, e com 4 a migração de schema trava ao religar com volumes existentes. Limites por consulta (`<profiles>`) só valem em `users.d` (`clickhouse/users.xml`); em `config.d` são ignorados. As tabelas de log do próprio ClickHouse estão desligadas, porque crescem sem limite. Ao trocar a versão, confira se surgiu outra (o teste de integração reprova).
+- **Retenção:** `signoz-retention` valida os dias (1 a 90) e aplica os TTLs depois da migração. Com valor inválido, ele falha, o coletor continua com o TTL padrão do SigNoz e `stack-degraded` avisa.
+- **Coletor:** só as portas OTLP 4317 e 4318 atendem fora do contêiner. A saúde fica em loopback, e não há pprof.
 
 ### Variáveis de `/etc/portfolio/signoz.env`
 
@@ -51,42 +57,60 @@ Modelo fictício em `infra/env/signoz.env.example` (copiar para o host, `root:ro
 | `SIGNOZ_CLICKHOUSE_USER` | Usuário do ClickHouse (obrigatório; o coletor, a UI e a retenção usam) | `signoz_telemetry` |
 | `SIGNOZ_CLICKHOUSE_PASSWORD` | Senha do ClickHouse (obrigatória, segredo do host) | `synthetic-clickhouse-password` |
 | `SIGNOZ_CLICKHOUSE_DB` | Banco padrão do ClickHouse (padrão `signoz`) | `signoz` |
+| `SIGNOZ_ADMIN_EMAIL` | Administrador que o SigNoz cria ao iniciar; abre a UI e provisiona as regras (obrigatório) | `owner@example.test` |
+| `SIGNOZ_ADMIN_PASSWORD` | Senha do administrador (obrigatória, segredo do host; 12 ou mais caracteres com maiúscula, minúscula, número e símbolo) | `Synthetic-admin-password-1` |
 | `SIGNOZ_RETENTION_TRACES_DAYS` | Retenção de traces em dias (1–90, padrão 7) | `7` |
 | `SIGNOZ_RETENTION_METRICS_DAYS` | Retenção de métricas em dias (1–90, padrão 30) | `30` |
 | `SIGNOZ_RETENTION_LOGS_DAYS` | Retenção de logs em dias (1–90, padrão 14) | `14` |
 
 ### Variáveis de `/etc/portfolio/alerts.env`
 
-Modelo fictício em `infra/env/alerts.env.example` (copiar para o host como `root:root` `0600`; exemplos não são credenciais reais):
+Modelo fictício em `infra/env/alerts.env.example` (`root:root` `0600`). O avaliador do host e o canal de e-mail do SigNoz usam os mesmos valores.
 
 | Variável | Para que serve | Exemplo fictício |
 | --- | --- | --- |
-| `ALERTS_RECIPIENT` | Destinatário configurável dos alertas (obrigatório; sem endereço fixo na spec/código; ausência recusada antes de qualquer conexão) | `owner@example.test` |
-| `ALERTS_SMTP_HOST` | Host/relay SMTP configurado fora da imagem (obrigatório) | `smtp.example.test` |
-| `ALERTS_SMTP_PORT` | Porta SMTP (obrigatória, 1–65535; o firewall libera 25/465/587) | `587` |
-| `ALERTS_SMTP_TLS` | Modo TLS: `none` só em teste isolado, `starttls` ou `tls` no host (padrão `starttls`) | `starttls` |
-| `ALERTS_SMTP_FROM` | Remetente configurado (obrigatório, e-mail válido) | `portfolio-alerts@example.test` |
-| `ALERTS_SMTP_USERNAME` | Usuário do relay (opcional; se definido, exige senha) | `synthetic-relay-user` |
-| `ALERTS_SMTP_PASSWORD` | Senha do relay (opcional, segredo do host; nunca em log/imagem/Git) | `synthetic-relay-password` |
-| `ALERTS_SMTP_TIMEOUT_MS` | Prazo de cada diálogo SMTP em ms (1000–60000, padrão 10000) | `10000` |
-| `ALERTS_SUBJECT_PREFIX` | Prefixo fixo do assunto (padrão `[portfolio]`, sem CRLF) | `[portfolio]` |
-| `ALERTS_CODES` | Códigos do catálogo separados por vírgula para a invocação (obrigatório; hooks systemd sobrescrevem com `-e ALERTS_CODES=<código>`) | `availability` |
+| `ALERTS_RECIPIENT` | Destinatário dos alertas (obrigatório; a ausência é recusada antes de qualquer conexão) | `owner@example.test` |
+| `ALERTS_SMTP_HOST` | Host do relay SMTP (obrigatório) | `smtp.example.test` |
+| `ALERTS_SMTP_PORT` | Porta (obrigatória; o firewall libera 25, 465 e 587 para o SigNoz) | `587` |
+| `ALERTS_SMTP_TLS` | `starttls` (padrão) ou `tls`, que exige a porta 465. `none` só é aceito em loopback, para teste | `starttls` |
+| `ALERTS_SMTP_FROM` | Remetente (obrigatório) | `portfolio-alerts@example.test` |
+| `ALERTS_SMTP_USERNAME` | Usuário do relay (opcional; exige a senha) | `synthetic-relay-user` |
+| `ALERTS_SMTP_PASSWORD` | Senha do relay (opcional, segredo do host) | `synthetic-relay-password` |
+| `ALERTS_SMTP_TIMEOUT_MS` | Prazo de cada etapa SMTP no avaliador, de 1000 a 30000 (padrão 10000) | `10000` |
+| `ALERTS_SUBJECT_PREFIX` | Prefixo do assunto (padrão `[portfolio]`) | `[portfolio]` |
 
 ### Variáveis de `/etc/portfolio/heartbeat.env`
 
-Modelo fictício em `infra/env/heartbeat.env.example` (`root:root` `0600`; `HEARTBEAT_URL` é segredo do host e nunca deve ir para log, erro, argv ou Git):
+Modelo fictício em `infra/env/heartbeat.env.example` (`root:root` `0600`). O job tem saída à internet e, por isso, não recebe credencial de banco.
 
 | Variável | Para que serve | Exemplo fictício |
 | --- | --- | --- |
-| `HEARTBEAT_PROVIDER` | Identificador do provedor externo configurável (padrão `healthchecks`; qualquer provedor exige autorização/validação) | `healthchecks` |
-| `HEARTBEAT_URL` | URL secreta de ping do provedor (obrigatória; HTTPS, exceto loopback em teste isolado; sem credenciais/fragmento) | `https://heartbeat.example.test/ping/synthetic-check-token-0001` |
-| `HEARTBEAT_INTERVAL_SECONDS` | Intervalo esperado do timer em segundos (60–3600, padrão 300) | `300` |
-| `DATABASE_URL` | URL PostgreSQL usada apenas para verificar a condição de porta alcançável antes de pingar (obrigatória; credenciais do host, nunca logadas) | `postgres://portfolio_backup:synthetic-db-password@postgres:5432/portfolio` |
+| `HEARTBEAT_PROVIDER` | Identificador do provedor (padrão `healthchecks`; outro provedor exige autorização e o endereço no firewall) | `healthchecks` |
+| `HEARTBEAT_URL` | URL secreta de ping (obrigatória; HTTPS fora de loopback). Nunca vai para log, erro ou argumento | `https://heartbeat.example.test/ping/synthetic-check-token-0001` |
 
-### Alertas por e-mail e heartbeat externo
+O intervalo é o de `portfolio-heartbeat.timer` (5 minutos). Para mudá-lo, crie um drop-in da unidade no host e ajuste o período no provedor.
 
-- **Catálogo:** `infra/alerting/rules.mjs` define códigos estáveis para disponibilidade, `http-5xx`, latência, fila, backup falho/atraso/corrupção, disco 70/85%, CPU, RAM, reinícios de contêiner, certificado, limites de RUM/Web Vitals, vencimento da origem isolada, atraso de cobertura de eliminações e `stack-degraded`. Nenhum destinatário ou endereço fixo existe no código ou na spec.
-- **Transporte:** `infra/alerting/alerts.mjs` (com `smtp.mjs`, sem dependência npm) valida a configuração antes de conectar: `ALERTS_RECIPIENT` é obrigatório e recusado primeiro (teste que falha sem destinatário), `ALERTS_SMTP_HOST`, `ALERTS_SMTP_PORT` (1–65535; o firewall permite 25/465/587), `ALERTS_SMTP_TLS` (`none` só em teste isolado, `starttls`/`tls` no host), `ALERTS_SMTP_FROM`, `ALERTS_SMTP_USERNAME`/`ALERTS_SMTP_PASSWORD` (par opcional), `ALERTS_SMTP_TIMEOUT_MS` (1000–60000) e `ALERTS_CODES`. O envio usa diálogo SMTP real (AUTH PLAIN com fallback LOGIN) e nunca grava credenciais ou o corpo fora do serviço SMTP configurado. Modelo em `infra/env/alerts.env.example`.
-- **Heartbeat:** `infra/alerting/heartbeat.mjs` valida `HEARTBEAT_PROVIDER` (identificador em minúsculas; padrão configurável `healthchecks`), `HEARTBEAT_URL` (URL secreta; HTTPS, exceto loopback em teste), `HEARTBEAT_INTERVAL_SECONDS` (60–3600, padrão 300) e `DATABASE_URL`. O ping só é enviado quando a porta PostgreSQL indicada em `DATABASE_URL` está alcançável; caso contrário registra `heartbeat skipped: database unreachable` sem enviar. A URL nunca aparece em log, erro, saída ou argumento de processo. Modelo em `infra/env/heartbeat.env.example`.
-- **Gatilhos do host:** `portfolio.service` usa `OnFailure=portfolio-alert@stack-degraded.service` (alerta quando o boot do stack falha, por exemplo com SigNoz indisponível, sem depender de `Requisite` nos backups); `portfolio-backup.service`/`portfolio-backup-verify.service` disparam `backup-failed`; `portfolio-erasure-export.service` dispara `erasure-coverage-delay`. O template `portfolio-alert@.service` roda o job `alerts` com `-e ALERTS_CODES=%i` e lê `/etc/portfolio/{portfolio,signoz,alerts}.env`. O timer de heartbeat está habilitado (`WantedBy=timers.target`).
-- **Observação operacional:** no ensaio isolado use sink SMTP local descartável e endpoint de heartbeat local (nunca a URL real); a entrega ao destinatário e a conta/check Healthchecks.io (ou provedor configurado) reais continuam pendentes do T0/corte. Modelo de alertas em `infra/env/*.env.example`; exemplos são fictícios.
+### Quem avalia cada alerta
+
+O [catálogo](../infra/alerting/catalog.json) lista os 15 códigos, a condição e o avaliador. As regras que dependem de telemetria ficam no SigNoz; o resto, que ele não alcança, fica no host.
+
+| Código | Fonte | Avaliador |
+| --- | --- | --- |
+| `http-5xx`, `latency` | `http.server.request.duration` da API e do gateway, sem as rotas de saúde | SigNoz |
+| `queue-error-delay` | `portfolio.job.definitive_failures`, `portfolio.erasure.exhausted_pending` e `portfolio.queue.ready_oldest` | SigNoz |
+| `rum-limits` | Spans `web_vitals` (último valor por carregamento) e recusas do gateway RUM, em 24 horas | SigNoz |
+| `availability` | GET `/` e `/v1/` no Nginx local e saúde dos contêineres do produto | Host |
+| `certificate-expiry` | Certificado servido na porta 443 e unidade de renovação do Certbot | Host |
+| `backup-failed`, `backup-set-invalid`, `erasure-coverage-delay` | Resultado registrado dos jobs `backup`, `backup-verify` e `erasure-export` | Host |
+| `disk-usage`, `cpu-usage`, `memory-usage` | `df`, `/proc/stat` e `/proc/meminfo` | Host |
+| `container-restart`, `stack-degraded` | `docker inspect` e `systemctl show` | Host |
+| `erasure-origin-expiry` | `/var/lib/portfolio/origins/<id>/origin.json`, o diretório de estado que a restauração usa | Host |
+
+- **SigNoz:** `signoz-alert-rules` mantém as regras de [`alert-rules.mjs`](../infra/signoz/alert-rules.mjs) e o canal de e-mail. A cada 5 minutos ele repara o que foi mudado ou apagado na UI, executa cada consulta e confere se o SigNoz deixou de entregar algum e-mail; um problema derruba a saúde do contêiner e vira `stack-degraded`. Altere as regras no arquivo, nunca na UI. A UI participa de `net-egress-alerts` só para o envio.
+- **Host:** `portfolio-alerting.timer` roda [`evaluator.py`](../infra/alerting/evaluator.py) a cada minuto. A observação (`docker`, `systemctl`, `df`) roda como root, como as outras unidades que chamam o Docker, e grava estados sem segredo em `/var/lib/portfolio/evidence`. A avaliação e o SMTP rodam com um usuário transitório, sem depender do Docker nem do SigNoz.
+- **Sem repetição:** cada alerta gera um e-mail ao começar, um lembrete a cada 24 horas e um aviso de recuperação após 5 minutos normais. Uma falha de envio é tentada de novo no minuto seguinte. Um estado que não pode ser observado conta como `stack-degraded` e não encerra os outros alertas.
+- **Quem vigia o avaliador:** o heartbeat externo. O ping só sai se o avaliador concluiu nos últimos 15 minutos, com os e-mails entregues, e se o PostgreSQL responde a `SELECT 1` com prazo, há um slot da API pronto e o último backup válido não venceu. Sem o ping, o provedor externo avisa.
+- **Data do último backup:** o job só registra sucesso quando o CLI informa o conjunto `daily/<data>` verificado. Ele vale até 36 horas depois das 03:00 UTC dessa data. Antes do primeiro backup, o heartbeat não envia: execute o backup na implantação.
+- **Limites conhecidos:** a recusa por taxa do Nginx (`429` em `/rum/`) não chega ao SigNoz nem ao avaliador, e os erros `5xx` da web e do Nginx só aparecem como `availability`. Os contêineres criados pelo orquestrador da P3o ainda não têm os rótulos do Compose que o avaliador usa.
+
+**Verificar:** `pnpm test` cobre cada código do host com condição sintética e normal contra um SMTP local; `pnpm test:compose` cobre os quatro códigos do SigNoz com um relay TLS local e o início do produto com cada falha da telemetria. A entrega ao destinatário real e a conta do provedor de heartbeat são confirmadas no corte.

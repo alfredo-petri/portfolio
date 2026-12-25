@@ -120,9 +120,9 @@ const FIXTURE_COMMIT = "a".repeat(40)
 const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
 const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
 
-// Builds the derived runtime-operations job image from the versioned Dockerfile and fixture
-// descriptor; the descriptor file is restored/removed after the build.
-export const buildOperationsImage = (tag: string): void => {
+// Builds release targets of the versioned Dockerfile with a fixture descriptor, by target and tag;
+// the descriptor file is restored/removed after the build.
+export const buildReleaseImages = (images: Record<string, string>): void => {
   const temporary = sandbox("descriptor")
   const descriptorPath = join(temporary, "release-descriptor.json")
   const buildDescriptorPath = join(ROOT, "release-descriptor.json")
@@ -152,11 +152,6 @@ export const buildOperationsImage = (tag: string): void => {
     const digest = generate.stdout.trim()
     writeFileSync(buildDescriptorPath, descriptorText)
     const args = [
-      "build",
-      "--target",
-      "runtime-operations",
-      "-t",
-      tag,
       "--build-arg",
       `SERVICE_VERSION=${descriptor.version}`,
       "--build-arg",
@@ -177,7 +172,9 @@ export const buildOperationsImage = (tag: string): void => {
       join(ROOT, "docker/Dockerfile"),
       ROOT,
     ]
-    docker(args, { timeout: 600_000 })
+    for (const [target, tag] of Object.entries(images)) {
+      docker(["build", "--target", target, "-t", tag, ...args], { timeout: 900_000 })
+    }
   } finally {
     if (previous) writeFileSync(buildDescriptorPath, previous)
     else rmSync(buildDescriptorPath, { force: true })

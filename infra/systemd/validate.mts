@@ -2,6 +2,8 @@
 // enablement, ordering and two-reboot evidence belong to the T44 clean-VM heavy drill; this
 // module keeps the committed files and their cross-unit contract honest in PR CI.
 
+import { FIREWALL_GATE } from "../compose/validate.mts"
+
 export type UnitFile = Record<string, string>
 
 const parseSections = (source: string): Record<string, string[]> => {
@@ -72,14 +74,41 @@ const TIMERS: Array<{
   },
 ]
 
+// Services started by each unit; the unit tests compare them with the Compose file.
+export const PRODUCT_SERVICES = [
+  "postgres",
+  "api-a",
+  "api-b",
+  "worker",
+  "web-a",
+  "web-b",
+  "rum-a",
+  "rum-b",
+]
+export const TELEMETRY_SERVICES = [
+  "signoz-keeper",
+  "signoz-metadata-db",
+  "signoz-clickhouse",
+  "signoz-schema-migrator",
+  "signoz-retention",
+  "signoz-ui",
+  "signoz-otel-collector",
+  "signoz-alert-rules",
+]
+
+// Jobs whose outcome feeds the alerts and the heartbeat.
+const RECORDED_JOBS = new Set(["backup", "backup-verify", "erasure-export"])
+const EVALUATOR = "/usr/bin/python3 /opt/portfolio/infra/alerting/evaluator.py"
+
 export const REQUIRED_UNITS = [
   "portfolio.service",
+  "portfolio-telemetry.service",
+  "portfolio-alerting.service",
+  "portfolio-alerting.timer",
   "portfolio-firewall.service",
   "nginx.service.d/portfolio.conf",
-  "docker.service.d/portfolio.conf",
   "portfolio-nginx-error-sanitizer.service",
   "portfolio-signoz-ui-forwarder.service",
-  "portfolio-alert@.service",
   ...TIMERS.flatMap(({ timer, service }) => [timer, service]),
 ]
 
@@ -109,6 +138,20 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       if (!execStart.split(/\s+/).includes(token)) {
         add(`portfolio.service must wait for stack readiness (${token})`)
       }
+    }
+    for (const command of ["ExecStart", "ExecReload"]) {
+      const line = values(stack, "[Service]", command).join(" ")
+      if (line.split(" --wait ")[1] !== PRODUCT_SERVICES.join(" ")) {
+        add(`portfolio.service ${command} must start exactly the product services`)
+      }
+    }
+    for (const key of ["Requires", "Requisite", "BindsTo", "After"]) {
+      if (hasAllTokens(values(stack, "[Unit]", key), ["portfolio-telemetry.service"])) {
+        add(`portfolio.service must not depend on the telemetry (${key})`)
+      }
+    }
+    if (!hasAllTokens(values(stack, "[Unit]", "Wants"), ["portfolio-telemetry.service"])) {
+      add("portfolio.service must want portfolio-telemetry.service, without waiting for it")
     }
     const requires = values(stack, "[Unit]", "Requires")
     for (const dependency of [
@@ -152,6 +195,16 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
 
   const firewall = files["portfolio-firewall.service"]
   if (firewall) {
+    // Networked containers mount this file, so they cannot start before or without the ruleset.
+    if (
+      !values(firewall, "[Service]", "RuntimeDirectory").includes("portfolio-firewall") ||
+      !values(firewall, "[Service]", "ExecStartPost").join().endsWith(` ${FIREWALL_GATE.source}`)
+    ) {
+      add("firewall unit must create the container gate only after loading the ruleset")
+    }
+    if (!values(firewall, "[Service]", "ExecReload").join().includes("nft -f ")) {
+      add("firewall unit must support reload, which keeps the stack running")
+    }
     if (!values(firewall, "[Service]", "RemainAfterExit").includes("yes")) {
       add(
         "portfolio-firewall.service must set RemainAfterExit=yes so ExecStop does not remove the table"
@@ -190,15 +243,59 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     }
   }
 
-  const dockerDropIn = files["docker.service.d/portfolio.conf"]
-  if (dockerDropIn) {
-    if (!hasAllTokens(values(dockerDropIn, "[Unit]", "Requires"), ["portfolio-firewall.service"])) {
-      add(
-        "docker drop-in must Require=portfolio-firewall.service so a firewall failure stops Docker"
-      )
+  const telemetry = files["portfolio-telemetry.service"]
+  if (telemetry) {
+    const start = values(telemetry, "[Service]", "ExecStart").join(" ")
+    if (start.split(" --wait ")[1] !== TELEMETRY_SERVICES.join(" ")) {
+      add("portfolio-telemetry.service must start exactly the SigNoz services")
     }
-    if (!hasAllTokens(values(dockerDropIn, "[Unit]", "After"), ["portfolio-firewall.service"])) {
-      add("docker drop-in must start After=portfolio-firewall.service")
+    if (!hasAllTokens(values(telemetry, "[Unit]", "After"), ["portfolio.service"])) {
+      add("portfolio-telemetry.service must start after the product")
+    }
+    if (!values(telemetry, "[Unit]", "PartOf").includes("portfolio.service")) {
+      add("portfolio-telemetry.service must stop with the product stack")
+    }
+    // The schema migrator gives up after 480 s, and its failure must be reported by this unit.
+    if (!(Number(values(telemetry, "[Service]", "TimeoutStartSec")[0]) > 480)) {
+      add("portfolio-telemetry.service must outlast the schema migrator limit")
+    }
+  }
+
+  const alerting = files["portfolio-alerting.service"]
+  if (alerting) {
+    if (values(alerting, "[Service]", "ExecStart").join() !== `${EVALUATOR} evaluate`) {
+      add("portfolio-alerting.service must run the versioned evaluator")
+    }
+    if (!values(alerting, "[Service]", "ExecStartPre").join().endsWith(`+${EVALUATOR} observe`)) {
+      add("portfolio-alerting.service must observe the host before the evaluation")
+    }
+    if (!values(alerting, "[Service]", "DynamicUser").includes("yes")) {
+      add("portfolio-alerting.service must evaluate and send e-mails without root")
+    }
+    for (const key of ["Requires", "Requisite", "BindsTo", "PartOf"]) {
+      const required = values(alerting, "[Unit]", key).join(" ")
+      if (/docker|portfolio/.test(required)) {
+        add(`portfolio-alerting.service must run without Docker or the stack (${key})`)
+      }
+    }
+    if (
+      !values(alerting, "[Service]", "ExecStartPost")
+        .join()
+        .endsWith("/var/lib/portfolio/evidence/evaluator.ok")
+    ) {
+      add("portfolio-alerting.service must prove its runs to the external heartbeat")
+    }
+    if (!(Number(values(alerting, "[Service]", "TimeoutStartSec")[0]) >= 600)) {
+      add("portfolio-alerting.service must outlast a slow SMTP dialogue")
+    }
+  }
+  const alertingTimer = files["portfolio-alerting.timer"]
+  if (alertingTimer) {
+    if (!values(alertingTimer, "[Timer]", "OnCalendar").includes("*-*-* *:*:00 UTC")) {
+      add("portfolio-alerting.timer must run every minute")
+    }
+    if (!values(alertingTimer, "[Install]", "WantedBy").includes("timers.target")) {
+      add("portfolio-alerting.timer must be enabled at boot")
     }
   }
 
@@ -310,6 +407,10 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
           add(`${service} must run the one-shot container ${job} (${token})`)
       }
       if (/\bnode\b/.test(exec)) add(`${service} must not run Node directly on the host`)
+      const recorder = `${EVALUATOR} run ${job} -- /usr/bin/docker `
+      if (RECORDED_JOBS.has(job) && !exec.startsWith(recorder)) {
+        add(`${service} must record its outcome as evidence for the alerts`)
+      }
       if (
         [
           ...values(serviceUnit, "[Unit]", "Requires"),
@@ -368,38 +469,12 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       }
     }
   }
-  const alertTemplate = files["portfolio-alert@.service"]
-  if (alertTemplate) {
-    const exec = values(alertTemplate, "[Service]", "ExecStart").join(" ")
-    for (const token of ["--profile", "jobs", "run", "--rm", "--no-deps", "alerts"]) {
-      if (!exec.split(/\s+/).includes(token)) {
-        add(`portfolio-alert@.service must run the alerts job (${token})`)
-      }
-    }
-    if (!exec.includes("-e ALERTS_CODES=%i")) {
-      add("portfolio-alert@.service must pass ALERTS_CODES=%i to the alerts job")
-    }
-    if (/\bnode\b/.test(exec)) add("portfolio-alert@.service must not run Node on the host")
-    for (const envFile of ["portfolio.env", "signoz.env"]) {
-      if (
-        !values(alertTemplate, "[Service]", "EnvironmentFile").some((path) =>
-          path.includes(envFile)
-        )
-      ) {
-        add(`portfolio-alert@.service must load the host ${envFile} file`)
-      }
+  for (const [name, unit] of Object.entries(files)) {
+    // A retry would send one e-mail per attempt; the evaluator reports each failure window once.
+    if (values(unit, "[Unit]", "OnFailure").length > 0) {
+      add(`${name} must leave the alerts to the evaluator (OnFailure)`)
     }
   }
-  const onFailure = (unitName: string, expected: string) => {
-    const unit = files[unitName]
-    if (unit && !values(unit, "[Unit]", "OnFailure").includes(expected)) {
-      add(`${unitName} must set OnFailure=${expected}`)
-    }
-  }
-  onFailure("portfolio.service", "portfolio-alert@stack-degraded.service")
-  onFailure("portfolio-backup.service", "portfolio-alert@backup-failed.service")
-  onFailure("portfolio-backup-verify.service", "portfolio-alert@backup-failed.service")
-  onFailure("portfolio-erasure-export.service", "portfolio-alert@erasure-coverage-delay.service")
   for (const [name, unit] of Object.entries(files)) {
     if (unit.includes("/usr/bin/docker") && !unit.includes("/etc/portfolio/signoz.env")) {
       add(`${name} must load /etc/portfolio/signoz.env for Compose interpolation`)

@@ -1,11 +1,17 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { readdirSync, readFileSync, statSync } from "node:fs"
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 import { describe, it } from "node:test"
 
-import { productionSource } from "../../../compose/test/helpers/compose.mts"
-import { REQUIRED_UNITS, systemdInventoryErrors } from "../../validate.mts"
+import { productionCompose, productionSource } from "../../../compose/test/helpers/compose.mts"
+import {
+  PRODUCT_SERVICES,
+  REQUIRED_UNITS,
+  systemdInventoryErrors,
+  TELEMETRY_SERVICES,
+} from "../../validate.mts"
 
 const SYSTEMD = resolve(import.meta.dirname, "../..")
 
@@ -50,7 +56,7 @@ describe("versioned systemd units and timers (T44)", () => {
     )
     assert.match(
       stack,
-      /ExecStart=.*docker --context \$\{PORTFOLIO_DOCKER_CONTEXT\} compose .* up -d --remove-orphans --wait/
+      /ExecStart=.*docker --context \$\{PORTFOLIO_DOCKER_CONTEXT\} compose .* up -d --remove-orphans --wait postgres/
     )
     assert.doesNotMatch(must(files["nginx.service.d/portfolio.conf"]), /portfolio\.service/)
     assert.match(must(files["portfolio-firewall.service"]), /DefaultDependencies=no/)
@@ -322,34 +328,32 @@ describe("systemd review round 3 invariants (P3s)", () => {
     )
   })
 
-  it("requires the firewall before Docker starts so unless-stopped containers wait for it", () => {
-    const dropIn = must(files["docker.service.d/portfolio.conf"])
-    assert.match(dropIn, /^Requires=portfolio-firewall\.service$/m)
-    assert.match(dropIn, /^After=portfolio-firewall\.service$/m)
-    assert.match(must(files["portfolio-firewall.service"]), /Before=.*docker\.service/)
-    for (const mutatedText of [
-      dropIn.replace(/^Requires=portfolio-firewall\.service\n/m, ""),
-      dropIn.replace(/^After=portfolio-firewall\.service\n/m, ""),
-    ]) {
-      const mutated = { ...files, "docker.service.d/portfolio.conf": mutatedText }
+  it("gates the containers instead of Docker when the firewall does not load", () => {
+    const firewall = must(files["portfolio-firewall.service"])
+    assert.deepEqual(
+      Object.keys(files).filter((name) => name.startsWith("docker.service")),
+      [],
+      "a broken ruleset must not stop the containers of other projects"
+    )
+    assert.match(firewall, /^Before=.*docker\.service/m)
+    for (const [mutation, pattern] of [
+      [firewall.replace(/^RuntimeDirectory=.*\n/m, ""), /container gate/],
+      [firewall.replace(/^ExecStartPost=.*\n/m, ""), /container gate/],
+      [firewall.replace(/^ExecReload=.*\n/m, ""), /reload/],
+      [firewall.replace(" docker.service", ""), /before docker\.service/],
+    ] as const) {
+      assert.notEqual(mutation, firewall)
+      const errors = systemdInventoryErrors({ ...files, "portfolio-firewall.service": mutation })
       assert.ok(
-        systemdInventoryErrors(mutated).some((error) => /docker|firewall/i.test(error)),
-        "the Docker drop-in without Requires/After firewall must fail validation"
+        errors.some((error) => pattern.test(error)),
+        JSON.stringify(errors)
       )
     }
-    const firewall = {
+    const dropIn = {
       ...files,
-      "portfolio-firewall.service": must(files["portfolio-firewall.service"]).replace(
-        /^Before=.*docker\.service.*$/m,
-        "Before=network-pre.target portfolio.service nginx.service"
-      ),
+      "docker.service.d/portfolio.conf": "[Unit]\nRequires=portfolio-firewall.service\n",
     }
-    assert.ok(
-      systemdInventoryErrors(firewall).some((error) =>
-        /firewall.*before.*docker|docker/i.test(error)
-      ),
-      "the firewall unit must order before docker.service"
-    )
+    assert.ok(systemdInventoryErrors(dropIn).some((error) => /docker\.service/.test(error)))
   })
 
   it("orders local retention after the daily backup and retries it after a lock collision", () => {
@@ -384,49 +388,108 @@ describe("systemd review round 3 invariants (P3s)", () => {
     )
   })
 })
-describe("systemd review round 3 alerting and heartbeat (P3s, item 7)", () => {
+describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
   const files = readUnits()
+  const refused = (name: string, change: (text: string) => string, pattern: RegExp): void => {
+    const original = must(files[name])
+    const mutated = change(original)
+    assert.notEqual(mutated, original, `${name} mutation must change the unit`)
+    const errors = systemdInventoryErrors({ ...files, [name]: mutated })
+    assert.ok(
+      errors.some((error) => pattern.test(error)),
+      `${name}: ${JSON.stringify(errors)}`
+    )
+  }
 
-  it("alerts on stack boot failure and backup/erasure timer failure through the alerts job", () => {
-    assert.match(
-      must(files["portfolio.service"]),
-      /^OnFailure=portfolio-alert@stack-degraded\.service$/m
+  it("starts every Compose service in one unit, with the telemetry apart from the product", () => {
+    const { services } = productionCompose()
+    const longRunning = Object.keys(services).filter((name) => !services[name]?.profiles)
+    assert.deepEqual(
+      [...PRODUCT_SERVICES, ...TELEMETRY_SERVICES, "signoz-ui-forwarder"].sort(),
+      longRunning.sort()
     )
-    assert.match(
-      must(files["portfolio-backup.service"]),
-      /^OnFailure=portfolio-alert@backup-failed\.service$/m
+    refused(
+      "portfolio.service",
+      (text) => text.replaceAll(" --wait postgres", " --wait signoz-ui postgres"),
+      /exactly the product services/
     )
-    assert.match(
-      must(files["portfolio-backup-verify.service"]),
-      /^OnFailure=portfolio-alert@backup-failed\.service$/m
+    refused(
+      "portfolio.service",
+      (text) => text.replace(/^After=/m, "After=portfolio-telemetry.service "),
+      /must not depend on the telemetry/
     )
-    assert.match(
-      must(files["portfolio-erasure-export.service"]),
-      /^OnFailure=portfolio-alert@erasure-coverage-delay\.service$/m
+    refused(
+      "portfolio-telemetry.service",
+      (text) => text.replace("TimeoutStartSec=600", "TimeoutStartSec=300"),
+      /migrator limit/
     )
-    const alertUnit = must(files["portfolio-alert@.service"])
-    assert.match(
-      alertUnit,
-      /^ExecStart=.*--profile jobs run --rm --no-deps -e ALERTS_CODES=%i alerts$/m
+  })
+
+  it("evaluates the alerts every minute without root, Docker or the stack", () => {
+    refused("portfolio-alerting.service", (text) => text.replace("DynamicUser=yes\n", ""), /root/)
+    refused(
+      "portfolio-alerting.service",
+      (text) => text.replace("[Unit]\n", "[Unit]\nRequires=docker.service\n"),
+      /without Docker/
     )
-    assert.match(alertUnit, /EnvironmentFile=-\/etc\/portfolio\/alerts\.env/)
-    assert.match(alertUnit, /EnvironmentFile=-\/etc\/portfolio\/signoz\.env/)
-    for (const [name, mutate] of [
-      ["portfolio.service", (text: string) => text.replace(/^OnFailure=.*\n/m, "")],
-      ["portfolio-backup.service", (text: string) => text.replace(/^OnFailure=.*\n/m, "")],
-      ["portfolio-alert@.service", (text: string) => text.replace("-e ALERTS_CODES=%i ", "")],
-      [
-        "portfolio-alert@.service",
-        (text: string) => text.replace(/^EnvironmentFile=-\/etc\/portfolio\/signoz\.env\n/m, ""),
-      ],
-    ] as const) {
-      const mutated = { ...files, [name]: mutate(must(files[name])) }
-      assert.ok(
-        systemdInventoryErrors(mutated).some((error) =>
-          /OnFailure|ALERTS_CODES|signoz\.env|alert/i.test(error)
-        ),
-        `${name} mutation must fail validation`
+    refused(
+      "portfolio-alerting.service",
+      (text) => text.replace(/^ExecStart=.*$/m, "ExecStart=/bin/true"),
+      /evaluator/
+    )
+    refused(
+      "portfolio-alerting.service",
+      (text) => text.replace(/^ExecStartPost=.*\n/m, ""),
+      /heartbeat/
+    )
+    refused(
+      "portfolio-alerting.service",
+      (text) => text.replace("TimeoutStartSec=600", "TimeoutStartSec=60"),
+      /SMTP/
+    )
+    refused(
+      "portfolio-alerting.timer",
+      (text) => text.replace("WantedBy=timers.target", ""),
+      /enabled at boot/
+    )
+  })
+
+  it("records the job outcomes and leaves one alert per failure window to the evaluator", () => {
+    for (const job of ["backup", "backup-verify", "erasure-export"]) {
+      refused(
+        `portfolio-${job}.service`,
+        (text) => text.replace(/^ExecStart=.* -- /m, "ExecStart="),
+        /record its outcome/
       )
+      refused(
+        `portfolio-${job}.service`,
+        (text) => text.replace("[Unit]\n", "[Unit]\nOnFailure=portfolio-alert@x.service\n"),
+        /OnFailure/
+      )
+    }
+  })
+
+  it("passes systemd-analyze verify on copies of the units", () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-units-"))
+    try {
+      const paths = Object.entries(files)
+        .filter(([name]) => !name.includes("/"))
+        .map(([name, text]) => {
+          const path = join(directory, name)
+          // The programs of the host may be absent here; their paths are checked above.
+          writeFileSync(path, text.replace(/^(Exec\w+=[-+]*)\/\S+/gm, "$1/bin/true"))
+          return path
+        })
+      const result = spawnSync(
+        "systemd-analyze",
+        ["verify", "--recursive-errors=no", "--man=no", ...paths],
+        { encoding: "utf8" }
+      )
+      assert.equal(result.status, 0, result.stderr)
+      const own = result.stderr.split("\n").filter((line) => line.includes(directory))
+      assert.deepEqual(own, [])
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
     }
   })
 

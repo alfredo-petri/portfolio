@@ -1,0 +1,107 @@
+[
+  {
+    "code": "availability",
+    "evaluator": "host",
+    "severity": "critical",
+    "summary": "Public availability failure",
+    "condition": "origin or API route failing, or no healthy PostgreSQL, API, web or RUM container, for 2 consecutive probes; a missing external heartbeat is reported by its provider"
+  },
+  {
+    "code": "http-5xx",
+    "evaluator": "signoz",
+    "severity": "critical",
+    "summary": "HTTP 5xx error rate above threshold",
+    "condition": "5xx response ratio > 5% over a 5 minute window, health checks excluded"
+  },
+  {
+    "code": "latency",
+    "evaluator": "signoz",
+    "severity": "warning",
+    "summary": "Request latency above threshold",
+    "condition": "p95 latency > 1000 ms or p99 latency > 2500 ms over 5 minutes, health checks excluded"
+  },
+  {
+    "code": "queue-error-delay",
+    "evaluator": "signoz",
+    "severity": "warning",
+    "summary": "Queue errors or delivery delay",
+    "condition": "definitive or dead-letter job failures > 0, new exhausted erasures > 0 or oldest ready job age > 300 s"
+  },
+  {
+    "code": "backup-failed",
+    "evaluator": "host",
+    "severity": "critical",
+    "summary": "Backup job failed or delayed",
+    "condition": "last backup or verification attempt failed, or no valid daily backup within 36 hours of its schedule"
+  },
+  {
+    "code": "backup-set-invalid",
+    "evaluator": "host",
+    "severity": "critical",
+    "summary": "Backup set corrupted or diverging",
+    "condition": "manifest signature, hash or set validation failure; act before the bucket lock expires"
+  },
+  {
+    "code": "disk-usage",
+    "evaluator": "host",
+    "severity": "warning",
+    "summary": "Disk usage reached warning or critical threshold",
+    "condition": "filesystem usage >= 70% warning and >= 85% critical"
+  },
+  {
+    "code": "cpu-usage",
+    "evaluator": "host",
+    "severity": "warning",
+    "summary": "CPU usage above threshold",
+    "condition": "CPU utilization > 85% over 5 minutes"
+  },
+  {
+    "code": "memory-usage",
+    "evaluator": "host",
+    "severity": "warning",
+    "summary": "RAM usage above threshold",
+    "condition": "memory utilization > 85% over 5 minutes"
+  },
+  {
+    "code": "container-restart",
+    "evaluator": "host",
+    "severity": "warning",
+    "summary": "Container restarted unexpectedly",
+    "condition": "container restart count increased in the last 10 minutes"
+  },
+  {
+    "code": "certificate-expiry",
+    "evaluator": "host",
+    "severity": "warning",
+    "summary": "TLS certificate is nearing expiry",
+    "condition": "certificate expires in <= 14 days, is not trusted, or its renewal service failed"
+  },
+  {
+    "code": "rum-limits",
+    "evaluator": "signoz",
+    "severity": "warning",
+    "summary": "RUM limits or Web Vitals degraded",
+    "condition": "p75 CLS > 0.1, poor Web Vitals share > 25% or RUM gateway rejection share > 10% over 24 hours"
+  },
+  {
+    "code": "erasure-origin-expiry",
+    "evaluator": "host",
+    "severity": "warning",
+    "summary": "Isolated restored origin reached its retention deadline",
+    "condition": "isolated origin due for discard; owner confirmation still required"
+  },
+  {
+    "code": "erasure-coverage-delay",
+    "evaluator": "host",
+    "severity": "critical",
+    "summary": "Erasure export coverage delayed or missing",
+    "condition": "last export failed, no verified export within 1 hour, or missing, invalid or delayed batches in storage"
+  },
+  {
+    "code": "stack-degraded",
+    "evaluator": "host",
+    "severity": "critical",
+    "summary": "Production stack or telemetry degraded",
+    "condition": "stack, firewall or telemetry unit not active, container missing, stopped or unhealthy, one-shot failed, or host state not observable, for 5 minutes"
+  }
+]

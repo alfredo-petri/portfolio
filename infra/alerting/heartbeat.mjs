@@ -1,130 +1,87 @@
-// External heartbeat job (Spec 004, 10.1, DP-04/D-037 and T18). The provider URL is a secret:
-// it is read only from HEARTBEAT_URL and is never written to logs, errors or process arguments.
-// The ping is sent only while the configured conditions hold (the database port is reachable).
-import net from "node:net"
+// External heartbeat job (Spec 004, 10.1, DP-04/D-037 and T18). The provider alerts when the ping
+// stops, so it is sent only while the evidence shows a healthy product and a working evaluator. The
+// job reads evidence files instead of the database: it reaches the internet and holds no credential.
+// The provider URL is a secret and never enters logs, errors or process arguments.
+import { readFileSync, statSync } from "node:fs"
+import { join } from "node:path"
 
-const LOOPBACK = new Set(["127.0.0.1", "::1", "[::1]", "localhost"])
+const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"])
+const OBSERVATION_MAX_AGE_MS = 3 * 60_000
+// The evaluator runs every minute and has up to 10 minutes to deliver an e-mail.
+const EVALUATOR_MAX_AGE_MS = 15 * 60_000
 
-export const loadHeartbeatConfig = (env) => {
+const loadConfig = (env) => {
   const provider = (env.HEARTBEAT_PROVIDER ?? "healthchecks").trim()
   if (!/^[a-z0-9][a-z0-9-]{1,63}$/.test(provider)) {
     throw new Error("HEARTBEAT_PROVIDER must be a lowercase provider identifier")
   }
-  const rawUrl = env.HEARTBEAT_URL
-  if (!rawUrl || rawUrl.trim() === "") throw new Error("HEARTBEAT_URL is required")
-  if (/[\s\r\n]/.test(rawUrl)) throw new Error("HEARTBEAT_URL is invalid")
-  let url
-  try {
-    url = new URL(rawUrl)
-  } catch {
+  if (!env.HEARTBEAT_URL) throw new Error("HEARTBEAT_URL is required")
+  if (/\s/.test(env.HEARTBEAT_URL) || !URL.canParse(env.HEARTBEAT_URL)) {
     throw new Error("HEARTBEAT_URL is invalid")
   }
+  const url = new URL(env.HEARTBEAT_URL)
   if (url.username || url.password || url.hash) throw new Error("HEARTBEAT_URL is invalid")
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new Error("HEARTBEAT_URL must use HTTP(S)")
-  }
-  if (url.protocol === "http:" && !LOOPBACK.has(url.hostname)) {
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK.has(url.hostname))) {
     throw new Error("HEARTBEAT_URL must use HTTPS unless it targets loopback")
   }
-  const intervalText = env.HEARTBEAT_INTERVAL_SECONDS ?? "300"
-  if (!/^[0-9]+$/.test(intervalText) || Number(intervalText) < 60 || Number(intervalText) > 3600) {
-    throw new Error("HEARTBEAT_INTERVAL_SECONDS must be an integer from 60 to 3600")
-  }
-  const rawDatabase = env.DATABASE_URL
-  if (!rawDatabase) throw new Error("DATABASE_URL is required")
-  let database
+  return { provider, url: env.HEARTBEAT_URL }
+}
+
+const isFresh = (instantMs, maxAgeMs, now) =>
+  now - instantMs <= maxAgeMs && instantMs - now <= 60_000
+
+// Missing, unreadable or malformed evidence counts as a problem.
+const holds = (check) => {
   try {
-    database = new URL(rawDatabase)
+    return check() === true
   } catch {
-    throw new Error("DATABASE_URL is invalid")
-  }
-  if (!["postgres:", "postgresql:"].includes(database.protocol) || !database.hostname) {
-    throw new Error("DATABASE_URL is invalid")
-  }
-  const port = Number(database.port || "5432")
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error("DATABASE_URL is invalid")
-  }
-  return {
-    provider,
-    url: rawUrl.trim(),
-    intervalSeconds: Number(intervalText),
-    databaseHost: database.hostname,
-    databasePort: port,
+    return false
   }
 }
 
-export const canReachDatabase = ({ host, port, timeoutMs = 3000 }) =>
-  new Promise((resolve) => {
-    const socket = net.connect({ host, port })
-    let settled = false
-    const finish = (reachable) => {
-      if (settled) return
-      settled = true
-      socket.off("connect", onConnect)
-      socket.off("error", onError)
-      socket.off("timeout", onTimeout)
-      socket.setTimeout(0)
-      socket.destroy()
-      resolve(reachable)
-    }
-    const onConnect = () => finish(true)
-    const onError = () => finish(false)
-    const onTimeout = () => finish(false)
-    socket.once("connect", onConnect)
-    socket.once("error", onError)
-    socket.once("timeout", onTimeout)
-    socket.setTimeout(timeoutMs)
-  })
-
-export const sendHeartbeat = async (config, { fetchImpl = fetch, timeoutMs = 10000 } = {}) => {
-  try {
-    const response = await fetchImpl(config.url, {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: { "user-agent": "portfolio-heartbeat/1" },
-    })
-    await response.body?.cancel().catch(() => undefined)
-    if (response.status < 200 || response.status >= 300) {
-      throw new Error(`heartbeat rejected (status ${response.status})`)
-    }
-    return true
-  } catch (error) {
-    if (error instanceof Error && /^heartbeat rejected/.test(error.message)) throw error
-    throw new Error("heartbeat request failed", { cause: error })
+const problems = (evidence, now) => {
+  const read = (name) => JSON.parse(readFileSync(join(evidence, name), "utf8"))
+  const checks = {
+    "alert evaluator is not running": () =>
+      isFresh(statSync(join(evidence, "evaluator.ok")).mtimeMs, EVALUATOR_MAX_AGE_MS, now),
+    "host state is stale": () =>
+      isFresh(read("host.json").observed_at * 1000, OBSERVATION_MAX_AGE_MS, now),
+    // The container healthcheck runs SELECT 1 with a deadline.
+    "database does not answer": () => isHealthy(read("host.json").containers, ["postgres"]),
+    "API is not ready": () => isHealthy(read("host.json").containers, ["api-a", "api-b"]),
+    "backup is overdue": () => now <= read("backup.json").valid_until * 1000,
   }
+  return Object.keys(checks).filter((name) => !holds(checks[name]))
 }
 
-const main = async () => {
-  let config
-  try {
-    config = loadHeartbeatConfig(process.env)
-  } catch (error) {
-    process.stderr.write(
-      `heartbeat: ${error instanceof Error ? error.message : "invalid configuration"}\n`
-    )
-    process.exitCode = 1
-    return
-  }
-  const reachable = await canReachDatabase({
-    host: config.databaseHost,
-    port: config.databasePort,
+const isHealthy = (containers, services) =>
+  containers.some(
+    ({ service, status, health }) =>
+      services.includes(service) && status === "running" && health === "healthy"
+  )
+
+const ping = async ({ url }) => {
+  const response = await fetch(url, {
+    redirect: "manual",
+    signal: AbortSignal.timeout(10_000),
+    headers: { "user-agent": "portfolio-heartbeat/1" },
+  }).catch(() => {
+    throw new Error("request failed")
   })
-  if (!reachable) {
-    process.stdout.write("heartbeat skipped: database unreachable\n")
-    return
-  }
-  try {
-    await sendHeartbeat(config)
+  await response.body?.cancel()
+  if (!response.ok) throw new Error(`rejected (status ${response.status})`)
+}
+
+try {
+  const config = loadConfig(process.env)
+  const found = problems(process.argv[2] ?? "", Date.now())
+  if (found.length > 0) {
+    process.stdout.write(`heartbeat skipped: ${found.join("; ")}\n`)
+  } else {
+    await ping(config)
     process.stdout.write(`heartbeat ping sent: provider=${config.provider}\n`)
-  } catch (error) {
-    process.stderr.write(
-      `heartbeat: ${error instanceof Error ? error.message : "delivery failed"}\n`
-    )
-    process.exitCode = 1
   }
+} catch (error) {
+  process.stderr.write(`heartbeat: ${error.message}\n`)
+  process.exitCode = 1
 }
-
-import { fileURLToPath } from "node:url"
-if (fileURLToPath(import.meta.url) === process.argv[1]) await main()
