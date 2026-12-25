@@ -1,8 +1,7 @@
 // What a slot runs in production: the rendered Compose file and the release metadata of the image.
-import { spawn } from "node:child_process"
-
 import { composeServiceOf, runSpecFromCompose, type ComposeModel } from "./compose-spec.mts"
 import type { DeployConfig } from "./config.mts"
+import { runProcess } from "./process.mts"
 import { execDocker, type DockerEdgeSlotRunSpec } from "./runtime.mts"
 import type { Service, Slot } from "./state.mts"
 
@@ -17,35 +16,25 @@ const composeEnvironment = (): NodeJS.ProcessEnv =>
     )
   )
 
-export const loadComposeModel = (config: DeployConfig): Promise<ComposeModel> => {
+export const loadComposeModel = async (config: DeployConfig): Promise<ComposeModel> => {
   const { file, projectDirectory, projectName, envFile } = config.compose
   const args = [
     ...["--context", config.dockerContext, "compose", "--project-name", projectName],
     ...["--project-directory", projectDirectory, "--env-file", envFile, "-f", file],
     ...["--profile", "*", "config", "--format", "json"],
   ]
-  return new Promise((resolve, reject) => {
-    const child = spawn("docker", args, {
-      env: composeEnvironment(),
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: COMPOSE_TIMEOUT_MS,
-      killSignal: "SIGKILL",
-    })
-    let stdout = ""
-    let stderr = ""
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
-    child.once("error", (error) => reject(new Error(`cannot run docker: ${error.message}`)))
-    child.once("close", (status) => {
-      if (status === 0) return resolve(JSON.parse(stdout) as ComposeModel)
-      // Its message may quote a line of an env-file, which holds secrets.
-      const missing = /required variable (\w+) is missing/.exec(stderr)?.[1]
-      const cause = missing
-        ? `${missing} is not set in ${envFile}`
-        : "its message is omitted because it may quote a secret; run the command by hand"
-      reject(new Error(`docker compose config failed (${status}): ${cause}`))
-    })
+  const { status, stdout, stderr } = await runProcess("docker", args, {
+    env: composeEnvironment(),
+    timeoutMs: COMPOSE_TIMEOUT_MS,
+    label: "docker compose config",
   })
+  if (status === 0) return JSON.parse(stdout) as ComposeModel
+  // Its message may quote a line of an env-file, which holds secrets.
+  const missing = /required variable (\w+) is missing/.exec(stderr)?.[1]
+  const cause = missing
+    ? `${missing} is not set in ${envFile}`
+    : "its message is omitted because it may quote a secret; run the command by hand"
+  throw new Error(`docker compose config failed (${status}): ${cause}`)
 }
 
 const SENSITIVE = /SECRET|PASSWORD|TOKEN|PRIVATE_KEY|API_KEY|_URL$|_DSN$/i

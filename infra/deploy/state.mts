@@ -3,7 +3,6 @@
 // worker-state.json, ...), written atomically with a temporary file in the same directory and
 // rename so a service never appears with zero or two active slots. Timestamps use the injected
 // clock (D-059 style) so deadlines and alerts are deterministic in tests.
-import { spawnSync } from "node:child_process"
 import {
   closeSync,
   constants,
@@ -20,6 +19,8 @@ import {
 import { randomBytes } from "node:crypto"
 import { hostname } from "node:os"
 import { join } from "node:path"
+
+import { runProcessSync } from "./process.mts"
 
 export const SERVICES = ["web", "api", "rum", "worker"] as const
 export type Service = (typeof SERVICES)[number]
@@ -49,7 +50,8 @@ export type SlotRecord = {
   // Nginx worker PIDs of the previous generation that must disappear before SIGTERM.
   readonly retiringWorkerPids?: readonly number[]
   // Set before a rollback points the include at this draining slot again, and cleared only together
-  // with the proof of which workers may have loaded it. While present, retire() refuses SIGTERM.
+  // with the proof of which workers may have loaded it. While present, retire() refuses SIGTERM. The
+  // first state sets it on the empty slot, until recover() proves the include for the first time.
   readonly retirementBlockedAt?: string
   // Set before SIGTERM is sent to this draining slot; rollback must never reactivate it.
   readonly terminationSentAt?: string
@@ -529,10 +531,9 @@ export class StateStore {
     try {
       fchmodSync(descriptor, 0o600)
       await this.afterLockOpen?.()
-      const locked = spawnSync("flock", ["-n", "3"], {
-        encoding: "utf8",
+      const locked = runProcessSync("flock", ["-n", "3"], {
         stdio: ["ignore", "ignore", "pipe", descriptor],
-        timeout: 5_000,
+        timeoutMs: 5_000,
       })
       if (locked.status === 1) {
         throw new OrchestratorError(
@@ -620,6 +621,8 @@ export class StateStore {
       otherDigest?: string | null
       otherContainerId?: string | null
       generation?: number
+      // Nothing proves yet that Nginx loaded the include that names the active slot.
+      loadedIncludeUnproven?: boolean
     }
   ): Promise<ServiceState> {
     const existing = this.readServiceSync(service)
@@ -651,6 +654,7 @@ export class StateStore {
       containerId: initial.otherContainerId ?? null,
       updatedAt: now,
       retireAttempts: 0,
+      ...(initial.loadedIncludeUnproven ? { retirementBlockedAt: now } : {}),
     }
     const state: ServiceState = {
       service,

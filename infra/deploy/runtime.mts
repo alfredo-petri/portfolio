@@ -1,7 +1,6 @@
 // Real Docker adapters for the deployment orchestrator (Spec 004, 8.4; T15/T32/T43).
 // They never touch host systemd, host Nginx, host firewall or host networks: each command uses the
 // explicit disposable Docker context passed by the caller.
-import { spawn, spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import {
   chmodSync,
@@ -23,6 +22,7 @@ import type {
   NginxController,
   NginxWorkerGeneration,
 } from "./nginx.mts"
+import { runProcess, runProcessSync, type ProcessResult } from "./process.mts"
 import {
   ORPHAN_SLOT_CONTAINER,
   OrchestratorError,
@@ -134,11 +134,7 @@ const collectDiagnostics = async (context: string, container: string): Promise<s
 export const uniqueContainerName = (prefix: string, purpose: string): string =>
   `${prefix}-${purpose}-${process.pid}-${Date.now()}-${randomBytes(3).toString("hex")}`
 
-type DockerResult = {
-  readonly status: number | null
-  readonly stdout: string
-  readonly stderr: string
-}
+type DockerResult = ProcessResult
 
 type DockerCommandOptions = {
   readonly allowFailure?: boolean
@@ -168,11 +164,9 @@ export const runDocker = (
   args: readonly string[],
   options: DockerCommandOptions = {}
 ): DockerResult => {
-  const result = spawnSync("docker", ["--context", context, ...args], {
-    encoding: "utf8",
+  const result = runProcessSync("docker", ["--context", context, ...args], {
     env: cleanEnv(),
-    timeout: options.timeout ?? 60_000,
-    maxBuffer: 64 * 1024 * 1024,
+    timeoutMs: options.timeout ?? 60_000,
   })
   if (result.error) {
     throw new Error(redactDiagnosticText(result.error.message, options.secrets ?? []))
@@ -184,41 +178,20 @@ export const runDocker = (
   )
 }
 
-export const execDocker = (
+export const execDocker = async (
   context: string,
   args: readonly string[],
   options: DockerCommandOptions = {}
-): Promise<DockerResult> =>
-  new Promise((resolve, reject) => {
-    const timeout = options.timeout ?? 60_000
-    const child = spawn("docker", ["--context", context, ...args], {
-      env: cleanEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
-    })
-    let stdout = ""
-    let stderr = ""
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL")
-      // A grandchild may keep the pipes open after the CLI dies; do not wait for it.
-      child.stdout.destroy()
-      child.stderr.destroy()
-      reject(new Error(`docker ${args[0] ?? ""} timed out after ${timeout} ms`))
-    }, timeout)
-    child.once("error", (error) => {
-      clearTimeout(timer)
-      reject(new Error(redactDiagnosticText(error.message, options.secrets ?? [])))
-    })
-    child.once("close", (status) => {
-      clearTimeout(timer)
-      try {
-        resolve(checkedResult(args, { status, stdout, stderr }, options))
-      } catch (error) {
-        reject(error)
-      }
-    })
+): Promise<DockerResult> => {
+  const result = await runProcess("docker", ["--context", context, ...args], {
+    env: cleanEnv(),
+    timeoutMs: options.timeout ?? 60_000,
+    label: `docker ${args[0] ?? ""}`,
+  }).catch((error: unknown) => {
+    throw new Error(redactDiagnosticText(errorText(error), options.secrets ?? []))
   })
+  return checkedResult(args, result, options)
+}
 
 export type DockerNginxControllerOptions = {
   readonly context: string

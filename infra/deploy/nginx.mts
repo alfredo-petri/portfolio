@@ -1708,6 +1708,9 @@ export class NginxEdgeOrchestrator {
       for (const service of EDGE_SERVICES) {
         const { slots } = await this.options.store.readService(service)
         for (const record of Object.values(slots)) {
+          if (record.state === "retired" && record.retirementBlockedAt) {
+            await this.options.store.saveSlot(withoutGuard(record))
+          }
           if (record.state !== "draining" || record.terminationSentAt) continue
           await this.options.store.saveSlot({
             ...withoutGuard(record),

@@ -3,9 +3,11 @@
 // between two files is completed by the next one.
 import { readFileSync } from "node:fs"
 
-import { composeServiceOf, type ComposeModel } from "./compose-spec.mts"
+import type { ComposeModel } from "./compose-spec.mts"
 import { repositoryOf } from "./release.mts"
-import { execDocker, slotFilters, slotLabels } from "./runtime.mts"
+import { observeNginx, occupantsOf } from "./inspection.mts"
+import type { NginxWorkerGeneration } from "./nginx.mts"
+import { execDocker, slotLabels } from "./runtime.mts"
 import type { SlotHealth } from "./health.mts"
 import {
   OrchestratorError,
@@ -36,6 +38,7 @@ export type BootstrapOptions = {
   readonly environmentId: string
   readonly projectName: string
   readonly model: ComposeModel
+  readonly workers: () => Promise<NginxWorkerGeneration>
   readonly observe: (
     container: InitialContainer
   ) => Promise<{ readonly health: SlotHealth; readonly cause: string }>
@@ -47,35 +50,6 @@ const refuse = (service: Service, reason: string, details: Record<string, unknow
     `cannot record the initial state of ${service}: ${reason}`,
     { service, ...details }
   )
-}
-
-// Containers that hold the slot, started by Compose or by the orchestrator.
-const occupantsOf = async (
-  options: BootstrapOptions,
-  service: Service,
-  slot: Slot
-): Promise<readonly string[]> => {
-  const { context, environmentId, projectName, model } = options
-  const name = composeServiceOf(model, service, slot)
-  // A Compose service without slots stands for the first one.
-  const composed = name === service && slot !== "a" ? undefined : name
-  const searches = [
-    slotFilters(environmentId, service, slot),
-    ...(composed
-      ? [
-          [
-            ...["--filter", `label=com.docker.compose.project=${projectName}`],
-            ...["--filter", `label=com.docker.compose.service=${composed}`],
-          ],
-        ]
-      : []),
-  ]
-  const found = await Promise.all(
-    searches.map((filters) =>
-      execDocker(context, ["ps", "--no-trunc", "--format", "{{.ID}}", ...filters])
-    )
-  )
-  return [...new Set(found.flatMap(({ stdout }) => stdout.split(/\s+/).filter(Boolean)))]
 }
 
 const identify = async (
@@ -114,8 +88,8 @@ const inService = async (
   include: string
 ): Promise<InitialContainer> => {
   const occupants = {
-    a: await occupantsOf(options, service, "a"),
-    b: await occupantsOf(options, service, "b"),
+    a: (await occupantsOf(options, service, "a")).map(({ id }) => id),
+    b: (await occupantsOf(options, service, "b")).map(({ id }) => id),
   }
   const slot =
     service === "worker"
@@ -171,6 +145,13 @@ export const recordInitialState = async (
       { directory: store.directory }
     )
   }
+  const nginx = await observeNginx(options.workers)
+  if (nginx) {
+    throw new OrchestratorError(
+      nginx.code,
+      `Nginx must run before the first state: ${nginx.cause ?? "it has no active worker"}`
+    )
+  }
   const include = readFileSync(options.includePath, "utf8")
   const created: InitialContainer[] = []
   for (const service of SERVICES) {
@@ -182,6 +163,7 @@ export const recordInitialState = async (
       activeDigest: digest,
       activeContainerId: containerId,
       generation,
+      loadedIncludeUnproven: service !== "worker",
     })
   }
   return { created, kept }

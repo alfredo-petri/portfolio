@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
 import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
@@ -49,7 +50,7 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     assert.equal(other.split("\n").length, 2)
 
     const absent = await d.expectCode(3, ["status"])
-    assert.equal(JSON.stringify(absent.out.result).match(/state_missing/g)?.length, 4)
+    assert.equal(JSON.stringify(absent.out).match(/"code":"state_missing"/g)?.length, 4)
     assert.deepEqual((await d.expectCode(1, ["promote", "web", digest("1.1.0")])).out.error, {
       code: "state_missing",
       message:
@@ -58,7 +59,8 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     })
 
     // The first state holds what Docker says about the containers that Compose started.
-    await d.expectCode(0, ["init"])
+    const first = await d.expectCode(0, ["init"])
+    assert.ok(first.out.result?.recovery, "it also proves which include Nginx loaded")
     for (const service of SERVICE_NAMES) {
       const active = await d.active(service)
       assert.deepEqual(d.containers(service), [`${active.containerId} running`])
@@ -73,6 +75,7 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     // The version comes from the image, although the Compose environment still says 1.0.0.
     const promoted = await d.expectCode(0, ["promote", "web", digest("1.1.0")])
     assert.deepEqual([promoted.out.outcome, promoted.out.result?.retired], ["ok", true])
+    assert.equal(promoted.out.warnings?.[0]?.code, "release_manifest_not_verified")
     assert.equal(await d.route(), "web-b 1.1.0")
     await d.expectCode(0, ["promote", "worker", digest("1.1.0")])
     await d.expectCode(0, ["rollback", "web"])
@@ -249,6 +252,99 @@ describe("operator CLI: a service that is down is never exit 0", { timeout: 600_
   })
 })
 
+describe(
+  "operator CLI: what is down or unproven at the end is never exit 0",
+  { timeout: 900_000 },
+  () => {
+    const dieAfterState = {
+      NODE_OPTIONS: `--import=${pathToFileURL(join(import.meta.dirname, "../helpers/die-after-state.mts")).href}`,
+      DIE_AFTER_STATES: "1",
+    }
+    const refused = async (d: Installation, args: readonly string[], cause: RegExp) => {
+      const outcome = await d.cli(args)
+      const printed = JSON.stringify(outcome.out)
+      assert.ok([1, 3].includes(outcome.code ?? 0), `${args.join(" ")}: ${outcome.code} ${printed}`)
+      assert.match(printed, cause, args.join(" "))
+      return outcome
+    }
+
+    it("init looks again at the services that an interrupted one had recorded", async (t) => {
+      const d = await installation(t, releases, { init: false })
+      assert.equal((await d.cli(["init"], { env: dieAfterState })).signal, "SIGKILL")
+      const web = (await d.active("web")).containerId ?? ""
+      docker(["rm", "-f", web])
+      await refused(d, ["init"], /"service":"web","code":"active_slot_stopped"/)
+      // Compose brings another container back, which is not the recorded one.
+      d.composeUp(["web-a"])
+      await refused(d, ["status"], /"service":"web","code":"active_slot_stopped"/)
+    })
+
+    it("no command takes ready containers for a service when Nginx is gone", async (t) => {
+      const d = await installation(t, releases)
+      assert.equal(
+        (await d.cli(["promote", "web", digest("1.1.0")], { env: dieAfterState })).signal,
+        "SIGKILL"
+      )
+      const { a, b } = (await d.store.readService("web")).slots
+      assert.deepEqual([a.state, b.state], ["draining", "active"])
+      docker(["exec", d.nginx.container, "sh", "-c", "mv /tmp/nginx.pid /tmp/moved.pid"])
+      for (const args of [
+        ["status"],
+        ["retire", "web"],
+        ["retire"],
+        ["recover"],
+        ["rollback", "web"],
+      ]) {
+        await refused(d, args, /nginx_unobservable/)
+      }
+      docker(["exec", d.nginx.container, "sh", "-c", "mv /tmp/moved.pid /tmp/nginx.pid"])
+      await d.expectCode(0, ["retire"])
+      await assertSettled(d, "1.1.0")
+    })
+
+    it("status names a draining slot that Nginx may still use", async (t) => {
+      const d = await installation(t, releases)
+      await d.cli(["promote", "web", digest("1.1.0")], { env: dieAfterState })
+      // The rollback reloads, takes it for a failure, puts the include back and dies before reloading.
+      const flag = join(d.root, "reloaded")
+      const killed = await d.cli(["rollback", "web"], {
+        shim: `case "$*" in *'${RELOAD}'*)
+  if [ -e ${flag} ]; then kill -9 $PPID; exit 1; fi; : > ${flag}; $real "$@"; exit 1;; esac`,
+      })
+      assert.equal(killed.signal, "SIGKILL")
+      assert.equal(await d.route(), "web-a 1.0.0", "Nginx uses the slot that the state drains")
+      await refused(d, ["status"], /"service":"web","code":"loaded_include_unproven"/)
+      crash((await d.store.readService("web")).slots.a.containerId ?? "")
+      assert.notEqual(await d.route(), "web-b 1.1.0")
+      const { out } = await refused(d, ["status"], /loaded_include_unproven/)
+      assert.match(JSON.stringify(out), /"service":"web","serving":false/)
+      await d.expectCode(0, ["recover"])
+      await assertSettled(d, "1.1.0")
+    })
+
+    it("recover and retire name an overdue slot and a container that no state records", async (t) => {
+      const d = await installation(t, releases)
+      await d.cli(["promote", "web", digest("1.1.0")], { shim: d.killAt(SIGNAL) })
+      const { a } = (await d.store.readService("web")).slots
+      await waitFor(() => (Date.now() > Date.parse(a.secondDeadlineAt ?? "") ? true : undefined))
+      await refused(d, ["recover"], /"service":"web","code":"second_limit_exceeded"/)
+      docker(["kill", "--signal", "SIGTERM", a.containerId ?? ""])
+      await waitFor(() =>
+        d.containers("web").some((entry) => / exited$/.test(entry)) ? true : undefined
+      )
+      await d.expectCode(0, ["retire"])
+
+      // What portfolio.service does today at boot: Compose starts the slot that is retired.
+      d.composeUp(["api-b"])
+      for (const args of [["status"], ["retire", "api"], ["retire"], ["recover"]]) {
+        await refused(d, args, /"service":"api","code":"orphan_slot_container"/)
+      }
+      docker(["rm", "-f", d.composeId("api-b")])
+      await d.expectCode(0, ["status"])
+    })
+  }
+)
+
 describe("operator CLI: killed in the middle", { timeout: 900_000 }, () => {
   const preload = pathToFileURL(join(import.meta.dirname, "../helpers/die-after-state.mts")).href
 
@@ -261,7 +357,11 @@ describe("operator CLI: killed in the middle", { timeout: 900_000 }, () => {
       assert.equal(killed.signal, "SIGKILL")
       assert.equal(d.stateBytes().filter(Boolean).length, count, `round ${round}`)
     }
-    const partial = d.stateBytes()
+    const recorded = async () => JSON.stringify([await d.active("web"), await d.active("api")])
+    const partial = await recorded()
+    // Nothing had proven yet what Nginx loaded, and the state says so to every other command.
+    const unproven = JSON.stringify((await d.expectCode(3, ["status"])).out)
+    assert.match(unproven, /"service":"web","code":"loaded_include_unproven"/)
     const { out } = await d.expectCode(0, ["init"])
     assert.deepEqual(out.result?.kept, ["web", "api"])
     const created = out.result?.created as { readonly service: string }[]
@@ -269,14 +369,16 @@ describe("operator CLI: killed in the middle", { timeout: 900_000 }, () => {
       created.map(({ service }) => service),
       ["rum", "worker"]
     )
-    assert.deepEqual(d.stateBytes().slice(0, 2), partial.slice(0, 2))
+    assert.equal(await recorded(), partial)
     await assertSettled(d, "1.0.0")
   })
 
   // The documented procedure after any of them: recover, then retire until it is done, sending the
   // uncertain signal by hand when the log says that it is pending.
   const repair = async (d: Installation) => {
-    await d.expectCode(0, ["recover"])
+    const { code, out } = await d.cli(["recover"])
+    // A slot whose signal is uncertain may be past its second limit by now.
+    assert.ok(code === 0 || (code === 3 && /second_limit/.test(JSON.stringify(out.problems))))
     for (const service of SERVICE_NAMES) {
       const { slots } = await d.store.readService(service)
       for (const record of Object.values(slots)) {
@@ -383,13 +485,33 @@ describe("operator CLI: two at the same time", { timeout: 600_000 }, () => {
     assert.deepEqual(d.stateBytes(), before)
     assert.equal(await d.route(), "web-a 1.0.0")
 
-    // Losing the terminal does not stop the one that runs.
-    for (const signal of ["SIGHUP", "SIGINT", "SIGTERM"] as const) first.child.kill(signal)
     writeFileSync(gate, "")
     const done = await first.finished
     assert.equal(done.code, 0, JSON.stringify(done))
-    assert.equal(done.logs.filter(({ event }) => event === "deploy.cli.signal-ignored").length, 3)
     await assertSettled(d, "1.1.0")
+  })
+
+  it("a retire of every service keeps the lock from the first to the last", async (t) => {
+    const d = await installation(t, releases)
+    const gate = join(d.root, "gate")
+    const running = d.launch(["retire"], {
+      shim: `case "$*" in *' ps -a '*service=web*) : > ${gate}.reached; while [ ! -e ${gate} ]; do sleep 0.05; done;; esac`,
+    })
+    await waitFor(() => (existsSync(`${gate}.reached`) ? true : undefined))
+    // It waits in the kernel queue, and takes the lock as soon as it is free for a moment.
+    const waiting = spawn(
+      "flock",
+      [join(d.stateDirectory, ".deploy.flock"), "sh", "-c", "date +%s%N; sleep 3"],
+      { stdio: ["ignore", "pipe", "ignore"] }
+    )
+    let taken = ""
+    waiting.stdout.setEncoding("utf8").on("data", (chunk: string) => (taken += chunk))
+    const released = new Promise((resolve) => waiting.once("close", resolve))
+    writeFileSync(gate, "")
+    const outcome = await running.finished
+    assert.equal(outcome.code, 0, JSON.stringify(outcome.out))
+    await released
+    assert.match(taken, /^\d+\n$/, "the contender had its turn afterwards")
   })
 
   it("two that start together: one version wins and both say what happened", async (t) => {
@@ -406,6 +528,45 @@ describe("operator CLI: two at the same time", { timeout: 600_000 }, () => {
       assert.ok(winners.some((version) => digest(version) === active.digest))
       await assertSettled(d, digest("1.1.0") === active.digest ? "1.1.0" : "1.2.0")
     }
+  })
+
+  it("signals to the whole process group change nothing at any point", async (t) => {
+    const d = await installation(t, releases)
+    // What Ctrl-C and a lost SSH session do, while the real command is pending and after it ran.
+    const signalled = async (args: readonly string[], at: string, version: string) => {
+      const gate = join(d.root, `group-${at.replace(/\W/g, "")}-${args[1]}`)
+      const pause = (step: number) =>
+        `: > ${gate}.${step}; while [ ! -e ${gate}.${step}.go ]; do sleep 0.05; done`
+      const { child, finished } = d.launch(args, {
+        ownGroup: true,
+        shim: `case "$*" in *'${at}'*) if [ ! -e ${gate}.1 ]; then ${pause(1)}; $real "$@"; status=$?; ${pause(2)}; exit $status; fi;; esac`,
+      })
+      for (const step of [1, 2]) {
+        await waitFor(
+          () => (existsSync(`${gate}.${step}`) ? true : undefined),
+          60_000,
+          `${at} ${step}`
+        )
+        for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) {
+          process.kill(-(child.pid ?? 0), signal)
+          await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+        writeFileSync(`${gate}.${step}.go`, "")
+      }
+      const { code, out, logs } = await finished
+      const label = `${args.join(" ")} at ${at}: ${JSON.stringify(out)}`
+      assert.equal(code, 0, label)
+      assert.equal(out.result?.retired, true, label)
+      assert.equal(logs.filter(({ event }) => event === "deploy.cli.signal-ignored").length, 8)
+      assert.equal((await d.active(args[1] as "web")).digest, digest(version))
+      await assertSettled(d, args[1] === "web" ? version : "1.2.0")
+    }
+    await signalled(["promote", "web", digest("1.1.0")], " run ", "1.1.0")
+    await signalled(["promote", "web", digest("1.2.0")], RELOAD, "1.2.0")
+    await signalled(["rollback", "web"], SIGNAL, "1.1.0")
+    await d.expectCode(0, ["promote", "web", digest("1.2.0")])
+    await signalled(["promote", "worker", digest("1.1.0")], " run ", "1.1.0")
+    await signalled(["promote", "worker", digest("1.2.0")], SIGNAL, "1.2.0")
   })
 
   it("goes on when nobody reads its output any more", async (t) => {
@@ -432,12 +593,7 @@ describe("operator CLI: first installation", { timeout: 300_000 }, () => {
     }
     // Compose starts both slots today, and only one of them may serve.
     assert.match(await refusal(), /web: slot b also has a running container/)
-    const id = (service: string) =>
-      docker([
-        ...["ps", "-aq", "--no-trunc"],
-        ...["--filter", `label=com.docker.compose.project=${d.configuration.compose.projectName}`],
-        ...["--filter", `label=com.docker.compose.service=${service}`],
-      ]).stdout.trim()
+    const id = d.composeId
     docker(["stop", "-t", "2", id("web-b")])
     docker(["pause", id("api-a")])
     assert.match(await refusal(), /api: container \w+ is not ready/)
@@ -445,6 +601,11 @@ describe("operator CLI: first installation", { timeout: 300_000 }, () => {
     docker(["rm", "-f", id("worker")])
     assert.match(await refusal(), /worker: slot b has no running container/)
     d.composeUp(["worker"])
+
+    docker(["exec", d.nginx.container, "sh", "-c", "mv /tmp/nginx.pid /tmp/moved.pid"])
+    assert.equal((await d.expectCode(1, ["init"])).out.error?.code, "nginx_unobservable")
+    assert.deepEqual(d.stateBytes(), ["", "", "", ""])
+    docker(["exec", d.nginx.container, "sh", "-c", "mv /tmp/moved.pid /tmp/nginx.pid"])
 
     // A state that cannot be read is still a state.
     const corrupt = join(d.stateDirectory, "rum-state.json")

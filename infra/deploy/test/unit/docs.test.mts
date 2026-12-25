@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, it } from "node:test"
 
-import { COMMANDS, EXIT } from "../../cli.mts"
+import { COMMANDS, EXIT } from "../../command.mts"
 
 const GUIDE = resolve(import.meta.dirname, "../../../../aicontext/infraestrutura.md")
 
@@ -64,7 +64,18 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     const section = guide.slice(start, guide.indexOf("\n### Pendências", start))
     for (const code of Object.values(EXIT))
       assert.match(section, new RegExp(`^\\| \`${code}\` \\|`, "m"))
+    assert.match(section, /`KillMode=mixed`/)
     for (const command of COMMANDS) assert.match(section, new RegExp(`^\\| \`${command}\\b`, "m"))
+  })
+
+  it("explains every problem that the final check names", () => {
+    const guide = readFileSync(GUIDE, "utf8")
+    const source = readFileSync(resolve(import.meta.dirname, "../../inspection.mts"), "utf8")
+    const codes = [...source.matchAll(/code: "(\w+)"/g)].map(([, code = ""]) => code)
+    assert.ok(codes.length > 6)
+    for (const code of new Set([...codes, "active_slot_stopped", "inspection_failed"])) {
+      assert.match(guide, new RegExp(`^\\|.*\`${code}\`.*\\|$`, "m"), code)
+    }
   })
 
   it("registers what is still mandatory before production use", () => {
@@ -78,5 +89,7 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     }
     assert.match(section, /`portfolio\.service` e os slots/)
     assert.match(section, /Timer do `retire`/)
+    assert.match(section, /Node no host \(decisão pendente do proprietário\)/)
+    assert.match(section, /Manifesto final selado/)
   })
 })

@@ -10,16 +10,27 @@
 //   recover                     repairs the edge after an operation that died or failed
 //
 // It prints one JSON line with the result to stdout, and logs and alerts as JSON lines to stderr. The
-// exit code is part of its contract (see EXIT).
-import { readFileSync, writeSync } from "node:fs"
+// exit code is part of its contract (see EXIT in command.mts).
+import { writeSync } from "node:fs"
 import { basename, join } from "node:path"
 import { parseArgs } from "node:util"
 
 import { recordInitialState } from "./bootstrap.mts"
+import {
+  COMMANDS,
+  EXIT,
+  HeldStateStore,
+  failureOf,
+  perform,
+  type Ending,
+  type Installation,
+  type Request,
+} from "./command.mts"
 import type { ComposeModel } from "./compose-spec.mts"
 import { ConfigurationError, readConfig, type DeployConfig } from "./config.mts"
 import { observeHealth } from "./health.mts"
 import { HostNginxController } from "./host-nginx.mts"
+import { inspectInstallation, occupantsOf } from "./inspection.mts"
 import { NginxEdgeOrchestrator, type EdgeSlotInstance } from "./nginx.mts"
 import {
   composeSecrets,
@@ -31,10 +42,8 @@ import {
   workerHealthUrl,
   type ReleaseMetadata,
 } from "./release.mts"
-import { DockerEdgeSlotRuntime, DockerWorkerRuntime, execDocker, slotFilters } from "./runtime.mts"
+import { DockerEdgeSlotRuntime, DockerWorkerRuntime } from "./runtime.mts"
 import {
-  DEPLOYMENT_LOCKED,
-  OrchestratorError,
   SERVICES,
   StateStore,
   isService,
@@ -42,37 +51,14 @@ import {
   type Slot,
   type SlotRecord,
 } from "./state.mts"
-import { overdueIn, readStatus } from "./status.mts"
 import { WorkerOrchestrator, type WorkerInstance } from "./worker.mts"
 
-export const EXIT = {
-  // Done, and every service that the operation could affect answers.
-  ok: 0,
-  // The operation failed or was refused. The error says whether something changed.
-  failed: 1,
-  // Wrong arguments or configuration. Nothing was done.
-  usage: 2,
-  // The operation ended, but a service is down, an alert was raised, a slot drains past its second
-  // limit or a container that nothing uses is still running.
-  attention: 3,
-  // Another operation holds the deployment lock. Nothing was done.
-  locked: 75,
-} as const
-type Outcome = keyof typeof EXIT
-
 const DEFAULT_CONFIG = "/etc/portfolio/deploy.json"
-export const COMMANDS = ["status", "init", "promote", "rollback", "retire", "recover"] as const
-
-type Request = { readonly config: string } & (
-  | { readonly command: "status" | "init" | "recover" }
-  | { readonly command: "retire"; readonly service?: Service }
-  | { readonly command: "rollback"; readonly service: Service }
-  | { readonly command: "promote"; readonly service: Service; readonly digest: string }
-)
-
 class UsageError extends Error {}
 
-export const parseRequest = (args: readonly string[]): Request => {
+type Call = { readonly request: Request; readonly config: string }
+
+export const parseCall = (args: readonly string[]): Call => {
   let parsed: { values: { config?: string }; positionals: string[] }
   try {
     parsed = parseArgs({
@@ -96,17 +82,17 @@ export const parseRequest = (args: readonly string[]): Request => {
     )
   }
   if (command === "status" || command === "init" || command === "recover") {
-    return { command, config }
+    return { request: { command }, config }
   }
-  if (service === undefined && command === "retire") return { command, config }
+  if (service === undefined && command === "retire") return { request: { command }, config }
   if (service === undefined || !isService(service)) {
     throw new UsageError(`${command} needs one of the services ${SERVICES.join(", ")}`)
   }
-  if (command !== "promote") return { command, service, config }
+  if (command !== "promote") return { request: { command, service }, config }
   if (!/^sha256:[0-9a-f]{64}$/.test(digest)) {
     throw new UsageError("promote needs the full digest of the image: sha256:<64 hex digits>")
   }
-  return { command, service, digest, config }
+  return { request: { command, service, digest }, config }
 }
 
 // Losing the terminal or the reader of a pipe must not stop an operation halfway, so nothing that
@@ -135,9 +121,9 @@ type Context = {
   readonly onAlert: Report
 }
 
-const assemble = ({ config, model, healthUrl, onLog, onAlert }: Context) => {
+const assemble = ({ config, model, healthUrl, onLog, onAlert }: Context): Installation => {
   const { dockerContext: context, environmentId, nginx, timing } = config
-  const store = new StateStore({ directory: config.stateDirectory })
+  const store = new HeldStateStore({ directory: config.stateDirectory })
   const metadata = new Map<string, ReleaseMetadata>()
   const prepare = async (service: Service, slot: Slot, digest: string): Promise<void> => {
     const image = `${repositoryOf(model(), service, slot)}@${digest}`
@@ -172,16 +158,17 @@ const assemble = ({ config, model, healthUrl, onLog, onAlert }: Context) => {
     throw new ConfigurationError("nginx.stagedDirs must not repeat a directory name")
   }
   const candidateVirtualDir = nginx.candidateVirtualDir || nginx.candidateDir
+  const controller = new HostNginxController({
+    binary: nginx.binary,
+    configPath: nginx.configPath,
+    pidFile: nginx.pidFile,
+    ...(nginx.cgroup ? { cgroup: nginx.cgroup } : {}),
+    command: nginx.command,
+  })
   const edge = new NginxEdgeOrchestrator({
     store,
     runtime: edgeRuntime,
-    controller: new HostNginxController({
-      binary: nginx.binary,
-      configPath: nginx.configPath,
-      pidFile: nginx.pidFile,
-      ...(nginx.cgroup ? { cgroup: nginx.cgroup } : {}),
-      command: nginx.command,
-    }),
+    controller,
     paths: {
       portfolioDir: nginx.portfolioDir,
       portfolioVirtualDir: nginx.portfolioVirtualDir || nginx.portfolioDir,
@@ -231,142 +218,34 @@ const assemble = ({ config, model, healthUrl, onLog, onAlert }: Context) => {
           timing.startupTimeoutMs
         )
   }
-  return { store, edge, worker, observe }
-}
-
-const withLock = async <T,>(
-  store: StateStore,
-  purpose: string,
-  run: () => Promise<T>
-): Promise<T> => {
-  const release = await store.acquireLock(purpose)
-  try {
-    return await run()
-  } finally {
-    await release()
-  }
-}
-
-type Ending = { readonly outcome: Outcome; readonly result: unknown }
-
-const needsAttention = (result: {
-  readonly alert: boolean
-  readonly unavailable: readonly unknown[]
-  readonly orphans?: readonly { readonly terminated: boolean }[]
-}): boolean =>
-  result.alert ||
-  result.unavailable.length > 0 ||
-  (result.orphans ?? []).some(({ terminated }) => !terminated)
-
-const endingOf = (result: Parameters<typeof needsAttention>[0]): Ending => ({
-  outcome: needsAttention(result) ? "attention" : "ok",
-  result,
-})
-
-// The owner that the lock file describes, for the operator who was refused.
-const lockOwner = (directory: string): unknown => {
-  try {
-    const { pid, purpose, at } = JSON.parse(
-      readFileSync(join(directory, ".deploy.lock"), "utf8")
-    ) as Record<string, unknown>
-    return { pid, purpose, at }
-  } catch {
-    return undefined
-  }
-}
-
-const failureOf = (error: unknown, directory: string): Ending => {
-  const known = error instanceof OrchestratorError ? error : undefined
-  const locked = known?.code === DEPLOYMENT_LOCKED
+  const slots = { context, environmentId, projectName: config.compose.projectName }
+  const includePath = join(nginx.portfolioDir, nginx.includeName)
+  const workers = () => controller.workers(timing.reloadTimeoutMs)
   return {
-    outcome: locked ? "locked" : "failed",
-    result: {
-      code: known?.code ?? "unexpected",
-      message: error instanceof Error ? error.message : String(error),
-      details: { ...known?.details, ...(locked ? { owner: lockOwner(directory) } : {}) },
+    store: new StateStore({ directory: config.stateDirectory }),
+    edge,
+    worker,
+    recordInitialState: async () => {
+      const recorded = await recordInitialState({
+        ...{ ...slots, store, includePath, workers, model: model() },
+        observe: (container) => observe(container.service, container),
+      })
+      onLog({ event: "deploy.cli.initial-state-recorded", ...recorded })
+      return recorded
     },
+    inspect: () =>
+      inspectInstallation({
+        ...{ store, includePath, workers, observe },
+        occupants: (service, slot) => occupantsOf(slots, service, slot),
+      }),
   }
 }
 
-const execute = async (request: Request, context: Context): Promise<Ending> => {
-  const { config, model } = context
-  const { store, edge, worker, observe } = assemble(context)
-  const includePath = join(config.nginx.portfolioDir, config.nginx.includeName)
-  const attempt = (run: () => Promise<Ending>): Promise<Ending> =>
-    run().catch((error: unknown) => failureOf(error, store.directory))
-
-  switch (request.command) {
-    case "promote":
-      return attempt(async () => {
-        const { service, digest } = request
-        return endingOf(
-          service === "worker" ? await worker.promote(digest) : await edge.promote(service, digest)
-        )
-      })
-    case "rollback":
-      return attempt(async () => {
-        const { service } = request
-        return endingOf(
-          service === "worker" ? await worker.rollback() : await edge.rollback(service)
-        )
-      })
-    case "recover":
-      return attempt(async () => endingOf(await edge.recover()))
-    case "retire": {
-      // A service in trouble must not keep the others from being retired.
-      const endings: (Ending & { readonly service: Service })[] = []
-      for (const entry of request.service ? [request.service] : SERVICES) {
-        const ending = await attempt(async () => {
-          const result = entry === "worker" ? await worker.retire() : await edge.retire(entry)
-          const overdue = overdueIn(await store.readService(entry), store.clock.now())
-          const outcome = overdue.length > 0 || needsAttention(result) ? "attention" : "ok"
-          return { outcome, result: { ...result, overdue } }
-        })
-        endings.push({ service: entry, ...ending })
-      }
-      const order: readonly Outcome[] = ["failed", "attention", "locked", "ok"]
-      return {
-        outcome:
-          order.find((outcome) => endings.some((entry) => entry.outcome === outcome)) ?? "ok",
-        result: endings,
-      }
-    }
-    case "init":
-      return attempt(async () => ({
-        outcome: "ok",
-        result: await withLock(store, "init", () =>
-          recordInitialState({
-            store,
-            includePath,
-            context: config.dockerContext,
-            environmentId: config.environmentId,
-            projectName: config.compose.projectName,
-            model: model(),
-            observe: (container) => observe(container.service, container),
-          })
-        ),
-      }))
-    case "status":
-      return attempt(async () => {
-        const services = await withLock(store, "status", () =>
-          readStatus({
-            store,
-            includePath,
-            observe: async (entry, record) => (await observe(entry, record)).health,
-            occupants: (entry, slot) =>
-              execDocker(config.dockerContext, [
-                ...["ps", "--format", "{{.Names}}"],
-                ...slotFilters(config.environmentId, entry, slot),
-              ]).then(
-                ({ stdout }) => stdout.split(/\s+/).filter(Boolean),
-                () => undefined
-              ),
-          })
-        )
-        const healthy = services.every(({ problems }) => problems.length === 0)
-        return { outcome: healthy ? "ok" : "attention", result: services }
-      })
-  }
+// The sealed release manifest does not exist yet, so nothing ties the digest to an approved release.
+const UNVERIFIED_RELEASE = {
+  code: "release_manifest_not_verified",
+  message:
+    "the digest was not checked against a sealed release manifest; compare it by hand with the approved release",
 }
 
 const main = async (args: readonly string[]): Promise<number> => {
@@ -374,23 +253,22 @@ const main = async (args: readonly string[]): Promise<number> => {
   const report = (type: "log" | "alert") => (entry: Readonly<Record<string, unknown>>) =>
     write(2, { at: new Date().toISOString(), type, ...entry }, secrets)
   const finish = (ending: Ending, request?: Request): number => {
-    const { outcome, result } = ending
     write(
       1,
       {
-        ...(request ? { command: request.command } : {}),
-        ...(request && "service" in request ? { service: request.service } : {}),
-        outcome,
-        [outcome === "ok" || outcome === "attention" || Array.isArray(result) ? "result" : "error"]:
-          result,
+        ...request,
+        ...ending,
+        ...(request?.command === "promote" ? { warnings: [UNVERIFIED_RELEASE] } : {}),
       },
       secrets
     )
-    return EXIT[outcome]
+    return EXIT[ending.outcome]
   }
+  const misuse = (code: string, message: string, request?: Request): number =>
+    finish({ outcome: "usage", error: { code, message, details: {} } }, request)
   const crash = (error: unknown) => {
     // Without this, Node would print the error as it is.
-    finish(failureOf(error, ""))
+    finish({ outcome: "failed", error: failureOf(error) })
     process.exit(EXIT.failed)
   }
   process.on("uncaughtException", crash)
@@ -399,16 +277,17 @@ const main = async (args: readonly string[]): Promise<number> => {
   let request: Request
   let config: DeployConfig
   try {
-    request = parseRequest(args)
-    config = readConfig(request.config)
+    const call = parseCall(args)
+    request = call.request
+    config = readConfig(call.config)
   } catch (error) {
     if (!(error instanceof UsageError || error instanceof ConfigurationError)) throw error
-    return finish({ outcome: "usage", result: { code: "usage", message: error.message } })
+    return misuse("usage", error.message)
   }
 
   // An operation has a deadline for each step and leaves the slots coherent when it ends or fails, so
   // it goes on without the terminal. Only SIGKILL stops it, and `recover` and `retire` repair that.
-  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) {
     process.on(signal, () =>
       report("log")({ event: "deploy.cli.signal-ignored", signal, command: request.command })
     )
@@ -422,7 +301,7 @@ const main = async (args: readonly string[]): Promise<number> => {
   else {
     const message = compose.error instanceof Error ? compose.error.message : String(compose.error)
     if (["init", "promote", "rollback"].includes(request.command)) {
-      return finish({ outcome: "usage", result: { code: "compose_unavailable", message } }, request)
+      return misuse("compose_unavailable", message, request)
     }
     // The containers carry their own probe, so a repair must not depend on the file.
     report("log")({ event: "deploy.cli.compose-unavailable", error: message })
@@ -431,19 +310,20 @@ const main = async (args: readonly string[]): Promise<number> => {
     if (!compose.model) throw compose.error
     return compose.model
   }
+  let installation: Installation
   try {
-    const ending = await execute(request, {
+    installation = assemble({
       config,
       model,
       healthUrl: compose.model && workerHealthUrl(compose.model),
       onLog: report("log"),
       onAlert: report("alert"),
     })
-    return finish(ending, request)
   } catch (error) {
     if (!(error instanceof ConfigurationError)) throw error
-    return finish({ outcome: "usage", result: { code: "usage", message: error.message } }, request)
+    return misuse("usage", error.message, request)
   }
+  return finish(await perform(request, installation), request)
 }
 
 // Only an import skips it. Comparing paths, or a Node without this property, would end in a silent 0.

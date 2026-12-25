@@ -116,6 +116,9 @@ describe("the slot containers are described by the production Compose file", () 
       "deploy.resources.limits.pids": (service) =>
         (service.deploy = { resources: { limits: { pids: 5 } } }),
       "healthcheck.test": (service) => (service.healthcheck = { test: ["NONE"] }),
+      // An empty list clears what the image says; leaving it out would keep it.
+      entrypoint: (service) => (service.entrypoint = []),
+      command: (service) => (service.command = []),
       stop_grace_period: (service) => (service.stop_grace_period = "soon"),
       image: (service) => (service.image = "repository:latest"),
     }

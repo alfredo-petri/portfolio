@@ -72,6 +72,11 @@ export const runSpecFromCompose = (
     if (!Array.isArray(value)) return refuse(key)
     return value.map((entry) => required(key, entry))
   }
+  // An empty list clears what the image declares, which `docker run` has no option for.
+  const program = (key: string, value: unknown): readonly string[] => {
+    const entries = list(key, value)
+    return entries?.length === 0 ? refuse(key, "clears the one of the image") : (entries ?? [])
+  }
   const flag = (key: string, value: unknown): boolean =>
     value === undefined || typeof value === "boolean" ? value === true : refuse(key)
 
@@ -84,7 +89,7 @@ export const runSpecFromCompose = (
   const image = required("image", root.image)
   if (!/@sha256:[0-9a-f]{64}$/.test(image)) refuse("image", "is not pinned by digest")
 
-  const entrypoint = list("entrypoint", root.entrypoint) ?? []
+  const entrypoint = program("entrypoint", root.entrypoint)
   const mounts = ((root.volumes as readonly unknown[] | undefined) ?? []).map(
     (entry): DockerFileMount => {
       const mount = fields("volumes", entry, ["type", "source", "target", "read_only", "bind"])
@@ -147,7 +152,7 @@ export const runSpecFromCompose = (
     securityOpt: list("security_opt", root.security_opt) ?? [],
     // `docker run` takes only the executable as entrypoint; the rest comes before the command.
     ...(entrypoint[0] ? { entrypoint: entrypoint[0] } : {}),
-    command: [...entrypoint.slice(1), ...(list("command", root.command) ?? [])],
+    command: [...entrypoint.slice(1), ...program("command", root.command)],
     ...optional("user", text("user", root.user)),
     ...optional("workdir", text("working_dir", root.working_dir)),
     ...optional("restart", text("restart", root.restart)),

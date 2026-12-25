@@ -8,9 +8,8 @@
 // a binary upgrade relates to it, and the ones that a dead master left behind in the same control
 // group, which still serve what they loaded. Nginx overwrites its environment with the title, so the
 // environment of a process tells nothing.
-import { spawn } from "node:child_process"
-
 import type { CommandResult, NginxController, NginxWorkerGeneration } from "./nginx.mts"
+import { runProcess } from "./process.mts"
 import { masterIsIdle } from "./runtime.mts"
 
 // The file that Nginx reads when it is started without -c.
@@ -145,32 +144,19 @@ export class HostNginxController implements NginxController {
     this.options = options
   }
 
-  private run(args: readonly string[], timeoutMs = DEFAULT_TIMEOUT_MS): Promise<CommandResult> {
+  private async run(
+    args: readonly string[],
+    timeoutMs = DEFAULT_TIMEOUT_MS
+  ): Promise<CommandResult> {
     const [command = "", ...rest] = [...(this.options.command ?? []), ...args]
     const env = { ...process.env }
     delete env.DOCKER_HOST
-    return new Promise((resolve, reject) => {
-      const child = spawn(command, rest, { env, stdio: ["ignore", "pipe", "pipe"] })
-      let output = ""
-      for (const stream of [child.stdout, child.stderr]) {
-        stream.setEncoding("utf8").on("data", (chunk: string) => (output += chunk))
-      }
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL")
-        // A grandchild may keep the pipes open; do not wait for it.
-        child.stdout.destroy()
-        child.stderr.destroy()
-        reject(new Error(`${args[0]} timed out after ${timeoutMs} ms`))
-      }, timeoutMs)
-      child.once("error", (error) => {
-        clearTimeout(timer)
-        reject(error)
-      })
-      child.once("close", (status) => {
-        clearTimeout(timer)
-        resolve({ ok: status === 0, output: output.trim() })
-      })
+    const { status, stdout, stderr } = await runProcess(command, rest, {
+      env,
+      timeoutMs,
+      label: args[0] ?? command,
     })
+    return { ok: status === 0, output: `${stdout}${stderr}`.trim() }
   }
 
   async testCandidate(configPath: string, timeoutMs?: number): Promise<CommandResult> {

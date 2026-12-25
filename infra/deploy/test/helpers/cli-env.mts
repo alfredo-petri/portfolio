@@ -112,6 +112,8 @@ export type CliOutcome = {
     readonly result?: Readonly<Record<string, unknown>> & {
       readonly unavailable?: readonly Readonly<Record<string, unknown>>[]
     }
+    readonly problems?: readonly Readonly<Record<string, unknown>>[]
+    readonly warnings?: readonly { readonly code: string }[]
     readonly error?: {
       readonly code: string
       readonly message: string
@@ -128,6 +130,8 @@ export type CliOptions = {
   readonly shim?: string
   readonly env?: Readonly<Record<string, string>>
   readonly config?: string
+  // Makes the CLI the leader of a process group of its own, as a shell does.
+  readonly ownGroup?: true
 }
 
 const realDocker = (process.env.PATH ?? "")
@@ -256,7 +260,11 @@ nginx -c /tmp/other.conf`)
     const child = spawn(
       process.execPath,
       [join(ROOT, "infra/deploy/cli.mts"), "--config", cli.config ?? configFile, ...args],
-      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...cli.env, PATH: path } }
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, ...cli.env, PATH: path },
+        detached: cli.ownGroup === true,
+      }
     )
     let stdout = ""
     let stderr = ""
@@ -311,6 +319,12 @@ nginx -c /tmp/other.conf`)
     cli,
     expectCode,
     composeUp,
+    composeId: (service: string) =>
+      docker([
+        ...["ps", "-aq", "--no-trunc"],
+        ...["--filter", `label=com.docker.compose.project=${project}`],
+        ...["--filter", `label=com.docker.compose.service=${service}`],
+      ]).stdout.trim(),
     otherInstance,
     // Kills the CLI when its Docker client is about to run a command that contains the text.
     killAt: (text: string): string => `case "$*" in *'${text}'*) kill -9 $PPID; exit 1;; esac`,
