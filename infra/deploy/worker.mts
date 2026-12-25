@@ -4,6 +4,7 @@
 // previously signalled process is never reactivated or signalled again.
 import {
   READINESS_DIAGNOSTIC_ALLOWANCE_MS,
+  messageOf,
   observeHealth,
   withTimeout,
   type Unavailable,
@@ -16,6 +17,7 @@ import {
   otherSlotOf,
   OrchestratorError,
   ORPHAN_SLOT_CONTAINER,
+  SLOT_OBSERVATION_FAILED,
   STATE_MISSING,
   type ContainerCleanup,
   type DrainingProcessRecord,
@@ -309,10 +311,17 @@ export class WorkerOrchestrator {
         ...(record.state !== "retired" && record.containerId ? [record.containerId] : []),
         ...(record.drainingProcesses ?? []).map(({ containerId }) => containerId),
       ]
-      let containerIds = await this.options.runtime.liveInSlot({ slot, except })
-      if (containerIds.length === 0) continue
+      const find = () =>
+        this.options.runtime.liveInSlot({ slot, except }).catch((error: unknown) => {
+          throw new OrchestratorError(
+            SLOT_OBSERVATION_FAILED,
+            `could not list the containers of worker slot ${slot}: ${messageOf(error)}`,
+            { service: "worker", slot }
+          )
+        })
+      if ((await find()).length === 0) continue
       await this.removeStopped()
-      containerIds = await this.options.runtime.liveInSlot({ slot, except })
+      const containerIds = await find()
       if (containerIds.length === 0) continue
       throw new OrchestratorError(
         ORPHAN_SLOT_CONTAINER,
@@ -550,7 +559,7 @@ export class WorkerOrchestrator {
         // A container that is still there, or that cannot be looked for, keeps the intent.
         await this.clearIntent().catch((cause: unknown) => {
           const event = "deploy.worker.intent-kept"
-          this.options.onLog?.({ event, slot: request.targetSlot, error: String(cause) })
+          this.options.onLog?.({ event, slot: request.targetSlot, error: messageOf(cause) })
         })
         throw error
       })

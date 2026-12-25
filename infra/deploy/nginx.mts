@@ -1762,9 +1762,6 @@ export class NginxEdgeOrchestrator {
       for (const service of EDGE_SERVICES) {
         const { slots } = await this.options.store.readService(service)
         for (const record of Object.values(slots)) {
-          if (record.state === "retired" && record.retirementBlockedAt) {
-            await this.options.store.saveSlot(withoutGuard(record))
-          }
           if (record.state !== "draining" || record.terminationSentAt) continue
           await this.options.store.saveSlot({
             ...withoutGuard(record),
@@ -1804,7 +1801,11 @@ export class NginxEdgeOrchestrator {
       for (const service of EDGE_SERVICES) {
         const { slots } = await this.options.store.readService(service)
         for (const record of Object.values(slots)) {
-          for (const left of await this.unrecorded(service, record)) {
+          const found = await this.unrecorded(service, record)
+          if (found.length === 0 && record.state === "retired" && record.retirementBlockedAt) {
+            await this.options.store.saveSlot(withoutGuard(record))
+          }
+          for (const left of found) {
             const known = orphans.findIndex(({ containerId }) => containerId === left.containerId)
             orphans.splice(known < 0 ? orphans.length : known, 1, { ...left, terminated: false })
           }

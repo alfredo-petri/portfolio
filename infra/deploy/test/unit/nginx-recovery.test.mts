@@ -1057,6 +1057,8 @@ describe("an operation says that it began before it starts anything", () => {
         [[left, false]]
       )
       assert.equal(recovered.alert, true)
+      const { b } = await f.api()
+      assert.equal(!!b.retirementBlockedAt, when === "kept", "the slot is not empty yet")
       assert.deepEqual(
         f.alerts.map((alert) => [alert.kind, "containerId" in alert && alert.containerId]),
         [["failed-target-left-running", left]]

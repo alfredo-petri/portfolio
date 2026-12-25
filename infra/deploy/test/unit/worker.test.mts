@@ -925,6 +925,11 @@ describe("a worker that no state records", () => {
       }).promote("sha256:next")
     )
     assert.ok(await intentOf(f))
+    await assert.rejects(
+      () => build().retire(),
+      (error: unknown) =>
+        error instanceof OrchestratorError && error.code === "slot_observation_failed"
+    )
     fake.flags.observable = true
     assert.equal((await build().promote("sha256:next")).retired, true)
     assert.equal(await intentOf(f), undefined)
