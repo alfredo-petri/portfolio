@@ -224,15 +224,119 @@ describe("host alert evaluator (Spec 004, 10.2, D-036, T18)", { concurrency: 4 }
     container(host, "signoz-ui").health = "unhealthy"
     await host.run(10)
     assert.equal(host.sink.mails.length, 2, "both wait for the pause")
-    for (let round = 0; round < 60; round += 1) {
+    for (let round = 0; round < 45; round += 1) {
       container(host, "worker").status = round % 2 ? "exited" : "restarting"
       container(host, "signoz-keeper").health = round % 20 < 10 ? "unhealthy" : "healthy"
       await host.run(1)
     }
     const later = host.sink.mails.slice(2)
-    assert.ok(later.length >= 1 && later.length <= 2, `${later.length} e-mails in an hour`)
+    // The Keeper goes down for 10 minutes every 20, and each time is a new problem.
+    assert.ok(later.length >= 1 && later.length <= 3, `${later.length} e-mails in 45 minutes`)
     assert.match(later.map((mail) => mail.text).join(), /portfolio-firewall\.service is not active/)
     assert.match(later.map((mail) => mail.text).join(), /container signoz-ui is unhealthy/)
+  })
+
+  it("sends a problem again when it comes back while another keeps the alert open", async (t) => {
+    const host = await startHost(t)
+    container(host, "signoz-clickhouse").status = "exited"
+    container(host, "worker").status = "exited"
+    await host.run(7)
+    assert.equal(host.sink.mails.length, 1)
+
+    // The worker recovers for longer than an alert takes to end, and stops again for good.
+    container(host, "worker").status = "running"
+    await host.run(10)
+    assert.equal(host.sink.mails.length, 1)
+    container(host, "worker").status = "exited"
+    await host.run(4)
+    assert.equal(host.sink.mails.length, 1, "the problem must hold before the e-mail")
+    await host.run(3)
+    assert.equal(host.sink.mails.length, 2)
+    assert.match(must(host.sink.mails[1]).text, /detail: container worker is exited/)
+    await host.run(17)
+    assert.equal(host.sink.mails.length, 2, "one e-mail per relapse")
+  })
+
+  it("sends a problem that becomes critical in an alert that is already critical", async (t) => {
+    const host = await startHost(t)
+    host.state.disk = 90
+    host.state.otherDisks["/boot"] = 75
+    await host.run(16)
+    assert.deepEqual(subjects(host), ["[portfolio] [critical] disk-usage"])
+    host.state.otherDisks["/boot"] = 99
+    await host.run(1)
+    assert.equal(host.sink.mails.length, 2)
+    assert.match(must(host.sink.mails[1]).text, /detail: \/boot at 99%/)
+
+    // Back to a warning for a while and critical again.
+    host.state.otherDisks["/boot"] = 75
+    await host.run(6)
+    host.state.otherDisks["/boot"] = 99
+    await host.run(27)
+    assert.equal(host.sink.mails.length, 3)
+  })
+
+  it("does not turn a fast alternation into e-mails", async (t) => {
+    const host = await startHost(t)
+    host.state.disk = 90
+    container(host, "signoz-clickhouse").status = "exited"
+    for (let round = 0; round < 40; round += 1) {
+      container(host, "worker").status = round % 6 < 3 ? "exited" : "running"
+      host.state.otherDisks["/boot"] = round % 2 ? 84 : 86
+      host.state.otherDisks["/srv"] = round % 6 < 3 ? 75 : 40
+      await host.run(1)
+    }
+    const codes = subjects(host).map((subject) => subject.split(" ").at(-1))
+    const count = (code: string) => codes.filter((item) => item === code).length
+    // The start, and at most the one that adds what appeared after it.
+    assert.ok(count("disk-usage") <= 2, `${count("disk-usage")} e-mails about disks`)
+    assert.ok(count("stack-degraded") <= 2, `${count("stack-degraded")} e-mails about the stack`)
+  })
+
+  it("keeps the pause between e-mails when a problem comes and goes slowly", async (t) => {
+    const host = await startHost(t)
+    host.state.disk = 90
+    const sentAt: number[] = []
+    for (let minute = 0; minute < 50; minute += 1) {
+      host.state.otherDisks["/boot"] = minute % 7 === 0 ? 90 : 40
+      await host.run(1)
+      while (sentAt.length < host.sink.mails.length) sentAt.push(minute)
+    }
+    assert.ok(sentAt.length >= 3, "each time is a new problem")
+    for (const [index, minute] of sentAt.slice(1).entries()) {
+      assert.ok(minute - (sentAt[index] ?? 0) >= 15, `e-mails at ${sentAt.join(", ")}`)
+    }
+  })
+
+  it("sends a problem again when the e-mail about its recovery could not be sent", async (t) => {
+    const host = await startHost(t)
+    host.state.disk = 90
+    await host.run(2)
+    host.state.disk = 40
+    for (let minute = 0; minute < 10; minute += 1) {
+      host.advance(60)
+      await host.observe()
+      await host.evaluate({ ALERTS_SMTP_PORT: "1" })
+    }
+    assert.equal(host.sink.mails.length, 1)
+    host.state.disk = 90
+    await host.run(6)
+    assert.deepEqual(subjects(host), Array(2).fill("[portfolio] [critical] disk-usage"))
+  })
+
+  it("does not take a failed observation for a recovery", async (t) => {
+    const host = await startHost(t)
+    container(host, "worker").status = "exited"
+    host.state.units["portfolio.service"] = "failed"
+    await host.run(7)
+    assert.equal(host.sink.mails.length, 1)
+    host.dockerFails = true
+    await host.run(16)
+    host.dockerFails = false
+    await host.run(17)
+    const later = host.sink.mails.slice(1).map((mail) => mail.text)
+    assert.equal(later.length, 1, later.join("\n---\n"))
+    assert.match(must(later[0]), /the container check has no usable data/)
   })
 
   it("does not repeat an e-mail for a value that keeps changing", async (t) => {

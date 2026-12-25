@@ -63,10 +63,9 @@ HOLD = {
 }
 RESOLVE_AFTER = 5 * MINUTE
 REMIND_AFTER = DAY
-# A detail that appears while its alert is open gets its own e-mail, with this pause between them. One
-# that was already sent only counts as new again after being absent for a while.
+# A problem that appears, comes back or turns critical while its alert is open gets its own e-mail,
+# with this pause between them. It comes back after being absent for RESOLVE_AFTER, like an alert.
 NEW_DETAIL_PAUSE = 15 * MINUTE
-DETAIL_FORGET_AFTER = 6 * HOUR
 
 CPU_WINDOW = 5 * MINUTE
 RESTART_WINDOW = 10 * MINUTE
@@ -319,14 +318,14 @@ class Findings:
 
     def __init__(self):
         self.problems = {code: {} for code, rule in CATALOG.items() if rule["evaluator"] == "host"}
-        self.critical = set()
+        self.critical = {code: set() for code in self.problems}
         self.unknown = set()
 
     def add(self, code, detail, critical=False, subject=None):
         """`subject` identifies a problem whose text varies, such as a percentage."""
         self.problems[code][subject or detail] = detail
         if critical:
-            self.critical.add(code)
+            self.critical[code].add(subject or detail)
 
 
 def check_containers(findings, state, containers, now):
@@ -496,22 +495,24 @@ def check_origin(findings, origin, address, now):
         findings.unknown.add("certificate-expiry")
 
 
-def update_details(alert, problems, now):
-    """Follows each problem of an alert and returns the ones that were not in any e-mail yet."""
+def follow(problems, critical):
+    """What an e-mail tells about an alert: each problem and, apart, each one that is critical."""
+    return {*problems, *(f"{subject} (critical)" for subject in critical)}
+
+
+def update_details(alert, followed, observed, now):
+    """Updates what is followed in an alert and returns what was not in any e-mail yet."""
     details = alert.setdefault("details", {})
     for subject in [*details]:
         seen = details[subject]
-        if subject in problems:
+        # Without an observation, an absence is not a recovery.
+        if subject in followed or not observed:
             seen["seen_at"] = now
-        elif seen["sent"] and now - seen["seen_at"] < DETAIL_FORGET_AFTER:
-            seen["since"] = None
-        else:
+        elif not seen["sent"] or now - seen["seen_at"] >= RESOLVE_AFTER:
             del details[subject]
-    for subject in problems:
-        seen = details.setdefault(subject, {"since": now, "seen_at": now, "sent": False})
-        if seen["since"] is None:
-            seen["since"] = now
-    return {subject for subject in problems if not details[subject]["sent"]}
+    for subject in followed:
+        details.setdefault(subject, {"since": now, "seen_at": now, "sent": False})
+    return {subject for subject in followed if not details[subject]["sent"]}
 
 
 def transitions(findings, alerts, now):
@@ -521,11 +522,14 @@ def transitions(findings, alerts, now):
         alert = alerts.setdefault(code, {})
         hold = HOLD.get(code, 0)
         if problems:
-            critical = code in findings.critical or CATALOG[code]["severity"] == "critical"
+            critical = bool(findings.critical[code]) or CATALOG[code]["severity"] == "critical"
             severity = "critical" if critical else "warning"
-            alert.pop("ok_since", None)
+            if now - alert.pop("ok_since", now) >= RESOLVE_AFTER:
+                # It had ended, but the e-mail that tells it could not be sent.
+                alert.pop("details", None)
             held = now - alert.setdefault("bad_since", now)
-            unsent = update_details(alert, problems, now)
+            followed = follow(problems, findings.critical[code])
+            unsent = update_details(alert, followed, code not in findings.unknown, now)
             notified_at = alert.get("notified_at")
             if notified_at is None:
                 notify = held >= hold
@@ -538,7 +542,13 @@ def transitions(findings, alerts, now):
                 )
             if notify:
                 due.append(
-                    {"code": code, "state": "firing", "severity": severity, "details": problems}
+                    {
+                        "code": code,
+                        "state": "firing",
+                        "severity": severity,
+                        "details": problems,
+                        "followed": followed,
+                    }
                 )
         elif code not in findings.unknown:
             alert.pop("bad_since", None)
@@ -559,7 +569,7 @@ def mark_sent(alerts, due, now):
             alerts[code] = {}
             continue
         alerts[code].update(notified_at=now, severity=notification["severity"])
-        for subject in notification["details"]:
+        for subject in notification["followed"]:
             alerts[code]["details"][subject]["sent"] = True
 
 
@@ -570,7 +580,7 @@ def valid_detail(detail):
     return (
         isinstance(detail, dict)
         and is_number(detail.get("seen_at"))
-        and (detail.get("since") is None or is_number(detail["since"]))
+        and is_number(detail.get("since"))
         and isinstance(detail.get("sent"), bool)
     )
 
@@ -815,7 +825,7 @@ def evaluate(arguments):
             check()
         except Exception as error:  # Any defect in one check must leave the others working.
             # A check without an answer is itself a problem, and says nothing about its codes.
-            findings.unknown.update(codes)
+            findings.unknown.update((*codes, "stack-degraded"))
             findings.add("stack-degraded", f"the {name} check has no usable data")
             print(f"alerts: the {name} check failed ({type(error).__name__})", file=sys.stderr)
     due = transitions(findings, state["alerts"], now)

@@ -161,6 +161,8 @@ export type HostState = {
   containers: Record<string, Container>
   units: Record<string, string>
   disk: number
+  // Usage of the filesystems besides the root, by mount point.
+  otherDisks: Record<string, number>
   memoryUsed: number
   // Busy share of the CPU between two evaluations, in percent.
   cpu: number
@@ -182,6 +184,8 @@ export class FakeHost {
   now = Date.now() / 1000
   // Output of the last healthcheck, which `docker inspect` prints without escaping.
   healthOutput = ""
+  // The Docker command stops answering.
+  dockerFails = false
   // Context that the operator chose in portfolio.env.
   context = "default"
   // Observes the containers of a real Compose project instead of the ones in the state.
@@ -212,6 +216,7 @@ export class FakeHost {
       "certbot.service": "inactive",
     },
     disk: 40,
+    otherDisks: {},
     memoryUsed: 50,
     cpu: 10,
     certificateDays: 90,
@@ -273,13 +278,19 @@ export class FakeHost {
   }
 
   private writeHostPrograms(): void {
-    const { containers, units, disk, memoryUsed } = this.state
+    const { containers, units, disk, otherDisks, memoryUsed } = this.state
     const shown = Object.entries(units).map(
       ([name, active]) => `Id=${name}\nLoadState=loaded\nActiveState=${active}\nResult=success\n`
     )
     writeFileSync(join(this.directory, "units"), shown.join("\n"))
     this.program("systemctl", `cat ${join(this.directory, "units")}`)
-    this.program("df", `printf 'Use%% Mounted on\\n %s%% /\\n   - /dev\\n' ${disk}`)
+    const disks = Object.entries({ "/": disk, ...otherDisks }).map(
+      ([target, percent]) => `${percent} ${target}`
+    )
+    this.program(
+      "df",
+      `printf 'Use%% Mounted on\\n'; printf ' %s%% %s\\n' ${disks.join(" ")}; echo '   - /dev'`
+    )
     writeFileSync(
       join(this.directory, "proc/meminfo"),
       `MemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: ${1000 - memoryUsed * 10} kB\n`
@@ -303,7 +314,7 @@ export class FakeHost {
     writeFileSync(join(this.directory, "containers"), `${inspected.join("\n")}\n`)
     this.program(
       "docker",
-      `case "$*" in "--context ${this.context} "*) ;; *) exit 1;; esac
+      `${this.dockerFails ? "exit 1\n" : ""}case "$*" in "--context ${this.context} "*) ;; *) exit 1;; esac
 case "$*" in *" ps "*) echo id;; *) cat ${join(this.directory, "containers")};; esac`
     )
   }
