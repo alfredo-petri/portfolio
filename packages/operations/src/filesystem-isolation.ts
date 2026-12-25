@@ -161,27 +161,39 @@ const readMounts = (): MountEntry[] => {
   throw new IsolationUnverifiableError("mount table keeps changing")
 }
 
-// Mount tables of the other processes this one may inspect, one per mount namespace. A container
-// that mounts the origin does not appear in the table of the current namespace.
+// Mount tables of the other processes, one per mount namespace. A container that mounts the origin
+// does not appear in the table of the current namespace. The kernel shows the table of any visible
+// process, but the identity of its namespace only to who may inspect it; then the table stands for it.
 const readForeignMounts = (): MountEntry[][] => {
   const tables: MountEntry[][] = []
-  const seen = new Set<string>([readlinkSync("/proc/self/ns/mnt")])
+  const seen = new Set<string>([
+    readlinkSync("/proc/self/ns/mnt"),
+    readFileSync("/proc/self/mountinfo", "utf8"),
+  ])
   for (const name of readdirSync("/proc")) {
     if (!/^\d+$/.test(name)) continue
     let text: string
     try {
-      const namespace = readlinkSync(`/proc/${name}/ns/mnt`)
-      if (seen.has(namespace)) continue
+      const namespace = namespaceOf(name)
+      if (namespace !== null && seen.has(namespace)) continue
       text = readFileSync(`/proc/${name}/mountinfo`, "utf8")
-      if (text === "") continue
-      seen.add(namespace)
+      if (text === "" || seen.has(namespace ?? text)) continue
+      seen.add(namespace ?? text)
     } catch {
-      // The process ended or belongs to someone else.
+      // The process ended, or this one may not read its table.
       continue
     }
     tables.push(parseMountInfo(text))
   }
   return tables
+}
+
+const namespaceOf = (id: string): string | null => {
+  try {
+    return readlinkSync(`/proc/${id}/ns/mnt`)
+  } catch {
+    return null
+  }
 }
 
 const rootMount = (table: readonly MountEntry[]): MountEntry | undefined =>

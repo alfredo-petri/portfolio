@@ -171,6 +171,10 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       ...["--entrypoint", "sleep", JOB, "300"]
     )
     expect(cli(["discard", "--dry-run"]).stderr).toContain("target_in_use")
+    // The mount is seen even by a job that may not inspect the other process.
+    expect(cli(["discard", "--dry-run"], { capabilities: ["DAC_OVERRIDE"] }).stderr).toContain(
+      "target_in_use"
+    )
     dockerOk("rm", "-f", names.other)
 
     const shown = cli(["discard", "--dry-run"])

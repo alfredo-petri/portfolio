@@ -10,6 +10,7 @@ import {
   INPUT_PREFIXES,
   printableName,
   readPrivateJson,
+  requireEnv,
   S3_PREFIXES,
   UsageError,
   write,
@@ -50,12 +51,8 @@ const main = async (): Promise<void> => {
       throw new UsageError()
     }
     if ((values.list === true) === (values.set !== undefined)) throw new UsageError()
-    if (
-      ["ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"].some(
-        (name) => !env[`PORTFOLIO_R2_${name}`]
-      )
-    ) {
-      throw new UsageError()
+    for (const name of ["ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"]) {
+      requireEnv(env, `PORTFOLIO_R2_${name}`)
     }
     const storage = s3StorageFromEnv(env)
     if (values.set === undefined) {
@@ -64,9 +61,9 @@ const main = async (): Promise<void> => {
       await write(process.stdout, `${sets.join("\n")}\n`)
       return
     }
-    const directory = env.PORTFOLIO_RESTORATION_DIRECTORY
+    const directory = requireEnv(env, "PORTFOLIO_RESTORATION_DIRECTORY")
     const signingPublicKeys = readSigningPublicKeys(env)
-    if (!directory || !signingPublicKeys) throw new UsageError()
+    if (!signingPublicKeys) throw new UsageError("Missing: PORTFOLIO_SIGNING_PUBLIC_KEYS\n")
     const inventory = readPrivateJson(env, "PORTFOLIO_CONFIG_INVENTORY_FILE", configInventorySchema)
     lock = await acquireOperationLock(directory)
     const report = await downloadRestoration({
@@ -98,7 +95,7 @@ const main = async (): Promise<void> => {
       if (blocking) process.exitCode = 1
     }
   } catch (error) {
-    if (error instanceof UsageError) await write(process.stderr, USAGE)
+    if (error instanceof UsageError) await write(process.stderr, `${error.message}${USAGE}`)
     else {
       const cause = describeSafely(error, SAFE_FAILURE_PREFIXES)
       await write(process.stderr, `backup download failed${cause === null ? "" : `: ${cause}`}\n`)

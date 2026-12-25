@@ -29,6 +29,7 @@ import {
   printableName,
   readPrivateInput,
   readPrivateJson,
+  requireEnv,
   UsageError,
   write,
 } from "./support.ts"
@@ -125,12 +126,6 @@ const HINTS: ReadonlyArray<readonly [string, string]> = [
   ],
   ["pg_restore ", "Discard this database and repeat load in a new empty one."],
 ]
-
-const requireEnv = (env: NodeJS.ProcessEnv, name: string): string => {
-  const value = env[name]
-  if (!value) throw new UsageError()
-  return value
-}
 
 const sourceFrom = (
   authorization: RestorationAuthorizationFile,
@@ -242,7 +237,7 @@ const main = async (): Promise<void> => {
     }
     const directory = requireEnv(env, "PORTFOLIO_RESTORATION_DIRECTORY")
     const signingPublicKeys = readSigningPublicKeys(env)
-    if (!signingPublicKeys) throw new UsageError()
+    if (!signingPublicKeys) throw new UsageError("Missing: PORTFOLIO_SIGNING_PUBLIC_KEYS\n")
     const paths = restorationPaths(directory)
     const inventory = readPrivateJson(env, "PORTFOLIO_CONFIG_INVENTORY_FILE", configInventorySchema)
     const ageIdentity = parseAgeIdentity(readPrivateInput(env, "PORTFOLIO_AGE_IDENTITY_FILE"))
@@ -313,7 +308,7 @@ const main = async (): Promise<void> => {
     await write(process.stdout, describeResult(result))
   } catch (error) {
     if (error instanceof UsageError) {
-      await write(process.stderr, USAGE)
+      await write(process.stderr, `${error.message}${USAGE}`)
       process.exitCode = 1
       return
     }

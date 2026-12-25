@@ -17,7 +17,14 @@ import {
   registerIsolatedOrigin,
   type IsolatedOriginState,
 } from "../origin-isolation.ts"
-import { describeSafely, INPUT_PREFIXES, readPrivateJson, UsageError, write } from "./support.ts"
+import {
+  describeSafely,
+  INPUT_PREFIXES,
+  readPrivateJson,
+  requireEnv,
+  UsageError,
+  write,
+} from "./support.ts"
 
 const USAGE = `Usage: isolated-origin <register | status | discard | recover> --origin-id <id> [--dry-run | --confirm <code>]
   register  records the stopped origin and its discard deadline
@@ -115,12 +122,6 @@ const REGISTRATION_REASONS: Readonly<Record<string, string>> = {
   "origin target is in use": "target_in_use",
   "origin target is the active database": "target_is_active_database",
   "origin target isolation cannot be verified": "target_isolation_unverifiable",
-}
-
-const requireEnv = (env: NodeJS.ProcessEnv, name: string): string => {
-  const value = env[name]
-  if (!value) throw new UsageError()
-  return value
 }
 
 class Refusal extends Error {
@@ -263,7 +264,7 @@ const main = async (): Promise<void> => {
   } catch (error) {
     process.exitCode = 1
     if (error instanceof UsageError) {
-      await write(process.stderr, USAGE)
+      await write(process.stderr, `${error.message}${USAGE}`)
       return
     }
     const reason =

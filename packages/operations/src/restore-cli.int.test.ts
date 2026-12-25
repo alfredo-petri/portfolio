@@ -324,6 +324,15 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     expect(merged.code, merged.stderr).toBe(0)
     expect(merged.stdout).toContain("erased=1")
 
+    // The process died between the commit and its own record: repeating changes nothing else.
+    const statePath = join(work, "restoration.json")
+    writeFileSync(
+      statePath,
+      JSON.stringify({ ...JSON.parse(readFileSync(statePath, "utf8")), phase: "merging" })
+    )
+    const remerged = await execute("merge")
+    expect(remerged.code, remerged.stderr).toBe(0)
+
     // Without the bootstrap, and with a session that came back, the database is not released.
     const ownerless = await run("restore-backup", ["verify"])
     expect(ownerless.stderr).toContain("run bootstrap-owner")
@@ -482,7 +491,9 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     authorize({ kind: "total-loss", lossAt: at(3 * HOUR) })
     await refused("erasure coverage gap exceeds the configured limit")
     authorize(source)
-    await refused("Usage:", { PORTFOLIO_AGE_IDENTITY_FILE: undefined })
+    await refused("Missing: PORTFOLIO_AGE_IDENTITY_FILE\nUsage:", {
+      PORTFOLIO_AGE_IDENTITY_FILE: undefined,
+    })
     await refused("PORTFOLIO_AGE_IDENTITY_FILE must hold exactly one age identity", {
       PORTFOLIO_AGE_IDENTITY_FILE: privateFile("other.txt", "not an identity"),
     })

@@ -9,7 +9,14 @@ export const write = (stream: NodeJS.WriteStream, text: string): Promise<void> =
     stream.write(text, () => resolve())
   })
 
+// Wrong arguments, or a required variable that is not set.
 export class UsageError extends Error {}
+
+export const requireEnv = (env: NodeJS.ProcessEnv, name: string): string => {
+  const value = env[name]
+  if (!value) throw new UsageError(`Missing: ${name}\n`)
+  return value
+}
 
 const NETWORK_CODES = new Set([
   "ECONNREFUSED",
@@ -41,8 +48,7 @@ export const describeSafely = (error: unknown, prefixes: readonly string[]): str
 // Private input of the operator: secrets and personal data only enter through files, never through
 // arguments. `name` is the variable that holds the path.
 export const readPrivateInput = (env: NodeJS.ProcessEnv, name: string): string => {
-  const path = env[name]
-  if (!path) throw new UsageError()
+  const path = requireEnv(env, name)
   let stat
   try {
     stat = lstatSync(path)
