@@ -170,6 +170,7 @@ jobs:
       - run: pnpm test:nginx
   compose:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     env:
       # Disposable Docker networks/containers only; no host firewall or systemd changes are made.
       PORTFOLIO_DOCKER_CONTEXT: default
