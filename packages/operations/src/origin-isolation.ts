@@ -99,6 +99,28 @@ export type OriginIdentityChangeConfirmation = {
   targetIno: string
 }
 
+// Files of the owner read by the CLI.
+const confirmation = { originId: z.string().min(1), owner: z.string().trim().min(1) }
+export const discardConfirmationSchema = z.strictObject({
+  kind: z.literal("origin-discard"),
+  ...confirmation,
+  confirmedAt: utcTimestampSchema,
+})
+export const identityConfirmationSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("origin-identity"),
+    ...confirmation,
+    confirmedAt: utcTimestampSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("origin-identity-change"),
+    ...confirmation,
+    confirmedAt: utcTimestampSchema,
+    targetDev: z.string().regex(/^[0-9]+$/),
+    targetIno: z.string().regex(/^[0-9]+$/),
+  }),
+])
+
 export type OriginAuditEntry = {
   action: "origin.discard" | "origin.identity"
   originId: string

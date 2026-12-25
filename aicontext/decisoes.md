@@ -6,6 +6,13 @@
 | --- | --- | --- |
 | Restauração em etapas, com estado que prende todas ao banco carregado | Um comando único | Migrações e `bootstrap-owner` pertencem à imagem da API, que não tem `pg_restore`; juntar as duas ampliaria a imagem e os privilégios |
 | Código de confirmação derivado de um digest canônico do plano inteiro e do texto mostrado, recalculado sob a trava | `--yes`, pergunta interativa ou código só do alvo | O job não tem terminal, e o código deixa de valer se um lote, a configuração, a autorização, a janela, o banco ou a origem mudar depois da simulação |
+| `done` absorvente na união, com alerta | Desempate pelo lote de maior `(sequence, coverageAt)`, na `main` desde o PR #26 | Um estado terminal não muda (Spec 004, 8.1). Dois diferentes provam um registro danificado, e decidir por data devolvia a mensagem eliminada. Recusar tudo bloquearia a restauração até o lock do lote vencer |
+| Recusar a operação que aponta duas mensagens | Preferir uma delas | A entrada só guarda uma, e a outra voltaria |
+| `verify` compara com o que o `load` leu e o `merge` prometeu, em estado selado com a chave `age` | Comparar com o registro do banco restaurado | Um banco que perdeu o registro e a mensagem de volta concordaria consigo mesmo |
+| O job que assina cifra ele mesmo a união, para a chave que já conhece | Receber o ciphertext pronto | Sem a chave privada ele não tem como saber quem consegue abrir um lote, e um lote ilegível no R2 travado bloqueia a união por meses |
+| Fechar a origem em duas camadas: unidade mascarada e volume ilegível para o PostgreSQL | `systemctl disable` | Outra unidade com `Requires=` a subia no boot. A segunda camada vale também para um `docker compose up` por engano, e a conferência tenta a leitura de verdade |
+| `KEYS` em `ramfs` ou `tmpfs` com `noswap` | `tmpfs` comum | O host usa swap em arquivo, sem cifra |
+| Lote danificado sai da união com o que declarava contado como intervalo sem cobertura | Apagar o diretório | Apagar esconderia do proprietário uma eliminação que talvez só ele tivesse |
 | Unir os lotes um a um, guardando só o vencedor de cada pedido | Carregar todos e unir no fim | 9.700 lotes cumulativos de mil pedidos não cabem em 1 GB; com a dobra, o pico fica perto de 200 MB |
 | Recomposição em dois jobs, cada um com a própria confirmação | Um job com as duas chaves | A chave `age` do proprietário e a de assinatura do host nunca ficam no mesmo processo; quem assina recebe só o pedido e o ciphertext |
 | Dump em claro só em `tmpfs`, conferido pelo comando | Limpeza no processo seguinte | `SIGKILL` seguido de desistência deixaria o dump em disco sem ninguém para apagar |

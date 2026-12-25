@@ -1,7 +1,6 @@
 import { parseArgs } from "node:util"
 
 import pg from "pg"
-import { z } from "zod"
 
 import { PostgresClock } from "../clock.ts"
 import type { TreeSummary } from "../filesystem-isolation.ts"
@@ -11,7 +10,9 @@ import {
   checkIsolatedOriginExpiry,
   DEFAULT_ORIGIN_RETENTION_DAYS,
   MAX_ORIGIN_RETENTION_DAYS,
+  discardConfirmationSchema,
   discardIsolatedOrigin,
+  identityConfirmationSchema,
   originPlanCode,
   OriginClusterError,
   readIsolatedOrigin,
@@ -43,27 +44,6 @@ PORTFOLIO_ORIGIN_DATA_PATH and PORTFOLIO_ORIGIN_SWITCHED_AT (UTC, when traffic l
 accepts PORTFOLIO_ORIGIN_RETENTION_DAYS (${DEFAULT_ORIGIN_RETENTION_DAYS} by default, at most ${MAX_ORIGIN_RETENTION_DAYS});
 discard and recover need PORTFOLIO_ORIGIN_CONFIRMATION_FILE.
 `
-
-const instant = { originId: z.string().min(1), owner: z.string().trim().min(1) }
-const discardConfirmationSchema = z.strictObject({
-  kind: z.literal("origin-discard"),
-  ...instant,
-  confirmedAt: utcTimestampSchema,
-})
-const identityConfirmationSchema = z.discriminatedUnion("kind", [
-  z.strictObject({
-    kind: z.literal("origin-identity"),
-    ...instant,
-    confirmedAt: utcTimestampSchema,
-  }),
-  z.strictObject({
-    kind: z.literal("origin-identity-change"),
-    ...instant,
-    confirmedAt: utcTimestampSchema,
-    targetDev: z.string().regex(/^[0-9]+$/),
-    targetIno: z.string().regex(/^[0-9]+$/),
-  }),
-])
 
 const SAFE_FAILURE_PREFIXES = [
   ...INPUT_PREFIXES,
