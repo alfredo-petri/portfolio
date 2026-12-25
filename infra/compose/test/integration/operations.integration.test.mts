@@ -18,6 +18,7 @@ import {
   removeDirectory,
   sandbox,
   uniqueName,
+  useFreeSubnets,
   waitFor,
   writeComposeFixture,
 } from "../helpers/fixture.mts"
@@ -152,6 +153,7 @@ describe(
       try {
         const prefix = uniqueName("net")
         const rendered = productionCompose({}, { PORTFOLIO_NET_PREFIX: prefix })
+        useFreeSubnets(rendered.networks)
         const backupDirectory = join(tree, "var/lib/portfolio/backups")
         const erasureDirectory = join(tree, "var/lib/portfolio/erasures")
         const initDirectory = join(directory, "init")

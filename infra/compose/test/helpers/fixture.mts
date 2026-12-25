@@ -89,6 +89,36 @@ export const waitFor = async <T,>(
   }
 }
 
+// Subnets of the disposable networks, all free in this Docker: the ones of production may belong to
+// another stack of the same machine, or to production itself.
+const freeSubnets = (count: number): string[] => {
+  const ids = docker(["network", "ls", "--quiet"]).stdout.split("\n").filter(Boolean)
+  // A network may disappear between the two commands.
+  const inspected = docker(
+    ["network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", ...ids],
+    { allowFailure: true }
+  ).stdout
+  const used = inspected.split(/\s+/).filter(Boolean)
+  const free = new Set<string>()
+  while (free.size < count) {
+    const prefix = `10.${64 + Math.floor(Math.random() * 64)}.${Math.floor(Math.random() * 256)}`
+    // Docker gives /16 or smaller networks out of 10.0.0.0/8, so the first two octets decide.
+    if (!used.some((subnet) => subnet.startsWith(`${prefix.split(".", 2).join(".")}.`))) {
+      free.add(`${prefix}.0/24`)
+    }
+  }
+  return [...free]
+}
+
+// The validator compares the subnets of production with the firewall; here only the rest matters.
+export const useFreeSubnets = (networks: Record<string, unknown> = {}): void => {
+  const definitions = Object.values(networks) as { ipam?: unknown }[]
+  const subnets = freeSubnets(definitions.length)
+  for (const [index, network] of definitions.entries()) {
+    network.ipam = { config: [{ subnet: subnets[index] }] }
+  }
+}
+
 export const sandbox = (purpose: string): string =>
   mkdtempSync(join(tmpdir(), `portfolio-${purpose}-`))
 
