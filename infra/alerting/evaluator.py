@@ -18,6 +18,7 @@ import re
 import smtplib
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import time
@@ -93,20 +94,183 @@ class ConfigError(Exception):
     pass
 
 
-def read_object(path):
-    """The JSON object of a file, or None when it does not exist."""
+# --- evidence ------------------------------------------------------------------------------------
+
+# Every file that this program or the heartbeat trusts. evidence.mjs applies the same rules, and one
+# table of cases in the tests runs against both. A missing file gives None; one that exists and is not
+# exactly what its writer leaves there is damaged, and then it proves nothing.
+
+CLOCK_TOLERANCE = MINUTE
+MAX_BYTES = 1024 * 1024
+# No evidence is older than the project: 2026-01-01.
+EPOCH = 1_767_225_600
+# How long after its end each job may count for. A backup may end at midnight UTC and counts until
+# 36 hours after the schedule of 03:00 of that day.
+MAX_VALIDITY = {"backup": 39 * HOUR, "backup-verify": 30 * HOUR, "erasure-export": HOUR}
+MAX_ORIGIN_RETENTION = 366 * DAY
+
+
+class Damaged(ValueError):
+    pass
+
+
+def require(condition):
+    if not condition:
+        raise Damaged("damaged evidence")
+
+
+def open_file(path):
+    """Neither follows a link nor waits for the other end of a pipe."""
     try:
-        value = json.loads(path.read_text("utf8"))
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
-    if not isinstance(value, dict):
-        raise ValueError("not a JSON object")
+    except OSError as error:
+        raise Damaged("unreadable evidence") from error
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise Damaged("not a file")
+    return descriptor
+
+
+def read_object(path):
+    if (descriptor := open_file(path)) is None:
+        return None
+    try:
+        with os.fdopen(descriptor, "rb") as file:
+            content = file.read(MAX_BYTES + 1)
+        require(len(content) <= MAX_BYTES)
+        value = json.loads(content.decode("utf8"), parse_constant=lambda _name: require(False))
+    except (OSError, RecursionError, ValueError) as error:
+        raise Damaged("not a JSON object") from error
+    require(isinstance(value, dict))
     return value
 
 
 def is_number(value):
-    # The range also refuses NaN and infinity, which Python reads from JSON.
     return isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) < 1e15
+
+
+def is_count(value):
+    return is_number(value) and value >= 0 and value == int(value)
+
+
+def is_instant(value, latest):
+    return is_number(value) and EPOCH <= value <= latest
+
+
+def is_text(value):
+    return isinstance(value, str) and value != ""
+
+
+def has_keys(value, keys):
+    return isinstance(value, dict) and value.keys() == set(keys)
+
+
+def read_job(path, job, now):
+    if (record := read_object(path)) is None:
+        return None
+    latest = now + CLOCK_TOLERANCE
+    # The first attempt writes only its start.
+    if record.keys() == {"started_at"}:
+        require(is_instant(record["started_at"], latest))
+        return record
+    keys = {"started_at", "finished_at", "succeeded", "codes"}
+    require(record.keys() in (keys, keys | {"valid_until"}))
+    require(is_instant(record["started_at"], latest) and is_instant(record["finished_at"], latest))
+    require(isinstance(record["succeeded"], bool) and isinstance(record["codes"], list))
+    require(
+        all(isinstance(code, str) and re.fullmatch("[a-z-]+", code) for code in record["codes"])
+    )
+    require("valid_until" in record or not record["succeeded"])
+    if "valid_until" in record:
+        require(is_instant(record["valid_until"], record["finished_at"] + MAX_VALIDITY[job]))
+    return record
+
+
+def valid_container(value):
+    return (
+        has_keys(value, ("id", "service", "status", "exit_code", "restarts", "health"))
+        and all(is_text(value[name]) for name in ("id", "service", "status"))
+        and is_number(value["exit_code"])
+        and value["exit_code"] == int(value["exit_code"])
+        and is_count(value["restarts"])
+        and (value["health"] is None or is_text(value["health"]))
+    )
+
+
+def valid_unit(value):
+    return has_keys(value, ("load", "active", "result")) and all(
+        item is None or isinstance(item, str) for item in value.values()
+    )
+
+
+def valid_disk(value):
+    return (
+        has_keys(value, ("target", "percent"))
+        and is_text(value["target"])
+        and is_count(value["percent"])
+        and value["percent"] <= 100
+    )
+
+
+def valid_origin(value, now):
+    # An origin whose state could not be trusted has no deadline.
+    return (
+        has_keys(value, ("due_at", "discarded"))
+        and isinstance(value["discarded"], bool)
+        and (
+            value["due_at"] is None
+            or is_instant(value["due_at"], now + MAX_ORIGIN_RETENTION + CLOCK_TOLERANCE)
+        )
+    )
+
+
+def read_host(path, now):
+    """The observation; a probe that could not run leaves None, which is not damage."""
+    if (host := read_object(path)) is None:
+        return None
+    require(has_keys(host, ("observed_at", "containers", "units", "disks", "origins")))
+    require(is_instant(host["observed_at"], now + CLOCK_TOLERANCE))
+    for name, valid in {
+        "containers": valid_container,
+        "disks": valid_disk,
+        "origins": lambda origin: valid_origin(origin, now),
+    }.items():
+        items = host[name]
+        require(items is None or (isinstance(items, list) and all(valid(item) for item in items)))
+    units = host["units"]
+    require(units is None or isinstance(units, dict) and all(map(valid_unit, units.values())))
+    return host
+
+
+def check_marker(path, now):
+    """An empty file whose time is the evidence."""
+    if (descriptor := open_file(path)) is None:
+        return
+    try:
+        status = os.fstat(descriptor)
+    finally:
+        os.close(descriptor)
+    require(status.st_size == 0 and is_instant(status.st_mtime, now + CLOCK_TOLERANCE))
+
+
+def read_origin(path, now):
+    """State of @portfolio/operations, which may gain fields; only these matter here."""
+    state = read_object(path)
+    # The directory of an origin without its state hides a deadline.
+    require(state is not None and state.get("version") == 1 and "discardedAt" in state)
+
+    def instant(name):
+        require(is_text(state.get(name)) and state[name].endswith("Z"))
+        return dt.datetime.fromisoformat(state[name]).timestamp()
+
+    latest = now + CLOCK_TOLERANCE
+    switched, due = instant("switchedAt"), instant("discardAfter")
+    require(is_instant(switched, latest) and switched <= due <= switched + MAX_ORIGIN_RETENTION)
+    discarded = state["discardedAt"] is not None
+    require(not discarded or switched <= instant("discardedAt") <= latest)
+    return {"due_at": due, "discarded": discarded}
 
 
 def write_json(path, value, mode=0o644):
@@ -214,12 +378,12 @@ def observe_disks():
 
 def observe_origins(directory):
     origins = []
-    for path in sorted(directory.glob("*/origin.json")):
+    for entry in sorted(directory.iterdir()) if directory.exists() else ():
+        if not (entry.is_dir() or entry.is_symlink()):
+            continue
         try:
-            state = json.loads(path.read_text("utf8"))
-            due = dt.datetime.fromisoformat(state["discardAfter"]).timestamp()
-            origins.append({"due_at": due, "discarded": state["discardedAt"] is not None})
-        except (OSError, ValueError, KeyError, TypeError):
+            origins.append(read_origin(entry / "origin.json", time.time()))
+        except (OverflowError, ValueError):
             origins.append({"due_at": None, "discarded": False})
     return origins
 
@@ -281,8 +445,8 @@ def record(path, evidence):
 def run_job(arguments):
     path = arguments.evidence / f"{arguments.job}.json"
     try:
-        evidence = read_object(path) or {}
-    except (OSError, ValueError):
+        evidence = read_job(path, arguments.job, time.time()) or {}
+    except Damaged:
         evidence = {}
     started_at = evidence["started_at"] = time.time()
     record(path, evidence)
@@ -320,12 +484,19 @@ class Findings:
         self.problems = {code: {} for code, rule in CATALOG.items() if rule["evaluator"] == "host"}
         self.critical = {code: set() for code in self.problems}
         self.unknown = set()
+        # Problems that no later run would clear by itself, so they do not wait for HOLD.
+        self.certain = set()
 
     def add(self, code, detail, critical=False, subject=None):
         """`subject` identifies a problem whose text varies, such as a percentage."""
         self.problems[code][subject or detail] = detail
         if critical:
             self.critical[code].add(subject or detail)
+
+    def add_damaged(self, name):
+        detail = f"the {name} is damaged"
+        self.add("stack-degraded", detail)
+        self.certain.add(detail)
 
 
 def check_containers(findings, state, containers, now):
@@ -382,9 +553,8 @@ def check_units(findings, units):
 
 
 def read_observation(directory, now):
-    observation = read_object(directory / "host.json") or {}
-    observed_at = observation.get("observed_at")
-    if not is_number(observed_at) or not -MINUTE <= now - observed_at <= OBSERVATION_MAX_AGE:
+    observation = read_host(directory / "host.json", now)
+    if observation is None or now - observation["observed_at"] > OBSERVATION_MAX_AGE:
         return {}
     return observation
 
@@ -402,7 +572,8 @@ def check_disks(findings, disks):
 def check_origins(findings, origins, now):
     for origin in origins:
         if origin["due_at"] is None:
-            findings.add("erasure-origin-expiry", "an isolated origin state is not readable")
+            findings.add_damaged("state of an isolated origin")
+            findings.unknown.add("erasure-origin-expiry")
         elif not origin["discarded"] and origin["due_at"] <= now:
             findings.add("erasure-origin-expiry", "an isolated origin is due for discard")
 
@@ -418,10 +589,7 @@ JOBS = {
 def check_job(findings, state, evidence, job, now):
     first_seen = state.setdefault("first_seen", now)
     code, grace = JOBS[job]
-    record = read_object(evidence / f"{job}.json") or {}
-    for name in ("started_at", "finished_at", "valid_until"):
-        if name in record and not is_number(record[name]):
-            raise ValueError(f"{name} is not a number")
+    record = read_job(evidence / f"{job}.json", job, now) or {}
     codes = set(record.get("codes", []))
     if codes & INVALID_SET_CODES:
         findings.add("backup-set-invalid", f"{job} found an invalid backup set")
@@ -532,9 +700,12 @@ def transitions(findings, alerts, now):
             unsent = update_details(alert, followed, code not in findings.unknown, now)
             notified_at = alert.get("notified_at")
             if notified_at is None:
-                notify = held >= hold
+                notify = held >= hold or not findings.certain.isdisjoint(problems)
             else:
-                fresh = any(now - alert["details"][subject]["since"] >= hold for subject in unsent)
+                fresh = any(
+                    now - alert["details"][subject]["since"] >= hold or subject in findings.certain
+                    for subject in unsent
+                )
                 notify = (
                     now - notified_at >= REMIND_AFTER
                     or (critical and alert["severity"] != "critical")
@@ -576,34 +747,34 @@ def mark_sent(alerts, due, now):
 # --- state ---------------------------------------------------------------------------------------
 
 
-def valid_detail(detail):
+def valid_detail(detail, latest):
     return (
         isinstance(detail, dict)
-        and is_number(detail.get("seen_at"))
-        and is_number(detail.get("since"))
+        and is_instant(detail.get("seen_at"), latest)
+        and is_instant(detail.get("since"), latest)
         and isinstance(detail.get("sent"), bool)
     )
 
 
-def valid_alert(alert):
+def valid_alert(alert, latest):
     return (
         isinstance(alert, dict)
         and all(
-            is_number(alert[name])
+            is_instant(alert[name], latest)
             for name in ("bad_since", "ok_since", "notified_at")
             if name in alert
         )
         and ("notified_at" not in alert or alert.get("severity") in ("warning", "critical"))
         and isinstance(alert.get("details", {}), dict)
-        and all(valid_detail(detail) for detail in alert.get("details", {}).values())
+        and all(valid_detail(detail, latest) for detail in alert.get("details", {}).values())
     )
 
 
-def valid_restart(restart):
+def valid_restart(restart, latest):
     return (
         isinstance(restart, dict)
-        and is_number(restart.get("count"))
-        and (restart.get("at") is None or is_number(restart["at"]))
+        and is_count(restart.get("count"))
+        and (restart.get("at") is None or is_instant(restart["at"], latest))
     )
 
 
@@ -613,13 +784,17 @@ def valid_sample(sample):
     )
 
 
-def usable_state(raw):
-    """Keeps what has the expected shape: a damaged entry must not cost the others."""
+def usable_state(raw, now):
+    """Keeps what has the expected shape: a damaged entry must not cost the others.
+
+    A time in the future, left by a clock that went back, would silence an alert until it comes.
+    """
+    latest = now + CLOCK_TOLERANCE
 
     def entries(name, valid):
         value = raw.get(name, {})
         items = value.items() if isinstance(value, dict) else ()
-        return {key: entry for key, entry in items if valid(entry)}
+        return {key: entry for key, entry in items if valid(entry, latest)}
 
     cpu = raw.get("cpu", [])
     state = {
@@ -627,7 +802,7 @@ def usable_state(raw):
         "restarts": entries("restarts", valid_restart),
         "cpu": [sample for sample in cpu if valid_sample(sample)] if isinstance(cpu, list) else [],
     }
-    if is_number(raw.get("first_seen")):
+    if is_instant(raw.get("first_seen"), latest):
         state["first_seen"] = raw["first_seen"]
     return state
 
@@ -641,15 +816,15 @@ class StateFile:
     def __init__(self, disk, memory):
         self.paths = [memory / "state.json", disk / "state.json"]
 
-    def load(self):
+    def load(self, now):
         # The copy in memory only exists when it is newer.
         for path in self.paths:
             try:
                 if (raw := read_object(path)) is not None:
-                    return usable_state(raw)
-            except (OSError, ValueError):
+                    return usable_state(raw, now)
+            except Damaged:
                 print("alerts: a previous state is not readable", file=sys.stderr)
-        return usable_state({})
+        return usable_state({}, now)
 
     def save(self, state):
         memory, disk = self.paths
@@ -779,12 +954,13 @@ def evaluate(arguments):
         print(f"alerts: {error}", file=sys.stderr)
         return 1
     state_file = StateFile(arguments.state, arguments.memory)
-    state = state_file.load()
+    state = state_file.load(now)
     findings = Findings()
     try:
         observation = read_observation(arguments.observation, now)
-    except (OSError, ValueError):
+    except Damaged:
         observation = {}
+        findings.add_damaged("observation of the host")
 
     def observed(name):
         if (value := observation.get(name)) is None:
@@ -812,6 +988,7 @@ def evaluate(arguments):
             )
             for job in JOBS
         ),
+        ("the evaluator", (), lambda: check_marker(arguments.observation / "evaluator.ok", now)),
         ("CPU", ("cpu-usage",), lambda: check_cpu(findings, state, arguments.proc, now)),
         ("RAM", ("memory-usage",), lambda: check_memory(findings, arguments.proc)),
         (
@@ -826,7 +1003,10 @@ def evaluate(arguments):
         except Exception as error:  # Any defect in one check must leave the others working.
             # A check without an answer is itself a problem, and says nothing about its codes.
             findings.unknown.update((*codes, "stack-degraded"))
-            findings.add("stack-degraded", f"the {name} check has no usable data")
+            if isinstance(error, Damaged):
+                findings.add_damaged(f"evidence of {name}")
+            else:
+                findings.add("stack-degraded", f"the {name} check has no usable data")
             print(f"alerts: the {name} check failed ({type(error).__name__})", file=sys.stderr)
     due = transitions(findings, state["alerts"], now)
     delivered = True

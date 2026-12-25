@@ -157,6 +157,13 @@ const SERVICES = [
   ...["signoz-otel-collector", "signoz-ui", "signoz-ui-forwarder"],
 ]
 
+// Seconds that a success counts for.
+const JOB_VALIDITY: Record<string, number> = {
+  backup: 30 * 3_600,
+  "backup-verify": 30 * 3_600,
+  "erasure-export": 3_600,
+}
+
 export type HostState = {
   containers: Record<string, Container>
   units: Record<string, string>
@@ -252,23 +259,32 @@ export class FakeHost {
     return host
   }
 
-  // Evidence of successful jobs that stays valid during the whole test.
+  // Jobs that succeed again before each evaluation, because no evidence stays valid for long.
+  private readonly regular = new Set<string>()
   recordJobs(): void {
-    for (const job of ["backup", "backup-verify", "erasure-export"]) this.recordJob(job, {})
+    for (const job of Object.keys(JOB_VALIDITY)) this.recordJob(job, {})
   }
 
-  recordJob(job: string, evidence: Record<string, unknown>): void {
-    writeFileSync(
-      join(this.evidence, `${job}.json`),
-      JSON.stringify({
-        started_at: this.now - 60,
-        finished_at: this.now - 30,
-        succeeded: true,
-        codes: [],
-        valid_until: this.now + 30 * 86_400,
-        ...evidence,
-      })
-    )
+  // An outcome with changes stays as it is; without them the job keeps succeeding.
+  recordJob(job: string, changes: Record<string, unknown>): void {
+    const finished = Number(changes.finished_at ?? this.now - 30)
+    const evidence = {
+      started_at: this.now - 60,
+      finished_at: finished,
+      succeeded: true,
+      codes: [],
+      valid_until: finished + (JOB_VALIDITY[job] ?? 0),
+      ...changes,
+    }
+    this.writeEvidence(job, JSON.stringify(evidence))
+    if (Object.keys(changes).length === 0) this.regular.add(job)
+  }
+
+  writeEvidence(job: string, content: string | undefined): void {
+    this.regular.delete(job)
+    const path = join(this.evidence, `${job}.json`)
+    if (content === undefined) rmSync(path, { force: true, recursive: true })
+    else writeFileSync(path, content)
   }
 
   program(name: string, body: string): void {
@@ -366,6 +382,7 @@ case "$*" in *" ps "*) echo id;; *) cat ${join(this.directory, "containers")};; 
   }
 
   evaluate(extra: Record<string, string | undefined> = {}): Promise<ProcessResult> {
+    for (const job of [...this.regular]) this.recordJob(job, {})
     const idle = this.cpuTotal - this.cpuBusy
     writeFileSync(
       join(this.directory, "proc/stat"),

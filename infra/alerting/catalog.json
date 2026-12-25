@@ -102,6 +102,6 @@
     "evaluator": "host",
     "severity": "critical",
     "summary": "Production stack or telemetry degraded",
-    "condition": "stack, firewall or telemetry unit not active, container missing, stopped or unhealthy, one-shot failed, or host state not observable, for 5 minutes"
+    "condition": "stack, firewall or telemetry unit not active, container missing, stopped or unhealthy, one-shot failed, or host state not observable, for 5 minutes; damaged evidence, at once"
   }
 ]

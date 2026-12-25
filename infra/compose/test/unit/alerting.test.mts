@@ -1,5 +1,13 @@
 import assert from "node:assert/strict"
-import { chmodSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { join, resolve } from "node:path"
@@ -15,6 +23,7 @@ import {
   type SmtpBehavior,
 } from "../helpers/alerting.mts"
 import { productionCompose } from "../helpers/compose.mts"
+import { evidenceCases } from "../helpers/evidence-cases.mts"
 
 type Rule = { code: string; evaluator: "host" | "signoz"; severity: string }
 
@@ -100,7 +109,13 @@ const registerOrigin = (host: FakeHost, options: { due: number; discarded?: bool
   const instant = new Date(options.due * 1000).toISOString()
   writeFileSync(
     join(directory, "origin.json"),
-    JSON.stringify({ discardAfter: instant, discardedAt: options.discarded ? instant : null })
+    JSON.stringify({
+      version: 1,
+      originId: "restore-1",
+      switchedAt: new Date((options.due - 7 * DAY) * 1000).toISOString(),
+      discardAfter: instant,
+      discardedAt: options.discarded ? instant : null,
+    })
   )
 }
 
@@ -387,18 +402,105 @@ describe("host alert evaluator (Spec 004, 10.2, D-036, T18)", { concurrency: 4 }
     for (const shape of [...shapes, '{"codes":1}', '{"valid_until":"x"}', '{"codes":[[1]]}']) {
       const host = await startHost(t)
       host.state.disk = 90
-      writeFileSync(join(host.evidence, "backup.json"), shape)
-      await host.run(7)
+      host.writeEvidence("backup", shape)
+      await host.run(1)
       const text = host.sink.mails.map((mail) => mail.text).join()
       assert.match(text, /code: disk-usage/, shape)
-      if (shape.startsWith("{") && shape.includes("alerts")) continue
-      assert.match(text, /detail: the backup check has no usable data/, shape)
+      assert.match(text, /detail: the evidence of backup is damaged/, shape)
     }
+  })
+
+  it("does not let a state from the future silence the alerts", async (t) => {
+    const future = 9_999_999_999
+    const open = { bad_since: 1.7e9, notified_at: future, severity: "critical" }
+    const seen = { since: future, seen_at: future, sent: true }
+    for (const alert of [open, { ...open, details: { "/": seen } }, { ok_since: future }]) {
+      const host = await startHost(t)
+      host.state.disk = 90
+      host.writeEvidence("backup", undefined)
+      const state = { alerts: { "disk-usage": alert }, first_seen: future }
+      writeFileSync(join(host.directory, "state/state.json"), JSON.stringify(state))
+      await host.run(1)
+      assert.match(subjects(host).join(), /disk-usage/)
+      host.advance(40 * HOUR)
+      await host.run(1)
+      const text = host.sink.mails.map((mail) => mail.text).join()
+      assert.match(text, /detail: no recent successful backup/)
+    }
+  })
+
+  it("alerts on a new host that never completes its first jobs", async (t) => {
     const host = await startHost(t)
-    await host.observe()
-    writeFileSync(join(host.observation, "host.json"), "[1]")
-    host.advance(1)
-    assert.equal((await host.evaluate()).status, 0)
+    for (const job of ["backup", "backup-verify", "erasure-export"]) {
+      host.writeEvidence(job, undefined)
+    }
+    await host.run(1)
+    host.advance(HOUR - 5 * 60)
+    await host.run(1)
+    assert.deepEqual(subjects(host), [], "the first hour is quiet")
+    host.advance(10 * 60)
+    await host.run(1)
+    assert.deepEqual(subjects(host), ["[portfolio] [critical] erasure-coverage-delay"])
+    host.advance(37 * HOUR)
+    await host.run(1)
+    assert.doesNotMatch(subjects(host).join(), /backup-failed/, "within 39 hours")
+    host.advance(2 * HOUR)
+    await host.run(1)
+    assert.match(subjects(host).join(), /\[critical\] backup-failed/)
+    const before = host.sink.mails.length
+    host.advance(DAY)
+    await host.run(1)
+    assert.ok(host.sink.mails.length > before, "and it insists every day")
+  })
+
+  it("refuses the state of an isolated origin that cannot be trusted", async (t) => {
+    const host = await startHost(t)
+    const iso = (seconds: number) => new Date(seconds * 1000).toISOString()
+    const good = {
+      version: 1,
+      originId: "restore-1",
+      switchedAt: iso(host.now - DAY),
+      discardAfter: iso(host.now + 6 * DAY),
+      discardedAt: null,
+      targetFingerprint: "a field that a newer version of the library adds",
+    }
+    const path = join(host.origins, "restore-1/origin.json")
+    const damaged = async (write: () => void): Promise<boolean> => {
+      rmSync(host.origins, { recursive: true, force: true })
+      mkdirSync(join(host.origins, "restore-1"), { recursive: true })
+      write()
+      rmSync(join(host.directory, "state/state.json"), { force: true })
+      const before = host.sink.mails.length
+      await host.observe()
+      assert.equal((await host.evaluate()).status, 0)
+      const text = host.sink.mails.slice(before).map((mail) => mail.text)
+      return text.join().includes("detail: the state of an isolated origin is damaged")
+    }
+    const json = (change: Record<string, unknown>) => (): void =>
+      writeFileSync(path, JSON.stringify({ ...good, ...change }))
+    assert.equal(await damaged(json({})), false)
+    assert.equal(await damaged(json({ discardedAt: iso(host.now - 60) })), false)
+    for (const [name, write] of Object.entries({
+      "a deadline in 2100": json({ discardAfter: "2100-01-01T00:00:00Z" }),
+      "a deadline before the switch": json({ discardAfter: iso(host.now - 2 * DAY) }),
+      "a switch in the future": json({ switchedAt: iso(host.now + 2 * HOUR) }),
+      "a discard in the future": json({ discardedAt: iso(host.now + 2 * HOUR) }),
+      "a discard as a boolean": json({ discardedAt: true }),
+      "no discard": json({ discardedAt: undefined }),
+      "a time without a zone": json({ discardAfter: iso(host.now + DAY).slice(0, -1) }),
+      "another version": json({ version: 2 }),
+      empty: () => writeFileSync(path, ""),
+      truncated: () => writeFileSync(path, JSON.stringify(good).slice(0, -5)),
+      "a list": () => writeFileSync(path, "[1]"),
+      "a link": () => {
+        writeFileSync(`${path}.target`, JSON.stringify(good))
+        symlinkSync(`${path}.target`, path)
+      },
+      "a link to nowhere": () => symlinkSync("/nonexistent", path),
+      "no state": (): void => undefined,
+    })) {
+      assert.equal(await damaged(write), true, name)
+    }
   })
 
   it("observes the Docker context of the host file", async (t) => {
@@ -492,7 +594,7 @@ describe("job evidence (Spec 004, 10.2, T18)", () => {
 
   it("dates the last valid backup by the daily set that the job verified", async (t) => {
     const host = await startHost(t)
-    rmSync(join(host.evidence, "backup.json"))
+    host.writeEvidence("backup", undefined)
     const today = new Date().toISOString().slice(0, 10)
     const line = (day: string) =>
       `echo 'external backup verified: some-id (daily/${day}/backup-manifest.json)'`
@@ -547,9 +649,13 @@ describe("job evidence (Spec 004, 10.2, T18)", () => {
 
   it("runs the job even when the evidence cannot be read or written", async (t) => {
     const host = await startHost(t)
-    writeFileSync(join(host.evidence, "erasure-export.json"), "{")
+    host.writeEvidence("erasure-export", "{")
     assert.equal((await runJob(host, "erasure-export", "exit 0")).status, 0)
     assert.equal(evidence(host, "erasure-export").succeeded, true)
+    // A failure must not keep a validity that no success could have given.
+    host.recordJob("erasure-export", { valid_until: 4_102_444_800 })
+    assert.equal((await runJob(host, "erasure-export", "exit 1")).status, 1)
+    assert.equal(evidence(host, "erasure-export").valid_until, undefined)
 
     rmSync(host.evidence, { recursive: true })
     const result = await runJob(host, "erasure-export", "echo exported")
@@ -724,7 +830,7 @@ describe("external heartbeat (D-037, T18)", { concurrency: 4 }, () => {
         (host) => host.recordJob("backup", { valid_until: host.now - 1 }),
         /backup/,
       ],
-      ["no backup yet", (host) => rmSync(join(host.evidence, "backup.json")), /backup/],
+      ["no backup yet", (host) => host.writeEvidence("backup", undefined), /backup/],
       ["evaluator stopped", (host) => host.touchEvaluator(1_000), /evaluator/],
     ]
     for (const [name, apply, reason] of problems) {
@@ -741,6 +847,45 @@ describe("external heartbeat (D-037, T18)", { concurrency: 4 }, () => {
     container(one, "api-b").status = "exited"
     await one.observe()
     assert.equal((await heartbeat(one)).pings.length, 1, "one ready slot is enough")
+  })
+
+  it("judges each evidence file like the evaluator", async (t) => {
+    const host = await startHost(t)
+    const files = ["backup", "backup-verify", "erasure-export"]
+    for (const evidenceCase of evidenceCases(Date.now() / 1000)) {
+      const { file, name, valid, write } = evidenceCase
+      const label = `${file}: ${name}`
+      host.now = Date.now() / 1000
+      host.recordJobs()
+      for (const path of ["host.json", "evaluator.ok"]) {
+        rmSync(join(host.observation, path), { recursive: true, force: true })
+      }
+      rmSync(join(host.directory, "state/state.json"), { force: true })
+      await host.observe()
+      host.touchEvaluator(30)
+      const job = files.find((item) => file === `${item}.json`)
+      const path = join(job ? host.evidence : host.observation, file)
+      if (job) host.writeEvidence(job, undefined)
+      else rmSync(path)
+      write(path)
+
+      const before = host.sink.mails.length
+      const evaluation = await host.evaluate()
+      assert.equal(evaluation.status, 0, `${label}: ${evaluation.stderr}`)
+      assert.doesNotMatch(evaluation.stderr, /Traceback/, label)
+      const mails = host.sink.mails.slice(before).map((mail) => mail.text)
+      const result = await heartbeat(host)
+      assert.equal(result.status, 0, `${label}: ${result.stderr}`)
+      if (valid) {
+        assert.doesNotMatch(mails.join(), /is damaged/, label)
+        assert.equal(result.pings.length, 1, `${label}: ${result.stdout}`)
+      } else {
+        assert.match(mails.join(), /code: stack-degraded\r\n[^]*detail: .* is damaged/, label)
+        assert.deepEqual(result.pings, [], label)
+        assert.match(result.stdout, /is damaged/, label)
+      }
+      rmSync(path, { recursive: true, force: true })
+    }
   })
 
   it("does not ping on stale, missing or malformed evidence", async (t) => {

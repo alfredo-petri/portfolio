@@ -2,13 +2,14 @@
 // stops, so it is sent only while the evidence shows a healthy product and a working evaluator. The
 // job reads evidence files instead of the database: it reaches the internet and holds no credential.
 // The provider URL is a secret and never enters logs, errors or process arguments.
-import { readFileSync, statSync } from "node:fs"
 import { join } from "node:path"
 
+import { readHost, readJob, readMarker } from "./evidence.mjs"
+
 const LOOPBACK = new Set(["127.0.0.1", "[::1]", "localhost"])
-const OBSERVATION_MAX_AGE_MS = 3 * 60_000
+const OBSERVATION_MAX_AGE = 3 * 60
 // The evaluator runs every minute and has up to 10 minutes to deliver an e-mail.
-const EVALUATOR_MAX_AGE_MS = 15 * 60_000
+const EVALUATOR_MAX_AGE = 15 * 60
 
 const loadConfig = (env) => {
   const provider = (env.HEARTBEAT_PROVIDER ?? "healthchecks").trim()
@@ -27,36 +28,39 @@ const loadConfig = (env) => {
   return { provider, url: env.HEARTBEAT_URL }
 }
 
-const isFresh = (instantMs, maxAgeMs, now) =>
-  now - instantMs <= maxAgeMs && instantMs - now <= 60_000
-
-// Missing, unreadable or malformed evidence counts as a problem.
-const holds = (check) => {
-  try {
-    return check() === true
-  } catch {
-    return false
-  }
-}
-
 // The observation lives in memory, so a full disk does not make it stale; the job outcomes persist.
 const problems = (observation, evidence, now) => {
-  const read = (directory, name) => JSON.parse(readFileSync(join(directory, name), "utf8"))
-  const host = () => read(observation, "host.json")
-  const checks = {
-    "alert evaluator is not running": () =>
-      isFresh(statSync(join(observation, "evaluator.ok")).mtimeMs, EVALUATOR_MAX_AGE_MS, now),
-    "host state is stale": () => isFresh(host().observed_at * 1000, OBSERVATION_MAX_AGE_MS, now),
-    // The container healthcheck runs SELECT 1 with a deadline.
-    "database does not answer": () => isHealthy(host().containers, ["postgres"]),
-    "API is not ready": () => isHealthy(host().containers, ["api-a", "api-b"]),
-    "backup is overdue": () => now <= read(evidence, "backup.json").valid_until * 1000,
+  const found = []
+  const read = (name, reader) => {
+    try {
+      return reader()
+    } catch {
+      found.push(`the evidence of ${name} is damaged`)
+      return undefined
+    }
   }
-  return Object.keys(checks).filter((name) => !holds(checks[name]))
+  const evaluated = read("the evaluator", () => readMarker(join(observation, "evaluator.ok"), now))
+  const host = read("the host", () => readHost(join(observation, "host.json"), now))
+  const jobs = Object.fromEntries(
+    ["backup", "backup-verify", "erasure-export"].map((job) => [
+      job,
+      read(job, () => readJob(join(evidence, `${job}.json`), job, now)),
+    ])
+  )
+  const checks = {
+    "alert evaluator is not running": now - evaluated <= EVALUATOR_MAX_AGE,
+    "host state is stale": now - host?.observed_at <= OBSERVATION_MAX_AGE,
+    // The container healthcheck runs SELECT 1 with a deadline.
+    "database does not answer": isHealthy(host?.containers, ["postgres"]),
+    "API is not ready": isHealthy(host?.containers, ["api-a", "api-b"]),
+    // Also before the first backup of a new host.
+    "backup is overdue": now <= jobs.backup?.valid_until,
+  }
+  return [...found, ...Object.keys(checks).filter((name) => checks[name] !== true)]
 }
 
 const isHealthy = (containers, services) =>
-  containers.some(
+  containers?.some(
     ({ service, status, health }) =>
       services.includes(service) && status === "running" && health === "healthy"
   )
@@ -75,7 +79,7 @@ const ping = async ({ url }) => {
 
 try {
   const config = loadConfig(process.env)
-  const found = problems(process.argv[2], process.argv[3], Date.now())
+  const found = problems(process.argv[2], process.argv[3], Date.now() / 1000)
   if (found.length > 0) {
     process.stdout.write(`heartbeat skipped: ${found.join("; ")}\n`)
   } else {
