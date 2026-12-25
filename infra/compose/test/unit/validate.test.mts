@@ -632,10 +632,17 @@ describe("production Compose allowlists (P3s review round 1)", () => {
     assert.throws(() => productionReferences(extended), /other\.yml/)
     const included = `include: [other.yml]\n${source}`
     assert.throws(() => productionReferences(included), /other\.yml/)
-    refusedSource(
-      "extends: {service: api-a}",
-      /service worker must not accept the image/,
-      "extends"
+    // The base has only an image: some versions of Compose refuse a list repeated in both services.
+    const inherited = source
+      .replace(
+        /^services:$/m,
+        `services:\n  base:\n    image: ghcr.io/x/y@sha256:${"a".repeat(64)}`
+      )
+      .replace(workerImage, "extends: {service: base}")
+    assert.ok(
+      productionReferenceErrors(productionReferences(inherited)).some((error) =>
+        /service worker must not accept the image/.test(error)
+      )
     )
   })
 
