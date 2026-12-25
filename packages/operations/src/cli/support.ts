@@ -35,12 +35,20 @@ export const describeSafely = (error: unknown, prefixes: readonly string[]): str
   if (prefixes.some((prefix) => message.startsWith(prefix))) return message
   const lock = describeOperationLockFailure(error)
   if (lock !== null) return lock
-  const code = (error as { code?: unknown } | null)?.code
-  if (typeof code === "string") {
+  const fields = error as { code?: unknown; errno?: unknown; severity?: unknown } | null
+  const code = typeof fields?.code === "string" ? fields.code : null
+  if (code !== null) {
     if (NETWORK_CODES.has(code)) return `the database or the storage is unreachable (${code})`
-    if (code === "EACCES" || code === "EPERM") return `the job user has no permission (${code})`
-    if (code === "ENOENT") return "a required file or directory does not exist (ENOENT)"
-    if (/^[0-9A-Z]{5}$/.test(code)) return `the database refused the operation (SQLSTATE ${code})`
+    // A PostgreSQL error carries a severity and a SQLSTATE such as 23505.
+    if (typeof fields?.severity === "string" && /^[0-9A-Z]{5}$/.test(code)) {
+      return `the database refused the operation (SQLSTATE ${code})`
+    }
+    // System errors carry an errno: a filesystem or the job user refused the operation.
+    if (typeof fields?.errno === "number" || /^E[A-Z0-9]{3,}$/.test(code) || code === "EIO") {
+      if (code === "EACCES" || code === "EPERM") return `the job user has no permission (${code})`
+      if (code === "ENOENT") return "a required file or directory does not exist (ENOENT)"
+      return `the filesystem refused the operation (${code})`
+    }
   }
   return null
 }

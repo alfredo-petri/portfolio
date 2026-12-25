@@ -1871,7 +1871,7 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
           erasureSources: [{ kind: "erasures", destination: world.destination }],
         })
       )
-      expect(validated.batches.some((batch) => batch.source === "final")).toBe(true)
+      expect(validated.finalBatch?.source).toBe("final")
     } finally {
       await dropDatabase(adminUrl, name)
     }
@@ -1938,8 +1938,9 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
       erasureSources: [{ kind: "erasures", destination: unionDestination }],
     })
     const validated = await validateRestorationBundle(bundle)
-    const finalBatch = validated.batches.find((batch) => batch.source === "final")
-    expect(finalBatch).toBeDefined()
+    const finalBatch = validated.finalBatch
+    expect(finalBatch).not.toBeNull()
+    expect(finalBatch!.source).toBe("final")
     expect(finalBatch!.envelope.sequence).toBe("6")
     expect(finalBatch!.entries.map((entry) => entry.operationId).sort()).toEqual(
       [opA, opB, regressedEntry.operationId].sort()

@@ -26,7 +26,8 @@
     "verify:backups": "node --conditions=development src/cli/verify-backups.ts",
     "fetch:backup": "node --conditions=development src/cli/fetch-backup.ts",
     "restore:backup": "node --conditions=development src/cli/restore-backup.ts",
-    "isolated-origin": "node --conditions=development src/cli/isolated-origin.ts"
+    "isolated-origin": "node --conditions=development src/cli/isolated-origin.ts",
+    "erasure:recompose": "node --conditions=development src/cli/erasure-recompose.ts"
   },
   "dependencies": {
     "age-encryption": "0.4.0",

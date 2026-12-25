@@ -1,5 +1,13 @@
 import { randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 
 import { fsDurability } from "./durability.ts"
@@ -116,11 +124,28 @@ const downloadBackup = async (
   const manifestKey = `${set}/backup-manifest.json`
   const manifest = await readRemoteManifest({ storage, manifestKey, signingPublicKeys })
   if (existsSync(target)) {
-    const present = await verifyLocalBackup({ directory: target, signingPublicKeys })
-    if (present.id !== manifest.id) {
+    // A set left incomplete by a killed process is not this backup: it is downloaded again.
+    let presentId: unknown
+    try {
+      presentId = (
+        JSON.parse(readFileSync(join(target, "backup-manifest.json"), "utf8")) as {
+          id?: unknown
+        }
+      ).id
+    } catch {
+      presentId = undefined
+    }
+    if (presentId !== undefined && presentId !== manifest.id) {
       throw new Error("the working directory already holds another backup")
     }
-    return present
+    if (presentId === manifest.id) {
+      try {
+        const present = await verifyLocalBackup({ directory: target, signingPublicKeys })
+        if (present.id === manifest.id) return present
+      } catch {
+        // Truncated or tampered by an interruption: replaced by the verified remote copy below.
+      }
+    }
   }
   const files: Array<readonly [string, Uint8Array]> = [
     ["backup-manifest.json", new TextEncoder().encode(JSON.stringify(manifest))],
@@ -149,7 +174,16 @@ const downloadConfig = async (
     const expected = inventory.packages[String(version)]
     if (!expected) throw new Error(`config package v${version} is not in the owner inventory`)
     const path = join(config, `config-v${version}.json.enc`)
-    if (!existsSync(path)) {
+    let valid = false
+    if (existsSync(path)) {
+      try {
+        verifyConfigIntegrity({ directory: config, version, ...expected })
+        valid = true
+      } catch {
+        // A package truncated by an interrupted download is fetched again below.
+      }
+    }
+    if (!valid) {
       const bytes = await get(storage, configPackageKey(version))
       if (
         String(bytes.byteLength) !== expected.size ||
@@ -157,7 +191,10 @@ const downloadConfig = async (
       ) {
         throw new Error(`config package v${version} integrity check failed`)
       }
-      writePrivate(path, bytes)
+      const temp = join(root, ".tmp", `config-${randomBytes(6).toString("hex")}.tmp`)
+      writePrivate(temp, bytes)
+      renameSync(temp, path)
+      fsDurability.syncDirectory(config)
     }
     verifyConfigIntegrity({ directory: config, version, ...expected })
   }
@@ -208,11 +245,19 @@ const downloadBatches = async (
 ) => {
   const directory = restorationPaths(root)[kind]
   const local = createLocalErasureDestination(directory)
-  const present = new Set(
-    (await local.list!()).filter((key) =>
-      BATCH_FILES.every((file) => existsSync(join(directory, key, file)))
-    )
-  )
+  // A batch is reused only when both files exist and it verifies; otherwise it is downloaded again.
+  const present = new Set<string>()
+  for (const key of await local.list!()) {
+    if (!BATCH_FILES.every((file) => existsSync(join(directory, key, file)))) continue
+    try {
+      const stored = await local.read(key)
+      const envelope = verifiedEnvelope(stored.envelope, signingPublicKeys, stored.ciphertext)
+      if (envelope !== null) present.add(key)
+      else rmSync(join(directory, key), { recursive: true, force: true })
+    } catch {
+      rmSync(join(directory, key), { recursive: true, force: true })
+    }
+  }
   const keys = await retryTransient(() => storage.listKeys(`${kind}/`))
   const batchKeys = new Set<string>()
   let ignored = 0

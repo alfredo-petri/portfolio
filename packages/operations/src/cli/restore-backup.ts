@@ -1,21 +1,38 @@
+import { createHash } from "node:crypto"
+import { existsSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { parseArgs } from "node:util"
 
 import pg from "pg"
 
-import { PostgresClock, type Clock } from "../clock.ts"
+import { PostgresClock, toUtcTimestamp, type Clock } from "../clock.ts"
+import { canonicalJson, encryptAge } from "../crypto.ts"
 import { createLocalErasureDestination } from "../erasure-destination.ts"
+import { fsDurability } from "../durability.ts"
+import { directoryIdentity } from "../filesystem-isolation.ts"
+import { acquireOperationLock } from "../lock.ts"
 import { verifyLocalBackup } from "../local-retention.ts"
+import { ensurePrivateDirectory } from "../private-files.ts"
 import { validateConfigForRestoration } from "../restoration-config.ts"
 import {
   configInventorySchema,
   parseAgeIdentity,
+  RECOMPOSITION_CIPHERTEXT_FILE,
+  RECOMPOSITION_REQUEST_FILE,
+  recompositionPayloadSchema,
+  recompositionRequestSchema,
   restorationAuthorizationSchema,
   restorationPaths,
   writeClearConfig,
   type RestorationAuthorizationFile,
 } from "../restoration-files.ts"
-import type { RestorationBundleOptions, RestorationSource } from "../restoration.ts"
+import {
+  planFinalRecomposition,
+  type RestorationBundleOptions,
+  type RestorationSource,
+} from "../restoration.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
+import { isMemoryBacked } from "../tmpfs.ts"
 import {
   appendRestorationAudit,
   runRestorationStage,
@@ -34,16 +51,18 @@ import {
   write,
 } from "./support.ts"
 
-const USAGE = `Usage: restore-backup <config | load | merge | verify> [--dry-run | --confirm <code>]
-  config  writes the clear active configuration to PORTFOLIO_RESTORED_CONFIG_FILE
-  load    restores the backup into a new, empty and provisioned database
-  merge   applies the erasures and removes the restored access, after the migrations
-  verify  checks the database before any traffic, after bootstrap-owner
-load and merge show the target with --dry-run and only change it with the code printed there.
-Required: PORTFOLIO_RESTORATION_DIRECTORY, PORTFOLIO_SIGNING_PUBLIC_KEYS,
+const USAGE = `Usage: restore-backup <config | recompose | load | merge | verify> [--dry-run | --confirm <code>]
+  config     writes the clear active configuration to PORTFOLIO_RESTORED_CONFIG_FILE
+  recompose  plans the audited union when the final export regressed (original database accessible)
+  load       restores the backup into a new, empty and provisioned database
+  merge      applies the erasures and removes the restored access, after the migrations
+  verify     checks the database before any traffic, after bootstrap-owner
+load, merge and recompose show their plan with --dry-run and only change something with the code
+printed there. Required: PORTFOLIO_RESTORATION_DIRECTORY, PORTFOLIO_SIGNING_PUBLIC_KEYS,
 PORTFOLIO_CONFIG_INVENTORY_FILE, PORTFOLIO_AGE_IDENTITY_FILE and, except for config,
 PORTFOLIO_RESTORE_DATABASE_URL, PORTFOLIO_RESTORATION_AUTHORIZATION_FILE and
-PORTFOLIO_EXPECTED_MIGRATIONS_HASH.
+PORTFOLIO_EXPECTED_MIGRATIONS_HASH; recompose and load also need PORTFOLIO_AGE_RECIPIENT, and load
+needs PORTFOLIO_TEMP_DIRECTORY in memory (tmpfs).
 `
 const DEFAULT_MAX_COVERAGE_GAP_SECONDS = 3_600
 
@@ -77,6 +96,11 @@ const SAFE_FAILURE_PREFIXES = [
   "pending erasure registry entry conflicts ",
   "persisted final erasure batch ",
   "pg_restore ",
+  "a recomposition ",
+  "nothing to recompose",
+  "recomposition ",
+  "recompose requires ",
+  "the recomposition ",
   "restoration ",
   "restore ",
   "restored ",
@@ -102,11 +126,23 @@ const HINTS: ReadonlyArray<readonly [string, string]> = [
   ],
   [
     "final erasure export",
-    "Export again from the original database with the writes stopped. There is no exception while it is accessible.",
+    "Export again from the original database with the writes stopped. There is no exception while it is accessible. If the export regressed behind the valid batches, plan the audited union with restore-backup recompose --dry-run and --confirm, and have the job that holds the signing key run erasure-recompose with its own confirmation.",
+  ],
+  [
+    "the recomposition confirmation code does not match",
+    "Nothing was changed. The batches, the authorization or the directory changed after the simulation; run --dry-run again.",
   ],
   [
     "erasure batch ",
     "One rejected batch blocks the restoration. Compare it with the storage and download it again.",
+  ],
+  [
+    "the confirmation code does not match",
+    "Nothing was changed. A batch, the configuration, the authorization, the coverage window, the database or the directory changed after the simulation. Run --dry-run again and confirm with the new code.",
+  ],
+  [
+    "restoration temporary directory must be in memory",
+    "PORTFOLIO_TEMP_DIRECTORY must be a directory on tmpfs, such as /tmp/restore, so a clear dump never reaches a disk.",
   ],
   [
     "the connected database is not the one",
@@ -166,13 +202,8 @@ const sourceFrom = (
 
 const describeResult = (result: StageResult): string => {
   const { preview, merge, sanitized, proof } = result
-  const { target, coverage, stage } = preview
-  const lines = [
-    `restoration ${stage}: backup=${preview.backupId}`,
-    `target: database=${target.databaseName} oid=${target.databaseOid} cluster=${target.systemIdentifier}`,
-    `coverage: sequence=${coverage.latestSequence ?? "none"} at=${coverage.latestCoverageAt ?? "none"} residual_seconds=${Math.ceil(coverage.residualWindowMs / 1_000)} total_loss_exception=${coverage.totalLossException}`,
-    `erasures: erase=${preview.erasures.erase} keep=${preview.erasures.keep}`,
-  ]
+  const { stage } = preview
+  const lines = [...preview.summary]
   if (merge && sanitized) {
     lines.push(
       `merged: entries=${merge.mergedEntries} erased=${merge.erasedMessages} operations=${merge.completedOperations} jobs=${merge.discardedJobs} sequence=${merge.maxSequence}`,
@@ -227,9 +258,9 @@ const main = async (): Promise<void> => {
     const [command, ...rest] = parsed.positionals
     const dryRun = parsed.values["dry-run"] === true
     const confirm = parsed.values.confirm
-    const changes = command === "load" || command === "merge"
+    const changes = command === "load" || command === "merge" || command === "recompose"
     if (
-      !["config", "load", "merge", "verify"].includes(command ?? "") ||
+      !["config", "recompose", "load", "merge", "verify"].includes(command ?? "") ||
       rest.length > 0 ||
       (changes ? dryRun === (confirm !== undefined) : dryRun || confirm !== undefined)
     ) {
@@ -253,8 +284,13 @@ const main = async (): Promise<void> => {
     }
 
     const connectionString = requireEnv(env, "PORTFOLIO_RESTORE_DATABASE_URL")
-    const expectedMigrationsHash = requireEnv(env, "PORTFOLIO_EXPECTED_MIGRATIONS_HASH")
-    if (!/^[0-9a-f]{32}$/.test(expectedMigrationsHash)) {
+    const tempRoot = command === "load" ? requireEnv(env, "PORTFOLIO_TEMP_DIRECTORY") : undefined
+    if (tempRoot !== undefined && !isMemoryBacked(tempRoot)) {
+      throw new Error("restoration temporary directory must be in memory (tmpfs)")
+    }
+    const expectedMigrationsHash =
+      command === "recompose" ? undefined : requireEnv(env, "PORTFOLIO_EXPECTED_MIGRATIONS_HASH")
+    if (expectedMigrationsHash !== undefined && !/^[0-9a-f]{32}$/.test(expectedMigrationsHash)) {
       throw new Error("PORTFOLIO_EXPECTED_MIGRATIONS_HASH must be the hash of the release manifest")
     }
     const authorization = readPrivateJson(
@@ -268,6 +304,171 @@ const main = async (): Promise<void> => {
       "PORTFOLIO_MAX_COVERAGE_GAP_SECONDS"
     )
     const erasures = createLocalErasureDestination(paths.erasures)
+    const sources = (): RestorationBundleOptions["erasureSources"] => [
+      { kind: "erasures", destination: createLocalErasureDestination(paths.erasures) },
+      { kind: "hold", destination: createLocalErasureDestination(paths.hold) },
+    ]
+    if (command === "recompose") {
+      if (authorization.source.kind !== "available") {
+        throw new Error("recompose requires a restoration with an accessible original database")
+      }
+      const recipient = requireEnv(env, "PORTFOLIO_AGE_RECIPIENT")
+      const sourceAuth = authorization.source
+      const source: Extract<RestorationSource, { kind: "available" }> = {
+        kind: "available",
+        stoppedAt: new Date(sourceAuth.stoppedAt),
+        exportFinal: async () => {
+          const stored = await erasures.read(sourceAuth.finalBatch)
+          return { envelope: stored.envelope as never, ciphertext: stored.ciphertext }
+        },
+        destination: {
+          write: async () => ({ key: sourceAuth.finalBatch }),
+          read: (key) => erasures.read(key),
+        },
+      }
+      const plan = async () =>
+        withClock(connectionString, async (clock) => {
+          const result = await planFinalRecomposition({
+            backupDirectory: paths.backup,
+            signingPublicKeys,
+            ageIdentity,
+            clock,
+            config,
+            erasureSources: sources(),
+            maxCoverageGapMs: 0,
+            authorization: {
+              ownerConfirmation: {
+                kind: "restoration",
+                owner: authorization.owner,
+                backupId: authorization.backupId,
+                confirmedAt: authorization.confirmedAt,
+              },
+              window: authorization.window,
+            },
+            source,
+          })
+          if ("regressed" in result) return null
+          const entriesJson = canonicalJson(result.entries)
+          const sha = (value: string): string => createHash("sha256").update(value).digest("hex")
+          const base = {
+            version: 1 as const,
+            backupId: result.manifestId,
+            sequence: result.sequence,
+            coverageAt: result.coverageAt,
+            minimumSequence: result.minimumSequence,
+            exportedSequence: result.exportedSequence,
+            entries: result.entries.length,
+            entriesSha256: sha(entriesJson),
+          }
+          const summary = [
+            `recomposition: backup=${result.manifestId}`,
+            `sequence=${result.sequence} coverage=${result.coverageAt} exported_sequence=${result.exportedSequence} minimum_sequence=${result.minimumSequence} entries=${result.entries.length} entries_sha256=${base.entriesSha256}`,
+          ]
+          const identity = directoryIdentity(directory)!
+          const digest = sha(
+            canonicalJson({
+              version: 1,
+              action: "final-export-recomposition",
+              directory: {
+                path: directory,
+                dev: identity.dev,
+                ino: identity.ino,
+                birthtime: identity.birthtime,
+              },
+              authorization: {
+                ownerConfirmation: {
+                  kind: "restoration",
+                  owner: authorization.owner,
+                  backupId: authorization.backupId,
+                  confirmedAt: authorization.confirmedAt,
+                },
+                window: authorization.window,
+                source: sourceAuth,
+                incident: authorization.incident,
+              },
+              request: base,
+              entries: result.entries,
+              summary,
+            })
+          )
+          return {
+            result,
+            base,
+            summary,
+            code: digest.slice(0, 12),
+            entriesJson,
+            occurredAt: toUtcTimestamp(await clock.now()),
+          }
+        })
+      const announce = (current: NonNullable<Awaited<ReturnType<typeof plan>>>) =>
+        `${current.summary.join("\n")}\n`
+      if (confirm === undefined) {
+        const current = await plan()
+        if (current === null) {
+          await write(
+            process.stdout,
+            "nothing to recompose: the final export is not behind the valid batches\n"
+          )
+          return
+        }
+        await write(
+          process.stdout,
+          `${announce(current)}nothing was changed; to write this recomposition request: restore-backup recompose --confirm ${current.code}\n`
+        )
+        return
+      }
+      const lock = await acquireOperationLock(directory)
+      try {
+        const current = await plan()
+        if (current === null)
+          throw new Error("nothing to recompose: the final export is not behind the valid batches")
+        if (confirm !== current.code) {
+          throw new Error(
+            "the recomposition confirmation code does not match this plan; run --dry-run again"
+          )
+        }
+        const payload = recompositionPayloadSchema.parse({
+          version: 1,
+          entries: current.result.entries,
+        })
+        const ciphertext = await encryptAge(
+          new TextEncoder().encode(JSON.stringify(payload)),
+          recipient
+        )
+        const request = recompositionRequestSchema.parse({
+          ...current.base,
+          ciphertextSha256: createHash("sha256").update(ciphertext).digest("hex"),
+          ciphertextSize: String(ciphertext.byteLength),
+          occurredAt: current.occurredAt,
+        })
+        const output = paths.recompose
+        if (
+          existsSync(join(output, RECOMPOSITION_REQUEST_FILE)) ||
+          existsSync(join(output, RECOMPOSITION_CIPHERTEXT_FILE))
+        ) {
+          throw new Error("a recomposition request already exists in the working directory")
+        }
+        ensurePrivateDirectory(output)
+        writeFileSync(join(output, RECOMPOSITION_REQUEST_FILE), JSON.stringify(request), {
+          mode: 0o600,
+          flag: "wx",
+        })
+        writeFileSync(join(output, RECOMPOSITION_CIPHERTEXT_FILE), ciphertext, {
+          mode: 0o600,
+          flag: "wx",
+        })
+        fsDurability.syncFile(join(output, RECOMPOSITION_REQUEST_FILE))
+        fsDurability.syncFile(join(output, RECOMPOSITION_CIPHERTEXT_FILE))
+        fsDurability.syncDirectory(output)
+        await write(
+          process.stdout,
+          `${announce(current)}recomposition request written; the job with the signing key must run erasure-recompose --dry-run and --confirm\n`
+        )
+        return
+      } finally {
+        lock.release()
+      }
+    }
     const result = await withClock(connectionString, (clock) => {
       const bundle: RestorationBundleOptions = {
         backupDirectory: paths.backup,
@@ -275,10 +476,7 @@ const main = async (): Promise<void> => {
         ageIdentity,
         clock,
         config,
-        erasureSources: [
-          { kind: "erasures", destination: erasures },
-          { kind: "hold", destination: createLocalErasureDestination(paths.hold) },
-        ],
+        erasureSources: sources(),
         maxCoverageGapMs: maxCoverageGapSeconds * 1_000,
         source: sourceFrom(authorization, directory, erasures),
         authorization: {
@@ -301,7 +499,8 @@ const main = async (): Promise<void> => {
         bundle,
         incident: authorization.incident,
         connectionString,
-        expectedMigrationsHash,
+        expectedMigrationsHash: expectedMigrationsHash!,
+        ...(tempRoot === undefined ? {} : { tempRoot }),
         ...(confirm === undefined ? {} : { confirmationCode: confirm }),
       })
     })

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process"
-import { randomBytes, randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -19,6 +19,15 @@ const LIBATOMIC = "/usr/lib/x86_64-linux-gnu/libatomic.so.1"
 
 type Payload = { version: number; secrets: Record<string, string>; signingPublicKeys: object }
 
+// Fixed content: the cost of the inspection varies with the bytes, and a random payload would only
+// sometimes be the expensive one.
+const contentBytes = (seed: string, size: number): Buffer =>
+  Buffer.concat(
+    Array.from({ length: Math.ceil(size / 32) }, (_value, index) =>
+      createHash("sha256").update(`${seed}:${index}`).digest()
+    )
+  ).subarray(0, size)
+
 const signingPublicKeys = { "host-ed25519:test-1": generateEd25519KeyPair().publicKey }
 
 // Contents that cost the guard the most memory or time for their size.
@@ -27,11 +36,11 @@ const contents: Record<string, (size: number) => Record<string, string>> = {
     Object.fromEntries(
       Array.from({ length: Math.floor(size / 70) }, (_value, index) => [
         `SECRET_${index}`,
-        randomBytes(32).toString("base64url"),
+        contentBytes(`token-${index}`, 32).toString("base64url"),
       ])
     ),
-  hexadecimal: (size) => ({ VALUE: randomBytes(Math.floor(size / 2)).toString("hex") }),
-  base64: (size) => ({ VALUE: randomBytes(Math.floor((size * 3) / 4)).toString("base64") }),
+  hexadecimal: (size) => ({ VALUE: contentBytes("0", Math.floor(size / 2)).toString("hex") }),
+  base64: (size) => ({ VALUE: contentBytes("56", Math.floor((size * 3) / 4)).toString("base64") }),
 }
 
 const payloadOf = (content: string, version: number, bytes: number): Payload => {

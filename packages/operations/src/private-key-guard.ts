@@ -13,7 +13,8 @@ export const CONFIG_PAYLOAD_TOO_LARGE = `${TOO_LARGE} (limit: ${MAX_CONFIG_PAYLO
 const MAX_DEPTH = 8
 const MAX_EXPANDED_BYTES = 1024 * 1024
 // Each 32-byte window costs one key derivation (about 60 microseconds).
-const MAX_WINDOWS = 300_000
+// The largest accepted payload needs up to about 320,000, depending on its content.
+const MAX_WINDOWS = 450_000
 
 const SEED_BYTES = 32
 // Enough of a private key header to recognize it even when the rest is stored elsewhere.
@@ -283,9 +284,11 @@ class PrivateKeyInspector {
     if (/^\s*["[{]/.test(text)) {
       this.value(parseJson(text), depth + 1)
     }
-    if (plain !== text) this.text(plain, depth + 1)
+    // Removing escapes only shortens the same text, so it does not spend a level: random data would
+    // otherwise reach the limit by chance.
+    if (plain !== text) this.text(plain, depth)
     const decoded = decodePercent(plain)
-    if (decoded !== plain) this.text(decoded, depth + 1)
+    if (decoded !== plain) this.text(decoded, depth)
     this.tokens(withoutPermitted, depth)
     this.tokens(withoutPermitted.replace(/[\s"',]+/g, ""), depth)
     this.tokens(withoutPermitted.replace(/[^A-Za-z0-9+/=]+/g, ""), depth)

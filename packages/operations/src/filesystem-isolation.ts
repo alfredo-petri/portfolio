@@ -643,6 +643,24 @@ const contentFingerprint = (path: string, stat: BigIntStats): string => {
   return hash.digest("hex")
 }
 
+export type TreeSummary = { entries: number; bytes: number; digest: string }
+
+// Summary of every entry of a tree, read the same way as the removal does (never through links).
+// Two summaries differ when an entry, its content metadata or its place changes.
+export const summarizeTree = (targetPath: string): TreeSummary => {
+  let entries = 0
+  let bytes = 0
+  const hash = createHash("sha256")
+  walkSingleMount(targetPath, ({ name, stat, parent }) => {
+    entries += 1
+    if (stat.isFile()) bytes += Number(stat.size)
+    hash.update(
+      `${parent?.stat.ino ?? "root"}\0${name}\0${stat.mode & S_IFMT}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}\0${stat.uid}\0${stat.gid}\n`
+    )
+  })
+  return { entries, bytes, digest: hash.digest("hex") }
+}
+
 export const directoryIdentity = (path: string): DirectoryIdentity | null => {
   const stat = lstatSync(path, BIGINT)
   if (!stat.isDirectory()) return null

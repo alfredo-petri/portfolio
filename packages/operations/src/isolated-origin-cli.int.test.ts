@@ -38,6 +38,8 @@ type JobOptions = {
   capabilities?: string[]
   user?: string
   confirmation?: object
+  switchedAt?: string
+  script?: string
 }
 
 // Two real PostgreSQL 18 servers in the official layout, each with its own volume, and the CLI in a
@@ -67,14 +69,21 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
   const query = (name: string, sql: string): string =>
     dockerOk("exec", name, "psql", "-U", "postgres", "-Atc", sql)
 
-  const node = (args: string[], options: JobOptions = {}) => {
-    const { origin = names.origin, active = names.active, confirmation } = options
+  // Runs a shell or the CLI in the job container with the mounts of the documented job.
+  const runJob = (argv: string[], options: JobOptions = {}) => {
+    const {
+      origin = names.origin,
+      active = names.active,
+      confirmation,
+      switchedAt = new Date().toISOString(),
+    } = options
     const environment = {
       DATABASE_URL: `postgres://portfolio_backup:${PASSWORD}@127.0.0.1:5432/postgres`,
       PORTFOLIO_ORIGIN_STATE_DIRECTORY: "/state",
       PORTFOLIO_ORIGIN_DATA_PATH: "/origin/18/docker",
       PORTFOLIO_ACTIVE_DATA_PATH: "/active",
       PORTFOLIO_ORIGIN_CONFIRMATION_FILE: "/tmp/confirmation.json",
+      PORTFOLIO_ORIGIN_SWITCHED_AT: switchedAt,
       CONFIRMATION: JSON.stringify(confirmation ?? null),
     }
     const result = docker(
@@ -91,23 +100,37 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       ...["-v", `${LIBATOMIC}:${LIBATOMIC}:ro`],
       ...Object.entries(environment).flatMap(([name, value]) => ["-e", `${name}=${value}`]),
       ...["--entrypoint", "sh", JOB, "-c"],
-      'umask 077; [ "$CONFIRMATION" = null ] || printf %s "$CONFIRMATION" > /tmp/confirmation.json; exec node "$@"',
+      'umask 077; [ "$CONFIRMATION" = null ] || printf %s "$CONFIRMATION" > /tmp/confirmation.json; exec "$@"',
       "job",
-      ...args
+      ...argv
     )
     expect(`${result.stdout}${result.stderr}`).not.toMatch(/synthetic-backup|Synthetic Owner/)
     return result
   }
   const cli = (args: string[], options?: JobOptions) =>
-    node(
+    runJob(
       [
+        "node",
         "--conditions=development",
         "/work/packages/operations/src/cli/isolated-origin.ts",
         ...args,
-        ...["--origin-id", ORIGIN_ID],
+        "--origin-id",
+        ORIGIN_ID,
       ],
       options
     )
+  // Node without arguments, to edit the recorded state as a test fixture.
+  const fixture = (script: string, options: JobOptions = {}) =>
+    runJob(["node", "-e", script], options)
+  const codeOf = (outcome: { code: number | null; stdout: string; stderr: string }): string => {
+    expect(outcome.code, outcome.stderr).toBe(0)
+    expect(outcome.stdout).toContain("nothing was changed")
+    return / --confirm ([0-9a-f]{12})/.exec(outcome.stdout)![1]!
+  }
+  const confirmRegister = (options: JobOptions = {}) => {
+    const code = codeOf(cli(["register", "--dry-run"], options))
+    return cli(["register", "--confirm", code], options)
+  }
   const digest = (volume: string): string =>
     dockerOk(
       ...["run", "--rm", "--network", "none", "-v", `${volume}:/data:ro`, "--entrypoint", "sh"],
@@ -126,30 +149,52 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
 
   it("registers, waits, shows and discards only the stopped origin", () => {
     // The origin still runs, and both volumes given in the wrong order are refused.
-    const running = cli(["register"])
+    expect(cli(["register"]).stderr).toContain("Usage:")
+    const running = cli(["register", "--dry-run"])
     expect(running.stderr).toContain("origin target is in use")
     expect(running.code).toBe(1)
     dockerOk("stop", names.origin)
     dockerOk("rm", names.origin)
     const swapped = { origin: names.active, active: names.origin }
-    expect(cli(["register"], swapped)).toMatchObject({ code: 1, stdout: "" })
+    expect(cli(["register", "--dry-run"], swapped)).toMatchObject({ code: 1, stdout: "" })
+    // The deadline runs from the switch, which cannot precede the cluster or the present.
+    expect(
+      cli(["register", "--dry-run"], { switchedAt: "2000-01-01T00:00:00.000Z" }).stderr
+    ).toContain("origin switch instant precedes the active database cluster")
+    expect(
+      cli(["register", "--dry-run"], { switchedAt: "2099-01-01T00:00:00.000Z" }).stderr
+    ).toContain("origin switch instant is in the future")
+    // Traffic left the origin after the active cluster started.
+    const switchedAt = new Date(Date.now() - 1_000).toISOString()
     const before = digest(names.origin)
 
-    const registered = cli(["register"])
+    // The plan of a registration includes the switch instant: another instant needs another code.
+    const registerCode = codeOf(cli(["register", "--dry-run"], { switchedAt }))
+    expect(
+      cli(["register", "--confirm", registerCode], {
+        switchedAt: new Date(Date.parse(switchedAt) + 1_000).toISOString(),
+      }).stderr
+    ).toContain("origin confirmation code does not match this plan")
+    const registered = cli(["register", "--confirm", registerCode], { switchedAt })
     expect(registered.code, registered.stderr).toBe(0)
     expect(registered.stdout).toContain('path="/origin/18/docker"')
+    expect(registered.stdout).toContain(`switched_at=${switchedAt}`)
     expect(cli(["status"])).toMatchObject({ code: 0, stderr: "" })
-    const early = cli(["discard", "--dry-run"])
-    expect(early).toMatchObject({ code: 1 })
+    const early = cli(["discard", "--dry-run"], {
+      confirmation: {
+        kind: "origin-discard",
+        originId: ORIGIN_ID,
+        owner: "Synthetic Owner",
+        confirmedAt: new Date(Date.now() - 1_000).toISOString(),
+      },
+    })
+    expect(early.code).toBe(1)
     expect(early.stderr).toContain("retention_period_not_elapsed")
 
     // The deadline is moved to the past instead of waiting for seven days.
-    const expire = node([
-      "-e",
-      `const fs = require("node:fs"); const path = "/state/origin.json"
+    const expire = fixture(`const fs = require("node:fs"); const path = "/state/origin.json"
        const state = JSON.parse(fs.readFileSync(path, "utf8"))
-       fs.writeFileSync(path, JSON.stringify({ ...state, discardAfter: state.switchedAt }))`,
-    ])
+       fs.writeFileSync(path, JSON.stringify({ ...state, discardAfter: state.switchedAt }))`)
     expect(expire.code, expire.stderr).toBe(0)
     const due = cli(["status"])
     expect(due.code).toBe(1)
@@ -161,8 +206,14 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       // Swapped volumes: the path now holds the active database.
       ["target_", ["discard", "--dry-run"], swapped],
     ]
+    const confirmation = {
+      kind: "origin-discard",
+      originId: ORIGIN_ID,
+      owner: "Synthetic Owner",
+      confirmedAt: new Date(Date.now() - 1_000).toISOString(),
+    }
     for (const [reason, args, options] of refusals) {
-      const refused = cli(args, options)
+      const refused = cli(args, { confirmation, ...options })
       expect(refused.stderr, reason).toContain(`isolated origin failed: ${reason}`)
       expect(refused.code).toBe(1)
     }
@@ -170,38 +221,52 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       ...["run", "-d", "--name", names.other, "-v", `${names.origin}:/data:ro`],
       ...["--entrypoint", "sleep", JOB, "300"]
     )
-    expect(cli(["discard", "--dry-run"]).stderr).toContain("target_in_use")
+    expect(cli(["discard", "--dry-run"], { confirmation }).stderr).toContain("target_in_use")
     // The mount is seen even by a job that may not inspect the other process.
-    expect(cli(["discard", "--dry-run"], { capabilities: ["DAC_OVERRIDE"] }).stderr).toContain(
-      "target_in_use"
-    )
+    expect(
+      cli(["discard", "--dry-run"], { confirmation, capabilities: ["DAC_OVERRIDE"] }).stderr
+    ).toContain("target_in_use")
     dockerOk("rm", "-f", names.other)
 
-    const shown = cli(["discard", "--dry-run"])
-    expect(shown.code, shown.stderr).toBe(0)
-    const code = / --confirm ([0-9a-f]{12})/.exec(shown.stdout)![1]!
-    const confirmation = {
-      kind: "origin-discard",
-      originId: ORIGIN_ID,
-      owner: "Synthetic Owner",
-      confirmedAt: new Date(Date.now() - 1_000).toISOString(),
-    }
-    expect(cli(["discard"]).stderr).toContain("Usage:")
-    expect(cli(["discard", "--confirm", code]).stderr).toContain(
+    // The owner confirmation is part of the plan: a new confirmation needs a new code.
+    expect(cli(["discard", "--dry-run"]).stderr).toContain(
       "PORTFOLIO_ORIGIN_CONFIRMATION_FILE is not readable"
     )
+    const shown = cli(["discard", "--dry-run"], { confirmation })
+    const code = codeOf(shown)
+    expect(shown.stdout).toContain("tree: entries=")
+    const later = { ...confirmation, confirmedAt: new Date().toISOString() }
+    expect(cli(["discard", "--confirm", code], { confirmation: later }).stderr).toContain(
+      "origin confirmation code does not match this plan"
+    )
+    expect(cli(["discard"]).stderr).toContain("Usage:")
     expect(cli(["discard", "--confirm", "000000000000"], { confirmation }).stderr).toContain(
-      "confirmation code does not match"
+      "confirmation code does not match this plan"
     )
     expect(
       cli(["discard", "--confirm", code], {
         confirmation: { ...confirmation, kind: "restoration" },
       }).stderr
     ).toContain("has invalid fields: kind")
+    // A new file in the origin changes what will be removed and invalidates the code.
+    const planted = dockerOk(
+      ...["run", "--rm", "--user", "0:0", "--entrypoint", "sh", "-v", `${names.origin}:/origin`],
+      ...[
+        JOB,
+        "-c",
+        "echo new > /origin/18/docker/new-file && chmod 600 /origin/18/docker/new-file",
+      ]
+    )
+    expect(planted).toBe("")
+    expect(cli(["discard", "--confirm", code], { confirmation }).stderr).toContain(
+      "origin confirmation code does not match this plan"
+    )
     expect(cli(["discard", "--confirm", code], { ...swapped, confirmation }).code).toBe(1)
-    expect(digest(names.origin)).toBe(before)
+    expect(digest(names.origin)).not.toBe(before)
 
-    const discarded = cli(["discard", "--confirm", code], { confirmation })
+    const fresh = cli(["discard", "--dry-run"], { confirmation })
+    const freshCode = codeOf(fresh)
+    const discarded = cli(["discard", "--confirm", freshCode], { confirmation })
     expect(discarded.code, discarded.stderr).toBe(0)
     expect(discarded.stdout).toContain("origin discarded\n")
     expect(
@@ -213,6 +278,81 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     // The active database never stopped, and the discard is not repeated.
     expect(query(names.active, "select count(*) from pg_class")).toMatch(/^[0-9]+$/)
     expect(cli(["status"])).toMatchObject({ code: 0 })
-    expect(cli(["discard", "--dry-run"]).stderr).toContain("already_discarded")
+    expect(cli(["discard", "--dry-run"], { confirmation }).stderr).toContain("already_discarded")
+  }, 300_000)
+
+  it("recovers a changed device and a legacy state only after its own simulation", () => {
+    // A fresh origin registered with the current layout.
+    start(names.origin)
+    dockerOk("stop", names.origin)
+    dockerOk("rm", names.origin)
+    expect(
+      fixture(
+        `for (const f of ["origin.json", "audit.jsonl"]) { try { require("node:fs").rmSync("/state/" + f) } catch {} }`
+      ).code
+    ).toBe(0)
+    const switchedAt = new Date(Date.now() - 1_000).toISOString()
+    const registered = confirmRegister({ switchedAt })
+    expect(registered.code, registered.stderr).toBe(0)
+    // Device number changed by a reboot: the owner reads the identity inside the job.
+    const identity = dockerOk(
+      ...["run", "--rm", "-v", `${names.origin}:/origin:ro`, "--entrypoint", "stat", JOB],
+      ...["-c", "%d %i", "/origin/18/docker"]
+    ).split(" ")
+    // The deadline is moved to the past too, so the identity is what is refused.
+    const forge = fixture(`const fs = require("node:fs"); const p = "/state/origin.json"
+      const s = JSON.parse(fs.readFileSync(p, "utf8"))
+      fs.writeFileSync(p, JSON.stringify({ ...s, targetDev: "999999", discardAfter: s.switchedAt }))`)
+    expect(forge.code, forge.stderr).toBe(0)
+    const change = {
+      kind: "origin-identity-change",
+      originId: ORIGIN_ID,
+      owner: "Synthetic Owner",
+      confirmedAt: new Date(Date.now() - 1_000).toISOString(),
+      targetDev: identity[0]!,
+      targetIno: identity[1]!,
+    }
+    const refuse = cli(["discard", "--dry-run"], {
+      confirmation: {
+        kind: "origin-discard",
+        originId: ORIGIN_ID,
+        owner: "Synthetic Owner",
+        confirmedAt: change.confirmedAt,
+      },
+    })
+    expect(refuse.stderr).toContain("target_identity_mismatch")
+    expect(cli(["recover"]).stderr).toContain("Usage:")
+    const recovery = codeOf(cli(["recover", "--dry-run"], { confirmation: change }))
+    expect(
+      cli(["recover", "--confirm", recovery], {
+        confirmation: { ...change, owner: "Another Owner" },
+      }).stderr
+    ).toContain("confirmation code does not match this plan")
+    const recovered = cli(["recover", "--confirm", recovery], { confirmation: change })
+    expect(recovered.code, recovered.stderr).toBe(0)
+    expect(recovered.stdout).toContain("origin identity recorded")
+
+    // Legacy state without device and inode: its own confirmation kind.
+    const strip = fixture(`const fs = require("node:fs"); const p = "/state/origin.json"
+       const s = JSON.parse(fs.readFileSync(p, "utf8"))
+       for (const k of ["targetDev", "targetIno", "targetBirthtime", "targetFingerprint"]) delete s[k]
+       fs.writeFileSync(p, JSON.stringify(s))`)
+    expect(strip.code, strip.stderr).toBe(0)
+    expect(cli(["recover", "--dry-run"], { confirmation: change }).stderr).toContain(
+      "confirmation_kind_invalid"
+    )
+    const legacy = {
+      kind: "origin-identity",
+      originId: ORIGIN_ID,
+      owner: "Synthetic Owner",
+      confirmedAt: new Date(Date.now() - 1_000).toISOString(),
+    }
+    expect(cli(["recover", "--confirm", recovery], { confirmation: legacy }).stderr).toContain(
+      "confirmation code does not match this plan"
+    )
+    const legacyCode = codeOf(cli(["recover", "--dry-run"], { confirmation: legacy }))
+    const legacyRecovered = cli(["recover", "--confirm", legacyCode], { confirmation: legacy })
+    expect(legacyRecovered.code, legacyRecovered.stderr).toBe(0)
+    expect(legacyRecovered.stdout).toContain("origin identity recorded")
   }, 300_000)
 })

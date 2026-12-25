@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, resolve, sep } from "node:path"
 import { z } from "zod"
 
 import { toUtcTimestamp, type Clock, type UtcTimestamp } from "./clock.ts"
+import { canonicalJson } from "./crypto.ts"
 import { fsDurability, type Durability } from "./durability.ts"
 import {
   canonicalPath,
@@ -13,8 +14,10 @@ import {
   directoryIdentity,
   inspectOriginIsolation,
   removeThroughQuarantine,
+  summarizeTree,
   type DirectoryIdentity,
   type OriginIsolation,
+  type TreeSummary,
 } from "./filesystem-isolation.ts"
 import { sha256Schema, utcTimestampSchema } from "./formats.ts"
 import { proveActiveCluster } from "./postgres-data.ts"
@@ -122,6 +125,8 @@ export type RegisterOriginOptions = {
   clock: Clock
   retentionDays?: number
   switchedAt?: Date
+  // Runs every check and returns the state that would be written, without writing it.
+  simulate?: boolean
 } & OriginSafeguards
 
 export type CheckOriginExpiryOptions = {
@@ -152,6 +157,8 @@ export type RecoverOriginIdentityOptions = {
   activeTargetPath: string
   confirmation?: OriginIdentityConfirmation | OriginIdentityChangeConfirmation
   audit?: (entry: OriginAuditEntry) => void
+  // Runs every check and returns the recovered state without writing state or audit.
+  simulate?: boolean
 } & OriginSafeguards
 
 export type RecoverOriginIdentityResult =
@@ -408,10 +415,14 @@ export const registerIsolatedOrigin = async (
   ensurePrivateDirectory(options.directory)
   const existing = join(options.directory, STATE_FILE)
   if (existsSync(existing)) throw new Error("an isolated origin is already registered here")
+  const now = await options.clock.now()
   const switchedAt = options.switchedAt
     ? new Date(options.switchedAt.getTime())
-    : await options.clock.now()
+    : new Date(now.getTime())
   if (Number.isNaN(switchedAt.getTime())) throw new Error("origin switch instant is invalid")
+  if (switchedAt.getTime() > now.getTime()) {
+    throw new Error("origin switch instant is in the future")
+  }
   const discardAfter = new Date(switchedAt.getTime() + retentionDays * DAY_MS)
   const identity = directoryIdentity(targetPath)
   if (identity === null) throw new Error("origin target is not a directory")
@@ -425,6 +436,7 @@ export const registerIsolatedOrigin = async (
     ...identityFields(identity),
     removalStartedAt: null,
   }
+  if (options.simulate === true) return state
   writeState(options.directory, state, durability)
   return state
 }
@@ -465,25 +477,36 @@ export const SIMULATED: DiscardOriginResult = { discarded: false, reason: "simul
 
 export const readIsolatedOrigin = (directory: string): IsolatedOriginState => readState(directory)
 
-// Short code that ties the confirmation typed by the operator to the exact origin and active
-// database shown before it. Another target, or the same path with another directory, has another.
-export const originConfirmationCode = (
-  state: IsolatedOriginState,
-  activeSystemIdentifier: string
-): string =>
-  createHash("sha256")
+// Short code, shown by the simulation and required to act, over everything that determines the
+// effect of a verb of the origin: the directory, the recorded state, the tree as it is, the
+// confirmed active database and the owner confirmation. Any change requires a new simulation.
+export const originPlanCode = (input: {
+  action: "register" | "discard" | "recover"
+  directory: string
+  state: IsolatedOriginState
+  active: { path: string; cluster: string }
+  tree: TreeSummary | null
+  confirmation: unknown
+}): string => {
+  const directory = directoryIdentity(input.directory)
+  return createHash("sha256")
     .update(
-      JSON.stringify([
-        "origin-discard",
-        state.originId,
-        state.targetPath,
-        state.targetIno ?? null,
-        state.targetBirthtime ?? null,
-        activeSystemIdentifier,
-      ])
+      canonicalJson({
+        version: 1,
+        action: input.action,
+        directory:
+          directory === null
+            ? null
+            : { dev: directory.dev, ino: directory.ino, birthtime: directory.birthtime },
+        state: input.state,
+        active: input.active,
+        tree: input.tree,
+        confirmation: input.confirmation,
+      })
     )
     .digest("hex")
     .slice(0, 12)
+}
 
 // Discards only the registered origin volume after the retention deadline, with an explicit owner
 // confirmation specific to this origin and distinct from the restoration authorization (another
@@ -756,6 +779,7 @@ export const recoverLegacyOriginIdentity = async ({
   activeTargetPath,
   confirmation,
   audit,
+  simulate = false,
   activeSystemIdentifier,
   durability = fsDurability,
 }: RecoverOriginIdentityOptions): Promise<RecoverOriginIdentityResult> => {
@@ -766,6 +790,7 @@ export const recoverLegacyOriginIdentity = async ({
     reason: string,
     extra: Partial<OriginAuditEntry> = {}
   ): RecoverOriginIdentityResult => {
+    if (simulate) return { recovered: false, reason }
     appendAudit(
       directory,
       {
@@ -907,6 +932,7 @@ export const recoverLegacyOriginIdentity = async ({
     occurredAt,
     result: "identity-recorded",
   }
+  if (simulate) return { recovered: true, state: nextState }
   try {
     appendAudit(directory, auditEntry, durability)
   } catch {

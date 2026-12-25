@@ -45,6 +45,7 @@ describe("production deployment of the operations package", () => {
         ["fetch-backup.js", "PORTFOLIO_R2_ENDPOINT"],
         ["restore-backup.js", "PORTFOLIO_RESTORATION_DIRECTORY"],
         ["isolated-origin.js", "PORTFOLIO_ORIGIN_STATE_DIRECTORY"],
+        ["erasure-recompose.js", "PORTFOLIO_RESTORATION_DIRECTORY"],
       ] as const
       for (const [file, expectedEnv] of entrypoints) {
         const cli = join(target, "dist", "cli", file)

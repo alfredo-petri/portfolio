@@ -4,7 +4,13 @@ import { dirname, join } from "node:path"
 import { z } from "zod"
 
 import { fsDurability } from "./durability.ts"
-import { decimalSchema, sha256Schema, utcTimestampSchema } from "./formats.ts"
+import {
+  decimalSchema,
+  erasureEntrySchema,
+  keyRefSchema,
+  sha256Schema,
+  utcTimestampSchema,
+} from "./formats.ts"
 
 // Layout of the working directory shared by the download and the restoration stages.
 export const restorationPaths = (directory: string) => ({
@@ -12,6 +18,7 @@ export const restorationPaths = (directory: string) => ({
   config: join(directory, "config"),
   erasures: join(directory, "erasures"),
   hold: join(directory, "hold"),
+  recompose: join(directory, "recompose"),
 })
 
 const positive = z.number().int().positive()
@@ -59,6 +66,33 @@ export const restorationAuthorizationSchema = z.strictObject({
 
 export type RestorationAuthorizationFile = z.infer<typeof restorationAuthorizationSchema>
 
+// A recomposition request is written by the restoration job, which has the owner's age identity but
+// not the signing key. The job that holds the signing key checks it and signs the envelope. The
+// entries carry only registry identifiers and instants, never personal data.
+export const recompositionRequestSchema = z.strictObject({
+  version: z.literal(1),
+  backupId: z.string().min(1),
+  sequence: decimalSchema,
+  coverageAt: utcTimestampSchema,
+  ciphertextSha256: sha256Schema,
+  ciphertextSize: decimalSchema,
+  minimumSequence: decimalSchema,
+  exportedSequence: decimalSchema,
+  entries: z.number().int().nonnegative(),
+  entriesSha256: sha256Schema,
+  occurredAt: utcTimestampSchema,
+})
+
+export type RecompositionRequest = z.infer<typeof recompositionRequestSchema>
+
+export const recompositionPayloadSchema = z.strictObject({
+  version: z.literal(1),
+  entries: z.array(erasureEntrySchema),
+})
+
+export const RECOMPOSITION_REQUEST_FILE = "request.json"
+export const RECOMPOSITION_CIPHERTEXT_FILE = "ciphertext.age"
+
 // Accepts the file written by age-keygen, with its comment lines.
 export const parseAgeIdentity = (text: string): string => {
   const lines = text
@@ -70,6 +104,8 @@ export const parseAgeIdentity = (text: string): string => {
   }
   return lines[0]!
 }
+
+export const keyRefSchemaForRequest = keyRefSchema
 
 // Writes clear secrets once, only inside a directory that nobody else can enter.
 export const writeClearConfig = (path: string, content: string): void => {

@@ -100,21 +100,27 @@ const validateKey = (key: string): string => {
   return key
 }
 
-const objectKey = (coverageAt: string): string => {
+export const erasureObjectKey = (coverageAt: string): string => {
   const compact = coverageAt.replace(/[^A-Za-z0-9]/g, "")
   return `${compact}-${randomBytes(8).toString("hex")}`
 }
+const objectKey = erasureObjectKey
 
 export const createLocalErasureDestination = (
   directory: string,
   durability: Durability = fsDurability
 ): ErasureDestination => {
-  ensurePrivateDirectory(directory)
-  durability.syncDirectory(dirname(directory))
+  // The directory is created on the first operation, so opening a destination has no effect.
+  const ensure = (): void => {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    ensurePrivateDirectory(directory)
+    durability.syncDirectory(dirname(directory))
+  }
   return {
     write: async (batch) => {
       const envelope = erasureEnvelopeSchema.parse(batch.envelope)
       const key = validateKey(objectKey(envelope.coverageAt))
+      ensure()
       const target = join(directory, key)
       mkdirSync(target, { mode: 0o700 })
       chmodSync(target, 0o700)
@@ -142,13 +148,13 @@ export const createLocalErasureDestination = (
       return { envelope, ciphertext }
     },
     list: async () => {
-      ensurePrivateDirectory(directory)
+      ensure()
       return readdirSync(directory)
         .filter((entry) => !entry.startsWith(".") && !isCiphertextResidue(directory, entry))
         .sort()
     },
     residues: async () => {
-      ensurePrivateDirectory(directory)
+      ensure()
       return readdirSync(directory)
         .filter((entry) => !entry.startsWith(".") && isCiphertextResidue(directory, entry))
         .sort()
