@@ -266,6 +266,22 @@ const identityOf = (stat: { dev: bigint; ino: bigint }): string => `${stat.dev}:
 const joinName = (parent: string, name: Buffer): Buffer =>
   Buffer.concat([Buffer.from(`${parent}${sep}`), name])
 
+// The kernel follows links that no path describes, such as /proc/<pid>/root. The resolved path is
+// only trusted when it leads to the same file; a dangling link leads nowhere in both.
+const assertSameFile = (path: string | Buffer, resolved: string): void => {
+  const identityAt = (candidate: string | Buffer): string | null => {
+    try {
+      return identityOf(statSync(candidate, { bigint: true }))
+    } catch (error) {
+      if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return null
+      throw error
+    }
+  }
+  if (identityAt(path) !== identityAt(resolved)) {
+    throw new IsolationUnverifiableError("path does not lead where it says")
+  }
+}
+
 type ActiveTree = { roots: string[]; identities: Set<string> }
 
 // Collects everything that belongs to the active database: its files, whatever is mounted below it
@@ -277,7 +293,9 @@ const collectActive = (
   const mounts = readMounts()
   const roots: string[] = []
   const identities = new Set<string>()
-  const pending = [realpathSync(activePath)]
+  const activeRoot = realpathSync(activePath)
+  assertSameFile(activePath, activeRoot)
+  const pending = [activeRoot]
   const visit = (path: Buffer): void => {
     try {
       const stat = lstatSync(path, { bigint: true })
@@ -287,7 +305,9 @@ const collectActive = (
         if (!Buffer.from(text).equals(path)) {
           throw new IsolationUnverifiableError("symbolic link name is not valid UTF-8")
         }
-        pending.push(resolveLinks(text))
+        const destination = resolveLinks(text)
+        assertSameFile(path, destination)
+        pending.push(destination)
       } else if (stat.isDirectory()) {
         for (const name of readdirSync(path, { encoding: "buffer" })) {
           visit(Buffer.concat([path, Buffer.from(sep), name]))

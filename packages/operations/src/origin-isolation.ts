@@ -122,6 +122,8 @@ export type DiscardOriginOptions = {
   clock: Clock
   activeTargetPath: string
   confirmation?: OriginDiscardConfirmation
+  // Replaces the removal through the quarantine. The same checks run right before it, but only the
+  // default removal repeats them under the private name and stays inside the mount.
   removeOrigin?: (targetPath: string) => void
   audit?: (entry: OriginAuditEntry) => void
 }

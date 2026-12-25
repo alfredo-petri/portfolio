@@ -98,6 +98,19 @@ export const refusedPayloads = (): PayloadCase[] => {
   return [
     secret("OpenSSH in secrets", ssh.text),
     unknown("OpenSSH without history", ssh.text),
+    unknown(
+      "encrypted OpenSSH body without armor",
+      Buffer.concat([
+        Buffer.from("openssh-key-v1\0"),
+        sshString("aes256-ctr"),
+        sshString("bcrypt"),
+        randomBytes(180),
+      ]).toString("base64")
+    ),
+    unknown(
+      "PGP private key block",
+      `-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n${randomBytes(90).toString("base64")}\n-----END PGP PRIVATE KEY BLOCK-----`
+    ),
     unknown("OpenSSH body without armor", ssh.binary.toString("base64")),
     asPublic("OpenSSH in signingPublicKeys", ssh.text),
     asPublic("OpenSSH in a signingPublicKeys object", { publicKey: ssh.text }),
@@ -121,6 +134,10 @@ export const refusedPayloads = (): PayloadCase[] => {
     unknown("PEM in JSON inside JSON", JSON.stringify({ a: JSON.stringify({ signer: pem }) })),
     unknown("base64 of PEM", Buffer.from(pem).toString("base64")),
     unknown("base64 of base64 of PEM", Buffer.from(btoa(pem)).toString("base64")),
+    unknown(
+      "PEM under more encodings than the guard follows",
+      Array.from({ length: 12 }).reduce<string>((text) => btoa(text), pem)
+    ),
     unknown("base64 of UTF-16 PEM", Buffer.from(pem, "utf16le").toString("base64")),
     unknown("base64 of gzip of PEM", gzipSync(pem).toString("base64")),
     unknown("PEM beside a permitted RSA PEM", `${rsaPem}\n${pem}`),

@@ -78,6 +78,7 @@ const aliases: ReadonlyArray<readonly [string, string, string]> = [
     "target_isolation_unverifiable",
   ],
   ["unrelated-mount-inside-origin", MOUNT, "target_contains_mount"],
+  ["unrelated-file-mounted-inside-origin", MOUNT, "target_contains_mount"],
   ["origin-is-a-mount-point", MOUNT, "target_contains_mount"],
   [
     "state-directory-is-bind-of-origin-subdirectory",
@@ -122,6 +123,10 @@ describe("isolated origin protection with real mounts (Spec 004, 8.2, T41)", () 
       outcome: "target_contains_mount",
       intact: true,
     })
+  })
+
+  it("does not trust a path that the kernel resolves differently", () => {
+    expect(find("active-through-another-process-root", "discard").outcome).toBe("unverifiable")
   })
 
   it("still discards an isolated origin next to unrelated mounts, unlinking links without following them", () => {

@@ -1,5 +1,20 @@
 # Decisões de engenharia
 
+## 2026-12-25 — Rodada 2 do PR #32 (redesenho por invariante)
+
+As regras de origem e de chave privada abaixo substituem as da rodada 1, que comparavam só o inode da origem e só chaves legíveis pelo Node.
+
+| Decisão | Alternativa avaliada | Motivo |
+| --- | --- | --- |
+| Isolar a origem pela localização do dado no filesystem, com inodes como segunda barreira, e recusar o que não puder ser provado | Ampliar a comparação de inodes ou a lista de aliases | Bind, submontagem, tablespace e overlay são variações da mesma falha; a localização cobre as que usam o mesmo filesystem, e a recusa cobre as demais |
+| Renomear para um nome aleatório, conferir de novo e remover por descritores | Conferir imediatamente antes de `rm` | Fecha o intervalo para quem usa o caminho conhecido, e uma montagem feita durante a remoção não é percorrida |
+| Recusar também hardlink com o banco ativo | Aceitar, porque apagar um nome não apaga o dado | O invariante não tem exceção, e a restauração lógica nunca cria hardlinks |
+| Confirmação `origin-identity-change` com `dev`/`ino` explícitos | Ignorar `st_dev` na comparação | Mesmo inode em outro disco é outro diretório; o owner confirma o valor que leu |
+| Em `secrets`, recusar chave privada que não seja lida como RSA ou EC | Lista fechada de nomes de segredos | Um nome permitido pode conter a chave, e a lista mudaria o contrato do payload a cada segredo novo. O nome só endurece a regra: campo `*_PRIVATE_KEY` exige chave RSA ou EC |
+| Reconhecer semente bruta pela pública derivada, procurada em todo o payload | Recusar qualquer valor de 32 bytes | Tokens legítimos têm 32 bytes; o limite fica documentado |
+| Datas dos objetos em metadados do manifesto da cópia | Julgar pela data do manifesto ou do snapshot | A primeira gerava alerta falso; a segunda esconderia perda dentro do lock. O manifesto assinado não muda |
+| Aviso `expiration-unconfirmed`, fora dos alertas, para cópia sem metadado | Alertar ou calar | Não há como distinguir expiração de perda nesse intervalo |
+
 ## 2026-12-25 — Rodada 1 do PR #32 (correções da revisão)
 
 - **Recomposição e união:** a recomposição auditada agora une também as entradas do export final regredido, aplicando as regras de `stateVersion` e `(sequence, coverageAt)`; eliminação legítima que só exista no export regredido continua aplicada após a restauração. Testes cobrem entrada omitida e sequência alterada no lote recomposto, que falham fechado.

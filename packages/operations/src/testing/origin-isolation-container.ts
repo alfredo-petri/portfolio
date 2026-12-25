@@ -188,6 +188,16 @@ const scenarios: Record<string, Scenario> = {
     connect: ({ origin, root }) => bind(join(root, "elsewhere"), join(origin, "nested/mount")),
     guarded: ({ root, origin }) => [join(root, "elsewhere"), origin],
   },
+  "unrelated-file-mounted-inside-origin": {
+    prepare: ({ origin, active, root }) => {
+      put(join(active, "base/1/2619"), "active rows")
+      put(join(root, "elsewhere/important"), "unrelated data")
+      put(join(origin, "mounted-file"), "")
+    },
+    connect: ({ origin, root }) =>
+      run("mount", "--bind", join(root, "elsewhere/important"), join(origin, "mounted-file")),
+    guarded: ({ root, origin }) => [join(root, "elsewhere"), origin],
+  },
   "covered-mount-inside-origin": {
     prepare: ({ active }) => put(join(active, "base/1/2619"), "active rows"),
     connect: ({ origin, active }) => {
@@ -418,6 +428,36 @@ for (const [name, prepare] of Object.entries(races)) {
     intact: digest(race.exposed) === expected,
   })
 }
+
+// The active database addressed through the root of a process in another mount namespace, while the
+// same path of this namespace is an unrelated empty directory.
+const magic = withPlace("magic-link")
+put(join(magic.origin, "18/docker/base/1/2619"), "active rows")
+const other = spawn(
+  "unshare",
+  [
+    "--mount",
+    "sh",
+    "-c",
+    'mount --bind "$1" "$2" && echo ready && exec sleep 60',
+    "sh",
+    join(magic.origin, "18/docker"),
+    magic.active,
+  ],
+  { stdio: ["ignore", "pipe", "inherit"] }
+)
+await new Promise((ready) => other.stdout.once("data", ready))
+results.push({
+  name: "active-through-another-process-root",
+  phase: "discard",
+  outcome: inspectOriginIsolation({
+    targetPath: magic.origin,
+    activePath: `/proc/${other.pid}/root${magic.active}`,
+    stateDirectory: magic.state,
+  }),
+  intact: true,
+})
+other.kill("SIGKILL")
 
 // A container that still uses the origin has its own mount table.
 const foreign = withPlace("foreign-namespace")
