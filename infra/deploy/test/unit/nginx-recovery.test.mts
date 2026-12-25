@@ -420,6 +420,64 @@ describe("what was checked early is checked again before it is used", () => {
     assert.deepEqual(f.model.violations, [])
   })
 
+  it("recover() does not reload when the chosen slot stops after the decision", async (t) => {
+    const f = await apiOnTheOtherSlot(t)
+    const reloads = f.model.reloadCalls
+    const edge = f.build(undefined, {
+      runtime: f.model.runtime,
+      controller: {
+        ...f.model.controller,
+        testActive: async () => {
+          f.model.setHealth("api-a-g3", "stopped")
+          return f.model.controller.testActive()
+        },
+      },
+    })
+    await assert.rejects(
+      () => edge.recover(),
+      (error: unknown) => error instanceof OrchestratorError && error.code === RECOVERY_REQUIRED
+    )
+    assert.equal(f.model.reloadCalls, reloads)
+    assert.equal(f.model.routedTo("api"), "b")
+    assert.deepEqual((await f.build().recover()).unavailable, [])
+    assert.equal(f.model.routedTo("api"), "b")
+    assert.deepEqual([...f.model.violations, ...f.model.signals], [])
+  })
+
+  it("retire() does not reload when a neighbour changes while the master settles", async (t) => {
+    const f = await apiOnTheOtherSlot(t)
+    f.model.keepStreams = true
+    await f.build().promote("web", "sha256:next")
+    f.model.finishStreams()
+    // That promotion moved the API back to slot a; put it on the air in slot b again.
+    const include = readFileSync(f.includePath, "utf8")
+    writeFileSync(f.includePath, include.replace("api/a.sock", "api/b.sock"))
+    f.model.replaceMaster()
+    writeFileSync(f.includePath, include)
+    const { a } = (await f.store.readService("web")).slots
+    await f.store.saveSlot({ ...a, retirementBlockedAt: "2026-12-25T00:00:00.000Z" })
+    const reloads = f.model.reloadCalls
+    const edge = f.build(undefined, {
+      runtime: f.model.runtime,
+      controller: {
+        ...f.model.controller,
+        workers: async () => {
+          f.model.setHealth("api-a-g3", "stopped")
+          return f.model.controller.workers()
+        },
+      },
+    })
+    assert.equal((await edge.retire("web")).retired, false)
+    const deferred = f.logs.findLast((entry) => entry["event"] === "deploy.nginx.retire-deferred")
+    assert.deepEqual(
+      [deferred?.["reason"], deferred?.["blocking_service"]],
+      ["recovery_required", "api"]
+    )
+    assert.equal(f.model.reloadCalls, reloads)
+    assert.equal(f.model.routedTo("api"), "b")
+    assert.deepEqual(f.model.violations, [])
+  })
+
   it("rollback() refuses before touching anything while a neighbour needs recover()", async (t) => {
     for (const previous of ["draining", "retired"] as const) {
       const f = await fixture(t)
