@@ -392,13 +392,12 @@ describe("the Docker edge runtime honours the edge runtime contract", { timeout:
       chmodSync(join(runDir, "web"), 0o777)
       const environmentId = uniqueName("env")
       const started: DockerEdgeSlotRuntime[] = []
-      t.after(() => {
-        for (const runtime of started) runtime.removeAll()
-        rmSync(runDir, { recursive: true, force: true })
-      })
       const path = process.env.PATH
       t.after(() => {
+        // The removal needs the real Docker CLI again.
         process.env.PATH = path
+        for (const runtime of started) runtime.removeAll()
+        rmSync(runDir, { recursive: true, force: true })
       })
       return {
         another: () => {

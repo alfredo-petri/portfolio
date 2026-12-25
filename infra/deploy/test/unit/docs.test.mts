@@ -30,14 +30,23 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       "loaded_include_unproven",
       "old_worker_pids_alive",
       "termination_pending",
-      "recovery_slot_not_alive",
+      "recovery_slot_not_ready",
+      "slot_observation_failed",
+      "active_slot_not_alive",
+      "slot_unobservable",
       "recover-generation",
     ]) {
       assert.match(section, new RegExp(`^\\|.*${sign}.*\\|.*\\|.+\\|$`, "m"), sign)
     }
     assert.match(section, /docker kill --signal SIGTERM/)
     assert.match(section, /`nginx -T` lê os arquivos do disco/)
-    assert.match(section, /repita `rollback\(\)` antes de `retire\(\)`/)
+    const steps = ["recover()", "rollback(", "retire(", "promote("].map((step) =>
+      section.search(new RegExp(`^\\d\\. .*${step.replace(/[()]/g, "\\$&")}`, "m"))
+    )
+    assert.ok(
+      steps.every((position, index) => position > (steps[index - 1] ?? -1)),
+      "the procedure keeps recover, rollback, retire and promote in this order"
+    )
   })
 
   it("registers the mandatory P3o pendings before the CLI and production use", () => {
@@ -51,7 +60,12 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     assert.match(section, /restart policy, limites/)
     assert.match(section, /rotação de log/)
     assert.match(section, /múltiplas redes/)
-    assert.match(section, /`api-a`\/`api-b`.*rótulos/)
+    for (const service of ["web-a", "api-a", "rum-a", "worker"]) {
+      assert.match(section, new RegExp(`\`${service}\`.*rótulos`))
+    }
+    assert.match(section, /Estado inicial/)
+    assert.match(section, /`retire\(\)` periódico/)
+    assert.match(section, /`portfolio\.service` e os slots/)
     assert.match(section, /Adaptador do Nginx do host/)
     assert.match(section, /título `nginx: worker process`/)
   })
