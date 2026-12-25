@@ -37,6 +37,10 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const describeError = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
+// The request was cut by the readiness deadline itself, not by a slow answer inside it.
+const endedByDeadline = (error: unknown, remaining: number, requestTimeoutMs: number): boolean =>
+  remaining <= requestTimeoutMs && error instanceof Error && error.name === "TimeoutError"
+
 type ReadinessSettings = {
   deadlineMs?: number
   retryMs?: number
@@ -69,7 +73,7 @@ export const waitForTestS3Ready = async (
         signal: AbortSignal.timeout(Math.min(requestTimeoutMs, remaining)),
       })
     } catch (error) {
-      lastResponse = describeError(error)
+      if (!endedByDeadline(error, remaining, requestTimeoutMs)) lastResponse = describeError(error)
       await sleep(Math.min(retryMs, Math.max(0, deadline - Date.now())))
       continue
     }
@@ -108,8 +112,8 @@ export const waitForTestS3Ready = async (
         }
         throw error
       }
-      lastResponse = describeError(error)
-      throw error
+      if (!endedByDeadline(error, remaining, requestTimeoutMs)) throw error
+      await sleep(Math.max(0, deadline - Date.now()))
     }
   }
 }

@@ -1,7 +1,13 @@
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { createS3ErasureDestination } from "./erasure-destination.ts"
-import { readRemoteManifest, verifyRemoteBackupSet } from "./external-backup.ts"
-import { erasureEnvelopeSchema, parseErasureEnvelope } from "./formats.ts"
+import {
+  objectCreatedMetadataName,
+  readRemoteManifest,
+  remoteBackupObjects,
+  verifyRemoteBackupObject,
+  type RemoteBackupObject,
+} from "./external-backup.ts"
+import { erasureEnvelopeSchema, parseErasureEnvelope, type BackupManifest } from "./formats.ts"
 import {
   isObjectNotFoundError,
   isTransientObjectStorageError,
@@ -52,6 +58,9 @@ export type VerifyRemoteStateResult = {
   manifestsVerified: number
   batchesVerified: number
   alerts: RemoteVerificationAlert[]
+  // Manifests with a missing object whose own lock may or may not have ended: the copy records no
+  // creation time for it. Not an alert, but never silent; absent when there is no doubt.
+  unconfirmedExpirations?: string[]
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -220,8 +229,16 @@ export const verifyRemoteState = async (
             retry(key, () => options.storage.objectModifiedAt!(key)),
         }
       : {}),
+    ...(options.storage.objectMetadata
+      ? { objectMetadata: (key: string) => retry(key, () => options.storage.objectMetadata!(key)) }
+      : {}),
   }
+  const unconfirmedExpirations: string[] = []
+  // Creation times captured by the listing remain known after lifecycle removes the object.
+  const listedAt = new Map<string, number>()
   const modifiedAtFor = async (key: string): Promise<number | null> => {
+    const listed = listedAt.get(key)
+    if (listed !== undefined) return listed
     if (!storage.objectModifiedAt) return null
     try {
       const date = await storage.objectModifiedAt(key)
@@ -235,7 +252,15 @@ export const verifyRemoteState = async (
 
   let allKeys: string[]
   try {
-    allKeys = await storage.listKeys("")
+    if (options.storage.listObjects) {
+      const objects = await retry("storage/", () => options.storage.listObjects!(""))
+      allKeys = objects.map(({ key }) => key)
+      for (const { key, modifiedAt } of objects) {
+        if (modifiedAt) listedAt.set(key, modifiedAt.getTime())
+      }
+    } else {
+      allKeys = await storage.listKeys("")
+    }
   } catch (error) {
     if (error instanceof StorageUnavailableError) {
       record({
@@ -255,81 +280,110 @@ export const verifyRemoteState = async (
     latestDaily: { snapshotAt: string; key: string } | null
     latestBatch: { sequence: bigint; coverageAt: string } | null
   } = { latestDaily: null, latestBatch: null }
-  await mapLimit(manifestKeys, manifestConcurrency, async (key) => {
-    let createdAt: number | null = null
-    try {
-      createdAt = await modifiedAtFor(key)
-      const manifest = await verifyRemoteBackupSet({
-        storage,
-        manifestKey: key,
-        signingPublicKeys: options.signingPublicKeys,
-      })
-      manifestsVerified += 1
-      if (
-        key.startsWith("daily/") &&
-        (state.latestDaily === null ||
-          Date.parse(manifest.snapshotAt) > Date.parse(state.latestDaily.snapshotAt))
-      ) {
-        state.latestDaily = { snapshotAt: manifest.snapshotAt, key }
-      }
-    } catch (error) {
-      if (error instanceof StorageUnavailableError) {
-        manifestStorageFailed = true
-        record({
-          code: "storage-unavailable",
-          subject: error.key,
-          actionBy: actionByFor(null, null),
-        })
-        return
-      }
-      let snapshotAt: number | null = null
+  const manifestStorageFailure = (error: StorageUnavailableError): void => {
+    manifestStorageFailed = true
+    record({
+      code: "storage-unavailable",
+      subject: error.key,
+      actionBy: actionByFor(null, null),
+    })
+  }
+  // The lock of each object starts when that object is created. When the missing object left no
+  // creation time, the signed encryption instant is its earliest possible start and the creation
+  // of the manifest, always written last, is the latest one.
+  const missingObjectState = async (
+    manifestKey: string,
+    object: RemoteBackupObject,
+    manifestCreatedAt: number | null,
+    kind: keyof RemoteVerificationLockDays
+  ): Promise<{ state: "expired" | "lost" | "unconfirmed"; anchor: number | null }> => {
+    let createdAt = await modifiedAtFor(object.key)
+    if (createdAt === null && storage.objectMetadata) {
       try {
-        const manifest = await readRemoteManifest({
+        const metadata = await storage.objectMetadata(manifestKey)
+        const recorded = Date.parse(metadata[objectCreatedMetadataName(object.role)] ?? "")
+        if (!Number.isNaN(recorded)) createdAt = recorded
+      } catch (error) {
+        if (!isObjectNotFoundError(error)) throw error
+      }
+    }
+    if (createdAt !== null) {
+      return { state: lockExpired(createdAt, kind) ? "expired" : "lost", anchor: createdAt }
+    }
+    const earliest = Date.parse(object.encryptedAt)
+    if (!lockExpired(earliest, kind)) return { state: "lost", anchor: earliest }
+    if (manifestCreatedAt === null) {
+      // Without any object metadata, never treat a weekly/monthly copy as expired.
+      return { state: kind === "daily" ? "expired" : "lost", anchor: null }
+    }
+    return {
+      state: lockExpired(manifestCreatedAt, kind) ? "expired" : "unconfirmed",
+      anchor: manifestCreatedAt,
+    }
+  }
+  await mapLimit(manifestKeys, manifestConcurrency, async (key) => {
+    const kind = key.split("/")[0] as keyof RemoteVerificationLockDays
+    const invalid = (anchor: number | null): void =>
+      record({ code: "backup-set-invalid", subject: key, actionBy: actionByFor(anchor, kind) })
+    try {
+      let manifest: BackupManifest
+      try {
+        manifest = await readRemoteManifest({
           storage,
           manifestKey: key,
           signingPublicKeys: options.signingPublicKeys,
         })
-        snapshotAt = Date.parse(manifest.snapshotAt)
-      } catch (manifestError) {
-        if (manifestError instanceof StorageUnavailableError) {
-          manifestStorageFailed = true
-          record({
-            code: "storage-unavailable",
-            subject: manifestError.key,
-            actionBy: actionByFor(null, null),
-          })
-          return
-        }
-        snapshotAt = null
-      }
-      if (createdAt === null) {
-        try {
-          createdAt = await modifiedAtFor(key)
-        } catch (metadataError) {
-          if (metadataError instanceof StorageUnavailableError) {
-            manifestStorageFailed = true
-            record({
-              code: "storage-unavailable",
-              subject: metadataError.key,
-              actionBy: actionByFor(null, null),
-            })
-            return
-          }
-        }
-      }
-      const kind = key.split("/")[0] as keyof RemoteVerificationLockDays
-      // The lock of a weekly/monthly copy starts when the copy object is created, not at the
-      // original snapshot date. Without object metadata, never treat weekly/monthly as expired;
-      // only daily can conservatively use its snapshot day as a fallback.
-      const lockAnchor = createdAt ?? (kind === "daily" && snapshotAt !== null ? snapshotAt : null)
-      if (missingAfterList(error) && lockExpired(lockAnchor, kind)) {
+      } catch (error) {
+        if (error instanceof StorageUnavailableError) throw error
+        const createdAt = await modifiedAtFor(key)
+        if (!missingAfterList(error) || !lockExpired(createdAt, kind)) invalid(createdAt)
         return
       }
-      record({
-        code: "backup-set-invalid",
-        subject: key,
-        actionBy: actionByFor(lockAnchor, kind),
-      })
+      const snapshotAt = Date.parse(manifest.snapshotAt)
+      const createdAt = await modifiedAtFor(key)
+      // Every object is checked even after one fails: an expired dump must not hide a lost or
+      // tampered baseline.
+      const invalidAnchors: Array<number | null> = []
+      let complete = true
+      let unconfirmed = false
+      for (const object of remoteBackupObjects(key, manifest)) {
+        try {
+          await verifyRemoteBackupObject({ storage, object })
+        } catch (error) {
+          complete = false
+          if (error instanceof StorageUnavailableError) {
+            manifestStorageFailure(error)
+            continue
+          }
+          if (!missingAfterList(error)) {
+            const objectCreatedAt = (await modifiedAtFor(object.key)) ?? createdAt
+            invalidAnchors.push(objectCreatedAt ?? (kind === "daily" ? snapshotAt : null))
+            continue
+          }
+          const missing = await missingObjectState(key, object, createdAt, kind)
+          if (missing.state === "lost") invalidAnchors.push(missing.anchor)
+          else if (missing.state === "unconfirmed") unconfirmed = true
+        }
+      }
+      if (invalidAnchors.length > 0) {
+        const locked = invalidAnchors.filter(
+          (anchor) => anchor !== null && !lockExpired(anchor, kind)
+        ) as number[]
+        invalid(locked.length > 0 ? Math.min(...locked) : null)
+      } else if (unconfirmed) {
+        unconfirmedExpirations.push(key)
+      }
+      if (!complete) return
+      manifestsVerified += 1
+      if (
+        kind === "daily" &&
+        (state.latestDaily === null || snapshotAt > Date.parse(state.latestDaily.snapshotAt))
+      ) {
+        state.latestDaily = { snapshotAt: manifest.snapshotAt, key }
+      }
+    } catch (error) {
+      if (error instanceof StorageUnavailableError) manifestStorageFailure(error)
+      else invalid(null)
     }
   })
   if (!manifestStorageFailed || state.latestDaily !== null) {
@@ -493,5 +547,12 @@ export const verifyRemoteState = async (
       })
     }
   }
-  return { manifestsVerified, batchesVerified, alerts }
+  return {
+    manifestsVerified,
+    batchesVerified,
+    alerts,
+    ...(unconfirmedExpirations.length > 0
+      ? { unconfirmedExpirations: unconfirmedExpirations.sort() }
+      : {}),
+  }
 }

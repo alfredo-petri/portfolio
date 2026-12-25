@@ -238,6 +238,65 @@ export const readRemoteManifest = async ({
   return manifest
 }
 
+export type RemoteBackupObject = {
+  key: string
+  role: "dump" | "baseline"
+  sha256: string
+  size: string
+  encryptedAt: string
+}
+
+export const remoteBackupObjects = (
+  manifestKey: string,
+  manifest: BackupManifest
+): RemoteBackupObject[] => {
+  const baseDir = manifestKey.slice(0, manifestKey.lastIndexOf("/") + 1)
+  return (["dump", "baseline"] as const).map((role) => {
+    const { name, sha256, size, encryptedAt } = manifest.files[role]
+    return { key: `${baseDir}${manifest.id}/${name}`, role, sha256, size, encryptedAt }
+  })
+}
+
+export const verifyRemoteBackupObject = async ({
+  storage,
+  object,
+}: {
+  storage: S3ObjectStorage
+  object: RemoteBackupObject
+}): Promise<void> => {
+  const bytes = await storage.getObject(object.key)
+  if (String(bytes.byteLength) !== object.size || sha256(bytes) !== object.sha256) {
+    throw new Error("remote backup object does not match the signed manifest")
+  }
+  if (!Buffer.from(bytes.subarray(0, 19)).toString("utf8").startsWith("age-encryption.org/")) {
+    throw new Error("remote backup object is not an age ciphertext")
+  }
+}
+
+// Metadata of a copy manifest with the creation time of each object. A compensated copy may reuse
+// objects uploaded days before its manifest, and an object that expired can no longer tell its age.
+export const objectCreatedMetadataName = (role: RemoteBackupObject["role"]): string =>
+  `${role}-created-at`
+
+const copyObjectsMetadata = async (
+  storage: S3ObjectStorage,
+  objects: readonly RemoteBackupObject[]
+): Promise<Record<string, string>> => {
+  const metadata: Record<string, string> = {}
+  if (!storage.objectModifiedAt) return metadata
+  try {
+    for (const { key, role } of objects) {
+      metadata[objectCreatedMetadataName(role)] = (
+        await storage.objectModifiedAt(key)
+      ).toISOString()
+    }
+    return metadata
+  } catch {
+    // The copy matters more than its metadata: without it the verification reports the doubt.
+    return {}
+  }
+}
+
 // Verifies a remote set using only public Ed25519 keys: signature, object hashes/sizes and the age
 // envelope header. It never decrypts anything (Spec 004, 8.1/T13).
 export const verifyRemoteBackupSet = async ({
@@ -250,15 +309,8 @@ export const verifyRemoteBackupSet = async ({
   signingPublicKeys: SigningPublicKeys
 }): Promise<BackupManifest> => {
   const manifest = await readRemoteManifest({ storage, manifestKey, signingPublicKeys })
-  const baseDir = manifestKey.slice(0, manifestKey.lastIndexOf("/") + 1)
-  for (const file of [manifest.files.dump, manifest.files.baseline]) {
-    const bytes = await storage.getObject(`${baseDir}${manifest.id}/${file.name}`)
-    if (String(bytes.byteLength) !== file.size || sha256(bytes) !== file.sha256) {
-      throw new Error("remote backup object does not match the signed manifest")
-    }
-    if (!Buffer.from(bytes.subarray(0, 19)).toString("utf8").startsWith("age-encryption.org/")) {
-      throw new Error("remote backup object is not an age ciphertext")
-    }
+  for (const object of remoteBackupObjects(manifestKey, manifest)) {
+    await verifyRemoteBackupObject({ storage, object })
   }
   return manifest
 }
@@ -349,7 +401,13 @@ const publishCopy = async ({
       sourceManifest.files.baseline.sha256
     )
     try {
-      await storage.putObject(manifestKey, sourceManifestBytes, { condition: true })
+      await storage.putObject(manifestKey, sourceManifestBytes, {
+        condition: true,
+        metadata: await copyObjectsMetadata(
+          storage,
+          remoteBackupObjects(manifestKey, sourceManifest)
+        ),
+      })
     } catch (error) {
       if (!isObjectConflictError(error)) throw error
       const existing = await verifyRemoteBackupSet({ storage, manifestKey, signingPublicKeys })

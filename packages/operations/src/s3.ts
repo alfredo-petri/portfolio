@@ -13,21 +13,31 @@ export type S3StorageOptions = {
   checksum?: S3ChecksumMode
 }
 
+export type S3PutOptions = {
+  condition?: boolean
+  checksum?: S3ChecksumMode
+  // User metadata stored with the object (x-amz-meta-*).
+  metadata?: Readonly<Record<string, string>>
+}
+
+export type S3ListedObject = { key: string; modifiedAt: Date | null }
+
 export type S3ObjectStorage = {
-  putObject(
-    key: string,
-    data: Uint8Array,
-    options?: { condition?: boolean; checksum?: S3ChecksumMode }
-  ): Promise<void>
+  putObject(key: string, data: Uint8Array, options?: S3PutOptions): Promise<void>
   getObject(key: string): Promise<Uint8Array>
   listKeys(prefix: string): Promise<string[]>
+  // Listing with the creation time of each object, which survives the object itself: lifecycle may
+  // remove it between the listing and the next request.
+  listObjects?(prefix: string): Promise<S3ListedObject[]>
   // Creation time of the stored object (S3 Last-Modified), used to measure prefix lock expiry from
   // the actual copy creation instead of the original snapshot date.
   objectModifiedAt?(key: string): Promise<Date>
+  objectMetadata?(key: string): Promise<Record<string, string>>
 }
 
 const KEY_PATTERN = /^[A-Za-z0-9._/-]+$/
 const BUCKET_PATTERN = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/
+const METADATA_PREFIX = "x-amz-meta-"
 const SAFE_CODE_PATTERN = /^[A-Za-z0-9._-]{1,80}$/
 
 const encodeComponent = (value: string): string =>
@@ -262,11 +272,7 @@ export class S3Storage implements S3ObjectStorage {
     return `/${this.base.bucket}/${encodePath(key)}`
   }
 
-  async putObject(
-    key: string,
-    data: Uint8Array,
-    options: { condition?: boolean; checksum?: S3ChecksumMode } = {}
-  ): Promise<void> {
+  async putObject(key: string, data: Uint8Array, options: S3PutOptions = {}): Promise<void> {
     const mode = options.checksum ?? this.base.checksum
     const headers: Record<string, string> = {}
     if (mode === "content-md5") {
@@ -279,6 +285,9 @@ export class S3Storage implements S3ObjectStorage {
       headers["x-amz-sdk-checksum-algorithm"] = "CRC32"
     }
     if (options.condition === true) headers["if-none-match"] = "*"
+    for (const [name, value] of Object.entries(options.metadata ?? {})) {
+      headers[`${METADATA_PREFIX}${name}`] = value
+    }
     await sendSignedS3Request(this.options, {
       method: "PUT",
       path: this.objectPath(key),
@@ -306,8 +315,24 @@ export class S3Storage implements S3ObjectStorage {
     return date
   }
 
+  async objectMetadata(key: string): Promise<Record<string, string>> {
+    const response = await sendSignedS3Request(this.options, {
+      method: "HEAD",
+      path: this.objectPath(key),
+    })
+    const metadata: Record<string, string> = {}
+    response.headers.forEach((value, name) => {
+      if (name.startsWith(METADATA_PREFIX)) metadata[name.slice(METADATA_PREFIX.length)] = value
+    })
+    return metadata
+  }
+
   async listKeys(prefix: string): Promise<string[]> {
-    const keys: string[] = []
+    return (await this.listObjects(prefix)).map(({ key }) => key)
+  }
+
+  async listObjects(prefix: string): Promise<S3ListedObject[]> {
+    const objects: S3ListedObject[] = []
     let continuationToken: string | undefined
     for (;;) {
       const query: Record<string, string> = { "list-type": "2", prefix }
@@ -318,17 +343,22 @@ export class S3Storage implements S3ObjectStorage {
         query,
       })
       const text = new TextDecoder().decode(response.body)
-      for (const match of text.matchAll(
-        /<Contents>[\s\S]*?<Key>([\s\S]*?)<\/Key>[\s\S]*?<\/Contents>/g
-      )) {
-        keys.push(decodeXml(match[1] ?? ""))
+      for (const [, content = ""] of text.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+        const key = /<Key>([\s\S]*?)<\/Key>/.exec(content)?.[1]
+        if (key === undefined) continue
+        const modified = /<LastModified>([^<]*)<\/LastModified>/.exec(content)?.[1]
+        const modifiedAt = new Date(modified ?? Number.NaN)
+        objects.push({
+          key: decodeXml(key),
+          modifiedAt: Number.isNaN(modifiedAt.getTime()) ? null : modifiedAt,
+        })
       }
       if (!/<IsTruncated>true<\/IsTruncated>/.test(text)) break
       const token = /<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(text)?.[1]
       if (!token) throw new Error("object storage listing is truncated without a token")
       continuationToken = decodeXml(token)
     }
-    return keys.sort()
+    return objects.sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0))
   }
 }
 

@@ -134,4 +134,38 @@ describe("test S3 readiness", () => {
     expect(Date.now() - started).toBeLessThan(2_000)
     expect(fake.bucketCalls()).toBeGreaterThan(0)
   })
+
+  it.each([
+    ["the bucket request", "PUT", "503 XMinioServerNotInitialized"],
+    ["the liveness probe", "GET", "no response"],
+  ])("reports the last response when the deadline ends during %s", async (_label, hang, last) => {
+    let answered = 0
+    const server = http.createServer((request, response) => {
+      // The first answer of the hanging request is a real one; the next never arrives.
+      if (request.method === hang && (hang === "GET" || answered > 0)) return
+      if (request.method === "PUT") {
+        answered += 1
+        response.writeHead(503, { "content-type": "application/xml" })
+        response.end("<Error><Code>XMinioServerNotInitialized</Code></Error>")
+        return
+      }
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    cleanups.push(async () => {
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    await expect(
+      waitForTestS3Ready(
+        {
+          endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+          bucket: "portfolio-test-backups",
+          accessKeyId: "testaccess",
+          secretAccessKey: "testsecret",
+        },
+        { deadlineMs: 1_000, retryMs: 10, requestTimeoutMs: 5_000 }
+      )
+    ).rejects.toThrow(new RegExp(`1000ms; last response: ${last}`))
+  })
 })

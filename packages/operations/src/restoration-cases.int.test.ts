@@ -2108,6 +2108,38 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
     }
   })
 
+  it("restores with a ciphertext-only residue in erasures/ and still refuses an envelope without ciphertext", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const [batchKey] = await world.destination.list!()
+    const copyInto = (name: string, file: string): void => {
+      mkdirSync(join(world.erasures, name), { mode: 0o700 })
+      copyFileSync(join(world.erasures, batchKey!, file), join(world.erasures, name, file))
+    }
+    // An interrupted upload to R2 leaves this residue, copied to the disk with the rest.
+    copyInto("20261224T095000000Z-residue", "ciphertext.age")
+    const alerts: RestorationAlert[] = []
+    const bundle = () => ({
+      ...buildBundle(world, database, backup, { finalAt: "2026-12-24T10:11:00.000Z" }),
+      alert: (alert: RestorationAlert) => alerts.push(alert),
+    })
+    const restored = await restoreIntoNewDatabase(world, database, bundle(), { bootstrap: false })
+    await dropDatabase(restored.adminUrl, restored.name)
+    expect(alerts).toEqual([])
+
+    copyInto("20261224T095500000Z-envelope", "envelope.json")
+    await expect(validateRestorationBundle(bundle())).rejects.toThrow()
+    expect(alerts).toEqual([
+      {
+        code: "erasure-batch-rejected",
+        source: "erasures",
+        key: "20261224T095500000Z-envelope",
+      },
+    ])
+  })
+
   it("alerts and blocks the whole union when one batch is rejected despite another valid batch", async () => {
     const world = await createWorld()
     const organizationId = await database.createOrganization()

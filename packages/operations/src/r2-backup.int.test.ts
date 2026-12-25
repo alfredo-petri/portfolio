@@ -309,6 +309,19 @@ describe("external GFS copies and erasure cycles (Spec 004, 8.1/T14)", () => {
       signingPublicKeys: keys,
     })
     expect(weekly.id).toBe(first.manifest.id)
+    if (!(client instanceof S3Storage)) throw new Error("the test needs the S3 client")
+    const copied = `weekly/2026-W51/${weekly.id}`
+    expect(await client.objectMetadata("weekly/2026-W51/backup-manifest.json")).toEqual({
+      "dump-created-at": (
+        await client.objectModifiedAt(`${copied}/database.dump.age`)
+      ).toISOString(),
+      "baseline-created-at": (
+        await client.objectModifiedAt(`${copied}/baseline.json.age`)
+      ).toISOString(),
+    })
+    const listed = await client.listObjects("weekly/")
+    expect(listed).toHaveLength(3)
+    expect(listed.every(({ modifiedAt }) => modifiedAt !== null)).toBe(true)
     expect(await client.getObject(`weekly/2026-W51/${weekly.id}/database.dump.age`)).toEqual(
       await client.getObject(`daily/2026-12-20/${first.manifest.id}/database.dump.age`)
     )
