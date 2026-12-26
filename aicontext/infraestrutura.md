@@ -244,6 +244,7 @@ Os arquivos versionados da P3m ficam em [`infra/compose`](../infra/compose), [`i
 | --- | --- |
 | `infra/compose/compose.production.yml` | `/opt/portfolio/infra/compose/compose.production.yml` |
 | `infra/compose/postgres-volume.sh` | `/opt/portfolio/infra/compose/postgres-volume.sh` |
+| `infra/compose/postgres-lock.sh` | `/opt/portfolio/infra/compose/postgres-lock.sh` |
 | `infra/compose/signoz-ui-forwarder.mjs` | `/opt/portfolio/infra/compose/signoz-ui-forwarder.mjs` |
 | `infra/alerting/` | `/opt/portfolio/infra/alerting/` |
 | `infra/signoz/` | `/opt/portfolio/infra/signoz/` |
@@ -296,13 +297,26 @@ O T44 limpo executa dois reboots reais e coleta `systemctl is-enabled/is-active`
 `PORTFOLIO_POSTGRES_VOLUME`, em `/etc/portfolio/portfolio.env`, diz qual volume tem o banco. Sem a variável, vale `portfolio_postgres-data`. É assim que o stack volta depois de uma restauração, que deixa o banco em um volume novo.
 
 - **O Compose nunca cria nem remove esse volume** (`external: true`). Um nome errado falha, em vez de subir um banco vazio.
-- **[`postgres-volume.sh`](../infra/compose/postgres-volume.sh) roda antes de cada `start` e `reload` de `portfolio.service`** e não altera nada. Em um `reload` recusado, o banco no ar continua o mesmo. A mensagem fica em `journalctl -u portfolio.service`:
+- **[`postgres-lock.sh`](../infra/compose/postgres-lock.sh) é o entrypoint de todo contêiner PostgreSQL sobre um volume do Portfolio:** o serviço `postgres` do Compose e o contêiner avulso do roteiro de restauração. Antes do servidor, ele toma `flock` exclusivo em `/var/lib/postgresql/.portfolio-database.lock`, grava `container <id>` no arquivo e mantém a trava até o processo terminar; o kernel a solta mesmo em `SIGKILL`, sem limpeza. Quem chega depois sai com `postgres volume: already in use by container <id>`. Um contêiner alheio que não use esse entrypoint não é impedido pela trava; o roteiro avulso usa o mesmo meio:
+
+  ```sh
+  dk run -d --name "$NEW" --network "$NEW" --network-alias restored-db --env-file "$KEYS/pg.env" \
+    --restart unless-stopped --security-opt no-new-privileges:true \
+    --mount "type=bind,src=/opt/portfolio/infra/compose/postgres-lock.sh,dst=/usr/local/libexec/portfolio/postgres-lock.sh,readonly" \
+    --entrypoint /bin/sh -v "$NEW:/var/lib/postgresql" "$PG_IMAGE" \
+    /usr/local/libexec/portfolio/postgres-lock.sh postgres
+  ```
+
+  O arquivo da trava fica no volume depois do descarte da origem; o `find` final do roteiro precisa aceitar `/origin/.portfolio-database.lock` além de `/origin/18`.
+- **[`postgres-volume.sh`](../infra/compose/postgres-volume.sh) roda antes e depois de cada `start` e `reload` de `portfolio.service`.** Antes, recusa sem alterar nada e a mensagem fica em `journalctl -u portfolio.service`. Depois, confere de novo que só o contêiner `portfolio/postgres` monta o volume; para e falha com o nome de qualquer outro, e para também o esperado se não conseguir pará-lo. Em um `reload` recusado, o banco no ar continua o mesmo:
 
 | Recusa | Causa |
 | --- | --- |
 | `PORTFOLIO_POSTGRES_VOLUME must be ...` | Só valem o nome padrão e `portfolio-<a-z, 0-9 e ->`, com até 64 caracteres. Isso exclui os outros volumes do projeto e do host |
 | `... does not exist` | Nome errado, ou host novo sem a primeira instalação |
 | `... is also used by a container to remove first` | Outro contêiner monta o volume, mesmo parado. Dois servidores sobre os mesmos arquivos os corrompem, e um não enxerga o outro |
+| `unexpected container(s) mount ... and were stopped` | O contêiner apareceu depois da conferência prévia e foi parado; a unidade falha |
+| `could not stop the unexpected container(s) ...` | A parada do contêiner alheio falhou; o contêiner esperado também é parado e a unidade falha |
 | `... has no PostgreSQL 18 database that the server can read` | Volume vazio, de outra versão, já descartado, ou origem de uma restauração, que fica ilegível de propósito |
 
 **Primeira instalação.** Criar o banco é um passo explícito. Com o firewall do Portfolio carregado, defina `compose` como o comando das unidades (`docker compose --project-name portfolio ...`):
@@ -329,7 +343,7 @@ PORTFOLIO_POSTGRES_ADMIN_PASSWORD=<senha administrativa do banco novo>
 
 Libere a unidade e rode `systemctl start portfolio.service`. O banco ativo passa a ser o contêiner `postgres` do Compose, sobre o mesmo volume. Para voltar à origem ao abandonar a restauração, torne-a legível de novo e desfaça as duas linhas.
 
-**Limites:** a conferência prova que há um banco PostgreSQL 18 legível, não que a restauração terminou; isso é papel do `verify`. Um `docker compose up` manual não passa por ela, e só recusa volume inexistente. Ao trocar o nome, quem recria o contêiner é o Compose, conferido com a versão 5.8: confirme a do host no T0.
+**Limites:** a conferência prova que há um banco PostgreSQL 18 legível, não que a restauração terminou; isso é papel do `verify`. Um `docker compose up` manual não passa pela conferência prévia, e só recusa volume inexistente, mas o `postgres` do Compose continua com a trava. Um contêiner alheio que monte o volume sem `postgres-lock.sh` só é parado depois da subida, quando a unidade já o detecta; entre a subida e a parada, dois servidores podem coexistir por instantes. Ao trocar o nome, quem recria o contêiner é o Compose, conferido com a versão 5.8: confirme a do host no T0.
 
 ### Restauração isolada, fusão de eliminações e origem (P3r)
 

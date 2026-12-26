@@ -101,6 +101,7 @@ const RECORDED_JOBS = new Set(["backup", "backup-verify", "erasure-export"])
 const EVALUATOR_SCRIPT = "/opt/portfolio/infra/alerting/evaluator.py"
 // Refuses to start the product on a volume without the existing database.
 const VOLUME_CHECK = "/bin/sh /opt/portfolio/infra/compose/postgres-volume.sh"
+const VOLUME_RELOAD = `${VOLUME_CHECK} reload /usr/bin/docker `
 const EVALUATOR = `/usr/bin/python3 ${EVALUATOR_SCRIPT}`
 
 export const REQUIRED_UNITS = [
@@ -145,8 +146,14 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     for (const command of ["ExecStart", "ExecReload"]) {
       const lines = values(stack, "[Service]", command)
       const line = lines.join(" ")
-      const first = command === "ExecStart" ? values(stack, "[Service]", "ExecStartPre") : lines
-      if (first[0] !== VOLUME_CHECK) {
+      if (command === "ExecStart") {
+        if (values(stack, "[Service]", "ExecStartPre").join(" ") !== VOLUME_CHECK) {
+          add(`portfolio.service ${command} must check the PostgreSQL volume first`)
+        }
+        if (values(stack, "[Service]", "ExecStartPost").join(" ") !== `${VOLUME_CHECK} after`) {
+          add(`portfolio.service ${command} must check the PostgreSQL volume again after`)
+        }
+      } else if (!line.startsWith(VOLUME_RELOAD)) {
         add(`portfolio.service ${command} must check the PostgreSQL volume first`)
       }
       if (line.split(" --wait ")[1] !== PRODUCT_SERVICES.join(" ")) {

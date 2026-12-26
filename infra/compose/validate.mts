@@ -115,11 +115,15 @@ export const FIREWALL_GATE = bind("/run/portfolio-firewall/loaded", "/run/portfo
 const BACKUPS = bind("/var/lib/portfolio/backups", undefined, false)
 const ERASURES = bind("/var/lib/portfolio/erasures", undefined, false)
 const ALERTING = bind("/opt/portfolio/infra/alerting", "/app/alerting")
+const POSTGRES_LOCK = bind(
+  "/opt/portfolio/infra/compose/postgres-lock.sh",
+  "/usr/local/libexec/portfolio/postgres-lock.sh"
+)
 
 // Every mount of each service, besides the firewall gate. Anything else is refused, which covers the
 // Docker socket under any path and named volumes that point to the host.
 const SERVICE_MOUNTS: Record<string, Mount[]> = {
-  postgres: [volume("postgres-data", "/var/lib/postgresql")],
+  postgres: [volume("postgres-data", "/var/lib/postgresql"), POSTGRES_LOCK],
   "api-a": [bind("/run/portfolio/api", undefined, false)],
   "api-b": [bind("/run/portfolio/api", undefined, false)],
   "web-a": [bind("/run/portfolio/web", undefined, false)],
@@ -619,6 +623,17 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (service.restart !== "no" && service.restart !== undefined) {
       add(`job service ${name} must not restart automatically`)
     }
+  }
+
+  const postgresService = services["postgres"]
+  if (
+    postgresService &&
+    !isDeepStrictEqual(postgresService.entrypoint, [
+      "/bin/sh",
+      "/usr/local/libexec/portfolio/postgres-lock.sh",
+    ])
+  ) {
+    add("postgres must start through the volume lock script")
   }
 
   const backup = services["backup"]

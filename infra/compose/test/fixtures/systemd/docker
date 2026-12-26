@@ -33,7 +33,10 @@ if "compose" in arguments:
         print("postgres:18")
 elif "volume" in arguments:
     print("portfolio_postgres-data")
-elif "ps" in arguments and "volume=portfolio_postgres-data" not in arguments:
+elif "ps" in arguments and "volume=portfolio_postgres-data" in arguments:
+    if (ROOT / "postgres").exists():
+        print("id-postgres|postgres|portfolio/postgres/False")
+elif "ps" in arguments:
     print("\n".join(path.name for path in ROOT.iterdir()))
 elif "inspect" in arguments:
     for path in sorted(ROOT.iterdir()):

@@ -514,6 +514,60 @@ describe("production Compose hardening additions (review round 2)", () => {
     )
   })
 
+  it("starts PostgreSQL through the lock of the volume and mounts its script read-only", () => {
+    const config = productionCompose()
+    const postgres = service(config, "postgres")
+    assert.deepEqual(postgres.entrypoint, [
+      "/bin/sh",
+      "/usr/local/libexec/portfolio/postgres-lock.sh",
+    ])
+    const lock = {
+      type: "bind",
+      source: "/opt/portfolio/infra/compose/postgres-lock.sh",
+      target: "/usr/local/libexec/portfolio/postgres-lock.sh",
+      read_only: true,
+    }
+    assert.ok(
+      (postgres.volumes as Record<string, unknown>[]).some(
+        (mount) =>
+          mount.source === lock.source && mount.target === lock.target && mount.read_only === true
+      ),
+      "postgres must mount the lock script read-only"
+    )
+    for (const [label, change] of [
+      ["without the entrypoint", (job: ComposeService) => delete job.entrypoint],
+      [
+        "with the image entrypoint",
+        (job: ComposeService) => {
+          job.entrypoint = undefined
+        },
+      ],
+      [
+        "with a writable script",
+        (job: ComposeService) => {
+          job.volumes = (job.volumes as Record<string, unknown>[]).map((mount) =>
+            mount.target === lock.target ? { ...mount, read_only: false } : mount
+          )
+        },
+      ],
+      [
+        "without the script",
+        (job: ComposeService) => {
+          job.volumes = (job.volumes as Record<string, unknown>[]).filter(
+            (mount) => mount.target !== lock.target
+          )
+        },
+      ],
+    ] as const) {
+      const mutated = clone(config)
+      change(service(mutated, "postgres"))
+      assert.ok(
+        productionComposeErrors(mutated).some((error) => /postgres.*lock/i.test(error)),
+        `${label} must be refused`
+      )
+    }
+  })
+
   it("sets no-new-privileges on postgres as on every service", () => {
     const config = productionCompose()
     assert.ok(

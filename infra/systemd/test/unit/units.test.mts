@@ -434,18 +434,28 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
     )
     refused(
       "portfolio.service",
+      (text) => text.replace(/^ExecStartPost=.*\n/m, ""),
+      /ExecStart must check the PostgreSQL volume again after/
+    )
+    refused(
+      "portfolio.service",
+      (text) => text.replace(/^ExecReload=.*\n/m, ""),
+      /ExecReload must check the PostgreSQL volume first/
+    )
+    refused(
+      "portfolio.service",
       (text) => text.replace(/^ExecStartPre=/m, "ExecStartPre=-"),
       /ExecStart must check the PostgreSQL volume first/
     )
     refused(
       "portfolio.service",
-      (text) => text.replace(/^ExecReload=\/bin\/sh .*\n/m, ""),
+      (text) => text.replace("postgres-volume.sh reload ", ""),
       /ExecReload must check the PostgreSQL volume first/
     )
     refused(
       "portfolio.service",
-      (text) => text.replace(/^(ExecReload=\/bin\/sh .*\n)(ExecReload=.*\n)/m, "$2$1"),
-      /ExecReload must check the PostgreSQL volume first/
+      (text) => text.replace("postgres-volume.sh after", "postgres-volume.sh"),
+      /ExecStart must check the PostgreSQL volume again after/
     )
   })
 

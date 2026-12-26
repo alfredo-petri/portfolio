@@ -118,6 +118,9 @@ services:
       POSTGRES_PASSWORD: ${PORTFOLIO_POSTGRES_ADMIN_PASSWORD:?set the PostgreSQL administrative password}
       POSTGRES_DB: portfolio
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
+    entrypoint:
+      - /bin/sh
+      - /usr/local/libexec/portfolio/postgres-lock.sh
     command:
       - postgres
       - -c
@@ -129,6 +132,10 @@ services:
     volumes:
       - *firewall-gate
       - postgres-data:/var/lib/postgresql
+      - type: bind
+        source: /opt/portfolio/infra/compose/postgres-lock.sh
+        target: /usr/local/libexec/portfolio/postgres-lock.sh
+        read_only: true
     networks:
       net-api-pg: {}
       net-worker-pg: {}

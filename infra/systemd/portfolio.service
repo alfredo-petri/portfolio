@@ -14,11 +14,12 @@ Environment=PORTFOLIO_DOCKER_CONTEXT=default
 EnvironmentFile=-/etc/portfolio/portfolio.env
 EnvironmentFile=-/etc/portfolio/signoz.env
 WorkingDirectory=/opt/portfolio
-# Refuses a database volume that is missing, empty or in use before it touches the running stack.
+# Refuses a database volume that is missing, empty or in use before it touches the running stack, and
+# after the start stops and refuses any other container that mounts it.
 ExecStartPre=/bin/sh /opt/portfolio/infra/compose/postgres-volume.sh
 ExecStart=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml up -d --remove-orphans --wait postgres api-a api-b worker web-a web-b rum-a rum-b
-ExecReload=/bin/sh /opt/portfolio/infra/compose/postgres-volume.sh
-ExecReload=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml up -d --remove-orphans --wait postgres api-a api-b worker web-a web-b rum-a rum-b
+ExecStartPost=/bin/sh /opt/portfolio/infra/compose/postgres-volume.sh after
+ExecReload=/bin/sh /opt/portfolio/infra/compose/postgres-volume.sh reload /usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml up -d --remove-orphans --wait postgres api-a api-b worker web-a web-b rum-a rum-b
 ExecStop=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml down --remove-orphans
 TimeoutStartSec=300
 TimeoutStopSec=90
