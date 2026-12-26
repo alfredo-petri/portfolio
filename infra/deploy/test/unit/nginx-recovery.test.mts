@@ -695,8 +695,467 @@ describe("stopped containers do not stay behind", () => {
       model.removalFails = false
       await orchestrator.promote("api", "sha256:third")
       const { b } = await f.api()
-      assert.deepEqual(model.containersOf("api"), [{ containerId: b.containerId, alive: true }])
+      // Without a record or an intent, the old stopped container is not ours to remove.
+      assert.ok(model.containersOf("api").some(({ containerId }) => containerId === "api-a-g3"))
+      assert.ok(f.logs.some((entry) => entry["event"] === "deploy.nginx.container-unproven"))
+      model.forgetContainer("api-a-g3")
+      assert.deepEqual(
+        model.containersOf("api").filter(({ alive }) => alive),
+        [{ containerId: b.containerId, alive: true }]
+      )
       assert.deepEqual(model.violations, [])
+    }
+  })
+})
+
+describe("the failed target stays while nothing else serves", () => {
+  it("also when another container appeared in its slot", async (t) => {
+    const f = await fixture(t)
+    const late = { service: "api", slot: "b", digest: "sha256:late", generation: 4 } as const
+    const edge = f.build((stage) => {
+      if (stage !== "after-ready") return
+      f.model.addContainer({ ...late, containerId: "api-b-late" })
+      f.model.setHealth("api-a-g3", "stopped")
+    })
+    await assert.rejects(
+      () => edge.promote("api", "sha256:next"),
+      (error: unknown) => error instanceof OrchestratorError && error.code === ORPHAN_SLOT_CONTAINER
+    )
+    assert.deepEqual(f.model.signals, [])
+    const alert = f.alerts.find(({ kind }) => kind === "failed-target-left-running")
+    assert.equal(alert && "reason" in alert && alert.reason, "previous_slot_not_ready")
+
+    // The documented way out: the operator keeps the older of the two, and recover() adopts it.
+    await assert.rejects(() => f.build().recover(), /more than one container runs in/)
+    f.model.setHealth("api-b-late", "stopped")
+    assert.deepEqual((await f.build().recover()).unavailable, [])
+    assert.equal(f.model.routedTo("api"), "b")
+  })
+})
+
+describe("a neighbour is reported when an operation costs it the air", () => {
+  // The API is on the air in slot b, while the include and the state say a, which is ready too.
+  const apiOnTheOtherSlot = async (t: TestContext) => {
+    const f = await fixture(t)
+    let reloads = 0
+    const reload = async () =>
+      ++reloads === 1 ? f.model.controller.reload() : { ok: false, output: "injected" }
+    const failing = f.build(
+      (stage) => {
+        if (stage === "after-generation") throw new Error("injected")
+      },
+      { runtime: f.model.runtime, controller: { ...f.model.controller, reload } }
+    )
+    await assert.rejects(() => failing.promote("api", "sha256:next"))
+    assert.equal(f.model.routedTo("api"), "b")
+    f.alerts.splice(0)
+    return f
+  }
+  const outages = (f: ModelFixture) =>
+    f.alerts.flatMap((alert) =>
+      alert.kind === "service-unavailable"
+        ? [`${alert.service}/${alert.slot} ${alert.containerId} ${alert.reason}`]
+        : []
+    )
+
+  it("alerts when the failed switch had already moved it to a slot that stopped", async (t) => {
+    const f = await apiOnTheOtherSlot(t)
+    const edge = f.build((stage) => {
+      if (stage !== "after-generation") return
+      f.model.setHealth("api-a-g3", "stopped")
+      throw new Error("injected")
+    })
+    await assert.rejects(() => edge.promote("web", "sha256:new"), failsAt("worker-generation"))
+    assert.equal(f.model.routedTo("web"), "a")
+    assert.deepEqual(outages(f), ["api/a api-a-g3 stopped"])
+    assert.deepEqual((await f.build().recover()).unavailable, [])
+    assert.equal(f.model.routedTo("api"), "b")
+  })
+
+  it("does not reload to undo a switch that never reloaded when that would take it off the air", async (t) => {
+    const f = await apiOnTheOtherSlot(t)
+    const reloads = f.model.reloadCalls
+    const edge = f.build((stage) => {
+      if (stage !== "before-reload") return
+      // A worker replaced by the master may have loaded the target, so the include alone is no proof.
+      f.model.crashWorkers()
+      f.model.setHealth("api-a-g3", "stopped")
+      throw new Error("injected")
+    })
+    await assert.rejects(() => edge.promote("web", "sha256:new"), failsAt("reload"))
+    assert.equal(f.model.reloadCalls, reloads)
+    assert.deepEqual([f.model.routedTo("api"), f.model.routedTo("web")], ["b", "a"])
+    assert.deepEqual([...f.model.violations, ...f.model.signals], [])
+    const alert = f.alerts.find(({ kind }) => kind === "failed-target-left-running")
+    assert.equal(alert && "reason" in alert && alert.reason, "recovery_required")
+    assert.deepEqual((await f.build().recover()).unavailable, [])
+    assert.deepEqual([f.model.routedTo("api"), f.model.routedTo("web")], ["b", "a"])
+  })
+
+  it("reports a coherent neighbour that goes down during any operation, and only then", async (t) => {
+    const operations = {
+      promote: (edge: ReturnType<ModelFixture["build"]>) => edge.promote("api", "sha256:new"),
+      rollback: (edge: ReturnType<ModelFixture["build"]>) => edge.rollback("api"),
+      retire: (edge: ReturnType<ModelFixture["build"]>) => edge.retire("api"),
+    }
+    for (const [name, operate] of Object.entries(operations)) {
+      for (const when of ["during", "before"] as const) {
+        const f = await fixture(t)
+        if (name !== "promote") {
+          f.model.keepStreams = true
+          await f.build().promote("api", "sha256:next")
+          f.model.finishStreams()
+          f.model.keepStreams = false
+        }
+        if (when === "before") f.model.setHealth("web-a-g3", "stopped")
+        const edge = f.build((stage) => {
+          if (stage === (name === "retire" ? "before-terminate" : "before-wait-workers")) {
+            f.model.setHealth("web-a-g3", "stopped")
+          }
+        })
+        const result = await operate(edge)
+        const entry = { service: "web", slot: "a", containerId: "web-a-g3", reason: "stopped" }
+        const expected = when === "during" ? [entry] : []
+        assert.deepEqual([result.unavailable, result.alert], [expected, when === "during"], name)
+        assert.equal(outages(f).length, expected.length)
+      }
+    }
+  })
+
+  it("alerts for it when the operation itself fails", async (t) => {
+    const f = await fixture(t)
+    const edge = f.build((stage) => {
+      if (stage !== "after-generation") return
+      f.model.setHealth("rum-a-g3", "unready")
+      throw new Error("injected")
+    })
+    await assert.rejects(() => edge.promote("api", "sha256:next"))
+    assert.deepEqual(outages(f), ["rum/a rum-a-g3 not_ready"])
+  })
+})
+
+describe("recover() says whether something is down, also when it fails", () => {
+  const outages = (f: ModelFixture) =>
+    f.alerts.filter(({ kind }) => kind === "service-unavailable").map(({ service }) => service)
+  const refusing = (f: ModelFixture) => ({
+    runtime: f.model.runtime,
+    controller: {
+      ...f.model.controller,
+      testActive: async () => ({ ok: false, output: "injected" }),
+    },
+  })
+
+  it("returns alert like the other operations", async (t) => {
+    const f = await fixture(t)
+    assert.equal((await f.build().recover()).alert, false)
+    f.model.setHealth("web-a-g3", "stopped")
+    const recovered = await f.build().recover()
+    assert.deepEqual([recovered.alert, recovered.unavailable.length], [true, 1])
+  })
+
+  it("alerts when it fails with a service down, and is silent about the ones that serve", async (t) => {
+    const f = await fixture(t)
+    f.model.setHealth("web-a-g3", "stopped")
+    await assert.rejects(() => f.build(undefined, refusing(f)).recover(), failsAt("active-test"))
+    assert.deepEqual(outages(f), ["web"])
+  })
+
+  it("alerts when the slot that the include names is down, although the recorded one is ready", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "after-generation" })
+    const model = f.reopen()
+    model.setHealth("api-b-g4", "stopped")
+    const controller = refusing(f).controller
+    const edge = f.build(undefined, { runtime: model.runtime, controller })
+    await assert.rejects(() => edge.recover(), failsAt("active-test"))
+    assert.equal(model.answers("api"), false)
+    assert.deepEqual(outages(f), ["api"])
+  })
+
+  it("does not alert for a service that it had already brought back when it failed", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "before-reload" })
+    const model = f.reopen()
+    model.setHealth("api-a-g3", "stopped")
+    f.failSaves((path) => path.endsWith("api-state.json") && model.routedTo("api") === "b")
+    await assert.rejects(() => f.build(undefined, model).recover(), /ENOSPC/)
+    assert.equal(model.routedTo("api"), "b")
+    assert.deepEqual(outages(f), [])
+  })
+
+  it("alerts when it could not prove the slot that it chose for a service that was down", async (t) => {
+    for (const failure of ["active-test", "recover-generation"] as const) {
+      const f = await fixture(t)
+      await crash(f, { operation: "promote", stage: "before-reload" })
+      const model = f.reopen()
+      model.setHealth("api-a-g3", "stopped")
+      const controller =
+        failure === "active-test"
+          ? refusing(f).controller
+          : { ...model.controller, reload: async () => ({ ok: false, output: "injected" }) }
+      const edge = f.build(undefined, { runtime: model.runtime, controller })
+      await assert.rejects(() => edge.recover(), failsAt(failure))
+      assert.equal(model.answers("api"), false)
+      assert.deepEqual(outages(f), ["api"], failure)
+      assert.deepEqual((await f.build(undefined, model).recover()).unavailable, [])
+      assert.equal(model.routedTo("api"), "b")
+    }
+  })
+})
+
+describe("an unrecorded container is only touched with proof that it is ours", () => {
+  it("recover() on behalf of init() removes no container outside the state, alive or stopped, and reports stopped ones", async (t) => {
+    for (const alive of [false, true]) {
+      const f = await fixture(t)
+      const stray = { service: "api", slot: "b", digest: "sha256:x", generation: 9 } as const
+      const model = f.reopen()
+      model.addContainer({ ...stray, containerId: "stray" })
+      if (!alive) model.setHealth("stray", "stopped")
+      // No state names it and no intent guards its slot.
+      const orchestrator = f.build(undefined, model)
+      if (alive) {
+        await assertUntouchedBy(
+          f,
+          () => model.signals,
+          () => orchestrator.recover({ touchUnrecorded: false }),
+          { code: ORPHAN_SLOT_CONTAINER }
+        )
+      } else {
+        const recovered = await orchestrator.recover({ touchUnrecorded: false })
+        assert.deepEqual(
+          recovered.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+          [["stray", false]]
+        )
+        assert.equal(recovered.alert, true)
+        assert.ok(model.containersOf("api").some(({ containerId }) => containerId === "stray"))
+      }
+    }
+  })
+
+  it("recover() removes a stopped container only when the intent of its dead operation guards the slot", async (t) => {
+    const f = await fixture(t)
+    const stray = { service: "api", slot: "b", digest: "sha256:x", generation: 9 } as const
+    f.model.addContainer({ ...stray, containerId: "stray" })
+    f.model.setHealth("stray", "stopped")
+    const edge = f.build()
+    // Without a guard it stays and is reported.
+    const unproven = await edge.recover()
+    assert.deepEqual(
+      unproven.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+      [["stray", false]]
+    )
+    assert.ok(f.model.containersOf("api").some(({ containerId }) => containerId === "stray"))
+    // The intent recorded before creating it proves it is ours.
+    const { b } = (await f.store.readService("api")).slots
+    await f.store.saveSlot({ ...b, retirementBlockedAt: "2026-01-01T00:00:00.000Z" })
+    const proven = await f.build().recover()
+    assert.equal(proven.alert, false)
+    assert.deepEqual(f.model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
+  })
+})
+
+describe("recover() on behalf of init()", () => {
+  it("stops nothing and changes nothing when a container appeared that nobody authorized it to end", async (t) => {
+    for (const recorded of ["ready", "stopped"] as const) {
+      const f = await fixture(t)
+      f.model.setHealth("api-a-g3", recorded)
+      const stray = { service: "api", slot: "b", digest: "sha256:x", generation: 9 } as const
+      f.model.addContainer({ ...stray, containerId: "stray" })
+      const reloads = f.model.reloadCalls
+      await assertUntouchedBy(
+        f,
+        () => f.model.signals,
+        () => f.build().recover({ touchUnrecorded: false }),
+        { code: ORPHAN_SLOT_CONTAINER }
+      )
+      assert.equal(f.model.reloadCalls, reloads)
+      f.model.setHealth("api-a-g3", "ready")
+      if (recorded === "stopped") {
+        // Without proof of its origin the stray is reported, not stopped.
+        const unproven = await f.build().recover()
+        assert.deepEqual(
+          unproven.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+          [["stray", false]]
+        )
+        assert.equal(unproven.alert, true)
+      }
+      const { b } = (await f.store.readService("api")).slots
+      await f.store.saveSlot({ ...b, retirementBlockedAt: "2026-01-01T00:00:00.000Z" })
+      assert.equal((await f.build().recover()).orphans[0]?.terminated, true)
+    }
+  })
+})
+
+describe("an operation says that it began before it starts anything", () => {
+  const intentOf = async (f: ModelFixture) => (await f.api()).b.retirementBlockedAt
+  const refuses = (run: () => Promise<unknown>, code: string, containerIds?: readonly string[]) =>
+    assert.rejects(run, (error: unknown) => {
+      assert.ok(error instanceof OrchestratorError)
+      assert.equal(error.code, code, error.message)
+      assert.deepEqual(error.details["containerIds"], containerIds)
+      return true
+    })
+
+  it("and nothing but recover() goes on from there, even with no container left to see", async (t) => {
+    const f = await fixture(t)
+    await crash(f, { operation: "promote", stage: "before-start" })
+    const model = f.reopen()
+    assert.equal(model.containersOf("api").length, 1, "it died before it started anything")
+    assert.ok(await intentOf(f))
+    const edge = f.build(undefined, model)
+    await refuses(() => edge.promote("api", "sha256:new"), RECOVERY_REQUIRED)
+    await refuses(() => edge.rollback("api", "sha256:new"), RECOVERY_REQUIRED)
+    assert.equal(model.containersOf("api").length, 1)
+    await edge.recover()
+    assert.equal(await intentOf(f), undefined)
+    assert.equal((await edge.promote("api", "sha256:new")).retired, true)
+  })
+
+  it("and keeps saying so after an undoing without proof whose target somebody stopped", async (t) => {
+    const f = await fixture(t)
+    let reloads = 0
+    const reload = async () =>
+      ++reloads === 1 ? f.model.controller.reload() : { ok: false, output: "injected" }
+    const failing = f.build(
+      (stage) => {
+        if (stage === "after-generation") throw new Error("injected")
+      },
+      { runtime: f.model.runtime, controller: { ...f.model.controller, reload } }
+    )
+    await assert.rejects(() => failing.promote("api", "sha256:next"), failsAt("worker-generation"))
+    f.model.setHealth("api-b-g4", "stopped")
+    assert.equal(f.model.answers("api"), false)
+    assert.ok(await intentOf(f))
+    await refuses(() => f.build().promote("api", "sha256:new"), RECOVERY_REQUIRED)
+    assert.deepEqual((await f.build().recover()).unavailable, [])
+    assert.equal(f.model.routedTo("api"), "a")
+    assert.equal(await intentOf(f), undefined)
+  })
+
+  it("and takes it back when it undid everything with proof, and only then", async (t) => {
+    for (const stage of [
+      "before-start",
+      "after-ready",
+      "after-rename",
+      "after-generation",
+    ] as const) {
+      const f = await fixture(t)
+      const before = JSON.stringify(await f.api())
+      const edge = f.build((current) => {
+        if (current === stage) throw new Error("injected")
+      })
+      await assert.rejects(() => edge.promote("api", "sha256:next"))
+      assert.equal(JSON.stringify(await f.api()), before, stage)
+    }
+    // Docker cannot tell whether anything is left.
+    const f = await fixture(t)
+    const edge = f.build((stage) => {
+      if (stage !== "before-start") return
+      f.model.listingFails = true
+      throw new Error("injected")
+    })
+    await assert.rejects(() => edge.promote("api", "sha256:next"))
+    assert.ok(await intentOf(f))
+    assert.ok(f.logs.some((entry) => entry["event"] === "deploy.nginx.intent-kept"))
+  })
+
+  it("and keeps it when the target died before the undoing failed, or never left the slot", async (t) => {
+    for (const cause of ["target died", "start failed halfway"] as const) {
+      const f = await fixture(t)
+      let reloads = 0
+      const edge = f.build(
+        (stage) => {
+          if (stage !== "after-generation") return
+          f.model.setHealth("api-b-g4", "stopped")
+          throw new Error("injected")
+        },
+        {
+          controller: {
+            ...f.model.controller,
+            reload: async () =>
+              ++reloads === 1 ? f.model.controller.reload() : { ok: false, output: "injected" },
+          },
+          runtime: {
+            ...f.model.runtime,
+            start: async (input) => {
+              const started = await f.model.runtime.start(input)
+              if (cause === "start failed halfway") throw new Error("it may still be running")
+              return started
+            },
+          },
+        }
+      )
+      await assert.rejects(() => edge.promote("api", "sha256:next"))
+      assert.ok(await intentOf(f), cause)
+      assert.deepEqual((await f.build().recover()).unavailable, [])
+      assert.deepEqual(f.model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
+      assert.equal(await intentOf(f), undefined)
+    }
+  })
+
+  it("every operation refuses a container that the active or the draining slot does not record", async (t) => {
+    for (const slot of ["a", "b"] as const) {
+      const f = await fixture(t)
+      f.model.keepStreams = true
+      await f.build().promote("api", "sha256:next")
+      f.model.finishStreams()
+      const stray = { service: "api", slot, digest: "sha256:x", generation: 9 } as const
+      f.model.addContainer({ ...stray, containerId: "stray" })
+      const before = [readFileSync(f.modelFile, "utf8"), JSON.stringify(await f.api())]
+      const edge = f.build()
+      for (const operate of [
+        () => edge.retire("api"),
+        () => edge.rollback("api"),
+        () => edge.recover(),
+      ]) {
+        await refuses(operate, ORPHAN_SLOT_CONTAINER, ["stray"])
+      }
+      assert.deepEqual([readFileSync(f.modelFile, "utf8"), JSON.stringify(await f.api())], before)
+      assert.equal(
+        f.logs.some((entry) => entry["event"] === "deploy.nginx.recovered"),
+        false
+      )
+      // A neighbour does not change with a reload, and is not held back.
+      assert.equal((await edge.promote("web", "sha256:web")).activeSlot, "b")
+      f.model.forgetContainer("stray")
+      f.model.finishStreams()
+      assert.equal((await edge.retire("api")).retired, true)
+    }
+  })
+
+  it("recover() does not claim success while a container that nothing records is left", async (t) => {
+    for (const when of ["kept", "late"] as const) {
+      const f = await fixture(t)
+      if (when === "kept") await crash(f, { operation: "promote", stage: "before-rename" })
+      const model = f.reopen()
+      model.keepStreams = when === "kept"
+      const stray = { service: "api", slot: "a", digest: "sha256:x", generation: 9 } as const
+      const edge = f.build(undefined, {
+        runtime: model.runtime,
+        controller: {
+          ...model.controller,
+          reload: async () => {
+            if (when === "late") model.addContainer({ ...stray, containerId: "stray" })
+            return model.controller.reload()
+          },
+        },
+      })
+      const recovered = await edge.recover()
+      const left = when === "kept" ? "api-b-g4" : "stray"
+      assert.deepEqual(
+        recovered.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+        [[left, false]]
+      )
+      assert.equal(recovered.alert, true)
+      const { b } = await f.api()
+      assert.equal(!!b.retirementBlockedAt, when === "kept", "the slot is not empty yet")
+      assert.deepEqual(
+        f.alerts.map((alert) => [alert.kind, "containerId" in alert && alert.containerId]),
+        [["failed-target-left-running", left]]
+      )
+      const events = f.logs.map((entry) => entry["event"])
+      assert.ok(events.includes("deploy.nginx.recovery-incomplete"))
+      assert.equal(events.includes("deploy.nginx.recovered"), false)
     }
   })
 })

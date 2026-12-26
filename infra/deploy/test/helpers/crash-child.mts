@@ -2,7 +2,9 @@
 // at the requested stage, as a power loss or an OOM kill would.
 import { NginxEdgeOrchestrator, type NginxPaths } from "../../nginx.mts"
 import { StateStore } from "../../state.mts"
+import { START } from "./model-fixture.mts"
 import { NginxModel } from "./nginx-model.mts"
+import { VirtualTime } from "./virtual-time.mts"
 
 // Besides the hook stages, `recover` may die after each of its own effects:
 //   state-saved, include-written, reload-sent, orphan-signalled, containers-removed.
@@ -18,15 +20,18 @@ export type CrashRequest = {
 
 const request = JSON.parse(process.argv[2] ?? "{}") as CrashRequest
 const die = () => process.kill(process.pid, "SIGKILL")
-const model = new NginxModel({ includePath: request.includePath, file: request.modelFile })
+const time = new VirtualTime()
+const model = new NginxModel({ includePath: request.includePath, time, file: request.modelFile })
 model.keepStreams =
   request.stage !== "marker-saved" &&
   request.operation !== "retire" &&
   request.operation !== "recover"
 let reloads = 0
 const orchestrator = new NginxEdgeOrchestrator({
+  time,
   store: new StateStore({
     directory: request.stateDirectory,
+    clock: { now: () => new Date(START + time.now()) },
     afterRename: () => {
       if (request.stage === "state-saved") die()
     },

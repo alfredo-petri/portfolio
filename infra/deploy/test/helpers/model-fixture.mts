@@ -15,11 +15,34 @@ import {
 import { OrchestratorError, StateStore, renderUpstreams } from "../../state.mts"
 import type { CrashRequest } from "./crash-child.mts"
 import { NginxModel, type NginxModelOptions } from "./nginx-model.mts"
+import { VirtualTime } from "./virtual-time.mts"
 
 const SERVICES = ["web", "api", "rum"] as const
 
+// The first moment of the virtual time of every fixture.
+export const START = Date.parse("2026-12-25T12:00:00.000Z")
+
+// Real time that every call to Docker and to Nginx takes, as on a machine under load.
+export type Load = { pauseMs: number }
+
+const outside = <T extends object>(target: T, time: VirtualTime, load: Load): T =>
+  Object.fromEntries(
+    Object.keys(target).map((name) => [
+      name,
+      (...args: unknown[]) =>
+        time.hold(async () => {
+          if (load.pauseMs > 0) await new Promise((resolve) => setTimeout(resolve, load.pauseMs))
+          return (target as Record<string, (...input: unknown[]) => Promise<unknown>>)[name]?.(
+            ...args
+          )
+        }),
+    ])
+  ) as T
+
+type ModelOptions = Omit<NginxModelOptions, "includePath" | "file" | "time">
+
 type FixtureOptions = {
-  readonly model?: Omit<NginxModelOptions, "includePath" | "file">
+  readonly model?: ModelOptions
   readonly timing?: Partial<DeployTiming>
   readonly pollIntervalMs?: number
 }
@@ -32,14 +55,17 @@ const newRoot = (onCleanup: (cleanup: () => void) => void): string => {
 
 export const createModelFixture = async (
   onCleanup: (cleanup: () => void) => void,
-  modelOptions: Omit<NginxModelOptions, "includePath" | "file"> = {},
+  modelOptions: ModelOptions = {},
   timing: Partial<DeployTiming> = {},
   pollIntervalMs = 2
 ) => {
   const root = newRoot(onCleanup)
   const portfolioDir = join(root, "portfolio")
   mkdirSync(portfolioDir, { recursive: true })
-  const store = new StateStore({ directory: join(root, "state") })
+  const store = new StateStore({
+    directory: join(root, "state"),
+    clock: { now: () => new Date(START) },
+  })
   for (const service of SERVICES) {
     await store.ensureService(service, {
       activeSlot: "a",
@@ -89,9 +115,12 @@ const openModelFixture = (
   const portfolioDir = join(root, "portfolio")
   const includePath = join(portfolioDir, "upstreams.conf")
   const stateDirectory = join(root, "state")
+  const time = new VirtualTime()
+  const load: Load = { pauseMs: Number(process.env.PORTFOLIO_MODEL_PAUSE_MS ?? 0) }
   let failSave: ((path: string) => boolean) | undefined
   const store = new StateStore({
     directory: stateDirectory,
+    clock: { now: () => new Date(START + time.now()) },
     beforeWrite: (path) => {
       if (failSave?.(path)) throw new Error("ENOSPC")
     },
@@ -105,7 +134,7 @@ const openModelFixture = (
     candidateVirtualDir: "/etc/nginx/candidate",
   }
   const modelFile = join(root, "model.json")
-  const model = new NginxModel({ ...modelOptions, includePath, file: modelFile })
+  const model = new NginxModel({ ...modelOptions, includePath, time, file: modelFile })
   onCleanup(() => model.dispose())
   const alerts: NginxAlert[] = []
   const logs: Readonly<Record<string, unknown>>[] = []
@@ -116,8 +145,9 @@ const openModelFixture = (
     new NginxEdgeOrchestrator({
       store,
       paths,
-      controller: target.controller,
-      runtime: target.runtime,
+      time,
+      controller: outside(target.controller, time, load),
+      runtime: outside(target.runtime, time, load),
       pollIntervalMs,
       timing: {
         startupTimeoutMs: 200,
@@ -131,11 +161,10 @@ const openModelFixture = (
       onAlert: (alert) => alerts.push(alert),
       onLog: (entry) => logs.push(entry),
     })
-  // Samples where new API requests go for the whole test: undefined would be a 502.
+  // Where new API requests go, whenever the time moves: undefined would be a 502.
   const routes: (string | undefined)[] = []
   let sampled = model
-  const sampler = setInterval(() => routes.push(sampled.routedTo("api")), 1)
-  onCleanup(() => clearInterval(sampler))
+  time.onMove = () => void routes.push(sampled.routedTo("api"))
   return {
     root,
     store,
@@ -144,6 +173,8 @@ const openModelFixture = (
     modelFile,
     includePath,
     stateDirectory,
+    time,
+    load,
     alerts,
     logs,
     build,
@@ -153,7 +184,7 @@ const openModelFixture = (
     },
     api: async () => (await store.readService("api")).slots,
     // The routes are sampled from the last one opened: the older ones no longer see the changes.
-    reopen: () => (sampled = new NginxModel({ includePath, file: modelFile })),
+    reopen: () => (sampled = new NginxModel({ includePath, time, file: modelFile })),
   }
 }
 

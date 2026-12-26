@@ -47,6 +47,8 @@ export const edgeRuntimeContract = (
     assert.equal(await another().isAlive(instance), true)
     assert.deepEqual(await another().liveInSlot({ service: "web", slot: "a" }), [instance])
     assert.deepEqual(await another().liveInSlot({ service: "web", slot: "b" }), [])
+    const except = [instance.containerId]
+    assert.deepEqual(await another().liveInSlot({ service: "web", slot: "a", except }), [])
     assert.equal(await another().terminate(instance, 10_000), true)
     assert.equal(await another().isAlive(instance), false)
     assert.deepEqual(await another().liveInSlot({ service: "web", slot: "a" }), [])
@@ -100,8 +102,9 @@ export const edgeRuntimeContract = (
     const cleanup = await another().removeStopped({
       service: "web",
       keep: [],
-      recorded: [running.containerId, "portfolio-p3o-absent"],
+      recorded: [running.containerId, stopped.containerId, "portfolio-p3o-absent"],
     })
+    assert.deepEqual(cleanup.leftBehind ?? [], [])
     assert.deepEqual(
       cleanup.removed.map(({ containerId }) => containerId),
       [stopped.containerId]
@@ -126,11 +129,16 @@ export const workerRuntimeContract = (
   }
 
   it("a process that did not start the worker can probe, signal, await and remove it", async (t) => {
-    const { another, exists, start } = await setup(t)
+    const { another, exists, fullId, start } = await setup(t)
     const instance = await start("a", 1)
     assert.equal(await another().waitReady(instance, 15_000), true)
     assert.equal(await another().isAlive(instance), true)
     assert.equal((await another().waitExited(instance, 0)).exited, false)
+    assert.deepEqual(await another().liveInSlot({ slot: "a" }), [instance.containerId])
+    assert.deepEqual(await another().liveInSlot({ slot: "b" }), [])
+    for (const id of [instance.containerId, fullId(instance)]) {
+      assert.deepEqual(await another().liveInSlot({ slot: "a", except: [id] }), [])
+    }
     await another().signalTerm(instance)
     assert.equal((await another().waitExited(instance, 10_000)).exited, true)
     assert.equal(await another().isAlive(instance), false)

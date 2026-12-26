@@ -172,6 +172,10 @@ describe(
             terminationTimeoutMs: 5_000,
           },
         })
+        // The intent that guards the slot proves the orphan of this environment is ours; the other
+        // environment's containers are never seen.
+        const api = await store.readService("api")
+        await store.saveSlot({ ...api.slots.b, retirementBlockedAt: "2026-12-26T00:00:00.000Z" })
         const recovered = await orchestrator.recover()
         assert.deepEqual(
           recovered.orphans.map((entry: EdgeSlotInstance & { terminated: boolean }) => [

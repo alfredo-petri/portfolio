@@ -42,7 +42,6 @@ const createWorkerRuntime = (postgres: DisposablePostgres) => {
       })
       return spec
     },
-    healthUrl: "http://127.0.0.1:9464/health/ready",
     pollIntervalMs: 100,
   })
   const signals: WorkerInstance[] = []
@@ -69,6 +68,7 @@ const createWorkerRuntime = (postgres: DisposablePostgres) => {
       signalTimes.set(instance.containerId, Date.now())
       await raw.signalTerm(instance)
     },
+    liveInSlot: async (input) => raw.liveInSlot(input),
     waitExited: async (instance, timeoutMs) => raw.waitExited(instance, timeoutMs),
     isAlive: async (instance) => raw.isAlive(instance),
     removeStopped: async (input) => raw.removeStopped(input),

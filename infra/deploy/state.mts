@@ -3,7 +3,6 @@
 // worker-state.json, ...), written atomically with a temporary file in the same directory and
 // rename so a service never appears with zero or two active slots. Timestamps use the injected
 // clock (D-059 style) so deadlines and alerts are deterministic in tests.
-import { spawnSync } from "node:child_process"
 import {
   closeSync,
   constants,
@@ -13,6 +12,9 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -20,6 +22,8 @@ import {
 import { randomBytes } from "node:crypto"
 import { hostname } from "node:os"
 import { join } from "node:path"
+
+import { lendToChildren, runProcessSync } from "./process.mts"
 
 export const SERVICES = ["web", "api", "rum", "worker"] as const
 export type Service = (typeof SERVICES)[number]
@@ -48,8 +52,13 @@ export type SlotRecord = {
   readonly retireAttempts: number
   // Nginx worker PIDs of the previous generation that must disappear before SIGTERM.
   readonly retiringWorkerPids?: readonly number[]
-  // Set before a rollback points the include at this draining slot again, and cleared only together
-  // with the proof of which workers may have loaded it. While present, retire() refuses SIGTERM.
+  // The durable intent of an operation on this slot, which is not the active one: from now on it may
+  // get a container that nothing records and, on the edge, Nginx may load it. Set before a new
+  // container is created in it, and before a rollback points the include at the draining one again.
+  // Cleared only with the proof of which Nginx workers may have loaded it and, for a retired slot,
+  // that no container is left in it. While present on the edge, retire() refuses SIGTERM and nothing
+  // new is started here. The first state sets it on the empty slot, until recover() proves the
+  // include for the first time.
   readonly retirementBlockedAt?: string
   // Set before SIGTERM is sent to this draining slot; rollback must never reactivate it.
   readonly terminationSentAt?: string
@@ -76,6 +85,12 @@ export type ContainerCleanup = {
   // The diagnostic is the redacted status and last output, taken before the removal.
   readonly removed: readonly { readonly containerId: string; readonly diagnostic: string }[]
   readonly failures: readonly { readonly containerId: string | null; readonly error: string }[]
+  // Stopped containers that neither the state nor a durable intent claims, so they were left.
+  readonly leftBehind?: readonly {
+    readonly containerId: string
+    readonly name: string
+    readonly slot?: string
+  }[]
 }
 
 export type ServiceState = {
@@ -90,6 +105,7 @@ export const STATE_CORRUPT = "state_corrupt"
 export const STATE_MISSING = "state_missing"
 export const DEPLOYMENT_LOCKED = "deployment_locked"
 export const DEPLOYMENT_LOCK_UNAVAILABLE = "deployment_lock_unavailable"
+export const LATE_COMMAND_RUNNING = "late_command_running"
 export const ROLLBACK_SLOT_SIGNALED = "rollback_slot_signaled"
 export const ORPHAN_SLOT_CONTAINER = "orphan_slot_container"
 export const RECOVERY_SLOT_NOT_READY = "recovery_slot_not_ready"
@@ -342,6 +358,8 @@ export const validateServiceState = (state: ServiceState): ServiceState => {
 export type StateStoreOptions = {
   readonly directory: string
   readonly clock?: Clock
+  // How long an operation waits for the commands that a dead one left running.
+  readonly lateCommandTimeoutMs?: number
   /** Test hook called before each atomic file write; throwing leaves the previous file intact. */
   readonly beforeWrite?: (path: string) => void
   /** Test hook called after the temporary file is durable and before it replaces the target. */
@@ -368,9 +386,65 @@ export const writeDurably = (path: string, content: string | Buffer): void => {
   }
 }
 
+const openLockFile = (path: string): number => {
+  const descriptor = openSync(
+    path,
+    constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW,
+    0o600
+  )
+  try {
+    fchmodSync(descriptor, 0o600)
+    return descriptor
+  } catch (error) {
+    closeSync(descriptor)
+    throw error
+  }
+}
+
+// False when somebody else holds it.
+const tryLock = (descriptor: number, path: string): boolean => {
+  const { status, error, stderr } = runProcessSync("flock", ["-n", "3"], {
+    stdio: ["ignore", "ignore", "pipe", descriptor],
+    timeoutMs: 5_000,
+  })
+  if (status === 0) return true
+  if (status === 1) return false
+  throw new OrchestratorError(
+    DEPLOYMENT_LOCK_UNAVAILABLE,
+    `cannot lock ${path} with flock: ${error?.message ?? stderr.trim()}`,
+    { path }
+  )
+}
+
+type RunningCommand = { readonly pid: number; readonly command: string }
+
+const holdersOf = (path: string): readonly RunningCommand[] => {
+  const file = realpathSync(path)
+  return readdirSync("/proc")
+    .filter((entry) => /^\d+$/.test(entry) && Number(entry) !== process.pid)
+    .flatMap((pid): RunningCommand[] => {
+      try {
+        const holds = readdirSync(`/proc/${pid}/fd`).some((fd) => {
+          try {
+            return readlinkSync(`/proc/${pid}/fd/${fd}`) === file
+          } catch {
+            return false
+          }
+        })
+        if (!holds) return []
+        const command = readFileSync(`/proc/${pid}/cmdline`, "utf8").replaceAll("\0", " ").trim()
+        return [{ pid: Number(pid), command: command.slice(0, 200) }]
+      } catch {
+        // It ended meanwhile, or belongs to another user.
+        return []
+      }
+    })
+}
+
 export class StateStore {
   readonly directory: string
   readonly clock: Clock
+  private readonly lateCommandTimeoutMs: number
   private readonly beforeWrite: ((path: string) => void) | undefined
   private readonly beforeRename: ((path: string) => void) | undefined
   private readonly afterRename: ((path: string) => void) | undefined
@@ -381,6 +455,7 @@ export class StateStore {
   constructor({
     directory,
     clock,
+    lateCommandTimeoutMs,
     beforeWrite,
     beforeRename,
     afterRename,
@@ -390,6 +465,7 @@ export class StateStore {
   }: StateStoreOptions) {
     this.directory = directory
     this.clock = clock ?? { now: () => new Date() }
+    this.lateCommandTimeoutMs = lateCommandTimeoutMs ?? 30_000
     this.beforeWrite = beforeWrite
     this.beforeRename = beforeRename
     this.afterRename = afterRename
@@ -423,7 +499,7 @@ export class StateStore {
   }
 
   private writeAtomic(path: string, content: string): void {
-    mkdirSync(this.directory, { recursive: true })
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     this.beforeWrite?.(path)
     const previous = existsSync(path) ? readFileSync(path, "utf8") : undefined
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
@@ -517,35 +593,23 @@ export class StateStore {
   // descriptor or dies. No path is ever judged stale, replaced or unlinked to acquire, recover or
   // release, which leaves no window between a check and an action. `.deploy.lock` only describes
   // the owner to the operator and is written and removed while the lock is held.
+  //
+  // Dying frees that lock at once, but not the commands that the owner had started: a late signal or
+  // reload would act in the middle of the next operation. So they inherit a second lock, and an
+  // operation only begins once the ones of every earlier operation have ended.
   async acquireLock(purpose: string): Promise<() => Promise<void>> {
-    mkdirSync(this.directory, { recursive: true })
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     const recordPath = join(this.directory, ".deploy.lock")
     const lockPath = join(this.directory, ".deploy.flock")
-    const descriptor = openSync(
-      lockPath,
-      constants.O_RDWR | constants.O_CREAT | constants.O_NOFOLLOW,
-      0o600
-    )
+    const descriptor = openLockFile(lockPath)
+    let endCommands: () => void
     try {
-      fchmodSync(descriptor, 0o600)
       await this.afterLockOpen?.()
-      const locked = spawnSync("flock", ["-n", "3"], {
-        encoding: "utf8",
-        stdio: ["ignore", "ignore", "pipe", descriptor],
-        timeout: 5_000,
-      })
-      if (locked.status === 1) {
+      if (!tryLock(descriptor, lockPath)) {
         throw new OrchestratorError(
           DEPLOYMENT_LOCKED,
           `another deployment operation is already running (${recordPath})`,
           { path: recordPath }
-        )
-      }
-      if (locked.status !== 0) {
-        throw new OrchestratorError(
-          DEPLOYMENT_LOCK_UNAVAILABLE,
-          `cannot lock ${lockPath} with flock: ${locked.error?.message ?? locked.stderr.trim()}`,
-          { path: lockPath }
         )
       }
       await this.whileLockHeld?.()
@@ -561,6 +625,7 @@ export class StateStore {
         }),
         { flag: "wx", mode: 0o600 }
       )
+      endCommands = await this.beginCommands()
     } catch (error) {
       closeSync(descriptor)
       throw error
@@ -569,12 +634,42 @@ export class StateStore {
     return async () => {
       if (released) return
       released = true
+      endCommands()
       try {
         rmSync(recordPath, { force: true })
       } catch {
         // The record is informative: failing to remove it must not hide the operation's result.
       }
       await this.beforeLockClose?.()
+      closeSync(descriptor)
+    }
+  }
+
+  // From here until the returned function is called, every command that this process starts holds the
+  // lock of the commands, and keeps it until it ends.
+  private async beginCommands(): Promise<() => void> {
+    const path = join(this.directory, ".deploy.children.flock")
+    const descriptor = openLockFile(path)
+    try {
+      const deadline = Date.now() + this.lateCommandTimeoutMs
+      while (!tryLock(descriptor, path)) {
+        if (Date.now() >= deadline) {
+          const commands = holdersOf(path)
+          throw new OrchestratorError(
+            LATE_COMMAND_RUNNING,
+            `commands of an earlier operation that died are still running (${commands.map(({ pid }) => pid).join(", ") || "not visible to this user"}), so nothing was started`,
+            { path, commands }
+          )
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+    } catch (error) {
+      closeSync(descriptor)
+      throw error
+    }
+    const takeBack = lendToChildren(descriptor)
+    return () => {
+      takeBack()
       closeSync(descriptor)
     }
   }
@@ -620,6 +715,8 @@ export class StateStore {
       otherDigest?: string | null
       otherContainerId?: string | null
       generation?: number
+      // Nothing proves yet that Nginx loaded the include that names the active slot.
+      loadedIncludeUnproven?: boolean
     }
   ): Promise<ServiceState> {
     const existing = this.readServiceSync(service)
@@ -651,6 +748,7 @@ export class StateStore {
       containerId: initial.otherContainerId ?? null,
       updatedAt: now,
       retireAttempts: 0,
+      ...(initial.loadedIncludeUnproven ? { retirementBlockedAt: now } : {}),
     }
     const state: ServiceState = {
       service,

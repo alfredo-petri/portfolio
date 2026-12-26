@@ -117,17 +117,15 @@ describe("worker promotion/rollback protocol (T43)", () => {
           entry["container_id"] === "worker-a-live"
       )
     )
-    // The next promotion overwrites the record that still named worker-a-live.
+    // The next promotion overwrites the record that still named worker-a-live, so it is no longer
+    // proven to be ours and stays reported.
     assert.equal((await orchestrator.promote("sha256:second")).retired, true)
     failing = false
     assert.equal((await orchestrator.promote("sha256:third")).retired, true)
     const state = await f.store.readService("worker")
     assert.equal(state.slots.b.containerId, "worker-b-g6-fake")
-    assert.deepEqual([...fake.removed].sort(), [
-      "worker-a-g5-fake",
-      "worker-a-live",
-      "worker-b-g4-fake",
-    ])
+    assert.deepEqual([...fake.removed].sort(), ["worker-a-g5-fake", "worker-b-g4-fake"])
+    assert.ok(logs.some((entry) => entry["event"] === "deploy.worker.container-unproven"))
     for (const { keep, recorded } of requests) {
       assert.equal(
         recorded.some((id) => keep.includes(id)),
@@ -162,7 +160,7 @@ describe("worker promotion/rollback protocol (T43)", () => {
     await orchestrator.promote("sha256:next")
     assert.equal(attempts.filter((id) => id === "worker-a-live").length, 1)
     await orchestrator.promote("sha256:second")
-    assert.equal(attempts.filter((id) => id === "worker-a-live").length, 2)
+    assert.equal(attempts.filter((id) => id === "worker-a-live").length, 3)
   })
 
   it("never removes a worker that is active, draining or in the draining history", async () => {
@@ -367,7 +365,8 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     const fake = fakeWorkerRuntime()
     let renameCalls = 0
     f.setAfterRenameHook((path) => {
-      if (path.endsWith("worker-state.json") && ++renameCalls <= 2) {
+      // What is saved before the start is only the intent.
+      if (fake.started.length > 0 && path.endsWith("worker-state.json") && ++renameCalls <= 2) {
         throw new Error("injected directory fsync failure")
       }
     })
@@ -455,7 +454,8 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     const fake = fakeWorkerRuntime()
     let fail = true
     f.setWriteHook((path) => {
-      if (fail && path.endsWith("worker-state.json")) throw new Error("ENOSPC")
+      if (fail && fake.started.length > 0 && path.endsWith("worker-state.json"))
+        throw new Error("ENOSPC")
     })
     const orchestrator = new WorkerOrchestrator({
       store: f.store,
@@ -494,7 +494,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
       const newId = "worker-b-g4-fake"
       if (cause === "still draining") fake.keepAlive(newId)
       f.setWriteHook((path) => {
-        if (path.endsWith("worker-state.json")) throw new Error("ENOSPC")
+        if (fake.started.length > 0 && path.endsWith("worker-state.json")) throw new Error("ENOSPC")
       })
       const alerts: WorkerAlert[] = []
       const logs: Readonly<Record<string, unknown>>[] = []
@@ -537,6 +537,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
     const before = await f.store.readService("worker")
     const fake = fakeWorkerRuntime()
     f.setAfterRenameHook(() => {
+      if (fake.started.length === 0) return
       f.setAfterRenameHook(undefined)
       fake.release("worker-b-g4-fake")
     })
@@ -571,7 +572,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
             fake.release("worker-b-g4-fake")
           },
         },
-        timing: { startupTimeoutMs: 50, drainTimeoutMs: 50 },
+        timing: { startupTimeoutMs: 50, drainTimeoutMs: 50, alertAfterMs: 60_000 },
         pollIntervalMs: 5,
         onAlert: (alert) => alerts.push(alert),
       })
@@ -584,6 +585,8 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
       const promoted = await orchestrator.promote("sha256:next")
       assert.deepEqual([promoted.alert, promoted.unavailable], [true, [entry]])
       assert.equal(promoted.retired, old === "exits")
+      // An injected pause longer than the old 100 ms second limit must not raise it.
+      await new Promise((resolve) => setTimeout(resolve, 150))
       const retired = await orchestrator.retire()
       assert.deepEqual([retired.alert, retired.unavailable], [true, [entry]])
       assert.deepEqual(
@@ -866,5 +869,104 @@ describe("worker second-limit alert after signal failure (round 2 item 4)", () =
     assert.equal(alerts.length, 2)
     stored = await f.store.readService("worker")
     assert.equal(stored.slots.b.drainingProcesses?.length, 2)
+  })
+})
+
+describe("a worker that no state records", () => {
+  it("is announced in its slot before it is created, until the operation ends or the slot is seen empty", async () => {
+    const intentOf = async (f: ReturnType<typeof fixture>) =>
+      (await f.store.readService("worker")).slots.b.retirementBlockedAt
+    const timing = { startupTimeoutMs: 50, drainTimeoutMs: 50 }
+    const f = fixture()
+    await f.initialize()
+    const fake = fakeWorkerRuntime()
+    let announced: string | undefined
+    const start = async (input: Parameters<typeof fake.runtime.start>[0]) => {
+      announced = await intentOf(f)
+      return fake.runtime.start(input)
+    }
+    const build = (runtime: Partial<typeof fake.runtime> = {}) =>
+      new WorkerOrchestrator({ store: f.store, runtime: { ...fake.runtime, ...runtime }, timing })
+    const before = JSON.stringify(await f.store.readService("worker"))
+
+    // Undone, and seen gone.
+    fake.flags.ready = false
+    await assert.rejects(() => build({ start }).promote("sha256:next"), expectStage("readiness"))
+    assert.ok(announced)
+    assert.equal(JSON.stringify(await f.store.readService("worker")), before)
+
+    // Ready at first, and not any more right before the signal, and it does not stop.
+    fake.flags.ready = true
+    let probes = 0
+    const stubborn = build({
+      waitReady: async (instance, timeoutMs) => {
+        if (++probes === 2) fake.flags.ready = false
+        return fake.runtime.waitReady(instance, timeoutMs)
+      },
+      signalTerm: async () => {
+        throw new Error("daemon error")
+      },
+    })
+    await assert.rejects(() => stubborn.promote("sha256:next"), expectStage("readiness"))
+    assert.ok(await intentOf(f), "its container is still there")
+    await assert.rejects(() => build().retire(), /does not record/)
+    fake.flags.ready = true
+    fake.release(String(fake.started.at(-1)?.containerId))
+    await build().retire()
+    assert.equal(await intentOf(f), undefined)
+
+    // Docker failed, and cannot tell what it did.
+    await assert.rejects(() =>
+      build({
+        start: async () => {
+          fake.flags.observable = false
+          throw new Error("daemon error")
+        },
+      }).promote("sha256:next")
+    )
+    assert.ok(await intentOf(f))
+    await assert.rejects(
+      () => build().retire(),
+      (error: unknown) =>
+        error instanceof OrchestratorError && error.code === "slot_observation_failed"
+    )
+    fake.flags.observable = true
+    assert.equal((await build().promote("sha256:next")).retired, true)
+    assert.equal(await intentOf(f), undefined)
+  })
+
+  it("stops every operation, in either slot, before anything is started or signalled", async () => {
+    for (const slot of ["a", "b"] as const) {
+      const f = fixture()
+      await f.initialize()
+      const fake = fakeWorkerRuntime()
+      const stray = { service: "worker", slot, digest: "sha256:x", generation: 9 } as const
+      fake.instances.set("stray", { ...stray, containerId: "stray" })
+      const worker = new WorkerOrchestrator({
+        store: f.store,
+        runtime: fake.runtime,
+        timing: { startupTimeoutMs: 100, drainTimeoutMs: 100 },
+      })
+      for (const operate of [
+        () => worker.promote("sha256:next"),
+        () => worker.rollback("sha256:next"),
+        () => worker.retire(),
+      ]) {
+        await assert.rejects(
+          operate,
+          (error: unknown) =>
+            error instanceof OrchestratorError &&
+            error.code === "orphan_slot_container" &&
+            String(error.details["containerIds"]) === "stray"
+        )
+      }
+      assert.deepEqual([fake.started, fake.signals], [[], []])
+      fake.release("stray")
+      // Before the intent is saved the stray is reported; once this operation claims the slot, it is
+      // the old stopped container that the new intent proves and removes.
+      assert.equal((await worker.promote("sha256:next")).retired, true)
+      // The intent of this promotion claims its target slot, not the other one.
+      assert.equal(fake.removed.includes("stray"), slot === "b")
+    }
   })
 })

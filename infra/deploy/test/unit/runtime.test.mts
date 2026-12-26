@@ -71,7 +71,7 @@ esac
 if [ "$FAKE_DOCKER_MODE" = "readiness" ]; then
   case "$3" in
     ps) exit 0;;
-    run) exit 0;;
+    create|start) exit 0;;
     inspect)
       if [ -f "$LOG.killed" ]; then
         echo exited
@@ -100,7 +100,7 @@ if [ "$FAKE_DOCKER_MODE" = "workers" ]; then
   cat "$FAKE_DOCKER_WORKERS"
   exit 0
 fi
-if [ "$FAKE_DOCKER_MODE" = "runhang" ] && [ "$3" = "run" ]; then
+if [ "$FAKE_DOCKER_MODE" = "createhang" ] && [ "$3" = "create" ]; then
   exec sleep 30
 fi
 if [ "$3" = "ps" ]; then
@@ -109,9 +109,9 @@ if [ "$3" = "ps" ]; then
   fi
   exit 0
 fi
-if [ "$FAKE_DOCKER_MODE" = "runfail" ]; then
+if [ "$FAKE_DOCKER_MODE" = "createfail" ]; then
   case "$3" in
-    run) echo "Error response from daemon: No such image: portfolio-missing:sentinel" >&2; exit 1;;
+    create) echo "Error response from daemon: No such image: portfolio-missing:sentinel" >&2; exit 1;;
     kill) echo "Error response from daemon: container is not running" >&2; exit 1;;
     inspect) echo 'created|0|0|0001-01-01T00:00:00Z'; exit 0;;
     rm) exit 0;;
@@ -119,7 +119,7 @@ if [ "$FAKE_DOCKER_MODE" = "runfail" ]; then
 fi
 if [ "$FAKE_DOCKER_MODE" = "terminate" ]; then
   case "$3" in
-    run) exit 0;;
+    create|start) exit 0;;
     inspect) echo running; exit 0;;
     exec) exit 0;;
     kill) echo "Error response from daemon: sentinel SENTINEL_TOKEN_VALUE_123456" >&2; exit 1;;
@@ -250,8 +250,8 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     assert.equal(error.code, "orphan_slot_container")
     assertNoSentinels(error.message, "orphan refusal")
     const log = readFileSync(logPath, "utf8")
-    assert.match(log, /CALL:.* ps --format /)
-    assert.doesNotMatch(log, /CALL:run /)
+    assert.match(log, /CALL:.* ps --no-trunc --format /)
+    assert.doesNotMatch(log, /CALL:.* (create|start) /)
     assert.doesNotMatch(log, /ENV_FILE:/)
   })
 
@@ -280,7 +280,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
         /readyCommand/
       )
       const log = existsSync(logPath) ? readFileSync(logPath, "utf8") : ""
-      assert.doesNotMatch(log, /CALL:.* run /)
+      assert.doesNotMatch(log, /CALL:.* (create|start) /)
       assert.doesNotMatch(log, /ENV_FILE:/)
     }
   })
@@ -413,15 +413,15 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
     assert.equal(error.code, "orphan_slot_container")
     assertNoSentinels(error.message, "worker orphan refusal")
     const log = readFileSync(logPath, "utf8")
-    assert.match(log, /CALL:.* ps --format /)
-    assert.doesNotMatch(log, /CALL:.* run /)
+    assert.match(log, /CALL:.* ps --no-trunc --format /)
+    assert.doesNotMatch(log, /CALL:.* (create|start) /)
     assert.doesNotMatch(log, /ENV_FILE:/)
   })
 
-  it("removes a container created by a failed docker run for both worker and edge starts", async () => {
+  it("removes a container created by a failed docker create for both worker and edge starts", async () => {
     for (const kind of ["worker", "edge"] as const) {
       const { logPath } = setupFakeDocker()
-      process.env.FAKE_DOCKER_MODE = "runfail"
+      process.env.FAKE_DOCKER_MODE = "createfail"
       const error =
         kind === "worker"
           ? await new DockerWorkerRuntime({
@@ -447,7 +447,7 @@ describe("Docker runtime adapters keep secrets out of argv and redact errors (it
       assert.ok(error instanceof Error)
       assertNoSentinels(error.message, `${kind} start error`)
       const log = readFileSync(logPath, "utf8")
-      const name = /CALL:.* run -d --name (\S+)/.exec(log)?.[1]
+      const name = /CALL:.* create --name (\S+)/.exec(log)?.[1]
       assert.ok(name, log)
       assert.match(log, new RegExp(`CALL:.* rm -v ${name}`))
       if (kind === "worker") {
@@ -780,7 +780,10 @@ SigBlk:\t${blocked}
 
 describe("Docker runtimes depend on nothing that another process kept in memory (round 6)", () => {
   // A scripted Docker whose answers come from a JSON table keyed by a fragment of the arguments.
-  const scripted = (answers: Record<string, { out?: string; err?: string; code?: number }>) => {
+  const scripted = (
+    answers: Record<string, { out?: string; err?: string; code?: number }>,
+    delayMs = 0
+  ) => {
     const directory = mkdtempSync(join(tmpdir(), "portfolio-scripted-docker-"))
     tempDirectories.push(directory)
     const logPath = join(directory, "argv.log")
@@ -794,7 +797,7 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
       .join("\n")
     writeFileSync(
       join(directory, "docker"),
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${logPath}'\ncase "$*" in\n${cases}\nesac\nexit 0\n`,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${logPath}'\n${delayMs > 0 ? `sleep 0.${String(delayMs).padStart(3, "0")}` : ""}\ncase "$*" in\n${cases}\nesac\nexit 0\n`,
       { mode: 0o755 }
     )
     process.env.PATH = `${directory}:${originalPath ?? ""}`
@@ -857,10 +860,11 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
       { probe: { code: 127, err: "OCI runtime exec failed" }, unready: false },
       { probe: { code: 1, err: "Error response from daemon: timeout" }, unready: false },
     ]
+    // Every Docker answer takes 50 ms, as a machine under load would make it.
     for (const { probe, unready } of cases) {
-      scripted({ " exec ": probe, ...label, ...secretEnv, ...running })
+      scripted({ " exec ": probe, ...label, ...secretEnv, ...running }, 50)
       const error: unknown = await edgeRuntime()
-        .waitReady(instance, 120)
+        .waitReady(instance, 1_000)
         .then(
           () => undefined,
           (caught: unknown) => caught
@@ -872,7 +876,7 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
       assert.match(error.message, unready ? /did not become ready/ : /could not probe/)
     }
     scripted({ "State.Status": { code: 1, err: "Cannot connect to the Docker daemon" } })
-    await assert.rejects(() => edgeRuntime().waitReady(instance, 120), /could not probe/)
+    await assert.rejects(() => edgeRuntime().waitReady(instance, 1_000), /could not probe/)
     await assert.rejects(() => edgeRuntime().isAlive(instance), /docker inspect .* failed/)
     // Docker hangs: the limit is the caller's, and the slot is not blamed for it.
     setupFakeDocker()
@@ -910,7 +914,7 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
   *ready-command*) sleep 0.05; echo '["probe"]';;
   inspect*State.Status*) sleep 0.05; echo 'running|0|0|2026-01-01T00:00:00Z';;
 esac`)
-    const limits = [700, 1_500, 5_000, 5_230, 5_260, 5_290, 6_050]
+    const limits = [3_000, 3_500, 5_000, 5_230, 5_260, 5_290, 6_050]
     const errors = await Promise.all(
       limits.map((limit) =>
         edgeRuntime()
@@ -980,7 +984,7 @@ exit 0`)
         assert.deepEqual(error.details["containerIds"], ["late-one"])
         const started = String(error.details["startedContainerId"])
         const calls = docker.calls().filter((call) => !call.startsWith("inspect"))
-        assert.ok(calls.some((call) => call.startsWith(`run -d --name ${started} `)))
+        assert.ok(calls.some((call) => call.startsWith(`create --name ${started} `)))
         assert.ok(calls.includes(`kill --signal SIGTERM ${started}`))
         assert.equal(calls.includes(`rm -v ${started}`), stops, "removed only once it stopped")
         assert.equal(
@@ -991,10 +995,10 @@ exit 0`)
     }
   })
 
-  it("lets a container drain when its docker run gave up with it already running", async () => {
+  it("lets a container drain when its docker start gave up with it already running", async () => {
     for (const exits of [true, false]) {
       const docker = programmed(`case "$1" in
-  run) echo 'timeout waiting for the daemon' >&2; exit 125;;
+  start) echo 'timeout waiting for the daemon' >&2; exit 125;;
   kill) ${exits ? "exit 0" : "echo daemon error >&2; exit 1"};;
   inspect) [ "$count" -lt 3 ] && status=running || status=${exits ? "exited" : "running"}
     echo "$status|0|0|2026-01-01T00:00:00Z";;
@@ -1013,7 +1017,9 @@ exit 0`)
           (caught: unknown) => caught
         )
       const calls = docker.calls()
-      const name = / --name (\S+)/.exec(String(calls.find((call) => call.startsWith("run "))))?.[1]
+      const name = / --name (\S+)/.exec(
+        String(calls.find((call) => call.startsWith("create ")))
+      )?.[1]
       assert.match(String(error), /timeout waiting for the daemon/)
       const steps = calls.filter((call) => /^(kill|rm) /.test(call))
       assert.deepEqual(
@@ -1075,7 +1081,10 @@ echo 'exited|0|0|2026-01-01T00:00:00Z'`)
         "rm -v old-one": { code: 1, err: "container is running: stop the container" },
         "rm -v absent": { code: 1, err: "Error: No such container: absent" },
       })
-      const input = { keep: ["active-one"], recorded: ["absent", "recorded-one", "active-one"] }
+      const input = {
+        keep: ["active-one"],
+        recorded: ["old-one", "absent", "recorded-one", "active-one"],
+      }
       const cleanup =
         kind === "edge"
           ? await edgeRuntime().removeStopped({ service: "api", ...input })
@@ -1161,9 +1170,9 @@ await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 })
     }
   }
 
-  it("removes the env-file of a process killed during docker run on the next start, but never one in use", async () => {
+  it("removes the env-file of a process killed during docker create on the next start, but never one in use", async () => {
     setupFakeDocker()
-    process.env.FAKE_DOCKER_MODE = "runhang"
+    process.env.FAKE_DOCKER_MODE = "createhang"
     const { directory, restore } = isolateTemporaryDirectory()
     const owner = await startHanging(directory)
     try {
@@ -1171,7 +1180,7 @@ await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 })
       assert.ok(abandoned)
       assert.match(readFileSync(join(directory, abandoned, "env"), "utf8"), /SENTINEL/)
       const startAnother = async () => {
-        process.env.FAKE_DOCKER_MODE = "runfail"
+        process.env.FAKE_DOCKER_MODE = "createfail"
         await assert.rejects(() =>
           new DockerEdgeSlotRuntime({
             environmentId: "test-env",

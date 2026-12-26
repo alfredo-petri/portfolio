@@ -30,22 +30,38 @@ export const READINESS_DIAGNOSTIC_ALLOWANCE_MS = 30_000
 export const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error)
 
+// What the deadlines of an operation run on.
+export type Time = {
+  // Milliseconds since any fixed moment.
+  now(): number
+  // Calls `run` once after that long, unless the returned function cancels it first.
+  after(ms: number, run: () => void): () => void
+}
+
+export const realTime: Time = {
+  now: () => Date.now(),
+  after: (ms, run) => {
+    const timer = setTimeout(run, ms)
+    return () => clearTimeout(timer)
+  },
+}
+
 export const withTimeout = async <T,>(
   promise: Promise<T>,
   timeoutMs: number,
-  label: string
+  label: string,
+  time: Time = realTime
 ): Promise<T> => {
-  let timer: NodeJS.Timeout | undefined
+  let cancel = () => {}
   const timeout = new Promise<never>((_resolve, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${label} timed out after ${timeoutMs} ms`)),
-      timeoutMs
+    cancel = time.after(timeoutMs, () =>
+      reject(new Error(`${label} timed out after ${timeoutMs} ms`))
     )
   })
   try {
     return await Promise.race([promise, timeout])
   } finally {
-    if (timer) clearTimeout(timer)
+    cancel()
   }
 }
 
@@ -57,7 +73,8 @@ export const observeHealth = async <I,>(
     isAlive(instance: I): Promise<boolean>
   },
   instance: I,
-  startupTimeoutMs: number
+  startupTimeoutMs: number,
+  time: Time = realTime
 ): Promise<{ readonly health: SlotHealth; readonly cause: string }> => {
   const window = Math.min(startupTimeoutMs, READINESS_WINDOW_MS)
   let cause = "the readiness probe failed"
@@ -65,7 +82,8 @@ export const observeHealth = async <I,>(
     const ready = await withTimeout(
       runtime.waitReady(instance, window),
       window + READINESS_DIAGNOSTIC_ALLOWANCE_MS,
-      "readiness observation"
+      "readiness observation",
+      time
     )
     if (ready) return { health: "ready", cause: "" }
   } catch (error) {

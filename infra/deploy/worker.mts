@@ -4,11 +4,13 @@
 // previously signalled process is never reactivated or signalled again.
 import {
   READINESS_DIAGNOSTIC_ALLOWANCE_MS,
+  messageOf,
   observeHealth,
   withTimeout,
   type Unavailable,
   type UnavailableAlert,
 } from "./health.mts"
+import { ownedBy, ownsInstance } from "./owned.mts"
 import {
   activeContainerIdFor,
   activeSlotOf,
@@ -16,6 +18,7 @@ import {
   otherSlotOf,
   OrchestratorError,
   ORPHAN_SLOT_CONTAINER,
+  SLOT_OBSERVATION_FAILED,
   STATE_MISSING,
   type ContainerCleanup,
   type DrainingProcessRecord,
@@ -31,6 +34,7 @@ export type WorkerInstance = {
   readonly digest: string
   readonly generation: number
   readonly containerId: string
+  readonly managed?: boolean
 }
 
 export type WorkerExit = {
@@ -50,6 +54,9 @@ export interface WorkerRuntime {
   // Sends SIGTERM once. The orchestrator guarantees it is never called twice for one container.
   signalTerm(instance: WorkerInstance): Promise<void>
   waitExited(instance: WorkerInstance, timeoutMs: number): Promise<WorkerExit>
+  // Every container of the slot that has not ended, whoever started it, `except` the ones that these
+  // recorded IDs name. One that was created and not started yet counts.
+  liveInSlot(input: { slot: Slot; except?: readonly string[] }): Promise<string[]>
   // Throws when the container cannot be observed: that is never reported as a stopped container.
   isAlive(instance: WorkerInstance): Promise<boolean>
   // Removes the stopped worker containers except `keep`, plus the `recorded` ones. Never removes a
@@ -57,6 +64,7 @@ export interface WorkerRuntime {
   removeStopped(input: {
     keep: readonly string[]
     recorded: readonly string[]
+    intentSlots?: readonly Slot[]
   }): Promise<ContainerCleanup>
 }
 
@@ -268,9 +276,11 @@ export class WorkerOrchestrator {
       const history = records.flatMap((record) =>
         (record.drainingProcesses ?? []).map((entry) => entry.containerId)
       )
+      const ownership = ownedBy(await this.options.store.readService("worker"), alsoRecorded)
       cleanup = await this.options.runtime.removeStopped({
         keep: [...ids(false), ...history],
         recorded: [...new Set([...ids(true), ...alsoRecorded])],
+        ...(ownership.intentSlots.length > 0 ? { intentSlots: ownership.intentSlots } : {}),
       })
     } catch (error) {
       cleanup = {
@@ -294,6 +304,75 @@ export class WorkerOrchestrator {
         error,
       })
     }
+    for (const entry of cleanup.leftBehind ?? []) {
+      this.options.onLog?.({
+        event: "deploy.worker.container-unproven",
+        container_id: entry.containerId,
+        ...(entry.slot ? { slot: entry.slot } : {}),
+      })
+    }
+  }
+
+  private async signalOwned(instance: WorkerInstance): Promise<void> {
+    const state = await this.options.store.readService("worker")
+    const ownership = ownedBy(state)
+    if (!ownsInstance(ownership, instance)) return
+    await this.options.runtime.signalTerm(instance)
+  }
+
+  // The state is only true while each slot has the containers that it records and no other: a second
+  // worker would claim jobs, and no operation would ever stop it. When there is any, the ones that do
+  // not run are removed before the answer: the lock is held, so the operation that created them is
+  // dead, and what Docker removed cannot be started by a client that outlived it.
+  private async refuseUnrecorded(state: ServiceState): Promise<void> {
+    for (const { slot, ...record } of Object.values(state.slots)) {
+      const except = [
+        ...(record.state !== "retired" && record.containerId ? [record.containerId] : []),
+        ...(record.drainingProcesses ?? []).map(({ containerId }) => containerId),
+      ]
+      const find = () =>
+        this.options.runtime.liveInSlot({ slot, except }).catch((error: unknown) => {
+          throw new OrchestratorError(
+            SLOT_OBSERVATION_FAILED,
+            `could not list the containers of worker slot ${slot}: ${messageOf(error)}`,
+            { service: "worker", slot }
+          )
+        })
+      if ((await find()).length === 0) continue
+      await this.removeStopped()
+      const containerIds = await find()
+      if (containerIds.length === 0) continue
+      throw new OrchestratorError(
+        ORPHAN_SLOT_CONTAINER,
+        `worker slot ${slot} has container(s) that the state does not record: ${containerIds.join(", ")}; stop them first`,
+        { service: "worker", slot, containerIds }
+      )
+    }
+  }
+
+  // Before a container is created: from here on this process may die at any point, and the slot itself
+  // says so. The state that records the new worker replaces it.
+  private async saveIntent(slot: Slot): Promise<void> {
+    const record = (await this.options.store.readService("worker")).slots[slot]
+    const retirementBlockedAt = this.clock.now().toISOString()
+    await this.options.store.saveSlot({ ...record, retirementBlockedAt })
+  }
+
+  // Only once nothing unrecorded is seen in the slots.
+  private async clearIntent(): Promise<ServiceState> {
+    const state = await this.options.store.readService("worker")
+    if (Object.values(state.slots).every((record) => !record.retirementBlockedAt)) return state
+    await this.refuseUnrecorded(state)
+    // The intent still in the state proves the stopped leftovers of its slot are ours.
+    await this.removeStopped()
+    const current = await this.options.store.readService("worker")
+    for (const record of Object.values(current.slots)) {
+      if (!record.retirementBlockedAt) continue
+      const ended = { ...record }
+      Reflect.deleteProperty(ended, "retirementBlockedAt")
+      await this.options.store.saveSlot(ended)
+    }
+    return this.options.store.readService("worker")
   }
 
   // The new worker may already have claimed jobs, so it is only removed once it is seen stopped.
@@ -303,7 +382,7 @@ export class WorkerOrchestrator {
     let cause = "it did not exit in time"
     try {
       if (await this.options.runtime.isAlive(instance)) {
-        await this.options.runtime.signalTerm(instance)
+        await this.signalOwned(instance)
       }
       const { drainTimeoutMs } = this.options.timing
       stopped = (await this.options.runtime.waitExited(instance, drainTimeoutMs)).exited
@@ -495,8 +574,18 @@ export class WorkerOrchestrator {
     return observeHealth(runtime, instance, timing.startupTimeoutMs)
   }
 
-  private swapTo(request: SwapRequest): Promise<WorkerDeployResult> {
-    return this.closing(() => this.swap(request))
+  private async swapTo(request: SwapRequest): Promise<WorkerDeployResult> {
+    await this.refuseUnrecorded(request.state)
+    return this.closing(() =>
+      this.swap(request).catch(async (error: unknown) => {
+        // A container that is still there, or that cannot be looked for, keeps the intent.
+        await this.clearIntent().catch((cause: unknown) => {
+          const event = "deploy.worker.intent-kept"
+          this.options.onLog?.({ event, slot: request.targetSlot, error: messageOf(cause) })
+        })
+        throw error
+      })
+    )
   }
 
   private async swap({
@@ -521,6 +610,7 @@ export class WorkerOrchestrator {
         : []
     // The new record replaces the retired one, so what it still names is removed first.
     await this.removeStopped()
+    await this.step("intent-save", () => this.saveIntent(targetSlot))
     const newInstance = await this.step("startup", () =>
       this.options.runtime.start({
         slot: targetSlot,
@@ -529,6 +619,9 @@ export class WorkerOrchestrator {
         ...(knownContainerIds.length > 0 ? { knownContainerIds } : {}),
       })
     )
+    // A container that another dead operation left created in this slot is ours by the intent saved
+    // above; while it is only created it is removed here, before it could be started.
+    await this.removeStopped()
     let ready: boolean
     let readinessError: unknown
     try {
@@ -649,7 +742,10 @@ export class WorkerOrchestrator {
       // works and the previous state is still true.
       const { health, cause } = await this.observe(newInstance)
       if (health !== "ready") {
-        await this.step("state-restore", () => this.options.store.saveService(state))
+        const retirementBlockedAt = this.clock.now().toISOString()
+        const target = { ...priorTargetRecord, retirementBlockedAt }
+        const slots = { ...state.slots, [targetSlot]: target } as Record<Slot, SlotRecord>
+        await this.step("state-restore", () => this.options.store.saveService({ ...state, slots }))
         await this.stopUnusedNew(newInstance)
         throw failure(
           "readiness",
@@ -659,7 +755,7 @@ export class WorkerOrchestrator {
           { service: "worker", mode, targetSlot, activeSlot }
         )
       }
-      await this.step("shutdown", () => this.options.runtime.signalTerm(oldInstance))
+      await this.step("shutdown", () => this.signalOwned(oldInstance))
     }
     this.options.onLog?.({
       event: "deploy.worker.promoted",
@@ -859,7 +955,9 @@ export class WorkerOrchestrator {
   }> {
     return this.withLock("worker-retire", async () => {
       const state = await this.ensureState()
-      return this.closing(() => this.retireDraining(state))
+      await this.refuseUnrecorded(state)
+      const settled = await this.clearIntent()
+      return this.closing(() => this.retireDraining(settled))
     })
   }
 

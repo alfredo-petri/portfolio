@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, it } from "node:test"
 
+import { COMMANDS, EXIT } from "../../command.mts"
+
 const GUIDE = resolve(import.meta.dirname, "../../../../aicontext/infraestrutura.md")
 
 describe("P3o infrastructure guide formatting (item 15)", () => {
@@ -38,10 +40,17 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       "active_slot_not_ready",
       "slot_unobservable",
       "recover-generation",
+      "late_command_running",
     ]) {
       assert.match(section, new RegExp(`^\\|.*${sign}.*\\|.*\\|.+\\|$`, "m"), sign)
     }
     assert.match(section, /docker kill --signal SIGTERM/)
+    // Where the CLI may die, for every command that changes something.
+    const windows = section.slice(section.indexOf("| Operação e ponto |")).split("\n\n")[0] ?? ""
+    for (const command of COMMANDS.filter((name) => name !== "status")) {
+      assert.match(windows, new RegExp(`^\\|[^|]*\`${command}\``, "m"), command)
+    }
+    assert.match(section, /^\| `loaded_include_unproven` em `status`.*\| `recover\(\)` \|$/m)
     assert.match(section, /recusa de um serviço .* interrompe o `recover\(\)` inteiro/)
     assert.match(section, /^\|.*more than one container runs in.*StartedAt.*\|$/m)
     assert.match(section, /Se só o `exec` falha.*`docker stop <id>` e `recover\(\)`/)
@@ -55,29 +64,57 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     )
   })
 
-  it("registers the mandatory P3o pendings before the CLI and production use", () => {
+  it("documents every exit code and command of the CLI", () => {
     const guide = readFileSync(GUIDE, "utf8")
-    const start = guide.indexOf(
-      "### Pendências obrigatórias antes da CLI e do uso em produção (P3o)"
-    )
+    const start = guide.indexOf("### CLI de operação (P3y)")
+    assert.ok(start >= 0)
+    const section = guide.slice(start, guide.indexOf("\n### Pendências", start))
+    for (const code of Object.values(EXIT))
+      assert.match(section, new RegExp(`^\\| \`${code}\` \\|`, "m"))
+    assert.match(section, /`KillMode=mixed`/)
+    for (const command of COMMANDS) assert.match(section, new RegExp(`^\\| \`${command}\\b`, "m"))
+  })
+
+  it("explains every problem that the final check names", () => {
+    const guide = readFileSync(GUIDE, "utf8")
+    const source = readFileSync(resolve(import.meta.dirname, "../../inspection.mts"), "utf8")
+    const codes = [...source.matchAll(/code: "(\w+)"/g)].map(([, code = ""]) => code)
+    assert.ok(codes.length > 6)
+    for (const code of new Set([
+      ...codes,
+      "active_slot_stopped",
+      "state_unreadable",
+      "inspection_failed",
+    ])) {
+      assert.match(guide, new RegExp(`^\\|.*\`${code}\`.*\\|$`, "m"), code)
+    }
+  })
+
+  it("registers what is still mandatory before production use", () => {
+    const guide = readFileSync(GUIDE, "utf8")
+    const start = guide.indexOf("### Pendências obrigatórias antes do uso em produção (P3o)")
     assert.ok(start >= 0)
     const section = guide.slice(start, guide.indexOf("\n**Troca borda", start))
-    assert.match(section, /CLI para `promote`, `rollback`, `retire` e `recover`/)
-    assert.match(
-      section,
-      /código diferente de zero em todo resultado em que o serviço não esteja no ar/
-    )
-    assert.match(section, /restart policy, limites/)
-    assert.match(section, /`restarting`, que o Docker e o orquestrador contam como vivo/)
-    assert.match(section, /rotação de log/)
-    assert.match(section, /múltiplas redes/)
+    assert.match(section, /não use o orquestrador em produção/)
     for (const service of ["web-a", "api-a", "rum-a", "worker"]) {
       assert.match(section, new RegExp(`\`${service}\`.*rótulos`))
     }
-    assert.match(section, /Estado inicial/)
-    assert.match(section, /`retire\(\)` periódico/)
     assert.match(section, /`portfolio\.service` e os slots/)
-    assert.match(section, /Adaptador do Nginx do host/)
-    assert.match(section, /título `nginx: worker process`/)
+    assert.match(section, /Timer do `retire`/)
+    assert.match(section, /Node 26 no host/)
+    assert.match(section, /fora do `PATH` geral/)
+    assert.match(section, /teste que recuse nas demais/)
+    assert.doesNotMatch(section, /decisão pendente do proprietário/)
+    assert.match(section, /Manifesto final selado/)
+  })
+  it("registers the owner exception for Node on the host in the decisions", () => {
+    const decisions = readFileSync(
+      resolve(import.meta.dirname, "../../../../aicontext/decisoes.md"),
+      "utf8"
+    )
+    assert.match(decisions, /Exceção de Node no host para a CLI de deploy/)
+    assert.match(decisions, /infra\/deploy\/cli\.mts/)
+    assert.match(decisions, /timer do `retire`/)
+    assert.match(decisions, /Alternativa rejeitada/)
   })
 })
