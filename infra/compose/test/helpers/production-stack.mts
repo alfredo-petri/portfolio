@@ -252,12 +252,25 @@ export class ProductionStack {
     return this.compose(["ps", "--all", "--quiet", service]).stdout.trim()
   }
 
-  state(service: string): string {
+  // The services of the last `configure`, without the relay of the tests.
+  services(): string[] {
+    return this.compose(["config", "--services"])
+      .stdout.split("\n")
+      .filter((name) => name && name !== RELAY)
+  }
+
+  inspect(service: string, format: string): string | undefined {
     const id = this.container(service)
-    if (!id) return "missing"
-    const format =
-      "{{.State.Status}} {{.State.ExitCode}}{{if .State.Health}} {{.State.Health.Status}}{{end}}"
-    return docker(["inspect", "--format", format, id]).stdout.trim()
+    return id ? docker(["inspect", "--format", format, id]).stdout.trim() : undefined
+  }
+
+  state(service: string): string {
+    return (
+      this.inspect(
+        service,
+        "{{.State.Status}} {{.State.ExitCode}}{{if .State.Health}} {{.State.Health.Status}}{{end}}"
+      ) ?? "missing"
+    )
   }
 
   logs(service: string): string {

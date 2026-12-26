@@ -217,6 +217,24 @@ describe("host alert evaluator (Spec 004, 10.2, D-036, T18)", { concurrency: 4 }
     ])
   })
 
+  it("reports a container that is never healthy in any state of its crash loop", async (t) => {
+    for (const [status, health] of [
+      ["created", null],
+      ["running", "starting"],
+      ["running", "unhealthy"],
+      ["restarting", "unhealthy"],
+      ["exited", "unhealthy"],
+    ] as const) {
+      const host = await startHost(t)
+      Object.assign(container(host, "signoz-clickhouse"), { status, health })
+      await host.run(7)
+      assert.equal(host.sink.mails.length, 1, status)
+      const shown = status === "running" ? health : status
+      const detail = `detail: container signoz-clickhouse is ${shown}`
+      assert.ok(must(host.sink.mails[0]).text.includes(detail), detail)
+    }
+  })
+
   it("sends a new detail of an open alert once, with a pause between e-mails", async (t) => {
     const host = await startHost(t)
     container(host, "signoz-clickhouse").status = "exited"
