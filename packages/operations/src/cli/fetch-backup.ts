@@ -1,0 +1,144 @@
+import { parseArgs } from "node:util"
+
+import { downloadRestoration, listRemoteBackupSets } from "../backup-download.ts"
+import { createS3ErasureDestination } from "../erasure-destination.ts"
+import { acquireOperationLock } from "../lock.ts"
+import { setAsideBatch } from "../rejected-batches.ts"
+import { configInventorySchema, restorationPaths } from "../restoration-files.ts"
+import { s3StorageFromEnv } from "../s3.ts"
+import { readSigningPublicKeys } from "../signing-keys.ts"
+import {
+  describeSafely,
+  INPUT_PREFIXES,
+  printableName,
+  readPrivateJson,
+  requireEnv,
+  S3_PREFIXES,
+  UsageError,
+  write,
+} from "./support.ts"
+
+const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period>
+       fetch-backup --set-aside <erasures|hold>/<key> <--dry-run | --confirm <code>>
+  --list       shows the backups and how many complete erasure batches the storage has
+  --set        downloads and verifies one backup, its config packages and every erasure batch
+  --set-aside  takes a damaged batch that the storage no longer has out of the union
+Required: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and
+PORTFOLIO_R2_SECRET_ACCESS_KEY of a read-only token and, except for --list, PORTFOLIO_RESTORATION_DIRECTORY and
+PORTFOLIO_SIGNING_PUBLIC_KEYS. --set also needs PORTFOLIO_CONFIG_INVENTORY_FILE.
+`
+
+const SAFE_FAILURE_PREFIXES = [
+  ...INPUT_PREFIXES,
+  ...S3_PREFIXES,
+  "backup file ",
+  "backup manifest ",
+  "backup set must be ",
+  "config package ",
+  "erasure batch ",
+  "erasure object ",
+  "local backup ",
+  "manifest signing key ",
+  "remote backup ",
+  "the working directory already holds another backup",
+] as const
+
+const main = async (): Promise<void> => {
+  process.umask(0o077)
+  const env = process.env
+  let lock: Awaited<ReturnType<typeof acquireOperationLock>> | undefined
+  try {
+    let values
+    try {
+      values = parseArgs({
+        options: {
+          list: { type: "boolean" },
+          set: { type: "string" },
+          "set-aside": { type: "string" },
+          "dry-run": { type: "boolean" },
+          confirm: { type: "string" },
+        },
+      }).values
+    } catch {
+      throw new UsageError()
+    }
+    const { list, set, "set-aside": setAside, "dry-run": dryRun, confirm } = values
+    const chosen = [list === true, set !== undefined, setAside !== undefined].filter(Boolean).length
+    const confirmed = (dryRun === true) !== (confirm !== undefined)
+    const plain = dryRun !== true && confirm === undefined
+    if (chosen !== 1 || (setAside === undefined ? !plain : !confirmed)) throw new UsageError()
+    for (const name of ["ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"]) {
+      requireEnv(env, `PORTFOLIO_R2_${name}`)
+    }
+    const storage = s3StorageFromEnv(env)
+    if (list === true) {
+      const sets = await listRemoteBackupSets(storage)
+      if (sets.length === 0) throw new Error("remote backup storage has no backup set")
+      const [erasures, hold] = await Promise.all(
+        ["erasures/", "hold/"].map((prefix) => createS3ErasureDestination(storage, prefix).list!())
+      )
+      const counts = `batches in the storage: erasures=${erasures!.length} hold=${hold!.length}`
+      await write(process.stdout, `${[...sets, counts].join("\n")}\n`)
+      return
+    }
+    const directory = requireEnv(env, "PORTFOLIO_RESTORATION_DIRECTORY")
+    const signingPublicKeys = readSigningPublicKeys(env)
+    if (!signingPublicKeys) throw new UsageError("Missing: PORTFOLIO_SIGNING_PUBLIC_KEYS\n")
+    if (setAside !== undefined) {
+      const result = await setAsideBatch({
+        storage,
+        target: { endpoint: env.PORTFOLIO_R2_ENDPOINT!, bucket: env.PORTFOLIO_R2_BUCKET! },
+        directory,
+        name: setAside,
+        signingPublicKeys,
+        ...(confirm === undefined ? {} : { confirmationCode: confirm }),
+      })
+      const outcome = result.executed
+        ? "batch set aside; its files are in rejected/"
+        : `nothing was changed; to execute: fetch-backup --set-aside ${setAside} --confirm ${result.confirmationCode}`
+      await write(process.stdout, `${[...result.summary, outcome].join("\n")}\n`)
+      return
+    }
+    const inventory = readPrivateJson(env, "PORTFOLIO_CONFIG_INVENTORY_FILE", configInventorySchema)
+    lock = await acquireOperationLock(restorationPaths(directory).state)
+    const report = await downloadRestoration({
+      storage,
+      set: set!,
+      directory,
+      signingPublicKeys,
+      inventory,
+    })
+    const { manifest, latest } = report
+    const lines = [
+      `backup downloaded: id=${manifest.id} snapshot_at=${manifest.snapshotAt} erasure_sequence=${manifest.erasureSequence}`,
+      `config packages: ${report.configVersions.map((version) => `v${version}`).join(", ")}`,
+      `erasure batches: erasures=${report.batches.erasures} hold=${report.batches.hold}`,
+      latest === null
+        ? "latest erasure batch: none"
+        : `latest erasure batch: key=${latest.key} sequence=${latest.sequence} coverage=${latest.coverageAt}`,
+      ...report.expired.map((key) => `expired erasure batch, replaced by a newer one: ${key}`),
+      ...(report.ignoredHoldObjects > 0
+        ? [`hold/ has ${report.ignoredHoldObjects} objects that are not erasure batches`]
+        : []),
+    ]
+    await write(process.stdout, `${lines.join("\n")}\n`)
+    for (const { key, blocking } of report.incomplete) {
+      const effect = blocking
+        ? "newer than the latest complete one or unsigned; the restoration refuses it"
+        : "older than the latest complete one"
+      await write(process.stderr, `incomplete erasure batch: ${printableName(key)} (${effect})\n`)
+      if (blocking) process.exitCode = 1
+    }
+  } catch (error) {
+    if (error instanceof UsageError) await write(process.stderr, `${error.message}${USAGE}`)
+    else {
+      const cause = describeSafely(error, SAFE_FAILURE_PREFIXES)
+      await write(process.stderr, `backup download failed${cause === null ? "" : `: ${cause}`}\n`)
+    }
+    process.exitCode = 1
+  } finally {
+    lock?.release()
+  }
+}
+
+await main()

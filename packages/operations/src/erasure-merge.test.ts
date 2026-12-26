@@ -1,160 +1,267 @@
 import { describe, expect, it } from "vitest"
 
+import { createErasureUnion, mergeErasureRegistry, type ErasureConflict } from "./erasure-merge.ts"
 import type { ErasureEntry } from "./formats.ts"
-import { mergeErasureRegistry, type ErasureMergeBatch } from "./erasure-merge.ts"
 
 const org = "0190d5a0-0000-7000-8000-00000000b301"
+const otherOrg = "0190d5a0-0000-7000-8000-00000000b3ff"
 const op = "0190d5a0-0000-7000-8000-00000000b302"
 const message = "0190d5a0-0000-7000-8000-00000000b303"
 
-const entry = (overrides: Partial<ErasureEntry> = {}): ErasureEntry => ({
+const STATES = {
+  pending: { state: "pending", stateVersion: 1, reason: null },
+  denied: { state: "denied", stateVersion: 2, reason: "denied" },
+  failed: { state: "denied", stateVersion: 2, reason: "failed" },
+  done: { state: "done", stateVersion: 2, reason: null },
+} as const satisfies Record<string, Pick<ErasureEntry, "state" | "stateVersion" | "reason">>
+type State = keyof typeof STATES
+
+const entry = (state: State, overrides: Partial<ErasureEntry> = {}): ErasureEntry => ({
   organizationId: org,
   operationId: op,
   messageId: message,
   occurredAt: "2026-12-23T10:00:00.000Z",
-  state: "pending",
-  stateVersion: 1,
-  reason: null,
   sequence: "5",
+  ...STATES[state],
   ...overrides,
 })
 
-const batch = (
-  entries: ErasureEntry[],
-  { sequence = "7", coverageAt = "2026-12-23T10:05:00.000Z" }: Partial<ErasureMergeBatch> = {}
-): ErasureMergeBatch => ({ entries, sequence, coverageAt })
+// Every source that can say something about an erasure. The final export and the recomposed one are
+// batches; the operations of the backup are part of the snapshot.
+const ORIGINS = ["snapshot", "earlier batch", "later batch"] as const
+type Origin = (typeof ORIGINS)[number]
+const COVERAGE: Record<Exclude<Origin, "snapshot">, string> = {
+  "earlier batch": "2026-12-23T09:00:00.000Z",
+  "later batch": "2026-12-23T12:00:00.000Z",
+}
 
-describe("erasure registry merge (Spec 004, 8.1, P3r)", () => {
-  it("keeps a denied batch over a pending snapshot (case a)", () => {
-    const result = mergeErasureRegistry(
-      [entry()],
-      [batch([entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "7" })])]
+const unite = (sources: ReadonlyArray<readonly [Origin, ErasureEntry]>) => {
+  const union = createErasureUnion()
+  for (const [origin, value] of sources) {
+    if (origin === "snapshot") union.addSnapshot([value], "snapshot")
+    else union.add({ entries: [value], sequence: value.sequence, coverageAt: COVERAGE[origin] })
+  }
+  return union.result()
+}
+
+// What survives when two sources disagree. No row mentions a date, a sequence or an origin, and the
+// matrix below proves that none of them changes the answer.
+const OUTCOME: Record<State, Record<State, { keeps: State; conflict: boolean }>> = {
+  pending: {
+    pending: { keeps: "pending", conflict: false },
+    denied: { keeps: "denied", conflict: false },
+    failed: { keeps: "failed", conflict: false },
+    done: { keeps: "done", conflict: false },
+  },
+  denied: {
+    pending: { keeps: "denied", conflict: false },
+    denied: { keeps: "denied", conflict: false },
+    failed: { keeps: "failed", conflict: true },
+    done: { keeps: "done", conflict: true },
+  },
+  failed: {
+    pending: { keeps: "failed", conflict: false },
+    denied: { keeps: "failed", conflict: true },
+    failed: { keeps: "failed", conflict: false },
+    done: { keeps: "done", conflict: true },
+  },
+  done: {
+    pending: { keeps: "done", conflict: false },
+    denied: { keeps: "done", conflict: true },
+    failed: { keeps: "done", conflict: true },
+    done: { keeps: "done", conflict: false },
+  },
+}
+
+const names = Object.keys(STATES) as State[]
+const matrix = names.flatMap((left) =>
+  names.flatMap((right) =>
+    ORIGINS.flatMap((leftOrigin) =>
+      ORIGINS.flatMap((rightOrigin) =>
+        (
+          [
+            ["1", "9"],
+            ["9", "1"],
+            ["5", "5"],
+          ] as const
+        ).map(([leftSequence, rightSequence]) => ({
+          left,
+          right,
+          leftOrigin,
+          rightOrigin,
+          leftSequence,
+          rightSequence,
+        }))
+      )
     )
+  )
+)
 
-    expect(result.entries).toEqual([
-      entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "7" }),
-    ])
-    expect(result.failedRequests).toEqual([])
-  })
-
-  it("lets the higher state version win and the batch tie-break even when older than the snapshot", () => {
-    const terminalSnapshot = entry({ state: "done", stateVersion: 2, sequence: "10" })
-    const pendingBatch = batch([entry({ state: "pending", sequence: "11" })], {
-      sequence: "11",
-    })
-    expect(mergeErasureRegistry([terminalSnapshot], [pendingBatch]).entries).toEqual([
-      entry({ state: "done", stateVersion: 2, sequence: "11" }),
-    ])
-
-    // Equal terminal stateVersion: a batch older than the snapshot still wins the tie, and the
-    // merged sequence never regresses below the snapshot sequence.
-    expect(
-      mergeErasureRegistry(
-        [entry({ state: "done", stateVersion: 2, sequence: "10" })],
-        [
-          batch([entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "4" })], {
-            sequence: "4",
-            coverageAt: "2026-12-22T12:00:00.000Z",
-          }),
-        ]
-      ).entries
-    ).toEqual([entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "10" })])
-
-    const olderBatch = batch(
-      [
-        entry({
-          state: "done",
-          stateVersion: 2,
-          sequence: "4",
-          occurredAt: "2026-12-22T00:00:00.000Z",
-        }),
-      ],
-      { sequence: "4", coverageAt: "2026-12-22T12:00:00.000Z" }
-    )
-    const laterBatch = batch(
-      [entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" })],
-      { sequence: "9", coverageAt: "2026-12-23T12:00:00.000Z" }
-    )
-    expect(mergeErasureRegistry([entry()], [olderBatch, laterBatch]).entries).toEqual([
-      entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" }),
-    ])
-  })
-
-  it("sorts batches by sequence and coverageAt regardless of input order", () => {
-    const lowerSequence = batch(
-      [entry({ state: "done", stateVersion: 2, reason: null, sequence: "4" })],
-      { sequence: "4", coverageAt: "2026-12-23T12:00:00.000Z" }
-    )
-    const higherSequence = batch(
-      [entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" })],
-      { sequence: "9", coverageAt: "2026-12-23T10:00:00.000Z" }
-    )
-    for (const order of [
-      [lowerSequence, higherSequence],
-      [higherSequence, lowerSequence],
-    ]) {
-      expect(mergeErasureRegistry([entry()], order).entries).toEqual([
-        entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" }),
-      ])
-    }
-
-    const earlierCoverage = batch(
-      [entry({ state: "done", stateVersion: 2, reason: null, sequence: "9" })],
-      { sequence: "9", coverageAt: "2026-12-23T09:00:00.000Z" }
-    )
-    const laterCoverage = batch(
-      [entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" })],
-      { sequence: "9", coverageAt: "2026-12-23T12:00:00.000Z" }
-    )
-    for (const order of [
-      [earlierCoverage, laterCoverage],
-      [laterCoverage, earlierCoverage],
-    ]) {
-      expect(mergeErasureRegistry([entry()], order).entries).toEqual([
-        entry({ state: "denied", stateVersion: 2, reason: "denied", sequence: "9" }),
-      ])
-    }
-  })
-
-  it("omits failed requests once another operation erased the same message", () => {
-    const otherOperation = "0190d5a0-0000-7000-8000-00000000b304"
-    const result = mergeErasureRegistry(
-      [
-        entry({ state: "denied", stateVersion: 2, reason: "failed", sequence: "8" }),
-        entry({
-          operationId: otherOperation,
-          state: "done",
-          stateVersion: 2,
-          reason: null,
-          sequence: "9",
-        }),
-      ],
-      []
-    )
-    expect(result.failedRequests).toEqual([])
-    expect(result.entries).toHaveLength(2)
-  })
-
-  it("reports failed denials separately without personal data", () => {
-    const result = mergeErasureRegistry(
-      [entry()],
-      [
-        batch([entry({ state: "denied", stateVersion: 2, reason: "failed", sequence: "8" })], {
-          sequence: "8",
-        }),
+describe("union of two sources (Spec 004, 8.1)", () => {
+  it.each(matrix)(
+    "$left/$leftOrigin/$leftSequence with $right/$rightOrigin/$rightSequence",
+    ({ left, right, leftOrigin, rightOrigin, leftSequence, rightSequence }) => {
+      const sources = [
+        [leftOrigin, entry(left, { sequence: leftSequence })],
+        [rightOrigin, entry(right, { sequence: rightSequence })],
+      ] as const
+      const { keeps, conflict } = OUTCOME[left][right]
+      const regressed =
+        (left === "pending" && right !== "pending" && leftSequence > rightSequence) ||
+        (right === "pending" && left !== "pending" && rightSequence > leftSequence)
+      const kinds: ErasureConflict["kind"][] = [
+        ...(conflict ? (["terminal-state"] as const) : []),
+        ...(regressed ? (["regression"] as const) : []),
       ]
-    )
+      // Reading the sources in the other order gives the same answer.
+      for (const order of [sources, [...sources].reverse()]) {
+        const result = unite(order)
+        expect(result.entries).toEqual([
+          entry(keeps, { sequence: leftSequence > rightSequence ? leftSequence : rightSequence }),
+        ])
+        expect(result.conflicts.map(({ kind }) => kind)).toEqual(kinds)
+        for (const found of result.conflicts) expect(found.operationId).toBe(op)
+      }
+    }
+  )
 
+  // The schema refuses these versions today. The rule must not depend on it.
+  const later = (["denied", "failed"] as const).flatMap((state) =>
+    ORIGINS.flatMap((origin) =>
+      ORIGINS.flatMap((doneOrigin) =>
+        (["1", "9"] as const).map((sequence) => ({ state, origin, doneOrigin, sequence }))
+      )
+    )
+  )
+  it.each(later)(
+    "keeps done against a $state of version 3 ($origin/$sequence, done in $doneOrigin)",
+    ({ state, origin, doneOrigin, sequence }) => {
+      const sources = [
+        [doneOrigin, entry("done")],
+        [origin, entry(state, { stateVersion: 3 as never, sequence })],
+      ] as const
+      for (const order of [sources, [...sources].reverse()]) {
+        const result = unite(order)
+        expect(result.entries).toEqual([entry("done", { sequence: sequence > "5" ? "9" : "5" })])
+        expect(result.conflicts).toEqual([
+          { kind: "terminal-state", organizationId: org, operationId: op },
+        ])
+      }
+    }
+  )
+
+  it("covers every state of the registry", () => {
+    const reachable = (["pending", "done", "denied"] as const).every((state) =>
+      Object.values(STATES).some((value) => value.state === state)
+    )
+    expect(reachable).toBe(true)
+    expect(Object.keys(OUTCOME).sort()).toEqual(Object.keys(STATES).sort())
+  })
+})
+
+describe("conflicts of identity", () => {
+  const other = "0190d5a0-0000-7000-8000-00000000b30a"
+
+  it.each(names.flatMap((left) => names.map((right) => [left, right] as const)))(
+    "refuses one operation (%s and %s) that names two messages, and names both sources",
+    (left, right) => {
+      const union = createErasureUnion()
+      union.add({
+        entries: [entry(left)],
+        sequence: "5",
+        coverageAt: COVERAGE["earlier batch"],
+        label: "erasures/K1",
+      })
+      expect(() =>
+        union.add({
+          entries: [entry(right, { messageId: other })],
+          sequence: "9",
+          coverageAt: COVERAGE["later batch"],
+          label: "erasures/K2",
+        })
+      ).toThrow(`erasure operation ${op} names two messages, in erasures/K1 and in erasures/K2`)
+    }
+  )
+
+  it("keeps an erasure that a later source moved to another organization, and reports it", () => {
+    const result = unite([
+      ["earlier batch", entry("done")],
+      ["later batch", entry("denied", { organizationId: otherOrg, sequence: "9" })],
+    ])
     expect(result.entries).toEqual([
-      entry({ state: "denied", stateVersion: 2, reason: "failed", sequence: "8" }),
+      entry("done"),
+      entry("denied", { organizationId: otherOrg, sequence: "9" }),
     ])
-    expect(result.failedRequests).toEqual([
-      {
-        organizationId: org,
-        operationId: op,
-        messageId: message,
-        occurredAt: "2026-12-23T10:00:00.000Z",
-      },
+    expect(result.conflicts).toEqual([
+      { kind: "organization", organizationId: org, operationId: op },
+      { kind: "organization", organizationId: otherOrg, operationId: op },
     ])
+  })
+
+  it("does not report the same operation identifier for different messages of two organizations", () => {
+    const result = unite([
+      ["earlier batch", entry("done")],
+      ["later batch", entry("denied", { organizationId: otherOrg, messageId: other })],
+    ])
+    expect(result.entries).toHaveLength(2)
+    expect(result.conflicts).toEqual([])
+  })
+
+  it("refuses a source that repeats an operation", () => {
+    expect(() =>
+      mergeErasureRegistry(
+        [],
+        [
+          {
+            entries: [entry("done"), entry("denied")],
+            sequence: "5",
+            coverageAt: COVERAGE["later batch"],
+          },
+        ]
+      )
+    ).toThrow("erasure batch has duplicate erasure entries for one operation")
+  })
+})
+
+describe("choice between entries of the same state", () => {
+  it("takes the batch over the snapshot, then the highest sequence and coverage", () => {
+    const at = (occurredAt: string, sequence = "5") => entry("done", { occurredAt, sequence })
+    const chosen = (sources: ReadonlyArray<readonly [Origin, ErasureEntry]>) =>
+      unite(sources).entries[0]!.occurredAt
+    const early = "2026-12-22T00:00:00.000Z"
+    const late = "2026-12-23T00:00:00.000Z"
+    expect(
+      chosen([
+        ["snapshot", at(late, "9")],
+        ["earlier batch", at(early, "1")],
+      ])
+    ).toBe(early)
+    expect(
+      chosen([
+        ["later batch", at(early, "1")],
+        ["earlier batch", at(late, "9")],
+      ])
+    ).toBe(late)
+    expect(
+      chosen([
+        ["later batch", at(early)],
+        ["earlier batch", at(late)],
+      ])
+    ).toBe(early)
+  })
+})
+
+describe("failed requests", () => {
+  it("reports them without personal data, until another operation erases the message", () => {
+    const failed = entry("failed", { sequence: "8" })
+    const { organizationId, operationId, messageId, occurredAt } = failed
+    expect(mergeErasureRegistry([failed], []).failedRequests).toEqual([
+      { organizationId, operationId, messageId, occurredAt },
+    ])
+    const erased = entry("done", {
+      operationId: "0190d5a0-0000-7000-8000-00000000b304",
+      sequence: "9",
+    })
+    expect(mergeErasureRegistry([failed, erased], []).failedRequests).toEqual([])
   })
 })

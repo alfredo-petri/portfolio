@@ -1871,7 +1871,7 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
           erasureSources: [{ kind: "erasures", destination: world.destination }],
         })
       )
-      expect(validated.batches.some((batch) => batch.source === "final")).toBe(true)
+      expect(validated.finalBatch?.source).toBe("final")
     } finally {
       await dropDatabase(adminUrl, name)
     }
@@ -1938,8 +1938,9 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
       erasureSources: [{ kind: "erasures", destination: unionDestination }],
     })
     const validated = await validateRestorationBundle(bundle)
-    const finalBatch = validated.batches.find((batch) => batch.source === "final")
-    expect(finalBatch).toBeDefined()
+    const finalBatch = validated.finalBatch
+    expect(finalBatch).not.toBeNull()
+    expect(finalBatch!.source).toBe("final")
     expect(finalBatch!.envelope.sequence).toBe("6")
     expect(finalBatch!.entries.map((entry) => entry.operationId).sort()).toEqual(
       [opA, opB, regressedEntry.operationId].sort()
@@ -2127,7 +2128,15 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
     })
     const restored = await restoreIntoNewDatabase(world, database, bundle(), { bootstrap: false })
     await dropDatabase(restored.adminUrl, restored.name)
-    expect(alerts).toEqual([])
+    expect(alerts).toEqual([
+      {
+        code: "erasure-batch-incomplete",
+        source: "erasures",
+        key: "20261224T095000000Z-residue",
+      },
+    ])
+    alerts.length = 0
+    rmSync(join(world.erasures, "20261224T095000000Z-residue"), { recursive: true })
 
     copyInto("20261224T095500000Z-envelope", "envelope.json")
     await expect(validateRestorationBundle(bundle())).rejects.toThrow()
@@ -2138,6 +2147,70 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
         key: "20261224T095500000Z-envelope",
       },
     ])
+  })
+
+  it("refuses a ciphertext-only batch newer than the last valid one and names it", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    world.clock.set("2026-12-24T10:05:00.000Z")
+    const valid = await world.destination.write(
+      await exportErasureBatch({
+        connectionString: database.backupUrl,
+        clock: world.clock,
+        ageRecipient: world.age.recipient,
+        signingPrivateKey: world.signing.privateKey,
+        keyRef: "host-ed25519:test-1",
+      })
+    )
+    const residue = (name: string): void => {
+      mkdirSync(join(world.erasures, name), { mode: 0o700 })
+      copyFileSync(
+        join(world.erasures, valid.key, "ciphertext.age"),
+        join(world.erasures, name, "ciphertext.age")
+      )
+    }
+    const alerts: RestorationAlert[] = []
+    const lossAt = new Date("2026-12-24T10:10:00.000Z")
+    const validate = (source: RestorationSource) => {
+      alerts.length = 0
+      return validateRestorationBundle({
+        ...buildBundle(world, database, backup, { source }),
+        alert: (alert) => alerts.push(alert),
+      })
+    }
+    const incomplete = (key: string) => ({
+      code: "erasure-batch-incomplete",
+      source: "erasures",
+      key,
+    })
+
+    residue("20261224T100459999Z-older")
+    const accepted = await validate({ kind: "total-loss", lossAt })
+    expect(accepted.coverage.totalLossException).toBe(false)
+    expect(alerts).toEqual([incomplete("20261224T100459999Z-older")])
+
+    for (const newer of ["20261224T100500000Z-same", "20261224T100700000Z-newer", "unknown-age"]) {
+      residue(newer)
+      await expect(validate({ kind: "total-loss", lossAt }), newer).rejects.toThrow(
+        `newer than the last valid one: ${newer}`
+      )
+      expect(alerts).toContainEqual(incomplete(newer))
+      rmSync(join(world.erasures, newer), { recursive: true })
+    }
+
+    // Only the audited total-loss exception of the owner accepts the interval it leaves uncovered.
+    residue("20261224T100700000Z-newer")
+    const audit: TotalLossAuditRecord[] = []
+    const excepted = await validate({
+      kind: "total-loss",
+      lossAt,
+      confirmation: totalLossConfirmation(audit),
+    })
+    expect(excepted.coverage.totalLossException).toBe(true)
+    expect(audit[0]!.exception).toContain("20261224T100700000Z-newer")
+    expect(audit[0]!.uncoveredFrom).toBe("2026-12-24T10:05:00.000Z")
   })
 
   it("alerts and blocks the whole union when one batch is rejected despite another valid batch", async () => {

@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-const DEFAULT_IMAGE =
+export const DEFAULT_PG_TOOLS_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 
 const script = (root: string, name: string, body: string): string => {
@@ -20,7 +20,7 @@ export const createPgToolWrappers = (): {
   cleanup: () => void
 } => {
   const directory = mkdtempSync(join(tmpdir(), "portfolio-ops-pg-tools-"))
-  const image = process.env.PORTFOLIO_BACKUP_POSTGRES_IMAGE ?? DEFAULT_IMAGE
+  const image = process.env.PORTFOLIO_BACKUP_POSTGRES_IMAGE ?? DEFAULT_PG_TOOLS_IMAGE
   const pgDump = script(
     directory,
     "pg_dump",

@@ -19,12 +19,14 @@ import {
   isObjectConflictError,
   isObjectNotFoundError,
   isTransientObjectStorageError,
+  retryTransient,
   StorageUnavailableError,
   type S3ObjectStorage,
 } from "./s3.ts"
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
 import { openSnapshot } from "./snapshot.ts"
 import { scanResiduals, withTempDirectory } from "./temp.ts"
+import { traceStage } from "./trace.ts"
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 
 const TEMP_PREFIX = "portfolio-remote-backup-"
@@ -284,17 +286,13 @@ const copyObjectsMetadata = async (
 ): Promise<Record<string, string>> => {
   const metadata: Record<string, string> = {}
   if (!storage.objectModifiedAt) return metadata
-  try {
-    for (const { key, role } of objects) {
-      metadata[objectCreatedMetadataName(role)] = (
-        await storage.objectModifiedAt(key)
-      ).toISOString()
-    }
-    return metadata
-  } catch {
-    // The copy matters more than its metadata: without it the verification reports the doubt.
-    return {}
+  // A copy without dates could later hide a loss inside the lock, so it is not published: the next
+  // attempt of the day finds the objects already uploaded and only repeats this step.
+  for (const { key, role } of objects) {
+    const createdAt = await retryTransient(() => storage.objectModifiedAt!(key))
+    metadata[objectCreatedMetadataName(role)] = createdAt.toISOString()
   }
+  return metadata
 }
 
 // Verifies a remote set using only public Ed25519 keys: signature, object hashes/sizes and the age
@@ -744,19 +742,23 @@ export const createExternalBackup = async (
           throwIfAborted(options.signal)
 
           const clearDumpPath = join(tempDirectory, "database.dump")
-          await runPgDump({
-            connectionString: options.connectionString,
-            snapshotId: snapshot.snapshotId,
-            outputPath: clearDumpPath,
-            binary: options.pgDumpBinary,
-            signal: options.signal,
-          })
+          await traceStage("pg_dump", () =>
+            runPgDump({
+              connectionString: options.connectionString,
+              snapshotId: snapshot.snapshotId,
+              outputPath: clearDumpPath,
+              binary: options.pgDumpBinary,
+              signal: options.signal,
+            })
+          )
           throwIfAborted(options.signal)
-          await verifyDump({
-            path: clearDumpPath,
-            binary: options.pgRestoreBinary,
-            signal: options.signal,
-          })
+          await traceStage("pg_restore --list", () =>
+            verifyDump({
+              path: clearDumpPath,
+              binary: options.pgRestoreBinary,
+              signal: options.signal,
+            })
+          )
           throwIfAborted(options.signal)
           const baselineDraft = {
             snapshotAt: toUtcTimestamp(snapshot.snapshotAt),

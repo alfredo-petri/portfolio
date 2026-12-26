@@ -4,11 +4,17 @@ import { gunzipSync, inflateSync, zstdDecompressSync } from "node:zlib"
 const REFUSED = "config payload must not contain a signing private key or unidentified key material"
 const TOO_LARGE = "config payload is too large to inspect for private keys"
 
+// The config-upload job runs with 256 MB. A payload of this size, whatever its content, is inspected
+// within that memory; decoded or compressed content that exceeds it is stopped by MAX_WINDOWS.
+export const MAX_CONFIG_PAYLOAD_BYTES = 48 * 1024
+export const CONFIG_PAYLOAD_TOO_LARGE = `${TOO_LARGE} (limit: ${MAX_CONFIG_PAYLOAD_BYTES} bytes)`
+
 // Nested encodings are followed this deep; anything deeper is refused instead of ignored.
 const MAX_DEPTH = 8
-const MAX_EXPANDED_BYTES = 8 * 1024 * 1024
+const MAX_EXPANDED_BYTES = 1024 * 1024
 // Each 32-byte window costs one key derivation (about 60 microseconds).
-const MAX_WINDOWS = 300_000
+// The largest accepted payload needs up to about 320,000, depending on its content.
+const MAX_WINDOWS = 450_000
 
 const SEED_BYTES = 32
 // Enough of a private key header to recognize it even when the rest is stored elsewhere.
@@ -28,9 +34,14 @@ const PRIVATE_LABEL =
   /BEGIN[^A-Za-z0-9]{0,8}(?:[A-Z0-9]+[^A-Za-z0-9]{1,4}){0,4}?PRIVATE[^A-Za-z0-9]{0,4}KEY/g
 const PRIVATE_BLOCK =
   /-----BEGIN ((?:RSA |EC )?PRIVATE KEY)-----([A-Za-z0-9+/=\s]*)-----END \1-----/g
+// Base64 of text that starts with "-----BEGIN ", up to its padding, even broken into lines.
+const ENCODED_PEM = /LS0tLS1CRUdJTi[A-Za-z0-9+/\s]*={0,2}/g
+const THROUGH_LAST_PRIVATE_KEY = /^[\s\S]*-----END (?:RSA |EC )?PRIVATE KEY-----/
 const FOREIGN_KEY_FORMATS =
   /AGE-SECRET-KEY-|PuTTY-User-Key-File|Private-Lines:|Private-key-format:|(?:minisign|signify)[^\n]{0,60}secret key/i
 const PRIVATE_NAME = /private[\s_.-]*key$/i
+// Header of a YAML block scalar; the value is in the lines below it.
+const BLOCK_SCALAR = /^[|>][-+0-9]{0,2}[ \t]*(?:#[^\n]*)?(?=\n|$)/
 const PRIVATE_ASSIGNMENT = /[A-Za-z0-9_.-]*private[_.-]?key["']?[ \t]*[:=][ \t]*(["']?)([^\n]*)/gi
 
 class ForbiddenKeyError extends Error {}
@@ -64,6 +75,29 @@ const isPermittedDer = (der: Buffer): boolean => {
     }
   }
   return false
+}
+
+// PEM text whose private keys are all permitted; the other blocks are inspected like any text.
+const isPermittedPem = (text: string): boolean => {
+  const blocks = [...text.matchAll(PRIVATE_BLOCK)]
+  return (
+    text.startsWith("-----BEGIN ") &&
+    blocks.length > 0 &&
+    blocks.every((block) => isPermittedDer(Buffer.from(block[2]!, "base64")))
+  )
+}
+
+const indentationOf = (line: string): number => /^[ \t]*/.exec(line)![0].length
+
+// The lines of a block scalar: every following line that is blank or deeper than its key.
+const blockScalarAt = (text: string, keyStart: number, headerEnd: number): string => {
+  const keyLine = text.slice(text.lastIndexOf("\n", keyStart) + 1)
+  const lines: string[] = []
+  for (const line of text.slice(headerEnd).split("\n").slice(1)) {
+    if (line.trim() !== "" && indentationOf(line) <= indentationOf(keyLine)) break
+    lines.push(line)
+  }
+  return lines.join("\n")
 }
 
 const parseJson = (text: string): unknown => {
@@ -106,6 +140,17 @@ const publicFromSeed = (seed: Buffer): string =>
     .export({ format: "der", type: "spki" })
     .subarray(SPKI_ED25519_PREFIX.length)
     .toString("latin1")
+
+const COMPRESSED_FORMATS = [
+  [(bytes: Buffer) => bytes[0] === 0x1f && bytes[1] === 0x8b, gunzipSync],
+  [(bytes: Buffer) => (bytes[0]! & 0x0f) === 8 && bytes.readUInt16BE(0) % 31 === 0, inflateSync],
+  [
+    // A frame, or a skippable frame before it.
+    (bytes: Buffer) =>
+      bytes.readUInt32LE(0) === 0xfd2fb528 || bytes.readUInt32LE(0) >>> 4 === 0x184d2a5,
+    zstdDecompressSync,
+  ],
+] as const
 
 const unescapeText = (text: string): string =>
   text
@@ -166,6 +211,9 @@ class PrivateKeyInspector {
   private readonly derived = new Map<string, string>()
 
   inspect(payload: unknown): void {
+    if (Buffer.byteLength(JSON.stringify(payload)) > MAX_CONFIG_PAYLOAD_BYTES) {
+      throw new ForbiddenKeyError(CONFIG_PAYLOAD_TOO_LARGE)
+    }
     this.value(payload)
     for (const publicKey of this.derived.values()) if (this.derived.has(publicKey)) refuse()
   }
@@ -188,13 +236,14 @@ class PrivateKeyInspector {
 
   // A value that calls itself a private key must be one of the permitted ones.
   private named(value: string): void {
-    const text = unescapeText(value).trim()
+    const text = unescapeText(value).trim().replace(BLOCK_SCALAR, "").trim()
     if (text === "" || /^["']?-----BEGIN /.test(text)) return
     const parsed = parseJson(value)
     if (typeof parsed === "object" && parsed !== null) {
       if (isPermittedJwk(parsed as Record<string, unknown>)) return
     }
-    if (!isPermittedDer(Buffer.from(text.replace(/["'\s]/g, ""), "base64"))) refuse()
+    const decoded = Buffer.from(text.replace(/["'\s]/g, ""), "base64")
+    if (!isPermittedDer(decoded) && !isPermittedPem(decoded.toString("latin1").trim())) refuse()
   }
 
   private text(text: string, depth: number): void {
@@ -209,12 +258,14 @@ class PrivateKeyInspector {
 
     const plain = unescapeText(text)
     if (FOREIGN_KEY_FORMATS.test(plain)) refuse()
-    const withoutPermitted = plain.replace(PRIVATE_BLOCK, (_block, _label, body: string) => {
-      const der = Buffer.from(body, "base64")
-      if (!isPermittedDer(der)) refuse()
-      this.bytes(der, depth + 1)
-      return "\n"
-    })
+    const withoutPermitted = plain
+      .replace(PRIVATE_BLOCK, (_block, _label, body: string) => {
+        const der = Buffer.from(body, "base64")
+        if (!isPermittedDer(der)) refuse()
+        this.bytes(der, depth + 1)
+        return "\n"
+      })
+      .replace(ENCODED_PEM, (run) => this.withoutEncodedPem(run, depth))
     if (withoutPermitted.match(PRIVATE_LABEL)) refuse()
     const fields = plain.replace(/["']/g, "").replace(/\s+/g, ",")
     if (
@@ -225,18 +276,36 @@ class PrivateKeyInspector {
     }
     for (const match of withoutPermitted.matchAll(PRIVATE_ASSIGNMENT)) {
       const assigned = match[1] ? match[2]!.split(match[1])[0]! : match[2]!.trim()
-      if (!/^[{["']/.test(assigned)) this.named(assigned)
+      if (BLOCK_SCALAR.test(assigned)) {
+        this.named(blockScalarAt(withoutPermitted, match.index, match.index + match[0].length))
+      } else if (!/^[{["']/.test(assigned)) this.named(assigned)
     }
 
     if (/^\s*["[{]/.test(text)) {
       this.value(parseJson(text), depth + 1)
     }
-    if (plain !== text) this.text(plain, depth + 1)
+    // Removing escapes only shortens the same text, so it does not spend a level: random data would
+    // otherwise reach the limit by chance.
+    if (plain !== text) this.text(plain, depth)
     const decoded = decodePercent(plain)
-    if (decoded !== plain) this.text(decoded, depth + 1)
+    if (decoded !== plain) this.text(decoded, depth)
     this.tokens(withoutPermitted, depth)
     this.tokens(withoutPermitted.replace(/[\s"',]+/g, ""), depth)
     this.tokens(withoutPermitted.replace(/[^A-Za-z0-9+/=]+/g, ""), depth)
+  }
+
+  // Drops the characters that encode permitted keys, whose lines would look like a cut PEM when read
+  // one by one. The decoded text is inspected, and whatever follows it stays in place.
+  private withoutEncodedPem(run: string, depth: number): string {
+    const pem = THROUGH_LAST_PRIVATE_KEY.exec(Buffer.from(run, "base64").toString("latin1"))?.[0]
+    if (pem === undefined || !isPermittedPem(pem)) return run
+    this.text(pem, depth + 1)
+    let remaining = Math.ceil(pem.length / 3) * 4
+    let index = 0
+    for (; remaining > 0 && index < run.length; index += 1) {
+      if (/\S/.test(run[index]!)) remaining -= 1
+    }
+    return `\n${run.slice(index)}`
   }
 
   private tokens(text: string, depth: number): void {
@@ -280,7 +349,9 @@ class PrivateKeyInspector {
     }
     if (looksLikePrivateDer(bytes) && !isPermittedDer(bytes.subarray(0, derLength(bytes)))) refuse()
     this.seeds(bytes)
-    for (const expand of [gunzipSync, inflateSync, zstdDecompressSync]) {
+    for (const [matches, expand] of COMPRESSED_FORMATS) {
+      // Each attempt allocates native buffers, so only a possible header is tried.
+      if (!matches(bytes)) continue
       let expanded: Buffer
       try {
         expanded = expand(bytes, { maxOutputLength: MAX_EXPANDED_BYTES })

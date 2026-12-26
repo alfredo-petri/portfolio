@@ -17,6 +17,8 @@ export const generateAgeIdentity = async (): Promise<AgeIdentity> => {
   return { identity, recipient }
 }
 
+export const ageRecipientOf = (identity: string): Promise<string> => identityToRecipient(identity)
+
 export const encryptAge = async (plaintext: Uint8Array, recipient: string): Promise<Uint8Array> => {
   try {
     const encrypter = new Encrypter()

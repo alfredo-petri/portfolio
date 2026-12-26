@@ -58,7 +58,7 @@ const main = async (): Promise<void> => {
     try {
       payload = readConfigPayloadFile(env.PORTFOLIO_CONFIG_PAYLOAD_FILE!)
     } catch (error) {
-      if (error instanceof Error && error.message.startsWith("config payload file ")) {
+      if (error instanceof Error && error.message.startsWith("config payload ")) {
         throw error
       }
       throw new Error("config package failed")

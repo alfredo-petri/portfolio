@@ -5,6 +5,7 @@ import { z } from "zod"
 
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { decryptAge, encryptAge, ed25519PublicKeyFromPrivate, signJson } from "./crypto.ts"
+import { readKnownErasures, type ErasureEvidenceAlert } from "./known-erasures.ts"
 import {
   erasureEntrySchema,
   parseErasureEnvelope,
@@ -12,7 +13,6 @@ import {
   type ErasureEnvelope,
   type ErasureEntry,
 } from "./formats.ts"
-import { readErasureSequence, type Queryable } from "./snapshot.ts"
 
 export type ErasureBatch = {
   envelope: ErasureEnvelope
@@ -27,6 +27,7 @@ export type ExportErasureOptions = {
   keyRef: string
   snapshotAt?: Date
   connectTimeoutMs?: number
+  onAlert?: (alert: ErasureEvidenceAlert) => void
 }
 
 export type PublishErasureBatch = (batch: ErasureBatch) => Promise<void>
@@ -38,80 +39,40 @@ export const erasurePayloadSchema = z.strictObject({
 
 export type ErasurePayload = z.infer<typeof erasurePayloadSchema>
 
-type EntryRow = {
-  organization_id: string
-  operation_id: string
-  message_id: string
-  occurred_at: Date | string
-  state: string
-  state_version: number | string
-  reason: string | null
-  sequence?: string
+const describeAlert = (alert: ErasureEvidenceAlert): string => {
+  switch (alert.code) {
+    case "erasure-conflict":
+      return `${alert.conflict.kind} operation=${alert.conflict.operationId}`
+    case "erasure-unexplained":
+      return `message=${alert.messageId}`
+    case "erasure-witness-missing":
+      return `table=${alert.table}`
+    default:
+      return `operation=${alert.operationId}`
+  }
 }
 
-const REGISTRY_ENTRIES_SQL = `
-  select organization_id::text as organization_id, operation_id::text as operation_id,
-         message_id::text as message_id, occurred_at, state, state_version, reason,
-         sequence::text as sequence
-    from app.erasure_registry
-   order by sequence, organization_id, operation_id`
-
-// Mirrors the migration 0002 backfill: terminal operation, then terminal event, then the last
-// request. Legacy exports always use sequence 0 (Spec 004, 8.1).
-const LEGACY_ENTRIES_SQL = `
-  select organization_id::text as organization_id, operation_id::text as operation_id,
-         message_id::text as message_id, occurred_at, state, state_version, reason
-    from (
-      select distinct on (organization_id, operation_id)
-             organization_id, operation_id, message_id, state, state_version, reason, occurred_at
-        from (
-          select organization_id, id as operation_id, resource_id as message_id,
-                 case status when 'pending' then 'pending' when 'succeeded' then 'done' else 'denied' end as state,
-                 case status when 'pending' then 1 else 2 end as state_version,
-                 case when status in ('denied', 'failed') then status end as reason,
-                 coalesce(completed_at, created_at) as occurred_at,
-                 case status when 'pending' then 3 else 0 end as precedence
-            from app.operation
-           where action = 'contact-message.erase'
-          union all
-          select organization_id, operation_id, subject_id as message_id,
-                 case type when 'contact.message-erased' then 'done' else 'pending' end as state,
-                 case type when 'contact.message-erased' then 2 else 1 end as state_version,
-                 null::text as reason, occurred_at,
-                 case type when 'contact.message-erased' then 1 else 2 end as precedence
-            from app.domain_event
-           where type in ('contact.message-erased', 'contact.message-erasure-requested')
-             and operation_id is not null
-        ) source
-       order by organization_id, operation_id, precedence, occurred_at desc
-    ) latest
-   order by occurred_at, organization_id, operation_id`
-
-const rowToEntry = (row: EntryRow, legacy: boolean): ErasureEntry =>
-  erasureEntrySchema.parse({
-    organizationId: row.organization_id,
-    operationId: row.operation_id,
-    messageId: row.message_id,
-    occurredAt: toUtcTimestamp(new Date(row.occurred_at)),
-    state: row.state,
-    stateVersion: Number(row.state_version),
-    reason: row.reason,
-    sequence: legacy ? "0" : (row.sequence ?? "0"),
-  })
-
-const readEntries = async (
-  queryable: Queryable
-): Promise<{ entries: ErasureEntry[]; legacy: boolean }> => {
-  const { rows: existsRows } = await queryable.query<{ exists: boolean }>(
-    "select to_regclass('app.erasure_registry') is not null as exists"
-  )
-  const legacy = existsRows[0]?.exists !== true
-  const { rows } = await queryable.query<EntryRow>(
-    legacy ? LEGACY_ENTRIES_SQL : REGISTRY_ENTRIES_SQL
-  )
-  return { entries: parseErasureEntries(rows.map((row) => rowToEntry(row, legacy))), legacy }
+// A damaged registry repeats the same alert for every request, in every cycle.
+const ALERTS_SHOWN = 20
+const reportAlerts = (alerts: readonly ErasureEvidenceAlert[]): void => {
+  const codes = new Map<string, ErasureEvidenceAlert[]>()
+  for (const alert of alerts) {
+    const found = codes.get(alert.code)
+    if (found) found.push(alert)
+    else codes.set(alert.code, [alert])
+  }
+  for (const [code, found] of codes) {
+    for (const alert of found.slice(0, ALERTS_SHOWN)) {
+      process.stderr.write(`erasure evidence: ${code} ${describeAlert(alert)}\n`)
+    }
+    if (found.length > ALERTS_SHOWN) {
+      process.stderr.write(`erasure evidence: ${code} total=${found.length}\n`)
+    }
+  }
 }
 
+// The entries come from every witness of the database, not only from the registry. What they
+// disagree about is reported and never holds the batch back: it would hold back every other erasure.
 export const exportErasureBatch = async (options: ExportErasureOptions): Promise<ErasureBatch> => {
   const client = new pg.Client({
     connectionString: options.connectionString,
@@ -126,13 +87,13 @@ export const exportErasureBatch = async (options: ExportErasureOptions): Promise
     await client.query("begin transaction isolation level repeatable read read only")
     // A fresh transaction after the backup snapshot: it covers every commit before this read.
     coverageAt = await options.clock.now()
-    const read = await readEntries(client)
-    entries = read.entries
-    if (read.legacy) {
-      sequence = "0"
-    } else {
-      sequence = (await readErasureSequence(client)).sequence
-    }
+    const known = await readKnownErasures(client)
+    entries = known.entries
+    // What was recovered without its row carries 0, so the envelope keeps the numbering of the
+    // registry and the next request still gets a higher one.
+    sequence = known.sequence
+    if (options.onAlert) known.alerts.forEach(options.onAlert)
+    else reportAlerts(known.alerts)
     await client.query("commit")
   } catch (error) {
     await client.query("rollback").catch(() => undefined)
@@ -162,11 +123,22 @@ export const exportErasureBatch = async (options: ExportErasureOptions): Promise
   return { envelope, ciphertext }
 }
 
+// The batch is published first, with everything that is known. Then an erased message that no
+// operation names fails the job, because no batch can carry it.
 export const runErasureExportCycle = async (
   options: ExportErasureOptions & { publish: PublishErasureBatch }
 ): Promise<ErasureBatch> => {
-  const batch = await exportErasureBatch(options)
+  const alerts: ErasureEvidenceAlert[] = []
+  const batch = await exportErasureBatch({ ...options, onAlert: (alert) => alerts.push(alert) })
+  if (options.onAlert) alerts.forEach(options.onAlert)
+  else reportAlerts(alerts)
   await options.publish(batch)
+  const unexplained = alerts.filter((alert) => alert.code === "erasure-unexplained")
+  if (unexplained.length > 0) {
+    throw new Error(
+      `erasure export was published without ${unexplained.length} erased messages that no operation names`
+    )
+  }
   return batch
 }
 

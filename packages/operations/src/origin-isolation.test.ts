@@ -1,9 +1,7 @@
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -17,11 +15,13 @@ import { dirname, join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { ManualClock } from "./clock.ts"
+import { directoryIdentity, type TreeSummary } from "./filesystem-isolation.ts"
 import {
   checkIsolatedOriginExpiry,
   discardIsolatedOrigin,
   recoverLegacyOriginIdentity,
   registerIsolatedOrigin,
+  summarizeOrigin,
   type IsolatedOriginAlert,
 } from "./origin-isolation.ts"
 
@@ -81,6 +81,94 @@ describe("isolated origin retention and confirmed discard (Spec 004, 8.2, T41)",
       expect.objectContaining({ code: "origin-isolation-expired", originId: "origin-2026-12-24" }),
     ])
     expect(existsSync(originDirectory)).toBe(true)
+  })
+
+  it("limits the retention to 366 days and still protects a state recorded with more", async () => {
+    const { root, originDirectory, activeDirectory, clock } = await setup()
+    const register = (directory: string, retentionDays: number) =>
+      registerIsolatedOrigin({
+        directory,
+        originId: "origin-limit",
+        targetPath: originDirectory,
+        activeTargetPath: activeDirectory,
+        retentionDays,
+        clock,
+      })
+    const refused = join(root, "refused")
+    await expect(register(refused, 367)).rejects.toThrow(
+      "origin retention days must be at most 366"
+    )
+    expect(existsSync(refused)).toBe(false)
+    const accepted = join(root, "accepted")
+    const state = await register(accepted, 366)
+    expect(state.discardAfter).toBe("2027-12-25T10:00:00.000Z")
+    expect(await checkIsolatedOriginExpiry({ directory: accepted, clock })).toMatchObject({
+      due: false,
+      overlong: false,
+    })
+
+    // Written by a version without the limit.
+    writeFileSync(
+      join(accepted, "origin.json"),
+      JSON.stringify({ ...state, discardAfter: "2028-12-24T10:00:00.000Z" })
+    )
+    expect(await checkIsolatedOriginExpiry({ directory: accepted, clock })).toMatchObject({
+      due: false,
+      overlong: true,
+    })
+    clock.advance(400 * 24 * 60 * 60 * 1000)
+    expect(
+      await discardIsolatedOrigin({
+        directory: accepted,
+        originId: "origin-limit",
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation: {
+          kind: "origin-discard",
+          originId: "origin-limit",
+          owner: "owner",
+          confirmedAt: "2027-12-26T10:00:00.000Z",
+        },
+      })
+    ).toEqual({ discarded: false, reason: "retention_period_not_elapsed" })
+    expect(existsSync(originDirectory)).toBe(true)
+  })
+
+  it("discards only the tree and the state that the simulation showed", async () => {
+    const { stateDirectory, originDirectory, activeDirectory, clock, origin } = await setup()
+    // Below the first level, where the recorded identity does not see the change.
+    const nested = join(originDirectory, "base", "1")
+    mkdirSync(join(originDirectory, "base"))
+    writeFileSync(nested, "before")
+    writeFileSync(
+      join(stateDirectory, "origin.json"),
+      JSON.stringify({
+        ...origin,
+        targetFingerprint: directoryIdentity(originDirectory)!.fingerprint,
+      })
+    )
+    clock.advance(7 * 24 * 60 * 60 * 1000)
+    const discard = (expectedTree: TreeSummary | null) =>
+      discardIsolatedOrigin({
+        directory: stateDirectory,
+        originId: origin.originId,
+        clock,
+        activeTargetPath: activeDirectory,
+        confirmation: {
+          kind: "origin-discard",
+          originId: origin.originId,
+          owner: "owner",
+          confirmedAt: "2026-12-31T10:00:00.000Z",
+        },
+        expectedTree,
+      })
+    const shown = summarizeOrigin(origin)
+    writeFileSync(nested, "after!")
+    expect(await discard(shown)).toEqual({ discarded: false, reason: "target_changed" })
+    expect(await discard(null)).toEqual({ discarded: false, reason: "target_changed" })
+    expect(readFileSync(nested, "utf8")).toBe("after!")
+    expect(await discard(summarizeOrigin(origin))).toEqual({ discarded: true })
+    expect(existsSync(originDirectory)).toBe(false)
   })
 
   it("honors configured retentionDays and the exact discard deadline", async () => {
@@ -1087,7 +1175,12 @@ describe("isolated origin recovery after interrupted or changed states (Spec 004
   it("reuses a success entry that only lacks its line break", async () => {
     const { auditPath, originDirectory, patchState, discard } = await expired()
     rmSync(originDirectory, { recursive: true })
-    patchState({ removalStartedAt: "2026-12-31T09:00:00.000Z" })
+    const parent = statSync(dirname(originDirectory), { bigint: true })
+    patchState({
+      removalStartedAt: "2026-12-31T09:00:00.000Z",
+      parentIno: parent.ino.toString(),
+      parentBirthtime: parent.birthtimeNs.toString(),
+    })
     const success = JSON.stringify({
       action: "origin.discard",
       originId: ORIGIN_ID,
@@ -1143,19 +1236,5 @@ describe("isolated origin recovery after interrupted or changed states (Spec 004
     ).toMatchObject({ recovered: true })
     expect(await remounted.discard()).toEqual({ discarded: true })
     expect(existsSync(remounted.quarantinePath)).toBe(false)
-  })
-
-  it("gives the origin its name back when the removal fails halfway", async () => {
-    const { root, originDirectory, readState, discard } = await expired()
-    const locked = join(originDirectory, "locked")
-    mkdirSync(locked)
-    writeFileSync(join(locked, "data"), "origin")
-    chmodSync(locked, 0o500)
-    expect(await discard()).toEqual({ discarded: false, reason: "removal_failed" })
-    expect(readFileSync(join(locked, "data"), "utf8")).toBe("origin")
-    expect(readState()).toMatchObject({ quarantinePath: null, removalStartedAt: null })
-    chmodSync(locked, 0o700)
-    expect(await discard()).toEqual({ discarded: true })
-    expect(readdirSync(root).sort()).toEqual(["active-db-volume", "state"])
   })
 })

@@ -141,6 +141,23 @@ export const isTransientObjectStorageError = (error: unknown): boolean => {
   return false
 }
 
+export const DEFAULT_RETRY = { attempts: 3, delayMs: 100 } as const
+
+// Repeats an idempotent request while the failure is transient; the last failure is thrown as is.
+export const retryTransient = async <T>(
+  operation: () => Promise<T>,
+  { attempts, delayMs }: { attempts: number; delayMs: number } = DEFAULT_RETRY
+): Promise<T> => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await operation()
+    } catch (error) {
+      if (!isTransientObjectStorageError(error) || attempt >= attempts) throw error
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs * attempt))
+    }
+  }
+}
+
 const parseErrorCode = (body: Uint8Array): string | undefined => {
   const text = new TextDecoder().decode(body)
   const match = /<Code>([^<]+)<\/Code>/.exec(text)

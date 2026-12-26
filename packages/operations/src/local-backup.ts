@@ -28,6 +28,7 @@ import { acquireOperationLock } from "./lock.ts"
 import { runPgDump, verifyDump } from "./pg-tools.ts"
 import { openSnapshot } from "./snapshot.ts"
 import { withTempDirectory } from "./temp.ts"
+import { traceStage } from "./trace.ts"
 
 const DUMP_FILE = "database.dump.age"
 const BASELINE_FILE = "baseline.json.age"
@@ -170,19 +171,23 @@ export const createLocalBackup = async (
 
           // (1) Clear dump verified, baseline draft produced.
           const clearDumpPath = join(tempDirectory, "database.dump")
-          await runPgDump({
-            connectionString: options.connectionString,
-            snapshotId: snapshot.snapshotId,
-            outputPath: clearDumpPath,
-            binary: options.pgDumpBinary,
-            signal: options.signal,
-          })
+          await traceStage("pg_dump", () =>
+            runPgDump({
+              connectionString: options.connectionString,
+              snapshotId: snapshot.snapshotId,
+              outputPath: clearDumpPath,
+              binary: options.pgDumpBinary,
+              signal: options.signal,
+            })
+          )
           throwIfAborted(options.signal)
-          await verifyDump({
-            path: clearDumpPath,
-            binary: options.pgRestoreBinary,
-            signal: options.signal,
-          })
+          await traceStage("pg_restore --list", () =>
+            verifyDump({
+              path: clearDumpPath,
+              binary: options.pgRestoreBinary,
+              signal: options.signal,
+            })
+          )
           throwIfAborted(options.signal)
           const baselineDraft = {
             snapshotAt: toUtcTimestamp(snapshot.snapshotAt),

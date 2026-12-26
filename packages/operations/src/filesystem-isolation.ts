@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto"
 import {
+  accessSync,
   closeSync,
   constants,
   existsSync,
@@ -13,8 +15,11 @@ import {
   rmdirSync,
   statSync,
   unlinkSync,
+  type BigIntStats,
 } from "node:fs"
 import { basename, dirname, join, resolve, sep } from "node:path"
+
+import { findServerUsing } from "./postgres-data.ts"
 
 // Linux flag that Node does not export: it resolves a path without needing read permission.
 const O_PATH = 0o10000000
@@ -47,7 +52,7 @@ export type MountEntry = {
 // another path, but never another location.
 export type DataLocation = { device: string; path: string; fsType: string }
 
-export type OriginIsolation = "isolated" | "active" | "state" | "mount" | "unverifiable"
+export type OriginIsolation = "isolated" | "active" | "state" | "mount" | "in-use" | "unverifiable"
 
 export class IsolationUnverifiableError extends Error {
   constructor(message: string) {
@@ -156,27 +161,68 @@ const readMounts = (): MountEntry[] => {
   throw new IsolationUnverifiableError("mount table keeps changing")
 }
 
-// Mount tables of the other processes this one may inspect. A container that mounts the origin does
-// not appear in the table of the current mount namespace.
-const readForeignMounts = (): MountEntry[] => {
-  const entries: MountEntry[] = []
-  const seen = new Set<string>()
+// Mount tables of the other processes, one per mount namespace. A container that mounts the origin
+// does not appear in the table of the current namespace. The kernel shows the table of any visible
+// process, but the identity of its namespace only to who may inspect it; then the table stands for it.
+const readForeignMounts = (): MountEntry[][] => {
+  const tables: MountEntry[][] = []
+  const seen = new Set<string>([
+    readlinkSync("/proc/self/ns/mnt"),
+    readFileSync("/proc/self/mountinfo", "utf8"),
+  ])
   for (const name of readdirSync("/proc")) {
     if (!/^\d+$/.test(name)) continue
     let text: string
     try {
-      const namespace = readlinkSync(`/proc/${name}/ns/mnt`)
-      if (seen.has(namespace)) continue
+      const namespace = namespaceOf(name)
+      if (namespace !== null && seen.has(namespace)) continue
       text = readFileSync(`/proc/${name}/mountinfo`, "utf8")
-      if (text === "") continue
-      seen.add(namespace)
+      if (text === "" || seen.has(namespace ?? text)) continue
+      seen.add(namespace ?? text)
     } catch {
-      // The process ended or belongs to someone else.
+      // The process ended, or this one may not read its table.
       continue
     }
-    entries.push(...parseMountInfo(text))
+    tables.push(parseMountInfo(text))
   }
-  return entries
+  return tables
+}
+
+const namespaceOf = (id: string): string | null => {
+  try {
+    return readlinkSync(`/proc/${id}/ns/mnt`)
+  } catch {
+    return null
+  }
+}
+
+const rootMount = (table: readonly MountEntry[]): MountEntry | undefined =>
+  table.findLast(({ mountPoint }) => mountPoint === sep)
+
+// Root filesystem of the host, seen through its first process. Without permission to read it, or
+// when the job already runs on the host, the own root stands for it.
+const readHostRoot = (own: readonly MountEntry[]): MountEntry | undefined => {
+  try {
+    return rootMount(parseMountInfo(readFileSync("/proc/1/mountinfo", "utf8")))
+  } catch {
+    return rootMount(own)
+  }
+}
+
+// Services of the host reach every directory through the host filesystem, also with a namespace of
+// their own (systemd, snap), which says nothing about the origin. Any other mount that contains the
+// origin is a volume handed to someone.
+export const isVolumeMount = (
+  mount: MountEntry,
+  table: readonly MountEntry[],
+  host: MountEntry | undefined
+): boolean => {
+  if (!host) return true
+  const onHostDisk = mount.device === host.device
+  if (onHostDisk && mount.root === host.root) return false
+  const root = rootMount(table)
+  if (root?.device !== host.device || root.root !== host.root) return true
+  return mount.root !== sep && !(onHostDisk && mount.root === join(host.root, mount.mountPoint))
 }
 
 const mountIdOf = (descriptor: number): string => {
@@ -293,6 +339,7 @@ const collectActive = (
   const mounts = readMounts()
   const roots: string[] = []
   const identities = new Set<string>()
+  let dangling = false
   const activeRoot = realpathSync(activePath)
   assertSameFile(activePath, activeRoot)
   const pending = [activeRoot]
@@ -321,26 +368,41 @@ const collectActive = (
   for (let root = pending.pop(); root !== undefined; root = pending.pop()) {
     const current = root
     if (originPaths.some((origin) => overlaps(current, origin))) return "overlap"
-    if (roots.some((known) => containsPath(known, current)) || !existsSync(current)) continue
+    if (roots.some((known) => containsPath(known, current))) continue
+    if (!existsSync(current)) {
+      dangling = true
+      continue
+    }
     if (PSEUDO_TYPES.has(locate(current, mounts).fsType)) continue
     roots.push(current)
     visit(Buffer.from(current))
   }
+  // Tablespaces and WAL that this process cannot reach may be anywhere, even inside the origin.
+  if (dangling) throw new IsolationUnverifiableError("a link of the active database leads nowhere")
   return { roots, identities }
 }
 
+type TreeEntry = {
+  name: string
+  path: Buffer | string
+  stat: BigIntStats
+  // The directory that holds the entry; the root of the walk has none.
+  parent: { path: string; stat: BigIntStats } | null
+}
+
 // Reads the whole target without following links and refuses any directory of another mount.
-const assertSingleMount = (targetPath: string, visitIdentity: (identity: string) => void): void => {
-  const walk = (descriptor: number, mountId: string, device: bigint): void => {
+const walkSingleMount = (targetPath: string, visitEntry: (entry: TreeEntry) => void): void => {
+  const walk = (descriptor: number, mountId: string, stat: BigIntStats): void => {
     const base = `/proc/self/fd/${descriptor}`
+    const parent = { path: base, stat }
     for (const name of readdirSync(base, { encoding: "buffer" })) {
       const path = joinName(base, name)
-      const stat = lstatSync(path, { bigint: true })
-      visitIdentity(identityOf(stat))
-      if (!stat.isDirectory()) continue
-      const child = openWithinMount(path, mountId, device)
+      const entry = lstatSync(path, { bigint: true })
+      visitEntry({ name: name.toString("latin1"), path, stat: entry, parent })
+      if (!entry.isDirectory()) continue
+      const child = openWithinMount(path, mountId, stat.dev)
       try {
-        walk(child, mountId, device)
+        walk(child, mountId, entry)
       } finally {
         closeSync(child)
       }
@@ -349,8 +411,8 @@ const assertSingleMount = (targetPath: string, visitIdentity: (identity: string)
   const root = openSync(targetPath, OPEN_DIRECTORY)
   try {
     const stat = fstatSync(root, { bigint: true })
-    visitIdentity(identityOf(stat))
-    walk(root, mountIdOf(root), stat.dev)
+    visitEntry({ name: basename(targetPath), path: targetPath, stat, parent: null })
+    walk(root, mountIdOf(root), stat)
   } finally {
     closeSync(root)
   }
@@ -369,6 +431,16 @@ const openWithinMount = (path: string | Buffer, mountId: string, device: bigint)
   } catch (error) {
     closeSync(descriptor)
     throw error
+  }
+}
+
+// The server writes this file in its data directory and removes it on a clean shutdown.
+const SERVER_LOCK_FILE = "postmaster.pid"
+
+const insideServerDirectory = (targetPath: string): boolean => {
+  for (let path = dirname(targetPath); ; path = dirname(path)) {
+    if (existsSync(join(path, SERVER_LOCK_FILE))) return true
+    if (path === dirname(path)) return false
   }
 }
 
@@ -416,19 +488,44 @@ export const inspectOriginIsolation = ({
       if (relations.includes("shared")) return "active"
       const state = locate(stateDirectory, mounts)
       if (state.device === target.device && containsPath(target.path, state.path)) return "state"
-      const mountedElsewhere = readForeignMounts().some(
-        ({ device, root }) => device === target.device && containsPath(target.path, root)
+      const foreign = readForeignMounts()
+      const host = readHostRoot(mounts)
+      const mountedElsewhere = foreign.some((table) =>
+        table.some(
+          ({ device, root }) => device === target.device && containsPath(target.path, root)
+        )
       )
       if (targetMounts.length > 0 || mountedElsewhere) return "mount"
+      const volumeInUse = foreign.some((table) =>
+        table.some(
+          (mount) =>
+            mount.device === target.device &&
+            containsPath(mount.root, target.path) &&
+            isVolumeMount(mount, table, host)
+        )
+      )
+      if (volumeInUse) return "in-use"
       return relations.includes("unverifiable") ? "unverifiable" : "isolated"
     }
     const before = mountVerdict()
     if (before !== "isolated") return before
     let shared = false
-    assertSingleMount(targetPath, (identity) => {
+    let locked = insideServerDirectory(targetPath)
+    const directories = new Set<string>()
+    const owners = new Set<string>()
+    walkSingleMount(targetPath, ({ name, stat }) => {
+      const identity = identityOf(stat)
       if (active?.identities.has(identity)) shared = true
+      if (name === SERVER_LOCK_FILE) locked = true
+      if (stat.isDirectory()) {
+        directories.add(identity)
+        owners.add(stat.uid.toString())
+      }
     })
     if (shared) return "active"
+    const server = findServerUsing(directories, owners)
+    if (locked || server === "running") return "in-use"
+    if (server === "unverifiable") return "unverifiable"
     // Reading both trees takes time: the mounts are checked again before the answer is trusted.
     return mountVerdict()
   } catch (error) {
@@ -436,7 +533,58 @@ export const inspectOriginIsolation = ({
   }
 }
 
-export type DirectoryIdentity = { dev: string; ino: string }
+const CAP_FOWNER = 3n
+const BIGINT = { bigint: true } as const
+const S_IFMT = BigInt(constants.S_IFMT)
+
+const hasCapability = (capability: bigint): boolean => {
+  const effective = /^CapEff:\s*([0-9a-f]+)$/m.exec(readFileSync("/proc/self/status", "utf8"))?.[1]
+  return effective !== undefined && ((BigInt(`0x${effective}`) >> capability) & 1n) === 1n
+}
+
+const isImmutable = (path: string | Buffer): boolean => {
+  try {
+    accessSync(path, constants.W_OK)
+    return false
+  } catch (error) {
+    // EACCES only says that the file is not writable, which never prevents its removal.
+    return errorCode(error) === "EPERM" || errorCode(error) === "EROFS"
+  }
+}
+
+// Whether this process can remove the whole tree, answered before anything is touched. Unlinking
+// depends on the directory that holds the entry: in the PostgreSQL 18 image that is a mix of
+// directories of root and of the server user.
+export const canRemoveTree = (targetPath: string): boolean => {
+  const user = BigInt(process.geteuid?.() ?? 0)
+  const owner = hasCapability(CAP_FOWNER)
+  const canUnlink = (path: string, directory: BigIntStats, entry: BigIntStats): boolean => {
+    accessSync(path, constants.W_OK | constants.X_OK)
+    const sticky = (directory.mode & 0o1000n) !== 0n
+    return !sticky || owner || directory.uid === user || entry.uid === user
+  }
+  try {
+    const above = { path: dirname(targetPath), stat: statSync(dirname(targetPath), BIGINT) }
+    let removable = true
+    walkSingleMount(targetPath, ({ path, stat, parent }) => {
+      const holder = parent ?? above
+      if (!canUnlink(holder.path, holder.stat, stat)) removable = false
+      if (!stat.isSymbolicLink() && isImmutable(path)) removable = false
+    })
+    return removable
+  } catch {
+    return false
+  }
+}
+
+// `birthtime` tells a recreated directory from the original one when the filesystem gives both the
+// same inode. Without it (null), the `fingerprint` of the content does.
+export type DirectoryIdentity = {
+  dev: string
+  ino: string
+  birthtime: string | null
+  fingerprint: string
+}
 
 // Removes a tree through directory descriptors. Each directory proves that it belongs to the mount
 // of the root before anything inside it is unlinked, so a mount made meanwhile is never entered.
@@ -465,7 +613,11 @@ export const removeTreeWithinMount = (path: string, identity: DirectoryIdentity)
     const mountId = mountIdOf(parent)
     const descriptor = openWithinMount(root, mountId, device)
     try {
-      if (fstatSync(descriptor, { bigint: true }).ino.toString() !== identity.ino) {
+      const { ino, birthtimeNs } = fstatSync(descriptor, BIGINT)
+      if (
+        ino.toString() !== identity.ino ||
+        (identity.birthtime !== null && birthtimeNs.toString() !== identity.birthtime)
+      ) {
         throw new IsolationUnverifiableError("the directory to remove was replaced")
       }
       empty(descriptor, mountId, device)
@@ -478,10 +630,47 @@ export const removeTreeWithinMount = (path: string, identity: DirectoryIdentity)
   }
 }
 
+// Names, types, inodes, sizes and modification times at the top of the tree. A stopped database does
+// not change them, and neither does a rename or a change of permissions.
+const contentFingerprint = (path: string, stat: BigIntStats): string => {
+  const hash = createHash("sha256").update(`${stat.mtimeNs}`)
+  const names = readdirSync(path, { encoding: "buffer" }).sort(Buffer.compare)
+  for (const name of names) {
+    const entry = lstatSync(joinName(path, name), BIGINT)
+    hash.update(`\0${name.toString("hex")}`)
+    hash.update(` ${entry.mode & S_IFMT} ${entry.ino} ${entry.size} ${entry.mtimeNs}`)
+  }
+  return hash.digest("hex")
+}
+
+export type TreeSummary = { entries: number; bytes: number; digest: string }
+
+// Summary of every entry of a tree, read the same way as the removal does (never through links).
+// Two summaries differ when an entry, its content metadata or its place changes. The name of the
+// tree itself is left out: the removal checks the summary again under the quarantine name.
+export const summarizeTree = (targetPath: string): TreeSummary => {
+  let entries = 0
+  let bytes = 0
+  const hash = createHash("sha256")
+  walkSingleMount(targetPath, ({ name, stat, parent }) => {
+    entries += 1
+    if (stat.isFile()) bytes += Number(stat.size)
+    hash.update(
+      `${parent === null ? "root" : `${parent.stat.ino}\0${name}`}\0${stat.mode & S_IFMT}\0${stat.ino}\0${stat.size}\0${stat.mtimeNs}\0${stat.uid}\0${stat.gid}\n`
+    )
+  })
+  return { entries, bytes, digest: hash.digest("hex") }
+}
+
 export const directoryIdentity = (path: string): DirectoryIdentity | null => {
-  const stat = lstatSync(path, { bigint: true })
+  const stat = lstatSync(path, BIGINT)
   if (!stat.isDirectory()) return null
-  return { dev: stat.dev.toString(), ino: stat.ino.toString() }
+  return {
+    dev: stat.dev.toString(),
+    ino: stat.ino.toString(),
+    birthtime: stat.birthtimeNs > 0n ? stat.birthtimeNs.toString() : null,
+    fingerprint: contentFingerprint(path, stat),
+  }
 }
 
 export type QuarantinedRemoval<Refusal> = { removed: true } | { removed: false; refusal: Refusal }

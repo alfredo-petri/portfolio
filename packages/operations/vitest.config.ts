@@ -17,6 +17,7 @@ export default defineConfig({
           environment: "node",
           include: ["src/**/*.int.test.ts"],
           globalSetup: ["../db/src/testing/global-setup.ts"],
+          setupFiles: ["src/testing/stage-trace.ts"],
           testTimeout: 30_000,
           hookTimeout: 60_000,
         },
