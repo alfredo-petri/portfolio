@@ -89,6 +89,36 @@ export const waitFor = async <T,>(
   }
 }
 
+// Subnets of the disposable networks, all free in this Docker: the ones of production may belong to
+// another stack of the same machine, or to production itself.
+const freeSubnets = (count: number): string[] => {
+  const ids = docker(["network", "ls", "--quiet"]).stdout.split("\n").filter(Boolean)
+  // A network may disappear between the two commands.
+  const inspected = docker(
+    ["network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", ...ids],
+    { allowFailure: true }
+  ).stdout
+  const used = inspected.split(/\s+/).filter(Boolean)
+  const free = new Set<string>()
+  while (free.size < count) {
+    const prefix = `10.${64 + Math.floor(Math.random() * 64)}.${Math.floor(Math.random() * 256)}`
+    // Docker gives /16 or smaller networks out of 10.0.0.0/8, so the first two octets decide.
+    if (!used.some((subnet) => subnet.startsWith(`${prefix.split(".", 2).join(".")}.`))) {
+      free.add(`${prefix}.0/24`)
+    }
+  }
+  return [...free]
+}
+
+// The validator compares the subnets of production with the firewall; here only the rest matters.
+export const useFreeSubnets = (networks: Record<string, unknown> = {}): void => {
+  const definitions = Object.values(networks) as { ipam?: unknown }[]
+  const subnets = freeSubnets(definitions.length)
+  for (const [index, network] of definitions.entries()) {
+    network.ipam = { config: [{ subnet: subnets[index] }] }
+  }
+}
+
 export const sandbox = (purpose: string): string =>
   mkdtempSync(join(tmpdir(), `portfolio-${purpose}-`))
 
@@ -120,9 +150,9 @@ const FIXTURE_COMMIT = "a".repeat(40)
 const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
 const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
 
-// Builds the derived runtime-operations job image from the versioned Dockerfile and fixture
-// descriptor; the descriptor file is restored/removed after the build.
-export const buildOperationsImage = (tag: string): void => {
+// Builds release targets of the versioned Dockerfile with a fixture descriptor, by target and tag;
+// the descriptor file is restored/removed after the build.
+export const buildReleaseImages = (images: Record<string, string>): void => {
   const temporary = sandbox("descriptor")
   const descriptorPath = join(temporary, "release-descriptor.json")
   const buildDescriptorPath = join(ROOT, "release-descriptor.json")
@@ -152,11 +182,6 @@ export const buildOperationsImage = (tag: string): void => {
     const digest = generate.stdout.trim()
     writeFileSync(buildDescriptorPath, descriptorText)
     const args = [
-      "build",
-      "--target",
-      "runtime-operations",
-      "-t",
-      tag,
       "--build-arg",
       `SERVICE_VERSION=${descriptor.version}`,
       "--build-arg",
@@ -177,7 +202,9 @@ export const buildOperationsImage = (tag: string): void => {
       join(ROOT, "docker/Dockerfile"),
       ROOT,
     ]
-    docker(args, { timeout: 600_000 })
+    for (const [target, tag] of Object.entries(images)) {
+      docker(["build", "--target", target, "-t", tag, ...args], { timeout: 900_000 })
+    }
   } finally {
     if (previous) writeFileSync(buildDescriptorPath, previous)
     else rmSync(buildDescriptorPath, { force: true })

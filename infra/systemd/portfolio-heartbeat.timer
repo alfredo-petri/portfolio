@@ -1,4 +1,3 @@
-# Disabled until P3s provides the heartbeat CLI; do not enable before then.
 [Unit]
 Description=Periodic external Portfolio heartbeat (default 5 minutes)
 Documentation=https://github.com/alfredo-petri/portfolio
@@ -8,3 +7,6 @@ OnCalendar=*-*-* *:00/5:00 UTC
 Persistent=true
 AccuracySec=1s
 Unit=portfolio-heartbeat.service
+
+[Install]
+WantedBy=timers.target

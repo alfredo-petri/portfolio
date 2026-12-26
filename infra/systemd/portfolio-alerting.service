@@ -1,0 +1,32 @@
+# Evaluates the host alerts and sends the e-mails (Spec 004, 10.2, D-036). Only the observation runs
+# as root, like the other units that call Docker, and without the SMTP password; the evaluation and
+# the delivery run as a transient user that only receives alerts.env. Neither needs Docker to be up.
+# When this unit stops succeeding, the external heartbeat stops too and its provider alerts.
+[Unit]
+Description=Portfolio host alert evaluation
+Documentation=https://github.com/alfredo-petri/portfolio
+After=network-online.target systemd-tmpfiles-setup.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/etc/portfolio/alerts.env
+ExecStartPre=-+/usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/bin/python3 -B /opt/portfolio/infra/alerting/evaluator.py observe
+ExecStart=/usr/bin/python3 /opt/portfolio/infra/alerting/evaluator.py evaluate
+ExecStartPost=+/usr/bin/env -i /usr/bin/touch /run/portfolio/evidence/evaluator.ok
+DynamicUser=yes
+StateDirectory=portfolio-alerting
+# Holds the state while the disk is full.
+RuntimeDirectory=portfolio-alerting
+RuntimeDirectoryPreserve=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Above the sum of the SMTP steps with the largest accepted timeout.
+TimeoutStartSec=600

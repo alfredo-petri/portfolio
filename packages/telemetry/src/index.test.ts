@@ -423,6 +423,7 @@ describe("queue and job metrics", () => {
       { queue: "contact.notify", state: "queued", value: 3 },
       { queue: "contact.erase.dead", state: "failed", value: 1 },
     ])
+    telemetry.recordQueueDelay([{ queue: "contact.notify", seconds: 301 }])
     telemetry.recordExhaustedPending(3)
     await telemetry.forceFlush()
     const metrics = metricExporter
@@ -435,6 +436,9 @@ describe("queue and job metrics", () => {
     expect(byName.has("portfolio.job.dead_letter")).toBe(true)
     expect(byName.has("portfolio.job.definitive_failures")).toBe(true)
     expect(byName.has("portfolio.queue.depth")).toBe(true)
+    expect(byName.get("portfolio.queue.ready_oldest")?.dataPoints).toMatchObject([
+      { attributes: { "messaging.destination.name": "contact.notify" }, value: 301 },
+    ])
     expect(byName.get("portfolio.erasure.exhausted_pending")?.dataPoints).toMatchObject([
       { attributes: {}, value: 3 },
     ])
