@@ -220,6 +220,8 @@ O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stde
 
 No fim do caminho, `stateDirectory` (se já existir) e `nginx.portfolioDir` são diretórios do usuário da CLI, não links, e nenhum dos nove aceita escrita de grupo ou outros: com umask `002`, crie os arquivos com `0644` e os programas com `0755`, ou menos.
 
+**Instalação padrão:** os arquivos da [tabela de implantação](#compose-redes-e-boot-p3m) são de root, então a CLI só os aceita quando executada como root. O `tmpfiles.d` cria `/var/lib/portfolio` como `root:root` `0755`, e a CLI cria `deploy/state` com `0700` na primeira operação. Copie como root, com umask `022` e sem preservar dono nem modo (`cp -r`, não `cp -a`): um checkout feito com umask `002` tem arquivos `0664`, que a CLI recusa.
+
 **Recusa numa emergência:** ela vale para todos os comandos, inclusive `status` e `recover`. `error.message` traz a opção, o caminho que falhou e o motivo, com o `uid` ou o modo encontrado: por exemplo, `nginx.binary must not be writable by group or others: /opt/x/nginx has mode 0775`. Corrija o dono ou o modo desse caminho (`chown root`, `chmod go-w`) e repita. Se outro usuário podia escrever nele, confira o conteúdo antes.
 
 **Só visto pelo Nginx:** com `nginx.command` e `nginx.configFile` definidos, `nginx.configPath` é o caminho no ambiente do comando (um contêiner, por exemplo) e a CLI não o confere; ela lê e confere `configFile`. Nos demais casos `configPath` é do host e é conferido. Se `nginx.command` rodar no próprio host, como `sudo`, deixe `configFile` vazio para manter a conferência. `nginx.binary` absoluto é sempre conferido no host, mesmo com `nginx.command`; se não existir ali, é aceito.
@@ -276,6 +278,7 @@ A CLI existe, mas **não use o orquestrador em produção** antes de fechar os i
 - **Node 26 no host:** a [exceção à regra dos jobs](decisoes.md) cobre só `infra/deploy/cli.mts` e o timer do `retire` que a executa; os demais jobs continuam em contêiner. Antes do uso em produção, instale o Node 26 no host em versão fixada e verificada, fora do `PATH` geral, e aponte a CLI e o timer para ele. Na segunda etapa, o validador das unidades (`infra/systemd/validate.mts`, outra branch) deve liberar Node apenas para a unidade do `retire`, com teste que recuse nas demais; até essa liberação, a unidade do timer não pode ser habilitada.
 - **Manifesto final selado (P3u):** a [spec 004](../specs/004-infraestrutura.md) recusa promoção sem ele, e ele ainda não é gerado. `promote` precisa exigir o manifesto e conferir o digest contra ele antes do primeiro uso em produção; até lá, só avisa.
 - **Implantação da CLI:** falta incluir `infra/deploy` e `deploy.json` nos arquivos do host.
+- **Variáveis do SigNoz:** a CLI renderiza o Compose inteiro só com `compose.envFile`, e as unidades leem também `signoz.env`. Com `SIGNOZ_CLICKHOUSE_USER`, `SIGNOZ_CLICKHOUSE_PASSWORD`, `SIGNOZ_METADATA_USER` e `SIGNOZ_METADATA_PASSWORD` só em `signoz.env`, `init`, `promote` e `rollback` recusam com `compose_unavailable`. Definir como a CLI recebe esse arquivo.
 
 `compose-spec.test.mts` mantém a lista exata das divergências do Compose: fechar uma, ou criar outra, reprova o teste.
 

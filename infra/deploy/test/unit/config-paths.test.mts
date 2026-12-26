@@ -6,6 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
@@ -16,7 +17,7 @@ import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
 
-import { readConfig } from "../../config.mts"
+import { parseConfig, readConfig } from "../../config.mts"
 
 const CLI = join(import.meta.dirname, "../../cli.mts")
 const FOREIGN_OWNER = join(import.meta.dirname, "../helpers/foreign-owner.mts")
@@ -488,6 +489,47 @@ describe("the main configuration of Nginx", () => {
       const nginx = { command: ["docker"], configPath, configFile: w.file("nginx.conf", 0o644) }
       assert.equal(readConfig(configure(w, { nginx })).nginx.configPath, configPath)
     }
+  })
+})
+
+describe("the files of the repository, installed as the guide says", () => {
+  const INFRA = join(import.meta.dirname, "../../..")
+
+  it("are accepted when copied without their mode, and refused with the one of a shared checkout", (t) => {
+    const w = workspace(t)
+    const copy = (...args: readonly string[]) => {
+      const { status, stderr } = spawnSync("cp", args, { encoding: "utf8" })
+      assert.equal(status, 0, stderr)
+    }
+    // What a checkout with umask 002 looks like.
+    const checkout = join(w.root, "checkout")
+    copy("-r", join(INFRA, "nginx"), checkout)
+    copy(join(INFRA, "compose/compose.production.yml"), checkout)
+    assert.equal(spawnSync("chmod", ["-R", "g+w", checkout]).status, 0)
+
+    const portfolioDir = join(w.root, "portfolio")
+    copy("-r", checkout, portfolioDir)
+    const file = join(portfolioDir, "compose.production.yml")
+    const stateDirectory = join(w.directory("lib"), "deploy/state")
+    const installed = { stateDirectory, compose: { file }, nginx: { portfolioDir } }
+    assert.equal(readConfig(configure(w, installed)).stateDirectory, stateDirectory)
+
+    const preserved = join(w.root, "preserved")
+    copy("-a", checkout, preserved)
+    const config = configure(w, { ...installed, nginx: { portfolioDir: preserved } })
+    assertRefused(w, config, /nginx\.portfolioDir must not be writable .* has mode 0775/)
+  })
+
+  it("puts the state under directories of root that nobody else writes", () => {
+    const rules = readFileSync(join(INFRA, "tmpfiles.d/portfolio.conf"), "utf8").matchAll(
+      /^d (\S+) (\d+) (\S+) (\S+) /gm
+    )
+    const { stateDirectory } = parseConfig('{"dockerContext":"default","environmentId":"x"}')
+    const above = [...rules].filter(([, path]) => `${stateDirectory}/`.startsWith(`${path}/`))
+    assert.deepEqual(
+      above.map(([, path, mode, owner]) => [path, mode, owner]),
+      [["/var/lib/portfolio", "0755", "root"]]
+    )
   })
 })
 
