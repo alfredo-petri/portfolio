@@ -6,7 +6,6 @@ import { z } from "zod"
 import { toUtcTimestamp } from "./clock.ts"
 import { ageRecipientOf, canonicalJson } from "./crypto.ts"
 import { fsDurability } from "./durability.ts"
-import { readErasureRegistry } from "./erasure-export.ts"
 import {
   compareStates,
   erasesMessage,
@@ -269,7 +268,7 @@ const refuse = (failure: string, operationId?: string): never => {
 // Compares the database that is about to receive traffic with everything that was promised, entry
 // by entry. What the database says about itself is never the reference.
 const proveErasures = async (client: pg.Client, expected: ExpectedErasures): Promise<string> => {
-  const registry = await readErasureRegistry(client)
+  const { registry } = await readKnownErasures(client)
   const registered = new Map(registry.map((entry) => [operationKey(entry), entry]))
   const alreadyErased = new Set(expected.erasedMessages)
   const doneBy = new Map<string, string>()

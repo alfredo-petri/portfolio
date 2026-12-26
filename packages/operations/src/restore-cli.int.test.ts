@@ -1323,25 +1323,31 @@ sleep 30
     return (JSON.parse(new TextDecoder().decode(clear)) as { entries: ErasureEntry[] }).entries
   }
 
-  it("does not bring back a message whose erasure a later export denies", async () => {
+  it("does not bring back a message whose registry a later export can only confirm with an alert", async () => {
     const first = await exportErasures()
     const operation = (await readBatch(first.key)).find((entry) => entry.messageId === erasedId)!
     expect(operation.state).toBe("done")
-    // The registry was damaged after the export, and the next one signed what it found.
+    // The registry was damaged after the export, and the next one takes the operation as witness.
     await database.adminPool.query(
       "update app.erasure_registry set state = 'denied', reason = 'denied' where operation_id = $1",
       [operation.operationId]
     )
-    const second = await exportErasures()
-    expect(
-      (await readBatch(second.key)).find((entry) => entry.messageId === erasedId)
-    ).toMatchObject({ state: "denied", sequence: operation.sequence })
+    const refused = await run("erasure-export", [], { DATABASE_URL: database.backupUrl })
+    expect(refused.code, refused.stderr).toBe(0)
+    expect(refused.stderr).toContain(
+      `erasure evidence: erasure-conflict terminal-state operation=${operation.operationId}`
+    )
+    expect(refused.stderr).toContain(
+      `erasure evidence: erasure-registry-contradiction operation=${operation.operationId}`
+    )
+    const [, coverageAt, key] = /coverage=(\S+) key=(\S+)/.exec(refused.stdout)!
+    expect((await readBatch(key!)).find((entry) => entry.messageId === erasedId)).toMatchObject({
+      state: "done",
+      sequence: operation.sequence,
+    })
     expect((await fetchBackup()).code).toBe(0)
     const url = await newTarget()
-    authorize({ kind: "available", stoppedAt: second.coverageAt, finalBatch: second.key })
-    const shown = await run("restore-backup", ["load", "--dry-run"])
-    expect(shown.stdout).toContain(`conflict: terminal-state operation=${operation.operationId}`)
-    expect(shown.stderr).toContain("restoration: erasure-conflict terminal-state")
+    authorize({ kind: "available", stoppedAt: coverageAt!, finalBatch: key! })
     await completeRestoration(url)
     await withPool(url, async (pool) => {
       const { rows } = await pool.query(
@@ -1351,6 +1357,10 @@ sleep 30
       )
       expect(rows).toEqual([{ message: null, state: "done" }])
     })
+    await database.adminPool.query(
+      "update app.erasure_registry set state = 'done', reason = null where operation_id = $1",
+      [operation.operationId]
+    )
   }, 180_000)
 
   // Every table that says something about an erasure. A column that points to a message or to an
@@ -1397,13 +1407,10 @@ sleep 30
          '{}'::jsonb)`,
       [organizationId, randomUUID(), announced, known.domain_event.operation]
     )
+    // Only the message itself says that it has no content. Its content is still there now, so the
+    // backup taken with it intact keeps the content until its own export notices the gap.
     const cleared = await insertMessage()
     known.contact_message = { message: cleared }
-    await database.pool.query(
-      `update app.contact_message set name = null, email = null, message = null, erased_at = now()
-        where id = $1`,
-      [cleared]
-    )
     expect(Object.keys(known).sort()).toEqual(
       Object.entries(WITNESSES)
         .filter(([, witness]) => witness.knows)
@@ -1415,7 +1422,34 @@ sleep 30
     const other = await backupOfYesterday(bucketStorage())
     backupId = other.manifest.id
     expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
+    // Two erasures that leave only the message as witness cannot be published by a final export:
+    // it names the gap instead of dropping them. The backup keeps their content.
+    const nameless = await insertMessage()
+    await database.pool.query(
+      `update app.contact_message set name = null, email = null, message = null, erased_at = now()
+        where id = $1`,
+      [cleared]
+    )
+    await database.pool.query(
+      `insert into app.domain_event (organization_id, id, type, version, occurred_at, actor_type,
+         subject_type, subject_id, operation_id, payload)
+       values ($1, $2, 'contact.message-erased', 1, now(), 'system', 'contact-message', $3, null,
+         '{}'::jsonb)`,
+      [organizationId, randomUUID(), nameless]
+    )
+    const gap = await run("erasure-export", [], { DATABASE_URL: database.backupUrl })
+    expect(gap.code).toBe(1)
+    expect(gap.stderr).toContain("erasure export cannot explain")
+    expect(gap.stderr).toContain("message=")
+    await database.pool.query("delete from app.contact_message where id = $1", [cleared])
+    const onlyEvent = await run("erasure-export", [], { DATABASE_URL: database.backupUrl })
+    expect(onlyEvent.code).toBe(1)
+    expect(onlyEvent.stderr).toContain(`message=${nameless}`)
     rmSync(join(work, "erasures"), { recursive: true, force: true })
+    for (const id of [cleared, nameless]) {
+      await database.pool.query("delete from app.contact_message where id = $1", [id])
+    }
+    await database.pool.query("delete from app.domain_event where subject_id = $1", [nameless])
     const url = await newTarget()
     authorize({
       kind: "total-loss",
@@ -1447,6 +1481,8 @@ sleep 30
         )
       )
     for (const [table, { message, operation }] of Object.entries(known)) {
+      // Its content was in the backup, so there is nothing erased in this database to bring back.
+      if (table === "contact_message") continue
       const rows = await withPool(url, async (pool) => {
         const found = await pool.query<{ row: object }>(
           "delete from app.erasure_registry r where message_id = $1 returning to_jsonb(r) as row",
@@ -1572,10 +1608,6 @@ sleep 30
     const announced = await insertMessage()
     const contradicted = await requestErasure(announced, "denied")
     await announceErasure(announced, contradicted)
-    // An event that names no operation still says which message was erased.
-    const nameless = await insertMessage()
-    await announceErasure(nameless, null)
-    // A request event without its operation is a request that still has to be carried out.
     const requested = await insertMessage()
     const requestOperation = randomUUID()
     await database.pool.query(
@@ -1604,20 +1636,58 @@ sleep 30
     await restoreOwner(url)
     const verified = await run("restore-backup", ["verify"])
     expect(verified.code, verified.stderr).toBe(0)
-    const clear = [{ message: null }, { message: null }, { message: null }, { message: null }]
+    const clear = [{ message: null }, { message: null }, { message: null }]
     await withPool(url, async (pool) => {
       const { rows } = await pool.query(
         "select message from app.contact_message where id = any($1::uuid[])",
-        [[message, announced, nameless, requested]]
+        [[message, announced, requested]]
       )
       expect(rows).toEqual(clear)
-      await pool.query(
-        `update app.contact_message set name = 'n', email = 'e', message = 'm', erased_at = null
-          where id = $1`,
-        [nameless]
-      )
     })
-    expect((await run("restore-backup", ["verify"])).stderr).toContain(`message=${nameless}`)
+  }, 180_000)
+
+  it("recovers a message whose registry row was deleted after the snapshot", async () => {
+    // A real incident: the final export must carry the operation that the registry forgot.
+    const messages = [await insertMessage(), await insertMessage(), await insertMessage()]
+    const other = await backupOfYesterday(bucketStorage())
+    backupId = other.manifest.id
+    const operations: string[] = []
+    for (const message of messages) operations.push(await requestErasure(message, "succeeded"))
+    await database.pool.query(
+      `update app.contact_message set name = null, email = null, message = null, erased_at = now()
+        where id = any($1::uuid[])`,
+      [messages]
+    )
+    const lost = operations[1]!
+    await database.pool.query("delete from app.erasure_registry where operation_id = $1", [lost])
+    const exported = await run("erasure-export", [], { DATABASE_URL: database.backupUrl })
+    expect(exported.code, exported.stderr).toBe(0)
+    expect(exported.stderr).toContain(`erasure-registry-missing operation=${lost}`)
+    const [, coverageAt, key] = /coverage=(\S+) key=(\S+)/.exec(exported.stdout)!
+    expect(
+      (await readBatch(key!))
+        .filter((entry) => operations.includes(entry.operationId))
+        .map((entry) => entry.state)
+    ).toEqual(["done", "done", "done"])
+    expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "available", stoppedAt: coverageAt!, finalBatch: key! })
+    await completeRestoration(url)
+    await withPool(url, async (pool) => {
+      const { rows } = await pool.query(
+        "select message from app.contact_message where id = any($1::uuid[])",
+        [messages]
+      )
+      expect(rows).toEqual([{ message: null }, { message: null }, { message: null }])
+    })
+    await database.pool.query(
+      `insert into app.erasure_registry
+         (organization_id, operation_id, message_id, state, state_version, reason, occurred_at, sequence)
+       select organization_id, id, resource_id, 'done', 2, null, now(),
+              nextval('app.erasure_registry_sequence')
+         from app.operation where id = $1`,
+      [lost]
+    )
   }, 180_000)
 
   it("takes a damaged batch out of the union only with its coverage and its code", async () => {

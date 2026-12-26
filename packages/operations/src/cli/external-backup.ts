@@ -36,6 +36,7 @@ const SAFE_FAILURE_PREFIXES = [
   "a durable erasure destination is required",
   "persisted erasure batch differs from the exported one",
   "erasure export coverage precedes the snapshot",
+  "erasure export cannot explain ",
   "backup manifest signature is invalid",
   "manifest signing key ",
   "config version must be a positive integer",

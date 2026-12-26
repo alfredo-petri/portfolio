@@ -23,6 +23,7 @@ const SAFE_FAILURE_PREFIXES = [
   "age encryption failed",
   "erasure export coverage precedes the snapshot",
   "erasure envelope ",
+  "erasure export cannot explain ",
   "persisted erasure batch differs from the exported one",
   "erasure batch payload is not valid JSON",
   "object storage ",

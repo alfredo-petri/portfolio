@@ -31,7 +31,12 @@ import {
   type ErasureEntry,
   type ErasureEnvelope,
 } from "./formats.ts"
-import { readKnownErasures, uniteKnownErasures, type KnownErasures } from "./known-erasures.ts"
+import {
+  readKnownErasures,
+  uniteKnownErasures,
+  type ErasureKnowledge,
+  type KnownErasures,
+} from "./known-erasures.ts"
 import { acquireOperationLock } from "./lock.ts"
 import { verifyLocalBackup, type SigningPublicKeys } from "./local-retention.ts"
 import { runPgRestore, verifyDump } from "./pg-tools.ts"
@@ -1009,7 +1014,7 @@ const verifyTriggerOwner = async (client: pg.Client): Promise<void> => {
 // Everything that must be erased or kept in the restored database, with its sources united.
 export const expectedErasures = (
   bundle: ValidatedRestorationBundle,
-  databases: readonly KnownErasures[]
+  databases: readonly ErasureKnowledge[]
 ): ReturnType<typeof uniteKnownErasures> =>
   uniteKnownErasures(
     { ...bundle.erasures, coverageAt: bundle.latestCoverageAt ?? bundle.manifest.snapshotAt },
@@ -1019,7 +1024,7 @@ export const expectedErasures = (
 const applyRestorationMerge = async (
   client: pg.Client,
   bundle: ValidatedRestorationBundle,
-  loaded: KnownErasures,
+  loaded: ErasureKnowledge,
   clock: Clock
 ): Promise<{ report: RestorationMergeReport; expected: ExpectedErasures }> => {
   const now = await clock.now()
@@ -1280,7 +1285,7 @@ type FusionResult = {
 const fuseAndSanitize = async (
   client: pg.Client,
   bundle: ValidatedRestorationBundle,
-  loaded: KnownErasures,
+  loaded: ErasureKnowledge,
   clock: Clock
 ): Promise<FusionResult> => {
   await client.query("begin")
@@ -1477,7 +1482,7 @@ export const assertMigrated = async (
 export const mergeErasures = (
   target: Pick<RestorationTargetOptions, "connectionString" | "expectedMigrationsHash">,
   bundle: ValidatedRestorationBundle,
-  loaded: KnownErasures,
+  loaded: ErasureKnowledge,
   clock: Clock
 ): Promise<FusionResult> =>
   withDatabase(target.connectionString, async (client) => {

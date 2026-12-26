@@ -1,6 +1,7 @@
 import pg from "pg"
 
 import { toUtcTimestamp, type Clock } from "./clock.ts"
+import { readErasureSequence } from "./known-erasures.ts"
 
 export type Queryable = {
   query<Row extends pg.QueryResultRow = pg.QueryResultRow>(
@@ -42,20 +43,6 @@ export const readMigrationsHash = async (queryable: Queryable): Promise<string> 
     throw new Error("migration hash is unavailable")
   }
   return hash
-}
-
-export const readErasureSequence = async (
-  queryable: Queryable
-): Promise<{ exists: boolean; sequence: string }> => {
-  const { rows } = await queryable.query<{ exists: boolean }>(
-    "select to_regclass('app.erasure_registry') is not null as exists"
-  )
-  const exists = rows[0]?.exists === true
-  if (!exists) return { exists: false, sequence: "0" }
-  const { rows: sequenceRows } = await queryable.query<{ sequence: string }>(
-    "select coalesce(max(sequence), 0)::text as sequence from app.erasure_registry"
-  )
-  return { exists: true, sequence: sequenceRows[0]?.sequence ?? "0" }
 }
 
 // A first deploy on a provably empty database skips only the pre-migration backup (Spec 004, 6.1).

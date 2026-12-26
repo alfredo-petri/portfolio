@@ -5,7 +5,7 @@ import { z } from "zod"
 
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { decryptAge, encryptAge, ed25519PublicKeyFromPrivate, signJson } from "./crypto.ts"
-import { createErasureUnion, type ErasureUnion } from "./erasure-merge.ts"
+import { readKnownErasures, type ErasureEvidenceAlert } from "./known-erasures.ts"
 import {
   erasureEntrySchema,
   parseErasureEnvelope,
@@ -13,7 +13,6 @@ import {
   type ErasureEnvelope,
   type ErasureEntry,
 } from "./formats.ts"
-import { readErasureSequence, type Queryable } from "./snapshot.ts"
 
 export type ErasureBatch = {
   envelope: ErasureEnvelope
@@ -28,6 +27,7 @@ export type ExportErasureOptions = {
   keyRef: string
   snapshotAt?: Date
   connectTimeoutMs?: number
+  onAlert?: (alert: ErasureEvidenceAlert) => void
 }
 
 export type PublishErasureBatch = (batch: ErasureBatch) => Promise<void>
@@ -39,97 +39,27 @@ export const erasurePayloadSchema = z.strictObject({
 
 export type ErasurePayload = z.infer<typeof erasurePayloadSchema>
 
-type EntryRow = {
-  organization_id: string
-  operation_id: string
-  message_id: string
-  occurred_at: Date | string
-  state: string
-  state_version: number | string
-  reason: string | null
-  sequence?: string
-}
-
-const REGISTRY_ENTRIES_SQL = `
-  select organization_id::text as organization_id, operation_id::text as operation_id,
-         message_id::text as message_id, occurred_at, state, state_version, reason,
-         sequence::text as sequence
-    from app.erasure_registry
-   order by sequence, organization_id, operation_id`
-
-// Without the registry, the operations and the events are read apart: each one is a witness, and
-// choosing one here would hide what the other says. Neither has a sequence, so they carry 0.
-const OPERATION_ENTRIES_SQL = `
-  select organization_id::text as organization_id, id::text as operation_id,
-         resource_id::text as message_id, coalesce(completed_at, created_at) as occurred_at,
-         case status when 'pending' then 'pending' when 'succeeded' then 'done' else 'denied' end as state,
-         case status when 'pending' then 1 else 2 end as state_version,
-         case when status in ('denied', 'failed') then status end as reason
-    from app.operation
-   where action = 'contact-message.erase'
-   order by 4, 1, 2`
-
-const EVENT_ENTRIES_SQL = `
-  select organization_id::text as organization_id, operation_id::text as operation_id,
-         subject_id::text as message_id, occurred_at,
-         case type when 'contact.message-erased' then 'done' else 'pending' end as state,
-         case type when 'contact.message-erased' then 2 else 1 end as state_version,
-         null::text as reason
-    from app.domain_event
-   where type in ('contact.message-erased', 'contact.message-erasure-requested')
-     and operation_id is not null
-   order by 4, 1, 2`
-
-const rowToEntry = (row: EntryRow, legacy: boolean): ErasureEntry =>
-  erasureEntrySchema.parse({
-    organizationId: row.organization_id,
-    operationId: row.operation_id,
-    messageId: row.message_id,
-    occurredAt: toUtcTimestamp(new Date(row.occurred_at)),
-    state: row.state,
-    stateVersion: Number(row.state_version),
-    reason: row.reason,
-    sequence: legacy ? "0" : (row.sequence ?? "0"),
-  })
-
-export const readErasureRegistry = async (queryable: Queryable): Promise<ErasureEntry[]> => {
-  const { rows: existsRows } = await queryable.query<{ exists: boolean }>(
-    "select to_regclass('app.erasure_registry') is not null as exists"
-  )
-  if (existsRows[0]?.exists !== true) return []
-  const { rows } = await queryable.query<EntryRow>(REGISTRY_ENTRIES_SQL)
-  return parseErasureEntries(rows.map((row) => rowToEntry(row, false)))
-}
-
-export type ErasureEvidence = { operations: ErasureEntry[]; events: ErasureEntry[] }
-
-// The same erasures, as told by the operations and by the events instead of the registry.
-export const readErasureEvidence = async (queryable: Queryable): Promise<ErasureEvidence> => {
-  const read = async (sql: string): Promise<ErasureEntry[]> => {
-    const { rows } = await queryable.query<EntryRow>(sql)
-    return parseErasureEntries(rows.map((row) => rowToEntry(row, true)))
+// The payload is read with the same function that reads the snapshot: every witness of an erasure
+// enters the union, `done` is absorbing, and what cannot be explained refuses the export.
+export const describeEvidenceAlert = (alert: ErasureEvidenceAlert): string => {
+  switch (alert.code) {
+    case "erasure-registry-missing":
+      return `erasure-registry-missing operation=${alert.operationId}`
+    case "erasure-registry-contradiction":
+      return `erasure-registry-contradiction operation=${alert.operationId}`
+    case "erasure-conflict":
+      return `erasure-conflict ${alert.conflict.kind} operation=${alert.conflict.operationId}`
+    case "erasure-unexplained":
+      return `erasure-unexplained message=${alert.messageId}`
   }
-  return { operations: await read(OPERATION_ENTRIES_SQL), events: await read(EVENT_ENTRIES_SQL) }
 }
 
-// Each event is a source of its own: one operation may have several.
-export const addErasureEvidence = (
-  union: ErasureUnion,
-  { operations, events }: ErasureEvidence
-): void => {
-  union.addSnapshot(operations, "the operations")
-  for (const event of events) union.addSnapshot([event], "the events")
-}
-
-const readEntries = async (
-  queryable: Queryable
-): Promise<{ entries: ErasureEntry[]; legacy: boolean }> => {
-  const { exists } = await readErasureSequence(queryable)
-  if (exists) return { entries: await readErasureRegistry(queryable), legacy: false }
-  const union = createErasureUnion()
-  addErasureEvidence(union, await readErasureEvidence(queryable))
-  return { entries: union.result().entries, legacy: true }
-}
+const reportEvidence =
+  (onAlert?: (alert: ErasureEvidenceAlert) => void) =>
+  (alert: ErasureEvidenceAlert): void => {
+    if (onAlert) onAlert(alert)
+    else process.stderr.write(`erasure evidence: ${describeEvidenceAlert(alert)}\n`)
+  }
 
 export const exportErasureBatch = async (options: ExportErasureOptions): Promise<ErasureBatch> => {
   const client = new pg.Client({
@@ -141,23 +71,33 @@ export const exportErasureBatch = async (options: ExportErasureOptions): Promise
   let coverageAt: Date
   let entries: ErasureEntry[]
   let sequence: string
+  let unexplained: Array<Extract<ErasureEvidenceAlert, { code: "erasure-unexplained" }>>
   try {
     await client.query("begin transaction isolation level repeatable read read only")
     // A fresh transaction after the backup snapshot: it covers every commit before this read.
     coverageAt = await options.clock.now()
-    const read = await readEntries(client)
-    entries = read.entries
-    if (read.legacy) {
-      sequence = "0"
-    } else {
-      sequence = (await readErasureSequence(client)).sequence
-    }
+    const known = await readKnownErasures(client)
+    entries = known.entries
+    // A registry that exists keeps its numbering; evidence recovered without a row contributes an
+    // entry with sequence 0, and the merge gives it a new value. A legacy database has none.
+    sequence = known.registryExists ? known.sequence : "0"
+    unexplained = known.alerts.filter(
+      (alert): alert is Extract<ErasureEvidenceAlert, { code: "erasure-unexplained" }> =>
+        alert.code === "erasure-unexplained"
+    )
+    const report = reportEvidence(options.onAlert)
+    for (const alert of known.alerts) report(alert)
     await client.query("commit")
   } catch (error) {
     await client.query("rollback").catch(() => undefined)
     throw error
   } finally {
     await client.end().catch(() => undefined)
+  }
+  if (unexplained.length > 0) {
+    throw new Error(
+      `erasure export cannot explain ${unexplained.length} erased message(s) without an operation: message=${unexplained[0]!.messageId}`
+    )
   }
   if (options.snapshotAt && coverageAt.getTime() < options.snapshotAt.getTime()) {
     throw new Error("erasure export coverage precedes the snapshot")
