@@ -28,6 +28,8 @@ process.umask(0o022)
 const REGISTRY_IMAGE =
   "registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04"
 export const SECRET = "SENTINEL_CLI_TOKEN_123456"
+// Of another service of the same Compose file, which no slot may receive.
+export const SIGNOZ_SECRET = "SENTINEL_SIGNOZ_PASSWORD_123456"
 const REPOSITORY = "portfolio-p3o-cli"
 
 // Version 9.x never starts.
@@ -222,11 +224,19 @@ nginx -c /tmp/other.conf`)
   for (const { name } of Object.values(networks)) docker(["network", "create", "--internal", name])
   const composeFile = join(root, "compose.json")
   const envFile = join(root, "portfolio.env")
+  const signozEnvFile = join(root, "signoz.env")
+  services["signoz-ui"] = {
+    image: `${releases.repository}@${initial.digest}`,
+    profiles: ["telemetry"],
+    environment: { PASSWORD: "${SIGNOZ_METADATA_PASSWORD:?set the password}" },
+  }
   writeFileSync(composeFile, JSON.stringify({ services, networks }))
+  writeFileSync(signozEnvFile, `SIGNOZ_METADATA_PASSWORD=${SIGNOZ_SECRET}\n`)
   writeFileSync(envFile, `SERVICE_VERSION=1.0.0\nSLOT_TOKEN=${SECRET}\n`)
   const composeUp = (names: readonly string[]) =>
     docker([
-      ...["compose", "--project-name", project, "--env-file", envFile, "-f", composeFile],
+      ...["compose", "--project-name", project, "--env-file", envFile],
+      ...["--env-file", signozEnvFile, "-f", composeFile],
       ...["up", "-d", ...names],
     ])
   composeUp(options.up ?? ["web-a", "api-a", "rum-a", "worker"])
@@ -240,7 +250,13 @@ nginx -c /tmp/other.conf`)
     dockerContext: dockerContext(),
     environmentId,
     stateDirectory,
-    compose: { file: composeFile, projectDirectory: root, projectName: project, envFile },
+    compose: {
+      file: composeFile,
+      projectDirectory: root,
+      projectName: project,
+      envFile,
+      signozEnvFile,
+    },
     nginx: {
       binary: "nginx",
       command: ["docker", "--context", dockerContext(), "exec", nginx.container],
@@ -298,7 +314,9 @@ nginx -c /tmp/other.conf`)
       child.once("close", (code, signal) => {
         clearTimeout(deadline)
         try {
-          assert.equal(`${stdout}${stderr}`.includes(SECRET), false, "a secret was printed")
+          for (const secret of [SECRET, SIGNOZ_SECRET]) {
+            assert.equal(`${stdout}${stderr}`.includes(secret), false, "a secret was printed")
+          }
           const lines = stderr
             .split("\n")
             .filter(Boolean)

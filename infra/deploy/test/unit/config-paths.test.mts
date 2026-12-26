@@ -87,6 +87,7 @@ const configure = (w: Workspace, change: Change, name = "deploy.json"): string =
       compose: {
         file: w.file("compose.yml"),
         envFile: w.file("portfolio.env"),
+        signozEnvFile: w.file("signoz.env"),
         projectDirectory: w.root,
         ...change.compose,
       },
@@ -367,6 +368,7 @@ describe("the other paths of the configuration", () => {
       [
         ["compose.file", (file) => ({ compose: { file } })],
         ["compose.envFile", (envFile) => ({ compose: { envFile } })],
+        ["compose.signozEnvFile", (signozEnvFile) => ({ compose: { signozEnvFile } })],
         ["nginx.binary", (binary) => ({ nginx: { binary } })],
         ["nginx.command", (program) => ({ nginx: { command: [program, "exec"] } })],
         ["nginx.configPath", (configPath) => ({ nginx: { configPath } })],
@@ -468,7 +470,7 @@ describe("the other paths of the configuration", () => {
     const w = workspace(t)
     const gone = join(w.root, "gone")
     const config = configure(w, {
-      compose: { file: gone, envFile: gone, projectDirectory: gone },
+      compose: { file: gone, envFile: gone, signozEnvFile: gone, projectDirectory: gone },
       nginx: { configPath: gone, configFile: gone, pidFile: gone, binary: gone },
     })
     assert.equal(readConfig(config).compose.file, gone)

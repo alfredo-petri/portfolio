@@ -36,7 +36,12 @@ const composeProject = (t: TestContext, env: string) => {
     JSON.stringify({
       dockerContext: "default",
       environmentId: "test",
-      compose: { file, envFile, projectDirectory: root },
+      compose: {
+        file,
+        envFile,
+        signozEnvFile: join(root, "signoz.env"),
+        projectDirectory: root,
+      },
     })
   )
 }
@@ -57,7 +62,8 @@ describe("the rendered Compose file", () => {
     )
     await assert.rejects(
       () => loadComposeModel(composeProject(t, `A B=${SENTINEL}\n${SENTINEL} x\n`)),
-      (error: unknown) => !String(error).includes(SENTINEL) && /run the command/.test(String(error))
+      (error: unknown) =>
+        !String(error).includes(SENTINEL) && /portfolio\.env, line 1: /.test(String(error))
     )
   })
 })
@@ -231,6 +237,7 @@ describe("configuration of the CLI", () => {
     const compose = {
       file: join(root, "compose.yml"),
       envFile: join(root, "portfolio.env"),
+      signozEnvFile: join(root, "signoz.env"),
       projectDirectory: portfolio,
     }
     const write = (stateDirectory: string, nginx: object = {}) => {

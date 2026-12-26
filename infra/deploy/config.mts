@@ -11,6 +11,9 @@ const DEFAULTS = {
     projectDirectory: "/opt/portfolio",
     projectName: "portfolio",
     envFile: "/etc/portfolio/portfolio.env",
+    // The variables of SigNoz, which the same Compose file needs. It wins over envFile and may be
+    // absent, as in the units.
+    signozEnvFile: "/etc/portfolio/signoz.env",
   },
   nginx: {
     binary: "/usr/sbin/nginx",
@@ -273,6 +276,7 @@ const validatePaths = (config: DeployConfig): void => {
   checkOwnedDirectory(config.nginx.portfolioDir, "nginx.portfolioDir", true)
   checkTrustedFile(config.compose.file, "compose.file")
   checkTrustedFile(config.compose.envFile, "compose.envFile")
+  checkTrustedFile(config.compose.signozEnvFile, "compose.signozEnvFile")
   // A bare name is looked up in PATH, and what a program receives as arguments is its own business.
   for (const [program, label] of [
     [config.nginx.binary, "nginx.binary"],

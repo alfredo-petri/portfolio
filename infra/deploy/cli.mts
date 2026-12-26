@@ -40,6 +40,7 @@ import { inspectInstallation } from "./inspection.mts"
 import { NginxEdgeOrchestrator, type EdgeSlotInstance } from "./nginx.mts"
 import {
   composeSecrets,
+  envFileSecrets,
   loadComposeModel,
   redact,
   releaseMetadataOf,
@@ -326,11 +327,12 @@ const main = async (args: readonly string[]): Promise<number> => {
     )
   }
 
+  secrets = envFileSecrets(config)
   const compose = await loadComposeModel(config).then(
     (model) => ({ model, error: undefined }),
     (error: unknown) => ({ model: undefined, error })
   )
-  if (compose.model) secrets = composeSecrets(compose.model)
+  if (compose.model) secrets = composeSecrets(compose.model, secrets)
   else {
     const message = compose.error instanceof Error ? compose.error.message : String(compose.error)
     if (["init", "promote", "rollback"].includes(request.command)) {

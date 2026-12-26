@@ -16,6 +16,7 @@ import { pathToFileURL } from "node:url"
 
 import {
   SECRET,
+  SIGNOZ_SECRET,
   SERVICE_NAMES,
   installation,
   publishReleases,
@@ -87,6 +88,14 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     assert.equal(promoted.out.warnings?.[0]?.code, "release_manifest_not_verified")
     assert.equal(await d.route(), "web-b 1.1.0")
     await d.expectCode(0, ["promote", "worker", digest("1.1.0")])
+    // The containers get what their own service declares, and nothing of SigNoz.
+    for (const service of ["web", "worker"] as const) {
+      const { containerId } = await d.active(service)
+      const { stdout } = docker(["inspect", "--format", "{{json .Config}}", containerId ?? ""])
+      assert.ok(stdout.includes(SECRET), service)
+      assert.equal(stdout.includes(SIGNOZ_SECRET), false, service)
+    }
+    assert.equal(d.stateBytes().join().includes("SENTINEL"), false)
     await d.expectCode(0, ["rollback", "web"])
     assert.equal(await d.route(), "web-a 1.0.0")
     await d.expectCode(0, ["rollback", "worker"])

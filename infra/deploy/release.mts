@@ -1,6 +1,7 @@
 // What a slot runs in production: the rendered Compose file and the release metadata of the image.
 import { runSpecFromCompose, type ComposeModel } from "./compose-spec.mts"
 import type { DeployConfig } from "./config.mts"
+import { readEnvFile } from "./env-files.mts"
 import { runProcess } from "./process.mts"
 import { execDocker, type DockerEdgeSlotRunSpec } from "./runtime.mts"
 import type { Service, Slot } from "./state.mts"
@@ -17,10 +18,23 @@ const composeEnvironment = (): NodeJS.ProcessEnv =>
   )
 
 export const loadComposeModel = async (config: DeployConfig): Promise<ComposeModel> => {
-  const { file, projectDirectory, projectName, envFile } = config.compose
+  const { file, projectDirectory, projectName, envFile, signozEnvFile } = config.compose
+  const given = [envFile, signozEnvFile].filter((path) => {
+    const read = readEnvFile(path)
+    if (read?.refusedLine !== undefined) {
+      throw new Error(
+        `${path}, line ${read.refusedLine}: systemd and Compose may read it differently. Use NAME=value on one line, in single quotes when the value has $, \\ or a # after a space`
+      )
+    }
+    return read !== undefined
+  })
+  if (!given.includes(envFile)) throw new Error(`${envFile} does not exist`)
   const args = [
     ...["--context", config.dockerContext, "compose", "--project-name", projectName],
-    ...["--project-directory", projectDirectory, "--env-file", envFile, "-f", file],
+    ...["--project-directory", projectDirectory],
+    // The last one wins.
+    ...given.flatMap((path) => ["--env-file", path]),
+    ...["-f", file],
     ...["--profile", "*", "config", "--format", "json"],
   ]
   const { status, stdout, stderr } = await runProcess("docker", args, {
@@ -32,30 +46,57 @@ export const loadComposeModel = async (config: DeployConfig): Promise<ComposeMod
   // Its message may quote a line of an env-file, which holds secrets.
   const missing = /required variable (\w+) is missing/.exec(stderr)?.[1]
   const cause = missing
-    ? `${missing} is not set in ${envFile}`
+    ? `${missing} is not set in ${envFile} nor in ${signozEnvFile}${given.includes(signozEnvFile) ? "" : ", which does not exist"}`
     : "its message is omitted because it may quote a secret; run the command by hand"
   throw new Error(`docker compose config failed (${status}): ${cause}`)
 }
 
 const SENSITIVE = /SECRET|PASSWORD|TOKEN|PRIVATE_KEY|API_KEY|_URL$|_DSN$/i
 
-// Every secret of the rendered file, including the password inside a connection string.
-export const composeSecrets = (model: ComposeModel): readonly string[] => {
+const secretsIn = (variables: readonly (readonly [string, unknown])[]): readonly string[] => {
   const secrets = new Set<string>()
-  for (const { environment } of Object.values(model.services)) {
-    for (const [key, raw] of Object.entries((environment as object | undefined) ?? {})) {
-      if (typeof raw !== "string" || !SENSITIVE.test(key)) continue
-      const value = raw.replaceAll("$$", "$")
-      const userinfo = /^[a-z][a-z0-9+.-]*:\/\/[^/\s@:]*:([^/\s@]+)@/i.exec(value)?.[1]
-      const isAddress = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !userinfo
-      for (const secret of [value, userinfo]) {
-        if (secret && secret.length >= 6 && !isAddress) secrets.add(secret)
-      }
+  for (const [key, value] of variables) {
+    if (typeof value !== "string" || !SENSITIVE.test(key)) continue
+    const userinfo = /^[a-z][a-z0-9+.-]*:\/\/[^/\s@:]*:([^/\s@]+)@/i.exec(value)?.[1]
+    const isAddress = /^[a-z][a-z0-9+.-]*:\/\//i.test(value) && !userinfo
+    for (const secret of [value, userinfo]) {
+      if (secret && secret.length >= 6 && !isAddress) secrets.add(secret)
     }
   }
   // A longer one first, so that no part of it stays behind.
   return [...secrets].sort((left, right) => right.length - left.length)
 }
+
+// Every secret of the rendered file, including the password inside a connection string, and the ones
+// of the host files, which also hold what the rendered file only has inside another value.
+export const composeSecrets = (
+  model: ComposeModel,
+  fromFiles: readonly string[] = []
+): readonly string[] => {
+  const variables = Object.values(model.services).flatMap(({ environment }) =>
+    Object.entries((environment as object | undefined) ?? {}).map(
+      ([key, raw]): readonly [string, unknown] => [
+        key,
+        typeof raw === "string" ? raw.replaceAll("$$", "$") : raw,
+      ]
+    )
+  )
+  const secrets = new Set([...fromFiles, ...secretsIn(variables)])
+  return [...secrets].sort((left, right) => right.length - left.length)
+}
+
+// Known also when the Compose file cannot be rendered.
+export const envFileSecrets = ({ compose }: DeployConfig): readonly string[] =>
+  secretsIn(
+    [compose.envFile, compose.signozEnvFile].flatMap((path) => {
+      try {
+        return Object.entries(readEnvFile(path)?.values ?? {})
+      } catch {
+        // Nothing of it is known, so nothing of it can be printed.
+        return []
+      }
+    })
+  )
 
 export const redact = (value: unknown, secrets: readonly string[]): unknown => {
   if (typeof value === "string") {

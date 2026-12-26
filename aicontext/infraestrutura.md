@@ -212,13 +212,13 @@ O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stde
 
 **Configuração:** `/etc/portfolio/deploy.json`. `dockerContext` e `environmentId` são obrigatórios; os demais padrões, com os caminhos de produção e os prazos, estão em [`config.mts`](../infra/deploy/config.mts). Opção desconhecida é recusada, assim como valor vazio (salvo `nginx.cgroup`, `nginx.configFile` e os dois `*VirtualDir`, em que ele tem sentido próprio), com espaço nas pontas ou caminho relativo. `dockerContext`, `environmentId`, `compose.projectName` e `nginx.includeName` são nomes sem espaço. Nunca mude `environmentId` depois da instalação: os contêineres existentes deixariam de ser reconhecidos. `nginx.configPath` não pode ter espaço: o Nginx só mostra os argumentos do master unidos por espaços. `nginx.candidateDir` não existe mais e é recusada como opção desconhecida, com o motivo: cada operação cria o próprio diretório dentro de `stateDirectory`. Arquivo comum onde se espera diretório, diretório onde se espera arquivo, ou caminho que o sistema não deixa examinar (sem permissão, em laço, abaixo de um arquivo) sai com `2` ao ler a configuração, sem tocar em nada.
 
-**Caminhos de confiança:** `stateDirectory`, `nginx.portfolioDir`, `compose.file`, `compose.envFile`, `nginx.binary`, o programa de `nginx.command` (o primeiro item), `nginx.configPath`, `nginx.configFile` e o próprio `deploy.json` só valem se ninguém além de root e do usuário da CLI puder trocar o que há neles. A CLI percorre o caminho como foi escrito, link a link, e recusa com `2`:
+**Caminhos de confiança:** `stateDirectory`, `nginx.portfolioDir`, `compose.file`, `compose.envFile`, `compose.signozEnvFile`, `nginx.binary`, o programa de `nginx.command` (o primeiro item), `nginx.configPath`, `nginx.configFile` e o próprio `deploy.json` só valem se ninguém além de root e do usuário da CLI puder trocar o que há neles. A CLI percorre o caminho como foi escrito, link a link, e recusa com `2`:
 
 - diretório, link ou arquivo de outro usuário em qualquer ponto, mesmo `0755` ou com sticky: o dono de um diretório pode trocar o que está dentro dele;
 - diretório do caminho com escrita de grupo ou outros sem o bit sticky (`/tmp` de root é aceito), e nome que ainda não existe num diretório compartilhado, porque outro usuário poderia criá-lo antes;
 - link pendente, laço de links e, nos campos de `deploy.json`, `..` (em `--config` ele é resolvido antes de conferir e ler).
 
-No fim do caminho, `stateDirectory` (se já existir) e `nginx.portfolioDir` são diretórios do usuário da CLI, não links, e nenhum dos nove aceita escrita de grupo ou outros: com umask `002`, crie os arquivos com `0644` e os programas com `0755`, ou menos.
+No fim do caminho, `stateDirectory` (se já existir) e `nginx.portfolioDir` são diretórios do usuário da CLI, não links, e nenhum dos dez aceita escrita de grupo ou outros: com umask `002`, crie os arquivos com `0644` e os programas com `0755`, ou menos.
 
 **Instalação padrão:** os arquivos da [tabela de implantação](#compose-redes-e-boot-p3m) são de root, então a CLI só os aceita quando executada como root. O `tmpfiles.d` cria `/var/lib/portfolio` como `root:root` `0755`, e a CLI cria `deploy/state` com `0700` na primeira operação. Copie como root, com umask `022` e sem preservar dono nem modo (`cp -r`, não `cp -a`): um checkout feito com umask `002` tem arquivos `0664`, que a CLI recusa.
 
@@ -252,6 +252,19 @@ Exemplo mínimo de `deploy.json`:
 
 `nginx.candidateVirtualDir` diz onde o Nginx vê o `stateDirectory` (vazio significa o mesmo caminho). Um vhost com include relativo exige o diretório dele em `nginx.stagedDirs`.
 
+**Variáveis do Compose:** a CLI renderiza o arquivo inteiro, como `portfolio.service`, e um teste reprova se os arquivos lidos por ela e pela unidade divergirem.
+
+| Arquivo | Quem lê | Obrigatório |
+| --- | --- | --- |
+| `portfolio.env` (`compose.envFile`) | CLI e todas as unidades que chamam o Compose | Sim: o Compose recusa a falta |
+| `signoz.env` (`compose.signozEnvFile`) | CLI e as mesmas unidades | Não, mas quatro variáveis `SIGNOZ_*` são obrigatórias e precisam estar nele ou em `portfolio.env` |
+| `alerts.env` | Só `portfolio-telemetry.service` (no Compose) e `portfolio-alerting.service` | Não para a CLI: só o serviço de alertas do SigNoz usa essas variáveis, todas com padrão |
+| `env_file` de cada serviço (`api.env`, `worker.env`, `local-backup.env` e os demais) | O próprio Compose, ao renderizar, na CLI e nas unidades | Não: todos são `required: false` |
+
+Com a mesma variável nos dois primeiros, vale `signoz.env`, mesmo vazia. O ambiente do operador não conta. Se faltar uma variável, a mensagem diz qual e em quais arquivos foi procurada; `init`, `promote` e `rollback` recusam com `compose_unavailable`, e os reparos seguem. Nenhum contêiner de slot recebe variável que o próprio serviço não declara.
+
+**Formato desses dois arquivos:** nas unidades quem os lê é o systemd, e na CLI, o Compose. Eles divergem em `$`, `\`, comentário depois do valor, `export` e valor em várias linhas. A CLI só aceita o que os dois leem igual e recusa o resto com o arquivo e a linha, sem citar o conteúdo. Escreva `NOME=valor` em uma linha; se o valor tiver `$`, `\` ou `#` depois de espaço, use aspas simples. A comparação foi feita com o leitor do systemd 259 e o Compose 5.8.
+
 **O que cada contêiner recebe:** a especificação vem do próprio [`compose.production.yml`](../infra/compose/compose.production.yml), renderizado a cada comando, sem cópia: política de reinício, CPU, memória, logs, redes, montagens, usuário e ambiente. [`compose-spec.mts`](../infra/deploy/compose-spec.mts) recusa opção que não sabe expressar. `SERVICE_VERSION` e `SERVICE_COMMIT_SHA` vêm dos rótulos da imagem, porque um rollback roda uma versão diferente da descrita em `portfolio.env`. A montagem usa `--mount`, que falha se a origem não existe. Sem o Compose, `promote`, `rollback` e `init` recusam; `status`, `retire` e `recover` seguem, mas os contêineres criados pelo Compose, sem o rótulo da sonda, ficam `unobservable`. A sonda do worker lê a porta do ambiente do próprio contêiner, então não depende do Compose atual.
 
 **Laço de reinício:** com `unless-stopped`, o contêiner que falha fica `restarting`. Ele conta como vivo, ocupa o slot e nunca fica pronto; depois de uma queda, volta a contar como pronto com 10 s de execução. O `SIGTERM` enviado pelo Docker encerra o laço, e o contêiner não volta, seja qual for o código de saída.
@@ -278,7 +291,6 @@ A CLI existe, mas **não use o orquestrador em produção** antes de fechar os i
 - **Node 26 no host:** a [exceção à regra dos jobs](decisoes.md) cobre só `infra/deploy/cli.mts` e o timer do `retire` que a executa; os demais jobs continuam em contêiner. Antes do uso em produção, instale o Node 26 no host em versão fixada e verificada, fora do `PATH` geral, e aponte a CLI e o timer para ele. Na segunda etapa, o validador das unidades (`infra/systemd/validate.mts`, outra branch) deve liberar Node apenas para a unidade do `retire`, com teste que recuse nas demais; até essa liberação, a unidade do timer não pode ser habilitada.
 - **Manifesto final selado (P3u):** a [spec 004](../specs/004-infraestrutura.md) recusa promoção sem ele, e ele ainda não é gerado. `promote` precisa exigir o manifesto e conferir o digest contra ele antes do primeiro uso em produção; até lá, só avisa.
 - **Implantação da CLI:** falta incluir `infra/deploy` e `deploy.json` nos arquivos do host.
-- **Variáveis do SigNoz:** a CLI renderiza o Compose inteiro só com `compose.envFile`, e as unidades leem também `signoz.env`. Com `SIGNOZ_CLICKHOUSE_USER`, `SIGNOZ_CLICKHOUSE_PASSWORD`, `SIGNOZ_METADATA_USER` e `SIGNOZ_METADATA_PASSWORD` só em `signoz.env`, `init`, `promote` e `rollback` recusam com `compose_unavailable`. Definir como a CLI recebe esse arquivo.
 
 `compose-spec.test.mts` mantém a lista exata das divergências do Compose: fechar uma, ou criar outra, reprova o teste.
 
