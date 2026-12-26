@@ -4,7 +4,9 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 
 import pg from "pg"
-import { afterAll, describe, expect, it } from "vitest"
+import { afterAll, describe, expect, inject, it } from "vitest"
+
+import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
 
 import { ManualClock } from "./clock.ts"
 import {
@@ -314,4 +316,46 @@ describe("erasure evidence in exports (Spec 004, 8.1)", () => {
       ])
     }
   }, 120_000)
+
+  it("reads a minimal database without app.contact_message", async () => {
+    const adminUrl = inject("adminDatabaseUrl")
+    const name = uniqueTestDatabaseName("portfolio_test_minimal")
+    await createEmptyDatabase(adminUrl, name)
+    const admin = new URL(adminUrl)
+    admin.pathname = `/${name}`
+    const client = new pg.Client({ connectionString: admin.toString() })
+    await client.connect()
+    try {
+      await client.query(`
+        create schema app;
+        create table app.erasure_registry (
+          organization_id text, operation_id text, message_id text, occurred_at timestamptz,
+          state text, state_version integer, reason text, sequence bigint
+        );
+        create table app.operation (
+          organization_id text, id text, action text, resource_id text, status text,
+          completed_at timestamptz, created_at timestamptz
+        );
+        create table app.domain_event (
+          organization_id text, operation_id text, subject_id text, type text, occurred_at timestamptz
+        );
+        insert into app.operation
+          (organization_id, id, action, resource_id, status, created_at)
+        values ('0190d5a0-0000-7000-8000-00000000a001', '0190d5a0-0000-7000-8000-00000000a002',
+          'contact-message.erase', '0190d5a0-0000-7000-8000-00000000a003', 'pending', now());
+      `)
+      const known = await readKnownErasures(client)
+      expect(known.entries).toMatchObject([
+        { operationId: "0190d5a0-0000-7000-8000-00000000a002", state: "pending", sequence: "0" },
+      ])
+      expect(known.alerts).toContainEqual({
+        code: "erasure-registry-missing",
+        organizationId: "0190d5a0-0000-7000-8000-00000000a001",
+        operationId: "0190d5a0-0000-7000-8000-00000000a002",
+      })
+    } finally {
+      await client.end()
+      await dropDatabase(adminUrl, name)
+    }
+  }, 60_000)
 })

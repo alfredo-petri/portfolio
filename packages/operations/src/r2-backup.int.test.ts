@@ -522,7 +522,18 @@ describe("external GFS copies and erasure cycles (Spec 004, 8.1/T14)", () => {
       return stored.key
     }
     expect(await destination.list!()).toEqual([])
-    await database.pool.query("delete from app.erasure_registry")
+    // Leave no erasure witness behind: the export reads operations, events and erased messages too.
+    await database.adminPool.query("delete from app.erasure_registry")
+    await database.adminPool.query(
+      "delete from app.domain_event where type like 'contact.message-%'"
+    )
+    await database.adminPool.query(
+      "delete from app.operation where action = 'contact-message.erase'"
+    )
+    await database.adminPool.query(
+      "update app.contact_message set name = null, email = null, message = null, erased_at = null"
+    )
+    await database.adminPool.query("delete from app.contact_message")
     const first = await runErasureExportCycle({
       connectionString: database.backupUrl,
       clock: new ManualClock("2026-12-24T10:00:00.000Z"),

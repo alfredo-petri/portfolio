@@ -52,13 +52,16 @@ const EVENT_ROWS_SQL = `
      and operation_id is not null
    order by 4, 1, 2`
 
+const EVENT_ERASED_MESSAGES_SQL = `
+  select organization_id::text || ':' || subject_id::text as message
+    from app.domain_event where type = 'contact.message-erased' and operation_id is null
+   order by 1`
+
 const ERASED_MESSAGES_SQL = `
   select organization_id::text || ':' || id::text as message
     from app.contact_message where erased_at is not null
   union
-  select organization_id::text || ':' || subject_id::text
-    from app.domain_event where type = 'contact.message-erased' and operation_id is null
-   order by 1`
+${EVENT_ERASED_MESSAGES_SQL}`
 
 const rowToEntry = (row: EntryRow, legacy: boolean): ErasureEntry =>
   erasureEntrySchema.parse({
@@ -110,10 +113,11 @@ const keyOf = ({ organizationId, operationId }: ErasureEntry): string =>
   `${organizationId}:${operationId}`
 
 export const readKnownErasures = async (client: Queryable): Promise<KnownErasures> => {
-  const { rows: existsRows } = await client.query<{ exists: boolean }>(
-    "select to_regclass('app.erasure_registry') is not null as exists"
+  const { rows: existsRows } = await client.query<{ registry: boolean; messages: boolean }>(
+    "select to_regclass('app.erasure_registry') is not null as registry, to_regclass('app.contact_message') is not null as messages"
   )
-  const registryExists = existsRows[0]?.exists === true
+  const registryExists = existsRows[0]?.registry === true
+  const messagesExists = existsRows[0]?.messages === true
   const read = async (sql: string, legacy: boolean): Promise<ErasureEntry[]> => {
     const { rows } = await client.query<EntryRow>(sql)
     return rows.map((row) => rowToEntry(row, legacy))
@@ -141,7 +145,9 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
   })
   const { entries, conflicts } = union.result()
   const allConflicts = sortConflicts([...conflicts, ...unread])
-  const { rows } = await client.query<{ message: string }>(ERASED_MESSAGES_SQL)
+  const { rows } = await client.query<{ message: string }>(
+    messagesExists ? ERASED_MESSAGES_SQL : EVENT_ERASED_MESSAGES_SQL
+  )
   const erasedMessages = rows.map(({ message }) => message)
 
   const alerts: ErasureEvidenceAlert[] = allConflicts.map((conflict) => ({
