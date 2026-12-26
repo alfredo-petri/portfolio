@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -23,6 +23,7 @@ const JOB =
   "postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774"
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url))
 const LIBATOMIC = "/usr/lib/x86_64-linux-gnu/libatomic.so.1"
+const LOCK = "/usr/local/libexec/portfolio/postgres-lock.sh"
 const PASSWORD = "synthetic-backup-password"
 const ORIGIN_ID = "origin-cli"
 
@@ -82,7 +83,10 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
   const start = (name: string): void => {
     dockerOk(
       ...["run", "-d", "--name", name, "-v", `${name}:/var/lib/postgresql`],
-      ...["-e", "POSTGRES_PASSWORD=synthetic-admin", POSTGRES]
+      ...["-e", "POSTGRES_PASSWORD=synthetic-admin", "--memory", "512m"],
+      // As every server on a volume of the Portfolio, so the discard meets the file of the lock.
+      ...["--mount", `type=bind,src=${ROOT}infra/compose/postgres-lock.sh,dst=${LOCK},readonly`],
+      ...["--entrypoint", "/bin/sh", POSTGRES, LOCK, "postgres"]
     )
     for (let attempt = 0; ; attempt += 1) {
       // The init server only listens on its socket, so TCP means the final one is ready.
@@ -239,6 +243,26 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       ...["run", "--rm", "--network", "none", "-v", `${volume}:/data:ro`, "--entrypoint", "sh"],
       ...[JOB, "-c", "cd /data && find . -type f -exec sha256sum {} + | sort | sha256sum"]
     )
+
+  // The function of the guide, as the operator has it.
+  const originEmpty = () => {
+    const guide = readFileSync(join(ROOT, "aicontext/infraestrutura.md"), "utf8")
+    const definition = /^origin_empty\(\)[\s\S]*?^\}$/m.exec(guide)![0]
+    return spawnSync(
+      "bash",
+      ["-uc", `dk() { docker --context "$CTX" "$@"; }\n${definition}\norigin_empty`],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          CTX: process.env.PORTFOLIO_DOCKER_CONTEXT,
+          OLD: names.origin,
+          OPS_IMAGE: JOB,
+        },
+      }
+    )
+  }
 
   beforeAll(() => {
     start(names.origin)
@@ -418,12 +442,30 @@ print(json.dumps({"origins": len(origins), "before": sorted(before.problems["era
     const discarded = cli(["discard", "--confirm", freshCode], { confirmation })
     expect(discarded.code, discarded.stderr).toBe(0)
     expect(discarded.stdout).toContain("origin discarded\n")
-    expect(
-      dockerOk(
-        ...["run", "--rm", "-v", `${names.origin}:/data:ro`, "--entrypoint", "find", JOB],
-        ...["/data", "-mindepth", "1"]
-      )
-    ).toBe("/data/18")
+    expect(inVolume(names.origin, "find /data -mindepth 1").split("\n").sort()).toEqual([
+      "/data/.portfolio-database.lock",
+      "/data/18",
+    ])
+    // The last check of the guide accepts exactly that.
+    expect(originEmpty()).toMatchObject({ status: 0, stdout: "" })
+    for (const [plant, undo, left] of [
+      ["touch /data/other", "rm /data/other", "/origin/other"],
+      ["mkdir /data/18/docker", "rmdir /data/18/docker", "/origin/18/docker"],
+      ["touch /data/.hidden", "rm /data/.hidden", "/origin/.hidden"],
+      [
+        "cd /data && mv .portfolio-database.lock 18/ && mkdir .portfolio-database.lock",
+        "cd /data && rmdir .portfolio-database.lock && mv 18/.portfolio-database.lock .",
+        "/origin/.portfolio-database.lock",
+      ],
+    ] as const) {
+      inVolume(names.origin, plant)
+      const refused = originEmpty()
+      expect(refused.status, plant).toBe(1)
+      expect(refused.stdout, plant).toContain("sobrou na origem")
+      expect(refused.stdout.split(/\s/), plant).toContain(left)
+      inVolume(names.origin, undo)
+    }
+    expect(originEmpty().status).toBe(0)
     // The active database never stopped, and the discard is not repeated.
     expect(query(names.active, "select count(*) from pg_class")).toMatch(/^[0-9]+$/)
     expect(cli(["status"])).toMatchObject({ code: 0 })

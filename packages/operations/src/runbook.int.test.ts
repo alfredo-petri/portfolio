@@ -126,7 +126,7 @@ const HARMLESS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^after the next: keys_in_ram$/, "it only warns here; every job refuses by itself"],
   [/^after the next: (?:dk volume rm "\$OLD"|rm -f "\$SEAL"|dk exec "\$ACTIVE")/, "final checks"],
   [/^without the word "\$WORK": install/, "the next line creates it, with the same permission"],
-  [/^without the word -f: rm -f "\$SEAL"$/, "only silences a file that never existed"],
+  [/^without the word -f: origin_empty/, "only silences a file that never existed"],
 ]
 
 // Takes minutes, so it stays out of the unit suite: more than a thousand wrong versions of the guide,

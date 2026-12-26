@@ -183,7 +183,7 @@ const origin = (verb: string, ...command: string[]): Step[] => [
     ],
   }),
 ]
-const inspectOrigin = (entrypoint: string, access: "ro" | "rw", ...command: string[]): Step =>
+const inspectOrigin = (entrypoint: string, access: string, ...command: string[]): Step =>
   run({
     image: OPS,
     command,
@@ -287,12 +287,18 @@ export const EXPECTED_RUNBOOK: readonly ExpectedStep[] = [
       call(`docker volume create ${NEW}`),
       run({
         image: PG,
-        command: [],
+        // The same entrypoint as the server of the stack, which holds the lock of the volume.
+        command: ["/usr/local/libexec/portfolio/postgres-lock.sh", "postgres"],
         network: NEW,
-        mounts: { "/var/lib/postgresql": `${NEW} rw` },
+        mounts: {
+          "/var/lib/postgresql": `${NEW} rw`,
+          "/usr/local/libexec/portfolio/postgres-lock.sh":
+            "/opt/portfolio/infra/compose/postgres-lock.sh ro",
+        },
         env: ["KEYS/pg.env"],
         user: "image",
         options: [
+          "--entrypoint /bin/sh",
           "--name portfolio-restored",
           "--network-alias restored-db",
           "--restart unless-stopped",
@@ -365,12 +371,16 @@ export const EXPECTED_RUNBOOK: readonly ExpectedStep[] = [
     id: "remove the volume of the origin",
     calls: [
       ACTIVE,
-      inspectOrigin("find", "ro", "/origin", "-mindepth", "1"),
+      inspectOrigin(
+        ...["find", "ro", "/origin", "-mindepth", "1"],
+        ...["-not", "(", "-path", "/origin/18", "-type", "d", ")"],
+        ...["-not", "(", "-path", "/origin/.portfolio-database.lock", "-type", "f", ")"]
+      ),
       ...origin("status"),
       call(`docker volume rm ${OLD}`),
       call("docker exec id-postgres pg_isready -h 127.0.0.1 -U postgres -d portfolio"),
     ],
-    prints: ["{}"],
+    prints: ["volume da origem removido", "{}"],
     files: { [SEAL]: null },
   },
   {
@@ -589,6 +599,32 @@ export const HAZARDS: readonly Hazard[] = [
     ...{ after: "load", step: "abandon", host: [{ mark }], succeeds: false },
     lacks: "restauração abandonada",
   })),
+  ...["portfolio_restored", "portfolio-", "portfolio-Restored", `portfolio-${"a".repeat(55)}`].map(
+    (name) => ({
+      id: `the name ${name}, which the unit refuses, stops the restoration before the database`,
+      ...{ after: "close the origin", step: "origin still closed", succeeds: false },
+      host: [{ edit: ["NEW=portfolio-restored ", `NEW=${name} `] as const }],
+      ...{ prints: "NEW precisa começar", lacks: CLOSED },
+    })
+  ),
+  ...["origin/18/docker", "origin/other", "origin/.portfolio-database.lock.old"].map((path) => ({
+    id: `the volume is not removed while it has ${path}`,
+    ...{ after: "discard", step: "remove the volume of the origin", succeeds: true },
+    host: [{ mark: path }],
+    ...{ prints: `sobrou na origem: /${path}`, lacks: "removido", without: /volume rm/ },
+  })),
+  {
+    id: "the volume is not removed when its files cannot be listed",
+    ...{ after: "discard", step: "remove the volume of the origin", succeeds: true },
+    host: [{ mark: "find-fails" }],
+    ...{ lacks: "removido", without: /volume rm/ },
+  },
+  {
+    id: "the volume is not removed while the state does not say that the origin was discarded",
+    ...{ after: "discard", step: "remove the volume of the origin", succeeds: true },
+    host: [{ mark: "status-fails" }],
+    ...{ lacks: "removido", without: /volume rm/ },
+  },
   {
     id: "a missing volume is never created in its place",
     ...{ after: "register", step: "discard", succeeds: false },

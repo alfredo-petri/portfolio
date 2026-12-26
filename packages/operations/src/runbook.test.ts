@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -66,5 +67,37 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
     expect(/^ORIGIN=(\S+)/m.exec(definition)?.[1]).toBe("$ORIGIN_ROOT/$ORIGIN_ID")
     const tmpfiles = readFileSync(join(repo, "infra/tmpfiles.d/portfolio.conf"), "utf8")
     expect(tmpfiles).toContain(`d ${defaultRoot} 0700 root root -`)
+  })
+  it("accepts for the new database the names that the unit accepts, and no other", () => {
+    const repo = fileURLToPath(new URL("../../../", import.meta.url))
+    const definition = readRunbook(guide).sh[0]!
+    const guard = /^\[\[ \$NEW =~ (\S+) \]\]/m.exec(definition)
+    expect(guard).not.toBeNull()
+    const accepts = (name: string): boolean =>
+      spawnSync("bash", ["-c", `NEW=$1; [[ $NEW =~ ${guard![1]} ]]`, "bash", name]).status === 0
+    // Without Docker in its path, the check of the unit stops at the name or right after it.
+    const unitAccepts = (name: string): boolean => {
+      const { stderr } = spawnSync("/bin/sh", [join(repo, "infra/compose/postgres-volume.sh")], {
+        encoding: "utf8",
+        env: { PATH: "/nonexistent", PORTFOLIO_POSTGRES_VOLUME: name },
+      })
+      expect(stderr).toMatch(/PORTFOLIO_POSTGRES_VOLUME must be|Docker did not list/)
+      return !stderr.includes("must be")
+    }
+    const written = [
+      ...definition.matchAll(/^NEW=(\S+)/gm),
+      ...guide.matchAll(/`(portfolio-restored[\w-]*)`/g),
+    ].map(([, name]) => name!)
+    expect(written).toContain("portfolio-restored-2")
+    for (const name of written) expect(accepts(name) && unitAccepts(name), name).toBe(true)
+    for (const name of [
+      ...["portfolio-", "portfolio", "portfolio-Restored", "portfolio-a_b", "portfolio-a b"],
+      ...["portfolio-a\nb", "other-restored", `portfolio-${"a".repeat(54)}`],
+      ...[`portfolio-${"a".repeat(55)}`, "portfolio_restored", "portfolio-é"],
+    ]) {
+      expect(accepts(name), JSON.stringify(name)).toBe(unitAccepts(name))
+    }
+    // The default volume of the unit is the origin, never the new database.
+    expect(accepts("portfolio_postgres-data")).toBe(false)
   })
 })

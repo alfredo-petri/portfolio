@@ -133,6 +133,13 @@ case $name in
         [ -z "$last" ] || has stuck-mode || echo "$last" > "$state/origin-mode"
         get origin-mode ;;
       *PG_VERSION*) [ "$(get origin-mode)" = 0 ] ;;
+      *"--entrypoint find "*) # What the discard left, filtered by the real find.
+        ! has find-fails || exit 1
+        while [ "$#" -gt 0 ] && [ "$1" != /origin ]; do shift; done
+        [ "$#" -gt 0 ] || exit 1
+        args=("\${@/#\\/origin/$state/origin}")
+        find "\${args[@]}" | sed "s|^$state/|/|" ;;
+      *"isolated-origin.js status"*) ! has status-fails ;;
     esac ;;
   systemctl)
     case $1 in
@@ -181,7 +188,9 @@ const OLD_VOLUME = "portfolio_postgres-data"
 
 export const createHost = (): Host => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-runbook-"))
-  for (const name of ["bin", "home", "state", "etc", "units"]) mkdirSync(join(root, name))
+  for (const name of ["bin", "home", "state", "etc", "units", "state/origin/18"]) {
+    mkdirSync(join(root, name), { recursive: true })
+  }
   for (const name of STUBBED) {
     writeFileSync(join(root, "bin", name), STUB)
     chmodSync(join(root, "bin", name), 0o700)
@@ -191,6 +200,7 @@ export const createHost = (): Host => {
     "state/enabled": "",
     "state/origin-mode": "1777\n",
     [`state/volume-${OLD_VOLUME}`]: "",
+    "state/origin/.portfolio-database.lock": "container 0123456789ab\n",
     "units/portfolio.service": "unit\n",
     "etc/portfolio.env": "",
     calls: "",
