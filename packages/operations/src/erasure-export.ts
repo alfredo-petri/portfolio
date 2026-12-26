@@ -5,6 +5,7 @@ import { z } from "zod"
 
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { decryptAge, encryptAge, ed25519PublicKeyFromPrivate, signJson } from "./crypto.ts"
+import { createErasureUnion, type ErasureUnion } from "./erasure-merge.ts"
 import {
   erasureEntrySchema,
   parseErasureEnvelope,
@@ -56,36 +57,28 @@ const REGISTRY_ENTRIES_SQL = `
     from app.erasure_registry
    order by sequence, organization_id, operation_id`
 
-// Mirrors the migration 0002 backfill: terminal operation, then terminal event, then the last
-// request. Legacy exports always use sequence 0 (Spec 004, 8.1).
-const LEGACY_ENTRIES_SQL = `
+// Without the registry, the operations and the events are read apart: each one is a witness, and
+// choosing one here would hide what the other says. Neither has a sequence, so they carry 0.
+const OPERATION_ENTRIES_SQL = `
+  select organization_id::text as organization_id, id::text as operation_id,
+         resource_id::text as message_id, coalesce(completed_at, created_at) as occurred_at,
+         case status when 'pending' then 'pending' when 'succeeded' then 'done' else 'denied' end as state,
+         case status when 'pending' then 1 else 2 end as state_version,
+         case when status in ('denied', 'failed') then status end as reason
+    from app.operation
+   where action = 'contact-message.erase'
+   order by 4, 1, 2`
+
+const EVENT_ENTRIES_SQL = `
   select organization_id::text as organization_id, operation_id::text as operation_id,
-         message_id::text as message_id, occurred_at, state, state_version, reason
-    from (
-      select distinct on (organization_id, operation_id)
-             organization_id, operation_id, message_id, state, state_version, reason, occurred_at
-        from (
-          select organization_id, id as operation_id, resource_id as message_id,
-                 case status when 'pending' then 'pending' when 'succeeded' then 'done' else 'denied' end as state,
-                 case status when 'pending' then 1 else 2 end as state_version,
-                 case when status in ('denied', 'failed') then status end as reason,
-                 coalesce(completed_at, created_at) as occurred_at,
-                 case status when 'pending' then 3 else 0 end as precedence
-            from app.operation
-           where action = 'contact-message.erase'
-          union all
-          select organization_id, operation_id, subject_id as message_id,
-                 case type when 'contact.message-erased' then 'done' else 'pending' end as state,
-                 case type when 'contact.message-erased' then 2 else 1 end as state_version,
-                 null::text as reason, occurred_at,
-                 case type when 'contact.message-erased' then 1 else 2 end as precedence
-            from app.domain_event
-           where type in ('contact.message-erased', 'contact.message-erasure-requested')
-             and operation_id is not null
-        ) source
-       order by organization_id, operation_id, precedence, occurred_at desc
-    ) latest
-   order by occurred_at, organization_id, operation_id`
+         subject_id::text as message_id, occurred_at,
+         case type when 'contact.message-erased' then 'done' else 'pending' end as state,
+         case type when 'contact.message-erased' then 2 else 1 end as state_version,
+         null::text as reason
+    from app.domain_event
+   where type in ('contact.message-erased', 'contact.message-erasure-requested')
+     and operation_id is not null
+   order by 4, 1, 2`
 
 const rowToEntry = (row: EntryRow, legacy: boolean): ErasureEntry =>
   erasureEntrySchema.parse({
@@ -108,23 +101,34 @@ export const readErasureRegistry = async (queryable: Queryable): Promise<Erasure
   return parseErasureEntries(rows.map((row) => rowToEntry(row, false)))
 }
 
-// The same erasures, as told by the operations and events instead of the registry.
-export const readErasureEvidence = async (queryable: Queryable): Promise<ErasureEntry[]> => {
-  const { rows } = await queryable.query<EntryRow>(LEGACY_ENTRIES_SQL)
-  return parseErasureEntries(rows.map((row) => rowToEntry(row, true)))
+export type ErasureEvidence = { operations: ErasureEntry[]; events: ErasureEntry[] }
+
+// The same erasures, as told by the operations and by the events instead of the registry.
+export const readErasureEvidence = async (queryable: Queryable): Promise<ErasureEvidence> => {
+  const read = async (sql: string): Promise<ErasureEntry[]> => {
+    const { rows } = await queryable.query<EntryRow>(sql)
+    return parseErasureEntries(rows.map((row) => rowToEntry(row, true)))
+  }
+  return { operations: await read(OPERATION_ENTRIES_SQL), events: await read(EVENT_ENTRIES_SQL) }
+}
+
+// Each event is a source of its own: one operation may have several.
+export const addErasureEvidence = (
+  union: ErasureUnion,
+  { operations, events }: ErasureEvidence
+): void => {
+  union.addSnapshot(operations, "the operations")
+  for (const event of events) union.addSnapshot([event], "the events")
 }
 
 const readEntries = async (
   queryable: Queryable
 ): Promise<{ entries: ErasureEntry[]; legacy: boolean }> => {
-  const { rows: existsRows } = await queryable.query<{ exists: boolean }>(
-    "select to_regclass('app.erasure_registry') is not null as exists"
-  )
-  const legacy = existsRows[0]?.exists !== true
-  const { rows } = await queryable.query<EntryRow>(
-    legacy ? LEGACY_ENTRIES_SQL : REGISTRY_ENTRIES_SQL
-  )
-  return { entries: parseErasureEntries(rows.map((row) => rowToEntry(row, legacy))), legacy }
+  const { exists } = await readErasureSequence(queryable)
+  if (exists) return { entries: await readErasureRegistry(queryable), legacy: false }
+  const union = createErasureUnion()
+  addErasureEvidence(union, await readErasureEvidence(queryable))
+  return { entries: union.result().entries, legacy: true }
 }
 
 export const exportErasureBatch = async (options: ExportErasureOptions): Promise<ErasureBatch> => {

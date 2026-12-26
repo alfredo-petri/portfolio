@@ -1546,7 +1546,16 @@ sleep 30
     })
   }, 180_000)
 
-  it("believes a closed operation of the backup against its damaged registry", async () => {
+  const announceErasure = (message: string, operation: string | null) =>
+    database.pool.query(
+      `insert into app.domain_event (organization_id, id, type, version, occurred_at, actor_type,
+         subject_type, subject_id, operation_id, payload)
+       values ($1, $2, 'contact.message-erased', 1, now(), 'system', 'contact-message', $3, $4,
+         '{}'::jsonb)`,
+      [organizationId, randomUUID(), message, operation]
+    )
+
+  it("believes any witness of the backup that knows an erasure against the others", async () => {
     const message = await insertMessage()
     const operation = await requestErasure(message, "succeeded")
     await database.adminPool.query(
@@ -1558,6 +1567,23 @@ sleep 30
     await database.adminPool.query(
       "update app.erasure_registry set state = 'done', reason = null where operation_id = $1",
       [denied]
+    )
+    // The operation and the registry deny it, and only the event says that it was erased.
+    const announced = await insertMessage()
+    const contradicted = await requestErasure(announced, "denied")
+    await announceErasure(announced, contradicted)
+    // An event that names no operation still says which message was erased.
+    const nameless = await insertMessage()
+    await announceErasure(nameless, null)
+    // A request event without its operation is a request that still has to be carried out.
+    const requested = await insertMessage()
+    const requestOperation = randomUUID()
+    await database.pool.query(
+      `insert into app.domain_event (organization_id, id, type, version, occurred_at, actor_type,
+         subject_type, subject_id, operation_id, payload)
+       values ($1, $2, 'contact.message-erasure-requested', 1, now(), 'user', 'contact-message',
+         $3, $4, '{}'::jsonb)`,
+      [organizationId, randomUUID(), requested, requestOperation]
     )
     const other = await backupOfYesterday(bucketStorage())
     backupId = other.manifest.id
@@ -1571,16 +1597,27 @@ sleep 30
     expect((await execute("load")).code).toBe(0)
     await runMigrations(url)
     const shown = await run("restore-backup", ["merge", "--dry-run"])
-    for (const damaged of [operation, denied]) {
+    for (const damaged of [operation, denied, contradicted]) {
       expect(shown.stdout).toContain(`conflict: terminal-state operation=${damaged}`)
     }
     expect((await execute("merge")).code).toBe(0)
+    await restoreOwner(url)
+    const verified = await run("restore-backup", ["verify"])
+    expect(verified.code, verified.stderr).toBe(0)
+    const clear = [{ message: null }, { message: null }, { message: null }, { message: null }]
     await withPool(url, async (pool) => {
-      const { rows } = await pool.query("select message from app.contact_message where id = $1", [
-        message,
-      ])
-      expect(rows).toEqual([{ message: null }])
+      const { rows } = await pool.query(
+        "select message from app.contact_message where id = any($1::uuid[])",
+        [[message, announced, nameless, requested]]
+      )
+      expect(rows).toEqual(clear)
+      await pool.query(
+        `update app.contact_message set name = 'n', email = 'e', message = 'm', erased_at = null
+          where id = $1`,
+        [nameless]
+      )
     })
+    expect((await run("restore-backup", ["verify"])).stderr).toContain(`message=${nameless}`)
   }, 180_000)
 
   it("takes a damaged batch out of the union only with its coverage and its code", async () => {

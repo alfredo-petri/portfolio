@@ -1,4 +1,4 @@
-import { readErasureEvidence, readErasureRegistry } from "./erasure-export.ts"
+import { addErasureEvidence, readErasureEvidence, readErasureRegistry } from "./erasure-export.ts"
 import {
   createErasureUnion,
   erasesMessage,
@@ -14,7 +14,7 @@ import type { Queryable } from "./snapshot.ts"
 // messages without content say the same thing in tables of their own.
 export type KnownErasures = {
   entries: ErasureEntry[]
-  // `organization:message` of every message that already had no content.
+  // `organization:message` of every message that already had no content, or that an event says so.
   erasedMessages: string[]
   conflicts: ErasureConflict[]
 }
@@ -25,27 +25,31 @@ const keyOf = ({ organizationId, operationId }: ErasureEntry): string =>
 export const readKnownErasures = async (client: Queryable): Promise<KnownErasures> => {
   const registry = await readErasureRegistry(client)
   const registered = new Map(registry.map((entry) => [keyOf(entry), entry]))
+  const evidence = await readErasureEvidence(client)
   // The merge refuses a request that is still open in the registry and was denied in its operation.
   // Here it is only reported: taking the denial would hide it.
-  const operations = (await readErasureEvidence(client)).map((entry) => ({
-    entry,
-    hidden: !erasesMessage(entry) && registered.get(keyOf(entry))?.state === "pending",
+  const isHidden = (entry: ErasureEntry): boolean =>
+    !erasesMessage(entry) && registered.get(keyOf(entry))?.state === "pending"
+  const unread = evidence.operations.filter(isHidden).map(({ organizationId, operationId }) => ({
+    kind: "regression" as const,
+    organizationId,
+    operationId,
   }))
-  const evidence = operations.filter(({ hidden }) => !hidden).map(({ entry }) => entry)
-  const unread = operations
-    .filter(({ hidden }) => hidden)
-    .map(({ entry: { organizationId, operationId } }) => ({
-      kind: "regression" as const,
-      organizationId,
-      operationId,
-    }))
   const union = createErasureUnion()
   union.addSnapshot(registry, "the erasure registry")
-  union.addSnapshot(evidence, "the operations")
+  addErasureEvidence(union, {
+    ...evidence,
+    operations: evidence.operations.filter((entry) => !isHidden(entry)),
+  })
   const { entries, conflicts } = union.result()
+  // An event without its operation cannot enter the union, but it names the message.
   const { rows } = await client.query<{ message: string }>(
     `select organization_id::text || ':' || id::text as message
-       from app.contact_message where erased_at is not null order by 1`
+       from app.contact_message where erased_at is not null
+     union
+     select organization_id::text || ':' || subject_id::text
+       from app.domain_event where type = 'contact.message-erased' and operation_id is null
+      order by 1`
   )
   return {
     entries,

@@ -197,6 +197,22 @@ describe("erasure export (Spec 004, 8.1)", () => {
             $3, $4, '{}'::jsonb)`,
         [organizationId, eventId, randomUUID(), eventOperationId]
       )
+      // The event says that the message of a failed operation was erased.
+      const contradicted = randomUUID()
+      const { rows: failed } = await pool.query<{ message: string }>(
+        `insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id,
+            idempotency_key, request_hash, status, created_at, completed_at)
+          values ($1, $2, 'user:owner', 'contact-message.erase', 'contact-message', $3, $4, 'hash',
+            'denied', now(), now()) returning resource_id::text as message`,
+        [organizationId, contradicted, randomUUID(), randomUUID()]
+      )
+      await pool.query(
+        `insert into app.domain_event (organization_id, id, type, version, occurred_at, actor_type,
+            subject_type, subject_id, operation_id, payload)
+          values ($1, $2, 'contact.message-erased', 1, now(), 'user', 'contact-message', $3, $4,
+            '{}'::jsonb)`,
+        [organizationId, randomUUID(), failed[0]!.message, contradicted]
+      )
       const age = await generateAgeIdentity()
       const signing = generateEd25519KeyPair()
       const snapshot = await openSnapshot({
@@ -216,7 +232,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
           keyRef: "host-ed25519:test-1",
           snapshotAt: snapshot.snapshotAt,
         })
-        expect(snapshot.counts["app.operation"]).toBe("3")
+        expect(snapshot.counts["app.operation"]).toBe("4")
         expect(Number(snapshot.counts["pgboss.queue"])).toBeGreaterThan(0)
         expect(snapshot.erasureSequence).toBe("0")
       } finally {
@@ -229,7 +245,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
         ageIdentity: age.identity,
         signingPublicKey: signing.publicKey,
       })
-      expect(entries).toHaveLength(5)
+      expect(entries).toHaveLength(6)
       expect(entries.every((entry) => entry.sequence === "0")).toBe(true)
       const byOperation = new Map(entries.map((entry) => [entry.operationId, entry]))
       expect(byOperation.get(pendingId)).toMatchObject({ state: "pending", stateVersion: 1 })
@@ -240,6 +256,7 @@ describe("erasure export (Spec 004, 8.1)", () => {
         reason: "failed",
       })
       expect(byOperation.get(eventOperationId)).toMatchObject({ state: "done", stateVersion: 2 })
+      expect(byOperation.get(contradicted)).toMatchObject({ state: "done", stateVersion: 2 })
       expect(byOperation.get(late.operationId)).toMatchObject({ state: "pending", stateVersion: 1 })
     } finally {
       await closePool(pool, { timeoutMs: 2_000 }).catch(() => false)
