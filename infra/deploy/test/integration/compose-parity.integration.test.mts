@@ -129,8 +129,11 @@ describe("parity with the production Compose file", { timeout: 300_000 }, () => 
         [],
         name
       )
+      // Docker lists them in any order.
       const mounts = (container: Inspected) =>
-        container.Mounts.map(({ Source, Destination, RW }) => ({ Source, Destination, RW }))
+        container.Mounts.map(({ Source, Destination, RW }) => ({ Source, Destination, RW })).sort(
+          (left, right) => left.Destination.localeCompare(right.Destination)
+        )
       assert.deepEqual(mounts(ours), mounts(theirs), name)
       assert.deepEqual(
         Object.keys(ours.NetworkSettings.Networks).sort(),
