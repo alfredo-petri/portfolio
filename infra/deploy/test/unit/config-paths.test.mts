@@ -368,6 +368,8 @@ describe("the other paths of the configuration", () => {
         ["compose.envFile", (envFile) => ({ compose: { envFile } })],
         ["nginx.binary", (binary) => ({ nginx: { binary } })],
         ["nginx.command", (program) => ({ nginx: { command: [program, "exec"] } })],
+        ["nginx.configPath", (configPath) => ({ nginx: { configPath } })],
+        ["nginx.configFile", (configFile) => ({ nginx: { configFile } })],
       ] satisfies readonly (readonly [string, (path: string) => Change])[]
     ).flatMap(([field, change]): (readonly [string, RegExp, (w: Workspace) => Change])[] => [
       [
@@ -386,6 +388,14 @@ describe("the other paths of the configuration", () => {
           return change(w.file("a/x", 0o755))
         },
       ],
+      [
+        `${field} through a link inside a directory of another user`,
+        OTHER_USER,
+        (w) => {
+          foreignDirectory(w)
+          return change(w.link(w.file("x", 0o755), "a/x"))
+        },
+      ],
       [`${field} of another user`, OTHER_USER, (w) => change(w.alien(w.file("x", 0o755)))],
       [`${field} writable by its group`, /must not be writable/, (w) => change(w.file("x", 0o775))],
       [`${field} writable by others`, /must not be writable/, (w) => change(w.file("x", 0o757))],
@@ -398,21 +408,34 @@ describe("the other paths of the configuration", () => {
         (w) => change(join(w.close(w.directory("x")), "y")),
       ],
     ]),
-    ...(["configPath", "configFile", "pidFile"] as const).flatMap(
-      (field): (readonly [string, RegExp, (w: Workspace) => Change])[] => [
-        [`nginx.${field} in a loop`, /ELOOP/, (w) => ({ nginx: { [field]: w.link("x", "x") } })],
-        [
-          `nginx.${field} below a file`,
-          /ENOTDIR/,
-          (w) => ({ nginx: { [field]: join(w.file("x"), "y") } }),
-        ],
-        [
-          `nginx.${field} that cannot be reached`,
-          /EACCES/,
-          (w) => ({ nginx: { [field]: join(w.close(w.directory("x")), "y") } }),
-        ],
-      ]
-    ),
+    [
+      "nginx.configPath that the CLI reads although the commands run elsewhere",
+      SHARED,
+      (w) => {
+        w.directory("a", 0o775)
+        return { nginx: { command: ["docker"], configPath: w.file("a/x", 0o644) } }
+      },
+    ],
+    [
+      "nginx.configPath that nginx -t reads although the CLI reads another file",
+      SHARED,
+      (w) => {
+        w.directory("a", 0o775)
+        const configPath = w.file("a/x", 0o644)
+        return { nginx: { configPath, configFile: w.file("nginx.conf", 0o644) } }
+      },
+    ],
+    ["nginx.pidFile in a loop", /ELOOP/, (w) => ({ nginx: { pidFile: w.link("x", "x") } })],
+    [
+      "nginx.pidFile below a file",
+      /ENOTDIR/,
+      (w) => ({ nginx: { pidFile: join(w.file("x"), "y") } }),
+    ],
+    [
+      "nginx.pidFile that cannot be reached",
+      /EACCES/,
+      (w) => ({ nginx: { pidFile: join(w.close(w.directory("x")), "y") } }),
+    ],
     [
       "nginx.stagedDirs below a file",
       /ENOTDIR/,
@@ -448,6 +471,23 @@ describe("the other paths of the configuration", () => {
       nginx: { configPath: gone, configFile: gone, pidFile: gone, binary: gone },
     })
     assert.equal(readConfig(config).compose.file, gone)
+  })
+})
+
+describe("the main configuration of Nginx", () => {
+  it("accepts the one of production", (t) => {
+    const w = workspace(t)
+    const configPath = "/etc/nginx/nginx.conf"
+    assert.equal(readConfig(configure(w, { nginx: { configPath } })).nginx.configPath, configPath)
+  })
+
+  it("does not look here for a path that only an Nginx elsewhere sees", (t) => {
+    const w = workspace(t)
+    w.directory("a", 0o777)
+    for (const configPath of [w.file("a/x"), w.link("x", "x"), w.directory("b")]) {
+      const nginx = { command: ["docker"], configPath, configFile: w.file("nginx.conf", 0o644) }
+      assert.equal(readConfig(configure(w, { nginx })).nginx.configPath, configPath)
+    }
   })
 })
 
@@ -528,6 +568,11 @@ describe("the message of a refusal", () => {
         "the state directory and its mode",
         "stateDirectory must not be writable by group or others: ROOT/state has mode 0770",
         (w) => ({ stateDirectory: w.directory("state", 0o770) }),
+      ],
+      [
+        "the main configuration of Nginx and its mode",
+        "nginx.configPath must not be writable by group or others: ROOT/x has mode 0664",
+        (w) => ({ nginx: { configPath: w.file("x", 0o664) } }),
       ],
       [
         "what cannot be read",

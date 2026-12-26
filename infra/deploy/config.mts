@@ -255,7 +255,6 @@ const checkTrustedFile = (path: string, label: string): void => {
 }
 
 const checkExistingFile = (path: string, label: string): void => {
-  if (!path) return
   const stats = examine(label, path, (name) => statSync(name))
   if (stats && !stats.isFile()) {
     throw new ConfigurationError(`${label} must be a file: ${path}`)
@@ -285,13 +284,12 @@ const validatePaths = (config: DeployConfig): void => {
     checkExistingDirectory(directory, "nginx.stagedDirs")
   }
   checkExistingDirectory(config.compose.projectDirectory, "compose.projectDirectory")
-  for (const [path, label] of [
-    [config.nginx.configPath, "nginx.configPath"],
-    [config.nginx.configFile, "nginx.configFile"],
-    [config.nginx.pidFile, "nginx.pidFile"],
-  ] as const) {
-    checkExistingFile(path, label)
-  }
+  checkExistingFile(config.nginx.pidFile, "nginx.pidFile")
+  // The main configuration may load code into `nginx -t`. With commands that run elsewhere and a
+  // configFile to read here, configPath is a path of that other place and means nothing here.
+  const { command, configPath, configFile } = config.nginx
+  if (configFile) checkTrustedFile(configFile, "nginx.configFile")
+  if (!configFile || command.length === 0) checkTrustedFile(configPath, "nginx.configPath")
 }
 
 export const readConfig = (given: string): DeployConfig => {
