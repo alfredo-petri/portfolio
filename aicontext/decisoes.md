@@ -46,6 +46,7 @@
 | Roteiro esperado em campos por chamada (imagem, comando, montagens, rede, ambientes, opções), com cenários de recusa | Regras avulsas; ou cópia do texto do guia | Regras deixaram passar 15 de 16 erros plausíveis. Comparar com uma cópia só prova que o texto mudou, não que o passo está certo |
 | Quatro testemunhas de uma eliminação, lidas por uma só função, cada uma como fonte da união | Ler só o registro; ou escolher uma testemunha antes da união | Uma linha perdida ou alterada no registro trazia a mensagem de volta por três caminhos diferentes |
 | Mensagem eliminada que nenhuma operação nomeia: publicar o resto e falhar o job | Recusar o lote; ou inventar uma operação | Recusar pararia também os backups e a cobertura das outras eliminações. O job com falha já gera e-mail |
+| Essa mensagem entra no lote por um novo pedido confirmado do owner, que a API aceita e conclui na hora | Entrada sintética no lote, com o ID da mensagem no lugar do da operação | O `operationId` deixaria de indicar um pedido, e um `UPDATE` errado em massa viraria eliminação irreversível em todo lote. O custo aceito é a janela até o pedido e o lote seguinte, em que uma perda total com backup antigo ainda traz a mensagem de volta |
 | Payload de configuração limitado a 48 KiB | Aumentar a memória do job | O pacote real tem poucos KiB, e o custo da guarda cresce com o tamanho |
 
 ## 2026-12-25 — E2E sobre imagens de release, revisões e topologia de teste (Spec 004, P3t/T17/T20/T33/Q6(i))

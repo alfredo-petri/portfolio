@@ -54,6 +54,8 @@ import {
   type InputOf,
 } from "./testing/command-inputs.ts"
 import { createTestBucket, startTestS3, type TestS3 } from "./testing/s3.ts"
+import { runGuideSql } from "./testing/guide-sql.ts"
+import { requestErasureAsOwner } from "./testing/owner-request.ts"
 import { createPgToolWrappers } from "./testing/pg-tools.ts"
 
 const KEY_REF = "host-ed25519:test-1"
@@ -1785,6 +1787,81 @@ sleep 30
       expect(manifest.id).toBeTruthy()
     } finally {
       await database.pool.query("delete from app.contact_message where id = $1", [orphan])
+    }
+  }, 180_000)
+
+  it("does not bring back an erased message that nothing named, once the owner asks for it", async () => {
+    const unnamed = "Uma mensagem eliminada que nenhum pedido nomeia"
+    const inspect = async () => (await runGuideSql(database.backupUrl, unnamed))[0]!
+    const batches = async (): Promise<Set<string>> =>
+      new Set((await bucketStorage().listKeys("erasures/")).map((key) => key.split("/")[1]!))
+    // The backup has the message with its content, and no batch ever named it.
+    for (const statement of [
+      "delete from app.operation where action = 'contact-message.erase' and resource_id = $1",
+      "delete from app.erasure_registry where message_id = $1",
+    ]) {
+      await database.adminPool.query(statement, [keptId])
+    }
+    await clearMessage(keptId)
+    let isNamed = false
+    try {
+      const before = await batches()
+      const failed = await run("erasure-export", [], { DATABASE_URL: database.backupUrl })
+      expect(failed.code).toBe(1)
+      expect(failed.stderr).toContain(`erasure evidence: erasure-unexplained message=${keptId}`)
+      const published = [...(await batches())].filter((key) => !before.has(key))
+      expect(published).toHaveLength(1)
+      const others = (await readBatch(published[0]!)).map((entry) => entry.messageId)
+      expect(others).toContain(erasedId)
+      expect(others).not.toContain(keptId)
+
+      expect(await inspect()).toEqual([
+        { organization_id: organizationId, id: keptId, erased_at: expect.any(Date) as Date },
+      ])
+      const request = await requestErasureAsOwner({
+        apiUrl: database.apiUrl,
+        fixtures: database.pool,
+        organizationId,
+        messageId: keptId,
+      })
+      expect(request).toMatchObject({ statusCode: 202, status: "succeeded" })
+      isNamed = true
+      expect(await inspect()).toEqual([])
+      const last = await exportErasures()
+      expect((await readBatch(last.key)).filter((entry) => entry.messageId === keptId)).toEqual([
+        expect.objectContaining({ operationId: request.operationId, state: "done" }),
+      ])
+
+      expect((await fetchBackup()).code).toBe(0)
+      const url = await newTarget()
+      authorize({ kind: "total-loss", lossAt: last.coverageAt })
+      const restored = () =>
+        withPool(url, async (pool) => {
+          const { rows } = await pool.query(
+            `select name, email, message, erased_at is not null as erased
+               from app.contact_message where id = $1`,
+            [keptId]
+          )
+          return rows
+        })
+      const loaded = await execute("load")
+      expect(loaded.code, loaded.stderr).toBe(0)
+      // The old backup does have what must not come back.
+      expect(await restored()).toEqual([
+        expect.objectContaining({ message: "Synthetic text", erased: false }),
+      ])
+      await runMigrations(url)
+      const merged = await execute("merge")
+      expect(merged.code, merged.stderr).toBe(0)
+      await restoreOwner(url)
+      const verified = await run("restore-backup", ["verify"])
+      expect(verified.code, verified.stderr).toBe(0)
+      expect(await restored()).toEqual([{ name: null, email: null, message: null, erased: true }])
+    } finally {
+      // Left without a name, it would fail every export of the tests that follow.
+      if (!isNamed) {
+        await database.pool.query("delete from app.contact_message where id = $1", [keptId])
+      }
     }
   }, 180_000)
 

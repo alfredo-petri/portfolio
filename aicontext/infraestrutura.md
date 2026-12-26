@@ -344,13 +344,45 @@ As migrações `0002` e `0003` escrevem o registro. O preenchimento inicial da `
 | `erasure-registry-contradiction` | O registro diz algo mais fraco que as outras | Vale a eliminação |
 | `erasure-conflict` | Dois estados terminais para um pedido | Vale `done` |
 | `erasure-witness-missing` | A tabela de mensagens não existe | O export segue com as outras. Só um banco que não é o do Portfolio chega aqui |
-| `erasure-unexplained` | Mensagem sem conteúdo que nenhuma operação nomeia | O lote leva todo o resto, mas não tem como levar esta. `erasure-export` publica, **sai com 1** e não imprime a `key`; o avaliador alerta `erasure-coverage-delay`. O backup segue: o dump já tem a mensagem sem conteúdo |
+| `erasure-unexplained` | Mensagem sem conteúdo que nenhuma operação nomeia | O lote leva todo o resto, mas não tem como levar esta até o owner [nomeá-la em um pedido](#uma-mensagem-eliminada-que-nenhum-pedido-nomeia). `erasure-export` publica, **sai com 1** e não imprime a `key`; o avaliador alerta `erasure-coverage-delay`. O backup segue: o dump já tem a mensagem sem conteúdo |
 
 A `sequence` do envelope continua sendo a maior do registro, então os lotes já publicados seguem válidos e em ordem. Um número que falta no meio não prova nada: cada mudança de estado e cada transação desfeita também deixa um. Se a linha perdida for a de maior número, a sequência recua, e a restauração recusa até a [recomposição](#exportação-final-que-regrediu).
 
-**Limites.** Uma eliminação sem nenhuma das quatro testemunhas é indetectável. Com `erasure-unexplained`, uma restauração em perda total de um backup anterior traria aquela mensagem de volta, porque nenhum lote a tem: trate o alerta antes. Uma operação que nomeia duas mensagens [interrompe exports e backups](#uma-operação-que-nomeia-duas-mensagens) de propósito, porque o formato do lote só comporta uma e escolher traria a outra de volta. Os outros alertas ficam só no journal do job: o avaliador ainda não os transforma em e-mail (`infra/alerting`).
+**Limites.** Uma eliminação sem nenhuma das quatro testemunhas é indetectável. Com `erasure-unexplained`, uma restauração em perda total de um backup anterior traria aquela mensagem de volta, porque nenhum lote a tem: [trate o alerta](#uma-mensagem-eliminada-que-nenhum-pedido-nomeia) antes. Uma operação que nomeia duas mensagens [interrompe exports e backups](#uma-operação-que-nomeia-duas-mensagens) de propósito, porque o formato do lote só comporta uma e escolher traria a outra de volta. Os outros alertas ficam só no journal do job: o avaliador ainda não os transforma em e-mail (`infra/alerting`).
 
 Custo do export com 10 mil mensagens eliminadas e as quatro testemunhas de cada uma: 5 a 11 s com o host sobrecarregado (carga acima de 60), em um ciclo de 15 minutos. As leituras usam o login `portfolio_backup`, sem privilégio novo.
+
+#### Uma mensagem eliminada que nenhum pedido nomeia
+
+É o alerta `erasure-unexplained`: a mensagem está sem conteúdo, mas nenhum registro, operação ou evento com operação a cita. Nenhum caminho do produto gera esse estado, só dano ou edição manual. A saída é o owner pedir a eliminação de novo, pelo caminho normal: a API aceita mensagem já eliminada, conclui o pedido na hora, e o lote seguinte a leva.
+
+**Janela:** até o pedido e o lote seguinte, uma perda total restaurada de um backup anterior à eliminação traz o conteúdo de volta. Trate o alerta no mesmo dia.
+
+1. **Identifique a mensagem.** O journal de `portfolio-erasure-export.service` mostra `erasure evidence: erasure-unexplained message=<id>`, até 20 por ciclo. A lista completa, com o login `portfolio_backup`, só de leitura e sem dado pessoal:
+
+   ```sql
+   begin transaction read only;
+   select m.organization_id, m.id, m.erased_at
+     from app.contact_message m
+    where m.erased_at is not null
+      and not exists (select 1 from app.erasure_registry r
+                       where r.organization_id = m.organization_id and r.message_id = m.id)
+      and not exists (select 1 from app.operation o
+                       where o.organization_id = m.organization_id and o.resource_id = m.id
+                         and o.action = 'contact-message.erase')
+      and not exists (select 1 from app.domain_event e
+                       where e.organization_id = m.organization_id and e.subject_id = m.id
+                         and e.operation_id is not null
+                         and e.type in ('contact.message-erased', 'contact.message-erasure-requested'))
+    order by m.erased_at;
+   rollback;
+   ```
+
+2. **Confirme com o proprietário que a eliminação era devida.** O pedido não tem volta: depois do lote, nenhuma restauração devolve a mensagem. Várias de uma vez, com o mesmo `erased_at`, sugerem um `UPDATE` por engano; nesse caso, não faça os pedidos e guarde os backups anteriores. Se o alerta citar um ID que a consulta não traz, ele vem de um evento sem operação: descubra a origem antes.
+3. **O owner envia o pedido confirmado**, com uma `Idempotency-Key` nova por mensagem: `POST /v1/admin/contact-messages/{id}/erasure`, corpo `{"confirm": true}`. A resposta é `202` com `status: "pending"`, mesmo já concluído; `GET /v1/admin/operations/{operationId}` mostra `succeeded`.
+4. **Confira o lote seguinte**, em até 15 minutos: a consulta não traz mais a mensagem, e `portfolio-erasure-export.service` termina com `erasure export completed`. Só então a janela fechou.
+
+Não insira operação, evento ou registro à mão.
 
 #### Uma operação que nomeia duas mensagens
 
@@ -1087,7 +1119,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `an incomplete erasure batch is newer than the last valid one` | Um envio parou antes do envelope assinado, e o conteúdo dele não é confiável. Com o banco original acessível, exporte de novo e baixe. Em perda total, só `acceptUncovered` do proprietário aceita o intervalo |
 | `final erasure export sequence regressed` | Siga "Exportação final que regrediu" |
 | `erasure batch <key> is invalid` | Baixe de novo: um lote truncado é trocado pelo do R2. Se a mensagem continuar, siga "Lote danificado que o R2 já não tem" |
-| `erasure export was published without ... erased messages that no operation names` no passo 2 | O banco original tem uma mensagem eliminada que nenhum lote consegue levar, e o backup pode trazê-la de volta. Não siga: descubra com o proprietário o que apagou a operação dela |
+| `erasure export was published without ... erased messages that no operation names` no passo 2 | O banco original tem uma mensagem eliminada que nenhum lote consegue levar, e o backup pode trazê-la de volta. Não siga. O tratamento precisa da API no ar: traga o stack de volta pelo segundo bloco de "Abandonar a restauração", siga [Uma mensagem eliminada que nenhum pedido nomeia](#uma-mensagem-eliminada-que-nenhum-pedido-nomeia) e recomece no passo 2 |
 | `conflict:` ou `erasure-conflict` | Duas fontes se contradizem sobre um pedido, o que um registro íntegro nunca produz. A eliminação é mantida. Investigue o registro da origem antes de confirmar |
 | `erasure operation <id> names two messages` | Escolher uma traria a outra de volta, então nada segue. A mensagem cita as duas fontes, que podem ser lotes ou tabelas do banco. Siga [Uma operação que nomeia duas mensagens](#uma-operação-que-nomeia-duas-mensagens) |
 | `restoration check failed` | Não libere o tráfego. O banco não tem o que foi prometido, e a mensagem diz qual operação. Descubra o que o mudou e restaure em outro banco |

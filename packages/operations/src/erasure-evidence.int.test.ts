@@ -12,6 +12,7 @@ import { decryptErasureBatch, exportErasureBatch, runErasureExportCycle } from "
 import { mergeErasureRegistry } from "./erasure-merge.ts"
 import type { ErasureEntry } from "./formats.ts"
 import { readKnownErasures, type ErasureEvidenceAlert } from "./known-erasures.ts"
+import { runGuideSql } from "./testing/guide-sql.ts"
 
 // What each witness of one request may say. `null` is a witness that was lost.
 type Witnesses = {
@@ -161,6 +162,16 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
           !(registry === "pending" && operation === "denied"))
       expect(codes.includes("erasure-registry-contradiction"), name).toBe(!agrees)
     }
+    // The query of the guide finds the same messages as the alert.
+    const [unnamed] = await runGuideSql(
+      database.backupUrl,
+      "Uma mensagem eliminada que nenhum pedido nomeia"
+    )
+    expect(unnamed!.map(({ id }) => id).sort()).toEqual(
+      alerts
+        .flatMap((alert) => (alert.code === "erasure-unexplained" ? [alert.messageId] : []))
+        .sort()
+    )
     await forget()
   }, 180_000)
 
@@ -247,10 +258,11 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
       event: null,
       message: "clear",
     })
+    const other = randomUUID()
     await record(
       organizationId,
       { registry: null, operation: null, event: "erased", message: "content" },
-      { message: randomUUID(), operation: ids.operation }
+      { message: other, operation: ids.operation }
     )
     await database.adminPool.query(
       `insert into app.erasure_registry (organization_id, operation_id, message_id, state,
@@ -260,7 +272,24 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
       [organizationId, ids.operation, ids.message]
     )
     await expect(exported()).rejects.toThrow(
-      `erasure operation ${ids.operation} names two messages`
+      `erasure operation ${ids.operation} names two messages, in the erasure registry and in the events`
+    )
+    // The guide shows both sources with the login of the backup.
+    const [sources, messages] = await runGuideSql(
+      database.backupUrl,
+      "Uma operação que nomeia duas mensagens",
+      { id: ids.operation, "message_id 1": ids.message, "message_id 2": other }
+    )
+    const common = { organization_id: organizationId, occurred_at: expect.any(Date) as Date }
+    expect(sources).toEqual([
+      { ...common, source: "event", message_id: other, state: "contact.message-erased" },
+      { ...common, source: "registry", message_id: ids.message, state: "done" },
+    ])
+    expect(new Map(messages!.map(({ id, erased_at }) => [id, erased_at !== null]))).toEqual(
+      new Map([
+        [ids.message, true],
+        [other, false],
+      ])
     )
     await forget()
   }, 60_000)
