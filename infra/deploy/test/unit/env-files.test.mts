@@ -299,15 +299,13 @@ describe("the host files are read as the units read them", () => {
     it(`refuses ${name}, with the file and the line and without quoting it`, async (t) => {
       const secret = `# ok\nFIRST=1\n${content}\nPASSWORD=${SENTINEL}\n`
       assert.equal(parseEnvFile(Buffer.from(secret)).refusedLine, 3)
-      for (const config of [small(t, secret, null), small(t, "Y=1\n", secret)]) {
-        await assert.rejects(
-          () => loadComposeModel(config),
-          (error: unknown) => {
-            assert.match(String(error), /(portfolio|signoz)\.env, line 3: /)
-            assert.equal(String(error).includes(content.split("\n")[0] ?? content), false)
-            return true
-          }
-        )
+      for (const [config, file] of [
+        [small(t, secret, null), "envFile"],
+        [small(t, "Y=1\n", secret), "signozEnvFile"],
+      ] as const) {
+        await assert.rejects(() => loadComposeModel(config), {
+          message: `${config.compose[file]}, line 3: systemd and Compose may read it differently. Use NAME=value on one line, in single quotes when the value has $, \\ or a # after a space`,
+        })
         assert.deepEqual(envFileSecrets(config), [SENTINEL], "the other lines are still known")
       }
     })
