@@ -1,4 +1,4 @@
-import { QUEUE_DEFINITIONS } from "@portfolio/db"
+import { QUEUE_DEFINITIONS, readReadyQueueDelays } from "@portfolio/db"
 
 import type { WorkerContext } from "./context.ts"
 
@@ -26,12 +26,25 @@ export const collectQueueDepths = async (context: WorkerContext): Promise<number
   return entries.length
 }
 
+// Exports how long the oldest ready job waits. After a failure nothing is exported: an old value, or a
+// zero, would pass for a queue that is known to be on time.
+export const collectQueueDelays = async (context: WorkerContext): Promise<void> => {
+  try {
+    context.telemetry.recordQueueDelay(await readReadyQueueDelays(context.pool))
+  } catch (error) {
+    context.telemetry.recordQueueDelay([])
+    throw error
+  }
+}
+
 export const startQueueMetrics = (context: WorkerContext): (() => void) | null => {
   if (!context.config.background) return null
-  void collectQueueDepths(context).catch(() => undefined)
-  const timer = setInterval(() => {
+  const collect = () => {
     void collectQueueDepths(context).catch(() => undefined)
-  }, QUEUE_METRICS_INTERVAL_MS)
+    void collectQueueDelays(context).catch(() => undefined)
+  }
+  collect()
+  const timer = setInterval(collect, QUEUE_METRICS_INTERVAL_MS)
   timer.unref()
   return () => clearInterval(timer)
 }

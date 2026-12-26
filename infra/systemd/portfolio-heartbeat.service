@@ -8,6 +8,7 @@ After=network-online.target portfolio.service
 Type=oneshot
 Environment=PORTFOLIO_DOCKER_CONTEXT=default
 EnvironmentFile=-/etc/portfolio/portfolio.env
+EnvironmentFile=-/etc/portfolio/signoz.env
 WorkingDirectory=/opt/portfolio
 ExecStart=/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio --project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml --profile jobs run --rm --no-deps heartbeat
 TimeoutStartSec=60

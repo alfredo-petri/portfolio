@@ -26,6 +26,7 @@ export {
   SCHEDULES,
   type QueueName,
 } from "./queues.ts"
+export { readReadyQueueDelays, type QueueDelay } from "./queue-delays.ts"
 export {
   createContactMessageRepository,
   createContactErasurePorts,

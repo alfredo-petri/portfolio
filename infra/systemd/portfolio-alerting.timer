@@ -1,0 +1,11 @@
+[Unit]
+Description=Portfolio host alert evaluation every minute
+Documentation=https://github.com/alfredo-petri/portfolio
+
+[Timer]
+OnCalendar=*-*-* *:*:00 UTC
+AccuracySec=1s
+Unit=portfolio-alerting.service
+
+[Install]
+WantedBy=timers.target

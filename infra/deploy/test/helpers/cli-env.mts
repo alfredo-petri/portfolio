@@ -60,7 +60,14 @@ export const publishReleases = async (versions: readonly string[]): Promise<Rele
     rmSync(directory, { recursive: true, force: true })
   }
   try {
-    docker(["run", "-d", "--name", registry, "-p", "127.0.0.1::5000", REGISTRY_IMAGE])
+    // A rootless daemon chooses the port without seeing the ones that the host is using.
+    for (let attempt = 1; ; attempt++) {
+      const args = ["run", "-d", "--name", registry, "-p", "127.0.0.1::5000", REGISTRY_IMAGE]
+      const { status, stderr } = docker(args, { allowFailure: true })
+      if (status === 0) break
+      assert.ok(attempt < 5 && /address already in use/.test(stderr), stderr)
+      docker(["rm", "-f", "-v", registry], { allowFailure: true })
+    }
     const mapping = docker(["port", registry, "5000/tcp"]).stdout.trim()
     const address = `127.0.0.1:${mapping.slice(mapping.lastIndexOf(":") + 1)}`
     await waitFor(async () => ((await fetch(`http://${address}/v2/`)).ok ? true : undefined))
@@ -183,6 +190,9 @@ nginx -c /tmp/other.conf`)
     inNginx("ps -eo pid,ppid,args | awk -v m=$(cat /tmp/other.pid) '$1 == m || $2 == m {print $1}'")
 
   const initial = releases.get("1.0.0")
+  // Stands for the file that exists only while the firewall is loaded.
+  const firewall = join(root, "firewall-loaded")
+  writeFileSync(firewall, "")
   const production = productionCompose().services
   const services = Object.fromEntries(
     ["web-a", "web-b", "api-a", "api-b", "rum-a", "rum-b", "worker"].map((name) => {
@@ -196,9 +206,9 @@ nginx -c /tmp/other.conf`)
         SERVICE_VERSION: "${SERVICE_VERSION:?set the release version}",
         SLOT_TOKEN: "${SLOT_TOKEN:?set the token}",
       }
-      if (name !== "worker") {
-        const target = `/run/portfolio/${kind}`
-        service.volumes = [{ type: "bind", source: join(nginx.runDir, kind), target }]
+      for (const mount of (service.volumes ?? []) as { source: string; target: string }[]) {
+        mount.source =
+          mount.target === "/run/portfolio-firewall" ? firewall : join(nginx.runDir, kind)
       }
       for (const network of Object.keys((service.networks as object | undefined) ?? {})) {
         networks[network] ??= { name: uniqueName(network), external: true }
@@ -316,6 +326,7 @@ nginx -c /tmp/other.conf`)
     store,
     nginx,
     stateDirectory,
+    firewall,
     envFile,
     composeFile,
     configFile,

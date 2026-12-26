@@ -1,0 +1,73 @@
+<!-- ClickHouse overlay for the SigNoz telemetry store (Spec 004, 10.1/T06). It adds the single-node
+     replicated cluster topology that the SigNoz collector, UI and schema migrator expect, with
+     conservative memory limits for the shared VPS and the CI runner; query limits are in users.xml. Authentication comes from
+     ClickHouse user/password environment variables injected by the host env file. -->
+<clickhouse>
+  <http_port>8123</http_port>
+  <tcp_port>9000</tcp_port>
+  <interserver_http_port>9009</interserver_http_port>
+  <path>/var/lib/clickhouse/</path>
+  <tmp_path>/var/lib/clickhouse/tmp/</tmp_path>
+  <user_files_path>/var/lib/clickhouse/user_files/</user_files_path>
+  <format_schema_path>/var/lib/clickhouse/format_schemas/</format_schema_path>
+  <user_scripts_path>/var/lib/clickhouse/user_scripts/</user_scripts_path>
+
+  <macros>
+    <shard>00</shard>
+    <replica>00</replica>
+  </macros>
+
+  <remote_servers>
+    <cluster>
+      <shard>
+        <replica>
+          <host>signoz-clickhouse</host>
+          <port>9000</port>
+        </replica>
+      </shard>
+    </cluster>
+  </remote_servers>
+
+  <zookeeper>
+    <node>
+      <host>signoz-keeper</host>
+      <port>9181</port>
+    </node>
+  </zookeeper>
+
+  <max_server_memory_usage>805306368</max_server_memory_usage>
+  <mark_cache_size>134217728</mark_cache_size>
+  <uncompressed_cache_size>0</uncompressed_cache_size>
+
+  <!-- The schedule pools keep their defaults: each replicated table and distributed DDL task needs a
+       slot, and a small pool leaves the schema migration waiting forever on a restart. -->
+
+  <!-- System log tables grow without limit by default. The console log is enough here. -->
+  <aggregated_zookeeper_log remove="1"/>
+  <asynchronous_insert_log remove="1"/>
+  <asynchronous_metric_log remove="1"/>
+  <background_schedule_pool_log remove="1"/>
+  <backup_log remove="1"/>
+  <blob_storage_log remove="1"/>
+  <crash_log remove="1"/>
+  <delta_lake_metadata_log remove="1"/>
+  <error_log remove="1"/>
+  <iceberg_metadata_log remove="1"/>
+  <instrumentation_trace_log remove="1"/>
+  <metric_log remove="1"/>
+  <opentelemetry_span_log remove="1"/>
+  <part_log remove="1"/>
+  <processors_profile_log remove="1"/>
+  <query_log remove="1"/>
+  <query_metric_log remove="1"/>
+  <query_thread_log remove="1"/>
+  <query_views_log remove="1"/>
+  <text_log remove="1"/>
+  <trace_log remove="1"/>
+  <zookeeper_connection_log remove="1"/>
+
+  <logger>
+    <level>information</level>
+    <console>1</console>
+  </logger>
+</clickhouse>

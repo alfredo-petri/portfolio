@@ -28,7 +28,8 @@ const fakeContext = (
     getQueueStats,
     context: {
       config: { background: true },
-      telemetry: { recordQueueDepth },
+      telemetry: { recordQueueDepth, recordQueueDelay: vi.fn() },
+      pool: { query: vi.fn(async () => ({ rows: [] })) },
       boss: { getQueueStats },
     } as never,
   }

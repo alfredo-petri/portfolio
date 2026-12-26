@@ -141,6 +141,16 @@ unshare -n sleep 300 >/dev/null 2>&1 & CLIENT=$!
 unshare -n sleep 300 >/dev/null 2>&1 & API_SRC=$!
 unshare -n sleep 300 >/dev/null 2>&1 & EGRESS=$!
 unshare -n sleep 300 >/dev/null 2>&1 & TARGET=$!
+# The PID exists before its namespace: until then a veth moved to it would stay here.
+own_ns=$(readlink /proc/self/ns/net)
+for pid in $CLIENT $API_SRC $EGRESS $TARGET; do
+  i=0
+  while [ "$(readlink /proc/$pid/ns/net)" = "$own_ns" ]; do
+    i=$((i + 1))
+    if [ "$i" -gt 100 ]; then echo "no network namespace for $pid"; exit 91; fi
+    sleep 0.1
+  done
+done
 CONNECT=${shellQuote(connectScript)}
 SERVER_HOST=${shellQuote(serverScript(8081))}
 SERVER_CLIENT=${shellQuote(serverScript(8080))}

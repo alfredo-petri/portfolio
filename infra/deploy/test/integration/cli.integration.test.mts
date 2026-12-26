@@ -158,6 +158,12 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     })
     assert.match(JSON.stringify(quoted.logs), /the daemon quotes \[redacted\]/)
 
+    // Without the firewall nothing that has a network starts, as with Compose.
+    rmSync(d.firewall)
+    const unprotected = await d.expectCode(1, ["promote", "api", digest("1.1.0")])
+    assert.match(unprotected.out.error?.message ?? "", /bind source path does not exist/)
+    writeFileSync(d.firewall, "")
+
     const absent = `sha256:${"0".repeat(64)}`
     const unknown = await d.expectCode(1, ["promote", "web", absent])
     assert.match(unknown.out.error?.message ?? "", /is not on this machine; pull it/)
