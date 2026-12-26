@@ -153,6 +153,13 @@ const CONDITIONS: Readonly<
     names: /"orphan_slot_container","containerId":"unstarted","cause":"it was created/,
     apply: (w) => w.workerOccupants.b.push({ id: "beef", name: "unstarted", created: true }),
   },
+  "one of our stopped containers is unrecorded": {
+    names:
+      /"service":"worker","code":"orphan_slot_container","containerId":"stopped","cause":"it is stopped"/,
+    apply: (w) => {
+      w.workerOccupants.b.push({ id: "beef", name: "stopped", stopped: true, managed: true })
+    },
+  },
   "Docker cannot list the slots": {
     names: /"slot_unobservable"/,
     apply: (w) => (w.dockerAnswers = false),
