@@ -18,8 +18,10 @@ import {
   type Container,
   EVALUATOR,
   FakeHost,
+  type Minute,
   type ProcessResult,
   runProcess,
+  simulateMails,
   type SmtpBehavior,
 } from "../helpers/alerting.mts"
 import { productionCompose } from "../helpers/compose.mts"
@@ -372,6 +374,51 @@ describe("host alert evaluator (Spec 004, 10.2, D-036, T18)", { concurrency: 4 }
     assert.match(must(later[0]), /the container check has no usable data/)
   })
 
+  it("sends a relapse while another check has no answer", async (t) => {
+    const host = await startHost(t)
+    container(host, "signoz-clickhouse").status = "exited"
+    container(host, "worker").status = "exited"
+    await host.run(7)
+    assert.equal(host.sink.mails.length, 1)
+    host.writeEvidence("backup", "{")
+    await host.run(16)
+    assert.equal(host.sink.mails.length, 2, "the damaged evidence")
+
+    // Only the containers tell about the worker, and they are observed all the time.
+    container(host, "worker").status = "running"
+    await host.run(10)
+    assert.equal(host.sink.mails.length, 2)
+    container(host, "worker").status = "exited"
+    await host.run(7)
+    assert.equal(host.sink.mails.length, 3)
+    assert.match(must(host.sink.mails[2]).text, /detail: container worker is exited/)
+
+    // The same code from two checks, one of them without an answer.
+    const failing = await startHost(t)
+    failing.state.routes["/"] = 503
+    await failing.run(3)
+    failing.dockerFails = true
+    failing.state.routes["/"] = 200
+    await failing.run(16)
+    failing.state.routes["/"] = 503
+    await failing.run(3)
+    const texts = failing.sink.mails.map((mail) => mail.text)
+    assert.equal(texts.filter((text) => /detail: public route \/ failed/.test(text)).length, 2)
+    assert.doesNotMatch(subjects(failing).join(), /resolved/)
+  })
+
+  it("waits for the second consecutive failure while another check has no answer", async (t) => {
+    const host = await startHost(t)
+    host.dockerFails = true
+    for (const status of [503, 200, 503]) {
+      host.state.routes["/"] = status
+      await host.run(1)
+    }
+    assert.deepEqual(subjects(host), [])
+    await host.run(1)
+    assert.deepEqual(subjects(host), ["[portfolio] [critical] availability"])
+  })
+
   it("does not repeat an e-mail for a value that keeps changing", async (t) => {
     const host = await startHost(t)
     for (let percent = 70; percent < 85; percent += 1) {
@@ -597,6 +644,157 @@ describe("host alert evaluator (Spec 004, 10.2, D-036, T18)", { concurrency: 4 }
     })
     await host.run(1)
     assert.deepEqual(subjects(host), ["[portfolio] [warning] erasure-origin-expiry"])
+  })
+})
+
+describe("amount of alert e-mails (Spec 004, 10.2, T18)", () => {
+  const DAY_MINUTES = 24 * 60
+  const LIMIT = 10
+  const repeat = (cycle: readonly Minute[], minutes = DAY_MINUTES): Minute[] =>
+    Array.from({ length: minutes }, (_, minute) => must(cycle[minute % cycle.length]))
+  const quiet = (minutes: number): Minute[] => Array<Minute>(minutes).fill({})
+  // The severity that the owner knows at each minute.
+  const known = (mails: ReturnType<typeof simulateMails>, minute: number): string => {
+    const mail = mails.filter((item) => item.minute <= minute).at(-1)
+    return !mail || mail.state === "resolved" ? "none" : mail.severity
+  }
+  // A small generator with a seed, so that a failure repeats.
+  const random = (seed: number) => () => {
+    seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31
+    return seed / 2 ** 31
+  }
+  const randomDay = (seed: number): Minute[] => {
+    const next = random(seed)
+    const minutes: Minute[] = []
+    while (minutes.length < 2 * DAY_MINUTES) {
+      const problems: Minute = {}
+      for (const name of ["/", "/boot"]) {
+        const draw = next()
+        if (draw < 0.6) problems[name] = draw < 0.3 ? "warning" : "critical"
+      }
+      minutes.push(...Array<Minute>(1 + Math.floor(next() * 20)).fill(problems))
+    }
+    return minutes.slice(0, 2 * DAY_MINUTES)
+  }
+
+  it("sends at most two e-mails in 15 minutes while the alert stays open", () => {
+    // A warning that turns critical at once, and new problems whenever the pause ends.
+    const worst = simulateMails("disk-usage", [
+      { "/": "warning" },
+      { "/": "critical" },
+      ...Array<Minute>(14).fill({ "/": "warning" }),
+      { "/": "warning", "/boot": "warning" },
+      { "/": "critical", "/boot": "warning" },
+    ])
+    assert.deepEqual(
+      worst.map(({ minute, severity }) => [minute, severity]),
+      [
+        [0, "warning"],
+        [1, "critical"],
+        [16, "warning"],
+        [17, "critical"],
+      ],
+      "a change to critical does not wait"
+    )
+    for (let seed = 1; seed <= 20; seed += 1) {
+      const mails = simulateMails("disk-usage", randomDay(seed))
+      for (const [index, mail] of mails.entries()) {
+        const window = mails.slice(index).filter(({ minute }) => minute < mail.minute + 15)
+        const closed = window.findIndex(({ state }) => state === "resolved")
+        const open = closed < 0 ? window : window.slice(0, closed)
+        assert.ok(open.length <= 2, `seed ${seed}: ${JSON.stringify(open)}`)
+      }
+    }
+  })
+
+  it("limits the e-mails of a code that opens and closes all day", () => {
+    const flapping: Minute[] = [{ "/": "warning" }, { "/": "critical" }, ...quiet(6)]
+    for (const [code, cycle] of [
+      ["disk-usage", flapping],
+      ["disk-usage", [{ "/": "warning" }, ...quiet(6)]],
+      ["availability", [{ api: "warning" }, { api: "warning" }, ...quiet(6)]],
+      ["cpu-usage", [{ CPU: "warning" }, ...quiet(6)]],
+    ] as [string, Minute[]][]) {
+      const mails = simulateMails(code, repeat(cycle))
+      assert.ok(mails.length >= LIMIT && mails.length <= LIMIT + 1, `${code}: ${mails.length}`)
+      assert.deepEqual(
+        mails.map(({ last }) => last),
+        mails.map((_mail, index) => index + 1 >= LIMIT),
+        "the e-mail that reaches the limit says so"
+      )
+    }
+  })
+
+  it("never leaves the owner with less than critical, whatever the limit holds back", () => {
+    const flapping = repeat([{ "/": "warning" }, ...quiet(6)], 600)
+    const mails = simulateMails("disk-usage", [
+      ...flapping,
+      { "/": "warning" },
+      { "/": "critical" },
+      ...Array<Minute>(5).fill({ "/": "critical" }),
+    ])
+    assert.equal(mails.at(-1)?.minute, 601, "at the minute of the change")
+    assert.equal(mails.at(-1)?.severity, "critical")
+    for (let seed = 1; seed <= 20; seed += 1) {
+      const minutes = randomDay(seed)
+      const sent = simulateMails("disk-usage", minutes)
+      assert.ok(sent.length <= 2 * (LIMIT + 5), `seed ${seed}: ${sent.length}`)
+      for (const [minute, problems] of minutes.entries()) {
+        if (!Object.values(problems).includes("critical")) continue
+        assert.equal(known(sent, minute), "critical", `seed ${seed}, minute ${minute}`)
+      }
+    }
+  })
+
+  it("sends the first e-mail about each problem of the day above the limit", () => {
+    // The stack flaps because of ClickHouse, and then the worker stops for good.
+    const cycle: Minute[] = [...Array<Minute>(7).fill({ clickhouse: "warning" }), ...quiet(6)]
+    const flapping = repeat(cycle, 600)
+    const before = simulateMails("stack-degraded", flapping).length
+    const blip = simulateMails("stack-degraded", [...flapping, { worker: "warning" }, ...quiet(9)])
+    assert.equal(blip.length, before, "a problem shorter than its hold is not one")
+    const mails = simulateMails("stack-degraded", [
+      ...flapping,
+      ...Array<Minute>(60).fill({ clickhouse: "warning", worker: "warning" }),
+    ])
+    assert.equal(mails.length, before + 1)
+  })
+
+  it("starts again at midnight UTC and tells what it held back", () => {
+    const start = 12 * 60
+    const flapping = repeat([{ CPU: "warning" }, ...quiet(6)], start - 60)
+    const mails = simulateMails(
+      "cpu-usage",
+      [...flapping, ...Array<Minute>(120).fill({ CPU: "warning" })],
+      start
+    )
+    assert.ok(mails.at(-2)?.last)
+    assert.deepEqual(mails.at(-1), {
+      minute: start,
+      state: "firing",
+      severity: "warning",
+      last: false,
+    })
+  })
+
+  it("writes the limit in the e-mail and keeps the evaluator healthy after it", async (t) => {
+    const host = await startHost(t)
+    let result: ProcessResult = { status: 0, stdout: "", stderr: "" }
+    host.now = Math.floor(host.now / DAY) * DAY + HOUR
+    for (let cycle = 0; cycle < 8; cycle += 1) {
+      host.state.disk = 75
+      result = await host.run(1)
+      host.state.disk = 40
+      if (cycle < 7) await host.run(6)
+    }
+    const texts = host.sink.mails.map(({ text }) => text)
+    assert.equal(texts.length, LIMIT)
+    assert.deepEqual(
+      texts.map((text) => text.includes("note: limit of 10 e-mails a day about this code reached")),
+      [...Array<boolean>(LIMIT - 1).fill(false), true]
+    )
+    assert.equal(result.status, 0, "the heartbeat must not stop")
+    assert.match(result.stdout, /suppressed by the daily limit: disk-usage/)
   })
 })
 

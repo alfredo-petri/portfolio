@@ -428,3 +428,44 @@ case "$*" in *" ps "*) echo id;; *) cat ${join(this.directory, "containers")};; 
     rmSync(this.directory, { recursive: true, force: true })
   }
 }
+
+// Severity of each problem of a code, by name.
+export type Minute = Record<string, "warning" | "critical">
+export type SimulatedMail = { minute: number; state: string; severity: string; last: boolean }
+
+const SIMULATION = `
+import json, sys
+import evaluator as e
+code, start, minutes = json.load(sys.stdin)
+state = e.usable_state({}, start)
+mails = []
+for minute, problems in enumerate(minutes):
+    now = start + minute * 60
+    findings = e.Findings()
+    for name, severity in problems.items():
+        findings.add(code, name, critical=severity == "critical")
+    due = e.within_limit(e.transitions(findings, state["alerts"], now), state["mails"], now)
+    e.mark_sent(state, due, now)
+    # The next run reads the state from its file.
+    state = e.usable_state(json.loads(json.dumps(state)), now)
+    mails += [{"minute": minute, **{k: item[k] for k in ("state", "severity", "last")}} for item in due]
+print(json.dumps(mails))
+`
+
+// The decisions of the evaluator about one code, a minute at a time from midnight UTC, without a
+// process per minute.
+export const simulateMails = (
+  code: string,
+  minutes: readonly Minute[],
+  startMinute = 0
+): SimulatedMail[] => {
+  const start = Date.UTC(2026, 11, 25) / 1000 + startMinute * 60
+  const result = spawnSync("python3", ["-c", SIMULATION], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, PYTHONPATH: ALERTING, PYTHONDONTWRITEBYTECODE: "1" },
+    input: JSON.stringify([code, start, minutes]),
+    maxBuffer: 64 * 1024 * 1024,
+  })
+  if (result.status !== 0) throw new Error(result.stderr)
+  return JSON.parse(result.stdout) as SimulatedMail[]
+}
