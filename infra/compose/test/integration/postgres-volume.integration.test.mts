@@ -157,7 +157,7 @@ SQL`).stdout
 const NODE_IMAGE = String(productionCompose().services["signoz-retention"]?.image)
 const POSTGRES_SOURCE = String(productionCompose().services.postgres?.image)
 
-describe("active PostgreSQL volume (T41, T44)", { timeout: 1_800_000 }, () => {
+describe("active PostgreSQL volume (T41, T44)", { timeout: 1_200_000 }, () => {
   it("starts the database that the host chose and never another one", async (t) => {
     const host = new DockerHost()
     t.after(() => host.remove())
@@ -284,43 +284,6 @@ docker run --rm --entrypoint sh -v portfolio-old-server:/data ${POSTGRES_IMAGE} 
       host.run("systemctl reload portfolio.service")
       assert.equal(host.database(), "restored")
       assert.equal(host.usersOf(ORIGIN), "")
-    })
-
-    await t.test("stops a container that mounts the volume after the start and fails", () => {
-      // The unit runs in the background; the intruder appears once the expected container exists,
-      // after the check of ExecStartPre, and the check after the start still sees it.
-      const script = `
-systemctl stop portfolio.service
-rm -f /tmp/start.status
-(systemctl start portfolio.service >/tmp/start.out 2>&1; echo $? >/tmp/start.status) &
-for i in $(seq 1 200); do
-  if [ -n "$(docker ps --all --quiet --filter label=com.docker.compose.service=postgres)" ]; then break; fi
-  sleep 0.05
-done
-docker run --detach --name intruder --network none --entrypoint sleep   --volume ${RESTORED}:/var/lib/postgresql:ro ${POSTGRES_IMAGE} 60 >/dev/null
-for i in $(seq 1 2400); do
-  if [ -f /tmp/start.status ]; then break; fi
-  sleep 0.1
-done
-test -f /tmp/start.status || { echo "start did not finish"; exit 1; }
-cat /tmp/start.status`
-      const result = host.run(script, true)
-      assert.equal(result.status, 0, `${result.stderr}\n${result.stdout}`)
-      assert.notEqual(result.stdout.trim(), "0", "the unit must fail")
-      assert.equal(
-        host.run("docker inspect --format '{{.State.Running}}' intruder").stdout,
-        "false",
-        "the intruder is stopped"
-      )
-      const journal = host.run(
-        "journalctl --no-pager --output cat --unit portfolio.service | tail -20"
-      ).stdout
-      assert.match(
-        journal,
-        /unexpected container\(s\) mount portfolio-restored and were stopped: intruder/
-      )
-      assert.equal(host.database(), "restored", "the expected database keeps serving")
-      host.run("docker rm --force intruder >/dev/null 2>&1 || true")
     })
   })
 })

@@ -3,14 +3,16 @@
 // the first database stays readable and writable, the message names its holder, and a crash releases
 // the lock without cleanup.
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
 import { resolve } from "node:path"
 import { describe, it } from "node:test"
 
-import { docker, uniqueName, waitFor } from "../helpers/fixture.mts"
+import { cleanEnv, docker, dockerContext, uniqueName, waitFor } from "../helpers/fixture.mts"
 
 const POSTGRES_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 const LOCK_SOURCE = resolve(import.meta.dirname, "../../postgres-lock.sh")
+const VOLUME_SCRIPT = resolve(import.meta.dirname, "../../postgres-volume.sh")
 const PASSWORD = "lock-test-password"
 const MOUNT = `type=bind,src=${LOCK_SOURCE},dst=/usr/local/libexec/portfolio/postgres-lock.sh,readonly`
 
@@ -117,6 +119,61 @@ describe("exclusive lock of the PostgreSQL volume (T41/T44)", { timeout: 600_000
       assert.equal(sql(next, "select count(*) from marker where name = 'recovered'"), "1")
     } finally {
       for (const name of names) rm(name)
+      docker(["volume", "rm", "--force", volume], { allowFailure: true })
+    }
+  })
+
+  it("stops a real foreign container after the start and fails naming it", () => {
+    const volume = uniqueName("pg-postcheck")
+    const expected = uniqueName("pg-expected")
+    const intruder = uniqueName("pg-intruder")
+    const containers = [expected, intruder]
+    const run = (name: string, labels: string[]): void => {
+      docker([
+        "run",
+        "--detach",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--entrypoint",
+        "sleep",
+        ...labels.flatMap((label) => ["--label", label]),
+        ...["--volume", `${volume}:/var/lib/postgresql:ro`],
+        POSTGRES_IMAGE,
+        "300",
+      ])
+    }
+    const after = () =>
+      spawnSync("sh", [VOLUME_SCRIPT, "after"], {
+        encoding: "utf8",
+        env: {
+          ...cleanEnv(),
+          PORTFOLIO_DOCKER_CONTEXT: dockerContext(),
+          PORTFOLIO_POSTGRES_VOLUME: volume,
+        },
+      })
+    const running = (name: string): string =>
+      docker(["inspect", "--format", "{{.State.Running}}", name]).stdout.trim()
+    try {
+      docker(["volume", "create", volume])
+      run(expected, [
+        "com.docker.compose.project=portfolio",
+        "com.docker.compose.service=postgres",
+        "com.docker.compose.oneoff=False",
+      ])
+      assert.equal(after().status, 0, "only the expected container mounts the volume")
+      run(intruder, [])
+      const refused = after()
+      assert.equal(refused.status, 1)
+      assert.match(
+        refused.stderr,
+        new RegExp(`unexpected container\\(s\\) mount ${volume} and were stopped: ${intruder}`)
+      )
+      assert.equal(running(intruder), "false", "the intruder is stopped")
+      assert.equal(running(expected), "true", "the expected container keeps serving")
+    } finally {
+      for (const name of containers) docker(["rm", "--force", name], { allowFailure: true })
       docker(["volume", "rm", "--force", volume], { allowFailure: true })
     }
   })
