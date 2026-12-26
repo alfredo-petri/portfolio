@@ -1,9 +1,11 @@
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readFileSync, readdirSync } from "node:fs"
 import { resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { COMMANDS, EXIT } from "../../command.mts"
+import { parseConfig } from "../../config.mts"
+import { dockerCommands, wayOut } from "../helpers/guide.mts"
 
 const GUIDE = resolve(import.meta.dirname, "../../../../aicontext/infraestrutura.md")
 
@@ -62,6 +64,53 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       steps.every((position, index) => position > (steps[index - 1] ?? -1)),
       "the procedure keeps recover, rollback, retire and promote in this order"
     )
+  })
+
+  it("ends what the CLI will not end by itself, in an order that takes nothing off the air (round 6)", () => {
+    const orphan = "orphan_slot_container"
+    const retired = wayOut(orphan, "reason: not_recorded", "slot aposentado")
+    assert.deepEqual(dockerCommands(retired, "web-x"), [
+      ["stop", "web-x"],
+      ["rm", "web-x"],
+    ])
+    assert.match(retired, /sem `-f`, e `recover\(\)`/)
+    const created = wayOut(orphan, "it was created and never started")
+    assert.deepEqual(dockerCommands(created, "web-x"), [
+      ["inspect", "--format", "{{.State.Status}} {{.Name}}", "web-x"],
+      ["rm", "web-x"],
+    ])
+    assert.match(created, /mostra `created` e o nome citado/)
+    // Every reason that recover() gives has its way out.
+    const nginx = readFileSync(resolve(import.meta.dirname, "../../nginx.mts"), "utf8")
+    const [, union = ""] = /export type OrphanReason =\n((?: {2}\| "\w+"\n)+)/.exec(nginx) ?? []
+    const reasons = [...union.matchAll(/"(\w+)"/g)].map(([, reason = ""]) => reason)
+    assert.equal(reasons.length, 4)
+    const running = wayOut(orphan, "failed-target-left-running", "na borda")
+    for (const reason of reasons) assert.ok(running.includes(`\`${reason}\``), reason)
+    const guide = readFileSync(GUIDE, "utf8")
+    assert.match(guide, /apenas se o estado ainda registra o contêiner ou se a intenção do slot/)
+    assert.doesNotMatch(guide, /retomada pela operação seguinte sem pendência no estado/)
+  })
+
+  it("uses in the example of deploy.json the Docker context of the units", () => {
+    const guide = readFileSync(GUIDE, "utf8")
+    const [, json = ""] =
+      /Exemplo mínimo de `deploy\.json`:\n\n```json\n([^`]*)```/.exec(guide) ?? []
+    const { dockerContext, stateDirectory } = parseConfig(json)
+    assert.equal(stateDirectory, "/var/lib/portfolio/deploy/state")
+    const units = resolve(import.meta.dirname, "../../../systemd")
+    const contexts = readdirSync(units).flatMap((name) =>
+      name.endsWith(".service")
+        ? [
+            ...readFileSync(resolve(units, name), "utf8").matchAll(
+              /^Environment=PORTFOLIO_DOCKER_CONTEXT=(.*)$/gm
+            ),
+          ].map(([, context]) => context)
+        : []
+    )
+    assert.ok(contexts.length >= 8)
+    assert.deepEqual([...new Set(contexts)], [dockerContext])
+    assert.match(guide, /`dockerContext` precisa ser o mesmo contexto das unidades/)
   })
 
   it("documents every exit code and command of the CLI", () => {

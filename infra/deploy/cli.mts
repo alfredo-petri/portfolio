@@ -254,9 +254,9 @@ const assemble = ({ config, command, model, onLog, onAlert }: Context): Installa
     },
     start: async () => {
       if (command === "status") return
-      for (const removed of sweepCandidateDirectories(config.stateDirectory)) {
-        onLog({ event: "deploy.cli.candidate-removed", path: removed })
-      }
+      const { removed, kept } = sweepCandidateDirectories(config.stateDirectory)
+      for (const path of removed) onLog({ event: "deploy.cli.candidate-removed", path })
+      for (const path of kept) onLog({ event: "deploy.cli.candidate-kept", path })
       candidate = createCandidateDirectory(config.stateDirectory)
     },
     end: async () => {

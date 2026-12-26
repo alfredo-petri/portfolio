@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs"
 
 import { messageOf, type SlotHealth } from "./health.mts"
 import type { NginxWorkerGeneration } from "./nginx.mts"
-import { isOccupant, type SlotOccupant } from "./runtime.mts"
+import { isSameContainer } from "./container-identity.mts"
+import type { SlotOccupant } from "./runtime.mts"
 import {
   OrchestratorError,
   SERVICES,
@@ -93,10 +94,12 @@ export const inspectInstallation = async (options: InspectionOptions): Promise<I
   const { store, includePath } = options
   const nginx = await observeNginx(options.workers)
   let include = ""
+  let unread: unknown
   try {
     include = readFileSync(includePath, "utf8")
-  } catch {
-    // Each service reports that nothing names its slot.
+  } catch (error) {
+    // Each service reports it: nothing names its slot.
+    unread = error
   }
 
   const inspectService = async (
@@ -136,7 +139,7 @@ export const inspectInstallation = async (options: InspectionOptions): Promise<I
     for (const slot of SLOTS) {
       try {
         for (const occupant of await options.occupants(service, slot)) {
-          if (known.some((recorded) => isOccupant(recorded, occupant))) continue
+          if (known.some((recorded) => isSameContainer(recorded, occupant))) continue
           // A stopped container of somebody else, such as a stopped service of Compose, is not a
           // running slot occupant; one that wears our own labels is ours and must be accounted for.
           if (occupant.stopped && occupant.managed !== true) continue
@@ -155,6 +158,7 @@ export const inspectInstallation = async (options: InspectionOptions): Promise<I
     }
     if (service !== "worker") {
       try {
+        if (unread) throw unread
         if (parseActiveSlotFromUpstreams(include, service) !== active.slot) {
           doubts.push({ service, code: "include_diverges_from_state" })
         }

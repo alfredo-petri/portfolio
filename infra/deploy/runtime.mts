@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+import { isSameContainer, referenceTo, type KnownContainer } from "./container-identity.mts"
 import type {
   CommandResult,
   EdgeSlotInstance,
@@ -351,13 +352,16 @@ export const dockerCreateArgs = (
   return args
 }
 
+// Undefined only when there is no such process. Failing to read about one proves nothing.
 const processStartTime = (pid: string): string | undefined => {
+  let raw: string
   try {
-    const raw = readFileSync(`/proc/${pid}/stat`, "utf8")
-    return raw.slice(raw.lastIndexOf(")") + 2).split(" ")[19]
-  } catch {
-    return undefined
+    raw = readFileSync(`/proc/${pid}/stat`, "utf8")
+  } catch (error) {
+    if (["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) return undefined
+    throw error
   }
+  return raw.slice(raw.lastIndexOf(")") + 2).split(" ")[19]
 }
 
 const processNamespace = (): { readonly boot: string; readonly pid: string } => ({
@@ -384,17 +388,18 @@ export const sweepAbandonedEnvFiles = (): string[] => {
     const match = ENV_DIRECTORY.exec(entry)
     if (!match) continue
     const [, boot, namespace, pid = "", start] = match
-    const abandoned =
-      boot !== current.boot || (namespace === current.pid && processStartTime(pid) !== start)
-    if (!abandoned) continue
     const path = join(tmpdir(), entry)
     try {
+      const abandoned =
+        boot !== current.boot || (namespace === current.pid && processStartTime(pid) !== start)
+      if (!abandoned) continue
       const stats = lstatSync(path)
       if (!stats.isDirectory() || stats.uid !== process.getuid?.() || stats.mode & 0o077) continue
       rmSync(path, { recursive: true, force: true })
       removed.push(path)
     } catch {
-      // Another start may be sweeping the same directory; the next one tries again.
+      // Another start may be sweeping the same directory, or nothing is known about the owner; the
+      // next one tries again.
     }
   }
   return removed
@@ -590,8 +595,8 @@ const waitContainerReady = async (options: {
 }
 
 // Without -f Docker itself refuses to remove a container that is not stopped, whatever was observed
-// before. Labels are the durable list of what is left to remove; `recorded` adds the retired IDs of
-// the state, which may predate the labels.
+// before. Labels only list what is there: what is removed is what `recorded` names, which may predate
+// the labels, or what the intent of its slot claims.
 const removeStoppedContainers = async (
   context: string,
   environmentId: string,
@@ -605,8 +610,8 @@ const removeStoppedContainers = async (
   const removed: { containerId: string; diagnostic: string }[] = []
   const failures: { containerId: string | null; error: string }[] = []
   const leftBehind: { containerId: string; name: string; slot?: string }[] = []
-  const kept = (id: string, name: string) =>
-    input.keep.some((entry) => entry === name || entry.startsWith(id))
+  const among = (references: Iterable<string>, container: KnownContainer) =>
+    [...references].find((recorded) => isSameContainer(recorded, container))
   const targets = new Set(input.recorded.filter((id) => !input.keep.includes(id)))
   try {
     const format = ["{{.ID}}", "{{.Names}}"]
@@ -615,6 +620,7 @@ const removeStoppedContainers = async (
     const listed = await execDocker(context, [
       "ps",
       "-a",
+      "--no-trunc",
       "--format",
       format,
       ...filters,
@@ -622,14 +628,19 @@ const removeStoppedContainers = async (
     ])
     for (const line of listed.stdout.split(/\r?\n/).filter(Boolean)) {
       const [id = "", name = id, slot = "", environment = "", labeled = ""] = line.split("|")
-      if (kept(id, name)) continue
-      const known = input.recorded.some((recorded) => recorded === name || id.startsWith(recorded))
+      const target = among(targets, { id, name })
+      if (among(input.keep, { id, name }) !== undefined) {
+        if (target !== undefined) targets.delete(target)
+        continue
+      }
+      if (target !== undefined) continue
       const intended =
         environment === environmentId &&
         labeled !== "" &&
         input.intentSlots?.includes(slot) === true
-      if (known || intended) targets.add(name)
-      else leftBehind.push({ containerId: name, name, ...(slot ? { slot } : {}) })
+      const containerId = referenceTo({ id, name })
+      if (intended) targets.add(containerId)
+      else leftBehind.push({ containerId, name, ...(slot ? { slot } : {}) })
     }
   } catch (error) {
     failures.push({ containerId: null, error: errorText(error) })
@@ -702,10 +713,6 @@ export type SlotOccupant = {
   // It has ended; only reported when our own labels make it ours to account for.
   readonly stopped?: boolean
 }
-
-// A recorded ID may be a name, a short ID or a full one.
-export const isOccupant = (recorded: string, { id, name }: SlotOccupant): boolean =>
-  recorded === name || id.startsWith(recorded)
 
 export type SlotLookup = {
   readonly context: string
@@ -833,7 +840,7 @@ const startAlone = async (options: {
     const others = (await occupantsOf(options.lookup, service, slot)).filter(
       (entry) =>
         entry.stopped !== true &&
-        !known.some((recorded) => isOccupant(recorded, entry)) &&
+        !known.some((recorded) => isSameContainer(recorded, entry)) &&
         !(entry.created && details.startedContainerId)
     )
     if (others.length === 0) return
@@ -946,9 +953,10 @@ export class DockerWorkerRuntime implements WorkerRuntime {
     return (await occupantsOf(this.options, "worker", input.slot))
       .filter(
         (entry) =>
-          entry.stopped !== true && !input.except?.some((recorded) => isOccupant(recorded, entry))
+          entry.stopped !== true &&
+          !input.except?.some((recorded) => isSameContainer(recorded, entry))
       )
-      .map(({ name }) => name)
+      .map(referenceTo)
   }
 
   async signalTerm(instance: WorkerInstance): Promise<void> {
@@ -1107,15 +1115,17 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     const { service, slot, except = [] } = input
     return (await occupantsOf(this.options, service, slot))
       .filter(
-        (entry) => entry.stopped !== true && !except.some((recorded) => isOccupant(recorded, entry))
+        (entry) =>
+          entry.stopped !== true && !except.some((recorded) => isSameContainer(recorded, entry))
       )
-      .map(({ name, digest = "", generation = 0, managed }) => ({
+      .map(({ id, name, digest = "", generation = 0, managed }) => ({
         ...{
           service,
           slot,
           digest,
           generation,
-          containerId: name,
+          containerId: referenceTo({ id, name }),
+          dockerId: id,
           ...(managed !== undefined ? { managed } : {}),
         },
       }))

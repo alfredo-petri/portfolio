@@ -12,6 +12,7 @@ import {
   type Releases,
 } from "../helpers/cli-env.mts"
 import { docker, waitFor } from "../helpers/deploy-env.mts"
+import { dockerCommands, wayOut } from "../helpers/guide.mts"
 
 const RELOAD = "kill -HUP"
 const SIGNAL = "kill --signal SIGTERM"
@@ -285,7 +286,14 @@ fi`
                 [1, 3].includes(retire.code ?? 0),
                 `${label}: ${JSON.stringify(retire.out)}`
               )
-              docker(["rm", "-f", problem?.containerId as string])
+              // The row of the guide: check that it is the one, and remove it without force.
+              const name = problem?.containerId as string
+              const cell = wayOut("orphan_slot_container", "it was created and never started")
+              const [check = [], remove = [], ...rest] = dockerCommands(cell, name)
+              assert.deepEqual([docker(check).stdout.trim(), rest], [`created /${name}`, []], label)
+              docker(["stop", name])
+              assert.equal((await d.cli(["status"])).code, 3, "stopping it does not take it away")
+              docker(remove)
               await d.expectCode(0, ["retire", service])
             }
           }

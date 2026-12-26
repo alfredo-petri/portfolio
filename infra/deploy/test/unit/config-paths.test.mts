@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import {
+import fs, {
   chmodSync,
   existsSync,
   lstatSync,
@@ -13,6 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
+import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
@@ -440,6 +441,11 @@ describe("the other paths of the configuration", () => {
       (w) => ({ nginx: { pidFile: join(w.close(w.directory("x")), "y") } }),
     ],
     [
+      "nginx.stagedDirs that the operator named and does not exist",
+      /nginx\.stagedDirs must be an existing directory: .*\/gone$/,
+      (w) => ({ nginx: { stagedDirs: [w.directory("sites"), join(w.root, "gone")] } }),
+    ],
+    [
       "nginx.stagedDirs below a file",
       /ENOTDIR/,
       (w) => ({ nginx: { stagedDirs: [join(w.file("x"), "y")] } }),
@@ -465,6 +471,27 @@ describe("the other paths of the configuration", () => {
       assertRefused(w, configure(w, change(w)), reason)
     })
   }
+
+  it("leaves out a default directory of nginx.stagedDirs that this Nginx does not have", (t) => {
+    const w = workspace(t)
+    const config = configure(w, { nginx: { stagedDirs: undefined } })
+    const lstat = fs.lstatSync
+    t.after(() => {
+      fs.lstatSync = lstat
+      syncBuiltinESMExports()
+    })
+    const present = "/etc/nginx/sites-enabled"
+    fs.lstatSync = ((path: string, options?: fs.StatSyncOptions) => {
+      if (path === present) return lstat(w.root, options)
+      if (path !== "/etc/nginx/sites-available") return lstat(path, options)
+      throw Object.assign(new Error("absent"), { code: "ENOENT" })
+    }) as typeof fs.lstatSync
+    syncBuiltinESMExports()
+    assert.deepEqual(readConfig(config).nginx.stagedDirs, [present])
+    // The same path is refused when the operator wrote it.
+    const named = configure(w, { nginx: { stagedDirs: ["/etc/nginx/sites-available"] } })
+    assert.throws(() => readConfig(named), /must be an existing directory/)
+  })
 
   it("accepts files that do not exist yet", (t) => {
     const w = workspace(t)

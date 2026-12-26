@@ -24,6 +24,7 @@ import {
   type Releases,
 } from "../helpers/cli-env.mts"
 import { NODE_IMAGE, docker, uniqueName, waitFor } from "../helpers/deploy-env.mts"
+import { dockerCommands, wayOut } from "../helpers/guide.mts"
 
 const RELOAD = "kill -HUP"
 const SIGNAL = "kill --signal SIGTERM"
@@ -100,6 +101,19 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     assert.equal(await d.route(), "web-a 1.0.0")
     await d.expectCode(0, ["rollback", "worker"])
     assert.equal((await d.active("worker")).digest, digest("1.0.0"))
+
+    // What Compose had started is recorded by its full ID. One that is left stopped is removed by the
+    // next operation, and is not taken for a container of somebody else.
+    await d.expectCode(0, ["promote", "api", digest("1.1.0")], {
+      shim: `case "$*" in *' rm -v '*) echo "the daemon is busy" >&2; exit 1;; esac`,
+    })
+    const [stopped = ""] = d.containers("api").filter((entry) => / exited$/.test(entry))
+    const { b, a } = (await d.store.readService("api")).slots
+    assert.equal(stopped, `${(a.state === "retired" ? a : b).containerId} exited`)
+    const repaired = await d.expectCode(0, ["recover"])
+    assert.deepEqual(repaired.out.result?.orphans, [])
+    assert.equal(d.containers("api").length, 1)
+    await d.expectCode(0, ["rollback", "api"])
 
     // The timer: repeating it with nothing to do changes nothing.
     await d.expectCode(0, ["retire"])
@@ -335,6 +349,32 @@ describe(
     })
     // The first state that a promotion saves is its intent, and the second one is the switch.
     const switched = dieAfterStates(2)
+    // recover() keeps a container that is not ours in a retired slot, and the row of the guide ends it.
+    const followGuide = async (d: Installation, service: "web" | "api"): Promise<string> => {
+      let left = ""
+      for (let round = 0; round < 2; round++) {
+        const { out } = await d.expectCode(3, ["recover"])
+        const orphans = out.result?.orphans as {
+          readonly service: string
+          readonly containerId: string
+          readonly terminated: boolean
+          readonly reason?: string
+        }[]
+        assert.deepEqual(
+          orphans.map((entry) => [entry.service, entry.terminated, entry.reason]),
+          [[service, false, "not_recorded"]]
+        )
+        left = orphans[0]?.containerId ?? ""
+        const state = docker(["inspect", "--format", "{{.State.Status}}", left]).stdout.trim()
+        assert.equal(state, "running", "nobody proved that it may be ended")
+      }
+      const cell = wayOut("orphan_slot_container", "reason: not_recorded")
+      const commands = dockerCommands(cell, left)
+      assert.equal(commands.length, 2)
+      for (const command of commands) docker(command)
+      await d.expectCode(0, ["recover"])
+      return left
+    }
     const refused = async (d: Installation, args: readonly string[], cause: RegExp) => {
       const outcome = await d.cli(args)
       const printed = JSON.stringify(outcome.out)
@@ -472,14 +512,27 @@ describe(
       for (const command of [["status"], ["retire", "api"], ["retire"], args]) {
         await refused(d, command, /"service":"api","code":"orphan_slot_container"/)
       }
-      // Compose's container is not ours to stop or remove without proof: recover reports it.
-      const { out } = await d.expectCode(3, ["recover"])
-      const [orphan] = out.result?.orphans as { service: string; terminated: boolean }[]
-      assert.deepEqual([orphan?.service, orphan?.terminated], ["api", false])
-      assert.ok(d.containers("api").filter((entry) => / running$/.test(entry)).length >= 2)
-      // The operator removes what Compose created.
-      docker(["rm", "-f", "-v", d.composeId("api-b")])
-      await d.expectCode(0, ["recover"])
+      // Compose's container is not ours to stop or remove without proof: recover reports it, however
+      // often it is repeated, and the guide says how to end it.
+      await followGuide(d, "api")
+      await d.expectCode(0, args)
+
+      // One with our labels, whose name only begins like that of the active container.
+      const { containerId, slot } = await d.active("web")
+      const stray = `${containerId}-stray`
+      const labels = { service: "web", slot: slot === "a" ? "b" : "a" }
+      docker([
+        ...["run", "-d", "--init", "--name", stray, "--entrypoint", "sleep"],
+        ...["--label", `io.portfolio.p3o.environment=${d.configuration.environmentId}`],
+        ...Object.entries(labels).flatMap(([key, value]) => [
+          ...["--label", `io.portfolio.p3o.${key}=${value}`],
+        ]),
+        ...[NODE_IMAGE, "600"],
+      ])
+      t.after(() => docker(["rm", "-f", "-v", stray], { allowFailure: true }))
+      assert.equal(await followGuide(d, "web"), stray)
+      await d.expectCode(0, ["promote", "web", digest("1.0.0")])
+      await d.expectCode(0, ["promote", "web", digest("1.1.0")])
       await assertSettled(d, "1.1.0")
     })
   }

@@ -14,6 +14,7 @@ import {
   type EdgeService,
   type Slot,
 } from "../../state.mts"
+import { dockerIdOf, isAmong } from "./container-reference.mts"
 
 const cleanupOf = (ids: readonly string[]): ContainerCleanup => ({
   removed: ids.map((containerId) => ({ containerId, diagnostic: `output of ${containerId}` })),
@@ -89,12 +90,14 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
     liveInSlot: async ({ service, slot, except = [] }) => {
       calls.push({ action: "lookup", service, slot })
       requireObservable()
-      return [...instances.values()].filter(
-        (instance) =>
-          instance.service === service &&
-          instance.slot === slot &&
-          !except.includes(instance.containerId)
-      )
+      return [...instances.values()]
+        .filter(
+          (instance) =>
+            instance.service === service &&
+            instance.slot === slot &&
+            !isAmong(except, instance.containerId)
+        )
+        .map((instance) => ({ ...instance, dockerId: dockerIdOf(instance.containerId) }))
     },
     isAlive: async (instance) => {
       calls.push({
@@ -125,11 +128,10 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
       const leftBehind: { containerId: string; name: string; slot?: string }[] = []
       const targets: string[] = []
       for (const id of new Set([...stopped, ...recorded])) {
-        if (keep.includes(id) || (removed.includes(id) && !stopped.has(id))) continue
+        if (isAmong(keep, id) || (removed.includes(id) && !stopped.has(id))) continue
         const instance = instances.get(id)
         const proved =
-          recorded.some((entry) => entry === id || id.startsWith(entry)) ||
-          (instance !== undefined && intentSlots.includes(instance.slot))
+          isAmong(recorded, id) || (instance !== undefined && intentSlots.includes(instance.slot))
         if (!proved) {
           if (instance) leftBehind.push({ containerId: id, name: id, slot: instance.slot })
           continue
@@ -196,7 +198,7 @@ export const fakeWorkerRuntime = (
         (entry) =>
           entry.slot === slot &&
           !exited.has(entry.containerId) &&
-          !knownContainerIds.includes(entry.containerId)
+          !isAmong(knownContainerIds, entry.containerId)
       )
       if (occupied) throw new OrchestratorError(ORPHAN_SLOT_CONTAINER, "slot already in use")
       const instance: WorkerInstance = {
@@ -252,7 +254,7 @@ export const fakeWorkerRuntime = (
       return [...instances.values()]
         .filter((entry) => entry.slot === slot && !exited.has(entry.containerId))
         .map(({ containerId }) => containerId)
-        .filter((id) => !except.includes(id))
+        .filter((id) => !isAmong(except, id))
     },
     isAlive: async (instance) => {
       calls.push({ action: "alive", slot: instance.slot, containerId: instance.containerId })
@@ -264,10 +266,9 @@ export const fakeWorkerRuntime = (
       const stopped: string[] = []
       for (const id of new Set([...exited, ...recorded])) {
         const instance = instances.get(id)
-        if (keep.includes(id)) continue
+        if (isAmong(keep, id)) continue
         const proved =
-          recorded.some((entry) => entry === id || id.startsWith(entry)) ||
-          (instance !== undefined && intentSlots.includes(instance.slot))
+          isAmong(recorded, id) || (instance !== undefined && intentSlots.includes(instance.slot))
         if (!proved) {
           if (instance) leftBehind.push({ containerId: id, name: id, slot: instance.slot })
           continue

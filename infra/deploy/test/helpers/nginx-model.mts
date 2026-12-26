@@ -20,6 +20,7 @@ import {
   type EdgeService,
   type Slot,
 } from "../../state.mts"
+import { dockerIdOf, isAmong, refersTo } from "./container-reference.mts"
 import type { VirtualTime } from "./virtual-time.mts"
 
 const EDGE_SERVICES = ["web", "api", "rum"] as const
@@ -191,7 +192,7 @@ export class NginxModel {
   }
 
   private find(containerId: string) {
-    return this.state.containers.find((entry) => entry.containerId === containerId)
+    return this.state.containers.find((entry) => refersTo(containerId, entry.containerId))
   }
 
   private require(containerId: string) {
@@ -336,12 +337,13 @@ export class NginxModel {
             entry.service === service &&
             entry.slot === slot &&
             entry.health !== "stopped" &&
-            !except.includes(entry.containerId)
+            !isAmong(except, entry.containerId)
         )
         .map(({ containerId, digest, generation }) => ({
           service,
           slot,
           containerId,
+          dockerId: dockerIdOf(containerId),
           digest,
           generation,
         }))
@@ -358,12 +360,10 @@ export class NginxModel {
       const listed = this.containersOf(service)
         .filter((entry) => !entry.alive)
         .map((entry) => entry.containerId)
-      for (const containerId of new Set([...listed, ...recorded])) {
-        const container = this.find(containerId)
-        if (keep.includes(containerId) || !container) continue
-        const proved =
-          recorded.some((id) => id === containerId || containerId.startsWith(id)) ||
-          intentSlots.includes(container.slot)
+      for (const container of new Set([...listed, ...recorded].map((name) => this.find(name)))) {
+        if (!container || isAmong(keep, container.containerId)) continue
+        const { containerId } = container
+        const proved = isAmong(recorded, containerId) || intentSlots.includes(container.slot)
         if (!proved) {
           leftBehind.push({ containerId, name: containerId, slot: container.slot })
           continue

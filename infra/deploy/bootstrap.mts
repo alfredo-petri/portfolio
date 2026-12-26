@@ -4,10 +4,11 @@
 import { readFileSync } from "node:fs"
 
 import type { ComposeModel } from "./compose-spec.mts"
+import { isSameContainer } from "./container-identity.mts"
 import { repositoryOf } from "./release.mts"
 import { observeNginx } from "./inspection.mts"
 import type { NginxWorkerGeneration } from "./nginx.mts"
-import { execDocker, isOccupant, occupantsOf, slotLabels } from "./runtime.mts"
+import { execDocker, occupantsOf, slotLabels } from "./runtime.mts"
 import type { SlotHealth } from "./health.mts"
 import {
   OrchestratorError,
@@ -113,7 +114,9 @@ const inService = async (
     ]),
   ]
   for (const entry of SLOTS) {
-    const others = occupants[entry].filter((found) => !known.some((id) => isOccupant(id, found)))
+    const others = occupants[entry].filter(
+      (found) => !known.some((id) => isSameContainer(id, found))
+    )
     if (others.length === 0) continue
     refuse(service, `slot ${entry} also has a running container, which must be stopped first`, {
       slot: entry,

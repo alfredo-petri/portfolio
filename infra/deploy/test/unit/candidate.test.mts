@@ -75,8 +75,30 @@ describe("the candidate directory of an operation", () => {
     writeFileSync(join(target, "keep"), "")
     const link = join(state, `${CANDIDATE_PREFIX}link`)
     symlinkSync(target, link)
-    assert.deepEqual(sweepCandidateDirectories(state), [dead])
+    assert.deepEqual(sweepCandidateDirectories(state), { removed: [dead], kept: [] })
     for (const kept of [loose, other, target, link]) assert.ok(existsSync(kept))
     assert.ok(existsSync(join(target, "keep")))
+  })
+
+  it("is absent only when nothing has its name, and never because nobody could look", () => {
+    const state = stateDirectory()
+    assert.deepEqual(sweepCandidateDirectories(join(state, "gone")), { removed: [], kept: [] })
+    const own = createCandidateDirectory(state)
+    try {
+      // Listed, but nothing inside can be examined.
+      chmodSync(state, 0o400)
+      assert.equal(removeCandidateDirectory(own), false)
+      assert.deepEqual(sweepCandidateDirectories(state), { removed: [], kept: [own.path] })
+      chmodSync(state, 0)
+      assert.deepEqual(sweepCandidateDirectories(state), { removed: [], kept: [state] })
+      // Examined, but it cannot be removed.
+      chmodSync(state, 0o500)
+      assert.equal(removeCandidateDirectory(own), false)
+      assert.deepEqual(sweepCandidateDirectories(state), { removed: [], kept: [own.path] })
+    } finally {
+      chmodSync(state, 0o700)
+    }
+    assert.equal(removeCandidateDirectory(own), true)
+    assert.equal(removeCandidateDirectory(own), true, "it is gone")
   })
 })

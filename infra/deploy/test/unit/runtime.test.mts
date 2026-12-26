@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { once } from "node:events"
-import {
+import fs, {
   chmodSync,
   existsSync,
   mkdirSync,
@@ -13,6 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
+import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { afterEach, describe, it } from "node:test"
@@ -1073,6 +1074,40 @@ echo 'exited|0|0|2026-01-01T00:00:00Z'`)
     assertNoSentinels(omitted, "diagnostic without secrets")
   })
 
+  it("knows a stopped container by the full ID that the state recorded, and leaves nothing behind", async () => {
+    const id = "0123456789ab".padEnd(64, "c")
+    for (const listed of [id, id.slice(0, 12)]) {
+      const docker = scripted({ " ps -a ": { out: `${listed}|portfolio-web-a-1|||\n` } })
+      const cleanup = await edgeRuntime().removeStopped({
+        ...{ service: "web", keep: [], recorded: [id] },
+      })
+      assert.deepEqual(cleanup.leftBehind, [])
+      assert.deepEqual(cleanup.failures, [])
+      assert.deepEqual(
+        cleanup.removed.map(({ containerId }) => containerId),
+        [id]
+      )
+      assert.equal(docker.calls().filter((call) => call.includes(" rm ")).length, 1, "only once")
+      const kept = await edgeRuntime().removeStopped({ service: "web", keep: [id], recorded: [] })
+      assert.deepEqual([kept.removed, kept.leftBehind], [[], []])
+    }
+  })
+
+  it("does not remove a stopped container whose name only begins like the recorded one", async () => {
+    const id = "ba9876543210".padEnd(64, "d")
+    const docker = scripted({ " ps -a ": { out: `${id}|old-one-stray|b|test-env|web\n` } })
+    const cleanup = await edgeRuntime().removeStopped({
+      ...{ service: "web", keep: [], recorded: ["old-one"] },
+    })
+    assert.deepEqual(cleanup.leftBehind, [
+      { containerId: "old-one-stray", name: "old-one-stray", slot: "b" },
+    ])
+    assert.equal(
+      docker.calls().some((call) => call.endsWith("old-one-stray") && call.includes(" rm ")),
+      false
+    )
+  })
+
   it("never forces a removal, lists by label and reports what Docker refused", async () => {
     const listing = { " ps -a ": { out: "0123456789ab|old-one\nba9876543210|active-one\n" } }
     for (const kind of ["edge", "worker"] as const) {
@@ -1196,6 +1231,22 @@ await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 })
       }
       await startAnother()
       assert.deepEqual(envDirectories(directory), [abandoned], "a live owner keeps its env-file")
+      // Not being able to read about the owner does not make it dead.
+      const read = fs.readFileSync
+      fs.readFileSync = ((path: string, options: BufferEncoding) => {
+        if (/^\/proc\/\d+\/stat$/.test(path)) {
+          throw Object.assign(new Error("too many open files"), { code: "EMFILE" })
+        }
+        return read(path, options)
+      }) as typeof fs.readFileSync
+      syncBuiltinESMExports()
+      try {
+        assert.deepEqual(sweepAbandonedEnvFiles(), [])
+      } finally {
+        fs.readFileSync = read
+        syncBuiltinESMExports()
+      }
+      assert.deepEqual(envDirectories(directory), [abandoned])
       await owner.killOwner()
       assert.ok(existsSync(join(directory, abandoned, "env")), "SIGKILL leaves the secrets behind")
       await startAnother()

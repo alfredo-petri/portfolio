@@ -264,14 +264,25 @@ const checkExistingFile = (path: string, label: string): void => {
   }
 }
 
-const checkExistingDirectory = (path: string, label: string): void => {
+// False when it does not exist.
+const checkExistingDirectory = (path: string, label: string): boolean => {
   const stats = examine(label, path, (name) => lstatSync(name))
   if (stats && !stats.isDirectory()) {
     throw new ConfigurationError(`${label} must be a directory: ${path}`)
   }
+  return stats !== undefined
 }
 
-const validatePaths = (config: DeployConfig): void => {
+// Not every Nginx has both of the default directories, so an absent one is left out. One that the
+// operator named must be there: a promotion copies it after the new container has started.
+const existingStagedDirs = (directories: readonly string[]): readonly string[] =>
+  directories.filter((directory) => {
+    if (checkExistingDirectory(directory, "nginx.stagedDirs")) return true
+    if (directories === DEFAULTS.nginx.stagedDirs) return false
+    throw new ConfigurationError(`nginx.stagedDirs must be an existing directory: ${directory}`)
+  })
+
+const validatePaths = (config: DeployConfig): DeployConfig => {
   checkOwnedDirectory(config.stateDirectory, "stateDirectory", false)
   checkOwnedDirectory(config.nginx.portfolioDir, "nginx.portfolioDir", true)
   checkTrustedFile(config.compose.file, "compose.file")
@@ -284,9 +295,7 @@ const validatePaths = (config: DeployConfig): void => {
   ] as const) {
     if (program?.startsWith("/")) checkTrustedFile(program, label)
   }
-  for (const directory of config.nginx.stagedDirs) {
-    checkExistingDirectory(directory, "nginx.stagedDirs")
-  }
+  const stagedDirs = existingStagedDirs(config.nginx.stagedDirs)
   checkExistingDirectory(config.compose.projectDirectory, "compose.projectDirectory")
   checkExistingFile(config.nginx.pidFile, "nginx.pidFile")
   // The main configuration may load code into `nginx -t`. With commands that run elsewhere and a
@@ -294,6 +303,7 @@ const validatePaths = (config: DeployConfig): void => {
   const { command, configPath, configFile } = config.nginx
   if (configFile) checkTrustedFile(configFile, "nginx.configFile")
   if (!configFile || command.length === 0) checkTrustedFile(configPath, "nginx.configPath")
+  return { ...config, nginx: { ...config.nginx, stagedDirs } }
 }
 
 export const readConfig = (given: string): DeployConfig => {
@@ -308,7 +318,5 @@ export const readConfig = (given: string): DeployConfig => {
       `cannot read ${path}: ${(error as NodeJS.ErrnoException).code ?? "unknown error"}`
     )
   }
-  const config = parseConfig(content)
-  validatePaths(config)
-  return config
+  return validatePaths(parseConfig(content))
 }

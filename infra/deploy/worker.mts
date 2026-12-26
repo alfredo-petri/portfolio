@@ -263,8 +263,8 @@ export class WorkerOrchestrator {
   }
 
   // Every operation starts by removing what earlier ones could not, and ends by removing what it
-  // stopped. A failure is logged and never changes the outcome: the labels keep the container on
-  // the list for the next operation.
+  // stopped. A failure is logged and never changes the outcome: the next operation tries again while
+  // the state still records the container or the intent of its slot is there.
   private async removeStopped(alsoRecorded: readonly string[] = []): Promise<void> {
     let cleanup: ContainerCleanup
     try {

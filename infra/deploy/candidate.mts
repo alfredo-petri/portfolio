@@ -1,7 +1,15 @@
 // The private directory where an operation writes and tests its candidate configuration. Each
 // operation creates a new one inside the state directory, which belongs to the CLI user, and removes
 // only that one, by the identity that it saw when it created it.
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  type Stats,
+} from "node:fs"
 import { join } from "node:path"
 
 export const CANDIDATE_PREFIX = ".portfolio-candidate-"
@@ -12,17 +20,22 @@ export type CandidateDirectory = {
   readonly ino: number
 }
 
+const isAbsent = (error: unknown): boolean => (error as NodeJS.ErrnoException).code === "ENOENT"
+
+// Undefined only when nothing has that name. Any other failure throws.
+const examine = (path: string): Stats | undefined => {
+  try {
+    return lstatSync(path)
+  } catch (error) {
+    if (isAbsent(error)) return undefined
+    throw error
+  }
+}
+
 // A directory is ours only when its name has our prefix, it is a directory, it belongs to this user
 // and nobody else has any access to it.
-export const isOwnCandidate = (path: string): boolean => {
-  let stats
-  try {
-    stats = lstatSync(path)
-  } catch {
-    return false
-  }
-  return stats.isDirectory() && stats.uid === process.getuid?.() && (stats.mode & 0o777) === 0o700
-}
+const isOwnCandidate = (stats: Stats): boolean =>
+  stats.isDirectory() && stats.uid === process.getuid?.() && (stats.mode & 0o777) === 0o700
 
 export const createCandidateDirectory = (stateDirectory: string): CandidateDirectory => {
   mkdirSync(stateDirectory, { recursive: true, mode: 0o700 })
@@ -36,43 +49,49 @@ export const createCandidateDirectory = (stateDirectory: string): CandidateDirec
   return { path, dev: stats.dev, ino: stats.ino }
 }
 
-// Neither a link nor another directory that took the name is removed.
+// Neither a link nor another directory that took the name is removed. False when it may still be
+// there, also because nobody could look.
 export const removeCandidateDirectory = (directory: CandidateDirectory): boolean => {
-  let stats
   try {
-    stats = lstatSync(directory.path)
-  } catch {
+    const stats = examine(directory.path)
+    if (!stats) return true
+    if (!stats.isDirectory() || stats.dev !== directory.dev || stats.ino !== directory.ino) {
+      return false
+    }
+    rmSync(directory.path, { recursive: true, force: true })
     return true
-  }
-  if (!stats.isDirectory() || stats.dev !== directory.dev || stats.ino !== directory.ino) {
+  } catch {
     return false
   }
-  rmSync(directory.path, { recursive: true, force: true })
-  return true
 }
 
 // What an operation that died left inside the state directory. Only a directory with our prefix,
-// owner and mode, and never a link, is ours to remove.
-export const sweepCandidateDirectories = (stateDirectory: string): string[] => {
+// owner and mode, and never a link, is ours to remove. `kept` has the ones that could not be examined
+// or removed, or the state directory itself when it could not be listed; a later operation tries again.
+export const sweepCandidateDirectories = (
+  stateDirectory: string
+): { readonly removed: readonly string[]; readonly kept: readonly string[] } => {
   let entries: string[]
   try {
     entries = readdirSync(stateDirectory)
-  } catch {
-    return []
+  } catch (error) {
+    return { removed: [], kept: isAbsent(error) ? [] : [stateDirectory] }
   }
   const removed: string[] = []
+  const kept: string[] = []
   for (const entry of entries) {
     if (!entry.startsWith(CANDIDATE_PREFIX)) continue
     const path = join(stateDirectory, entry)
-    if (!isOwnCandidate(path)) continue
     try {
+      const stats = examine(path)
+      if (!stats || !isOwnCandidate(stats)) continue
       rmSync(path, { recursive: true, force: true })
       removed.push(path)
     } catch {
-      // A later operation tries again; the directory is not empty of what another process holds.
+      kept.push(path)
     }
   }
-  return removed
+  return { removed, kept }
 }
 
 export const clearCandidateDirectory = (directory: string): void => {

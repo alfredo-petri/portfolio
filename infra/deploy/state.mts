@@ -6,7 +6,6 @@
 import {
   closeSync,
   constants,
-  existsSync,
   fchmodSync,
   fsyncSync,
   mkdirSync,
@@ -79,8 +78,8 @@ export type DrainingProcessRecord = {
   readonly retireAttempts: number
 }
 
-// Result of removing the stopped containers that no state needs. A failure changes nothing: the
-// containers are found again by their labels in the next operation.
+// Result of removing the stopped containers that no state needs. A failure changes nothing: the next
+// operation finds them again by their labels, and removes the ones that it can still prove to be ours.
 export type ContainerCleanup = {
   // The diagnostic is the redacted status and last output, taken before the removal.
   readonly removed: readonly { readonly containerId: string; readonly diagnostic: string }[]
@@ -386,6 +385,16 @@ export const writeDurably = (path: string, content: string | Buffer): void => {
   }
 }
 
+// Undefined only when nothing has that name: a file that cannot be read is not an absent one.
+export const readIfExists = (path: string): Buffer | undefined => {
+  try {
+    return readFileSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+    throw error
+  }
+}
+
 const openLockFile = (path: string): number => {
   const descriptor = openSync(
     path,
@@ -501,7 +510,7 @@ export class StateStore {
   private writeAtomic(path: string, content: string): void {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     this.beforeWrite?.(path)
-    const previous = existsSync(path) ? readFileSync(path, "utf8") : undefined
+    const previous = readIfExists(path)?.toString("utf8")
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
     let renamed = false
     try {
@@ -549,13 +558,8 @@ export class StateStore {
   }
 
   private readServiceSync(service: Service): ServiceState | undefined {
-    let raw: string
-    try {
-      raw = readFileSync(this.serviceFile(service), "utf8")
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
-      throw error
-    }
+    const raw = readIfExists(this.serviceFile(service))?.toString("utf8")
+    if (raw === undefined) return undefined
     let parsed: unknown
     try {
       parsed = JSON.parse(raw)

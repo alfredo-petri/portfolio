@@ -45,7 +45,19 @@ export const edgeRuntimeContract = (
     const instance = await start("a", 1)
     assert.equal(await another().waitReady(instance, 15_000), true)
     assert.equal(await another().isAlive(instance), true)
-    assert.deepEqual(await another().liveInSlot({ service: "web", slot: "a" }), [instance])
+    const listed = await another().liveInSlot({ service: "web", slot: "a" })
+    assert.deepEqual(
+      listed.map(({ dockerId, ...rest }) => (assert.match(dockerId ?? "", /^[0-9a-f]{64}$/), rest)),
+      [instance]
+    )
+    const { dockerId = "" } = listed[0] ?? {}
+    for (const id of [dockerId, dockerId.slice(0, 12)]) {
+      assert.deepEqual(
+        await another().liveInSlot({ service: "web", slot: "a", except: [id] }),
+        [],
+        "an ID identifies it too"
+      )
+    }
     assert.deepEqual(await another().liveInSlot({ service: "web", slot: "b" }), [])
     const except = [instance.containerId]
     assert.deepEqual(await another().liveInSlot({ service: "web", slot: "a", except }), [])
@@ -112,6 +124,25 @@ export const edgeRuntimeContract = (
     assert.ok(cleanup.removed[0]?.diagnostic, "what it had to say outlives it")
     assert.equal(exists(running), true, "a running container must survive")
     assert.equal(await another().isAlive(running), true)
+    assert.equal(exists(stopped), false)
+  })
+
+  it("removes a stopped container recorded by its full ID once, and leaves nothing behind", async (t) => {
+    const { another, crash, exists, start } = await setup(t)
+    const stopped = await start("b", 2)
+    const [listed] = await another().liveInSlot({ service: "web", slot: "b" })
+    const { dockerId = "" } = listed ?? {}
+    await crash(stopped)
+    const kept = await another().removeStopped({ service: "web", keep: [dockerId], recorded: [] })
+    assert.deepEqual([kept.removed, kept.leftBehind ?? []], [[], []])
+    const cleanup = await another().removeStopped({
+      service: "web",
+      keep: [],
+      recorded: [dockerId],
+    })
+    assert.deepEqual(cleanup.leftBehind ?? [], [])
+    assert.deepEqual(cleanup.failures, [])
+    assert.equal(cleanup.removed.length, 1)
     assert.equal(exists(stopped), false)
   })
 }

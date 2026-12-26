@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { readFileSync, writeFileSync } from "node:fs"
+import { chmodSync, readFileSync, writeFileSync } from "node:fs"
 import { describe, it, type TestContext } from "node:test"
 
 import {
@@ -10,7 +10,13 @@ import {
   SLOT_OBSERVATION_FAILED,
   renderUpstreams,
 } from "../../state.mts"
-import { crash, createModelFixture, failsAt, type ModelFixture } from "../helpers/model-fixture.mts"
+import {
+  assertUninterrupted,
+  crash,
+  createModelFixture,
+  failsAt,
+  type ModelFixture,
+} from "../helpers/model-fixture.mts"
 
 const fixture = (t: TestContext) => createModelFixture((cleanup) => t.after(cleanup))
 
@@ -951,6 +957,75 @@ describe("an unrecorded container is only touched with proof that it is ours", (
     const proven = await f.build().recover()
     assert.equal(proven.alert, false)
     assert.deepEqual(f.model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
+  })
+})
+
+describe("a live container that no state records in a retired slot", () => {
+  const stray = { service: "api", slot: "b", digest: "sha256:x", generation: 9 } as const
+
+  // The names are those of the containers of the state, with something after them.
+  for (const name of ["api-a-g3-stray", "api-a-g30"]) {
+    it(`is not ended because its name begins like a recorded one: ${name}`, async (t) => {
+      const f = await fixture(t)
+      f.model.addContainer({ ...stray, containerId: name })
+      for (let round = 0; round < 2; round++) {
+        const recovered = await f.build().recover()
+        assert.deepEqual(
+          recovered.orphans.map(({ containerId, terminated, reason }) => [
+            ...[containerId, terminated, reason],
+          ]),
+          [[name, false, "not_recorded"]]
+        )
+        assert.equal(recovered.alert, true)
+      }
+      assert.deepEqual(f.model.signals, [])
+      await assert.rejects(() => f.build().promote("api", "sha256:4"), {
+        code: ORPHAN_SLOT_CONTAINER,
+      })
+      // The way out of the guide: stop, remove, recover and only then promote.
+      f.model.setHealth(name, "stopped")
+      f.model.forgetContainer(name)
+      assert.equal((await f.build().recover()).alert, false)
+      assert.equal((await f.build().promote("api", "sha256:4")).retired, true)
+      assertUninterrupted(f)
+    })
+  }
+
+  it("is only called not_recorded when nothing else keeps it, so that ending it is safe", async (t) => {
+    const f = await fixture(t)
+    f.model.addContainer({ ...stray, containerId: "stray" })
+    f.model.keepStreams = true
+    const reasonOf = async () => (await f.build().recover()).orphans[0]?.reason
+    assert.equal(await reasonOf(), "old_worker_pids_alive")
+    f.model.keepStreams = false
+    f.model.finishStreams()
+    assert.equal(await reasonOf(), "not_recorded")
+    const { b } = (await f.store.readService("api")).slots
+    await f.store.saveSlot({ ...b, retirementBlockedAt: "2026-01-01T00:00:00.000Z" })
+    const { runtime, controller } = f.model
+    const terminate = async () => false
+    const refusing = f.build(undefined, { controller, runtime: { ...runtime, terminate } })
+    assert.equal((await refusing.recover()).orphans[0]?.reason, "termination_failed")
+    assert.equal((await f.build().recover()).orphans[0]?.terminated, true)
+  })
+})
+
+describe("an include that cannot be read", () => {
+  it("is not an absent one: recover() decides nothing without it", async (t) => {
+    const f = await fixture(t)
+    f.model.keepStreams = true
+    await f.build().promote("api", "sha256:4")
+    f.model.setHealth("api-b-g4", "stopped")
+    const before = JSON.stringify(await f.api())
+    assert.equal(JSON.parse(before).a.state, "draining")
+    chmodSync(f.paths.portfolioDir, 0)
+    try {
+      await assert.rejects(() => f.build().recover(), { code: "EACCES" })
+    } finally {
+      chmodSync(f.paths.portfolioDir, 0o700)
+    }
+    assert.equal(JSON.stringify(await f.api()), before)
+    assert.equal((await f.build().recover()).adopted[0]?.containerId, "api-a-g3")
   })
 })
 
