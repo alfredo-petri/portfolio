@@ -13,6 +13,7 @@ import {
   removeDirectory,
   sandbox,
   uniqueName,
+  useFreeSubnets,
   waitFor,
   writeComposeFixture,
 } from "../helpers/fixture.mts"
@@ -100,6 +101,7 @@ describe("versioned Compose network boundaries (T02/T07)", { timeout: 180_000 },
     DIRECTORIES.push(directory)
     PROJECTS.push(project)
     const networks = rendered.networks ?? {}
+    useFreeSubnets(networks)
     const file = writeComposeFixture(directory, {
       name: project,
       services: {

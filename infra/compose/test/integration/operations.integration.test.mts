@@ -11,13 +11,14 @@ import { describe, it } from "node:test"
 import { productionCompose } from "../helpers/compose.mts"
 import {
   bindMountUser,
-  buildOperationsImage,
+  buildReleaseImages,
   compose,
   docker,
   dockerText,
   removeDirectory,
   sandbox,
   uniqueName,
+  useFreeSubnets,
   waitFor,
   writeComposeFixture,
 } from "../helpers/fixture.mts"
@@ -143,7 +144,7 @@ describe(
   () => {
     it("runs the external backup job against MinIO, verifies it remotely and prunes local residue", async () => {
       const image = `portfolio-p3q-operations:${process.pid}`
-      buildOperationsImage(image)
+      buildReleaseImages({ "runtime-operations": image })
       const project = uniqueName("backup")
       const directory = sandbox("backup-service")
       const containerUser = bindMountUser()
@@ -152,6 +153,7 @@ describe(
       try {
         const prefix = uniqueName("net")
         const rendered = productionCompose({}, { PORTFOLIO_NET_PREFIX: prefix })
+        useFreeSubnets(rendered.networks)
         const backupDirectory = join(tree, "var/lib/portfolio/backups")
         const erasureDirectory = join(tree, "var/lib/portfolio/erasures")
         const initDirectory = join(directory, "init")
@@ -260,6 +262,8 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           signingPublicKeys: { "test-key": generated.publicKey },
         }
         writeFileSync(configPayloadFile, JSON.stringify(configPayload), { mode: 0o600 })
+        // These jobs only mount the firewall gate, which has its own test.
+        const withoutGate: unknown[] = []
         const fixture = writeComposeFixture(directory, {
           name: project,
           services: {
@@ -345,6 +349,7 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
             "erasure-export": {
               ...erasureExportTemplate,
               image,
+              volumes: withoutGate,
               user: containerUser,
               environment: {
                 ...erasureExportTemplate.environment,
@@ -399,6 +404,7 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
             "backup-verify": {
               ...backupVerifyTemplate,
               image,
+              volumes: withoutGate,
               user: containerUser,
               environment: {
                 ...backupVerifyTemplate.environment,

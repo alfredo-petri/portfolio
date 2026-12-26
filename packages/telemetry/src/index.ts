@@ -22,6 +22,8 @@ import {
   type LogRecordExporter,
 } from "@opentelemetry/sdk-logs"
 import {
+  AggregationTemporality,
+  InstrumentType,
   MeterProvider,
   PeriodicExportingMetricReader,
   type MetricReader,
@@ -104,6 +106,9 @@ export type Telemetry = {
   }) => void
   runWithSpan: <T>(span: Span, fn: () => T) => T
   recordQueueDepth: (depths: readonly { queue: string; state: string; value: number }[]) => void
+  // Age of the oldest job ready to run, in seconds; 0 when the queue has none. It replaces the
+  // previous measurement, so a queue left out, or an empty list, is no longer exported.
+  recordQueueDelay: (delays: readonly { queue: string; seconds: number }[]) => void
   recordExhaustedPending: (count: number) => void
   recordRumDeploymentEnvironmentReplaced: () => void
   forceFlush: () => Promise<void>
@@ -276,6 +281,17 @@ const reportFailures = <T, E extends Exporter<T>>(
   return exporter
 }
 
+// With the cumulative temporality the SDK repeats the last value of a gauge that is no longer observed,
+// as if it had just been measured. Counters and histograms keep theirs.
+const forgetUnobservedGauges = (exporter: PushMetricExporter): PushMetricExporter => {
+  const select = exporter.selectAggregationTemporality?.bind(exporter)
+  exporter.selectAggregationTemporality = (instrument) =>
+    instrument === InstrumentType.OBSERVABLE_GAUGE
+      ? AggregationTemporality.DELTA
+      : (select?.(instrument) ?? AggregationTemporality.CUMULATIVE)
+  return exporter
+}
+
 // The exporters only time out an idle connection: a collector that answers slowly could hold them
 // without a limit.
 const settleWithin = async (timeoutMs: number, work: Promise<unknown>[]): Promise<void> => {
@@ -353,15 +369,16 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
     config.metricReader ??
     (config.metricExporter || config.otlpEndpoint
       ? new PeriodicExportingMetricReader({
-          exporter:
+          exporter: forgetUnobservedGauges(
             config.metricExporter ??
-            reportFailures(
-              new OTLPMetricExporter({
-                url: `${config.otlpEndpoint}/v1/metrics`,
-                timeoutMillis: EXPORT_TIMEOUT_MS,
-              }),
-              () => logExportFailure("metrics")
-            ),
+              reportFailures(
+                new OTLPMetricExporter({
+                  url: `${config.otlpEndpoint}/v1/metrics`,
+                  timeoutMillis: EXPORT_TIMEOUT_MS,
+                }),
+                () => logExportFailure("metrics")
+              )
+          ),
           exportIntervalMillis: 60_000,
           exportTimeoutMillis: EXPORT_TIMEOUT_MS,
         })
@@ -413,6 +430,16 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
           "queue.state": entry.state,
         })
       )
+    }
+  })
+  let delays: readonly { queue: string; seconds: number }[] = []
+  const delayGauge = meter.createObservableGauge("portfolio.queue.ready_oldest", {
+    unit: "s",
+    description: "Age of the oldest job ready to run per queue",
+  })
+  delayGauge.addCallback((result) => {
+    for (const { queue, seconds } of delays) {
+      result.observe(seconds, exportedAttributes({ "messaging.destination.name": queue }))
     }
   })
   let exhaustedPending: number | undefined
@@ -494,6 +521,9 @@ export const createTelemetry = (config: TelemetryConfig): Telemetry => {
       for (const entry of entries) {
         depths.set(`${entry.queue}:${entry.state}`, entry)
       }
+    },
+    recordQueueDelay: (entries) => {
+      delays = entries
     },
     recordExhaustedPending: (count) => {
       exhaustedPending = count
