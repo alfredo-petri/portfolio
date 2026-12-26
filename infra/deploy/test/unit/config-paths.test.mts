@@ -1,0 +1,486 @@
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { describe, it, type TestContext } from "node:test"
+
+import { readConfig } from "../../config.mts"
+
+const CLI = join(import.meta.dirname, "../../cli.mts")
+const FOREIGN_OWNER = join(import.meta.dirname, "../helpers/foreign-owner.mts")
+
+// Some machines let the group write by default, and then no directory made here would be trusted.
+process.umask(0o022)
+
+// Builds entries under a private directory. Each one returns the path that it created.
+const workspace = (t: TestContext, parent = tmpdir()) => {
+  const root = realpathSync(mkdtempSync(join(parent, "portfolio-paths-")))
+  const closed: string[] = []
+  t.after(() => {
+    for (const path of closed) chmodSync(path, 0o700)
+    rmSync(root, { recursive: true, force: true })
+  })
+  const foreign: string[] = []
+  const directory = (name: string, mode = 0o755): string => {
+    const path = join(root, name)
+    mkdirSync(path, { recursive: true })
+    chmodSync(path, mode)
+    return path
+  }
+  const file = (name: string, mode = 0o600, content = ""): string => {
+    const path = join(root, name)
+    writeFileSync(path, content)
+    chmodSync(path, mode)
+    return path
+  }
+  return {
+    root,
+    foreign,
+    directory,
+    file,
+    link: (target: string, name: string): string => {
+      symlinkSync(target, join(root, name))
+      return join(root, name)
+    },
+    // From now on this path belongs to another user.
+    alien: (path: string): string => {
+      foreign.push(path)
+      return path
+    },
+    // Nobody can look inside it, not even its owner.
+    close: (path: string): string => {
+      chmodSync(path, 0)
+      closed.push(path)
+      return path
+    },
+  }
+}
+type Workspace = ReturnType<typeof workspace>
+
+type Change = {
+  readonly stateDirectory?: string
+  readonly compose?: Readonly<Record<string, string>>
+  readonly nginx?: Readonly<Record<string, string | readonly string[]>>
+}
+
+const configure = (w: Workspace, change: Change, name = "deploy.json"): string =>
+  w.file(
+    name,
+    0o600,
+    JSON.stringify({
+      dockerContext: "default",
+      environmentId: "test",
+      stateDirectory: change.stateDirectory ?? w.directory("own/state", 0o700),
+      compose: {
+        file: w.file("compose.yml"),
+        envFile: w.file("portfolio.env"),
+        projectDirectory: w.root,
+        ...change.compose,
+      },
+      nginx: {
+        configPath: join(w.root, "nginx.conf"),
+        pidFile: join(w.root, "nginx.pid"),
+        portfolioDir: w.directory("own/portfolio"),
+        stagedDirs: [],
+        ...change.nginx,
+      },
+    })
+  )
+
+const snapshot = (path: string): readonly string[] => {
+  const { ino, mode, mtimeMs, ctimeMs } = lstatSync(path)
+  const own = [path, ino, mode, mtimeMs, ctimeMs].join(" ")
+  try {
+    return [own, ...readdirSync(path).flatMap((entry) => snapshot(join(path, entry)))]
+  } catch {
+    return [own]
+  }
+}
+
+// The whole program, without any other one in PATH: what it does not refuse cannot reach Docker.
+const status = (w: Workspace, config: string) =>
+  spawnSync(process.execPath, ["--import", FOREIGN_OWNER, CLI, "--config", config, "status"], {
+    encoding: "utf8",
+    env: { PATH: join(w.root, "no-programs"), FOREIGN_PATHS: JSON.stringify(w.foreign) },
+  })
+
+const assertRefused = (w: Workspace, config: string, reason: RegExp): void => {
+  const before = snapshot(w.root)
+  const { status: code, stdout, stderr } = status(w, config)
+  const out = JSON.parse(stdout || "{}") as { outcome?: string; error?: { message?: string } }
+  assert.deepEqual([code, out.outcome], [2, "usage"], `${stdout}${stderr}`)
+  assert.match(out.error?.message ?? "", reason)
+  assert.deepEqual(snapshot(w.root), before)
+}
+
+const OTHER_USER = /belongs to another user/
+const SHARED = /is writable by group or others/
+const BROKEN = /broken link/
+const LOOP = /too many links/
+
+type Refusal = readonly [name: string, reason: RegExp, state: (w: Workspace) => string]
+
+const REFUSED_STATE: readonly Refusal[] = [
+  [
+    "an ancestor of another user with mode 0755",
+    OTHER_USER,
+    (w) => {
+      const state = w.directory("a/state", 0o700)
+      w.alien(join(w.root, "a"))
+      return state
+    },
+  ],
+  [
+    "a sticky ancestor of another user with mode 1777",
+    OTHER_USER,
+    (w) => {
+      const state = w.directory("a/state", 0o700)
+      w.alien(w.directory("a", 0o1777))
+      return state
+    },
+  ],
+  [
+    "a distant ancestor of another user",
+    OTHER_USER,
+    (w) => {
+      const state = w.directory("a/b/c/state", 0o700)
+      w.alien(join(w.root, "a"))
+      return state
+    },
+  ],
+  [
+    "an ancestor of another user inside our sticky directory",
+    OTHER_USER,
+    (w) => {
+      const state = w.directory("a/b/state", 0o700)
+      w.directory("a", 0o1777)
+      w.alien(join(w.root, "a/b"))
+      return state
+    },
+  ],
+  [
+    "an ancestor writable by everybody without the sticky bit",
+    SHARED,
+    (w) => {
+      const state = w.directory("a/state", 0o700)
+      w.directory("a", 0o777)
+      return state
+    },
+  ],
+  [
+    "an ancestor writable by others but not by its group",
+    SHARED,
+    (w) => {
+      const state = w.directory("a/state", 0o700)
+      w.directory("a", 0o757)
+      return state
+    },
+  ],
+  [
+    "an ancestor writable by its group",
+    SHARED,
+    (w) => {
+      const state = w.directory("a/state", 0o700)
+      w.directory("a", 0o775)
+      return state
+    },
+  ],
+  ["a directory of another user", OTHER_USER, (w) => w.alien(w.directory("a", 0o700))],
+  ["a directory of root", /must belong to the user running the CLI/, () => "/usr"],
+  ["a directory writable by its group", /must not be writable/, (w) => w.directory("a", 0o770)],
+  ["a sticky directory open to everybody", /must not be writable/, (w) => w.directory("a", 0o1777)],
+  [
+    "a missing directory that anybody could create first",
+    /could be created by another user/,
+    (w) => join(w.directory("a", 0o1777), "state"),
+  ],
+  [
+    "a missing directory under an ancestor of another user",
+    OTHER_USER,
+    (w) => join(w.alien(w.directory("a")), "state"),
+  ],
+  [
+    "a link inside a directory of another user to a trusted one",
+    OTHER_USER,
+    (w) => {
+      w.directory("real/state", 0o700)
+      w.alien(w.directory("a"))
+      return join(w.link(join(w.root, "real"), "a/current"), "state")
+    },
+  ],
+  [
+    "a link of another user inside our sticky directory",
+    OTHER_USER,
+    (w) => {
+      w.directory("real/state", 0o700)
+      w.directory("a", 0o1777)
+      return join(w.alien(w.link(join(w.root, "real"), "a/current")), "state")
+    },
+  ],
+  [
+    "a link inside a directory writable by others",
+    SHARED,
+    (w) => {
+      w.directory("real/state", 0o700)
+      w.directory("a", 0o777)
+      return join(w.link(join(w.root, "real"), "a/current"), "state")
+    },
+  ],
+  [
+    "a trusted link through a second one inside a directory of another user",
+    OTHER_USER,
+    (w) => {
+      w.directory("real/state", 0o700)
+      w.alien(w.directory("a"))
+      w.link(join(w.root, "real"), "a/second")
+      return join(w.link(join(w.root, "a/second"), "first"), "state")
+    },
+  ],
+  [
+    "a link whose target leaves a directory of another user with ..",
+    OTHER_USER,
+    (w) => {
+      w.directory("real/state", 0o700)
+      w.alien(w.directory("a"))
+      return join(w.link("a/../real", "current"), "state")
+    },
+  ],
+  [
+    "a link to a directory of another user",
+    OTHER_USER,
+    (w) => {
+      w.directory("a/state", 0o700)
+      return join(w.link(w.alien(join(w.root, "a")), "current"), "state")
+    },
+  ],
+  [
+    "a link in the place of the directory itself",
+    /must be a directory/,
+    (w) => w.link(w.directory("real", 0o700), "state"),
+  ],
+  [
+    "a path with .., which means another place after a link",
+    /must not contain \.\./,
+    (w) => `${w.directory("a")}/../own/state`,
+  ],
+  ["a broken link on the way", BROKEN, (w) => join(w.link(join(w.root, "gone"), "a"), "state")],
+  ["a broken link at the end", BROKEN, (w) => w.link("gone/state", "a")],
+  ["a loop on the way", LOOP, (w) => join(w.link("a", "a"), "state")],
+  [
+    "a loop of two links at the end",
+    LOOP,
+    (w) => {
+      w.link("b", "a")
+      return w.link("a", "b")
+    },
+  ],
+  ["a file on the way", /must be a directory/, (w) => join(w.file("a"), "state")],
+  ["a file at the end", /must be a directory/, (w) => w.file("a")],
+  ["an ancestor that cannot be read", /EACCES/, (w) => join(w.close(w.directory("a")), "state")],
+  ["a name that is too long", /ENAMETOOLONG/, (w) => join(w.root, "a".repeat(300), "state")],
+]
+
+describe("the state directory that the CLI trusts", () => {
+  for (const [name, reason, state] of REFUSED_STATE) {
+    it(`refuses ${name} with exit 2, without touching anything`, (t) => {
+      const w = workspace(t)
+      const stateDirectory = state(w)
+      assertRefused(w, configure(w, { stateDirectory }), reason)
+    })
+  }
+
+  for (const [name, state] of [
+    ["one that exists", (w) => w.directory("a/state", 0o700)],
+    [
+      "one inside our sticky directory",
+      (w) => {
+        const state = w.directory("a/state", 0o700)
+        w.directory("a", 0o1777)
+        return state
+      },
+    ],
+    ["a missing one", (w) => join(w.directory("a"), "b/state")],
+    [
+      "one behind trusted links, absolute and relative",
+      (w) => {
+        w.directory("real/state", 0o700)
+        w.link(join(w.root, "real"), "second")
+        w.directory("a")
+        return join(w.link("../second", "a/current"), "state")
+      },
+    ],
+    [
+      "a missing one behind a trusted link",
+      (w) => join(w.link(w.directory("real"), "current"), "state"),
+    ],
+  ] satisfies readonly (readonly [string, (w: Workspace) => string])[]) {
+    it(`accepts ${name}, and keeps the path as it was written`, (t) => {
+      const w = workspace(t)
+      const stateDirectory = state(w)
+      assert.equal(readConfig(configure(w, { stateDirectory })).stateDirectory, stateDirectory)
+    })
+  }
+
+  it("accepts one under the /tmp of root, which is sticky", (t) => {
+    const { uid, mode } = lstatSync("/tmp")
+    assert.deepEqual([uid, mode & 0o7777], [0, 0o1777])
+    const w = workspace(t, "/tmp")
+    const stateDirectory = w.directory("state", 0o700)
+    assert.equal(readConfig(configure(w, { stateDirectory })).stateDirectory, stateDirectory)
+  })
+})
+
+describe("the other paths of the configuration", () => {
+  const foreignDirectory = (w: Workspace): string => w.alien(w.directory("a"))
+  for (const [name, reason, change] of [
+    [
+      "nginx.portfolioDir under an ancestor of another user",
+      OTHER_USER,
+      (w) => {
+        const portfolioDir = w.directory("a/portfolio")
+        w.alien(join(w.root, "a"))
+        return { nginx: { portfolioDir } }
+      },
+    ],
+    [
+      "nginx.portfolioDir that does not exist",
+      /must be an existing directory/,
+      (w) => ({ nginx: { portfolioDir: join(w.root, "gone") } }),
+    ],
+    ["nginx.portfolioDir in a loop", LOOP, (w) => ({ nginx: { portfolioDir: w.link("a", "a") } })],
+    // Whoever replaces these two decides what runs in the containers.
+    ...(["file", "envFile"] as const).flatMap(
+      (field): (readonly [string, RegExp, (w: Workspace) => Change])[] => [
+        [
+          `compose.${field} inside a directory of another user`,
+          OTHER_USER,
+          (w) => {
+            foreignDirectory(w)
+            return { compose: { [field]: w.file("a/x") } }
+          },
+        ],
+        [
+          `compose.${field} of another user`,
+          OTHER_USER,
+          (w) => ({ compose: { [field]: w.alien(w.file("x")) } }),
+        ],
+        [
+          `compose.${field} writable by its group`,
+          /must not be writable/,
+          (w) => ({ compose: { [field]: w.file("x", 0o660) } }),
+        ],
+        [
+          `compose.${field} that is a directory`,
+          /must be a file/,
+          (w) => ({ compose: { [field]: w.directory("x") } }),
+        ],
+        [
+          `compose.${field} below a file`,
+          /must be a directory/,
+          (w) => ({ compose: { [field]: join(w.file("x"), "y") } }),
+        ],
+        [`compose.${field} in a loop`, LOOP, (w) => ({ compose: { [field]: w.link("x", "x") } })],
+      ]
+    ),
+    ...(["configPath", "configFile", "pidFile", "binary"] as const).flatMap(
+      (field): (readonly [string, RegExp, (w: Workspace) => Change])[] => [
+        [`nginx.${field} in a loop`, /ELOOP/, (w) => ({ nginx: { [field]: w.link("x", "x") } })],
+        [
+          `nginx.${field} below a file`,
+          /ENOTDIR/,
+          (w) => ({ nginx: { [field]: join(w.file("x"), "y") } }),
+        ],
+        [
+          `nginx.${field} that cannot be reached`,
+          /EACCES/,
+          (w) => ({ nginx: { [field]: join(w.close(w.directory("x")), "y") } }),
+        ],
+      ]
+    ),
+    [
+      "nginx.stagedDirs below a file",
+      /ENOTDIR/,
+      (w) => ({ nginx: { stagedDirs: [join(w.file("x"), "y")] } }),
+    ],
+    [
+      "nginx.stagedDirs that cannot be reached",
+      /EACCES/,
+      (w) => ({ nginx: { stagedDirs: [join(w.close(w.directory("x")), "y")] } }),
+    ],
+    [
+      "compose.projectDirectory below a file",
+      /ENOTDIR/,
+      (w) => ({ compose: { projectDirectory: join(w.file("x"), "y") } }),
+    ],
+    [
+      "compose.projectDirectory that cannot be reached",
+      /EACCES/,
+      (w) => ({ compose: { projectDirectory: join(w.close(w.directory("x")), "y") } }),
+    ],
+  ] satisfies readonly (readonly [string, RegExp, (w: Workspace) => Change])[]) {
+    it(`refuses ${name} with exit 2, without touching anything`, (t) => {
+      const w = workspace(t)
+      assertRefused(w, configure(w, change(w)), reason)
+    })
+  }
+
+  it("accepts files that do not exist yet", (t) => {
+    const w = workspace(t)
+    const gone = join(w.root, "gone")
+    const config = configure(w, {
+      compose: { file: gone, envFile: gone, projectDirectory: gone },
+      nginx: { configPath: gone, configFile: gone, pidFile: gone, binary: gone },
+    })
+    assert.equal(readConfig(config).compose.file, gone)
+  })
+})
+
+// It names the program that runs the Nginx commands, so whoever replaces it runs anything as us.
+describe("the configuration file itself", () => {
+  for (const [name, reason, config] of [
+    [
+      "inside a directory of another user",
+      OTHER_USER,
+      (w) => {
+        w.alien(w.directory("a"))
+        return configure(w, {}, "a/deploy.json")
+      },
+    ],
+    ["of another user", OTHER_USER, (w) => w.alien(configure(w, {}))],
+    [
+      "writable by its group",
+      /must not be writable/,
+      (w) => {
+        const path = configure(w, {})
+        chmodSync(path, 0o660)
+        return path
+      },
+    ],
+    ["behind a broken link", BROKEN, (w) => w.link("gone", "deploy.json")],
+    ["in a loop", LOOP, (w) => w.link("deploy.json", "deploy.json")],
+    ["that is a directory", /must be a file/, (w) => w.directory("deploy.json")],
+    ["that does not exist", /ENOENT/, (w) => join(w.root, "deploy.json")],
+  ] satisfies readonly (readonly [string, RegExp, (w: Workspace) => string])[]) {
+    it(`is refused ${name} with exit 2, without touching anything`, (t) => {
+      const w = workspace(t)
+      assertRefused(w, config(w), reason)
+    })
+  }
+
+  it("is accepted through a trusted link", (t) => {
+    const w = workspace(t)
+    const link = w.link(configure(w, {}), "current.json")
+    assert.equal(readConfig(link).environmentId, "test")
+  })
+})

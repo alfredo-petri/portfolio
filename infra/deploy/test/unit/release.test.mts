@@ -236,7 +236,8 @@ describe("configuration of the CLI", () => {
           stateDirectory,
           nginx: { portfolioDir: portfolio, ...nginx },
           ...extra,
-        })
+        }),
+        { mode: 0o600 }
       )
       return readConfig(file)
     }
@@ -277,7 +278,8 @@ describe("configuration of the CLI", () => {
     const cliConfig = join(root, "cli.json")
     writeFileSync(
       cliConfig,
-      JSON.stringify({ ...minimal, stateDirectory: common, nginx: { portfolioDir: portfolio } })
+      JSON.stringify({ ...minimal, stateDirectory: common, nginx: { portfolioDir: portfolio } }),
+      { mode: 0o600 }
     )
     const cli = spawnSync(
       process.execPath,

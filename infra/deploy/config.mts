@@ -1,8 +1,8 @@
 // Configuration of the operator CLI: one JSON file on the host, whose defaults are the paths of
 // production. The Docker context and the environment have no default, so that running the CLI on
 // another machine never reaches a daemon by accident.
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
-import { dirname, resolve } from "node:path"
+import { lstatSync, readFileSync, readlinkSync, statSync, type Stats } from "node:fs"
+import { join, resolve } from "node:path"
 
 const DEFAULTS = {
   stateDirectory: "/var/lib/portfolio/deploy/state",
@@ -142,88 +142,136 @@ export const parseConfig = (content: string): DeployConfig => {
   ) as DeployConfig
 }
 
-// The CLI writes its state, its locks and the candidate trees as its own user. Nobody else may be
-// able to replace any directory on the way, nor to write inside it.
-const existingAncestors = (
-  path: string
-): { readonly existing: string; readonly missing: boolean } => {
-  let current = resolve(path)
-  for (;;) {
-    let stats
-    try {
-      stats = lstatSync(current)
-    } catch {
-      stats = undefined
-    }
-    if (stats) return { existing: current, missing: current !== resolve(path) }
-    const parent = dirname(current)
-    if (parent === current) return { existing: current, missing: true }
-    current = parent
+// Undefined only when nothing has that name. Any other failure leaves the path unknown.
+const examine = <T,>(label: string, path: string, read: (path: string) => T): T | undefined => {
+  try {
+    return read(path)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown error"
+    if (code === "ENOENT") return undefined
+    throw new ConfigurationError(`${label} cannot be examined: ${path}: ${code}`)
   }
 }
 
-const checkOwnedDirectory = (path: string, label: string, mustExist: boolean): void => {
-  const { existing, missing } = existingAncestors(path)
-  if (missing && mustExist) {
-    throw new ConfigurationError(`${label} must be an existing directory: ${path}`)
-  }
-  const real = realpathSync(existing)
-  const chain: string[] = []
-  for (let current = real; ; current = dirname(current)) {
-    chain.unshift(current)
-    if (current === "/") break
-  }
-  for (const ancestor of chain) {
-    const stats = lstatSync(ancestor)
-    if (!stats.isDirectory()) {
-      throw new ConfigurationError(`${label} must be a directory: ${ancestor} is not a directory`)
+const isShared = ({ mode }: Stats): boolean => (mode & 0o022) !== 0
+
+// The limit of the kernel.
+const MAX_LINKS = 40
+
+type Step = { readonly name: string; readonly link?: string }
+
+const stepsOf = (path: string, link?: string): readonly Step[] =>
+  path
+    .split("/")
+    .filter((name) => name !== "" && name !== ".")
+    .map((name) => (link === undefined ? { name } : { name, link }))
+
+// Follows the path as the kernel does, one name at a time, and refuses it when a user other than root
+// and the one running the CLI could make it lead somewhere else, now or after this check. An entry
+// can be replaced by its owner, by the owner of its directory and, without the sticky bit, by whoever
+// writes in that directory. So every entry on the way counts, links and their directories included.
+// Returns what is at the end, or undefined when it does not exist and only those two can create it.
+const checkTrustedPath = (path: string, label: string): Stats | undefined => {
+  const refuse = (reason: string) => new ConfigurationError(`${label} ${reason}`)
+  // After a link it means one place to the kernel and another one to join().
+  if (path.split("/").includes("..")) throw refuse(`must not contain ..: ${path}`)
+  const lstat = (entry: string): Stats | undefined => {
+    const stats = examine(label, entry, (name) => lstatSync(name))
+    if (stats && stats.uid !== 0 && stats.uid !== process.getuid?.()) {
+      throw refuse(`cannot be trusted: ${entry} belongs to another user`)
     }
-    if (ancestor === real && !missing) {
-      if (stats.uid !== process.getuid?.()) {
-        throw new ConfigurationError(`${label} must belong to the user running the CLI: ${path}`)
-      }
-      if ((stats.mode & 0o022) !== 0) {
-        throw new ConfigurationError(`${label} must not be writable by group or others: ${path}`)
-      }
-    } else if ((stats.mode & 0o022) !== 0 && (stats.mode & 0o1000) === 0) {
-      throw new ConfigurationError(
-        `${label} has an ancestor writable by others without the sticky bit: ${ancestor}`
+    return stats
+  }
+  let current = "/"
+  let stats = lstat(current)
+  let links = 0
+  let pending = stepsOf(path)
+  for (let step = pending[0]; step; step = pending[0]) {
+    if (!stats?.isDirectory()) throw refuse(`must be a directory at ${current}: ${path}`)
+    const shared = isShared(stats)
+    if (shared && (stats.mode & 0o1000) === 0) {
+      throw refuse(
+        `cannot be trusted: ${current} is writable by group or others without the sticky bit`
       )
     }
-  }
-  if (!missing) {
-    const stats = lstatSync(resolve(path))
-    if (!stats.isDirectory()) {
-      throw new ConfigurationError(`${label} must be a directory: ${path}`)
+    pending = pending.slice(1)
+    const entry = join(current, step.name)
+    const next = lstat(entry)
+    if (!next) {
+      if (step.link !== undefined) throw refuse(`goes through a broken link: ${step.link}`)
+      if (shared) throw refuse(`cannot be trusted: ${entry} could be created by another user`)
+      return undefined
     }
+    if (next.isSymbolicLink()) {
+      if (++links > MAX_LINKS) throw refuse(`goes through too many links: ${path}`)
+      const target = examine(label, entry, (name) => readlinkSync(name))
+      if (target === undefined) throw refuse(`goes through a broken link: ${entry}`)
+      pending = [...stepsOf(target, entry), ...pending]
+      if (!target.startsWith("/")) continue
+      current = "/"
+      stats = lstat(current)
+    } else {
+      current = entry
+      stats = next
+    }
+  }
+  return stats
+}
+
+// The CLI writes its state, its locks and the candidate trees here, and its state authorizes it to
+// stop and remove containers.
+const checkOwnedDirectory = (path: string, label: string, mustExist: boolean): void => {
+  const stats = checkTrustedPath(path, label)
+  if (!stats) {
+    if (mustExist) throw new ConfigurationError(`${label} must be an existing directory: ${path}`)
+    return
+  }
+  if (!stats.isDirectory() || lstatSync(resolve(path)).isSymbolicLink()) {
+    throw new ConfigurationError(`${label} must be a directory: ${path}`)
+  }
+  if (stats.uid !== process.getuid?.()) {
+    throw new ConfigurationError(`${label} must belong to the user running the CLI: ${path}`)
+  }
+  if (isShared(stats)) {
+    throw new ConfigurationError(`${label} must not be writable by group or others: ${path}`)
+  }
+}
+
+// A file that decides what the CLI runs. One that does not exist is reported by whoever needs it.
+const checkTrustedFile = (path: string, label: string): void => {
+  const stats = checkTrustedPath(path, label)
+  if (!stats) return
+  if (!stats.isFile()) throw new ConfigurationError(`${label} must be a file: ${path}`)
+  if (isShared(stats)) {
+    throw new ConfigurationError(`${label} must not be writable by group or others: ${path}`)
   }
 }
 
 const checkExistingFile = (path: string, label: string): void => {
   if (!path) return
-  const stats = statSync(path, { throwIfNoEntry: false })
+  const stats = examine(label, path, (name) => statSync(name))
   if (stats && !stats.isFile()) {
     throw new ConfigurationError(`${label} must be a file: ${path}`)
+  }
+}
+
+const checkExistingDirectory = (path: string, label: string): void => {
+  const stats = examine(label, path, (name) => lstatSync(name))
+  if (stats && !stats.isDirectory()) {
+    throw new ConfigurationError(`${label} must be a directory: ${path}`)
   }
 }
 
 const validatePaths = (config: DeployConfig): void => {
   checkOwnedDirectory(config.stateDirectory, "stateDirectory", false)
   checkOwnedDirectory(config.nginx.portfolioDir, "nginx.portfolioDir", true)
+  checkTrustedFile(config.compose.file, "compose.file")
+  checkTrustedFile(config.compose.envFile, "compose.envFile")
   for (const directory of config.nginx.stagedDirs) {
-    const stats = lstatSync(directory, { throwIfNoEntry: false })
-    if (stats && !stats.isDirectory()) {
-      throw new ConfigurationError(`nginx.stagedDirs must be a directory: ${directory}`)
-    }
+    checkExistingDirectory(directory, "nginx.stagedDirs")
   }
-  const project = config.compose.projectDirectory
-  const projectStats = lstatSync(project, { throwIfNoEntry: false })
-  if (projectStats && !projectStats.isDirectory()) {
-    throw new ConfigurationError(`compose.projectDirectory must be a directory: ${project}`)
-  }
+  checkExistingDirectory(config.compose.projectDirectory, "compose.projectDirectory")
   for (const [path, label] of [
-    [config.compose.file, "compose.file"],
-    [config.compose.envFile, "compose.envFile"],
     [config.nginx.configPath, "nginx.configPath"],
     [config.nginx.configFile, "nginx.configFile"],
     [config.nginx.pidFile, "nginx.pidFile"],
@@ -235,7 +283,10 @@ const validatePaths = (config: DeployConfig): void => {
   }
 }
 
-export const readConfig = (path: string): DeployConfig => {
+export const readConfig = (given: string): DeployConfig => {
+  // The path that is read must be the one that was checked.
+  const path = resolve(given)
+  checkTrustedFile(path, "the configuration file")
   let content: string
   try {
     content = readFileSync(path, "utf8")

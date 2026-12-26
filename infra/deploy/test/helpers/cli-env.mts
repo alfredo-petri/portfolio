@@ -22,6 +22,9 @@ import {
   waitFor,
 } from "./deploy-env.mts"
 
+// The CLI refuses files that the group may write, which is what some machines create by default.
+process.umask(0o022)
+
 const REGISTRY_IMAGE =
   "registry:3@sha256:5632e29d4a6e320ed59c1a137df0eb5180f5902d27f737f7ff0e337b5c4efa04"
 export const SECRET = "SENTINEL_CLI_TOKEN_123456"
