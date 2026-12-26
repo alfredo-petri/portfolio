@@ -125,6 +125,31 @@ describe("union of two sources (Spec 004, 8.1)", () => {
     }
   )
 
+  // The schema refuses these versions today. The rule must not depend on it.
+  const later = (["denied", "failed"] as const).flatMap((state) =>
+    ORIGINS.flatMap((origin) =>
+      ORIGINS.flatMap((doneOrigin) =>
+        (["1", "9"] as const).map((sequence) => ({ state, origin, doneOrigin, sequence }))
+      )
+    )
+  )
+  it.each(later)(
+    "keeps done against a $state of version 3 ($origin/$sequence, done in $doneOrigin)",
+    ({ state, origin, doneOrigin, sequence }) => {
+      const sources = [
+        [doneOrigin, entry("done")],
+        [origin, entry(state, { stateVersion: 3 as never, sequence })],
+      ] as const
+      for (const order of [sources, [...sources].reverse()]) {
+        const result = unite(order)
+        expect(result.entries).toEqual([entry("done", { sequence: sequence > "5" ? "9" : "5" })])
+        expect(result.conflicts).toEqual([
+          { kind: "terminal-state", organizationId: org, operationId: op },
+        ])
+      }
+    }
+  )
+
   it("covers every state of the registry", () => {
     const reachable = (["pending", "done", "denied"] as const).every((state) =>
       Object.values(STATES).some((value) => value.state === state)

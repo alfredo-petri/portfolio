@@ -7,7 +7,12 @@ import { toUtcTimestamp } from "./clock.ts"
 import { ageRecipientOf, canonicalJson } from "./crypto.ts"
 import { fsDurability } from "./durability.ts"
 import { readErasureRegistry } from "./erasure-export.ts"
-import type { ErasureConflict, ErasureMergeResult } from "./erasure-merge.ts"
+import {
+  compareStates,
+  erasesMessage,
+  type ErasureConflict,
+  type ErasureMergeResult,
+} from "./erasure-merge.ts"
 import { directoryIdentity } from "./filesystem-isolation.ts"
 import { erasureEntrySchema, utcTimestampSchema, type ErasureEntry } from "./formats.ts"
 import { readKnownErasures } from "./known-erasures.ts"
@@ -226,10 +231,10 @@ const countEffect = async (
   client: pg.Client | null,
   { entries, failedRequests, conflicts }: UnitedErasures
 ): Promise<StagePreview["erasures"]> => {
-  const keep = entries.filter((entry) => entry.state === "denied").length
+  const erase = entries.filter(erasesMessage).length
   return {
-    erase: entries.length - keep,
-    keep,
+    erase,
+    keep: entries.length - erase,
     failed: failedRequests.length,
     conflicts: conflicts.length,
     // Before the load there is no database to read it from.
@@ -274,13 +279,13 @@ const proveErasures = async (client: pg.Client, expected: ExpectedErasures): Pro
     registered.delete(operationKey(entry))
     if (
       found === undefined ||
-      found.state !== entry.state ||
+      compareStates(found, entry) !== 0 ||
       found.messageId !== entry.messageId ||
       BigInt(found.sequence) < BigInt(entry.sequence)
     ) {
       refuse("the registry does not contain a known erasure", entry.operationId)
     }
-    ;(entry.state === "done" ? doneBy : deniedBy).set(messageKey(entry), entry.operationId)
+    ;(erasesMessage(entry) ? doneBy : deniedBy).set(messageKey(entry), entry.operationId)
   }
   for (const entry of registered.values()) {
     refuse("the registry has an operation that no source knows", entry.operationId)
@@ -370,9 +375,7 @@ const proveRestoredDatabase = async (
   if ((await count(client, behind, [maxSequence])) > 0) refuse("the erasure sequence went back")
   return {
     registryEntries: expected.entries.length,
-    erasedMessages: new Set(
-      expected.entries.filter((entry) => entry.state === "done").map(messageKey)
-    ).size,
+    erasedMessages: new Set(expected.entries.filter(erasesMessage).map(messageKey)).size,
     maxSequence,
     failedRequests: united.failedRequests,
   }

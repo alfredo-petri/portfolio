@@ -1,6 +1,7 @@
 import { parseArgs } from "node:util"
 
 import { downloadRestoration, listRemoteBackupSets } from "../backup-download.ts"
+import { createS3ErasureDestination } from "../erasure-destination.ts"
 import { acquireOperationLock } from "../lock.ts"
 import { setAsideBatch } from "../rejected-batches.ts"
 import { configInventorySchema, restorationPaths } from "../restoration-files.ts"
@@ -19,6 +20,7 @@ import {
 
 const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period>
        fetch-backup --set-aside <erasures|hold>/<key> <--dry-run | --confirm <code>>
+  --list       shows the backups and how many complete erasure batches the storage has
   --set        downloads and verifies one backup, its config packages and every erasure batch
   --set-aside  takes a damaged batch that the storage no longer has out of the union
 Required: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and
@@ -72,7 +74,11 @@ const main = async (): Promise<void> => {
     if (list === true) {
       const sets = await listRemoteBackupSets(storage)
       if (sets.length === 0) throw new Error("remote backup storage has no backup set")
-      await write(process.stdout, `${sets.join("\n")}\n`)
+      const [erasures, hold] = await Promise.all(
+        ["erasures/", "hold/"].map((prefix) => createS3ErasureDestination(storage, prefix).list!())
+      )
+      const counts = `batches in the storage: erasures=${erasures!.length} hold=${hold!.length}`
+      await write(process.stdout, `${[...sets, counts].join("\n")}\n`)
       return
     }
     const directory = requireEnv(env, "PORTFOLIO_RESTORATION_DIRECTORY")

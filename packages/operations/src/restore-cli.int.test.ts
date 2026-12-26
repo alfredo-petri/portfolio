@@ -385,7 +385,12 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     const sets = await run("fetch-backup", ["--list"])
     expect(sets.code, sets.stderr).toBe(0)
     const daily = sets.stdout.split("\n").find((set) => set.startsWith("daily/"))!
-    return run("fetch-backup", ["--set", daily])
+    const fetched = await run("fetch-backup", ["--set", daily])
+    // The operator compares both counts right before the load.
+    const complete = /^batches in the storage: (.+)$/m.exec(sets.stdout)
+    expect(complete, sets.stdout).not.toBeNull()
+    if (fetched.code === 0) expect(fetched.stdout).toContain(`erasure batches: ${complete![1]}`)
+    return fetched
   }
 
   it("restores after a total loss without bringing back an erasure made after the backup", async () => {
@@ -1253,6 +1258,12 @@ sleep 30
         /the registry does not contain a known erasure/,
       ],
       [
+        "reason of a denied request",
+        `update app.erasure_registry set reason = 'failed' where message_id = '${keptId}'`,
+        `update app.erasure_registry set reason = 'denied' where message_id = '${keptId}'`,
+        /the registry does not contain a known erasure: operation=/,
+      ],
+      [
         "owner grant",
         `update app.access_grant set revoked_at = now() where revoked_at is null`,
         `update app.access_grant set revoked_at = null where id = (select id from app.access_grant order by created_at desc limit 1)`,
@@ -1542,6 +1553,12 @@ sleep 30
       "update app.erasure_registry set state = 'denied', reason = 'denied' where operation_id = $1",
       [operation]
     )
+    // The opposite damage: the registry has the erasure and the operation denies it.
+    const denied = await requestErasure(await insertMessage(), "denied")
+    await database.adminPool.query(
+      "update app.erasure_registry set state = 'done', reason = null where operation_id = $1",
+      [denied]
+    )
     const other = await backupOfYesterday(bucketStorage())
     backupId = other.manifest.id
     expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
@@ -1553,9 +1570,10 @@ sleep 30
     })
     expect((await execute("load")).code).toBe(0)
     await runMigrations(url)
-    expect((await run("restore-backup", ["merge", "--dry-run"])).stdout).toContain(
-      `conflict: terminal-state operation=${operation}`
-    )
+    const shown = await run("restore-backup", ["merge", "--dry-run"])
+    for (const damaged of [operation, denied]) {
+      expect(shown.stdout).toContain(`conflict: terminal-state operation=${damaged}`)
+    }
     expect((await execute("merge")).code).toBe(0)
     await withPool(url, async (pool) => {
       const { rows } = await pool.query("select message from app.contact_message where id = $1", [

@@ -66,8 +66,19 @@ const compareRanks = (left: Rank | null, right: Rank | null): number => {
 // How far a state protects the erased person. It decides every conflict, never a date: `done` is
 // absorbing, and a failed request stays visible to the owner instead of becoming a plain denial.
 const STRENGTH = { pending: 0, denied: 1, failed: 2, done: 3 } as const
-const strengthOf = ({ state, reason }: ErasureEntry): number =>
+type StateOfEntry = Pick<ErasureEntry, "state" | "stateVersion" | "reason">
+const strengthOf = ({ state, reason }: Pick<StateOfEntry, "state" | "reason">): number =>
   STRENGTH[state === "denied" && reason === "failed" ? "failed" : state]
+
+// The only comparison between two states of one operation: positive when the first one prevails and
+// zero when both say the same. No version replaces `done`.
+export const compareStates = (left: StateOfEntry, right: StateOfEntry): number =>
+  Number(left.state === "done") - Number(right.state === "done") ||
+  left.stateVersion - right.stateVersion ||
+  strengthOf(left) - strengthOf(right)
+
+// A pending request was confirmed, so the restoration carries it out like a finished one.
+export const erasesMessage = ({ state }: Pick<ErasureEntry, "state">): boolean => state !== "denied"
 
 const observe = (winner: Winner, entry: ErasureEntry): void => {
   const sequence = BigInt(entry.sequence)
@@ -91,9 +102,9 @@ export type ErasureUnion = {
   result(): ErasureMergeResult
 }
 
-// Union rule of Spec 004, 8.1: highest stateVersion wins, and a terminal state never changes. Two
-// terminal states for one operation are therefore evidence of a damaged registry: `done` is kept
-// and the conflict is reported. Two messages for one operation cannot be kept in one entry, so they
+// Union rule of Spec 004, 8.1: `done` is absorbing, whatever the version of the other state, and then
+// the highest stateVersion wins. A terminal state never changes, so two of them for one operation are
+// evidence of a damaged registry: `done` is kept and the conflict is reported. Two messages for one operation cannot be kept in one entry, so they
 // are refused. Between entries of the same state, the batch wins over the snapshot and the highest
 // (sequence, coverageAt) over the others. The resulting sequence is the maximum of every entry.
 //
@@ -128,8 +139,7 @@ export const createErasureUnion = (): ErasureUnion => {
       }
       winner.sequence = maxDecimal(winner.sequence, entry.sequence)
       const order =
-        entry.stateVersion - winner.entry.stateVersion ||
-        strengthOf(entry) - strengthOf(winner.entry) ||
+        compareStates(entry, winner.entry) ||
         compareRanks(rank, winner.rank) ||
         Date.parse(entry.occurredAt) - Date.parse(winner.entry.occurredAt)
       if (order > 0) Object.assign(winner, { entry, label, rank })
@@ -172,14 +182,13 @@ export const createErasureUnion = (): ErasureUnion => {
       })
       const erasedMessages = new Set(
         entries
-          .filter((merged) => merged.state === "done" || merged.state === "pending")
+          .filter(erasesMessage)
           .map((merged) => `${merged.organizationId}:${merged.messageId}`)
       )
       const failedRequests = entries
         .filter(
           (merged) =>
-            merged.state === "denied" &&
-            merged.reason === "failed" &&
+            strengthOf(merged) === STRENGTH.failed &&
             !erasedMessages.has(`${merged.organizationId}:${merged.messageId}`)
         )
         .map(({ organizationId, operationId, messageId, occurredAt }) => ({

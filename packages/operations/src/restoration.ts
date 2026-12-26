@@ -15,6 +15,7 @@ import {
 import { decryptErasureBatch, type ErasureBatch } from "./erasure-export.ts"
 import {
   createErasureUnion,
+  erasesMessage,
   type ErasureConflict,
   type ErasureMergeResult,
   type ErasureUnion,
@@ -646,7 +647,7 @@ const persistFinalExport = async ({
       throw new Error("final erasure export sequence regressed")
     }
     // The regressed export final is still evidence from the accessible original database: union
-    // it with every valid batch by the same stateVersion and sequence rules, never dropping an
+    // it with every valid batch by the same union rule, never dropping an
     // entry that exists only in the regressed export.
     union.add({
       entries: parsed.entries,
@@ -1114,8 +1115,7 @@ const applyRestorationMerge = async (
     if (operation?.resource_id && operation.resource_id !== entry.messageId) {
       throw new Error("operation and erasure registry disagree on the message")
     }
-    const erasesMessage = entry.state === "done" || entry.state === "pending"
-    if (erasesMessage) {
+    if (erasesMessage(entry)) {
       const updated = await client.query(
         `update app.contact_message
               set name = null, email = null, message = null,
@@ -1144,7 +1144,7 @@ const applyRestorationMerge = async (
     ) {
       throw new Error("pending erasure registry entry conflicts with a terminal operation")
     }
-    if (entry.state === "denied") {
+    if (!erasesMessage(entry)) {
       if (operation?.status === "pending") {
         const status = entry.reason === "failed" ? "failed" : "denied"
         await client.query(
@@ -1181,8 +1181,8 @@ const applyRestorationMerge = async (
       )
     }
 
-    const decision = entry.state === "denied" ? "denied" : "allowed"
-    const reason = entry.state === "denied" ? (entry.reason ?? "denied") : null
+    const decision = erasesMessage(entry) ? "allowed" : "denied"
+    const reason = erasesMessage(entry) ? null : (entry.reason ?? "denied")
     await client.query(
       `insert into app.audit_entry
            (organization_id, id, actor_key, action, resource_type, resource_id, decision, reason,

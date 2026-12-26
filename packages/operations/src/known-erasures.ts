@@ -1,6 +1,7 @@
 import { readErasureEvidence, readErasureRegistry } from "./erasure-export.ts"
 import {
   createErasureUnion,
+  erasesMessage,
   sortConflicts,
   type ErasureConflict,
   type ErasureMergeResult,
@@ -23,12 +24,21 @@ const keyOf = ({ organizationId, operationId }: ErasureEntry): string =>
 
 export const readKnownErasures = async (client: Queryable): Promise<KnownErasures> => {
   const registry = await readErasureRegistry(client)
-  const registered = new Set(registry.map(keyOf))
-  // A closed operation only corrects the registry towards the erasure. The other disagreements are
-  // refused when the operation is applied.
-  const evidence = (await readErasureEvidence(client)).filter(
-    (entry) => entry.state === "done" || !registered.has(keyOf(entry))
-  )
+  const registered = new Map(registry.map((entry) => [keyOf(entry), entry]))
+  // The merge refuses a request that is still open in the registry and was denied in its operation.
+  // Here it is only reported: taking the denial would hide it.
+  const operations = (await readErasureEvidence(client)).map((entry) => ({
+    entry,
+    hidden: !erasesMessage(entry) && registered.get(keyOf(entry))?.state === "pending",
+  }))
+  const evidence = operations.filter(({ hidden }) => !hidden).map(({ entry }) => entry)
+  const unread = operations
+    .filter(({ hidden }) => hidden)
+    .map(({ entry: { organizationId, operationId } }) => ({
+      kind: "regression" as const,
+      organizationId,
+      operationId,
+    }))
   const union = createErasureUnion()
   union.addSnapshot(registry, "the erasure registry")
   union.addSnapshot(evidence, "the operations")
@@ -37,7 +47,11 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
     `select organization_id::text || ':' || id::text as message
        from app.contact_message where erased_at is not null order by 1`
   )
-  return { entries, conflicts, erasedMessages: rows.map(({ message }) => message) }
+  return {
+    entries,
+    conflicts: sortConflicts([...conflicts, ...unread]),
+    erasedMessages: rows.map(({ message }) => message),
+  }
 }
 
 // Union of the batches with what the backup knew when it was loaded and what the database says now.
