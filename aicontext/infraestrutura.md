@@ -1196,6 +1196,8 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 dk ps -a --filter "volume=$OLD" --format '{{.Names}} {{.Status}}'
 ```
 
+Se `/var/lib/docker` for um bind de outro diretório do host, o job também recusa: ele não distingue isso de um volume entregue a outro processo. No disco raiz ou em partição própria, não há esse caso.
+
 Com a lista vazia, resta o `postmaster.pid` de uma parada com `docker kill` ou queda. Só então apague esse arquivo e repita:
 
 ```sh
