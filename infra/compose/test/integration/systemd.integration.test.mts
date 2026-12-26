@@ -4,23 +4,13 @@
 // stand-ins for Docker, nftables and df; the systemd of the host is never touched. The two real
 // reboots stay in the T44 drill.
 import assert from "node:assert/strict"
-import { spawnSync } from "node:child_process"
-import { cpSync, mkdirSync, writeFileSync } from "node:fs"
+import { cpSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
 import { ROOT } from "../helpers/compose.mts"
-import {
-  cleanEnv,
-  docker,
-  dockerContext,
-  removeDirectory,
-  sandbox,
-  uniqueName,
-  waitFor,
-} from "../helpers/fixture.mts"
+import { SYSTEMD_FIXTURE as FIXTURE, SystemdMachine } from "../helpers/systemd-machine.mts"
 
-const FIXTURE = join(ROOT, "infra/compose/test/fixtures/systemd")
 const FORWARDER = "signoz-ui-forwarder"
 
 const MAIL_SERVER = `
@@ -67,43 +57,16 @@ ALERTS_SMTP_TLS=none
 ALERTS_SMTP_FROM=alerts@example.test
 `
 
-class Machine {
-  private readonly image = `portfolio-p3s-systemd:${process.pid}`
-  private readonly name = uniqueName("systemd")
-  private readonly directory = sandbox("systemd")
-
-  start(): void {
-    docker(["build", "--quiet", "--tag", this.image, FIXTURE], { timeout: 600_000 })
-    docker([
-      ...["run", "--detach", "--name", this.name, "--network", "none", "--cgroupns", "private"],
+class Machine extends SystemdMachine {
+  constructor() {
+    super("systemd", "stand-ins", [
       ...["--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN"],
       ...["--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined"],
-      ...["--tmpfs", "/run", "--tmpfs", "/tmp", "--env", "container=docker"],
-      ...["--entrypoint", "sh", this.image, "-c"],
-      // Docker mounts the private cgroup tree read-only, and systemd manages its services there.
-      "umount /sys/fs/cgroup && mount -t cgroup2 cgroup2 /sys/fs/cgroup && exec /lib/systemd/systemd",
     ])
   }
 
-  run(script: string, allowFailure = false): { status: number | null; stdout: string } {
-    const result = spawnSync(
-      "docker",
-      ["--context", dockerContext(), "exec", "--interactive", this.name, "sh", "-eu"],
-      { encoding: "utf8", env: cleanEnv(), input: script, timeout: 120_000 }
-    )
-    if (!allowFailure && result.status !== 0) {
-      const journal = this.run("journalctl --no-pager --lines 40", true).stdout
-      throw new Error(`${script}\n${result.stdout}\n${result.stderr}\n${journal}`)
-    }
-    return { status: result.status, stdout: result.stdout.trim() }
-  }
-
   install(): void {
-    const tree = join(this.directory, "root")
-    const write = (path: string, text: string, mode = 0o644) => {
-      mkdirSync(join(tree, path, ".."), { recursive: true })
-      writeFileSync(join(tree, path), text, { mode })
-    }
+    const { tree } = this
     for (const name of ["alerting", "compose", "signoz"]) {
       cpSync(join(ROOT, "infra", name), join(tree, "opt/portfolio/infra", name), {
         recursive: true,
@@ -119,27 +82,27 @@ class Machine {
       join(tree, "etc/tmpfiles.d/portfolio.conf")
     )
     cpSync(join(FIXTURE, "docker"), join(tree, "usr/bin/docker"))
-    write("etc/portfolio/firewall/portfolio.nft", "")
-    write("etc/portfolio/portfolio.env", PORTFOLIO_ENV, 0o600)
-    write("etc/portfolio/signoz.env", SIGNOZ_ENV, 0o600)
-    write("etc/portfolio/alerts.env", ALERTS_ENV, 0o600)
-    write("usr/sbin/nft", "#!/bin/sh\ntest ! -e /var/lib/nft-is-broken\n", 0o755)
-    write(
+    this.write("etc/portfolio/firewall/portfolio.nft", "")
+    this.write("etc/portfolio/portfolio.env", PORTFOLIO_ENV, 0o600)
+    this.write("etc/portfolio/signoz.env", SIGNOZ_ENV, 0o600)
+    this.write("etc/portfolio/alerts.env", ALERTS_ENV, 0o600)
+    this.write("usr/sbin/nft", "#!/bin/sh\ntest ! -e /var/lib/nft-is-broken\n", 0o755)
+    this.write(
       "usr/sbin/df",
       "#!/bin/sh\nprintf 'Use%% Mounted on\\n %s%% /\\n' \"$(cat /var/lib/disk-usage)\"\n",
       0o755
     )
-    write("usr/bin/python3.wrapper", PYTHON, 0o755)
-    write("root/mail.mjs", MAIL_SERVER)
-    write(
+    this.write("usr/bin/python3.wrapper", PYTHON, 0o755)
+    this.write("root/mail.mjs", MAIL_SERVER)
+    this.write(
       "etc/systemd/system/docker.service",
       "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n"
     )
-    write(
+    this.write(
       "etc/systemd/system/mail.service",
       "[Service]\nExecStart=/usr/local/bin/node /root/mail.mjs\n"
     )
-    docker(["cp", `${tree}/.`, `${this.name}:/`])
+    this.copyTree()
     this.run(`
 chown -R root:root /etc /opt /usr/sbin/nft /usr/sbin/df /usr/bin/docker /usr/bin/python3.wrapper
 chmod 755 /usr/bin/docker
@@ -153,15 +116,6 @@ systemctl start mail.service`)
 
   container(service: string): string {
     return this.run(`cat /var/lib/docker-stub/${service} 2>/dev/null || echo missing`).stdout
-  }
-
-  // Waits for the jobs that a command left queued, such as the ones of Wants.
-  async settle(): Promise<void> {
-    await waitFor(
-      () => this.run("systemctl list-jobs --no-legend").stdout === "" || undefined,
-      60_000,
-      "the systemd jobs"
-    )
   }
 
   // Problems that the real alerting unit sees in the current state.
@@ -183,26 +137,13 @@ systemctl start mail.service`)
       .filter(Boolean)
       .map((line) => JSON.parse(line) as string)
   }
-
-  remove(): void {
-    docker(["rm", "--force", "--volumes", this.name], { allowFailure: true })
-    docker(["rmi", "--force", this.image], { allowFailure: true })
-    removeDirectory(this.directory)
-  }
 }
 
 describe("versioned units under a real systemd (T44)", { timeout: 900_000 }, () => {
   it("restarts, isolates and alerts as the guide describes", async (t) => {
     const machine = new Machine()
     t.after(() => machine.remove())
-    machine.start()
-    await waitFor(
-      () =>
-        /running|degraded/.test(machine.run("systemctl is-system-running", true).stdout) ||
-        undefined,
-      60_000,
-      "systemd"
-    )
+    await machine.start()
     machine.install()
 
     await t.test("keeps the UI forwarder running after every restart", async () => {

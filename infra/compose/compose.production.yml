@@ -1091,7 +1091,11 @@ networks:
       io.portfolio.network.destination: heartbeat
 
 volumes:
+  # The host chooses the database, which a restoration leaves in a volume of its own. Compose neither
+  # creates nor removes an external volume, and postgres-volume.sh checks this one before each start.
   postgres-data:
+    name: ${PORTFOLIO_POSTGRES_VOLUME:-portfolio_postgres-data}
+    external: true
   signoz-clickhouse-data:
   signoz-keeper-data:
   signoz-metadata-data:

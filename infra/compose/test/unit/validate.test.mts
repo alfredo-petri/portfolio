@@ -521,18 +521,66 @@ describe("production Compose allowlists (P3s review round 1)", () => {
   it("refuses a known volume that points to the host through its driver options", () => {
     const config = clone(productionCompose())
     assert.ok(config.volumes)
-    config.volumes["postgres-data"] = {
-      name: "portfolio_postgres-data",
+    config.volumes["signoz-metadata-data"] = {
+      name: "portfolio_signoz-metadata-data",
       driver: "local",
       driver_opts: { type: "none", o: "bind", device: "/var/run/docker.sock" },
     }
     assert.ok(
-      productionComposeErrors(config).some((error) => /postgres-data.*driver_opts/.test(error))
+      productionComposeErrors(config).some((error) =>
+        /signoz-metadata-data.*driver_opts/.test(error)
+      )
     )
     const extra = clone(productionCompose())
     assert.ok(extra.volumes)
     extra.volumes["host-data"] = {}
     assert.ok(productionComposeErrors(extra).some((error) => /unexpected volume/.test(error)))
+  })
+
+  it("never creates the database volume and takes its name only from the host", () => {
+    const name = "portfolio_postgres-data"
+    assert.deepEqual(productionCompose().volumes?.["postgres-data"], { name, external: true })
+    const restored = productionCompose({}, { PORTFOLIO_POSTGRES_VOLUME: "portfolio-restored" })
+    assert.deepEqual(productionComposeErrors(restored), [])
+    assert.deepEqual(restored.volumes?.["postgres-data"], {
+      name: "portfolio-restored",
+      external: true,
+    })
+    for (const definition of [
+      { name },
+      { name, external: false },
+      { name, external: true, driver: "local" },
+      { name: "portfolio_signoz-metadata-data", external: true },
+      { name: "database-of-another-project", external: true },
+    ]) {
+      const config = clone(productionCompose())
+      assert.ok(config.volumes)
+      config.volumes["postgres-data"] = definition
+      assert.ok(
+        productionComposeErrors(config).some((error) => /^volume postgres-data /.test(error)),
+        JSON.stringify(definition)
+      )
+    }
+    const missing = clone(productionCompose())
+    delete missing.volumes?.["postgres-data"]
+    assert.ok(
+      productionComposeErrors(missing).some((error) => /^volume postgres-data /.test(error))
+    )
+    for (const reference of [
+      name,
+      "${PORTFOLIO_POSTGRES_VOLUME}",
+      "${PORTFOLIO_POSTGRES_VOLUME-portfolio_postgres-data}",
+      "${PORTFOLIO_POSTGRES_VOLUME:-portfolio-other}",
+      "${PORTFOLIO_NET_PREFIX:-portfolio}_postgres-data",
+    ]) {
+      const config = clone(productionReferences())
+      assert.ok(config.volumes)
+      config.volumes["postgres-data"] = { name: reference, external: true }
+      assert.ok(
+        productionReferenceErrors(config).some((error) => /volumes?.postgres-data/.test(error)),
+        reference
+      )
+    }
   })
 
   it("refuses service options outside the reviewed list", () => {

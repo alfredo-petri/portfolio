@@ -99,6 +99,8 @@ export const TELEMETRY_SERVICES = [
 // Jobs whose outcome feeds the alerts and the heartbeat.
 const RECORDED_JOBS = new Set(["backup", "backup-verify", "erasure-export"])
 const EVALUATOR_SCRIPT = "/opt/portfolio/infra/alerting/evaluator.py"
+// Refuses to start the product on a volume without the existing database.
+const VOLUME_CHECK = "/bin/sh /opt/portfolio/infra/compose/postgres-volume.sh"
 const EVALUATOR = `/usr/bin/python3 ${EVALUATOR_SCRIPT}`
 
 export const REQUIRED_UNITS = [
@@ -141,7 +143,12 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
       }
     }
     for (const command of ["ExecStart", "ExecReload"]) {
-      const line = values(stack, "[Service]", command).join(" ")
+      const lines = values(stack, "[Service]", command)
+      const line = lines.join(" ")
+      const first = command === "ExecStart" ? values(stack, "[Service]", "ExecStartPre") : lines
+      if (first[0] !== VOLUME_CHECK) {
+        add(`portfolio.service ${command} must check the PostgreSQL volume first`)
+      }
       if (line.split(" --wait ")[1] !== PRODUCT_SERVICES.join(" ")) {
         add(`portfolio.service ${command} must start exactly the product services`)
       }
@@ -213,6 +220,13 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     }
     if (!values(firewall, "[Unit]", "DefaultDependencies").includes("no")) {
       add("portfolio-firewall.service must not wait for default boot dependencies")
+    }
+    // tmpfiles empties /tmp at boot, and systemd prepares the private /dev of the unit there.
+    if (
+      !hasAllTokens(values(firewall, "[Unit]", "After"), ["systemd-tmpfiles-setup.service"]) &&
+      values(firewall, "[Service]", "PrivateDevices").includes("yes")
+    ) {
+      add("portfolio-firewall.service must start after systemd-tmpfiles-setup.service")
     }
     if (
       !hasAllTokens(values(firewall, "[Unit]", "Before"), [

@@ -40,6 +40,11 @@ type ComposeNetwork = {
   labels?: Record<string, string>
 }
 
+// Names that the host may give to the volume of the database; postgres-volume.sh applies the same rule.
+export const POSTGRES_VOLUME = /^(?:portfolio_postgres-data|portfolio-[a-z0-9-]{1,54})$/
+
+const POSTGRES_VOLUME_REFERENCE = "${PORTFOLIO_POSTGRES_VOLUME:-portfolio_postgres-data}"
+
 export type ComposeConfig = {
   services: Record<string, ComposeService>
   networks?: Record<string, ComposeNetwork>
@@ -487,10 +492,22 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     .map(({ source }) => source)
   for (const [name, definition] of Object.entries(config.volumes ?? {})) {
     if (!mountedVolumes.includes(name)) add(`unexpected volume ${name} in production`)
+    if (name === "postgres-data") continue
     const options = Object.keys(definition ?? {}).filter((option) => option !== "name")
     if (options.length > 0) {
       add(`volume ${name} must be a plain local volume (got ${options.join(", ")})`)
     }
+  }
+  // An external volume is never created by Compose, so a wrong name cannot start an empty database.
+  const database = (config.volumes as Record<string, Record<string, unknown>> | undefined)?.[
+    "postgres-data"
+  ]
+  const databaseName = String(database?.name)
+  if (
+    !POSTGRES_VOLUME.test(databaseName) ||
+    !isDeepStrictEqual(database, { name: databaseName, external: true })
+  ) {
+    add(`volume postgres-data must be external and named by the host (got ${databaseName})`)
   }
 
   // The product starts and stays up without the telemetry (T18), and a required dependency that
@@ -1003,12 +1020,18 @@ export const productionReferenceErrors = (config: ComposeConfig): string[] => {
     }
   }
 
+  const volumes = config.volumes as Record<string, { name?: unknown }> | undefined
+  if (volumes?.["postgres-data"]?.name !== POSTGRES_VOLUME_REFERENCE) {
+    add(`volumes.postgres-data.name must be ${POSTGRES_VOLUME_REFERENCE}`)
+  }
+
   for (const { path, text, secrets } of composeTexts(config)) {
     const field = path.join(".")
     if (secrets.length > 0)
       add(`${field} must not contain a literal secret (${secrets.join(", ")})`)
-    // The loop above checks these two.
+    // These are checked above.
     if (path[0] === "services" && ["environment", "image"].includes(path[2] ?? "")) continue
+    if (field === "volumes.postgres-data.name") continue
     const accepted = path[0] === "networks" && path[2] === "name" ? ["PORTFOLIO_NET_PREFIX"] : []
     const refused = hostVariables(text).filter((variable) => !accepted.includes(variable))
     if (refused.length > 0) add(`${field} must not receive a host variable (${refused.join(", ")})`)
