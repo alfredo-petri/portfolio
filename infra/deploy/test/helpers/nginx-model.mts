@@ -351,15 +351,23 @@ export class NginxModel {
       if ((this.find(containerId)?.health ?? "stopped") !== "stopped") this.signal(containerId)
       return true
     },
-    removeStopped: async ({ service, keep, recorded }) => {
+    removeStopped: async ({ service, keep, recorded, intentSlots = [] }) => {
       const removed: { containerId: string; diagnostic: string }[] = []
       const failures: { containerId: string; error: string }[] = []
+      const leftBehind: { containerId: string; name: string; slot?: string }[] = []
       const listed = this.containersOf(service)
         .filter((entry) => !entry.alive)
         .map((entry) => entry.containerId)
       for (const containerId of new Set([...listed, ...recorded])) {
         const container = this.find(containerId)
         if (keep.includes(containerId) || !container) continue
+        const proved =
+          recorded.some((id) => id === containerId || containerId.startsWith(id)) ||
+          intentSlots.includes(container.slot)
+        if (!proved) {
+          leftBehind.push({ containerId, name: containerId, slot: container.slot })
+          continue
+        }
         const alive = container.health !== "stopped"
         if (alive || this.removalFails) {
           failures.push({ containerId, error: alive ? "is running" : "daemon error" })
@@ -369,7 +377,7 @@ export class NginxModel {
         this.save()
         removed.push({ containerId, diagnostic: `output of ${containerId}` })
       }
-      return { removed, failures }
+      return { removed, failures, leftBehind }
     },
   }
 }

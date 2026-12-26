@@ -3,7 +3,7 @@
 // shares its machine with another instance. Every CLI call is a new process.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { delimiter, join } from "node:path"
 import type { TestContext } from "node:test"
@@ -228,7 +228,10 @@ nginx -c /tmp/other.conf`)
     ])
   composeUp(options.up ?? ["web-a", "api-a", "rum-a", "worker"])
 
-  const stateDirectory = join(root, "state")
+  // Inside the fixture candidate mount, so the container Nginx sees the candidate of every operation.
+  chmodSync(nginx.candidateDir, 0o700)
+  chmodSync(nginx.portfolioDir, 0o755)
+  const stateDirectory = join(nginx.candidateDir, "state")
   const configFile = join(root, "deploy.json")
   const configuration = {
     dockerContext: dockerContext(),
@@ -243,8 +246,7 @@ nginx -c /tmp/other.conf`)
       configFile: nginx.mainConfigPath,
       portfolioDir: nginx.portfolioDir,
       portfolioVirtualDir: "/etc/nginx/portfolio",
-      candidateDir: nginx.candidateDir,
-      candidateVirtualDir: nginx.candidateVirtualDir,
+      candidateVirtualDir: join(nginx.candidateVirtualDir, "state"),
       stagedDirs: [],
     },
     timing: {

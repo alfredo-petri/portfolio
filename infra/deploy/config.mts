@@ -1,8 +1,8 @@
 // Configuration of the operator CLI: one JSON file on the host, whose defaults are the paths of
 // production. The Docker context and the environment have no default, so that running the CLI on
 // another machine never reaches a daemon by accident.
-import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs"
-import { basename, dirname, join, resolve } from "node:path"
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs"
+import { dirname, resolve } from "node:path"
 
 const DEFAULTS = {
   stateDirectory: "/var/lib/portfolio/deploy/state",
@@ -20,11 +20,11 @@ const DEFAULTS = {
     cgroup: "/system.slice/nginx.service",
     portfolioDir: "/etc/nginx/portfolio",
     includeName: "upstreams.conf",
-    candidateDir: "/var/lib/portfolio/deploy/candidate",
     // Directories that the main configuration includes and that may name the portfolio directory.
     stagedDirs: ["/etc/nginx/sites-enabled", "/etc/nginx/sites-available"] as readonly string[],
     // Only for an Nginx that runs elsewhere, such as a container: the prefix of its commands and
-    // where it sees the files above. Empty means here and at the same path.
+    // where it sees the files above. Empty means here and at the same path. candidateVirtualDir is
+    // where that Nginx sees the state directory, where every candidate directory is created.
     command: [] as readonly string[],
     configFile: "",
     portfolioVirtualDir: "",
@@ -90,7 +90,13 @@ const merge = (defaults: object, given: unknown, path: string): object => {
   }
   const known = defaults as Readonly<Record<string, unknown>>
   for (const key of Object.keys(given)) {
-    if (!Object.hasOwn(known, key)) throw new ConfigurationError(`unknown option ${path}${key}`)
+    if (Object.hasOwn(known, key)) continue
+    if (path === "nginx." && key === "candidateDir") {
+      throw new ConfigurationError(
+        "nginx.candidateDir is no longer an option: each operation creates its own directory inside stateDirectory"
+      )
+    }
+    throw new ConfigurationError(`unknown option ${path}${key}`)
   }
   return Object.fromEntries(
     Object.entries(known).map(([key, fallback]) => {
@@ -136,59 +142,97 @@ export const parseConfig = (content: string): DeployConfig => {
   ) as DeployConfig
 }
 
-// Never the candidate directory, nor above or below it.
-const SYSTEM_TREES =
-  "/bin /boot /dev /etc /lib /lib32 /lib64 /proc /root /sbin /sys /usr /var/lib/docker /var/log".split(
-    " "
-  )
-// Directories of other things, which may have it somewhere below.
-const SHARED = ["/home", "/media", "/mnt", "/opt", "/run", "/srv", "/tmp", "/var", "/var/lib"]
-
-// Where a path leads, also when its last part does not exist yet.
-const realPath = (path: string): string => {
-  try {
-    return realpathSync(path)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || path === "/") throw error
-    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      return realPath(resolve(dirname(path), readlinkSync(path)))
+// The CLI writes its state, its locks and the candidate trees as its own user. Nobody else may be
+// able to replace any directory on the way, nor to write inside it.
+const existingAncestors = (
+  path: string
+): { readonly existing: string; readonly missing: boolean } => {
+  let current = resolve(path)
+  for (;;) {
+    let stats
+    try {
+      stats = lstatSync(current)
+    } catch {
+      stats = undefined
     }
-    return join(realPath(dirname(path)), basename(path))
+    if (stats) return { existing: current, missing: current !== resolve(path) }
+    const parent = dirname(current)
+    if (parent === current) return { existing: current, missing: true }
+    current = parent
   }
 }
 
-const contains = (outer: string, inner: string): boolean =>
-  inner === outer || inner.startsWith(outer === "/" ? outer : `${outer}/`)
+const checkOwnedDirectory = (path: string, label: string, mustExist: boolean): void => {
+  const { existing, missing } = existingAncestors(path)
+  if (missing && mustExist) {
+    throw new ConfigurationError(`${label} must be an existing directory: ${path}`)
+  }
+  const real = realpathSync(existing)
+  const chain: string[] = []
+  for (let current = real; ; current = dirname(current)) {
+    chain.unshift(current)
+    if (current === "/") break
+  }
+  for (const ancestor of chain) {
+    const stats = lstatSync(ancestor)
+    if (!stats.isDirectory()) {
+      throw new ConfigurationError(`${label} must be a directory: ${ancestor} is not a directory`)
+    }
+    if (ancestor === real && !missing) {
+      if (stats.uid !== process.getuid?.()) {
+        throw new ConfigurationError(`${label} must belong to the user running the CLI: ${path}`)
+      }
+      if ((stats.mode & 0o022) !== 0) {
+        throw new ConfigurationError(`${label} must not be writable by group or others: ${path}`)
+      }
+    } else if ((stats.mode & 0o022) !== 0 && (stats.mode & 0o1000) === 0) {
+      throw new ConfigurationError(
+        `${label} has an ancestor writable by others without the sticky bit: ${ancestor}`
+      )
+    }
+  }
+  if (!missing) {
+    const stats = lstatSync(resolve(path))
+    if (!stats.isDirectory()) {
+      throw new ConfigurationError(`${label} must be a directory: ${path}`)
+    }
+  }
+}
 
-// The CLI writes and clears this directory as root. Both the path as it is written and the place
-// where its links lead count, because removing a link breaks what goes through it.
-const checkCandidate = ({ stateDirectory, compose, nginx }: DeployConfig, file: string): void => {
-  const refuse = (reason: string): never => {
-    throw new ConfigurationError(`nginx.candidateDir must ${reason}`)
+const checkExistingFile = (path: string, label: string): void => {
+  if (!path) return
+  const stats = statSync(path, { throwIfNoEntry: false })
+  if (stats && !stats.isFile()) {
+    throw new ConfigurationError(`${label} must be a file: ${path}`)
   }
-  if (nginx.candidateDir.split("/").includes("..")) refuse("not contain ..")
-  const forms = (path: string): readonly string[] => {
-    try {
-      return [resolve(path), realPath(resolve(path))]
-    } catch (error) {
-      return refuse(`be checked against ${path}: ${(error as NodeJS.ErrnoException).code}`)
+}
+
+const validatePaths = (config: DeployConfig): void => {
+  checkOwnedDirectory(config.stateDirectory, "stateDirectory", false)
+  checkOwnedDirectory(config.nginx.portfolioDir, "nginx.portfolioDir", true)
+  for (const directory of config.nginx.stagedDirs) {
+    const stats = lstatSync(directory, { throwIfNoEntry: false })
+    if (stats && !stats.isDirectory()) {
+      throw new ConfigurationError(`nginx.stagedDirs must be a directory: ${directory}`)
     }
   }
-  const candidate = forms(nginx.candidateDir)
-  const meets = (path: string, relation: (candidate: string, other: string) => boolean) =>
-    candidate.some((own) => forms(path).some((other) => relation(own, other)))
-  const used = [
-    ...[file, stateDirectory, ...SYSTEM_TREES],
-    ...[compose.file, compose.projectDirectory, compose.envFile],
-    ...[nginx.portfolioDir, join(nginx.portfolioDir, nginx.includeName), ...nginx.stagedDirs],
-    ...[nginx.configPath, nginx.configFile, nginx.pidFile].filter(Boolean),
-  ]
-  for (const path of used) {
-    if (meets(path, (own, other) => contains(own, other) || contains(other, own))) {
-      refuse(`not be, hold or lie in ${path}`)
-    }
+  const project = config.compose.projectDirectory
+  const projectStats = lstatSync(project, { throwIfNoEntry: false })
+  if (projectStats && !projectStats.isDirectory()) {
+    throw new ConfigurationError(`compose.projectDirectory must be a directory: ${project}`)
   }
-  for (const path of SHARED) if (meets(path, contains)) refuse(`not be or hold ${path}`)
+  for (const [path, label] of [
+    [config.compose.file, "compose.file"],
+    [config.compose.envFile, "compose.envFile"],
+    [config.nginx.configPath, "nginx.configPath"],
+    [config.nginx.configFile, "nginx.configFile"],
+    [config.nginx.pidFile, "nginx.pidFile"],
+  ] as const) {
+    checkExistingFile(path, label)
+  }
+  if (config.nginx.binary.startsWith("/")) {
+    checkExistingFile(config.nginx.binary, "nginx.binary")
+  }
 }
 
 export const readConfig = (path: string): DeployConfig => {
@@ -201,6 +245,6 @@ export const readConfig = (path: string): DeployConfig => {
     )
   }
   const config = parseConfig(content)
-  checkCandidate(config, path)
+  validatePaths(config)
   return config
 }

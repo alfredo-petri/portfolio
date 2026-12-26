@@ -1,6 +1,14 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
@@ -189,57 +197,94 @@ describe("configuration of the CLI", () => {
     }
   })
 
-  it("refuses a candidate directory that is, holds or lies in anything that is not its own", (t) => {
+  it("refuses candidateDir as a removed option and explains where candidates live now", () => {
+    for (const value of ["/var/lib/portfolio/deploy/candidate", "/"]) {
+      assert.throws(
+        () => parseConfig(JSON.stringify({ ...minimal, nginx: { candidateDir: value } })),
+        /candidateDir.*stateDirectory/
+      )
+    }
+  })
+
+  it("refuses a state directory that nobody owns safely, or a file where a directory belongs", (t) => {
     const root = mkdtempSync(join(tmpdir(), "portfolio-config-"))
     t.after(() => rmSync(root, { recursive: true, force: true }))
-    const at = (...names: string[]) => join(root, ...names)
-    for (const name of ["state", "portfolio", "sites", "opt", "env", "real/include", "nginx"]) {
-      mkdirSync(at(name), { recursive: true })
-    }
-    writeFileSync(at("real/include/upstreams.conf"), "")
-    symlinkSync(at("real/include/upstreams.conf"), at("portfolio/upstreams.conf"))
-    const file = at("deploy.json")
-    const read = (candidateDir: string, change: object = {}) => {
-      const nginx = {
-        ...{ candidateDir, portfolioDir: at("portfolio"), stagedDirs: [at("sites")] },
-        ...{ configPath: at("nginx/nginx.conf"), pidFile: at("run/nginx.pid"), ...change },
-      }
-      const compose = {
-        ...{ file: at("opt/compose/production.yml"), projectDirectory: at("opt") },
-        envFile: at("env/portfolio.env"),
-      }
+    const open = join(root, "open")
+    mkdirSync(join(open, "deploy", "state"), { recursive: true })
+    chmodSync(open, 0o777)
+    const sticky = join(root, "sticky")
+    mkdirSync(join(sticky, "deploy", "state"), { recursive: true })
+    chmodSync(join(sticky, "deploy"), 0o755)
+    chmodSync(join(sticky, "deploy", "state"), 0o700)
+    chmodSync(sticky, 0o1777)
+    const loose = join(root, "loose", "state")
+    mkdirSync(loose, { recursive: true })
+    chmodSync(loose, 0o770)
+    const common = join(root, "common")
+    writeFileSync(common, "")
+    const portfolio = join(root, "portfolio")
+    mkdirSync(portfolio)
+    chmodSync(portfolio, 0o700)
+    const fine = join(root, "fine")
+    mkdirSync(fine, { mode: 0o700 })
+    const write = (stateDirectory: string, nginx: object = {}, extra: object = {}) => {
+      const file = join(root, "deploy.json")
       writeFileSync(
         file,
-        JSON.stringify({ ...minimal, stateDirectory: at("state/deploy"), compose, nginx })
+        JSON.stringify({
+          ...minimal,
+          stateDirectory,
+          nginx: { portfolioDir: portfolio, ...nginx },
+          ...extra,
+        })
       )
       return readConfig(file)
     }
-    assert.equal(read(at("candidate")).nginx.candidateDir, at("candidate"))
-    assert.equal(read(at("state/candidate")).nginx.candidateDir, at("state/candidate"))
-
-    const owned = ["state/deploy", "portfolio", "sites", "opt", "env", "nginx", "run"]
-    const inside = ["state/deploy", "portfolio", "sites", "opt"].map((name) => `${name}/candidate`)
-    const refused = [
-      ...["/", "/etc", "/etc/nginx", "/etc/nginx/x", "/usr/x", "/var", "/var/lib", "/home", "/tmp"],
-      ...["/boot", "/dev/x", "/proc", "/root", "/opt", "/srv", "/run", "/", "//", "/tmp/"],
-      ...["", "state", "real", "real/include", ...owned, ...inside].map((name) => at(name)),
-      `${at("candidate")}/../state`,
-    ]
-    for (const [index, name] of ["", "state", "state/deploy", "portfolio", "real"].entries()) {
-      symlinkSync(at(name), at(`link-${index}`))
-      refused.push(at(`link-${index}`))
+    for (const stateDirectory of [
+      open,
+      join(open, "deploy", "state"),
+      join(common, "state"),
+      loose,
+      join(loose, "child"),
+    ]) {
+      assert.throws(
+        () => write(stateDirectory),
+        (error: unknown) =>
+          error instanceof ConfigurationError && /stateDirectory/.test(error.message),
+        stateDirectory
+      )
     }
-    symlinkSync("/etc", at("link-etc"))
-    refused.push(at("link-etc"), at("link-etc/candidate"), at("link-3/candidate"))
-    for (const candidateDir of refused) {
-      assert.throws(() => read(candidateDir), /^Error: nginx.candidateDir must /, candidateDir)
+    for (const nginx of [
+      { portfolioDir: common },
+      { stagedDirs: [common] },
+      { configPath: portfolio },
+    ]) {
+      assert.throws(
+        () => write(join(fine, "state"), nginx),
+        (error: unknown) =>
+          error instanceof ConfigurationError &&
+          /must be a directory|must be a file/.test(error.message),
+        JSON.stringify(nginx)
+      )
     }
-    // The link is in the other path.
-    mkdirSync(at("elsewhere"))
-    symlinkSync(at("elsewhere"), at("sites-link"))
-    assert.throws(() => read(at("elsewhere"), { stagedDirs: [at("sites-link")] }), /candidateDir/)
-    mkdirSync(at("holder"))
-    symlinkSync(at("elsewhere"), at("holder/sites"))
-    assert.throws(() => read(at("holder"), { stagedDirs: [at("holder/sites")] }), /candidateDir/)
+    assert.equal(write(join(fine, "state")).stateDirectory, join(fine, "state"))
+    assert.equal(
+      write(join(sticky, "deploy", "state"), {}, { compose: { projectDirectory: portfolio } })
+        .stateDirectory,
+      join(sticky, "deploy", "state")
+    )
+    // The CLI answers 2 for a file where it expects its state directory, without touching it.
+    const cliConfig = join(root, "cli.json")
+    writeFileSync(
+      cliConfig,
+      JSON.stringify({ ...minimal, stateDirectory: common, nginx: { portfolioDir: portfolio } })
+    )
+    const cli = spawnSync(
+      process.execPath,
+      [join(import.meta.dirname, "../..", "cli.mts"), "--config", cliConfig, "status"],
+      { encoding: "utf8" }
+    )
+    assert.equal(cli.status, 2, cli.stderr)
+    assert.equal(readFileSync(common, "utf8"), "")
   })
 })

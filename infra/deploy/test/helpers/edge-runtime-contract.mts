@@ -102,8 +102,9 @@ export const edgeRuntimeContract = (
     const cleanup = await another().removeStopped({
       service: "web",
       keep: [],
-      recorded: [running.containerId, "portfolio-p3o-absent"],
+      recorded: [running.containerId, stopped.containerId, "portfolio-p3o-absent"],
     })
+    assert.deepEqual(cleanup.leftBehind ?? [], [])
     assert.deepEqual(
       cleanup.removed.map(({ containerId }) => containerId),
       [stopped.containerId]

@@ -750,14 +750,39 @@ await command.catch(() => release())
       const { owner, closed, pid } = await start(ending === "killed" ? 60_000 : 300)
       if (ending === "killed") owner.kill("SIGKILL")
       await closed
+      if (ending === "gave up") {
+        // A command that timed out took its whole session: nothing holds the lock of the commands.
+        const immediate = new StateStore({ directory, lateCommandTimeoutMs: 300 }).acquireLock(
+          "next"
+        )
+        setTimeout(() => {
+          try {
+            process.kill(pid, "SIGKILL")
+          } catch {
+            // It already ended.
+          }
+        }, 300)
+        await (
+          await immediate
+        )()
+        continue
+      }
       const pids = await refusal()
-      assert.equal(pids.includes(pid), ending === "killed")
+      assert.ok(pids.includes(pid))
       // The refusal frees the deployment lock.
       await refusal()
       const patient = new StateStore({ directory, lateCommandTimeoutMs: 20_000 }).acquireLock(
         "next"
       )
-      setTimeout(() => pids.forEach((entry) => process.kill(entry, "SIGKILL")), 300)
+      setTimeout(() => {
+        pids.forEach((entry) => {
+          try {
+            process.kill(entry, "SIGKILL")
+          } catch {
+            // It already ended.
+          }
+        })
+      }, 300)
       await (
         await patient
       )()

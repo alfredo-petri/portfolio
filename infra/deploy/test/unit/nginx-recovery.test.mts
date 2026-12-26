@@ -695,7 +695,14 @@ describe("stopped containers do not stay behind", () => {
       model.removalFails = false
       await orchestrator.promote("api", "sha256:third")
       const { b } = await f.api()
-      assert.deepEqual(model.containersOf("api"), [{ containerId: b.containerId, alive: true }])
+      // Without a record or an intent, the old stopped container is not ours to remove.
+      assert.ok(model.containersOf("api").some(({ containerId }) => containerId === "api-a-g3"))
+      assert.ok(f.logs.some((entry) => entry["event"] === "deploy.nginx.container-unproven"))
+      model.forgetContainer("api-a-g3")
+      assert.deepEqual(
+        model.containersOf("api").filter(({ alive }) => alive),
+        [{ containerId: b.containerId, alive: true }]
+      )
       assert.deepEqual(model.violations, [])
     }
   })
@@ -896,6 +903,57 @@ describe("recover() says whether something is down, also when it fails", () => {
   })
 })
 
+describe("an unrecorded container is only touched with proof that it is ours", () => {
+  it("recover() on behalf of init() removes no container outside the state, alive or stopped, and reports stopped ones", async (t) => {
+    for (const alive of [false, true]) {
+      const f = await fixture(t)
+      const stray = { service: "api", slot: "b", digest: "sha256:x", generation: 9 } as const
+      const model = f.reopen()
+      model.addContainer({ ...stray, containerId: "stray" })
+      if (!alive) model.setHealth("stray", "stopped")
+      // No state names it and no intent guards its slot.
+      const orchestrator = f.build(undefined, model)
+      if (alive) {
+        await assertUntouchedBy(
+          f,
+          () => model.signals,
+          () => orchestrator.recover({ touchUnrecorded: false }),
+          { code: ORPHAN_SLOT_CONTAINER }
+        )
+      } else {
+        const recovered = await orchestrator.recover({ touchUnrecorded: false })
+        assert.deepEqual(
+          recovered.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+          [["stray", false]]
+        )
+        assert.equal(recovered.alert, true)
+        assert.ok(model.containersOf("api").some(({ containerId }) => containerId === "stray"))
+      }
+    }
+  })
+
+  it("recover() removes a stopped container only when the intent of its dead operation guards the slot", async (t) => {
+    const f = await fixture(t)
+    const stray = { service: "api", slot: "b", digest: "sha256:x", generation: 9 } as const
+    f.model.addContainer({ ...stray, containerId: "stray" })
+    f.model.setHealth("stray", "stopped")
+    const edge = f.build()
+    // Without a guard it stays and is reported.
+    const unproven = await edge.recover()
+    assert.deepEqual(
+      unproven.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+      [["stray", false]]
+    )
+    assert.ok(f.model.containersOf("api").some(({ containerId }) => containerId === "stray"))
+    // The intent recorded before creating it proves it is ours.
+    const { b } = (await f.store.readService("api")).slots
+    await f.store.saveSlot({ ...b, retirementBlockedAt: "2026-01-01T00:00:00.000Z" })
+    const proven = await f.build().recover()
+    assert.equal(proven.alert, false)
+    assert.deepEqual(f.model.containersOf("api"), [{ containerId: "api-a-g3", alive: true }])
+  })
+})
+
 describe("recover() on behalf of init()", () => {
   it("stops nothing and changes nothing when a container appeared that nobody authorized it to end", async (t) => {
     for (const recorded of ["ready", "stopped"] as const) {
@@ -912,6 +970,17 @@ describe("recover() on behalf of init()", () => {
       )
       assert.equal(f.model.reloadCalls, reloads)
       f.model.setHealth("api-a-g3", "ready")
+      if (recorded === "stopped") {
+        // Without proof of its origin the stray is reported, not stopped.
+        const unproven = await f.build().recover()
+        assert.deepEqual(
+          unproven.orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+          [["stray", false]]
+        )
+        assert.equal(unproven.alert, true)
+      }
+      const { b } = (await f.store.readService("api")).slots
+      await f.store.saveSlot({ ...b, retirementBlockedAt: "2026-01-01T00:00:00.000Z" })
       assert.equal((await f.build().recover()).orphans[0]?.terminated, true)
     }
   })

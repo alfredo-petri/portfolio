@@ -56,6 +56,9 @@ export type Installation = {
     readonly kept: readonly Service[]
   }>
   readonly inspect: () => Promise<Inspection>
+  // On the lock: before the operation and after its last read.
+  readonly start?: () => Promise<void>
+  readonly end?: () => Promise<void>
 }
 
 // The store of what runs inside a command, which already holds the lock.
@@ -158,6 +161,11 @@ export const perform = async (request: Request, installation: Installation): Pro
     return { outcome: "locked", error: { ...failure, details } }
   }
   try {
+    const prepared = await installation.start?.().then(
+      () => undefined,
+      (thrown: unknown): Operation => ({ error: failureOf(thrown) })
+    )
+    if (prepared) return { outcome: "failed", ...prepared }
     const operate = OPERATIONS[request.command] as (
       installation: Installation,
       request: Request
@@ -178,6 +186,7 @@ export const perform = async (request: Request, installation: Installation): Pro
       problems,
     }
   } finally {
+    await installation.end?.().catch(() => undefined)
     await release()
   }
 }

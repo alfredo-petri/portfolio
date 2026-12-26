@@ -30,6 +30,12 @@ import type { ComposeModel } from "./compose-spec.mts"
 import { ConfigurationError, readConfig, type DeployConfig } from "./config.mts"
 import { observeHealth } from "./health.mts"
 import { HostNginxController } from "./host-nginx.mts"
+import {
+  createCandidateDirectory,
+  removeCandidateDirectory,
+  sweepCandidateDirectories,
+  type CandidateDirectory,
+} from "./candidate.mts"
 import { inspectInstallation } from "./inspection.mts"
 import { NginxEdgeOrchestrator, type EdgeSlotInstance } from "./nginx.mts"
 import {
@@ -113,13 +119,14 @@ type Report = (entry: Readonly<Record<string, unknown>>) => void
 
 type Context = {
   readonly config: DeployConfig
+  readonly command: Request["command"]
   // Throws when the Compose file could not be rendered.
   readonly model: () => ComposeModel
   readonly onLog: Report
   readonly onAlert: Report
 }
 
-const assemble = ({ config, model, onLog, onAlert }: Context): Installation => {
+const assemble = ({ config, command, model, onLog, onAlert }: Context): Installation => {
   const { dockerContext: context, environmentId, nginx, timing } = config
   const store = new HeldStateStore({ directory: config.stateDirectory })
   const metadata = new Map<string, ReleaseMetadata>()
@@ -153,7 +160,14 @@ const assemble = ({ config, model, onLog, onAlert }: Context): Installation => {
   if (new Set(stagedNames).size !== stagedNames.length) {
     throw new ConfigurationError("nginx.stagedDirs must not repeat a directory name")
   }
-  const candidateVirtualDir = nginx.candidateVirtualDir || nginx.candidateDir
+  let candidate: CandidateDirectory | undefined
+  const candidateDir = (): string => {
+    if (!candidate) throw new Error("the candidate directory was not prepared by the operation")
+    return candidate.path
+  }
+  // Inside the Nginx view: the base says where it sees the state directory, or the same path here.
+  const candidateVirtualDir = (): string =>
+    join(nginx.candidateVirtualDir || config.stateDirectory, basename(candidateDir()))
   const controller = new HostNginxController({
     binary: nginx.binary,
     configPath: nginx.configPath,
@@ -170,12 +184,18 @@ const assemble = ({ config, model, onLog, onAlert }: Context): Installation => {
       portfolioVirtualDir: nginx.portfolioVirtualDir || nginx.portfolioDir,
       activeIncludeName: nginx.includeName,
       mainConfigPath: nginx.configFile || nginx.configPath,
-      candidateDir: nginx.candidateDir,
-      candidateVirtualDir,
+      get candidateDir() {
+        return candidateDir()
+      },
+      get candidateVirtualDir() {
+        return candidateVirtualDir()
+      },
       stagedDirs: nginx.stagedDirs.map((directory) => ({
         hostDir: directory,
         virtualDir: directory,
-        candidateVirtualDir: join(candidateVirtualDir, basename(directory)),
+        get candidateVirtualDir() {
+          return join(candidateVirtualDir(), basename(directory))
+        },
       })),
     },
     timing,
@@ -230,6 +250,21 @@ const assemble = ({ config, model, onLog, onAlert }: Context): Installation => {
       })
       onLog({ event: "deploy.cli.initial-state-recorded", ...recorded })
       return recorded
+    },
+    start: async () => {
+      if (command === "status") return
+      for (const removed of sweepCandidateDirectories(config.stateDirectory)) {
+        onLog({ event: "deploy.cli.candidate-removed", path: removed })
+      }
+      candidate = createCandidateDirectory(config.stateDirectory)
+    },
+    end: async () => {
+      if (!candidate) return
+      const own = candidate
+      candidate = undefined
+      if (!removeCandidateDirectory(own)) {
+        onLog({ event: "deploy.cli.candidate-kept", path: own.path })
+      }
     },
     inspect: () =>
       inspectInstallation({
@@ -312,6 +347,7 @@ const main = async (args: readonly string[]): Promise<number> => {
   try {
     installation = assemble({
       config,
+      command: request.command,
       model,
       onLog: report("log"),
       onAlert: report("alert"),

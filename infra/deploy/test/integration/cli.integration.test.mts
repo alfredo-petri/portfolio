@@ -1,6 +1,15 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
@@ -13,7 +22,7 @@ import {
   type Installation,
   type Releases,
 } from "../helpers/cli-env.mts"
-import { docker, waitFor } from "../helpers/deploy-env.mts"
+import { NODE_IMAGE, docker, uniqueName, waitFor } from "../helpers/deploy-env.mts"
 
 const RELOAD = "kill -HUP"
 const SIGNAL = "kill --signal SIGTERM"
@@ -127,11 +136,6 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
       [{ environmentId: "a b" }, /environmentId must be a name/],
       [{ stateDirectory: "state" }, /stateDirectory must be an absolute path/],
       [{ stateDirectory: "" }, /stateDirectory must not be empty/],
-      [{ nginx: { ...d.configuration.nginx, candidateDir: "/" } }, /candidateDir must not/],
-      [
-        { nginx: { ...d.configuration.nginx, candidateDir: d.stateDirectory } },
-        /candidateDir must not/,
-      ],
       [{ nginx: { pidfile: "/x" } }, /unknown option nginx.pidfile/],
       [{ timing: { retireTimeoutMs: 0 } }, /timing.retireTimeoutMs must be a positive integer/],
     ] as const) {
@@ -169,6 +173,52 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
     assert.match(unknown.out.error?.message ?? "", /is not on this machine; pull it/)
     assert.deepEqual(d.stateBytes(), before)
     await assertSettled(d, "1.0.0")
+
+    const bad = (change: object) => {
+      const path = join(d.root, `bad-${Math.random().toString(16).slice(2)}.json`)
+      writeFileSync(path, JSON.stringify({ ...d.configuration, ...change }))
+      return path
+    }
+    // candidateDir is gone, and the state directory is a directory of this user only.
+    const removedOption = await d.expectCode(2, ["status"], {
+      config: bad({ nginx: { ...d.configuration.nginx, candidateDir: "/tmp" } }),
+    })
+    assert.match(removedOption.out.error?.message ?? "", /candidateDir.*stateDirectory/)
+    const common = join(d.root, "common")
+    writeFileSync(common, "")
+    await d.expectCode(2, ["status"], { config: bad({ stateDirectory: common }) })
+    assert.deepEqual(
+      readdirSync(d.stateDirectory).filter((n) => n.startsWith(".portfolio-candidate-")),
+      []
+    )
+    // A leftover of a dead operation with our own prefix is swept; one that is not is left.
+    const stale = join(d.stateDirectory, ".portfolio-candidate-dead")
+    mkdirSync(stale, { mode: 0o700 })
+    writeFileSync(join(stale, "nginx.conf"), "")
+    const loose = join(d.stateDirectory, ".portfolio-candidate-loose")
+    mkdirSync(loose)
+    chmodSync(loose, 0o755)
+    const target = join(d.root, "target")
+    mkdirSync(target, { mode: 0o700 })
+    writeFileSync(join(target, "keep"), "")
+    symlinkSync(target, join(d.stateDirectory, ".portfolio-candidate-link"))
+    await d.expectCode(0, ["promote", "web", digest("1.1.0")])
+    assert.equal(existsSync(stale), false)
+    assert.deepEqual(
+      readdirSync(d.stateDirectory).filter((n) => /^\.portfolio-candidate-[0-9A-Za-z]{6}$/.test(n)),
+      []
+    )
+    for (const kept of [
+      loose,
+      join(target, "keep"),
+      join(d.stateDirectory, ".portfolio-candidate-link"),
+    ]) {
+      assert.ok(existsSync(kept), kept)
+    }
+    rmSync(loose, { recursive: true, force: true })
+    rmSync(target, { recursive: true, force: true })
+    rmSync(join(d.stateDirectory, ".portfolio-candidate-link"), { force: true })
+    await d.expectCode(0, ["rollback", "web"])
 
     // The ones that the orchestrator started do, so repairing them does not depend on that file.
     for (const service of ["web", "api", "rum"]) {
@@ -315,6 +365,43 @@ describe(
       await assertSettled(d, "1.0.0")
     })
 
+    it("names a stopped container of ours that no state records and never removes it without proof", async (t) => {
+      const d = await installation(t, releases)
+      const stray = uniqueName("stray").toLowerCase()
+      const labels = [
+        `--label`,
+        `io.portfolio.p3o.environment=${d.configuration.environmentId}`,
+        `--label`,
+        `io.portfolio.p3o.service=web`,
+        `--label`,
+        `io.portfolio.p3o.slot=b`,
+      ]
+      docker([
+        ...["run", "-d", "--name", stray, "--entrypoint", "sleep", ...labels],
+        ...[NODE_IMAGE, "60"],
+      ])
+      t.after(() => docker(["rm", "-f", "-v", stray], { allowFailure: true }))
+      docker(["stop", "-t", "2", stray])
+      const unproven = await d.expectCode(3, ["recover"])
+      const orphans = unproven.out.result?.orphans as { containerId: string; terminated: boolean }[]
+      assert.deepEqual(
+        orphans.map(({ containerId, terminated }) => [containerId, terminated]),
+        [[stray, false]]
+      )
+      assert.equal(
+        docker(["inspect", "--format", "{{.State.Status}}", stray]).stdout.trim(),
+        "exited"
+      )
+      const status = await d.expectCode(3, ["status"])
+      assert.match(
+        JSON.stringify(status.out.problems),
+        /"code":"orphan_slot_container","containerId":"[^"]*"[^}]*"cause":"it is stopped"/
+      )
+      docker(["rm", "-f", stray])
+      await d.expectCode(0, ["status"])
+      await assertSettled(d, "1.0.0")
+    })
+
     it("no command takes ready containers for a service when Nginx is gone", async (t) => {
       const d = await installation(t, releases)
       assert.equal(
@@ -376,12 +463,14 @@ describe(
       for (const command of [["status"], ["retire", "api"], ["retire"], args]) {
         await refused(d, command, /"service":"api","code":"orphan_slot_container"/)
       }
-      const { out } = await d.expectCode(0, ["recover"])
+      // Compose's container is not ours to stop or remove without proof: recover reports it.
+      const { out } = await d.expectCode(3, ["recover"])
       const [orphan] = out.result?.orphans as { service: string; terminated: boolean }[]
-      assert.deepEqual([orphan?.service, orphan?.terminated], ["api", true])
-      await d.expectCode(0, ["status"])
-      // Compose keeps what it created, stopped.
-      docker(["rm", d.composeId("api-b")])
+      assert.deepEqual([orphan?.service, orphan?.terminated], ["api", false])
+      assert.ok(d.containers("api").filter((entry) => / running$/.test(entry)).length >= 2)
+      // The operator removes what Compose created.
+      docker(["rm", "-f", "-v", d.composeId("api-b")])
+      await d.expectCode(0, ["recover"])
       await assertSettled(d, "1.1.0")
     })
   }

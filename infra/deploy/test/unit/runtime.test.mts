@@ -1077,7 +1077,10 @@ echo 'exited|0|0|2026-01-01T00:00:00Z'`)
         "rm -v old-one": { code: 1, err: "container is running: stop the container" },
         "rm -v absent": { code: 1, err: "Error: No such container: absent" },
       })
-      const input = { keep: ["active-one"], recorded: ["absent", "recorded-one", "active-one"] }
+      const input = {
+        keep: ["active-one"],
+        recorded: ["old-one", "absent", "recorded-one", "active-one"],
+      }
       const cleanup =
         kind === "edge"
           ? await edgeRuntime().removeStopped({ service: "api", ...input })

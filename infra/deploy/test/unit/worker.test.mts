@@ -117,17 +117,15 @@ describe("worker promotion/rollback protocol (T43)", () => {
           entry["container_id"] === "worker-a-live"
       )
     )
-    // The next promotion overwrites the record that still named worker-a-live.
+    // The next promotion overwrites the record that still named worker-a-live, so it is no longer
+    // proven to be ours and stays reported.
     assert.equal((await orchestrator.promote("sha256:second")).retired, true)
     failing = false
     assert.equal((await orchestrator.promote("sha256:third")).retired, true)
     const state = await f.store.readService("worker")
     assert.equal(state.slots.b.containerId, "worker-b-g6-fake")
-    assert.deepEqual([...fake.removed].sort(), [
-      "worker-a-g5-fake",
-      "worker-a-live",
-      "worker-b-g4-fake",
-    ])
+    assert.deepEqual([...fake.removed].sort(), ["worker-a-g5-fake", "worker-b-g4-fake"])
+    assert.ok(logs.some((entry) => entry["event"] === "deploy.worker.container-unproven"))
     for (const { keep, recorded } of requests) {
       assert.equal(
         recorded.some((id) => keep.includes(id)),
@@ -162,7 +160,7 @@ describe("worker promotion/rollback protocol (T43)", () => {
     await orchestrator.promote("sha256:next")
     assert.equal(attempts.filter((id) => id === "worker-a-live").length, 1)
     await orchestrator.promote("sha256:second")
-    assert.equal(attempts.filter((id) => id === "worker-a-live").length, 2)
+    assert.equal(attempts.filter((id) => id === "worker-a-live").length, 3)
   })
 
   it("never removes a worker that is active, draining or in the draining history", async () => {
@@ -962,8 +960,11 @@ describe("a worker that no state records", () => {
       }
       assert.deepEqual([fake.started, fake.signals], [[], []])
       fake.release("stray")
+      // Before the intent is saved the stray is reported; once this operation claims the slot, it is
+      // the old stopped container that the new intent proves and removes.
       assert.equal((await worker.promote("sha256:next")).retired, true)
-      assert.ok(fake.removed.includes("stray"))
+      // The intent of this promotion claims its target slot, not the other one.
+      assert.equal(fake.removed.includes("stray"), slot === "b")
     }
   })
 })

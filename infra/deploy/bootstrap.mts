@@ -92,10 +92,10 @@ const inService = async (
   include: string,
   recorded?: ServiceState
 ): Promise<InitialContainer> => {
-  const occupants = {
-    a: await occupantsOf(options, service, "a"),
-    b: await occupantsOf(options, service, "b"),
-  }
+  // Stopped containers record nothing and are not signalled; recover() reports the unrecorded ones.
+  const present = async (slot: Slot) =>
+    (await occupantsOf(options, service, slot)).filter((occupant) => occupant.stopped !== true)
+  const occupants = { a: await present("a"), b: await present("b") }
   const active = recorded?.slots[activeSlotOf(recorded)]
   const included = service === "worker" ? undefined : parseActiveSlotFromUpstreams(include, service)
   const slot = active?.slot ?? included ?? (occupants.a.length > 0 ? "a" : "b")

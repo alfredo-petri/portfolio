@@ -1,62 +1,84 @@
-// The directory where a candidate configuration is written and tested. The CLI clears it as root, so
-// what it removes is only what a marker says that it wrote itself.
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-} from "node:fs"
+// The private directory where an operation writes and tests its candidate configuration. Each
+// operation creates a new one inside the state directory, which belongs to the CLI user, and removes
+// only that one, by the identity that it saw when it created it.
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs"
 import { join } from "node:path"
 
-import { OrchestratorError, writeDurably } from "./state.mts"
+export const CANDIDATE_PREFIX = ".portfolio-candidate-"
 
-export const CANDIDATE_DIRECTORY_REFUSED = "candidate_directory_refused"
+export type CandidateDirectory = {
+  readonly path: string
+  readonly dev: number
+  readonly ino: number
+}
 
-// The names of the entries that the CLI is about to write, saved before the first of them.
-const MARKER = ".portfolio-candidate"
-const UNFINISHED_MARKER = `${MARKER}.tmp`
+// A directory is ours only when its name has our prefix, it is a directory, it belongs to this user
+// and nobody else has any access to it.
+export const isOwnCandidate = (path: string): boolean => {
+  let stats
+  try {
+    stats = lstatSync(path)
+  } catch {
+    return false
+  }
+  return stats.isDirectory() && stats.uid === process.getuid?.() && (stats.mode & 0o777) === 0o700
+}
 
-const isEntryName = (value: unknown): value is string =>
-  typeof value === "string" && value !== "" && !value.includes("/") && ![".", ".."].includes(value)
+export const createCandidateDirectory = (stateDirectory: string): CandidateDirectory => {
+  mkdirSync(stateDirectory, { recursive: true, mode: 0o700 })
+  const path = mkdtempSync(join(stateDirectory, CANDIDATE_PREFIX))
+  chmodSync(path, 0o700)
+  const stats = lstatSync(path)
+  if (!stats.isDirectory() || stats.uid !== process.getuid?.()) {
+    rmSync(path, { recursive: true, force: true })
+    throw new Error(`cannot create a private candidate directory in ${stateDirectory}`)
+  }
+  return { path, dev: stats.dev, ino: stats.ino }
+}
 
-// Throws when the directory holds anything that the CLI did not write.
-export const ownCandidateEntries = (directory: string): readonly string[] => {
-  if (!existsSync(directory)) return []
-  const found = readdirSync(directory).filter((entry) => entry !== UNFINISHED_MARKER)
-  if (found.length === 0) return []
-  let names: readonly string[] = []
-  if (found.includes(MARKER)) {
+// Neither a link nor another directory that took the name is removed.
+export const removeCandidateDirectory = (directory: CandidateDirectory): boolean => {
+  let stats
+  try {
+    stats = lstatSync(directory.path)
+  } catch {
+    return true
+  }
+  if (!stats.isDirectory() || stats.dev !== directory.dev || stats.ino !== directory.ino) {
+    return false
+  }
+  rmSync(directory.path, { recursive: true, force: true })
+  return true
+}
+
+// What an operation that died left inside the state directory. Only a directory with our prefix,
+// owner and mode, and never a link, is ours to remove.
+export const sweepCandidateDirectories = (stateDirectory: string): string[] => {
+  let entries: string[]
+  try {
+    entries = readdirSync(stateDirectory)
+  } catch {
+    return []
+  }
+  const removed: string[] = []
+  for (const entry of entries) {
+    if (!entry.startsWith(CANDIDATE_PREFIX)) continue
+    const path = join(stateDirectory, entry)
+    if (!isOwnCandidate(path)) continue
     try {
-      const saved: unknown = JSON.parse(readFileSync(join(directory, MARKER), "utf8"))
-      if (Array.isArray(saved) && saved.every(isEntryName)) names = [...saved, MARKER]
+      rmSync(path, { recursive: true, force: true })
+      removed.push(path)
     } catch {
-      // It proves nothing, so every entry is somebody else's.
+      // A later operation tries again; the directory is not empty of what another process holds.
     }
   }
-  const strangers = found.filter((entry) => !names.includes(entry))
-  if (strangers.length === 0) return found
-  throw new OrchestratorError(
-    CANDIDATE_DIRECTORY_REFUSED,
-    `${directory} holds entries that this CLI did not write (${strangers.slice(0, 5).join(", ")}); nothing in it was changed`,
-    { directory, entries: strangers }
-  )
+  return removed
 }
 
 export const clearCandidateDirectory = (directory: string): void => {
-  // The marker goes last: until then it accounts for what is left.
-  for (const entry of ownCandidateEntries(directory).filter((name) => name !== MARKER)) {
-    rmSync(join(directory, entry), { recursive: true, force: true })
-  }
-  for (const entry of [MARKER, UNFINISHED_MARKER]) rmSync(join(directory, entry), { force: true })
-}
-
-export const prepareCandidateDirectory = (directory: string, names: readonly string[]): void => {
-  clearCandidateDirectory(directory)
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   chmodSync(directory, 0o700)
-  writeDurably(join(directory, UNFINISHED_MARKER), JSON.stringify([...new Set(names)]))
-  renameSync(join(directory, UNFINISHED_MARKER), join(directory, MARKER))
+  for (const entry of readdirSync(directory)) {
+    rmSync(join(directory, entry), { recursive: true, force: true })
+  }
 }

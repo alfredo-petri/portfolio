@@ -125,16 +125,28 @@ export const inspectInstallation = async (options: InspectionOptions): Promise<I
       })
     }
     const known = [
-      active.containerId,
-      ...drainingOf(state).map(({ containerId }) => containerId),
-    ].filter((id) => id !== null)
+      ...SLOTS.flatMap((slot) => {
+        const record = state.slots[slot]
+        return [
+          record.containerId,
+          ...(record.drainingProcesses ?? []).map((entry) => entry.containerId),
+        ]
+      }),
+    ].filter((id): id is string => id !== null)
     for (const slot of SLOTS) {
       try {
         for (const occupant of await options.occupants(service, slot)) {
           if (known.some((recorded) => isOccupant(recorded, occupant))) continue
+          // A stopped container of somebody else, such as a stopped service of Compose, is not a
+          // running slot occupant; one that wears our own labels is ours and must be accounted for.
+          if (occupant.stopped && occupant.managed !== true) continue
           doubts.push({
             ...{ service, code: "orphan_slot_container", containerId: occupant.name },
-            ...(occupant.created ? { cause: "it was created and never started" } : {}),
+            ...(occupant.created
+              ? { cause: "it was created and never started" }
+              : occupant.stopped
+                ? { cause: "it is stopped" }
+                : {}),
           })
         }
       } catch (error) {

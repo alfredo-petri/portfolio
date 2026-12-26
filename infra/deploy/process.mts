@@ -41,6 +41,16 @@ export const runProcess = (
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
     const timer = setTimeout(() => {
+      // The child leads a session and process group of our own making: end both, so no grandchild
+      // (a shell running nginx -t, for instance) keeps pipes or the lock of the commands open. No
+      // other group is ever signalled.
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL")
+        } catch {
+          // It already ended.
+        }
+      }
       child.kill("SIGKILL")
       // A grandchild may keep the pipes open after the command dies; do not wait for it.
       child.stdout.destroy()

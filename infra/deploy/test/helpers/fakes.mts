@@ -121,12 +121,24 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
       }
       return flags.terminateExits
     },
-    removeStopped: async ({ keep, recorded }) => {
-      const targets = [...new Set([...stopped, ...recorded])].filter(
-        (id) => !keep.includes(id) && stopped.has(id) && !removed.includes(id)
-      )
+    removeStopped: async ({ keep, recorded, intentSlots = [] }) => {
+      const leftBehind: { containerId: string; name: string; slot?: string }[] = []
+      const targets: string[] = []
+      for (const id of new Set([...stopped, ...recorded])) {
+        if (keep.includes(id) || (removed.includes(id) && !stopped.has(id))) continue
+        const instance = instances.get(id)
+        const proved =
+          recorded.some((entry) => entry === id || id.startsWith(entry)) ||
+          (instance !== undefined && intentSlots.includes(instance.slot))
+        if (!proved) {
+          if (instance) leftBehind.push({ containerId: id, name: id, slot: instance.slot })
+          continue
+        }
+        if (stopped.has(id)) targets.push(id)
+      }
       removed.push(...targets)
-      return cleanupOf(targets)
+      const cleanup = cleanupOf(targets)
+      return { ...cleanup, leftBehind }
     },
   }
   const crash = (containerId: string) => {
@@ -247,16 +259,27 @@ export const fakeWorkerRuntime = (
       requireObservable()
       return !exited.has(instance.containerId)
     },
-    removeStopped: async ({ keep, recorded }) => {
-      const stopped = [...new Set([...exited, ...recorded])].filter(
-        (id) => !keep.includes(id) && exited.has(id) && !gone.has(id)
-      )
+    removeStopped: async ({ keep, recorded, intentSlots = [] }) => {
+      const leftBehind: { containerId: string; name: string; slot?: string }[] = []
+      const stopped: string[] = []
+      for (const id of new Set([...exited, ...recorded])) {
+        const instance = instances.get(id)
+        if (keep.includes(id)) continue
+        const proved =
+          recorded.some((entry) => entry === id || id.startsWith(entry)) ||
+          (instance !== undefined && intentSlots.includes(instance.slot))
+        if (!proved) {
+          if (instance) leftBehind.push({ containerId: id, name: id, slot: instance.slot })
+          continue
+        }
+        if (exited.has(id) && !gone.has(id)) stopped.push(id)
+      }
       for (const id of stopped) {
         calls.push({ action: "remove", containerId: id })
         gone.add(id)
       }
       removed.push(...stopped)
-      return cleanupOf(stopped)
+      return { ...cleanupOf(stopped), leftBehind }
     },
   }
   return {

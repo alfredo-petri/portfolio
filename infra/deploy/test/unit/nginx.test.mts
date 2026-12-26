@@ -1,7 +1,6 @@
 import assert from "node:assert/strict"
 import {
   chmodSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -499,63 +498,6 @@ describe("edge slot failure injection (T32)", () => {
     assert.equal(observed.rootMode, 0o700, "the candidate directory must stay private")
     assert.equal(observed.dirMode, 0o700, "copied candidate directories must stay private")
     assert.equal(readdirSync(f.paths.candidateDir).length, 0)
-  })
-
-  it("clears only what it wrote itself in the candidate directory, and refuses one with anything else", async () => {
-    const f = fixture()
-    for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
-    const fakeRuntime = fakeEdgeRuntime()
-    const directory = f.paths.candidateDir
-    const contents = () =>
-      readdirSync(directory, { recursive: true, encoding: "utf8" })
-        .sort()
-        .map((name) => [name, statSync(join(directory, name)).mode])
-    const promote = (hooks?: (stage: string) => void, runtime = fakeEdgeRuntime()) =>
-      buildOrchestrator(f, runtime, fakeNginxController(), {}, hooks).promote("api", "sha256:next")
-    const refused = (error: unknown) =>
-      error instanceof OrchestratorError && error.code === "candidate_directory_refused"
-
-    // Somebody else's directory, also when it uses the same names.
-    for (const name of ["data", "nginx.conf"]) {
-      mkdirSync(join(directory, name))
-      writeFileSync(join(directory, name, "theirs"), "keep")
-      chmodSync(directory, 0o755)
-      const before = [contents(), statSync(directory).mode, await f.store.readService("api")]
-      await assert.rejects(() => promote(undefined, fakeRuntime), refused)
-      await buildOrchestrator(f, fakeRuntime, fakeNginxController()).recover()
-      assert.deepEqual(
-        [contents(), statSync(directory).mode, await f.store.readService("api")],
-        before
-      )
-      assert.deepEqual(fakeRuntime.started, [], "refused before anything was started")
-      rmSync(join(directory, name), { recursive: true })
-    }
-
-    // Something that appeared beside the files of an operation that died is not removed with them.
-    let killed = false
-    await assert.rejects(() =>
-      promote((stage) => {
-        if (stage !== "after-candidate-test" || killed) return
-        killed = true
-        writeFileSync(join(directory, "theirs"), "keep")
-        throw new Error("injected")
-      })
-    )
-    assert.ok(existsSync(join(directory, "nginx.conf")))
-    await assert.rejects(() => promote(), refused)
-    assert.equal(readFileSync(join(directory, "theirs"), "utf8"), "keep")
-    rmSync(join(directory, "theirs"))
-    // The rest is ours, also in another process.
-    assert.equal((await promote()).retired, true)
-    assert.deepEqual(readdirSync(directory), [])
-
-    // A marker that names something outside, or that is not ours, proves nothing.
-    writeFileSync(join(f.root, "outside"), "keep")
-    for (const marker of ['["../outside"]', '["."]', '[""]', "[", '{"length":1}']) {
-      writeFileSync(join(directory, ".portfolio-candidate"), marker)
-      await assert.rejects(() => promote(), refused, marker)
-      assert.ok(existsSync(join(f.root, "outside")))
-    }
   })
 
   it("preserves the original failure and handles the failed target when candidate cleanup fails", async () => {

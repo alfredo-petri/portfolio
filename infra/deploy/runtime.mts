@@ -594,26 +594,42 @@ const waitContainerReady = async (options: {
 // the state, which may predate the labels.
 const removeStoppedContainers = async (
   context: string,
+  environmentId: string,
   filters: readonly string[],
-  input: { readonly keep: readonly string[]; readonly recorded: readonly string[] }
+  input: {
+    readonly keep: readonly string[]
+    readonly recorded: readonly string[]
+    readonly intentSlots?: readonly string[]
+  }
 ): Promise<ContainerCleanup> => {
   const removed: { containerId: string; diagnostic: string }[] = []
   const failures: { containerId: string | null; error: string }[] = []
+  const leftBehind: { containerId: string; name: string; slot?: string }[] = []
   const kept = (id: string, name: string) =>
     input.keep.some((entry) => entry === name || entry.startsWith(id))
   const targets = new Set(input.recorded.filter((id) => !input.keep.includes(id)))
   try {
+    const format = ["{{.ID}}", "{{.Names}}"]
+      .concat(["slot", "environment", "service"].map((label) => `{{.Label "${LABEL}.${label}"}}`))
+      .join("|")
     const listed = await execDocker(context, [
       "ps",
       "-a",
       "--format",
-      "{{.ID}}|{{.Names}}",
+      format,
       ...filters,
       ...STOPPED_STATES.flatMap((status) => ["--filter", `status=${status}`]),
     ])
     for (const line of listed.stdout.split(/\r?\n/).filter(Boolean)) {
-      const [id = "", name = id] = line.split("|")
-      if (!kept(id, name)) targets.add(name)
+      const [id = "", name = id, slot = "", environment = "", labeled = ""] = line.split("|")
+      if (kept(id, name)) continue
+      const known = input.recorded.some((recorded) => recorded === name || id.startsWith(recorded))
+      const intended =
+        environment === environmentId &&
+        labeled !== "" &&
+        input.intentSlots?.includes(slot) === true
+      if (known || intended) targets.add(name)
+      else leftBehind.push({ containerId: name, name, ...(slot ? { slot } : {}) })
     }
   } catch (error) {
     failures.push({ containerId: null, error: errorText(error) })
@@ -630,7 +646,7 @@ const removeStoppedContainers = async (
       failures.push({ containerId, error: errorText(error) })
     }
   }
-  return { removed, failures }
+  return { removed, failures, leftBehind }
 }
 
 const signalContainer = async (context: string, container: string): Promise<void> => {
@@ -680,6 +696,11 @@ export type SlotOccupant = {
   readonly created?: boolean
   readonly digest?: string
   readonly generation?: number
+  // Carries this deployment environment's slot labels, so the orchestrator made it.
+  readonly managed?: boolean
+  readonly slot?: string
+  // It has ended; only reported when our own labels make it ours to account for.
+  readonly stopped?: boolean
 }
 
 // A recorded ID may be a name, a short ID or a full one.
@@ -714,9 +735,13 @@ export const occupantsOf = async (
       : []),
   ]
   const format = ["{{.ID}}", "{{.Names}}", "{{.State}}"]
-    .concat(["digest", "generation"].map((label) => `{{.Label "${LABEL}.${label}"}}`))
+    .concat(
+      ["digest", "generation", "slot", "environment", "service"].map(
+        (label) => `{{.Label "${LABEL}.${label}"}}`
+      )
+    )
     .join("|")
-  const states = ["created", "running", "paused", "restarting"]
+  const states = ["created", "running", "paused", "restarting", "exited", "dead"]
   const found = await Promise.all(
     searches.map((filters) =>
       execDocker(context, [
@@ -727,8 +752,26 @@ export const occupantsOf = async (
   )
   const lines = new Set(found.flatMap(({ stdout }) => stdout.split(/\r?\n/).filter(Boolean)))
   return [...lines].map((line) => {
-    const [id = "", name = id, state, digest = "", generation = ""] = line.split("|")
-    return { id, name, created: state === "created", digest, generation: Number(generation) }
+    const [
+      id = "",
+      name = id,
+      state,
+      digest = "",
+      generation = "",
+      slot = "",
+      environment = "",
+      labeled = "",
+    ] = line.split("|")
+    return {
+      id,
+      name,
+      created: state === "created",
+      digest,
+      generation: Number(generation),
+      ...(slot ? { slot } : {}),
+      managed: environment === environmentId && labeled === service,
+      ...(state === "exited" || state === "dead" ? { stopped: true } : {}),
+    }
   })
 }
 
@@ -878,7 +921,13 @@ export class DockerWorkerRuntime implements WorkerRuntime {
         },
       },
     })
-    return { service: "worker", slot, digest, generation, containerId: containerName }
+    return {
+      service: "worker",
+      slot,
+      digest,
+      generation,
+      containerId: containerName,
+    }
   }
 
   async waitReady(instance: WorkerInstance, timeoutMs: number): Promise<boolean> {
@@ -894,7 +943,10 @@ export class DockerWorkerRuntime implements WorkerRuntime {
 
   async liveInSlot(input: { slot: Slot; except?: readonly string[] }): Promise<string[]> {
     return (await occupantsOf(this.options, "worker", input.slot))
-      .filter((entry) => !input.except?.some((recorded) => isOccupant(recorded, entry)))
+      .filter(
+        (entry) =>
+          entry.stopped !== true && !input.except?.some((recorded) => isOccupant(recorded, entry))
+      )
       .map(({ name }) => name)
   }
 
@@ -920,9 +972,11 @@ export class DockerWorkerRuntime implements WorkerRuntime {
   async removeStopped(input: {
     keep: readonly string[]
     recorded: readonly string[]
+    intentSlots?: readonly Slot[]
   }): Promise<ContainerCleanup> {
     return removeStoppedContainers(
       this.options.context,
+      this.options.environmentId,
       slotFilters(this.options.environmentId, "worker"),
       input
     )
@@ -1006,7 +1060,7 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
         },
       },
     })
-    return { ...input, containerId: containerName }
+    return { ...input, containerId: containerName, managed: true }
   }
 
   // The label written when the container was created is immutable and available to any process. A
@@ -1051,9 +1105,18 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
   }): Promise<EdgeSlotInstance[]> {
     const { service, slot, except = [] } = input
     return (await occupantsOf(this.options, service, slot))
-      .filter((entry) => !except.some((recorded) => isOccupant(recorded, entry)))
-      .map(({ name, digest = "", generation = 0 }) => ({
-        ...{ service, slot, digest, generation, containerId: name },
+      .filter(
+        (entry) => entry.stopped !== true && !except.some((recorded) => isOccupant(recorded, entry))
+      )
+      .map(({ name, digest = "", generation = 0, managed }) => ({
+        ...{
+          service,
+          slot,
+          digest,
+          generation,
+          containerId: name,
+          ...(managed !== undefined ? { managed } : {}),
+        },
       }))
   }
 
@@ -1065,9 +1128,11 @@ export class DockerEdgeSlotRuntime implements EdgeSlotRuntime {
     service: EdgeService
     keep: readonly string[]
     recorded: readonly string[]
+    intentSlots?: readonly Slot[]
   }): Promise<ContainerCleanup> {
     return removeStoppedContainers(
       this.options.context,
+      this.options.environmentId,
       slotFilters(this.options.environmentId, input.service),
       input
     )

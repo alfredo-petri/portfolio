@@ -128,7 +128,10 @@ describe("operator CLI: killed in the middle", { timeout: 900_000 }, () => {
     await d.expectCode(0, ["promote", "web", digest("1.2.0")])
     await assertSettled(d, "1.2.0")
     assert.equal(d.otherInstance(), other)
-    assert.deepEqual(readdirSync(d.nginx.candidateDir), [])
+    assert.deepEqual(
+      readdirSync(d.stateDirectory).filter((name) => name.startsWith(".portfolio-candidate-")),
+      []
+    )
   })
 
   it("the worker at its last probe: rollback() is the way out when the new one is down", async (t) => {
@@ -263,10 +266,28 @@ fi`
             when === "during" ? { shim: during } : {}
           )
           if (when === "after") {
-            // What was removed cannot be started, and what was only created never runs.
+            // What was removed cannot be started, and what was only created never runs. The intent
+            // was already proven and cleared, so a created container that appears now is not ours
+            // to remove: it is reported until the operator removes it.
             assert.equal((await client.finish()) === 0, command === "create", label)
-            assert.equal((await d.cli(["status"])).code, command === "create" ? 3 : 0, label)
-            await d.expectCode(0, ["retire", service])
+            const status = await d.cli(["status"])
+            if (command !== "create") {
+              assert.equal(status.code, 0, label)
+              await d.expectCode(0, ["retire", service])
+            } else {
+              assert.equal(status.code, 3, label)
+              const problem = (status.out.problems ?? []).find(
+                ({ code }) => code === "orphan_slot_container"
+              )
+              assert.match(String(problem?.cause), /created/, label)
+              const retire = await d.cli(["retire", service])
+              assert.ok(
+                [1, 3].includes(retire.code ?? 0),
+                `${label}: ${JSON.stringify(retire.out)}`
+              )
+              docker(["rm", "-f", problem?.containerId as string])
+              await d.expectCode(0, ["retire", service])
+            }
           }
           await settled(d, service, next)
         }

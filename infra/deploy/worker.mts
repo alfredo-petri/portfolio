@@ -10,6 +10,7 @@ import {
   type Unavailable,
   type UnavailableAlert,
 } from "./health.mts"
+import { ownedBy, ownsInstance } from "./owned.mts"
 import {
   activeContainerIdFor,
   activeSlotOf,
@@ -33,6 +34,7 @@ export type WorkerInstance = {
   readonly digest: string
   readonly generation: number
   readonly containerId: string
+  readonly managed?: boolean
 }
 
 export type WorkerExit = {
@@ -62,6 +64,7 @@ export interface WorkerRuntime {
   removeStopped(input: {
     keep: readonly string[]
     recorded: readonly string[]
+    intentSlots?: readonly Slot[]
   }): Promise<ContainerCleanup>
 }
 
@@ -273,9 +276,11 @@ export class WorkerOrchestrator {
       const history = records.flatMap((record) =>
         (record.drainingProcesses ?? []).map((entry) => entry.containerId)
       )
+      const ownership = ownedBy(await this.options.store.readService("worker"), alsoRecorded)
       cleanup = await this.options.runtime.removeStopped({
         keep: [...ids(false), ...history],
         recorded: [...new Set([...ids(true), ...alsoRecorded])],
+        ...(ownership.intentSlots.length > 0 ? { intentSlots: ownership.intentSlots } : {}),
       })
     } catch (error) {
       cleanup = {
@@ -299,6 +304,20 @@ export class WorkerOrchestrator {
         error,
       })
     }
+    for (const entry of cleanup.leftBehind ?? []) {
+      this.options.onLog?.({
+        event: "deploy.worker.container-unproven",
+        container_id: entry.containerId,
+        ...(entry.slot ? { slot: entry.slot } : {}),
+      })
+    }
+  }
+
+  private async signalOwned(instance: WorkerInstance): Promise<void> {
+    const state = await this.options.store.readService("worker")
+    const ownership = ownedBy(state)
+    if (!ownsInstance(ownership, instance)) return
+    await this.options.runtime.signalTerm(instance)
   }
 
   // The state is only true while each slot has the containers that it records and no other: a second
@@ -344,7 +363,10 @@ export class WorkerOrchestrator {
     const state = await this.options.store.readService("worker")
     if (Object.values(state.slots).every((record) => !record.retirementBlockedAt)) return state
     await this.refuseUnrecorded(state)
-    for (const record of Object.values(state.slots)) {
+    // The intent still in the state proves the stopped leftovers of its slot are ours.
+    await this.removeStopped()
+    const current = await this.options.store.readService("worker")
+    for (const record of Object.values(current.slots)) {
       if (!record.retirementBlockedAt) continue
       const ended = { ...record }
       Reflect.deleteProperty(ended, "retirementBlockedAt")
@@ -360,7 +382,7 @@ export class WorkerOrchestrator {
     let cause = "it did not exit in time"
     try {
       if (await this.options.runtime.isAlive(instance)) {
-        await this.options.runtime.signalTerm(instance)
+        await this.signalOwned(instance)
       }
       const { drainTimeoutMs } = this.options.timing
       stopped = (await this.options.runtime.waitExited(instance, drainTimeoutMs)).exited
@@ -597,6 +619,9 @@ export class WorkerOrchestrator {
         ...(knownContainerIds.length > 0 ? { knownContainerIds } : {}),
       })
     )
+    // A container that another dead operation left created in this slot is ours by the intent saved
+    // above; while it is only created it is removed here, before it could be started.
+    await this.removeStopped()
     let ready: boolean
     let readinessError: unknown
     try {
@@ -730,7 +755,7 @@ export class WorkerOrchestrator {
           { service: "worker", mode, targetSlot, activeSlot }
         )
       }
-      await this.step("shutdown", () => this.options.runtime.signalTerm(oldInstance))
+      await this.step("shutdown", () => this.signalOwned(oldInstance))
     }
     this.options.onLog?.({
       event: "deploy.worker.promoted",

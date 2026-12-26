@@ -1,5 +1,14 @@
 import assert from "node:assert/strict"
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { spawn } from "node:child_process"
+import {
+  closeSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
@@ -7,7 +16,7 @@ import { describe, it, type TestContext } from "node:test"
 import { COMMANDS, EXIT, perform, type Installation, type Request } from "../../command.mts"
 import { observeHealth, type SlotHealth } from "../../health.mts"
 import { inspectInstallation } from "../../inspection.mts"
-import { runProcess, runProcessSync } from "../../process.mts"
+import { lendToChildren, runProcess, runProcessSync } from "../../process.mts"
 import type { SlotOccupant } from "../../runtime.mts"
 import { StateStore, type Service, type Slot, type SlotRecord } from "../../state.mts"
 import { createModelFixture, type ModelFixture } from "../helpers/model-fixture.mts"
@@ -345,6 +354,47 @@ describe("processes that an operation starts", () => {
     ]) {
       const [pid, group, session] = stdout.trim().split(" ")
       assert.deepEqual([group, session], [pid, pid])
+    }
+  })
+
+  it("end their whole session at the limit, so no grandchild keeps the lock of the commands", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-process-"))
+    const lock = join(directory, ".deploy.children.flock")
+    const descriptor = openSync(lock, "w")
+    const unlock = lendToChildren(descriptor)
+    const holder = spawn("sh", ["-c", "sleep 30 & wait"], { detached: true, stdio: "ignore" })
+    try {
+      const flock = () => runProcessSync("flock", ["-n", lock, "true"], { timeoutMs: 5_000 })
+      unlock()
+      closeSync(descriptor)
+      await assert.rejects(
+        () =>
+          runProcess("sh", ["-c", "sh -c 'sleep 30 & wait' & wait"], {
+            env: process.env,
+            timeoutMs: 300,
+            label: "nginx -t",
+          }),
+        /^Error: nginx -t timed out after 300 ms$/
+      )
+      assert.equal(flock().status, 0, "the timed command took every descendant with it")
+      assert.equal(holder.exitCode, null)
+      assert.equal(holder.signalCode, null)
+      assert.doesNotThrow(() => process.kill(-(holder.pid ?? 0), 0), "the other group is alive")
+    } finally {
+      unlock()
+      try {
+        closeSync(descriptor)
+      } catch {
+        // Already closed.
+      }
+      if (holder.pid) {
+        try {
+          process.kill(-holder.pid, "SIGKILL")
+        } catch {
+          // Gone.
+        }
+      }
+      rmSync(directory, { recursive: true, force: true })
     }
   })
 

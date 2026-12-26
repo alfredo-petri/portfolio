@@ -85,6 +85,12 @@ export type ContainerCleanup = {
   // The diagnostic is the redacted status and last output, taken before the removal.
   readonly removed: readonly { readonly containerId: string; readonly diagnostic: string }[]
   readonly failures: readonly { readonly containerId: string | null; readonly error: string }[]
+  // Stopped containers that neither the state nor a durable intent claims, so they were left.
+  readonly leftBehind?: readonly {
+    readonly containerId: string
+    readonly name: string
+    readonly slot?: string
+  }[]
 }
 
 export type ServiceState = {
@@ -493,7 +499,7 @@ export class StateStore {
   }
 
   private writeAtomic(path: string, content: string): void {
-    mkdirSync(this.directory, { recursive: true })
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     this.beforeWrite?.(path)
     const previous = existsSync(path) ? readFileSync(path, "utf8") : undefined
     const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`
@@ -592,7 +598,7 @@ export class StateStore {
   // reload would act in the middle of the next operation. So they inherit a second lock, and an
   // operation only begins once the ones of every earlier operation have ended.
   async acquireLock(purpose: string): Promise<() => Promise<void>> {
-    mkdirSync(this.directory, { recursive: true })
+    mkdirSync(this.directory, { recursive: true, mode: 0o700 })
     const recordPath = join(this.directory, ".deploy.lock")
     const lockPath = join(this.directory, ".deploy.flock")
     const descriptor = openLockFile(lockPath)
