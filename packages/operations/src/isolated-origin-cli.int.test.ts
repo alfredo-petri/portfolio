@@ -1,5 +1,8 @@
 import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
@@ -282,6 +285,48 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     const registered = cli(["register", "--confirm", registerCode], { switchedAt })
     expect(registered.code, registered.stderr).toBe(0)
     expect(registered.stdout).toContain('path="/origin/18/docker"')
+    // The evaluator reads exactly the state that the CLI wrote, under origins/<id>/origin.json.
+    const stateText = dockerOk(
+      ...["run", "--rm", "--network", "none", "-v", `${names.state}:/state:ro`],
+      ...["--entrypoint", "cat", JOB, "/state/origin.json"]
+    )
+    const stateDir = mkdtempSync(join(tmpdir(), "portfolio-origins-"))
+    try {
+      mkdirSync(join(stateDir, ORIGIN_ID))
+      writeFileSync(join(stateDir, ORIGIN_ID, "origin.json"), stateText, { mode: 0o600 })
+      const evaluated = spawnSync(
+        "python3",
+        [
+          "-c",
+          `import importlib.util, json, pathlib, sys, datetime
+spec = importlib.util.spec_from_file_location("evaluator", sys.argv[1])
+e = importlib.util.module_from_spec(spec); spec.loader.exec_module(e)
+origins = e.observe_origins(pathlib.Path(sys.argv[2]))
+state = json.loads(pathlib.Path(sys.argv[3]).read_text())
+due = datetime.datetime.fromisoformat(state["discardAfter"]).timestamp()
+before = e.Findings(); e.check_origins(before, origins, due - 1)
+after = e.Findings(); e.check_origins(after, origins, due + 1)
+print(json.dumps({"origins": len(origins), "before": sorted(before.problems["erasure-origin-expiry"]), "after": sorted(after.problems["erasure-origin-expiry"]), "unknown": sorted(after.unknown)}))`,
+          join(ROOT, "infra/alerting/evaluator.py"),
+          stateDir,
+          join(stateDir, ORIGIN_ID, "origin.json"),
+        ],
+        { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } }
+      )
+      expect(evaluated.status, evaluated.stderr).toBe(0)
+      const report = JSON.parse(evaluated.stdout) as {
+        origins: number
+        before: string[]
+        after: string[]
+        unknown: string[]
+      }
+      expect(report.origins).toBe(1)
+      expect(report.before).toEqual([])
+      expect(report.after).toContain("an isolated origin is due for discard")
+      expect(report.unknown).not.toContain("erasure-origin-expiry")
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true })
+    }
     expect(registered.stdout).toContain(`switched_at=${switchedAt}`)
     expect(cli(["status"])).toMatchObject({ code: 0, stderr: "" })
     const early = cli(["discard", "--dry-run"], {

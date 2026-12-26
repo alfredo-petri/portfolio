@@ -40,9 +40,25 @@ const storage = {
   PORTFOLIO_R2_CHECKSUM: optional(TRANSPORT),
 } as const
 
+// The single-key pair is only read when the full history is absent. The key it resolves to enters
+// every digest that has PORTFOLIO_SIGNING_PUBLIC_KEYS; the variable names do not.
+const alternativeKeys = {
+  PORTFOLIO_SIGNING_KEY_REF: optional(
+    out(
+      "only read when PORTFOLIO_SIGNING_PUBLIC_KEYS is absent; the resolved key enters the digest"
+    )
+  ),
+  PORTFOLIO_SIGNING_PUBLIC_KEY: optional(
+    out(
+      "only read when PORTFOLIO_SIGNING_PUBLIC_KEYS is absent; the resolved key enters the digest"
+    )
+  ),
+} as const
+
 const stage = {
   PORTFOLIO_RESTORATION_DIRECTORY: IN,
   PORTFOLIO_SIGNING_PUBLIC_KEYS: IN,
+  ...alternativeKeys,
   PORTFOLIO_AGE_IDENTITY_FILE: IN,
   PORTFOLIO_CONFIG_INVENTORY_FILE: IN,
   PORTFOLIO_RESTORE_DATABASE_URL: IN,
@@ -91,6 +107,7 @@ export const COMMANDS = {
       ...storage,
       PORTFOLIO_RESTORATION_DIRECTORY: IN,
       PORTFOLIO_SIGNING_PUBLIC_KEYS: IN,
+      ...alternativeKeys,
       PORTFOLIO_CONFIG_INVENTORY_FILE: IN,
     },
     work: {
@@ -106,7 +123,12 @@ export const COMMANDS = {
   "fetch-backup --set-aside": command({
     confirmation: true,
     arguments: { batch: IN },
-    env: { ...storage, PORTFOLIO_RESTORATION_DIRECTORY: IN, PORTFOLIO_SIGNING_PUBLIC_KEYS: IN },
+    env: {
+      ...storage,
+      PORTFOLIO_RESTORATION_DIRECTORY: IN,
+      PORTFOLIO_SIGNING_PUBLIC_KEYS: IN,
+      ...alternativeKeys,
+    },
     work: {
       erasures: { ...IN, access: "rw" },
       hold: { ...IN, access: "rw" },
@@ -124,6 +146,7 @@ export const COMMANDS = {
     env: {
       PORTFOLIO_RESTORATION_DIRECTORY: IN,
       PORTFOLIO_SIGNING_PUBLIC_KEYS: IN,
+      ...alternativeKeys,
       PORTFOLIO_AGE_IDENTITY_FILE: IN,
       PORTFOLIO_CONFIG_INVENTORY_FILE: IN,
       PORTFOLIO_RESTORED_CONFIG_FILE: IN,
@@ -141,6 +164,7 @@ export const COMMANDS = {
     env: {
       PORTFOLIO_RESTORATION_DIRECTORY: IN,
       PORTFOLIO_SIGNING_PUBLIC_KEYS: IN,
+      ...alternativeKeys,
       PORTFOLIO_AGE_IDENTITY_FILE: IN,
       PORTFOLIO_RESTORATION_AUTHORIZATION_FILE: IN,
       PORTFOLIO_RESTORE_DATABASE_URL: out("only gives the time; nothing of that database is used"),

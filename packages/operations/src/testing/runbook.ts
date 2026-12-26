@@ -14,6 +14,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { COMMANDS, commandOf, type CommandInputs } from "./command-inputs.ts"
+import { EXPECTED_RUNBOOK_STEPS } from "./runbook-expected.ts"
 
 const ROOT = fileURLToPath(new URL("../../../../", import.meta.url))
 const START = "### Roteiro de restauração e descarte da origem (P3x)"
@@ -29,6 +30,46 @@ export const readRunbook = (guide: string): Runbook => {
   const of = (language: string): string[] =>
     blocks.filter(([, found]) => found === language).map(([, , body]) => body!)
   return { sh: of("sh"), json: of("json"), dotenv: of("dotenv"), text }
+}
+
+// Shell blocks are compared as statements: comments, indentation and continuation lines do not
+// count. Everything else, including the order of the lines, is part of the plan.
+export const canonicalBlock = (block: string): string => {
+  const joined = block
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/\s+#.*$/, "")
+        .replace(/^\s*#.*$/, "")
+        .trimEnd()
+    )
+    .join("\n")
+    .replace(/\\\n\s*/g, " ")
+  return joined
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "")
+    .join("\n")
+}
+
+// The expected runbook itself, step by step, in the order the operator must run it.
+export const inspectPlan = (guide: string): string[] => {
+  const problems: string[] = []
+  const { sh } = readRunbook(guide)
+  if (sh.length !== EXPECTED_RUNBOOK_STEPS.length) {
+    problems.push(
+      `the runbook has ${sh.length} shell blocks, expected ${EXPECTED_RUNBOOK_STEPS.length}`
+    )
+  }
+  for (let index = 0; index < Math.max(sh.length, EXPECTED_RUNBOOK_STEPS.length); index += 1) {
+    const expected = EXPECTED_RUNBOOK_STEPS[index]
+    const actual = sh[index]
+    if (expected === undefined || actual === undefined) continue
+    if (canonicalBlock(actual) !== canonicalBlock(expected.content)) {
+      problems.push(`block ${index} (${expected.id}) does not match the expected step`)
+    }
+  }
+  return problems
 }
 
 // Files that the operator writes from the dotenv blocks, in the order of the guide.
@@ -57,36 +98,56 @@ const PLACEHOLDERS: Record<string, string> = {
 // call. Everything else in the blocks is the real bash and coreutils over a temporary directory.
 const STUB = `#!/usr/bin/env bash
 state=$RUNBOOK_ROOT/state name=\${0##*/} line=" $* "
+mkdir -p "$RUNBOOK_ROOT/calls"
 call=$RUNBOOK_ROOT/calls/$(printf %04d "$(ls "$RUNBOOK_ROOT/calls" | wc -l)")
 printf '%s\\0' "$name" "$@" > "$call.args"
 : > "$call.env"
 previous=
+last=
 for arg in "$@"; do
   [ "$previous" != --env-file ] || { cat "$arg" && echo; } >> "$call.env"
   previous=$arg
+  last=$arg
 done
+modefile=$state/origin-mode
+[ -f "$modefile" ] || echo 1777 > "$modefile"
 case "$name $line" in
   docker*" ps "*service=api* | docker*" ps "*service=worker*) ;;
   docker*" ps "*) [ ! -e "$state/up" ] || echo c0ffee ;;
   docker*" rm c0ffee "*) rm -f "$state/up" ;;
-  docker*"stat -c %a"*" sh 0 ") echo 0 ;;
-  docker*"stat -c %a"*) echo 1777 ;;
-  "systemctl  show "*) [ -e "$state/masked" ] && echo masked || echo loaded ;;
+  docker*" exec "*pg_isready*) [ ! -e "$state/unhealthy" ] ;;
+  docker*"stat -c %a /origin"*)
+    if [ -n "$last" ]; then printf '%s\n' "$last" > "$modefile"; fi
+    cat "$modefile" ;;
+  "systemctl  show "*)
+    if [ -e "$state/masked" ]; then echo masked
+    elif [ -f "$RUNBOOK_ROOT/units/portfolio.service" ]; then echo loaded
+    else echo not-found; fi ;;
   "systemctl  mask "*) : > "$state/masked" ;;
   "systemctl  unmask "*) rm -f "$state/masked" ;;
+  "systemctl  enable portfolio.service "*) : > "$state/enabled" ;;
   "systemctl  reload-or-restart "*) : > "$state/up" ;;
   findmnt*) echo "ramfs rw,mode=0700" ;;
   mountpoint*) exit 1 ;;
   umount*) rm -rf "\${1:?}"/* ;;
 esac
 `
-const STUBBED = ["docker", "systemctl", "findmnt", "mountpoint", "mount", "umount", "chown"]
+const STUBBED = [
+  "docker",
+  "systemctl",
+  "findmnt",
+  "mountpoint",
+  "mount",
+  "umount",
+  "chown",
+  "sleep",
+]
 
 export type Call = { block: number; name: string; args: string[]; env: Record<string, string> }
 export type Execution = {
   problems: string[]
   calls: Call[]
-  paths: { work: string; keys: string; origin: string }
+  paths: { work: string; keys: string; origins: string; origin: string }
 }
 
 export const runBlocks = (runbook: Runbook): Execution => {
@@ -94,7 +155,8 @@ export const runBlocks = (runbook: Runbook): Execution => {
   const paths = {
     work: join(root, "work"),
     keys: join(root, "keys"),
-    origin: join(root, "origin"),
+    origins: join(root, "origins"),
+    origin: join(root, "origins", "origin-2026-12-25"),
   }
   const problems: string[] = []
   const calls: Call[] = []
@@ -141,12 +203,11 @@ export const runBlocks = (runbook: Runbook): Execution => {
       }
       writeFileSync(join(paths.origin, "audit.jsonl"), "{}\n")
       if (existsSync(join(paths.keys, "signing.env"))) return
-      writeFileSync(join(paths.keys, "signing.env"), "")
     }
     const local: ReadonlyArray<readonly [string, string]> = [
       ["/var/lib/portfolio/restoration/2026-12-25", paths.work],
       ["/run/portfolio-restore", paths.keys],
-      ["/var/lib/portfolio/origin/2026-12-25", paths.origin],
+      ["/var/lib/portfolio/origins", paths.origins],
       ["/etc/systemd/system", join(root, "units")],
       ["/etc/portfolio", join(root, "etc")],
     ]
@@ -186,6 +247,87 @@ export const runBlocks = (runbook: Runbook): Execution => {
       }
     })
     return { problems, calls, paths }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+export type Sandbox = {
+  root: string
+  paths: { work: string; keys: string; origins: string; origin: string }
+  run: (script: string) => { status: number | null; stdout: string; stderr: string }
+  editScript: (change: (text: string) => string) => void
+  state: (name: string) => boolean
+}
+
+// A sandbox with the script that the first two blocks of the guide write (step 1 and step 9), so
+// tests can exercise the shell functions of the runbook under controlled failures.
+export const withRunbookSandbox = <T>(
+  guide: string,
+  expectedBlocks: number,
+  work: (sandbox: Sandbox) => T
+): T => {
+  const root = mkdtempSync(join(tmpdir(), "portfolio-runbook-sandbox-"))
+  const paths = {
+    work: join(root, "work"),
+    keys: join(root, "keys"),
+    origins: join(root, "origins"),
+    origin: join(root, "origins", "origin-2026-12-25"),
+  }
+  try {
+    for (const name of ["bin", "home", "state", "etc", "units", "calls"]) {
+      mkdirSync(join(root, name))
+    }
+    for (const name of STUBBED) {
+      writeFileSync(join(root, "bin", name), STUB)
+      chmodSync(join(root, "bin", name), 0o700)
+    }
+    writeFileSync(join(root, "state", "up"), "")
+    writeFileSync(join(root, "state", "origin-mode"), "1777\n")
+    writeFileSync(join(root, "units", "portfolio.service"), "unit\n")
+    writeFileSync(join(root, "etc", "portfolio.env"), "")
+    writeFileSync(join(root, "etc", "erasure-export.env"), "DATABASE_URL=x\n")
+    const local: ReadonlyArray<readonly [string, string]> = [
+      ["/var/lib/portfolio/restoration/2026-12-25", paths.work],
+      ["/run/portfolio-restore", paths.keys],
+      ["/var/lib/portfolio/origins", paths.origins],
+      ["/etc/systemd/system", join(root, "units")],
+      ["/etc/portfolio", join(root, "etc")],
+    ]
+    const run = (script: string) => {
+      const result = spawnSync("bash", ["-eu", "-c", script], {
+        encoding: "utf8",
+        timeout: 60_000,
+        env: {
+          PATH: `${join(root, "bin")}:/usr/local/bin:/usr/bin:/bin`,
+          HOME: join(root, "home"),
+          RUNBOOK_ROOT: root,
+        },
+      })
+      return { status: result.status, stdout: result.stdout, stderr: result.stderr }
+    }
+    const blocks = readRunbook(guide).sh
+    if (blocks.length !== expectedBlocks) {
+      throw new Error(`the guide has ${blocks.length} shell blocks, expected ${expectedBlocks}`)
+    }
+    for (const index of [0, 20]) {
+      let script = blocks[index]!
+      for (const [placeholder, value] of [...Object.entries(PLACEHOLDERS), ...local]) {
+        script = script.replaceAll(placeholder, value)
+      }
+      const result = run(script)
+      if (result.status !== 0) throw new Error(`block ${index} failed: ${result.stderr}`)
+    }
+    return work({
+      root,
+      paths,
+      run,
+      editScript: (change) => {
+        const file = join(root, "home", "portfolio-restore.sh")
+        writeFileSync(file, change(readFileSync(file, "utf8")))
+      },
+      state: (name) => existsSync(join(root, "state", name)),
+    })
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -347,6 +489,7 @@ export const inspectJobs = ({ calls }: Execution): string[] => {
 export const inspectRunbook = (guide: string): string[] => {
   const runbook = readRunbook(guide)
   const problems: string[] = []
+  problems.push(...inspectPlan(guide))
   if (runbook.dotenv.length !== ENV_FILES.length) {
     problems.push(`${runbook.dotenv.length} dotenv blocks, instead of ${ENV_FILES.length}`)
   }

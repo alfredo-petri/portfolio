@@ -220,6 +220,19 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
   }
   // Changes one input at a time. What the table puts in the code must be refused without effect, and
   // what it leaves out must keep the code: both columns of the table are proved.
+  const alternateKeyChanges = () => ({
+    "env:PORTFOLIO_SIGNING_KEY_REF": {
+      apply: () => {
+        env.PORTFOLIO_SIGNING_KEY_REF = "other:1"
+      },
+    },
+    "env:PORTFOLIO_SIGNING_PUBLIC_KEY": {
+      apply: () => {
+        env.PORTFOLIO_SIGNING_PUBLIC_KEY = generateEd25519KeyPair().publicKey
+      },
+    },
+  })
+
   const proveInputs = async <C extends Command>(
     command: C,
     args: string[],
@@ -478,6 +491,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     // Without the bootstrap, and with a session that came back, the database is not released.
     const ownerless = await run("restore-backup", ["verify"])
     expect(ownerless.stderr).toContain("run bootstrap-owner")
+    expect(ownerless.stderr).not.toContain("restore again")
     await restoreOwner(url)
     const tampered: ReadonlyArray<readonly [string, string, string]> = [
       [
@@ -845,6 +859,7 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
       writeFileSync(join(directory, "ciphertext.age"), "partial", { mode: 0o600 })
     }
     const shared = {
+      ...alternateKeyChanges(),
       "env:PORTFOLIO_RESTORATION_DIRECTORY": {
         apply: () => {
           const copy = join(root, "copy")
@@ -1786,6 +1801,7 @@ sleep 30
             })
           },
         },
+        ...alternateKeyChanges(),
         "work:erasures": { apply: () => writeFileSync(evidence, "partial, changed") },
         // A newer valid batch changes what covers the damaged one.
         "work:hold": {
@@ -1897,6 +1913,7 @@ sleep 30
             })
           },
         },
+        ...alternateKeyChanges(),
         "env:PORTFOLIO_AGE_IDENTITY_FILE": {
           apply: () => {
             env.PORTFOLIO_AGE_IDENTITY_FILE = privateFile("second.txt", second.identity)
@@ -2114,6 +2131,21 @@ sleep 30
     })
   }, 300_000)
 
+  it("accepts the signing public key in the alternative pair of variables", async () => {
+    const publicKey = (JSON.parse(env.PORTFOLIO_SIGNING_PUBLIC_KEYS!) as Record<string, string>)[
+      KEY_REF
+    ]!
+    env.PORTFOLIO_SIGNING_KEY_REF = KEY_REF
+    env.PORTFOLIO_SIGNING_PUBLIC_KEY = publicKey
+    delete env.PORTFOLIO_SIGNING_PUBLIC_KEYS
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    const loaded = await execute("load")
+    expect(loaded.code, loaded.stderr).toBe(0)
+  }, 180_000)
+
   // Runs last: every process of this file wrote down what it read.
   it("reads nothing that the table of inputs does not have", () => {
     const seen = new Map<Command, Set<string>>()
@@ -2143,11 +2175,23 @@ sleep 30
       (command) => !command.startsWith("isolated-origin")
     )
     expect([...seen.keys()].sort()).toEqual(restoring.sort())
-    // And the table has nothing that no process reads.
+    // And the table has nothing that no process reads, except the alternative pair, which needs
+    // PORTFOLIO_SIGNING_PUBLIC_KEYS absent to be read at all.
     for (const [command, names] of seen) {
-      for (const name of Object.keys((COMMANDS[command] as CommandInputs).env)) {
+      const inputs = COMMANDS[command] as CommandInputs
+      for (const [name, input] of Object.entries(inputs.env)) {
+        const optional = "optional" in input && input.optional === true
+        if (optional) continue
         expect([...names], `${command} never reads ${name}`).toContain(`env:${name}`)
       }
+    }
+    for (const command of ["fetch-backup --set", "restore-backup load"] as const) {
+      expect([...(seen.get(command) ?? [])], command).toEqual(
+        expect.arrayContaining([
+          "env:PORTFOLIO_SIGNING_KEY_REF",
+          "env:PORTFOLIO_SIGNING_PUBLIC_KEY",
+        ])
+      )
     }
   })
 })

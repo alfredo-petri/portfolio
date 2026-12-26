@@ -129,6 +129,10 @@ const HINTS: ReadonlyArray<readonly [string, string]> = [
     "The state is only accepted with the age identity that wrote it. Check PORTFOLIO_AGE_IDENTITY_FILE; if it is right, the file was changed: start again in a new working directory and database.",
   ],
   [
+    "restoration check failed: exactly one active owner grant is required",
+    "Run bootstrap-owner to create the owner grant before releasing traffic.",
+  ],
+  [
     "restoration check failed",
     "Do not release traffic. Find out what changed the database and restore again into a new one.",
   ],

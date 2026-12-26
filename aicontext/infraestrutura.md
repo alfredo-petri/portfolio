@@ -297,7 +297,7 @@ O pacote [`@portfolio/operations`](../packages/operations/src/restoration.ts) co
 - **Resíduo de envio:** um lote só com `ciphertext.age` nunca entra na união, mas sempre gera o alerta `erasure-batch-incomplete` com a chave. Se for mais novo que o último lote válido, ou se a chave não tiver data, conta como cobertura inválida e bloqueia; só a exceção auditada de perda total o aceita. Qualquer outro lote incompleto, inclusive envelope sem ciphertext, bloqueia a restauração.
 - **Falhas fechadas e perda total:** lote ausente ≠ lote vazio válido (`entries: []`, `sequence: 0` assinado), assinatura/hash inválidos, `sequence` menor que o manifesto, `coverageAt` anterior ao snapshot, intervalo residual acima do limite e `hold/` antigo são recusados. Com o banco original acessível a exportação final é obrigatória após parar escritas e sua falha recusa a restauração mesmo com confirmação; o proprietário só pode aceitar intervalo sem cobertura em perda total simulada, com confirmação explícita cuja auditoria registra motivo e intervalo (nunca assinatura/envelope inválidos). Em perda total a restauração exige `incident` com evidência de revogação GitHub confirmada ou declaração explícita `noIncident: true`; omitir `incident` falha antes de tocar o alvo.
 - **Configuração e incidente:** o inventário externo do proprietário escolhe somente a versão vigente (`activeVersion >= minimumVersion`), exige publicação concluída e nunca retrocede para versão anterior quando a nova falta ou está adulterada; um backup v4 com v5 vigente usa apenas v5, mantendo a prova de integridade histórica de v4. Em incidente, a evidência da revogação das autorizações GitHub é exigida antes da restauração; depois da fusão, o owner só volta pelo bootstrap explícito.
-- **Origem isolada:** [`origin-isolation.ts`](../packages/operations/src/origin-isolation.ts) registra a origem parada com prazo padrão de 7 dias, configurável. O timer só alerta, nunca remove. `discardIsolatedOrigin` exige prazo vencido e confirmação do owner própria dessa origem (`origin-discard`), e audita sem PII toda recusa, falha e remoção.
+- **Origem isolada:** [`origin-isolation.ts`](../packages/operations/src/origin-isolation.ts) registra a origem parada com prazo padrão de 7 dias, configurável até 366. O estado fica em `/var/lib/portfolio/origins/<id>/origin.json`, o diretório que o avaliador lê para o alerta `erasure-origin-expiry`; o `tmpfiles.d` cria a raiz `origins`. O fechamento da origem mascara `portfolio.service` (tirando a unidade de `/etc/systemd/system` antes) e deixa o volume ilegível para o PostgreSQL, guardando a permissão original fora do `WORK`; `open_stack` desfaz os dois, sobe o stack e só confirma com o PostgreSQL respondendo. `discardIsolatedOrigin` exige prazo vencido e confirmação do owner própria dessa origem (`origin-discard`), e audita sem PII toda recusa, falha e remoção.
   - **Invariante:** nada alcançável pela remoção pertence ao banco ativo, e a remoção não atravessa montagens. Na dúvida, recusa. O registro, a recuperação de identidade e o descarte fazem a mesma inspeção ([`filesystem-isolation.ts`](../packages/operations/src/filesystem-isolation.ts)).
   - **Inspeção:** cada caminho é traduzido para onde o dado está de fato (dispositivo e caminho no filesystem, por `/proc/self/mountinfo` e `mnt_id`) e comparado nos dois sentidos. Contam como banco ativo o diretório, as submontagens e o destino de cada link simbólico, como tablespaces e `pg_wal`. Os inodes das duas árvores também são comparados, inclusive hardlinks.
   - **Recusas:** `target_is_active_database`; `target_contains_mount` (há montagem na origem, a origem é ponto de montagem, ou outro processo visível a monta, inclusive em outro namespace); `target_invalid` (contém o estado do isolamento); `target_in_use` (outro processo monta o volume que contém a origem, há PostgreSQL com diretório de trabalho nela, ou existe `postmaster.pid` nela ou acima); `target_not_removable` (o usuário do job não pode remover tudo, conferido antes da primeira remoção); `target_isolation_unverifiable` (não foi possível provar a separação, inclusive link do banco ativo que não leva a lugar nenhum).
@@ -310,7 +310,7 @@ O pacote [`@portfolio/operations`](../packages/operations/src/restoration.ts) co
 - **Quem lê ou reduz o conjunto de eliminações:** toda leitura do conjunto passa por `readKnownErasures` em [`known-erasures.ts`](../packages/operations/src/known-erasures.ts), e só a sequência futura por `readErasureSequence` no mesmo arquivo; um teste unitário reprova `SELECT`/`JOIN` direto em `app.erasure_registry` fora dele (fora `migration-check.ts`, que só confere o texto das migrations, e `schema/app.ts`, que define a tabela). Os pontos são: (a) o lote exportado, periódico, final, pré-migration e de recomposição (`exportErasureBatch`, pela mesma função); (b) o snapshot do backup e o backup externo/local, que leem só a sequência máxima (`openSnapshot` → `readErasureSequence`) e incluem o dump com as tabelas; (c) o que o backup sabe ao carregar (`loadBackup` → `readKnownErasures`, gravado no estado selado); (d) a fusão, que une o estado carregado com a leitura do banco restaurado (`expectedErasures`/`uniteKnownErasures` sobre `createErasureUnion`); (e) a prova antes do tráfego (`proveErasures` → `readKnownErasures`, campo `registry`, contra o prometido); (f) a validação do conjunto e a recomposição, que unem lotes assinados e export final pela mesma `createErasureUnion`; (g) o gatilho `app.register_erasure` grava, e `app.erasure_registry_state` (`SECURITY DEFINER`) lê só o estado de uma operação para API e worker; (h) o script `packages/db/scripts/backup-restore.sh` compara contagem e máximo por `psql` fora do runtime. A API e o worker nunca leem a tabela diretamente.
 - **Limite de evidência:** só quando nenhuma das quatro evidências (linha do registro, operação, evento e mensagem sem conteúdo) existe o caso é indetectável; qualquer subconjunto não vazio faz o export levar a eliminação ou recusar (matriz em `erasure-evidence.int.test.ts`).
 - **CLI (P3x):** `fetch-backup`, `restore-backup`, `erasure-recompose` e `isolated-origin`, no [roteiro abaixo](#roteiro-de-restauração-e-descarte-da-origem-p3x). A restauração é dividida em `load`, `merge` e `verify` porque as migrações e o `bootstrap-owner` pertencem à imagem da API; `restoration.json` prende as etapas ao mesmo banco, por identificador do cluster e OID. Fusão e limpeza de acesso ficam em uma só transação. Os lotes entram na união um a um, então a memória não cresce com a quantidade deles.
-- **Pendente em outras fatias:** jobs versionados no Compose para estes comandos, diretórios `restoration/` e `origin/` no `tmpfiles.d`, timer que alerte com `isolated-origin status` `backup-verify` acusar um lote de `erasures/` que sumiu dentro do lock, o que exige um inventário dos lotes esperados, e troca do volume ativo no Compose de produção, sem a qual `portfolio.service` continua mascarado depois de uma restauração.
+- **Pendente em outras fatias:** jobs versionados no Compose para estes comandos, diretório `restoration/` no `tmpfiles.d`, `backup-verify` acusar um lote de `erasures/` que sumiu dentro do lock (exige inventário dos lotes esperados) e troca do volume ativo no Compose de produção, sem a qual `portfolio.service` continua mascarado depois de uma restauração. O alerta `erasure-origin-expiry` já é entregue pelo avaliador do #34, que lê `/var/lib/portfolio/origins/<id>/origin.json`; o `tmpfiles.d` cria `/var/lib/portfolio/origins`.
 - **Worker (P3r):** o worker consulta `app.erasure_registry_state(uuid, uuid)` (`SECURITY DEFINER`, dono `portfolio_erasure_trigger`, execução só para worker e migração) e recusa, sem eliminar nem reabrir, operação `pending` cujo registro já esteja `done`/`denied` (`outcome: "refused"`, `reason: "registry_closed"`); a recuperação de eliminações sem job também ignora esses pedidos para não reenfileirar um registro encerrado. API e worker continuam sem privilégio direto na tabela e na sequência do registro.
 
 **Verificar:** `pnpm --filter @portfolio/operations test:integration` cobre `restoration*.int.test.ts` com PostgreSQL real e chaves de teste distintas, `pg_restore`/`pg_dump` da imagem fixada por digest, casos (a) a (g), precedência/tie/sequência, configuração v4→v5, falhas fechadas e `hold/` antigo, backup legado 0.4.2 restaurado após migração, duas restaurações com relógio injetado compartilhado e limpeza do dump claro em interrupção; `pnpm --filter @portfolio/worker test:integration` cobre a recusa do worker e da recuperação com registro encerrado; `pnpm --filter @portfolio/db db:check` e `src/roles.int.test.ts` confirmam a nova função e os privilégios exatos.
@@ -361,6 +361,9 @@ R2_NET=portfolio-net-egress-r2    # sem o stack do portfolio no host, bridge
 STACK=portfolio                   # projeto do Compose que usa a origem
 UNIT=/etc/systemd/system/portfolio.service
 OLD=portfolio_postgres-data       # volume da origem
+ORIGIN_ROOT=/var/lib/portfolio/origins # o alerta de vencimento só lê este diretório
+ORIGIN_ID=origin-2026-12-25
+ORIGIN=$ORIGIN_ROOT/$ORIGIN_ID    # estado canônico: origins/<id>/origin.json
 NEW=portfolio-restored            # contêiner, volume e rede do banco novo
 MEMORY=1g                         # memória de cada job
 TMP_SIZE=256m                     # parte dela que pode guardar o dump em claro
@@ -378,32 +381,65 @@ compose() { # o mesmo Compose das unidades
 }
 unit_state() { systemctl show -p LoadState --value portfolio.service 2>/dev/null || echo not-found; }
 close_stack() { # nenhuma unidade sobe o stack, no boot ou por dependência
-  case "$(unit_state)" in masked | not-found) return 0 ;; esac
-  # O systemd não mascara uma unidade instalada em /etc: ela sai do lugar primeiro.
+  local state
+  state=$(unit_state)
+  [ "$state" != masked ] || return 0
+  # O systemd não mascara uma unidade instalada em /etc: ela sai do lugar primeiro. Uma queda
+  # entre as duas linhas deixa $UNIT.closed; repetir este bloco completa a máscara.
   [ ! -f "$UNIT" ] || mv "$UNIT" "$UNIT.closed"
-  systemctl mask portfolio.service
+  if [ -f "$UNIT.closed" ] || [ "$state" != not-found ]; then
+    systemctl mask portfolio.service
+  fi
 }
-open_stack() {
-  [ "$(unit_state)" != not-found ] || return 0
-  systemctl unmask portfolio.service
-  [ ! -f "$UNIT.closed" ] || mv "$UNIT.closed" "$UNIT"
-  systemctl enable portfolio.service # o unmask também tira a unidade do boot
+wait_postgres() {
+  local id attempt=0
+  while [ "$attempt" -lt 60 ]; do
+    id=$(service postgres | head -1)
+    [ -z "$id" ] || dk exec "$id" pg_isready -q -h 127.0.0.1 -U postgres -d portfolio && return 0
+    sleep 1
+    attempt=$((attempt + 1))
+  done
+  echo "o PostgreSQL do stack não respondeu; a origem pode não estar de volta" >&2
+  return 1
+}
+open_stack() { # desfaz o fechamento, sobe o stack e só então confirma o PostgreSQL
+  local state
+  state=$(unit_state)
+  if [ "$state" = masked ] || [ -f "$UNIT.closed" ] || [ -L "$UNIT" ]; then
+    systemctl unmask portfolio.service || true
+    [ ! -f "$UNIT.closed" ] || mv "$UNIT.closed" "$UNIT"
+    systemctl daemon-reload
+    systemctl enable portfolio.service
+  fi
+  [ -f "$UNIT" ] || { echo "portfolio.service não está instalado" >&2; return 1; }
+  systemctl reload-or-restart portfolio.service || return 1
+  wait_postgres
 }
 origin_mode() { # origin_mode [modo]: mostra ou muda a permissão da raiz do volume da origem
   dk run --rm --user 0:0 --network none --entrypoint sh -v "$OLD:/origin" "$PG_IMAGE" \
     -c '[ -z "$1" ] || chmod "$1" /origin; stat -c %a /origin' sh "${1:-}"
 }
 seal_origin() { # o PostgreSQL não consegue mais ler o volume, suba quem subir; os dados não mudam
-  local mode
+  local mode seal="$ORIGIN_ROOT/.seal-$OLD"
   dk volume inspect "$OLD" >/dev/null 2>&1 || return 0
   mode=$(origin_mode) || return 1
-  [ "$mode" = 0 ] || { echo "$mode" > "$WORK/origin-mode" && origin_mode 0; }
+  [ "$mode" != 0 ] || return 0
+  (umask 077 && printf '%s\n' "$mode" > "$seal") || return 1
+  origin_mode 0
 }
-unseal_origin() { [ ! -f "$WORK/origin-mode" ] || origin_mode "$(cat "$WORK/origin-mode")"; }
+unseal_origin() { # fora do WORK: um diretório de trabalho novo ainda restaura a permissão original
+  local seal="$ORIGIN_ROOT/.seal-$OLD" mode
+  [ -f "$seal" ] || return 0
+  mode=$(cat "$seal") || return 1
+  origin_mode "$mode" >/dev/null || return 1
+  rm -f "$seal"
+}
 origin_closed() { # confere o resultado, não a lista de unidades
   local users
   case "$(unit_state)" in
-    masked | not-found) ;;
+    masked) ;;
+    not-found)
+      [ ! -f "$UNIT.closed" ] || { echo "portfolio.service está fora do lugar sem máscara; repita close_stack" && return 1; } ;;
     *) echo "portfolio.service ainda pode subir a origem" && return 1 ;;
   esac
   users=$(dk ps -aq --filter "volume=$OLD") || return 1
@@ -721,7 +757,12 @@ stage verify
 
 Só libere tráfego depois de `restoration verify completed`. Então aponte a API e o worker para o banco novo e anote o instante da troca (`date -u +%FT%TZ`): é dele que correm os 7 dias da origem. Confira a prontidão, um cookie antigo (`401`) e o login do owner, e faça um backup externo novo.
 
-**Pré-requisito da liberação em produção (`infra/compose`, ainda pendente):** o Compose de produção fixa o volume `postgres-data`, e não há arquivo versionado que o troque pelo volume restaurado. Sem isso, `portfolio.service` continua mascarado. Só use `open_stack` com o Compose já apontado para o volume novo, conferido com `compose config`.
+**Pré-requisito da liberação em produção (`infra/compose`, ainda pendente):** o Compose de produção fixa o volume `postgres-data`, e não há arquivo versionado que o troque pelo volume restaurado. Sem isso, `portfolio.service` continua mascarado. Só use `open_stack` com o Compose já apontado para o volume novo, conferido com `compose config`. Ele desfaz o fechamento, sobe o stack pelo Compose e só confirma depois que o PostgreSQL responde:
+
+```sh
+. ~/portfolio-restore.sh
+open_stack
+```
 
 Por fim, apague os segredos em claro:
 
@@ -740,8 +781,6 @@ A origem fica parada, sem contêiner e fora de rotas e backups. O prazo é de 7 
 cat >> ~/portfolio-restore.sh <<'VARS'
 ACTIVE=$NEW                       # contêiner do banco ativo; mude os dois se ele foi recriado
 ACTIVE_VOLUME=$NEW                # volume do banco ativo
-ORIGIN_ID=origin-2026-12-25
-ORIGIN=/var/lib/portfolio/origin/2026-12-25
 origin() { # origin <verbo> [opções]; só discard grava no volume da origem
   local verb=$1 access=ro
   shift
@@ -910,10 +949,7 @@ Se a origem ainda serve, traga o stack de volta com o volume antigo, que não fo
 
 ```sh
 . ~/portfolio-restore.sh
-unseal_origin
-open_stack
-systemctl reload-or-restart portfolio.service
-[ -n "$(service postgres)" ] && echo "origem de volta"
+unseal_origin && open_stack && echo "origem de volta"
 ```
 
 `WORK` só tem arquivos cifrados, identificadores e a auditoria: depois disso, guarde `state/audit.jsonl` e apague o resto.

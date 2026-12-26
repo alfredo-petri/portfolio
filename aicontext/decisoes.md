@@ -40,6 +40,11 @@
 | Instante de criação mais impressão do conteúdo | Só o instante de criação | Há filesystem sem ele, e o inode é reaproveitado |
 | Não publicar cópia sem as datas dos objetos | Publicar e avisar | A perda posterior dentro do lock viraria só um aviso; a tentativa seguinte completa a cópia |
 | Rastro das etapas por `diagnostics_channel`, impresso só quando um teste falha | Prazo de 90 s | O prazo maior esconderia a espera; o rastro mostra em qual etapa ela aconteceu |
+| Estado da origem no caminho canônico `origins/<id>/` | Manter `origin/<id>/` | O avaliador do host só lê a raiz `origins`; o outro caminho não acendia o alerta de vencimento |
+| Fechar a origem por resultado: unidade mascarada e volume sem leitura para o PostgreSQL | Só `systemctl disable` | Outra unidade com `Requires=` subia o stack no boot; a segunda camada contém até um `docker compose up` por engano, e a permissão original fica fora do `WORK` |
+| `open_stack` desfaz as duas camadas, sobe o stack e só confirma com `pg_isready` | Desmascarar e habilitar | Uma mensagem de sucesso sem PostgreSQL de volta engana o operador |
+| Roteiro esperado como dados, comparado afirmação por afirmação | Mais regras de inspeção | Regras soltas deixaram 15 de 16 erros plausíveis passarem; os dados cobrem imagem, comando, montagens, rede, opções, pré e pós-condições, e mutações de remoção, troca e ordem reprovam |
+| Export por uma única função `readKnownErasures`, com `done` absorvente e alertas | Ler o registro quando a tabela existe | Três caminhos (união, snapshot, export) liam o conjunto de formas diferentes; agora todos usam a mesma união e o export recusa lacuna inexplicada |
 | Payload de configuração limitado a 48 KiB | Aumentar a memória do job | O pacote real tem poucos KiB, e o custo da guarda cresce com o tamanho |
 
 ## 2026-12-25 — E2E sobre imagens de release, revisões e topologia de teste (Spec 004, P3t/T17/T20/T33/Q6(i))
