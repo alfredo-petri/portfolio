@@ -8,6 +8,7 @@ import { cpSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
+import { REQUIRED_TMPFILES_DIRECTORIES } from "../../../tmpfiles.d/validate.mts"
 import { ROOT } from "../helpers/compose.mts"
 import { SYSTEMD_FIXTURE as FIXTURE, SystemdMachine } from "../helpers/systemd-machine.mts"
 
@@ -145,6 +146,24 @@ describe("versioned units under a real systemd (T44)", { timeout: 900_000 }, () 
     t.after(() => machine.remove())
     await machine.start()
     machine.install()
+
+    await t.test("creates the host directories with their owners and modes", () => {
+      // The work of a restoration must survive the next boots.
+      const work = "/var/lib/portfolio/restoration/2026-12-25"
+      machine.run(`
+install -d -m 0700 ${work}
+touch -d '1 year ago' ${work}/backup-manifest.json ${work}
+systemd-tmpfiles --create --clean --remove --boot /etc/tmpfiles.d/portfolio.conf || true
+test -f ${work}/backup-manifest.json`)
+      const ids: Record<string, string> = { root: "0", "www-data": "33" }
+      for (const [path, mode, user, group] of REQUIRED_TMPFILES_DIRECTORIES) {
+        assert.equal(
+          machine.run(`stat -c '0%a %u %g' ${path}`).stdout,
+          `${mode} ${ids[user] ?? user} ${ids[group] ?? group}`,
+          path
+        )
+      }
+    })
 
     await t.test("keeps the UI forwarder running after every restart", async () => {
       machine.run("systemctl start portfolio.service")

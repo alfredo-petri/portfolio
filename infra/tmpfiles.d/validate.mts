@@ -12,6 +12,7 @@ export const REQUIRED_TMPFILES_DIRECTORIES = [
   ["/var/lib/portfolio/evidence", "0755", "root", "root"],
   ["/run/portfolio/evidence", "0755", "root", "root"],
   ["/var/lib/portfolio/origins", "0700", "root", "root"],
+  ["/var/lib/portfolio/restoration", "0700", "root", "root"],
   ["/run/portfolio/signoz-ui", "0750", "10006", "10006"],
 ] as const
 

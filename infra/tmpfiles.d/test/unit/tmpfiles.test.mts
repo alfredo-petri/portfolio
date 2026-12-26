@@ -66,6 +66,32 @@ describe("systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)", () =
     assert.ok(tmpfilesSourceErrors(loose).some((error) => /erasures/.test(error)))
   })
 
+  it("keeps the restorations private and the origins where the alert looks for them", () => {
+    for (const [name, loose] of [
+      ["restoration", "0755 root root"],
+      ["restoration", "0700 10005 10005"],
+      ["origins", "0755 root root"],
+    ] as const) {
+      const line = `d /var/lib/portfolio/${name} 0700 root root -`
+      assert.ok(source.includes(`${line}\n`), line)
+      for (const mutated of [
+        source.replace(`${line}\n`, ""),
+        source.replace(line, `d /var/lib/portfolio/${name} ${loose} -`),
+        source.replace(line, `d /var/lib/portfolio/${name} 0700 root root 30d`),
+      ]) {
+        assert.ok(tmpfilesSourceErrors(mutated).some((error) => error.includes(line)))
+      }
+    }
+    const evaluator = readFileSync(
+      resolve(import.meta.dirname, "../../../alerting/evaluator.py"),
+      "utf8"
+    )
+    assert.match(
+      evaluator,
+      /"--origins", type=Path, default=Path\("\/var\/lib\/portfolio\/origins"\)/
+    )
+  })
+
   it("declares the root-owned parent and per-service directories with the right owners and modes", () => {
     assert.match(source, /^d \/run\/portfolio 0755 root root -$/m)
     for (const [service, uid] of [
