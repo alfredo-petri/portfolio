@@ -155,9 +155,12 @@ const examine = <T,>(label: string, path: string, read: (path: string) => T): T 
 
 const isShared = ({ mode }: Stats): boolean => (mode & 0o022) !== 0
 
+const modeOf = ({ mode }: Stats): string => (mode & 0o7777).toString(8).padStart(4, "0")
+
 // The limit of the kernel.
 const MAX_LINKS = 40
 
+type Entry = { readonly path: string; readonly stats: Stats }
 type Step = { readonly name: string; readonly link?: string }
 
 const stepsOf = (path: string, link?: string): readonly Step[] =>
@@ -170,15 +173,16 @@ const stepsOf = (path: string, link?: string): readonly Step[] =>
 // and the one running the CLI could make it lead somewhere else, now or after this check. An entry
 // can be replaced by its owner, by the owner of its directory and, without the sticky bit, by whoever
 // writes in that directory. So every entry on the way counts, links and their directories included.
-// Returns what is at the end, or undefined when it does not exist and only those two can create it.
-const checkTrustedPath = (path: string, label: string): Stats | undefined => {
+// Returns what is at the end, by its real path, or undefined when it does not exist and only those two
+// can create it. A refusal also stops the repairs, so it says which entry to fix and why.
+const checkTrustedPath = (path: string, label: string): Entry | undefined => {
   const refuse = (reason: string) => new ConfigurationError(`${label} ${reason}`)
   // After a link it means one place to the kernel and another one to join().
   if (path.split("/").includes("..")) throw refuse(`must not contain ..: ${path}`)
   const lstat = (entry: string): Stats | undefined => {
     const stats = examine(label, entry, (name) => lstatSync(name))
     if (stats && stats.uid !== 0 && stats.uid !== process.getuid?.()) {
-      throw refuse(`cannot be trusted: ${entry} belongs to another user`)
+      throw refuse(`cannot be trusted: ${entry} belongs to another user (uid ${stats.uid})`)
     }
     return stats
   }
@@ -191,7 +195,7 @@ const checkTrustedPath = (path: string, label: string): Stats | undefined => {
     const shared = isShared(stats)
     if (shared && (stats.mode & 0o1000) === 0) {
       throw refuse(
-        `cannot be trusted: ${current} is writable by group or others without the sticky bit`
+        `cannot be trusted: ${current} is writable by group or others without the sticky bit (mode ${modeOf(stats)})`
       )
     }
     pending = pending.slice(1)
@@ -215,36 +219,39 @@ const checkTrustedPath = (path: string, label: string): Stats | undefined => {
       stats = next
     }
   }
-  return stats
+  return stats && { path: current, stats }
+}
+
+const refuseShared = ({ path, stats }: Entry, label: string): void => {
+  if (!isShared(stats)) return
+  throw new ConfigurationError(
+    `${label} must not be writable by group or others: ${path} has mode ${modeOf(stats)}`
+  )
 }
 
 // The CLI writes its state, its locks and the candidate trees here, and its state authorizes it to
 // stop and remove containers.
 const checkOwnedDirectory = (path: string, label: string, mustExist: boolean): void => {
-  const stats = checkTrustedPath(path, label)
-  if (!stats) {
+  const entry = checkTrustedPath(path, label)
+  if (!entry) {
     if (mustExist) throw new ConfigurationError(`${label} must be an existing directory: ${path}`)
     return
   }
-  if (!stats.isDirectory() || lstatSync(resolve(path)).isSymbolicLink()) {
+  if (!entry.stats.isDirectory() || lstatSync(resolve(path)).isSymbolicLink()) {
     throw new ConfigurationError(`${label} must be a directory: ${path}`)
   }
-  if (stats.uid !== process.getuid?.()) {
+  if (entry.stats.uid !== process.getuid?.()) {
     throw new ConfigurationError(`${label} must belong to the user running the CLI: ${path}`)
   }
-  if (isShared(stats)) {
-    throw new ConfigurationError(`${label} must not be writable by group or others: ${path}`)
-  }
+  refuseShared(entry, label)
 }
 
-// A file that decides what the CLI runs. One that does not exist is reported by whoever needs it.
+// A file that decides what runs, in the containers or as the user of the CLI. One that does not exist is reported by whoever needs it.
 const checkTrustedFile = (path: string, label: string): void => {
-  const stats = checkTrustedPath(path, label)
-  if (!stats) return
-  if (!stats.isFile()) throw new ConfigurationError(`${label} must be a file: ${path}`)
-  if (isShared(stats)) {
-    throw new ConfigurationError(`${label} must not be writable by group or others: ${path}`)
-  }
+  const entry = checkTrustedPath(path, label)
+  if (!entry) return
+  if (!entry.stats.isFile()) throw new ConfigurationError(`${label} must be a file: ${path}`)
+  refuseShared(entry, label)
 }
 
 const checkExistingFile = (path: string, label: string): void => {
@@ -267,6 +274,13 @@ const validatePaths = (config: DeployConfig): void => {
   checkOwnedDirectory(config.nginx.portfolioDir, "nginx.portfolioDir", true)
   checkTrustedFile(config.compose.file, "compose.file")
   checkTrustedFile(config.compose.envFile, "compose.envFile")
+  // A bare name is looked up in PATH, and what a program receives as arguments is its own business.
+  for (const [program, label] of [
+    [config.nginx.binary, "nginx.binary"],
+    [config.nginx.command[0], "nginx.command"],
+  ] as const) {
+    if (program?.startsWith("/")) checkTrustedFile(program, label)
+  }
   for (const directory of config.nginx.stagedDirs) {
     checkExistingDirectory(directory, "nginx.stagedDirs")
   }
@@ -277,9 +291,6 @@ const validatePaths = (config: DeployConfig): void => {
     [config.nginx.pidFile, "nginx.pidFile"],
   ] as const) {
     checkExistingFile(path, label)
-  }
-  if (config.nginx.binary.startsWith("/")) {
-    checkExistingFile(config.nginx.binary, "nginx.binary")
   }
 }
 

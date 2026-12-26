@@ -212,13 +212,30 @@ O stdout tem uma linha JSON com o resultado; logs e alertas saem em JSON no stde
 
 **Configuração:** `/etc/portfolio/deploy.json`. `dockerContext` e `environmentId` são obrigatórios; os demais padrões, com os caminhos de produção e os prazos, estão em [`config.mts`](../infra/deploy/config.mts). Opção desconhecida é recusada, assim como valor vazio (salvo `nginx.cgroup`, `nginx.configFile` e os dois `*VirtualDir`, em que ele tem sentido próprio), com espaço nas pontas ou caminho relativo. `dockerContext`, `environmentId`, `compose.projectName` e `nginx.includeName` são nomes sem espaço. Nunca mude `environmentId` depois da instalação: os contêineres existentes deixariam de ser reconhecidos. `nginx.configPath` não pode ter espaço: o Nginx só mostra os argumentos do master unidos por espaços. `nginx.candidateDir` não existe mais e é recusada como opção desconhecida, com o motivo: cada operação cria o próprio diretório dentro de `stateDirectory`. Arquivo comum onde se espera diretório, diretório onde se espera arquivo, ou caminho que o sistema não deixa examinar (sem permissão, em laço, abaixo de um arquivo) sai com `2` ao ler a configuração, sem tocar em nada.
 
-**Caminhos de confiança:** `stateDirectory`, `nginx.portfolioDir`, `compose.file`, `compose.envFile` e o próprio `deploy.json` só valem se ninguém além de root e do usuário da CLI puder trocar o que há neles. A CLI percorre o caminho como foi escrito, link a link, e recusa com `2`:
+**Caminhos de confiança:** `stateDirectory`, `nginx.portfolioDir`, `compose.file`, `compose.envFile`, `nginx.binary`, o programa de `nginx.command` (o primeiro item) e o próprio `deploy.json` só valem se ninguém além de root e do usuário da CLI puder trocar o que há neles. A CLI percorre o caminho como foi escrito, link a link, e recusa com `2`:
 
 - diretório, link ou arquivo de outro usuário em qualquer ponto, mesmo `0755` ou com sticky: o dono de um diretório pode trocar o que está dentro dele;
 - diretório do caminho com escrita de grupo ou outros sem o bit sticky (`/tmp` de root é aceito), e nome que ainda não existe num diretório compartilhado, porque outro usuário poderia criá-lo antes;
-- link pendente, laço de links e, nos quatro campos, `..` (em `--config` ele é resolvido antes de conferir e ler).
+- link pendente, laço de links e, nos campos de `deploy.json`, `..` (em `--config` ele é resolvido antes de conferir e ler).
 
-No fim do caminho, `stateDirectory` (se já existir) e `nginx.portfolioDir` são diretórios do usuário da CLI, não links, e nenhum dos cinco aceita escrita de grupo ou outros: com umask `002`, crie os arquivos com `0644` ou menos. A verificação não cobre `nginx.binary`, `nginx.command`, `nginx.configPath`, `nginx.configFile`, `nginx.pidFile`, `nginx.stagedDirs`, `compose.projectDirectory`, os caminhos citados dentro do Compose nem os programas achados no `PATH`: mantenha-os em diretórios de root. Exemplo mínimo de `deploy.json`:
+No fim do caminho, `stateDirectory` (se já existir) e `nginx.portfolioDir` são diretórios do usuário da CLI, não links, e nenhum dos sete aceita escrita de grupo ou outros: com umask `002`, crie os arquivos com `0644` e os programas com `0755`, ou menos.
+
+**Recusa numa emergência:** ela vale para todos os comandos, inclusive `status` e `recover`. `error.message` traz a opção, o caminho que falhou e o motivo, com o `uid` ou o modo encontrado: por exemplo, `nginx.binary must not be writable by group or others: /opt/x/nginx has mode 0775`. Corrija o dono ou o modo desse caminho (`chown root`, `chmod go-w`) e repita. Se outro usuário podia escrever nele, confira o conteúdo antes.
+
+**O que a verificação de confiança não cobre**, e deve ficar em diretórios de root:
+
+| Caminho | O que pode fazer quem o troca |
+| --- | --- |
+| Programa sem barra em `nginx.binary` ou `nginx.command`, e `docker`, `flock`, `sh` e os demais achados no `PATH` | Executar código como o usuário da CLI. Caminho relativo com barra é recusado, mas o `PATH` do operador não é conferido |
+| Argumentos de `nginx.command`: em `sudo`, `env` ou `docker`, só esse primeiro programa é conferido | Executar o programa trocado com os privilégios que o primeiro lhe der |
+| `nginx.configPath`, `nginx.configFile`, `nginx.stagedDirs` e os arquivos que eles incluem | O `nginx -t` da CLI lê a configuração: `load_module` no arquivo principal carrega código como quem o executa, e as diretivas de log criam arquivos |
+| `nginx.candidateVirtualDir` | Se não levar ao `stateDirectory`, o `nginx -t` lê outra configuração, com o mesmo efeito |
+| `nginx.pidFile` | Só adia ou recusa operações enquanto `nginx.cgroup` estiver definido. Com ele vazio, um processo que imite o título do Nginx pode falsear a prova de reload e antecipar a parada do slot anterior |
+| `compose.projectDirectory` | Nada com o Compose de produção, que só usa caminhos absolutos; é a base dos relativos |
+| Caminhos citados no Compose (`env_file`, montagens) | Mudar o ambiente e os arquivos dos contêineres e, com isso, o que eles executam |
+| `TMPDIR` do operador, se definido | Trocar o arquivo de ambiente temporário de um contêiner novo. O padrão, `/tmp` de root com sticky, não permite |
+
+Exemplo mínimo de `deploy.json`:
 
 ```json
 {

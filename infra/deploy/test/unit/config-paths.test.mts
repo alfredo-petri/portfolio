@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { delimiter, join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
 
 import { readConfig } from "../../config.mts"
@@ -71,7 +72,7 @@ type Workspace = ReturnType<typeof workspace>
 type Change = {
   readonly stateDirectory?: string
   readonly compose?: Readonly<Record<string, string>>
-  readonly nginx?: Readonly<Record<string, string | readonly string[]>>
+  readonly nginx?: Readonly<Record<string, string | readonly string[] | undefined>>
 }
 
 const configure = (w: Workspace, change: Change, name = "deploy.json"): string =>
@@ -109,19 +110,20 @@ const snapshot = (path: string): readonly string[] => {
 }
 
 // The whole program, without any other one in PATH: what it does not refuse cannot reach Docker.
-const status = (w: Workspace, config: string) =>
-  spawnSync(process.execPath, ["--import", FOREIGN_OWNER, CLI, "--config", config, "status"], {
+const run = (w: Workspace, config: string, command = "status") =>
+  spawnSync(process.execPath, ["--import", FOREIGN_OWNER, CLI, "--config", config, command], {
     encoding: "utf8",
-    env: { PATH: join(w.root, "no-programs"), FOREIGN_PATHS: JSON.stringify(w.foreign) },
+    env: { PATH: join(w.root, "programs"), FOREIGN_PATHS: JSON.stringify(w.foreign) },
   })
 
-const assertRefused = (w: Workspace, config: string, reason: RegExp): void => {
+const assertRefused = (w: Workspace, config: string, reason: RegExp, command?: string): string => {
   const before = snapshot(w.root)
-  const { status: code, stdout, stderr } = status(w, config)
+  const { status: code, stdout, stderr } = run(w, config, command)
   const out = JSON.parse(stdout || "{}") as { outcome?: string; error?: { message?: string } }
   assert.deepEqual([code, out.outcome], [2, "usage"], `${stdout}${stderr}`)
   assert.match(out.error?.message ?? "", reason)
   assert.deepEqual(snapshot(w.root), before)
+  return out.error?.message ?? ""
 }
 
 const OTHER_USER = /belongs to another user/
@@ -359,41 +361,44 @@ describe("the other paths of the configuration", () => {
       (w) => ({ nginx: { portfolioDir: join(w.root, "gone") } }),
     ],
     ["nginx.portfolioDir in a loop", LOOP, (w) => ({ nginx: { portfolioDir: w.link("a", "a") } })],
-    // Whoever replaces these two decides what runs in the containers.
-    ...(["file", "envFile"] as const).flatMap(
-      (field): (readonly [string, RegExp, (w: Workspace) => Change])[] => [
-        [
-          `compose.${field} inside a directory of another user`,
-          OTHER_USER,
-          (w) => {
-            foreignDirectory(w)
-            return { compose: { [field]: w.file("a/x") } }
-          },
-        ],
-        [
-          `compose.${field} of another user`,
-          OTHER_USER,
-          (w) => ({ compose: { [field]: w.alien(w.file("x")) } }),
-        ],
-        [
-          `compose.${field} writable by its group`,
-          /must not be writable/,
-          (w) => ({ compose: { [field]: w.file("x", 0o660) } }),
-        ],
-        [
-          `compose.${field} that is a directory`,
-          /must be a file/,
-          (w) => ({ compose: { [field]: w.directory("x") } }),
-        ],
-        [
-          `compose.${field} below a file`,
-          /must be a directory/,
-          (w) => ({ compose: { [field]: join(w.file("x"), "y") } }),
-        ],
-        [`compose.${field} in a loop`, LOOP, (w) => ({ compose: { [field]: w.link("x", "x") } })],
-      ]
-    ),
-    ...(["configPath", "configFile", "pidFile", "binary"] as const).flatMap(
+    // Whoever replaces one of these decides what runs, in the containers or as the CLI user.
+    ...(
+      [
+        ["compose.file", (file) => ({ compose: { file } })],
+        ["compose.envFile", (envFile) => ({ compose: { envFile } })],
+        ["nginx.binary", (binary) => ({ nginx: { binary } })],
+        ["nginx.command", (program) => ({ nginx: { command: [program, "exec"] } })],
+      ] satisfies readonly (readonly [string, (path: string) => Change])[]
+    ).flatMap(([field, change]): (readonly [string, RegExp, (w: Workspace) => Change])[] => [
+      [
+        `${field} inside a directory of another user`,
+        OTHER_USER,
+        (w) => {
+          foreignDirectory(w)
+          return change(w.file("a/x", 0o755))
+        },
+      ],
+      [
+        `${field} inside a directory writable by its group`,
+        SHARED,
+        (w) => {
+          w.directory("a", 0o775)
+          return change(w.file("a/x", 0o755))
+        },
+      ],
+      [`${field} of another user`, OTHER_USER, (w) => change(w.alien(w.file("x", 0o755)))],
+      [`${field} writable by its group`, /must not be writable/, (w) => change(w.file("x", 0o775))],
+      [`${field} writable by others`, /must not be writable/, (w) => change(w.file("x", 0o757))],
+      [`${field} that is a directory`, /must be a file/, (w) => change(w.directory("x"))],
+      [`${field} below a file`, /must be a directory/, (w) => change(join(w.file("x"), "y"))],
+      [`${field} in a loop`, LOOP, (w) => change(w.link("x", "x"))],
+      [
+        `${field} that cannot be reached`,
+        /EACCES/,
+        (w) => change(join(w.close(w.directory("x")), "y")),
+      ],
+    ]),
+    ...(["configPath", "configFile", "pidFile"] as const).flatMap(
       (field): (readonly [string, RegExp, (w: Workspace) => Change])[] => [
         [`nginx.${field} in a loop`, /ELOOP/, (w) => ({ nginx: { [field]: w.link("x", "x") } })],
         [
@@ -444,6 +449,99 @@ describe("the other paths of the configuration", () => {
     })
     assert.equal(readConfig(config).compose.file, gone)
   })
+})
+
+describe("the programs that the CLI runs for Nginx", () => {
+  it("never runs one that another user can replace, and runs the same one when nobody can", (t) => {
+    const w = workspace(t)
+    const flock = (process.env.PATH ?? "")
+      .split(delimiter)
+      .map((entry) => join(entry, "flock"))
+      .find((path) => existsSync(path))
+    assert.ok(flock)
+    w.directory("programs")
+    w.link(flock, "programs/flock")
+    w.directory("a")
+    const ran = join(w.root, "ran")
+    const program = w.file("a/run", 0o755, `#!/bin/sh\n: > "${ran}"\nexit 1\n`)
+    const config = configure(w, { nginx: { command: [program] } })
+    chmodSync(program, 0o775)
+    assertRefused(w, config, /must not be writable/)
+    assert.equal(existsSync(ran), false)
+    chmodSync(program, 0o755)
+    assert.notEqual(run(w, config).status, 2)
+    assert.equal(existsSync(ran), true)
+  })
+
+  it("accepts the ones of the system through the links of root, and names found in PATH", (t) => {
+    const w = workspace(t)
+    assert.notEqual(realpathSync("/bin/sh"), "/bin/sh")
+    for (const nginx of [
+      { binary: "/usr/sbin/nginx" },
+      { binary: "/bin/sh", command: ["/bin/sh", "-c", "a/b"] },
+      { command: ["/usr/bin/env", "../nginx"] },
+      { binary: "nginx", command: ["docker", "exec", "nginx"] },
+    ]) {
+      assert.ok(readConfig(configure(w, { nginx })), JSON.stringify(nginx))
+    }
+  })
+
+  it("refuses a relative path, which would depend on the current directory", (t) => {
+    for (const program of ["a/run", "./run", "../run", "."]) {
+      for (const nginx of [{ binary: program }, { command: [program] }]) {
+        const w = workspace(t)
+        assertRefused(w, configure(w, { nginx }), /must be an absolute path/)
+      }
+    }
+  })
+})
+
+// A refusal also stops status and recover, so in an emergency the message must be enough to act on.
+describe("the message of a refusal", () => {
+  for (const command of ["status", "recover"]) {
+    for (const [name, message, change] of [
+      [
+        "a program behind a link, by its real path and mode",
+        "nginx.binary must not be writable by group or others: ROOT/real has mode 0775",
+        (w) => {
+          w.file("real", 0o775)
+          return { nginx: { binary: w.link("real", "nginx") } }
+        },
+      ],
+      [
+        "a directory on the way and its mode",
+        "nginx.command cannot be trusted: ROOT/a is writable by group or others without the sticky bit (mode 0775)",
+        (w) => {
+          w.directory("a", 0o775)
+          return { nginx: { command: [w.file("a/run", 0o755)] } }
+        },
+      ],
+      [
+        "a directory of another user and who owns it",
+        "compose.file cannot be trusted: ROOT/a belongs to another user (uid 4242)",
+        (w) => {
+          w.alien(w.directory("a"))
+          return { compose: { file: w.file("a/compose.yml") } }
+        },
+      ],
+      [
+        "the state directory and its mode",
+        "stateDirectory must not be writable by group or others: ROOT/state has mode 0770",
+        (w) => ({ stateDirectory: w.directory("state", 0o770) }),
+      ],
+      [
+        "what cannot be read",
+        "compose.envFile cannot be examined: ROOT/a/env: EACCES",
+        (w) => ({ compose: { envFile: join(w.close(w.directory("a")), "env") } }),
+      ],
+    ] satisfies readonly (readonly [string, string, (w: Workspace) => Change])[]) {
+      it(`names, for ${command}, ${name}`, (t) => {
+        const w = workspace(t)
+        const config = configure(w, change(w))
+        assert.equal(assertRefused(w, config, /./, command), message.replace("ROOT", w.root))
+      })
+    }
+  }
 })
 
 // It names the program that runs the Nginx commands, so whoever replaces it runs anything as us.
