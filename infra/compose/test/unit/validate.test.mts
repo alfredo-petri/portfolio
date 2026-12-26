@@ -412,6 +412,162 @@ describe("production Compose hardening additions (review round 2)", () => {
     )
   })
 
+  it("versions the local backups with only the networks, mounts and secrets of each kind", () => {
+    const config = productionCompose()
+    const references = productionReferences()
+    for (const [name, kind, networks] of [
+      ["local-backup", "manual", ["net-migration-pg"]],
+      ["pre-migration-backup", "pre-migration", ["net-egress-r2", "net-migration-pg"]],
+    ] as const) {
+      const job = service(config, name)
+      assert.deepEqual(job.command, ["dist/cli/local-backup.js"])
+      assert.deepEqual(Object.keys(networksOf(job)).sort(), networks)
+      assert.deepEqual(
+        (job.volumes as { source: string }[]).map(({ source }) => source),
+        [
+          "/run/portfolio-firewall/loaded",
+          "/var/lib/portfolio/backups",
+          "/var/lib/portfolio/erasures",
+        ]
+      )
+      // The manual one has no route to R2, and its own file keeps the R2 credential away from it.
+      assert.deepEqual(service(references, name).env_file, [
+        { path: `/etc/portfolio/${name}.env`, required: false },
+      ])
+      const refused = (change: (job: ComposeService) => void, pattern: RegExp): void => {
+        const mutated = clone(config)
+        change(service(mutated, name))
+        const errors = productionComposeErrors(mutated)
+        assert.ok(
+          errors.some((error) => error.includes(name) && pattern.test(error)),
+          `${name}: ${pattern} in ${JSON.stringify(errors)}`
+        )
+      }
+      const other = kind === "manual" ? "pre-migration" : "manual"
+      refused((job) => (environment(job)["PORTFOLIO_BACKUP_KIND"] = other), /BACKUP_KIND/)
+      refused((job) => delete environment(job)["PORTFOLIO_BACKUP_KIND"], /BACKUP_KIND/)
+      refused((job) => (environment(job)["PORTFOLIO_BACKUP_DIRECTORY"] = "/tmp"), /backups/)
+      refused(
+        (job) => delete environment(job)["PORTFOLIO_ERASURE_DESTINATION_DIRECTORY"],
+        /erasures/
+      )
+      refused((job) => (job.command = ["dist/cli/external-backup.js"]), /local-backup CLI/)
+      refused((job) => (networksOf(job)["net-egress-api"] = {}), /networks must be exactly/)
+      refused((job) => (job.user = "0:0"), /must run as user/)
+      refused((job) => (job.restart = "always"), /must not restart/)
+      refused((job) => delete job.profiles, /jobs profile/)
+      refused((job) => delete job.depends_on, /postgres being healthy/)
+    }
+  })
+
+  it("gives the manual backup no R2 credential, even from an old host file", () => {
+    const names = [
+      "PORTFOLIO_R2_ENDPOINT",
+      "PORTFOLIO_R2_BUCKET",
+      "PORTFOLIO_R2_ACCESS_KEY_ID",
+      "PORTFOLIO_R2_SECRET_ACCESS_KEY",
+    ]
+    const config = productionCompose()
+    const manual = service(config, "local-backup")
+    assert.deepEqual(manual.entrypoint, [
+      "/usr/bin/env",
+      ...names.flatMap((name) => ["-u", name]),
+      "node",
+    ])
+    for (const name of names) {
+      assert.equal(manual.environment?.[name], null, `${name} must unset what env_file brings`)
+    }
+    for (const name of names) {
+      for (const [label, change] of [
+        ["removed", (job: ComposeService) => delete job.environment?.[name]],
+        [
+          "empty",
+          (job: ComposeService) => {
+            if (job.environment) job.environment[name] = ""
+          },
+        ],
+        [
+          "from the host",
+          (job: ComposeService) => {
+            if (job.environment) job.environment[name] = null
+            job.entrypoint = (job.entrypoint as string[]).filter(
+              (item, index, all) => !(item === "-u" && all[index + 1] === name)
+            )
+          },
+        ],
+      ] as const) {
+        const mutated = clone(config)
+        change(service(mutated, "local-backup"))
+        assert.ok(
+          productionComposeErrors(mutated).some((error) => error.startsWith("local-backup")),
+          `${name} ${label} must be refused`
+        )
+      }
+    }
+    // The old file may still say pre-migration: the job stays manual.
+    const kind = clone(config)
+    environment(service(kind, "local-backup"))["PORTFOLIO_BACKUP_KIND"] = "pre-migration"
+    assert.ok(
+      productionComposeErrors(kind).some((error) =>
+        /local-backup must set PORTFOLIO_BACKUP_KIND/.test(error)
+      )
+    )
+  })
+
+  it("starts PostgreSQL through the lock of the volume and mounts its script read-only", () => {
+    const config = productionCompose()
+    const postgres = service(config, "postgres")
+    assert.deepEqual(postgres.entrypoint, [
+      "/bin/sh",
+      "/usr/local/libexec/portfolio/postgres-lock.sh",
+    ])
+    const lock = {
+      type: "bind",
+      source: "/opt/portfolio/infra/compose/postgres-lock.sh",
+      target: "/usr/local/libexec/portfolio/postgres-lock.sh",
+      read_only: true,
+    }
+    assert.ok(
+      (postgres.volumes as Record<string, unknown>[]).some(
+        (mount) =>
+          mount.source === lock.source && mount.target === lock.target && mount.read_only === true
+      ),
+      "postgres must mount the lock script read-only"
+    )
+    for (const [label, change] of [
+      ["without the entrypoint", (job: ComposeService) => delete job.entrypoint],
+      [
+        "with the image entrypoint",
+        (job: ComposeService) => {
+          job.entrypoint = undefined
+        },
+      ],
+      [
+        "with a writable script",
+        (job: ComposeService) => {
+          job.volumes = (job.volumes as Record<string, unknown>[]).map((mount) =>
+            mount.target === lock.target ? { ...mount, read_only: false } : mount
+          )
+        },
+      ],
+      [
+        "without the script",
+        (job: ComposeService) => {
+          job.volumes = (job.volumes as Record<string, unknown>[]).filter(
+            (mount) => mount.target !== lock.target
+          )
+        },
+      ],
+    ] as const) {
+      const mutated = clone(config)
+      change(service(mutated, "postgres"))
+      assert.ok(
+        productionComposeErrors(mutated).some((error) => /postgres.*lock/i.test(error)),
+        `${label} must be refused`
+      )
+    }
+  })
+
   it("sets no-new-privileges on postgres as on every service", () => {
     const config = productionCompose()
     assert.ok(
@@ -521,18 +677,66 @@ describe("production Compose allowlists (P3s review round 1)", () => {
   it("refuses a known volume that points to the host through its driver options", () => {
     const config = clone(productionCompose())
     assert.ok(config.volumes)
-    config.volumes["postgres-data"] = {
-      name: "portfolio_postgres-data",
+    config.volumes["signoz-metadata-data"] = {
+      name: "portfolio_signoz-metadata-data",
       driver: "local",
       driver_opts: { type: "none", o: "bind", device: "/var/run/docker.sock" },
     }
     assert.ok(
-      productionComposeErrors(config).some((error) => /postgres-data.*driver_opts/.test(error))
+      productionComposeErrors(config).some((error) =>
+        /signoz-metadata-data.*driver_opts/.test(error)
+      )
     )
     const extra = clone(productionCompose())
     assert.ok(extra.volumes)
     extra.volumes["host-data"] = {}
     assert.ok(productionComposeErrors(extra).some((error) => /unexpected volume/.test(error)))
+  })
+
+  it("never creates the database volume and takes its name only from the host", () => {
+    const name = "portfolio_postgres-data"
+    assert.deepEqual(productionCompose().volumes?.["postgres-data"], { name, external: true })
+    const restored = productionCompose({}, { PORTFOLIO_POSTGRES_VOLUME: "portfolio-restored" })
+    assert.deepEqual(productionComposeErrors(restored), [])
+    assert.deepEqual(restored.volumes?.["postgres-data"], {
+      name: "portfolio-restored",
+      external: true,
+    })
+    for (const definition of [
+      { name },
+      { name, external: false },
+      { name, external: true, driver: "local" },
+      { name: "portfolio_signoz-metadata-data", external: true },
+      { name: "database-of-another-project", external: true },
+    ]) {
+      const config = clone(productionCompose())
+      assert.ok(config.volumes)
+      config.volumes["postgres-data"] = definition
+      assert.ok(
+        productionComposeErrors(config).some((error) => /^volume postgres-data /.test(error)),
+        JSON.stringify(definition)
+      )
+    }
+    const missing = clone(productionCompose())
+    delete missing.volumes?.["postgres-data"]
+    assert.ok(
+      productionComposeErrors(missing).some((error) => /^volume postgres-data /.test(error))
+    )
+    for (const reference of [
+      name,
+      "${PORTFOLIO_POSTGRES_VOLUME}",
+      "${PORTFOLIO_POSTGRES_VOLUME-portfolio_postgres-data}",
+      "${PORTFOLIO_POSTGRES_VOLUME:-portfolio-other}",
+      "${PORTFOLIO_NET_PREFIX:-portfolio}_postgres-data",
+    ]) {
+      const config = clone(productionReferences())
+      assert.ok(config.volumes)
+      config.volumes["postgres-data"] = { name: reference, external: true }
+      assert.ok(
+        productionReferenceErrors(config).some((error) => /volumes?.postgres-data/.test(error)),
+        reference
+      )
+    }
   })
 
   it("refuses service options outside the reviewed list", () => {

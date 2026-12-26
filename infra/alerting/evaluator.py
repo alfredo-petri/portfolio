@@ -65,8 +65,12 @@ HOLD = {
 RESOLVE_AFTER = 5 * MINUTE
 REMIND_AFTER = DAY
 # A problem that appears, comes back or turns critical while its alert is open gets its own e-mail,
-# with this pause between them. It comes back after being absent for RESOLVE_AFTER, like an alert.
+# with this pause between them. It comes back after being absent for RESOLVE_AFTER, like an alert. An
+# alert that passes from warning to critical does not wait.
 NEW_DETAIL_PAUSE = 15 * MINUTE
+# E-mails about one code in a UTC day. The ones above it wait for the next day, except the first about
+# a problem and one that tells of a critical state after a milder e-mail.
+DAILY_LIMIT = 10
 
 CPU_WINDOW = 5 * MINUTE
 RESTART_WINDOW = 10 * MINUTE
@@ -477,21 +481,39 @@ def run_job(arguments):
 # --- evaluate ------------------------------------------------------------------------------------
 
 
+EVALUATOR = "evaluator"
+
+
 class Findings:
-    """Problems per code. A code that could not be observed keeps its previous state."""
+    """Problems per code. What a check could not observe keeps its previous state."""
 
     def __init__(self):
         self.problems = {code: {} for code, rule in CATALOG.items() if rule["evaluator"] == "host"}
         self.critical = {code: set() for code in self.problems}
-        self.unknown = set()
+        # Check that is running, the one that found each problem and the ones without an answer about
+        # each code. The evaluator itself knows that a check failed.
+        self.check = EVALUATOR
+        self.checks = {code: {} for code in self.problems}
+        self.unanswered = {code: set() for code in self.problems}
         # Problems that no later run would clear by itself, so they do not wait for HOLD.
         self.certain = set()
 
     def add(self, code, detail, critical=False, subject=None):
         """`subject` identifies a problem whose text varies, such as a percentage."""
         self.problems[code][subject or detail] = detail
+        self.checks[code][subject or detail] = self.check
         if critical:
             self.critical[code].add(subject or detail)
+
+    def add_unanswered(self, *codes):
+        for code in codes:
+            self.unanswered[code].add(self.check)
+
+    def followed(self, code):
+        """What an e-mail tells about an alert, with the check that found it: each problem and, apart,
+        each one that is critical."""
+        checks = self.checks[code]
+        return checks | {f"{name} (critical)": checks[name] for name in self.critical[code]}
 
     def add_damaged(self, name):
         detail = f"the {name} is damaged"
@@ -573,7 +595,7 @@ def check_origins(findings, origins, now):
     for origin in origins:
         if origin["due_at"] is None:
             findings.add_damaged("state of an isolated origin")
-            findings.unknown.add("erasure-origin-expiry")
+            findings.add_unanswered("erasure-origin-expiry")
         elif not origin["discarded"] and origin["due_at"] <= now:
             findings.add("erasure-origin-expiry", "an isolated origin is due for discard")
 
@@ -660,26 +682,21 @@ def check_origin(findings, origin, address, now):
         findings.add("availability", "public origin certificate is not trusted")
     except OSError:
         findings.add("availability", "public origin does not answer")
-        findings.unknown.add("certificate-expiry")
+        findings.add_unanswered("certificate-expiry")
 
 
-def follow(problems, critical):
-    """What an e-mail tells about an alert: each problem and, apart, each one that is critical."""
-    return {*problems, *(f"{subject} (critical)" for subject in critical)}
-
-
-def update_details(alert, followed, observed, now):
+def update_details(alert, followed, unanswered, now):
     """Updates what is followed in an alert and returns what was not in any e-mail yet."""
     details = alert.setdefault("details", {})
     for subject in [*details]:
         seen = details[subject]
-        # Without an observation, an absence is not a recovery.
-        if subject in followed or not observed:
+        # Without an answer of the check that found it, an absence is not a recovery.
+        if subject in followed or seen["check"] in unanswered:
             seen["seen_at"] = now
         elif not seen["sent"] or now - seen["seen_at"] >= RESOLVE_AFTER:
             del details[subject]
-    for subject in followed:
-        details.setdefault(subject, {"since": now, "seen_at": now, "sent": False})
+    for subject, check in followed.items():
+        details.setdefault(subject, {"check": check, "since": now, "seen_at": now, "sent": False})
     return {subject for subject in followed if not details[subject]["sent"]}
 
 
@@ -688,6 +705,7 @@ def transitions(findings, alerts, now):
     due = []
     for code, problems in findings.problems.items():
         alert = alerts.setdefault(code, {})
+        unanswered = findings.unanswered[code]
         hold = HOLD.get(code, 0)
         if problems:
             critical = bool(findings.critical[code]) or CATALOG[code]["severity"] == "critical"
@@ -696,16 +714,16 @@ def transitions(findings, alerts, now):
                 # It had ended, but the e-mail that tells it could not be sent.
                 alert.pop("details", None)
             held = now - alert.setdefault("bad_since", now)
-            followed = follow(problems, findings.critical[code])
-            unsent = update_details(alert, followed, code not in findings.unknown, now)
+            followed = findings.followed(code)
+            fresh = {
+                subject
+                for subject in update_details(alert, followed, unanswered, now)
+                if now - alert["details"][subject]["since"] >= hold or subject in findings.certain
+            }
             notified_at = alert.get("notified_at")
             if notified_at is None:
                 notify = held >= hold or not findings.certain.isdisjoint(problems)
             else:
-                fresh = any(
-                    now - alert["details"][subject]["since"] >= hold or subject in findings.certain
-                    for subject in unsent
-                )
                 notify = (
                     now - notified_at >= REMIND_AFTER
                     or (critical and alert["severity"] != "critical")
@@ -719,9 +737,15 @@ def transitions(findings, alerts, now):
                         "severity": severity,
                         "details": problems,
                         "followed": followed,
+                        "fresh": fresh,
                     }
                 )
-        elif code not in findings.unknown:
+        elif unanswered:
+            # The checks that answered saw the end of their problems.
+            update_details(alert, {}, unanswered, now)
+            if not alert["details"] and "notified_at" not in alert:
+                alert.pop("bad_since", None)
+        else:
             alert.pop("bad_since", None)
             if "notified_at" not in alert:
                 alert.pop("details", None)
@@ -733,12 +757,41 @@ def transitions(findings, alerts, now):
     return due
 
 
-def mark_sent(alerts, due, now):
+def within_limit(due, mails, now):
+    """The notifications that the daily limit of each code lets out. The others stay due.
+
+    Whatever the limit holds back, the last e-mail of a code never says less than critical while the
+    state is critical, and each problem of the day was in at least one.
+    """
+    day = utc_day(now)
+    released = []
     for notification in due:
         code = notification["code"]
+        sent = mails.get(code)
+        if sent is None or sent["day"] != day:
+            sent = mails[code] = {"day": day, "count": 0, "last": "resolved", "told": []}
+        firing = notification["state"] == "firing"
+        if (
+            sent["count"] < DAILY_LIMIT
+            or (firing and notification["severity"] == "critical" and sent["last"] != "critical")
+            or (firing and not notification["fresh"] <= set(sent["told"]))
+        ):
+            released.append(notification | {"last": sent["count"] + 1 >= DAILY_LIMIT})
+    return released
+
+
+def mark_sent(state, due, now):
+    alerts, mails = state["alerts"], state["mails"]
+    for notification in due:
+        code = notification["code"]
+        sent = mails[code]
+        sent["count"] += 1
         if notification["state"] == "resolved":
+            sent["last"] = "resolved"
             alerts[code] = {}
             continue
+        sent["last"] = notification["severity"]
+        sent["told"] = sorted({*sent["told"], *notification["followed"]})
         alerts[code].update(notified_at=now, severity=notification["severity"])
         for subject in notification["followed"]:
             alerts[code]["details"][subject]["sent"] = True
@@ -750,6 +803,7 @@ def mark_sent(alerts, due, now):
 def valid_detail(detail, latest):
     return (
         isinstance(detail, dict)
+        and is_text(detail.get("check"))
         and is_instant(detail.get("seen_at"), latest)
         and is_instant(detail.get("since"), latest)
         and isinstance(detail.get("sent"), bool)
@@ -767,6 +821,17 @@ def valid_alert(alert, latest):
         and ("notified_at" not in alert or alert.get("severity") in ("warning", "critical"))
         and isinstance(alert.get("details", {}), dict)
         and all(valid_detail(detail, latest) for detail in alert.get("details", {}).values())
+    )
+
+
+def valid_mails(sent, _latest):
+    return (
+        isinstance(sent, dict)
+        and is_text(sent.get("day"))
+        and is_count(sent.get("count"))
+        and sent.get("last") in ("resolved", "warning", "critical")
+        and isinstance(sent.get("told"), list)
+        and all(map(is_text, sent["told"]))
     )
 
 
@@ -799,6 +864,7 @@ def usable_state(raw, now):
     cpu = raw.get("cpu", [])
     state = {
         "alerts": entries("alerts", valid_alert),
+        "mails": entries("mails", valid_mails),
         "restarts": entries("restarts", valid_restart),
         "cpu": [sample for sample in cpu if valid_sample(sample)] if isinstance(cpu, list) else [],
     }
@@ -899,6 +965,12 @@ def load_mail_config(env):
     return config
 
 
+LIMIT_NOTE = (
+    f"note: limit of {DAILY_LIMIT} e-mails a day about this code reached; the next ones are"
+    " suppressed until 00:00 UTC, except about a new problem or a change to critical"
+)
+
+
 def render(config, due, now):
     message = EmailMessage()
     message["From"] = config["from"]
@@ -919,6 +991,7 @@ def render(config, due, now):
             f"summary: {rule['summary']}",
             f"condition: {rule['condition']}",
             *(f"detail: {detail}" for detail in item["details"].values()),
+            *([LIMIT_NOTE] if item["last"] else []),
             "",
         ]
     message.set_content("\n".join(lines))
@@ -998,22 +1071,28 @@ def evaluate(arguments):
         ),
     )
     for name, codes, check in checks:
+        findings.check = name
         try:
             check()
         except Exception as error:  # Any defect in one check must leave the others working.
             # A check without an answer is itself a problem, and says nothing about its codes.
-            findings.unknown.update((*codes, "stack-degraded"))
+            findings.add_unanswered(*codes, "stack-degraded")
+            findings.check = EVALUATOR
             if isinstance(error, Damaged):
                 findings.add_damaged(f"evidence of {name}")
             else:
                 findings.add("stack-degraded", f"the {name} check has no usable data")
             print(f"alerts: the {name} check failed ({type(error).__name__})", file=sys.stderr)
-    due = transitions(findings, state["alerts"], now)
+    waiting = transitions(findings, state["alerts"], now)
+    due = within_limit(waiting, state["mails"], now)
+    if len(due) < len(waiting):
+        codes = {item["code"] for item in waiting} - {item["code"] for item in due}
+        print(f"alerts suppressed by the daily limit: {','.join(sorted(codes))}")
     delivered = True
     if due:
         try:
             deliver(config, render(config, due, now))
-            mark_sent(state["alerts"], due, now)
+            mark_sent(state, due, now)
             print("alerts delivered: " + ",".join(f"{item['code']}={item['state']}" for item in due))
         except (OSError, ValueError, smtplib.SMTPException) as error:
             # The reply text may echo the credentials, so only the type and code are reported. The

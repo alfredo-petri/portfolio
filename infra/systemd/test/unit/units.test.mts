@@ -341,6 +341,7 @@ describe("systemd review round 3 invariants (P3s)", () => {
       [firewall.replace(/^ExecStartPost=.*\n/m, ""), /container gate/],
       [firewall.replace(/^ExecReload=.*\n/m, ""), /reload/],
       [firewall.replace(" docker.service", ""), /before docker\.service/],
+      [firewall.replace(" systemd-tmpfiles-setup.service", ""), /after systemd-tmpfiles-setup/],
     ] as const) {
       assert.notEqual(mutation, firewall)
       const errors = systemdInventoryErrors({ ...files, "portfolio-firewall.service": mutation })
@@ -422,6 +423,39 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
       "portfolio-telemetry.service",
       (text) => text.replace("TimeoutStartSec=600", "TimeoutStartSec=300"),
       /migrator limit/
+    )
+  })
+
+  it("checks the database volume before every start and reload of the product", () => {
+    refused(
+      "portfolio.service",
+      (text) => text.replace(/^ExecStartPre=.*\n/m, ""),
+      /ExecStart must check the PostgreSQL volume first/
+    )
+    refused(
+      "portfolio.service",
+      (text) => text.replace(/^ExecStartPost=.*\n/m, ""),
+      /ExecStart must check the PostgreSQL volume again after/
+    )
+    refused(
+      "portfolio.service",
+      (text) => text.replace(/^ExecReload=.*\n/m, ""),
+      /ExecReload must check the PostgreSQL volume first/
+    )
+    refused(
+      "portfolio.service",
+      (text) => text.replace(/^ExecStartPre=/m, "ExecStartPre=-"),
+      /ExecStart must check the PostgreSQL volume first/
+    )
+    refused(
+      "portfolio.service",
+      (text) => text.replace("postgres-volume.sh reload ", ""),
+      /ExecReload must check the PostgreSQL volume first/
+    )
+    refused(
+      "portfolio.service",
+      (text) => text.replace("postgres-volume.sh after", "postgres-volume.sh"),
+      /ExecStart must check the PostgreSQL volume again after/
     )
   })
 

@@ -40,6 +40,11 @@ type ComposeNetwork = {
   labels?: Record<string, string>
 }
 
+// Names that the host may give to the volume of the database; postgres-volume.sh applies the same rule.
+export const POSTGRES_VOLUME = /^(?:portfolio_postgres-data|portfolio-[a-z0-9-]{1,54})$/
+
+const POSTGRES_VOLUME_REFERENCE = "${PORTFOLIO_POSTGRES_VOLUME:-portfolio_postgres-data}"
+
 export type ComposeConfig = {
   services: Record<string, ComposeService>
   networks?: Record<string, ComposeNetwork>
@@ -86,6 +91,8 @@ const SERVICE_NETWORKS: Record<string, string[]> = {
   migration: ["net-migration-pg"],
   "local-retention": ["net-migration-pg"],
   backup: ["net-migration-pg", "net-egress-r2"],
+  "local-backup": ["net-migration-pg"],
+  "pre-migration-backup": ["net-migration-pg", "net-egress-r2"],
   "erasure-export": ["net-migration-pg", "net-egress-r2"],
   "config-upload": ["net-egress-r2"],
   "backup-verify": ["net-migration-pg", "net-egress-r2"],
@@ -106,12 +113,17 @@ const volume = (source: string, target: string): Mount => ({ type: "volume", sou
 export const FIREWALL_GATE = bind("/run/portfolio-firewall/loaded", "/run/portfolio-firewall")
 
 const BACKUPS = bind("/var/lib/portfolio/backups", undefined, false)
+const ERASURES = bind("/var/lib/portfolio/erasures", undefined, false)
 const ALERTING = bind("/opt/portfolio/infra/alerting", "/app/alerting")
+const POSTGRES_LOCK = bind(
+  "/opt/portfolio/infra/compose/postgres-lock.sh",
+  "/usr/local/libexec/portfolio/postgres-lock.sh"
+)
 
 // Every mount of each service, besides the firewall gate. Anything else is refused, which covers the
 // Docker socket under any path and named volumes that point to the host.
 const SERVICE_MOUNTS: Record<string, Mount[]> = {
-  postgres: [volume("postgres-data", "/var/lib/postgresql")],
+  postgres: [volume("postgres-data", "/var/lib/postgresql"), POSTGRES_LOCK],
   "api-a": [bind("/run/portfolio/api", undefined, false)],
   "api-b": [bind("/run/portfolio/api", undefined, false)],
   "web-a": [bind("/run/portfolio/web", undefined, false)],
@@ -145,8 +157,10 @@ const SERVICE_MOUNTS: Record<string, Mount[]> = {
       "/etc/clickhouse-server/users.d/zz-portfolio.xml"
     ),
   ],
-  "local-retention": [BACKUPS, bind("/var/lib/portfolio/erasures", undefined, false)],
+  "local-retention": [BACKUPS, ERASURES],
   backup: [BACKUPS],
+  "local-backup": [BACKUPS, ERASURES],
+  "pre-migration-backup": [BACKUPS, ERASURES],
   "config-upload": [
     bind("/etc/portfolio/config-payload.json", "/run/portfolio-config/config-payload.json"),
   ],
@@ -235,6 +249,8 @@ const REQUIRED_IMAGES: Record<string, string> = {
   "rum-b": "PORTFOLIO_RUM_GATEWAY_IMAGE",
   "local-retention": "PORTFOLIO_OPERATIONS_IMAGE",
   backup: "PORTFOLIO_OPERATIONS_IMAGE",
+  "local-backup": "PORTFOLIO_OPERATIONS_IMAGE",
+  "pre-migration-backup": "PORTFOLIO_OPERATIONS_IMAGE",
   "erasure-export": "PORTFOLIO_OPERATIONS_IMAGE",
   "config-upload": "PORTFOLIO_OPERATIONS_IMAGE",
   "backup-verify": "PORTFOLIO_OPERATIONS_IMAGE",
@@ -265,6 +281,8 @@ const SERVICE_ENV_FILES: Record<string, string> = {
   migration: "migration.env",
   "local-retention": "local-retention.env",
   backup: "backup.env",
+  "local-backup": "local-backup.env",
+  "pre-migration-backup": "pre-migration-backup.env",
   "erasure-export": "erasure-export.env",
   "config-upload": "config-upload.env",
   "backup-verify": "backup-verify.env",
@@ -275,6 +293,13 @@ const RELEASE_METADATA = ["SERVICE_COMMIT_SHA", "SERVICE_VERSION"]
 const CLICKHOUSE_LOGIN = ["SIGNOZ_CLICKHOUSE_PASSWORD", "SIGNOZ_CLICKHOUSE_USER"]
 const METADATA_LOGIN = ["SIGNOZ_METADATA_DB", "SIGNOZ_METADATA_PASSWORD", "SIGNOZ_METADATA_USER"]
 const SIGNOZ_ADMIN = ["SIGNOZ_ADMIN_EMAIL", "SIGNOZ_ADMIN_PASSWORD"]
+
+const R2_VARIABLES = [
+  "PORTFOLIO_R2_ENDPOINT",
+  "PORTFOLIO_R2_BUCKET",
+  "PORTFOLIO_R2_ACCESS_KEY_ID",
+  "PORTFOLIO_R2_SECRET_ACCESS_KEY",
+]
 
 // Host variables that each service receives through the Compose file: only the ones it reads.
 const SERVICE_VARIABLES: Record<string, string[]> = {
@@ -308,12 +333,16 @@ const SERVICE_VARIABLES: Record<string, string[]> = {
   ],
   "signoz-alert-rules": [...SIGNOZ_ADMIN, "ALERTS_RECIPIENT", "ALERTS_SUBJECT_PREFIX"],
   "signoz-ui-forwarder": ["SIGNOZ_UI_SOCKET_PATH"],
+  // Taken from env_file or the host and removed by env -u before the CLI starts.
+  "local-backup": R2_VARIABLES,
 }
 
 const JOB_SERVICES = [
   "migration",
   "local-retention",
   "backup",
+  "local-backup",
+  "pre-migration-backup",
   "erasure-export",
   "config-upload",
   "backup-verify",
@@ -361,6 +390,8 @@ const SERVICE_USERS: Record<string, string> = {
   migration: "10002:10002",
   "local-retention": "10005:10005",
   backup: "10005:10005",
+  "local-backup": "10005:10005",
+  "pre-migration-backup": "10005:10005",
   "erasure-export": "10005:10005",
   "config-upload": "10005:10005",
   "backup-verify": "10005:10005",
@@ -368,6 +399,12 @@ const SERVICE_USERS: Record<string, string> = {
   "signoz-alert-rules": "10005:10005",
   "signoz-ui-forwarder": "10006:10006",
   "signoz-retention": "10005:10005",
+}
+
+// Jobs of the local backups and their kind, which decides the retention.
+const LOCAL_BACKUPS: Record<string, string> = {
+  "local-backup": "manual",
+  "pre-migration-backup": "pre-migration",
 }
 
 const SOCKET_ENV: Record<string, [string, string]> = {
@@ -487,10 +524,22 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     .map(({ source }) => source)
   for (const [name, definition] of Object.entries(config.volumes ?? {})) {
     if (!mountedVolumes.includes(name)) add(`unexpected volume ${name} in production`)
+    if (name === "postgres-data") continue
     const options = Object.keys(definition ?? {}).filter((option) => option !== "name")
     if (options.length > 0) {
       add(`volume ${name} must be a plain local volume (got ${options.join(", ")})`)
     }
+  }
+  // An external volume is never created by Compose, so a wrong name cannot start an empty database.
+  const database = (config.volumes as Record<string, Record<string, unknown>> | undefined)?.[
+    "postgres-data"
+  ]
+  const databaseName = String(database?.name)
+  if (
+    !POSTGRES_VOLUME.test(databaseName) ||
+    !isDeepStrictEqual(database, { name: databaseName, external: true })
+  ) {
+    add(`volume postgres-data must be external and named by the host (got ${databaseName})`)
   }
 
   // The product starts and stays up without the telemetry (T18), and a required dependency that
@@ -576,6 +625,17 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     }
   }
 
+  const postgresService = services["postgres"]
+  if (
+    postgresService &&
+    !isDeepStrictEqual(postgresService.entrypoint, [
+      "/bin/sh",
+      "/usr/local/libexec/portfolio/postgres-lock.sh",
+    ])
+  ) {
+    add("postgres must start through the volume lock script")
+  }
+
   const backup = services["backup"]
   if (backup) {
     const command = backup.command
@@ -631,7 +691,14 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
       add(`service ${name} must depend on postgres being healthy`)
     }
   }
-  for (const name of ["api-a", "api-b", "worker", "migration", "local-retention"] as const) {
+  for (const name of [
+    "api-a",
+    "api-b",
+    "worker",
+    "migration",
+    "local-retention",
+    ...Object.keys(LOCAL_BACKUPS),
+  ]) {
     postgresHealthy(name, services[name])
   }
   for (const name of ["api-a", "api-b", "worker"] as const) {
@@ -784,6 +851,39 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
       "/var/lib/portfolio/erasures"
     ) {
       add("local-retention must use /var/lib/portfolio/erasures as its erasure directory")
+    }
+  }
+
+  for (const [name, kind] of Object.entries(LOCAL_BACKUPS)) {
+    const service = services[name]
+    if (!service) continue
+    if (!isDeepStrictEqual(service.command, ["dist/cli/local-backup.js"])) {
+      add(`${name} must execute only the compiled local-backup CLI`)
+    }
+    for (const [variable, value] of [
+      ["PORTFOLIO_BACKUP_KIND", kind],
+      ["PORTFOLIO_BACKUP_DIRECTORY", "/var/lib/portfolio/backups"],
+      ["PORTFOLIO_ERASURE_DESTINATION_DIRECTORY", "/var/lib/portfolio/erasures"],
+    ] as const) {
+      if (envString(service, variable) !== value) add(`${name} must set ${variable}=${value}`)
+    }
+    if (kind === "manual") {
+      // The old host file has the R2 variables. Compose sets them to null, which takes them out of
+      // env_file, and env -u also takes out the ones of the operator shell.
+      for (const variable of R2_VARIABLES) {
+        if (service.environment?.[variable] !== null) {
+          add(`${name} must unset ${variable} after env_file (set it to null)`)
+        }
+      }
+      if (
+        !isDeepStrictEqual(service.entrypoint, [
+          "/usr/bin/env",
+          ...R2_VARIABLES.flatMap((variable) => ["-u", variable]),
+          "node",
+        ])
+      ) {
+        add(`${name} must remove ${R2_VARIABLES.join(", ")} from its environment with env -u node`)
+      }
     }
   }
 
@@ -1003,12 +1103,18 @@ export const productionReferenceErrors = (config: ComposeConfig): string[] => {
     }
   }
 
+  const volumes = config.volumes as Record<string, { name?: unknown }> | undefined
+  if (volumes?.["postgres-data"]?.name !== POSTGRES_VOLUME_REFERENCE) {
+    add(`volumes.postgres-data.name must be ${POSTGRES_VOLUME_REFERENCE}`)
+  }
+
   for (const { path, text, secrets } of composeTexts(config)) {
     const field = path.join(".")
     if (secrets.length > 0)
       add(`${field} must not contain a literal secret (${secrets.join(", ")})`)
-    // The loop above checks these two.
+    // These are checked above.
     if (path[0] === "services" && ["environment", "image"].includes(path[2] ?? "")) continue
+    if (field === "volumes.postgres-data.name") continue
     const accepted = path[0] === "networks" && path[2] === "name" ? ["PORTFOLIO_NET_PREFIX"] : []
     const refused = hostVariables(text).filter((variable) => !accepted.includes(variable))
     if (refused.length > 0) add(`${field} must not receive a host variable (${refused.join(", ")})`)
