@@ -896,6 +896,27 @@ describe("recover() says whether something is down, also when it fails", () => {
   })
 })
 
+describe("recover() on behalf of init()", () => {
+  it("stops nothing and changes nothing when a container appeared that nobody authorized it to end", async (t) => {
+    for (const recorded of ["ready", "stopped"] as const) {
+      const f = await fixture(t)
+      f.model.setHealth("api-a-g3", recorded)
+      const stray = { service: "api", slot: "b", digest: "sha256:x", generation: 9 } as const
+      f.model.addContainer({ ...stray, containerId: "stray" })
+      const reloads = f.model.reloadCalls
+      await assertUntouchedBy(
+        f,
+        () => f.model.signals,
+        () => f.build().recover({ touchUnrecorded: false }),
+        { code: ORPHAN_SLOT_CONTAINER }
+      )
+      assert.equal(f.model.reloadCalls, reloads)
+      f.model.setHealth("api-a-g3", "ready")
+      assert.equal((await f.build().recover()).orphans[0]?.terminated, true)
+    }
+  })
+})
+
 describe("an operation says that it began before it starts anything", () => {
   const intentOf = async (f: ModelFixture) => (await f.api()).b.retirementBlockedAt
   const refuses = (run: () => Promise<unknown>, code: string, containerIds?: readonly string[]) =>

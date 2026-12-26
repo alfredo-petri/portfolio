@@ -173,10 +173,20 @@ describe("operator CLI: a client that outlives its operation", { timeout: 1_500_
     assert.deepEqual((await d.expectCode(0, ["status"])).out.problems, [])
   }
 
-  // The client of `command` leaves the CLI dead behind it, waits for `go` and then does its work.
-  const outliving = (d: Installation, name: string, command: string) => {
+  // The client whose arguments match leaves the CLI dead behind it, waits for `go` and then does its
+  // work. As the CLI starts it, it holds the lock that the next command waits for. `accepted` stands
+  // for a request that Docker had already taken when its client died: nothing holds that lock.
+  const outliving = (
+    d: Installation,
+    name: string,
+    pattern: string,
+    { accepted = false }: { readonly accepted?: boolean } = {}
+  ) => {
     const flag = join(d.root, name)
-    const shim = `if [ "$3" = ${command} ]; then
+    const shim = `matches() { case "$*" in *'${pattern}'*) [ ! -e ${flag}.pid ];; *) false;; esac; }
+if matches "$@"; then
+  echo $$ > ${flag}.pid
+  ${accepted ? "exec 3>&-" : ""}
   copy=
   for argument in "$@"; do
     if [ "$copy" = --env-file ]; then cp "$argument" ${flag}.env; argument=${flag}.env; fi
@@ -190,6 +200,7 @@ describe("operator CLI: a client that outlives its operation", { timeout: 1_500_
 fi`
     return {
       shim,
+      pid: () => Number(readFileSync(`${flag}.pid`, "utf8")),
       // Shell for another CLI: lets the client go on now and waits until it has ended.
       release: `if [ ! -e ${flag}.done ]; then : > ${flag}.go; while [ ! -e ${flag}.done ]; do sleep 0.05; done; fi`,
       finish: async () => {
@@ -206,7 +217,9 @@ fi`
         const d = await installation(t, releases)
         const versions = ["1.1.0", "1.2.0"]
         for (const when of ["before", "during", "after"] as const) {
-          const client = outliving(d, `${service}-${command}-${when}`, command)
+          const client = outliving(d, `${service}-${command}-${when}`, ` ${command} `, {
+            accepted: true,
+          })
           const target = (await d.active(service)).slot === "a" ? "b" : "a"
           const [abandoned = "", next = ""] = versions
           versions.reverse()
@@ -260,6 +273,80 @@ fi`
       })
     }
   }
+
+  const impatient = (d: Installation): string => {
+    const path = join(d.root, "impatient.json")
+    const timing = { ...d.configuration.timing, lateCommandTimeoutMs: 1_000 }
+    writeFileSync(path, JSON.stringify({ ...d.configuration, timing }))
+    return path
+  }
+  const refusesFor = async (d: Installation, pid: number, commands: readonly string[][]) => {
+    const before = d.stateBytes()
+    for (const args of commands) {
+      const { out } = await d.expectCode(1, args, { config: impatient(d) })
+      assert.equal(out.error?.code, "late_command_running", args.join(" "))
+      const late = out.error?.details?.commands as { pid: number; command: string }[]
+      assert.ok(late.some((entry) => entry.pid === pid && /docker/.test(entry.command)))
+    }
+    assert.deepEqual(d.stateBytes(), before)
+  }
+
+  for (const service of ["web", "worker"] as const) {
+    it(`${service}: the next command waits for a late client, and names it when it does not end`, async (t) => {
+      const d = await installation(t, releases)
+      const repair = service === "web" ? ["recover"] : ["retire", "worker"]
+      const versions = ["1.1.0", "1.2.0"]
+      const late = [" create ", " start ", SIGNAL, ...(service === "web" ? [RELOAD] : [])]
+      for (const [index, pattern] of late.entries()) {
+        const client = outliving(d, `${service}-late-${index}`, pattern)
+        const [abandoned = "", next = ""] = versions
+        versions.reverse()
+        const promote = ["promote", service, digest(abandoned)]
+        assert.equal((await d.cli(promote, { shim: client.shim })).signal, "SIGKILL")
+        const route = await d.route()
+        await refusesFor(d, client.pid(), [["status"], ["promote", service, digest(next)], repair])
+        assert.equal(await d.route(), route)
+
+        const waiting = d.launch(repair)
+        await waitFor(() => (existsSync(join(d.stateDirectory, ".deploy.lock")) ? true : undefined))
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        assert.equal(waiting.child.exitCode, null)
+        assert.equal(await client.finish(), 0)
+        const { code, out } = await waiting.finished
+        // Nothing but the operator stops a worker that may have claimed jobs.
+        const claimed = service === "worker" && pattern === " start "
+        assert.equal(code, claimed ? 1 : 0, `${pattern}: ${JSON.stringify(out)}`)
+        if (claimed) {
+          assert.equal(out.error?.code, "orphan_slot_container")
+          docker(["stop", ...(out.error?.details?.containerIds as string[])])
+        }
+        // recover() completes a switch that died at the reload, and leaves the other slot draining.
+        await d.expectCode(0, ["retire", service])
+        await d.expectCode(0, ["promote", service, digest(next)])
+        await settled(d, service, next)
+      }
+    })
+  }
+
+  it("a late signal never reaches a container that recover() adopted", async (t) => {
+    const d = await installation(t, releases)
+    // The switch fails and is undone, and the CLI dies while it stops its target.
+    const client = outliving(d, "late-signal", SIGNAL)
+    const flag = join(d.root, "reloaded")
+    const failing = `case "$*" in *'${RELOAD}'*) if [ ! -e ${flag} ]; then : > ${flag}; $real "$@"; exit 1; fi;; esac`
+    const killed = await d.cli(["promote", "web", digest("1.1.0")], {
+      shim: `${failing}\n${client.shim}`,
+    })
+    assert.equal(killed.signal, "SIGKILL")
+    assert.equal(await d.route(), "web-a 1.0.0")
+    crash((await d.active("web")).containerId ?? "")
+    await refusesFor(d, client.pid(), [["recover"]])
+    // The way out of the guide: end the late client, and only then decide.
+    process.kill(client.pid(), "SIGKILL")
+    const { out } = await d.expectCode(0, ["recover"])
+    assert.equal((out.result?.adopted as unknown[]).length, 1)
+    await settled(d, "web", "1.1.0")
+  })
 
   it("a container that nobody recorded in the active slot stops every operation, with its ID", async (t) => {
     const d = await installation(t, releases)

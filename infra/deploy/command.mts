@@ -92,7 +92,8 @@ const OPERATIONS: {
   init: async ({ recordInitialState, edge }) => {
     const recorded = await recordInitialState()
     // The include on disk names these containers. Only a proven reload tells that Nginx loaded it.
-    const recovery = await edge.recover()
+    // The operator only asked to record, so nothing that is running may be stopped for it.
+    const recovery = await edge.recover({ touchUnrecorded: false })
     return { result: { ...recorded, recovery }, alert: recovery.alert }
   },
   promote: async ({ edge, worker }, { service, digest }) =>

@@ -25,6 +25,11 @@ import { randomBytes } from "node:crypto"
 import { join, relative } from "node:path"
 
 import {
+  clearCandidateDirectory,
+  ownCandidateEntries,
+  prepareCandidateDirectory,
+} from "./candidate.mts"
+import {
   READINESS_DIAGNOSTIC_ALLOWANCE_MS,
   messageOf,
   observeHealth,
@@ -585,18 +590,9 @@ export class NginxEdgeOrchestrator {
     return renderUpstreams({ ...states, [service]: desired })
   }
 
-  private emptyCandidateDirectory(): void {
-    const { candidateDir } = this.options.paths
-    mkdirSync(candidateDir, { recursive: true, mode: 0o700 })
-    chmodSync(candidateDir, 0o700)
-    for (const entry of readdirSync(candidateDir)) {
-      rmSync(join(candidateDir, entry), { recursive: true, force: true })
-    }
-  }
-
   private safeClearCandidate(context: Readonly<Record<string, unknown>> = {}): void {
     try {
-      this.emptyCandidateDirectory()
+      this.clearCandidate()
     } catch (error) {
       this.options.onLog?.({
         event: "deploy.nginx.candidate-cleanup-failed",
@@ -608,7 +604,15 @@ export class NginxEdgeOrchestrator {
 
   private stageCandidate(content: string): string {
     const { paths } = this.options
-    this.emptyCandidateDirectory()
+    const firstName = (path: string) => path.split("/")[0] ?? path
+    prepareCandidateDirectory(paths.candidateDir, [
+      ...readdirSync(paths.portfolioDir),
+      ...(paths.stagedDirs ?? []).map((directory) =>
+        firstName(relative(paths.candidateVirtualDir, directory.candidateVirtualDir))
+      ),
+      firstName(paths.activeIncludeName),
+      "nginx.conf",
+    ])
     const rewrites: PathRewrite[] = [
       { from: paths.portfolioVirtualDir, to: paths.candidateVirtualDir },
       ...(paths.stagedDirs ?? []).map((directory) => ({
@@ -649,7 +653,7 @@ export class NginxEdgeOrchestrator {
   }
 
   private clearCandidate(): void {
-    this.emptyCandidateDirectory()
+    clearCandidateDirectory(this.options.paths.candidateDir)
   }
 
   private nextPoll(): Promise<void> {
@@ -1262,6 +1266,7 @@ export class NginxEdgeOrchestrator {
     states: Record<EdgeService, ServiceState>,
     request: SwapRequest
   ): Promise<EdgeDeployResult> {
+    ownCandidateEntries(this.options.paths.candidateDir)
     const { slots } = states[service]
     await this.refuseUnrecorded(service, Object.values(slots))
     if (request.startNew && slots[request.targetSlot].retirementBlockedAt) {
@@ -1686,7 +1691,9 @@ export class NginxEdgeOrchestrator {
   // before anything changes, so a refusal leaves everything as it was, and no service ends worse
   // than it started: see planRoute(). Then the state and the include follow the plan, the reload is
   // proven, and what no plan uses is stopped, but only while the chosen slot is still ready.
-  async recover(): Promise<EdgeRecoveryResult> {
+  // Without `touchUnrecorded` it refuses instead of adopting or stopping a container that no state
+  // records.
+  async recover({ touchUnrecorded = true } = {}): Promise<EdgeRecoveryResult> {
     // The slots that Nginx may be using, for the alert of a recovery that fails.
     let inUse: { readonly states: Record<EdgeService, ServiceState>; include: string } | undefined
     const alertOutage = async () => {
@@ -1708,6 +1715,20 @@ export class NginxEdgeOrchestrator {
         if (result.status === "rejected") throw result.reason
         return result.value
       })
+
+      if (!touchUnrecorded) {
+        for (const { service, destination, instance, orphan } of plans) {
+          const { state, slot } = states[service].slots[otherSlotOf(activeSlotOf(states[service]))]
+          const used = destination === slot && state === "retired" ? instance : orphan
+          if (used) {
+            throw new OrchestratorError(
+              ORPHAN_SLOT_CONTAINER,
+              `${service} slot ${slot} has a container that the state does not record: ${used.containerId}`,
+              { service, slot, containerIds: [used.containerId] }
+            )
+          }
+        }
+      }
 
       const adopted: EdgeSlotInstance[] = []
       for (const { service, destination, instance, certain } of plans) {

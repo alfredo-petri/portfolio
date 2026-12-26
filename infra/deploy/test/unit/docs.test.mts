@@ -40,6 +40,8 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       "active_slot_not_ready",
       "slot_unobservable",
       "recover-generation",
+      "late_command_running",
+      "candidate_directory_refused",
     ]) {
       assert.match(section, new RegExp(`^\\|.*${sign}.*\\|.*\\|.+\\|$`, "m"), sign)
     }

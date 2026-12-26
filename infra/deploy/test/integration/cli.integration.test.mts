@@ -127,6 +127,11 @@ describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
       [{ environmentId: "a b" }, /environmentId must be a name/],
       [{ stateDirectory: "state" }, /stateDirectory must be an absolute path/],
       [{ stateDirectory: "" }, /stateDirectory must not be empty/],
+      [{ nginx: { ...d.configuration.nginx, candidateDir: "/" } }, /candidateDir must not/],
+      [
+        { nginx: { ...d.configuration.nginx, candidateDir: d.stateDirectory } },
+        /candidateDir must not/,
+      ],
       [{ nginx: { pidfile: "/x" } }, /unknown option nginx.pidfile/],
       [{ timing: { retireTimeoutMs: 0 } }, /timing.retireTimeoutMs must be a positive integer/],
     ] as const) {
@@ -285,6 +290,23 @@ describe(
       // Compose brings another container back, which is not the recorded one.
       d.composeUp(["web-a"])
       await refused(d, ["status"], /"service":"web","code":"active_slot_stopped"/)
+    })
+
+    it("init refuses a container in the empty slot of a service that it had recorded", async (t) => {
+      const d = await installation(t, releases, { init: false })
+      assert.equal((await d.cli(["init"], { env: dieAfterStates(1) })).signal, "SIGKILL")
+      const partial = d.stateBytes()
+      d.composeUp(["web-b"])
+      const extra = d.composeId("web-b")
+      const { out } = await d.expectCode(1, ["init"])
+      assert.equal(out.error?.code, "initial_container_refused")
+      assert.match(JSON.stringify(out.error?.details), new RegExp(extra))
+      assert.deepEqual(d.stateBytes(), partial)
+      assert.ok(d.containers("web").includes(`${extra} running`), "nobody authorized its end")
+      docker(["stop", extra])
+      await d.expectCode(0, ["init"])
+      docker(["rm", extra])
+      await assertSettled(d, "1.0.0")
     })
 
     it("no command takes ready containers for a service when Nginx is gone", async (t) => {

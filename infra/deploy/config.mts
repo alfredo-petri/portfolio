@@ -1,7 +1,8 @@
 // Configuration of the operator CLI: one JSON file on the host, whose defaults are the paths of
 // production. The Docker context and the environment have no default, so that running the CLI on
 // another machine never reaches a daemon by accident.
-import { readFileSync } from "node:fs"
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs"
+import { basename, dirname, join, resolve } from "node:path"
 
 const DEFAULTS = {
   stateDirectory: "/var/lib/portfolio/deploy/state",
@@ -39,6 +40,8 @@ const DEFAULTS = {
     alertAfterMs: 900_000,
     terminationTimeoutMs: 10_000,
     workerDrainTimeoutMs: 20_000,
+    // How long a command waits for the ones that a killed CLI left running, before it refuses.
+    lateCommandTimeoutMs: 30_000,
   },
 }
 
@@ -70,6 +73,10 @@ const checkText = (name: string, value: string): string => {
   const isName = NAME.test(value)
   if (NAMES.includes(name) && !isName) {
     throw new ConfigurationError(`${name} must be a name of letters, digits and . _ + -`)
+  }
+  // Nginx joins its arguments with spaces in the only place where its process shows them.
+  if (name === "nginx.configPath" && /\s/u.test(value)) {
+    throw new ConfigurationError(`${name} must not contain spaces`)
   }
   if (!NAMES.includes(name) && !value.startsWith("/") && !(PROGRAMS.includes(name) && isName)) {
     throw new ConfigurationError(`${name} must be an absolute path`)
@@ -129,6 +136,61 @@ export const parseConfig = (content: string): DeployConfig => {
   ) as DeployConfig
 }
 
+// Never the candidate directory, nor above or below it.
+const SYSTEM_TREES =
+  "/bin /boot /dev /etc /lib /lib32 /lib64 /proc /root /sbin /sys /usr /var/lib/docker /var/log".split(
+    " "
+  )
+// Directories of other things, which may have it somewhere below.
+const SHARED = ["/home", "/media", "/mnt", "/opt", "/run", "/srv", "/tmp", "/var", "/var/lib"]
+
+// Where a path leads, also when its last part does not exist yet.
+const realPath = (path: string): string => {
+  try {
+    return realpathSync(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || path === "/") throw error
+    if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      return realPath(resolve(dirname(path), readlinkSync(path)))
+    }
+    return join(realPath(dirname(path)), basename(path))
+  }
+}
+
+const contains = (outer: string, inner: string): boolean =>
+  inner === outer || inner.startsWith(outer === "/" ? outer : `${outer}/`)
+
+// The CLI writes and clears this directory as root. Both the path as it is written and the place
+// where its links lead count, because removing a link breaks what goes through it.
+const checkCandidate = ({ stateDirectory, compose, nginx }: DeployConfig, file: string): void => {
+  const refuse = (reason: string): never => {
+    throw new ConfigurationError(`nginx.candidateDir must ${reason}`)
+  }
+  if (nginx.candidateDir.split("/").includes("..")) refuse("not contain ..")
+  const forms = (path: string): readonly string[] => {
+    try {
+      return [resolve(path), realPath(resolve(path))]
+    } catch (error) {
+      return refuse(`be checked against ${path}: ${(error as NodeJS.ErrnoException).code}`)
+    }
+  }
+  const candidate = forms(nginx.candidateDir)
+  const meets = (path: string, relation: (candidate: string, other: string) => boolean) =>
+    candidate.some((own) => forms(path).some((other) => relation(own, other)))
+  const used = [
+    ...[file, stateDirectory, ...SYSTEM_TREES],
+    ...[compose.file, compose.projectDirectory, compose.envFile],
+    ...[nginx.portfolioDir, join(nginx.portfolioDir, nginx.includeName), ...nginx.stagedDirs],
+    ...[nginx.configPath, nginx.configFile, nginx.pidFile].filter(Boolean),
+  ]
+  for (const path of used) {
+    if (meets(path, (own, other) => contains(own, other) || contains(other, own))) {
+      refuse(`not be, hold or lie in ${path}`)
+    }
+  }
+  for (const path of SHARED) if (meets(path, contains)) refuse(`not be or hold ${path}`)
+}
+
 export const readConfig = (path: string): DeployConfig => {
   let content: string
   try {
@@ -138,5 +200,7 @@ export const readConfig = (path: string): DeployConfig => {
       `cannot read ${path}: ${(error as NodeJS.ErrnoException).code ?? "unknown error"}`
     )
   }
-  return parseConfig(content)
+  const config = parseConfig(content)
+  checkCandidate(config, path)
+  return config
 }

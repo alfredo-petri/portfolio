@@ -217,7 +217,10 @@ const assemble = ({ config, model, onLog, onAlert }: Context): Installation => {
   const includePath = join(nginx.portfolioDir, nginx.includeName)
   const workers = () => controller.workers(timing.reloadTimeoutMs)
   return {
-    store: new StateStore({ directory: config.stateDirectory }),
+    store: new StateStore({
+      directory: config.stateDirectory,
+      lateCommandTimeoutMs: timing.lateCommandTimeoutMs,
+    }),
     edge,
     worker,
     recordInitialState: async () => {

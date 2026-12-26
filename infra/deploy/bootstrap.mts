@@ -12,9 +12,9 @@ import type { SlotHealth } from "./health.mts"
 import {
   OrchestratorError,
   SERVICES,
+  SLOTS,
   STATE_MISSING,
   activeSlotOf,
-  otherSlotOf,
   parseActiveSlotFromUpstreams,
   type Service,
   type ServiceState,
@@ -84,85 +84,50 @@ const identify = async (
   return { service, slot, containerId, digest, generation: Number(generation) || 1 }
 }
 
+// The one container that serves, and the only one in both slots of the service. `recorded` is what an
+// earlier run saw, and must still be true.
 const inService = async (
   options: BootstrapOptions,
   service: Service,
-  include: string
+  include: string,
+  recorded?: ServiceState
 ): Promise<InitialContainer> => {
   const occupants = {
-    a: (await occupantsOf(options, service, "a")).map(({ id }) => id),
-    b: (await occupantsOf(options, service, "b")).map(({ id }) => id),
+    a: await occupantsOf(options, service, "a"),
+    b: await occupantsOf(options, service, "b"),
   }
-  const slot =
-    service === "worker"
-      ? occupants.a.length > 0
-        ? "a"
-        : "b"
-      : parseActiveSlotFromUpstreams(include, service)
-  const [containerId] = occupants[slot]
-  if (!containerId) return refuse(service, `slot ${slot} has no running container`, { slot })
-  if (occupants[slot].length > 1) {
-    refuse(service, `more than one container runs in slot ${slot}`, {
-      slot,
-      containerIds: occupants[slot],
-    })
-  }
-  const other = otherSlotOf(slot)
-  if (occupants[other].length > 0) {
-    refuse(service, `slot ${other} also has a running container, which must be stopped first`, {
-      slot: other,
-      containerIds: occupants[other],
-    })
-  }
-  const container = await identify(options, service, slot, containerId)
-  const { health, cause } = await options.observe(container)
-  if (health !== "ready") {
-    refuse(service, `container ${containerId} is not ready: ${cause}`, { slot, containerId })
-  }
-  return container
-}
-
-// A service that an earlier run recorded must still be what that run saw.
-const assertStillInService = async (
-  options: BootstrapOptions,
-  state: ServiceState,
-  include: string
-): Promise<void> => {
-  const { service } = state
-  const {
-    slot,
-    digest,
-    generation,
-    containerId,
-    drainingProcesses = [],
-  } = state.slots[activeSlotOf(state)]
-  if (service !== "worker" && parseActiveSlotFromUpstreams(include, service) !== slot) {
+  const active = recorded?.slots[activeSlotOf(recorded)]
+  const included = service === "worker" ? undefined : parseActiveSlotFromUpstreams(include, service)
+  const slot = active?.slot ?? included ?? (occupants.a.length > 0 ? "a" : "b")
+  if (included && included !== slot) {
     refuse(service, `its state says slot ${slot} and the include names the other one`, { slot })
   }
-  if (!containerId || !digest) return refuse(service, "its state names no container", { slot })
-  const recorded = [containerId, ...drainingProcesses.map((entry) => entry.containerId)]
-  const others = (await occupantsOf(options, service, slot)).filter(
-    (occupant) => !recorded.some((id) => isOccupant(id, occupant))
-  )
-  if (others.length > 0) {
-    refuse(service, `slot ${slot} has container(s) that its state does not record`, {
-      slot,
-      containerIds: others.map(({ name }) => name),
+  const [first] = occupants[slot]
+  const serving = active ? active.containerId : first?.id
+  if (!serving) return refuse(service, `slot ${slot} has no running container`, { slot })
+  const known = [
+    serving,
+    ...Object.values(recorded?.slots ?? {}).flatMap((record) => [
+      ...(record.state === "draining" && record.containerId ? [record.containerId] : []),
+      ...(record.drainingProcesses ?? []).map((entry) => entry.containerId),
+    ]),
+  ]
+  for (const entry of SLOTS) {
+    const others = occupants[entry].filter((found) => !known.some((id) => isOccupant(id, found)))
+    if (others.length === 0) continue
+    refuse(service, `slot ${entry} also has a running container, which must be stopped first`, {
+      slot: entry,
+      containerIds: (entry === slot && !active ? occupants[entry] : others).map(({ id }) => id),
     })
   }
-  const { health, cause } = await options.observe({
-    service,
-    slot,
-    containerId,
-    digest,
-    generation,
-  })
+  const container = active?.digest
+    ? { service, slot, containerId: serving, digest: active.digest, generation: active.generation }
+    : await identify(options, service, slot, serving)
+  const { health, cause } = await options.observe(container)
   if (health !== "ready") {
-    refuse(service, `its recorded container ${containerId} is not ready: ${cause}`, {
-      slot,
-      containerId,
-    })
+    refuse(service, `container ${serving} is not ready: ${cause}`, { slot, containerId: serving })
   }
+  return container
 }
 
 // Called with the deployment lock held.
@@ -198,7 +163,7 @@ export const recordInitialState = async (
     )
   }
   const include = readFileSync(options.includePath, "utf8")
-  for (const state of recorded) await assertStillInService(options, state, include)
+  for (const state of recorded) await inService(options, state.service, include, state)
   const created: InitialContainer[] = []
   for (const service of SERVICES) {
     if (!kept.includes(service)) created.push(await inService(options, service, include))

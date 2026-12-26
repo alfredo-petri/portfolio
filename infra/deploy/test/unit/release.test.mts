@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it, type TestContext } from "node:test"
 
-import { ConfigurationError, parseConfig } from "../../config.mts"
+import { ConfigurationError, parseConfig, readConfig } from "../../config.mts"
 import { composeSecrets, loadComposeModel, redact } from "../../release.mts"
 
 const SENTINEL = "SENTINEL_RELEASE_123456"
@@ -180,5 +180,66 @@ describe("configuration of the CLI", () => {
     // Found in PATH, and never in the current directory.
     assert.equal(refusal(["nginx", "binary"], "nginx"), undefined)
     assert.equal(refusal(["nginx", "command"], ["docker", "exec", "a/b"]), undefined)
+  })
+
+  it("refuses a main configuration path that the title of the Nginx master cannot show", () => {
+    for (const configPath of ["/etc/my nginx/nginx.conf", "/etc/nginx/a\u00a0b.conf"]) {
+      const content = JSON.stringify({ ...minimal, nginx: { configPath } })
+      assert.throws(() => parseConfig(content), /nginx.configPath must not contain spaces/)
+    }
+  })
+
+  it("refuses a candidate directory that is, holds or lies in anything that is not its own", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "portfolio-config-"))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const at = (...names: string[]) => join(root, ...names)
+    for (const name of ["state", "portfolio", "sites", "opt", "env", "real/include", "nginx"]) {
+      mkdirSync(at(name), { recursive: true })
+    }
+    writeFileSync(at("real/include/upstreams.conf"), "")
+    symlinkSync(at("real/include/upstreams.conf"), at("portfolio/upstreams.conf"))
+    const file = at("deploy.json")
+    const read = (candidateDir: string, change: object = {}) => {
+      const nginx = {
+        ...{ candidateDir, portfolioDir: at("portfolio"), stagedDirs: [at("sites")] },
+        ...{ configPath: at("nginx/nginx.conf"), pidFile: at("run/nginx.pid"), ...change },
+      }
+      const compose = {
+        ...{ file: at("opt/compose/production.yml"), projectDirectory: at("opt") },
+        envFile: at("env/portfolio.env"),
+      }
+      writeFileSync(
+        file,
+        JSON.stringify({ ...minimal, stateDirectory: at("state/deploy"), compose, nginx })
+      )
+      return readConfig(file)
+    }
+    assert.equal(read(at("candidate")).nginx.candidateDir, at("candidate"))
+    assert.equal(read(at("state/candidate")).nginx.candidateDir, at("state/candidate"))
+
+    const owned = ["state/deploy", "portfolio", "sites", "opt", "env", "nginx", "run"]
+    const inside = ["state/deploy", "portfolio", "sites", "opt"].map((name) => `${name}/candidate`)
+    const refused = [
+      ...["/", "/etc", "/etc/nginx", "/etc/nginx/x", "/usr/x", "/var", "/var/lib", "/home", "/tmp"],
+      ...["/boot", "/dev/x", "/proc", "/root", "/opt", "/srv", "/run", "/", "//", "/tmp/"],
+      ...["", "state", "real", "real/include", ...owned, ...inside].map((name) => at(name)),
+      `${at("candidate")}/../state`,
+    ]
+    for (const [index, name] of ["", "state", "state/deploy", "portfolio", "real"].entries()) {
+      symlinkSync(at(name), at(`link-${index}`))
+      refused.push(at(`link-${index}`))
+    }
+    symlinkSync("/etc", at("link-etc"))
+    refused.push(at("link-etc"), at("link-etc/candidate"), at("link-3/candidate"))
+    for (const candidateDir of refused) {
+      assert.throws(() => read(candidateDir), /^Error: nginx.candidateDir must /, candidateDir)
+    }
+    // The link is in the other path.
+    mkdirSync(at("elsewhere"))
+    symlinkSync(at("elsewhere"), at("sites-link"))
+    assert.throws(() => read(at("elsewhere"), { stagedDirs: [at("sites-link")] }), /candidateDir/)
+    mkdirSync(at("holder"))
+    symlinkSync(at("elsewhere"), at("holder/sites"))
+    assert.throws(() => read(at("holder"), { stagedDirs: [at("holder/sites")] }), /candidateDir/)
   })
 })

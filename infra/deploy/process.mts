@@ -2,13 +2,22 @@
 // session and a signal to the process group reach the operation, which goes on, and not the command
 // that it is waiting for, which would die halfway. A control group is not a process group: a systemd
 // unit also needs KillMode=mixed.
-import { spawn, spawnSync, type StdioOptions } from "node:child_process"
+import { spawn, spawnSync, type ChildProcessByStdio, type StdioOptions } from "node:child_process"
+import type { Readable } from "node:stream"
 
 export type ProcessResult = {
   // Null when a signal ended the process.
   readonly status: number | null
   readonly stdout: string
   readonly stderr: string
+}
+
+// Descriptors that every child gets a copy of. A lock on one of them lasts until the last child that
+// got it ends, also when this process is killed first.
+const lent = new Set<number>()
+export const lendToChildren = (descriptor: number): (() => void) => {
+  lent.add(descriptor)
+  return () => void lent.delete(descriptor)
 }
 
 export const runProcess = (
@@ -24,9 +33,9 @@ export const runProcess = (
   new Promise((resolve, reject) => {
     const child = spawn(command, args, {
       env: options.env,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["ignore", "pipe", "pipe", ...lent],
       detached: true,
-    })
+    }) as ChildProcessByStdio<null, Readable, Readable>
     let stdout = ""
     let stderr = ""
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
@@ -65,7 +74,7 @@ export const runProcessSync = (
     maxBuffer: 64 * 1024 * 1024,
     detached: true,
     ...(options.env ? { env: options.env } : {}),
-    ...(options.stdio ? { stdio: options.stdio } : {}),
+    stdio: options.stdio ?? ["ignore", "pipe", "pipe", ...lent],
   }
   const { status, stdout, stderr, error } = spawnSync(command, args, spawnOptions)
   return { status, stdout: stdout ?? "", stderr: stderr ?? "", error }
