@@ -8,6 +8,7 @@ import { describe, it } from "node:test"
 import { tmpfilesSourceErrors } from "../../validate.mts"
 
 const SOURCE = resolve(import.meta.dirname, "../../portfolio.conf")
+const ALERTING = resolve(import.meta.dirname, "../../../alerting")
 
 type AclEntry = { tag: number; perm: number; id: number }
 const TAGS = { USER_OBJ: 1, USER: 2, GROUP_OBJ: 4, GROUP: 8, MASK: 16, OTHER: 32 }
@@ -66,7 +67,7 @@ describe("systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)", () =
     assert.ok(tmpfilesSourceErrors(loose).some((error) => /erasures/.test(error)))
   })
 
-  it("keeps the restorations private and the origins where the alert looks for them", () => {
+  it("keeps the restorations and the isolated origins private", () => {
     for (const [name, loose] of [
       ["restoration", "0755 root root"],
       ["restoration", "0700 10005 10005"],
@@ -82,14 +83,15 @@ describe("systemd-tmpfiles.d portfolio directories and ACLs (T02/T07/T44)", () =
         assert.ok(tmpfilesSourceErrors(mutated).some((error) => error.includes(line)))
       }
     }
-    const evaluator = readFileSync(
-      resolve(import.meta.dirname, "../../../alerting/evaluator.py"),
-      "utf8"
-    )
-    assert.match(
-      evaluator,
-      /"--origins", type=Path, default=Path\("\/var\/lib\/portfolio\/origins"\)/
-    )
+  })
+
+  it("creates the directory where the evaluator reads the isolated origins, and no similar one", () => {
+    const evaluator = readFileSync(resolve(ALERTING, "evaluator.py"), "utf8")
+    const read = must(/"--origins", type=Path, default=Path\("([^"]+)"\)/.exec(evaluator)?.[1])
+    const unit = readFileSync(resolve(ALERTING, "../systemd/portfolio-alerting.service"), "utf8")
+    assert.doesNotMatch(unit, /--origins/, "the unit keeps the default")
+    const created = [...source.matchAll(/^\S+ (\S*\/origins?)(?=[\s/])/gm)].map(([, path]) => path)
+    assert.deepEqual(created, [read])
   })
 
   it("declares the root-owned parent and per-service directories with the right owners and modes", () => {
