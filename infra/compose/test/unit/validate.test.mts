@@ -460,6 +460,60 @@ describe("production Compose hardening additions (review round 2)", () => {
     }
   })
 
+  it("gives the manual backup no R2 credential, even from an old host file", () => {
+    const names = [
+      "PORTFOLIO_R2_ENDPOINT",
+      "PORTFOLIO_R2_BUCKET",
+      "PORTFOLIO_R2_ACCESS_KEY_ID",
+      "PORTFOLIO_R2_SECRET_ACCESS_KEY",
+    ]
+    const config = productionCompose()
+    const manual = service(config, "local-backup")
+    assert.deepEqual(manual.entrypoint, [
+      "/usr/bin/env",
+      ...names.flatMap((name) => ["-u", name]),
+      "node",
+    ])
+    for (const name of names) {
+      assert.equal(manual.environment?.[name], null, `${name} must unset what env_file brings`)
+    }
+    for (const name of names) {
+      for (const [label, change] of [
+        ["removed", (job: ComposeService) => delete job.environment?.[name]],
+        [
+          "empty",
+          (job: ComposeService) => {
+            if (job.environment) job.environment[name] = ""
+          },
+        ],
+        [
+          "from the host",
+          (job: ComposeService) => {
+            if (job.environment) job.environment[name] = null
+            job.entrypoint = (job.entrypoint as string[]).filter(
+              (item, index, all) => !(item === "-u" && all[index + 1] === name)
+            )
+          },
+        ],
+      ] as const) {
+        const mutated = clone(config)
+        change(service(mutated, "local-backup"))
+        assert.ok(
+          productionComposeErrors(mutated).some((error) => error.startsWith("local-backup")),
+          `${name} ${label} must be refused`
+        )
+      }
+    }
+    // The old file may still say pre-migration: the job stays manual.
+    const kind = clone(config)
+    environment(service(kind, "local-backup"))["PORTFOLIO_BACKUP_KIND"] = "pre-migration"
+    assert.ok(
+      productionComposeErrors(kind).some((error) =>
+        /local-backup must set PORTFOLIO_BACKUP_KIND/.test(error)
+      )
+    )
+  })
+
   it("sets no-new-privileges on postgres as on every service", () => {
     const config = productionCompose()
     assert.ok(

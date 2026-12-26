@@ -379,6 +379,12 @@ A P3q liga o envio remoto de `@portfolio/operations` a um bucket S3-compatível 
   compose --profile jobs run --rm --no-deps pre-migration-backup
   ```
 
+  **Arquivo antigo:** até aqui o guia mandava pôr as quatro `PORTFOLIO_R2_*` em `/etc/portfolio/local-backup.env`. O job manual as remove do ambiente, mesmo que o arquivo e o shell do operador ainda as tenham, e o Compose fixa o tipo `manual`; mas migre o arquivo, senão a credencial continua sobrando no disco para o job manual. Tire as linhas do arquivo antigo e leve-as, com as demais variáveis, para `/etc/portfolio/pre-migration-backup.env`:
+
+  ```sh
+  sed -i '/^PORTFOLIO_R2_/d; /^PORTFOLIO_BACKUP_KIND=/d' /etc/portfolio/local-backup.env
+  ```
+
   Depois do deploy validado e da observação encerrada, marque o backup com o `id` impresso, e o `local-retention` o remove no prazo. O job de retenção já tem as chaves públicas e não tem a privada:
 
   ```sh

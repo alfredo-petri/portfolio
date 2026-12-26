@@ -177,13 +177,18 @@ describe(
           "the rendered backup service must run the compiled external-backup CLI"
         )
         // The jobs and their environment as versioned; the credentials come from the host files.
-        const localBackupJob = (name: string, env: Record<string, string>) => {
+        const localBackupJob = (
+          name: string,
+          env: Record<string, string>,
+          envFile?: string
+        ): Record<string, unknown> => {
           const { profiles, ...job } = rendered.services[name] ?? {}
           assert.ok(profiles, `production Compose must define ${name}`)
           return {
             ...job,
             image,
             user: containerUser,
+            ...(envFile ? { env_file: [envFile] } : {}),
             environment: { ...job.environment, ...env },
             volumes: [
               `${backupDirectory}:/var/lib/portfolio/backups`,
@@ -242,6 +247,21 @@ describe(
           PORTFOLIO_CONFIG_SIZE: "128",
           HOME: "/tmp",
         }
+        // The host file of the previous guide names the manual job and still has the four R2 variables.
+        const oldLocalBackupFile = join(directory, "local-backup.env")
+        writeFileSync(
+          oldLocalBackupFile,
+          Object.entries({
+            ...localBackupEnv,
+            ...r2Env,
+            PORTFOLIO_BACKUP_KIND: "pre-migration",
+            PORTFOLIO_BACKUP_DIRECTORY: "/tmp/wrong",
+            PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: "/tmp/wrong",
+          })
+            .map(([name, value]) => `${name}=${value}\n`)
+            .join(""),
+          { mode: 0o644 }
+        )
         const verifyScript = `
 import { decryptAge } from "/app/dist/index.js";
 import { S3Storage, verifyRemoteBackupSet, createS3ErasureDestination, verifyStoredErasureBatch } from "/app/dist/index.js";
@@ -314,7 +334,7 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
               networks: { "net-migration-pg": {}, "net-egress-r2": {} },
               volumes: [`${backupDirectory}:/var/lib/portfolio/backups`],
             },
-            "local-backup": localBackupJob("local-backup", localBackupEnv),
+            "local-backup": localBackupJob("local-backup", {}, oldLocalBackupFile),
             "pre-migration-backup": localBackupJob("pre-migration-backup", {
               ...localBackupEnv,
               ...r2Env,
@@ -633,8 +653,21 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
             psql("ALTER ROLE portfolio_backup RESET search_path")
           }
         }
-        const localBackup = runEightDaysAgo("local-backup")
+        // The compose call also carries the variables in its own environment, as an operator shell could.
+        const localBackup = (() => {
+          psql("ALTER ROLE portfolio_backup SET search_path = clock_test, pg_catalog")
+          try {
+            return compose(fixture, project, ["run", "--rm", "--no-deps", "local-backup"], {
+              env: { ...env, ...r2Env },
+              allowFailure: true,
+              timeout: 300_000,
+            })
+          } finally {
+            psql("ALTER ROLE portfolio_backup RESET search_path")
+          }
+        })()
         assert.equal(localBackup.status, 0, `${localBackup.stderr}\n${localBackup.stdout}`)
+        assert.doesNotMatch(`${localBackup.stderr}\n${localBackup.stdout}`, /R2|object storage|S3/)
         const localCompleted = /^local backup completed: (\S+)$/m.exec(localBackup.stdout)
         assert.ok(localCompleted, `missing local completion line: ${localBackup.stdout}`)
         const localId = must(localCompleted[1])

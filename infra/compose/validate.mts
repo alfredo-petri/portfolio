@@ -290,6 +290,13 @@ const CLICKHOUSE_LOGIN = ["SIGNOZ_CLICKHOUSE_PASSWORD", "SIGNOZ_CLICKHOUSE_USER"
 const METADATA_LOGIN = ["SIGNOZ_METADATA_DB", "SIGNOZ_METADATA_PASSWORD", "SIGNOZ_METADATA_USER"]
 const SIGNOZ_ADMIN = ["SIGNOZ_ADMIN_EMAIL", "SIGNOZ_ADMIN_PASSWORD"]
 
+const R2_VARIABLES = [
+  "PORTFOLIO_R2_ENDPOINT",
+  "PORTFOLIO_R2_BUCKET",
+  "PORTFOLIO_R2_ACCESS_KEY_ID",
+  "PORTFOLIO_R2_SECRET_ACCESS_KEY",
+]
+
 // Host variables that each service receives through the Compose file: only the ones it reads.
 const SERVICE_VARIABLES: Record<string, string[]> = {
   postgres: ["PORTFOLIO_POSTGRES_ADMIN_PASSWORD", "PORTFOLIO_POSTGRES_ADMIN_USER"],
@@ -322,6 +329,8 @@ const SERVICE_VARIABLES: Record<string, string[]> = {
   ],
   "signoz-alert-rules": [...SIGNOZ_ADMIN, "ALERTS_RECIPIENT", "ALERTS_SUBJECT_PREFIX"],
   "signoz-ui-forwarder": ["SIGNOZ_UI_SOCKET_PATH"],
+  // Taken from env_file or the host and removed by env -u before the CLI starts.
+  "local-backup": R2_VARIABLES,
 }
 
 const JOB_SERVICES = [
@@ -842,6 +851,24 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
       ["PORTFOLIO_ERASURE_DESTINATION_DIRECTORY", "/var/lib/portfolio/erasures"],
     ] as const) {
       if (envString(service, variable) !== value) add(`${name} must set ${variable}=${value}`)
+    }
+    if (kind === "manual") {
+      // The old host file has the R2 variables. Compose sets them to null, which takes them out of
+      // env_file, and env -u also takes out the ones of the operator shell.
+      for (const variable of R2_VARIABLES) {
+        if (service.environment?.[variable] !== null) {
+          add(`${name} must unset ${variable} after env_file (set it to null)`)
+        }
+      }
+      if (
+        !isDeepStrictEqual(service.entrypoint, [
+          "/usr/bin/env",
+          ...R2_VARIABLES.flatMap((variable) => ["-u", variable]),
+          "node",
+        ])
+      ) {
+        add(`${name} must remove ${R2_VARIABLES.join(", ")} from its environment with env -u node`)
+      }
     }
   }
 

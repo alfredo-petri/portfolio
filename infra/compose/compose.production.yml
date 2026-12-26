@@ -858,7 +858,18 @@ services:
       - jobs
     image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
     user: "10005:10005"
+    # An old host file still carries the four PORTFOLIO_R2_* variables: Compose unsets them here, even
+    # when the operator shell has them, so this job never publishes the local backup.
     entrypoint:
+      - /usr/bin/env
+      - -u
+      - PORTFOLIO_R2_ENDPOINT
+      - -u
+      - PORTFOLIO_R2_BUCKET
+      - -u
+      - PORTFOLIO_R2_ACCESS_KEY_ID
+      - -u
+      - PORTFOLIO_R2_SECRET_ACCESS_KEY
       - node
     command:
       - dist/cli/local-backup.js
@@ -867,9 +878,13 @@ services:
       - path: /etc/portfolio/local-backup.env
         required: false
     environment:
-      PORTFOLIO_BACKUP_KIND: manual
-      PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
-      PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: /var/lib/portfolio/erasures
+      - PORTFOLIO_BACKUP_KIND=manual
+      - PORTFOLIO_BACKUP_DIRECTORY=/var/lib/portfolio/backups
+      - PORTFOLIO_ERASURE_DESTINATION_DIRECTORY=/var/lib/portfolio/erasures
+      - PORTFOLIO_R2_ENDPOINT
+      - PORTFOLIO_R2_BUCKET
+      - PORTFOLIO_R2_ACCESS_KEY_ID
+      - PORTFOLIO_R2_SECRET_ACCESS_KEY
     volumes:
       - *firewall-gate
       - type: bind
