@@ -860,7 +860,7 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
     for (const { probe, unready } of cases) {
       scripted({ " exec ": probe, ...label, ...secretEnv, ...running })
       const error: unknown = await edgeRuntime()
-        .waitReady(instance, 120)
+        .waitReady(instance, 1_000)
         .then(
           () => undefined,
           (caught: unknown) => caught
@@ -872,7 +872,7 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
       assert.match(error.message, unready ? /did not become ready/ : /could not probe/)
     }
     scripted({ "State.Status": { code: 1, err: "Cannot connect to the Docker daemon" } })
-    await assert.rejects(() => edgeRuntime().waitReady(instance, 120), /could not probe/)
+    await assert.rejects(() => edgeRuntime().waitReady(instance, 1_000), /could not probe/)
     await assert.rejects(() => edgeRuntime().isAlive(instance), /docker inspect .* failed/)
     // Docker hangs: the limit is the caller's, and the slot is not blamed for it.
     setupFakeDocker()

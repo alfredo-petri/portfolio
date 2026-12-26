@@ -572,7 +572,7 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
             fake.release("worker-b-g4-fake")
           },
         },
-        timing: { startupTimeoutMs: 50, drainTimeoutMs: 50 },
+        timing: { startupTimeoutMs: 50, drainTimeoutMs: 50, alertAfterMs: 60_000 },
         pollIntervalMs: 5,
         onAlert: (alert) => alerts.push(alert),
       })
