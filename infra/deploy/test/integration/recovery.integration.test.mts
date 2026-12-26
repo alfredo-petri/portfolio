@@ -590,7 +590,17 @@ describe("recovery in new processes with real slot containers", { timeout: 600_0
     )
     assert.equal(second.result?.["retired"], true, JSON.stringify(second))
     assert.equal(d.containers("web").length, 3)
-    await d.finish("web", "sha256:3")
+    // The record no longer names it and no intent guards the slot: it is reported, not removed.
+    const promoted = await d.operate({ operation: "promote", service: "web", digest: "sha256:3" })
+    assert.equal(promoted.result?.["retired"], true, JSON.stringify(promoted))
+    const { slots } = await d.store.readService("web")
+    const active = slots.a.state === "active" ? slots.a : slots.b
+    const leftovers = d.containers("web").filter(({ name }) => name !== active.containerId)
+    assert.equal(leftovers.length, 1, JSON.stringify(d.containers("web")))
+    assert.equal(leftovers[0]?.state, "exited")
+    // The operator removes what no proof claims.
+    docker(["rm", "-f", "-v", leftovers[0]?.name ?? ""])
+    await d.finish("web", "sha256:4")
   })
 })
 
@@ -942,6 +952,11 @@ describe("worker containers left behind", { timeout: 120_000 }, () => {
     assert.equal(left().length, 3)
     assert.equal((await promote("sha256:3")).exit, 0)
     const { slots } = await store.readService("worker")
-    assert.deepEqual(left(), [`${slots.b.containerId}|running`])
+    const active = slots.a.state === "active" ? slots.a : slots.b
+    const leftovers = left().filter((entry) => !entry.startsWith(`${active.containerId}|`))
+    assert.equal(leftovers.length, 2, left().join(","))
+    // Without record or intent the leftovers stay reported; the operator removes them.
+    for (const entry of leftovers) docker(["rm", "-f", "-v", entry.split("|")[0] ?? ""])
+    assert.deepEqual(left(), [`${active.containerId}|running`])
   })
 })

@@ -832,6 +832,7 @@ const startAlone = async (options: {
   const refuseOccupied = async (details: Record<string, unknown> = {}): Promise<void> => {
     const others = (await occupantsOf(options.lookup, service, slot)).filter(
       (entry) =>
+        entry.stopped !== true &&
         !known.some((recorded) => isOccupant(recorded, entry)) &&
         !(entry.created && details.startedContainerId)
     )
