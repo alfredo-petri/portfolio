@@ -42,9 +42,10 @@
 | Rastro das etapas por `diagnostics_channel`, impresso só quando um teste falha | Prazo de 90 s | O prazo maior esconderia a espera; o rastro mostra em qual etapa ela aconteceu |
 | Estado da origem no caminho canônico `origins/<id>/` | Manter `origin/<id>/` | O avaliador do host só lê a raiz `origins`; o outro caminho não acendia o alerta de vencimento |
 | Fechar a origem por resultado: unidade mascarada e volume sem leitura para o PostgreSQL | Só `systemctl disable` | Outra unidade com `Requires=` subia o stack no boot; a segunda camada contém até um `docker compose up` por engano, e a permissão original fica fora do `WORK` |
-| `open_stack` desfaz as duas camadas, sobe o stack e só confirma com `pg_isready` | Desmascarar e habilitar | Uma mensagem de sucesso sem PostgreSQL de volta engana o operador |
-| Roteiro esperado como dados, comparado afirmação por afirmação | Mais regras de inspeção | Regras soltas deixaram 15 de 16 erros plausíveis passarem; os dados cobrem imagem, comando, montagens, rede, opções, pré e pós-condições, e mutações de remoção, troca e ordem reprovam |
-| Export por uma única função `readKnownErasures`, com `done` absorvente e alertas | Ler o registro quando a tabela existe | Três caminhos (união, snapshot, export) liam o conjunto de formas diferentes; agora todos usam a mesma união e o export recusa lacuna inexplicada |
+| `open_stack <volume>` exige que o Compose use o volume pedido e só confirma com todos os serviços saudáveis sobre ele | Desmascarar e habilitar; ou só `pg_isready` | Uma mensagem de sucesso sem o stack no ar, ou com ele sobre o volume errado, engana o operador. Cada linha pode repetir depois de uma queda |
+| Roteiro esperado em campos por chamada (imagem, comando, montagens, rede, ambientes, opções), com cenários de recusa | Regras avulsas; ou cópia do texto do guia | Regras deixaram passar 15 de 16 erros plausíveis. Comparar com uma cópia só prova que o texto mudou, não que o passo está certo |
+| Quatro testemunhas de uma eliminação, lidas por uma só função, cada uma como fonte da união | Ler só o registro; ou escolher uma testemunha antes da união | Uma linha perdida ou alterada no registro trazia a mensagem de volta por três caminhos diferentes |
+| Mensagem eliminada que nenhuma operação nomeia: publicar o resto e falhar o job | Recusar o lote; ou inventar uma operação | Recusar pararia também os backups e a cobertura das outras eliminações. O job com falha já gera e-mail |
 | Payload de configuração limitado a 48 KiB | Aumentar a memória do job | O pacote real tem poucos KiB, e o custo da guarda cresce com o tamanho |
 
 ## 2026-12-25 — E2E sobre imagens de release, revisões e topologia de teste (Spec 004, P3t/T17/T20/T33/Q6(i))

@@ -7,9 +7,9 @@ import {
   type ErasureMergeResult,
   type ErasureUnion,
 } from "./erasure-merge.ts"
+import { toUtcTimestamp } from "./clock.ts"
 import { erasureEntrySchema, type ErasureEntry } from "./formats.ts"
 import type { Queryable } from "./snapshot.ts"
-import { toUtcTimestamp } from "./clock.ts"
 
 // Every read of the erasure registry and of what witnesses the same erasures lives here. Callers use
 // readKnownErasures and never query the table: one function, one union rule (Spec 004, 8.1).
@@ -86,9 +86,10 @@ export const addErasureEvidence = (
   for (const event of events) union.addSnapshot([event], "the events")
 }
 
-// Something the evidence says that no source can carry as an operation entry, or that two sources
-// disagree about. None of it interrupts an export that still knows every erasure.
+// What the witnesses of one database do not agree about. Only `erasure-unexplained` leaves something
+// out of the entries: no operation names the message, and an entry needs one.
 export type ErasureEvidenceAlert =
+  | { code: "erasure-witness-missing"; table: string }
   | { code: "erasure-registry-missing"; organizationId: string; operationId: string }
   | { code: "erasure-registry-contradiction"; organizationId: string; operationId: string }
   | { code: "erasure-conflict"; conflict: ErasureConflict }
@@ -111,6 +112,8 @@ export type KnownErasures = {
 
 const keyOf = ({ organizationId, operationId }: ErasureEntry): string =>
   `${organizationId}:${operationId}`
+const messageKeyOf = ({ organizationId, messageId }: ErasureEntry): string =>
+  `${organizationId}:${messageId}`
 
 export const readKnownErasures = async (client: Queryable): Promise<KnownErasures> => {
   const { rows: existsRows } = await client.query<{ registry: boolean; messages: boolean }>(
@@ -143,17 +146,44 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
     operations: operations.filter((entry) => !isHidden(entry)),
     events,
   })
-  const { entries, conflicts } = union.result()
-  const allConflicts = sortConflicts([...conflicts, ...unread])
   const { rows } = await client.query<{ message: string }>(
     messagesExists ? ERASED_MESSAGES_SQL : EVENT_ERASED_MESSAGES_SQL
   )
   const erasedMessages = rows.map(({ message }) => message)
+  // A message without content contradicts requests that were all denied. It has no operation of its
+  // own, so it testifies through the last request that names it.
+  const uncovered = new Set(erasedMessages)
+  const named = union.result().entries
+  for (const entry of named) if (erasesMessage(entry)) uncovered.delete(messageKeyOf(entry))
+  const denials = new Map<string, ErasureEntry>()
+  for (const entry of named) {
+    const key = messageKeyOf(entry)
+    const last = denials.get(key)
+    if (!uncovered.has(key)) continue
+    if (last === undefined || Date.parse(entry.occurredAt) >= Date.parse(last.occurredAt)) {
+      denials.set(key, entry)
+    }
+  }
+  union.addSnapshot(
+    [...denials.values()].map((entry) => ({
+      ...entry,
+      state: "done" as const,
+      stateVersion: 2 as const,
+      reason: null,
+      sequence: "0",
+    })),
+    "the messages without content"
+  )
+  const { entries, conflicts } = union.result()
+  const allConflicts = sortConflicts([...conflicts, ...unread])
 
   const alerts: ErasureEvidenceAlert[] = allConflicts.map((conflict) => ({
     code: "erasure-conflict",
     conflict,
   }))
+  if (!messagesExists) {
+    alerts.push({ code: "erasure-witness-missing", table: "app.contact_message" })
+  }
   for (const { organizationId, operationId } of hidden) {
     alerts.push({ code: "erasure-registry-contradiction", organizationId, operationId })
   }
@@ -169,7 +199,7 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
       }
       continue
     }
-    if (compareStates(row, entry) !== 0 || row.messageId !== entry.messageId) {
+    if (compareStates(row, entry) !== 0) {
       alerts.push({
         code: "erasure-registry-contradiction",
         organizationId: entry.organizationId,
@@ -177,11 +207,8 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
       })
     }
   }
-  const covered = new Set(
-    entries.filter(erasesMessage).map((entry) => `${entry.organizationId}:${entry.messageId}`)
-  )
-  for (const message of erasedMessages) {
-    if (covered.has(message)) continue
+  for (const message of uncovered) {
+    if (denials.has(message)) continue
     const at = message.indexOf(":")
     alerts.push({
       code: "erasure-unexplained",

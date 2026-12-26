@@ -39,28 +39,40 @@ export const erasurePayloadSchema = z.strictObject({
 
 export type ErasurePayload = z.infer<typeof erasurePayloadSchema>
 
-// The payload is read with the same function that reads the snapshot: every witness of an erasure
-// enters the union, `done` is absorbing, and what cannot be explained refuses the export.
-export const describeEvidenceAlert = (alert: ErasureEvidenceAlert): string => {
+const describeAlert = (alert: ErasureEvidenceAlert): string => {
   switch (alert.code) {
-    case "erasure-registry-missing":
-      return `erasure-registry-missing operation=${alert.operationId}`
-    case "erasure-registry-contradiction":
-      return `erasure-registry-contradiction operation=${alert.operationId}`
     case "erasure-conflict":
-      return `erasure-conflict ${alert.conflict.kind} operation=${alert.conflict.operationId}`
+      return `${alert.conflict.kind} operation=${alert.conflict.operationId}`
     case "erasure-unexplained":
-      return `erasure-unexplained message=${alert.messageId}`
+      return `message=${alert.messageId}`
+    case "erasure-witness-missing":
+      return `table=${alert.table}`
+    default:
+      return `operation=${alert.operationId}`
   }
 }
 
-const reportEvidence =
-  (onAlert?: (alert: ErasureEvidenceAlert) => void) =>
-  (alert: ErasureEvidenceAlert): void => {
-    if (onAlert) onAlert(alert)
-    else process.stderr.write(`erasure evidence: ${describeEvidenceAlert(alert)}\n`)
+// A damaged registry repeats the same alert for every request, in every cycle.
+const ALERTS_SHOWN = 20
+const reportAlerts = (alerts: readonly ErasureEvidenceAlert[]): void => {
+  const codes = new Map<string, ErasureEvidenceAlert[]>()
+  for (const alert of alerts) {
+    const found = codes.get(alert.code)
+    if (found) found.push(alert)
+    else codes.set(alert.code, [alert])
   }
+  for (const [code, found] of codes) {
+    for (const alert of found.slice(0, ALERTS_SHOWN)) {
+      process.stderr.write(`erasure evidence: ${code} ${describeAlert(alert)}\n`)
+    }
+    if (found.length > ALERTS_SHOWN) {
+      process.stderr.write(`erasure evidence: ${code} total=${found.length}\n`)
+    }
+  }
+}
 
+// The entries come from every witness of the database, not only from the registry. What they
+// disagree about is reported and never holds the batch back: it would hold back every other erasure.
 export const exportErasureBatch = async (options: ExportErasureOptions): Promise<ErasureBatch> => {
   const client = new pg.Client({
     connectionString: options.connectionString,
@@ -71,33 +83,23 @@ export const exportErasureBatch = async (options: ExportErasureOptions): Promise
   let coverageAt: Date
   let entries: ErasureEntry[]
   let sequence: string
-  let unexplained: Array<Extract<ErasureEvidenceAlert, { code: "erasure-unexplained" }>>
   try {
     await client.query("begin transaction isolation level repeatable read read only")
     // A fresh transaction after the backup snapshot: it covers every commit before this read.
     coverageAt = await options.clock.now()
     const known = await readKnownErasures(client)
     entries = known.entries
-    // A registry that exists keeps its numbering; evidence recovered without a row contributes an
-    // entry with sequence 0, and the merge gives it a new value. A legacy database has none.
-    sequence = known.registryExists ? known.sequence : "0"
-    unexplained = known.alerts.filter(
-      (alert): alert is Extract<ErasureEvidenceAlert, { code: "erasure-unexplained" }> =>
-        alert.code === "erasure-unexplained"
-    )
-    const report = reportEvidence(options.onAlert)
-    for (const alert of known.alerts) report(alert)
+    // What was recovered without its row carries 0, so the envelope keeps the numbering of the
+    // registry and the next request still gets a higher one.
+    sequence = known.sequence
+    if (options.onAlert) known.alerts.forEach(options.onAlert)
+    else reportAlerts(known.alerts)
     await client.query("commit")
   } catch (error) {
     await client.query("rollback").catch(() => undefined)
     throw error
   } finally {
     await client.end().catch(() => undefined)
-  }
-  if (unexplained.length > 0) {
-    throw new Error(
-      `erasure export cannot explain ${unexplained.length} erased message(s) without an operation: message=${unexplained[0]!.messageId}`
-    )
   }
   if (options.snapshotAt && coverageAt.getTime() < options.snapshotAt.getTime()) {
     throw new Error("erasure export coverage precedes the snapshot")
@@ -121,11 +123,22 @@ export const exportErasureBatch = async (options: ExportErasureOptions): Promise
   return { envelope, ciphertext }
 }
 
+// The batch is published first, with everything that is known. Then an erased message that no
+// operation names fails the job, because no batch can carry it.
 export const runErasureExportCycle = async (
   options: ExportErasureOptions & { publish: PublishErasureBatch }
 ): Promise<ErasureBatch> => {
-  const batch = await exportErasureBatch(options)
+  const alerts: ErasureEvidenceAlert[] = []
+  const batch = await exportErasureBatch({ ...options, onAlert: (alert) => alerts.push(alert) })
+  if (options.onAlert) alerts.forEach(options.onAlert)
+  else reportAlerts(alerts)
   await options.publish(batch)
+  const unexplained = alerts.filter((alert) => alert.code === "erasure-unexplained")
+  if (unexplained.length > 0) {
+    throw new Error(
+      `erasure export was published without ${unexplained.length} erased messages that no operation names`
+    )
+  }
   return batch
 }
 
