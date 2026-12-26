@@ -328,7 +328,13 @@ Um banco tem quatro testemunhas de uma eliminação: a linha de `app.erasure_reg
 | Pedidos abertos e estado de um pedido, no worker (`stalled-erasures.ts`, `unit-of-work.ts`) | Um pedido por vez, sem reduzir o conjunto | `app.erasure_registry_state` |
 | Ensaio local com dados sintéticos (`backup-restore.sh`) | Contagem e máximo, para conferir o próprio ensaio | `psql` |
 
-As migrações `0002` e `0003` escrevem o registro. O preenchimento inicial da `0002` escolhe uma testemunha por pedido (operação terminal, depois evento), mas não apaga as outras, que continuam a ser lidas aqui. Um teste reprova qualquer outra leitura da tabela e qualquer arquivo novo que toque em eliminações sem entrar nesta lista.
+As migrações `0002` e `0003` escrevem o registro. O preenchimento inicial da `0002` escolhe uma testemunha por pedido (operação terminal, depois evento), mas não apaga as outras, que continuam a ser lidas aqui.
+
+[`known-erasures.test.ts`](../packages/operations/src/known-erasures.test.ts) protege essa lista por busca no texto do código (TypeScript, JavaScript, SQL, shell, Python e Astro de `packages`, `apps`, `infra`, `scripts` e `docker`, fora testes e a pasta `migrations`):
+
+- **Arquivos:** reprova todo arquivo que cite o registro, a ação, os eventos ou o `erased_at` e não esteja na lista do teste. Os de `packages/operations`, os adapters e os scripts precisam estar também na tabela acima.
+- **Consultas:** reprova leitura do registro fora de `known-erasures.ts` e `backup-restore.sh`, e escrita fora de `restoration.ts`. Reconhece `from`, `join`, `using`, listas de tabelas, `table`, `copy`, `insert`, `update`, `delete`, `merge` e `truncate`, com ou sem o schema `app` e aspas, e as formas do Drizzle. Escrita com `returning` conta como leitura.
+- **O que não vê:** nome montado em partes, tabela do Drizzle renomeada na importação e leitura indireta por função ou view. `migration-check.ts` fica fora da segunda regra, porque guarda o texto das migrações. A prova é por arquivo, não por função.
 
 **Quando as testemunhas discordam**, o lote sai mesmo assim, com `done` absorvente, e o job escreve um alerta por caso (`erasure evidence: <código>`, no máximo 20 por código e o total):
 
