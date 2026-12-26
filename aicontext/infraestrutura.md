@@ -305,7 +305,7 @@ O T44 limpo executa dois reboots reais e coleta `systemctl is-enabled/is-active`
 | `... is also used by a container to remove first` | Outro contêiner monta o volume, mesmo parado. Dois servidores sobre os mesmos arquivos os corrompem, e um não enxerga o outro |
 | `... has no PostgreSQL 18 database that the server can read` | Volume vazio, de outra versão, já descartado, ou origem de uma restauração, que fica ilegível de propósito |
 
-**Primeira instalação.** Criar o banco é um passo explícito. Defina `compose` como o comando das unidades (`docker compose --project-name portfolio ...`):
+**Primeira instalação.** Criar o banco é um passo explícito. Com o firewall do Portfolio carregado, defina `compose` como o comando das unidades (`docker compose --project-name portfolio ...`):
 
 ```sh
 docker volume create portfolio_postgres-data
@@ -329,7 +329,7 @@ PORTFOLIO_POSTGRES_ADMIN_PASSWORD=<senha administrativa do banco novo>
 
 Libere a unidade e rode `systemctl start portfolio.service`. O banco ativo passa a ser o contêiner `postgres` do Compose, sobre o mesmo volume. Para voltar à origem ao abandonar a restauração, torne-a legível de novo e desfaça as duas linhas.
 
-**Limites:** a conferência prova que há um banco PostgreSQL 18 legível, não que a restauração terminou; isso é papel do `verify`. Um `docker compose up` manual não passa por ela, e só recusa volume inexistente.
+**Limites:** a conferência prova que há um banco PostgreSQL 18 legível, não que a restauração terminou; isso é papel do `verify`. Um `docker compose up` manual não passa por ela, e só recusa volume inexistente. Ao trocar o nome, quem recria o contêiner é o Compose, conferido com a versão 5.8: confirme a do host no T0.
 
 ### Restauração isolada, fusão de eliminações e origem (P3r)
 
