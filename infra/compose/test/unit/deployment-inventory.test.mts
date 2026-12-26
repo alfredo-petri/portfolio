@@ -25,8 +25,6 @@ const units = REQUIRED_UNITS.map((name): [string, string] => [
 const required = [
   ...REQUIRED_UNITS.map((name) => `/etc/systemd/system/${name}`),
   "/etc/tmpfiles.d/portfolio.conf",
-  // Manual backup procedure of the guide; no Compose service reads it.
-  "/etc/portfolio/local-backup.env",
   ...new Set(
     [productionSource(), ...units.map(([, text]) => text)]
       .join("\n")

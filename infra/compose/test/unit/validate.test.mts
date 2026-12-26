@@ -412,6 +412,54 @@ describe("production Compose hardening additions (review round 2)", () => {
     )
   })
 
+  it("versions the local backups with only the networks, mounts and secrets of each kind", () => {
+    const config = productionCompose()
+    const references = productionReferences()
+    for (const [name, kind, networks] of [
+      ["local-backup", "manual", ["net-migration-pg"]],
+      ["pre-migration-backup", "pre-migration", ["net-egress-r2", "net-migration-pg"]],
+    ] as const) {
+      const job = service(config, name)
+      assert.deepEqual(job.command, ["dist/cli/local-backup.js"])
+      assert.deepEqual(Object.keys(networksOf(job)).sort(), networks)
+      assert.deepEqual(
+        (job.volumes as { source: string }[]).map(({ source }) => source),
+        [
+          "/run/portfolio-firewall/loaded",
+          "/var/lib/portfolio/backups",
+          "/var/lib/portfolio/erasures",
+        ]
+      )
+      // The manual one has no route to R2, and its own file keeps the R2 credential away from it.
+      assert.deepEqual(service(references, name).env_file, [
+        { path: `/etc/portfolio/${name}.env`, required: false },
+      ])
+      const refused = (change: (job: ComposeService) => void, pattern: RegExp): void => {
+        const mutated = clone(config)
+        change(service(mutated, name))
+        const errors = productionComposeErrors(mutated)
+        assert.ok(
+          errors.some((error) => error.includes(name) && pattern.test(error)),
+          `${name}: ${pattern} in ${JSON.stringify(errors)}`
+        )
+      }
+      const other = kind === "manual" ? "pre-migration" : "manual"
+      refused((job) => (environment(job)["PORTFOLIO_BACKUP_KIND"] = other), /BACKUP_KIND/)
+      refused((job) => delete environment(job)["PORTFOLIO_BACKUP_KIND"], /BACKUP_KIND/)
+      refused((job) => (environment(job)["PORTFOLIO_BACKUP_DIRECTORY"] = "/tmp"), /backups/)
+      refused(
+        (job) => delete environment(job)["PORTFOLIO_ERASURE_DESTINATION_DIRECTORY"],
+        /erasures/
+      )
+      refused((job) => (job.command = ["dist/cli/external-backup.js"]), /local-backup CLI/)
+      refused((job) => (networksOf(job)["net-egress-api"] = {}), /networks must be exactly/)
+      refused((job) => (job.user = "0:0"), /must run as user/)
+      refused((job) => (job.restart = "always"), /must not restart/)
+      refused((job) => delete job.profiles, /jobs profile/)
+      refused((job) => delete job.depends_on, /postgres being healthy/)
+    }
+  })
+
   it("sets no-new-privileges on postgres as on every service", () => {
     const config = productionCompose()
     assert.ok(

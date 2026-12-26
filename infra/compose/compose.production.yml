@@ -850,6 +850,88 @@ services:
     deploy: *limits-medium
     logging: *default-logging
 
+  local-backup:
+    # Local backup on request of the operator. It stays on the host, so the job has neither the
+    # credential of R2 nor a route to it.
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/local-backup.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/local-backup.env
+        required: false
+    environment:
+      PORTFOLIO_BACKUP_KIND: manual
+      PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
+      PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: /var/lib/portfolio/erasures
+    volumes:
+      - *firewall-gate
+      - type: bind
+        source: /var/lib/portfolio/backups
+        target: /var/lib/portfolio/backups
+        read_only: false
+      - type: bind
+        source: /var/lib/portfolio/erasures
+        target: /var/lib/portfolio/erasures
+        read_only: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      net-migration-pg: {}
+    restart: "no"
+    deploy: *limits-medium
+    logging: *default-logging
+
+  pre-migration-backup:
+    # Local backup that the operator runs before `migration`; its erasure batch also goes to R2.
+    <<: *hardening
+    profiles:
+      - jobs
+    image: ${PORTFOLIO_OPERATIONS_IMAGE:?set the pinned operations job image}
+    user: "10005:10005"
+    entrypoint:
+      - node
+    command:
+      - dist/cli/local-backup.js
+    working_dir: /app
+    env_file:
+      - path: /etc/portfolio/pre-migration-backup.env
+        required: false
+    environment:
+      PORTFOLIO_BACKUP_KIND: pre-migration
+      PORTFOLIO_BACKUP_DIRECTORY: /var/lib/portfolio/backups
+      PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: /var/lib/portfolio/erasures
+    volumes:
+      - *firewall-gate
+      - type: bind
+        source: /var/lib/portfolio/backups
+        target: /var/lib/portfolio/backups
+        read_only: false
+      - type: bind
+        source: /var/lib/portfolio/erasures
+        target: /var/lib/portfolio/erasures
+        read_only: false
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,mode=1777,size=8m
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      net-migration-pg: {}
+      net-egress-r2: {}
+    restart: "no"
+    deploy: *limits-medium
+    logging: *default-logging
+
   erasure-export:
     # Periodic cumulative erasure export to the R2 erasures prefix (enabled timer in P3q).
     <<: *hardening

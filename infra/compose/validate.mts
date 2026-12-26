@@ -91,6 +91,8 @@ const SERVICE_NETWORKS: Record<string, string[]> = {
   migration: ["net-migration-pg"],
   "local-retention": ["net-migration-pg"],
   backup: ["net-migration-pg", "net-egress-r2"],
+  "local-backup": ["net-migration-pg"],
+  "pre-migration-backup": ["net-migration-pg", "net-egress-r2"],
   "erasure-export": ["net-migration-pg", "net-egress-r2"],
   "config-upload": ["net-egress-r2"],
   "backup-verify": ["net-migration-pg", "net-egress-r2"],
@@ -111,6 +113,7 @@ const volume = (source: string, target: string): Mount => ({ type: "volume", sou
 export const FIREWALL_GATE = bind("/run/portfolio-firewall/loaded", "/run/portfolio-firewall")
 
 const BACKUPS = bind("/var/lib/portfolio/backups", undefined, false)
+const ERASURES = bind("/var/lib/portfolio/erasures", undefined, false)
 const ALERTING = bind("/opt/portfolio/infra/alerting", "/app/alerting")
 
 // Every mount of each service, besides the firewall gate. Anything else is refused, which covers the
@@ -150,8 +153,10 @@ const SERVICE_MOUNTS: Record<string, Mount[]> = {
       "/etc/clickhouse-server/users.d/zz-portfolio.xml"
     ),
   ],
-  "local-retention": [BACKUPS, bind("/var/lib/portfolio/erasures", undefined, false)],
+  "local-retention": [BACKUPS, ERASURES],
   backup: [BACKUPS],
+  "local-backup": [BACKUPS, ERASURES],
+  "pre-migration-backup": [BACKUPS, ERASURES],
   "config-upload": [
     bind("/etc/portfolio/config-payload.json", "/run/portfolio-config/config-payload.json"),
   ],
@@ -240,6 +245,8 @@ const REQUIRED_IMAGES: Record<string, string> = {
   "rum-b": "PORTFOLIO_RUM_GATEWAY_IMAGE",
   "local-retention": "PORTFOLIO_OPERATIONS_IMAGE",
   backup: "PORTFOLIO_OPERATIONS_IMAGE",
+  "local-backup": "PORTFOLIO_OPERATIONS_IMAGE",
+  "pre-migration-backup": "PORTFOLIO_OPERATIONS_IMAGE",
   "erasure-export": "PORTFOLIO_OPERATIONS_IMAGE",
   "config-upload": "PORTFOLIO_OPERATIONS_IMAGE",
   "backup-verify": "PORTFOLIO_OPERATIONS_IMAGE",
@@ -270,6 +277,8 @@ const SERVICE_ENV_FILES: Record<string, string> = {
   migration: "migration.env",
   "local-retention": "local-retention.env",
   backup: "backup.env",
+  "local-backup": "local-backup.env",
+  "pre-migration-backup": "pre-migration-backup.env",
   "erasure-export": "erasure-export.env",
   "config-upload": "config-upload.env",
   "backup-verify": "backup-verify.env",
@@ -319,6 +328,8 @@ const JOB_SERVICES = [
   "migration",
   "local-retention",
   "backup",
+  "local-backup",
+  "pre-migration-backup",
   "erasure-export",
   "config-upload",
   "backup-verify",
@@ -366,6 +377,8 @@ const SERVICE_USERS: Record<string, string> = {
   migration: "10002:10002",
   "local-retention": "10005:10005",
   backup: "10005:10005",
+  "local-backup": "10005:10005",
+  "pre-migration-backup": "10005:10005",
   "erasure-export": "10005:10005",
   "config-upload": "10005:10005",
   "backup-verify": "10005:10005",
@@ -373,6 +386,12 @@ const SERVICE_USERS: Record<string, string> = {
   "signoz-alert-rules": "10005:10005",
   "signoz-ui-forwarder": "10006:10006",
   "signoz-retention": "10005:10005",
+}
+
+// Jobs of the local backups and their kind, which decides the retention.
+const LOCAL_BACKUPS: Record<string, string> = {
+  "local-backup": "manual",
+  "pre-migration-backup": "pre-migration",
 }
 
 const SOCKET_ENV: Record<string, [string, string]> = {
@@ -648,7 +667,14 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
       add(`service ${name} must depend on postgres being healthy`)
     }
   }
-  for (const name of ["api-a", "api-b", "worker", "migration", "local-retention"] as const) {
+  for (const name of [
+    "api-a",
+    "api-b",
+    "worker",
+    "migration",
+    "local-retention",
+    ...Object.keys(LOCAL_BACKUPS),
+  ]) {
     postgresHealthy(name, services[name])
   }
   for (const name of ["api-a", "api-b", "worker"] as const) {
@@ -801,6 +827,21 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
       "/var/lib/portfolio/erasures"
     ) {
       add("local-retention must use /var/lib/portfolio/erasures as its erasure directory")
+    }
+  }
+
+  for (const [name, kind] of Object.entries(LOCAL_BACKUPS)) {
+    const service = services[name]
+    if (!service) continue
+    if (!isDeepStrictEqual(service.command, ["dist/cli/local-backup.js"])) {
+      add(`${name} must execute only the compiled local-backup CLI`)
+    }
+    for (const [variable, value] of [
+      ["PORTFOLIO_BACKUP_KIND", kind],
+      ["PORTFOLIO_BACKUP_DIRECTORY", "/var/lib/portfolio/backups"],
+      ["PORTFOLIO_ERASURE_DESTINATION_DIRECTORY", "/var/lib/portfolio/erasures"],
+    ] as const) {
+      if (envString(service, variable) !== value) add(`${name} must set ${variable}=${value}`)
     }
   }
 
