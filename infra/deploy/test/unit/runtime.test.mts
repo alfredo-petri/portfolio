@@ -780,7 +780,10 @@ SigBlk:\t${blocked}
 
 describe("Docker runtimes depend on nothing that another process kept in memory (round 6)", () => {
   // A scripted Docker whose answers come from a JSON table keyed by a fragment of the arguments.
-  const scripted = (answers: Record<string, { out?: string; err?: string; code?: number }>) => {
+  const scripted = (
+    answers: Record<string, { out?: string; err?: string; code?: number }>,
+    delayMs = 0
+  ) => {
     const directory = mkdtempSync(join(tmpdir(), "portfolio-scripted-docker-"))
     tempDirectories.push(directory)
     const logPath = join(directory, "argv.log")
@@ -794,7 +797,7 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
       .join("\n")
     writeFileSync(
       join(directory, "docker"),
-      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${logPath}'\ncase "$*" in\n${cases}\nesac\nexit 0\n`,
+      `#!/bin/sh\nprintf '%s\\n' "$*" >> '${logPath}'\n${delayMs > 0 ? `sleep 0.${String(delayMs).padStart(3, "0")}` : ""}\ncase "$*" in\n${cases}\nesac\nexit 0\n`,
       { mode: 0o755 }
     )
     process.env.PATH = `${directory}:${originalPath ?? ""}`
@@ -857,8 +860,9 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
       { probe: { code: 127, err: "OCI runtime exec failed" }, unready: false },
       { probe: { code: 1, err: "Error response from daemon: timeout" }, unready: false },
     ]
+    // Every Docker answer takes 50 ms, as a machine under load would make it.
     for (const { probe, unready } of cases) {
-      scripted({ " exec ": probe, ...label, ...secretEnv, ...running })
+      scripted({ " exec ": probe, ...label, ...secretEnv, ...running }, 50)
       const error: unknown = await edgeRuntime()
         .waitReady(instance, 1_000)
         .then(
@@ -910,7 +914,7 @@ describe("Docker runtimes depend on nothing that another process kept in memory 
   *ready-command*) sleep 0.05; echo '["probe"]';;
   inspect*State.Status*) sleep 0.05; echo 'running|0|0|2026-01-01T00:00:00Z';;
 esac`)
-    const limits = [700, 1_500, 5_000, 5_230, 5_260, 5_290, 6_050]
+    const limits = [3_000, 3_500, 5_000, 5_230, 5_260, 5_290, 6_050]
     const errors = await Promise.all(
       limits.map((limit) =>
         edgeRuntime()

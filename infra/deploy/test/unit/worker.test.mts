@@ -585,6 +585,8 @@ describe("worker handoff robustness and history preservation (items 2 and 5)", (
       const promoted = await orchestrator.promote("sha256:next")
       assert.deepEqual([promoted.alert, promoted.unavailable], [true, [entry]])
       assert.equal(promoted.retired, old === "exits")
+      // An injected pause longer than the old 100 ms second limit must not raise it.
+      await new Promise((resolve) => setTimeout(resolve, 150))
       const retired = await orchestrator.retire()
       assert.deepEqual([retired.alert, retired.unavailable], [true, [entry]])
       assert.deepEqual(
