@@ -348,9 +348,67 @@ As migrações `0002` e `0003` escrevem o registro. O preenchimento inicial da `
 
 A `sequence` do envelope continua sendo a maior do registro, então os lotes já publicados seguem válidos e em ordem. Um número que falta no meio não prova nada: cada mudança de estado e cada transação desfeita também deixa um. Se a linha perdida for a de maior número, a sequência recua, e a restauração recusa até a [recomposição](#exportação-final-que-regrediu).
 
-**Limites.** Uma eliminação sem nenhuma das quatro testemunhas é indetectável. Com `erasure-unexplained`, uma restauração em perda total de um backup anterior traria aquela mensagem de volta, porque nenhum lote a tem: trate o alerta antes. Uma operação que nomeia duas mensagens interrompe exports e backups de propósito, porque o formato do lote só comporta uma e escolher traria a outra de volta. Os outros alertas ficam só no journal do job: o avaliador ainda não os transforma em e-mail (`infra/alerting`).
+**Limites.** Uma eliminação sem nenhuma das quatro testemunhas é indetectável. Com `erasure-unexplained`, uma restauração em perda total de um backup anterior traria aquela mensagem de volta, porque nenhum lote a tem: trate o alerta antes. Uma operação que nomeia duas mensagens [interrompe exports e backups](#uma-operação-que-nomeia-duas-mensagens) de propósito, porque o formato do lote só comporta uma e escolher traria a outra de volta. Os outros alertas ficam só no journal do job: o avaliador ainda não os transforma em e-mail (`infra/alerting`).
 
 Custo do export com 10 mil mensagens eliminadas e as quatro testemunhas de cada uma: 5 a 11 s com o host sobrecarregado (carga acima de 60), em um ciclo de 15 minutos. As leituras usam o login `portfolio_backup`, sem privilégio novo.
+
+#### Uma operação que nomeia duas mensagens
+
+A mensagem é `erasure operation <id> names two messages, in <fonte> and in <fonte>`. O produto grava sempre a mesma mensagem no registro, na operação e nos eventos de um pedido, então isso indica dano ou edição manual. **Não há reparo suportado pelo produto:** nenhum comando corrige a operação, e um novo pedido de eliminação tem outro ID e não desfaz a contradição.
+
+**O que para**, sem publicar lote nem backup novo, até a contradição sair do banco:
+
+| Job | Efeito | Aviso |
+| --- | --- | --- |
+| `erasure-export` (a cada 15 minutos) | Nenhum lote novo: as eliminações seguintes ficam sem cobertura fora do banco | E-mail `erasure-coverage-delay`, "the last erasure-export attempt failed" |
+| `external-backup` (serviço `backup`, diário) | Nenhum conjunto novo. Só termina bem se o do dia já existia. Repete a cada 15 minutos | E-mail `backup-failed`, "the last backup attempt failed" |
+| `local-backup`, `manual` ou `pre-migration` | Nenhum conjunto novo. Sem o `pre-migration`, a migração não pode rodar | Nenhum e-mail: a mensagem sai no terminal de quem executou |
+
+Os e-mails são os genéricos de falha e não citam a operação. O texto com o ID e as duas fontes está no journal, que só root e os grupos `adm` e `systemd-journal` leem por inteiro:
+
+```sh
+journalctl -u portfolio-erasure-export.service -u portfolio-backup.service | grep 'names two messages'
+```
+
+**Localizar as duas fontes.** A mensagem cita só o primeiro par encontrado; pode haver outros.
+
+| Fonte citada | Onde está |
+| --- | --- |
+| `the erasure registry` | `app.erasure_registry` |
+| `the operations` | `app.operation` |
+| `the events` | `app.domain_event`. As duas fontes podem ser eventos |
+| `erasures/<key>` ou `hold/<key>` | Só na restauração: o lote com essa chave |
+| `the final export`, `the erasure batches` ou `the restored database` | Só na restauração: a exportação final, a união dos lotes ou as tabelas acima no banco restaurado |
+
+No banco, consulte com o login `portfolio_backup`, que só lê. O resultado não tem dado pessoal:
+
+```sql
+begin transaction read only;
+select 'registry' as source, organization_id, message_id, state, occurred_at
+  from app.erasure_registry where operation_id = '<id>'
+union all
+select 'operation', organization_id, resource_id, status, coalesce(completed_at, created_at)
+  from app.operation where id = '<id>' and action = 'contact-message.erase'
+union all
+select 'event', organization_id, subject_id, type, occurred_at
+  from app.domain_event where operation_id = '<id>'
+   and type in ('contact.message-erased', 'contact.message-erasure-requested')
+order by 1, 5;
+select organization_id, id, erased_at from app.contact_message
+ where id in ('<message_id 1>', '<message_id 2>');
+rollback;
+```
+
+Para um lote não há comando que mostre as entradas: guarde a chave citada.
+
+**O que fazer:**
+
+1. Não edite nem apague linha do registro, operação, evento ou mensagem. Isso calaria o erro, mas a fonte apagada pode ser a única prova de que uma das mensagens foi eliminada, e um backup anterior a traria de volta.
+2. Não rode migração, não restaure um backup nem descarte o banco ou uma origem isolada. Enquanto os jobs estiverem parados, só este banco tem as eliminações posteriores ao último lote.
+3. Não tente retirar um lote íntegro da união: `--set-aside` só aceita lote danificado.
+4. Guarde a linha do journal, o resultado da consulta e, na restauração, as chaves dos lotes.
+5. Avise o proprietário logo. Os backups anteriores ao dano podem mostrar qual mensagem o pedido tinha, e têm prazo. Por padrão, `daily/` expira em 8 dias no R2, e backups manuais e lotes locais saem do host em 7. A cópia para `hold/` é dele, com o token administrativo.
+6. O reparo precisa de uma correção revisada no produto, com teste, que não perca nenhuma eliminação comprovada. Até lá, os jobs continuam parados de propósito.
 
 ### Roteiro de restauração e descarte da origem (P3x)
 
@@ -1031,7 +1089,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `erasure batch <key> is invalid` | Baixe de novo: um lote truncado é trocado pelo do R2. Se a mensagem continuar, siga "Lote danificado que o R2 já não tem" |
 | `erasure export was published without ... erased messages that no operation names` no passo 2 | O banco original tem uma mensagem eliminada que nenhum lote consegue levar, e o backup pode trazê-la de volta. Não siga: descubra com o proprietário o que apagou a operação dela |
 | `conflict:` ou `erasure-conflict` | Duas fontes se contradizem sobre um pedido, o que um registro íntegro nunca produz. A eliminação é mantida. Investigue o registro da origem antes de confirmar |
-| `erasure operation <id> names two messages` | Escolher uma traria a outra de volta, então nada segue. Investigue os dois lotes citados com o proprietário |
+| `erasure operation <id> names two messages` | Escolher uma traria a outra de volta, então nada segue. A mensagem cita as duas fontes, que podem ser lotes ou tabelas do banco. Siga [Uma operação que nomeia duas mensagens](#uma-operação-que-nomeia-duas-mensagens) |
 | `restoration check failed` | Não libere o tráfego. O banco não tem o que foi prometido, e a mensagem diz qual operação. Descubra o que o mudou e restaure em outro banco |
 | `restoration state was not written with this age identity` | Confira `identity.txt`. Se for a chave certa, o estado foi alterado: recomece em outro `WORK` e outro banco |
 | `KEYS pode ir para o disco` | O `ramfs` do passo 1 não está montado, por exemplo depois de um reinício |
