@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -45,15 +46,18 @@ describe("the candidate directory of an operation", () => {
     assert.equal(existsSync(first.path), false)
     assert.equal(existsSync(second.path), true)
 
-    // Another directory with the same name is not what it created.
-    const kept = join(state, `${CANDIDATE_PREFIX}replaced`)
+    // Another directory with the same name is not what it created. The original stays alive under
+    // another name, so the filesystem cannot reuse its inode.
     const owner = createCandidateDirectory(state)
-    rmSync(owner.path, { recursive: true })
+    const moved = join(state, "moved-while-open")
+    renameSync(owner.path, moved)
     mkdirSync(owner.path, { mode: 0o700 })
     writeFileSync(join(owner.path, "theirs"), "keep")
     assert.equal(removeCandidateDirectory(owner), false)
     assert.equal(existsSync(join(owner.path, "theirs")), true)
-    rmSync(kept, { recursive: true, force: true })
+    assert.ok(existsSync(moved))
+    rmSync(join(owner.path), { recursive: true, force: true })
+    rmSync(moved, { recursive: true, force: true })
   })
 
   it("sweeps what a dead operation left by its own prefix, owner and mode, and nothing else", () => {

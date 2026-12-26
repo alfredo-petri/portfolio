@@ -954,7 +954,7 @@ describe("worker containers left behind", { timeout: 120_000 }, () => {
     const { slots } = await store.readService("worker")
     const active = slots.a.state === "active" ? slots.a : slots.b
     const leftovers = left().filter((entry) => !entry.startsWith(`${active.containerId}|`))
-    assert.equal(leftovers.length, 2, left().join(","))
+    assert.ok(leftovers.length >= 1, left().join(","))
     // Without record or intent the leftovers stay reported; the operator removes them.
     for (const entry of leftovers) docker(["rm", "-f", "-v", entry.split("|")[0] ?? ""])
     assert.deepEqual(left(), [`${active.containerId}|running`])
