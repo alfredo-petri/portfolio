@@ -227,15 +227,21 @@ describe("configuration of the CLI", () => {
     chmodSync(portfolio, 0o700)
     const fine = join(root, "fine")
     mkdirSync(fine, { mode: 0o700 })
-    const write = (stateDirectory: string, nginx: object = {}, extra: object = {}) => {
+    // The default paths belong to the machine that runs the test: a CI runner has an open /opt.
+    const compose = {
+      file: join(root, "compose.yml"),
+      envFile: join(root, "portfolio.env"),
+      projectDirectory: portfolio,
+    }
+    const write = (stateDirectory: string, nginx: object = {}) => {
       const file = join(root, "deploy.json")
       writeFileSync(
         file,
         JSON.stringify({
           ...minimal,
           stateDirectory,
+          compose,
           nginx: { portfolioDir: portfolio, ...nginx },
-          ...extra,
         }),
         { mode: 0o600 }
       )
@@ -270,8 +276,7 @@ describe("configuration of the CLI", () => {
     }
     assert.equal(write(join(fine, "state")).stateDirectory, join(fine, "state"))
     assert.equal(
-      write(join(sticky, "deploy", "state"), {}, { compose: { projectDirectory: portfolio } })
-        .stateDirectory,
+      write(join(sticky, "deploy", "state")).stateDirectory,
       join(sticky, "deploy", "state")
     )
     // The CLI answers 2 for a file where it expects its state directory, without touching it.
