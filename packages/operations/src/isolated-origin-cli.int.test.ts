@@ -306,7 +306,7 @@ state = json.loads(pathlib.Path(sys.argv[3]).read_text())
 due = datetime.datetime.fromisoformat(state["discardAfter"]).timestamp()
 before = e.Findings(); e.check_origins(before, origins, due - 1)
 after = e.Findings(); e.check_origins(after, origins, due + 1)
-print(json.dumps({"origins": len(origins), "before": sorted(before.problems["erasure-origin-expiry"]), "after": sorted(after.problems["erasure-origin-expiry"]), "unknown": sorted(after.unknown)}))`,
+print(json.dumps({"origins": len(origins), "before": sorted(before.problems["erasure-origin-expiry"]), "after": sorted(after.problems["erasure-origin-expiry"]), "unknown": sorted(code for code, checks in after.unanswered.items() if checks)}))`,
           join(ROOT, "infra/alerting/evaluator.py"),
           stateDir,
           join(stateDir, ORIGIN_ID, "origin.json"),

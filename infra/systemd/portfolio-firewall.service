@@ -2,7 +2,9 @@
 Description=Portfolio host firewall (nftables)
 Documentation=https://github.com/alfredo-petri/portfolio
 DefaultDependencies=no
-After=local-fs.target
+# systemd-tmpfiles empties /tmp at boot, where systemd prepares the private /dev of this unit; running
+# at the same time fails the start, and with it the whole stack.
+After=local-fs.target systemd-tmpfiles-setup.service
 Before=network-pre.target docker.service portfolio.service nginx.service
 Wants=network-pre.target
 AssertPathExists=/etc/portfolio/firewall/portfolio.nft
