@@ -18,6 +18,7 @@ import {
 import { ProductionStack } from "../helpers/production-stack.mts"
 
 const PRODUCT = ["postgres", "api-a", "api-b", "worker", "web-a", "web-b", "rum-a", "rum-b"]
+const ONE_SHOTS = ["signoz-schema-migrator", "signoz-retention"]
 // Far below any wait of the telemetry: the migrator alone may take 480 s.
 const READY_LIMIT_MS = 90_000
 
@@ -28,12 +29,26 @@ insert into pgboss.job (name, data, created_on, start_after)
   values ('contact.notify', '{}', now() - interval '301 s', now() - interval '301 s');
 `
 
-type Fault = {
+type Case = {
   name: string
-  change?: (services: Record<string, ComposeService>) => void
-  // Detail of the alert; without it the stack is healthy and nothing is sent.
-  detail?: RegExp
+  // Without a fault the stack is healthy and nothing is sent.
+  fault?: {
+    change: (services: Record<string, ComposeService>) => void
+    // A sound stack that is still starting reports the same details, so the evaluation only proves
+    // something after the fault.
+    happened: (stack: ProductionStack) => boolean
+    // Detail of the alert.
+    detail: RegExp
+  }
 }
+
+// Every state in which Docker shows a container that never became healthy. One in a crash loop goes
+// through several of them, and the evaluator reports the one of that instant.
+const NEVER_HEALTHY =
+  /detail: container signoz-clickhouse is (?:created|starting|unhealthy|restarting|exited)\b/
+
+// Independent evaluations of each fault: its instant must not matter. Raise it to insist.
+const EVALUATIONS = Number(process.env.PORTFOLIO_FAULT_EVALUATIONS ?? 1)
 
 const service = (services: Record<string, ComposeService>, name: string): ComposeService => {
   const found = services[name]
@@ -41,36 +56,51 @@ const service = (services: Record<string, ComposeService>, name: string): Compos
   return found
 }
 
-const FAULTS: Fault[] = [
+const CASES: Case[] = [
   { name: "no fault" },
   {
     name: "ClickHouse stopped",
-    change: (services) => {
-      service(services, "signoz-clickhouse").entrypoint = ["false"]
+    fault: {
+      change: (services) => {
+        // Alive for a while in each round, so that the loop shows itself as starting too.
+        service(services, "signoz-clickhouse").entrypoint = ["sh", "-c", "sleep 2; exit 1"]
+      },
+      happened: (stack) => Number(stack.inspect("signoz-clickhouse", "{{.RestartCount}}")) > 0,
+      detail: NEVER_HEALTHY,
     },
-    detail: /detail: container signoz-clickhouse is (?:restarting|exited)/,
   },
   {
     name: "ClickHouse not answering",
-    change: (services) => {
-      service(services, "signoz-clickhouse").entrypoint = ["sleep", "infinity"]
+    fault: {
+      change: (services) => {
+        service(services, "signoz-clickhouse").entrypoint = ["sleep", "infinity"]
+      },
+      // A probe that ran and failed.
+      happened: (stack) =>
+        Number(stack.inspect("signoz-clickhouse", "{{len .State.Health.Log}}")) > 0,
+      detail: NEVER_HEALTHY,
     },
-    detail: /detail: container signoz-clickhouse is (?:starting|unhealthy)/,
   },
   {
     name: "migrator failing",
-    change: (services) => {
-      service(services, "signoz-schema-migrator").command = ["-c", "exit 1"]
+    fault: {
+      change: (services) => {
+        service(services, "signoz-schema-migrator").command = ["-c", "exit 1"]
+      },
+      happened: (stack) => /^exited [^0]/.test(stack.state("signoz-schema-migrator")),
+      detail: /detail: one-shot signoz-schema-migrator did not succeed/,
     },
-    detail: /detail: one-shot signoz-schema-migrator did not succeed/,
   },
   {
     name: "invalid retention",
-    change: (services) => {
-      const retention = service(services, "signoz-retention")
-      retention.environment = { ...retention.environment, SIGNOZ_RETENTION_LOGS_DAYS: "100" }
+    fault: {
+      change: (services) => {
+        const retention = service(services, "signoz-retention")
+        retention.environment = { ...retention.environment, SIGNOZ_RETENTION_LOGS_DAYS: "100" }
+      },
+      happened: (stack) => /^exited [^0]/.test(stack.state("signoz-retention")),
+      detail: /detail: one-shot signoz-retention did not succeed/,
     },
-    detail: /detail: one-shot signoz-retention did not succeed/,
   },
 ]
 
@@ -100,13 +130,18 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
     stack.prepareDatabase()
     stack.compose(["down"])
 
-    for (const { name, change, detail } of FAULTS) {
+    for (const { name, fault } of CASES) {
       await t.test(name, async (subtest) => {
         // Containers left by the previous case would answer for this one.
         assert.equal(stack.compose(["ps", "--all", "--quiet"]).stdout, "", "the stack is not empty")
-        stack.configure(change)
-        const host = await FakeHost.start()
-        host.dockerProject = { context: dockerContext(), project: stack.project }
+        stack.configure(fault?.change)
+        const hosts: FakeHost[] = []
+        const newHost = async (): Promise<FakeHost> => {
+          const host = await FakeHost.start()
+          host.dockerProject = { context: dockerContext(), project: stack.project }
+          hosts.push(host)
+          return host
+        }
         const startedAt = Date.now()
         const up = spawn("docker", stack.composeArguments(["up", "--detach"]), {
           env: cleanEnv(),
@@ -122,7 +157,7 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
         subtest.after(async () => {
           up.kill()
           await ended
-          await host.close()
+          for (const host of hosts) await host.close()
           stack.compose(["down", "--timeout", "5"])
           for (const volume of ["signoz-clickhouse-data", "signoz-keeper-data"]) {
             docker(["volume", "rm", "--force", `${stack.project}_${volume}`])
@@ -139,16 +174,39 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
         })
         subtest.diagnostic(`product ready in ${Date.now() - startedAt} ms`)
 
-        if (detail) {
-          await host.run(7)
+        if (fault) {
+          await waitFor(() => fault.happened(stack) || undefined, 300_000, `the fault: ${name}`)
+          for (let evaluation = 0; evaluation < EVALUATIONS; evaluation += 1) {
+            const host = await newHost()
+            await host.run(7)
+            // A crash loop also raises container-restart, which is right.
+            const degraded = host.sink.mails.filter(({ text }) =>
+              text.includes("code: stack-degraded")
+            )
+            const [mail] = degraded
+            assert.ok(mail, "no e-mail about the degraded stack")
+            assert.equal(degraded.length, 1, "one e-mail per failure")
+            assert.match(mail.subject, /\[critical\] /)
+            assert.match(mail.text, fault.detail)
+            assert.ok(host.sink.mails.every(({ text }) => !text.includes("code: availability")))
+          }
+          assert.deepEqual(pending(), [], "the product stays ready")
         } else {
           await ended
           assert.equal(upStatus, 0)
-          await waitFor(
-            () => stack.state("signoz-alert-rules") === "running 0 healthy" || undefined,
-            240_000,
-            "the alert rules"
-          )
+          // Every service, not only the last one: the evaluation goes through minutes of its own
+          // clock in seconds, and would report one that is still starting.
+          const unready = () =>
+            stack
+              .services()
+              .filter(
+                (item) =>
+                  !(ONE_SHOTS.includes(item) ? /^exited 0$/ : /^running 0(?: healthy)?$/).test(
+                    stack.state(item)
+                  )
+              )
+          await waitFor(() => unready().length === 0 || undefined, 240_000, "the whole stack")
+          const host = await newHost()
           await host.run(12)
           assert.deepEqual(
             host.sink.mails.map(({ text }) => text),
@@ -198,17 +256,7 @@ describe("product start with a broken telemetry (T18)", { timeout: 3_600_000 }, 
             emailDeadlineMs,
             "the e-mail about the late job"
           )
-          return
         }
-        // A crash loop also raises container-restart, which is right.
-        const degraded = host.sink.mails.filter(({ text }) => text.includes("code: stack-degraded"))
-        const [mail] = degraded
-        assert.ok(mail, "no e-mail about the degraded stack")
-        assert.equal(degraded.length, 1, "one e-mail per failure")
-        assert.match(mail.subject, /\[critical\] /)
-        assert.match(mail.text, detail)
-        assert.ok(host.sink.mails.every(({ text }) => !text.includes("code: availability")))
-        assert.deepEqual(pending(), [], "the product stays ready")
       })
     }
   })

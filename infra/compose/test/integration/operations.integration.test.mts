@@ -33,7 +33,10 @@ const MINIO_USER = "backupuser"
 const MINIO_PASSWORD = "backup-secret-123"
 const BUCKET = "portfolio-backups"
 const DAY_MS = 24 * 60 * 60 * 1000
-const DATABASE_URL = `postgres://postgres:${PASSWORD}@postgres:5432/portfolio`
+const BACKUP_PASSWORD = "backup-role-password"
+// Every job uses the login of production, never the superuser.
+const DATABASE_URL = `postgres://portfolio_backup:${BACKUP_PASSWORD}@postgres:5432/portfolio`
+const BACKUP_ACCESS = join(import.meta.dirname, "../../../../packages/db/sql/backup-access.sql")
 const INIT_SQL = `
 create schema app;
 create schema auth;
@@ -64,7 +67,10 @@ create table app.domain_event (
 create table drizzle.__drizzle_migrations (
   id serial primary key, hash text not null, created_at bigint
 );
+create role portfolio_backup login password '${BACKUP_PASSWORD}'
+  nosuperuser nocreatedb nocreaterole noreplication nobypassrls;
 create schema clock_test;
+grant usage on schema clock_test to portfolio_backup;
 create function clock_test.clock_timestamp() returns timestamptz
 language sql volatile as $$ select pg_catalog.clock_timestamp() - interval '8 days' $$;
 `
@@ -158,7 +164,8 @@ describe(
         const erasureDirectory = join(tree, "var/lib/portfolio/erasures")
         const initDirectory = join(directory, "init")
         mkdirSync(initDirectory, { recursive: true })
-        writeFileSync(join(initDirectory, "init.sql"), INIT_SQL)
+        writeFileSync(join(initDirectory, "1-init.sql"), INIT_SQL)
+        writeFileSync(join(initDirectory, "2-backup-access.sql"), readFileSync(BACKUP_ACCESS))
 
         const backupTemplate = structuredClone(rendered.services.backup)
         assert.ok(backupTemplate, "production Compose must define the backup service")
@@ -169,6 +176,26 @@ describe(
             backupTemplate.command.some((part) => String(part).includes("external-backup")),
           "the rendered backup service must run the compiled external-backup CLI"
         )
+        // The jobs and their environment as versioned; the credentials come from the host files.
+        const localBackupJob = (
+          name: string,
+          env: Record<string, string>,
+          envFile?: string
+        ): Record<string, unknown> => {
+          const { profiles, ...job } = rendered.services[name] ?? {}
+          assert.ok(profiles, `production Compose must define ${name}`)
+          return {
+            ...job,
+            image,
+            user: containerUser,
+            ...(envFile ? { env_file: [envFile] } : {}),
+            environment: { ...job.environment, ...env },
+            volumes: [
+              `${backupDirectory}:/var/lib/portfolio/backups`,
+              `${erasureDirectory}:/var/lib/portfolio/erasures`,
+            ],
+          }
+        }
         const localRetentionTemplate = structuredClone(rendered.services["local-retention"])
         assert.ok(localRetentionTemplate, "production Compose must define local-retention")
         delete localRetentionTemplate.env_file
@@ -212,9 +239,6 @@ describe(
         }
         const localBackupEnv = {
           DATABASE_URL,
-          PORTFOLIO_BACKUP_DIRECTORY: "/var/lib/portfolio/backups",
-          PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: "/var/lib/portfolio/erasures",
-          PORTFOLIO_BACKUP_KIND: "manual",
           PORTFOLIO_AGE_RECIPIENT: generated.recipient,
           PORTFOLIO_SIGNING_PRIVATE_KEY: generated.privateKey,
           PORTFOLIO_SIGNING_KEY_REF: "test-key",
@@ -223,6 +247,21 @@ describe(
           PORTFOLIO_CONFIG_SIZE: "128",
           HOME: "/tmp",
         }
+        // The host file of the previous guide names the manual job and still has the four R2 variables.
+        const oldLocalBackupFile = join(directory, "local-backup.env")
+        writeFileSync(
+          oldLocalBackupFile,
+          Object.entries({
+            ...localBackupEnv,
+            ...r2Env,
+            PORTFOLIO_BACKUP_KIND: "pre-migration",
+            PORTFOLIO_BACKUP_DIRECTORY: "/tmp/wrong",
+            PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: "/tmp/wrong",
+          })
+            .map(([name, value]) => `${name}=${value}\n`)
+            .join(""),
+          { mode: 0o644 }
+        )
         const verifyScript = `
 import { decryptAge } from "/app/dist/index.js";
 import { S3Storage, verifyRemoteBackupSet, createS3ErasureDestination, verifyStoredErasureBatch } from "/app/dist/index.js";
@@ -295,20 +334,11 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
               networks: { "net-migration-pg": {}, "net-egress-r2": {} },
               volumes: [`${backupDirectory}:/var/lib/portfolio/backups`],
             },
-            "local-backup": {
-              ...backupTemplate,
-              image,
-              user: containerUser,
-              entrypoint: ["node"],
-              command: ["dist/cli/local-backup.js"],
-              working_dir: "/app",
-              environment: localBackupEnv,
-              networks: { "net-migration-pg": {} },
-              volumes: [
-                `${backupDirectory}:/var/lib/portfolio/backups`,
-                `${erasureDirectory}:/var/lib/portfolio/erasures`,
-              ],
-            },
+            "local-backup": localBackupJob("local-backup", {}, oldLocalBackupFile),
+            "pre-migration-backup": localBackupJob("pre-migration-backup", {
+              ...localBackupEnv,
+              ...r2Env,
+            }),
             "verify-remote": {
               image,
               user: containerUser,
@@ -611,18 +641,33 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
 
         // A local manual backup eight days old leaves both its set and its local erasure batch for
         // local-retention to prune (T13 local removal).
-        psql("ALTER ROLE postgres SET search_path = clock_test, pg_catalog")
-        let localBackup: ReturnType<typeof compose>
-        try {
-          localBackup = compose(fixture, project, ["run", "--rm", "--no-deps", "local-backup"], {
-            env,
-            allowFailure: true,
-            timeout: 300_000,
-          })
-        } finally {
-          psql("ALTER ROLE postgres RESET search_path")
+        const runEightDaysAgo = (job: string): ReturnType<typeof compose> => {
+          psql("ALTER ROLE portfolio_backup SET search_path = clock_test, pg_catalog")
+          try {
+            return compose(fixture, project, ["run", "--rm", "--no-deps", job], {
+              env,
+              allowFailure: true,
+              timeout: 300_000,
+            })
+          } finally {
+            psql("ALTER ROLE portfolio_backup RESET search_path")
+          }
         }
+        // The compose call also carries the variables in its own environment, as an operator shell could.
+        const localBackup = (() => {
+          psql("ALTER ROLE portfolio_backup SET search_path = clock_test, pg_catalog")
+          try {
+            return compose(fixture, project, ["run", "--rm", "--no-deps", "local-backup"], {
+              env: { ...env, ...r2Env },
+              allowFailure: true,
+              timeout: 300_000,
+            })
+          } finally {
+            psql("ALTER ROLE portfolio_backup RESET search_path")
+          }
+        })()
         assert.equal(localBackup.status, 0, `${localBackup.stderr}\n${localBackup.stdout}`)
+        assert.doesNotMatch(`${localBackup.stderr}\n${localBackup.stdout}`, /R2|object storage|S3/)
         const localCompleted = /^local backup completed: (\S+)$/m.exec(localBackup.stdout)
         assert.ok(localCompleted, `missing local completion line: ${localBackup.stdout}`)
         const localId = must(localCompleted[1])
@@ -661,6 +706,37 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           readdirSync(erasureDirectory).filter((name) => !name.startsWith(".")),
           []
         )
+
+        // The backup before a migration outlives its deadline until the operator closes the deploy,
+        // with the public keys that the retention job already has.
+        const retain = (args: string[] = []): ReturnType<typeof compose> =>
+          compose(fixture, project, ["run", "--rm", "--no-deps", "local-retention", ...args], {
+            env,
+            allowFailure: true,
+            timeout: 120_000,
+          })
+        const preMigration = runEightDaysAgo("pre-migration-backup")
+        assert.equal(preMigration.status, 0, `${preMigration.stderr}\n${preMigration.stdout}`)
+        const preMigrationId = must(
+          /^local backup completed: (\S+)$/m.exec(preMigration.stdout)?.[1]
+        )
+        const remoteBatches = compose(
+          fixture,
+          project,
+          ["run", "--rm", "--no-deps", "verify-remote"],
+          { env, timeout: 120_000 }
+        )
+        assert.equal(JSON.parse(lastLine(remoteBatches.stdout)).batches, 3, "the batch is in R2")
+        assert.match(retain().stdout, /local backups pruned: removed=0 kept=1 /)
+        const marked = retain([
+          "dist/cli/mark-pre-migration.js",
+          ...["--backup-id", preMigrationId, "--deploy-validated", "--observation-closed"],
+        ])
+        assert.equal(marked.status, 0, `${marked.stderr}\n${marked.stdout}`)
+        const closed = retain()
+        assert.equal(closed.status, 0, closed.stderr)
+        assert.match(closed.stdout, /local backups pruned: removed=1 kept=0 /)
+
         const stat = lstatSync(backupDirectory)
         assert.equal(stat.isDirectory(), true)
         assert.equal(stat.mode & 0o077, 0)
