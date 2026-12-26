@@ -1,5 +1,4 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
 import {
   closeSync,
   mkdtempSync,
@@ -368,12 +367,15 @@ describe("processes that an operation starts", () => {
     const directory = mkdtempSync(join(tmpdir(), "portfolio-process-"))
     const lock = join(directory, ".deploy.children.flock")
     const descriptor = openSync(lock, "w")
+    const locked = runProcessSync("flock", ["-n", "3"], {
+      stdio: ["ignore", "ignore", "pipe", descriptor],
+      timeoutMs: 5_000,
+    })
+    assert.equal(locked.status, 0, locked.stderr)
     const unlock = lendToChildren(descriptor)
-    const holder = spawn("sh", ["-c", "sleep 30 & wait"], { detached: true, stdio: "ignore" })
+    const flock = () => runProcessSync("flock", ["-n", lock, "true"], { timeoutMs: 5_000 })
     try {
-      const flock = () => runProcessSync("flock", ["-n", lock, "true"], { timeoutMs: 5_000 })
-      unlock()
-      closeSync(descriptor)
+      assert.equal(flock().status, 1, "the held descriptor keeps the lock")
       await assert.rejects(
         () =>
           runProcess("sh", ["-c", "sh -c 'sleep 30 & wait' & wait"], {
@@ -383,23 +385,16 @@ describe("processes that an operation starts", () => {
           }),
         /^Error: nginx -t timed out after 300 ms$/
       )
-      assert.equal(flock().status, 0, "the timed command took every descendant with it")
-      assert.equal(holder.exitCode, null)
-      assert.equal(holder.signalCode, null)
-      assert.doesNotThrow(() => process.kill(-(holder.pid ?? 0), 0), "the other group is alive")
+      assert.equal(flock().status, 1, "the parent still holds it")
+      unlock()
+      closeSync(descriptor)
+      assert.equal(flock().status, 0, "the timed command took every holder with it")
     } finally {
       unlock()
       try {
         closeSync(descriptor)
       } catch {
         // Already closed.
-      }
-      if (holder.pid) {
-        try {
-          process.kill(-holder.pid, "SIGKILL")
-        } catch {
-          // Gone.
-        }
       }
       rmSync(directory, { recursive: true, force: true })
     }
