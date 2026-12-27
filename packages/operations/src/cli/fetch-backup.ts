@@ -18,10 +18,12 @@ import {
   write,
 } from "./support.ts"
 
-const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period>
+const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period> | --set hold/<path> | --set local/<id>
        fetch-backup --set-aside <erasures|hold>/<key> <--dry-run | --confirm <code>>
   --list       shows the backups and how many complete erasure batches the storage has
-  --set        downloads and verifies one backup, its config packages and every erasure batch
+  --set        downloads and verifies one backup, its config packages and every erasure batch.
+               hold/<path> is a copy of the owner that has a backup-manifest.json; local/<id> is
+               the backup of a host that is already in backup/, which is only verified
   --set-aside  takes a damaged batch that the storage no longer has out of the union
 Required: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and
 PORTFOLIO_R2_SECRET_ACCESS_KEY of a read-only token and, except for --list, PORTFOLIO_RESTORATION_DIRECTORY and
@@ -33,10 +35,11 @@ const SAFE_FAILURE_PREFIXES = [
   ...S3_PREFIXES,
   "backup file ",
   "backup manifest ",
-  "backup set must be ",
+  "backup set ",
   "config package ",
   "erasure batch ",
   "erasure object ",
+  "hold/ has an erasure batch outside ",
   "local backup ",
   "manifest signing key ",
   "remote backup ",
@@ -73,12 +76,14 @@ const main = async (): Promise<void> => {
     const storage = s3StorageFromEnv(env)
     if (list === true) {
       const sets = await listRemoteBackupSets(storage)
-      if (sets.length === 0) throw new Error("remote backup storage has no backup set")
       const [erasures, hold] = await Promise.all(
         ["erasures/", "hold/"].map((prefix) => createS3ErasureDestination(storage, prefix).list!())
       )
       const counts = `batches in the storage: erasures=${erasures!.length} hold=${hold!.length}`
-      await write(process.stdout, `${[...sets, counts].join("\n")}\n`)
+      await write(
+        process.stdout,
+        `${[...(sets.length === 0 ? ["backup sets in the storage: none"] : sets), counts].join("\n")}\n`
+      )
       return
     }
     const directory = requireEnv(env, "PORTFOLIO_RESTORATION_DIRECTORY")

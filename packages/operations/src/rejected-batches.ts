@@ -2,11 +2,15 @@ import { createHash } from "node:crypto"
 import { lstatSync, readdirSync, readFileSync, renameSync } from "node:fs"
 import { basename, join } from "node:path"
 
-import { isNewerEnvelope, verifiedEnvelope } from "./backup-download.ts"
+import { isNewerEnvelope, parseJson, verifiedEnvelope } from "./batch-acquisition.ts"
 import { toUtcTimestamp } from "./clock.ts"
 import { canonicalJson } from "./crypto.ts"
 import { fsDurability } from "./durability.ts"
-import { coverageFromBatchKey, createLocalErasureDestination } from "./erasure-destination.ts"
+import {
+  baseKeyOf,
+  coverageFromBatchKey,
+  createLocalErasureDestination,
+} from "./erasure-destination.ts"
 import { directoryIdentity } from "./filesystem-isolation.ts"
 import { erasureEnvelopeSchema, verifyErasureEnvelope, type ErasureEnvelope } from "./formats.ts"
 import { acquireOperationLock } from "./lock.ts"
@@ -19,15 +23,8 @@ import { pathExists } from "./path-exists.ts"
 
 const KINDS = ["erasures", "hold"] as const
 type Kind = (typeof KINDS)[number]
-const NAME = /^(erasures|hold)\/([A-Za-z0-9_-]{1,160})$/
-
-const parsed = (bytes: Uint8Array | null): unknown => {
-  try {
-    return bytes === null ? null : (JSON.parse(new TextDecoder().decode(bytes)) as unknown)
-  } catch {
-    return null
-  }
-}
+// With a number after the key, one of the versions of a batch that has more than one.
+const NAME = /^(erasures|hold)\/([A-Za-z0-9_-]{1,160}(?:\.[1-9][0-9]*)?)$/
 
 // What a damaged batch claims about itself. Without a signature that verifies, nothing here is
 // trusted: it only makes the coverage check stricter.
@@ -36,7 +33,7 @@ const claimsOf = (
   key: string,
   signingPublicKeys: SigningPublicKeys
 ): Omit<BatchResidue, "source" | "key"> => {
-  const raw = parsed(readParts(directory).envelope)
+  const raw = parseJson(readParts(directory).envelope)
   const envelope = erasureEnvelopeSchema.safeParse(raw).data ?? null
   const instants = [coverageFromBatchKey(key), envelope && Date.parse(envelope.coverageAt)].filter(
     (value) => value !== null
@@ -70,7 +67,7 @@ export const listRejectedBatches = (
 // question about the keys, and the batch may be perfect.
 const isDamaged = (directory: string, signingPublicKeys: SigningPublicKeys): boolean => {
   const { envelope, ciphertext } = readParts(directory)
-  const raw = parsed(envelope)
+  const raw = parseJson(envelope)
   const claims = erasureEnvelopeSchema.safeParse(raw)
   if (!claims.success || ciphertext === null) return true
   const { keyRef, ciphertextSha256, ciphertextSize } = claims.data
@@ -116,12 +113,15 @@ export const setAsideBatch = async ({
     if ((await createLocalErasureDestination(paths[kind]).residues!()).includes(key)) {
       throw new Error(`erasure batch ${name} never had its envelope; only a newer batch covers it`)
     }
-    if (!isDamaged(source, signingPublicKeys)) {
+    // Of two versions the owner chooses which one stays, also when both verify.
+    const local = await createLocalErasureDestination(paths[kind]).list!()
+    const hasOther = local.some((other) => other !== key && baseKeyOf(other) === baseKeyOf(key))
+    if (!hasOther && !isDamaged(source, signingPublicKeys)) {
       throw new Error(`erasure batch ${name} is not damaged and stays in the union`)
     }
     // With only a part of it there, downloading again gives the same: under its lock, what is left of
     // a damaged batch stays in the storage for months.
-    const stored = await retryTransient(() => storage.listKeys(`${name}/`))
+    const stored = hasOther ? [] : await retryTransient(() => storage.listKeys(`${name}/`))
     if (["envelope.json", "ciphertext.age"].every((file) => stored.includes(`${name}/${file}`))) {
       throw new Error(`erasure batch ${name} is still in the storage; download it again`)
     }
@@ -129,10 +129,11 @@ export const setAsideBatch = async ({
     for (const other of KINDS) {
       const destination = createLocalErasureDestination(paths[other])
       for (const candidate of await destination.list!()) {
+        if (`${other}/${candidate}` === name) continue
         const parts = readParts(join(paths[other], candidate))
         const envelope =
           parts.ciphertext &&
-          verifiedEnvelope(parsed(parts.envelope), signingPublicKeys, parts.ciphertext)
+          verifiedEnvelope(parseJson(parts.envelope), signingPublicKeys, parts.ciphertext)
         if (envelope && (latest === null || isNewerEnvelope(envelope, latest.envelope))) {
           latest = { name: `${other}/${candidate}`, envelope }
         }
@@ -184,7 +185,7 @@ export const setAsideBatch = async ({
     ensurePrivateDirectory(paths.rejected)
     ensurePrivateDirectory(destination)
     // Another version of a batch that was already set aside is another decision, with its own copy.
-    const copy = nextRejectedCopy(destination, key)
+    const copy = nextRejectedCopy(destination, baseKeyOf(key))
     const record = (result: "started" | "completed"): void =>
       appendPrivateLine(
         paths.state,

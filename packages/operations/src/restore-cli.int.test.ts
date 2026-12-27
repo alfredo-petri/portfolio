@@ -33,6 +33,7 @@ import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "@port
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
 
 import { testDatabaseUrlForRole } from "../../db/src/roles.ts"
+import { downloadRestoration } from "./backup-download.ts"
 import { ManualClock } from "./clock.ts"
 import { uploadConfigPackage } from "./config-package.ts"
 import {
@@ -46,8 +47,9 @@ import { createS3ErasureDestination } from "./erasure-destination.ts"
 import { createExternalBackup } from "./external-backup.ts"
 import type { ErasureEntry } from "./formats.ts"
 import { signRecomposition } from "./recomposition.ts"
+import type { ConfigInventory } from "./restoration-config.ts"
 import { createSealedState } from "./restoration-state.ts"
-import { S3Storage } from "./s3.ts"
+import { ObjectStorageError, S3Storage, sendSignedS3Request, type S3ObjectStorage } from "./s3.ts"
 import { ALREADY_MERGED } from "./staged-restoration.ts"
 import { runGroup } from "./testing/processes.ts"
 import {
@@ -383,6 +385,19 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
       accessKeyId: env.PORTFOLIO_R2_ACCESS_KEY_ID!,
       secretAccessKey: env.PORTFOLIO_R2_SECRET_ACCESS_KEY!,
     })
+  // Nothing of the product removes an object: here it stands for the lifecycle, or for a damage.
+  const removeFromBucket = async (key: string): Promise<void> => {
+    await sendSignedS3Request(
+      {
+        endpoint: env.PORTFOLIO_R2_ENDPOINT!,
+        bucket: env.PORTFOLIO_R2_BUCKET!,
+        region: env.PORTFOLIO_R2_REGION!,
+        accessKeyId: env.PORTFOLIO_R2_ACCESS_KEY_ID!,
+        secretAccessKey: env.PORTFOLIO_R2_SECRET_ACCESS_KEY!,
+      },
+      { method: "DELETE", path: `/${env.PORTFOLIO_R2_BUCKET!}/${key}` }
+    )
+  }
   // Another set of the same bucket, with the database as it is now.
   const backupOfYesterday = (storage: S3Storage) =>
     createExternalBackup({
@@ -1958,6 +1973,200 @@ sleep 30
     codeOf(await run("restore-backup", ["load", "--dry-run"]))
   }, 180_000)
 
+  // Sequence above every batch of the bucket, with one more erasure than all of them.
+  const batchOfAnErasureKnownNowhereElse = async (from: string, coverageAt: string) => {
+    const entries = await readBatch(from)
+    const sequence = String(Math.max(...entries.map((entry) => Number(entry.sequence))) + 1)
+    const known = entries.find((entry) => entry.state === "done")!
+    return craftBatch(
+      [...entries, { ...known, operationId: randomUUID(), messageId: keptId, sequence }],
+      coverageAt
+    )
+  }
+  // Until the owner takes it out of the union, and then until something answers for what it knew.
+  const refusesWithout = async (name: string, lossAt: string): Promise<void> => {
+    await newTarget()
+    authorize({ kind: "total-loss", lossAt })
+    const blocked = await run("restore-backup", ["load", "--dry-run"])
+    expect(blocked.code).toBe(1)
+    expect(blocked.stderr).toContain(name.split("/")[1]!.split(".")[0])
+    const aside = ["--set-aside", name]
+    const shown = await run("fetch-backup", [...aside, "--dry-run"])
+    expect(shown.stdout).toContain("NOT covered")
+    expect((await run("fetch-backup", [...aside, "--confirm", codeOf(shown)])).code).toBe(0)
+    expect((await fetchBackup()).code).toBe(0)
+    const uncovered = await run("restore-backup", ["load", "--dry-run"])
+    expect(uncovered.code).toBe(1)
+    expect(uncovered.stderr).toContain("covers one that was set aside")
+    // An export of a database whose registry went back is not an answer, and has no exception.
+    const stoppedAt = at(0)
+    const final = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    authorize({ kind: "available", stoppedAt, finalBatch: final.key })
+    const regressed = await run("restore-backup", ["load", "--dry-run"])
+    expect(regressed.code).toBe(1)
+    expect(regressed.stderr).toContain("covers one that was set aside")
+    authorize({
+      ...{ kind: "total-loss", lossAt },
+      acceptUncovered: { reason: "synthetic", confirmedAt: at(-60_000) },
+    })
+    codeOf(await run("restore-backup", ["load", "--dry-run"]))
+  }
+
+  it("does not restore over another signed version of a batch that is already here", async () => {
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const other = await batchOfAnErasureKnownNowhereElse(last.key, last.coverageAt)
+    const storage = bucketStorage()
+    const encoded = new TextEncoder().encode(other.envelope)
+    await storage.putObject(`erasures/${last.key}/envelope.json`, encoded)
+    await storage.putObject(`erasures/${last.key}/ciphertext.age`, other.ciphertext)
+    for (const _ of ["first", "second"]) {
+      const conflict = await fetchBackup()
+      expect(conflict.code).toBe(1)
+      expect(conflict.stderr).toContain(`erasure batch ${last.key} has two signed versions`)
+    }
+    await refusesWithout(`erasures/${last.key}.2`, last.coverageAt)
+  }, 180_000)
+
+  it("does not restore over an envelope that arrived while its ciphertext was unavailable", async () => {
+    const last = await exportErasures()
+    const other = await batchOfAnErasureKnownNowhereElse(last.key, last.coverageAt)
+    const storage = bucketStorage()
+    const name = `erasures/${last.key.split("-")[0]}-another`
+    await storage.putObject(`${name}/ciphertext.age`, new TextEncoder().encode("damaged"))
+    await storage.putObject(`${name}/envelope.json`, new TextEncoder().encode(other.envelope))
+    const failing: S3ObjectStorage = {
+      putObject: async () => undefined,
+      listKeys: (prefix) => storage.listKeys(prefix),
+      listObjects: (prefix) => storage.listObjects(prefix),
+      listedAt: () => storage.listedAt(),
+      getObject: async (key) => {
+        if (key === `${name}/ciphertext.age`) throw new ObjectStorageError(503)
+        return storage.getObject(key)
+      },
+    }
+    const sets = await run("fetch-backup", ["--list"])
+    await expect(
+      downloadRestoration({
+        storage: failing,
+        set: sets.stdout.split("\n").find((set) => set.startsWith("daily/"))!,
+        directory: work,
+        signingPublicKeys: JSON.parse(env.PORTFOLIO_SIGNING_PUBLIC_KEYS!) as Record<string, string>,
+        inventory: JSON.parse(
+          readFileSync(env.PORTFOLIO_CONFIG_INVENTORY_FILE!, "utf8")
+        ) as ConfigInventory,
+      })
+    ).rejects.toThrow("object storage is unavailable")
+    // The storage loses the envelope, and only a ciphertext is left, like in an upload that stopped.
+    await removeFromBucket(`${name}/envelope.json`)
+    const again = await fetchBackup()
+    expect(again.code).toBe(1)
+    expect(again.stderr).toContain(`${name} (it had a signed envelope`)
+    await refusesWithout(name, last.coverageAt)
+  }, 180_000)
+
+  // The bucket after every rotation expired: what the owner copied to hold/, and config/.
+  const heldBucket = async (from: string): Promise<S3Storage> => {
+    const storage = bucketStorage()
+    const kept = await createTestBucket(s3, `portfolio-cli-${randomUUID().slice(0, 8)}`)
+    env.PORTFOLIO_R2_BUCKET = kept.bucket
+    const target = bucketStorage()
+    const copy = async (key: string, to: string): Promise<void> =>
+      target.putObject(to, new Uint8Array(await storage.getObject(key)))
+    for (const key of await storage.listKeys("daily/")) await copy(key, `hold/incident/${key}`)
+    for (const key of await storage.listKeys(`erasures/${from}/`)) {
+      await copy(key, key.replace("erasures/", "hold/"))
+    }
+    await copy("config/config-v4.json.enc", "config/config-v4.json.enc")
+    return target
+  }
+  const publishV5 = async (storage: S3Storage): Promise<void> => {
+    const v5 = await uploadConfigPackage({
+      storage,
+      payload: { version: 5, secrets: { BETTER_AUTH_SECRET: secrets[3]! } },
+      ageRecipient: env.PORTFOLIO_AGE_RECIPIENT!,
+    })
+    env.PORTFOLIO_CONFIG_INVENTORY_FILE = privateFile("inventory-v5.json", {
+      ...{ activeVersion: 5, minimumVersion: 5, pendingPublication: false },
+      packages: {
+        "4": { sha256: env.PORTFOLIO_CONFIG_SHA256!, size: env.PORTFOLIO_CONFIG_SIZE! },
+        "5": { sha256: v5.sha256, size: v5.size },
+      },
+    })
+  }
+
+  it("restores what is only left in hold/, with the package of its time and the active one", async () => {
+    const last = await exportErasures()
+    const storage = await heldBucket(last.key)
+    await publishV5(storage)
+    const sets = await run("fetch-backup", ["--list"])
+    expect(sets.code, sets.stderr).toBe(0)
+    const [set, counts] = sets.stdout.trim().split("\n")
+    expect(set).toMatch(/^hold\/incident\/daily\/\d{4}-\d\d-\d\d$/)
+    expect(counts).toBe("batches in the storage: erasures=0 hold=1")
+    for (const _ of ["chosen", "right before the load"]) {
+      const fetched = await run("fetch-backup", ["--set", set!])
+      expect(fetched.code, fetched.stderr).toBe(0)
+      expect(fetched.stdout).toContain(`id=${backupId} `)
+      expect(fetched.stdout).toContain("config packages: v4, v5")
+      expect(fetched.stdout).toContain("erasure batches: erasures=0 hold=1")
+    }
+    const url = await newTarget()
+    // The later batches expired: what the kept one covers ends at its own coverage.
+    env.PORTFOLIO_MAX_COVERAGE_GAP_SECONDS = "0"
+    authorize({ kind: "total-loss" })
+    const gap = await run("restore-backup", ["load", "--dry-run"])
+    expect(gap.code).toBe(1)
+    expect(gap.stderr).toContain("coverage gap exceeds")
+    delete env.PORTFOLIO_MAX_COVERAGE_GAP_SECONDS
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    await completeRestoration(url)
+  }, 180_000)
+
+  it("restores a local backup of an older configuration without any set of the day", async () => {
+    const backups = join(root, "backups")
+    const made = await run("local-backup", [], {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_BACKUP_KIND: "manual",
+      PORTFOLIO_BACKUP_DIRECTORY: backups,
+      PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: join(root, "local-erasures"),
+      PORTFOLIO_R2_ENDPOINT: undefined,
+      PORTFOLIO_R2_BUCKET: undefined,
+      PORTFOLIO_R2_ACCESS_KEY_ID: undefined,
+      PORTFOLIO_R2_SECRET_ACCESS_KEY: undefined,
+    })
+    expect(made.code, made.stderr).toBe(0)
+    backupId = /completed: (\S+)/.exec(made.stdout)![1]!
+    const last = await exportErasures()
+    await publishV5(bucketStorage())
+    for (const key of await bucketStorage().listKeys("daily/")) await removeFromBucket(key)
+    for (const prefix of ["weekly/", "monthly/"]) {
+      for (const key of await bucketStorage().listKeys(prefix)) await removeFromBucket(key)
+    }
+    const sets = await run("fetch-backup", ["--list"])
+    expect(sets.stdout).toContain("backup sets in the storage: none\nbatches in the storage: ")
+    const set = `local/${backupId}`
+    expect((await run("fetch-backup", ["--set", set])).stderr).toContain("put it in backup/ first")
+    cpSync(join(backups, backupId), join(work, "backup"), { recursive: true })
+    for (const _ of ["chosen", "right before the load"]) {
+      const fetched = await run("fetch-backup", ["--set", set])
+      expect(fetched.code, fetched.stderr).toBe(0)
+      expect(fetched.stdout).toContain("config packages: v4, v5")
+    }
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    // Only its integrity counts, and without it nothing is restored.
+    const historical = join(work, "config", "config-v4.json.enc")
+    const bytes = readFileSync(historical)
+    writeFileSync(historical, "tampered", { mode: 0o600 })
+    expect((await run("restore-backup", ["load", "--dry-run"])).code).toBe(1)
+    rmSync(historical)
+    expect((await run("restore-backup", ["load", "--dry-run"])).code).toBe(1)
+    writeFileSync(historical, bytes, { mode: 0o600 })
+    await completeRestoration(url)
+  }, 180_000)
+
   it("does not bring back an erased message that nothing named, once the owner asks for it", async () => {
     const unnamed = "Uma mensagem eliminada que nenhum pedido nomeia"
     const inspect = async () => (await runGuideSql(database.backupUrl, unnamed))[0]!
@@ -2452,7 +2661,10 @@ sleep 30
       canonicalJson((JSON.parse(original.toString()) as { entries: unknown }).entries)
     )
 
-    expect((await fetchBackup()).stdout).toContain(`latest erasure batch: key=${newKey}`)
+    // Above, the test encrypted the copies again for two owners: the storage has other ones.
+    rmSync(join(work, "erasures"), { recursive: true })
+    const finalFetch = await fetchBackup()
+    expect(finalFetch.stdout, finalFetch.stderr).toContain(`latest erasure batch: key=${newKey}`)
     authorize({ ...source, finalBatch: newKey }, fixed)
     await completeRestoration(url)
     const { rows: known } = await database.pool.query<{ id: string }>(

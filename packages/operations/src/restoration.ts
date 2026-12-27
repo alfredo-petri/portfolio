@@ -8,6 +8,7 @@ import pg from "pg"
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 import { canonicalJson, decryptAge } from "./crypto.ts"
 import {
+  baseKeyOf,
   coverageFromBatchKey,
   type ErasureDestination,
   type StoredErasureBatch,
@@ -391,6 +392,12 @@ const loadExistingBatches = async ({
       throw new Error("erasure destination cannot list batches")
     }
     const keys = await source.destination.list()
+    // Each version may know an erasure that the other one does not.
+    const conflict = keys.find((key) => baseKeyOf(key) !== key)
+    if (conflict !== undefined) {
+      alert?.({ code: "erasure-batch-rejected", source: source.kind, key: conflict })
+      throw new Error(`erasure batch ${baseKeyOf(conflict)} has two signed versions`)
+    }
     for (const key of keys) {
       let parsed: { envelope: ErasureEnvelope; entries: ErasureEntry[] }
       try {

@@ -1,49 +1,43 @@
-import { createHash, randomBytes } from "node:crypto"
-import {
-  chmodSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
+import { readdirSync, renameSync, rmSync } from "node:fs"
 import { join } from "node:path"
 
-import { fsDurability } from "./durability.ts"
-import { coverageFromBatchKey, createLocalErasureDestination } from "./erasure-destination.ts"
-import { readRemoteManifest, remoteBackupObjects } from "./external-backup.ts"
 import {
-  erasureEnvelopeSchema,
-  parseErasureEnvelope,
-  type BackupManifest,
-  type ErasureEnvelope,
-} from "./formats.ts"
-import { verifyLocalBackup } from "./local-retention.ts"
-import { ensurePrivateDirectory } from "./private-files.ts"
+  acquireBatches,
+  confirmLoss,
+  getIfPresent,
+  getObject,
+  isNewerEnvelope,
+  parseJson,
+  TEMP_PREFIX,
+  tempPath,
+  writeDirectory,
+  writePrivate,
+  type Latest,
+} from "./batch-acquisition.ts"
 import { configPackageKey } from "./config-package.ts"
-import { DEFAULT_LOCK_DAYS, lockEnded } from "./object-locks.ts"
+import { fsDurability } from "./durability.ts"
+import { coverageFromBatchKey } from "./erasure-destination.ts"
+import { manifestPublicKey, readRemoteManifest, remoteBackupObjects } from "./external-backup.ts"
+import { parseBackupManifest, type BackupManifest } from "./formats.ts"
+import { verifyLocalBackup } from "./local-retention.ts"
+import { pathExists, readIfPresent } from "./path-exists.ts"
+import { ensurePrivateDirectory } from "./private-files.ts"
+import { isUncovered } from "./residues.ts"
 import {
   configPackageSha256,
   verifyConfigIntegrity,
   type ConfigInventory,
 } from "./restoration-config.ts"
-import { isUncovered, readParts, rejectedCopiesOf, type BatchParts } from "./residues.ts"
 import { restorationPaths } from "./restoration-files.ts"
-import {
-  isObjectNotFoundError,
-  isTransientObjectStorageError,
-  retryTransient,
-  StorageUnavailableError,
-  type S3ObjectStorage,
-} from "./s3.ts"
-import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
-import { isUnreadable, pathExists, readIfPresent } from "./path-exists.ts"
+import { retryTransient, type S3ObjectStorage } from "./s3.ts"
+import type { SigningPublicKeys } from "./signing-keys.ts"
 
-const SET_PATTERN = /^(daily|weekly|monthly)\/[A-Za-z0-9-]+$/
-const BATCH_FILES = ["envelope.json", "ciphertext.age"] as const
-const BATCH_CONCURRENCY = 32
-const TEMP_PREFIX = "download-"
+const MANIFEST = "backup-manifest.json"
+type Role = "dump" | "baseline"
+// From the storage, a copy that the owner keeps in hold/, or a backup of this host that is already in
+// the working directory.
+const SET_PATTERN =
+  /^(?:(?:daily|weekly|monthly)\/[A-Za-z0-9-]+|hold(?:\/(?!\.)[A-Za-z0-9._-]+)+|local\/[A-Za-z0-9-]{1,128})$/
 
 export type DownloadReport = {
   manifest: BackupManifest
@@ -66,87 +60,80 @@ export type DownloadReport = {
 
 export const listRemoteBackupSets = async (storage: S3ObjectStorage): Promise<string[]> => {
   const keys = await Promise.all(
-    ["daily/", "weekly/", "monthly/"].map((prefix) =>
+    ["daily/", "weekly/", "monthly/", "hold/"].map((prefix) =>
       retryTransient(() => storage.listKeys(prefix))
     )
   )
   return keys
     .flat()
-    .filter((key) => key.endsWith("/backup-manifest.json"))
+    .filter((key) => key.endsWith(`/${MANIFEST}`))
     .map((key) => key.slice(0, key.lastIndexOf("/")))
     .filter((set) => SET_PATTERN.test(set))
 }
 
-const parseJson = (bytes: Uint8Array | null): unknown => {
-  try {
-    return bytes === null ? null : (JSON.parse(new TextDecoder().decode(bytes)) as unknown)
-  } catch {
-    return null
+// The signed manifest of a set, wherever it is.
+const parseManifest = (raw: unknown, signingPublicKeys: SigningPublicKeys): BackupManifest => {
+  const manifest = parseBackupManifest(raw, manifestPublicKey(raw, signingPublicKeys))
+  if (!/^[A-Za-z0-9-]{1,128}$/.test(manifest.id))
+    throw new Error("remote backup manifest is invalid")
+  return manifest
+}
+
+// A set that the owner copied to hold/: from daily/, weekly/ or monthly/, with its files in <id>/, or
+// from the directory of a local backup, with all of them together.
+const readHeldSet = async (
+  storage: S3ObjectStorage,
+  set: string,
+  signingPublicKeys: SigningPublicKeys
+): Promise<{ manifest: BackupManifest; read: (role: Role) => Promise<Uint8Array> }> => {
+  const bytes = await getIfPresent(storage, `${set}/${MANIFEST}`)
+  if (bytes === null) throw new Error(`backup set ${set} is not in the storage`)
+  const manifest = parseManifest(parseJson(bytes), signingPublicKeys)
+  const read = async (role: Role): Promise<Uint8Array> => {
+    const { name, sha256, size } = manifest.files[role]
+    const copies = [
+      await getIfPresent(storage, `${set}/${name}`),
+      await getIfPresent(storage, `${set}/${manifest.id}/${name}`),
+    ].filter((copy) => copy !== null)
+    if (copies.length === 0) throw new Error(`backup set ${set}: ${name} is not in the storage`)
+    const intact = copies.find(
+      (copy) => String(copy.byteLength) === size && configPackageSha256(copy) === sha256
+    )
+    if (!intact) throw new Error("remote backup object does not match the signed manifest")
+    return intact
+  }
+  return { manifest, read }
+}
+
+const readGfsSet = async (
+  storage: S3ObjectStorage,
+  set: string,
+  signingPublicKeys: SigningPublicKeys
+): Promise<{ manifest: BackupManifest; read: (role: Role) => Promise<Uint8Array> }> => {
+  const manifestKey = `${set}/${MANIFEST}`
+  const manifest = await readRemoteManifest({ storage, manifestKey, signingPublicKeys })
+  const objects = remoteBackupObjects(manifestKey, manifest)
+  return {
+    manifest,
+    read: (role) => getObject(storage, objects.find((object) => object.role === role)!.key),
   }
 }
 
-const get = async (storage: S3ObjectStorage, key: string): Promise<Uint8Array> => {
-  try {
-    return await retryTransient(() => storage.getObject(key))
-  } catch (error) {
-    if (isTransientObjectStorageError(error)) throw new StorageUnavailableError(key)
-    throw error
-  }
-}
-
-const getIfPresent = async (storage: S3ObjectStorage, key: string): Promise<Uint8Array | null> => {
-  try {
-    return await get(storage, key)
-  } catch (error) {
-    if (isObjectNotFoundError(error)) return null
-    throw error
-  }
-}
-
-const writePrivate = (path: string, data: Uint8Array): void => {
-  writeFileSync(path, data, { mode: 0o600, flag: "wx" })
-  fsDurability.syncFile(path)
-}
-
-// Fills a temporary directory and gives it the final name at the end, so an interrupted download
-// never looks like a complete set or batch.
-const writeDirectory = (
+// The set that the operator put in place, which no other one may replace or be mixed with.
+const verifyPlacedSet = async (
+  set: string,
   root: string,
-  target: string,
-  files: ReadonlyArray<readonly [string, Uint8Array]>
-): void => {
-  const temp = join(root, ".tmp", `${TEMP_PREFIX}${randomBytes(8).toString("hex")}`)
-  mkdirSync(temp, { recursive: true, mode: 0o700 })
-  try {
-    for (const [name, data] of files) writePrivate(join(temp, name), data)
-    fsDurability.syncDirectory(temp)
-    rmSync(target, { recursive: true, force: true })
-    renameSync(temp, target)
-  } catch (error) {
-    rmSync(temp, { recursive: true, force: true })
-    throw error
+  signingPublicKeys: SigningPublicKeys
+): Promise<BackupManifest> => {
+  const target = restorationPaths(root).backup
+  if (!pathExists(join(target, MANIFEST))) {
+    throw new Error(`backup set ${set} is not in the working directory; put it in backup/ first`)
   }
-  fsDurability.syncDirectory(join(target, ".."))
-}
-
-// Never leaves a moment without the evidence that was there: each file takes the place of the one
-// before, and the envelope, which says that there was a batch, is the first one.
-const writeBatch = (root: string, target: string, parts: BatchParts): void => {
-  const files = [
-    ["envelope.json", parts.envelope],
-    ["ciphertext.age", parts.ciphertext],
-  ].filter((file): file is [string, Uint8Array] => file[1] !== null)
-  if (lstatSync(target, { throwIfNoEntry: false })?.isDirectory() !== true) {
-    writeDirectory(root, target, files)
-    return
+  const manifest = await verifyLocalBackup({ directory: target, signingPublicKeys })
+  if (`local/${manifest.id}` !== set) {
+    throw new Error("the working directory already holds another backup")
   }
-  chmodSync(target, 0o700)
-  for (const [name, data] of files) {
-    const temp = join(root, ".tmp", `${TEMP_PREFIX}${randomBytes(8).toString("hex")}`)
-    writePrivate(temp, data)
-    renameSync(temp, join(target, name))
-  }
-  fsDurability.syncDirectory(target)
+  return manifest
 }
 
 const downloadBackup = async (
@@ -156,11 +143,12 @@ const downloadBackup = async (
   signingPublicKeys: SigningPublicKeys
 ): Promise<BackupManifest> => {
   const target = restorationPaths(root).backup
-  const manifestKey = `${set}/backup-manifest.json`
-  const manifest = await readRemoteManifest({ storage, manifestKey, signingPublicKeys })
+  const { manifest, read } = await (set.startsWith("hold/") ? readHeldSet : readGfsSet)(
+    ...([storage, set, signingPublicKeys] as const)
+  )
   if (pathExists(target)) {
     // A set left incomplete by a killed process is not this backup: it is downloaded again.
-    const present = parseJson(readIfPresent(join(target, "backup-manifest.json")))
+    const present = parseJson(readIfPresent(join(target, MANIFEST)))
     const presentId = (present as { id?: unknown } | null)?.id
     if (presentId !== undefined && presentId !== manifest.id) {
       throw new Error("the working directory already holds another backup")
@@ -175,10 +163,10 @@ const downloadBackup = async (
     }
   }
   const files: Array<readonly [string, Uint8Array]> = [
-    ["backup-manifest.json", new TextEncoder().encode(JSON.stringify(manifest))],
+    [MANIFEST, new TextEncoder().encode(JSON.stringify(manifest))],
   ]
-  for (const object of remoteBackupObjects(manifestKey, manifest)) {
-    files.push([manifest.files[object.role].name, await get(storage, object.key)])
+  for (const role of ["dump", "baseline"] as const) {
+    files.push([manifest.files[role].name, await read(role)])
   }
   writeDirectory(root, target, files)
   try {
@@ -193,8 +181,19 @@ const downloadConfig = async (
   storage: S3ObjectStorage,
   root: string,
   inventory: ConfigInventory,
-  versions: readonly number[]
-): Promise<void> => {
+  manifest: BackupManifest
+): Promise<number[]> => {
+  // The one of the backup proves its integrity, and only the active one is ever installed.
+  const versions = [...new Set([manifest.configVersion, inventory.activeVersion])]
+  const historical = inventory.packages[String(manifest.configVersion)]
+  if (
+    historical &&
+    (historical.sha256 !== manifest.configSha256 || historical.size !== manifest.configSize)
+  ) {
+    throw new Error(
+      `config package v${manifest.configVersion} of the owner inventory is not the one of the backup`
+    )
+  }
   const { config } = restorationPaths(root)
   ensurePrivateDirectory(config)
   for (const version of versions) {
@@ -211,262 +210,21 @@ const downloadConfig = async (
       }
     }
     if (!valid) {
-      const bytes = await get(storage, configPackageKey(version))
+      const bytes = await getObject(storage, configPackageKey(version))
       if (
         String(bytes.byteLength) !== expected.size ||
         configPackageSha256(bytes) !== expected.sha256
       ) {
         throw new Error(`config package v${version} integrity check failed`)
       }
-      const temp = join(root, ".tmp", `${TEMP_PREFIX}${randomBytes(8).toString("hex")}`)
+      const temp = tempPath(root)
       writePrivate(temp, bytes)
       renameSync(temp, path)
       fsDurability.syncDirectory(config)
     }
     verifyConfigIntegrity({ directory: config, version, ...expected })
   }
-}
-
-export const verifiedEnvelope = (
-  raw: unknown,
-  signingPublicKeys: SigningPublicKeys,
-  ciphertext?: Uint8Array
-): ErasureEnvelope | null => {
-  const parsed = erasureEnvelopeSchema.safeParse(raw)
-  if (!parsed.success) return null
-  try {
-    const publicKey = resolveSigningPublicKey({
-      signingPublicKeys,
-      keyRef: parsed.data.keyRef,
-      issuedAt: Date.parse(parsed.data.coverageAt),
-      purpose: "erasure envelope",
-    })
-    return parseErasureEnvelope(raw, publicKey, ciphertext)
-  } catch {
-    return null
-  }
-}
-
-type Latest = { key: string; envelope: ErasureEnvelope } | null
-
-export const isNewerEnvelope = (left: ErasureEnvelope, right: ErasureEnvelope): boolean => {
-  const sequence = BigInt(left.sequence) - BigInt(right.sequence)
-  return sequence === 0n
-    ? Date.parse(left.coverageAt) > Date.parse(right.coverageAt)
-    : sequence > 0n
-}
-
-const EMPTY = new Uint8Array()
-const isSame = (left: Uint8Array, right: Uint8Array | null): boolean =>
-  right !== null && Buffer.compare(left, right) === 0
-
-// The pair that verifies, made of what the storage and the working directory have.
-const intactPairOf = (
-  copies: readonly BatchParts[],
-  signingPublicKeys: SigningPublicKeys
-): { parts: BatchParts; envelope: ErasureEnvelope } | null => {
-  for (const { envelope } of copies) {
-    for (const { ciphertext } of copies) {
-      if (envelope === null || ciphertext === null) continue
-      const verified = verifiedEnvelope(parseJson(envelope), signingPublicKeys, ciphertext)
-      if (verified) return { parts: { envelope, ciphertext }, envelope: verified }
-    }
-  }
-  return null
-}
-
-// What says the most about a batch that is not complete. The first copy stays when both say the same.
-const bestPartsOf = (
-  copies: readonly BatchParts[],
-  signingPublicKeys: SigningPublicKeys
-): BatchParts => {
-  const worth = (envelope: Uint8Array): number => {
-    const raw = parseJson(envelope)
-    if (verifiedEnvelope(raw, signingPublicKeys)) return 3
-    return erasureEnvelopeSchema.safeParse(raw).success ? 2 : Math.min(envelope.byteLength, 1)
-  }
-  const best = (files: Array<Uint8Array | null>, valueOf: (file: Uint8Array) => number) =>
-    files
-      .filter((file) => file !== null)
-      .reduce<Uint8Array | null>(
-        (max, file) => (max === null || valueOf(file) > valueOf(max) ? file : max),
-        null
-      )
-  const envelope = best(
-    copies.map((copy) => copy.envelope),
-    worth
-  )
-  const expected = erasureEnvelopeSchema.safeParse(parseJson(envelope)).data?.ciphertextSha256
-  const ciphertext = best(
-    copies.map((copy) => copy.ciphertext),
-    (file) =>
-      createHash("sha256").update(file).digest("hex") === expected
-        ? Number.MAX_SAFE_INTEGER
-        : file.byteLength
-  )
-  return { envelope, ciphertext }
-}
-
-// The owner already decided about what the storage still has of this batch. Anything else under the
-// same name is something that the owner has not seen.
-const isDecided = (now: BatchParts, copy: BatchParts): boolean =>
-  (now.envelope === null || isSame(now.envelope, copy.envelope)) &&
-  (now.ciphertext === null ||
-    now.ciphertext.byteLength === 0 ||
-    isSame(now.ciphertext, copy.ciphertext))
-
-type Lost = { key: string; expiredEnvelope: ErasureEnvelope | null }
-
-const downloadBatches = async (
-  storage: S3ObjectStorage,
-  root: string,
-  kind: "erasures" | "hold",
-  signingPublicKeys: SigningPublicKeys
-) => {
-  const directory = restorationPaths(root)[kind]
-  const rejected = join(restorationPaths(root).rejected, kind)
-  ensurePrivateDirectory(directory)
-  const local = createLocalErasureDestination(directory)
-  // A batch is reused only when it is complete and it verifies; otherwise it is downloaded again.
-  const present = new Set<string>()
-  // What is here and does not verify is evidence of a batch that was signed, except an upload that
-  // stopped. The storage may no longer have it, and it stays until it is repaired or set aside.
-  const damaged = new Set<string>()
-  for (const key of await local.list!()) {
-    let envelope: ErasureEnvelope | null = null
-    try {
-      const stored = await local.read(key)
-      envelope = verifiedEnvelope(stored.envelope, signingPublicKeys, stored.ciphertext)
-    } catch (error) {
-      if (isUnreadable(error)) throw error
-    }
-    if (envelope === null) damaged.add(key)
-    else present.add(key)
-  }
-  const stopped = await local.residues!()
-  const objects = await retryTransient(async () =>
-    storage.listObjects
-      ? storage.listObjects(`${kind}/`)
-      : (await storage.listKeys(`${kind}/`)).map((key) => ({ key, modifiedAt: null }))
-  )
-  // Both times come from the storage: a host whose clock is ahead would forget evidence. Without
-  // them nothing is proved to have expired, and hold/ has no lifecycle at all.
-  const now = storage.listedAt?.()?.getTime() ?? Number.NaN
-  const createdAt = new Map(objects.map(({ key, modifiedAt }) => [key, modifiedAt?.getTime()]))
-  const hasExpired = (key: string): boolean =>
-    kind === "erasures" &&
-    lockEnded(createdAt.get(`${kind}/${key}/envelope.json`), DEFAULT_LOCK_DAYS.erasures, now)
-  const batchKeys = new Set<string>()
-  let ignored = 0
-  for (const { key } of objects) {
-    const [name, file, ...rest] = key.slice(kind.length + 1).split("/")
-    const isBatch =
-      rest.length === 0 &&
-      (BATCH_FILES as readonly string[]).includes(file ?? "") &&
-      /^[A-Za-z0-9_-]{1,160}$/.test(name!)
-    if (isBatch) batchKeys.add(name!)
-    else ignored += 1
-  }
-  if (kind === "erasures" && ignored > 0) {
-    throw new Error("erasure batch prefix has unexpected objects")
-  }
-  let latest: Latest = null
-  let count = 0
-  const partial: string[] = []
-  const lost: Lost[] = []
-  const setAside: string[] = []
-  const add = (key: string, envelope: ErasureEnvelope): void => {
-    count += 1
-    if (latest === null || isNewerEnvelope(envelope, latest.envelope)) latest = { key, envelope }
-  }
-  // A file that the listing had and that is gone keeps its place, empty: the next listing no longer
-  // knows it, and the batch must not turn into an upload that never finished.
-  const fetchPart = async (key: string, file: string): Promise<Uint8Array | null> => {
-    if (!batchKeys.has(key)) return null
-    const name = `${kind}/${key}/${file}`
-    return (await getIfPresent(storage, name)) ?? (createdAt.has(name) ? EMPTY : null)
-  }
-  const pending = [...new Set([...batchKeys, ...damaged, ...stopped])]
-  const work = async (): Promise<void> => {
-    for (let key = pending.shift(); key !== undefined; key = pending.shift()) {
-      const target = join(directory, key)
-      if (present.has(key)) {
-        const stored = await local.read(key)
-        const envelope = verifiedEnvelope(stored.envelope, signingPublicKeys, stored.ciphertext)
-        if (!envelope) throw new Error(`erasure batch ${key} is invalid`)
-        add(key, envelope)
-        continue
-      }
-      const [envelope, ciphertext] = await Promise.all([
-        fetchPart(key, "envelope.json"),
-        fetchPart(key, "ciphertext.age"),
-      ])
-      const remote: BatchParts = { envelope, ciphertext }
-      const kept = readParts(target)
-      const copies = [kept, remote]
-      const versions = new Set(
-        copies.flatMap((copy) =>
-          verifiedEnvelope(parseJson(copy.envelope), signingPublicKeys)
-            ? [Buffer.from(copy.envelope!).toString("base64")]
-            : []
-        )
-      )
-      // The storage never replaces an object: one of them would hide what the other says.
-      if (versions.size > 1) throw new Error(`erasure batch ${key} has two signed versions`)
-      const intact = intactPairOf(copies, signingPublicKeys)
-      if (intact) {
-        writeBatch(root, target, intact.parts)
-        add(key, intact.envelope)
-        continue
-      }
-      const isKept = damaged.has(key)
-      const decisions = rejectedCopiesOf(rejected, key).map(readParts)
-      if (!isKept && batchKeys.has(key) && decisions.some((copy) => isDecided(remote, copy))) {
-        setAside.push(`${kind}/${key}`)
-        continue
-      }
-      const wasSigned =
-        isKept || envelope !== null || decisions.some((copy) => copy.envelope !== null)
-      const best = bestPartsOf(copies, signingPublicKeys)
-      const parts: BatchParts = {
-        // What is here without an envelope and is not an upload that stopped is refused as it is.
-        envelope: best.envelope ?? (wasSigned && !isKept ? EMPTY : null),
-        ciphertext: wasSigned && best.ciphertext?.byteLength === 0 ? null : best.ciphertext,
-      }
-      // On the disk before anything else: a crash must not forget what the storage had.
-      const isNew = (part: Uint8Array | null, old: Uint8Array | null): boolean =>
-        part !== null && !isSame(part, old)
-      if (isNew(parts.envelope, kept.envelope) || isNew(parts.ciphertext, kept.ciphertext)) {
-        writeBatch(root, target, parts)
-      }
-      if (envelope && envelope.byteLength > 0 && ciphertext && ciphertext.byteLength > 0) {
-        throw new Error(`erasure batch ${key} is invalid`)
-      }
-      if (!wasSigned) partial.push(`${kind}/${key}`)
-      else {
-        // A loss that was seen under the lock stays a loss after it.
-        const isExpired = !isKept && envelope !== null && hasExpired(key)
-        lost.push({
-          key,
-          expiredEnvelope: isExpired
-            ? verifiedEnvelope(parseJson(envelope), signingPublicKeys)
-            : null,
-        })
-      }
-    }
-  }
-  // The others stop too, before the caller gives the directory back.
-  const workers = await Promise.allSettled(
-    Array.from({ length: BATCH_CONCURRENCY }, () =>
-      work().catch((error: unknown) => {
-        pending.length = 0
-        throw error
-      })
-    )
-  )
-  const failed = workers.find((result) => result.status === "rejected")
-  if (failed) throw failed.reason
-  return { latest: latest as Latest, count, partial, lost, setAside, ignored }
+  return versions
 }
 
 // Copies everything a restoration reads into a private working directory: one backup set, the
@@ -486,18 +244,21 @@ export const downloadRestoration = async ({
   signingPublicKeys: SigningPublicKeys
   inventory: ConfigInventory
 }): Promise<DownloadReport> => {
-  if (!SET_PATTERN.test(set)) throw new Error("backup set must be <daily|weekly|monthly>/<period>")
+  if (!SET_PATTERN.test(set)) {
+    throw new Error("backup set must be <daily|weekly|monthly>/<period>, hold/<path> or local/<id>")
+  }
   ensurePrivateDirectory(directory)
   const temp = join(directory, ".tmp")
   ensurePrivateDirectory(temp)
   for (const name of readdirSync(temp)) {
     if (name.startsWith(TEMP_PREFIX)) rmSync(join(temp, name), { recursive: true, force: true })
   }
-  const manifest = await downloadBackup(storage, set, directory, signingPublicKeys)
-  const configVersions = [...new Set([manifest.configVersion, inventory.activeVersion])]
-  await downloadConfig(storage, directory, inventory, configVersions)
-  const erasures = await downloadBatches(storage, directory, "erasures", signingPublicKeys)
-  const hold = await downloadBatches(storage, directory, "hold", signingPublicKeys)
+  const manifest = set.startsWith("local/")
+    ? await verifyPlacedSet(set, directory, signingPublicKeys)
+    : await downloadBackup(storage, set, directory, signingPublicKeys)
+  const configVersions = await downloadConfig(storage, directory, inventory, manifest)
+  const erasures = await acquireBatches(storage, directory, "erasures", signingPublicKeys)
+  const hold = await acquireBatches(storage, directory, "hold", signingPublicKeys)
   const latest = [erasures.latest, hold.latest]
     .filter((batch) => batch !== null)
     .reduce<Latest>(
@@ -505,45 +266,53 @@ export const downloadRestoration = async ({
       null
     )
   const expired: string[] = []
-  const incomplete: DownloadReport["incomplete"] = [...erasures.partial, ...hold.partial].map(
-    (key) => ({
-      key,
-      reason: "interrupted",
-      blocking: isUncovered(
-        {
-          source: "erasures",
-          key,
-          coverageAt: coverageFromBatchKey(key.slice(key.indexOf("/") + 1)),
-          sequence: null,
-        },
-        latest?.envelope ?? null
-      ),
-    })
-  )
+  const incomplete: DownloadReport["incomplete"] = [
+    ...erasures.interrupted,
+    ...hold.interrupted,
+  ].map((key) => ({
+    key,
+    reason: "interrupted",
+    blocking: isUncovered(
+      {
+        source: "erasures",
+        key,
+        coverageAt: coverageFromBatchKey(key.slice(key.indexOf("/") + 1)),
+        sequence: null,
+      },
+      latest?.envelope ?? null
+    ),
+  }))
   // The storage does not remove a part of a signed batch before the end of its lock. Until then, or
   // without the proof of its age and of what it said, the loss is damage: the batch stays and the
   // restoration refuses it, even with a newer complete one, which may come from a registry that was
   // damaged too.
-  for (const [kind, { lost }] of [
-    ["erasures", erasures],
-    ["hold", hold],
-  ] as const) {
-    for (const { key, expiredEnvelope } of lost) {
-      const name = `${kind}/${key}`
-      const isReplaced =
-        expiredEnvelope !== null &&
-        !isUncovered(
-          {
-            ...{ source: kind, key, sequence: expiredEnvelope.sequence },
-            coverageAt: Date.parse(expiredEnvelope.coverageAt),
-          },
-          latest?.envelope ?? null
-        )
-      if (isReplaced) {
-        rmSync(join(restorationPaths(directory)[kind], key), { recursive: true, force: true })
-        expired.push(name)
-      } else incomplete.push({ key: name, blocking: true, reason: "lost" })
+  for (const { name, expired: envelope } of [...erasures.lost, ...hold.lost]) {
+    const isReplaced =
+      envelope !== null &&
+      !isUncovered(
+        {
+          ...{ source: "erasures", key: name, sequence: envelope.sequence },
+          coverageAt: Date.parse(envelope.coverageAt),
+        },
+        latest?.envelope ?? null
+      )
+    if (isReplaced) {
+      rmSync(join(directory, name), { recursive: true })
+      expired.push(name)
+    } else {
+      confirmLoss(directory, join(directory, name))
+      incomplete.push({ key: name, blocking: true, reason: "lost" })
     }
+  }
+  // Everything that the storage said is on the disk by now, so the next attempt says it again.
+  const refused = [...erasures.refused, ...hold.refused]
+  if (refused.length > 0) throw new Error(refused.join("; "))
+  const misplaced = hold.misplaced.find(
+    ({ key }) => !pathExists(join(restorationPaths(directory).hold, key))
+  )
+  if (misplaced) {
+    const path = /^[A-Za-z0-9._/-]{1,300}$/.test(misplaced.path) ? misplaced.path : "<invalid name>"
+    throw new Error(`hold/ has an erasure batch outside hold/<key>/: ${path}`)
   }
   return {
     manifest,

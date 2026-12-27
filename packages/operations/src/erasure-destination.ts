@@ -57,6 +57,11 @@ export const coverageFromBatchKey = (key: string): number | null => {
   )
 }
 
+// A second signed envelope under the same key is kept beside the first one, with a number after it.
+// It is evidence of a conflict and never a batch: a key in the storage has no such number.
+export const baseKeyOf = (name: string): string =>
+  /^([A-Za-z0-9_-]{1,160})\.[1-9][0-9]*$/.exec(name)?.[1] ?? name
+
 const ensurePrivateDirectory = (directory: string): void => {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
   chmodSync(directory, 0o700)

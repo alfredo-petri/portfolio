@@ -158,7 +158,7 @@ const endOfIsoWeek = (week: string): string => {
   return utcDay(date)
 }
 
-const manifestPublicKey = (raw: unknown, signingPublicKeys: SigningPublicKeys): string => {
+export const manifestPublicKey = (raw: unknown, signingPublicKeys: SigningPublicKeys): string => {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new Error("backup manifest is not an object")
   }

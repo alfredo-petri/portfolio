@@ -12,6 +12,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs"
+import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -66,7 +67,10 @@ export const ENV_FILES = [
 const PLACEHOLDERS: Record<string, string> = {
   "<imagem operations por digest>": "ops-image",
   "<imagem api por digest>": "api-image",
-  "<daily/AAAA-MM-DD>": "daily/2026-12-25",
+  "<conjunto>": "daily/2026-12-25",
+  "<diretório do backup>": "$RUNBOOK_ROOT/backups/20261224T120000Z-local",
+  "<id do backup>": "20261224T120000Z-local",
+  "<apelido do proprietário>": "owner",
   "<erasures/key ou hold/key>": "erasures/20260101T000000000Z-key",
   "<código>": "0123456789ab",
 }
@@ -79,6 +83,7 @@ const HOST_PATHS = {
   "/var/lib/portfolio/origins": "$RUNBOOK_ROOT/origins",
   "/etc/systemd/system": "$RUNBOOK_ROOT/units",
   "/etc/portfolio": "$RUNBOOK_ROOT/etc",
+  "/dev/disk/by-uuid": "$RUNBOOK_ROOT/disks",
 }
 
 // Stands for Docker, systemd and the mounts, and writes down every call. It keeps the state that the
@@ -120,7 +125,7 @@ reload() { if [ -L "$unit" ]; then echo masked; elif [ -f "$unit" ]; then echo l
   else echo not-found; fi > "$state/unit"; }
 volume() { # volume <name> [label]: a new one, with an empty root
   [ ! -e "$state/volume/$1" ] || return 0
-  mkdir -p "$state/volume/$1/data"; echo "$2" > "$state/volume/$1/label"; echo 1777 > "$state/volume/$1/mode"
+  mkdir -p "$state/volume/$1/data" "$state/volumes/$1/_data"; echo "$2" > "$state/volume/$1/label"; echo 1777 > "$state/volume/$1/mode"
   echo "created $(cat /proc/sys/kernel/random/uuid)" > "$state/volume/$1/created"; }
 users() { # who mounts a volume
   ! has service-postgres || [ "$(get service-postgres)" != "$1" ] || echo id-postgres
@@ -136,8 +141,20 @@ list() { # the resource of a kind with this name and, if asked, this label
   echo "id-$1-$name"; }
 [ "$name $1" != "docker --context" ] || name="docker $3"
 case $name in
+  "docker context") if has silent-context; then :; elif has other-engine; then echo unix:///other.sock; else echo unix:///run/docker.sock; fi ;;
+  sha256sum) # The plan of a declared loss: the secret of the reservation, and then what proves it.
+    said=$(cat)
+    if ! has other-plan && [[ $said =~ ^[0-9a-f-]{36}$'\\n' && $said == *$'\\n'*$'\\n'*$'\\n'* ]]; then echo "0123456789ab0000  -"
+    else echo "ffffffffffff0000  -"; fi ;;
   "docker compose")
+    # What the real one says of a file that it does not accept repeats the line, also when it goes on.
+    if has leaks-and-fails; then
+      echo "failed to read $root/etc/portfolio.env: line 3: unexpected character \"!\" in variable name \"!TOKEN=SENTINEL\"" >&2; exit 1
+    fi
+    if has leaks-otherwise; then echo 'Invalid template: "SENTINEL"' >&2; exit 1; fi
+    ! has leaks || echo 'level=warning msg="The \"SENTINEL\" variable is not set. Defaulting to a blank string."' >&2
     case $line in
+      *" config --quiet "*) ;;
       *" config "*) if has other-config; then echo "    name: other"; else echo "    name: $(active)"; fi ;;
       *" run "*" backup "*) if has daily-occupied; then echo "external backup verified: 20261226T030000Z-old"; fi ;;
       *" run "*"local-backup"*) if has daily-occupied; then echo "local backup completed: 20261227T012000Z-new"; fi ;;
@@ -165,11 +182,14 @@ case $name in
         for arg in "\${@:5}"; do
           case $arg in --format | {{*) continue ;; esac
           [ -d "$state/volume/$arg" ] || { echo "no such volume: $arg" >&2; exit 1; }
-          [[ $line != *--format* ]] || cat "$state/volume/$arg/created"
+          case $line in
+            *.Mountpoint*) has silent-mountpoint || echo "$root/state/volumes/$arg/_data" ;;
+            *--format*) cat "$state/volume/$arg/created" ;;
+          esac
         done ;;
       create) volume "$last" "$(filter '--label ')"; echo "$last" ;;
       rm) ! has stuck-volume && [ -d "$state/volume/$last" ] && [ -z "$(users "$last")" ] &&
-        rm -r "\${state:?}/volume/$last" ;;
+        rm -r "\${state:?}/volume/$last" "$state/volumes/$last" ;;
     esac ;;
   "docker network")
     case $4 in
@@ -180,7 +200,11 @@ case $name in
   "docker run")
     previous=
     for arg in "$@"; do
-      [ "$previous" != --env-file ] || [ -r "$arg" ] || exit 125
+      if [ "$previous" = --env-file ]; then
+        [ -r "$arg" ] || exit 125
+        # The real one repeats a line that it does not understand.
+        ! bad=$(grep -vE '^([A-Za-z_][A-Za-z0-9_]*=|#|$)' "$arg") || { echo "docker: --env-file: variable '$bad' contains whitespaces" >&2; exit 125; }
+      fi
       # Docker creates a volume that does not exist, without asking.
       if [ "$previous" = -v ]; then case $arg in /*) ;; *) volume "\${arg%%:*}" ;; esac; fi
       previous=$arg
@@ -228,7 +252,11 @@ case $name in
           echo "$volume" > "$state/service-$service"
         done ;;
     esac ;;
-  findmnt) if has keys-on-disk; then echo "tmpfs rw,mode=0700"; else echo "ramfs rw,mode=0700"; fi ;;
+  findmnt)
+    case $line in
+      *" UUID "*) has no-uuid || { [ -e "$last" ] && if has other-disk; then echo disk-2; else echo disk-1; fi; } ;;
+      *) if has keys-on-disk; then echo "tmpfs rw,mode=0700"; else echo "ramfs rw,mode=0700"; fi ;;
+    esac ;;
   "docker exec") ! has never-ready && has "ready-$4" || { : > "$state/ready-$4"; exit 1; } ;;
   stat) if [ -e "$last/.mounted" ]; then echo "$last"; else echo /run; fi ;;
   date) exec /usr/bin/date "$@" ;;
@@ -238,6 +266,7 @@ case $name in
 esac
 `
 const STUBBED = [
+  "sha256sum",
   "sleep",
   "date",
   "docker",
@@ -251,7 +280,22 @@ const STUBBED = [
 
 // The tools that read and write files, only for the scenarios about the disk: each one writes down its
 // use, and one of them may fail. What grep did not find is 1, so its failure is 2.
-const TOOLS = ["cat", "cut", "grep", "head", "install", "mv", "rm", "rmdir", "sync", "tail"]
+const TOOLS = [
+  "cat",
+  "chmod",
+  "cmp",
+  "cp",
+  "cut",
+  "grep",
+  "head",
+  "install",
+  "mv",
+  "rm",
+  "rmdir",
+  "sed",
+  "sync",
+  "tail",
+]
 const TOOL = `#!/usr/bin/env bash
 name=\${0##*/} state=$RUNBOOK_ROOT/state
 { printf '%s ' "$name" "$@"; echo; } >> "$RUNBOOK_ROOT/tools"
@@ -282,18 +326,33 @@ export type Outcome = {
 
 // A host that ran the guide up to some block. Every run works on a copy of it.
 export type Host = { root: string }
-const removed = (root: string): void => rmSync(root, { recursive: true, force: true })
+const removed = (root: string): void => {
+  try {
+    rmSync(root, { recursive: true, force: true })
+  } catch {
+    // A mistake in the guide may leave a directory that not even its owner can enter.
+    spawnSync("chmod", ["-R", "u+rwX", root], { timeout: 60_000 })
+    rmSync(root, { recursive: true, force: true })
+  }
+}
 
 const SERVICES = ["postgres", "api-a", "api-b", "worker", "web-a", "web-b", "rum-a", "rum-b"]
 const OLD_VOLUME = "portfolio_postgres-data"
+const LOCAL_BACKUP = "backups/20261224T120000Z-local"
 
 export const createHost = (): Host => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-runbook-"))
-  for (const name of ["bin", "home", "etc", "units", "state/network", "state/container"]) {
+  for (const name of [
+    ...["bin", "home", "etc", "units", "disks", "state/network", "state/container"],
+    LOCAL_BACKUP,
+  ]) {
     mkdirSync(join(root, name), { recursive: true })
   }
   for (const [name, text] of STUBBED.map((name) => [name, STUB] as const)) {
     writeFileSync(join(root, "bin", name!), text!, { mode: 0o700 })
+  }
+  for (const name of ["backup-manifest.json", "database.dump.age", "baseline.json.age"]) {
+    writeFileSync(join(root, LOCAL_BACKUP, name), `${name}\n`, { mode: 0o644 })
   }
   addVolume({ root }, OLD_VOLUME)
   const files: Record<string, string> = {
@@ -319,6 +378,7 @@ export const createHost = (): Host => {
 const addVolume = ({ root }: Host, name: string, label = "", mode = "1777"): void => {
   const directory = join(root, "state/volume", name)
   mkdirSync(join(directory, "data/18/docker"), { recursive: true })
+  mkdirSync(join(root, "state/volumes", name, "_data"), { recursive: true })
   writeFileSync(join(directory, "data/.portfolio-database.lock"), "container 0123456789ab\n")
   writeFileSync(join(directory, "label"), `${label}\n`)
   writeFileSync(join(directory, "mode"), `${mode}\n`)
@@ -338,6 +398,13 @@ const volumesOf = ({ root }: Host): Record<string, string> => {
 export const copyHost = ({ root }: Host): Host => {
   const copy = mkdtempSync(join(tmpdir(), "portfolio-runbook-"))
   cpSync(root, copy, { recursive: true, verbatimSymlinks: true })
+  // The reservations say where the origin is, and that is in the copy too.
+  const reservations = join(copy, "restoration")
+  for (const name of existsSync(reservations) ? readdirSync(reservations) : []) {
+    if (!name.endsWith(".id")) continue
+    const file = join(reservations, name)
+    writeFileSync(file, readFileSync(file, "utf8").replaceAll(root, copy))
+  }
   return { root: copy }
 }
 export const dropHost = ({ root }: Host): void => removed(root)
@@ -390,6 +457,12 @@ const holdersOf = (path: string): string =>
     .slice(0, -1)
     .map((line) => /^(\S+) [0-9a-f-]{36}$/.exec(line)?.[1] ?? "?")
     .join(" ")
+// Who declared a loss and with which code, and how many lines say what proved it.
+const lossOf = (path: string): string => {
+  const [, by = "", ...plan] = readFileSync(path, "utf8").split("\n").slice(0, -1)
+  const [, owner, code] = /^proprietário: (\S+), código: (\S+)$/.exec(by) ?? []
+  return `${owner} ${code} ${plan.length}`
+}
 // Files and directories that the guide creates, with their permission.
 const treeOf = (root: string, cycle: Cycle): Record<string, string> => {
   const tree: Record<string, string> = {}
@@ -399,8 +472,13 @@ const treeOf = (root: string, cycle: Cycle): Record<string, string> => {
     const place = placesOf(root, cycle).find(([from]) => path.startsWith(from))
     const mode = (stat.mode & 0o777).toString(8)
     tree[place ? path.replace(...place) : path.slice(root.length + 1)] =
-      path === join(root, CURRENT) ? `${mode} ${holdersOf(path)}` : mode
-    if (!stat.isDirectory()) return
+      path === join(root, CURRENT)
+        ? `${mode} ${holdersOf(path)}`
+        : path.endsWith(".loss") && stat.isFile()
+          ? `${mode} ${lossOf(path)}`
+          : mode
+    // Without the permission to look inside, the mode already tells it.
+    if (!stat.isDirectory() || (stat.mode & 0o500) !== 0o500) return
     for (const entry of readdirSync(path)) add(join(path, entry))
   }
   add(join(root, "home/portfolio-restore.sh"))
@@ -476,7 +554,7 @@ export const runScript = async (
   const sealed = existsSync(seal) ? readFileSync(seal, "utf8") : null
   const isReserved =
     reserved === null ||
-    (/^[0-9a-f-]{36}\n\S+ (?:yes lost|no \S.*)\n$/.test(reserved) &&
+    (/^[0-9a-f-]{36}\n\S+ (?:yes lost|no \S.*)\n(?:-|unix:\S+ \S+ \/\S+)\n$/.test(reserved) &&
       reserved.split("\n")[1]!.startsWith(`${cycle.old} `))
   const token = isReserved ? (reserved ?? "").split("\n")[0]! : ""
   const named = (value: string): string => {
@@ -782,6 +860,7 @@ export const compareStep = (outcome: Outcome, expected: Expectation): string[] =
     .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/g, (instant) =>
       Math.abs(Date.parse(instant) - Date.now()) < 600_000 ? "<now>" : "<another time zone>"
     )
+    .replace(/created [0-9a-f-]{36}/g, "<created>")
     .split("\n")
     .filter((line) => line !== "")
   if (!isDeepStrictEqual(printed, expected.prints ?? []))
@@ -845,6 +924,7 @@ const compareHazard = (outcome: Outcome, hazard: Hazard): string[] => {
     problems.push(`no call ${hazard.env.call} with ${JSON.stringify(hazard.env.values)}`)
   }
   const said = `${outcome.stdout}${outcome.stderr}`
+  if (said.includes("SENTINEL")) problems.push("repeats a secret")
   const calls = outcome.calls.map(textOf)
   if (outcome.status === null) problems.push("did not end")
   if ((outcome.status === 0) !== hazard.succeeds) problems.push(`exit ${outcome.status}`)
@@ -897,8 +977,8 @@ const applyDifference = (
   } else if ("reserved" in difference) {
     const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
     const file = at(`restoration/${id}.id`)
-    const [token] = readFileSync(file, "utf8").split("\n")
-    write(file, `${token}\n${difference.reserved}\n`)
+    const [token, , place] = readFileSync(file, "utf8").split("\n")
+    write(file, `${token}\n${difference.reserved}\n${place}\n`)
   } else if ("volume" in difference) {
     addVolume(host, difference.volume, difference.label, difference.mode)
   } else if ("script" in difference) {
@@ -968,6 +1048,7 @@ export const rehearse = async (guide: string): Promise<Rehearsal> => {
         index === 0 ? start : after.get(keyOf(cycle, step.after ?? steps[index - 1]!.id))!
       const host = keep(copyHost(previous.host))
       writeFiles(host, runbook, cycle, step.writes ?? [])
+      for (const difference of step.host ?? []) applyDifference(host, difference, runbook)
       before.set(keyOf(cycle, step.id), host)
       const volumes = Object.fromEntries(
         Object.entries({ ...previous.volumes, ...step.volumes }).filter(
@@ -1015,13 +1096,17 @@ export const rehearse = async (guide: string): Promise<Rehearsal> => {
     try {
       const script = join(host.root, SCRIPT)
       if (change.script !== undefined && existsSync(script)) {
-        writeFileSync(script, onHost(textFor(change.script, cycle)))
+        // What the operator had edited in it stays.
+        const isLost = /^LOST=yes\b/m.test(readFileSync(script, "utf8"))
+        const text = onHost(textFor(change.script, cycle))
+        writeFileSync(script, isLost ? text.replace(/^LOST=no\b/m, "LOST=yes") : text)
       }
       for (const difference of hazard?.host ?? []) {
         applyDifference(host, difference, runbook, change.script)
       }
       const block = blockOf(id)
-      const text = change.block === undefined ? runbook.sh[block]! : textFor(change.block, cycle)
+      let text = change.block === undefined ? runbook.sh[block]! : textFor(change.block, cycle)
+      if (hazard?.typed) text = text.replace(...hazard.typed)
       const outcome = await runScript(host, text, { block, cycle, failAt, failTool })
       use(host)
       return outcome

@@ -347,7 +347,14 @@ export const HARMLESS: readonly Harmless[] = [
       'backup_restored: after the next: is_current || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
       'claim: after the next: absent "$MARK" || { unreleased && take_host; return; } ↓ origin_is_active && identity=$(origin_identity) || return 1',
       'claim: after the next: absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1 ↓ host_free || return 1',
-      'claim: after the next: host_free || return 1 ↓ for path in "$WORK" "$DONE" "$KEYS" "$ORIGIN"; do',
+      'claim: after the next: host_free || return 1 ↓ for path in "$WORK" "$DONE" "$LOSS" "$KEYS" "$ORIGIN"; do',
+      'claim: after the next: at=$(origin_place) || return 1 ↓ secret=$(cat /proc/sys/kernel/random/uuid) && install -d -m 0700 "${MARK%/*}" "$ORIGIN_ROOT" || return 1',
+      'loss_plan: after the next: [ "$LOST" = yes ] || refuse "para declarar a perda, ponha antes LOST=yes no script" || return 1 ↓ absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1',
+      'loss_plan: after the next: absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1 ↓ is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1',
+      'loss_plan: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
+      'loss_plan: after the next: absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1 ↓ now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1',
+      'declare_loss: after the next: [ "$1" = "$code" ] || refuse "o que foi mostrado mudou, ou o código é outro: simule de novo" || return 1 ↓ [[ ${2:-} =~ ^[A-Za-z0-9._-]{1,64}$ ]] || refuse "falta o apelido do proprietário, sem nome nem e-mail" || return 1',
+      'job: after the next: env_ok "$KEYS/$name.env" || return 1 ↓ set -- --env-file "$KEYS/$name.env" "$@"',
       'claim: after the next: origin_is_active && identity=$(origin_identity) || return 1 ↓ absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1',
       'host_free: after the next: [ -n "$first" ] || return 0 ↓ first=${first%% *}',
       'create_missing: after the next: shift ↓ [ "$state" = 1 ] || return "$state"',
@@ -356,7 +363,7 @@ export const HARMLESS: readonly Harmless[] = [
       "job: after the next: shift 4 ↓ keys_in_ram || return 1",
       'job: after the next: work) set -- --mount "type=bind,src=$WORK,dst=/restore" "$@" ;; ↓ state | recompose) set -- --mount "type=bind,src=$WORK/$name,dst=/restore/$name" "$@" ;;',
       'origin: after the next: [ "$verb" != discard ] || access=rw ↓ set -- "$OPS_IMAGE" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"',
-      'origin: after the next: dk volume inspect "$OLD" "$ACTIVE_VOLUME" >/dev/null || return 1 ↓ [ "$verb" != discard ] || access=rw',
+      'origin: after the next: dk volume inspect "$OLD" "$ACTIVE_VOLUME" >/dev/null && env_ok "$ORIGIN/origin.env" || return 1 ↓ [ "$verb" != discard ] || access=rw',
       "origin: after the next: shift ↓ after_switch || return 1",
       'remove_new: after the next: 0-container) dk stop "$NEW" && dk rm "$NEW" ;; ↓ 0-network) dk network rm "$NEW" ;;',
       'remove_new: after the next: 0-network) dk network rm "$NEW" ;; ↓ 0-volume) remove_volume "$NEW" ;;',
@@ -370,7 +377,14 @@ export const HARMLESS: readonly Harmless[] = [
     why: "what follows refuses for the same reason",
     labels: [
       // Docker does not start a container that was not created.
-      "start_restored: return 0 for: secret=$(token) || «return 1»",
+      'start_restored: return 0 for: secret=$(token) && env_ok "$KEYS/pg.env" || «return 1»',
+      // Compose goes on only after a silent answer, and whoever called it finds nothing.
+      'compose: return 0 for: { compose_refused "$said"; «return 1»; }',
+      'compose_refused: return 0 for: { refuse "o Compose não entende ${BASH_REMATCH[1]}, perto da linha ${BASH_REMATCH[2]}: confira nomes e aspas"; «return 1»; }',
+      'compose_refused: return 0 for: refuse "um arquivo de /etc/portfolio tem um valor com \\$, que o Compose trocaria: use aspas simples" || «return 1»',
+      // An answer that did not come is empty, and that is refused next.
+      "origin_place: without the word: host=$(docker_endpoint) «&&» at=$(dk volume inspect --format '{{.Mountpoint}}' \"$OLD\") || return 1",
+      'loss_plan: without the word: is_current && reserved=$(sed -n 2p "$MARK") «&&» at=$(sed -n 3p "$MARK") || return 1',
       // The stack does not start on a volume that is still closed.
       "unseal_origin: return 0 for: sealed_here && mode=$(cut -d ' ' -f 1 \"$SEAL\") || «return 1»",
       // Without KEYS, the mount cannot be asked either.
@@ -388,7 +402,8 @@ export const HARMLESS: readonly Harmless[] = [
   {
     why: "the function is called by itself, where set -e stops the block",
     labels: [
-      'claim: without the word: printf \'%s\\n\' "$secret" "$OLD $LOST $identity" > "$MARK.new" «&&»',
+      'job: without the word: env_ok "$KEYS/$name.env" «||» return 1',
+      "place_backup: without the word: before_switch «||» return 1",
       "job: without the word: keys_in_ram «||» return 1",
       "backup_restored: without the word: is_current «||» return 1",
       'backup_restored: without the word: stack_uses "$NEW" «||» return 1',
@@ -401,6 +416,8 @@ export const HARMLESS: readonly Harmless[] = [
     why: "the tool or the function before it already said why",
     labels: [
       'mount_of_keys: without the word: stat -c %m "$KEYS" || refuse «"não deu para conferir a montagem de $KEYS"»',
+      'disk_of: without the word: disk=$(findmnt -n -o UUID -T "$1") || refuse «"não deu para saber em que disco está $1"» || return 1',
+      'env_ok: without the word: [ "$state" -le 1 ] || refuse «"não deu para ler $1"» || return 1',
       'release: without the word: [ -e "$DONE" ] || refuse «"não há registro da troca: nada foi liberado"» || return 1',
     ],
   },
@@ -429,7 +446,15 @@ export const HARMLESS: readonly Harmless[] = [
       // Without a terminal, mv does not ask.
       'open_stack: without the word: absent "$UNIT.closed" || mv «-f» "$UNIT.closed" "$UNIT" || return 1',
       // Only prints what the operator does not need.
-      'origin: without the word: dk volume inspect "$OLD" "$ACTIVE_VOLUME" «>/dev/null» || return 1',
+      'origin: without the word: dk volume inspect "$OLD" "$ACTIVE_VOLUME" «>/dev/null» && env_ok "$ORIGIN/origin.env" || return 1',
+      'place_backup: without the word: cmp «-s» "$1/backup-manifest.json" "$WORK/backup/backup-manifest.json" ||',
+      // The status is the one of the command in the assignment before it.
+      "env_ok: without the word: bad=$(LC_ALL=C.UTF-8 grep -anvxE '([A-Za-z_][A-Za-z0-9_]*=.*|#.*|)' \"$1\") «||» state=$?",
+      // None of them has a backslash, and a text is not empty with or without the question.
+      'loss_plan: without the word: read «-r» host disk at <<<"$at"',
+      'loss_plan: without the word: [[ $reserved == "$OLD no "?* && «-n» $at ]] ||',
+      // The message is the only one with these words.
+      "compose_refused: without the word: ! [[ $1 =~ «^failed\\» to\\ read\\ (/etc/portfolio/[a-z0-9-]+\\.env):\\ line\\ ([0-9]+): ]] ||",
     ],
   },
 ]
