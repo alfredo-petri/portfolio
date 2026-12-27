@@ -22,6 +22,7 @@ import { join, resolve } from "node:path"
 
 import { containerDiagnostics, runDocker, uniqueContainerName } from "../../runtime.mts"
 import type { EdgeSlotInstance, EdgeSlotRuntime } from "../../nginx.mts"
+import { dockerIdOf, isAmong } from "./container-reference.mts"
 import {
   ORPHAN_SLOT_CONTAINER,
   OrchestratorError,
@@ -1012,11 +1013,18 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     )
   }
 
-  async liveInSlot(input: { service: EdgeService; slot: Slot }): Promise<EdgeSlotInstance[]> {
+  async liveInSlot(input: {
+    service: EdgeService
+    slot: Slot
+    except?: readonly string[]
+  }): Promise<EdgeSlotInstance[]> {
     const live: EdgeSlotInstance[] = []
     for (const existing of this.instances.values()) {
       if (existing.service !== input.service || existing.slot !== input.slot) continue
-      if (await this.isAlive(existing)) live.push(existing)
+      if (isAmong(input.except, existing.containerId)) continue
+      if (await this.isAlive(existing)) {
+        live.push({ ...existing, dockerId: dockerIdOf(existing.containerId) })
+      }
     }
     return live
   }
@@ -1047,15 +1055,21 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
     service: EdgeService
     keep: readonly string[]
     recorded: readonly string[]
+    intentSlots?: readonly Slot[]
   }): Promise<ContainerCleanup> {
     const removed: { containerId: string; diagnostic: string }[] = []
     const failures: { containerId: string; error: string }[] = []
+    const leftBehind: { containerId: string; name: string; slot: Slot }[] = []
     for (const instance of [...this.instances.values()]) {
-      const { containerId, service } = instance
-      if (service !== input.service || input.keep.includes(containerId)) continue
+      const { containerId, service, slot } = instance
+      if (service !== input.service || isAmong(input.keep, containerId)) continue
+      const recorded = isAmong(input.recorded, containerId)
       if (await this.isAlive(instance)) {
-        if (input.recorded.includes(containerId))
-          failures.push({ containerId, error: "is running" })
+        if (recorded) failures.push({ containerId, error: "is running" })
+        continue
+      }
+      if (!recorded && !input.intentSlots?.includes(slot)) {
+        leftBehind.push({ containerId, name: containerId, slot })
         continue
       }
       if (this.containers.has(containerId)) {
@@ -1071,7 +1085,7 @@ export class EdgeFixtureRuntime implements EdgeSlotRuntime {
       this.instances.delete(containerId)
       removed.push({ containerId, diagnostic: `output of ${containerId}` })
     }
-    return { removed, failures }
+    return { removed, failures, leftBehind }
   }
 
   async terminate(instance: EdgeSlotInstance, timeoutMs: number): Promise<boolean> {

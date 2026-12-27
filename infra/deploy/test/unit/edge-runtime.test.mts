@@ -1,5 +1,6 @@
 import { describe } from "node:test"
 
+import { dockerIdOf } from "../helpers/container-reference.mts"
 import { edgeRuntimeContract, workerRuntimeContract } from "../helpers/edge-runtime-contract.mts"
 import { fakeEdgeRuntime, fakeWorkerRuntime } from "../helpers/fakes.mts"
 import { createModelFixture } from "../helpers/model-fixture.mts"
@@ -45,7 +46,7 @@ describe("the fake worker runtime honours the worker runtime contract", () => {
     const fake = fakeWorkerRuntime()
     return {
       another: () => fake.runtime,
-      fullId: ({ containerId }) => containerId,
+      fullId: ({ containerId }) => dockerIdOf(containerId),
       exists: ({ containerId }) => !fake.removed.includes(containerId),
       breakObservation: () => {
         fake.flags.observable = false
