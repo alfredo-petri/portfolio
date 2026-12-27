@@ -3,9 +3,9 @@ import { lstatSync, readdirSync, readFileSync, renameSync } from "node:fs"
 import { basename, join } from "node:path"
 
 import {
-  conflictsBetween,
   getIfPresent,
   isNewerEnvelope,
+  isReplaceable,
   parseJson,
   readPlaces,
   verifiedEnvelope,
@@ -19,7 +19,12 @@ import {
   createLocalErasureDestination,
 } from "./erasure-destination.ts"
 import { directoryIdentity } from "./filesystem-isolation.ts"
-import { erasureEnvelopeSchema, verifyErasureEnvelope, type ErasureEnvelope } from "./formats.ts"
+import {
+  erasureEnvelopeSchema,
+  signedContentOf,
+  verifyErasureEnvelope,
+  type ErasureEnvelope,
+} from "./formats.ts"
 import { acquireOperationLock } from "./lock.ts"
 import { appendPrivateLine, ensurePrivateDirectory } from "./private-files.ts"
 import { isUncovered, nextRejectedCopy, readParts, type BatchResidue } from "./residues.ts"
@@ -71,8 +76,8 @@ export const listRejectedBatches = (
 }
 
 // Only a batch that no key could make valid is damaged. A missing, expired or revoked key is a
-// question about the keys, and the batch may be perfect.
-const isDamaged = (directory: string, signingPublicKeys: SigningPublicKeys): boolean => {
+// question about the keys, and the batch may be perfect. Null when the inventory does not have it.
+const isDamaged = (directory: string, signingPublicKeys: SigningPublicKeys): boolean | null => {
   const { envelope, ciphertext } = readParts(directory)
   const raw = parseJson(envelope)
   const claims = erasureEnvelopeSchema.safeParse(raw)
@@ -81,32 +86,68 @@ const isDamaged = (directory: string, signingPublicKeys: SigningPublicKeys): boo
   const digest = createHash("sha256").update(ciphertext).digest("hex")
   if (digest !== ciphertextSha256 || String(ciphertext.byteLength) !== ciphertextSize) return true
   const entry = signingPublicKeys[keyRef]
-  if (entry === undefined) throw new Error("erasure batch signing key is not in the inventory")
+  if (entry === undefined) return null
   return !verifyErasureEnvelope(raw, typeof entry === "string" ? entry : entry.publicKey)
 }
 
-// Two objects with the right names may be empty or damaged, and then nothing repairs the copy.
-const isBatchAt = async (
+type Version = { name: string; envelope: ErasureEnvelope | null; files: Array<string | null> }
+// Everything that the working directory has under the key of a batch, except the one that leaves. Only
+// a complete batch that verifies has an envelope here.
+const otherVersionsOf = async (
+  root: string,
+  name: string,
+  signingPublicKeys: SigningPublicKeys
+): Promise<Version[]> => {
+  const base = baseKeyOf(basename(name))
+  const versions: Version[] = []
+  for (const kind of KINDS) {
+    const directory = restorationPaths(root)[kind]
+    for (const key of await createLocalErasureDestination(directory).list!()) {
+      if (baseKeyOf(key) !== base || `${kind}/${key}` === name) continue
+      const { envelope, ciphertext } = readParts(join(directory, key))
+      versions.push({
+        name: `${kind}/${key}`,
+        envelope:
+          ciphertext && verifiedEnvelope(parseJson(envelope), signingPublicKeys, ciphertext),
+        files: [envelope, ciphertext].map(
+          (bytes) => bytes && createHash("sha256").update(bytes).digest("hex")
+        ),
+      })
+    }
+  }
+  return versions
+}
+
+const describeVersion = ({ name, envelope }: Version): string =>
+  `${name} (${envelope === null ? "not valid" : `valid, sequence=${envelope.sequence}`})`
+
+// Two objects with the right names may be empty or damaged, and another version only adds a
+// conflict: neither repairs this copy.
+const isRepairedAt = async (
   storage: S3ObjectStorage,
   objects: readonly string[],
   place: string,
+  source: string,
   signingPublicKeys: SigningPublicKeys
 ): Promise<boolean> => {
   const [envelopeKey, ciphertextKey] = [`${place}/envelope.json`, `${place}/ciphertext.age`]
   if (!objects.includes(envelopeKey) || !objects.includes(ciphertextKey)) return false
   const envelope = await getIfPresent(storage, envelopeKey)
   const ciphertext = await getIfPresent(storage, ciphertextKey)
+  const stored = ciphertext && verifiedEnvelope(parseJson(envelope), signingPublicKeys, ciphertext)
+  if (!stored) return false
+  const kept = readParts(source).envelope
+  const claims = erasureEnvelopeSchema.safeParse(parseJson(kept)).data
   return (
-    envelope !== null &&
-    ciphertext !== null &&
-    verifiedEnvelope(parseJson(envelope), signingPublicKeys, ciphertext) !== null
+    isReplaceable(kept, signingPublicKeys) ||
+    (claims !== undefined && signedContentOf(claims) === signedContentOf(stored))
   )
 }
 
 export type SetAsideResult = { summary: string[]; confirmationCode: string; executed: boolean }
 
 // Takes a damaged batch out of the union, which it blocks, when the storage no longer has it to
-// replace the copy. The files are kept as evidence, and the restoration still counts what the batch
+// replace the copy, or one of two versions that verify, when the other one stays. The files are kept as evidence, and the restoration still counts what the batch
 // claimed as an interval without coverage unless a valid one reaches it.
 export const setAsideBatch = async ({
   storage,
@@ -138,25 +179,31 @@ export const setAsideBatch = async ({
     if ((await createLocalErasureDestination(paths[kind]).residues!()).includes(key)) {
       throw new Error(`erasure batch ${name} never had its envelope; only a newer batch covers it`)
     }
-    // Of two versions the owner chooses which one stays, also when both verify.
-    const isSigned = (other: string): boolean =>
-      (readParts(join(paths[kind], other)).envelope?.byteLength ?? 0) > 0
-    const local = await createLocalErasureDestination(paths[kind]).list!()
-    const hasOther =
-      local.some(
-        (other) => other !== key && baseKeyOf(other) === baseKeyOf(key) && isSigned(other)
-      ) ||
-      (conflictsBetween(directory, KINDS).get(key)?.includes(name) ?? false)
-    if (!hasOther && !isDamaged(source, signingPublicKeys)) {
-      throw new Error(`erasure batch ${name} is not damaged and stays in the union`)
+    // An intact batch only leaves for another version of it that is as good and says something else.
+    // A copy that differs because it is damaged blocks the restoration, and it is the one to take away.
+    const versions = await otherVersionsOf(directory, name, signingPublicKeys)
+    const damaged = isDamaged(source, signingPublicKeys)
+    if (damaged !== true) {
+      const own = signedContentOf(
+        erasureEnvelopeSchema.parse(parseJson(readParts(source).envelope))
+      )
+      const isAlternative = ({ envelope }: Version): boolean =>
+        envelope !== null && signedContentOf(envelope) !== own
+      if (!versions.some(isAlternative)) {
+        throw new Error(
+          damaged === null
+            ? "erasure batch signing key is not in the inventory"
+            : `erasure batch ${name} is not damaged and stays in the union`
+        )
+      }
     }
     // With only a part of it there, downloading again gives the same: under its lock, what is left of
     // a damaged batch stays in the storage for months. The batches of the host are not in the storage,
     // and each download reads them again.
-    if (!(hasOther && isSigned(key)) && kind !== "local") {
+    if (damaged === true && kind !== "local") {
       const objects = await retryTransient(() => storage.listKeys(`${kind}/`))
       for (const place of readPlaces(source, `${kind}/${baseKeyOf(key)}`)) {
-        if (await isBatchAt(storage, objects, place, signingPublicKeys)) {
+        if (await isRepairedAt(storage, objects, place, source, signingPublicKeys)) {
           throw new Error(`erasure batch ${name} is still in the storage; download it again`)
         }
       }
@@ -189,6 +236,7 @@ export const setAsideBatch = async ({
     const summary = [
       `set aside: ${name}`,
       `claims: coverage=${residue.coverageAt === null ? "unknown" : new Date(residue.coverageAt).toISOString()} sequence=${residue.sequence ?? "unknown"}${residue.sequence !== null && residue.verified !== true ? " (its signature does not verify)" : ""}`,
+      `other versions of it: ${versions.map(describeVersion).join(", ") || "none"}`,
       latest === null
         ? "latest valid batch: none"
         : `latest valid batch: ${latest.name} coverage=${latest.envelope.coverageAt} sequence=${latest.envelope.sequence}`,
@@ -207,6 +255,8 @@ export const setAsideBatch = async ({
           signingPublicKeys,
           name,
           files,
+          // What lets this one leave, and what stays beside it, also when the latest is another batch.
+          versions,
           latest,
           summary,
         })
@@ -236,6 +286,7 @@ export const setAsideBatch = async ({
             sequence: residue.sequence,
             verified: residue.verified === true,
           },
+          versions: versions.map(({ name, envelope }) => ({ name, valid: envelope !== null })),
           latest: latest?.name ?? null,
           covered,
           result,

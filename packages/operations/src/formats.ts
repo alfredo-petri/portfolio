@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 
 import { z } from "zod"
 
-import { verifySignedJson } from "./crypto.ts"
+import { canonicalJson, verifySignedJson } from "./crypto.ts"
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/
 const MD5_PATTERN = /^[0-9a-f]{32}$/
@@ -145,6 +145,10 @@ export const parseErasureEnvelope = (
   }
   return parsed
 }
+
+// What an envelope signs, whatever its serialization: the same content is the same batch.
+export const signedContentOf = ({ signature: _signature, ...content }: ErasureEnvelope): string =>
+  canonicalJson(content)
 
 export const parseErasureEntries = (value: unknown): ErasureEntry[] =>
   z.array(erasureEntrySchema).parse(value)

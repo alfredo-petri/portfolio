@@ -12,7 +12,12 @@ import { join } from "node:path"
 
 import { fsDurability } from "./durability.ts"
 import { baseKeyOf, createLocalErasureDestination } from "./erasure-destination.ts"
-import { erasureEnvelopeSchema, parseErasureEnvelope, type ErasureEnvelope } from "./formats.ts"
+import {
+  erasureEnvelopeSchema,
+  parseErasureEnvelope,
+  signedContentOf,
+  type ErasureEnvelope,
+} from "./formats.ts"
 import { DEFAULT_LOCK_DAYS, lockEnded } from "./object-locks.ts"
 import { isUnreadable, pathExists, readIfPresent } from "./path-exists.ts"
 import { ensurePrivateDirectory } from "./private-files.ts"
@@ -173,6 +178,24 @@ const worthOf = (bytes: Uint8Array | null, signingPublicKeys: SigningPublicKeys)
   const parsed = erasureEnvelopeSchema.safeParse(raw)
   return parsed.success && signingKeyOf(parsed.data, signingPublicKeys) === null ? 2 : DAMAGED
 }
+// A download gives its place to what the storage has now.
+export const isReplaceable = (
+  bytes: Uint8Array | null,
+  signingPublicKeys: SigningPublicKeys
+): boolean => worthOf(bytes, signingPublicKeys) <= DAMAGED
+
+// The same envelope, or two that verify and sign the same content.
+const isSameEnvelope = (
+  left: Uint8Array | null,
+  right: Uint8Array | null,
+  signingPublicKeys: SigningPublicKeys
+): boolean => {
+  if (isSame(left, right)) return true
+  const [one, other] = [left, right].map((bytes) =>
+    verifiedEnvelope(parseJson(bytes), signingPublicKeys)
+  )
+  return !!one && !!other && signedContentOf(one) === signedContentOf(other)
+}
 
 // The owner already decided about what the storage still has of this batch. Anything else under the
 // same name is something that the owner has not seen.
@@ -234,7 +257,10 @@ export type Latest = { key: string; envelope: ErasureEnvelope } | null
 export type Kind = "erasures" | "hold" | "local"
 export type Acquired = {
   latest: Latest
+  // Complete batches here whose key the listing still has, even in part, and the ones that it does
+  // not have any more. Both are in the union.
   count: number
+  onlyHere: number
   // Uploads that stopped before their envelope.
   interrupted: string[]
   // Batches that lost a part. With an envelope, the storage proved that its lock had ended: it only
@@ -357,6 +383,7 @@ export const inspectBatches = async (
     ...{
       latest: null,
       count: 0,
+      onlyHere: 0,
       interrupted: [],
       lost: [],
       setAside: [],
@@ -394,7 +421,11 @@ export const inspectBatches = async (
 }
 
 // The same key in more than one source must be the same batch, too.
-export const conflictsBetween = (root: string, kinds: readonly Kind[]): Map<string, string[]> => {
+export const conflictsBetween = (
+  root: string,
+  kinds: readonly Kind[],
+  signingPublicKeys: SigningPublicKeys
+): Map<string, string[]> => {
   const sources = new Map<string, string[]>()
   for (const kind of kinds) {
     const directory = restorationPaths(root)[kind]
@@ -408,13 +439,19 @@ export const conflictsBetween = (root: string, kinds: readonly Kind[]): Map<stri
     const envelopes = names
       .map((name) => readIfPresent(join(root, name, ENVELOPE)))
       .filter((envelope) => envelope !== null && envelope.byteLength > 0)
-    if (envelopes.some((envelope) => !isSame(envelope, envelopes[0]!))) conflicts.set(key, names)
+    const isOther = (envelope: Uint8Array | null): boolean =>
+      !isSameEnvelope(envelope, envelopes[0]!, signingPublicKeys)
+    if (envelopes.some(isOther)) conflicts.set(key, names)
   }
   return conflicts
 }
 
 // What expired in erasures/ comes back when another source has something else under its key.
-export const recallExpired = (root: string, kinds: readonly Kind[]): void => {
+export const recallExpired = (
+  root: string,
+  kinds: readonly Kind[],
+  signingPublicKeys: SigningPublicKeys
+): void => {
   const { expired, rejected } = restorationPaths(root)
   const directory = join(expired, "erasures")
   for (const key of pathExists(directory) ? readdirSync(directory) : []) {
@@ -422,7 +459,8 @@ export const recallExpired = (root: string, kinds: readonly Kind[]): void => {
     const target = join(restorationPaths(root).erasures, key)
     const others = kinds.map((kind) => readIfPresent(join(root, kind, key, ENVELOPE)))
     const isOther = others.some(
-      (one) => one !== null && one.byteLength > 0 && !isSame(one, envelope)
+      (one) =>
+        one !== null && one.byteLength > 0 && !isSameEnvelope(one, envelope, signingPublicKeys)
     )
     if (!isOther || pathExists(target)) continue
     const copies = rejectedCopiesOf(join(rejected, "erasures"), key).map(readParts)
@@ -651,7 +689,7 @@ export const acquireBatches = async (
     current.set(from, damaged)
   }
   const versionWith = (key: string, envelope: Uint8Array): string | undefined =>
-    versionsOf(key).find((name) => isSame(envelopeAt(name), envelope))
+    versionsOf(key).find((name) => isSameEnvelope(envelopeAt(name), envelope, signingPublicKeys))
   await forEachOf(remote, async (key) => {
     for (const from of places.get(key)!) {
       const envelope = await fetchPart(from, ENVELOPE)
@@ -666,7 +704,8 @@ export const acquireBatches = async (
         decisionsOf(key).some((copy) => isSame(copy.envelope, one))
       // What expired under this key is a version of it too, unless it is this one.
       const expired = readIfPresent(join(restorationPaths(root).expired, kind, key, ENVELOPE))
-      if (expired !== null && !isSame(expired, envelope) && !isDecidedEnvelope(expired)) {
+      const isExpired = expired !== null && isSameEnvelope(expired, envelope, signingPublicKeys)
+      if (expired !== null && !isExpired && !isDecidedEnvelope(expired)) {
         if (versionWith(key, expired) === undefined) adopt(key, `${kind}/${key} expired`, expired)
       }
       const same = versionWith(key, envelope)
@@ -686,6 +725,7 @@ export const acquireBatches = async (
     ...{
       latest: null,
       count: 0,
+      onlyHere: 0,
       interrupted: [],
       lost: [],
       setAside: [],
@@ -812,6 +852,7 @@ export const acquireBatches = async (
     if (envelope) {
       rmSync(join(at(name), ACQUIRING), { force: true })
       if (remote.has(key) || kind === "local") result.count += 1
+      else result.onlyHere += 1
       if (result.latest === null || isNewerEnvelope(envelope, result.latest.envelope)) {
         result.latest = { key: name, envelope }
       }

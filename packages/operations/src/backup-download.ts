@@ -52,8 +52,11 @@ const SET_PATTERN =
 export type DownloadReport = {
   manifest: BackupManifest
   configVersions: number[]
-  // Verified batches now on the disk, newest last, and the ones that were already there.
+  // Verified batches now on the disk whose key the storage still lists, even in part, and all of the
+  // ones that the host left. Without the storage, all of them.
   batches: { erasures: number; hold: number; local: number }
+  // Verified batches that the storage no longer lists. They are in the union too.
+  onlyHere: { erasures: number; hold: number }
   latest: { key: string; sequence: string; coverageAt: string } | null
   // Kept as found, also when the storage no longer lists it. A blocking one is refused by the
   // restoration: an upload that stopped and that no complete batch covers, or a signed batch that
@@ -79,7 +82,12 @@ export type DownloadReport = {
 
 // What the operator compares with `fetch-backup --list` before the restoration. What is only set aside
 // is in the storage and never in the union, and nothing else explains a difference.
-export const describeStored = ({ stored, setAside, inUnion }: DownloadReport): string[] => {
+export const describeStored = ({
+  stored,
+  setAside,
+  inUnion,
+  onlyHere,
+}: DownloadReport): string[] => {
   if (stored === null) return []
   const kinds = ["erasures", "hold"] as const
   return [
@@ -88,6 +96,7 @@ export const describeStored = ({ stored, setAside, inUnion }: DownloadReport): s
       const { total, union, setAside, expired } = stored[kind]
       return `${kind}/: ${total} in the storage = ${union} in the union + ${setAside} only set aside + ${expired} expired meanwhile`
     }),
+    `in the union and no longer in the storage: ${kinds.map((kind) => `${kind}=${onlyHere[kind]}`).join(" ")}`,
     ...setAside.map((name) =>
       inUnion.includes(name)
         ? `another version of an erasure batch already set aside: ${name}`
@@ -319,8 +328,8 @@ export const downloadRestoration = async ({
     : acquireBatches(hostBatchStorage(hostBatches), directory, "local", signingPublicKeys))
   requireComparedBatches(directory)
   const sources = [erasures, hold, local]
-  recallExpired(directory, ["hold", "local"])
-  const conflicts = conflictsBetween(directory, ["erasures", "hold", "local"])
+  recallExpired(directory, ["hold", "local"], signingPublicKeys)
+  const conflicts = conflictsBetween(directory, ["erasures", "hold", "local"], signingPublicKeys)
   const latest = sources
     .map((source) => source.latest)
     .filter((batch) => batch !== null)
@@ -378,6 +387,7 @@ export const downloadRestoration = async ({
     manifest,
     configVersions,
     batches: { erasures: erasures.count, hold: hold.count, local: local.count },
+    onlyHere: { erasures: erasures.onlyHere, hold: hold.onlyHere },
     latest: latest && {
       key: latest.key,
       sequence: latest.envelope.sequence,

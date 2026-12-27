@@ -151,7 +151,7 @@ export const COMMANDS = {
       state: { ...out(LOCK), access: "rw" },
     },
     world: {
-      bucket: out("asked again before the change; a batch that is there is refused"),
+      bucket: out("asked again before the change, and what repairs a damaged batch refuses it"),
       clock: out("only dates the audit"),
     },
   }),

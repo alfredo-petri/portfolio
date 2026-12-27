@@ -1408,7 +1408,216 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
     }
   )
 
+  // --- what lets an intact version leave
+  const dryAside = (name: string, confirmationCode?: string, keys: object = signingPublicKeys) =>
+    setAsideBatch({
+      ...{ storage, directory, name, confirmationCode },
+      signingPublicKeys: keys as Record<string, string>,
+      target: { endpoint: "https://example.com", bucket: "backups" },
+    })
+  const envelopeText = (name: string): string =>
+    new TextDecoder().decode(objects.get(`${name}/envelope.json`)!.bytes)
+  const INTACT = "is not damaged and stays in the union"
+  const damages: ReadonlyArray<readonly [string, (name: string) => void]> = [
+    ["an envelope that is not one", (name) => put(`${name}/envelope.json`, bytesOf("{}"))],
+    [
+      "a signature that does not verify",
+      (name) =>
+        put(
+          `${name}/envelope.json`,
+          bytesOf(envelopeText(name).replace('"sequence":"10"', '"sequence":"11"'))
+        ),
+    ],
+    ["no ciphertext", (name) => void objects.delete(`${name}/ciphertext.age`)],
+    ["another ciphertext", (name) => put(`${name}/ciphertext.age`, bytesOf("something else"))],
+  ]
+  it.each(
+    damages.flatMap(([what, damage]) =>
+      (["hold", "erasures"] as const).map((kind) => [what, kind, damage] as const)
+    )
+  )(
+    "does not let a copy with %s take the only intact one away from %s/",
+    async (_, kind, damage) => {
+      const key = keyOf(DAY)
+      const [intact, nested] = [`${kind}/${key}`, `hold/incident/${key}`]
+      batch(intact, { age: DAY, sequence: "9" })
+      await expect(download().then(() => dryAside(intact))).rejects.toThrow(INTACT)
+      batch(nested, { age: DAY, sequence: "10" })
+      damage(nested)
+      // The download and the restoration still refuse the damaged copy.
+      const blocked = await download().then(
+        ({ incomplete }) => incomplete.length > 0,
+        () => true
+      )
+      expect(blocked).toBe(true)
+      await expect(dryAside(intact)).rejects.toThrow(INTACT)
+      expect(await isReadable(intact)).toBe(true)
+      // The damaged one leaves, and what it said still needs coverage.
+      expect(await asideOf(kind === "hold" ? `${intact}.2` : `hold/${key}`)).toContain(
+        "NOT covered"
+      )
+      expect((await download()).incomplete).toEqual([])
+      expect(await isReadable(intact)).toBe(true)
+      await expect(dryAside(intact)).rejects.toThrow(INTACT)
+    }
+  )
+
+  it.each([
+    ["is missing", {}],
+    ["is another one", { [KEY_REF]: generateEd25519KeyPair().publicKey }],
+    [
+      "was revoked",
+      { [KEY_REF]: { publicKey: signing.publicKey, revokedAt: "2020-01-01T00:00:00.000Z" } },
+    ],
+  ])("does not accept an alternative whose key %s", async (_, other) => {
+    const key = keyOf(DAY)
+    const mine = generateEd25519KeyPair()
+    const foreign = `hold/incident/${key}`
+    batch(`hold/${key}`, { age: DAY, sequence: "9" })
+    batch(foreign, { age: DAY, sequence: "10" })
+    await expect(download()).rejects.toThrow("has two signed versions")
+    // Both files of the first one are signed by a key that is still good.
+    const path = join(directory, "hold", key, "envelope.json")
+    const { signature: _signature, ...claims } = JSON.parse(readFileSync(path, "utf8")) as {
+      signature: string
+    }
+    writeFileSync(path, JSON.stringify(signJson({ ...claims, keyRef: "mine:1" }, mine.privateKey)))
+    const keys = { "mine:1": mine.publicKey, ...other }
+    await expect(dryAside(`hold/${key}`, undefined, keys)).rejects.toThrow(INTACT)
+    // With the key of the other one, the owner chooses.
+    const good = { "mine:1": mine.publicKey, ...signingPublicKeys }
+    expect((await dryAside(`hold/${key}`, undefined, good)).executed).toBe(false)
+  })
+
+  it.each(["hold", "erasures"])(
+    "takes another serialization for the same batch, with the first one in %s/",
+    async (kind) => {
+      const key = keyOf(DAY)
+      const [first, nested] = [`${kind}/${key}`, `hold/incident/${key}`]
+      for (const name of [first, nested]) batch(name, { age: DAY, sequence: "9" })
+      const { signature, ...rest } = JSON.parse(envelopeText(nested)) as { signature: string }
+      put(`${nested}/envelope.json`, bytesOf(JSON.stringify({ signature, ...rest }, null, 2)))
+      for (const _ of ["first", "second"]) {
+        expect(await download()).toMatchObject({ incomplete: [], setAside: [] })
+        await expect(dryAside(first)).rejects.toThrow(INTACT)
+      }
+      // It is no alternative either when it is already here beside the first one.
+      const other = join(directory, "hold", `${key}.2`)
+      mkdirSync(other, { recursive: true, mode: 0o700 })
+      for (const file of FILES)
+        writeFileSync(join(other, file), objects.get(`${nested}/${file}`)!.bytes)
+      await expect(dryAside(first)).rejects.toThrow(INTACT)
+    }
+  )
+
+  it("keeps one intact version whatever leaves, with more than two", async () => {
+    const key = keyOf(DAY)
+    const places = ["", "a/", "b/", "c/"].map((place) => `hold/${place}${key}`)
+    for (const [index, sequence] of ["9", "10", "11", "10"].entries()) {
+      batch(places[index]!, { age: DAY, sequence })
+    }
+    put(`${places[3]}/envelope.json`, bytesOf("{}"))
+    await expect(download()).rejects.toThrow("versions")
+    const names = namesOf("hold").map((name) => `hold/${name}`)
+    expect(names).toHaveLength(4)
+    const [nine, ten, eleven, damaged] = names as [string, string, string, string]
+    expect((await dryAside(nine)).summary.join("\n")).toContain(
+      `other versions of it: ${ten} (valid, sequence=10), ${eleven} (valid, sequence=11), ${damaged} (not valid)`
+    )
+    await asideOf(nine)
+    await asideOf(eleven)
+    // Only the damaged one is left beside it.
+    await expect(dryAside(ten)).rejects.toThrow(INTACT)
+    await asideOf(damaged)
+    expect(await download()).toMatchObject({ incomplete: [], setAside: [`hold/${key}`] })
+    expect(namesOf("hold")).toEqual([key])
+    expect(snapshot(`hold/${key}`)["envelope.json"]).toContain('"sequence":"10"')
+    await expect(dryAside(`hold/${key}`)).rejects.toThrow(INTACT)
+  })
+
+  it("asks for the download only when the storage has what repairs the damaged version", async () => {
+    const key = keyOf(DAY)
+    const [first, nested] = [`hold/${key}`, `hold/incident/${key}`]
+    batch(first, { age: DAY, sequence: "9" })
+    batch(nested, { age: DAY, sequence: "10", parts: ONLY })
+    await expect(download()).rejects.toThrow("has two signed versions")
+    batch(nested, { age: DAY, sequence: "10" })
+    await expect(dryAside(`${first}.2`)).rejects.toThrow("is still in the storage; download it")
+    // Another version there repairs nothing, and downloading it only adds one more.
+    batch(nested, { age: DAY, sequence: "11" })
+    await expect(download()).rejects.toThrow("has two signed versions")
+    expect(await asideOf(`${first}.2`)).toContain("sequence=10")
+  })
+
+  it.each([
+    ["another version arrives", "11"],
+    ["the version that would stay is damaged", null],
+    ["one of the versions that would stay is damaged", "damaged"],
+    ["one of the versions leaves", "gone"],
+    ["the version that would stay is another one with the same sequence", "same sequence"],
+  ])("does not confirm what was shown before %s", async (_, change) => {
+    const key = keyOf(DAY)
+    const [target, stays, third] = [`erasures/${key}`, `hold/${key}`, `hold/other/${key}`]
+    // The newest of all is another batch, and it stays the newest.
+    batch(`erasures/${keyOf(1_000)}`, { age: 1_000, sequence: "12" })
+    batch(target, { age: DAY, sequence: "9" })
+    batch(stays, { age: DAY, sequence: "10" })
+    const hasThird = change === "damaged" || change === "gone"
+    if (hasThird) batch(third, { age: DAY, sequence: "11" })
+    await expect(download()).rejects.toThrow("has two signed versions")
+    const shown = await dryAside(target)
+    expect(shown.summary.join("\n")).toContain("sequence=12")
+    const before = snapshot(target)
+    const other = join(directory, "hold", `${key}.2`)
+    if (change === "11") {
+      batch(third, { age: DAY, sequence: "11" })
+      await expect(download()).rejects.toThrow("has two signed versions")
+    } else if (change === "gone") await asideOf(`${stays}.2`)
+    else if (change === "same sequence") {
+      batch(`elsewhere/${key}`, { age: DAY - 3_600_000, sequence: "10" })
+      for (const file of FILES) {
+        writeFileSync(join(directory, stays, file), objects.get(`elsewhere/${key}/${file}`)!.bytes)
+      }
+    } else
+      writeFileSync(join(change === null ? join(directory, stays) : other, "envelope.json"), "{}")
+    await expect(dryAside(target, shown.confirmationCode)).rejects.toThrow(
+      change === null ? INTACT : "code does not match"
+    )
+    expect(snapshot(target)).toEqual(before)
+    expect(existsSync(join(directory, "rejected", target))).toBe(false)
+    if (change === null) return
+    // What is there now can be shown and confirmed.
+    const again = await dryAside(target)
+    expect(again.confirmationCode).not.toBe(shown.confirmationCode)
+    expect((await dryAside(target, again.confirmationCode)).executed).toBe(true)
+    const audit = readFileSync(join(directory, "state/audit.jsonl"), "utf8")
+    expect(audit).toContain(`"versions":[{"name":"${stays}","valid":true}`)
+    expect(audit).not.toContain("ciphertext 1")
+  })
+
   // --- what the storage has, against what is here
+  it("counts apart the batches that only the working directory still has", async () => {
+    const [kept, here] = [`erasures/${keyOf(DAY)}`, `hold/${keyOf(DAY)}`]
+    batch(kept, { age: DAY, sequence: "12" })
+    batch(here, { age: DAY, sequence: "12" })
+    expect(await download()).toMatchObject({
+      ...{ batches: { erasures: 2, hold: 1 }, onlyHere: { erasures: 0, hold: 0 } },
+    })
+    for (const name of [...objects.keys()]) {
+      if (/^(?:erasures|hold)\//.test(name)) objects.delete(name)
+    }
+    const report = await download()
+    expect(report).toMatchObject({
+      ...{ incomplete: [], latest: { sequence: "12" } },
+      ...{ batches: { erasures: 0, hold: 0 }, onlyHere: { erasures: 2, hold: 1 } },
+      stored: { erasures: storedOf(0, 0, 0), hold: storedOf(0, 0, 0) },
+    })
+    expect(describeStored(report)).toContain(
+      "in the union and no longer in the storage: erasures=2 hold=1"
+    )
+    expect(await isAccepted()).toBe(true)
+  })
+
   const storedOf = (total: number, union: number, setAside: number, expired = 0) => ({
     ...{ total, union, setAside, expired },
   })
@@ -1430,6 +1639,7 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
           "batches in the storage: erasures=2 hold=1",
           "erasures/: 2 in the storage = 2 in the union + 0 only set aside + 0 expired meanwhile",
           "hold/: 1 in the storage = 0 in the union + 1 only set aside + 0 expired meanwhile",
+          "in the union and no longer in the storage: erasures=0 hold=0",
           `erasure batch already set aside: hold/${key}`,
         ].join("\n")
       )

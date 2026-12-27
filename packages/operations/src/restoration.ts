@@ -26,6 +26,7 @@ import {
   erasureEnvelopeSchema,
   parseBaseline,
   parseErasureEnvelope,
+  signedContentOf,
   utcTimestampSchema,
   type BackupManifest,
   type Baseline,
@@ -387,7 +388,7 @@ const loadExistingBatches = async ({
   const digest = createHash("sha256")
   let maxEnvelopeSequence = "0"
   let latest: ErasureEnvelope | null = null
-  // The same key in two sources is the same batch, or two versions of it.
+  // The same key in two sources is the same batch, or two versions of it. Both envelopes verify.
   const known = new Map<string, string>()
   for (const source of sources) {
     if (typeof source.destination.list !== "function") {
@@ -420,11 +421,12 @@ const loadExistingBatches = async ({
         throw error
       }
       const { envelope, entries } = parsed
-      if ((known.get(key) ?? envelope.signature) !== envelope.signature) {
+      const content = signedContentOf(envelope)
+      if ((known.get(key) ?? content) !== content) {
         alert?.({ code: "erasure-batch-rejected", source: source.kind, key })
         throw new Error(`erasure batch ${key} has two signed versions`)
       }
-      known.set(key, envelope.signature)
+      known.set(key, content)
       references.push({ source: source.kind, key, envelope })
       digest.update(canonicalJson({ source: source.kind, key, envelope })).update("\n")
       union.add({

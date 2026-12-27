@@ -32,8 +32,8 @@ const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period
   --offline    only with local/<id>: checks it without asking the storage. The packages of config/ and
                the batches must be there. It authorizes nothing, and a storage that does not answer
                is not a total loss: load still asks for the final export or for the owner
-  --set-aside  takes out of the union a batch that is damaged and that nothing repairs, or one of two
-               versions of a batch, even if intact. Also for local/<key>. It gives no coverage
+  --set-aside  takes out of the union a batch that is damaged and that nothing repairs, or an intact one
+               when another version of it that verifies stays. Also for local/<key>. It gives no coverage
 Required: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and
 PORTFOLIO_R2_SECRET_ACCESS_KEY of a read-only token and, except for --list, PORTFOLIO_RESTORATION_DIRECTORY and
 PORTFOLIO_SIGNING_PUBLIC_KEYS. --set also needs PORTFOLIO_CONFIG_INVENTORY_FILE, and reads the batches
