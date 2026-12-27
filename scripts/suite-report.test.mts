@@ -11,6 +11,7 @@ import {
   type Job,
   type OutcomeStatus,
   type Project,
+  PROJECTS,
   type RemovalDeclaration,
   runbookProject,
   ROOT,
@@ -46,6 +47,10 @@ import {
   type VitestEvidence,
 } from "./suite-report.mts"
 import PlaywrightEvidenceReporter from "./suite-playwright-reporter.mts"
+
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
+}
 const META = {
   repository: "alfredo-petri/portfolio",
   commit: "a".repeat(40),
@@ -1517,6 +1522,107 @@ describe("real runner evidence and stable context dimensions", () => {
       else process.env.PORTFOLIO_E2E_REPORT_DIR = saved.report
       if (saved.mode === undefined) delete process.env.PORTFOLIO_E2E_MODE
       else process.env.PORTFOLIO_E2E_MODE = saved.mode
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("links the real root Vitest config for process, records its worker evidence and drives unitProblems", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-process-evidence-"))
+    const output = join(directory, "report.json")
+    const setupFile = join(directory, "setup.jsonl")
+    const reporterFile = join(directory, "reporter.jsonl")
+    const target = "packages/db/src/testing/server-log.test.ts"
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+      PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: setupFile,
+      PORTFOLIO_SUITE_VITEST_REPORTER_EVIDENCE: reporterFile,
+    }
+    Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          "run",
+          "--config",
+          "vitest.config.mts",
+          "--project",
+          "process",
+          `--outputFile.json=${output}`,
+          "--reporter=default",
+          "--reporter=json",
+          "--reporter=./scripts/suite-vitest-reporter.mts",
+          target,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(result.status, 0, result.stderr)
+      const evidence: VitestEvidence = {
+        setup: readFileSync(setupFile, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as unknown),
+        reporter: readFileSync(reporterFile, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as unknown),
+      }
+      assert.equal(evidence.setup.length, 1)
+      assert.deepEqual(evidence.setup[0], {
+        testPath: join(ROOT, target),
+        environment: "node",
+      })
+      assert.deepEqual(evidence.reporter[0], {
+        moduleId: join(ROOT, target),
+        project: "process",
+      })
+      const project = PROJECTS.find(({ name }) => name === "process")
+      assert.ok(project)
+      const unit: Unit = { project: "process", part: "local", files: [target], env: {} }
+      const baseContext = unitContext(project, unit, {})
+      const files = parseVitest(readFileSync(output, "utf8"), baseContext, evidence)
+      assert.equal(files.length, 1)
+      assert.equal(files[0]?.outcomes.length, 4)
+      assert.ok(files[0]?.outcomes.every(({ status }) => status === "passed"))
+      assert.ok(
+        files[0]?.outcomes.every(
+          ({ context }) =>
+            context.vitestProject === "process" && context.workerEnvironment === "node"
+        )
+      )
+      const report: UnitReport = {
+        project: "process",
+        part: "local",
+        exitCode: 0,
+        durationMs: 1,
+        context: baseContext,
+        files,
+        evidence: { vitest: evidence },
+      }
+      assert.deepEqual(unitProblems(unit, report, [], project, baseContext), [])
+      // The real report without setup evidence must fail the CI gate, not only runLocal exit code.
+      const missingSetup = unitProblems(
+        unit,
+        { ...report, evidence: { vitest: { setup: [], reporter: evidence.reporter } } },
+        [],
+        project,
+        baseContext
+      ).join("\n")
+      assert.match(
+        missingSetup,
+        new RegExp(`missing setup worker environment evidence for ${target}`)
+      )
+      const missingAll = unitProblems(
+        unit,
+        { ...report, evidence: undefined },
+        [],
+        project,
+        baseContext
+      ).join("\n")
+      assert.match(missingAll, /missing Vitest worker evidence for project process/)
+    } finally {
       rmSync(directory, { recursive: true, force: true })
     }
   })

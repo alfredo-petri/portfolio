@@ -31,6 +31,12 @@ import {
 import { type Exceptions, EXCEPTIONS_FILE } from "./suite-projects.mts"
 import type { JobReport } from "./suite-report.mts"
 
+const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
+}
+
 const REPO = "alfredo-petri/portfolio"
 const BASE_SHA = "1".repeat(40)
 const BASE_TREE = "2".repeat(40)
@@ -106,7 +112,11 @@ const run = (changes: Partial<WorkflowRun> = {}): WorkflowRun => ({
 })
 
 const treeGit = (root: string, ...args: string[]): string => {
-  const { status, stdout, stderr } = spawnSync("git", args, { cwd: root, encoding: "utf8" })
+  const { status, stdout, stderr } = spawnSync("git", args, {
+    cwd: root,
+    env: cleanGitEnvironment(),
+    encoding: "utf8",
+  })
   assert.equal(status, 0, stderr)
   return stdout
 }
@@ -132,11 +142,10 @@ const write = (root: string, file: string, content: string): void => {
   writeFileSync(join(root, file), content)
 }
 
-const cleanGitEnv = (): NodeJS.ProcessEnv => {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of Object.keys(env)) if (key.startsWith("GIT_")) Reflect.deleteProperty(env, key)
-  return env
-}
+const cleanGitEnv = (): NodeJS.ProcessEnv =>
+  Object.fromEntries(
+    Object.entries(cleanGitEnvironment()).filter(([key]) => !key.startsWith("GITHUB_"))
+  )
 
 describe("provenance of the base inventory", () => {
   it("selects the only valid artifact of the exact base and rejects ancestors", () => {
@@ -456,7 +465,7 @@ describe("provenance of the base inventory", () => {
     const root = mkdtempSync(join(tmpdir(), "suite-recovery-"))
     const saved = { ...process.env }
     for (const key of Object.keys(saved))
-      if (key.startsWith("GIT_")) Reflect.deleteProperty(saved, key)
+      if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
     try {
       write(root, "package.json", "{}\n")
       treeGit(root, "init", "--quiet", "--initial-branch=main")
@@ -497,10 +506,14 @@ describe("Git identity of the tested tree", () => {
     const saved = { ...process.env }
     const env = cleanGitEnv()
     for (const key of Object.keys(saved))
-      if (key.startsWith("GIT_")) Reflect.deleteProperty(saved, key)
+      if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
     try {
       const git = (...args: string[]) => {
-        const result = spawnSync("git", args, { cwd: root, encoding: "utf8" })
+        const result = spawnSync("git", args, {
+          cwd: root,
+          env: cleanGitEnvironment(),
+          encoding: "utf8",
+        })
         assert.equal(result.status, 0, result.stderr)
         return result.stdout
       }
@@ -545,7 +558,11 @@ describe("Git identity of the tested tree", () => {
       const root2 = mkdtempSync(join(tmpdir(), "suite-baseline-git2-"))
       try {
         const git2 = (...args: string[]) => {
-          const result = spawnSync("git", args, { cwd: root2, encoding: "utf8" })
+          const result = spawnSync("git", args, {
+            cwd: root2,
+            env: cleanGitEnvironment(),
+            encoding: "utf8",
+          })
           assert.equal(result.status, 0, result.stderr)
           return result.stdout
         }
@@ -605,7 +622,7 @@ describe("Git identity of the tested tree", () => {
     const saved = { ...process.env }
     const env = cleanGitEnv()
     for (const key of Object.keys(saved))
-      if (key.startsWith("GIT_")) Reflect.deleteProperty(saved, key)
+      if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
     try {
       write(root, "package.json", "{}\n")
       treeGit(root, "init", "--quiet", "--initial-branch=main")
@@ -690,7 +707,11 @@ describe("Git identity of the tested tree", () => {
   it("reads base exceptions from the git base and rejects a later missing file", () => {
     const root = mkdtempSync(join(tmpdir(), "suite-baseline-exc-"))
     const git = (...args: string[]) => {
-      const result = spawnSync("git", args, { cwd: root, encoding: "utf8" })
+      const result = spawnSync("git", args, {
+        cwd: root,
+        env: cleanGitEnvironment(),
+        encoding: "utf8",
+      })
       assert.equal(result.status, 0, result.stderr)
       return result.stdout
     }
@@ -703,6 +724,7 @@ describe("Git identity of the tested tree", () => {
       assert.deepEqual(parsed, { skips: [], removals: [], support: [] })
       const before = spawnSync("git", ["rm", "-q", EXCEPTIONS_FILE], {
         cwd: root,
+        env: cleanGitEnvironment(),
         encoding: "utf8",
       })
       assert.equal(before.status, 0, before.stderr)

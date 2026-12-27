@@ -27,6 +27,12 @@ import {
   shard,
 } from "./suite-projects.mts"
 
+const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
+}
+
 const project = (changes: Partial<Project>): Project => ({
   name: "rules",
   runner: "node",
@@ -44,7 +50,11 @@ const write = (root: string, file: string, content: string): void => {
 }
 
 const git = (root: string, ...args: string[]): string => {
-  const { status, stdout, stderr } = spawnSync("git", args, { cwd: root, encoding: "utf8" })
+  const { status, stdout, stderr } = spawnSync("git", args, {
+    cwd: root,
+    env: cleanGitEnvironment(),
+    encoding: "utf8",
+  })
   assert.equal(status, 0, stderr)
   return stdout
 }

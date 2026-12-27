@@ -50,18 +50,13 @@ export const changedFilesForPush = (input: string, base = "origin/main", root = 
 }
 
 // Committed since the common ancestor, staged, unstaged and new files; for local test:changed.
-const isDocumentation = (file: string): boolean =>
-  /(?:^|\/)(?:README|CHANGELOG|AGENTS|constitution)\.md$/.test(file) ||
-  /^(?:docs|aicontext|specs|\.changeset)\//.test(file) ||
-  /\.(?:md|mdx)$/i.test(file)
-
 export type PushCheckout = { changed: string[]; deletedRefs: number }
 
 // The pre-push hook runs type-check, the repository map and the tests in the worktree. Before any
 // of those commands, prove that every non-deletion pushed commit has exactly the checkout tree and
-// that the worktree is clean for the files relevant to those tools. Documentation outside the
-// pushed change is harmless; staged, unstaged, deleted or untracked relevant files are refused with
-// guidance instead of testing a mixture of commit and worktree.
+// that the worktree has no local divergence at all. Refusing every tracked or non-ignored untracked
+// file, including Markdown outside the pushed diff, avoids trying to guess relevance and testing a
+// mixture of commit and worktree.
 export const verifyPushCheckout = (
   input: string,
   base = "origin/main",
@@ -97,10 +92,9 @@ export const verifyPushCheckout = (
   )
     .map((entry) => entry.slice(3))
     .filter((file) => file.length > 0)
-    .filter((file) => !isDocumentation(file) || changed.includes(file))
   if (dirty.length > 0) {
     throw new Error(
-      `Refusing pre-push: the worktree modifies relevant files (${dirty.slice(0, 8).join(", ")}${dirty.length > 8 ? ", …" : ""}). Commit, stash or clean them so types, map and affected tests run on the pushed tree.`
+      `Refusing pre-push: the worktree diverges from the checked-out tree (${dirty.slice(0, 8).join(", ")}${dirty.length > 8 ? ", …" : ""}). Commit, stash or clean every tracked or non-ignored untracked file, including documentation, so types, map and affected tests run only on the pushed tree.`
     )
   }
   return { changed, deletedRefs }

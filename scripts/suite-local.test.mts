@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
@@ -12,11 +13,21 @@ import {
   verifyPushCheckout,
 } from "./suite-changes.mts"
 import { Repository } from "./suite-files.mts"
-import { type Project, runbookProject, RUNBOOK_FILE } from "./suite-projects.mts"
+import { type Project, ROOT, runbookProject, RUNBOOK_FILE } from "./suite-projects.mts"
 import { childEnv, quickSelection, selectUnits } from "./suite-run.mts"
 
+const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
+}
+
 const git = (root: string, ...args: string[]): string => {
-  const { status, stdout, stderr } = spawnSync("git", args, { cwd: root, encoding: "utf8" })
+  const { status, stdout, stderr } = spawnSync("git", args, {
+    cwd: root,
+    env: cleanGitEnvironment(),
+    encoding: "utf8",
+  })
   assert.equal(status, 0, stderr)
   return stdout
 }
@@ -340,7 +351,7 @@ describe("pre-push refs and removed dependencies", () => {
       ])
     })
   })
-  it("refuses divergent checkout trees and dirty relevant worktree content, allowing docs only", () => {
+  it("refuses divergent checkout trees and every dirty tracked or untracked file", () => {
     inGitRepo((root) => {
       write(root, "src/a.ts", "export const a = 1\n")
       const base = commit(root, "base")
@@ -395,7 +406,7 @@ describe("pre-push refs and removed dependencies", () => {
             "main",
             root
           ),
-        /worktree modifies relevant files.*src\/a\.ts/
+        /worktree diverges.*src\/a\.ts/
       )
       git(root, "add", "src/a.ts")
       assert.throws(
@@ -405,7 +416,7 @@ describe("pre-push refs and removed dependencies", () => {
             "main",
             root
           ),
-        /worktree modifies relevant files.*src\/a\.ts/
+        /worktree diverges.*src\/a\.ts/
       )
       git(root, "reset", "--hard", "-q", sameTree)
       write(root, "src/untracked.ts", "new\n")
@@ -416,7 +427,7 @@ describe("pre-push refs and removed dependencies", () => {
             "main",
             root
           ),
-        /worktree modifies relevant files.*src\/untracked\.ts/
+        /worktree diverges.*src\/untracked\.ts/
       )
       rmSync(join(root, "src/untracked.ts"))
       git(root, "rm", "-q", "src/a.ts")
@@ -427,11 +438,26 @@ describe("pre-push refs and removed dependencies", () => {
             "main",
             root
           ),
-        /worktree modifies relevant files.*src\/a\.ts/
+        /worktree diverges.*src\/a\.ts/
       )
       git(root, "reset", "--hard", "-q", sameTree)
-      // A dirty documentation file outside the pushed change is irrelevant.
+      // Any dirty Markdown, even outside the pushed diff, is refused rather than inferred irrelevant.
       write(root, "README.md", "local notes\n")
+      assert.throws(
+        () =>
+          verifyPushCheckout(
+            `refs/heads/main ${sameTree} refs/heads/main ${docsCommit}\n`,
+            "main",
+            root
+          ),
+        /worktree diverges.*README\.md.*including documentation/
+      )
+      assert.throws(
+        () =>
+          verifyPushCheckout(`refs/heads/main ${sameTree} refs/heads/main ${base}\n`, "main", root),
+        /worktree diverges.*README\.md/
+      )
+      git(root, "reset", "--hard", "-q", sameTree)
       assert.deepEqual(
         verifyPushCheckout(
           `refs/heads/main ${sameTree} refs/heads/main ${docsCommit}\n`,
@@ -440,16 +466,58 @@ describe("pre-push refs and removed dependencies", () => {
         ),
         { changed: ["src/a.ts"], deletedRefs: 0 }
       )
-      // If the pushed change itself touches a documentation file, dirty content is relevant.
-      assert.throws(
-        () =>
-          verifyPushCheckout(`refs/heads/main ${sameTree} refs/heads/main ${base}\n`, "main", root),
-        /worktree modifies relevant files.*README\.md/
-      )
       assert.throws(
         () => verifyPushCheckout("not-a-four-field-line\n", "main", root),
         /malformed pre-push ref line/
       )
     })
+  })
+  it("isolates every fixture from an inherited absolute GIT_DIR without touching the sacrificial repo", () => {
+    const sacrificial = mkdtempSync(join(tmpdir(), "suite-sacrificial-"))
+    try {
+      const gitDir = join(sacrificial, ".git")
+      git(sacrificial, "init", "--quiet", "--initial-branch=main")
+      write(sacrificial, "keep.txt", "keep\n")
+      commit(sacrificial, "keep")
+      git(sacrificial, "config", "probe.keep", "yes")
+      git(sacrificial, "branch", "keeper")
+      write(sacrificial, "keep.txt", "dirty worktree kept\n")
+      const snapshot = () => ({
+        head: git(sacrificial, "rev-parse", "HEAD"),
+        refs: git(sacrificial, "for-each-ref", "--format=%(refname) %(objectname)"),
+        index: createHash("sha256")
+          .update(readFileSync(join(gitDir, "index")))
+          .digest("hex"),
+        config: readFileSync(join(gitDir, "config"), "utf8"),
+        status: git(sacrificial, "status", "--porcelain=v1", "-z", "--untracked-files=all"),
+      })
+      const before = snapshot()
+      const env = {
+        ...cleanGitEnvironment(),
+        GIT_DIR: gitDir,
+        GIT_WORK_TREE: sacrificial,
+      }
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+      for (const [file, pattern] of [
+        ["scripts/suite-local.test.mts", "tests only what the pushed refs contain"],
+        ["scripts/suite-baseline.test.mts", "reads base exceptions from the git base"],
+        ["scripts/suite-cli.test.mts", "refuses divergent refs"],
+      ] as const) {
+        const result = spawnSync(
+          process.execPath,
+          ["--test", `--test-name-pattern=${pattern}`, file],
+          {
+            cwd: ROOT,
+            env,
+            encoding: "utf8",
+          }
+        )
+        assert.equal(result.status, 0, `${file}: ${result.stderr}${result.stdout}`)
+        assert.match(result.stdout, /tests 1/)
+        assert.deepEqual(snapshot(), before, file)
+      }
+    } finally {
+      rmSync(sacrificial, { recursive: true, force: true })
+    }
   })
 })

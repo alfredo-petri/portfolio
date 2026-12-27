@@ -46,6 +46,7 @@ export default {
           root: ROOT,
           environment: "node",
           include: filesOf("process"),
+          setupFiles: [evidenceSetup],
         },
       },
       {

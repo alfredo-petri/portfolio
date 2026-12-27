@@ -17,11 +17,21 @@ import { describe, it } from "node:test"
 import { compileInventory, type JobReport } from "./suite-report.mts"
 import { ROOT } from "./suite-projects.mts"
 
+const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
+  Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+for (const key of Object.keys(process.env)) {
+  if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
+}
+
 const REPO = "alfredo-petri/portfolio"
 const REPO_ID = 1157846958
 
 const git = (root: string, ...args: string[]): string => {
-  const result = spawnSync("git", args, { cwd: root, encoding: "utf8" })
+  const result = spawnSync("git", args, {
+    cwd: root,
+    env: cleanGitEnvironment(),
+    encoding: "utf8",
+  })
   assert.equal(result.status, 0, result.stderr)
   return result.stdout
 }
@@ -52,7 +62,7 @@ const copyRepository = (): string => {
   const listed = spawnSync(
     "git",
     ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    { cwd: ROOT, encoding: "utf8" }
+    { cwd: ROOT, env: cleanGitEnvironment(), encoding: "utf8" }
   )
   assert.equal(listed.status, 0, listed.stderr)
   for (const file of listed.stdout.split("\0").filter(Boolean)) {
@@ -85,6 +95,9 @@ const reportsScript = [
   "  const files = []",
   "  const common = { project: unit.project, part: unit.part, exitCode: 0, durationMs: 1, context }",
   "  if (unit.filters) common.filters = unit.filters",
+  "  const slice = project.division.kind === 'slices'",
+  "  const distributedTitle = slice ? 'synthetic distributed' : 'synthetic ' + unit.part",
+  "  const exclusiveOutcomes = (file, outcomeContext) => slice ? (project.exclusive ?? []).filter((rule) => !rule.file || rule.file === file).map((rule) => ({ file, groups: [...rule.groups], title: rule.title, context: outcomeContext, status: rule.parts.includes(unit.part) ? 'passed' : 'skipped' })) : []",
   "  if (project.runner === 'vitest') {",
   "    const setup = []",
   "    const reporter = []",
@@ -92,13 +105,13 @@ const reportsScript = [
   "    for (const file of unique) {",
   "      setup.push({ testPath: resolve(root, file), environment: 'node' })",
   "      reporter.push({ moduleId: resolve(root, file), project: unit.project })",
-  "      files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: 'synthetic ' + unit.part, context: outcomeContext, status: 'passed' }], failures: [] })",
+  "      files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: distributedTitle, context: outcomeContext, status: 'passed' }, ...exclusiveOutcomes(file, outcomeContext)], failures: [] })",
   "    }",
   "    units.push({ ...common, files, evidence: { vitest: { setup, reporter } } })",
   "  } else if (project.runner === 'playwright') {",
   "    const documents = PLAYWRIGHT_MODES.map((mode) => ({ mode, evidence: { mode, projects: [{ name: 'desktop', browser: 'chromium' }, { name: 'tablet', browser: 'chromium' }, { name: 'mobile', browser: 'chromium' }] } }))",
   "    for (const file of unique) {",
-  "      const outcomes = PLAYWRIGHT_MODES.map((mode) => ({ file, groups: [], title: 'synthetic ' + unit.part, context: makeContext('playwright', context.environment, { ...context, mode, project: 'desktop', browser: 'chromium' }), status: 'passed' }))",
+  "      const outcomes = PLAYWRIGHT_MODES.map((mode) => ({ file, groups: [], title: distributedTitle, context: makeContext('playwright', context.environment, { ...context, mode, project: 'desktop', browser: 'chromium' }), status: 'passed' }))",
   "      for (const declaration of declarations.filter((item) => item.file === file)) {",
   "        const rule = declaration.context",
   "        if (!rule) continue",
@@ -108,7 +121,7 @@ const reportsScript = [
   "    }",
   "    units.push({ ...common, files, evidence: { playwright: { documents } } })",
   "  } else {",
-  "    for (const file of unique) files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: 'synthetic ' + unit.part, context, status: 'passed' }], failures: [] })",
+  "    for (const file of unique) files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: distributedTitle, context, status: 'passed' }, ...exclusiveOutcomes(file, context)], failures: [] })",
   "    units.push({ ...common, files })",
   "  }",
   "}",
@@ -122,6 +135,7 @@ const generateReports = (root: string): JobReport[] => {
   write(root, ".suite-reports.mjs", `${reportsScript}\n`)
   const result = spawnSync(process.execPath, [".suite-reports.mjs"], {
     cwd: root,
+    env: { ...cleanGitEnvironment(), ASTRO_TELEMETRY_DISABLED: "1" },
     encoding: "utf8",
   })
   assert.equal(result.status, 0, result.stderr)
@@ -212,10 +226,11 @@ const runVerify = (
   extraEnv: Record<string, string> = {}
 ) => {
   const env: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...cleanGitEnvironment(),
     PATH: `${fake.bin}:${process.env.PATH ?? ""}`,
     FAKE_GH_DIR: fake.dir,
     GITHUB_REPOSITORY: REPO,
+    ASTRO_TELEMETRY_DISABLED: "1",
     NEEDS: readFileSync(join(root, "needs.json"), "utf8"),
     ...extraEnv,
   }
@@ -224,6 +239,12 @@ const runVerify = (
     "GITHUB_HEAD_SHA",
     "GITHUB_SHA",
     "GITHUB_EVENT_BEFORE",
+    "GITHUB_REF",
+    "GITHUB_REF_NAME",
+    "GITHUB_HEAD_REF",
+    "GITHUB_BASE_REF",
+    "GITHUB_BASE_SHA",
+    "GITHUB_STEP_SUMMARY",
   ]) {
     if (!(name in extraEnv)) Reflect.deleteProperty(env, name)
   }
@@ -348,6 +369,44 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+  it("keeps synthetic slices distributed and models every exclusive rule when runbook is present", () => {
+    const root = copyRepository()
+    try {
+      write(
+        root,
+        "packages/operations/src/runbook.int.test.ts",
+        "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX\nprocess.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL\n"
+      )
+      const [report] = generateReports(root)
+      assert.ok(report)
+      const runbookUnits = report.units.filter(({ project }) => project === "runbook")
+      assert.deepEqual(
+        runbookUnits.map(({ part }) => part),
+        ["1/3", "2/3", "3/3"]
+      )
+      const traceTitle = "knows every function that each scenario runs"
+      assert.deepEqual(
+        runbookUnits.map((unit) => {
+          const outcomes = unit.files.flatMap(({ outcomes: own }) => own)
+          return [
+            unit.part,
+            outcomes.find(
+              ({ title, groups }) => title === "synthetic distributed" && groups.length === 0
+            )?.status,
+            outcomes.find(({ title }) => title === traceTitle)?.status,
+          ]
+        }),
+        [
+          ["1/3", "passed", "passed"],
+          ["2/3", "passed", "skipped"],
+          ["3/3", "passed", "skipped"],
+        ]
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("fails closed on an expired base in push and recovers only with confirmed main dispatch", () => {
     const root = copyRepository()
     try {
@@ -428,7 +487,7 @@ describe("CLI verify inventory provenance and recovery flows", () => {
 })
 
 describe("CLI pre-push checkout protection", () => {
-  it("refuses divergent refs and dirty relevant worktree content before running typecheck", () => {
+  it("refuses divergent refs and any dirty tracked or untracked file before running typecheck", () => {
     const root = copyRepository()
     try {
       const base = commit(root, "base")
@@ -445,7 +504,7 @@ describe("CLI pre-push checkout protection", () => {
       writeFileSync(pnpm, `#!/bin/sh\ntouch "$FAKE_PNPM_MARKER"\nexit 0\n`)
       chmodSync(pnpm, 0o755)
       const env: NodeJS.ProcessEnv = {
-        ...process.env,
+        ...cleanGitEnvironment(),
         PATH: `${bin}:${process.env.PATH ?? ""}`,
         FAKE_PNPM_MARKER: marker,
       }
@@ -463,6 +522,16 @@ describe("CLI pre-push checkout protection", () => {
       assert.equal(clean.status, 0, clean.combined)
       assert.equal(existsSync(marker), true)
 
+      // Negative control: dirty Markdown outside the pushed diff must be refused, even though
+      // this push itself only changes documentation.
+      rmSync(marker, { force: true })
+      write(root, "README.md", "dirty documentation outside the pushed diff\n")
+      const dirtyDocs = push(`refs/heads/main ${docsHead} refs/heads/main ${base}\n`)
+      assert.equal(dirtyDocs.status, 1, dirtyDocs.combined)
+      assert.match(dirtyDocs.combined, /worktree diverges.*README\.md.*including documentation/)
+      assert.equal(existsSync(marker), false)
+      git(root, "reset", "--hard", "-q", docsHead)
+
       rmSync(marker, { force: true })
       const divergent = push(`refs/heads/other ${other} refs/heads/other ${base}\n`)
       assert.equal(divergent.status, 1, divergent.combined)
@@ -472,12 +541,12 @@ describe("CLI pre-push checkout protection", () => {
       write(root, "src/untracked.ts", "export const dirty = 1\n")
       const dirty = push(`refs/heads/main ${docsHead} refs/heads/main ${base}\n`)
       assert.equal(dirty.status, 1, dirty.combined)
-      assert.match(dirty.combined, /worktree modifies relevant files.*src\/untracked\.ts/)
+      assert.match(dirty.combined, /worktree diverges.*src\/untracked\.ts/)
       assert.equal(existsSync(marker), false)
       git(root, "add", "src/untracked.ts")
       const staged = push(`refs/heads/main ${docsHead} refs/heads/main ${base}\n`)
       assert.equal(staged.status, 1, staged.combined)
-      assert.match(staged.combined, /worktree modifies relevant files.*src\/untracked\.ts/)
+      assert.match(staged.combined, /worktree diverges.*src\/untracked\.ts/)
       assert.equal(existsSync(marker), false)
       git(root, "reset", "--quiet", "HEAD", "--", "src/untracked.ts")
       rmSync(join(root, "src/untracked.ts"))
