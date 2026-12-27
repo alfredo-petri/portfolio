@@ -23,34 +23,79 @@ const GROUP_EMPTY_POLL_MS = 20
 
 type PlaywrightSignal = "SIGINT" | "SIGTERM" | "SIGHUP"
 
-type GroupEntry = {
+export type GroupEntry = {
   readonly pid: number
   readonly owned: boolean
   readonly zombie: boolean
 }
 
-const scanProcessGroup = (pgid: number, token: string): GroupEntry[] => {
+export type ProcReader = {
+  list(): string[]
+  read(path: string): string
+}
+
+const defaultProc: ProcReader = {
+  list: () => readdirSync("/proc"),
+  read: (path) => readFileSync(path, "utf8"),
+}
+
+type ProcStat = { readonly state: string; readonly pgid: number }
+
+const parseProcStat = (stat: string): ProcStat | undefined => {
+  const closeIndex = stat.lastIndexOf(")")
+  if (closeIndex < 0) return undefined
+  const fields = stat.slice(closeIndex + 2).split(" ")
+  const state = fields[0]
+  const pgid = Number(fields[2])
+  if (state === undefined || !Number.isFinite(pgid)) return undefined
+  return { state, pgid }
+}
+
+export const scanProcessGroup = (
+  pgid: number,
+  token: string,
+  proc: ProcReader = defaultProc
+): GroupEntry[] => {
   if (pgid <= 0) return []
+  const tokenEntry = `${PLAYWRIGHT_GROUP_TOKEN_ENV}=${token}`
   const entries: GroupEntry[] = []
-  for (const name of readdirSync("/proc")) {
+  for (const name of proc.list()) {
     if (!/^\d+$/.test(name)) continue
     const pid = Number(name)
+    let stat: ProcStat | undefined
     try {
-      const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
-      const closeIndex = stat.lastIndexOf(")")
-      if (closeIndex < 0) continue
-      const fields = stat.slice(closeIndex + 2).split(" ")
-      if (Number(fields[2]) !== pgid) continue
-      const zombie = fields[0] === "Z"
-      let owned = false
-      if (!zombie) {
-        const environ = readFileSync(`/proc/${pid}/environ`, "utf8")
-        owned = environ.split("\0").includes(`${PLAYWRIGHT_GROUP_TOKEN_ENV}=${token}`)
-      }
-      entries.push({ pid, owned, zombie })
+      stat = parseProcStat(proc.read(`/proc/${pid}/stat`))
     } catch {
-      // Processes that exit during the scan or are not readable cannot be proved ours.
+      continue
     }
+    if (!stat || stat.pgid !== pgid) continue
+    if (stat.state === "Z") {
+      entries.push({ pid, owned: false, zombie: true })
+      continue
+    }
+    let owned = false
+    let environRead = false
+    try {
+      const environ = proc.read(`/proc/${pid}/environ`)
+      owned = environ.split("\0").includes(tokenEntry)
+      environRead = true
+    } catch {
+      // /proc hides the environment of a zombie (EACCES): the process may have died between
+      // the stat and environ reads. The stat read below classifies it as a zombie instead of
+      // dropping it from the scan, so cleanup cannot return while the dead member exists.
+    }
+    let after: ProcStat | undefined
+    try {
+      after = parseProcStat(proc.read(`/proc/${pid}/stat`))
+    } catch {
+      continue
+    }
+    if (!after || after.pgid !== pgid) continue
+    if (after.state === "Z") {
+      entries.push({ pid, owned: false, zombie: true })
+      continue
+    }
+    entries.push({ pid, owned: environRead && owned, zombie: false })
   }
   return entries
 }
@@ -66,16 +111,26 @@ const signalOwnedProcessGroup = (pgid: number, token: string, signal: NodeJS.Sig
   }
 }
 
-const waitForProcessGroupEmpty = async (
+export const waitForProcessGroupEmpty = async (
   pgid: number,
   token: string,
-  timeoutMs: number
+  timeoutMs: number,
+  proc: ProcReader = defaultProc
 ): Promise<void> => {
   const deadline = Date.now() + timeoutMs
+  let foreignPolls = 0
   for (;;) {
-    const entries = scanProcessGroup(pgid, token)
+    const entries = scanProcessGroup(pgid, token, proc)
     if (entries.length === 0) return
-    if (!entries.some((entry) => entry.owned) && entries.some((entry) => !entry.zombie)) return
+    if (!entries.some((entry) => entry.owned) && entries.every((entry) => !entry.zombie)) {
+      // A recycled process-group ID can contain only foreign live processes. Confirm on a second
+      // poll so one inconsistent read of a dying owned process is never mistaken for a foreign
+      // group and never leaves a real member behind.
+      foreignPolls += 1
+      if (foreignPolls >= 2) return
+    } else {
+      foreignPolls = 0
+    }
     if (Date.now() >= deadline) {
       throw new Error(`Playwright process group ${pgid} did not exit`)
     }
