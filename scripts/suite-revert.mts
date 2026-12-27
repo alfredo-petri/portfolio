@@ -32,6 +32,9 @@ const GATE_JOB = "ci"
 const WEB_FLOW = { login: "web-flow", id: 19864447 }
 
 const SHA = /^[0-9a-f]{40}$/
+// The page size of every list: a list that fills it may go on.
+const PAGE = 100
+
 const CHANGESETS = ".changeset"
 const PULL_REQUEST_REF = /^refs\/pull\/[1-9]\d*\/merge$/
 // A name that Changesets consumes: it ignores README.md in any case and hidden files.
@@ -54,6 +57,8 @@ export type FailureProof = {
   suiteId: number
   repositoryId: number
   attempts: [number, number]
+  // Pull requests whose head is the failed commit: their results say nothing about the push.
+  sideRuns: { id: number; headRepositoryId: number }[]
   failures: string[]
 }
 
@@ -364,6 +369,9 @@ const failedSteps = (
   return found
 }
 
+const property = (value: unknown, ...path: string[]): unknown =>
+  path.reduce<unknown>((own, key) => (isObject(own) ? own[key] : undefined), value)
+
 // Positive proof from the Actions API that the exact push on main failed for good: at least two
 // attempts, every one of them ended as failure, and the last two in the same step of the same job.
 export const provePersistentFailure = (
@@ -373,9 +381,18 @@ export const provePersistentFailure = (
 ): FailureProof => {
   if (!SHA.test(sha)) throw new Error(`invalid failed SHA ${sha}`)
   const runs = completeList(api.runs(repository, sha), "workflow_runs")
+  if (new Set(runs.map(({ id }) => id)).size !== runs.length) {
+    throw new Error(`the Product CI runs of ${sha} have a repeated id`)
+  }
   for (const run of runs) {
     if (run.head_sha !== sha || run.path !== PRODUCT_CI_WORKFLOW) {
       throw new Error(`run ${String(run.id)} is not a Product CI run of ${sha}`)
+    }
+    if (run.event === "pull_request") continue
+    if (run.event !== "push" && run.event !== "workflow_dispatch") {
+      throw new Error(
+        `run ${String(run.id)} of ${sha} has the unexpected event ${String(run.event)}`
+      )
     }
     if (run.status !== "completed") throw new Error(`run ${String(run.id)} is still pending`)
     if (run.conclusion !== "failure") {
@@ -430,15 +447,28 @@ export const provePersistentFailure = (
       `the last two attempts of run ${runId} share no failed step outside the ${GATE_JOB} job`
     )
   }
+  const sideRuns = runs
+    .filter(({ event }) => event === "pull_request")
+    .map((run) => {
+      const { id } = run
+      const headRepositoryId = property(run, "head_repository", "id")
+      if (
+        !isId(id) ||
+        !isText(run.head_branch) ||
+        completeRepository(run.repository, repository)?.id !== repositoryId ||
+        !isId(headRepositoryId) ||
+        !isText(property(run, "head_repository", "full_name"))
+      ) {
+        throw new Error(`pull request run ${String(id)} of ${sha} has no complete identity`)
+      }
+      return { id, headRepositoryId }
+    })
   const labels = common.map((step) => {
     const [job, , name] = JSON.parse(step) as [string, number, string]
     return `${job} / ${name}`
   })
-  return { runId, suiteId, repositoryId, attempts: [last - 1, last], failures: labels }
+  return { runId, suiteId, repositoryId, attempts: [last - 1, last], sideRuns, failures: labels }
 }
-
-const property = (value: unknown, ...path: string[]): unknown =>
-  path.reduce<unknown>((own, key) => (isObject(own) ? own[key] : undefined), value)
 
 // Git shows a single parent for a squash, for a rebase of one commit and for a direct push alike.
 // GitHub tells them apart: the check suite records the push from A to B, one merged pull request
@@ -489,8 +519,24 @@ export const proveSquash = (
   }
 
   const pulls = api.pulls(repository, failed)
-  const number = Array.isArray(pulls) ? property(pulls[0], "number") : undefined
-  if (!Array.isArray(pulls) || pulls.length !== 1 || !isId(number)) {
+  if (
+    !Array.isArray(pulls) ||
+    pulls.length >= PAGE ||
+    !pulls.every(
+      (pull) =>
+        isId(property(pull, "number")) &&
+        isText(property(pull, "base", "ref")) &&
+        (property(pull, "merge_commit_sha") === null || isText(property(pull, "merge_commit_sha")))
+    )
+  ) {
+    throw new Error(`the pull requests of ${failed} are malformed or incomplete`)
+  }
+  const origins = (pulls as unknown[]).filter(
+    (pull) =>
+      property(pull, "merge_commit_sha") === failed && property(pull, "base", "ref") === "main"
+  )
+  const number = property(origins[0], "number")
+  if (origins.length !== 1 || !isId(number)) {
     throw new Error(`expected one pull request that introduced ${failed}`)
   }
   const pull = api.pull(repository, number)
@@ -593,12 +639,21 @@ export const certifiedRevert = (
   const revert = squashRevert(base, options.root, options.env)
   const { failed, certified } = revert
   const { repository } = certified
-  // An inventory exists only after a complete success, even if it expired or was superseded.
   const artifacts = completeArtifacts(api.artifacts(repository))
-  if (artifacts.some(({ workflow_run: run }) => run.head_sha === failed)) {
-    throw new Error(`${failed} already published an inventory, so it did not always fail`)
-  }
   const failure = provePersistentFailure(repository, failed, api)
+  // An inventory exists only after a complete success, even if it expired or was superseded. Only
+  // one of a pull request that is known to be beside main leaves the failure of the push standing.
+  const beside = ({ workflow_run: run }: Artifact): boolean =>
+    run.repository_id === failure.repositoryId &&
+    failure.sideRuns.some(
+      ({ id, headRepositoryId }) => id === run.id && headRepositoryId === run.head_repository_id
+    )
+  const published = artifacts.filter(({ workflow_run: run }) => run.head_sha === failed)
+  if (!published.every(beside)) {
+    throw new Error(
+      `there is an inventory of ${failed} that does not come from a side pull request, so the push did not always fail`
+    )
+  }
   const { pull } = proveSquash(revert, failure, api)
   const inventory = certifiedInventory(certified, failure.repositoryId, artifacts, api)
   return { revert, failure, pull, inventory }

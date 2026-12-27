@@ -237,7 +237,8 @@ if (args.includes("--paginate")) {
   const runs = fs.existsSync(own) ? own : path.join(dir, "push-runs.json")
   process.stdout.write(fs.existsSync(runs) ? fs.readFileSync(runs, "utf8") : JSON.stringify({ total_count: 0, workflow_runs: [] }))
 } else if (/\\/actions\\/runs\\/\\d+$/.test(args[1] || "")) {
-  process.stdout.write(fs.readFileSync(path.join(dir, "run.json"), "utf8"))
+  const own = path.join(dir, "run-" + args[1].split("/").at(-1) + ".json")
+  process.stdout.write(fs.readFileSync(fs.existsSync(own) ? own : path.join(dir, "run.json"), "utf8"))
 } else if (/\\/(commits\\/[0-9a-f]{40}|pulls\\/\\d+)$/.test(args[1] || "")) {
   const name = args[1].split("/").slice(-2).join("-") + ".json"
   process.stdout.write(fs.readFileSync(path.join(dir, name), "utf8"))
@@ -996,7 +997,7 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         commit: { tree: { sha: tree }, verification: { verified: true, reason: "valid" } },
       },
       [`commits-${proposed}`]: { sha: proposed, commit: { tree: { sha: tree } } },
-      [`commits-${sha}-pulls`]: [{ number: 1 }],
+      [`commits-${sha}-pulls`]: [{ number: 1, merge_commit_sha: sha, base: { ref: "main" } }],
       "pulls-1": {
         number: 1,
         merged: true,
@@ -1043,6 +1044,75 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       failedAttempts(fake, failed)
       squashOf(fake, failed, certified, treeOf(failed))
 
+      // A pull request to another branch, with the failed commit as its head, ended green.
+      const failedInventory = compileInventory(generateReports(root), {
+        repository: REPO,
+        commit: failed,
+        tree: treeOf(failed),
+      })
+      const artifactsFile = join(fake.dir, "artifacts.jsonl")
+      const ofParent = readFileSync(artifactsFile, "utf8")
+      const parentRun = readFileSync(join(fake.dir, "run.json"), "utf8")
+      installArtifact(fake, { artifactId: 52, runId: 62, sha: failed, inventory: failedInventory })
+      writeFileSync(artifactsFile, ofParent + readFileSync(artifactsFile, "utf8"))
+      writeFileSync(join(fake.dir, "run.json"), parentRun)
+      const sideRun = mainPushRun(failed, { id: 62, event: "pull_request", head_branch: "side" })
+      writeFileSync(join(fake.dir, "run-62.json"), JSON.stringify(sideRun))
+      const runsFile = join(fake.dir, `runs-${failed}.json`)
+      const [redRun] = JSON.parse(readFileSync(runsFile, "utf8")).workflow_runs as [
+        Record<string, unknown>,
+      ]
+      const greenRun = mainPushRun(failed, { id: 901 })
+      const failedRuns = (...runs: Record<string, unknown>[]): void =>
+        writeFileSync(runsFile, JSON.stringify({ total_count: runs.length, workflow_runs: runs }))
+      failedRuns(sideRun, redRun)
+
+      // An ordinary successor cannot inherit that green result on main; only a stacked pull request
+      // or a green push of the same commit makes the inventory usable.
+      git(root, "checkout", "--quiet", "-b", "ordinary")
+      write(root, "docs/ordinary.md", "ordinary\n")
+      const ordinary = commit(root, "ordinary successor")
+      const ordinaryPush = {
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_EVENT_BEFORE: failed,
+        GITHUB_SHA: ordinary,
+      }
+      git(root, "checkout", "--quiet", "--detach", failed)
+      git(root, "merge", "--quiet", "--no-edit", "--no-ff", "ordinary")
+      const ordinaryPull = {
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_REF: "refs/pull/3/merge",
+        GITHUB_SHA: git(root, "rev-parse", "HEAD").trim(),
+        GITHUB_BASE_REF: "main",
+        GITHUB_BASE_SHA: failed,
+        GITHUB_HEAD_SHA: ordinary,
+      }
+      const ordinaryResult = (
+        event: Record<string, string> & { GITHUB_SHA: string },
+        accepted: boolean
+      ): void => {
+        git(root, "checkout", "--quiet", "--detach", event.GITHUB_SHA)
+        rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+        const result = runVerify(root, fake, event)
+        assert.equal(result.status, accepted ? 0 : 1, result.combined)
+        assert.equal(existsSync(published), accepted)
+        if (!accepted) {
+          assert.match(
+            result.combined,
+            /pull request inventory lacks an independent completed successful Product CI push/
+          )
+        }
+      }
+      ordinaryResult({ ...ordinaryPull, GITHUB_BASE_REF: "next" }, true)
+      failedRuns(sideRun, greenRun)
+      ordinaryResult(ordinaryPush, true)
+      ordinaryResult(ordinaryPull, true)
+      failedRuns(sideRun, redRun)
+      ordinaryResult(ordinaryPush, false)
+      ordinaryResult(ordinaryPull, false)
+      git(root, "checkout", "--quiet", "main")
+
       git(root, "checkout", "--quiet", "-b", "revert")
       rmSync(join(root, added))
       rmSync(join(root, ".changeset/failed-change.md"))
@@ -1087,7 +1157,8 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       refuseMetadata(pullRequest, {
         GITHUB_REF: ["refs/pull/2/head", /only a pull request to main/],
         GITHUB_SHA: [head, /does not name the checked-out commit in GITHUB_SHA/],
-        GITHUB_BASE_REF: ["next", /only a pull request to main/],
+        // Stacked on another branch, it follows the ordinary rule and removes the tests of its base.
+        GITHUB_BASE_REF: ["next", /only a pull request to main|failed-addition.* no longer runs/],
         GITHUB_BASE_SHA: [certified, /does not name the failed squash .* in GITHUB_BASE_SHA/],
         GITHUB_HEAD_SHA: [failed, /does not name the head of the pull request/],
       })
@@ -1141,6 +1212,7 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       failedAttempts(fake, failed, ["failure"])
       refuse(/exact revert exception does not apply: .*at least two attempts/, push)
       failedAttempts(fake, failed)
+      failedRuns(sideRun, redRun)
       rmSync(join(fake.dir, "check-suites-902.json"))
       refuse(
         /exact revert exception does not apply: public read of .*check-suites\/902 failed/,

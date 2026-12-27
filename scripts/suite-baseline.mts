@@ -77,6 +77,9 @@ export type BaseRef = {
   baseSha: string
   baseTree: string
   repository: string
+  // Only for a pull request to a branch other than main. Every other base is a commit of main and
+  // needs its own green push.
+  stacked?: true
 }
 
 export const repositoryFromGit = (root: string): string => {
@@ -217,7 +220,9 @@ export const resolveBaseRef = (root = ROOT, env: NodeJS.ProcessEnv = process.env
   }
   const parent = git(root, ["rev-parse", "HEAD^1"]).trim()
   const baseTree = git(root, ["rev-parse", `${parent}^{tree}`]).trim()
-  return { baseSha: parent, baseTree, repository }
+  const target = env.GITHUB_BASE_REF?.trim() ?? ""
+  const stacked = env.GITHUB_EVENT_NAME === "pull_request" && target !== "" && target !== "main"
+  return { baseSha: parent, baseTree, repository, ...(stacked ? { stacked } : {}) }
 }
 
 // The commit and tree of the repository tree that this CI tested, suitable for the inventory artifact.
@@ -250,6 +255,17 @@ export const testedCommit = (
   return { commit, tree }
 }
 
+// What certifies a base on main: a completed successful push of that exact commit. A pull request
+// that has the same commit as its head never stands in for it.
+const isCertifiedPush = (
+  run: WorkflowRun,
+  expected: { sha: string; repository: string }
+): boolean =>
+  mainPushRunProblems(run, expected).length === 0 &&
+  Number.isSafeInteger(run.id) &&
+  run.id > 0 &&
+  completeRepository(run.repository, expected.repository) !== undefined
+
 export type ArtifactSelection = { candidates: number; valid: Artifact[]; errors: string[] }
 
 // Validates the provenance metadata of all artifacts of the exact base SHA. Ancestor artifacts and
@@ -262,8 +278,16 @@ export const selectInventoryArtifacts = (options: {
   // Independent successful push-on-main runs for the exact base SHA. Required to trust any
   // workflow_dispatch artifact, both during recovery and when that artifact later becomes a base.
   mainPushRuns?: readonly WorkflowRun[]
+  // False only for a stacked pull request and for the fixed adoption reference.
+  requireMainPush?: boolean
 }): ArtifactSelection => {
-  const { baseSha, repository, artifacts } = options
+  const { baseSha, repository, artifacts, requireMainPush = true } = options
+  const hasGreenPush = (run: WorkflowRun): boolean =>
+    (options.mainPushRuns ?? []).some(
+      (push) =>
+        isCertifiedPush(push, { sha: baseSha, repository }) &&
+        push.repository.id === run.repository?.id
+    )
   const runOf = (id: number): WorkflowRun | undefined =>
     options.runs instanceof Map
       ? options.runs.get(id)
@@ -277,6 +301,13 @@ export const selectInventoryArtifacts = (options: {
   for (const artifact of candidates) {
     const problems: string[] = []
     if (artifact.expired) problems.push("artifact expired")
+    if (
+      requireMainPush &&
+      (typeof artifact.expired !== "boolean" ||
+        completeArtifactWorkflowRun(artifact.workflow_run) === undefined)
+    ) {
+      problems.push("artifact with incomplete identity or expiration")
+    }
     const run = runOf(artifact.workflow_run.id)
     if (!run) {
       problems.push("workflow run metadata missing")
@@ -294,11 +325,26 @@ export const selectInventoryArtifacts = (options: {
         if (run.head_branch !== "main") {
           problems.push(`manual recovery dispatch is not on main (${String(run.head_branch)})`)
         }
-        if (!findMainPushApproval(options.mainPushRuns ?? [], { sha: baseSha, repository })) {
+        const proven = requireMainPush
+          ? hasGreenPush(run)
+          : findMainPushApproval(options.mainPushRuns ?? [], { sha: baseSha, repository })
+        if (!proven) {
           problems.push(
             "manual recovery dispatch lacks an independent completed successful Product CI push on main for the exact base SHA"
           )
         }
+      }
+      if (requireMainPush && run.event === "pull_request" && !hasGreenPush(run)) {
+        problems.push(
+          "pull request inventory lacks an independent completed successful Product CI push on main for the exact base SHA"
+        )
+      }
+      if (
+        requireMainPush &&
+        run.event === "push" &&
+        !isCertifiedPush(run, { sha: baseSha, repository })
+      ) {
+        problems.push("run is not a certified push on main")
       }
       if (run.repository?.full_name !== repository) {
         problems.push(`different repository ${String(run.repository?.full_name)}`)
@@ -662,6 +708,7 @@ export const fetchAdoptionReference = (
     repository: reference.repository,
     artifacts: [artifact],
     runs: new Map([[run.id, run]]),
+    requireMainPush: false,
   })
   fixedProblems.push(...selection.errors)
   if (selection.candidates !== 1 || selection.valid.length !== 1) {
@@ -775,9 +822,11 @@ export const fetchBaseInventory = (
       runs.set(artifact.workflow_run.id, api.run(expected.repository, artifact.workflow_run.id))
     }
   }
-  const needsMainPushApproval = candidates.some(
-    (artifact) => runs.get(artifact.workflow_run.id)?.event === "workflow_dispatch"
-  )
+  const requireMainPush = expected.stacked !== true
+  const needsMainPushApproval = candidates.some((artifact) => {
+    const event = runs.get(artifact.workflow_run.id)?.event
+    return event === "workflow_dispatch" || (requireMainPush && event === "pull_request")
+  })
   let mainPushRuns: readonly WorkflowRun[] | undefined
   if (needsMainPushApproval) {
     try {
@@ -795,6 +844,7 @@ export const fetchBaseInventory = (
     artifacts,
     runs,
     ...(mainPushRuns === undefined ? {} : { mainPushRuns }),
+    requireMainPush,
   })
   if (selection.candidates === 0) {
     throw new Error(

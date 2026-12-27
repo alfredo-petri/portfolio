@@ -237,11 +237,11 @@ const artifact = (changes: Partial<Artifact> = {}): Artifact => ({
 const run = (changes: Partial<WorkflowRun> = {}): WorkflowRun => ({
   id: 20,
   path: ".github/workflows/ci.yml",
-  event: "pull_request",
+  event: "push",
   status: "completed",
   conclusion: "success",
   head_sha: BASE_SHA,
-  head_branch: "feature",
+  head_branch: "main",
   repository: { id: REPO_ID, full_name: REPO },
   head_repository: { id: REPO_ID, full_name: REPO },
   ...changes,
@@ -479,6 +479,128 @@ describe("provenance of the base inventory", () => {
           mainPushRuns: [dispatchRun],
         }),
       /manual recovery dispatch lacks an independent completed successful Product CI push on main/
+    )
+  })
+
+  it("accepts the inventory of a pull request for a base on main only with its own green push", () => {
+    const expected = { baseSha: BASE_SHA, baseTree: BASE_TREE, repository: REPO }
+    const side = run({ id: 21, event: "pull_request", head_branch: "side" })
+    const owned = { ...artifact().workflow_run, id: 21 }
+    const api = (changes: Partial<NonNullable<Parameters<typeof fetchBaseInventory>[1]>> = {}) => ({
+      artifacts: () => [artifact({ workflow_run: owned })],
+      run: () => side,
+      download: (): unknown => candidate(),
+      mainPushRuns: () => [run()],
+      ...changes,
+    })
+    assert.deepEqual(fetchBaseInventory(expected, api()), candidate())
+    // The proof comes from the list of runs: a failure beside the green push does not hide it.
+    const failed = run({ id: 22, conclusion: "failure" })
+    assert.deepEqual(
+      fetchBaseInventory(expected, api({ mainPushRuns: () => [failed, side, run()] })),
+      candidate()
+    )
+
+    const other = { id: 7, full_name: REPO }
+    const anonymous = { full_name: REPO }
+    const refused: [string, Partial<WorkflowRun>[]][] = [
+      ["no push", []],
+      ["the pull request itself", [side]],
+      ["failure", [{ conclusion: "failure" }]],
+      ["cancelled", [{ conclusion: "cancelled" }]],
+      ["pending", [{ status: "in_progress", conclusion: null }]],
+      ["other SHA", [{ head_sha: PARENT_SHA }]],
+      ["other branch", [{ head_branch: "side" }]],
+      ["dispatch", [{ event: "workflow_dispatch" }]],
+      ["other workflow", [{ path: ".github/workflows/docs.yml" }]],
+      ["fork", [{ head_repository: { id: 7, full_name: "f/portfolio" } }]],
+      ["other repository", [{ repository: { id: 7, full_name: "f/portfolio" } }]],
+      ["no repository ids", [{ repository: anonymous, head_repository: anonymous }]],
+      ["no head repository id", [{ head_repository: anonymous }]],
+      ["other repository ids", [{ repository: other, head_repository: other }]],
+      ["no run id", [{ id: undefined as unknown as number }]],
+    ]
+    for (const [name, runs] of refused) {
+      assert.throws(
+        () =>
+          fetchBaseInventory(
+            expected,
+            api({ mainPushRuns: () => runs.map((changes) => run(changes)) })
+          ),
+        /pull request inventory lacks an independent completed successful Product CI push on main/,
+        name
+      )
+    }
+    assert.throws(
+      () =>
+        fetchBaseInventory(
+          expected,
+          api({
+            mainPushRuns: () => {
+              throw new Error("actions API unavailable")
+            },
+          })
+        ),
+      /Could not verify the independent main push approval.*actions API unavailable/
+    )
+    // The proof does not replace the validation of the inventory itself.
+    for (const [changes, pattern] of [
+      [{ download: () => candidate(PARENT_SHA) }, /is not the exact base SHA/],
+      [{ run: () => ({ ...side, conclusion: "failure" }) }, /run not successful/],
+      [
+        {
+          artifacts: () => [artifact({ workflow_run: owned }), artifact({ id: 11 })],
+          run: (_repository: string, id: number) => (id === 21 ? side : run()),
+          download: ({ id }: Artifact) =>
+            id === 11 ? candidate() : { ...candidate(), outcomes: [], counts: {} },
+        },
+        /Invalid test-inventory/,
+      ],
+    ] as const) {
+      assert.throws(() => fetchBaseInventory(expected, api(changes)), pattern)
+    }
+
+    // A push on main proves itself, but only with a complete identity.
+    const own = (artifactChange: Partial<Artifact>, runChange: Partial<WorkflowRun> = {}) =>
+      fetchBaseInventory(expected, {
+        ...api({ mainPushRuns: () => [] }),
+        artifacts: () => [artifact(artifactChange)],
+        run: () => run(runChange),
+      })
+    assert.deepEqual(own({}), candidate())
+    const incomplete = { ...artifact().workflow_run, repository_id: undefined as unknown as number }
+    for (const [artifactChange, runChange, pattern] of [
+      [{}, { head_branch: "side" }, /is not a certified push on main/],
+      [{}, { repository: anonymous, head_repository: anonymous }, /is not a certified push on/],
+      [{ workflow_run: incomplete }, {}, /incomplete identity or expiration/],
+      [{ expired: undefined as unknown as boolean }, {}, /incomplete identity or expiration/],
+    ] as const) {
+      assert.throws(() => own(artifactChange, runChange), pattern)
+    }
+
+    // The selection is strict unless the caller says otherwise.
+    assert.throws(
+      () =>
+        selectInventoryArtifact({
+          baseSha: BASE_SHA,
+          repository: REPO,
+          artifacts: [artifact({ workflow_run: owned })],
+          runs: [side],
+        }),
+      /pull request inventory lacks an independent/
+    )
+
+    // A pull request stacked on another branch keeps its own rule.
+    const stacked = { ...expected, stacked: true as const }
+    const unproven = api({ mainPushRuns: () => [] })
+    assert.deepEqual(fetchBaseInventory(stacked, unproven), candidate())
+    assert.throws(
+      () =>
+        fetchBaseInventory(stacked, {
+          ...unproven,
+          run: () => run({ id: 21, event: "workflow_dispatch" }),
+        }),
+      /manual recovery dispatch lacks an independent/
     )
   })
 
@@ -1032,6 +1154,22 @@ describe("Git identity of the tested tree", () => {
         /differs from its head tree/
       )
       assert.equal(resolveBaseRef(root, { ...env, GITHUB_REPOSITORY: REPO }).baseSha, firstParent)
+      // Only a pull request to another named branch is stacked; anything else has a base on main.
+      for (const [event, base, stacked] of [
+        ["pull_request", "next", true],
+        ["pull_request", "main", undefined],
+        ["pull_request", "", undefined],
+        ["pull_request", undefined, undefined],
+        [undefined, "next", undefined],
+      ] as const) {
+        const resolved = resolveBaseRef(root, {
+          ...env,
+          GITHUB_REPOSITORY: REPO,
+          GITHUB_EVENT_NAME: event,
+          GITHUB_BASE_REF: base,
+        })
+        assert.equal(resolved.stacked, stacked, `${event} ${base}`)
+      }
       // On an up-to-date feature, merge tree equals the feature tree.
       const root2 = mkdtempSync(join(tmpdir(), "suite-baseline-git2-"))
       try {
@@ -1342,7 +1480,7 @@ const squashApi = (
       ...changes.suite,
     }),
     commit: (_repository, sha) => ({ sha, ...(sha === failed ? squash : proposed) }),
-    pulls: () => changes.pulls ?? [{ number: 1 }],
+    pulls: () => changes.pulls ?? [{ number: 1, merge_commit_sha: failed, base: { ref: "main" } }],
     pull: () => ({
       number: 1,
       merged: true,
@@ -1693,7 +1831,13 @@ describe("exact revert of a failed squash", () => {
   it("requires two final attempts that failed in the same step and no success", () => {
     const prove = (changes?: Parameters<typeof failureApi>[0]) =>
       provePersistentFailure(REPO, BASE_SHA, failureApi(changes))
-    const proven = { runId: 20, suiteId: 30, repositoryId: REPO_ID, failures: ["db / Test"] }
+    const proven = {
+      runId: 20,
+      suiteId: 30,
+      repositoryId: REPO_ID,
+      sideRuns: [],
+      failures: ["db / Test"],
+    }
     assert.deepEqual(prove(), { ...proven, attempts: [1, 2] })
     assert.deepEqual(prove({ attempts: [1, 2, 3].map((attempt) => failedPush(attempt)) }), {
       ...proven,
@@ -1758,15 +1902,29 @@ describe("exact revert of a failed squash", () => {
         listOf("workflow_runs", [{ ...last, conclusion: "success" }]),
         /ended as success/,
       ],
-      ["no push", listOf("workflow_runs", [{ ...last, event: "schedule" }]), /one Product CI push/],
+      [
+        "no push",
+        listOf("workflow_runs", [{ ...last, event: "workflow_dispatch" }]),
+        /one Product CI push/,
+      ],
       ["two pushes", listOf("workflow_runs", [last, { ...last, id: 21 }]), /one Product CI push/],
       [
-        "success of another event",
+        "unknown event",
+        listOf("workflow_runs", [last, { ...last, id: 21, event: undefined }]),
+        /un/,
+      ],
+      [
+        "dispatch that passed",
         listOf("workflow_runs", [
           last,
-          { ...last, id: 21, event: "pull_request", conclusion: "success" },
+          { ...last, id: 21, event: "workflow_dispatch", conclusion: "success" },
         ]),
         /run 21 of .* ended as success/,
+      ],
+      [
+        "repeated id",
+        listOf("workflow_runs", [last, { ...last, event: "pull_request" }]),
+        /repeated/,
       ],
       [
         "other SHA",
@@ -1787,6 +1945,45 @@ describe("exact revert of a failed squash", () => {
     for (const [name, runs, pattern] of rejectedRuns) {
       assert.throws(() => prove({ runs }), pattern, name)
     }
+
+    // A pull request with the failed commit as its head proves nothing about the push on main.
+    const side = {
+      ...run({ id: 21, event: "pull_request", head_branch: "side" }),
+      run_attempt: 1,
+    }
+    const beside = (changes: Json = {}) =>
+      prove({ runs: listOf("workflow_runs", [{ ...side, ...changes }, last]) })
+    for (const changes of [
+      {},
+      { conclusion: "failure" },
+      { status: "in_progress", conclusion: null },
+    ]) {
+      assert.deepEqual(beside(changes), {
+        ...proven,
+        attempts: [1, 2],
+        sideRuns: [{ id: 21, headRepositoryId: REPO_ID }],
+      })
+    }
+    assert.deepEqual(beside({ head_repository: { id: 7, full_name: "fork/portfolio" } }).sideRuns, [
+      { id: 21, headRepositoryId: 7 },
+    ])
+    for (const changes of [
+      { id: undefined },
+      { repository: null },
+      { repository: { full_name: REPO } },
+      { repository: { id: 7, full_name: REPO } },
+      { repository: { id: 7, full_name: "fork/portfolio" } },
+      { head_repository: null },
+      { head_repository: { full_name: REPO } },
+      { head_repository: { id: 7 } },
+      { head_branch: undefined },
+    ]) {
+      assert.throws(() => beside(changes), /pull request run .* has no complete identity/)
+    }
+    assert.throws(
+      () => prove({ runs: listOf("workflow_runs", [side]) }),
+      /expected one Product CI push run/
+    )
 
     const jobs = (first: Json[], second: Json[]) => ({
       jobs: [listOf("jobs", first), listOf("jobs", second)],
@@ -1881,6 +2078,16 @@ describe("exact revert of a failed squash", () => {
     const prove = (changes: Parameters<typeof squashApi>[1] = {}) =>
       proveSquash(revert, { suiteId: 30, repositoryId: REPO_ID }, squashApi(revert, changes))
     assert.deepEqual(prove(), { pull: 1 })
+    // Pull requests that only have the failed commit as their head did not introduce it.
+    const origin = (number: number): Json => ({
+      number,
+      merge_commit_sha: BASE_SHA,
+      base: { ref: "main" },
+    })
+    const side = { number: 3, merge_commit_sha: HEAD_SHA, base: { ref: "next" } }
+    const unmerged = { number: 4, merge_commit_sha: null, base: { ref: "main" } }
+    const forwarded = { number: 5, merge_commit_sha: BASE_SHA, base: { ref: "next" } }
+    assert.deepEqual(prove({ pulls: [side, unmerged, origin(1), forwarded] }), { pull: 1 })
 
     const inner = { tree: { sha: BASE_TREE }, verification: { verified: true, reason: "valid" } }
     const unsigned = { ...inner, verification: { verified: false, reason: "unsigned" } }
@@ -1945,8 +2152,22 @@ describe("exact revert of a failed squash", () => {
       ],
       // The web editor signs a direct commit too, but no pull request introduced it.
       ["direct commit", { pulls: [] }, /expected one pull request/],
-      ["two pull requests", { pulls: [{ number: 1 }, { number: 2 }] }, /expected one pull/],
-      ["malformed pull requests", { pulls: { message: "Not Found" } }, /expected one pull/],
+      ["two pull requests", { pulls: [origin(1), origin(2)] }, /expected one pull/],
+      ["only a side pull request", { pulls: [side] }, /expected one pull/],
+      ["unidentified pull request", { pulls: [origin(1), { number: 2 }] }, /malformed/],
+      [
+        "pull request without merge commit",
+        { pulls: [origin(1), { ...origin(2), merge_commit_sha: undefined }] },
+        /malformed/,
+      ],
+      ["pull request without number", { pulls: [{ ...origin(1), number: null }] }, /malformed/],
+      [
+        "pull request without base",
+        { pulls: [origin(1), { ...origin(2), base: null }] },
+        /malformed/,
+      ],
+      ["full page", { pulls: [origin(1), ...Array<Json>(99).fill(side)] }, /malformed/],
+      ["malformed pull requests", { pulls: { message: "Not Found" } }, /malformed/],
       ["other number", { pull: { number: 2 } }, /was not merged into main/],
       ["open pull request", { pull: { merged: false } }, /was not merged into main/],
       ["other merge", { pull: { merge_commit_sha: HEAD_SHA } }, /was not merged into main/],
@@ -2040,7 +2261,7 @@ describe("exact revert of a failed squash", () => {
         [
           "inventory of the failed squash",
           stored({}, { expired: true, workflow_run: { ...owned, head_sha: failed } }),
-          /already published/,
+          /inventory of .* that does not come from a side pull request/,
         ],
         ["none", stored(), /No test-inventory artifact for the exact base/],
         ["expired", stored({ expired: true }), /artifact expired/],
@@ -2087,6 +2308,35 @@ describe("exact revert of a failed squash", () => {
       }
       for (const [name, changes, pattern] of artifacts) {
         assert.throws(() => certify(changes), pattern, name)
+      }
+
+      // The green inventory of a pull request whose head is the failed commit changes nothing, but it
+      // has to be identified beyond doubt.
+      const sideRun = {
+        ...run({ id: 21, event: "pull_request", head_branch: "side", head_sha: failed }),
+        run_attempt: 1,
+      }
+      const sideOwned = { ...owned, id: 21, head_sha: failed }
+      const beside = (runChange: Json = {}, artifactChange: Json = {}): Partial<RevertApi> => ({
+        ...stored({}, { id: 11, workflow_run: { ...sideOwned, ...artifactChange } }),
+        runs: (_repository, sha) =>
+          sha === certified
+            ? listOf("workflow_runs", [push20])
+            : listOf("workflow_runs", [{ ...sideRun, ...runChange }, ofFailed(failedPush(2))]),
+      })
+      assert.deepEqual(certify(beside()).inventory, inventory)
+      for (const [name, changes] of [
+        ["dispatch", beside({ event: "workflow_dispatch", conclusion: "failure" })],
+        ["push", beside({}, { id: 20 })],
+        ["unknown run", beside({}, { id: 22 })],
+        ["other repository", beside({}, { repository_id: 7 })],
+        ["other head repository", beside({}, { head_repository_id: 7 })],
+      ] as const) {
+        assert.throws(
+          () => certify(changes),
+          /inventory of .* that does not come from a side pull request/,
+          name
+        )
       }
 
       // The parent needs its own approval: nothing else on main stands in for it.
