@@ -104,8 +104,17 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RB6 | Blocos aceitos: parágrafo, títulos 2 a 4, listas, citação, linha, quebra, código e tabela; imagem entra na P4m (RM4). Marcas negrito, itálico, código e link. Nenhum conteúdo executa script. | Node, navegador |
 | RB7 | Código tem idioma, rolagem própria alcançável por teclado e realce com contraste de 4,5:1 nos dois temas. Tabela larga rola dentro da própria região nomeada. | Node, navegador |
 | RB8 | Publicar, atualizar ou retirar aparece em até **10 s** para uma requisição nova e em até **70 s** para quem já tinha a página em cache, sem build, deploy ou reinício. | Node, banco, navegador |
-| RB9 | Artigo inexistente ou não publicado neste idioma responde `404`. Se o slug está publicado no outro idioma, a página diz que não há tradução, com o título original e `lang`, e o link; se não está, é o `404` comum. Sempre `404`, nunca `200` (RB9b). | banco, navegador |
-| RB9b | **Existência no outro idioma:** 1. Lista do idioma pedido, pela chave `lista:<idioma>`. Completa e sem o slug: 2. lista do outro idioma, pela mesma chave de cache. Nele: `404` com RB9. Também ausente e completa: `404` comum, cacheado. 3. Se a lista do outro idioma estiver incompleta, for indisponível ou estiver fechada, uma busca por slug no outro idioma, pelo mesmo orçamento de 2 simultâneas dos artigos; achou, `404` com RB9; não achou, `404` comum **sem cache**, para não esconder um artigo que acabe de ser publicado; falhou, `404` comum sem link, também sem cache. 4. A lista pedida completa dá `404` comum sem consulta a cada requisição. Um slug publicado nunca é exposto a quem não o alcançaria pela página; slug que não é publicação não existe para o canal. | Node, banco, navegador |
+| RB9 | Artigo não publicado no idioma pedido responde `404`; se existe no outro, a página diz que não há tradução, com o título original marcado com `lang` e o link, senão é o `404` comum. O caminho está em RB9b. | Node, banco, navegador |
+| RB9b | Listas por idioma ficam no cache (`lista:<idioma>`, 10 s); toda busca por slug, achada ou não, fica em `artigo:<idioma>:<slug>` por 10 s, então slug desconhecido repetido não consulta a API. | Node, banco, navegador |
+
+| Lista pedida | Outro idioma | O que se consulta | Resposta | Cache |
+| --- | --- | --- | --- | --- |
+| Completa, sem o slug | Lista completa com o slug | Nada além das listas | `404` com RB9 | Negativa 10 s |
+| Completa, sem o slug | Lista completa sem o slug | Nada além das listas | `404` comum | Negativa 10 s |
+| Completa, sem o slug | Incompleta, indisponível ou fechada | Busca direta no outro idioma (até 2 simultâneas) | Achou: `404` com RB9; não achou: `404` comum; falhou: `404` comum sem link, e pausa de 2 s antes de repetir | Achado e não achado: negativa 10 s |
+| Incompleta, indisponível ou fechada | Qualquer | Busca direta no idioma pedido (até 2 simultâneas) | Achou: `200`; não achou: segue as linhas acima com o outro idioma, e a resposta é `404`; falhou: `503` | Achado 10 s; negativa 10 s |
+| Completa com o slug, que sumiu da API | Qualquer | Busca direta | `200`, ou `404` comum se retirado | Negativa 10 s |
+
 | RB10 | Um documento que o renderer não reconhece responde `500` só naquele artigo e gera um evento sem slug nem conteúdo. | Node, navegador |
 | RB11 | Há no máximo 300 publicações por idioma; o comando recusa a seguinte. Lista lenta, fora do ar ou incompleta não derruba os artigos: **só uma lista completa autoriza `404` sem consultar a API**; nos outros casos, o artigo é buscado pelo slug. | Node, banco |
 
@@ -279,7 +288,7 @@ Conferidos nos comandos da tag v0.7.0. A lista é fechada: coluna ou verbo fora 
 | `event_positions` | Todas | Todas | `last_position` | — |
 | `events` | `organization_id`, `id`, `position` | Todas, inclusive `sequence` e `id` | — | — |
 | `transitions`, `publication_history` | — | Todas, inclusive `id` | — | — |
-| `proposals` | `organization_id`, `id`, `post_id`, `state`, `source_language`, `target_language` | — | `state` | — |
+| `proposals` | Todas | — | `state` | — |
 | `revision_credits` | `organization_id`, `revision_id`, `contributor_id`, `role`, `ordinal` | — | — | — |
 | `contributors` | `organization_id`, `id`, `state`, `avatar_media_key` | — | — | — |
 | `app.access_grant` | As mesmas da API | — | `created_at` | — |
@@ -289,7 +298,8 @@ Conferidos nos comandos da tag v0.7.0. A lista é fechada: coluna ou verbo fora 
 - **Travas de linha:** `SELECT … FOR SHARE` e `FOR UPDATE` exigem `UPDATE` em ao menos uma coluna. Por isso `created_at`, que ninguém altera, aparece em `posts` e em `access_grant`; `revoked_at` fica fora do alcance.
 - **`policy_versions`:** `lockPolicyVersion` faz `INSERT … ON CONFLICT DO NOTHING` e `SELECT … FOR SHARE` até na leitura pública. Alterar o contador só força nova consulta à política, que fica no código do host.
 - **`events` e `RETURNING`:** `insertEvent` devolve `id` e `position`, então essas duas colunas são as únicas com `SELECT` em `events`. Não há `UPDATE` nem `DELETE` em `events`, `transitions` e `publication_history`.
-- **Tabelas de recursos desligados:** salvar rascunho marca propostas pendentes, publicar lê os créditos da revisão e conferir o uso de imagem lê os contribuidores, mesmo com agentes e comunidade desligados.
+- **Tabelas de recursos desligados:** salvar rascunho marca propostas pendentes por `getAgentProposal`, que faz `SELECT *` em `proposals`; publicar lê os créditos da revisão; conferir o uso de imagem lê os contribuidores. Vale mesmo com agentes e comunidade desligados.
+- **Outros `SELECT *`:** revisões, publicações, mídia, termos e suas localizações são lidos inteiros e já têm `SELECT` em todas as colunas. O único `RETURNING` é o `id` e `position` de `events`.
 
 **Quem consegue ler rascunhos no banco:** os logins da API, do backup, da migração e o editorial. Para o visitante, a barreira é a biblioteca, a política, o canal e os testes. RLS foi rejeitada: com `--enable-row-security`, o `pg_dump` funcionaria sem `BYPASSRLS`, mas uma política incompleta omitiria linhas do dump, e as contagens, lidas pelo mesmo login, concordariam com ele.
 
@@ -441,7 +451,7 @@ Erros usam o envelope da P2: `400 validation_failed`, `404 not_found`, `503 unav
 - **Slots:** a web tenta o último slot que respondeu. Socket ausente, conexão recusada ou cortada antes da resposta e `503` levam ao outro na hora. Com 1 s sem resposta, ela pergunta também ao outro, usa a primeira resposta válida e cancela a que sobrar. Em operação normal só um slot existe, então não há trabalho dobrado. `400`, `404` e `409` são respostas válidas e não trocam de slot.
 - **Prazos:** a página espera no máximo 2 s. A busca segue por até 5 s, mesmo que a página já tenha respondido `503`, e serve ao visitante seguinte; sem isso, uma lista lenta nunca ficaria pronta. Resposta de até 2 MiB.
 - **Trabalho da lista:** o Scriptum faz cerca de duas consultas por artigo e não aceita cancelamento. A API monta a lista em páginas de 50, com 1 s de limite por consulta no PostgreSQL. Entre páginas, para se a web cancelou a busca ou se o processo está encerrando. Há uma montagem por idioma ou termo de cada vez, e as montagens usam no máximo 2 das 4 conexões do pool; as outras ficam para os artigos.
-- **Orçamento de consultas:** uma página faz no máximo duas chamadas de lista (as duas chaves de cache) e uma busca direta; cada chave conta uma vez por 10 s, então um slug desconhecido nos dois idiomas não gera consulta a cada requisição.
+- **Orçamento de consultas:** uma página faz no máximo duas chamadas de lista e uma busca direta. Achados, negativas e falhas seguem o cache de RB9b; um slug desconhecido nos dois idiomas não gera consulta a cada requisição nem com lista incompleta.
 - **Observabilidade:**
 
 ### Configuração
@@ -631,7 +641,7 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-12 | Publicar, atualizar e retirar com os processos no ar: visível em até 10 s, sem reinício; cabeçalho de cache de 60 s | RB8 | P4j | banco, navegador |
 | CA-13 | Lista vazia em um e nos dois idiomas, com status, cache, menu e sitemap; paginação, `page` inválida, busca com acento e com 101 caracteres; categoria, tag, as duas juntas e termo desconhecido, este sem chamada à API | RB1, RB2, RB3, RB4, RX6 | P4j | Node, navegador |
 | CA-14 | Artigo com todos os blocos de RB6, sem imagem; tempo de leitura e sumário nos limites; bloco desconhecido afeta só aquele artigo. A imagem é testada em CA-33 | RB5, RB6, RB7, RB10 | P4j | Node, navegador |
-| CA-15 | Slug publicado só no outro idioma, slug igual nos dois com artigos diferentes e slug inexistente nos dois: status `404` nos três; só no primeiro há título original com `lang` e link. Outro idioma com lista completa, incompleta, indisponível e fechada; encontrado e não encontrado pela busca direta; conferir que o `404` comum com a outra lista completa vem do cache e que o não encontrado sem resposta não é cacheado | RB9, RB9b, RG3 | P4j | banco, navegador |
+| CA-15 | Slug publicado só no outro idioma, slug igual nos dois e slug inexistente nos dois: `404` nos três; só o primeiro traz título com `lang` e link. As linhas da tabela de RB9b, com a lista pedida e a outra completa, incompleta, indisponível e fechada. Slugs desconhecidos repetidos com lista incompleta ou indisponível: uma consulta a cada 10 s, não a cada requisição, e `503` só quando a busca falha | RB9, RB9b, RG3 | P4j | banco, navegador |
 | CA-16 | Título, resumo, código, link e termo com HTML, aspas e `</script>` não executam nem quebram HTML, JSON-LD, feed ou sitemap | RB6, RX4, RX5 | P4j, P4k | Node, navegador |
 | CA-17 | Sitemaps e feeds válidos; pares `/about` e `/pt-br/sobre` nos dois builds; imagem sem `content/` com a lista correta; `noindex` fora; canal fora do ar dá `503` só nos artigos; fora de produção, sitemap `404` | RX3, RX4, RX6 | P4a, P4k | Node, Docker |
 | CA-18 | Cada linha da tabela de respostas; perda da resposta depois do commit, correção e reenvio geram uma única mensagem | RC3, RC4, RC5, RC7 | P4l | DOM, banco, navegador |
@@ -642,7 +652,7 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-23 | Cookie, `Authorization`, `Host` e IP forjados não mudam o HTML; `POST` em página dá `405`; nenhum `Set-Cookie`; quatro modos iguais | RN3, RN7 | P4i | Docker |
 | CA-24 | RUM em página estática e sob demanda; gateway aceita rotas novas e antigas e recusa slug; build sem `client/index.html` | RN5, RN6 | P4e, P4i | Node, navegador |
 | CA-25 | Migração em banco vazio, sobre a versão atual, repetida, simultânea e interrompida; sem as tabelas, API em `503` e worker em `200`; imagem anterior funciona no banco novo | RD1 | P4f | banco |
-| CA-26 | Privilégios do catálogo do PostgreSQL iguais à seção 4, por tabela, coluna e verbo. Cada comando roda com o login real, inclusive `draft`, `publish`, `withdraw`, `term` e o registro de imagem, que citam colunas de identidade no `INSERT`. Negados ao editorial: `revoked_at`, ler eventos, atualizar ou apagar eventos, histórico e transições, contato, sessões, filas e DDL; negada escrita de conteúdo a API e worker. Contagens e `pg_dump` com o login de backup, inclusive de `app.content_release` | RD2 | P4f, P4g, P4n | banco |
+| CA-26 | Privilégios do catálogo do PostgreSQL iguais à seção 4, por tabela, coluna e verbo, para mais e para menos. Cada comando roda com o login real, com proposta pendente no rascunho, inclusive `draft`, `publish`, `withdraw`, `term` e o registro de imagem, que citam colunas de identidade no `INSERT`. Negados ao editorial: `UPDATE` de `revoked_at`; em `events`, `SELECT` fora de `organization_id`, `id` e `position`; em `transitions` e `publication_history`, `SELECT`; nas três, `UPDATE` e `DELETE`; todo verbo ou coluna fora da seção 4; contato, sessões, filas e DDL. Negada escrita de conteúdo a API e worker. Contagens e `pg_dump` com o login de backup, incluindo `app.content_release` | RD2 | P4f, P4g, P4n | banco |
 | CA-27 | Backup e restauração com artigos nos dois idiomas; backup pré-migration com a imagem nova e banco ainda sem `scriptum`; baseline versões 1 e 2; alvo com `scriptum` não é vazio; contagem divergente falha | RD3 | P4f | banco, Docker |
 | CA-28 | **Backup, retirada e restauração, nessa ordem**, pelo roteiro da P3x, com origem acessível e com perda total. Retirado, corrigido e publicado depois do backup não aparecem em página, busca, feed ou sitemap antes da conferência. Retirada refeita e versão antiga aceita antes de abrir, com a auditoria de cada uma. Eliminações `pending`, `done` e `denied` iguais às da P3 | RD4, RD9 | P4p | banco, Docker |
 | CA-29 | Conexões derrubadas durante o `BEGIN`, uma a uma, em número maior que o dobro do pool: depois, 4 leituras simultâneas ainda são atendidas. Com o pool preso, contato e prontidão respondem | RD5 | P4g | banco |
