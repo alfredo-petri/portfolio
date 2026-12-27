@@ -312,6 +312,8 @@ export const planProblems = (
   }
   problems.push(...[...found.keys()].map((name) => `${name} is not in the plan`))
   for (const [file, names] of skips) {
+    // A report that never arrived was already reported: do not list its skips as over too.
+    if (!skipped.has(file)) continue
     for (const name of names) {
       if (!skipped.get(file)?.has(name)) {
         problems.push(`${file} no longer skips "${name}": remove it from ${EXCEPTIONS_FILE}`)
