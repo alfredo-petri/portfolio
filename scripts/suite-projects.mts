@@ -385,6 +385,7 @@ const validateContext = (raw: unknown, where: string): ContextRule | undefined =
     if (!Array.isArray(value.environment)) {
       throw new Error(`${EXCEPTIONS_FILE}: ${where} environment is not an array`)
     }
+    const keys = new Set<string>()
     for (const entry of value.environment) {
       if (
         !Array.isArray(entry) ||
@@ -394,6 +395,10 @@ const validateContext = (raw: unknown, where: string): ContextRule | undefined =
       ) {
         throw new Error(`${EXCEPTIONS_FILE}: ${where} has malformed environment entry`)
       }
+      if (keys.has(entry[0])) {
+        throw new Error(`${EXCEPTIONS_FILE}: ${where} repeats environment key ${entry[0]}`)
+      }
+      keys.add(entry[0])
     }
   }
   return value as ContextRule

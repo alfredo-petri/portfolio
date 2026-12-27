@@ -837,8 +837,19 @@ describe("sliced runbook execution", () => {
   const noSkips = noExceptions()
 
   it("accepts the exclusive trace only in part 1 and runs equivalents and sample in every part", () => {
-    assert.ok(units.every((unit) => unit.env.PORTFOLIO_RUNBOOK_MUTANTS === "all"))
-    assert.ok(units.every((unit) => unit.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX !== "0"))
+    assert.deepEqual(
+      units.map(({ part, env }) => [
+        part,
+        env.PORTFOLIO_RUNBOOK_MUTANTS,
+        env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX,
+        env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL,
+      ]),
+      [
+        ["1/3", "all", "1", "3"],
+        ["2/3", "all", "2", "3"],
+        ["3/3", "all", "3", "3"],
+      ]
+    )
     const reports = reportsWith(standard)
     assert.deepEqual(planProblems(jobs, reports, noSkips, [runbookProject]), [])
     const inventory = compileInventory(reports, META, [runbookProject])
@@ -948,6 +959,29 @@ describe("sliced runbook execution", () => {
     assert.match(
       planProblems(jobs, missingDistributedPart2, noSkips, [runbookProject]).join("\n"),
       /missing in this slice/
+    )
+
+    const allSkipped = reportsWith((part) =>
+      standard(part).map((record) =>
+        record.title === distributed[1][0] ? { ...record, status: "skipped" } : record
+      )
+    )
+    assert.match(
+      planProblems(
+        jobs,
+        allSkipped,
+        noExceptions({
+          skips: ["1/3", "2/3", "3/3"].map((slice) => ({
+            file: RUNBOOK_FILE,
+            groups,
+            title: distributed[1][0],
+            reason: "declared skip cannot hide a distributed test",
+            context: { slice },
+          })),
+        }),
+        [runbookProject]
+      ).join("\n"),
+      /distributed test .* is not executed in this part/
     )
   })
 

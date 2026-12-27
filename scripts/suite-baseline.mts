@@ -15,20 +15,17 @@ import {
   PRODUCT_CI_WORKFLOW,
 } from "./suite-report.mts"
 
-// The real first adoption predates the suite gate: no commit in the history of the base has the
-// baseline script. Once the gate is merged, later commits keep it in history even if the file is
-// deleted from a later tree, so absence of the script or of the inventory is never a bypass.
-export const isBootstrapBase = (baseSha: string, root = ROOT): boolean => {
-  const result = spawnSync(
-    "git",
-    ["rev-list", "--max-count=1", baseSha, "--", "scripts/suite-baseline.mts"],
-    { cwd: root, encoding: "utf8" }
-  )
-  if (result.status !== 0) {
-    throw new Error(`cannot inspect the history of base ${baseSha}: ${result.stderr}`)
-  }
-  return result.stdout.trim() === ""
-}
+// Only the exact commits from before the suite gate may bootstrap: the first adoption base and the
+// main commit that merged #43 while the gate was still only in this pull request. Every later base
+// needs its own successful CI inventory and its own exceptions file, even if the script or the
+// inventory is missing from its tree.
+export const BOOTSTRAP_BASE_SHA = "4fad5cf5dfab02eb4fe60496ec89b6bf0691c11e"
+export const BOOTSTRAP_BASE_SHAS: ReadonlySet<string> = new Set([
+  BOOTSTRAP_BASE_SHA,
+  "409c096fd93f5910f27b776095bedc53fe0e09c7",
+])
+export const isBootstrapBase = (baseSha: string): boolean => BOOTSTRAP_BASE_SHAS.has(baseSha)
+const isBootstrap = isBootstrapBase
 
 export type Artifact = {
   id: number
@@ -58,7 +55,6 @@ export type BaseRef = {
   baseSha: string
   baseTree: string
   repository: string
-  bootstrap?: boolean
 }
 
 const repositoryFromGit = (root: string): string => {
@@ -75,7 +71,7 @@ export const resolveBaseRef = (root = ROOT, env: NodeJS.ProcessEnv = process.env
   const parent = git(root, ["rev-parse", "HEAD^1"]).trim()
   const baseTree = git(root, ["rev-parse", `${parent}^{tree}`]).trim()
   const repository = env.GITHUB_REPOSITORY ?? repositoryFromGit(root)
-  return { baseSha: parent, baseTree, repository, bootstrap: isBootstrapBase(parent, root) }
+  return { baseSha: parent, baseTree, repository }
 }
 
 // The commit and tree of the repository tree that this CI tested, suitable for the inventory artifact.
@@ -299,8 +295,7 @@ export const readBaseInventory = (
   expected: BaseRef = resolveBaseRef(),
   api?: Parameters<typeof fetchBaseInventory>[1]
 ): Inventory | undefined => {
-  const bootstrap = expected.bootstrap ?? isBootstrapBase(expected.baseSha)
-  if (bootstrap) {
+  if (isBootstrap(expected.baseSha)) {
     console.log(
       `Bootstrap: base ${expected.baseSha} predates the suite gate; there is no inventory to compare yet.`
     )
@@ -313,12 +308,8 @@ export const readBaseInventory = (
   }
 }
 
-export const readBaseExceptions = (
-  baseSha: string,
-  root = ROOT,
-  bootstrap = isBootstrapBase(baseSha, root)
-): Exceptions | undefined => {
-  if (bootstrap) return undefined
+export const readBaseExceptions = (baseSha: string, root = ROOT): Exceptions | undefined => {
+  if (isBootstrap(baseSha)) return undefined
   const exists = spawnSync("git", ["cat-file", "-e", `${baseSha}:${EXCEPTIONS_FILE}`], {
     cwd: root,
     encoding: "utf8",

@@ -278,6 +278,8 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           GH_TOKEN: ${{ github.token }}
+          # The inventory of a pull request records its head commit, never the synthetic merge.
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       # The base of the next runs: written only by a complete one that tested its own commit.
       - uses: actions/upload-artifact@v4
         with:

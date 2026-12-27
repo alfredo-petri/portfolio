@@ -7,6 +7,7 @@ import { describe, it } from "node:test"
 
 import {
   type Artifact,
+  BOOTSTRAP_BASE_SHA,
   fetchBaseInventory,
   isBootstrapBase,
   readBaseExceptions,
@@ -25,7 +26,7 @@ import {
   type Inventory,
   parseInventory,
 } from "./suite-report.mts"
-import { type Exceptions, EXCEPTIONS_FILE, ROOT } from "./suite-projects.mts"
+import { type Exceptions, EXCEPTIONS_FILE } from "./suite-projects.mts"
 import type { JobReport } from "./suite-report.mts"
 
 const REPO = "alfredo-petri/portfolio"
@@ -289,29 +290,7 @@ describe("provenance of the base inventory", () => {
     )
   })
 
-  it("detects first adoption by history, not by the current absence of the script", () => {
-    const root = mkdtempSync(join(tmpdir(), "suite-bootstrap-"))
-    const saved = { ...process.env }
-    for (const key of Object.keys(saved))
-      if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
-    try {
-      write(root, "package.json", "{}")
-      treeGit(root, "init", "--quiet", "--initial-branch=main")
-      const before = commit(root, "before gate")
-      assert.equal(isBootstrapBase(before, root), true)
-      write(root, "scripts/suite-baseline.mts", "export {}\n")
-      const adopted = commit(root, "adopt gate")
-      assert.equal(isBootstrapBase(adopted, root), false)
-      treeGit(root, "rm", "-q", "scripts/suite-baseline.mts")
-      const removed = commit(root, "delete script")
-      assert.equal(isBootstrapBase(removed, root), false)
-    } finally {
-      Object.assign(process.env, saved)
-      rmSync(root, { recursive: true, force: true })
-    }
-  })
-
-  it("bootstraps only the first real adoption and never bypasses later absence", () => {
+  it("bootstraps only the pinned adoption and never bypasses later absence", () => {
     let called = false
     const api = {
       artifacts: () => {
@@ -329,25 +308,18 @@ describe("provenance of the base inventory", () => {
     }
     assert.equal(
       readBaseInventory(
-        { baseSha: BASE_SHA, baseTree: BASE_TREE, repository: REPO, bootstrap: true },
+        { baseSha: BOOTSTRAP_BASE_SHA, baseTree: BASE_TREE, repository: REPO },
         api
       ),
       undefined
     )
     assert.equal(called, false)
     assert.throws(
-      () =>
-        readBaseInventory(
-          { baseSha: PARENT_SHA, baseTree: BASE_TREE, repository: REPO, bootstrap: false },
-          api
-        ),
+      () => readBaseInventory({ baseSha: PARENT_SHA, baseTree: BASE_TREE, repository: REPO }, api),
       /No test-inventory artifact for the exact base/
     )
-    assert.equal(readBaseExceptions(BASE_SHA, ROOT, true), undefined)
-    assert.throws(
-      () => readBaseExceptions(PARENT_SHA, ROOT, false),
-      /no scripts\/suite-exceptions\.json/
-    )
+    assert.equal(readBaseExceptions(BOOTSTRAP_BASE_SHA), undefined)
+    assert.throws(() => readBaseExceptions(PARENT_SHA), /no scripts\/suite-exceptions\.json/)
   })
 
   it("publishes a candidate usable as the base of the next cycle", () => {
@@ -462,6 +434,38 @@ describe("Git identity of the tested tree", () => {
       } finally {
         rmSync(root2, { recursive: true, force: true })
       }
+    } finally {
+      Object.assign(process.env, saved)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("never bootstraps a later commit that lacks the baseline script", () => {
+    const root = mkdtempSync(join(tmpdir(), "suite-bootstrap-missing-"))
+    const saved = { ...process.env }
+    for (const key of Object.keys(saved))
+      if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
+    try {
+      write(root, "package.json", "{}\n")
+      treeGit(root, "init", "--quiet", "--initial-branch=main")
+      const sha = commit(root, "without gate script")
+      assert.throws(() => readBaseExceptions(sha, root), /no scripts\/suite-exceptions\.json/)
+      // readBaseInventory also does not accept it as bootstrap: without an artifact it fails.
+      assert.equal(isBootstrapBase(sha), false)
+      assert.equal(isBootstrapBase(BOOTSTRAP_BASE_SHA), true)
+      assert.equal(isBootstrapBase("409c096fd93f5910f27b776095bedc53fe0e09c7"), true)
+      assert.throws(
+        () =>
+          readBaseInventory(
+            { baseSha: sha, baseTree: BASE_TREE, repository: REPO },
+            {
+              artifacts: () => [],
+              run: () => run(),
+              download: () => null,
+            }
+          ),
+        /No test-inventory artifact for the exact base/
+      )
     } finally {
       Object.assign(process.env, saved)
       rmSync(root, { recursive: true, force: true })

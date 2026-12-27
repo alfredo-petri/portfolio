@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 
 import {
+  isBootstrapBase,
   readBaseExceptions,
   readBaseInventory,
   resolveBaseRef,
@@ -570,7 +571,7 @@ const main = async (args: string[]): Promise<boolean> => {
       let baseInventory: Inventory | undefined
       let baseExceptions: Exceptions | undefined
       let baseFailure: string | undefined
-      if (baseRef.bootstrap === true) {
+      if (isBootstrapBase(baseRef.baseSha)) {
         console.log(
           `Bootstrap: base ${baseRef.baseSha} predates the suite gate; there is no inventory to compare yet.`
         )

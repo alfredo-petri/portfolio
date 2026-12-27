@@ -433,6 +433,7 @@ const parseContext = (raw: unknown, where: string): ExecutionContext => {
   }
   if (!Array.isArray(raw.environment)) throw new Error(`${where}: environment is not an array`)
   const environment: [string, string][] = []
+  const names = new Set<string>()
   for (const entry of raw.environment) {
     if (
       !Array.isArray(entry) ||
@@ -442,6 +443,8 @@ const parseContext = (raw: unknown, where: string): ExecutionContext => {
     ) {
       throw new Error(`${where}: malformed environment entry`)
     }
+    if (names.has(entry[0])) throw new Error(`${where}: repeated environment key ${entry[0]}`)
+    names.add(entry[0])
     environment.push([entry[0], entry[1]])
   }
   for (const field of ["variant", "mode", "project", "slice"] as const) {
@@ -961,19 +964,14 @@ export const planProblems = (
           )
         }
       }
-      const executedAny = [...statusByPart.values()].some((matches) =>
-        matches.some(({ status }) => status === "passed" || status === "failed")
-      )
-      if (executedAny) {
-        for (const [part, matches] of statusByPart) {
-          if (
-            matches.length === 0 ||
-            !matches.some(({ status }) => status === "passed" || status === "failed")
-          ) {
-            problems.push(
-              `${project.name} ${part}: distributed test "${displayIdentity(identity)}" is not executed in this part`
-            )
-          }
+      for (const [part, matches] of statusByPart) {
+        if (
+          matches.length === 0 ||
+          !matches.some(({ status }) => status === "passed" || status === "failed")
+        ) {
+          problems.push(
+            `${project.name} ${part}: distributed test "${displayIdentity(identity)}" is not executed in this part`
+          )
         }
       }
     }
