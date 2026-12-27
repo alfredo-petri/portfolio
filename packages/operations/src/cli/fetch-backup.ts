@@ -126,7 +126,7 @@ const main = async (): Promise<void> => {
     for (const { key, blocking, reason } of report.incomplete) {
       const effect =
         reason === "lost"
-          ? "it had a signed envelope and lost a part before the end of its lock, or without proof of its age; the restoration refuses it"
+          ? "it had a signed envelope and lost a part or was damaged, and nothing proves that it expired; the restoration refuses it"
           : blocking
             ? "newer than the latest complete one; the restoration refuses it"
             : "an upload that stopped, older than the latest complete one"

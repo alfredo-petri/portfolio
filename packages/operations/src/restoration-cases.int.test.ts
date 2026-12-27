@@ -38,6 +38,7 @@ import { createLocalErasureDestination } from "./erasure-destination.ts"
 import { exportErasureBatch } from "./erasure-export.ts"
 import { createLocalBackup } from "./local-backup.ts"
 import { parseErasureEnvelope, type ErasureEntry } from "./formats.ts"
+import { listRejectedBatches } from "./rejected-batches.ts"
 import {
   restoreIsolatedDatabase,
   validateRestorationBundle,
@@ -2211,6 +2212,66 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
     expect(excepted.coverage.totalLossException).toBe(true)
     expect(audit[0]!.exception).toContain("20261224T100700000Z-newer")
     expect(audit[0]!.uncoveredFrom).toBe("2026-12-24T10:05:00.000Z")
+  })
+
+  it("covers a batch set aside only by its signed sequence, the final export or the owner after a total loss", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    world.clock.set("2026-12-24T10:05:00.000Z")
+    const valid = await world.destination.write(
+      await exportErasureBatch({
+        connectionString: database.backupUrl,
+        clock: world.clock,
+        ageRecipient: world.age.recipient,
+        signingPrivateKey: world.signing.privateKey,
+        keyRef: "host-ed25519:test-1",
+      })
+    )
+    const { signature, ...known } = JSON.parse(
+      readFileSync(join(world.erasures, valid.key, "envelope.json"), "utf8")
+    ) as { signature: string; sequence: string }
+    // Its name is older than the valid batch, and only its envelope says what it knew.
+    const key = "20260101T000000000Z-damaged"
+    const directory = join(world.root, "rejected", "erasures", key)
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    writeFileSync(join(directory, "ciphertext.age"), "partial")
+    const claims = { ...known, coverageAt: "2026-01-01T00:00:00.000Z" }
+    const signed = (sequence: string): string =>
+      JSON.stringify(signJson({ ...claims, sequence }, world.signing.privateKey))
+    const above = String(BigInt(known.sequence) + 1n)
+    const validate = (envelope: string | null, source?: RestorationSource) => {
+      rmSync(join(directory, "envelope.json"), { force: true })
+      if (envelope !== null) writeFileSync(join(directory, "envelope.json"), envelope)
+      const bundle = buildBundle(world, database, backup, {
+        ...(source ? { source } : { finalAt: "2026-12-24T10:11:00.000Z" }),
+      })
+      return validateRestorationBundle({
+        ...bundle,
+        rejectedBatches: listRejectedBatches(world.root, bundle.signingPublicKeys),
+      })
+    }
+    const loss = { kind: "total-loss" as const, lossAt: new Date("2026-12-24T10:10:00.000Z") }
+    const refusal = `covers one that was set aside: erasures/${key}`
+    const unproven = [null, "", "{", JSON.stringify({ ...claims, signature })]
+
+    expect((await validate(signed(known.sequence), loss)).coverage.totalLossException).toBe(false)
+    for (const envelope of [...unproven, signed(above)]) {
+      await expect(validate(envelope, loss), String(envelope)).rejects.toThrow(refusal)
+      const audit: TotalLossAuditRecord[] = []
+      const accepted = await validate(envelope, {
+        ...loss,
+        confirmation: totalLossConfirmation(audit),
+      })
+      expect(accepted.coverage.totalLossException).toBe(true)
+      expect(audit[0]!.exception).toContain(refusal)
+    }
+    // The original database answers for what nobody can read, but not for a sequence that it lost.
+    for (const envelope of unproven) {
+      expect((await validate(envelope)).coverage.totalLossException).toBe(false)
+    }
+    await expect(validate(signed(above))).rejects.toThrow(refusal)
   })
 
   it("alerts and blocks the whole union when one batch is rejected despite another valid batch", async () => {

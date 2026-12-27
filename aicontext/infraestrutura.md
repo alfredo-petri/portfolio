@@ -644,6 +644,7 @@ Siga na ordem. Cada bloco é um subshell que carrega `~/portfolio-restore.sh` e 
 5. Segredo e dado pessoal entram só por arquivo `0600`, nunca por argumento, log ou erro.
 6. Duas restaurações nunca partilham nem sobrescrevem nada. Tudo deriva de `ID`, que é reservado no passo 1 e não se repete. Volume, rede e contêiner levam um rótulo com o segredo da reserva, e nada sem esse rótulo é reutilizado ou removido.
 7. O selo só sai da origem desta restauração, e só antes da troca, que é gravada antes de o banco novo receber a primeira conexão do stack. A origem de uma restauração já liberada nunca é reaberta, nem com `portfolio.env` apontando para ela.
+8. O host tem uma só restauração vigente, a última que o tomou, na primeira linha de `CURRENT`. Só ela mexe no stack, libera e faz backup. Quem reserva o `ID` toma o host no passo 1, antes de parar as escritas: dali em diante o script da anterior recusa `release` e os dois backups, e só ainda serve para descartar a própria origem. Uma restauração em andamento não perde o host para outra.
 
 **O que é ativo em cada fase.** O volume ativo é sempre o de `PORTFOLIO_POSTGRES_VOLUME` em `portfolio.env`, com o padrão e as regras de [`postgres-volume.sh`](#volume-ativo-do-postgresql). As funções conferem a linha da fase antes de agir:
 
@@ -677,7 +678,7 @@ Quem executa precisa de acesso ao Docker, do token R2 **somente leitura**, da ch
 
 Antes de gravar o script, preencha as três primeiras linhas. `ID` nunca se repete entre restaurações. `OLD` é o volume ativo do host, que `grep PORTFOLIO_POSTGRES_VOLUME /etc/portfolio/portfolio.env` mostra (sem a linha, `portfolio_postgres-data`): depois de uma restauração, ele já não é o padrão. `LOST=yes` só vale quando o banco original não existe mais neste host; se o volume existe, mesmo com o banco ilegível, deixe `no`.
 
-Se `~/portfolio-restore.sh` já existe, é de outra restauração, e o bloco recusa sobrescrevê-lo. Ela pode ter uma origem à espera do descarte: guarde-o como `~/portfolio-restore-<ID>.sh` e troque os dois de lugar quando voltar a ela.
+Se `~/portfolio-restore.sh` já existe, é de outra restauração, e o bloco recusa sobrescrevê-lo. Ela pode ter uma origem à espera do descarte: guarde-o como `~/portfolio-restore-<ID>.sh` e troque os dois de lugar quando voltar a ela. Rode um bloco por vez, de um só script: nada coordena dois blocos simultâneos.
 
 ```sh
 (
@@ -694,6 +695,7 @@ JOB_USER=10005:10005              # no rootless, 0:0 (é o próprio operador)
 WORK=/var/lib/portfolio/restoration/$ID
 MARK=$WORK.id                     # reserva do ID e prova de posse; não a apague com WORK
 DONE=$WORK.released               # instante da troca, gravado antes de o banco novo ir ao ar
+CURRENT=${WORK%/*}/.current       # quem tomou este host: a restauração vigente na primeira linha
 KEYS=/run/portfolio-restore-$ID
 NEW=portfolio-restored-$ID        # contêiner, volume e rede do banco novo
 OPS_IMAGE='<imagem operations por digest>'
@@ -763,9 +765,10 @@ origin_is_active() { # antes da troca: a origem é o volume ativo; em perda tota
 }
 claim() { # reserva o ID, sem mudar mais nada; repetir continua a mesma restauração
   local identity kind path any secret
-  absent "$MARK" || { before_switch; return; }
+  absent "$MARK" || { unreleased && take_host; return; }
   origin_is_active && identity=$(origin_identity) || return 1
   absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1
+  host_free || return 1
   for path in "$WORK" "$DONE" "$KEYS" "$ORIGIN"; do
     absent "$path" || refuse "$path já existe: use outro ID" || return 1
   done
@@ -775,7 +778,8 @@ claim() { # reserva o ID, sem mudar mais nada; repetir continua a mesma restaura
   done
   secret=$(cat /proc/sys/kernel/random/uuid) && install -d -m 0700 "${MARK%/*}" "$ORIGIN_ROOT" || return 1
   printf '%s\n' "$secret" "$OLD $LOST $identity" > "$MARK.new" &&
-    sync "$MARK.new" && mv "$MARK.new" "$MARK" && sync "${MARK%/*}"
+    sync "$MARK.new" && mv "$MARK.new" "$MARK" && sync "${MARK%/*}" || return 1
+  take_host
 }
 token() { # nunca vazio: duas leituras que falham não podem parecer iguais
   local value
@@ -788,9 +792,55 @@ claimed() { # OLD e LOST são os da reserva, e OLD ainda é o mesmo volume
   [ "$(sed -n 2p "$MARK")" = "$OLD $LOST $identity" ] ||
     refuse "$OLD não é a origem que a restauração $ID reservou"
 }
-before_switch() { # passos 1 a 8, até a troca
+signature() { # a linha desta restauração em CURRENT
+  local secret
+  secret=$(token) && echo "$ID $secret"
+}
+current() { # a linha da restauração vigente; vazia só quando nenhuma tomou o host
+  local first state=0
+  exists "$CURRENT" || state=$?
+  [ "$state" != 1 ] || return 0
+  [ "$state" = 0 ] && first=$(head -n 1 "$CURRENT") && [[ $first =~ ^[a-z0-9-]+\ [0-9a-f-]{36}$ ]] ||
+    refuse "não deu para ler $CURRENT" || return 1
+  echo "$first"
+}
+is_current() { # nenhuma outra restauração tomou o host depois desta
+  local first own
+  first=$(current) && own=$(signature) || return 1
+  [ "$first" != "$own" ] || return 0
+  first=${first%% *}
+  refuse "a restauração vigente deste host é ${first:-nenhuma}, e não $ID: nada foi feito"
+}
+host_free() { # nenhuma restauração tomou o host, ou a que tomou já foi liberada
+  local first state=0
+  first=$(current) || return 1
+  [ -n "$first" ] || return 0
+  first=${first%% *}
+  exists "${CURRENT%/*}/$first.released" || state=$?
+  [ "$state" != 1 ] || refuse "a restauração $first está em andamento: conclua ou abandone aquela" || return 1
+  [ "$state" = 0 ]
+}
+take_host() { # as restaurações anteriores não mudam mais o stack nem fazem backup; pode repetir
+  local first own
+  first=$(current) && own=$(signature) || return 1
+  [ "$first" != "$own" ] || return 0
+  host_free && { echo "$own" && { [ -z "$first" ] || cat "$CURRENT"; }; } > "$CURRENT.new" || return 1
+  sync "$CURRENT.new" && mv "$CURRENT.new" "$CURRENT" && sync "${CURRENT%/*}"
+}
+leave_host() { # a restauração anterior, se houver, volta a ser a vigente; pode repetir
+  local first own
+  first=$(current) && own=$(signature) || return 1
+  [ "$first" = "$own" ] || return 0
+  tail -n +2 "$CURRENT" > "$CURRENT.new" && sync "$CURRENT.new" || return 1
+  if [ -s "$CURRENT.new" ]; then mv "$CURRENT.new" "$CURRENT"; else rm "$CURRENT.new" "$CURRENT"; fi &&
+    sync "${CURRENT%/*}"
+}
+unreleased() { # a origem ainda é o banco ativo, e é a que esta restauração reservou
   absent "$DONE" || refuse "a restauração $ID já foi liberada: para outra, use outro ID" || return 1
   origin_is_active && claimed
+}
+before_switch() { # passos 2 a 8, até a troca, só na restauração vigente
+  unreleased && is_current
 }
 after_switch() { # passos 9 e 10: OLD é a origem desta restauração, e não é o banco ativo
   [ "$LOST" = no ] || refuse "em perda total não há origem para registrar" || return 1
@@ -823,7 +873,7 @@ remove_volume() { # o único comando que remove um volume
   [ "$1" != "$active" ] || refuse "$1 é o volume ativo" || return 1
   case $1 in
     "$OLD") after_switch && origin_empty && origin status ;;
-    "$NEW") before_switch && mine volume ;;
+    "$NEW") unreleased && mine volume ;;
     *) refuse "$1 não é desta restauração" ;;
   esac || return 1
   dk volume rm "$1"
@@ -961,8 +1011,10 @@ can_unseal() { # a origem está aberta, ou foi esta restauração que a fechou
 }
 back_to_origin() { # confere tudo antes de apagar o banco novo e de devolver a leitura
   [ "$LOST" = no ] || refuse "em perda total não há origem para onde voltar" || return 1
+  unreleased && stack_uses "$OLD" && take_host && can_unseal || return 1
   # Com a origem de novo em uso, o banco novo não teria as eliminações seguintes: ele sai antes.
-  before_switch && stack_uses "$OLD" && can_unseal && drop_restored && unseal_origin && open_stack "$OLD"
+  # O host é devolvido antes da subida: uma origem que não sobe não impede outra restauração.
+  drop_restored && unseal_origin && leave_host && open_stack "$OLD"
 }
 
 # --- os jobs e o banco novo
@@ -1055,7 +1107,7 @@ create_restored() { # cria o que falta; o que já existe precisa ser desta resta
 }
 drop_restored() { # apaga o banco novo; a origem e o banco ativo ficam
   local kind
-  before_switch && none_foreign || return 1
+  unreleased && none_foreign || return 1
   for kind in container volume network; do remove_new "$kind" || return 1; done
 }
 new_volume_free() {
@@ -1069,7 +1121,7 @@ free_restored() { # tira o avulso do volume novo, que fica
   remove_new container && remove_new network && new_volume_free
 }
 release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode repetir
-  claimed || return 1
+  is_current && claimed || return 1
   mine volume || refuse "não há volume $NEW desta restauração" || return 1
   stack_uses "$NEW" || return 1
   # A troca fica em disco antes: no ar, a API já pode eliminar uma mensagem que a origem ainda tem.
@@ -1079,6 +1131,14 @@ release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode 
   fi
   [ -e "$DONE" ] || refuse "não há registro da troca: nada foi liberado" || return 1
   open_stack "$NEW" && cat "$DONE"
+}
+backup_restored() { # backup_restored <serviço>: só do banco que esta restauração pôs no ar
+  is_current || return 1
+  [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1
+  stack_uses "$NEW" || return 1
+  [ -n "$(healthy postgres --filter "volume=$NEW")" ] ||
+    refuse "o PostgreSQL não está saudável sobre $NEW" || return 1
+  compose run --rm --no-deps "$1"
 }
 
 # --- a origem depois da troca
@@ -1115,7 +1175,7 @@ VARS
 )
 ```
 
-Este bloco confere `OLD`, reserva o `ID`, monta `KEYS` e cria os diretórios. Uma recusa não muda nada. Repita-o depois de um reinício do host:
+Este bloco confere `OLD`, reserva o `ID`, toma o host, monta `KEYS` e cria os diretórios. Uma recusa não muda nada. Repita-o depois de um reinício do host:
 
 ```sh
 (
@@ -1459,14 +1519,13 @@ echo "stack no ar com o banco novo"
 
 Só siga com `stack no ar com o banco novo`: o PostgreSQL está saudável sobre o volume novo, e a API, o worker, a web e o gateway também. Senão, corrija o que a mensagem ou `journalctl -u portfolio.service` disser e repita o bloco. Se o banco novo não servir, a saída é outra restauração, com outro `ID`, nunca a origem. Confira também um cookie antigo (`401`) e o login do owner.
 
-**Faça um backup do banco novo no mesmo dia.** O backup externo é um por dia UTC. Se o de hoje já existe, ele é do banco antigo, e o job só o confere:
+**Faça um backup do banco novo no mesmo dia.** Os dois blocos recusam se esta restauração não for a vigente ou se o PostgreSQL no ar não estiver sobre `NEW`. O backup externo é um por dia UTC. Se o de hoje já existe, ele é do banco antigo, e o job só o confere:
 
 ```sh
 (
 set -eu
 . ~/portfolio-restore.sh
-[ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada"
-compose run --rm --no-deps backup
+backup_restored backup
 )
 ```
 
@@ -1481,8 +1540,7 @@ O `<id>` começa pelo instante do snapshot, em UTC. O backup só é do banco nov
 (
 set -eu
 . ~/portfolio-restore.sh
-[ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada"
-compose run --rm --no-deps local-backup
+backup_restored local-backup
 )
 ```
 
@@ -1498,7 +1556,7 @@ close_keys
 )
 ```
 
-Guarde `$WORK/state/audit.jsonl` (e `$WORK/recompose/audit.jsonl`, se existir) com a evidência e apague o resto de `$WORK` quando não precisar mais repetir a restauração. Não apague `MARK` nem `DONE`, ao lado dele: sem eles o descarte da origem não tem prova e recusa.
+Guarde `$WORK/state/audit.jsonl` (e `$WORK/recompose/audit.jsonl`, se existir) com a evidência e apague o resto de `$WORK` quando não precisar mais repetir a restauração. Não apague `MARK`, `DONE` nem `CURRENT`, ao lado dele: sem os dois primeiros o descarte da origem não tem prova e recusa, e sem `DONE` a próxima restauração não toma o host.
 
 #### 9. Registrar a origem
 
@@ -1654,7 +1712,13 @@ Repita o download do passo 3, troque `finalBatch` pela `key` impressa e volte ao
 
 #### Lote danificado que o R2 já não tem
 
-Um lote que não confere bloqueia a restauração, e isso está certo: ele pode ser o único a saber de uma eliminação. Se baixar de novo não o repara, porque o R2 já não o tem, retire-o da união com o proprietário. O mesmo vale para um lote de que o R2 só guarda uma parte. É a única saída para ele, inclusive em perda total. O comando recusa um lote íntegro, um que ainda está inteiro no R2 e um que só precisa de outra chave pública:
+Um lote que não confere bloqueia a restauração, e isso está certo: ele pode ser o único a saber de uma eliminação. O download guarda em `WORK` o que viu dele e continua a acusá-lo, mesmo que o R2 depois só mostre o ciphertext ou nada. O bloqueio só acaba de três formas:
+
+- **Reparo:** um novo download encontra o par íntegro, ou a parte que faltava ao que está em `WORK`.
+- **Expiração:** o R2 comprova que o lock de `erasures/` acabou, o envelope confere e um lote mais novo tem cobertura posterior e sequência igual ou maior. Uma perda já vista antes do fim do lock não expira.
+- **Decisão do proprietário:** `--set-aside`, abaixo. É a única saída para o lote que não volta, inclusive em perda total.
+
+O comando recusa um lote íntegro, um que ainda está inteiro no R2, um que só precisa de outra chave pública e um envio que parou antes do envelope, que nunca foi um lote:
 
 ```sh
 (
@@ -1665,7 +1729,14 @@ job "$R2_NET" "$OPS_IMAGE" "r2 restore" work \
 )
 ```
 
-`covered` diz que há um lote válido posterior, com sequência igual ou maior: se o registro estava íntegro, ele contém tudo o que este tinha. Se há suspeita de dano no registro, não confirme antes de investigar. `NOT covered` não impede retirá-lo, mas a restauração conta o que ele declarava como intervalo sem cobertura: com o banco original acessível, exporte de novo; em perda total, só `acceptUncovered` do proprietário o aceita. Confirme:
+Retirar um lote não dá cobertura ao que ele sabia:
+
+| Saída | Significado |
+| --- | --- |
+| `covered` | A assinatura do envelope confere, e há um lote válido posterior com sequência igual ou maior: se o registro estava íntegro, ele contém tudo o que este tinha. Se há suspeita de dano no registro, não confirme antes de investigar |
+| `NOT covered` | O lote alcança mais que o último válido, ou a sequência dele não tem prova: falta o envelope, está truncado ou a assinatura não confere. A data nunca basta. Com o banco original acessível, responde por ele a exportação final feita depois dele; se já a fez, siga. Em perda total, só `acceptUncovered` do proprietário |
+
+Confirme:
 
 ```sh
 (
@@ -1676,13 +1747,13 @@ job "$R2_NET" "$OPS_IMAGE" "r2 restore" work \
 )
 ```
 
-Os arquivos ficam em `$WORK/rejected`, como evidência, e a decisão vai para a auditoria.
+Os arquivos ficam em `$WORK/rejected`, como evidência, e a decisão vai para a auditoria. Ela só vale para aqueles bytes: outra versão do mesmo lote volta a bloquear, e retirá-la guarda uma segunda cópia (`<key>.2`).
 
 #### Abandonar a restauração
 
 Vale até o bloco de `release` gravar a troca (`DONE`), mesmo que o stack não tenha ficado saudável. Depois dela, o banco novo pode ter eliminações que a origem não tem, e o roteiro recusa voltar.
 
-Se já tinha mudado `portfolio.env` no passo 8, desfaça as duas linhas antes. Se a origem ainda serve, traga o stack de volta com o volume antigo, que não foi alterado. O bloco confere tudo, apaga o banco novo e só então devolve a leitura ao volume. O banco novo não pode ficar: ele não teria as eliminações que a origem fizer daqui em diante. O bloco pode ser repetido, mesmo depois de uma queda:
+Se já tinha mudado `portfolio.env` no passo 8, desfaça as duas linhas antes. Se a origem ainda serve, traga o stack de volta com o volume antigo, que não foi alterado. O bloco confere tudo, apaga o banco novo e só então devolve a leitura ao volume. O banco novo não pode ficar: ele não teria as eliminações que a origem fizer daqui em diante. O bloco pode ser repetido, mesmo depois de uma queda. Ele também devolve o host: a restauração anterior, se houver, volta a ser a vigente, e outra pode começar, mesmo que a origem não suba:
 
 ```sh
 (
@@ -1695,6 +1766,8 @@ echo "origem de volta"
 
 Sem `origem de volta`, ela não voltou. Se faltar o arquivo da permissão original (`SEAL`), o roteiro não prova que fechou esse volume e recusa: confira com o proprietário que ele é a origem desta restauração antes de qualquer `chmod`. Na imagem oficial do PostgreSQL 18, a permissão é `1777`.
 
+Em perda total não há origem para onde voltar, e quem devolve o host é o bloco abaixo.
+
 O dump em claro já sumiu com o contêiner do `load`. Restam os segredos em `KEYS` e, se você não trouxe a origem de volta, o banco novo, que tem dados pessoais, mesmo com o `load` incompleto. Apague os dois:
 
 ```sh
@@ -1702,6 +1775,7 @@ O dump em claro já sumiu com o contêiner do `load`. Restam os segredos em `KEY
 set -eu
 . ~/portfolio-restore.sh
 drop_restored
+[ "$LOST" = no ] || leave_host # com origem, só back_to_origin devolve o host
 close_keys
 echo "restauração abandonada"
 )
@@ -1722,6 +1796,8 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `o volume ativo é ..., e OLD é ...` | O script tem valores de outra restauração, ou `portfolio.env` mudou. Nada foi feito. Descubra qual volume tem o banco de verdade antes de corrigir um dos dois |
 | `portfolio.env já aponta para ...` | O passo 8 já mudou o volume ativo. Continue com `release`, ou desfaça as duas linhas para abandonar |
 | `não é a origem que a restauração ... reservou`, `foi fechado por outra restauração` ou `não há prova de que esta restauração fechou` | O volume é de outra restauração, ou foi recriado com o mesmo nome. Não force: abri-lo pode trazer de volta mensagens eliminadas. Troque para o script daquela restauração |
+| `a restauração vigente deste host é ..., e não ...` | O script é de uma restauração anterior, ou esta já devolveu o host. Nada foi feito. Troque para o script da vigente. Com `nenhuma`, ou se quer retomar uma que voltou à origem, repita o segundo bloco do passo 1 |
+| `a restauração ... está em andamento` | Outra restauração tomou o host e não foi liberada. Conclua-a, ou use "Abandonar" com o script dela. Não edite `CURRENT` para passar |
 | `não é desta restauração` ou `já existe: use outro ID` | Há um contêiner, rede ou volume com o nome de `NEW` sem o rótulo desta reserva. Não o apague sem saber o que é; use outro `ID` |
 | `LOST=yes, mas o volume ... existe neste host` | Há um banco do Portfolio no host: não é perda total. Use `LOST=no` com o volume ativo em `OLD` |
 | `restore target database is not empty` | A URL aponta para outro banco, ou um `load` anterior parou no meio. Confira a URL; no segundo caso, veja "Retomar" |
@@ -1730,7 +1806,10 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `is not the one that this restoration loaded` ou `the API or the worker is connected` | Suspeite da URL primeiro: pode ser o banco ativo. Nada foi alterado |
 | `an incomplete erasure batch is newer than the last valid one` | Um envio parou antes do envelope assinado, e o conteúdo dele não é confiável. Com o banco original acessível, exporte de novo e baixe. Em perda total, só `acceptUncovered` do proprietário aceita o intervalo |
 | `final erasure export sequence regressed` | Siga "Exportação final que regrediu" |
-| `incomplete erasure batch: <key> (it had a signed envelope and lost a part ...)` | O R2 perdeu parte de um lote que o lock deveria proteger, e o que ele dizia não pode ser conferido. Descubra com o proprietário o que aconteceu no bucket antes de seguir. Se a parte não voltar, siga "Lote danificado que o R2 já não tem" |
+| `incomplete erasure batch: <key> (it had a signed envelope and lost a part or was damaged ...)` | O R2 perdeu parte de um lote que o lock deveria proteger, ou a cópia em `WORK` está danificada e o R2 não a repara. Descubra com o proprietário o que aconteceu no bucket antes de seguir. Se a parte não voltar, siga "Lote danificado que o R2 já não tem" |
+| `nothing proves that a valid erasure batch covers one that was set aside` | O lote retirado podia saber de algo que os válidos não sabem. Com o banco original acessível, exporte de novo e baixe. Em perda total, só `acceptUncovered` do proprietário |
+| `erasure batch <key> has two signed versions` | A cópia em `WORK` e a do R2 têm envelopes diferentes, ambos assinados, o que o lock impede. Nada foi trocado. Guarde as duas e descubra com o proprietário o que aconteceu no bucket |
+| `the filesystem refused the operation (EACCES)` ou `(EIO)` em um lote | O arquivo existe e não pôde ser lido, o que não é o mesmo que faltar. Corrija a permissão ou o disco e repita: `--set-aside` também recusa |
 | `erasure batch <key> is invalid` | Baixe de novo: um lote truncado é trocado pelo do R2. Se a mensagem continuar, siga "Lote danificado que o R2 já não tem" |
 | `erasure export was published without ... erased messages that no operation names` no passo 2 | O banco original tem uma mensagem eliminada que nenhum lote consegue levar, e o backup pode trazê-la de volta. Não siga. O tratamento precisa da API no ar: traga o stack de volta pelo primeiro bloco de "Abandonar a restauração", siga [Uma mensagem eliminada que nenhum pedido nomeia](#uma-mensagem-eliminada-que-nenhum-pedido-nomeia) e recomece no passo 2 |
 | `conflict:` ou `erasure-conflict` | Duas fontes se contradizem sobre um pedido, o que um registro íntegro nunca produz. A eliminação é mantida. Investigue o registro da origem antes de confirmar |
@@ -1823,7 +1902,7 @@ origin recover --confirm <código>
 
 Se a origem sumiu sem que o descarte tenha sido concluído, o estado continua pendente de propósito: nada prova onde os dados estão. Investigue antes de apagar o registro.
 
-**Limites.** Se um lote sumir inteiro, no R2 ou em `WORK`, antes do `load`, e outro lote válido cobrir o período, nada o denuncia, mesmo dentro do lock e mesmo que só ele conheça uma eliminação: não existe um inventário dos lotes esperados, e o envelope só declara a própria sequência. No R2, o lock de 100 dias impede a remoção, mas não protege a cópia em `WORK`; por isso o download repetido antes do `load`. O `backup-verify` também não acusaria a falta: ele confere só os lotes que a listagem mostra, e um par incompleto só gera alerta se restar o envelope. O job vê as montagens de todo processo em execução no host, mas um contêiner parado não aparece, por isso a lista do `docker ps -a`. Contêineres da API e do worker criados fora do Compose não aparecem em `service`: confira com `dk ps`. `systemd-tmpfiles` cria só a raiz `restoration/`; o passo 1 cria o diretório de cada tentativa.
+**Limites.** Se um lote sumir inteiro, no R2 ou em `WORK`, antes do `load`, e outro lote válido cobrir o período, nada o denuncia, mesmo dentro do lock e mesmo que só ele conheça uma eliminação: não existe um inventário dos lotes esperados, e o envelope só declara a própria sequência. No R2, o lock de 100 dias impede a remoção, mas não protege a cópia em `WORK`; por isso o download repetido antes do `load`. O mesmo vale para um lote que perdeu o envelope antes de o primeiro download o ver: ele é igual a um envio que parou. Se um lote retirado tinha sequência desconhecida, a exportação final do banco original responde por ele, mas nada prova que o registro desse banco não regrediu abaixo dela. O `backup-verify` também não acusaria a falta: ele confere só os lotes que a listagem mostra, e um par incompleto só gera alerta se restar o envelope. O job vê as montagens de todo processo em execução no host, mas um contêiner parado não aparece, por isso a lista do `docker ps -a`. Contêineres da API e do worker criados fora do Compose não aparecem em `service`: confira com `dk ps`. `systemd-tmpfiles` cria só a raiz `restoration/`; o passo 1 cria o diretório de cada tentativa.
 
 ### Envio ao R2, GFS, pacote de configuração e verificação (P3q)
 

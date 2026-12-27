@@ -138,6 +138,11 @@ const sign = (...command: string[]): Step[] =>
   job(R2, OPS, ["signing"], work("rw", "recompose"), ["dist/cli/erasure-recompose.js", ...command])
 
 const CLOSED = "origem protegida"
+// Which restorations took the host, as `mode ids`, the current one first.
+const CURRENT = "RESTORATIONS/.current"
+const holders = (...ids: string[]): Record<string, string | null> => ({
+  [CURRENT]: ids.length === 0 ? null : `600 ${ids.join(" ")}`,
+})
 
 // The calls that depend on the names of one restoration.
 const stepsOf = (cycle: Cycle) => {
@@ -298,6 +303,13 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
   const use = stepsOf(cycle)
   const { OLD, NEW, ORIGIN, SEAL, reserved, found, mine, allMine } = use
   const isFirst = cycle === FIRST_CYCLE
+  const earlier = isFirst ? [] : [FIRST_CYCLE.id]
+  // Only of the database that is in service, which is the new one.
+  const backup = (name: string): Step[] => [
+    compose("config"),
+    call(`docker ps -q ${service("postgres")} --filter health=healthy --filter volume=${NEW}`),
+    compose(`run --rm --no-deps ${name}`),
+  ]
   return [
     { id: "script", calls: [], files: { SCRIPT: "600" } },
     {
@@ -319,8 +331,13 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
           ...(isFirst ? ["RESTORATIONS", "ORIGINS"] : [])
         ),
         ...{ "WORK.id": "600", "KEYS/.mounted": "600" },
+        // From here on, the script of an earlier restoration changes nothing.
+        ...holders(cycle.id, ...earlier),
       },
-      syncs: ["sync WORK.id.new", "sync RESTORATIONS"],
+      syncs: [
+        ...["sync WORK.id.new", "sync RESTORATIONS"],
+        ...[`sync ${CURRENT}.new`, "sync RESTORATIONS"],
+      ],
     },
     {
       id: "files of the owner",
@@ -460,8 +477,8 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
       files: { "WORK.released": "600" },
       leaves: { unit: "loaded", enabled: "yes", "service-postgres": NEW },
     },
-    { id: "external backup", calls: [compose("run --rm --no-deps backup")] },
-    { id: "local backup", calls: [compose("run --rm --no-deps local-backup")] },
+    { id: "external backup", calls: backup("backup") },
+    { id: "local backup", calls: backup("local-backup") },
     {
       id: "erase the keys",
       calls: [call("stat -c %m KEYS"), call("umount KEYS")],
@@ -525,7 +542,8 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
         ...openStack(OLD),
       ],
       prints: ["origem de volta"],
-      files: { [SEAL]: null },
+      files: { [SEAL]: null, ...holders(...earlier) },
+      syncs: [`sync ${CURRENT}.new`, "sync RESTORATIONS"],
       leaves: { unit: "loaded", enabled: "yes", "service-postgres": OLD },
       volumes: { [OLD]: "1777:database", [NEW]: null },
     },
@@ -574,6 +592,8 @@ type Difference =
   // The file of the host that names the active volume, or any other file.
   | { env: string }
   | { file: string }
+  // The current restoration leaves the host to the one before it.
+  | { holder: "previous" }
   // The reservation of a restoration after a total loss.
   | { reserved: string }
   | { volume: string; label?: string; mode?: string }
@@ -593,6 +613,9 @@ export type Hazard = {
   volumes?: Volumes
   // Files that it creates or removes, among others.
   files?: Record<string, string | null | undefined>
+  // The environment of a call, from the files that it reads.
+  env?: { call: RegExp; values: Readonly<Record<string, string>> }
+  unitFile?: "masked" | "file" | "missing" | "link"
 }
 const UNIT = "units/portfolio.service"
 // A crash after the unit left its place and before the mask. After the reboot systemd finds nothing.
@@ -619,6 +642,14 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     ...["postgres", "api-a", "api-b", "worker"].map((name) => ({ clear: `service-${name}` })),
   ]
   const lostHost = [...lost, { reserved: `${OLD} yes lost` }]
+  const earlier = isFirst ? [] : [FIRST_CYCLE.id]
+  // Another restoration that took the host, which nobody released yet.
+  const rival = "2026-11-01"
+  const taken = {
+    mark: "../restoration/.current",
+    value: `${rival} 00000000-0000-4000-8000-000000000000`,
+  }
+  const isCurrent = "a restauração vigente deste host é"
   const hazards: Hazard[] = [
     // --- the origin is the active volume
     ...[
@@ -755,8 +786,172 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       (step): Hazard => ({
         id: `"${step}" is not of the new database before the release`,
         ...{ after: "free the new volume", step, host: [], ...refused },
+        prints: "ainda não foi liberada",
       })
     ),
+    ...["external backup", "local backup"].map(
+      (step): Hazard => ({
+        id: `"${step}" is refused with a database on the new volume that nobody released`,
+        ...{ after: "free the new volume", step, ...refused, prints: "ainda não foi liberada" },
+        host: [{ env: envOf(NEW) }, { mark: "service-postgres", value: NEW }],
+      })
+    ),
+    {
+      id: "when today's external backup already exists, it is only verified",
+      ...{
+        after: "release",
+        step: "external backup",
+        host: [{ mark: "daily-occupied" }],
+        succeeds: true,
+        prints: "external backup verified:",
+      },
+    },
+    {
+      id: "the local backup after it uses the active new volume",
+      ...{
+        after: "external backup",
+        step: "local backup",
+        host: [{ mark: "daily-occupied" }],
+        succeeds: true,
+        prints: "local backup completed:",
+      },
+      env: {
+        call: /^docker compose .* run .* local-backup$/,
+        values: { PORTFOLIO_POSTGRES_VOLUME: NEW },
+      },
+    },
+    ...["external backup", "local backup"].flatMap((step): Hazard[] =>
+      (
+        [
+          ["portfolio.env names the origin", [{ env: envOf(OLD) }], "o Compose não usa o volume"],
+          [
+            "the database in service is on the origin",
+            [{ mark: "service-postgres", value: OLD }],
+            "não está saudável sobre",
+          ],
+          [
+            "the database is not healthy",
+            [{ mark: "unhealthy-postgres" }],
+            "não está saudável sobre",
+          ],
+        ] as const
+      ).map(([what, host, prints]) => ({
+        id: `"${step}" is refused when ${what}`,
+        ...{ after: "release", step, host, ...refused, prints },
+      }))
+    ),
+    // --- the current restoration of the host
+    ...(
+      [
+        ["files of the owner", "close the stack", []],
+        ["close the stack", "final export", []],
+        ["final export", "close the origin", []],
+        ["new database", "load", []],
+        ["verify", "free the new volume", []],
+        ["free the new volume", "release", [{ env: envOf(NEW) }]],
+        ["register", "release", []],
+        ["release", "external backup", []],
+        ["external backup", "local backup", []],
+      ] as const
+    ).flatMap(([after, step, host]): Hazard[] =>
+      (
+        [
+          ["left the host", { holder: "previous" }, isCurrent],
+          ["lost the host to another one", taken, `${isCurrent} ${rival}, e não ${id}`],
+          ["cannot read who took the host", { ...taken, value: "" }, "não deu para ler"],
+          ["finds only a name", { ...taken, value: rival }, "não deu para ler"],
+          ["finds only a secret", { ...taken, value: taken.value.slice(-36) }, "não deu para ler"],
+          ["finds half a line", { ...taken, value: `${rival} 00000000` }, "não deu para ler"],
+          [
+            "cannot examine who took the host",
+            { mark: "blind", value: "restoration/.current" },
+            "não deu para ler",
+          ],
+        ] as const
+      ).map(([what, difference, prints]) => ({
+        id: `after "${after}", "${step}" changes nothing when the restoration ${what}`,
+        ...{ after, step, host: [...host, difference], ...refused, prints },
+      }))
+    ),
+    ...(
+      [
+        ["script", "keys in memory"],
+        ["close the origin", "keys in memory"],
+        ["load", "back to the origin"],
+      ] as const
+    ).flatMap(([after, step]): Hazard[] =>
+      (
+        [
+          [
+            "while another restoration is under way",
+            [taken],
+            `a restauração ${rival} está em andamento`,
+          ],
+          [
+            "when it cannot tell whether the other one was released",
+            [taken, { mark: "blind", value: `restoration/${rival}.released` }],
+            "não deu para conferir",
+          ],
+          ["when nobody can read who took the host", [{ ...taken, value: "" }], "não deu para ler"],
+          [
+            "when nobody can examine who took the host",
+            [{ mark: "blind", value: "restoration/.current" }],
+            "não deu para conferir",
+          ],
+        ] as const
+      ).map(([what, host, prints]) => ({
+        id: `after "${after}", "${step}" does not take the host ${what}`,
+        ...{ after, step, host, ...refused, prints },
+      }))
+    ),
+    {
+      id: "a restoration takes the host of another one that was released",
+      ...{ after: "script", step: "keys in memory", succeeds: true },
+      host: [taken, { file: `restoration/${rival}.released` }],
+      files: holders(id, rival),
+    },
+    {
+      id: "a reservation that stopped before it took the host is completed",
+      ...{ after: "keys in memory", step: "keys in memory", succeeds: true },
+      ...{ host: [{ holder: "previous" }], files: holders(id, ...earlier) },
+    },
+    {
+      id: "taking the host twice changes nothing",
+      ...{ after: "keys in memory", step: "keys in memory", host: [], succeeds: true },
+      files: { [CURRENT]: undefined },
+    },
+    {
+      id: "a restoration that left the host takes it again",
+      ...{ after: "back to the origin", step: "keys in memory", host: [], succeeds: true },
+      files: holders(id, ...earlier),
+    },
+    {
+      id: "after a total loss, an abandoned restoration leaves the host",
+      ...{ after: "load", step: "abandon", host: lostHost, succeeds: true },
+      files: holders(...earlier),
+    },
+    ...[[{ holder: "previous" }], [taken]].map(
+      (host, at): Hazard => ({
+        id: `after a total loss, abandoning does not take the host from ${at === 0 ? "the one before" : "another one"}`,
+        ...{ after: "load", step: "abandon", host: [...lostHost, ...(host as Difference[])] },
+        ...{ succeeds: true, files: { [CURRENT]: undefined } },
+      })
+    ),
+    {
+      id: "after a total loss, a restoration that still has its database keeps the host",
+      ...{ after: "load", step: "abandon", host: [...lostHost, { mark: "stuck-volume" }] },
+      ...{ succeeds: false, files: { [CURRENT]: undefined } },
+    },
+    {
+      id: "a partial load that is dropped keeps the host",
+      ...{ after: "load", step: "drop a partial load", host: lostHost, succeeds: true },
+      files: { [CURRENT]: undefined },
+    },
+    {
+      id: "an origin that does not start leaves the host to another restoration",
+      ...{ after: "load", step: "back to the origin", host: [{ mark: "start-fails" }] },
+      ...{ succeeds: false, files: holders(...earlier) },
+    },
     // --- names that were used before
     ...[
       ["an ID that is empty", [`ID=${id} `, "ID= "]],
@@ -1345,6 +1540,39 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       host: [{ edit: [`OLD=${OLD} `, `OLD=${first.old} `] }, { env: envOf(first.old) }],
       prints: "foi fechado por outra restauração",
     },
+    // The first script opened the stack and made its backups. From the reservation of the second
+    // restoration on, it does neither, whatever portfolio.env says.
+    ...["keys in memory", "final export", "load", "free the new volume", "release"].flatMap(
+      (after): Hazard[] =>
+        [OLD, NEW].flatMap((volume) =>
+          ["release", "external backup", "local backup"].map((step) => ({
+            id: `after "${after}", "${step}" of the first restoration is refused with ${volume === OLD ? "its volume" : "the new volume"} in portfolio.env`,
+            ...{ after, step, host: [...stale, { env: envOf(volume) }], ...refused },
+            prints: `${isCurrent} ${id}, e não ${first.id}`,
+            lacks: "stack no ar",
+            ...(["keys in memory", "release"].includes(after)
+              ? { unitFile: "file" as const }
+              : { leaves: { unit: "masked" }, unitFile: "masked" as const }),
+          }))
+        )
+    ),
+    // Without the second one, it is the current restoration again.
+    ...["release", "external backup", "local backup"].map(
+      (step): Hazard => ({
+        id: `after the second restoration was abandoned, "${step}" of the first one works again`,
+        ...{ after: "back to the origin", step, host: stale, succeeds: true },
+        leaves: back,
+        files: { [CURRENT]: undefined },
+        ...(step === "release"
+          ? {}
+          : {
+              env: {
+                call: /^docker compose .* run .*backup$/,
+                values: { PORTFOLIO_POSTGRES_VOLUME: OLD },
+              },
+            }),
+      })
+    ),
     {
       id: "the first restoration still discards its own origin after the second release",
       ...{ after: "register", step: "discard", host: stale, succeeds: true },

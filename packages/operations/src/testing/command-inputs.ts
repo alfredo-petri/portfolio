@@ -133,7 +133,7 @@ export const COMMANDS = {
     work: {
       erasures: { ...IN, access: "rw" },
       hold: { ...IN, access: "rw" },
-      rejected: { ...out("only the destination; an existing copy is refused"), access: "rw" },
+      rejected: { ...out("only the destination; an existing copy is kept apart"), access: "rw" },
       state: { ...out(LOCK), access: "rw" },
     },
     world: {

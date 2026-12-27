@@ -389,7 +389,7 @@ const main = async (): Promise<void> => {
         clock,
         config,
         erasureSources: erasureSources(directory),
-        rejectedBatches: listRejectedBatches(directory),
+        rejectedBatches: listRejectedBatches(directory, signingPublicKeys),
         maxCoverageGapMs: maxCoverageGapSeconds * 1_000,
         source: sourceFrom(authorization, directory),
         authorization: authorizationFrom(authorization),

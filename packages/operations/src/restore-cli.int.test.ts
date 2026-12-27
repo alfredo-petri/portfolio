@@ -2,6 +2,7 @@ import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -918,6 +919,8 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     const rejectCovered = (): void => {
       const directory = join(work, "rejected", "erasures", "20260101T000000000Z-damaged")
       mkdirSync(directory, { recursive: true, mode: 0o700 })
+      // Its signature verifies, so its own sequence says that a valid batch covers it.
+      cpSync(join(older, "envelope.json"), join(directory, "envelope.json"))
       writeFileSync(join(directory, "ciphertext.age"), "partial", { mode: 0o600 })
     }
     const shared = {
@@ -2035,20 +2038,23 @@ sleep 30
     const last = await exportErasures()
     expect((await fetchBackup()).code).toBe(0)
     const url = await newTarget()
-    const damage = (coverageAt: string, sequence: string, kind = "erasures"): string => {
+    const damage = (coverageAt: string, sequence: string, isSigned = true): string => {
       const key = `${coverageAt.replace(/[-:.]/g, "")}-local`
-      const directory = join(work, kind, key)
+      const directory = join(work, "erasures", key)
       mkdirSync(directory, { recursive: true, mode: 0o700 })
-      const envelope = JSON.parse(
+      const { signature, ...envelope } = JSON.parse(
         readFileSync(join(work, "erasures", first.key, "envelope.json"), "utf8")
-      ) as object
+      ) as { signature: string }
+      const claims = { ...envelope, coverageAt, sequence }
       writeFileSync(
         join(directory, "envelope.json"),
-        JSON.stringify({ ...envelope, coverageAt, sequence }),
+        JSON.stringify(
+          isSigned ? signJson(claims, env.PORTFOLIO_SIGNING_PRIVATE_KEY!) : { ...claims, signature }
+        ),
         { mode: 0o600 }
       )
       writeFileSync(join(directory, "ciphertext.age"), "partial", { mode: 0o600 })
-      return `${kind}/${key}`
+      return `erasures/${key}`
     }
     const aside = (name: string, ...args: string[]) =>
       run("fetch-backup", ["--set-aside", name, ...args])
@@ -2057,7 +2063,9 @@ sleep 30
     // Kept by another download, and it blocks the restoration.
     const covered = damage("2026-01-01T00:00:00.000Z", "1")
     const key = covered.split("/")[1]!
-    expect((await fetchBackup()).code).toBe(0)
+    const kept = await fetchBackup()
+    expect(kept.code).toBe(1)
+    expect(kept.stderr).toContain(`${covered} (it had a signed envelope and lost a part`)
     const blocked = await run("restore-backup", ["load", "--dry-run"])
     expect(blocked.stderr).toMatch(
       new RegExp(`erasure batch ${key} is invalid[\\s\\S]*--set-aside`)
@@ -2160,13 +2168,22 @@ sleep 30
     const audit = readFileSync(join(work, "state", "audit.jsonl"), "utf8")
     expect(audit).toContain(`"batch":"${covered}"`)
     codeOf(await run("restore-backup", ["load", "--dry-run"]))
+    // What was set aside and cannot be read is neither covered nor missing.
+    const claimed = join(work, "rejected", covered, "envelope.json")
+    chmodSync(claimed, 0o000)
+    const unreadable = await run("restore-backup", ["load", "--dry-run"])
+    expect(unreadable.code).toBe(1)
+    expect(unreadable.stdout).not.toContain("--confirm")
+    chmodSync(claimed, 0o600)
 
-    // What a valid batch does not reach is still an interval without coverage, by date or sequence.
+    // What a valid batch does not reach is still an interval without coverage, by date or sequence,
+    // and so is a claim that nobody signed.
     for (const claims of [
-      ["2098-01-01T00:00:00.000Z", "1"],
-      ["2026-01-02T00:00:00.000Z", "999999"],
+      ["2098-01-01T00:00:00.000Z", "1", true],
+      ["2026-01-02T00:00:00.000Z", "999999", true],
+      ["2026-01-02T00:00:00.000Z", "1", false],
     ] as const) {
-      const name = damage(claims[0], claims[1])
+      const name = damage(claims[0], claims[1], claims[2])
       const shown = await aside(name, "--dry-run")
       expect(shown.stdout).toContain("NOT covered")
       expect((await aside(name, "--confirm", codeOf(shown))).code).toBe(0)

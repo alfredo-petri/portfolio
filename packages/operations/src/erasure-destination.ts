@@ -13,7 +13,7 @@ import { dirname, join } from "node:path"
 import { fsDurability, type Durability } from "./durability.ts"
 import type { S3ObjectStorage } from "./s3.ts"
 import { erasureEnvelopeSchema, parseErasureEnvelope, type ErasureEnvelope } from "./formats.ts"
-import { pathExists } from "./path-exists.ts"
+import { isUnreadable, pathExists } from "./path-exists.ts"
 
 const KEY_PATTERN = /^[A-Za-z0-9._-]{1,160}$/
 const ENVELOPE_FILE = "envelope.json"
@@ -90,8 +90,9 @@ const isCiphertextResidue = (directory: string, key: string): boolean => {
       lstatSync(path).isDirectory() &&
       readdirSync(path).join() === CIPHERTEXT_FILE
     )
-  } catch {
-    // Unreadable entries stay listed, so reading them reports which one was refused.
+  } catch (error) {
+    // What the system refuses to show could be either, and one that is in neither list is forgotten.
+    if (isUnreadable(error)) throw error
     return false
   }
 }

@@ -1,10 +1,12 @@
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   rmSync,
   statSync,
@@ -134,7 +136,12 @@ list() { # the resource of a kind with this name and, if asked, this label
   echo "id-$1-$name"; }
 [ "$name $1" != "docker --context" ] || name="docker $3"
 case $name in
-  "docker compose") [[ $line != *" config "* ]] || if has other-config; then echo "    name: other"; else echo "    name: $(active)"; fi ;;
+  "docker compose")
+    case $line in
+      *" config "*) if has other-config; then echo "    name: other"; else echo "    name: $(active)"; fi ;;
+      *" run "*" backup "*) if has daily-occupied; then echo "external backup verified: 20261226T030000Z-old"; fi ;;
+      *" run "*"local-backup"*) if has daily-occupied; then echo "local backup completed: 20261227T012000Z-new"; fi ;;
+    esac ;;
   "docker ps")
     volume=$(filter volume=) service=$(filter service=)
     if [ -n "$service" ]; then
@@ -244,7 +251,7 @@ const STUBBED = [
 
 // The tools that read and write files, only for the scenarios about the disk: each one writes down its
 // use, and one of them may fail. What grep did not find is 1, so its failure is 2.
-const TOOLS = ["cat", "cut", "grep", "head", "install", "mv", "rm", "rmdir", "sync"]
+const TOOLS = ["cat", "cut", "grep", "head", "install", "mv", "rm", "rmdir", "sync", "tail"]
 const TOOL = `#!/usr/bin/env bash
 name=\${0##*/} state=$RUNBOOK_ROOT/state
 { printf '%s ' "$name" "$@"; echo; } >> "$RUNBOOK_ROOT/tools"
@@ -269,6 +276,8 @@ export type Outcome = {
   tools: string[]
   // What is wrong with the reservation of the restoration and with the seal of its origin.
   records: string[]
+  // The unit file of portfolio.service: masked, a regular file or missing.
+  unitFile: "masked" | "file" | "missing" | "link"
 }
 
 // A host that ran the guide up to some block. Every run works on a copy of it.
@@ -374,6 +383,13 @@ const placesOf = (root: string, { id }: Cycle): ReadonlyArray<readonly [string, 
   [`${root}/restoration`, "RESTORATIONS"],
   [`${root}/home/portfolio-restore.sh`, "SCRIPT"],
 ]
+// Which restorations took the host, the current one first. Their secrets are different in each run.
+const holdersOf = (path: string): string =>
+  readFileSync(path, "utf8")
+    .split("\n")
+    .slice(0, -1)
+    .map((line) => /^(\S+) [0-9a-f-]{36}$/.exec(line)?.[1] ?? "?")
+    .join(" ")
 // Files and directories that the guide creates, with their permission.
 const treeOf = (root: string, cycle: Cycle): Record<string, string> => {
   const tree: Record<string, string> = {}
@@ -381,9 +397,9 @@ const treeOf = (root: string, cycle: Cycle): Record<string, string> => {
     if (!existsSync(path)) return
     const stat = statSync(path)
     const place = placesOf(root, cycle).find(([from]) => path.startsWith(from))
-    tree[place ? path.replace(...place) : path.slice(root.length + 1)] = (
-      stat.mode & 0o777
-    ).toString(8)
+    const mode = (stat.mode & 0o777).toString(8)
+    tree[place ? path.replace(...place) : path.slice(root.length + 1)] =
+      path === join(root, CURRENT) ? `${mode} ${holdersOf(path)}` : mode
     if (!stat.isDirectory()) return
     for (const entry of readdirSync(path)) add(join(path, entry))
   }
@@ -394,6 +410,7 @@ const treeOf = (root: string, cycle: Cycle): Record<string, string> => {
   return tree
 }
 
+const CURRENT = "restoration/.current"
 const MARKS = ["unit", "enabled", "service-postgres"] as const
 const TIMEOUT = 20_000
 
@@ -492,6 +509,16 @@ export const runScript = async (
       .filter((path) => before[path] !== tree[path])
       .map((path) => [path, tree[path] ?? null])
   )
+  const unitPath = join(root, "units/portfolio.service")
+  const unitEntry = lstatSync(unitPath, { throwIfNoEntry: false })
+  const unitFile =
+    unitEntry === undefined
+      ? "missing"
+      : unitEntry.isSymbolicLink()
+        ? readlinkSync(unitPath) === "/dev/null"
+          ? "masked"
+          : "link"
+        : "file"
   return {
     ...{ status, stdout: named(stdout), stderr: named(stderr), calls, state, files },
     volumes: volumesOf(host),
@@ -499,6 +526,7 @@ export const runScript = async (
       failTool === undefined
         ? []
         : readFileSync(join(root, "tools"), "utf8").split("\n").slice(0, -1).map(named),
+    unitFile,
     records: [
       ...(isReserved ? [] : [`reservation ${JSON.stringify(reserved)}`]),
       ...(sealed === null || /^\d+ [0-9a-f-]{36}\n$/.test(sealed)
@@ -806,6 +834,16 @@ const compareHazard = (outcome: Outcome, hazard: Hazard): string[] => {
   if (hazard.calls && !outcome.calls.some((one) => hazard.calls!.test(textOf(one)))) {
     problems.push(`does not call ${hazard.calls}`)
   }
+  if (
+    hazard.env &&
+    !outcome.calls.some(
+      (one) =>
+        hazard.env!.call.test(textOf(one)) &&
+        Object.entries(hazard.env!.values).every(([name, value]) => one.env[name] === value)
+    )
+  ) {
+    problems.push(`no call ${hazard.env.call} with ${JSON.stringify(hazard.env.values)}`)
+  }
   const said = `${outcome.stdout}${outcome.stderr}`
   const calls = outcome.calls.map(textOf)
   if (outcome.status === null) problems.push("did not end")
@@ -819,6 +857,9 @@ const compareHazard = (outcome: Outcome, hazard: Hazard): string[] => {
   }
   for (const [path, mode] of Object.entries(hazard.files ?? {})) {
     if (outcome.files[path] !== mode) problems.push(`file ${path} ${outcome.files[path]}`)
+  }
+  if (hazard.unitFile !== undefined && outcome.unitFile !== hazard.unitFile) {
+    problems.push(`unit file ${outcome.unitFile}`)
   }
   if (hazard.volumes && !isDeepStrictEqual(outcome.volumes, hazard.volumes)) {
     problems.push(`volumes ${JSON.stringify(outcome.volumes)}`)
@@ -849,7 +890,11 @@ const applyDifference = (
   } else if ("move" in difference) renameSync(at(difference.move[0]), at(difference.move[1]))
   else if ("env" in difference) write(at("etc/portfolio.env"), difference.env)
   else if ("file" in difference) write(at(difference.file), "")
-  else if ("reserved" in difference) {
+  else if ("holder" in difference) {
+    const [, ...earlier] = readFileSync(at(CURRENT), "utf8").split("\n")
+    if (earlier.join("") === "") rmSync(at(CURRENT))
+    else write(at(CURRENT), earlier.join("\n"))
+  } else if ("reserved" in difference) {
     const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
     const file = at(`restoration/${id}.id`)
     const [token] = readFileSync(file, "utf8").split("\n")

@@ -343,9 +343,13 @@ export const HARMLESS: readonly Harmless[] = [
       'after_switch: after the next: [ "$ACTIVE_VOLUME" != "$OLD" ] || refuse "$OLD é o volume ativo" || return 1 ↓ ACTIVE=$(service postgres --filter "volume=$ACTIVE_VOLUME") || return 1',
       'after_switch: after the next: [ "$LOST" = no ] || refuse "em perda total não há origem para registrar" || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
       'after_switch: after the next: [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1 ↓ claimed && sealed_here && ACTIVE_VOLUME=$(active_volume) || return 1',
-      'claim: after the next: absent "$MARK" || { before_switch; return; } ↓ origin_is_active && identity=$(origin_identity) || return 1',
-      'claim: after the next: absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1 ↓ for path in "$WORK" "$DONE" "$KEYS" "$ORIGIN"; do',
+      '"abandon": after the next: [ "$LOST" = no ] || leave_host ↓ close_keys',
+      'backup_restored: after the next: is_current || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
+      'claim: after the next: absent "$MARK" || { unreleased && take_host; return; } ↓ origin_is_active && identity=$(origin_identity) || return 1',
+      'claim: after the next: absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1 ↓ host_free || return 1',
+      'claim: after the next: host_free || return 1 ↓ for path in "$WORK" "$DONE" "$KEYS" "$ORIGIN"; do',
       'claim: after the next: origin_is_active && identity=$(origin_identity) || return 1 ↓ absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1',
+      'host_free: after the next: [ -n "$first" ] || return 0 ↓ first=${first%% *}',
       'create_missing: after the next: shift ↓ [ "$state" = 1 ] || return "$state"',
       "in_origin: after the next: shift 2 ↓ after_switch || return 1",
       'job: after the next: keys_in_ram || return 1 ↓ set -- "$image" "$@"',
@@ -357,7 +361,7 @@ export const HARMLESS: readonly Harmless[] = [
       'remove_new: after the next: 0-container) dk stop "$NEW" && dk rm "$NEW" ;; ↓ 0-network) dk network rm "$NEW" ;;',
       'remove_new: after the next: 0-network) dk network rm "$NEW" ;; ↓ 0-volume) remove_volume "$NEW" ;;',
       'remove_new: after the next: 0-volume) remove_volume "$NEW" ;; ↓ 1-*) echo "$1 $NEW não existe" ;;',
-      'remove_volume: after the next: "$OLD") after_switch && origin_empty && origin status ;; ↓ "$NEW") before_switch && mine volume ;;',
+      'remove_volume: after the next: "$OLD") after_switch && origin_empty && origin status ;; ↓ "$NEW") unreleased && mine volume ;;',
       'seal_origin: after the next: before_switch || return 1 ↓ [ "$LOST" = no ] || return 0',
       "values: after the next: OPS_IMAGE='<imagem operations por digest>' ↓ API_IMAGE='<imagem api por digest>'",
     ],
@@ -371,6 +375,9 @@ export const HARMLESS: readonly Harmless[] = [
       "unseal_origin: return 0 for: sealed_here && mode=$(cut -d ' ' -f 1 \"$SEAL\") || «return 1»",
       // Without KEYS, the mount cannot be asked either.
       'close_keys: after the next: ! absent "$KEYS" || return 0 ↓ at=$(mount_of_keys) || return 1',
+      // Without the line of the current one, it is not this one, and host_free asks again.
+      "is_current: without the word: first=$(current) «&&» own=$(signature) || return 1",
+      "take_host: without the word: first=$(current) «&&» own=$(signature) || return 1",
       // The volume of someone else is never equal to an empty name.
       'mine: after the next: [ -n "$any" ] || return 1 ↓ [ "$any" = "$own" ] || { refuse "$1 $NEW não é desta restauração"; return 2; }',
       "stack_uses: without the word: active=$(active_volume) «&&» config=$(compose config) || return 1",
@@ -383,7 +390,9 @@ export const HARMLESS: readonly Harmless[] = [
     labels: [
       'claim: without the word: printf \'%s\\n\' "$secret" "$OLD $LOST $identity" > "$MARK.new" «&&»',
       "job: without the word: keys_in_ram «||» return 1",
-      "release: without the word: claimed «||» return 1",
+      "backup_restored: without the word: is_current «||» return 1",
+      'backup_restored: without the word: stack_uses "$NEW" «||» return 1',
+      "claim: without the word: host_free «||» return 1",
       'release: without the word: stack_uses "$NEW" «||» return 1',
       'values: without the word: { refuse "confira ID, OLD e LOST: OLD é o volume ativo, e ID nunca foi usado"; «return;» }',
     ],
@@ -412,6 +421,8 @@ export const HARMLESS: readonly Harmless[] = [
       '"remove the volume of the origin": without the word: rm «-f» "$SEAL"',
       // The last case of the list.
       "active_volume: without the word: PORTFOLIO_POSTGRES_VOLUME=*) name=${name#*=} «;;»",
+      // The older way of asking for the same lines.
+      'leave_host: without the word: tail «-n» +2 "$CURRENT" > "$CURRENT.new" && sync "$CURRENT.new" || return 1',
       // No first word begins with a dash.
       'job: without the word: set «--» "$image" "$@"',
       'origin: without the word: set «--» "$OPS_IMAGE" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"',

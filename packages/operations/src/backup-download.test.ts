@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -10,6 +10,7 @@ import { generateEd25519KeyPair, signJson } from "./crypto.ts"
 import { createLocalErasureDestination } from "./erasure-destination.ts"
 import { setAsideBatch } from "./rejected-batches.ts"
 import { ObjectStorageError, type S3ObjectStorage } from "./s3.ts"
+import { withFault } from "./testing/fs-faults.ts"
 
 const KEY_REF = "host-ed25519:test-1"
 const DAY = 24 * 60 * 60 * 1000
@@ -100,6 +101,12 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
         () => false
       )
   }
+  const snapshot = (name: string): Record<string, string> =>
+    Object.fromEntries(
+      readdirSync(join(directory, name))
+        .sort()
+        .map((file) => [file, readFileSync(join(directory, name, file), "utf8")])
+    )
 
   beforeEach(() => {
     directory = mkdtempSync(join(tmpdir(), "portfolio-download-"))
@@ -207,38 +214,122 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
   })
 
   it.each([
-    ["the ciphertext", ["ciphertext.age"]],
-    ["the envelope", ["envelope.json"]],
-    ["both files", ["envelope.json", "ciphertext.age"]],
-  ])("blocks a batch that lost %s between the listing and the download", async (_, gone) => {
-    const recent = `erasures/${keyOf(DAY)}`
-    for (const [name, age] of [
-      [recent, DAY],
-      [old, LOCK + DAY],
-    ] as const) {
-      batch(name, { age })
-      for (const file of gone) objects.get(`${name}/${file}`)!.vanishes = true
+    // Only a verified envelope proves what the batch lost by the end of its lock.
+    ["the ciphertext", ["ciphertext.age"], true],
+    ["the envelope", ["envelope.json"], false],
+    ["both files", ["envelope.json", "ciphertext.age"], false],
+  ])(
+    "blocks a batch that lost %s between the listing and the download",
+    async (_, gone, oldExpires) => {
+      const recent = `erasures/${keyOf(DAY)}`
+      for (const [name, age] of [
+        [recent, DAY],
+        [old, LOCK + DAY],
+      ] as const) {
+        batch(name, { age })
+        for (const file of gone) objects.get(`${name}/${file}`)!.vanishes = true
+      }
+      const report = await download()
+      // The lifecycle removes the old one while the download runs, and nothing else may. Without its
+      // envelope, the old one is damage even after the lock, not an expiration.
+      const incomplete: DownloadReport["incomplete"] = [
+        { key: recent, blocking: true, reason: "lost" as const },
+        ...(oldExpires ? [] : [{ key: old, blocking: true, reason: "lost" as const }]),
+      ]
+      incomplete.sort((left, right) => (left.key < right.key ? -1 : 1))
+      expect(report.expired).toEqual(oldExpires ? [old] : [])
+      expect(report.incomplete).toEqual(incomplete)
+      expect(await isReadable(recent)).toBe(false)
+      // The next listing does not know it any more, and it still blocks: it is not a stopped upload.
+      for (const key of [...objects.keys()]) if (key.startsWith(recent)) objects.delete(key)
+      await download()
+      const local = createLocalErasureDestination(join(directory, "erasures"))
+      expect(await local.list!()).toContain(recent.split("/")[1])
+      expect(await local.residues!()).toEqual([])
     }
+  )
+
+  it("keeps an old batch blocked when both parts vanish after the lock and the newer batch has a lower sequence", async () => {
+    const name = `erasures/${keyOf(LOCK + DAY)}`
+    // The newest complete batch has sequence 9; the name of this one is older than its lock.
+    batch(name, { age: LOCK + DAY, sequence: "10" })
+    for (const file of ["envelope.json", "ciphertext.age"]) {
+      objects.get(`${name}/${file}`)!.vanishes = true
+    }
+    const first = await download()
+    expect(first.expired).toEqual([])
+    expect(first.incomplete).toEqual([{ key: name, blocking: true, reason: "lost" }])
+    const evidence = snapshot(name)
+    expect(existsSync(join(directory, name))).toBe(true)
+    expect(await isReadable(name)).toBe(false)
+    // The next listings do not know it any more; the key date proves nothing about its sequence.
+    for (const file of ["envelope.json", "ciphertext.age"]) objects.delete(`${name}/${file}`)
+    for (const repeat of ["first", "second"]) {
+      const again = await download()
+      expect(again.expired, repeat).toEqual([])
+      expect(again.incomplete, repeat).toEqual([{ key: name, blocking: true, reason: "lost" }])
+      expect(snapshot(name), repeat).toEqual(evidence)
+      expect(existsSync(join(directory, name)), repeat).toBe(true)
+    }
+  })
+
+  it("keeps blocking and the local evidence while only the ciphertext stays in the storage", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY })
+    objects.get(`${name}/envelope.json`)!.vanishes = true
+    const first = await download()
+    const lost = [{ key: name, blocking: true, reason: "lost" as const }]
+    expect(first.expired).toEqual([])
+    expect(first.incomplete).toEqual(lost)
+    const evidence = snapshot(name)
+    expect(Object.keys(evidence).length).toBeGreaterThan(0)
+    expect(await isReadable(name)).toBe(false)
+    // The envelope that was listed is gone from the storage; only its ciphertext remains.
+    objects.delete(`${name}/envelope.json`)
+    for (const repeat of ["first", "second"]) {
+      const again = await download()
+      expect(again.expired, repeat).toEqual([])
+      expect(again.incomplete, repeat).toEqual(lost)
+      expect(snapshot(name), repeat).toEqual(evidence)
+      expect(await isReadable(name), repeat).toBe(false)
+    }
+    // An intact pair repairs the evidence and stops blocking.
+    batch(name, { age: DAY })
+    const repaired = await download()
+    expect(repaired).toMatchObject({ incomplete: [], expired: [], setAside: [] })
+    expect(await isReadable(name)).toBe(true)
+  })
+
+  it("stops blocking the lost batch after the owner sets it aside", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY })
+    objects.get(`${name}/envelope.json`)!.vanishes = true
+    expect((await download()).incomplete).toEqual([{ key: name, blocking: true, reason: "lost" }])
+    objects.delete(`${name}/envelope.json`)
+    const aside = (confirmationCode?: string) =>
+      setAsideBatch({
+        ...{ storage, directory, name, signingPublicKeys, confirmationCode },
+        target: { endpoint: "https://example.com", bucket: "backups" },
+      })
+    const { confirmationCode } = await aside()
+    expect((await aside(confirmationCode)).executed).toBe(true)
     const report = await download()
-    // The lifecycle removes the old one while the download runs, and nothing else may.
-    expect(report.expired).toEqual([old])
-    expect(report.incomplete).toEqual([{ key: recent, blocking: true, reason: "lost" }])
-    expect(await isReadable(recent)).toBe(false)
-    // The next listing does not know it any more, and it still blocks: it is not a stopped upload.
-    for (const key of [...objects.keys()]) if (key.startsWith(recent)) objects.delete(key)
-    await download()
-    const local = createLocalErasureDestination(join(directory, "erasures"))
-    expect(await local.list!()).toContain(recent.split("/")[1])
-    expect(await local.residues!()).toEqual([])
+    expect(report).toMatchObject({ incomplete: [], expired: [], setAside: [name] })
+    expect(existsSync(join(directory, "rejected", name))).toBe(true)
+    const again = await download()
+    expect(again).toMatchObject({ incomplete: [], expired: [], setAside: [name] })
   })
 
   it("keeps a stopped upload as it was: reported, and refused only when nothing covers it", async () => {
     const [older, newer] = [keyOf(DAY), keyOf(-DAY)].map((key) => `erasures/${key}`)
     for (const name of [older!, newer!]) batch(name, { age: DAY, parts: ["ciphertext.age"] })
-    expect((await download()).incomplete).toEqual([
+    const expected = [
       { key: older, blocking: false, reason: "interrupted" },
       { key: newer, blocking: true, reason: "interrupted" },
-    ])
+    ] as const
+    expect((await download()).incomplete).toEqual(expected)
+    // Repeated downloads keep it a stopped upload, not a damaged batch.
+    expect((await download()).incomplete).toEqual(expected)
   })
 
   it("reports a stopped upload that disappears during the download", async () => {
@@ -283,4 +374,175 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
       })
     ).rejects.toThrow("is still in the storage")
   })
+
+  const FILES = ["envelope.json", "ciphertext.age"] as const
+  const vanish = (name: string, ...files: readonly string[]): void => {
+    for (const file of files) objects.get(`${name}/${file}`)!.vanishes = true
+  }
+  const lostOf = (...names: string[]) =>
+    names.map((key) => ({ key, blocking: true, reason: "lost" as const }))
+
+  it("records a loss before the download goes on, so that a failure does not forget it", async () => {
+    const [name, broken] = [keyOf(DAY), keyOf(2 * DAY)].map((key) => `erasures/${key}`)
+    batch(name!, { age: DAY })
+    vanish(name!, "envelope.json")
+    batch(broken!, { age: 2 * DAY })
+    put(`${broken}/ciphertext.age`, bytesOf("not what was signed"))
+    await expect(download()).rejects.toThrow("is invalid")
+    objects.delete(`${name}/envelope.json`)
+    batch(broken!, { age: 2 * DAY })
+    expect((await download()).incomplete).toEqual(lostOf(name!))
+  })
+
+  it("does not turn a loss into a stopped upload when a repair is interrupted", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY })
+    vanish(name, "envelope.json")
+    await download()
+    batch(name, { age: DAY })
+    const target = `${name}/envelope.json`
+    await expect(
+      withFault({ method: "renameSync", code: "EIO", path: target }, download)
+    ).rejects.toThrow("EIO")
+    const local = createLocalErasureDestination(join(directory, "erasures"))
+    expect(await local.residues!()).toEqual([])
+    objects.delete(target)
+    expect((await download()).batches.erasures).toBe(1)
+    expect((await download()).incomplete).toEqual(lostOf(name))
+  })
+
+  it("does not turn a loss into a stopped upload when its record is interrupted", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY, parts: ["ciphertext.age"] })
+    expect((await download()).incomplete).toMatchObject([{ key: name, reason: "interrupted" }])
+    // The upload goes on, and the storage loses its envelope and part of its ciphertext.
+    batch(name, { age: DAY })
+    vanish(name, "envelope.json")
+    put(`${name}/ciphertext.age`, bytesOf("ciphertext of another upload, which is longer"))
+    const path = `${name}/ciphertext.age`
+    await expect(withFault({ method: "renameSync", code: "EIO", path }, download)).rejects.toThrow(
+      "EIO"
+    )
+    objects.delete(`${name}/envelope.json`)
+    expect((await download()).incomplete).toEqual(lostOf(name))
+  })
+
+  it("puts together what is here and what the storage has, and never gives up better bytes", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY, parts: ["envelope.json"] })
+    expect((await download()).incomplete).toEqual(lostOf(name))
+    const evidence = snapshot(name)
+    // The envelope of the storage is damaged now, and its ciphertext is of something else.
+    put(`${name}/envelope.json`, bytesOf("{"))
+    vanish(name, "envelope.json")
+    put(`${name}/ciphertext.age`, bytesOf("other"))
+    expect((await download()).incomplete).toEqual(lostOf(name))
+    expect(snapshot(name)).toMatchObject(evidence)
+    for (const file of FILES) objects.delete(`${name}/${file}`)
+    batch(name, { age: DAY, parts: ["ciphertext.age"] })
+    expect(await download()).toMatchObject({ incomplete: [], batches: { erasures: 2 } })
+    expect(await isReadable(name)).toBe(true)
+  })
+
+  it("does not let the end of the lock forget a loss that was seen before it", async () => {
+    const name = `erasures/${keyOf(LOCK - DAY)}`
+    batch(name, { age: LOCK - DAY, parts: ONLY })
+    expect((await download()).incomplete).toEqual(lostOf(name))
+    listedAt = new Date(NOW + 2 * DAY)
+    expect(await download()).toMatchObject({ expired: [], incomplete: lostOf(name) })
+  })
+
+  it("does not take for expired an envelope that reaches further than the newest batch", async () => {
+    // Its sequence is lower, and its coverage is later: the newest one was read before it.
+    batch(old, { age: 1_000, parts: ONLY })
+    objects.get(`${old}/envelope.json`)!.modifiedAt = new Date(NOW - LOCK - DAY)
+    expect(await download()).toMatchObject({ expired: [], incomplete: lostOf(old) })
+  })
+
+  it("reports a damaged batch that the storage never lists", async () => {
+    const name = `hold/${keyOf(DAY)}`
+    batch(name, { age: DAY })
+    await download()
+    for (const file of FILES) objects.delete(`${name}/${file}`)
+    // Complete here, so nothing is lost with the storage.
+    expect((await download()).incomplete).toEqual([])
+    writeFileSync(join(directory, name, "ciphertext.age"), "truncated")
+    for (const _ of ["first", "second"]) {
+      expect((await download()).incomplete).toEqual(lostOf(name))
+    }
+  })
+
+  it("refuses two signed versions of a batch instead of choosing one", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY, parts: ONLY })
+    await download()
+    const evidence = snapshot(name)
+    batch(name, { age: DAY, sequence: "2" })
+    await expect(download()).rejects.toThrow("has two signed versions")
+    expect(snapshot(name)).toEqual(evidence)
+  })
+
+  it("asks the owner again about another version of a batch that was set aside", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    const aside = (confirmationCode?: string) =>
+      setAsideBatch({
+        ...{ storage, directory, name, signingPublicKeys, confirmationCode },
+        target: { endpoint: "https://example.com", bucket: "backups" },
+      })
+    batch(name, { age: DAY, parts: ONLY })
+    await download()
+    await aside((await aside()).confirmationCode)
+    // Only a ciphertext, which the owner has not seen: what was signed is still a loss.
+    objects.delete(`${name}/envelope.json`)
+    put(`${name}/ciphertext.age`, bytesOf("another version"))
+    expect(await download()).toMatchObject({ incomplete: lostOf(name), setAside: [] })
+    await aside((await aside()).confirmationCode)
+    expect(await download()).toMatchObject({ incomplete: [], setAside: [name] })
+    expect(readdirSync(join(directory, "rejected/erasures"))).toHaveLength(2)
+    // The first version again is not news either.
+    objects.delete(`${name}/ciphertext.age`)
+    batch(name, { age: DAY, parts: ONLY })
+    expect(await download()).toMatchObject({ incomplete: [], setAside: [name] })
+  })
+
+  it.each(["EACCES", "EIO"])("stops at a local file that it cannot read (%s)", async (code) => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY, parts: ONLY })
+    await download()
+    const evidence = snapshot(name)
+    const path = `${name}/envelope.json`
+    // While it lists what is here, and while it compares it with the storage.
+    for (const at of [1, 2]) {
+      await expect(
+        withFault({ method: "readFileSync", code, path, at }, download),
+        `read ${at}`
+      ).rejects.toMatchObject({ code })
+      expect(snapshot(name)).toEqual(evidence)
+    }
+    await expect(
+      withFault({ method: "readdirSync", code, path: name }, download)
+    ).rejects.toMatchObject({ code })
+    const aside = (confirmationCode?: string) =>
+      setAsideBatch({
+        ...{ storage, directory, name, signingPublicKeys, confirmationCode },
+        target: { endpoint: "https://example.com", bucket: "backups" },
+      })
+    await aside((await aside()).confirmationCode)
+    // The decision of the owner cannot be read: it is not a new loss, and not a decision either.
+    await expect(
+      withFault({ method: "readFileSync", code, path: `rejected/${path}` }, download)
+    ).rejects.toMatchObject({ code })
+    expect(existsSync(join(directory, name))).toBe(false)
+  })
+
+  it.each(["EACCES", "EIO"])(
+    "does not mix two backups when it cannot read one (%s)",
+    async (code) => {
+      await download()
+      const path = "backup/backup-manifest.json"
+      await expect(
+        withFault({ method: "readFileSync", code, path, at: 1 }, download)
+      ).rejects.toMatchObject({ code })
+    }
+  )
 })

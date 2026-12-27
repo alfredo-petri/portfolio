@@ -449,6 +449,7 @@ const validateCoverage = async ({
   maxCoverageGapMs,
   source,
   latest,
+  finalExport,
   residues,
 }: {
   manifest: BackupManifest
@@ -456,6 +457,8 @@ const validateCoverage = async ({
   maxCoverageGapMs: number
   source: RestorationSource
   latest: ErasureEnvelope | null
+  // Made from the original database after its writes stopped, and not behind any valid evidence.
+  finalExport: ErasureEnvelope | null
   residues: readonly BatchResidue[]
 }): Promise<{ coverage: RestorationCoverage; audit: TotalLossAuditRecord | null }> => {
   if (!Number.isFinite(maxCoverageGapMs) || maxCoverageGapMs < 0) {
@@ -482,11 +485,13 @@ const validateCoverage = async ({
       failures.push("erasure batch coverage precedes the backup snapshot")
     }
   }
-  const uncovered = residues.filter((residue) => isUncovered(residue, latest))
-  if (uncovered.length > 0) {
-    failures.push(
-      `an incomplete erasure batch is newer than the last valid one: ${uncovered.map(({ key }) => key).join(", ")}`
-    )
+  const uncovered = residues.filter((residue) => isUncovered(residue, latest, finalExport))
+  for (const [isSetAside, failure] of [
+    [false, "an incomplete erasure batch is newer than the last valid one"],
+    [true, "nothing proves that a valid erasure batch covers one that was set aside"],
+  ] as const) {
+    const keys = uncovered.filter(({ source }) => (source === "rejected") === isSetAside)
+    if (keys.length > 0) failures.push(`${failure}: ${keys.map(({ key }) => key).join(", ")}`)
   }
   if (endpoint.getTime() < snapshotAt.getTime()) {
     failures.push("coverage end precedes the backup snapshot")
@@ -872,6 +877,7 @@ export const validateRestorationBundle = async (
     maxCoverageGapMs: options.maxCoverageGapMs,
     source: options.source,
     latest,
+    finalExport: finalBatch?.envelope ?? null,
     residues,
   })
   if (effects && totalLossAudit !== null && options.source.kind === "total-loss") {
