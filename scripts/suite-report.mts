@@ -2,16 +2,26 @@
 // writes the tables for reviewers.
 import { relative } from "node:path"
 
-import { type Job, PROJECTS, ROOT, type Unit } from "./suite-projects.mts"
+import {
+  type Exceptions,
+  EXCEPTIONS_FILE,
+  type Job,
+  PROJECTS,
+  ROOT,
+  type Unit,
+} from "./suite-projects.mts"
 import type { NodeResult } from "./suite-reporter.mts"
 
 export type Failure = { name: string; message: string }
 
 export type FileReport = {
   file: string
+  // Without the skipped ones, which did not run.
   tests: number
   failed: number
-  skipped: number
+  // How many times each test ran, by its full name, and the names of the skipped ones.
+  names: Record<string, number>
+  skipped: string[]
   durationMs: number
   failures: Failure[]
 }
@@ -35,15 +45,22 @@ class Collector {
     const file = path.startsWith("/") ? relative(ROOT, path) : path
     const known = this.files.get(file)
     if (known) return known
-    const report = { file, tests: 0, failed: 0, skipped: 0, durationMs: 0, failures: [] }
+    const report = {
+      ...{ file, tests: 0, failed: 0, durationMs: 0 },
+      ...{ names: {}, skipped: [], failures: [] },
+    }
     this.files.set(file, report)
     return report
   }
 
   test(path: string, status: string, failure: Failure): void {
     const report = this.file(path)
+    if (status === "skipped") {
+      report.skipped.push(failure.name)
+      return
+    }
     report.tests += 1
-    if (status === "skipped") report.skipped += 1
+    report.names[failure.name] = (report.names[failure.name] ?? 0) + 1
     if (status === "failed") {
       report.failed += 1
       report.failures.push({ ...failure, message: failure.message.slice(0, MESSAGE_LIMIT) })
@@ -57,11 +74,19 @@ class Collector {
 
 // A test defined by a helper carries the path of the helper. Node writes the files one after the other,
 // even when they run together, and closes each one with its total or with its own failure.
+// The parents of a test come after it, so its full name is complete when they appear.
 const byEntry = (lines: string): Map<string, NodeResult[]> => {
   const entries = new Map<string, NodeResult[]>()
   let open: NodeResult[] = []
   for (const line of lines.split("\n").filter(Boolean)) {
     const result = JSON.parse(line) as NodeResult
+    if (result.name !== result.file) {
+      const { name } = result
+      const first = open.findLastIndex(({ nesting }) => nesting <= result.nesting) + 1
+      for (const child of open.slice(first)) {
+        if (child.nesting > result.nesting) child.name = `${name} > ${child.name}`
+      }
+    }
     open.push(result)
     if (result.name !== result.file) continue
     entries.set(result.file, [...(entries.get(result.file) ?? []), ...open])
@@ -166,11 +191,20 @@ export const parsePlaywright = (documents: readonly string[], directory: string)
   return collector.reports()
 }
 
-const allowsSkips = (project: string): boolean =>
-  PROJECTS.find(({ name }) => name === project)?.allowsSkips ?? false
+export type Skips = ReadonlyMap<string, ReadonlySet<string>>
+
+// The names that each file may skip.
+export const declaredSkips = ({ skips }: Exceptions): Skips => {
+  const allowed = new Map<string, Set<string>>()
+  for (const { file, variants, tests } of skips) {
+    const names = variants.flatMap((variant) => tests.map((test) => variant + test))
+    allowed.set(file, new Set([...(allowed.get(file) ?? []), ...names]))
+  }
+  return allowed
+}
 
 // What makes a unit fail even when the runner says that all is well.
-export const unitProblems = (planned: Unit, report: UnitReport): string[] => {
+export const unitProblems = (planned: Unit, report: UnitReport, skips: Skips): string[] => {
   const problems: string[] = []
   const label = `${planned.project} ${planned.part}`
   const ran = new Map(report.files.map((file) => [file.file, file]))
@@ -178,8 +212,8 @@ export const unitProblems = (planned: Unit, report: UnitReport): string[] => {
     const own = ran.get(file)
     if (!own || (own.tests === 0 && own.failed === 0))
       problems.push(`${label}: ${file} did not run`)
-    else if (own.skipped > 0 && !allowsSkips(planned.project)) {
-      problems.push(`${label}: ${file} skipped ${own.skipped} tests`)
+    for (const name of own?.skipped ?? []) {
+      if (!skips.get(file)?.has(name)) problems.push(`${label}: ${file} skipped "${name}"`)
     }
   }
   for (const file of ran.keys()) {
@@ -197,7 +231,11 @@ export const unitProblems = (planned: Unit, report: UnitReport): string[] => {
 const key = ({ project, part }: { project: string; part: string }): string => `${project} ${part}`
 
 // Every unit of the plan ran once, in its job, with all of its files.
-export const planProblems = (jobs: readonly Job[], reports: readonly JobReport[]): string[] => {
+export const planProblems = (
+  jobs: readonly Job[],
+  reports: readonly JobReport[],
+  skips: Skips
+): string[] => {
   const problems: string[] = []
   const found = new Map<string, UnitReport>()
   for (const { units } of reports) {
@@ -209,9 +247,76 @@ export const planProblems = (jobs: readonly Job[], reports: readonly JobReport[]
   for (const planned of jobs.flatMap(({ units }) => units)) {
     const report = found.get(key(planned))
     found.delete(key(planned))
-    problems.push(...(report ? unitProblems(planned, report) : [`${key(planned)} did not run`]))
+    problems.push(
+      ...(report ? unitProblems(planned, report, skips) : [`${key(planned)} did not run`])
+    )
   }
-  return [...problems, ...[...found.keys()].map((name) => `${name} is not in the plan`)]
+  problems.push(...[...found.keys()].map((name) => `${name} is not in the plan`))
+  const skipped = new Map<string, Set<string>>()
+  for (const { file, skipped: names } of reports.flatMap(filesOf)) {
+    skipped.set(file, new Set([...(skipped.get(file) ?? []), ...names]))
+  }
+  for (const [file, names] of skips) {
+    for (const name of names) {
+      if (!skipped.get(file)?.has(name)) {
+        problems.push(`${file} no longer skips "${name}": remove it from ${EXCEPTIONS_FILE}`)
+      }
+    }
+  }
+  return problems
+}
+
+const filesOf = ({ units }: JobReport): FileReport[] => units.flatMap(({ files }) => files)
+
+export type Inventory = Record<string, Record<string, number>>
+
+// How many times each test ran in the whole CI. The parts of a sliced file repeat its fixed tests, so
+// the largest count stands for all of them, whatever the number of parts.
+export const takeInventory = (reports: readonly JobReport[]): Inventory => {
+  const inventory: Inventory = {}
+  for (const { project, files } of reports.flatMap(({ units }) => units)) {
+    const sliced = PROJECTS.find(({ name }) => name === project)?.division.kind === "slices"
+    for (const { file, names } of files) {
+      const known = (inventory[file] ??= {})
+      for (const [name, count] of Object.entries(names)) {
+        const before = known[name] ?? 0
+        known[name] = sliced ? Math.max(before, count) : before + count
+      }
+    }
+  }
+  return inventory
+}
+
+// Tests of the base that no longer run. One that only moved to another file still runs, and one that
+// may skip is already declared.
+export const removedTests = (
+  base: Inventory,
+  current: Inventory,
+  exceptions: Exceptions
+): { file: string; test: string }[] => {
+  const skips = declaredSkips(exceptions)
+  const declared = ({ file, test }: { file: string; test: string }) =>
+    (skips.get(file)?.has(test) ?? false) ||
+    exceptions.removals.some((item) => item.file === file && (item.test ?? test) === test)
+  const count = (inventory: Inventory, file: string, test: string) => inventory[file]?.[test] ?? 0
+  const moved = new Map<string, number>()
+  for (const [file, tests] of Object.entries(current)) {
+    for (const [test, runs] of Object.entries(tests)) {
+      const added = runs - count(base, file, test)
+      if (added > 0) moved.set(test, (moved.get(test) ?? 0) + added)
+    }
+  }
+  const removed: { file: string; test: string }[] = []
+  for (const [file, tests] of Object.entries(base)) {
+    for (const [test, runs] of Object.entries(tests)) {
+      const missing = runs - count(current, file, test)
+      if (missing <= 0) continue
+      const elsewhere = moved.get(test) ?? 0
+      moved.set(test, elsewhere - missing)
+      if (elsewhere < missing && !declared({ file, test })) removed.push({ file, test })
+    }
+  }
+  return removed
 }
 
 export const minutes = (durationMs: number): string => {
@@ -220,7 +325,10 @@ export const minutes = (durationMs: number): string => {
 }
 
 const sum = (files: readonly FileReport[], field: "tests" | "failed" | "skipped"): number =>
-  files.reduce((total, file) => total + file[field], 0)
+  files.reduce(
+    (total, { [field]: value }) => total + (Array.isArray(value) ? value.length : value),
+    0
+  )
 
 const HEAVY = new Set(PROJECTS.filter(({ needs }) => needs.docker).map(({ name }) => name))
 

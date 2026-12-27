@@ -1,12 +1,14 @@
 // The test projects of the repository: which file belongs to which one, how each is divided among the
 // jobs of the CI and what it needs. The Vitest configuration, the local commands, the CI matrix and
 // the final check all read it from here. Guide: aicontext/testes.md.
-import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { matchesGlob, resolve } from "node:path"
+
+import { modulesIn, reach, Repository } from "./suite-files.mts"
 
 export const ROOT = resolve(import.meta.dirname, "..")
 export const DURATIONS_FILE = "scripts/suite-durations.json"
+export const EXCEPTIONS_FILE = "scripts/suite-exceptions.json"
 
 export type Runner = "vitest" | "node" | "playwright"
 
@@ -25,7 +27,7 @@ export type Project = {
   summary: string
   include: readonly string[]
   exclude?: readonly string[]
-  // Narrows `include` by the source of the file.
+  // Narrows `include` by the source of the file and of the test helpers that it imports.
   source?: (source: string) => boolean
   division: Division
   // Files that the runner executes at the same time; Vitest and Playwright decide on their own.
@@ -40,16 +42,16 @@ export type Project = {
   }
   // Limit of the job, in minutes.
   timeout: number
-  // Only the browser suite skips, where a test does not apply to a viewport.
-  allowsSkips?: boolean
 }
 
 const UNIT = ["{apps,packages}/**/*.test.{ts,tsx}"]
 const DATABASE = ["{apps,packages}/**/*.int.test.ts"]
 
 const usesDom = (source: string): boolean =>
-  /@vitest-environment happy-dom|from "(?:happy-dom|[^"]+\.astro)"/.test(source)
-const usesProcesses = (source: string): boolean => /from "node:child_process"/.test(source)
+  source.includes("@vitest-environment happy-dom") ||
+  modulesIn(source).some((name) => /^(?:happy-dom|@testing-library\/.+|.+\.astro)$/.test(name))
+const usesProcesses = (source: string): boolean =>
+  modulesIn(source).some((name) => /^(?:node:)?child_process$/.test(name))
 
 export const PROJECTS: readonly Project[] = [
   {
@@ -181,7 +183,6 @@ export const PROJECTS: readonly Project[] = [
     job: "images",
     needs: { install: true, docker: true, browsers: true },
     timeout: 20,
-    allowsSkips: true,
   },
 ]
 
@@ -205,23 +206,66 @@ export type Job = {
 export type Sources = ReadonlyMap<string, string>
 export type Durations = Readonly<Record<string, number>>
 
-const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/
+const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]+\.py$|_test\.(?:py|sh)$|\.bats$/
+const TEST_RUNNERS = ["node:test", "vitest", "@playwright/test"]
+const TEST_SUPPORT = /(?:^|\/)(?:test|testing|helpers|fixtures)\//
 
-// Tracked and new files, so that a test that nobody added to Git yet is checked too.
-export const testFiles = (root = ROOT): string[] => {
-  const { status, stdout, stderr } = spawnSync(
-    "git",
-    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
-  )
-  if (status !== 0) throw new Error(`git ls-files failed: ${stderr}`)
-  return [...new Set(stdout.split("\0"))]
-    .filter((file) => TEST_FILE.test(file) && existsSync(resolve(root, file)))
-    .sort()
+export type Exceptions = {
+  // Tests that may not run, in every variant named here; the name of the test follows the variant.
+  skips: { file: string; reason: string; variants: string[]; tests: string[] }[]
+  // Tests removed on purpose since the base; without `test`, the whole file.
+  removals: { file: string; test?: string; reason: string }[]
+  // Files that use a test runner without being a test or a helper of one.
+  support: { file: string; reason: string }[]
 }
 
-export const readSources = (files: readonly string[] = testFiles(), root = ROOT): Sources =>
-  new Map(files.map((file) => [file, readFileSync(resolve(root, file), "utf8")]))
+export const readExceptions = (root = ROOT): Exceptions => {
+  const exceptions = JSON.parse(readFileSync(resolve(root, EXCEPTIONS_FILE), "utf8")) as Exceptions
+  for (const { file, reason } of Object.values(exceptions).flat()) {
+    if (!reason) throw new Error(`${EXCEPTIONS_FILE}: ${file} has no reason`)
+  }
+  return exceptions
+}
+
+// A test with another name or extension: it uses a runner, and no test nor configuration uses it.
+export const strayTests = (repository: Repository, support: Exceptions["support"]): string[] => {
+  const roots = repository
+    .code()
+    .filter((file) => TEST_FILE.test(file) || /\.config\.[cm]?[jt]s$/.test(file))
+  const used = reach(roots, (file) => repository.mentionsOf(file))
+  const declared = new Set(support.map(({ file }) => file))
+  return repository
+    .code()
+    .filter((file) => !used.has(file) && !declared.has(file) && !file.endsWith(".d.ts"))
+    .filter((file) =>
+      modulesIn(repository.source(file)).some((name) => TEST_RUNNERS.includes(name))
+    )
+}
+
+// Each test file with the source of the helpers that it reaches, because a database, a DOM or a
+// process behind a helper is a dependency of the test all the same.
+export const readSources = (
+  repository = new Repository(ROOT),
+  support = readExceptions(repository.root).support
+): Sources => {
+  const stray = strayTests(repository, support)
+  if (stray.length > 0) {
+    throw new Error(
+      `Tests outside the projects, by their name or place (or declare them as support in ${EXCEPTIONS_FILE}):\n${stray.join("\n")}`
+    )
+  }
+  const helpers = (file: string) =>
+    repository.importsOf(file).filter((name) => TEST_SUPPORT.test(name))
+  return new Map(
+    [...repository.files]
+      .filter((file) => TEST_FILE.test(file))
+      .sort()
+      .map((file) => [
+        file,
+        [...reach([file], helpers)].map((name) => repository.source(name)).join("\n"),
+      ])
+  )
+}
 
 export const readDurations = (root = ROOT): Durations =>
   JSON.parse(readFileSync(resolve(root, DURATIONS_FILE), "utf8")) as Durations

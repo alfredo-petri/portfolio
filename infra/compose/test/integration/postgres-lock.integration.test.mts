@@ -5,7 +5,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { resolve } from "node:path"
-import { describe, it } from "node:test"
+import { before, describe, it } from "node:test"
 
 import { cleanEnv, docker, dockerContext, uniqueName, waitFor } from "../helpers/fixture.mts"
 
@@ -27,6 +27,9 @@ const serverArguments = (name: string, volume: string): string[] => [
 ]
 
 describe("exclusive lock of the PostgreSQL volume (T41/T44)", { timeout: 600_000 }, () => {
+  // The containers start with `--pull never`, and no other file has to run before this one.
+  before(() => docker(["pull", "--quiet", POSTGRES_IMAGE], { timeout: 300_000 }))
+
   it("keeps one active server through 20 real races and releases the lock after a crash", async () => {
     const volume = uniqueName("pg-lock")
     const first = uniqueName("pg-first")

@@ -29,6 +29,7 @@ export default {
           root: ROOT,
           environment: "node",
           include: filesOf("functional"),
+          setupFiles: ["./scripts/suite-functional-setup.mts"],
         },
       },
       {

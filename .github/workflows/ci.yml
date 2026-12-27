@@ -6,8 +6,9 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  # Runs on main always finish: merges are gated by convention on a green main run.
+  # Runs on main always finish: merges are gated by convention on a green main run. Each one has a
+  # group of its own, because a waiting run of a group gives way to the next one.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   ASTRO_TELEMETRY_DISABLED: "1"
@@ -242,16 +243,22 @@ jobs:
           test -f downloaded-release-artifacts/release-manifest.intermediate.json
           node scripts/release-manifest.mts verify --manifest downloaded-release-artifacts/release-manifest.intermediate.json --descriptor downloaded-release-artifacts/release-descriptor.json
           node scripts/release-oci.mts verify --layout downloaded-release-artifacts/oci-layout --manifest downloaded-release-artifacts/release-manifest.intermediate.json --descriptor downloaded-release-artifacts/release-descriptor.json
-  # The only check that decides: every job succeeded and every test file ran in its part.
+  # The only check that decides: every job succeeded and every test file ran in its part, and no
+  # test of the base disappeared.
   ci:
     if: always()
     needs: [plan, static, test, db, images]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # Reads the inventory of tests of the base, an artifact of another run.
+      actions: read
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 26
@@ -265,3 +272,12 @@ jobs:
       - run: node scripts/suite-run.mts verify reports
         env:
           NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+      # The base of the next runs: only a complete one.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-inventory
+          path: test-inventory
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true

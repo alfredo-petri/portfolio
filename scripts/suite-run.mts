@@ -15,30 +15,38 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 
+import { readBaseInventory } from "./suite-baseline.mts"
 import { affectedTests, changedFiles } from "./suite-changes.mts"
 import {
   classify,
   divide,
   type Durations,
   DURATIONS_FILE,
+  type Exceptions,
+  EXCEPTIONS_FILE,
   type Job,
   planJobs,
   type Project,
   PROJECTS,
   readDurations,
+  readExceptions,
   readSources,
   ROOT,
   slug,
   type Unit,
 } from "./suite-projects.mts"
 import {
+  declaredSkips,
+  type Inventory,
   type JobReport,
   localCommand,
   parseNode,
   parsePlaywright,
   parseVitest,
   planProblems,
+  removedTests,
   renderReport,
+  takeInventory,
   unitProblems,
   type UnitReport,
 } from "./suite-report.mts"
@@ -54,6 +62,7 @@ const USAGE = `Usage: node scripts/suite-run.mts <command>
   durations <directory>                       Updates ${DURATIONS_FILE} from the reports.`
 
 const REPORTS = "test-reports"
+const INVENTORY = "test-inventory"
 // The images need steps of their own in the workflow, so they stay out of the matrices.
 const IMAGES_JOB = "images"
 // Before a push: only what is fast, by the durations measured in the CI.
@@ -96,10 +105,13 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
   const project = runnerOf(unit)
   const directory = mkdtempSync(join(tmpdir(), "portfolio-suite-"))
   const output = join(directory, "results")
-  // A project that does not declare Docker cannot come to depend on it.
+  // A project cannot come to depend on a Docker or a database that it does not declare.
   const env = {
     ...unit.env,
-    ...(project.needs.docker ? {} : { PORTFOLIO_DOCKER_CONTEXT: undefined }),
+    ...(project.needs.docker
+      ? {}
+      : { PORTFOLIO_DOCKER_CONTEXT: undefined, DOCKER_HOST: "unix:///nonexistent/docker.sock" }),
+    ...(project.needs.postgres ? {} : { TEST_DATABASE_URL: undefined }),
   }
   const startedAt = Date.now()
   console.log(`\n${unit.project} ${unit.part}: ${unit.files.length} files`)
@@ -190,9 +202,10 @@ const runJob = async (jobs: readonly Job[], name: string): Promise<boolean> => {
 }
 
 const report = (name: string, planned: readonly Unit[], units: UnitReport[]): boolean => {
+  const skips = declaredSkips(readExceptions())
   const problems = planned.flatMap((unit, index) => {
     const own = units[index]
-    return own ? unitProblems(unit, own) : []
+    return own ? unitProblems(unit, own, skips) : []
   })
   mkdirSync(join(ROOT, REPORTS), { recursive: true })
   const document: JobReport = { job: name, units }
@@ -294,6 +307,27 @@ export const jobProblems = (needs: Record<string, { result: string }>): string[]
     .filter(([, { result }]) => result !== "success")
     .map(([name, { result }]) => `the job ${name} ended as ${result}`)
 
+// Compares with the last complete run of the base, so a new test is protected as soon as it is merged.
+const removalProblems = (current: Inventory, exceptions: Exceptions): string[] => {
+  let base: Inventory | undefined
+  try {
+    base = readBaseInventory()
+  } catch (error) {
+    return [`the tests of the base are unknown: ${error instanceof Error ? error.message : error}`]
+  }
+  if (base === undefined) {
+    console.log("The base has no test projects yet, so there is nothing to compare.")
+    return []
+  }
+  const removed = removedTests(base, current, exceptions)
+  if (removed.length === 0) return []
+  const entries = removed.map((item) => JSON.stringify({ ...item, reason: "" }))
+  return [
+    ...removed.map(({ file, test }) => `${file} no longer runs "${test}"`),
+    `if they were removed on purpose, declare them with a reason in "removals" of ${EXCEPTIONS_FILE}: ${entries.join(", ")}`,
+  ]
+}
+
 const printPlan = (jobs: readonly Job[]): void => {
   const matrix = (postgres: boolean): string =>
     JSON.stringify(
@@ -340,7 +374,15 @@ const main = async (args: string[]): Promise<boolean> => {
       const reports = readReports(resolve(target))
       const needs = JSON.parse(process.env.NEEDS ?? "{}") as Record<string, { result: string }>
       if (Object.keys(needs).length === 0) throw new Error("NEEDS has no job")
-      const problems = [...jobProblems(needs), ...planProblems(plan(), reports)]
+      const exceptions = readExceptions()
+      const inventory = takeInventory(reports)
+      const problems = [
+        ...jobProblems(needs),
+        ...planProblems(plan(), reports, declaredSkips(exceptions)),
+        ...removalProblems(inventory, exceptions),
+      ]
+      mkdirSync(join(ROOT, INVENTORY), { recursive: true })
+      writeFileSync(join(ROOT, INVENTORY, "inventory.json"), JSON.stringify(inventory))
       const text = renderReport(reports, problems)
       console.log(text)
       summarize(text)

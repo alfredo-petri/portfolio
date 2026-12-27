@@ -2,4 +2,4 @@
 "@portfolio/web": patch
 ---
 
-Divide the test suite into named projects by nature (`functional`, `dom`, `process`, `tooling`, `infra`, `db`, `nginx`, `compose`, `deploy`, `images` and `e2e`), declared in `scripts/suite-projects.mts` and run in parallel parts by the CI, which ends in a single `ci` check. `pnpm test` takes projects or files, and `pnpm test:changed` runs only what a change may affect. The pre-push hook checks types and fast affected tests; the complete suite runs in the CI.
+Divide the test suite into named projects by nature (`functional`, `dom`, `process`, `tooling`, `infra`, `db`, `nginx`, `compose`, `deploy`, `images` and `e2e`), declared in `scripts/suite-projects.mts` and run in parallel parts by the CI, which ends in a single `ci` check. `pnpm test` takes projects or files, and `pnpm test:changed` runs only what a change may affect. The pre-push hook checks types and fast affected tests; the complete suite runs in the CI. The `ci` check refuses a skipped, missing or undeclared test, comparing what ran with the base.

@@ -5,10 +5,13 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
 
+import { type Artifact, closestRun } from "./suite-baseline.mts"
 import { affectedTests, changedFiles } from "./suite-changes.mts"
+import { Repository } from "./suite-files.mts"
 import {
   classify,
   divide,
+  type Exceptions,
   planJobs,
   type Project,
   PROJECTS,
@@ -18,12 +21,15 @@ import {
   shard,
 } from "./suite-projects.mts"
 import {
+  declaredSkips,
   type JobReport,
   parseNode,
   parsePlaywright,
   parseVitest,
   planProblems,
+  removedTests,
   renderReport,
+  takeInventory,
 } from "./suite-report.mts"
 import { jobProblems } from "./suite-run.mts"
 
@@ -35,6 +41,38 @@ const project = (changes: Partial<Project>): Project => ({
   division: { kind: "shards", total: 1 },
   needs: {},
   timeout: 5,
+  ...changes,
+})
+
+// A disposable repository with these files, outside the variables that a Git hook sets.
+const inRepository = (files: Record<string, string>, work: (root: string) => void): void => {
+  const root = mkdtempSync(join(tmpdir(), "suite-repository-"))
+  const saved = { ...process.env }
+  for (const name of Object.keys(saved)) {
+    if (name.startsWith("GIT_")) Reflect.deleteProperty(process.env, name)
+  }
+  try {
+    for (const [file, content] of Object.entries(files)) write(root, file, content)
+    git(root, "init", "--quiet", "--initial-branch=main")
+    work(root)
+  } finally {
+    Object.assign(process.env, saved)
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
+const write = (root: string, file: string, content: string): void => {
+  mkdirSync(dirname(join(root, file)), { recursive: true })
+  writeFileSync(join(root, file), content)
+}
+
+const git = (root: string, ...args: string[]): void => {
+  const { status, stderr } = spawnSync("git", args, { cwd: root, encoding: "utf8" })
+  assert.equal(status, 0, stderr)
+}
+
+const exceptions = (changes: Partial<Exceptions> = {}): Exceptions => ({
+  ...{ skips: [], removals: [], support: [] },
   ...changes,
 })
 
@@ -120,15 +158,76 @@ describe("division of the test files", () => {
   })
 })
 
+describe("place and dependencies of a test", () => {
+  it("sees what a helper of the test brings, and not what the code under test imports", () => {
+    const files = {
+      "apps/a/src/run.ts": `import { spawn } from "node:child_process"`,
+      "apps/a/src/plain.test.ts": `import { it } from "vitest"
+        import { run } from "./run.ts"
+        import type { ChildProcess } from "node:child_process"`,
+      "apps/a/src/hidden.test.ts": `import { start } from "./testing/index.ts"`,
+      "apps/a/src/testing/index.ts": `export * from "./server.ts"`,
+      "apps/a/src/testing/server.ts": `import { spawn } from "child_process"`,
+      "apps/a/src/page.test.ts": `import { render } from "./test/render.ts"`,
+      "apps/a/src/test/render.ts": `const { Window } = await import("happy-dom")`,
+    }
+    inRepository(files, (root) => {
+      const vitest = PROJECTS.filter(({ name }) => ["functional", "dom", "process"].includes(name))
+      const found = classify(readSources(new Repository(root), []), vitest)
+      assert.deepEqual(Object.fromEntries(found), {
+        functional: ["apps/a/src/plain.test.ts"],
+        dom: ["apps/a/src/page.test.ts"],
+        process: ["apps/a/src/hidden.test.ts"],
+      })
+    })
+  })
+
+  it("refuses a test that its name, extension or folder would leave out", () => {
+    const test = `import { it } from "node:test"`
+    const files = {
+      "scripts/a.test.mts": `import { check } from "./shared.mts"`,
+      "scripts/shared.mts": test,
+      "scripts/a.tests.mts": test,
+      "tools/check.mjs": `const { it } = require("node:test")`,
+      "apps/a/b_spec.ts": `import { it } from "vitest"`,
+      "apps/a/declared.ts": `import { it } from "vitest"`,
+    }
+    inRepository(files, (root) => {
+      const support = [{ file: "apps/a/declared.ts", reason: "started by hand" }]
+      assert.throws(
+        () => readSources(new Repository(root), support),
+        ({ message }: Error) => {
+          assert.deepEqual(message.split("\n").slice(1).sort(), [
+            "apps/a/b_spec.ts",
+            "scripts/a.tests.mts",
+            "tools/check.mjs",
+          ])
+          return true
+        }
+      )
+    })
+    for (const name of ["tools/a.test.mjs", "infra/alerting/test_rules.py", "scripts/a.bats"]) {
+      inRepository({ [name]: "" }, (root) => {
+        const sources = readSources(new Repository(root), [])
+        assert.throws(() => classify(sources), new RegExp(`${name} belongs to no project`))
+      })
+    }
+  })
+})
+
 describe("check of what ran", () => {
   const jobs = planJobs(new Map([[SWEEP_FILE, SWEEP]]), {}, [sliced])
-  const passed = { tests: 2, failed: 0, skipped: 0, durationMs: 1000, failures: [] }
+  const passed = {
+    ...{ tests: 2, failed: 0, durationMs: 1000 },
+    ...{ names: { fixed: 1, swept: 1 }, skipped: [], failures: [] },
+  }
+  const none = declaredSkips(exceptions())
   const reports = (): JobReport[] =>
     jobs.map(({ name, units }) => ({
       job: name,
       units: units.map(({ project, part, files }) => ({
         ...{ project, part, exitCode: 0, durationMs: 1000 },
-        files: files.map((file) => ({ file, ...passed })),
+        files: files.map((file) => ({ file, ...structuredClone(passed) })),
       })),
     }))
   const change = (edit: (unit: JobReport["units"][number]) => void): string[] => {
@@ -136,13 +235,13 @@ describe("check of what ran", () => {
     const unit = all[0]?.units[0]
     assert.ok(unit)
     edit(unit)
-    return planProblems(jobs, all)
+    return planProblems(jobs, all, none)
   }
 
   it("accepts the whole plan and refuses a missing, repeated or unknown part", () => {
-    assert.deepEqual(planProblems(jobs, reports()), [])
-    assert.deepEqual(planProblems(jobs, reports().slice(1)), ["sweep 1/3 did not run"])
-    assert.deepEqual(planProblems(jobs, [...reports(), ...reports().slice(2)]), [
+    assert.deepEqual(planProblems(jobs, reports(), none), [])
+    assert.deepEqual(planProblems(jobs, reports().slice(1), none), ["sweep 1/3 did not run"])
+    assert.deepEqual(planProblems(jobs, [...reports(), ...reports().slice(2)], none), [
       "sweep 3/3 ran more than once",
     ])
     assert.deepEqual(
@@ -151,15 +250,75 @@ describe("check of what ran", () => {
     )
   })
 
-  it("refuses a file that did not run, ran without tests, skipped or failed", () => {
+  it("refuses a file that did not run, ran without tests or failed", () => {
     const withFile = (changes: object) =>
       change((unit) => (unit.files = [{ file: SWEEP_FILE, ...passed, ...changes }])).join()
     assert.match(change((unit) => (unit.files = [])).join(), /all\.test\.mts did not run/)
     assert.match(withFile({ tests: 0 }), /did not run/)
-    assert.match(withFile({ skipped: 1 }), /skipped 1 tests/)
     assert.match(withFile({ failed: 1 }), /failed/)
     assert.match(withFile({ file: "x.test.mts" }), /x\.test\.mts is not of this part/)
     assert.match(change((unit) => (unit.exitCode = 7)).join(), /the runner ended with 7/)
+  })
+
+  it("refuses a new skip, and a declared one that is over", () => {
+    const skips = [{ file: SWEEP_FILE, reason: "why", variants: ["[a] "], tests: ["swept"] }]
+    const allowed = declaredSkips(exceptions({ skips }))
+    const all = reports()
+    assert.match(planProblems(jobs, all, allowed).join(), /no longer skips "\[a\] swept"/)
+    all[1]?.units[0]?.files[0]?.skipped.push("[a] swept")
+    assert.deepEqual(planProblems(jobs, all, allowed), [])
+    assert.deepEqual(planProblems(jobs, all, none), [
+      `sweep 2/3: ${SWEEP_FILE} skipped "[a] swept"`,
+    ])
+  })
+
+  it("refuses a test that disappeared, unless it moved, may skip or was removed on purpose", () => {
+    const base = { "a.ts": { one: 1, two: 2, three: 1 }, "b.ts": { four: 1 } }
+    const removed = (current: typeof base | object, declared = exceptions()) =>
+      removedTests(base, { ...base, ...current }, declared).map(
+        ({ file, test }) => `${file} ${test}`
+      )
+    assert.deepEqual(removed({ "a.ts": { ...base["a.ts"], five: 1 }, "c.ts": { six: 1 } }), [])
+    assert.deepEqual(removed({ "a.ts": { one: 1, two: 1, three: 1 } }), ["a.ts two"])
+    assert.deepEqual(removed({ "a.ts": { one: 1, two: 2 }, "c.ts": { three: 1 } }), [])
+    assert.deepEqual(removed({ "a.ts": {}, "b.ts": {} }).length, 4)
+    const reason = "covered by b.ts"
+    const removals = [
+      { file: "a.ts", test: "one", reason },
+      { file: "b.ts", reason },
+    ]
+    assert.deepEqual(removed({ "a.ts": {}, "b.ts": {} }, exceptions({ removals })), [
+      "a.ts two",
+      "a.ts three",
+    ])
+    const skips = [{ file: "a.ts", reason, variants: [""], tests: ["one"] }]
+    assert.deepEqual(removed({ "a.ts": { two: 2, three: 1 } }, exceptions({ skips })), [])
+  })
+
+  it("counts the tests of every variant, and compares only with a complete run of the base", () => {
+    const [first] = reports()
+    const unit = first?.units[0]
+    assert.ok(first && unit)
+    const both = ["1.28.3", "1.29"].map((part) => ({ ...unit, project: "nginx", part }))
+    assert.deepEqual(takeInventory([{ ...first, units: both }]), {
+      [SWEEP_FILE]: { fixed: 2, swept: 2 },
+    })
+    const artifact = (id: number, sha: string, changes: object = {}): Artifact => ({
+      id,
+      expired: false,
+      workflow_run: { id: id * 10, head_sha: sha, head_repository_id: 1, repository_id: 1 },
+      ...changes,
+    })
+    const fork = { id: 90, head_sha: "tip", head_repository_id: 2, repository_id: 1 }
+    const artifacts = [
+      artifact(1, "older"),
+      artifact(2, "parent"),
+      artifact(3, "parent"),
+      artifact(4, "tip", { expired: true }),
+      artifact(9, "tip", { workflow_run: fork }),
+    ]
+    assert.equal(closestRun(["tip", "parent", "older"], artifacts), 30)
+    assert.equal(closestRun(["tip"], artifacts), undefined)
   })
 
   it("refuses every result of a job other than success", () => {
@@ -230,9 +389,15 @@ describe("output of the runners", () => {
       const reports = parseNode(readFileSync(output, "utf8"))
       const [first, crash, empty, slow, fast] = reports
       assert.equal(reports.length, files.length)
-      assert.deepEqual([first?.tests, first?.failed, first?.skipped], [4, 1, 1])
+      assert.deepEqual([first?.tests, first?.failed], [3, 1])
+      assert.deepEqual(first?.skipped, ["group > waits"])
+      assert.deepEqual(first?.names, {
+        "group > passes > inner": 1,
+        "group > passes": 1,
+        "group > fails": 1,
+      })
       assert.ok((first?.durationMs ?? 0) > 0)
-      assert.equal(first?.failures[0]?.name, "fails")
+      assert.equal(first?.failures[0]?.name, "group > fails")
       assert.match(first?.failures[0]?.message ?? "", /broken rule/)
       assert.deepEqual([crash?.tests, crash?.failed], [0, 1])
       assert.deepEqual([empty?.tests, empty?.failed], [0, 0])
@@ -260,10 +425,11 @@ describe("output of the runners", () => {
     )
     assert.deepEqual(first, {
       file: "a.test.ts",
-      tests: 3,
+      tests: 2,
       failed: 1,
-      skipped: 1,
       durationMs: 20,
+      names: { one: 1, two: 1 },
+      skipped: ["three"],
       failures: [{ name: "two", message: "why" }],
     })
     assert.deepEqual(second?.failures, [{ name: "(the file)", message: "import" }])
@@ -279,7 +445,7 @@ describe("output of the runners", () => {
     const [file] = parsePlaywright([run("expected"), run("unexpected"), run("skipped")], "e2e")
     assert.deepEqual(
       [file?.file, file?.tests, file?.failed, file?.skipped, file?.durationMs],
-      ["e2e/seo.spec.ts", 3, 1, 1, 15]
+      ["e2e/seo.spec.ts", 2, 1, ["[desktop] › home › has a title"], 15]
     )
     assert.equal(file?.failures[0]?.name, "[desktop] › home › has a title")
   })
@@ -287,68 +453,63 @@ describe("output of the runners", () => {
 
 describe("tests affected by a change", () => {
   it("follows imports, workspace packages and files that are read", () => {
-    const root = mkdtempSync(join(tmpdir(), "suite-changes-"))
-    const saved = { ...process.env }
-    // A Git hook gives the variables of the real checkout.
-    for (const name of Object.keys(saved)) {
-      if (name.startsWith("GIT_")) Reflect.deleteProperty(process.env, name)
+    const [a, b, c, added] = [
+      "apps/api/a.test.ts",
+      "infra/b.test.mts",
+      "infra/c.test.mts",
+      "infra/new.test.mts",
+    ]
+    const files = {
+      "packages/rules/package.json": `{"name":"@x/rules","exports":{".":{"development":"./src/index.ts"}}}`,
+      "packages/rules/src/index.ts": `export * from "./rule.ts"`,
+      "packages/rules/src/rule.ts": "export const rule = 1",
+      "infra/stack.yml": "a: 1",
+      [a]: `import { rule } from "@x/rules"`,
+      [b]: `read(join(ROOT, "infra/stack.yml"))`,
+      [c]: "",
     }
-    const git = (...args: string[]) => {
-      const { status, stderr } = spawnSync("git", args, { cwd: root, encoding: "utf8" })
-      assert.equal(status, 0, stderr)
-    }
-    const write = (file: string, content: string) => {
-      mkdirSync(dirname(join(root, file)), { recursive: true })
-      writeFileSync(join(root, file), content)
-    }
-    try {
-      write(
-        "packages/rules/package.json",
-        `{"name":"@x/rules","exports":{".":{"development":"./src/index.ts"}}}`
-      )
-      write("packages/rules/src/index.ts", `export * from "./rule.ts"`)
-      write("packages/rules/src/rule.ts", "export const rule = 1")
-      write("apps/api/a.test.ts", `import { rule } from "@x/rules"`)
-      write("infra/b.test.mts", `read(join(ROOT, "infra/stack.yml"))`)
-      write("infra/stack.yml", "a: 1")
-      write("infra/c.test.mts", "")
-      git("init", "--quiet", "--initial-branch=main")
-      git("add", ".")
-      git("-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "--quiet", "-m", "a")
-      write("packages/rules/src/rule.ts", "export const rule = 2")
-      write("infra/new.test.mts", "")
-      const [a, b, c, added] = [
-        "apps/api/a.test.ts",
-        "infra/b.test.mts",
-        "infra/c.test.mts",
-        "infra/new.test.mts",
-      ]
+    inRepository(files, (root) => {
+      git(root, "add", ".")
+      const identity = ["-c", "user.name=t", "-c", "user.email=t@example.test"]
+      git(root, ...identity, "commit", "--quiet", "-m", "a")
+      write(root, "packages/rules/src/rule.ts", "export const rule = 2")
+      write(root, added, "")
       const tests = [a, b, c, added]
       const changed = changedFiles("main", root)
       assert.deepEqual(changed, [added, "packages/rules/src/rule.ts"])
       assert.deepEqual(affectedTests(changed, tests, root), [a, added])
       assert.deepEqual(affectedTests(["infra/stack.yml"], tests, root), [b])
-    } finally {
-      Object.assign(process.env, saved)
-      rmSync(root, { recursive: true, force: true })
-    }
+    })
   })
 })
 
 describe("workflow of the product CI", () => {
   const workflow = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8")
   const section = workflow.split("\njobs:\n")[1] ?? ""
-  const jobs = [...section.matchAll(/^ {2}(\w+):\n((?: {3,}.*\n|\n)+)/gm)].map(
-    ([, name = "", body = ""]) => ({ name, body })
-  )
+  const jobs = section.split(/^(?= {2}[^ #\n])/m).flatMap((body) => {
+    const name = /^ {2}([^ :]+):\n/.exec(body)?.[1]
+    return name === undefined ? [] : [{ name, body }]
+  })
 
   it("ends in one job that needs all the others and always runs", () => {
     const final = jobs.find(({ name }) => name === "ci")?.body ?? ""
     const others = jobs.map(({ name }) => name).filter((name) => name !== "ci")
-    assert.deepEqual(others, ["plan", "static", "test", "db", "images"])
+    assert.ok(others.length > 0)
     assert.deepEqual(/^ {4}needs: \[(.+)\]$/m.exec(final)?.[1]?.split(", "), others)
     assert.match(final, /^ {4}if: always\(\)$/m)
     assert.match(final, /NEEDS: \$\{\{ toJSON\(needs\) \}\}/)
+  })
+
+  it("cancels an old run only in a pull request", () => {
+    const concurrency = /^concurrency:\n((?: .*\n)+)/m.exec(workflow)?.[1] ?? ""
+    assert.match(
+      concurrency,
+      /group: ci-\$\{\{ github\.event_name == 'pull_request' && github\.ref \|\| github\.run_id \}\}/
+    )
+    assert.match(
+      concurrency,
+      /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/
+    )
   })
 
   it("limits every job, takes whole matrices from the plan and hides no failure", () => {
