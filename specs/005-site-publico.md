@@ -33,13 +33,10 @@ Telas administrativas, editor, agendamento e prévia (P5); MCP e OAuth (P6); com
 
 | Termo | Significado |
 | --- | --- |
-| Página estática | HTML gerado no build, igual para todos |
 | Página sob demanda | HTML gerado pelo processo Node da web a cada requisição, só no contêiner |
-| Publicação | Revisão que o Scriptum aponta como publicada em um idioma |
-| Item | Projeto ou experiência, com ID estável e texto por idioma |
 | Equivalente | A mesma página, artigo ou item, localizado pelo ID no outro idioma |
 | Canal de conteúdo | Socket Unix da API que só responde leituras de publicações |
-| Canal aberto | Canal que o operador liberou para este banco. Em qualquer outro banco, inclusive restaurado, ele está fechado |
+| Canal aberto | Canal que o operador liberou para este banco |
 
 ### Invariantes
 
@@ -51,7 +48,7 @@ Telas administrativas, editor, agendamento e prévia (P5); MCP e OAuth (P6); com
 - **I6.** Falha de conteúdo dinâmico nunca derruba página estática, envio de contato nem prontidão da web.
 - **I7.** O slug de uma publicação não muda na P4.
 - **I8.** Nome, e-mail e mensagem do contato nunca aparecem em URL, armazenamento do navegador, log, telemetria ou cache.
-- **I9.** Um banco restaurado não publica artigo antes da conferência do operador.
+- **I9.** Um banco restaurado pelo roteiro não publica artigo antes da conferência do operador. Cópia física do volume fica fora dessa garantia ([limite](#conferência-depois-de-restaurar)).
 
 ## 2. Requisitos
 
@@ -68,6 +65,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RG5 | Conteúdo ausente não é erro. A página não é gerada, não aparece em navegação, sitemap ou `hreflang`, e responde `404`. O build lista o que falta. Nenhum texto provisório é publicado. | Node |
 | RG6 | Toda string de interface nova entra nos dois catálogos tipados. | Node |
 | RG7 | As páginas atuais continuam iguais até haver conteúdo: sem ele, a Home mantém o título de hoje. | Node |
+| RG8 | A CI não depende do conteúdo de Alfredo. Uma segunda imagem da web, com conteúdo fictício e o mesmo código, serve aos testes e às medições, e não pode ser publicada ([imagens](#imagem-real-e-imagem-de-teste)). | Node, Docker |
 
 ### Home
 
@@ -92,7 +90,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RP1 | Grade de 1, 2 ou 3 colunas com o modelo do [guia](../aicontext/modulos/portfolio.md), mais `id`. Links ausentes não deixam espaço nem botão vazio. | DOM, navegador |
 | RP2 | Filtro por tecnologia com `?tech=`, aplicado no navegador. Sem JavaScript, todos aparecem e o filtro fica oculto. A contagem é anunciada em região `aria-live="polite"`; o endereço muda sem recarregar e pode ser compartilhado. | DOM, navegador |
 | RP3 | Filtro sem resultado mostra o motivo e um botão para limpar. Tecnologia desconhecida em `?tech=` equivale a sem resultado. | DOM, navegador |
-| RP4 | Item sem texto no idioma não entra na grade. Se a página existir neste idioma, uma linha informa quantos existem só no outro e leva à lista de lá. Sem nenhum item no idioma, vale a [publicação por idioma](#publicação-por-idioma). | DOM, navegador |
+| RP4 | Item sem texto no idioma não entra na grade. Se a página existir neste idioma, uma linha informa quantos existem só no outro e leva à lista de lá. Sem nenhum item no idioma, vale a [tabela de estados](#estados). | DOM, navegador |
 
 ### Blog
 
@@ -114,25 +112,25 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 
 | ID | Requisito | Teste |
 | --- | --- | --- |
-| RC1 | A página mostra os canais diretos fornecidos e, quando habilitado, o formulário com nome, e-mail e mensagem. Sem canal e sem formulário, a página não existe. | navegador |
-| RC2 | `CONTACT_FORM_ENABLED` (`true` ou `false`, padrão `false`) liga o formulário no processo web, sem rebuild. A Vercel nunca o mostra. | Node, navegador |
+| RC1 | A página mostra os canais diretos fornecidos e, quando o formulário puder aparecer (RC2), nome, e-mail e mensagem. Sem canal e sem formulário, a página não existe. | navegador |
+| RC2 | O formulário aparece em um idioma quando `CONTACT_FORM_ENABLED=true` e o aviso de privacidade existe nesse idioma. Ligado sem o aviso, a web inicia, mostra só os canais e registra `contact.form-without-notice`. A chave não exige rebuild; o aviso, sim. A Vercel nunca mostra o formulário. | Node, navegador |
 | RC3 | Validação com o schema da P2, em módulo que não leve código de servidor ao navegador, com React Hook Form. O servidor sempre valida de novo. | Node, DOM, banco, navegador |
 | RC4 | Cada intenção de envio tem uma `Idempotency-Key` UUID v4, mantida em memória e reutilizada em toda nova tentativa, inclusive com o texto corrigido. Só o sucesso ou a escolha explícita "enviar como nova mensagem" cria outra. | DOM, banco, navegador |
 | RC5 | Os estados seguem a [tabela de respostas](#respostas-do-envio). O texto digitado é preservado em todos, menos no sucesso. | DOM, banco, navegador |
 | RC6 | Antes da hidratação, o botão fica desabilitado e o formulário usa `method="post"`. Sem JavaScript, `<noscript>` mostra os canais diretos. Assim, nenhum dado pessoal vai para a URL. | navegador |
 | RC7 | O sucesso diz "mensagem recebida", nunca "entregue" ou "lida", e recebe o foco. | DOM, banco, navegador |
-| RC8 | Um aviso curto informa o que é guardado, para quê, por quanto tempo e como pedir a eliminação. | navegador |
+| RC8 | O aviso fica ao lado do botão e informa o que é guardado, para quê, por quanto tempo e como pedir a eliminação. São quatro campos obrigatórios de `Site.privacyNotice`, por idioma. | navegador |
 
 ### Mídia
 
 | ID | Requisito | Teste |
 | --- | --- | --- |
-| RM1 | `MediaStorage` mantém `getPublicUrl(key)` e `upload(file)`. O bucket é público, próprio e distinto do bucket de backup. A credencial de escrita existe só no comando de mídia, nunca na web, na API ou nos jobs de backup. | Docker, navegador |
-| RM2 | O envio aceita PNG, JPEG e WebP pelos bytes, até 5 MiB e 8.192 px por lado, e recusa arquivo com EXIF ou XMP, que pode trazer localização. | Docker, navegador |
-| RM3 | A chave é `blog/<uuid>-<largura>x<altura>.<ext>`, gravada com `If-None-Match: *` e `Cache-Control: public, max-age=86400`. | Docker, navegador |
-| RM4 | A imagem tem largura e altura reservadas, `alt` ou `decorative`, legenda opcional, `loading="lazy"` fora da primeira imagem e `referrerpolicy="no-referrer"`. | Docker, navegador |
-| RM5 | Com o arquivo indisponível, ficam texto alternativo, legenda e o espaço reservado. Sem `R2_PUBLIC_URL`, a figura mostra só texto alternativo e legenda. | Docker, navegador |
-| RM6 | Retirar um artigo lista as imagens que nenhuma publicação usa mais. Um comando próprio, com confirmação, apaga o objeto e recusa imagem ainda em uso. Cópias em cache podem durar até 24 h ([limites](#imagens-limites-da-retirada)). Publicar recusa imagem que não existe mais. | Docker, navegador |
+| RM1 | `MediaStorage` mantém `getPublicUrl(key)` e `upload(file)`. O bucket é público, próprio e distinto do bucket de backup. A credencial de escrita existe só no job `content`, nunca na web, na API ou nos jobs de backup. | banco, Docker, navegador |
+| RM2 | O envio aceita PNG, JPEG e WebP pelos bytes, até 5 MiB e 8.192 px por lado, e recusa arquivo com EXIF ou XMP, que pode trazer localização. | banco, Docker, navegador |
+| RM3 | A chave é `blog/<uuid>-<largura>x<altura>.<ext>`, gravada com `If-None-Match: *` e `Cache-Control: public, max-age=86400`. | banco, Docker, navegador |
+| RM4 | A imagem tem largura e altura reservadas, `alt` ou `decorative`, legenda opcional, `loading="lazy"` fora da primeira imagem e `referrerpolicy="no-referrer"`. | banco, Docker, navegador |
+| RM5 | Com o arquivo indisponível, ficam texto alternativo, legenda e o espaço reservado. Sem `R2_PUBLIC_URL`, a figura mostra só texto alternativo e legenda. | banco, Docker, navegador |
+| RM6 | `content-media remove` apaga a imagem que nenhuma publicação usa. `content-post publish` confere cada imagem do artigo no próprio bucket, sem passar pelo cache, e recusa a que falta. Os dois tomam a mesma trava no banco, então uma remoção não cruza com uma publicação. Cópias em cache duram até 24 h. | banco, Docker, navegador |
 
 ### SEO
 
@@ -169,35 +167,26 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RD4 | As regras de eliminação, sanitização, concessões e bootstrap da P3 continuam iguais. A leitura pública não depende de concessão. | banco, Docker |
 | RD5 | A API responde ao canal com pool, prazos e limites próprios. Esgotá-lo não afeta contato, autenticação nem prontidão. Conexões que caem durante o `BEGIN` são devolvidas, e o pool mantém a capacidade depois de qualquer número de quedas. | Node, banco |
 | RD6 | A web alcança qualquer slot pronto da API e continua servindo durante promoção, drenagem e rollback. Socket ausente, conexão recusada ou cortada, `503` e 1 s sem resposta levam ao outro slot, uma vez. A web nova funciona com a API anterior, sem artigos. | Node, Docker |
-| RD7 | Um comando do operador cria rascunho, publica e retira artigo, com login próprio, concessão `owner` ativa, confirmação explícita para publicar e retirar, e auditoria sem conteúdo (D4). | banco |
+| RD7 | O operador cria rascunho, publica, retira, envia imagem e controla o canal pelos [comandos](#comandos-do-operador), com login próprio, concessão `owner` ativa e auditoria só com IDs (D4). | Node, banco |
 | RD8 | A política nega por padrão. O leitor público só tem `publication.read`, em `en` e `pt-BR`. | Node, banco, Docker, navegador |
-| RD9 | O canal nasce fechado e só abre por confirmação do operador, ligada ao cluster e ao banco em uso. Depois de restaurar, continua fechado até o operador conferir as publicações e refazer as retiradas; o que não pode ser recuperado é declarado e auditado. | banco, Docker |
+| RD9 | O canal nasce fechado e só abre por confirmação do operador, ligada ao cluster e ao banco em uso. A restauração pelo roteiro o fecha de novo, até o operador refazer as retiradas e aceitar, uma a uma, as versões antigas; o que não pode ser recuperado é declarado e auditado. | banco, Docker |
 | RD10 | No encerramento, a API fecha as duas instâncias HTTP, interrompe buscas de conteúdo e fecha os dois pools em paralelo, dentro do teto atual de 4 s. | banco |
-| RD11 | Revogar uma concessão avança a versão da política do Scriptum. Nenhuma escrita editorial autorizada antes é confirmada depois que o comando termina; repetir o comando completa um avanço que falhou. | banco |
+| RD11 | Revogar uma concessão avança a versão da política do Scriptum. Nenhuma escrita editorial autorizada antes é confirmada depois que o comando termina; repetir o comando completa um avanço que falhou. | Node, banco |
 
-### Estados por página
+### Estados
 
-| Página | Vazio | Erro | Carregando | Sem tradução |
-| --- | --- | --- | --- | --- |
-| Home | Seções somem (RG7) | Artigos somem (RH2) | Não há: HTML completo | Seções existem por idioma |
-| Sobre, Experiência | `404`, sem link (RG5) | Build falha antes de publicar (RG4) | Não há | RG3 |
-| Projetos | `404`, sem link | Build falha antes de publicar | Não há | RP4 e RG3 |
-| Blog, lista | "Ainda não há artigos" | `503` localizado, com nova tentativa | Prazo de 2 s no servidor | Vazio do idioma e link para o outro, se houver artigos lá |
-| Artigo | Não se aplica | `503`, ou `500` (RB10) | Prazo de 2 s no servidor | RB9 |
-| Contato | RC1 | [Tabela](#respostas-do-envio) | Botão desabilitado e "Enviando…" | RG3 |
-
-Toda página de erro é HTML com título próprio e saída para a Home. Artigo ausente usa a página localizada de RB9; os demais `404` usam a página bilíngue atual. O `503` leva `Retry-After: 30`. O cache de cada uma está na [tabela](#cache).
-
-### Publicação por idioma
+Conteúdo estático inválido falha o build (RG4). Páginas sob demanda respondem em até 2 s, então não há tela de carregando; só o envio do contato mostra "Enviando…".
 
 | Situação | Status | Menu | Sitemap e `hreflang` | Alternador |
 | --- | --- | --- | --- | --- |
 | Página estática sem conteúdo no idioma, inclusive Projetos só no outro | `404` | Fora | Fora | Home do outro idioma |
 | Projetos com itens nos dois idiomas, ainda que diferentes | `200` | Dentro | Dentro, como par | Projetos do outro |
-| Blog sem artigo no idioma | `200`, `noindex` | Conforme `blogInNavigation` do idioma | Fora | Lista do outro idioma |
-| Blog sem artigo em nenhum | `200`, `noindex`, sem link para o outro no texto | Conforme `blogInNavigation` do idioma | Fora | Lista do outro idioma |
-| Canal fechado ou fora do ar | `503` na lista, no feed e em `sitemap-posts.xml` | Sem mudança | As páginas estáticas continuam no sitemap | Lista do outro idioma |
-| Artigo só no outro idioma | `404` | — | Fora | RB9 |
+| Blog sem artigo no idioma: "Ainda não há artigos", com link para o outro se houver artigo lá | `200`, `noindex` | `blogInNavigation` do idioma | Fora | Lista do outro idioma |
+| Canal fechado ou fora do ar | `503` na lista, no artigo, no feed e em `sitemap-posts.xml`; Home sem a seção | Sem mudança | Páginas estáticas continuam | Lista do outro idioma |
+| Artigo só no outro idioma, ou inexistente | `404` (RB9) | — | Fora | RG3 |
+| Artigo com bloco desconhecido | `500` (RB10) | — | — | RG3 |
+
+Toda página de erro é HTML com título próprio e saída para a Home. Artigo ausente usa a página localizada de RB9; os demais `404`, a página bilíngue atual. O `503` leva `Retry-After: 30`.
 
 ## 3. Decisão de renderização
 
@@ -215,13 +204,6 @@ O Astro 7.5.2 instalado oferece os dois recursos usados: `injectRoute`, para cri
 
 ### Como uma publicação aparece
 
-```text
-comando do operador (P4) ou /admin (P5)
-  └─ Scriptum: publish → scriptum_publications (transação)
-navegador → Nginx → web (slot) ─ cache em memória de 10 s
-                      └─ socket /run/portfolio/content/{a|b}.sock → API → Scriptum → PostgreSQL
-```
-
 1. A web pede a lista de publicações do idioma e a guarda por até 10 s, contados do início da busca. Requisições simultâneas compartilham a mesma busca. Com 5 s de idade, uma visita já dispara a renovação, sem esperar por ela.
 2. Com a lista em mãos, slug fora dela responde `404` sem tocar na API. Slugs aleatórios não geram consulta.
 3. Slug na lista busca o artigo, com o mesmo cache. **Sem a lista**, a web busca o artigo direto pelo slug, com no máximo 2 buscas assim por vez; as demais respondem `503`.
@@ -232,9 +214,21 @@ Vencido o prazo, não se usa dado antigo: com a API fora, blog e artigo responde
 
 ### O que muda com o corte
 
-- **Antes:** entram pela Vercel as fatias estáticas (Sobre, Experiência, Projetos, Home sem artigos, Contato com canais). Cada merge publica na hora, então texto pessoal só entra depois de aprovado por Alfredo.
-- **Só depois:** blog, busca, feed, sitemap de artigos, imagens do R2 e formulário. O código pode ser integrado antes, porque não aparece no build da Vercel.
-- **Durante a janela de contingência da P3:** o alias congelado não tem blog. O blog só é divulgado, e `blogInNavigation` só é ligado, depois da aposentadoria da contingência (spec 004, seção 9) e da abertura do canal (P4p).
+Cada merge publica na Vercel na hora, então texto pessoal só entra depois de aprovado por Alfredo. O código sob demanda pode ser integrado antes do corte, porque não aparece nesse build. O alias congelado da contingência da P3 não tem blog: `blogInNavigation` só é ligado depois da aposentadoria dela (spec 004, seção 9) e da abertura do canal (P4p).
+
+### Imagem real e imagem de teste
+
+O conteúdo de `content/` é compilado, e a imagem de release só terá o que Alfredo fornecer. Por isso a CI constrói a web duas vezes, do mesmo commit:
+
+| | Imagem real | Imagem de teste |
+| --- | --- | --- |
+| Conteúdo estático | `content/` | `apps/web/test/content/`: fixo, inventado, nos dois idiomas, com 12 projetos |
+| O que prova | Rotas, sockets, cabeçalhos, encerramento, blog e Home com artigos semeados no banco; JS das páginas que existirem (RF2); tempos e memória (RF3) | Páginas com conteúdo, formulário, acessibilidade, Lighthouse (RF1) e JS de todas as páginas (RF2) |
+| Vai para release | Sim | Nunca |
+
+Todo arquivo de JS presente nas duas precisa ser idêntico; é o que faz a medição valer para a real.
+
+**Barreiras da imagem de teste:** (1) nome `portfolio-web-test-content`, alvo próprio no Dockerfile e rótulo `io.portfolio.content=test`; (2) `<meta name="content-source" content="test">` em toda página; (3) o processo web recusa iniciar com `PORTFOLIO_RUNTIME_ENV=production`; (4) descritor, manifesto e validação OCI recusam o rótulo; (5) o build da Vercel falha se o conteúdo de teste for pedido.
 
 ## 4. Dados
 
@@ -260,8 +254,6 @@ A única tabela própria nova é `app.content_release`, que guarda para qual ban
 
 O Scriptum vira dependência de `packages/db`, por causa do `db:migrate`. Por isso ele também fica instalado na imagem do worker, que não o carrega: a importação ocorre só ao migrar ou revogar.
 
-A mudança só acrescenta objetos. A imagem anterior continua funcionando com o banco novo; voltar a imagem não exige restauração.
-
 ### Privilégios
 
 | Papel | No schema `scriptum` |
@@ -270,7 +262,7 @@ A mudança só acrescenta objetos. A imagem anterior continua funcionando com o 
 | `portfolio_api` | `USAGE`; `SELECT` em `publications`, `revisions`, `revision_terms`, `revision_media`, `terms`, `term_localizations`, `policy_versions` e `migrations`; `INSERT` e `UPDATE (version)` em `policy_versions`. Em `app.content_release`, só `SELECT` |
 | `portfolio_editor` (novo, P4n) | `USAGE`; `SELECT`, `INSERT` e `UPDATE` só nas tabelas que os comandos editoriais usam; `DELETE` só em `publications`. Em `app`: ler e travar concessões, gravar auditoria e escrever em `content_release`. Sem contato, sessões, filas ou DDL |
 | `portfolio_worker` | Nenhum |
-| `portfolio_backup` | `USAGE` e `SELECT` em tabelas e sequências, exigidos pelo `pg_dump` |
+| `portfolio_backup` | `USAGE` e `SELECT` em tabelas e sequências, exigidos pelo `pg_dump`. Também `SELECT` em `app.content_release`, desde a P4g; sem ele, o backup falharia |
 | `portfolio_erasure_trigger` | Nenhum |
 
 Os nomes acima omitem o prefixo `scriptum_`. **A escrita em `policy_versions` é necessária:** na v0.7.0, `getPublished` e `listPublished` executam `INSERT … ON CONFLICT DO NOTHING` e `SELECT … FOR SHARE` nessa tabela. Ela só tem organização e um contador; alterá-lo força uma nova consulta à política e não concede acesso. A política fica no código do host.
@@ -283,47 +275,48 @@ Os nomes acima omitem o prefixo `scriptum_`. **A escrita em `policy_versions` é
 
 | Garantia | Efeito |
 | --- | --- |
-| Backup | O dump já cobre o banco inteiro; faltam o privilégio de leitura e as contagens. Entram na mesma fatia que cria o schema, senão o backup falharia. Sem o schema, a imagem nova grava contagens só do que existe e hash nulo para as migrations do Scriptum |
+| Backup | O dump já cobre o banco inteiro, mas falharia sem privilégio no schema novo. Privilégio, contagens, detecção de banco vazio e checagem do alvo entram na fatia que cria o schema. Sem o schema, a imagem nova grava hash nulo para as migrations do Scriptum |
 | Baseline | Versão 2: contagens de `scriptum` e hash das migrations dele. A versão 1 continua aceita e compara só `app`, `auth` e `pgboss`, inclusive se o dump já tiver `scriptum` |
-| Banco vazio | `scriptum` entra na detecção de vazio e na checagem do alvo da restauração |
-| Restauração | `db:migrate` continua antes da fusão. Os artigos voltam ao estado do snapshot, com o canal fechado ([conferência](#conferência-depois-de-restaurar)) |
 | Eliminações | Registro, sequência, travas e fusão não mudam. Nenhuma transação do Scriptum toma a trava `7303004` |
 | Sanitização | Sessões, tokens e concessões continuam apagados ou revogados. A leitura pública não depende de concessão, só do canal aberto |
-| Logins | Cinco em vez de quatro. A senha do novo entra no provisionamento, no pacote `config/` e no roteiro de restauração |
 
 ### Conferência depois de restaurar
 
 **O problema:** backup às 3h, artigo retirado às 10h, restauração às 15h. No banco restaurado, o artigo volta a constar como publicado. O mesmo vale para uma correção publicada depois do backup: volta o texto antigo.
 
-**Trava:** `app.content_release` guarda a organização, o identificador do cluster e o OID do banco em que o canal foi aberto. A cada resposta, a API compara com o banco em uso. O [roteiro da P3x](https://github.com/alfredo-petri/portfolio/pull/36) sempre restaura em um cluster novo, então a comparação falha e o canal fica fechado, mesmo que o operador esqueça um passo. Falha ao ler a trava também fecha. Com o canal fechado, o resto do site e o contato funcionam.
+**Trava:** `app.content_release` tem uma linha por organização: estado (`open`, `closed` ou `restored`), identificador do cluster, OID do banco, instante do backup, ator e data. O canal só responde com estado `open` e os dois identificadores iguais aos do banco em uso. São duas barreiras:
 
-**Acréscimos ao roteiro da P3x** (feitos na P4p; as etapas `load`, `merge` e `verify` e as eliminações não mudam):
+1. O `merge` do [roteiro da P3x](https://github.com/alfredo-petri/portfolio/pull/36) grava `restored` e o instante do backup, exista ou não a linha, na mesma transação que revoga as concessões, e o `verify` confere. Assim, um canal aberto só depois do backup também passa pela conferência. Vale também para `pg_restore` no mesmo banco esvaziado, que preserva os identificadores.
+2. Em outro cluster, a comparação falha mesmo sem o roteiro.
 
-| Passo do roteiro | Acréscimo |
-| --- | --- |
-| 2. Fechar a origem | Com o banco original acessível e a API parada, `content-channel export` grava em `$WORK` a lista do que está publicado: ID, idioma, slug, revisão e data |
-| 5. Criar o banco novo | A senha do login editorial entra em `provision.env` |
-| 8. Conferir e liberar | O stack sobe com o canal fechado |
-| Novo, depois do 8 | `content-channel review`, retiradas e `content-channel open` |
+**Limite:** copiar os arquivos do volume preserva estado e identificadores, e a cópia abre como o original. O roteiro não usa cópia física; quem a fizer precisa executar `content-channel close --restored` antes de servir tráfego, o que exige a mesma conferência.
 
-`review` compara o banco com a lista exportada e separa três casos:
+Sem linha, `closed`, `restored` ou identificador diferente, o canal responde `409`. Se a trava não puder ser lida, responde `503`: a web tenta o outro slot e o alerta de `5xx` dispara.
+
+**Acréscimos ao roteiro da P3x.** As regras de eliminação não mudam.
+
+| Passo do roteiro | Acréscimo | Fatia |
+| --- | --- | --- |
+| 2. Fechar a origem | Com o banco acessível e a API parada, `content-channel export` grava em `$WORK` o que está publicado | P4p |
+| 5. Criar o banco novo | Senha editorial em `provision.env`, vinda do pacote `config/` | P4n |
+| 7. Migrar e aplicar | `merge` grava `restored`; `verify` confere | P4p |
+| Novo, depois do 8 | O stack já está no ar com o canal fechado. `review`, retiradas e `open` | P4p |
+
+`review` compara o banco com a lista exportada:
 
 | Caso | O que o operador faz |
 | --- | --- |
-| Publicado aqui, ausente da lista: **foi retirado depois do backup** | Retira de novo. `open` recusa enquanto restar algum |
-| Revisão diferente: **foi atualizado depois do backup** | Retira ou aceita a versão antiga, um a um |
-| Só na lista: **foi publicado depois do backup** | O texto se perdeu com o banco; publica de novo a partir do original |
+| Publicado aqui, ausente da lista: **retirado depois do backup** | Retira de novo. `open` recusa enquanto restar algum |
+| Revisão diferente: **atualizado depois do backup** | Retira, ou aceita a versão antiga com `--accept <artigo>:<idioma>` em `open`. Sem uma das duas, `open` recusa |
+| Só na lista: **publicado depois do backup** | O texto se perdeu com o banco; publica de novo a partir do original |
 
-**Perda total:** não há lista. `review` mostra todas as publicações e o instante do backup, e `open` exige a declaração de que retiradas e atualizações posteriores a ele podem ter sido perdidas. O intervalo e a declaração ficam na auditoria.
+O aceite não tem estado intermediário: vale só para aquele `open`, entra no código de confirmação e gera uma entrada de auditoria por artigo, com as duas revisões.
 
-`open` usa o padrão da P3x: `--dry-run` mostra o que será publicado e um código; `--confirm <código>` só vale se nada mudou. `content-channel close` fecha a qualquer momento, e o blog sai do ar em até 10 s. A primeira abertura, no lançamento, usa o mesmo comando.
+**Perda total:** `open --origin-lost` lista tudo o que ficará público e mostra a declaração: "Retiradas e mudanças feitas depois de `<instante do backup, ou desconhecido>` podem ter se perdido. Confirmo que conferi os artigos listados." A declaração entra no código, e a auditoria grava `origin_lost`, o instante do backup e o da abertura. Aqui não há como apontar diferenças, então `--accept` não se aplica.
 
 ### Imagens: limites da retirada
 
-- A imagem é pública desde o envio, antes de o artigo sair. O endereço tem um UUID e não aparece em nenhum lugar até a publicação.
-- Retirar o artigo não apaga a imagem: outro artigo pode usá-la. O operador apaga depois, com o comando.
-- Apagada do bucket, ela ainda pode ser servida por até 24 h pelo cache da Cloudflare ou do navegador. Em urgência, Alfredo limpa o cache da Cloudflare no painel. Um token de limpeza automática foi dispensado, para não guardar mais uma credencial. Cópias já baixadas não têm volta.
-- O R2 não faz parte da restauração do banco: imagem apagada continua apagada.
+A imagem é pública desde o envio, em um endereço com UUID que só aparece quando o artigo sai. Retirar o artigo não a apaga, porque outro pode usá-la. Apagada, ela ainda pode vir por até 24 h do cache da Cloudflare ou do navegador; em urgência, Alfredo limpa o da Cloudflare no painel. A limpeza automática foi dispensada para não guardar mais uma credencial. O bucket não faz parte da restauração do banco: imagem apagada continua apagada.
 
 ## 5. Contratos
 
@@ -365,7 +358,11 @@ type Project = {
   type: "web" | "mobile" | "api" | "library" | "other"
   text: Localized<{ slug: string; title: string; description: string }>
 }
-type Site = { channels: { kind: "email" | "linkedin" | "github"; url: string }[]; blogInNavigation: Record<Locale, boolean> }
+type Site = {
+  channels: { kind: "email" | "linkedin" | "github"; url: string }[]
+  blogInNavigation: Record<Locale, boolean>
+  privacyNotice: Localized<{ stored: string; purpose: string; retention: string; erasure: string }>
+}
 ```
 
 O repositório responde publicamente no GitHub. Só entra nesses arquivos o que pode ser público. O Tailwind não varre `content/`, para o texto não alterar o CSS.
@@ -412,7 +409,7 @@ HTTP em `/run/portfolio/content/{a|b}.sock`, servido pelo processo da API em uma
 | `GET /content/v1/posts/{slug}?locale` | `200 Post`; `404 not_found` |
 | `GET /content/v1/terms?locale` | `200 { items: Term[] }`, só termos usados em publicação |
 
-Erros usam o envelope da P2: `400 validation_failed`, `404 not_found`, `503 unavailable`. Canal fechado responde `409 channel_closed` em todas, e a web mostra o `503` ao visitante. Assim, um fechamento deliberado não dispara o alerta de `5xx` da API. Datas em ISO 8601 UTC. Mudanças em `v1` só acrescentam campos, porque web e API de versões vizinhas convivem na troca de slot.
+Erros usam o envelope da P2: `400 validation_failed`, `404 not_found`, `503 unavailable`. Canal fechado responde `409 channel_closed` em todas, e a web mostra o `503` ao visitante, sem disparar o alerta de `5xx` da API. Datas em ISO 8601 UTC. Mudanças em `v1` só acrescentam campos, porque web e API de versões vizinhas convivem na troca de slot.
 
 - **Permissões:** diretório `0750` do UID da API; ACL de travessia e de socket só para o UID da web. Nginx e demais usuários não têm acesso.
 - **Slots:** a web tenta o último slot que respondeu. Socket ausente, conexão recusada ou cortada antes da resposta e `503` levam ao outro na hora. Com 1 s sem resposta, ela pergunta também ao outro, usa a primeira resposta válida e cancela a que sobrar. Em operação normal só um slot existe, então não há trabalho dobrado. `400`, `404` e `409` são respostas válidas e não trocam de slot.
@@ -426,12 +423,58 @@ Erros usam o envelope da P2: `400 validation_failed`, `404 not_found`, `503 unav
 | --- | --- | --- | --- |
 | `API_CONTENT_SOCKET_PATH` | API | `/run/portfolio/content/a.sock` ou `/run/portfolio/content/b.sock`, com a mesma letra de `API_SOCKET_PATH` | Opcional na P4g: sem ela, a API não abre o canal. A P4h a torna obrigatória com `PORTFOLIO_RUNTIME_ENV=production` |
 | `WEB_CONTENT_SOCKET_DIR` | web | Exatamente `/run/portfolio/content` | Criada na P4h, já com a infraestrutura e obrigatória em `production`. Fora dela, a ausência equivale a canal fora do ar |
-| `CONTACT_FORM_ENABLED` | web | `true` ou `false`; outro valor impede o início | Nunca; ausente equivale a `false` (P4l) |
-| `R2_PUBLIC_URL` | web e comando de mídia | Origem HTTPS exata, sem barra final, diferente de `PUBLIC_ORIGIN` | Nunca na web (RM5); sempre no comando (P4m) |
-| `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Só o comando de mídia | Nomes do [guia de storage](../aicontext/integracoes/storage.md). Token de leitura e escrita de objetos, restrito ao bucket de mídia | Sempre no comando (P4m) |
-| `PORTFOLIO_EDITOR_PASSWORD` | Provisionamento | Como as demais senhas de papel | Em `db:provision-roles`, desde a P4n |
+| `CONTACT_FORM_ENABLED` | web | `true` ou `false`; outro valor impede o início | Nunca; ausente equivale a `false` (P4l). `true` sem o aviso não impede o início (RC2) |
+| `R2_PUBLIC_URL` | web e job `content` | Origem HTTPS exata, sem barra final, diferente de `PUBLIC_ORIGIN` | Nunca na web (RM5); no job, com os outros `R2_*` |
+| `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Só o job `content` | Nomes do [guia de storage](../aicontext/integracoes/storage.md). Token de leitura e escrita de objetos, restrito ao bucket de mídia | Todos ou nenhum (P4m). Sem eles, `content-media` e artigo com imagem são recusados; artigo só com texto funciona |
+| `PORTFOLIO_EDITOR_PASSWORD` | Provisionamento | Como as demais senhas de papel | Em `db:provision-roles`, desde a P4n, que muda no mesmo PR o pacote `config/` e o roteiro de restauração |
 
-As credenciais de mídia ficam em `/etc/portfolio/content-media.env`, `0600`. O validador do Compose recusa `PORTFOLIO_R2_*` nesse job, `R2_*` com segredo em qualquer outro serviço e bucket igual ao de backup.
+As credenciais de mídia ficam em `/etc/portfolio/content-media.env`, `0600`. O validador do Compose recusa `PORTFOLIO_R2_*` no job `content`, credencial `R2_*` em qualquer outro serviço e bucket igual ao de backup.
+
+### Comandos do operador
+
+Rodam no job `content` do Compose: imagem da API, login `portfolio_editor`, redes `net-migration-pg` e `net-egress-r2`, como o backup. O ator é o `owner` ativo, conferido a cada comando, menos em `export` e `close`, que precisam funcionar com as concessões revogadas; neles, a auditoria grava o ator de sistema.
+
+| Comando | Efeito | Código | Resultado |
+| --- | --- | --- | --- |
+| `content-post term --file <termo.json>` | Cria ou traduz uma categoria ou tag: `{ id?, kind, en?, "pt-BR"? }`, com `name` e `slug` por idioma | Não | `termId` |
+| `content-post draft --file <artigo.md>` | Cria o artigo ou, com `id` no cabeçalho, uma nova revisão | Não | `postId`, `locale`, `revisionId` |
+| `content-post list` | Mostra, por artigo e idioma, a revisão atual e a publicada | Não | Lista de IDs, slugs e estados |
+| `content-post publish --post --locale --revision` | Envia à revisão, aprova e publica. Repetir depois de uma falha continua de onde parou | Sim | `revisionId` |
+| `content-post withdraw --post --locale` | Retira do ar | Sim | Chaves das imagens sem uso |
+| `content-media upload --file <imagem>` | Valida, grava no bucket e registra | Não | `key`, `width`, `height` |
+| `content-media remove --key` | Apaga do bucket imagem sem uso | Sim | `key` |
+| `content-channel export --out <arquivo>` | Grava ID, idioma, slug, revisão e data de cada publicação | Não | Quantidade |
+| `content-channel review` | Compara, sem mudar nada | Não | Os três casos |
+| `content-channel open [--accept …]` | Abre o canal | Sim | O que ficou público |
+| `content-channel close [--restored]` | Fecha em até 10 s. Não altera um estado `restored` nem os identificadores, para não pular a conferência | Não, por ser a saída de emergência | Estado |
+
+- **Restauração:** `review` e `open` exigem `--origin-list <arquivo>` ou `--origin-lost` quando o estado é `restored` ou os identificadores diferem. Nos outros casos, recusam as duas opções.
+- **Confirmação:** onde há código, é obrigatório `--dry-run`, que mostra o plano e o código, ou `--confirm <código>`. O código cobre o plano e as revisões atuais e é recalculado na transação.
+- **Saída:** uma linha JSON no stdout, `{ ok, command, result }` ou `{ ok: false, error: { code, line? } }`. Código `0`, feito ou simulado; `1`, recusado ou falhou, sem efeito parcial além do indicado; `2`, argumento ou arquivo inválido.
+- **Erros:** `invalid_file`, `owner_required`, `not_found`, `conflict`, `slug_changed`, `limit_reached`, `image_missing`, `image_in_use`, `stale_code`, `pending_review`, `media_not_configured`, `unavailable`. Título e texto nunca saem em erro, log ou auditoria.
+
+**Arquivo do artigo:** UTF-8, até 512 KiB, um idioma por arquivo, com cabeçalho YAML de esquema fechado:
+
+```md
+---
+locale: en
+title: Example title
+slug: example-title
+excerpt: One sentence for lists and search.
+type: article
+categories: [architecture]
+tags: [queues]
+# opcionais: id, seoTitle, seoDescription, socialImage, noindex
+---
+
+## First heading
+
+Text with **bold** and a [link](https://example.com).
+
+![Description of the image](media:blog/<uuid>-1600x900.webp "Optional caption")
+```
+
+Categorias e tags são slugs já criados nesse idioma. O corpo aceita CommonMark e tabelas do GitHub, limitados aos blocos de RB6. HTML, título de nível 1, 5 ou 6, imagem fora de `media:` e qualquer outro bloco são recusados com a linha. Imagem sem descrição é tratada como decorativa.
 
 ### Primeira promoção
 
@@ -496,20 +539,20 @@ As rotas fechadas de `page.route` passam a incluir `about`, `experience`, `proje
 | 3.3 | Nenhuma rota sob demanda; nenhum dado da requisição na renderização | Permitidas só as rotas da seção 3 e as entradas de I4. A equivalência entre builds vale para as páginas estáticas comuns |
 | 3.4, T33 | HTML idêntico nos quatro modos | Continua valendo nas estáticas. Nas sob demanda, vale para os mesmos dados |
 | 5 | Linhas Web, Rede e Réplicas: sem rota SSR nova; sockets `{web,api,rum}`; um slot com tráfego novo | Rotas da seção 3; acrescenta `content/{a,b}.sock`; exceção do canal para o slot ativo |
-| 6.1 e validador do Compose | Inventário fechado de variáveis, montagens e sockets | Acrescenta a tabela de [configuração](#configuração). Em `infra/compose/validate.mts`: montagem de `/run/portfolio/content` nos slots da API e, somente leitura, nos da web; mais de um socket por serviço; as variáveis novas da web; os jobs editorial e de mídia, nas mesmas redes dos jobs de backup, sem rede nova |
+| 6.1 e validador do Compose | Inventário fechado de variáveis, montagens e sockets | Acrescenta a tabela de [configuração](#configuração). Em `infra/compose/validate.mts`: montagem de `/run/portfolio/content` nos slots da API e, somente leitura, nos da web; mais de um socket por serviço; as variáveis novas da web; o job `content`, sem rede nova; o rótulo da imagem de teste, recusado |
 | 6.1, 6.4, 8.2 e 11.2 | Quatro logins de banco | Acrescenta `portfolio_editor`, sua matriz de privilégios e sua senha no provisionamento, no pacote `config/` e na restauração |
 | 6.2 | Prontidão e privilégios | A API confere também as migrations do Scriptum; o worker não. Acrescenta a matriz de `scriptum` e o fechamento dos dois pools em paralelo |
 | 6.3, P2-OP-02 | `revoke-grant` termina após gravar a revogação | Avança também a versão da política do Scriptum. A restauração não precisa: ela revoga sem nenhum comando editorial em execução |
-| 8.1, 8.2 | Contagens de `app`, `auth` e `pgboss` | Acrescenta `scriptum`, o baseline versão 2 e a conferência do canal depois da liberação |
+| 8.1, 8.2 | Contagens de `app`, `auth` e `pgboss` | Acrescenta `scriptum`, o baseline versão 2, o estado `restored` no `merge` e a conferência do canal depois da liberação |
 | 10.2, 10.3 | Três rotas de RUM; orçamento da Home | Novas rotas e orçamentos por página; o teto da Home não muda |
 
 Nenhuma emenda publica porta TCP, dá rede à web, reduz verificação de backup ou altera eliminações.
 
 ## 6. Contato: o que é reaproveitado
 
-A P2 e a P3 já entregam validação, idempotência por 24 h, limite de 5 envios a cada 10 minutos por cliente, limite de rajada no Nginx, transação com evento e job, eliminação e ausência de dado pessoal em logs. A P4 só cria a tela.
+A P2 e a P3 já entregam validação, idempotência, limites de envio, eliminação e logs sem dado pessoal. A P4 só cria a tela.
 
-**Lacuna confirmada:** o worker apenas registra que a mensagem foi processada. Ninguém recebe aviso, e a mensagem só é lida pela rota administrativa, que ainda não tem tela. Por isso o formulário nasce desligado (D3).
+**Lacuna confirmada:** ninguém recebe aviso de mensagem nova, e ela só é lida pela rota administrativa, que ainda não tem tela. Por isso o formulário nasce desligado (D3).
 
 ## 7. Acessibilidade e desempenho
 
@@ -526,15 +569,15 @@ A P2 e a P3 já entregam validação, idempotência por 24 h, limite de 5 envios
 
 | ID | Meta | Medição | Teste |
 | --- | --- | --- | --- |
-| RF1 | Lighthouse mobile ≥ 95 em desempenho e acessibilidade; CLS de laboratório 0 | Imagem de release atrás do Nginx de teste, no método da spec 004 (10.2). Páginas: Home, Sobre, Experiência, Projetos com 12 itens, lista do blog, artigo de referência e Contato com formulário, nos dois idiomas. Três execuções por página; **todas** precisam cumprir | Docker, navegador |
-| RF2 | JS com gzip: até 105.624 bytes em Home, Sobre, Experiência, Blog e artigo; 107.672 em Projetos; 150.000 em Contato | Soma dos scripts carregados, com RUM ligado | Node, Docker, navegador |
-| RF3 | No socket da web, da requisição ao último byte: p95 ≤ 100 ms a quente e ≤ 800 ms a frio. Memória da web ≤ 110 MiB | Imagem de release com os limites do Compose. Dados: 300 artigos por idioma, documentos de 30 KiB, 20 termos. Páginas: Home, lista, lista filtrada e artigo. A quente: 200 requisições em sequência depois de uma de aquecimento. A frio: 30 requisições, cada uma com o cache vencido. p95 por página, pelo valor da posição `⌈0,95·n⌉`, sem descartar amostras | Docker, navegador |
+| RF1 | Lighthouse mobile ≥ 95 em desempenho e acessibilidade; CLS de laboratório 0 | Imagem de teste atrás do Nginx, no método da spec 004 (10.2): Home, Sobre, Experiência, Projetos, lista, artigo de referência e Contato com formulário, nos dois idiomas. Três execuções por página; **todas** precisam cumprir | navegador |
+| RF2 | JS com gzip: até 105.624 bytes em Home, Sobre, Experiência, Blog e artigo; 107.672 em Projetos; 150.000 em Contato | Soma dos scripts carregados, com RUM ligado, nas duas imagens | Node, navegador |
+| RF3 | Montagem da lista no canal: p95 ≤ 600 ms. Página no socket da web, até o último byte: p95 ≤ 100 ms a quente e ≤ 800 ms a frio. Memória da web ≤ 110 MiB | Imagens reais com os limites do Compose e, no banco, 300 artigos por idioma de 30 KiB e 20 termos. Páginas: Home, lista, lista filtrada e artigo. A quente: 200 requisições em sequência, depois de uma de aquecimento. A frio: 30, cada uma com o cache vencido. p95 é o valor na posição `⌈0,95·n⌉`, sem descartar amostras | banco, Docker |
 
 **Artigo de referência:** 1.500 palavras, 5 blocos de código, 1 tabela e 2 imagens.
 
-**Acompanhamento depois do corte, sem bloquear integração:** p75 de LCP ≤ 2,5 s, INP ≤ 200 ms e CLS ≤ 0,1, pelo RUM. São as metas da spec 004, já ligadas ao alerta `rum-limits`. CA-24 prova que as páginas novas enviam esses dados.
+**Quando medir:** a montagem na P4g, com o banco real; tempo e memória da página na P4j. A P4o só repete. Se a meta falhar, a fatia para e propõe ajuste com os números; o limite atual da web é 128 MiB e 0,25 CPU.
 
-O limite atual da web é 128 MiB e 0,25 CPU. A fatia do blog mede consumo com realce de código e só propõe aumento com evidência.
+**Acompanhamento depois do corte, sem bloquear integração:** p75 de LCP ≤ 2,5 s, INP ≤ 200 ms e CLS ≤ 0,1, pelo RUM, já ligados ao alerta `rum-limits`.
 
 ## 8. Matriz de testes
 
@@ -546,7 +589,7 @@ Cada linha começa com um teste que falha. A natureza diz do que o teste precisa
 | DOM | Componente React em DOM simulado |
 | banco | PostgreSQL 18 real |
 | Docker | Contêineres: imagens de release, topologia, MinIO, `pg_dump` |
-| navegador | Playwright sobre as imagens de release |
+| navegador | Playwright sobre as imagens de release, com a web real ou a de teste |
 
 Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no mesmo arquivo. Localmente, roda só o que a fatia tocou; a suíte completa roda no GitHub, e a CI decide a integração.
 
@@ -570,7 +613,7 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-16 | Título, resumo, código, link e termo com HTML, aspas e `</script>` não executam nem quebram HTML, JSON-LD, feed ou sitemap | RB6, RX4, RX5 | P4j, P4k | Node, navegador |
 | CA-17 | Sitemaps e feeds válidos; pares `/about` e `/pt-br/sobre` nos dois builds; imagem sem `content/` com a lista correta; `noindex` fora; canal fora do ar dá `503` só nos artigos; fora de produção, sitemap `404` | RX3, RX4, RX6 | P4a, P4k | Node, Docker |
 | CA-18 | Cada linha da tabela de respostas; perda da resposta depois do commit, correção e reenvio geram uma única mensagem | RC3, RC4, RC5, RC7 | P4l | DOM, banco, navegador |
-| CA-19 | Formulário desligado e ligado no mesmo digest; antes de hidratar e sem JavaScript, nenhum envio por URL; aviso de privacidade | RC1, RC2, RC6, RC8 | P4l | navegador |
+| CA-19 | Formulário desligado, ligado e ligado sem aviso em um idioma, na mesma imagem; antes de hidratar e sem JavaScript, nenhum envio por URL; os quatro campos do aviso | RC1, RC2, RC6, RC8 | P4l | navegador |
 | CA-20 | Sentinelas do contato e da busca ausentes de URL (só o contato), armazenamento, RUM, logs, spans e métricas | RN6, RN8, RC6 | P4j, P4l | navegador |
 | CA-21 | Pacote do Contato sem módulos de Node, banco ou acesso | RC3, RF2 | P4l | Node |
 | CA-22 | CSP sem violação em todas as páginas, temas, ilhas, formulário e RUM; script injetado é bloqueado; demais cabeçalhos presentes | RN4 | P4i, P4l | navegador |
@@ -579,51 +622,57 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-25 | Migração em banco vazio, sobre a versão atual, repetida, simultânea e interrompida; sem as tabelas, API em `503` e worker em `200`; imagem anterior funciona no banco novo | RD1 | P4f | banco |
 | CA-26 | Matriz positiva e negativa dos papéis; leitura pública com o login real da API; escrita de conteúdo negada a API e worker; login editorial sem acesso a contato, sessões, filas e DDL | RD2 | P4f, P4g, P4n | banco |
 | CA-27 | Backup e restauração com artigos nos dois idiomas; backup pré-migration com a imagem nova e banco ainda sem `scriptum`; baseline versões 1 e 2; alvo com `scriptum` não é vazio; contagem divergente falha | RD3 | P4f | banco, Docker |
-| CA-28 | **Backup, retirada e restauração, nessa ordem.** O artigo retirado, a versão corrigida e o publicado depois do backup não aparecem em página, busca, feed ou sitemap antes da conferência; a retirada precisa ser refeita para abrir. Eliminações `pending`, `done` e `denied` dão os mesmos resultados da P3. Roda pelo roteiro da P3x, com origem acessível e com perda total | RD4, RD9 | P4p | banco, Docker |
+| CA-28 | **Backup, retirada e restauração, nessa ordem**, pelo roteiro da P3x, com origem acessível e com perda total. Retirado, corrigido e publicado depois do backup não aparecem em página, busca, feed ou sitemap antes da conferência. Retirada refeita e versão antiga aceita antes de abrir, com a auditoria de cada uma. Eliminações `pending`, `done` e `denied` iguais às da P3 | RD4, RD9 | P4p | banco, Docker |
 | CA-29 | Conexões derrubadas durante o `BEGIN`, uma a uma, em número maior que o dobro do pool: depois, 4 leituras simultâneas ainda são atendidas. Com o pool preso, contato e prontidão respondem | RD5 | P4g | banco |
 | CA-30 | Com a web real: promoção, drenagem, rollback e queda da API sob leitura contínua, sem erro enquanto houver slot pronto; um slot que responde `503` ou trava leva ao outro dentro dos 2 s da página, mesmo com o cache vazio; web nova com API antiga e o inverso | RD6 | P4i | Docker |
 | CA-31 | Canal com cliente de teste nos dois slots: UID da web conecta, Nginx e outros UIDs não; rota de contato, autenticação e administração inexistentes nele; nenhuma porta TCP; validador recusa variável, montagem ou letra de slot errada | RD6, RD8 | P4h | Node, Docker |
-| CA-32 | Comando: sem `owner`, sem `--confirm`, slug alterado, revisão antiga, tradução e 301ª publicação; auditoria sem conteúdo. Revogação durante uma publicação já autorizada: a escrita não é confirmada. Falha entre revogar e avançar a versão, seguida de repetição | RD7, RD8, RD11, RB11 | P4n | banco |
-| CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2, objeto ausente e sem `R2_PUBLIC_URL`; sem deslocamento ao carregar. Remoção: imagem em uso recusada, sem uso apagada, publicação com imagem apagada recusada; credencial ausente dos outros serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | Docker, navegador |
-| CA-34 | axe, teclado, foco, alvos, 320 px, zoom, movimento reduzido e contraste em todas as páginas e estados. Leitor de tela por roteiro humano no PR | RA1, RA2, RA3, RA4, RA5, RA6 | Todas as de página, P4o | navegador |
-| CA-35 | Orçamentos, Lighthouse, tempos e memória, com os dados e o método de RF1 a RF3; o relatório traz todas as amostras | RF1, RF2, RF3 | P4o | Docker, navegador |
-| CA-36 | Canal sem registro, com outro cluster, com outro OID, ilegível, fechado e aberto; código vencido por mudança no meio; `open` recusado com retirada pendente e, em perda total, sem a declaração; intervalo na auditoria | RD9 | P4g, P4p | banco |
-| CA-37 | Cache: prazo contado do início de uma busca lenta; renovação antecipada; busca que passa dos 2 s da página e atende o visitante seguinte; 8 MiB respeitados com artigos no tamanho máximo; uma só tentativa em 2 s após falha; buscas simultâneas viram uma | RN9, RB8 | P4i | Node |
+| CA-32 | Cada comando de artigo e termo: saída, códigos e auditoria; sem `owner`, código vencido, slug alterado, revisão antiga, tradução, 301ª publicação e falha entre aprovar e publicar. Markdown: cada bloco aceito, cada recusa com a linha, cabeçalho com campo extra. Revogação durante uma publicação já autorizada, e falha entre revogar e avançar a versão, seguida de repetição | RD7, RD8, RD11, RB11 | P4n | Node, banco |
+| CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Publicação: imagem ausente do bucket recusada, ainda que o cache responda. Remoção: em uso recusada, sem uso apagada, cruzada com uma publicação. Página: objeto ausente e sem `R2_PUBLIC_URL`, sem deslocamento. Credencial ausente dos outros serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
+| CA-34 | axe, teclado, foco, alvos, 320 px, zoom, movimento reduzido e contraste em todas as páginas e estados. Leitor de tela por roteiro humano no PR | RA1, RA2, RA3, RA4, RA5, RA6 | Cada fatia com página | navegador |
+| CA-35 | Lighthouse na imagem de teste e JS nas duas; o relatório traz todas as amostras | RF1, RF2 | Cada fatia com página | navegador |
+| CA-36 | Trava sem linha, `closed`, `restored`, outro cluster e outro OID: `409`. Ilegível ou banco fora: `503`. `pg_restore` no mesmo banco esvaziado, pelo roteiro: fechado. Cópia física: aberta, como declarado, e fechada por `close --restored`. `close` sobre `restored` mantém a conferência; canal aberto só depois do backup também a exige; `close` e `export` sem `owner`. `open` recusado com retirada ou versão pendente, opção de origem faltando ou sobrando e código vencido | RD9 | P4g, P4p | banco, Docker |
+| CA-37 | Cliente com sockets falsos: ausente, recusado, cortado, `503` e travado levam ao outro slot; `409` e `404` não. Cache: prazo contado do início de uma busca lenta; renovação antecipada; busca que passa dos 2 s da página e atende o visitante seguinte; 8 MiB respeitados com artigos no tamanho máximo; uma só tentativa em 2 s após falha; buscas simultâneas viram uma | RN9, RB8, RD6 | P4q | Node |
 | CA-38 | `SIGTERM` com os dois pools presos e uma lista em montagem: saída `0` em até 4 s, sem erro não tratado | RD10 | P4g | banco |
-| CA-39 | 300 artigos por idioma: lista completa; lista lenta ou falhando com artigos ainda em `200`; busca cancelada interrompe a montagem na página seguinte; duas conexões livres durante a montagem | RB11, RD5 | P4g, P4j | Node, banco |
+| CA-39 | 300 artigos por idioma: lista completa; lista lenta ou falhando com artigos ainda em `200`; busca cancelada interrompe a montagem na página seguinte; duas conexões livres durante a montagem | RB11, RD5 | P4g, P4q | Node, banco |
+| CA-40 | Imagem de teste recusada em `production`, no descritor, no manifesto, na validação OCI e na Vercel; imagem real sem a marca e sem texto fictício; JS igual nas duas | RG8 | P4r | Node, Docker |
+| CA-41 | Tempos e memória de RF3 com 300 artigos: montagem da lista na P4g, páginas na P4j; o relatório traz todas as amostras | RF3 | P4g, P4j | banco, Docker |
 
 **Primeiro teste a falhar (P4a):** em `routes.test.ts`, "omits the Portuguese alternate when a page exists only in English". Ele falha pela asserção, porque o registro atual sempre emite os dois idiomas.
 
 ## 9. Plano em fatias
 
-Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o build da Vercel. A coluna **Fatia** da matriz diz quem entrega cada verificação. Localmente, a fatia roda só os testes que tocou, das naturezas indicadas; o merge depende da CI completa. "Produção" diz quando o visitante percebe a mudança.
+Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o build da Vercel. A coluna **Fatia** da matriz diz quem entrega cada verificação. "Produção" diz quando o visitante percebe a mudança.
 
-| Fatia | Entrega | Depende de | Arquivos principais | Produção | Testes |
-| --- | --- | --- | --- | --- | --- |
-| **P4a** Rotas e conteúdo | Registro, equivalentes, navegação, schemas, arquivos vazios; lista de páginas gerada no build e lida pelo wrapper | — | `apps/web/src/{i18n,content,components,layouts,server}`, `apps/web/content`, `astro.config.ts` | Sem mudança visível | Node, navegador |
-| **P4b** Sobre e Experiência | RS e RE | P4a | `apps/web/src/{pages,features/profile}` | Vercel, com o texto aprovado | Node, DOM, navegador |
-| **P4c** Projetos | RP | P4a | `apps/web/src/features/projects` | Vercel, com o texto aprovado | Node, DOM, navegador |
-| **P4d** Home e Contato estáticos | Seções da Home, canais diretos | P4b, P4c | `apps/web/src/{pages,features/home,features/contact}` | Vercel, com o texto aprovado | Node, navegador |
-| **P4e** Rotas de RUM no gateway | Lista fechada ampliada | — | `apps/rum-gateway/src/rum` | Depois do corte | Node |
-| **P4f** Scriptum no banco | Dependência, schema, migração, privilégios dos papéis atuais, prontidão da API, backup e restauração | PR #36 na `main` | `packages/db`, `packages/operations`, `apps/api/src/health` | Depois do corte | banco, Docker |
-| **P4g** Leitura editorial | `packages/content`, política, registro de blocos, canal opcional na API, trava `content_release`, encerramento | P4f | `packages/{content,access,db}`, `apps/api` | Sem efeito: canal desligado | Node, banco |
-| **P4h** Canal na infraestrutura | Diretório, ACL, Compose, validador, ambientes da CI e a obrigatoriedade das duas variáveis, no mesmo PR; ordem de promoção no guia | P4g e PR #35 na `main` | `infra/{compose,tmpfiles.d,deploy}`, `scripts/release-e2e*`, configuração de `apps/{api,web}` | Depois do corte | Node, Docker |
-| **P4i** Web sob demanda | Rotas só no Node, cliente do canal, cache, `build-info`, cabeçalhos, RUM, troca de slot | P4a, P4e, P4h | `apps/web/src/{server,site,rum}`, `astro.config.ts`, `docker` | Depois do corte | Node, Docker, navegador |
-| **P4j** Blog | Lista, busca, filtros, artigo e estados | P4i | `apps/web/src/features/blog` | Depois da P4p | Node, banco, navegador |
-| **P4k** Descoberta | Feed, sitemap de artigos, JSON-LD, artigos na Home | P4j, P4d | `apps/web/src/{server,components,features}` | Depois da P4p | Node, banco, navegador |
-| **P4l** Formulário | Tela, chave, estados e `CONTACT_FORM_ENABLED` | P4d, P4i | `apps/web/src/features/contact`, `packages/contact`, `infra/compose` | Depois do corte e de D3 | Node, DOM, banco, navegador |
-| **P4n** Comando editorial | Login `portfolio_editor`, job, rascunho, publicação, retirada e avanço da política na revogação | P4h | `packages/content/src/cli`, `packages/db`, `infra/compose` | Depois do corte | banco, Docker |
-| **P4p** Abertura do canal | `content-channel`, acréscimos ao roteiro de restauração | P4k, P4n | `packages/content/src/cli`, guia de infraestrutura | **Libera o blog** | banco, Docker |
-| **P4m** Mídia | `MediaStorage`, bloco de imagem, envio e remoção, credencial e job próprios | P4j, P4n | `packages/media`, `apps/web/src/features/blog`, `infra/{env,compose}` | Depois de D2 | Node, Docker, navegador |
-| **P4o** Fechamento | E2E completo, medições, roteiro humano, guias | Todas | `apps/web/e2e`, `scripts`, guias | — | Docker, navegador |
+| Fatia | Entrega | Depende de | Arquivos principais | Produção |
+| --- | --- | --- | --- | --- |
+| **P4a** Rotas e conteúdo | Registro, equivalentes, navegação, schemas, arquivos vazios; lista de páginas gerada no build | — | `apps/web/src/{i18n,content,components,layouts,server}`, `apps/web/content` | Sem mudança visível |
+| **P4r** Imagem de teste | Conteúdo fictício, segunda imagem e barreiras | P4a, PR #41 | `apps/web/test/content`, `docker`, `scripts/release-*` | Nunca vai ao ar |
+| **P4b** Sobre e Experiência | RS e RE | P4r | `apps/web/src/{pages,features/profile}` | Vercel, com o texto aprovado |
+| **P4c** Projetos | RP | P4r | `apps/web/src/features/projects` | Vercel, com o texto aprovado |
+| **P4d** Home e Contato estáticos | Seções da Home, canais diretos | P4b, P4c | `apps/web/src/{pages,features}` | Vercel, com o texto aprovado |
+| **P4e** Rotas de RUM no gateway | Lista fechada ampliada | — | `apps/rum-gateway/src/rum` | Depois do corte |
+| **P4f** Scriptum no banco | Schema, migração, privilégios dos papéis atuais, prontidão da API, backup e restauração | PR #36 | `packages/{db,operations}`, `apps/api/src/health` | Depois do corte |
+| **P4g** Leitura editorial | Política, registro de blocos, canal opcional na API, trava com privilégios de API e backup, encerramento, medição da lista | P4f | `packages/{content,access,db}`, `apps/api` | Canal desligado |
+| **P4h** Canal na infraestrutura | Diretório, ACL, Compose, validador, ambientes da CI e a exigência das duas variáveis, no mesmo PR; ordem de promoção | P4g, PRs #35 e #41 | `infra/{compose,tmpfiles.d,deploy}`, `scripts/release-e2e*`, configuração de `apps/{api,web}` | Depois do corte |
+| **P4q** Cliente do canal | Cliente, troca de slot, cache e pausa, sem nenhuma rota | P4g | `apps/web/src/server/content` | Sem mudança visível |
+| **P4i** Web sob demanda | Rotas só no Node, `build-info`, cabeçalhos, RUM | P4a, P4e, P4h, P4q | `apps/web/src/{server,site,rum}`, `astro.config.ts`, `docker` | Depois do corte |
+| **P4j** Blog | Lista, busca, filtros, artigo, estados, medição de tempo e memória | P4i | `apps/web/src/features/blog` | Depois da P4p |
+| **P4k** Descoberta | Feed, sitemap de artigos, JSON-LD, artigos na Home | P4j, P4d | `apps/web/src/{server,components,features}` | Depois da P4p |
+| **P4l** Formulário | Tela, chave, estados, aviso e `CONTACT_FORM_ENABLED` | P4d, P4i | `apps/web/src/features/contact`, `packages/contact`, `infra/compose` | Depois do corte e de D3 |
+| **P4n** Comando editorial | `content-post`, login `portfolio_editor`, job, avanço da política na revogação; senha nova no pacote `config/` e no roteiro de restauração | P4h | `packages/{content,db,operations}`, `infra/compose`, guia de infraestrutura | Depois do corte |
+| **P4p** Abertura do canal | `content-channel`, estado `restored` no `merge`, acréscimos ao roteiro | P4k, P4n | `packages/{content,operations}`, guia de infraestrutura | **Libera o blog** |
+| **P4m** Mídia | `MediaStorage`, bloco de imagem, `content-media`, conferência na publicação | P4j, P4n | `packages/media`, `packages/content`, `apps/web/src/features/blog`, `infra/{env,compose}` | Depois de D2 |
+| **P4o** Fechamento | E2E completo, repetição das medições, roteiro humano, guias | Todas | `apps/web/e2e`, `scripts`, guias | — |
 
-**Começam logo após a D1, sem esperar outra branch:** P4a e P4e. A P4f começa quando o PR #36 entrar, porque os dois alteram `packages/operations`.
+As naturezas de teste de cada fatia são as das linhas dela na matriz.
 
-**Em paralelo:** (1) P4a → P4b e P4c → P4d; (2) P4f → P4g → P4h; (3) P4e. Depois da P4h, P4i e P4n correm juntas. P4j e P4l correm juntas sobre a P4i. P4i, P4j e P4k tocam arquivos comuns e são sequenciais.
+**Começam logo após a D1:** P4a e P4e. As outras esperam a fatia ou o PR indicado.
 
-**A `main` continua implantável a cada merge:** na P4g o canal é opcional e fica desligado. Na P4h, variável, Compose, diretório e exigência entram juntos. Entre a P4i e a P4p, o contêiner responde `503` no blog, sem link para ele.
+**Em paralelo:** (1) P4a → P4r → P4b e P4c → P4d; (2) P4f → P4g → P4h e P4q; (3) P4e. Depois da P4h, P4n corre junto com a P4i; depois da P4i, P4l corre junto com a P4j.
 
-**Se D4 for "esperar a P5":** P4n, P4p e P4m passam para a P5, e o canal fica fechado até lá.
+**Canal aberto só em teste:** da P4i à P4k ainda não existe comando de abertura. Uma fixture em `packages/content/src/testing`, fora do pacote de produção, grava a trava. Ela recusa banco que não seja `portfolio_test_*` nem o do E2E, reconhecido por um comentário que só o harness grava.
+
+**A `main` continua implantável a cada merge:** o canal é opcional até a P4h, e entre a P4i e a P4p o contêiner responde `503` no blog, sem link para ele. Se D4 for "esperar a P5", P4n, P4p e P4m passam para ela.
 
 **Dependência da P3:** nenhuma fatia espera o corte para ser integrada. Entre a release candidata da P3 e o fim da janela de contingência, só entra fatia da P4 com liberação da sessão principal, para não mudar o digest ensaiado.
 
@@ -633,17 +682,12 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 
 | Risco | Tratamento |
 | --- | --- |
-| Merge publica texto pessoal na Vercel na hora | Conteúdo só entra em PR com aprovação de Alfredo registrada |
-| A Vercel instala o workspace inteiro e passa a baixar o Scriptum do GitHub na P4f, embora a web estática não o use | Lockfile fixa a tag; conferir a prévia da Vercel antes do merge |
-| Backup quebra ao surgir o schema `scriptum` | Privilégio, baseline e teste na mesma fatia (CA-27) |
-| O Scriptum abre transações direto no pool, e o Drizzle 0.45.4 perde a conexão se ela cair no `BEGIN` | Pool isolado que devolve o cliente quando o `BEGIN` falha, com mais quedas que conexões no teste (CA-29); correção pedida à biblioteca |
-| `listPublished` faz cerca de duas consultas por artigo e lê o documento inteiro | Limite de 300, montagem em páginas, renovação antecipada, artigo independente da lista e medição no limite (RF3) |
-| Restauração traz de volta artigo retirado | Canal preso ao banco e conferência obrigatória (CA-28, CA-36) |
-| Artigo ou imagem publicados por engano | Confirmação antes de publicar; retirada do artigo em até 10 s e da imagem em até 24 h |
+| A Vercel passa a baixar o Scriptum do GitHub na P4f, embora a web estática não o use | Lockfile fixa a tag; conferir a prévia da Vercel antes do merge |
+| O Scriptum abre transações direto no pool, e o Drizzle 0.45.4 perde a conexão se ela cair no `BEGIN` | Pool isolado que devolve o cliente (CA-29); correção pedida à biblioteca |
 | Realce de código e React no servidor não cabem em 128 MiB | Medir na P4j; reduzir idiomas antes de pedir mais memória |
 | Rota sob demanda exige React na imagem, hoje só dependência de desenvolvimento | Teste de imagem na P4i |
-| Mensagem recebida que ninguém lê | Formulário desligado até D3 |
-| Novas páginas mudam as listas de T17, T28 e T33 da P3 | Atualizar as listas na fatia que cria cada página, sem retirar as atuais |
+| Conteúdo fictício publicado por engano | Cinco barreiras (CA-40) |
+| Novas páginas mudam as listas de T17, T28 e T33 da P3 | Atualizar na fatia que cria cada página, sem retirar as atuais |
 
 ### Dependências pedidas às bibliotecas
 
@@ -662,29 +706,26 @@ Nenhuma bloqueia a P4.
 
 ### Alternativas rejeitadas
 
+Experiência em página própria e perfil, experiência e projetos em arquivos até a P5 são escolhas técnicas desta spec: o escopo separa as páginas, e no banco esses dados só apareceriam depois do corte e sem tela para editá-los.
+
 | Alternativa | Motivo |
 | --- | --- |
-| Rebuild ou deploy a cada publicação | Contraria o objetivo e a regra de [releases](../aicontext/releases.md) |
 | Web com acesso ao PostgreSQL | Dá rede e credencial à web e contraria a fronteira da arquitetura |
 | Web chamando a API pelo domínio público | Exige saída à internet e expõe a rota de conteúdo |
 | Nginx com socket interno para a API | Socket que sobra de uma queda impede o Nginx de subir e derruba os outros sites do host |
 | Reusar o socket principal da API | Daria à web acesso a autenticação, administração e IP de cliente confiado |
 | Arquivos gerados pelo worker a cada publicação | Mais resistente a quedas, mas exige consumidor de eventos, cursor, volume e regra própria na restauração. Reavaliar se o blog precisar funcionar com a API parada |
-| Artigos carregados no navegador | Some sem JavaScript e piora SEO |
-| Tabelas para projetos e experiência agora | Não há tela para editá-las antes da P5, e só apareceriam depois do corte |
-| Experiência dentro de Sobre | O escopo da P4 a trata como item próprio, e recrutadores ganham um endereço direto |
-| Reabrir o canal sozinho após restaurar | Republicaria artigo retirado |
-| RLS para rascunhos | Erro silencioso no backup ([privilégios](#privilégios)) |
 | Comando editorial com o login de migração | Daria DDL e o banco inteiro a quem só precisa publicar |
 | Cache com dado vencido durante falhas | Um artigo retirado poderia continuar no ar |
+| Medir com o conteúdo real | A CI dependeria de textos que Alfredo ainda não forneceu |
+| Trocar o conteúdo da imagem real por volume | Ela deixaria de ser a imagem que vai ao ar e aceitaria conteúdo externo |
 
 ### Migração e reversão
 
-- **URLs:** só acréscimos. **Banco:** só acréscimos.
-- **Reversão antes do corte:** `git revert` da fatia; a Vercel republica.
-- **Reversão depois:** voltar os slots ao digest anterior. O schema `scriptum` fica sem uso e continua no backup. As páginas do blog passam a `404` na versão antiga.
-- **Desligar sem deploy de imagem:** `CONTACT_FORM_ENABLED=false` e reinício da web; um artigo sai do ar pelo comando de retirada, e o blog inteiro, por `content-channel close`.
-- **SemVer:** `minor` por fatia com efeito para quem usa ou opera. As notas da P4f e da P4n avisam que é preciso repetir `db:provision-roles` e `db:migrate`; a da P4n, que há uma senha nova.
+- URLs e banco só recebem acréscimos. A imagem anterior funciona com o banco novo.
+- **Antes do corte:** `git revert` da fatia; a Vercel republica. **Depois:** voltar os slots ao digest anterior; o blog passa a `404`, e o schema continua no backup.
+- **Sem deploy:** `CONTACT_FORM_ENABLED=false` e reinício da web, `content-post withdraw` ou `content-channel close`.
+- **SemVer:** `minor` por fatia com efeito para quem usa ou opera. As notas da P4f e da P4n pedem repetir `db:provision-roles` e `db:migrate`; a da P4n avisa da senha nova.
 
 ## Divergências encontradas
 
@@ -694,48 +735,40 @@ Nenhuma bloqueia a P4.
 | [Guia do Morpheus](../aicontext/integracoes/morpheus.md) | v0.6.0; editor, renderers e prévia planejados | A v0.9.0 entrega os três | Atualizar na P5 |
 | [Design system](../aicontext/design-system.md) | Marca cyan-500 | O Morpheus v0.9.0 recusa `#06b6d4`: 2,37:1 contra o mínimo de 3:1. Ele também usa uma só cor de marca nos dois temas | D5 |
 | [Guia de storage](../aicontext/integracoes/storage.md) | Chave `blog/example/diagram.webp`; cliente S3 instalado | O Scriptum pede chave por UUID, porque ela aparece em eventos. O SDK saiu na P1; há um cliente próprio em `packages/operations` | RM3; extrair o cliente na P4m; os nomes `R2_*` do guia são mantidos |
-| [Portfólio](../aicontext/modulos/portfolio.md) e [arquitetura](../aicontext/arquitetura.md) | Evento de publicação invalida cache | Sem cache compartilhado não há o que invalidar | Expiração de 10 s |
 | [Spec 002](002-web-astro.md) e spec 004 | Repositório privado | O repositório responde sem login no GitHub | Informar Alfredo; não muda a P4 |
 
 ## Decisões para Alfredo
 
 ### Bloqueiam alguma fatia
 
-**D1. Aprovar esta spec e as emendas à P3.** Bloqueia toda a implementação. O site passa a ler os artigos da API por um canal interno do servidor, sem porta aberta. O que você precisa saber:
-- *Rascunhos:* o visitante nunca os vê. No banco, porém, o login da API e o do backup conseguem lê-los. O do backup já lê tudo hoje.
-- *Restauração:* depois de restaurar um backup, o blog fica fora do ar até você, ou quem opera o servidor, conferir os artigos. Sem isso, um artigo retirado voltaria. Se o banco original se perder, retiradas e mudanças feitas depois do último backup dependem da sua memória.
+**D1. Aprovar esta spec e as mudanças que ela faz na P3.** Bloqueia toda a implementação. O site passa a ler os artigos por um canal interno do servidor, sem abrir porta para a internet. O que você precisa saber:
+- *Rascunhos:* o visitante nunca os vê. No banco, os logins da API e do backup conseguem lê-los; o do backup já lê tudo hoje.
+- *Restauração de backup:* os artigos publicados depois do último backup se perdem. Guarde os originais. O blog também fica fora do ar até alguém conferir a lista de artigos; sem isso, um artigo retirado voltaria.
 - *Banco:* surge um quinto login, só para publicar artigos.
 
 Opções:
-- *Aprovar (recomendado):* artigos aparecem em segundos, sem deploy.
-- *Recusar:* o blog fica estático, e cada artigo exige novo deploy.
+- *Aprovar (recomendado):* um artigo aparece em segundos, sem deploy (instalar uma versão nova do site).
+- *Recusar:* o blog fica fixo em cada versão, e todo artigo exige um deploy.
 
-**D2. Onde ficam as imagens dos artigos.** Bloqueia só as imagens (P4m). Nas duas primeiras opções, a imagem é pública desde o envio, para quem tiver o endereço. Retirar o artigo não a apaga; depois de apagada, ela ainda pode aparecer por até 24 h em cópias temporárias.
-- *`media.alfredopetri.dev.br` em um bucket novo do R2 (recomendado):* endereço seu e estável. Exige bucket, uma credencial só para ele e um registro de DNS, com sua autorização.
-- *Endereço `r2.dev`:* mais rápido, mas a Cloudflare o destina a testes e limita o uso.
-- *Sem imagens por enquanto:* nada a configurar; os artigos saem só com texto, código e tabelas.
+**D2. Onde ficam as imagens dos artigos.** Bloqueia só as imagens. Elas ficariam em um bucket, uma pasta de arquivos na Cloudflare. A imagem é pública desde o envio, para quem tiver o endereço. Retirar o artigo não a apaga; depois de apagada, ela ainda pode aparecer por até 24 h.
+- *`media.alfredopetri.dev.br` (recomendado):* endereço seu e estável. Você autoriza criar o bucket, uma credencial só para ele e um registro de DNS, que liga o endereço ao bucket.
+- *Endereço `r2.dev`:* não mexe no DNS, mas a Cloudflare o destina a testes e limita o uso.
+- *Sem imagens por enquanto:* nada a configurar; os artigos saem com texto, código e tabelas.
 
 ### Podem seguir com o padrão indicado
 
-**D3. Quando ligar o formulário de contato.** Hoje nada avisa você de uma mensagem nova, e não há tela para lê-la.
+**D3. Quando ligar o formulário de contato.** Hoje nada avisa você de uma mensagem nova, e não há tela para lê-la. Em qualquer opção, ele só aparece com o aviso de privacidade escrito.
 - *Ligar quando o `/admin` puder mostrar as mensagens (padrão, recomendado):* até lá, a página mostra e-mail e redes.
 - *Ligar antes, com aviso por e-mail sem o conteúdo:* exige uma fatia extra, e a leitura seria por comando.
 - *Ligar já, sem aviso:* mensagens podem ficar esquecidas.
 
 **D4. Como publicar antes do `/admin`.**
-- *Comando no servidor que lê Markdown (padrão, recomendado):* permite lançar o blog na P4.
-- *Esperar a P5:* menos trabalho agora; o blog fica pronto, mas fechado.
+- *Comando no servidor (padrão, recomendado):* você escreve em Markdown, um texto simples com marcas para título, link e negrito, e o blog pode ser lançado na P4.
+- *Esperar a P5:* menos trabalho agora, mas o blog fica fechado e as imagens dos artigos também são adiadas.
 
-**D5. Cor da marca.** O Morpheus recusa o ciano atual por contraste baixo no tema claro.
+**D5. Cor da marca.** O Morpheus, a biblioteca de aparência, recusa o ciano atual por contraste baixo no tema claro.
 - *Manter as cores e adotar o Morpheus na P5 (padrão, recomendado):* nada muda no visual.
 - *Trocar agora para um ciano mais escuro (`#0891b2`, que ele aceita):* antecipa a integração e muda a identidade.
-
-### Fechadas nesta spec
-
-Eram perguntas e viraram escolhas técnicas, reversíveis até o lançamento:
-
-- **Experiência tem página própria.** O escopo da P4 já a separa de Sobre.
-- **Projetos e experiência ficam em arquivos do repositório até a P5.** É a única forma que funciona antes do corte; no banco, não haveria tela para editá-los.
 
 ## Conteúdo que Alfredo precisa fornecer
 
@@ -754,4 +787,4 @@ Nada disso é inferido nem preenchido por agente. Tudo em inglês e português; 
 
 ## Referências
 
-[Constituição](../constitution.md) · [Arquitetura](../aicontext/arquitetura.md) · [Design system](../aicontext/design-system.md) · [Internacionalização](../aicontext/internacionalizacao.md) · [Segurança](../aicontext/seguranca.md) · [Testes](../aicontext/testes.md) · [Observabilidade](../aicontext/observabilidade.md) · [Portfólio](../aicontext/modulos/portfolio.md) · [Contato](../aicontext/modulos/contato.md) · [Administrativo](../aicontext/modulos/administrativo.md) · [Spec 002](002-web-astro.md) · [Spec 003](003-api-worker.md) · [Spec 004](004-infraestrutura.md)
+[Constituição](../constitution.md) · [Índice de contexto](../aicontext/INDEX.md) · [Spec 002](002-web-astro.md) · [Spec 003](003-api-worker.md) · [Spec 004](004-infraestrutura.md) · [Contato](../aicontext/modulos/contato.md)
