@@ -106,7 +106,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RB8 | Publicar, atualizar ou retirar aparece em até **10 s** para uma requisição nova e em até **70 s** para quem já tinha a página em cache, sem build, deploy ou reinício. | Node, banco, navegador |
 | RB9 | Artigo inexistente ou não publicado responde `404`. Se o mesmo slug estiver publicado no outro idioma, a página diz que o artigo não existe neste idioma e oferece o link; o título de lá é marcado com `lang`. | banco, navegador |
 | RB10 | Um documento que o renderer não reconhece responde `500` só naquele artigo e gera um evento sem slug nem conteúdo. | Node, navegador |
-| RB11 | Há no máximo 300 publicações por idioma; o comando recusa a seguinte. Lista lenta ou fora do ar não derruba os artigos: cada um é buscado pelo próprio slug. | Node, banco |
+| RB11 | Há no máximo 300 publicações por idioma; o comando recusa a seguinte. Lista lenta, fora do ar ou incompleta não derruba os artigos: **só uma lista completa autoriza `404` sem consultar a API**; nos outros casos, o artigo é buscado pelo slug. | Node, banco |
 
 ### Contato
 
@@ -130,7 +130,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RM3 | A chave é `blog/<uuid>-<largura>x<altura>.<ext>`, gravada com `If-None-Match: *` e `Cache-Control: public, max-age=86400`. | banco, Docker, navegador |
 | RM4 | A imagem tem largura e altura reservadas, `alt` ou `decorative`, legenda opcional, `loading="lazy"` fora da primeira imagem e `referrerpolicy="no-referrer"`. | banco, Docker, navegador |
 | RM5 | Com o arquivo indisponível, ficam texto alternativo, legenda e o espaço reservado. Sem `R2_PUBLIC_URL`, a figura mostra só texto alternativo e legenda. | banco, Docker, navegador |
-| RM6 | `content-media remove` apaga a imagem que nenhuma publicação usa. `content-post publish` confere cada imagem do artigo no próprio bucket, sem passar pelo cache, e recusa a que falta. Os dois tomam a mesma trava no banco, então uma remoção não cruza com uma publicação. Cópias em cache duram até 24 h. | banco, Docker, navegador |
+| RM6 | `content-media remove` apaga a imagem que nenhuma publicação usa. `content-post publish` confere no próprio bucket, sem passar pelo cache, cada imagem da revisão, inclusive a social, e recusa a que falta, mesmo que o Scriptum ainda a tenha registrada. `content-channel open` lista as que faltam no que ficará público. Cópias em cache duram até 24 h. | banco, Docker, navegador |
 
 ### SEO
 
@@ -162,7 +162,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | ID | Requisito | Teste |
 | --- | --- | --- |
 | RD1 | O Scriptum usa o schema PostgreSQL `scriptum`, aplicado só por `db:migrate`, sob a trava existente, antes dos privilégios. Repetir ou executar em paralelo não muda o resultado. Só a prontidão da API confere esse schema; a do worker não muda. | banco |
-| RD2 | Os papéis recebem só os privilégios da [seção 4](#privilégios). A matriz de papéis falha com objeto ou privilégio não revisado. | banco |
+| RD2 | Os papéis recebem só os privilégios da [seção 4](#privilégios), por tabela, coluna e verbo. A matriz de papéis falha com qualquer diferença, para mais ou para menos. | banco |
 | RD3 | Dump, baseline, detecção de banco vazio e restauração cobrem `scriptum`. Backups antigos continuam restauráveis, e a imagem nova faz o backup pré-migration de um banco que ainda não tem o schema. | banco, Docker |
 | RD4 | As regras de eliminação, sanitização, concessões e bootstrap da P3 continuam iguais. A leitura pública não depende de concessão. | banco, Docker |
 | RD5 | A API responde ao canal com pool, prazos e limites próprios. Esgotá-lo não afeta contato, autenticação nem prontidão. Conexões que caem durante o `BEGIN` são devolvidas, e o pool mantém a capacidade depois de qualquer número de quedas. | Node, banco |
@@ -205,12 +205,12 @@ O Astro 7.5.2 instalado oferece os dois recursos usados: `injectRoute`, para cri
 ### Como uma publicação aparece
 
 1. A web pede a lista de publicações do idioma e a guarda por até 10 s, contados do início da busca. Requisições simultâneas compartilham a mesma busca. Com 5 s de idade, uma visita já dispara a renovação, sem esperar por ela.
-2. Com a lista em mãos, slug fora dela responde `404` sem tocar na API. Slugs aleatórios não geram consulta.
-3. Slug na lista busca o artigo, com o mesmo cache. **Sem a lista**, a web busca o artigo direto pelo slug, com no máximo 2 buscas assim por vez; as demais respondem `503`.
+2. Com a lista completa em mãos, slug fora dela responde `404` sem tocar na API. Slugs aleatórios não geram consulta.
+3. Slug na lista busca o artigo, com o mesmo cache. **Sem a lista, ou com ela incompleta**, a web busca o artigo direto pelo slug, com no máximo 2 buscas assim por vez; as demais respondem `503`.
 4. Página, busca e paginação são funções puras sobre a lista. Feed e sitemap partem dela.
 5. Filtro: o slug é procurado na lista de termos usados. Se existir, a web pede os artigos daquele termo e cruza os IDs com a lista. Categoria e tag juntas são a interseção de duas respostas. As chaves de cache são `lista:<idioma>`, `termos:<idioma>`, `termo:<idioma>:<id>` e `artigo:<idioma>:<slug>`. A quantidade de chaves é limitada pelos termos e artigos que existem, não pelo que o visitante digita.
 
-Vencido o prazo, não se usa dado antigo: com a API fora, blog e artigo respondem `503`. Não há fila, evento nem limpeza de cache distribuído, então nada fica preso após uma restauração. Isso atende à regra de [invalidação](../aicontext/arquitetura.md#concorrência-e-publicação) por expiração curta, porque não existe cache compartilhado.
+Vencido o prazo, não se usa dado antigo: com a API fora, blog e artigo respondem `503`. Sem cache compartilhado, a expiração curta atende à regra de [invalidação](../aicontext/arquitetura.md#concorrência-e-publicação), sem fila nem evento.
 
 ### O que muda com o corte
 
@@ -238,10 +238,8 @@ Todo arquivo de JS presente nas duas precisa ser idêntico; é o que faz a medi�
 | --- | --- | --- |
 | Artigos, revisões, slugs, SEO, categorias, tags | Scriptum | `getPublished`, `listPublished`, `listTerms` com `scope: "public"` |
 | Tipo do artigo | `metadata.type` do Scriptum | O Scriptum não tem tipo. O host valida `{ type: PostType }` ao gravar e ao ler |
-| Tempo de leitura e sumário | Calculados do documento | Não são gravados |
 | Perfil, experiência, projetos, canais | `apps/web/content/*.json` | Sem tabela na P4. A P5 decide se vão para o banco, junto da tela que os edita |
 | Dimensão da imagem | Chave do objeto | O Scriptum guarda a dimensão, mas não a devolve na leitura pública |
-| Aparência | Tokens atuais | Nada do Morpheus é gravado na P4 (D5) |
 
 A única tabela própria nova é `app.content_release`, que guarda para qual banco o canal foi aberto. Comunidade e agentes ficam desligados: `community: { enabled: false }`, sem `agents`. Assim, o Scriptum não guarda dado de visitante.
 
@@ -256,33 +254,54 @@ O Scriptum vira dependência de `packages/db`, por causa do `db:migrate`. Por is
 
 ### Privilégios
 
-| Papel | No schema `scriptum` |
+Conferidos nos comandos da tag v0.7.0. A lista é fechada: coluna ou verbo fora dela é negado. Todos os papéis abaixo têm `USAGE` nos schemas citados; os nomes omitem o prefixo `scriptum_`.
+
+| Papel | Privilégios |
 | --- | --- |
-| `portfolio_migration` | Dono |
-| `portfolio_api` | `USAGE`; `SELECT` em `publications`, `revisions`, `revision_terms`, `revision_media`, `terms`, `term_localizations`, `policy_versions` e `migrations`; `INSERT` e `UPDATE (version)` em `policy_versions`. Em `app.content_release`, só `SELECT` |
-| `portfolio_editor` (novo, P4n) | `USAGE`; `SELECT`, `INSERT` e `UPDATE` só nas tabelas que os comandos editoriais usam; `DELETE` só em `publications`. Em `app`: ler e travar concessões, gravar auditoria e escrever em `content_release`. Sem contato, sessões, filas ou DDL |
-| `portfolio_worker` | Nenhum |
-| `portfolio_backup` | `USAGE` e `SELECT` em tabelas e sequências, exigidos pelo `pg_dump`. Também `SELECT` em `app.content_release`, desde a P4g; sem ele, o backup falharia |
-| `portfolio_erasure_trigger` | Nenhum |
+| `portfolio_migration` | Dono de `scriptum` e de `app.content_release` |
+| `portfolio_api` | `SELECT` em `publications`, `revisions`, `revision_terms`, `revision_media`, `terms`, `term_localizations`, `policy_versions` e `migrations`; `INSERT (organization_id, version)` e `UPDATE (version)` em `policy_versions`; `SELECT (organization_id, state, system_identifier, database_oid)` em `app.content_release` |
+| `portfolio_backup` | `SELECT` em todas as tabelas e sequências de `scriptum` e em `app.content_release` |
+| `portfolio_worker`, `portfolio_erasure_trigger` | Nenhum |
 
-Os nomes acima omitem o prefixo `scriptum_`. **A escrita em `policy_versions` é necessária:** na v0.7.0, `getPublished` e `listPublished` executam `INSERT … ON CONFLICT DO NOTHING` e `SELECT … FOR SHARE` nessa tabela. Ela só tem organização e um contador; alterá-lo força uma nova consulta à política e não concede acesso. A política fica no código do host.
+**`portfolio_editor`** (novo, P4n). "Todas" são todas as colunas; o Drizzle cita todas no `INSERT`, menos as de identidade.
 
-**Quem consegue ler rascunhos no banco:** o login da API, porque o PostgreSQL não separa rascunho de publicado na mesma tabela, e o `portfolio_backup`, que já lê o banco inteiro, inclusive o contato, para fazer a cópia. O dono e o login editorial também leem, por função. Para o visitante, a barreira é a biblioteca, a política, o canal que só tem leituras públicas e os testes.
+| Tabela | `SELECT` | `INSERT` | `UPDATE` | `DELETE` |
+| --- | --- | --- | --- | --- |
+| `policy_versions` | Todas | Todas | `version` | — |
+| `posts` | `organization_id`, `id` | Todas | `created_at` | — |
+| `revisions` | Todas | Todas | `state` | — |
+| `variants` | Todas | Todas | `current_revision_id` | — |
+| `publications` | Todas | Todas | `revision_id`, `slug`, `published_at` | Sim |
+| `revision_terms`, `revision_media` | Todas | Todas | — | — |
+| `media`, `terms` | Todas | Todas | — | — |
+| `term_localizations` | Todas | Todas | `name`, `slug`, `description`, `updated_at` | — |
+| `event_positions` | Todas | Todas | `last_position` | — |
+| `events` | — | Todas, menos `sequence` | — | — |
+| `transitions`, `publication_history` | — | Todas, menos `id` | — | — |
+| `proposals` | `organization_id`, `id`, `post_id`, `state`, `source_language`, `target_language` | — | `state` | — |
+| `revision_credits` | `organization_id`, `revision_id`, `contributor_id`, `role`, `ordinal` | — | — | — |
+| `contributors` | `organization_id`, `id`, `state`, `avatar_media_key` | — | — | — |
+| `app.access_grant` | As mesmas da API | — | `created_at` | — |
+| `app.audit_entry` | — | As mesmas da API | — | — |
+| `app.content_release` | Todas | Todas | Todas, menos `organization_id` | — |
 
-**RLS foi avaliada e rejeitada.** Com `--enable-row-security` e uma política própria, o `pg_dump` funcionaria sem `BYPASSRLS`. O problema é o erro silencioso: uma política incompleta omitiria linhas do dump, e as contagens do baseline, lidas pelo mesmo login, concordariam com ele. O backup pareceria íntegro.
+- **Travas de linha:** `SELECT … FOR SHARE` e `FOR UPDATE` exigem `UPDATE` em ao menos uma coluna. Por isso `created_at`, que ninguém altera, aparece em `posts` e em `access_grant`; `revoked_at` fica fora do alcance.
+- **`policy_versions`:** `lockPolicyVersion` faz `INSERT … ON CONFLICT DO NOTHING` e `SELECT … FOR SHARE` até na leitura pública. Alterar o contador só força nova consulta à política, que fica no código do host.
+- **Tabelas de recursos desligados:** salvar rascunho marca propostas pendentes, publicar lê os créditos da revisão e conferir o uso de imagem lê os contribuidores, mesmo com agentes e comunidade desligados.
+
+**Quem consegue ler rascunhos no banco:** os logins da API, do backup, da migração e o editorial. Para o visitante, a barreira é a biblioteca, a política, o canal e os testes. RLS foi rejeitada: com `--enable-row-security`, o `pg_dump` funcionaria sem `BYPASSRLS`, mas uma política incompleta omitiria linhas do dump, e as contagens, lidas pelo mesmo login, concordariam com ele.
 
 ### Efeito nas garantias da P3
 
 | Garantia | Efeito |
 | --- | --- |
-| Backup | O dump já cobre o banco inteiro, mas falharia sem privilégio no schema novo. Privilégio, contagens, detecção de banco vazio e checagem do alvo entram na fatia que cria o schema. Sem o schema, a imagem nova grava hash nulo para as migrations do Scriptum |
+| Backup | O dump já cobre o banco inteiro, mas falharia sem privilégio no schema novo. Privilégio, contagens, detecção de banco vazio e checagem do alvo entram na fatia que cria o schema. `readTableCounts` conta toda tabela de `app`, então a fatia que cria `app.content_release` já inclui o `SELECT` do backup em `grants.sql` e em `backup-access.sql`. Sem o schema, a imagem nova grava hash nulo para as migrations do Scriptum |
 | Baseline | Versão 2: contagens de `scriptum` e hash das migrations dele. A versão 1 continua aceita e compara só `app`, `auth` e `pgboss`, inclusive se o dump já tiver `scriptum` |
-| Eliminações | Registro, sequência, travas e fusão não mudam. Nenhuma transação do Scriptum toma a trava `7303004` |
-| Sanitização | Sessões, tokens e concessões continuam apagados ou revogados. A leitura pública não depende de concessão, só do canal aberto |
+| Eliminações e sanitização | Não mudam. Nenhuma transação do Scriptum toma a trava `7303004`, e a leitura pública não depende de concessão |
 
 ### Conferência depois de restaurar
 
-**O problema:** backup às 3h, artigo retirado às 10h, restauração às 15h. No banco restaurado, o artigo volta a constar como publicado. O mesmo vale para uma correção publicada depois do backup: volta o texto antigo.
+**O problema:** backup às 3h, artigo retirado às 10h, restauração às 15h. No banco restaurado, o artigo volta a constar como publicado. Com uma correção posterior ao backup, volta o texto antigo.
 
 **Trava:** `app.content_release` tem uma linha por organização: estado (`open`, `closed` ou `restored`), identificador do cluster, OID do banco, instante do backup, ator e data. O canal só responde com estado `open` e os dois identificadores iguais aos do banco em uso. São duas barreiras:
 
@@ -333,7 +352,7 @@ A imagem é pública desde o envio, em um endereço com UUID que só aparece qua
 | feed | `/blog/feed.xml` | `/pt-br/blog/feed.xml` |
 | `contact` | `/contact` | `/pt-br/contato` |
 
-**Redirecionamentos:** nenhum novo. As regras de [legado e barra final](002-web-astro.md#redirecionamentos-antigos) já cobrem subcaminhos (`/en/about` → `/about`, `/pt-BR/sobre` → `/pt-br/sobre`, `/about/` → `/about`) e continuam no Nginx e na Vercel. `/en/sobre` leva a `/sobre`, que é `404`, porque nunca existiu.
+**Redirecionamentos:** nenhum novo. As regras de [legado e barra final](002-web-astro.md#redirecionamentos-antigos) já cobrem subcaminhos (`/en/about` → `/about`, `/pt-BR/sobre` → `/pt-br/sobre`, `/about/` → `/about`) e continuam no Nginx e na Vercel.
 
 ```ts
 type RouteId = "home" | "about" | "experience" | "projects" | "blog" | "contact"
@@ -392,7 +411,7 @@ class PostUnavailableError extends Error {} // fonte fora do ar; pode repetir
 interface PostRendererAdapter { type: PostType; render(post: Post): React.ReactNode }
 ```
 
-- `listPosts` devolve as publicações do idioma, da mais nova à mais antiga, até 300. Se houver mais, apesar da recusa na publicação, devolve as 300 mais novas e gera evento; as outras continuam acessíveis pelo endereço.
+- `listPosts` devolve as publicações do idioma, da mais nova à mais antiga, até 300. O teto é garantido na publicação. Se algo o ultrapassar, a API devolve as 300 mais novas com `complete: false` e gera evento: as outras somem de lista, busca, feed e sitemap, mas abrem pelo endereço (RB11).
 - O resumo não traz termos porque o `listPublished` da v0.7.0 não os devolve; ele aceita filtro por ID, e `listTerms` com `scope: "public"` dá nome, slug e ID.
 - `publishedAt` é a primeira publicação e `updatedAt`, a atual.
 - `render` continua devolvendo React, usado pelo Astro só no servidor, sem hidratação. Os quatro tipos usam o mesmo renderer na P4.
@@ -404,7 +423,7 @@ HTTP em `/run/portfolio/content/{a|b}.sock`, servido pelo processo da API em uma
 
 | Rota | Resposta |
 | --- | --- |
-| `GET /content/v1/posts?locale` | `200 { items: PostSummary[] }` |
+| `GET /content/v1/posts?locale` | `200 { items: PostSummary[], complete: boolean }` |
 | `GET /content/v1/posts?locale&kind&term=<id>` | `200 { items }`, só as publicações com o termo |
 | `GET /content/v1/posts/{slug}?locale` | `200 Post`; `404 not_found` |
 | `GET /content/v1/terms?locale` | `200 { items: Term[] }`, só termos usados em publicação |
@@ -438,7 +457,7 @@ Rodam no job `content` do Compose: imagem da API, login `portfolio_editor`, rede
 | --- | --- | --- | --- |
 | `content-post term --file <termo.json>` | Cria ou traduz uma categoria ou tag: `{ id?, kind, en?, "pt-BR"? }`, com `name` e `slug` por idioma | Não | `termId` |
 | `content-post draft --file <artigo.md>` | Cria o artigo ou, com `id` no cabeçalho, uma nova revisão | Não | `postId`, `locale`, `revisionId` |
-| `content-post list` | Mostra, por artigo e idioma, a revisão atual e a publicada | Não | Lista de IDs, slugs e estados |
+| `content-post list [--post <id>]` | Sem opção, as publicações; com ela, cada idioma do artigo com a revisão atual e a publicada. A v0.7.0 não lista rascunhos sem o ID | Não | IDs, slugs e estados |
 | `content-post publish --post --locale --revision` | Envia à revisão, aprova e publica. Repetir depois de uma falha continua de onde parou | Sim | `revisionId` |
 | `content-post withdraw --post --locale` | Retira do ar | Sim | Chaves das imagens sem uso |
 | `content-media upload --file <imagem>` | Valida, grava no bucket e registra | Não | `key`, `width`, `height` |
@@ -449,7 +468,7 @@ Rodam no job `content` do Compose: imagem da API, login `portfolio_editor`, rede
 | `content-channel close [--restored]` | Fecha em até 10 s. Não altera um estado `restored` nem os identificadores, para não pular a conferência | Não, por ser a saída de emergência | Estado |
 
 - **Restauração:** `review` e `open` exigem `--origin-list <arquivo>` ou `--origin-lost` quando o estado é `restored` ou os identificadores diferem. Nos outros casos, recusam as duas opções.
-- **Confirmação:** onde há código, é obrigatório `--dry-run`, que mostra o plano e o código, ou `--confirm <código>`. O código cobre o plano e as revisões atuais e é recalculado na transação.
+- **Confirmação:** onde há código, é obrigatório `--dry-run`, que mostra o plano e o código, ou `--confirm <código>`. O código cobre o plano e as revisões atuais e é recalculado logo antes do efeito. `publish`, `withdraw`, `remove` e `open` tomam a mesma trava consultiva do início ao fim, então um não cruza com o outro.
 - **Saída:** uma linha JSON no stdout, `{ ok, command, result }` ou `{ ok: false, error: { code, line? } }`. Código `0`, feito ou simulado; `1`, recusado ou falhou, sem efeito parcial além do indicado; `2`, argumento ou arquivo inválido.
 - **Erros:** `invalid_file`, `owner_required`, `not_found`, `conflict`, `slug_changed`, `limit_reached`, `image_missing`, `image_in_use`, `stale_code`, `pending_review`, `media_not_configured`, `unavailable`. Título e texto nunca saem em erro, log ou auditoria.
 
@@ -508,7 +527,7 @@ Referrer-Policy: strict-origin-when-cross-origin
 Permissions-Policy: camera=(), microphone=(), geolocation=()
 ```
 
-Os hashes cobrem o script de tema e os de ilhas do Astro e saem do build. `'unsafe-inline'` em estilo permanece porque fontes, Radix e troca de tema usam estilo inline; nenhum bloco publicado aceita atributo de estilo. Os cabeçalhos valem no contêiner. A Vercel fica como está até a aposentadoria.
+Os hashes, do script de tema e das ilhas do Astro, saem do build. O estilo inline é necessário para fontes, Radix e troca de tema; nenhum bloco publicado aceita atributo de estilo. Valem no contêiner; a Vercel não muda.
 
 ### Respostas do envio
 
@@ -541,9 +560,9 @@ As rotas fechadas de `page.route` passam a incluir `about`, `experience`, `proje
 | 5 | Linhas Web, Rede e Réplicas: sem rota SSR nova; sockets `{web,api,rum}`; um slot com tráfego novo | Rotas da seção 3; acrescenta `content/{a,b}.sock`; exceção do canal para o slot ativo |
 | 6.1 e validador do Compose | Inventário fechado de variáveis, montagens e sockets | Acrescenta a tabela de [configuração](#configuração). Em `infra/compose/validate.mts`: montagem de `/run/portfolio/content` nos slots da API e, somente leitura, nos da web; mais de um socket por serviço; as variáveis novas da web; o job `content`, sem rede nova; o rótulo da imagem de teste, recusado |
 | 6.1, 6.4, 8.2 e 11.2 | Quatro logins de banco | Acrescenta `portfolio_editor`, sua matriz de privilégios e sua senha no provisionamento, no pacote `config/` e na restauração |
-| 6.2 | Prontidão e privilégios | A API confere também as migrations do Scriptum; o worker não. Acrescenta a matriz de `scriptum` e o fechamento dos dois pools em paralelo |
+| 6.2 | Prontidão e privilégios | A API confere também as migrations do Scriptum; o worker não. Acrescenta a matriz da seção 4, inclusive a leitura de `app.content_release` pelo backup, e o fechamento dos dois pools em paralelo |
 | 6.3, P2-OP-02 | `revoke-grant` termina após gravar a revogação | Avança também a versão da política do Scriptum. A restauração não precisa: ela revoga sem nenhum comando editorial em execução |
-| 8.1, 8.2 | Contagens de `app`, `auth` e `pgboss` | Acrescenta `scriptum`, o baseline versão 2, o estado `restored` no `merge` e a conferência do canal depois da liberação |
+| 8.1, 8.2 | Contagens de `app`, `auth` e `pgboss` | Acrescenta `scriptum` e `app.content_release`, o baseline versão 2, o estado `restored` no `merge` e a conferência do canal depois da liberação |
 | 10.2, 10.3 | Três rotas de RUM; orçamento da Home | Novas rotas e orçamentos por página; o teto da Home não muda |
 
 Nenhuma emenda publica porta TCP, dá rede à web, reduz verificação de backup ou altera eliminações.
@@ -581,15 +600,9 @@ A P2 e a P3 já entregam validação, idempotência, limites de envio, eliminaç
 
 ## 8. Matriz de testes
 
-Cada linha começa com um teste que falha. A natureza diz do que o teste precisa, para a suíte ser dividida por ela; os nomes dos projetos e os shards são definidos fora desta spec.
+Cada linha começa com um teste que falha. A natureza diz do que ele precisa; os nomes dos projetos e os shards são definidos fora desta spec.
 
-| Natureza | O que exige |
-| --- | --- |
-| Node | Só Node: funções puras, HTML renderizado, builds e servidores em processo |
-| DOM | Componente React em DOM simulado |
-| banco | PostgreSQL 18 real |
-| Docker | Contêineres: imagens de release, topologia, MinIO, `pg_dump` |
-| navegador | Playwright sobre as imagens de release, com a web real ou a de teste |
+**Node:** funções, HTML renderizado, builds e servidores em processo. **DOM:** componente React em DOM simulado. **banco:** PostgreSQL 18 real. **Docker:** imagens, topologia, MinIO e `pg_dump`. **navegador:** Playwright sobre as imagens de release, com a web real ou a de teste.
 
 Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no mesmo arquivo. Localmente, roda só o que a fatia tocou; a suíte completa roda no GitHub, e a CI decide a integração.
 
@@ -620,20 +633,20 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-23 | Cookie, `Authorization`, `Host` e IP forjados não mudam o HTML; `POST` em página dá `405`; nenhum `Set-Cookie`; quatro modos iguais | RN3, RN7 | P4i | Docker |
 | CA-24 | RUM em página estática e sob demanda; gateway aceita rotas novas e antigas e recusa slug; build sem `client/index.html` | RN5, RN6 | P4e, P4i | Node, navegador |
 | CA-25 | Migração em banco vazio, sobre a versão atual, repetida, simultânea e interrompida; sem as tabelas, API em `503` e worker em `200`; imagem anterior funciona no banco novo | RD1 | P4f | banco |
-| CA-26 | Matriz positiva e negativa dos papéis; leitura pública com o login real da API; escrita de conteúdo negada a API e worker; login editorial sem acesso a contato, sessões, filas e DDL | RD2 | P4f, P4g, P4n | banco |
+| CA-26 | Privilégios do catálogo do PostgreSQL iguais à seção 4, por tabela, coluna e verbo. Cada comando roda com o login real. Negados ao editorial: `revoked_at`, ler ou alterar eventos, histórico e transições, contato, sessões, filas e DDL; negada escrita de conteúdo a API e worker. Contagens e `pg_dump` com o login de backup, inclusive de `app.content_release` | RD2 | P4f, P4g, P4n | banco |
 | CA-27 | Backup e restauração com artigos nos dois idiomas; backup pré-migration com a imagem nova e banco ainda sem `scriptum`; baseline versões 1 e 2; alvo com `scriptum` não é vazio; contagem divergente falha | RD3 | P4f | banco, Docker |
 | CA-28 | **Backup, retirada e restauração, nessa ordem**, pelo roteiro da P3x, com origem acessível e com perda total. Retirado, corrigido e publicado depois do backup não aparecem em página, busca, feed ou sitemap antes da conferência. Retirada refeita e versão antiga aceita antes de abrir, com a auditoria de cada uma. Eliminações `pending`, `done` e `denied` iguais às da P3 | RD4, RD9 | P4p | banco, Docker |
 | CA-29 | Conexões derrubadas durante o `BEGIN`, uma a uma, em número maior que o dobro do pool: depois, 4 leituras simultâneas ainda são atendidas. Com o pool preso, contato e prontidão respondem | RD5 | P4g | banco |
 | CA-30 | Com a web real: promoção, drenagem, rollback e queda da API sob leitura contínua, sem erro enquanto houver slot pronto; um slot que responde `503` ou trava leva ao outro dentro dos 2 s da página, mesmo com o cache vazio; web nova com API antiga e o inverso | RD6 | P4i | Docker |
 | CA-31 | Canal com cliente de teste nos dois slots: UID da web conecta, Nginx e outros UIDs não; rota de contato, autenticação e administração inexistentes nele; nenhuma porta TCP; validador recusa variável, montagem ou letra de slot errada | RD6, RD8 | P4h | Node, Docker |
 | CA-32 | Cada comando de artigo e termo: saída, códigos e auditoria; sem `owner`, código vencido, slug alterado, revisão antiga, tradução, 301ª publicação e falha entre aprovar e publicar. Markdown: cada bloco aceito, cada recusa com a linha, cabeçalho com campo extra. Revogação durante uma publicação já autorizada, e falha entre revogar e avançar a versão, seguida de repetição | RD7, RD8, RD11, RB11 | P4n | Node, banco |
-| CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Publicação: imagem ausente do bucket recusada, ainda que o cache responda. Remoção: em uso recusada, sem uso apagada, cruzada com uma publicação. Página: objeto ausente e sem `R2_PUBLIC_URL`, sem deslocamento. Credencial ausente dos outros serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
+| CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Publicação: retirar o artigo, apagar a imagem e publicar de novo o texto antigo é recusado, ainda que o cache e o registro respondam; o mesmo com a imagem social. Restauração que traz artigo com imagem apagada: listada em `open`. Remoção: em uso recusada, sem uso apagada, cruzada com uma publicação. Página: objeto ausente e sem `R2_PUBLIC_URL`, sem deslocamento. Credencial ausente dos outros serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
 | CA-34 | axe, teclado, foco, alvos, 320 px, zoom, movimento reduzido e contraste em todas as páginas e estados. Leitor de tela por roteiro humano no PR | RA1, RA2, RA3, RA4, RA5, RA6 | Cada fatia com página | navegador |
 | CA-35 | Lighthouse na imagem de teste e JS nas duas; o relatório traz todas as amostras | RF1, RF2 | Cada fatia com página | navegador |
 | CA-36 | Trava sem linha, `closed`, `restored`, outro cluster e outro OID: `409`. Ilegível ou banco fora: `503`. `pg_restore` no mesmo banco esvaziado, pelo roteiro: fechado. Cópia física: aberta, como declarado, e fechada por `close --restored`. `close` sobre `restored` mantém a conferência; canal aberto só depois do backup também a exige; `close` e `export` sem `owner`. `open` recusado com retirada ou versão pendente, opção de origem faltando ou sobrando e código vencido | RD9 | P4g, P4p | banco, Docker |
 | CA-37 | Cliente com sockets falsos: ausente, recusado, cortado, `503` e travado levam ao outro slot; `409` e `404` não. Cache: prazo contado do início de uma busca lenta; renovação antecipada; busca que passa dos 2 s da página e atende o visitante seguinte; 8 MiB respeitados com artigos no tamanho máximo; uma só tentativa em 2 s após falha; buscas simultâneas viram uma | RN9, RB8, RD6 | P4q | Node |
 | CA-38 | `SIGTERM` com os dois pools presos e uma lista em montagem: saída `0` em até 4 s, sem erro não tratado | RD10 | P4g | banco |
-| CA-39 | 300 artigos por idioma: lista completa; lista lenta ou falhando com artigos ainda em `200`; busca cancelada interrompe a montagem na página seguinte; duas conexões livres durante a montagem | RB11, RD5 | P4g, P4q | Node, banco |
+| CA-39 | Com 300 artigos: lista completa e slug desconhecido em `404` sem consulta. Com 301, criado por fixture: `complete: false`, evento, o mais antigo fora da lista e aberto pelo endereço, slug desconhecido em `404` depois de consultar. Lista lenta ou falhando com artigos em `200`; busca cancelada interrompe a montagem na página seguinte; duas conexões livres durante a montagem | RB11, RD5 | P4g, P4q | Node, banco |
 | CA-40 | Imagem de teste recusada em `production`, no descritor, no manifesto, na validação OCI e na Vercel; imagem real sem a marca e sem texto fictício; JS igual nas duas | RG8 | P4r | Node, Docker |
 | CA-41 | Tempos e memória de RF3 com 300 artigos: montagem da lista na P4g, páginas na P4j; o relatório traz todas as amostras | RF3 | P4g, P4j | banco, Docker |
 
@@ -696,11 +709,10 @@ Nenhuma bloqueia a P4.
 | Falta na v0.7.0 do Scriptum | Alternativa na P4 |
 | --- | --- |
 | Leitura pública sem gravar `policy_versions` | Privilégio mínimo nessa tabela |
+| Busca, lista de rascunhos e endereço antigo após troca de slug | Filtro sobre a lista; ID devolvido por `draft`; I7 |
 | Metadados, termos e tamanho menor em `listPublished` | Cartão com título, resumo e data; filtro por termo em consulta própria |
 | Cancelamento de leitura | Montagem em páginas de 50, com parada entre elas |
-| Busca | Filtro sobre a lista publicada |
 | Dimensão da mídia em `getPublished` | Dimensão na chave |
-| Endereço antigo após troca de slug | I7; o comando recusa a troca |
 | Chave de operação em `createPost` | Repetir após falha pode deixar um rascunho sem uso, invisível ao público |
 | Checkout seguro no `BEGIN` | Pool isolado que devolve o cliente |
 
@@ -711,14 +723,12 @@ Experiência em página própria e perfil, experiência e projetos em arquivos a
 | Alternativa | Motivo |
 | --- | --- |
 | Web com acesso ao PostgreSQL | Dá rede e credencial à web e contraria a fronteira da arquitetura |
-| Web chamando a API pelo domínio público | Exige saída à internet e expõe a rota de conteúdo |
 | Nginx com socket interno para a API | Socket que sobra de uma queda impede o Nginx de subir e derruba os outros sites do host |
 | Reusar o socket principal da API | Daria à web acesso a autenticação, administração e IP de cliente confiado |
 | Arquivos gerados pelo worker a cada publicação | Mais resistente a quedas, mas exige consumidor de eventos, cursor, volume e regra própria na restauração. Reavaliar se o blog precisar funcionar com a API parada |
 | Comando editorial com o login de migração | Daria DDL e o banco inteiro a quem só precisa publicar |
 | Cache com dado vencido durante falhas | Um artigo retirado poderia continuar no ar |
 | Medir com o conteúdo real | A CI dependeria de textos que Alfredo ainda não forneceu |
-| Trocar o conteúdo da imagem real por volume | Ela deixaria de ser a imagem que vai ao ar e aceitaria conteúdo externo |
 
 ### Migração e reversão
 
