@@ -57,8 +57,16 @@ import {
   squashRevert,
 } from "./suite-revert.mts"
 
-const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
-  Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+// The fixtures see no configuration of the host, neither its identity nor its hooks, and Git does not
+// guess an identity: a commit without its own fails here as it does on a clean runner.
+const cleanGitEnvironment = (): NodeJS.ProcessEnv => ({
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "user.useConfigOnly",
+  GIT_CONFIG_VALUE_0: "true",
+})
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
 }
@@ -260,7 +268,7 @@ const treeGit = (root: string, ...args: string[]): string => {
   return stdout
 }
 
-const commit = (root: string, message: string): string => {
+const commit = (root: string, message: string, ...options: string[]): string => {
   treeGit(root, "add", "-A")
   treeGit(
     root,
@@ -270,6 +278,7 @@ const commit = (root: string, message: string): string => {
     "user.email=test@example.test",
     "commit",
     "--quiet",
+    ...options,
     "-m",
     message
   )
@@ -1812,7 +1821,7 @@ describe("exact revert of a failed squash", () => {
     const { root, failed, certified, revert, shape, push } = revertFixture()
     try {
       const first = revert()
-      treeGit(root, "commit", "--allow-empty", "-q", "-m", "another", "--author=t <t@e.test>")
+      commit(root, "another", "--allow-empty")
       assert.throws(() => shape(push(failed)), /not a single squash/)
       // Reverting the revert's own base never reaches the certified ancestor behind the failed one.
       assert.throws(() => shape(push(first)), /path\(s\) differ|single new changeset/)
