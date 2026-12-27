@@ -319,7 +319,10 @@ describe.skipIf(skipsBackupDrill(process.env))(
           code: "22023",
         })
 
-        const log = cluster.serverLog()
+        const marker = `portfolio_log_sync_${randomBytes(8).toString("hex")}`
+        await withClient(cluster.adminUrl, (admin) => admin.query(`select '${marker}'`))
+
+        const log = await cluster.serverLogUntil(marker)
         for (const password of [
           ...Object.values(passwords),
           ...[failing.migration, failing.api, failing.worker],
