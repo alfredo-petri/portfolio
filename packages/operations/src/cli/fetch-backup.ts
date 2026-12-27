@@ -117,15 +117,19 @@ const main = async (): Promise<void> => {
         ? "latest erasure batch: none"
         : `latest erasure batch: key=${latest.key} sequence=${latest.sequence} coverage=${latest.coverageAt}`,
       ...report.expired.map((key) => `expired erasure batch, replaced by a newer one: ${key}`),
+      ...report.setAside.map((key) => `incomplete erasure batch already set aside: ${key}`),
       ...(report.ignoredHoldObjects > 0
         ? [`hold/ has ${report.ignoredHoldObjects} objects that are not erasure batches`]
         : []),
     ]
     await write(process.stdout, `${lines.join("\n")}\n`)
-    for (const { key, blocking } of report.incomplete) {
-      const effect = blocking
-        ? "newer than the latest complete one or unsigned; the restoration refuses it"
-        : "older than the latest complete one"
+    for (const { key, blocking, reason } of report.incomplete) {
+      const effect =
+        reason === "lost"
+          ? "it had a signed envelope and lost a part before the end of its lock, or without proof of its age; the restoration refuses it"
+          : blocking
+            ? "newer than the latest complete one; the restoration refuses it"
+            : "an upload that stopped, older than the latest complete one"
       await write(process.stderr, `incomplete erasure batch: ${printableName(key)} (${effect})\n`)
       if (blocking) process.exitCode = 1
     }

@@ -1,12 +1,16 @@
 import { spawnSync } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
-import { beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it } from "vitest"
+
+import { DOCKER_DEADLINE, removeContainers } from "./testing/processes.ts"
 
 const IMAGE =
   "postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774"
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url))
 const LIBATOMIC = "/usr/lib/x86_64-linux-gnu/libatomic.so.1"
+const TEST = `portfolio.test=origin-isolation-${randomUUID()}`
 
 type Result = {
   name: string
@@ -32,6 +36,8 @@ const runContainer = (): Result[] => {
       context,
       "run",
       "--rm",
+      "--label",
+      TEST,
       "--privileged",
       "--network",
       "none",
@@ -48,7 +54,7 @@ const runContainer = (): Result[] => {
       "--conditions=development",
       "/work/packages/operations/src/testing/origin-isolation-container.ts",
     ],
-    { encoding: "utf8", env, timeout: 240_000 }
+    { encoding: "utf8", env, ...DOCKER_DEADLINE, timeout: 240_000 }
   )
   expect(result.status, `${result.stderr}\n${result.stdout}`).toBe(0)
   return result.stdout
@@ -98,6 +104,7 @@ describe("isolated origin protection with real mounts (Spec 004, 8.2, T41)", () 
     expect(existsSync(LIBATOMIC)).toBe(true)
     results = runContainer()
   }, 300_000)
+  afterAll(() => removeContainers(TEST))
 
   it.each(aliases)("refuses %s in every phase", (name, registration, refusal) => {
     expect(find(name, "register")).toMatchObject({

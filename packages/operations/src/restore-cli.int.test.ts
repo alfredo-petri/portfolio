@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url"
 
 import { Encrypter } from "age-encryption"
 import pg from "pg"
+import { z } from "zod"
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, inject, it } from "vitest"
 
 import {
@@ -44,7 +45,10 @@ import { createS3ErasureDestination } from "./erasure-destination.ts"
 import { createExternalBackup } from "./external-backup.ts"
 import type { ErasureEntry } from "./formats.ts"
 import { signRecomposition } from "./recomposition.ts"
+import { createSealedState } from "./restoration-state.ts"
 import { S3Storage } from "./s3.ts"
+import { ALREADY_MERGED } from "./staged-restoration.ts"
+import { runGroup } from "./testing/processes.ts"
 import {
   commandOf,
   COMMANDS,
@@ -106,7 +110,11 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     args: string[],
     overrides: Record<string, string | undefined> = {}
   ): Promise<Outcome> => {
-    const child = spawn(
+    const {
+      status: code,
+      stdout,
+      stderr,
+    } = await runGroup(
       process.execPath,
       [
         "--conditions=development",
@@ -126,14 +134,9 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
           ...env,
           ...overrides,
         },
-        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 150_000,
       }
     )
-    let stdout = ""
-    let stderr = ""
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
-    const [code] = (await once(child, "close")) as [number | null]
     for (const secret of secrets) expect(`${stdout}${stderr}`).not.toContain(secret)
     return { code, stdout, stderr }
   }
@@ -531,10 +534,67 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     })
     // A finished restoration can no longer sanitize the database that is now in service.
     const repeated = await run("restore-backup", ["merge", "--dry-run"])
-    expect(repeated.stderr).toContain("already merged")
+    expect(repeated.stderr).toContain(ALREADY_MERGED)
     expect(readdirSync(join(work, ".tmp"))).toEqual([])
     const audit = readFileSync(join(work, "state", "audit.jsonl"), "utf8")
     for (const secret of secrets) expect(audit).not.toContain(secret)
+  }, 180_000)
+
+  it("goes on to the owner and the last check after a merge that died, without repeating it", async () => {
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    expect((await execute("load")).code).toBe(0)
+    await runMigrations(url)
+    const code = codeOf(await run("restore-backup", ["merge", "--dry-run"]))
+    expect((await run("restore-backup", ["merge", "--confirm", code])).code).toBe(0)
+    const stateFile = join(work, "state", "restoration.json")
+    const owners = () =>
+      withPool(url, async (pool) => {
+        const { rows } = await pool.query<{ id: string }>(
+          "select id::text from app.access_grant where revoked_at is null"
+        )
+        return rows.map(({ id }) => id)
+      })
+
+    // The process died after its record: nothing is repeated, before and after the owner exists.
+    const recorded = readFileSync(stateFile)
+    for (const step of ["before the owner", "after the owner"]) {
+      const before = await owners()
+      expect(before, step).toHaveLength(step === "before the owner" ? 0 : 1)
+      for (const args of [
+        ["merge", "--dry-run"],
+        ["merge", "--confirm", code],
+        ["load", "--dry-run"],
+      ]) {
+        const refused = await run("restore-backup", args)
+        expect(refused.code, step).toBe(1)
+        expect(refused.stderr, step).toContain(ALREADY_MERGED)
+      }
+      expect(await owners(), step).toEqual(before)
+      expect(readFileSync(stateFile), step).toEqual(recorded)
+      await restoreOwner(url)
+    }
+    const verified = await run("restore-backup", ["verify"])
+    expect(verified.code, verified.stderr).toBe(0)
+
+    // The process died after the commit and before its record, and the owner was created anyway.
+    const identity = readFileSync(env.PORTFOLIO_AGE_IDENTITY_FILE!, "utf8").split("\n")[1]!
+    const sealed = createSealedState(join(work, "state"), identity)
+    const state = sealed.read("restoration.json", z.looseObject({}))!
+    sealed.write("restoration.json", { ...state, phase: "merging", expected: null })
+    const early = await run("restore-backup", ["verify"])
+    expect(early.code).toBe(1)
+    expect(early.stderr).toContain("run merge first")
+    const again = await execute("merge")
+    expect(again.code, again.stderr).toBe(0)
+    // Repeating it takes the access away again, and the last check asks for the owner.
+    expect(await owners()).toEqual([])
+    expect((await run("restore-backup", ["verify"])).stderr).toContain("run bootstrap-owner")
+    await restoreOwner(url)
+    const finished = await run("restore-backup", ["verify"])
+    expect(finished.code, finished.stderr).toBe(0)
   }, 180_000)
 
   it("measures an unknown loss up to the start of the restoration, not of each stage", async () => {
@@ -1121,8 +1181,16 @@ sleep 30
         "--confirm",
         code,
       ],
-      { env: childEnv, stdio: ["ignore", "ignore", "pipe"] }
+      { env: childEnv, detached: true, stdio: ["ignore", "ignore", "pipe"] }
     )
+    // The command starts pg_restore in a group of its own.
+    const killGroup = (group: number): void => {
+      try {
+        if (group > 0) process.kill(-group, "SIGKILL")
+      } catch {
+        // already gone
+      }
+    }
     let stderr = ""
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
     const memoryRoot = env.PORTFOLIO_TEMP_DIRECTORY!
@@ -1154,13 +1222,8 @@ sleep 30
       child.kill("SIGKILL")
       await once(child, "close")
     } finally {
-      if (pid > 0) {
-        try {
-          process.kill(pid, "SIGKILL")
-        } catch {
-          // already gone
-        }
-      }
+      killGroup(child.pid ?? 0)
+      killGroup(pid)
     }
     // SIGKILL leaves the clear dump only in memory; the next process sweeps it before refusing.
     expect(readdirSync(memoryRoot).some((entry) => entry.startsWith("portfolio-restore-"))).toBe(
@@ -1788,6 +1851,108 @@ sleep 30
     } finally {
       await database.pool.query("delete from app.contact_message where id = $1", [orphan])
     }
+  }, 180_000)
+
+  it("erases for good what the backup knows without a request, with its submission record", async () => {
+    const submit = (message: string) =>
+      database.pool.query(
+        `insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id,
+           idempotency_key, request_hash, status, created_at, completed_at)
+         values ($1, gen_random_uuid(), 'anonymous', 'contact-message.submit', 'contact-message', $2,
+           gen_random_uuid(), 'hash', 'succeeded', now(), now())`,
+        [organizationId, message]
+      )
+    // One is only known by itself, and the other by an event that names no operation.
+    const [cleared, announced, kept, requested] = [
+      await insertMessage(),
+      await insertMessage(),
+      await insertMessage(),
+      await insertMessage(),
+    ]
+    for (const message of [cleared, announced, kept, requested]) await submit(message)
+    await clearMessage(cleared)
+    // The request already audits its own decision.
+    const operation = await requestErasure(requested, "succeeded")
+    await clearMessage(requested)
+    await database.pool.query(
+      `insert into app.domain_event (organization_id, id, type, version, occurred_at, actor_type,
+         subject_type, subject_id, payload)
+       values ($1, gen_random_uuid(), 'contact.message-erased', 1, now(), 'system',
+         'contact-message', $2, '{}'::jsonb)`,
+      [organizationId, announced]
+    )
+    try {
+      const other = await backupOfYesterday(bucketStorage())
+      backupId = other.manifest.id
+      expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
+    } finally {
+      await database.pool.query("delete from app.domain_event where subject_id = $1", [announced])
+      await database.pool.query("delete from app.contact_message where id = any($1::uuid[])", [
+        [cleared, announced, requested],
+      ])
+    }
+    const url = await newTarget()
+    authorize({
+      kind: "total-loss",
+      lossAt: at(-1),
+      acceptUncovered: { reason: "synthetic", confirmedAt: at(-1) },
+    })
+    expect((await execute("load")).code).toBe(0)
+    await runMigrations(url)
+    const loadedState = readFileSync(join(work, "state", "restoration.json"))
+    expect((await execute("merge")).code).toBe(0)
+    // The process died before its own record, and the merge is repeated.
+    writeFileSync(join(work, "state", "restoration.json"), loadedState)
+    expect((await execute("merge")).code).toBe(0)
+    await restoreOwner(url)
+    const verified = await run("restore-backup", ["verify"])
+    expect(verified.code, verified.stderr).toBe(0)
+    await withPool(url, async (pool) => {
+      const { rows } = await pool.query(
+        `select m.id::text as id, m.message is null as clear,
+                (select count(*)::int from app.operation o
+                  where o.action = 'contact-message.submit' and o.resource_id = m.id) as submissions,
+                (select json_agg(json_build_array(a.actor_key, a.decision, a.reason, a.operation_id))
+                   from app.audit_entry a where a.resource_id = m.id) as audit
+           from app.contact_message m where m.id = any($1::uuid[])`,
+        [[cleared, announced, kept, requested]]
+      )
+      const erased = {
+        ...{ clear: true, submissions: 0 },
+        audit: [["system:restoration", "allowed", "erased_without_request", null]],
+      }
+      expect(new Map(rows.map(({ id, ...rest }) => [id, rest]))).toEqual(
+        new Map<string, object>([
+          [cleared, erased],
+          [announced, erased],
+          [kept, { clear: false, submissions: 1, audit: null }],
+          [requested, { ...erased, audit: [["user:example-owner", "allowed", null, operation]] }],
+        ])
+      )
+    })
+  }, 180_000)
+
+  it("refuses a signed batch that lost its ciphertext under the lock, until the owner sets it aside", async () => {
+    const first = await exportErasures()
+    const envelope = await bucketStorage().getObject(`erasures/${first.key}/envelope.json`)
+    const key = `${first.key.split("-")[0]}-lost`
+    await bucketStorage().putObject(`erasures/${key}/envelope.json`, new Uint8Array(envelope))
+    const last = await exportErasures()
+    const fetched = await fetchBackup()
+    expect(fetched.code).toBe(1)
+    expect(fetched.stderr).toContain(`erasures/${key} (it had a signed envelope and lost a part`)
+    await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    const blocked = await run("restore-backup", ["load", "--dry-run"])
+    expect(blocked.code).toBe(1)
+    expect(blocked.stderr).toContain(key)
+    const aside = ["--set-aside", `erasures/${key}`]
+    const code = codeOf(await run("fetch-backup", [...aside, "--dry-run"]))
+    expect((await run("fetch-backup", [...aside, "--confirm", code])).code).toBe(0)
+    const again = await fetchBackup()
+    expect(again.code, again.stderr).toBe(0)
+    expect(again.stdout).toContain(`incomplete erasure batch already set aside: erasures/${key}`)
+    codeOf(await run("restore-backup", ["load", "--dry-run"]))
   }, 180_000)
 
   it("does not bring back an erased message that nothing named, once the owner asks for it", async () => {

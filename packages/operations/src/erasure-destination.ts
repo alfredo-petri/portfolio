@@ -1,7 +1,6 @@
 import { randomBytes } from "node:crypto"
 import {
   chmodSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -14,6 +13,7 @@ import { dirname, join } from "node:path"
 import { fsDurability, type Durability } from "./durability.ts"
 import type { S3ObjectStorage } from "./s3.ts"
 import { erasureEnvelopeSchema, parseErasureEnvelope, type ErasureEnvelope } from "./formats.ts"
+import { pathExists } from "./path-exists.ts"
 
 const KEY_PATTERN = /^[A-Za-z0-9._-]{1,160}$/
 const ENVELOPE_FILE = "envelope.json"
@@ -118,7 +118,7 @@ export const createLocalErasureDestination = (
   }
   // Reading changes nothing, so a job may receive this directory read-only.
   const entries = (): string[] =>
-    existsSync(directory)
+    pathExists(directory)
       ? readdirSync(directory)
           .filter((entry) => !entry.startsWith("."))
           .sort()

@@ -26,6 +26,7 @@ describe("bootstrap-owner from a private owner file (Spec 004, 8.2, P3x)", () =>
     spawnSync(process.execPath, ["--conditions=development", CLI, ...args], {
       encoding: "utf8",
       env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
+      ...{ timeout: 60_000, killSignal: "SIGKILL" },
     })
   const noEcho = (output: string, values: string[]): void => {
     for (const value of values) expect(output).not.toContain(value)

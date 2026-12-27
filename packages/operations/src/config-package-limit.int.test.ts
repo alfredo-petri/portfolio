@@ -10,12 +10,14 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { generateAgeIdentity, generateEd25519KeyPair } from "./crypto.ts"
 import { MAX_CONFIG_PAYLOAD_BYTES } from "./private-key-guard.ts"
 import { S3Storage } from "./s3.ts"
+import { DOCKER_DEADLINE, removeContainers } from "./testing/processes.ts"
 import { startTestS3, type TestS3 } from "./testing/s3.ts"
 
 const IMAGE =
   "postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774"
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url))
 const LIBATOMIC = "/usr/lib/x86_64-linux-gnu/libatomic.so.1"
+const TEST = `portfolio.test=config-limit-${randomUUID()}`
 
 type Payload = { version: number; secrets: Record<string, string>; signingPublicKeys: object }
 
@@ -66,6 +68,7 @@ describe("payload limit of the config-upload job (256 MB)", () => {
     recipient = (await generateAgeIdentity()).recipient
   })
   afterAll(() => {
+    removeContainers(TEST)
     s3?.cleanup()
     rmSync(root, { recursive: true, force: true })
   })
@@ -87,7 +90,7 @@ describe("payload limit of the config-upload job (256 MB)", () => {
     return spawnSync(
       "docker",
       [
-        ...["--context", process.env.PORTFOLIO_DOCKER_CONTEXT!, "run", "--rm"],
+        ...["--context", process.env.PORTFOLIO_DOCKER_CONTEXT!, "run", "--rm", "--label", TEST],
         ...["--memory", "256m", "--memory-swap", "256m", "--user", rootless ? "0:0" : user],
         ...["--network", `container:${s3.containerName}`],
         ...Object.keys(env).flatMap((name) => ["-e", name]),
@@ -100,7 +103,7 @@ describe("payload limit of the config-upload job (256 MB)", () => {
       {
         encoding: "utf8",
         env: { ...process.env, DOCKER_HOST: undefined, ...env },
-        timeout: 170_000,
+        ...DOCKER_DEADLINE,
       }
     )
   }

@@ -20,6 +20,7 @@ import {
 import { basename, dirname, join, resolve, sep } from "node:path"
 
 import { findServerUsing } from "./postgres-data.ts"
+import { pathExists } from "./path-exists.ts"
 
 // Linux flag that Node does not export: it resolves a path without needing read permission.
 const O_PATH = 0o10000000
@@ -272,13 +273,13 @@ const locate = (path: string, mounts: readonly MountEntry[]): DataLocation => {
 export const isHardwareBacked = (device: string, sysRoot = "/sys"): boolean => {
   const inspect = (path: string, depth: number): boolean => {
     if (depth > 16) return false
-    const disk = existsSync(join(path, "partition")) ? dirname(path) : path
+    const disk = pathExists(join(path, "partition")) ? dirname(path) : path
     const slavesPath = join(disk, "slaves")
-    const slaves = existsSync(slavesPath) ? readdirSync(slavesPath) : []
+    const slaves = pathExists(slavesPath) ? readdirSync(slavesPath) : []
     if (slaves.length > 0) {
       return slaves.every((slave) => inspect(realpathSync(join(slavesPath, slave)), depth + 1))
     }
-    return existsSync(join(disk, "device"))
+    return pathExists(join(disk, "device"))
   }
   try {
     return inspect(realpathSync(join(sysRoot, "dev/block", device)), 0)
@@ -439,7 +440,7 @@ const SERVER_LOCK_FILE = "postmaster.pid"
 
 const insideServerDirectory = (targetPath: string): boolean => {
   for (let path = dirname(targetPath); ; path = dirname(path)) {
-    if (existsSync(join(path, SERVER_LOCK_FILE))) return true
+    if (pathExists(join(path, SERVER_LOCK_FILE))) return true
     if (path === dirname(path)) return false
   }
 }
@@ -691,7 +692,7 @@ export const removeThroughQuarantine = <Refusal>({
   verify: (path: string) => Refusal | null
   onVerified: () => void
 }): QuarantinedRemoval<Refusal> => {
-  if (!existsSync(quarantinePath)) renameSync(targetPath, quarantinePath)
+  if (!pathExists(quarantinePath)) renameSync(targetPath, quarantinePath)
   try {
     const refusal = verify(quarantinePath)
     if (refusal !== null) {
@@ -710,7 +711,7 @@ export const removeThroughQuarantine = <Refusal>({
 const restoreFromQuarantine = (targetPath: string, quarantinePath: string): void => {
   try {
     statSync(quarantinePath)
-    if (!existsSync(targetPath)) renameSync(quarantinePath, targetPath)
+    if (!pathExists(targetPath)) renameSync(quarantinePath, targetPath)
   } catch {
     // The recorded quarantine path keeps the origin reachable for the next attempt.
   }

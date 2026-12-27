@@ -2,7 +2,6 @@ import { randomBytes } from "node:crypto"
 import {
   appendFileSync,
   chmodSync,
-  existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -13,6 +12,7 @@ import {
 import { join } from "node:path"
 
 import type { Durability } from "./durability.ts"
+import { pathExists } from "./path-exists.ts"
 
 export const ensurePrivateDirectory = (directory: string): void => {
   mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -63,7 +63,7 @@ export const appendPrivateLine = (
   ensurePrivateDirectory(directory)
   const path = join(directory, name)
   let separator = ""
-  if (existsSync(path)) {
+  if (pathExists(path)) {
     assertPrivateFile(path, name)
     // A partial write (for example, a full disk) leaves a fragment without its line break. The
     // fragment stays as evidence and the new entry starts on its own line.

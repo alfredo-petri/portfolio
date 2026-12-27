@@ -27,6 +27,7 @@ import {
   ensurePrivateDirectory,
   writePrivateJson,
 } from "./private-files.ts"
+import { pathExists } from "./path-exists.ts"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 export const DEFAULT_ORIGIN_RETENTION_DAYS = 7
@@ -345,7 +346,7 @@ const previousSuccessAudit = (
   target: string
 ): OriginAuditEntry | null => {
   const path = join(directory, AUDIT_FILE)
-  if (!existsSync(path)) return null
+  if (!pathExists(path)) return null
   assertPrivateFile(path, "origin state")
   const lines = readFileSync(path, "utf8").trim().split("\n")
   let previous: OriginAuditEntry | null = null
@@ -450,7 +451,7 @@ export const registerIsolatedOrigin = async (
   const durability = options.durability ?? fsDurability
   ensurePrivateDirectory(options.directory)
   const existing = join(options.directory, STATE_FILE)
-  if (existsSync(existing)) throw new Error("an isolated origin is already registered here")
+  if (pathExists(existing)) throw new Error("an isolated origin is already registered here")
   const now = await options.clock.now()
   const switchedAt = options.switchedAt
     ? new Date(options.switchedAt.getTime())

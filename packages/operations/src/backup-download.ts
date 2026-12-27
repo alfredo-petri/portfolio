@@ -1,13 +1,5 @@
 import { randomBytes } from "node:crypto"
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { fsDurability } from "./durability.ts"
@@ -22,6 +14,7 @@ import {
 import { verifyLocalBackup } from "./local-retention.ts"
 import { ensurePrivateDirectory } from "./private-files.ts"
 import { configPackageKey } from "./config-package.ts"
+import { DEFAULT_LOCK_DAYS, lockEnded } from "./object-locks.ts"
 import {
   configPackageSha256,
   verifyConfigIntegrity,
@@ -37,6 +30,7 @@ import {
   type S3ObjectStorage,
 } from "./s3.ts"
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
+import { pathExists } from "./path-exists.ts"
 
 const SET_PATTERN = /^(daily|weekly|monthly)\/[A-Za-z0-9-]+$/
 const BATCH_FILES = ["envelope.json", "ciphertext.age"] as const
@@ -49,11 +43,14 @@ export type DownloadReport = {
   // Verified batches now on the disk, newest last, and the ones that were already there.
   batches: { erasures: number; hold: number }
   latest: { key: string; sequence: string; coverageAt: string } | null
-  // Copied as found. A blocking one is not covered by the latest complete batch, so the restoration
-  // refuses it.
-  incomplete: Array<{ key: string; blocking: boolean }>
-  // Envelopes whose ciphertext already expired and that a newer complete batch replaces.
+  // Copied as found. A blocking one is refused by the restoration: an upload that stopped and that no
+  // complete batch covers, or signed evidence that lost a part.
+  incomplete: Array<{ key: string; blocking: boolean; reason: "interrupted" | "lost" }>
+  // Batches that lost a part after the lock of the storage, as its lifecycle does, and that a newer
+  // complete one replaces.
   expired: string[]
+  // Batches without all their parts that the owner already took out of the union.
+  setAside: string[]
   // Objects of hold/ that are not part of a batch, such as backup sets kept by the owner.
   ignoredHoldObjects: number
 }
@@ -124,7 +121,7 @@ const downloadBackup = async (
   const target = restorationPaths(root).backup
   const manifestKey = `${set}/backup-manifest.json`
   const manifest = await readRemoteManifest({ storage, manifestKey, signingPublicKeys })
-  if (existsSync(target)) {
+  if (pathExists(target)) {
     // A set left incomplete by a killed process is not this backup: it is downloaded again.
     let presentId: unknown
     try {
@@ -176,7 +173,7 @@ const downloadConfig = async (
     if (!expected) throw new Error(`config package v${version} is not in the owner inventory`)
     const path = join(config, `config-v${version}.json.enc`)
     let valid = false
-    if (existsSync(path)) {
+    if (pathExists(path)) {
       try {
         verifyConfigIntegrity({ directory: config, version, ...expected })
         valid = true
@@ -229,6 +226,7 @@ export const verifiedEnvelope = (
   }
 }
 
+type BatchFiles = Array<readonly [string, Uint8Array]>
 type Latest = { key: string; envelope: ErasureEnvelope } | null
 
 export const isNewerEnvelope = (left: ErasureEnvelope, right: ErasureEnvelope): boolean => {
@@ -250,7 +248,7 @@ const downloadBatches = async (
   // A batch is reused only when both files exist and it verifies; otherwise it is downloaded again.
   const present = new Set<string>()
   for (const key of await local.list!()) {
-    if (!BATCH_FILES.every((file) => existsSync(join(directory, key, file)))) continue
+    if (!BATCH_FILES.every((file) => pathExists(join(directory, key, file)))) continue
     try {
       const stored = await local.read(key)
       const envelope = verifiedEnvelope(stored.envelope, signingPublicKeys, stored.ciphertext)
@@ -259,10 +257,21 @@ const downloadBatches = async (
       // Kept: the storage may no longer have it, and the restoration refuses what does not verify.
     }
   }
-  const keys = await retryTransient(() => storage.listKeys(`${kind}/`))
+  const objects = await retryTransient(async () =>
+    storage.listObjects
+      ? storage.listObjects(`${kind}/`)
+      : (await storage.listKeys(`${kind}/`)).map((key) => ({ key, modifiedAt: null }))
+  )
+  // Both times come from the storage: a host whose clock is ahead would forget evidence. Without
+  // them nothing is proved to have expired, and hold/ has no lifecycle at all.
+  const now = storage.listedAt?.()?.getTime() ?? Number.NaN
+  const createdAt = new Map(objects.map(({ key, modifiedAt }) => [key, modifiedAt?.getTime()]))
+  const hasExpired = (key: string): boolean =>
+    kind === "erasures" &&
+    lockEnded(createdAt.get(`${kind}/${key}/envelope.json`), DEFAULT_LOCK_DAYS.erasures, now)
   const batchKeys = new Set<string>()
   let ignored = 0
-  for (const key of keys) {
+  for (const { key } of objects) {
     const [name, file, ...rest] = key.slice(kind.length + 1).split("/")
     const isBatch =
       rest.length === 0 &&
@@ -277,7 +286,7 @@ const downloadBatches = async (
   let latest: Latest = null
   let count = 0
   const partial: string[] = []
-  const orphans = new Map<string, Uint8Array>()
+  const lost: Array<{ key: string; files: BatchFiles; expired: boolean }> = []
   const pending = [...batchKeys]
   const work = async (): Promise<void> => {
     for (let key = pending.shift(); key !== undefined; key = pending.shift()) {
@@ -285,14 +294,20 @@ const downloadBatches = async (
         const [envelope, ciphertext] = await Promise.all(
           BATCH_FILES.map((file) => getIfPresent(storage, `${kind}/${key}/${file}`))
         )
-        if (envelope && !ciphertext) {
-          orphans.set(key, envelope)
+        // A file that the listing had and that is gone keeps its place, empty: the next listing no
+        // longer knows it, and the batch must not turn into an upload that never finished.
+        const wasListed = (file: string): boolean => createdAt.has(`${kind}/${key}/${file}`)
+        const files: BatchFiles = []
+        if (envelope || wasListed("envelope.json")) {
+          files.push(["envelope.json", envelope ?? new Uint8Array()])
+        }
+        if (ciphertext || (!envelope && wasListed("ciphertext.age"))) {
+          files.push(["ciphertext.age", ciphertext ?? new Uint8Array()])
+        }
+        if (files[0]![0] === "envelope.json" && !(envelope && ciphertext)) {
+          lost.push({ key, files, expired: hasExpired(key) })
           continue
         }
-        if (!envelope && !ciphertext) continue
-        const files: Array<readonly [string, Uint8Array]> = []
-        if (envelope) files.push(["envelope.json", envelope])
-        if (ciphertext) files.push(["ciphertext.age", ciphertext])
         writeDirectory(root, join(directory, key), files)
         if (!envelope) {
           partial.push(`${kind}/${key}`)
@@ -307,7 +322,13 @@ const downloadBatches = async (
     }
   }
   await Promise.all(Array.from({ length: BATCH_CONCURRENCY }, () => work()))
-  return { latest: latest as Latest, count, partial, orphans, ignored }
+  return { latest: latest as Latest, count, partial, lost, ignored }
+}
+
+// The owner already decided about this batch, and the storage has nothing more than what it had then.
+const isSetAside = (directory: string, envelope: Uint8Array): boolean => {
+  const file = join(directory, "envelope.json")
+  return pathExists(file) && Buffer.compare(readFileSync(file), envelope) === 0
 }
 
 // Copies everything a restoration reads into a private working directory: one backup set, the
@@ -345,34 +366,51 @@ export const downloadRestoration = async ({
       (max, batch) => (max === null || isNewerEnvelope(batch.envelope, max.envelope) ? batch : max),
       null
     )
-  // Batches are cumulative: one whose ciphertext expired says nothing that a newer one does not.
-  // Any other envelope without ciphertext is kept, and the restoration refuses it.
   const expired: string[] = []
-  const incomplete = [...erasures.partial, ...hold.partial].map((key) => ({
-    key,
-    blocking: isUncovered(
-      {
-        source: "erasures",
-        key,
-        coverageAt: coverageFromBatchKey(key.slice(key.indexOf("/") + 1)),
-        sequence: null,
-      },
-      latest?.envelope ?? null
-    ),
-  }))
-  for (const [kind, { orphans }] of [
+  const setAside: string[] = []
+  const incomplete: DownloadReport["incomplete"] = [...erasures.partial, ...hold.partial].map(
+    (key) => ({
+      key,
+      reason: "interrupted",
+      blocking: isUncovered(
+        {
+          source: "erasures",
+          key,
+          coverageAt: coverageFromBatchKey(key.slice(key.indexOf("/") + 1)),
+          sequence: null,
+        },
+        latest?.envelope ?? null
+      ),
+    })
+  )
+  // The storage does not remove a part of a signed batch before the end of its lock. Until then, or
+  // without the proof of its age, the loss is damage: the batch stays and the restoration refuses it,
+  // even with a newer complete one, which may come from a registry that was damaged too.
+  for (const [kind, { lost }] of [
     ["erasures", erasures],
     ["hold", hold],
   ] as const) {
-    for (const [key, bytes] of orphans) {
+    for (const { key, files, expired: hasExpired } of lost) {
+      const name = `${kind}/${key}`
+      const bytes = files[0]![1]
+      if (isSetAside(join(restorationPaths(directory).rejected, kind, key), bytes)) {
+        setAside.push(name)
+        continue
+      }
       const envelope = verifiedEnvelope(parseEnvelope(bytes), signingPublicKeys)
-      if (envelope && latest && isNewerEnvelope(latest.envelope, envelope))
-        expired.push(`${kind}/${key}`)
+      const isReplaced =
+        latest !== null &&
+        (envelope
+          ? isNewerEnvelope(latest.envelope, envelope)
+          : bytes.byteLength === 0 &&
+            !isUncovered(
+              { source: kind, key, coverageAt: coverageFromBatchKey(key), sequence: null },
+              latest.envelope
+            ))
+      if (hasExpired && isReplaced) expired.push(name)
       else {
-        incomplete.push({ key: `${kind}/${key}`, blocking: true })
-        writeDirectory(directory, join(restorationPaths(directory)[kind], key), [
-          ["envelope.json", bytes],
-        ])
+        incomplete.push({ key: name, blocking: true, reason: "lost" })
+        writeDirectory(directory, join(restorationPaths(directory)[kind], key), files)
       }
     }
   }
@@ -387,6 +425,7 @@ export const downloadRestoration = async ({
     },
     incomplete: incomplete.sort((left, right) => (left.key < right.key ? -1 : 1)),
     expired: expired.sort(),
+    setAside: setAside.sort(),
     ignoredHoldObjects: hold.ignored,
   }
 }

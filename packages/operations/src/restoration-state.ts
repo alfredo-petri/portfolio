@@ -1,5 +1,5 @@
 import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { z } from "zod"
@@ -7,6 +7,7 @@ import { z } from "zod"
 import { canonicalJson } from "./crypto.ts"
 import { fsDurability } from "./durability.ts"
 import { assertPrivateFile, writePrivateJson } from "./private-files.ts"
+import { pathExists } from "./path-exists.ts"
 
 const sealedSchema = z.strictObject({
   content: z.unknown(),
@@ -23,7 +24,7 @@ export const createSealedState = (directory: string, ageIdentity: string) => {
   return {
     read: <T>(name: string, schema: z.ZodType<T>): T | null => {
       const path = join(directory, name)
-      if (!existsSync(path)) return null
+      if (!pathExists(path)) return null
       assertPrivateFile(path, "restoration state")
       let value: unknown
       try {

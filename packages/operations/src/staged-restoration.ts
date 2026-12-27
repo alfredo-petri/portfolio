@@ -187,7 +187,8 @@ export const readRestoreTarget = (connectionString: string): Promise<RestoreTarg
 const sameTarget = (left: RestoreTarget, right: RestoreTarget): boolean =>
   left.systemIdentifier === right.systemIdentifier && left.databaseOid === right.databaseOid
 
-const FINISHED = "this restoration was already merged; use a new working directory for another one"
+export const ALREADY_MERGED =
+  "this restoration was already merged, and nothing was changed now. Do not load or merge again: run bootstrap-owner and then verify, with the same working directory. Another restoration needs its own"
 
 // The state, never the operator, says which database may be merged.
 const assertStage = (
@@ -197,7 +198,7 @@ const assertStage = (
   target: RestoreTarget
 ): void => {
   if (stage === "load") {
-    if (state?.phase === "merged" || state?.phase === "verified") throw new Error(FINISHED)
+    if (state?.phase === "merged" || state?.phase === "verified") throw new Error(ALREADY_MERGED)
     return
   }
   if (state === null || state.phase === "loading") {
@@ -210,7 +211,7 @@ const assertStage = (
     throw new Error("the connected database is not the one that this restoration loaded")
   }
   const merged = state.phase === "merged" || state.phase === "verified"
-  if (stage === "merge" && merged) throw new Error(FINISHED)
+  if (stage === "merge" && merged) throw new Error(ALREADY_MERGED)
   if (stage === "verify" && !merged) {
     throw new Error("the erasures were not merged yet; run merge first")
   }

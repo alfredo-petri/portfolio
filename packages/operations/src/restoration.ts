@@ -1224,6 +1224,34 @@ const applyRestorationMerge = async (
         and (erased_at is null or name is not null or email is not null or message is not null)`,
     [merged.erasedMessages, now]
   )
+  // The same erasure as the ones of the requests: the record of the submission goes too, and the
+  // decision is audited. A message that no request erases has no operation to name.
+  await client.query(
+    `delete from app.operation
+      where action = 'contact-message.submit'
+        and organization_id::text || ':' || resource_id::text = any($1::text[])`,
+    [merged.erasedMessages]
+  )
+  const requested = new Set(
+    merged.entries
+      .filter(erasesMessage)
+      .map(({ organizationId, messageId }) => `${organizationId}:${messageId}`)
+  )
+  for (const message of merged.erasedMessages.filter((key) => !requested.has(key))) {
+    const [organizationId, messageId] = message.split(":")
+    await client.query(
+      `insert into app.audit_entry
+           (organization_id, id, actor_key, action, resource_type, resource_id, decision, reason,
+            operation_id, trace_id, occurred_at)
+       select $1::uuid, $2::uuid, 'system:restoration', 'contact-message.erase', 'contact-message',
+              $3::uuid, 'allowed', 'erased_without_request', null, null, $4
+        where not exists (
+          select 1 from app.audit_entry
+           where organization_id = $1::uuid and resource_id = $3::uuid
+             and actor_key = 'system:restoration' and reason = 'erased_without_request')`,
+      [organizationId, randomUUID(), messageId, now]
+    )
+  }
   return {
     report: {
       mergedEntries: rowsToInsert.length,

@@ -116,6 +116,7 @@ export const COMMANDS = {
       config: { ...IN, access: "rw" },
       erasures: { ...IN, access: "rw" },
       hold: { ...IN, access: "rw" },
+      rejected: { ...IN, access: "rw" },
       state: { ...IN, access: "rw" },
     },
     world: { bucket: IN },

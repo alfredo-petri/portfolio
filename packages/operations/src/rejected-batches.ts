@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { existsSync, lstatSync, readdirSync, readFileSync, renameSync } from "node:fs"
+import { lstatSync, readdirSync, readFileSync, renameSync } from "node:fs"
 import { join } from "node:path"
 
 import { isNewerEnvelope, verifiedEnvelope } from "./backup-download.ts"
@@ -15,6 +15,7 @@ import { isUncovered, type BatchResidue } from "./residues.ts"
 import { restorationPaths } from "./restoration-files.ts"
 import { retryTransient, type S3ObjectStorage } from "./s3.ts"
 import type { SigningPublicKeys } from "./signing-keys.ts"
+import { pathExists } from "./path-exists.ts"
 
 const KINDS = ["erasures", "hold"] as const
 type Kind = (typeof KINDS)[number]
@@ -46,7 +47,7 @@ export const listRejectedBatches = (root: string): BatchResidue[] => {
   const { rejected } = restorationPaths(root)
   return KINDS.flatMap((kind) => {
     const directory = join(rejected, kind)
-    if (!existsSync(directory)) return []
+    if (!pathExists(directory)) return []
     return readdirSync(directory)
       .sort()
       .map((key) => ({
@@ -119,7 +120,10 @@ export const setAsideBatch = async ({
     if (!isDamaged(source, signingPublicKeys)) {
       throw new Error(`erasure batch ${name} is not damaged and stays in the union`)
     }
-    if ((await retryTransient(() => storage.listKeys(`${name}/`))).length > 0) {
+    // With only a part of it there, downloading again gives the same: under its lock, what is left of
+    // a damaged batch stays in the storage for months.
+    const stored = await retryTransient(() => storage.listKeys(`${name}/`))
+    if (["envelope.json", "ciphertext.age"].every((file) => stored.includes(`${name}/${file}`))) {
       throw new Error(`erasure batch ${name} is still in the storage; download it again`)
     }
     let latest: { name: string; envelope: ErasureEnvelope } | null = null
@@ -148,7 +152,7 @@ export const setAsideBatch = async ({
         ? "latest valid batch: none"
         : `latest valid batch: ${latest.name} coverage=${latest.envelope.coverageAt} sequence=${latest.envelope.sequence}`,
       covered
-        ? "covered: the latest valid batch has everything that this one could have"
+        ? "covered: the latest valid batch is newer and does not go back in the sequence, so an intact registry gave it everything that this one had"
         : "NOT covered: the restoration will require a new final export or, after a total loss, the acceptance of the owner",
     ]
     const { dev, ino, birthtime } = directoryIdentity(paths.state)!
@@ -175,7 +179,7 @@ export const setAsideBatch = async ({
     const destination = join(paths.rejected, kind)
     ensurePrivateDirectory(paths.rejected)
     ensurePrivateDirectory(destination)
-    if (existsSync(join(destination, key))) {
+    if (pathExists(join(destination, key))) {
       throw new Error(`erasure batch ${name} was already set aside; keep both copies apart`)
     }
     const record = (result: "started" | "completed"): void =>

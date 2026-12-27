@@ -16,6 +16,7 @@ import {
   StorageUnavailableError,
   type S3ObjectStorage,
 } from "./s3.ts"
+import { DEFAULT_LOCK_DAYS, lockEnded, lockEndOf, type ObjectLockDays } from "./object-locks.ts"
 import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.ts"
 
 export type RemoteVerificationAlertCode =
@@ -34,12 +35,7 @@ export type RemoteVerificationAlert = {
   snapshotAt?: string
 }
 
-export type RemoteVerificationLockDays = {
-  daily: number
-  weekly: number
-  monthly: number
-  erasures: number
-}
+export type RemoteVerificationLockDays = ObjectLockDays
 
 export type VerifyRemoteStateOptions = {
   storage: S3ObjectStorage
@@ -65,13 +61,6 @@ export type VerifyRemoteStateResult = {
   unconfirmedExpirations?: string[]
 }
 
-const DAY_MS = 24 * 60 * 60 * 1000
-const DEFAULT_LOCK_DAYS: RemoteVerificationLockDays = {
-  daily: 7,
-  weekly: 28,
-  monthly: 92,
-  erasures: 100,
-}
 const DEFAULT_CONCURRENCY = 64
 const DEFAULT_MANIFEST_CONCURRENCY = 2
 const MAX_CONCURRENCY = 256
@@ -164,7 +153,7 @@ export const verifyRemoteState = async (
     ) {
       return toUtcTimestamp(new Date(proposed))
     }
-    const lockEnd = creationAtMs + lockDays[kind] * DAY_MS
+    const lockEnd = lockEndOf(creationAtMs, lockDays[kind])
     if (!Number.isFinite(lockEnd) || lockEnd <= now.getTime()) {
       return toUtcTimestamp(new Date(proposed))
     }
@@ -177,13 +166,7 @@ export const verifyRemoteState = async (
   const lockExpired = (
     creationAtMs: number | null | undefined,
     kind: keyof RemoteVerificationLockDays
-  ): boolean => {
-    if (creationAtMs === null || creationAtMs === undefined || !Number.isFinite(creationAtMs)) {
-      return false
-    }
-    const lockEnd = creationAtMs + lockDays[kind] * DAY_MS
-    return Number.isFinite(lockEnd) && now.getTime() >= lockEnd
-  }
+  ): boolean => lockEnded(creationAtMs, lockDays[kind], now.getTime())
   const missingAfterList = (error: unknown): boolean => {
     if (isObjectNotFoundError(error)) return true
     if (typeof error === "object" && error !== null && "cause" in error) {
