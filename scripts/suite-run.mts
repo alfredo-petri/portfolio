@@ -129,18 +129,20 @@ ${result.stderr}`)
   pulled.add(image)
 }
 
+// The environment of a unit: its own variables, and no Docker or database that the project does not declare.
+export const childEnv = (project: Project, unit: Unit): Record<string, string | undefined> => ({
+  ...unit.env,
+  ...(project.needs.docker
+    ? {}
+    : { PORTFOLIO_DOCKER_CONTEXT: undefined, DOCKER_HOST: "unix:///nonexistent/docker.sock" }),
+  ...(project.needs.postgres ? {} : { TEST_DATABASE_URL: undefined }),
+})
+
 const runUnit = async (unit: Unit): Promise<UnitReport> => {
   const project = runnerOf(unit)
   const directory = mkdtempSync(join(tmpdir(), "portfolio-suite-"))
   const output = join(directory, "results")
-  // A project cannot come to depend on a Docker or a database that it does not declare.
-  const env = {
-    ...unit.env,
-    ...(project.needs.docker
-      ? {}
-      : { PORTFOLIO_DOCKER_CONTEXT: undefined, DOCKER_HOST: "unix:///nonexistent/docker.sock" }),
-    ...(project.needs.postgres ? {} : { TEST_DATABASE_URL: undefined }),
-  }
+  const env = childEnv(project, unit)
   if (project.needs.postgresImage) await pullPinned(POSTGRES_IMAGE)
   const startedAt = Date.now()
   console.log(`\n${unit.project} ${unit.part}: ${unit.files.length} files`)

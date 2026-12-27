@@ -39,7 +39,7 @@ import {
   renderReport,
   takeInventory,
 } from "./suite-report.mts"
-import { jobProblems } from "./suite-run.mts"
+import { childEnv, jobProblems } from "./suite-run.mts"
 
 const project = (changes: Partial<Project>): Project => ({
   name: "rules",
@@ -195,29 +195,34 @@ describe("test projects of the repository", () => {
     const slices = divide(runbookProject, [RUNBOOK_FILE], {})
     assert.deepEqual(
       slices.map(({ part, env }) => [part, env]),
-      [
-        [
-          "1/3",
-          {
-            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "1",
-            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
-          },
-        ],
-        [
-          "2/3",
-          {
-            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
-            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
-          },
-        ],
-        [
-          "3/3",
-          {
-            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "3",
-            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
-          },
-        ],
-      ]
+      [1, 2, 3].map((index) => [
+        `${index}/3`,
+        {
+          PORTFOLIO_RUNBOOK_MUTANTS: "all",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+        },
+      ])
+    )
+    for (const [index, slice] of slices.entries()) {
+      const environment = childEnv(runbookProject, slice)
+      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS, "all")
+      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, String(index + 1))
+      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "3")
+    }
+    const fixture =
+      "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL"
+    const planned = planJobs(new Map([[RUNBOOK_FILE, fixture]]), {}, [runbookProject])
+    assert.deepEqual(
+      planned.map(({ name, units: [unit] }) => [name, unit?.env]),
+      [1, 2, 3].map((index) => [
+        `runbook ${index}/3`,
+        {
+          PORTFOLIO_RUNBOOK_MUTANTS: "all",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+        },
+      ])
     )
     const source =
       "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL"
