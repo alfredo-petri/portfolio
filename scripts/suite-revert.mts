@@ -27,11 +27,12 @@ const GATE_JOB = "ci"
 const WEB_FLOW = { login: "web-flow", id: 19864447 }
 
 const SHA = /^[0-9a-f]{40}$/
-const NOTE_PATH = /^\.changeset\/(?!README\.md$)[^/]+\.md$/
+const PULL_REQUEST_REF = /^refs\/pull\/[1-9]\d*\/merge$/
+// A name that Changesets consumes: it ignores README.md in any case and hidden files.
+const NOTE_PATH = /^\.changeset\/(?!readme\.md$)[a-z0-9]+(?:-[a-z0-9]+)*\.md$/
 // A strict subset of the syntax of Changesets, because the final job installs no packages. The
 // `static` job validates the same note of a pull request with the real parser.
 const NOTE = /^---\n((?:"@portfolio\/[a-z0-9][a-z0-9-]*": (?:patch|minor|major)\n)+)---\n([^]*)$/
-const REVERTED = /\bThis reverts commit ([0-9a-f]+)\b/g
 const MANIFEST = /^(?:apps|packages)\/[^/]+\/package\.json$/
 
 export type SquashRevert = {
@@ -128,9 +129,9 @@ const noteProblem = (
   if (new Set(names).size !== names.length) return "names a package twice"
   const unknown = names.filter((name) => !packages.includes(name))
   if (unknown.length > 0) return `names unknown packages: ${unknown.join(", ")}`
-  const reverted = [...summary.matchAll(REVERTED)].map(([, sha]) => sha)
-  if (reverted.length !== 1 || reverted[0] !== failed) {
-    return `must say exactly once "This reverts commit ${failed}"`
+  const line = `This reverts commit ${failed}.`
+  if (!summary.split("\n").includes(line) || summary.split("This reverts commit").length !== 2) {
+    return `must say exactly once, in a line of its own: ${line}`
   }
   return undefined
 }
@@ -145,12 +146,24 @@ export const squashRevert = (
   const pullRequest = env.GITHUB_EVENT_NAME === "pull_request"
   if (
     pullRequest
-      ? env.GITHUB_BASE_REF !== "main"
+      ? env.GITHUB_BASE_REF !== "main" || !PULL_REQUEST_REF.test(env.GITHUB_REF ?? "")
       : env.GITHUB_EVENT_NAME !== "push" || env.GITHUB_REF !== "refs/heads/main"
   ) {
     throw new Error("only a pull request to main or a push on main can revert a failed squash")
   }
   if (isBootstrapBase(failed)) throw new Error("the adoption base cannot be reverted")
+  // `base` and the head come from the checkout; the event has to name the same commits by itself.
+  if (env.GITHUB_SHA !== git(root, ["rev-parse", "HEAD"]).trim()) {
+    throw new Error("the event does not name the checked-out commit in GITHUB_SHA")
+  }
+  if ((pullRequest ? env.GITHUB_BASE_SHA : env.GITHUB_EVENT_BEFORE) !== failed) {
+    throw new Error(
+      `the event does not name the failed squash ${failed} in ${pullRequest ? "GITHUB_BASE_SHA" : "GITHUB_EVENT_BEFORE"}`
+    )
+  }
+  if (pullRequest && env.GITHUB_HEAD_SHA !== git(root, ["rev-parse", "HEAD^2"]).trim()) {
+    throw new Error("the event does not name the head of the pull request in GITHUB_HEAD_SHA")
+  }
   const head = testedCommit(root, env)
   const expected = pullRequest ? [failed, head.commit] : [failed]
   if (parentsOf(root, "HEAD").join(" ") !== expected.join(" ")) {

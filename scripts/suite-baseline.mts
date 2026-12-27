@@ -845,7 +845,8 @@ export const fetchBaseInventory = (
 }
 
 // The first real adoption predates the suite gate and has no own inventory; only that exact base
-// uses the validated r5 transition reference. Any later base needs its own exact inventory.
+// uses the validated r5 transition reference. Any later base needs its own exact inventory; the
+// caller handles the exact revert of a failed squash (suite-revert.mts).
 export const readBaseInventory = (
   expected: BaseRef = resolveBaseRef(),
   api?: Parameters<typeof fetchBaseInventory>[1] | AdoptionApi

@@ -294,6 +294,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # The inventory of a pull request records its head commit, never the synthetic merge.
           GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The exact revert of a failed squash checks the tested merge against the base of the event.
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           # On a push the exact previous main commit is github.event.before, never an ancestor.
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           # Manual recovery of the current main inventory requires this exact SHA confirmation.

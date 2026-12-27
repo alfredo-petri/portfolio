@@ -7,7 +7,22 @@ A versão do produto fica no [manifesto da raiz](../package.json), que o leitor 
 - **PR:** a [CI de produto](../.github/workflows/ci.yml) roda `release:check` (versão da raiz igual à dos pacotes) e `changeset:check` ([política](../scripts/changeset-check.mts)). Implementação na raiz ou em pacote precisa de changeset em que todas as entradas nomeiem pacotes `@portfolio/*` reais do workspace, com bump efetivo (`patch`, `minor` ou `major`) e nota não vazia; pacote inexistente, linha malformada, duplicata ou bump inválido recusam. A sintaxe é lida com `@changesets/parse` (a mesma do CLI) e todo changeset adicionado ou modificado é validado antes de dispensar mudanças só de documentação. Só documentação editorial dispensa changeset. Um PR de versão que apenas consome changesets é aceito; misturado com código sem nota, é recusado. A decisão usa o diff com a base, nunca o nome da branch. Essas verificações rodam no job `static`, com lint, formato, tipos e build. Os testes rodam em partes paralelas, conforme os [projetos de teste](testes.md#projetos-e-ci), e o job `ci` só passa se todos os outros passarem e todo arquivo de teste tiver rodado: é o resultado a conferir antes do merge. O job `images` constrói as cinco imagens de release (web, API, worker, gateway RUM e operações) com SBOM/proveniência, usa registry OCI descartável em loopback sem login/push ao GHCR, varre com Trivy fixado e preserva OCI layout/descritor/manifesto intermediário como artefato na `main`; o descritor e os manifestos são validados por `scripts/release-descriptor.mts` e `scripts/release-manifest.mts`, e o selo final/publicação ficam para etapas posteriores (ver [infraestrutura](infraestrutura.md)). Um push novo no mesmo PR cancela a execução anterior; na `main`, toda execução termina. A P2 adiciona um changeset `minor` próprio; a versão final é a seguinte à da `main` no merge.
 - **Reverter um squash que falhou:** quando a Product CI do último squash da `main` falha sempre, a única saída sem inventário próprio é a reversão exata dele ([regras e limites](testes.md#o-que-o-job-ci-garante)).
   1. Execute de novo os jobs que falharam até haver duas tentativas concluídas com `failure` no mesmo passo. Não cancele nenhuma: um cancelamento ou um sucesso invalida a prova.
-  2. Crie a branch a partir da `main`, rode `git revert --no-commit <SHA do squash>` e acrescente um changeset novo cuja nota explique o motivo e contenha `This reverts commit <SHA completo>`. Não inclua mais nada; a correção vem em outro PR.
+  2. Depois de `git fetch origin`, com a árvore limpa, crie a branch a partir da `main` só com a reversão e um changeset novo. Troque o nome do arquivo, o pacote e o motivo; a correção vem em outro PR.
+
+     ```sh
+     failed=$(git rev-parse origin/main)
+     note=.changeset/revert-failed-change.md
+     git switch --quiet --no-track --create revert-failed-change "$failed"
+     git revert --no-commit "$failed"
+     printf '%s\n' '---' '"@portfolio/web": patch' '---' '' \
+       'Revert the change that kept failing on main.' '' \
+       "This reverts commit $failed." > "$note"
+     chmod 644 "$note"
+     git add "$note"
+     git commit --quiet -m "revert: restore the last certified main"
+     ```
+
+     O formato é mais estrito que o do CA-18, porque o job `ci` não instala o parser do Changesets: nome em kebab-case minúsculo, diferente de `readme.md` e inexistente antes e depois do squash; arquivo comum (`100644`) com fim de linha LF; pacotes entre aspas duplas, sem repetição nem linha extra no cabeçalho; e a linha `This reverts commit <SHA completo>.`, sozinha, com ponto final e uma única vez.
   3. Integre com squash, com a `main` ainda no commit que falhou e a CI do PR verde, e confira a CI do push.
 - **Versão:** em push na `main`, o [workflow de versão](../.github/workflows/release.yml) abre ou atualiza o PR “Version Packages” com `pnpm release:version` (`changeset version`, cópia da versão para a raiz e agregação determinística das notas de todos os pacotes do grupo `fixed` no `CHANGELOG.md` da raiz, em ordem de nome, sem duplicatas nem placeholders, preservando o histórico). Não há tag, GitHub Release, publicação, aprovação nem merge automáticos até a P3. O repositório permite que o GitHub Actions crie PRs (`can_approve_pull_request_reviews=true`) mantendo `default_workflow_permissions=read`; o workflow pede apenas `contents: write` e `pull-requests: write`. O merge do PR de versão exige revisão humana. Como PRs abertos pelo `GITHUB_TOKEN` não disparam outros workflows, feche e reabra o PR (ou envie um commit) para a CI rodar antes do merge.
 - O `0.2.0` não recebe tag retroativa. O [workflow documental](../.github/workflows/docs.yml) compara o manual com o MCP real em push e PR.

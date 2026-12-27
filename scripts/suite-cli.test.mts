@@ -1037,7 +1037,7 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       write(
         root,
         note,
-        `---\n"@portfolio/web": patch\n---\n\nRestore the certified tree. This reverts commit ${failed}.\n`
+        `---\n"@portfolio/web": patch\n---\n\nRestore the certified tree.\n\nThis reverts commit ${failed}.\n`
       )
       const head = commit(root, "revert")
       git(root, "checkout", "--quiet", "main")
@@ -1046,9 +1046,38 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       const pullRequest = {
         GH_TOKEN: "synthetic",
         GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_REF: "refs/pull/2/merge",
+        GITHUB_SHA: git(root, "rev-parse", "HEAD").trim(),
         GITHUB_BASE_REF: "main",
+        GITHUB_BASE_SHA: failed,
         GITHUB_HEAD_SHA: head,
       }
+      const refuse = (pattern: RegExp, env: Record<string, string>): void => {
+        rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+        const refused = runVerify(root, fake, env)
+        assert.notEqual(refused.status, 0, refused.combined)
+        assert.match(refused.combined, pattern)
+        assert.equal(existsSync(published), false)
+      }
+      // The event itself has to name the merge, the base and the head that were checked out.
+      const refuseMetadata = (
+        event: Record<string, string>,
+        fields: Record<string, [swapped: string, pattern: RegExp]>
+      ): void => {
+        for (const [name, [swapped, pattern]] of Object.entries(fields)) {
+          const missing = { ...event }
+          Reflect.deleteProperty(missing, name)
+          refuse(pattern, missing)
+          refuse(pattern, { ...event, [name]: swapped })
+        }
+      }
+      refuseMetadata(pullRequest, {
+        GITHUB_REF: ["refs/pull/2/head", /only a pull request to main/],
+        GITHUB_SHA: [head, /does not name the checked-out commit in GITHUB_SHA/],
+        GITHUB_BASE_REF: ["next", /only a pull request to main/],
+        GITHUB_BASE_SHA: [certified, /does not name the failed squash .* in GITHUB_BASE_SHA/],
+        GITHUB_HEAD_SHA: [failed, /does not name the head of the pull request/],
+      })
       const proposed = runVerify(root, fake, pullRequest)
       assert.equal(proposed.status, 0, proposed.combined)
       assert.match(proposed.combined, /Exact revert/)
@@ -1063,13 +1092,11 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         GITHUB_EVENT_BEFORE: failed,
         GITHUB_SHA: reverted,
       }
-      const refuse = (pattern: RegExp, env: Record<string, string> = push): void => {
-        rmSync(join(root, "test-inventory"), { recursive: true, force: true })
-        const refused = runVerify(root, fake, env)
-        assert.equal(refused.status, 1, refused.combined)
-        assert.match(refused.combined, pattern)
-        assert.equal(existsSync(published), false)
-      }
+      refuseMetadata(push, {
+        GITHUB_REF: ["refs/heads/next", /only a pull request to main or a push on main/],
+        GITHUB_SHA: [failed, /checked-out commit in GITHUB_SHA|differs from the pushed SHA/],
+        GITHUB_EVENT_BEFORE: [head, /github\.event\.before|is not a single squash on top/],
+      })
 
       // The comparison is symmetric: neither an added nor a missing case is accepted.
       const [report] = reports
@@ -1084,25 +1111,28 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         writeJobReport(root, copy)
       }
       changed((outcomes) => outcomes.push({ ...outcomes[0], title: "extra case" }))
-      refuse(/extra case.*is not in the certified inventory/)
+      refuse(/extra case.*is not in the certified inventory/, push)
       changed((outcomes) => outcomes.push({ ...outcomes[0], title: outcomes[0]?.title ?? "" }))
-      refuse(/ran 2 time\(s\) instead of the certified 1/)
+      refuse(/ran 2 time\(s\) instead of the certified 1/, push)
       changed((outcomes) => {
         for (const outcome of outcomes) outcome.title = "renamed case"
       })
-      refuse(/certified case .* is missing/)
+      refuse(/certified case .* is missing/, push)
       writeJobReport(root, report)
 
       // Every job still has to succeed, and one failed attempt is not a persistent failure.
       const needs = readFileSync(join(root, "needs.json"), "utf8")
       write(root, "needs.json", JSON.stringify({ ...JSON.parse(needs), db: { result: "failure" } }))
-      refuse(/the job db ended as failure/)
+      refuse(/the job db ended as failure/, push)
       write(root, "needs.json", needs)
       failedAttempts(fake, failed, ["failure"])
-      refuse(/exact revert exception does not apply: .*at least two attempts/)
+      refuse(/exact revert exception does not apply: .*at least two attempts/, push)
       failedAttempts(fake, failed)
       rmSync(join(fake.dir, "check-suites-902.json"))
-      refuse(/exact revert exception does not apply: public read of .*check-suites\/902 failed/)
+      refuse(
+        /exact revert exception does not apply: public read of .*check-suites\/902 failed/,
+        push
+      )
       squashOf(fake, failed, certified, treeOf(failed))
 
       // The recovery dispatch gains nothing from the revert.

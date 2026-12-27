@@ -1222,7 +1222,7 @@ const revertFixture = () => {
   const root = mkdtempSync(join(tmpdir(), "suite-revert-"))
   const note = ".changeset/revert.md"
   const noteText = (sha: string, entries = '"@portfolio/web": patch') =>
-    `---\n${entries}\n---\n\nRestore the certified tree. This reverts commit ${sha}.\n`
+    `---\n${entries}\n---\n\nRestore the certified tree.\n\nThis reverts commit ${sha}.\n`
   treeGit(root, "init", "--quiet", "--initial-branch=main")
   write(root, "apps/web/package.json", '{ "name": "@portfolio/web" }\n')
   write(root, "kept.txt", "certified\n")
@@ -1371,6 +1371,8 @@ describe("exact revert of a failed squash", () => {
           ...push(),
           GITHUB_EVENT_NAME: "pull_request",
           GITHUB_BASE_REF: "main",
+          GITHUB_BASE_SHA: failed,
+          GITHUB_HEAD_SHA: parents[1],
           GITHUB_REF: "refs/pull/2/merge",
         }
       }
@@ -1383,7 +1385,16 @@ describe("exact revert of a failed squash", () => {
         [{ GITHUB_BASE_REF: undefined }, /only a pull request to main/],
         [{ GITHUB_EVENT_NAME: "workflow_dispatch" }, /only a pull request to main/],
         [{ GITHUB_EVENT_NAME: undefined }, /only a pull request to main/],
-        [{ GITHUB_HEAD_SHA: certified }, /differs from HEAD\^2/],
+        [{ GITHUB_REF: undefined }, /only a pull request to main/],
+        [{ GITHUB_REF: "refs/heads/main" }, /only a pull request to main/],
+        [{ GITHUB_REF: "refs/pull/2/head" }, /only a pull request to main/],
+        [{ GITHUB_SHA: undefined }, /event does not name the checked-out commit/],
+        [{ GITHUB_SHA: pushed }, /event does not name the checked-out commit/],
+        [{ GITHUB_BASE_SHA: undefined }, /event does not name the failed squash/],
+        [{ GITHUB_BASE_SHA: "" }, /event does not name the failed squash/],
+        [{ GITHUB_BASE_SHA: certified }, /event does not name the failed squash/],
+        [{ GITHUB_HEAD_SHA: undefined }, /event does not name the head/],
+        [{ GITHUB_HEAD_SHA: certified }, /event does not name the head/],
       ] as const) {
         assert.throws(() => shape({ ...pullRequest, ...change }), pattern)
       }
@@ -1396,19 +1407,53 @@ describe("exact revert of a failed squash", () => {
       assert.throws(() => shape(merge(failed, pushed, certified)), /not the merge of the head/)
 
       treeGit(root, "checkout", "--quiet", "--force", "main")
-      for (const change of [
-        { GITHUB_REF: "refs/heads/other" },
-        { GITHUB_EVENT_NAME: "workflow_dispatch" },
-      ]) {
+      for (const [change, pattern] of [
+        [{ GITHUB_REF: "refs/heads/other" }, /only a pull request to main or a push on main/],
+        [{ GITHUB_EVENT_NAME: "workflow_dispatch" }, /only a pull request to main or a push on/],
+        [{ GITHUB_SHA: undefined }, /event does not name the checked-out commit/],
+        [{ GITHUB_SHA: failed }, /event does not name the checked-out commit/],
+        [{ GITHUB_EVENT_BEFORE: undefined }, /event does not name the failed squash/],
+        [{ GITHUB_EVENT_BEFORE: certified }, /event does not name the failed squash/],
+      ] as const) {
         assert.throws(
           () =>
             squashRevert({ ...expected.certified, baseSha: failed }, root, {
               ...push(),
               ...change,
             }),
-          /only a pull request to main or a push on main/
+          pattern
         )
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("receives the exact event from the workflow and accepts the example of the release guide", () => {
+    const workflow = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8")
+    for (const line of [
+      "GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}",
+      "GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+      "GITHUB_EVENT_BEFORE: ${{ github.event.before }}",
+    ]) {
+      assert.ok(workflow.includes(line), line)
+    }
+    const guide = readFileSync(join(ROOT, "aicontext/releases.md"), "utf8")
+    const [, example] = /```sh\n([^`]*This reverts commit[^`]*)```/.exec(guide) ?? []
+    assert.ok(example)
+    const { root, failed, shape } = revertFixture()
+    try {
+      treeGit(root, "update-ref", "refs/remotes/origin/main", failed)
+      const author = { GIT_AUTHOR_NAME: "test", GIT_AUTHOR_EMAIL: "test@example.test" }
+      const committer = { GIT_COMMITTER_NAME: "test", GIT_COMMITTER_EMAIL: "test@example.test" }
+      const ran = spawnSync("sh", ["-eu"], {
+        cwd: root,
+        env: { ...cleanGitEnvironment(), ...author, ...committer },
+        encoding: "utf8",
+        input: example,
+      })
+      assert.equal(ran.status, 0, ran.stderr)
+      assert.match(shape().note, /^\.changeset\/[a-z0-9-]+\.md$/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -1470,6 +1515,13 @@ describe("exact revert of a failed squash", () => {
           () => renameSync(join(root, note), join(root, ".changeset/consumed.md")),
           /1 path\(s\) differ/,
         ],
+        ...["Revert.md", ".revert.md", "revert file.md", "readme.md"].map(
+          (name): [string, () => void, RegExp] => [
+            `note named ${name}`,
+            () => renameSync(join(root, note), join(root, ".changeset", name)),
+            /1 path\(s\) differ/,
+          ]
+        ),
         ["executable note", () => chmodSync(join(root, note), 0o755), /not a regular file/],
         [
           "symbolic link",
@@ -1495,6 +1547,10 @@ describe("exact revert of a failed squash", () => {
         [noteText(failed.slice(0, 12)), /must say exactly once/],
         [noteText(BASE_SHA), /must say exactly once/],
         [`${noteText(failed)}This reverts commit ${BASE_SHA}.\n`, /must say exactly once/],
+        [`${noteText(failed)}This reverts commit ${failed}.\n`, /must say exactly once/],
+        [noteText(failed).replace("tree.\n\n", "tree. "), /must say exactly once/],
+        [noteText(failed).replaceAll("\n", "\r\n"), /not a changeset/],
+        [noteText(failed, "'@portfolio/web': patch"), /not a changeset/],
       ]
       for (const [content, pattern] of notes) {
         revert(() => write(root, note, content))
