@@ -182,13 +182,14 @@ export const confirmRun = (listed: RunIdentity, detail: RunIdentity): void => {
   }
 }
 
+// Only a push on main of the repository itself says how a commit of main ended, green or not. Runs
+// of pull requests may come from any branch and from forks.
+export const isMainPush = (run: RunIdentity): boolean =>
+  run.event === "push" && run.branch === "main" && run.headRepositoryId === run.repositoryId
+
 // What certifies a commit of main. A pull request with the same commit as its head never does.
 export const isGreenPush = (run: RunIdentity): boolean =>
-  run.event === "push" &&
-  run.branch === "main" &&
-  run.status === "completed" &&
-  run.conclusion === "success" &&
-  run.headRepositoryId === run.repositoryId
+  isMainPush(run) && run.status === "completed" && run.conclusion === "success"
 
 export const assertMainPushApproval = (
   repository: string,

@@ -20,6 +20,7 @@ import {
   isBootstrapBase,
   isGreenPush,
   isId,
+  isMainPush,
   isText,
   readRun,
   type RunIdentity,
@@ -402,6 +403,7 @@ export const provePersistentFailure = (
     throw new Error(`expected one Product CI push run of ${sha}`)
   }
   const { id: runId, attempt: last, suiteId, repositoryId } = push
+  if (!isMainPush(push)) throw new Error(`run ${runId} is not a push on main of ${repository}`)
   if (last < 2) {
     throw new Error(`run ${runId} needs at least two attempts to prove a persistent failure`)
   }

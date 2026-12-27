@@ -1573,6 +1573,11 @@ const squashApi = (
   }
 }
 
+const notMainPush: [string, Json][] = [
+  ["other branch", { head_branch: "side" }],
+  ["fork", { head_repository: { id: 7, full_name: "fork/portfolio" } }],
+]
+
 describe("exact revert of a failed squash", () => {
   it("proves the topology and the restored tree on a push and on a pull request", () => {
     const { root, note, certified, failed, revert, shape, push } = revertFixture()
@@ -2069,6 +2074,15 @@ describe("exact revert of a failed squash", () => {
         /incomplete or contradictory metadata|belong to different repositories/
       )
     }
+    // A list and attempts that agree with each other still have to describe a push on main itself.
+    for (const [name, change] of notMainPush) {
+      assert.throws(
+        () => prove({ attempts: [failedPush(1, change), failedPush(2, change)] }),
+        /run 20 is not a push on main of alfredo-petri\/portfolio/,
+        name
+      )
+    }
+
     // The list and the last attempt describe the same run.
     for (const change of [{ conclusion: "success" }, { check_suite_id: 31 }, { run_attempt: 3 }]) {
       const listed = listOf("workflow_runs", [{ ...last, ...change }])
@@ -2439,6 +2453,22 @@ describe("exact revert of a failed squash", () => {
         assert.throws(
           () => certify(changes),
           /inventory of .* that does not come from a side pull request/,
+          name
+        )
+      }
+
+      for (const [name, change] of notMainPush) {
+        const coherent = failureApi({ attempts: [failedPush(1, change), failedPush(2, change)] })
+        assert.throws(
+          () =>
+            certify({
+              runs: (repository, sha) =>
+                sha === certified
+                  ? listOf("workflow_runs", [push20])
+                  : ofFailed(coherent.runs(repository, sha)),
+              attempt: (...args) => ofFailed(coherent.attempt(...args)),
+            }),
+          /is not a push on main/,
           name
         )
       }
