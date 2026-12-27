@@ -388,7 +388,7 @@ export const gh = (args: readonly string[]): string => {
   return stdout
 }
 
-const readRun = (repository: string, runId: number): WorkflowRun =>
+export const readRun = (repository: string, runId: number): WorkflowRun =>
   JSON.parse(gh(["api", `repos/${repository}/actions/runs/${runId}`])) as WorkflowRun
 
 export const fetchMainPushRuns = (repository: string, sha: string): WorkflowRun[] => {
@@ -473,7 +473,7 @@ export const unpackArtifactInventory = (zip: Buffer): string => {
   throw new Error("artifact ZIP has no inventory.json")
 }
 
-const fetchInventory = (repository: string, artifact: Artifact): unknown => {
+export const fetchInventory = (repository: string, artifact: Artifact): unknown => {
   const result = spawnSync(
     "gh",
     ["api", `repos/${repository}/actions/artifacts/${artifact.id}/zip`],
@@ -519,7 +519,7 @@ export const completeRepository = (
   return { id: raw.id, full_name: raw.full_name }
 }
 
-const completeArtifactWorkflowRun = (
+export const completeArtifactWorkflowRun = (
   value: unknown
 ):
   | {

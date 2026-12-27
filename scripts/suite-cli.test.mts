@@ -950,7 +950,17 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         status: "completed",
         conclusion,
         started_at: started(attempt),
-        steps: [{ name: step, status: "completed", conclusion }],
+        completed_at: started(attempt),
+        steps: [
+          {
+            name: step,
+            number: 1,
+            status: "completed",
+            conclusion,
+            started_at: started(attempt),
+            completed_at: started(attempt),
+          },
+        ],
       })
       writeFileSync(join(fake.dir, `attempt-901-${attempt}.json`), JSON.stringify(runOf(attempt)))
       writeFileSync(
@@ -1020,7 +1030,10 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       writePushRuns(fake, [])
       writeFileSync(
         join(fake.dir, `runs-${certified}.json`),
-        JSON.stringify({ total_count: 1, workflow_runs: [mainPushRun(certified)] })
+        JSON.stringify({
+          total_count: 1,
+          workflow_runs: [mainPushRun(certified, { run_attempt: 1 })],
+        })
       )
 
       const added = "scripts/failed-addition.test.mts"
@@ -1134,6 +1147,58 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         push
       )
       squashOf(fake, failed, certified, treeOf(failed))
+
+      // Incomplete metadata of either commit proves nothing.
+      const altered = (file: string, change: (text: string) => string, pattern: RegExp): void => {
+        const path = join(fake.dir, file)
+        const original = readFileSync(path, "utf8")
+        assert.notEqual(change(original), original)
+        writeFileSync(path, change(original))
+        refuse(pattern, push)
+        writeFileSync(path, original)
+      }
+      const withoutId = (text: string): string => text.replaceAll(`"id":${REPO_ID},`, "")
+      altered(
+        `runs-${certified}.json`,
+        withoutId,
+        /is not a completed successful Product CI push of/
+      )
+      altered("run.json", withoutId, /run 60 of the parent inventory has no complete identity/)
+      altered(
+        "artifacts.jsonl",
+        (text) => text.replace('"expired":false,', ""),
+        /incomplete metadata/
+      )
+      altered(
+        "artifacts.jsonl",
+        (text) => text.replace(`,"repository_id":${REPO_ID}`, ""),
+        /incomplete metadata/
+      )
+      altered(
+        "attempt-901-2-jobs.json",
+        (text) =>
+          text.replaceAll('"number":1,"status":"completed"', '"number":1,"status":"queued"'),
+        /has invalid steps/
+      )
+
+      // An empty subtree is invisible in the files, but it is not the certified tree.
+      const entries = git(root, "ls-tree", "HEAD")
+      const mktree = (input: string): string => {
+        const made = spawnSync("git", ["mktree"], {
+          cwd: root,
+          env: cleanGitEnvironment(),
+          encoding: "utf8",
+          input,
+        })
+        assert.equal(made.status, 0, made.stderr)
+        return made.stdout.trim()
+      }
+      const extra = mktree(`${entries}040000 tree ${mktree("")}\textra\n`)
+      const identity = ["-c", "user.name=test", "-c", "user.email=test@example.test"]
+      const padded = git(root, ...identity, "commit-tree", extra, "-p", failed, "-m", "x").trim()
+      git(root, "update-ref", "HEAD", padded)
+      refuse(/2 path\(s\) differ: .*extra/, { ...push, GITHUB_SHA: padded })
+      git(root, "update-ref", "HEAD", reverted)
 
       // The recovery dispatch gains nothing from the revert.
       const dispatch = { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main" }

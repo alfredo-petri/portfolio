@@ -1227,6 +1227,8 @@ const revertFixture = () => {
   write(root, "apps/web/package.json", '{ "name": "@portfolio/web" }\n')
   write(root, "kept.txt", "certified\n")
   write(root, "removed.txt", "certified\n")
+  // Git orders the folder of changesets as if its name ended in a slash, after this file.
+  write(root, ".changeset-order.txt", "certified\n")
   write(root, ".changeset/consumed.md", '---\n"@portfolio/web": patch\n---\n\nConsumed.\n')
   const certified = commit(root, "certified")
   write(root, "kept.txt", "failed\n")
@@ -1270,6 +1272,16 @@ const failedPush = (attempt: number, changes: Json = {}): Json => ({
   ...changes,
 })
 
+const jobStep = (attempt: number, changes: Json = {}): Json => ({
+  name: "Test",
+  number: 2,
+  status: "completed",
+  conclusion: "failure",
+  started_at: startOf(attempt),
+  completed_at: startOf(attempt),
+  ...changes,
+})
+
 const failedJob = (attempt: number, changes: Json = {}): Json => ({
   run_id: 20,
   run_attempt: attempt,
@@ -1278,9 +1290,10 @@ const failedJob = (attempt: number, changes: Json = {}): Json => ({
   status: "completed",
   conclusion: "failure",
   started_at: startOf(attempt),
+  completed_at: startOf(attempt),
   steps: [
-    { name: "Install", conclusion: "success" },
-    { name: "Test", conclusion: "failure" },
+    jobStep(attempt, { name: "Install", number: 1, conclusion: "success" }),
+    jobStep(attempt),
   ],
   ...changes,
 })
@@ -1549,7 +1562,9 @@ describe("exact revert of a failed squash", () => {
         [`${noteText(failed)}This reverts commit ${BASE_SHA}.\n`, /must say exactly once/],
         [`${noteText(failed)}This reverts commit ${failed}.\n`, /must say exactly once/],
         [noteText(failed).replace("tree.\n\n", "tree. "), /must say exactly once/],
-        [noteText(failed).replaceAll("\n", "\r\n"), /not a changeset/],
+        [noteText(failed).replaceAll("\n", "\r\n"), /has carriage returns/],
+        [noteText(failed).replace("tree.\n", "tree.\r\n"), /has carriage returns/],
+        [`${noteText(failed)}\r`, /has carriage returns/],
         [noteText(failed, "'@portfolio/web': patch"), /not a changeset/],
       ]
       for (const [content, pattern] of notes) {
@@ -1579,10 +1594,106 @@ describe("exact revert of a failed squash", () => {
     }
   })
 
+  it("compares the exact Git trees, with empty subtrees and names byte by byte", () => {
+    const { root, note, certified, failed, revert, shape, push } = revertFixture()
+    try {
+      const restored = revert()
+      // The check reads only the objects of Git.
+      const state = () => [readFileSync(join(root, ".git/index")), treeGit(root, "status", "-z")]
+      const clean = state()
+      shape()
+      assert.deepEqual(state(), clean)
+      const raw = (args: string[], input: Uint8Array = Buffer.alloc(0)): Buffer => {
+        const ran = spawnSync("git", args, { cwd: root, env: cleanGitEnvironment(), input })
+        assert.equal(ran.status, 0, String(ran.stderr))
+        return ran.stdout
+      }
+      const make = (entries: Buffer): string => raw(["mktree", "-z"], entries).toString().trim()
+      const list = (tree: string): Buffer => raw(["ls-tree", "-z", tree])
+      const entry = (mode: string, sha: string, name: Buffer | string): Buffer =>
+        Buffer.concat([
+          Buffer.from(`${mode} ${mode === "040000" ? "tree" : "blob"} ${sha}\t`),
+          Buffer.from(name),
+          Buffer.alloc(1),
+        ])
+      const identity = ["-c", "user.name=test", "-c", "user.email=test@example.test"]
+      const commitOf = (tree: string, parent?: string): string =>
+        raw([
+          ...[...identity, "commit-tree", tree, "-m", "tree"],
+          ...(parent === undefined ? [] : ["-p", parent]),
+        ])
+          .toString()
+          .trim()
+      const reach = (sha: string): void => void raw(["update-ref", "HEAD", sha])
+      const treeOf = (spec: string): string => raw(["rev-parse", spec]).toString().trim()
+
+      const empty = make(Buffer.alloc(0))
+      const extra = entry("040000", empty, "extra")
+      const nested = (folder: string): string => {
+        const inner = make(Buffer.concat([list(`${restored}:${folder}`), extra]))
+        const old = Buffer.from(treeOf(`${restored}:${folder}`))
+        const outer = list(`${restored}^{tree}`)
+        const at = outer.indexOf(old)
+        assert.ok(at > 0)
+        return make(
+          Buffer.concat([
+            outer.subarray(0, at),
+            Buffer.from(inner),
+            outer.subarray(at + old.length),
+          ])
+        )
+      }
+      const padded = {
+        root: make(Buffer.concat([list(`${restored}^{tree}`), extra])),
+        changesets: nested(".changeset"),
+        apps: nested("apps"),
+      }
+      for (const [name, tree] of Object.entries(padded)) {
+        assert.notEqual(tree, treeOf(`${restored}^{tree}`))
+        reach(commitOf(tree, failed))
+        assert.throws(() => shape(), /2 path\(s\) differ.*extra/, name)
+      }
+
+      // Git lists this old mode as 100644, but the tree object is another one.
+      const object = raw(["cat-file", "tree", `${restored}^{tree}`]).toString("latin1")
+      const old = Buffer.from(object.replace("100644 kept.txt", "100664 kept.txt"), "latin1")
+      const loose = raw(["hash-object", "-t", "tree", "-w", "--stdin", "--literally"], old)
+      reach(commitOf(loose.toString().trim(), failed))
+      assert.deepEqual(list("HEAD"), list(restored))
+      assert.throws(() => shape(), /the tree has to be the one of/)
+
+      // Two names that are not UTF-8 decode to the same text, and only one of them is certified.
+      const blob = treeOf(`${certified}:kept.txt`)
+      const named = (base: string, byte: number): string =>
+        make(
+          Buffer.concat([list(base), entry("100644", blob, Buffer.from([0x63, byte, 0x2e, 0x74]))])
+        )
+      const binary = commitOf(named(`${certified}^{tree}`, 0xe9))
+      const broken = commitOf(treeOf(`${failed}^{tree}`), binary)
+      const text = raw(["show", `${restored}:${note}`])
+        .toString()
+        .replace(failed, broken)
+      const noteBlob = raw(["hash-object", "-w", "--stdin"], Buffer.from(text)).toString().trim()
+      const changesets = make(
+        Buffer.concat([list(`${certified}:.changeset`), entry("100644", noteBlob, "revert.md")])
+      )
+      const outer = list(`${certified}^{tree}`).toString("latin1")
+      const base = make(
+        Buffer.from(outer.replace(treeOf(`${certified}:.changeset`), changesets), "latin1")
+      )
+      reach(commitOf(named(base, 0xe9), broken))
+      assert.equal(shape(push(broken)).certified.baseSha, binary)
+      reach(commitOf(named(base, 0xea), broken))
+      assert.throws(() => shape(push(broken)), /3 path\(s\) differ/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("requires two final attempts that failed in the same step and no success", () => {
     const prove = (changes?: Parameters<typeof failureApi>[0]) =>
       provePersistentFailure(REPO, BASE_SHA, failureApi(changes))
-    const proven = { runId: 20, suiteId: 30, failures: ["db / Test"] }
+    const proven = { runId: 20, suiteId: 30, repositoryId: REPO_ID, failures: ["db / Test"] }
     assert.deepEqual(prove(), { ...proven, attempts: [1, 2] })
     assert.deepEqual(prove({ attempts: [1, 2, 3].map((attempt) => failedPush(attempt)) }), {
       ...proven,
@@ -1615,6 +1726,19 @@ describe("exact revert of a failed squash", () => {
       ],
       ["other id", [{ head_repository: { id: 7, full_name: REPO } }, {}], /is not the Product/],
       ["no repository", [{ repository: null }, {}], /is not the Product CI push/],
+      [
+        "repositories without ids",
+        [{ repository: { full_name: REPO }, head_repository: { full_name: REPO } }, {}],
+        /is not the Product CI push/,
+      ],
+      [
+        "another repository id",
+        [
+          { repository: { id: 7, full_name: REPO }, head_repository: { id: 7, full_name: REPO } },
+          {},
+        ],
+        /is not the Product CI push/,
+      ],
       ["no start", [{ run_started_at: undefined }, {}], /no valid start time/],
     ]
     for (const [name, changes, pattern] of rejectedAttempts) {
@@ -1677,10 +1801,7 @@ describe("exact revert of a failed squash", () => {
       ["another job", jobs([failedJob(1)], [failedJob(2, { name: "nginx" })]), /share no failed/],
       [
         "another step",
-        jobs(
-          [failedJob(1)],
-          [failedJob(2, { steps: [{ name: "Install", conclusion: "failure" }] })]
-        ),
+        jobs([failedJob(1)], [failedJob(2, { steps: [jobStep(2, { name: "Install" })] })]),
         /share no failed step/,
       ],
       ["lost runner", jobs([failedJob(1)], [failedJob(2, { steps: [] })]), /share no failed/],
@@ -1707,6 +1828,38 @@ describe("exact revert of a failed squash", () => {
         /jobs metadata is incomplete/,
       ],
     ]
+    const steps = (...changes: Json[]) =>
+      jobs([failedJob(1)], [failedJob(2, { steps: changes.map((change) => jobStep(2, change)) })])
+    const single = (attempt: number, job: string, step: string): Json =>
+      failedJob(attempt, { name: job, steps: [jobStep(attempt, { name: step })] })
+    rejectedJobs.push(
+      ["queued step", steps({ status: "queued" }), /has invalid steps/],
+      ["step without status", steps({ status: undefined }), /has invalid steps/],
+      ["step without conclusion", steps({ conclusion: null }), /has invalid steps/],
+      ["pending sibling", steps({}, { number: 3, status: "in_progress" }), /has invalid steps/],
+      ["step without name", steps({ name: "" }), /has invalid steps/],
+      ["step without number", steps({ number: undefined }), /has invalid steps/],
+      ["repeated number", steps({}, { name: "Other" }), /has invalid steps/],
+      ["step without start", steps({ started_at: null }), /no valid start time/],
+      ["step without end", steps({ completed_at: null }), /no valid end time/],
+      ["step of an earlier attempt", steps({ started_at: startOf(1) }), /contradictory times/],
+      ["step that ends first", steps({ completed_at: startOf(1) }), /contradictory times/],
+      ["other position", steps({ number: 4 }), /share no failed step/],
+      ["no steps", jobs([failedJob(1)], [failedJob(2, { steps: undefined })]), /invalid steps/],
+      [
+        "job that ends first",
+        jobs([failedJob(1)], [failedJob(2, { completed_at: startOf(1) })]),
+        /contradictory times/,
+      ],
+      ["job without conclusion", jobs([failedJob(1)], [failedJob(2, { conclusion: null })]), /inv/],
+      ["repeated job", jobs([failedJob(1)], [failedJob(2), failedJob(2)]), /is repeated/],
+      // Joined names are equal, but the jobs and the steps are not.
+      [
+        "colliding names",
+        jobs([single(1, "a / b", "c")], [single(2, "a", "b / c")]),
+        /share no failed step/,
+      ]
+    )
     for (const [name, changes, pattern] of rejectedJobs) {
       assert.throws(() => prove(changes), pattern, name)
     }
@@ -1726,7 +1879,7 @@ describe("exact revert of a failed squash", () => {
       note: ".changeset/revert.md",
     }
     const prove = (changes: Parameters<typeof squashApi>[1] = {}) =>
-      proveSquash(revert, 30, squashApi(revert, changes))
+      proveSquash(revert, { suiteId: 30, repositoryId: REPO_ID }, squashApi(revert, changes))
     assert.deepEqual(prove(), { pull: 1 })
 
     const inner = { tree: { sha: BASE_TREE }, verification: { verified: true, reason: "valid" } }
@@ -1743,6 +1896,11 @@ describe("exact revert of a failed squash", () => {
       ["suite that passed", { suite: { conclusion: "success" } }, /is not the failed Product/],
       ["pending suite", { suite: { status: "queued" } }, /is not the failed Product CI/],
       ["suite of a fork", { suite: { repository: { id: 7, full_name: "f/p" } } }, /is not the fa/],
+      [
+        "suite of another repository id",
+        { suite: { repository: { id: 7, full_name: REPO } } },
+        /is not the failed Product CI/,
+      ],
       ["other commit", { commit: { sha: HEAD_SHA } }, /does not describe/],
       ["other parent", { commit: { parents: [{ sha: HEAD_SHA }] } }, /does not describe/],
       [
@@ -1802,6 +1960,11 @@ describe("exact revert of a failed squash", () => {
         { pull: { base: { ref: "main", repo: { id: 7, full_name: "f/p" } } } },
         /was not merged into main/,
       ],
+      [
+        "base of another repository id",
+        { pull: { base: { ref: "main", repo: { id: 7, full_name: REPO } } } },
+        /was not merged into main/,
+      ],
       ["indirect merge", { pull: { head: { sha: BASE_SHA } } }, /merged indirectly/],
       ["no head", { pull: { head: null } }, /merged indirectly/],
       ["other head", { proposed: { sha: HEAD_SHA } }, /does not have the tree of the head/],
@@ -1827,9 +1990,17 @@ describe("exact revert of a failed squash", () => {
       const ofFailed = (raw: unknown): unknown =>
         JSON.parse(JSON.stringify(raw).replaceAll(BASE_SHA, failed))
       const proof = failureApi()
+      const owned = { ...artifact().workflow_run, head_sha: certified }
+      const approved = run({ event: "push", head_branch: "main", head_sha: certified })
+      const push20 = { ...approved, run_attempt: 1 }
       const api = (changes: Partial<RevertApi> = {}): RevertApi => ({
-        artifacts: () => [],
-        runs: (...args) => ofFailed(proof.runs(...args)),
+        artifacts: () => [artifact({ workflow_run: owned })],
+        runs: (repository, sha) => {
+          requested.push(sha)
+          return sha === certified
+            ? listOf("workflow_runs", [push20])
+            : ofFailed(proof.runs(repository, sha))
+        },
         attempt: (...args) => ofFailed(proof.attempt(...args)),
         jobs: (...args) => ofFailed(proof.jobs(...args)),
         ...squashApi({
@@ -1837,67 +2008,127 @@ describe("exact revert of a failed squash", () => {
           failedTree: treeGit(root, "rev-parse", `${failed}^{tree}`).trim(),
           certified: { baseSha: certified, baseTree: tree, repository: REPO },
         }),
-        approval: (repository, sha) => requested.push(["approval", repository, sha]),
-        inventory: (expected) => {
-          requested.push(["inventory", expected])
-          return inventory
-        },
+        run: () => approved,
+        download: () => inventory,
         ...changes,
       })
       const certify = (changes?: Partial<RevertApi>, base = resolveBaseRef(root, env)) =>
         certifiedRevert(base, { root, env, api: api(changes) })
       const result = certify()
       assert.equal(result.revert.head.commit, head)
-      assert.equal(result.inventory, inventory)
+      assert.deepEqual(result.inventory, inventory)
       assert.equal(result.pull, 1)
-      assert.deepEqual(requested, [
-        ["approval", REPO, certified],
-        ["inventory", { baseSha: certified, baseTree: tree, repository: REPO }],
-      ])
+      assert.deepEqual(requested, [failed, certified])
 
-      // Any inventory of the failed SHA, even expired, shows that it passed once.
-      const published = artifact({
-        expired: true,
-        workflow_run: { ...artifact().workflow_run, head_sha: failed },
-      })
-      assert.throws(() => certify({ artifacts: () => [published] }), /already published/)
       const unavailable = (): never => {
         throw new Error("unavailable")
       }
       for (const name of [
-        "artifacts",
-        "runs",
-        "attempt",
-        "jobs",
-        "suite",
-        "commit",
-        "pulls",
-        "pull",
-        "approval",
-        "inventory",
-      ] as const) {
+        ...(["artifacts", "runs", "attempt", "jobs", "suite", "commit"] as const),
+        ...(["pulls", "pull", "run", "download"] as const),
+      ]) {
         assert.throws(() => certify({ [name]: unavailable }), /unavailable/, name)
       }
-      // The parent needs its own approval: nothing else on main stands in for it.
-      const failedRuns = [run({ event: "push", head_branch: "main", conclusion: "failure" })]
-      assert.throws(
-        () => certify({ approval: (name, sha) => assertMainPushApproval(name, sha, failedRuns) }),
-        /requires an independent completed successful Product CI push/
-      )
-      for (const changes of [{ artifacts: () => [] }, { download: () => null }]) {
-        const store = {
-          artifacts: () => [
-            artifact({ workflow_run: { ...artifact().workflow_run, head_sha: certified } }),
-          ],
-          run: () => run({ head_sha: certified }),
-          download: () => inventory as unknown,
-          ...changes,
-        }
-        assert.throws(
-          () => certify({ inventory: (expected) => fetchBaseInventory(expected, store) }),
-          /No test-inventory artifact for the exact base|Invalid test-inventory/
-        )
+
+      // Any inventory of the failed SHA, even expired, shows that it passed once.
+      const stored = (...items: Json[]) => ({
+        artifacts: () => items.map((item) => ({ ...artifact({ workflow_run: owned }), ...item })),
+      })
+      const anonymous = { full_name: REPO }
+      const other = { id: 7, full_name: REPO }
+      const artifacts: [string, Partial<RevertApi>, RegExp][] = [
+        [
+          "inventory of the failed squash",
+          stored({}, { expired: true, workflow_run: { ...owned, head_sha: failed } }),
+          /already published/,
+        ],
+        ["none", stored(), /No test-inventory artifact for the exact base/],
+        ["expired", stored({ expired: true }), /artifact expired/],
+        ["unknown expiration", stored({ expired: undefined }), /incomplete metadata/],
+        ["textual expiration", stored({ expired: "false" }), /incomplete metadata/],
+        ["no id", stored({ id: undefined }), /incomplete metadata/],
+        ["other name", stored({ name: "test-report" }), /incomplete metadata/],
+        ["no run", stored({ workflow_run: undefined }), /incomplete metadata/],
+        // It could belong to the failed squash, so it is not skipped.
+        ["unknown run", stored({}, { workflow_run: null }), /incomplete metadata/],
+        [
+          "no repository",
+          stored({ workflow_run: { ...owned, repository_id: undefined } }),
+          /incomplete metadata/,
+        ],
+        [
+          "no head repository",
+          stored({ workflow_run: { ...owned, head_repository_id: undefined } }),
+          /incomplete metadata/,
+        ],
+        [
+          "other repository",
+          stored({ workflow_run: { ...owned, repository_id: 7, head_repository_id: 7 } }),
+          /repository id differs/,
+        ],
+        ["invalid content", { download: () => null }, /Invalid test-inventory/],
+      ]
+      const runs: [string, Json, RegExp][] = [
+        [
+          "no repository ids",
+          { repository: anonymous, head_repository: anonymous },
+          /has no complete identity/,
+        ],
+        ["no repository id", { repository: anonymous }, /has no complete identity/],
+        ["no head repository", { head_repository: undefined }, /has no complete identity/],
+        ["other ids", { repository: other, head_repository: other }, /has no complete identity/],
+        ["fork", { head_repository: { id: 7, full_name: "f/p" } }, /has no complete identity/],
+        ["other run", { id: 21 }, /has no complete identity/],
+        ["failure", { conclusion: "failure" }, /run not successful/],
+        ["other SHA", { head_sha: HEAD_SHA }, /run head SHA differs/],
+      ]
+      for (const [name, changes, pattern] of runs) {
+        artifacts.push([`run: ${name}`, { run: () => ({ ...approved, ...changes }) }, pattern])
       }
+      for (const [name, changes, pattern] of artifacts) {
+        assert.throws(() => certify(changes), pattern, name)
+      }
+
+      // The parent needs its own approval: nothing else on main stands in for it.
+      const approvals: [string, unknown, RegExp][] = [
+        ["no runs", listOf("workflow_runs", []), /no workflow_runs/],
+        ["second page", { total_count: 2, workflow_runs: [push20] }, /incomplete/],
+        ["two pushes", listOf("workflow_runs", [push20, { ...push20, id: 21 }]), /one Product CI/],
+        ...(
+          [
+            ["failure", { conclusion: "failure" }],
+            ["pending", { status: "in_progress", conclusion: null }],
+            ["contradictory status", { status: "in_progress" }],
+            ["dispatch", { event: "workflow_dispatch" }],
+            ["other branch", { head_branch: "feature" }],
+            ["other SHA", { head_sha: HEAD_SHA }],
+            ["other workflow", { path: ".github/workflows/docs.yml" }],
+            ["no id", { id: undefined }],
+            ["no attempt", { run_attempt: undefined }],
+            ["no repository ids", { repository: anonymous, head_repository: anonymous }],
+            ["no repository id", { repository: anonymous }],
+            ["no head repository id", { head_repository: anonymous }],
+            ["other ids", { repository: other, head_repository: other }],
+            ["fork", { head_repository: { id: 7, full_name: "f/p" } }],
+          ] as [string, Json][]
+        ).map(([name, changes]): [string, unknown, RegExp] => [
+          name,
+          listOf("workflow_runs", [{ ...push20, ...changes }]),
+          /expected one Product CI push|is not a completed successful/,
+        ]),
+      ]
+      for (const [name, raw, pattern] of approvals) {
+        const own: RevertApi["runs"] = (repository, sha) =>
+          sha === certified ? raw : ofFailed(proof.runs(repository, sha))
+        assert.throws(() => certify({ runs: own }), pattern, name)
+      }
+      // A recovered inventory of the parent stays valid, with the same independent approval.
+      const recovered = run({
+        event: "workflow_dispatch",
+        head_branch: "main",
+        head_sha: certified,
+      })
+      assert.deepEqual(certify({ run: () => recovered }).inventory, inventory)
       // An ordinary change stops at Git, before any request.
       revert(() => write(root, "kept.txt", "ordinary change\n"))
       const ordinary = push()

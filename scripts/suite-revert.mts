@@ -3,17 +3,22 @@
 // has to restore the whole tree of its direct parent plus one revert note, and is compared with the
 // certified inventory of that parent. Anything unproven keeps the normal rejection.
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
+import { basename } from "node:path"
 
 import {
   type Artifact,
-  assertMainPushApproval,
   type BaseRef,
+  completeArtifactWorkflowRun,
   completeRepository,
   fetchArtifacts,
   fetchBaseInventory,
+  fetchInventory,
   gh,
   isBootstrapBase,
+  readRun,
   testedCommit,
+  type WorkflowRun,
 } from "./suite-baseline.mts"
 import { git } from "./suite-files.mts"
 import { ROOT } from "./suite-projects.mts"
@@ -27,6 +32,7 @@ const GATE_JOB = "ci"
 const WEB_FLOW = { login: "web-flow", id: 19864447 }
 
 const SHA = /^[0-9a-f]{40}$/
+const CHANGESETS = ".changeset"
 const PULL_REQUEST_REF = /^refs\/pull\/[1-9]\d*\/merge$/
 // A name that Changesets consumes: it ignores README.md in any case and hidden files.
 const NOTE_PATH = /^\.changeset\/(?!readme\.md$)[a-z0-9]+(?:-[a-z0-9]+)*\.md$/
@@ -46,12 +52,13 @@ export type SquashRevert = {
 export type FailureProof = {
   runId: number
   suiteId: number
+  repositoryId: number
   attempts: [number, number]
   failures: string[]
 }
 
 export type RevertApi = {
-  artifacts: (repository: string) => Artifact[]
+  artifacts: (repository: string) => unknown
   runs: (repository: string, sha: string) => unknown
   attempt: (repository: string, runId: number, attempt: number) => unknown
   jobs: (repository: string, runId: number, attempt: number) => unknown
@@ -59,8 +66,8 @@ export type RevertApi = {
   commit: (repository: string, sha: string) => unknown
   pulls: (repository: string, sha: string) => unknown
   pull: (repository: string, number: number) => unknown
-  approval: (repository: string, sha: string) => unknown
-  inventory: (expected: BaseRef) => Inventory
+  run: (repository: string, runId: number) => unknown
+  download: (repository: string, artifact: Artifact) => unknown
 }
 
 const read = (path: string): unknown => JSON.parse(gh(["api", path])) as unknown
@@ -96,8 +103,8 @@ const defaultApi: RevertApi = {
   commit: (repository, sha) => read(`repos/${repository}/commits/${sha}`),
   pulls: (repository, sha) => readPublic(`repos/${repository}/commits/${sha}/pulls?per_page=100`),
   pull: (repository, number) => read(`repos/${repository}/pulls/${number}`),
-  approval: assertMainPushApproval,
-  inventory: (expected) => fetchBaseInventory(expected),
+  run: readRun,
+  download: fetchInventory,
 }
 
 const treeOf = (root: string, commit: string): string =>
@@ -106,23 +113,65 @@ const treeOf = (root: string, commit: string): string =>
 const parentsOf = (root: string, commit: string): string[] =>
   git(root, ["rev-list", "--parents", "-n", "1", commit]).trim().split(" ").slice(1)
 
-// Path to mode, type and object: two equal maps are two equal trees.
+const gitBytes = (root: string, args: readonly string[]): Buffer => {
+  const { status, stdout, stderr } = spawnSync("git", args, {
+    cwd: root,
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  if (status !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(stderr)}`)
+  return stdout
+}
+
+// Path to mode, type and object, only to find the note and to name what differs: treeWith decides.
+// Latin-1 keeps each byte of a name apart, and subtrees are listed because one may be empty.
 const entriesOf = (root: string, commit: string): Map<string, string> =>
   new Map(
-    git(root, ["ls-tree", "-r", "-z", "--full-tree", commit])
+    gitBytes(root, ["ls-tree", "-r", "-t", "-z", "--full-tree", commit])
+      .toString("latin1")
       .split("\0")
       .filter(Boolean)
       .map((line) => {
         const tab = line.indexOf("\t")
-        return [line.slice(tab + 1), line.slice(0, tab)] as const
+        const [mode, type, object] = line.slice(0, tab).split(" ")
+        return [line.slice(tab + 1), type === "tree" ? `${mode} tree` : `${mode} ${type} ${object}`]
       })
   )
+
+// The hash of a tree after one entry is replaced, or inserted in the order of Git. Nothing is
+// written: the bytes of every other entry stay as they are in the original object.
+const treeWith = (
+  root: string,
+  tree: string,
+  entry: { mode: string; name: string; object: string }
+): string => {
+  const order = (mode: string, name: string): string => (mode === "40000" ? `${name}/` : name)
+  const added = `${entry.mode} ${entry.name}\0${Buffer.from(entry.object, "hex").toString("latin1")}`
+  const raw = gitBytes(root, ["cat-file", "tree", tree]).toString("latin1")
+  const entries: string[] = []
+  let placed = false
+  for (let start = 0; start < raw.length; ) {
+    const zero = raw.indexOf("\0", start)
+    const space = raw.indexOf(" ", start)
+    const [mode, name] = [raw.slice(start, space), raw.slice(space + 1, zero)]
+    const end = zero + 21
+    if (!placed && order(mode, name) >= order(entry.mode, entry.name)) {
+      entries.push(added)
+      placed = true
+    }
+    if (name !== entry.name) entries.push(raw.slice(start, end))
+    start = end
+  }
+  if (!placed) entries.push(added)
+  const content = Buffer.from(entries.join(""), "latin1")
+  return createHash("sha1").update(`tree ${content.length}\0`).update(content).digest("hex")
+}
 
 const noteProblem = (
   content: string,
   failed: string,
   packages: readonly string[]
 ): string | undefined => {
+  if (content.includes("\r")) return "has carriage returns: every line has to end in LF"
   const [, entries = "", summary = ""] = NOTE.exec(content) ?? []
   const names = [...entries.matchAll(/"([^"]+)"/g)].map(([, name = ""]) => name)
   if (names.length === 0) return "is not a changeset with an effective bump"
@@ -187,28 +236,42 @@ export const squashRevert = (
   const different = [...new Set([...before.keys(), ...after.keys()])].filter(
     (path) => before.get(path) !== after.get(path)
   )
-  const [note, ...rest] = different.filter(
+  const note = different.find(
     (path) => NOTE_PATH.test(path) && !before.has(path) && !reverted.has(path)
   )
-  if (note === undefined || rest.length > 0 || different.length !== 1) {
-    const shown = different.slice(0, 5).join(", ")
+  const [mode, , object = ""] = after.get(note ?? "")?.split(" ") ?? []
+  if (note !== undefined && different.length === 1 && mode !== "100644") {
+    throw new Error(`${note} is not a regular file`)
+  }
+  const certifiedTree = treeOf(root, certifiedSha)
+  const restores = (name: string): boolean => {
+    const folder = git(root, ["rev-parse", `${certifiedSha}:${CHANGESETS}`]).trim()
+    const changesets = treeWith(root, folder, { mode: "100644", name, object })
+    const expected = { mode: "40000", name: CHANGESETS, object: changesets }
+    return treeWith(root, certifiedTree, expected) === head.tree
+  }
+  if (note === undefined || !restores(basename(note))) {
+    const shown = different
+      .slice(0, 5)
+      .map((path) => path.replaceAll(/[^ -~]/g, "?"))
+      .join(", ")
     throw new Error(
       `the tree has to be the one of ${certifiedSha} plus a single new changeset; ${different.length} path(s) differ${shown ? `: ${shown}` : ""}`
     )
   }
-  if (!after.get(note)?.startsWith("100644 blob ")) throw new Error(`${note} is not a regular file`)
-  const show = (path: string): string => git(root, ["show", `${head.commit}:${path}`])
-  const packages = [...after.keys()]
-    .filter((path) => MANIFEST.test(path))
-    .map((path) => String((JSON.parse(show(path)) as { name?: unknown }).name))
-  const problem = noteProblem(show(note), failed, packages)
+  const show = (blob: string): string => git(root, ["cat-file", "blob", blob])
+  const packages = [...after]
+    .filter(([path]) => MANIFEST.test(path))
+    .map(([, entry]) => entry.split(" ")[2] ?? "")
+    .map((blob) => String((JSON.parse(show(blob)) as { name?: unknown }).name))
+  const problem = noteProblem(show(object), failed, packages)
   if (problem !== undefined) throw new Error(`the revert note ${note} ${problem}`)
   return {
     failed,
     failedTree: treeOf(root, failed),
     certified: {
       baseSha: certifiedSha,
-      baseTree: treeOf(root, certifiedSha),
+      baseTree: certifiedTree,
       repository: base.repository,
     },
     head,
@@ -217,6 +280,9 @@ export const squashRevert = (
 }
 
 type Raw = Record<string, unknown>
+
+const isId = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0
 
 const isObject = (value: unknown): value is Raw =>
   typeof value === "object" && value !== null && !Array.isArray(value)
@@ -234,11 +300,29 @@ const completeList = (raw: unknown, key: string): Raw[] => {
   return list
 }
 
-const instant = (value: unknown, where: string): number => {
+const instant = (value: unknown, where: string, moment = "start"): number => {
   const time = typeof value === "string" ? Date.parse(value) : Number.NaN
-  if (Number.isNaN(time)) throw new Error(`${where} has no valid start time`)
+  if (Number.isNaN(time)) throw new Error(`${where} has no valid ${moment} time`)
   return time
 }
+
+const checkTimes = (item: Raw, earliest: number, where: string): void => {
+  const start = instant(item.started_at, where)
+  if (start < earliest || instant(item.completed_at, where, "end") < start) {
+    throw new Error(`${where} has contradictory times`)
+  }
+}
+
+const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0
+
+type Step = Raw & { name: string; number: number }
+
+const isFinishedStep = (step: unknown): step is Step =>
+  isObject(step) &&
+  isText(step.name) &&
+  isId(step.number) &&
+  step.status === "completed" &&
+  isText(step.conclusion)
 
 // The steps that this attempt itself ran and that failed. A job kept from an earlier attempt is
 // listed again with the new attempt number, but with its original start time.
@@ -247,10 +331,14 @@ const failedSteps = (
   expected: { runId: number; attempt: number; sha: string; startedAt: number }
 ): Set<string> => {
   const found = new Set<string>()
+  const names = new Set<unknown>()
   for (const job of completeList(raw, "jobs")) {
     const where = `job ${String(job.name)} of attempt ${expected.attempt}`
+    if (names.has(job.name)) throw new Error(`${where} is repeated`)
+    names.add(job.name)
     if (
-      typeof job.name !== "string" ||
+      !isText(job.name) ||
+      !isText(job.conclusion) ||
       job.run_id !== expected.runId ||
       job.run_attempt !== expected.attempt ||
       job.head_sha !== expected.sha ||
@@ -260,17 +348,21 @@ const failedSteps = (
     }
     if (job.conclusion !== "failure" || job.name === GATE_JOB) continue
     if (instant(job.started_at, where) < expected.startedAt) continue
-    for (const step of Array.isArray(job.steps) ? (job.steps as unknown[]) : []) {
-      if (isObject(step) && typeof step.name === "string" && step.conclusion === "failure") {
-        found.add(`${job.name} / ${step.name}`)
-      }
+    checkTimes(job, expected.startedAt, where)
+    const steps: unknown[] = Array.isArray(job.steps) ? job.steps : [undefined]
+    if (
+      !steps.every(isFinishedStep) ||
+      new Set(steps.map(({ number }) => number)).size !== steps.length
+    ) {
+      throw new Error(`${where} has invalid steps`)
+    }
+    for (const step of steps.filter(({ conclusion }) => conclusion === "failure")) {
+      checkTimes(step, expected.startedAt, `step ${step.name} of ${where}`)
+      found.add(JSON.stringify([job.name, step.number, step.name]))
     }
   }
   return found
 }
-
-const isId = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value > 0
 
 // Positive proof from the Actions API that the exact push on main failed for good: at least two
 // attempts, every one of them ended as failure, and the last two in the same step of the same job.
@@ -300,6 +392,7 @@ export const provePersistentFailure = (
     throw new Error(`run ${runId} needs at least two attempts to prove a persistent failure`)
   }
   const failures: Set<string>[] = []
+  let repositoryId: number | undefined
   for (let attempt = 1; attempt <= last; attempt += 1) {
     const where = `attempt ${attempt} of run ${runId}`
     const run = api.attempt(repository, runId, attempt)
@@ -315,10 +408,12 @@ export const provePersistentFailure = (
       run.head_branch !== "main" ||
       run.head_sha !== sha ||
       own === undefined ||
-      own.id !== head?.id
+      own.id !== head?.id ||
+      own.id !== (repositoryId ?? own.id)
     ) {
       throw new Error(`${where} is not the Product CI push of ${sha} on main of ${repository}`)
     }
+    repositoryId = own.id
     if (run.status !== "completed" || run.conclusion !== "failure") {
       throw new Error(`${where} ended as ${String(run.status)}/${String(run.conclusion)}`)
     }
@@ -330,12 +425,16 @@ export const provePersistentFailure = (
   }
   const [previous, latest] = failures
   const common = [...(latest ?? [])].filter((step) => previous?.has(step)).sort()
-  if (common.length === 0) {
+  if (repositoryId === undefined || common.length === 0) {
     throw new Error(
       `the last two attempts of run ${runId} share no failed step outside the ${GATE_JOB} job`
     )
   }
-  return { runId, suiteId, attempts: [last - 1, last], failures: common }
+  const labels = common.map((step) => {
+    const [job, , name] = JSON.parse(step) as [string, number, string]
+    return `${job} / ${name}`
+  })
+  return { runId, suiteId, repositoryId, attempts: [last - 1, last], failures: labels }
 }
 
 const property = (value: unknown, ...path: string[]): unknown =>
@@ -346,7 +445,7 @@ const property = (value: unknown, ...path: string[]): unknown =>
 // has B as its merge commit, and only a squash is signed by GitHub itself (a rebase never is).
 export const proveSquash = (
   revert: SquashRevert,
-  suiteId: number,
+  { suiteId, repositoryId }: Pick<FailureProof, "suiteId" | "repositoryId">,
   api: Pick<RevertApi, "suite" | "commit" | "pulls" | "pull"> = defaultApi
 ): { pull: number } => {
   const { failed, failedTree, certified } = revert
@@ -359,7 +458,7 @@ export const proveSquash = (
     property(suite, "head_sha") !== failed ||
     property(suite, "status") !== "completed" ||
     property(suite, "conclusion") !== "failure" ||
-    completeRepository(property(suite, "repository"), repository) === undefined
+    completeRepository(property(suite, "repository"), repository)?.id !== repositoryId
   ) {
     throw new Error(`check suite ${suiteId} is not the failed Product CI push of ${failed}`)
   }
@@ -401,7 +500,7 @@ export const proveSquash = (
     property(pull, "merged") !== true ||
     property(pull, "merge_commit_sha") !== failed ||
     property(pull, "base", "ref") !== "main" ||
-    completeRepository(property(pull, "base", "repo"), repository) === undefined
+    completeRepository(property(pull, "base", "repo"), repository)?.id !== repositoryId
   ) {
     throw new Error(`pull request ${number} was not merged into main as ${failed}`)
   }
@@ -418,6 +517,72 @@ export const proveSquash = (
   return { pull: number }
 }
 
+// Unlike the normal selection, which stays as it is, every artifact has to say whose it is: one that
+// does not could belong to the failed squash.
+const completeArtifacts = (raw: unknown): Artifact[] => {
+  if (!Array.isArray(raw)) throw new Error("the artifact metadata is malformed")
+  for (const artifact of raw as unknown[]) {
+    if (
+      !isObject(artifact) ||
+      !isId(artifact.id) ||
+      artifact.name !== INVENTORY_ARTIFACT ||
+      typeof artifact.expired !== "boolean" ||
+      completeArtifactWorkflowRun(artifact.workflow_run) === undefined
+    ) {
+      throw new Error(
+        `an artifact ${INVENTORY_ARTIFACT} has incomplete metadata (id ${String(property(artifact, "id"))})`
+      )
+    }
+  }
+  return raw as Artifact[]
+}
+
+const hasIdentity = (run: unknown, repository: string, repositoryId: number): boolean =>
+  completeRepository(property(run, "repository"), repository)?.id === repositoryId &&
+  completeRepository(property(run, "head_repository"), repository)?.id === repositoryId
+
+// The parent is certified by its own completed successful push on main and by its own inventory,
+// both from the repository in which the squash failed.
+const certifiedInventory = (
+  certified: BaseRef,
+  repositoryId: number,
+  artifacts: readonly Artifact[],
+  api: Pick<RevertApi, "runs" | "run" | "download">
+): Inventory => {
+  const { repository, baseSha } = certified
+  const runs = completeList(api.runs(repository, baseSha), "workflow_runs")
+  const [push, ...others] = runs.filter(({ event }) => event === "push")
+  if (push === undefined || others.length > 0) {
+    throw new Error(`expected one Product CI push run of the parent ${baseSha}`)
+  }
+  if (
+    !isId(push.id) ||
+    !isId(push.run_attempt) ||
+    push.path !== PRODUCT_CI_WORKFLOW ||
+    push.head_branch !== "main" ||
+    push.head_sha !== baseSha ||
+    push.status !== "completed" ||
+    push.conclusion !== "success" ||
+    !hasIdentity(push, repository, repositoryId)
+  ) {
+    throw new Error(
+      `run ${String(push.id)} is not a completed successful Product CI push of the parent ${baseSha}`
+    )
+  }
+  return fetchBaseInventory(certified, {
+    artifacts: () => [...artifacts],
+    run: (_repository, runId) => {
+      const run = api.run(repository, runId)
+      if (property(run, "id") !== runId || !hasIdentity(run, repository, repositoryId)) {
+        throw new Error(`run ${runId} of the parent inventory has no complete identity`)
+      }
+      return run as WorkflowRun
+    },
+    download: (artifact) => api.download(repository, artifact),
+    mainPushRuns: () => [push as unknown as WorkflowRun],
+  })
+}
+
 // The certified inventory that stands in for the missing one of the failed squash, or an error with
 // the first proof that is missing. Git is checked first: ordinary changes never reach the API.
 export const certifiedRevert = (
@@ -429,17 +594,12 @@ export const certifiedRevert = (
   const { failed, certified } = revert
   const { repository } = certified
   // An inventory exists only after a complete success, even if it expired or was superseded.
-  if (
-    api
-      .artifacts(repository)
-      .some(
-        ({ name, workflow_run: run }) => name === INVENTORY_ARTIFACT && run?.head_sha === failed
-      )
-  ) {
+  const artifacts = completeArtifacts(api.artifacts(repository))
+  if (artifacts.some(({ workflow_run: run }) => run.head_sha === failed)) {
     throw new Error(`${failed} already published an inventory, so it did not always fail`)
   }
   const failure = provePersistentFailure(repository, failed, api)
-  const { pull } = proveSquash(revert, failure.suiteId, api)
-  api.approval(repository, certified.baseSha)
-  return { revert, failure, pull, inventory: api.inventory(certified) }
+  const { pull } = proveSquash(revert, failure, api)
+  const inventory = certifiedInventory(certified, failure.repositoryId, artifacts, api)
+  return { revert, failure, pull, inventory }
 }
