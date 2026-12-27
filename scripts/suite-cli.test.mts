@@ -149,12 +149,11 @@ const generateReports = (root: string): JobReport[] => {
   return [JSON.parse(readFileSync(join(root, "reports/synthetic.json"), "utf8")) as JobReport]
 }
 
-const copyRepositoryAtAdoptionBase = (): { root: string; feature: string } => {
+const copyRepositoryAtAdoptionBase = (): { root: string; base: string; feature: string } => {
   const root = copyRepository()
-  git(root, "fetch", "--quiet", ROOT, BOOTSTRAP_BASE_SHA)
   git(root, "add", "-A")
-  const tree = git(root, "write-tree").trim()
-  const commitTree = (...parents: string[]) =>
+  const baseTree = git(root, "write-tree").trim()
+  const commitTree = (tree: string, ...parents: string[]) =>
     git(
       root,
       "-c",
@@ -167,23 +166,39 @@ const copyRepositoryAtAdoptionBase = (): { root: string; feature: string } => {
       "-m",
       "fixture"
     ).trim()
-  const feature = commitTree(BOOTSTRAP_BASE_SHA)
-  const merge = commitTree(BOOTSTRAP_BASE_SHA, feature)
+  const base = commitTree(baseTree)
+  const baselineFile = join(root, "scripts/suite-baseline.mts")
+  const baselineSource = readFileSync(baselineFile, "utf8")
+  const originalLiteral = `export const BOOTSTRAP_BASE_SHA = "${BOOTSTRAP_BASE_SHA}"`
+  assert.ok(baselineSource.includes(originalLiteral))
+  writeFileSync(
+    baselineFile,
+    baselineSource.replace(originalLiteral, `export const BOOTSTRAP_BASE_SHA = "${base}"`)
+  )
+  git(root, "add", "-A")
+  const featureTree = git(root, "write-tree").trim()
+  const feature = commitTree(featureTree, base)
+  const merge = commitTree(featureTree, base, feature)
   git(root, "update-ref", "refs/heads/main", merge)
   git(root, "reset", "--mixed", "--quiet", merge)
-  return { root, feature }
+  return { root, base, feature }
 }
 
 const writeJobReport = (root: string, report: JobReport): void => {
   write(root, "reports/synthetic.json", `${JSON.stringify(report, null, 2)}\n`)
 }
 
-const installAdoptionArtifact = (fake: { dir: string }, inventory: unknown): void => {
+const installAdoptionArtifact = (
+  fake: { dir: string },
+  inventory: unknown,
+  rawInventory?: string
+): void => {
   installArtifact(fake, {
     artifactId: ADOPTION_REFERENCE.artifactId,
     runId: ADOPTION_REFERENCE.runId,
     sha: ADOPTION_REFERENCE.headSha,
     inventory,
+    ...(rawInventory === undefined ? {} : { rawInventory }),
   })
   writeFileSync(
     join(fake.dir, "run.json"),
@@ -236,11 +251,17 @@ if (args.includes("--paginate")) {
 
 const installArtifact = (
   fake: { dir: string },
-  options: { artifactId: number; runId: number; sha: string; inventory: unknown }
+  options: {
+    artifactId: number
+    runId: number
+    sha: string
+    inventory: unknown
+    rawInventory?: string
+  }
 ): void => {
   const json = join(fake.dir, `inventory-${options.artifactId}.json`)
   const zip = join(fake.dir, `artifact-${options.artifactId}.zip`)
-  writeFileSync(json, JSON.stringify(options.inventory))
+  writeFileSync(json, options.rawInventory ?? JSON.stringify(options.inventory))
   const made = spawnSync(
     "python3",
     [
@@ -488,7 +509,7 @@ describe("CLI verify inventory provenance and recovery flows", () => {
     }
   })
   it("verifies the pinned adoption base against the fixed r5 transition reference with API simulation", () => {
-    const { root, feature } = copyRepositoryAtAdoptionBase()
+    const { root, base, feature } = copyRepositoryAtAdoptionBase()
     const fake = fakeGh(root)
     try {
       const reports = generateReports(root)
@@ -587,7 +608,20 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       const passed = runVerify(root, fake, env)
       assert.equal(passed.status, 0, passed.combined)
       assert.match(passed.combined, /Adoption transition reference/)
-      assert.match(passed.combined, /not an inventory of 333b44399ccb596776eec43122005a9b5d30a945/)
+      assert.ok(passed.combined.includes(`not an inventory of ${base}`))
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), true)
+
+      // The same exact adoption base is valid on a push when github.event.before is that base.
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const pushed = runVerify(root, fake, {
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_EVENT_BEFORE: base,
+        GITHUB_SHA: git(root, "rev-parse", "HEAD").trim(),
+        GITHUB_REPOSITORY: REPO,
+      })
+      assert.equal(pushed.status, 0, pushed.combined)
+      assert.match(pushed.combined, /Adoption transition reference/)
+      assert.ok(pushed.combined.includes(`not an inventory of ${base}`))
       assert.equal(existsSync(join(root, "test-inventory/inventory.json")), true)
 
       // Removal of one release case is refused even with a matching declaration.
@@ -681,6 +715,43 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       const invalid = runVerify(root, fake, env)
       assert.equal(invalid.status, 1, invalid.combined)
       assert.match(invalid.combined, /Invalid adoption transition reference inventory/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+
+      // The local HOME cache is never a fallback: valid metadata plus a failing API download rejects
+      // even when the exact formerly cached ZIP exists.
+      installAdoptionArtifact(fake, reference)
+      const cachedHome = mkdtempSync(join(tmpdir(), "suite-adoption-home-"))
+      try {
+        const cacheDir = join(cachedHome, ".cache", "gh", `portfolio-${ADOPTION_REFERENCE.runId}`)
+        mkdirSync(cacheDir, { recursive: true })
+        const fakeZip = join(fake.dir, `artifact-${ADOPTION_REFERENCE.artifactId}.zip`)
+        copyFileSync(fakeZip, join(cacheDir, `${ADOPTION_REFERENCE.artifactId}.zip`))
+        rmSync(fakeZip)
+        rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+        const unavailable = runVerify(root, fake, { ...env, HOME: cachedHome })
+        assert.equal(unavailable.status, 1, unavailable.combined)
+        assert.match(unavailable.combined, /Invalid adoption transition reference inventory/)
+        assert.match(unavailable.combined, /could not download artifact/)
+        assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      } finally {
+        rmSync(cachedHome, { recursive: true, force: true })
+      }
+
+      // Invalid ZIP and malformed JSON fail from the API download path as well.
+      installAdoptionArtifact(fake, reference)
+      writeFileSync(join(fake.dir, `artifact-${ADOPTION_REFERENCE.artifactId}.zip`), "not a zip")
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const corrupt = runVerify(root, fake, env)
+      assert.equal(corrupt.status, 1, corrupt.combined)
+      assert.match(corrupt.combined, /Invalid adoption transition reference inventory/)
+      assert.match(corrupt.combined, /not a ZIP archive/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+
+      installAdoptionArtifact(fake, reference, "{")
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const malformed = runVerify(root, fake, env)
+      assert.equal(malformed.status, 1, malformed.combined)
+      assert.match(malformed.combined, /Invalid adoption transition reference inventory/)
       assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
     } finally {
       rmSync(root, { recursive: true, force: true })

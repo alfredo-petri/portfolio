@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { homedir, tmpdir } from "node:os"
+import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
 
@@ -10,7 +10,6 @@ import {
   ADOPTION_REFERENCE,
   type Artifact,
   BOOTSTRAP_BASE_SHA,
-  adoptionReferenceCachePath,
   assertMainPushApproval,
   fetchAdoptionReference,
   fetchBaseInventory,
@@ -575,10 +574,6 @@ describe("provenance of the base inventory", () => {
       )
     )
     assert.equal(readBaseInventory(expected, adoptionApi(reference)).counts.executed, 6)
-    assert.equal(
-      adoptionReferenceCachePath(),
-      join(homedir(), ".cache", "gh", "portfolio-52091344488", "17969341646.zip")
-    )
 
     const candidateOutcomes = [
       ...projected.outcomes,
@@ -616,8 +611,97 @@ describe("provenance of the base inventory", () => {
       )
     )
 
+    const exactArtifact = artifact({
+      id: ADOPTION_REFERENCE.artifactId,
+      workflow_run: {
+        id: ADOPTION_REFERENCE.runId,
+        head_sha: ADOPTION_REFERENCE.headSha,
+        head_repository_id: REPO_ID,
+        repository_id: REPO_ID,
+      },
+    })
     for (const [api, pattern] of [
       [adoptionApi(reference, { artifacts: [] }), /missing adoption transition reference artifact/],
+      [
+        adoptionApi(reference, { artifacts: [exactArtifact, exactArtifact] }),
+        /ambiguous adoption transition reference artifact/,
+      ],
+      [
+        adoptionApi(reference, { artifacts: [{ ...exactArtifact, name: "other" }] }),
+        /artifact name other is not test-inventory/,
+      ],
+      [
+        adoptionApi(reference, {
+          artifacts: [
+            {
+              ...exactArtifact,
+              workflow_run: undefined,
+            } as unknown as Artifact,
+          ],
+        }),
+        /artifact workflow_run metadata is incomplete/,
+      ],
+      [
+        adoptionApi(reference, {
+          artifacts: [
+            {
+              ...exactArtifact,
+              workflow_run: { ...exactArtifact.workflow_run, head_sha: PARENT_SHA },
+            },
+          ],
+        }),
+        /artifact run head SHA .* differs/,
+      ],
+      [
+        adoptionApi(reference, {
+          artifacts: [
+            {
+              ...exactArtifact,
+              workflow_run: {
+                ...exactArtifact.workflow_run,
+                id: ADOPTION_REFERENCE.runId + 1,
+              },
+            },
+          ],
+        }),
+        /artifact run id .* is not/,
+      ],
+      [
+        adoptionApi(reference, {
+          artifacts: [
+            {
+              ...exactArtifact,
+              workflow_run: { ...exactArtifact.workflow_run, repository_id: REPO_ID + 1 },
+            },
+          ],
+        }),
+        /artifact repository id differs from its run/,
+      ],
+      [
+        adoptionApi(reference, {
+          artifacts: [
+            {
+              ...exactArtifact,
+              workflow_run: {
+                ...exactArtifact.workflow_run,
+                head_repository_id: REPO_ID + 1,
+              },
+            },
+          ],
+        }),
+        /artifact head repository id differs from its run/,
+      ],
+      [
+        adoptionApi(reference, {
+          artifacts: [
+            {
+              ...exactArtifact,
+              expired: undefined,
+            } as unknown as Artifact,
+          ],
+        }),
+        /artifact expired field must be explicitly false/,
+      ],
       [
         adoptionApi(reference, {
           artifacts: [
@@ -633,7 +717,7 @@ describe("provenance of the base inventory", () => {
             }),
           ],
         }),
-        /expired/,
+        /expired field must be explicitly false/,
       ],
       [
         adoptionApi(reference, {
@@ -659,11 +743,39 @@ describe("provenance of the base inventory", () => {
         /invalid adoption transition reference artifact/,
       ],
       [
+        adoptionApi(reference, {
+          run: run({
+            id: ADOPTION_REFERENCE.runId,
+            event: "pull_request",
+            head_sha: ADOPTION_REFERENCE.headSha,
+            head_branch: "ci/test-projects",
+            repository: { full_name: REPO },
+          }),
+        }),
+        /run repository metadata is incomplete/,
+      ],
+      [
         adoptionApi(reference, { download: () => ({ ...reference, tree: BASE_TREE }) }),
         /Invalid adoption transition reference inventory/,
       ],
       [
         adoptionApi(reference, { download: () => ({ ...reference, commit: BASE_SHA }) }),
+        /Invalid adoption transition reference inventory/,
+      ],
+      [
+        adoptionApi(reference, {
+          download: () => {
+            throw new Error("download unavailable")
+          },
+        }),
+        /Invalid adoption transition reference inventory.*download unavailable/,
+      ],
+      [
+        adoptionApi(reference, { download: () => null }),
+        /Invalid adoption transition reference inventory/,
+      ],
+      [
+        adoptionApi(reference, { download: () => "{" }),
         /Invalid adoption transition reference inventory/,
       ],
     ] as const) {

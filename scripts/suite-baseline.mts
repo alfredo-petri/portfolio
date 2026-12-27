@@ -2,9 +2,6 @@
 // repository. There is no fallback to an ancestor: the base must have its own complete inventory,
 // except for the single real adoption commit that predates the suite gate.
 import { spawnSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
-import { homedir } from "node:os"
-import { join } from "node:path"
 import { inflateRawSync } from "node:zlib"
 
 import { git } from "./suite-files.mts"
@@ -490,20 +487,6 @@ const fetchInventory = (repository: string, artifact: Artifact): unknown => {
   return JSON.parse(unpackArtifactInventory(zip)) as unknown
 }
 
-export const adoptionReferenceCachePath = (
-  reference: Pick<
-    typeof ADOPTION_REFERENCE,
-    "repository" | "runId" | "artifactId"
-  > = ADOPTION_REFERENCE
-): string =>
-  join(
-    homedir(),
-    ".cache",
-    "gh",
-    `${reference.repository.split("/").at(-1) ?? reference.repository}-${reference.runId}`,
-    `${reference.artifactId}.zip`
-  )
-
 type AdoptionApi = {
   artifacts: (repository: string) => Artifact[]
   run: (repository: string, runId: number) => WorkflowRun
@@ -513,16 +496,62 @@ type AdoptionApi = {
 const defaultAdoptionApi = (): AdoptionApi => ({
   artifacts: fetchArtifacts,
   run: readRun,
-  download: (artifact) => {
-    try {
-      return fetchInventory(ADOPTION_REFERENCE.repository, artifact)
-    } catch (error) {
-      const cached = adoptionReferenceCachePath()
-      if (!existsSync(cached)) throw error
-      return JSON.parse(unpackArtifactInventory(readFileSync(cached))) as unknown
-    }
-  },
+  download: (artifact) => fetchInventory(ADOPTION_REFERENCE.repository, artifact),
 })
+
+const completeRepository = (
+  repository: unknown,
+  expectedName: string
+): { id: number; full_name: string } | undefined => {
+  if (typeof repository !== "object" || repository === null || Array.isArray(repository)) {
+    return undefined
+  }
+  const raw = repository as { id?: unknown; full_name?: unknown }
+  if (
+    typeof raw.id !== "number" ||
+    !Number.isSafeInteger(raw.id) ||
+    raw.id <= 0 ||
+    raw.full_name !== expectedName
+  ) {
+    return undefined
+  }
+  return { id: raw.id, full_name: raw.full_name }
+}
+
+const completeArtifactWorkflowRun = (
+  value: unknown
+):
+  | {
+      id: number
+      head_sha: string
+      repository_id: number
+      head_repository_id: number
+    }
+  | undefined => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+  const raw = value as Record<string, unknown>
+  if (
+    typeof raw.id !== "number" ||
+    !Number.isSafeInteger(raw.id) ||
+    raw.id <= 0 ||
+    typeof raw.head_sha !== "string" ||
+    !/^[0-9a-f]{40}$/.test(raw.head_sha) ||
+    typeof raw.repository_id !== "number" ||
+    !Number.isSafeInteger(raw.repository_id) ||
+    raw.repository_id <= 0 ||
+    typeof raw.head_repository_id !== "number" ||
+    !Number.isSafeInteger(raw.head_repository_id) ||
+    raw.head_repository_id <= 0
+  ) {
+    return undefined
+  }
+  return {
+    id: raw.id,
+    head_sha: raw.head_sha,
+    repository_id: raw.repository_id,
+    head_repository_id: raw.head_repository_id,
+  }
+}
 
 export const fetchAdoptionReference = (
   expected: BaseRef = resolveBaseRef(),
@@ -541,27 +570,91 @@ export const fetchAdoptionReference = (
   }
   const resolved = api ?? defaultAdoptionApi()
   const artifacts = resolved.artifacts(reference.repository)
-  const artifact = artifacts.find(({ id }) => id === reference.artifactId)
-  if (!artifact) {
+  if (!Array.isArray(artifacts)) {
+    throw new Error("adoption transition reference artifact metadata is not an array")
+  }
+  const matches = artifacts.filter(
+    (item) =>
+      typeof item === "object" &&
+      item !== null &&
+      (item as { id?: unknown }).id === reference.artifactId
+  )
+  if (matches.length === 0) {
     throw new Error(
       `missing adoption transition reference artifact ${reference.artifactId} of run ${reference.runId} for ${reference.repository}`
     )
   }
-  if (artifact.expired) {
+  if (matches.length !== 1) {
     throw new Error(
-      `adoption transition reference artifact ${reference.artifactId} of run ${reference.runId} is expired`
+      `ambiguous adoption transition reference artifact ${reference.artifactId} of run ${reference.runId}: found ${matches.length} candidates`
     )
   }
-  const run = resolved.run(reference.repository, reference.runId)
+  const artifact = matches[0] as Artifact
   const fixedProblems: string[] = []
+  if (artifact.name !== INVENTORY_ARTIFACT) {
+    fixedProblems.push(`artifact name ${String(artifact.name)} is not ${INVENTORY_ARTIFACT}`)
+  }
+  if ((artifact as { expired?: unknown }).expired !== false) {
+    fixedProblems.push(
+      `artifact expired field must be explicitly false (got ${String((artifact as { expired?: unknown }).expired)})`
+    )
+  }
+  const artifactRun = completeArtifactWorkflowRun(
+    (artifact as { workflow_run?: unknown }).workflow_run
+  )
+  if (artifactRun === undefined) {
+    fixedProblems.push("artifact workflow_run metadata is incomplete")
+  } else {
+    if (artifactRun.id !== reference.runId) {
+      fixedProblems.push(`artifact run id ${artifactRun.id} is not ${reference.runId}`)
+    }
+    if (artifactRun.head_sha !== reference.headSha) {
+      fixedProblems.push(
+        `artifact run head SHA ${artifactRun.head_sha} differs from ${reference.headSha}`
+      )
+    }
+  }
+  const run = resolved.run(reference.repository, reference.runId)
   if (run.id !== reference.runId) {
     fixedProblems.push(`run id ${run.id} is not the fixed ${reference.runId}`)
   }
+  if (run.path !== PRODUCT_CI_WORKFLOW) {
+    fixedProblems.push(`wrong workflow ${String(run.path)}`)
+  }
   if (run.event !== "pull_request") {
-    fixedProblems.push(`run event ${run.event} is not pull_request`)
+    fixedProblems.push(`run event ${String(run.event)} is not pull_request`)
+  }
+  if (run.status !== "completed" || run.conclusion !== "success") {
+    fixedProblems.push(`run not successful (${String(run.status)}/${String(run.conclusion)})`)
   }
   if (run.head_sha !== reference.headSha) {
     fixedProblems.push(`run head SHA ${run.head_sha} differs from ${reference.headSha}`)
+  }
+  const runRepository = completeRepository(run.repository, reference.repository)
+  const runHeadRepository = completeRepository(run.head_repository, reference.repository)
+  if (runRepository === undefined) {
+    fixedProblems.push("run repository metadata is incomplete or differs from the reference")
+  }
+  if (runHeadRepository === undefined) {
+    fixedProblems.push("run head repository metadata is incomplete or differs from the reference")
+  }
+  if (
+    runRepository !== undefined &&
+    runHeadRepository !== undefined &&
+    runRepository.id !== runHeadRepository.id
+  ) {
+    fixedProblems.push("run and head repository ids differ")
+  }
+  if (artifactRun !== undefined) {
+    if (runRepository !== undefined && artifactRun.repository_id !== runRepository.id) {
+      fixedProblems.push("artifact repository id differs from its run")
+    }
+    if (
+      runHeadRepository !== undefined &&
+      artifactRun.head_repository_id !== runHeadRepository.id
+    ) {
+      fixedProblems.push("artifact head repository id differs from its run")
+    }
   }
   const selection = selectInventoryArtifacts({
     baseSha: reference.headSha,
@@ -570,6 +663,11 @@ export const fetchAdoptionReference = (
     runs: new Map([[run.id, run]]),
   })
   fixedProblems.push(...selection.errors)
+  if (selection.candidates !== 1 || selection.valid.length !== 1) {
+    fixedProblems.push(
+      `expected one exact valid adoption reference candidate, got ${selection.candidates} candidate(s) and ${selection.valid.length} valid`
+    )
+  }
   if (fixedProblems.length > 0) {
     throw new Error(
       `invalid adoption transition reference artifact ${reference.artifactId} of run ${reference.runId}: ${fixedProblems.join("; ")}`
@@ -577,9 +675,10 @@ export const fetchAdoptionReference = (
   }
   let inventory: Inventory
   try {
-    inventory = parseInventory(
-      (resolved.download ?? defaultAdoptionApi().download ?? (() => null))(artifact)
-    )
+    const download =
+      resolved.download ??
+      ((candidate: Artifact) => fetchInventory(ADOPTION_REFERENCE.repository, candidate))
+    inventory = parseInventory(download(artifact))
   } catch (error) {
     throw new Error(
       `Invalid adoption transition reference inventory for artifact ${reference.artifactId}: ${errorText(error)}`,

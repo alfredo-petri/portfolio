@@ -15,7 +15,6 @@ import { dirname, join, relative } from "node:path"
 import { describe, it } from "node:test"
 
 import {
-  classify,
   divide,
   type Exceptions,
   type ExecutionContext,
@@ -24,7 +23,6 @@ import {
   type Project,
   PROJECTS,
   type RemovalDeclaration,
-  readSources,
   runbookProject,
   ROOT,
   RUNBOOK_FILE,
@@ -58,7 +56,6 @@ import {
   type UnitReport,
   type VitestEvidence,
 } from "./suite-report.mts"
-import { Repository } from "./suite-files.mts"
 import suiteReporter from "./suite-reporter.mts"
 
 for (const key of Object.keys(process.env)) {
@@ -2975,7 +2972,17 @@ describe("real runner evidence and stable context dimensions", () => {
         assert.equal(typeof entry.file, "string")
         return relative(root, entry.file as string).replaceAll("\\", "/")
       })
-      const plannedDom = classify(readSources(new Repository(root), [])).get("dom") ?? []
+      const classified = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "--eval",
+          'import { classify, readSources } from "./scripts/suite-projects.mts"; process.stdout.write(JSON.stringify(classify(readSources()).get("dom") ?? []))',
+        ],
+        { cwd: root, env: { ...cleanEnv(), ASTRO_TELEMETRY_DISABLED: "1" }, encoding: "utf8" }
+      )
+      assert.equal(classified.status, 0, classified.stderr)
+      const plannedDom = JSON.parse(classified.stdout) as string[]
       assert.deepEqual(
         [...listedFiles].sort(),
         [...plannedDom].sort(),
