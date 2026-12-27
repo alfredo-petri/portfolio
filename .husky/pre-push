@@ -1,3 +1,5 @@
-# The CI runs the whole suite; here only the types and the fast tests that the change may affect.
-pnpm type-check
-pnpm test:changed --quick
+#!/usr/bin/env sh
+set -eu
+# The CI runs the whole suite. This reads the refs Git sends on stdin, checks types and runs only
+# the fast tests affected by the commits being pushed; Docker and the database stay in the CI.
+exec node scripts/suite-run.mts push

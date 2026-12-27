@@ -29,15 +29,18 @@ export class Repository {
   readonly root: string
   // Tracked and new files, so that one that nobody added to Git yet counts too.
   readonly files: ReadonlySet<string>
+  // Paths that may no longer exist in the worktree, such as a dependency removed by this change.
+  private readonly known: ReadonlySet<string>
   private readonly entries = new Map<string, string>()
   private readonly sources = new Map<string, string>()
 
-  constructor(root: string) {
+  constructor(root: string, extraFiles: Iterable<string> = []) {
     this.root = root
     const listed = git(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
     this.files = new Set(
       listed.split("\0").filter((file) => file !== "" && existsSync(resolve(root, file)))
     )
+    this.known = new Set([...this.files, ...extraFiles])
     for (const file of this.files) {
       if (!/^(?:apps|packages)\/[^/]+\/package\.json$/.test(file)) continue
       const { name, exports = {} } = JSON.parse(this.source(file)) as Manifest
@@ -69,7 +72,7 @@ export class Repository {
     const candidates = bases.flatMap((base) =>
       ["", ".ts", ".tsx", "/index.ts"].map((end) => `${base}${end}`)
     )
-    return candidates.find((candidate) => candidate !== file && this.files.has(candidate))
+    return candidates.find((candidate) => candidate !== file && this.known.has(candidate))
   }
 
   private named(file: string, pattern: RegExp): string[] {

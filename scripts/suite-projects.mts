@@ -11,6 +11,50 @@ export const DURATIONS_FILE = "scripts/suite-durations.json"
 export const EXCEPTIONS_FILE = "scripts/suite-exceptions.json"
 
 export type Runner = "vitest" | "node" | "playwright"
+export type OutcomeStatus = "passed" | "failed" | "skipped" | "todo"
+export type ExecutionContext = {
+  runner: Runner
+  // Sorted [key, value] pairs of the effective environment of the part; arrays keep unusual keys
+  // such as __proto__ safe in JSON.
+  environment: [string, string][]
+  // Declared variant (Nginx image), runtime mode and browser project (Playwright), or slice part.
+  variant?: string
+  mode?: string
+  project?: string
+  slice?: string
+}
+export type ContextRule = {
+  runner?: Runner
+  variant?: string
+  mode?: string
+  project?: string
+  slice?: string
+  environment?: [string, string][]
+}
+export type TestIdentity = { file: string; groups: string[]; title: string }
+export type SkipDeclaration = {
+  file: string
+  groups: string[]
+  title: string
+  reason: string
+  context?: ContextRule
+}
+export type RemovalDeclaration = {
+  file: string
+  groups: string[]
+  title: string
+  reason: string
+  context?: ContextRule
+}
+export type SupportDeclaration = { file: string; reason: string }
+export type ExclusiveRule = {
+  file?: string
+  groups: string[]
+  title: string
+  // Parts where the test actually runs; the other parts must report it as skipped/todo.
+  parts: string[]
+  reason: string
+}
 
 // How a project is divided:
 // - shards: each file runs in one part, balanced by the measured durations;
@@ -46,6 +90,8 @@ export type Project = {
   division: Division
   // Declared partitions of files that would exceed the job limit alone.
   split?: readonly Split[]
+  // Tests that run only in declared parts of a sliced file.
+  exclusive?: readonly ExclusiveRule[]
   // Files that the runner executes at the same time; Vitest and Playwright decide on their own.
   concurrency?: number
   // Projects, or parts of one, that share a job. By default each part has its own.
@@ -83,6 +129,16 @@ export const runbookProject: Project = {
     // The equivalent-verdict proofs and the sample also run with the scan, not only the harmful mutants.
     env: { PORTFOLIO_RUNBOOK_MUTANTS: "all" },
   },
+  exclusive: [
+    {
+      file: RUNBOOK_FILE,
+      groups: ["mistakes in the restoration runbook (Spec 004, 8.2)"],
+      title: "knows every function that each scenario runs",
+      parts: ["1/3"],
+      reason:
+        "The function-reach trace runs once, in part 1; the other parts report it as skipped by design",
+    },
+  ],
   needs: { install: true },
   timeout: 12,
 }
@@ -189,7 +245,7 @@ const METADATA_PROJECTS: readonly Project[] = [
     runner: "node",
     summary: "Compose stacks, telemetry, firewall and units under systemd in containers",
     include: ["infra/compose/test/integration/*.test.mts"],
-    division: { kind: "shards", total: 4 },
+    division: { kind: "shards", total: 5 },
     concurrency: 1,
     needs: { docker: true, postgresImage: true },
     timeout: 20,
@@ -293,21 +349,134 @@ const TEST_RUNNERS = ["node:test", "vitest", "@playwright/test"]
 const TEST_SUPPORT = /(?:^|\/)(?:test|testing|helpers|fixtures)\//
 
 export type Exceptions = {
-  // Tests that may not run, in every variant named here; the name of the test follows the variant.
-  skips: { file: string; reason: string; variants: string[]; tests: string[] }[]
-  // Tests removed on purpose since the base; without `test`, the whole file.
-  removals: { file: string; test?: string; reason: string }[]
+  // Tests that may not run, each exact identity and context, with a reason.
+  skips: SkipDeclaration[]
+  // Exact removal authorizations, limited to one transition.
+  removals: RemovalDeclaration[]
   // Files that use a test runner without being a test or a helper of one.
-  support: { file: string; reason: string }[]
+  support: SupportDeclaration[]
 }
 
-export const readExceptions = (root = ROOT): Exceptions => {
-  const exceptions = JSON.parse(readFileSync(resolve(root, EXCEPTIONS_FILE), "utf8")) as Exceptions
-  for (const { file, reason } of Object.values(exceptions).flat()) {
-    if (!reason) throw new Error(`${EXCEPTIONS_FILE}: ${file} has no reason`)
+const contextKeys = ["runner", "variant", "mode", "project", "slice", "environment"] as const
+
+const validateContext = (raw: unknown, where: string): ContextRule | undefined => {
+  if (raw === undefined) return undefined
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} context is not an object`)
   }
-  return exceptions
+  const value = raw as Record<string, unknown>
+  for (const key of Object.keys(value)) {
+    if (!contextKeys.includes(key as (typeof contextKeys)[number])) {
+      throw new Error(`${EXCEPTIONS_FILE}: ${where} has unknown context key ${key}`)
+    }
+  }
+  if (
+    value.runner !== undefined &&
+    !["vitest", "node", "playwright"].includes(String(value.runner))
+  ) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} has invalid runner`)
+  }
+  for (const key of ["variant", "mode", "project", "slice"] as const) {
+    if (value[key] !== undefined && typeof value[key] !== "string") {
+      throw new Error(`${EXCEPTIONS_FILE}: ${where} has invalid ${key}`)
+    }
+  }
+  if (value.environment !== undefined) {
+    if (!Array.isArray(value.environment)) {
+      throw new Error(`${EXCEPTIONS_FILE}: ${where} environment is not an array`)
+    }
+    for (const entry of value.environment) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== "string" ||
+        typeof entry[1] !== "string"
+      ) {
+        throw new Error(`${EXCEPTIONS_FILE}: ${where} has malformed environment entry`)
+      }
+    }
+  }
+  return value as ContextRule
 }
+
+const validateDeclaration = (raw: unknown, where: string): SkipDeclaration | RemovalDeclaration => {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} is not an object`)
+  }
+  const value = raw as Record<string, unknown>
+  const allowed = ["file", "groups", "title", "reason", "context"]
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key))
+      throw new Error(`${EXCEPTIONS_FILE}: ${where} has unknown key ${key}`)
+  }
+  if (typeof value.file !== "string" || !value.file) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} has no file`)
+  }
+  if (!Array.isArray(value.groups) || value.groups.some((group) => typeof group !== "string")) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} has invalid groups`)
+  }
+  if (typeof value.title !== "string" || !value.title) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} has no title`)
+  }
+  if (typeof value.reason !== "string" || !value.reason.trim()) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${value.file} has no reason`)
+  }
+  const context = validateContext(value.context, where)
+  return {
+    file: value.file,
+    groups: [...(value.groups as string[])],
+    title: value.title,
+    reason: value.reason,
+    ...(context === undefined ? {} : { context }),
+  }
+}
+
+export const parseExceptions = (text: string): Exceptions => {
+  const raw = JSON.parse(text) as unknown
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error(`${EXCEPTIONS_FILE}: expected an object`)
+  }
+  const value = raw as Record<string, unknown>
+  const allowed = ["skips", "removals", "support"]
+  for (const key of Object.keys(value)) {
+    if (!allowed.includes(key)) throw new Error(`${EXCEPTIONS_FILE}: unknown key ${key}`)
+  }
+  if (
+    !Array.isArray(value.skips) ||
+    !Array.isArray(value.removals) ||
+    !Array.isArray(value.support)
+  ) {
+    throw new Error(`${EXCEPTIONS_FILE}: skips, removals and support must be arrays`)
+  }
+  const skips = value.skips.map(
+    (entry, index) => validateDeclaration(entry, `skips[${index}]`) as SkipDeclaration
+  )
+  const removals = value.removals.map(
+    (entry, index) => validateDeclaration(entry, `removals[${index}]`) as RemovalDeclaration
+  )
+  const support = value.support.map((entry, index) => {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new Error(`${EXCEPTIONS_FILE}: support[${index}] is not an object`)
+    }
+    const item = entry as Record<string, unknown>
+    if (Object.keys(item).some((key) => !["file", "reason"].includes(key))) {
+      throw new Error(`${EXCEPTIONS_FILE}: support[${index}] has unknown key`)
+    }
+    if (
+      typeof item.file !== "string" ||
+      !item.file ||
+      typeof item.reason !== "string" ||
+      !item.reason.trim()
+    ) {
+      throw new Error(`${EXCEPTIONS_FILE}: support[${index}] needs a file and a reason`)
+    }
+    return { file: item.file, reason: item.reason }
+  })
+  return { skips, removals, support }
+}
+
+export const readExceptions = (root = ROOT): Exceptions =>
+  parseExceptions(readFileSync(resolve(root, EXCEPTIONS_FILE), "utf8"))
 
 // A test with another name or extension: it uses a runner, and no test nor configuration uses it.
 export const strayTests = (repository: Repository, support: Exceptions["support"]): string[] => {
@@ -409,6 +578,26 @@ export const classify = (
     }
     if (project.split && project.split.length > 0 && division.kind !== "shards") {
       problems.push(`the project ${name} can split files only with shards`)
+    }
+    if (project.exclusive && project.exclusive.length > 0 && division.kind !== "slices") {
+      problems.push(`the project ${name} can declare exclusive tests only with slices`)
+    }
+    for (const rule of project.exclusive ?? []) {
+      if (
+        !rule.title ||
+        rule.groups.length === 0 ||
+        rule.parts.length === 0 ||
+        !rule.reason.trim()
+      ) {
+        problems.push(`the project ${name} has an incomplete exclusive rule`)
+      }
+      const validParts =
+        division.kind === "slices"
+          ? Array.from({ length: division.total }, (_, index) => `${index + 1}/${division.total}`)
+          : []
+      if (rule.parts.some((part) => !validParts.includes(part)) || validParts.length === 0) {
+        problems.push(`the project ${name} has an exclusive rule for an unknown part`)
+      }
     }
     for (const splitFile of splitPartsOf(project).keys()) {
       if (!own.includes(splitFile))

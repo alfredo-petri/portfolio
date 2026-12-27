@@ -23,7 +23,7 @@ export type NodeResult = {
   nesting: number
   // "test", "suite", or "file" for the total of a file.
   kind: string
-  status: "passed" | "failed" | "skipped"
+  status: "passed" | "failed" | "skipped" | "todo"
   durationMs: number
   message?: string
 }
@@ -53,7 +53,8 @@ export default async function* suiteReporter(source: AsyncIterable<TestEvent>) {
       name: data.name ?? "",
       nesting: data.nesting ?? 0,
       kind: details?.type ?? "test",
-      status: type === "test:fail" ? "failed" : data.skip || data.todo ? "skipped" : "passed",
+      status:
+        type === "test:fail" ? "failed" : data.todo ? "todo" : data.skip ? "skipped" : "passed",
       durationMs: details?.duration_ms ?? 0,
       ...(details?.error ? { message: describeError(details.error) } : {}),
     }
