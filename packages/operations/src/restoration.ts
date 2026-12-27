@@ -398,7 +398,9 @@ const loadExistingBatches = async ({
     const conflict = keys.find((key) => baseKeyOf(key) !== key)
     if (conflict !== undefined) {
       alert?.({ code: "erasure-batch-rejected", source: source.kind, key: conflict })
-      throw new Error(`erasure batch ${baseKeyOf(conflict)} has two signed versions`)
+      throw new Error(
+        `erasure batch ${baseKeyOf(conflict)} has two signed versions, or a copy that lost its envelope`
+      )
     }
     for (const key of keys) {
       let parsed: { envelope: ErasureEnvelope; entries: ErasureEntry[] }

@@ -71,7 +71,7 @@ const PLACEHOLDERS: Record<string, string> = {
   "<diretório do backup>": "$RUNBOOK_ROOT/backups/20261224T120000Z-local",
   "<id do backup>": "20261224T120000Z-local",
   "<apelido do proprietário>": "owner",
-  "<erasures/key ou hold/key>": "erasures/20260101T000000000Z-key",
+  "<erasures/key, hold/key ou local/key>": "erasures/20260101T000000000Z-key",
   "<código>": "0123456789ab",
 }
 

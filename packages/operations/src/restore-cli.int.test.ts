@@ -421,9 +421,9 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     const daily = sets.stdout.split("\n").find((set) => set.startsWith("daily/"))!
     const fetched = await run("fetch-backup", ["--set", daily])
     // The operator compares both counts right before the load.
-    const complete = /^batches in the storage: (.+)$/m.exec(sets.stdout)
+    const complete = /^batches in the storage: .+$/m.exec(sets.stdout)
     expect(complete, sets.stdout).not.toBeNull()
-    if (fetched.code === 0) expect(fetched.stdout).toContain(`erasure batches: ${complete![1]}`)
+    if (fetched.code === 0) expect(fetched.stdout.split("\n")).toContain(complete![0])
     return fetched
   }
 
@@ -1972,7 +1972,7 @@ sleep 30
     expect((await run("fetch-backup", [...aside, "--confirm", code])).code).toBe(0)
     const again = await fetchBackup()
     expect(again.code, again.stderr).toBe(0)
-    expect(again.stdout).toContain(`incomplete erasure batch already set aside: erasures/${key}`)
+    expect(again.stdout).toContain(`\nerasure batch already set aside: erasures/${key}`)
     codeOf(await run("restore-backup", ["load", "--dry-run"]))
   }, 180_000)
 
@@ -2122,6 +2122,42 @@ sleep 30
     expect(conflict.code).toBe(1)
     expect(conflict.stderr).toContain("erasure batch kept-batch has two signed versions")
     await refusesWithout("hold/kept-batch.2", last.coverageAt)
+  }, 180_000)
+
+  it("does not restore while a copy of hold/ lost its envelope, even with an intact one", async () => {
+    const last = await exportErasures()
+    const storage = bucketStorage()
+    const other = await batchOfAnErasureKnownNowhereElse(last.key, last.coverageAt)
+    for (const file of ["ciphertext.age", "envelope.json"]) {
+      const bytes = await storage.getObject(`erasures/${last.key}/${file}`)
+      await storage.putObject(`hold/kept-batch/${file}`, new Uint8Array(bytes))
+    }
+    await storage.putObject("hold/incident/kept-batch/ciphertext.age", other.ciphertext)
+    await storage.putObject("hold/incident/kept-batch/envelope.json", new Uint8Array())
+    for (const _ of ["first", "second"]) {
+      const lost = await fetchBackup()
+      expect(lost.code).toBe(1)
+      expect(lost.stderr).toContain(
+        "hold/kept-batch.2 (it had a signed envelope at hold/incident/kept-batch and lost a part"
+      )
+    }
+    await refusesWithout("hold/kept-batch.2", last.coverageAt)
+  }, 180_000)
+
+  it("goes on after the owner rejects the copy of hold/ that contradicts erasures/", async () => {
+    const last = await exportErasures()
+    const storage = bucketStorage()
+    const other = await batchOfAnErasureKnownNowhereElse(last.key, last.coverageAt)
+    const envelope = new TextEncoder().encode(other.envelope)
+    await storage.putObject(`hold/incident/${last.key}/ciphertext.age`, other.ciphertext)
+    await storage.putObject(`hold/incident/${last.key}/envelope.json`, envelope)
+    const conflict = await fetchBackup()
+    expect(conflict.code).toBe(1)
+    expect(conflict.stderr).toContain(`erasures/${last.key} and hold/${last.key}`)
+    await refusesWithout(`hold/${last.key}`, last.coverageAt)
+    expect((await fetchBackup()).stdout).toContain(
+      "hold/: 1 in the storage = 0 in the union + 1 only set aside + 0 expired meanwhile"
+    )
   }, 180_000)
 
   // A backup of the host as the Compose job makes it, which has no way to the storage.

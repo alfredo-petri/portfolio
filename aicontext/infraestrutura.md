@@ -488,7 +488,13 @@ O pacote [`@portfolio/operations`](../packages/operations/src/restoration.ts) co
   - `.acquiring` sai quando o lote fica completo ou quando falta uma parte com o lock ainda valendo, o que grava a perda de vez. Se o lock já tinha acabado, valem as três provas acima.
   - A chave não prova que o lote é o mesmo. A cada download, o envelope do R2 é comparado também com o de uma cópia íntegra; o ciphertext não é baixado de novo, porque o envelope fixa o hash dele. Um envelope diferente vira outra versão, em `<key>.2`, e bloqueia até o proprietário escolher.
   - **Conflito não expira.** As três provas de expiração só valem para uma chave com uma única versão. O fim do lock, um lote mais novo, a ordem de chegada ou o desaparecimento de uma das versões não o resolvem. O que já expirou fica em `WORK/expired`, só para comparar: se outra versão da chave aparecer depois, em qualquer fonte, ele volta como conflito.
-  - **Todas as cópias contam.** Em `hold/`, o lote é lido de qualquer diretório que termine em `<key>/`, e nenhuma cópia é dispensada antes de responder. A mesma chave em duas fontes (`erasures/`, `hold/` e `local/`) precisa ter o mesmo envelope, o que o `load` confere de novo.
+  - **Todas as cópias contam.** Em `hold/`, o lote é lido de qualquer diretório que termine em `<key>/`. Cada cópia que a listagem mostra com envelope responde por si: ou o envelope dela é igual ao de uma versão que está em `WORK`, ou ela fica como outra versão, ou como perda. Uma cópia íntegra não responde por outra que deu 404 ou veio vazia, inclusive quando a íntegra é a de `WORK`, de um download anterior.
+    - Antes do primeiro pedido, a cópia ainda não comparada ganha o seu diretório (`<key>.2`, ...), e `.places` diz de onde ela é. Ele só sai se a cópia responder com um envelope conhecido ou se o proprietário decidir sobre ela. Só a própria cópia se repara: o envelope de outro lugar não ocupa o diretório dela.
+    - Os lugares cujo lote já está completo em `WORK` ficam em `.comparing`, um arquivo por fonte, até o fim da comparação. Se o download parar antes, o `load` recusa, e o que a próxima listagem não mostrar mais vira perda.
+    - A única falta explicada é a do ciclo de vida: 404 em `erasures/`, com o lock vencido pela data do R2 e o lote já completo em `WORK`. Um envelope vazio nunca é.
+    - Quando o envelope é igual, o ciphertext da cópia não é pedido. Um ciphertext que a listagem nunca mostrou com envelope não é uma cópia assinada.
+  - **O que o R2 tem e onde foi parar.** O download classifica cada chave completa da listagem: na união, só retirada pelo proprietário, ou expirada no meio. O que não cabe em nenhuma das três é uma recusa. A contagem é por chave, como a de `--list`, então duas cópias em `hold/` valem uma.
+  - A mesma chave em duas fontes (`erasures/`, `hold/` e `local/`) precisa ter o mesmo envelope, o que o `load` confere de novo.
   - **Lotes do host.** Os backups locais gravam o seu lote em `/var/lib/portfolio/erasures`, e o manual não o envia ao R2. Eles entram pela mesma aquisição, como a fonte `local/`. O envelope é o primeiro arquivo gravado ali: um diretório sem ele perdeu uma parte.
 - **Falhas fechadas e perda total:** lote ausente ≠ lote vazio válido (`entries: []`, `sequence: 0` assinado), assinatura/hash inválidos, `sequence` menor que o manifesto, `coverageAt` anterior ao snapshot, intervalo residual acima do limite e `hold/` antigo são recusados. Com o banco original acessível a exportação final é obrigatória após parar escritas e sua falha recusa a restauração mesmo com confirmação; o proprietário só pode aceitar intervalo sem cobertura em perda total simulada, com confirmação explícita cuja auditoria registra motivo e intervalo (nunca assinatura/envelope inválidos). Em perda total a restauração exige `incident` com evidência de revogação GitHub confirmada ou declaração explícita `noIncident: true`; omitir `incident` falha antes de tocar o alvo.
 - **Configuração e incidente:** o inventário externo do proprietário escolhe somente a versão vigente (`activeVersion >= minimumVersion`), exige publicação concluída e nunca retrocede para versão anterior quando a nova falta ou está adulterada; um backup v4 com v5 vigente usa apenas v5, mantendo a prova de integridade histórica de v4. Em incidente, a evidência da revogação das autorizações GitHub é exigida antes da restauração; depois da fusão, o owner só volta pelo bootstrap explícito.
@@ -633,7 +639,7 @@ Para um lote não há comando que mostre as entradas: guarde a chave citada.
 
 1. Não edite nem apague linha do registro, operação, evento ou mensagem. Isso calaria o erro, mas a fonte apagada pode ser a única prova de que uma das mensagens foi eliminada, e um backup anterior a traria de volta.
 2. Não rode migração, não restaure um backup nem descarte o banco ou uma origem isolada. Enquanto os jobs estiverem parados, só este banco tem as eliminações posteriores ao último lote.
-3. Não tente retirar um lote íntegro da união: `--set-aside` só aceita lote danificado.
+3. Não tente retirar um lote íntegro da união: `--set-aside` recusa. A única exceção é a chave com duas versões assinadas, em que o proprietário escolhe qual fica (veja [Lote danificado que o R2 já não tem](#lote-danificado-que-o-r2-já-não-tem)), e não é este caso.
 4. Guarde a linha do journal, o resultado da consulta e, na restauração, as chaves dos lotes.
 5. Avise o proprietário logo. Os backups anteriores ao dano podem mostrar qual mensagem o pedido tinha, e têm prazo. Por padrão, `daily/` expira em 8 dias no R2, e backups manuais e lotes locais saem do host em 7. A cópia para `hold/` é dele, com o token administrativo.
 6. O reparo precisa de uma correção revisada no produto, com teste, que não perca nenhuma eliminação comprovada. Até lá, os jobs continuam parados de propósito.
@@ -668,8 +674,9 @@ Siga na ordem. Cada bloco é um subshell que carrega `~/portfolio-restore.sh` e 
 
 | Comando | Efeito |
 | --- | --- |
-| `fetch-backup --list` e `--set <conjunto>` | Baixa e confere um conjunto do R2, inclusive de `hold/`, ou confere o que já está em `WORK` (`local/<id>`), e baixa os pacotes `config/` necessários e todos os lotes do host, de `erasures/` e `hold/`. Só precisa do token de leitura. Repita para completar, reparar ou trazer o lote final |
-| `fetch-backup --set-aside <erasures\|hold\|local>/<key>` | Tira da união um lote danificado que o R2 já não tem |
+| `fetch-backup --list` e `--set <conjunto>` | Baixa e confere um conjunto do R2, inclusive de `hold/`, ou confere o que já está em `WORK` (`local/<id>`), e traz os pacotes `config/` necessários e todos os lotes do host, de `erasures/` e `hold/`. Só precisa do token de leitura. Repita para completar, reparar ou trazer o lote final |
+| `fetch-backup --set local/<id> --offline` | Faz a conferência de um backup deste host sem perguntar nada ao R2 (veja [Baixar](#3-baixar)). Não autoriza o `load` nem dispensa a exportação final |
+| `fetch-backup --set-aside <erasures\|hold\|local>/<key>` | Tira da união um lote danificado que nada repara, ou uma das versões de uma chave em conflito, mesmo íntegra. Não dá cobertura e pede as credenciais do R2 (veja [Lote danificado que o R2 já não tem](#lote-danificado-que-o-r2-já-não-tem)) |
 | `restore-backup config` | Grava a configuração vigente decifrada em um arquivo `0600` novo |
 | `restore-backup load` | Restaura em banco novo, vazio e provisionado |
 | `restore-backup merge` | Aplica as eliminações e remove sessões, tokens e concessões, em uma só transação |
@@ -1454,7 +1461,7 @@ job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work host inventory.json" \
 
 Nos três casos o comando confere a assinatura e os arquivos do conjunto e traz o resto: o pacote de `config/` da versão gravada nele, só para provar a integridade, o vigente, que é o único instalado, e **todos os lotes** de `erasures/`, de `hold/` e deste host.
 
-**Lotes deste host.** Cada backup local deixa um lote em `/var/lib/portfolio/erasures`, e o manual não o envia ao R2: ele pode ser o único a saber de uma eliminação, qualquer que seja o conjunto escolhido. O download copia todos para `$WORK/local`, confere cada um e os mantém mesmo que o host os remova depois do prazo. Em um host novo o diretório não existe, e a saída diz `local=0`. Se o host original ainda pode ser lido, traga o diretório dele para o mesmo caminho antes do download, com o dono e as permissões. Um diretório que existe e não pode ser lido recusa.
+**Lotes deste host.** Cada backup local deixa um lote em `/var/lib/portfolio/erasures`, e o manual não o envia ao R2: ele pode ser o único a saber de uma eliminação, qualquer que seja o conjunto escolhido. O download copia todos para `$WORK/local`, confere cada um e os mantém mesmo que o host os remova depois do prazo. Em um host novo o diretório não existe, e a saída diz `local=0`. Se o host original ainda pode ser lido, traga o diretório dele para o mesmo caminho antes do download, com o dono e as permissões. Um diretório que existe e não pode ser lido recusa. O lote que ainda está lá sem envelope também bloqueia, mesmo com a cópia íntegra de antes em `$WORK/local`.
 
 `WORK` só aceita um conjunto; para trocar, antes do `load`, apague `$WORK/backup`.
 
@@ -1462,9 +1469,15 @@ Confira na saída o `id` do backup e a última `coverage`. Com o banco original 
 
 Compare `TMP_SIZE` com o tamanho de `$WORK/backup/database.dump.age`: ele precisa ser maior, e `MEMORY` precisa de três vezes o tamanho do dump mais 512 MB. Ajuste os dois em `~/portfolio-restore.sh` se for preciso. O dump em claro só existe nesse `tmpfs`, que não usa swap porque o job não tem swap, e some com o contêiner, mesmo com `SIGKILL`; `load` recusa um diretório em disco.
 
-**Cópia em `hold/`.** O comando lê os dois formatos: o de `daily/`, com os arquivos em `<id>/`, e o de um backup local, com todos juntos. Um lote pode estar em qualquer diretório de `hold/`, desde que termine em `<key>/`. Todas as cópias da mesma chave são comparadas: se uma difere, o download recusa, como em "duas versões" (veja "Falhas comuns"). Um `hold/` antigo cobre só até o último lote guardado. Se os posteriores já expiraram, vale a regra do passo 6: exportar do banco original ou, em perda total, `acceptUncovered`.
+**Cópia em `hold/`.** O comando lê os dois formatos: o de `daily/`, com os arquivos em `<id>/`, e o de um backup local, com todos juntos. Um lote pode estar em `hold/<key>/` ou em qualquer `hold/<caminho>/<key>/`. Todas as cópias que a listagem mostra são comparadas. Se uma difere, o download recusa por conflito; se uma perdeu o envelope, ela bloqueia e a mensagem diz o lugar (veja [Falhas comuns](#falhas-comuns)). Um `hold/` antigo cobre só até o último lote guardado. Se os posteriores já expiraram, vale a regra do passo 6: exportar do banco original ou, em perda total, `acceptUncovered`.
 
-**Sem o R2.** Só dá para restaurar um backup deste host, e nada prova que os lotes disponíveis são todos. Copie os pacotes `config-v<N>.json.enc` para `$WORK/config` e os outros lotes que tiver, cada um em `<key>/`, para `$WORK/erasures`, com o dono e as permissões dos demais. Depois de `place_backup`, no lugar dos downloads dos passos 3 e 6, use:
+**Sem o R2.** `--offline` só confere um backup deste host, `local/<id>`, e nada prova que os lotes disponíveis são todos. Ele não autoriza nem adianta o `load`, e **R2 indisponível não é perda total**:
+
+- **Com o banco original acessível**, a exportação final do passo 2 continua obrigatória, com o lote dela em `WORK`. Ela é gravada no R2: se não foi feita e baixada antes, espere o R2 voltar ou [abandone](#abandonar-a-restauração).
+- **Em perda total comprovada**, vale a autorização do [passo 6](#6-autorizar-e-carregar) como em qualquer outra: o intervalo sem cobertura só passa com `acceptUncovered` do proprietário, que precisa saber que o R2 não foi consultado.
+- `--set-aside` pede as credenciais do R2 mesmo aqui, inclusive para `local/<key>`. Só um lote danificado de `erasures/` ou `hold/` depende de o R2 responder, e espera por ele, assim como uma comparação que ele interrompeu (`comparison of ... did not finish`).
+
+Copie os pacotes `config-v<N>.json.enc` para `$WORK/config` e os outros lotes que tiver, cada um em `<key>/`, para `$WORK/erasures`, com o dono e as permissões dos demais. Depois de `place_backup`, no lugar dos downloads dos passos 3 e 6, use:
 
 ```sh
 (
@@ -1475,7 +1488,7 @@ job none "$OPS_IMAGE" restore "work host inventory.json" \
 )
 ```
 
-Ele faz as mesmas conferências sobre o que está no host, e a saída avisa que o R2 não foi consultado. Se o R2 voltar antes do `load`, repita o download normal.
+Ele faz as mesmas conferências sobre o que está no host, e a saída avisa que o R2 não foi consultado. Se o R2 voltar antes do `load`, o download normal volta a ser obrigatório.
 
 #### 4. Obter a configuração vigente
 
@@ -1565,7 +1578,15 @@ Crie `$KEYS/authorization.json`. Os instantes são UTC (`date -u +%FT%TZ` neste 
 | Perda total com intervalo sem cobertura, que o proprietário aceita | acrescente a `source`: `"acceptUncovered": { "reason": "<motivo>", "confirmedAt": "<instante>" }` |
 | Houve incidente | `"incident": { "confirmed": true, "evidence": "<referência da revogação no GitHub, sem token>" }` |
 
-**Baixe de novo, logo antes do `load`, com o mesmo conjunto do passo 3** (`local/<id>` também: o backup de `WORK` é conferido de novo). Um lote que sumiu de `WORK` desde o passo 3 volta, e nada mais acusaria a falta dele (veja "Limites"). Com o R2 acessível, compare as contagens: `batches in the storage`, lida do prefixo, precisa ser igual a `erasure batches`, do que foi baixado e conferido. Se diferirem, repita; se continuarem diferentes, não siga.
+**Baixe de novo, logo antes do `load`, com o mesmo conjunto do passo 3** (`local/<id>` também: o backup de `WORK` é conferido de novo). Um lote que sumiu de `WORK` desde o passo 3 volta, e nada mais acusaria a falta dele (veja "Limites"). Com o R2 acessível, confira duas coisas na saída:
+
+1. **A linha `batches in the storage` é a mesma no `--list` e no download.** Se diferirem, o bucket mudou entre os dois: repita e, se continuarem diferentes, não siga.
+2. **O download saiu sem erro, e a conta de cada prefixo fecha:** `<total> in the storage = <n> in the union + <n> only set aside + <n> expired meanwhile`.
+   - `only set aside` são chaves completas no R2 que o proprietário retirou por inteiro. Elas continuam lá por causa do lock, nunca entram na união, e a decisão não dá cobertura. A saída cita cada uma, e todas precisam estar na auditoria. Uma chave com uma versão retirada e outra válida conta na união e aparece como `another version of an erasure batch already set aside`.
+   - `expired meanwhile` são as que o ciclo de vida removeu durante o download.
+   - Qualquer outra diferença é um lote perdido, danificado ou em conflito: o download sai com erro e diz qual. Não siga.
+
+`erasure batches` é outra conta, a da união: ela inclui o lote que só `WORK` ainda tem, e pode ser maior que a do R2.
 
 ```sh
 (
@@ -1888,14 +1909,24 @@ Um lote que não confere bloqueia a restauração, e isso está certo: ele pode 
 - **Expiração:** o R2 comprova que o lock de `erasures/` acabou, o envelope confere e um lote mais novo tem cobertura posterior e sequência igual ou maior. Uma perda já vista antes do fim do lock não expira.
 - **Decisão do proprietário:** `--set-aside`, abaixo. É a única saída para o lote que não volta, inclusive em perda total.
 
-O comando recusa um lote íntegro, salvo se houver duas versões dele, um que ainda está inteiro no R2, um que só precisa de outra chave pública e um envio que parou antes do envelope, que nunca foi um lote:
+`--set-aside` vale para as três fontes: `erasures/<key>`, `hold/<key>` e `local/<key>`, com o número depois da chave se a mensagem o mostrar. O que ele aceita:
+
+| O que está em `WORK` | `--set-aside` |
+| --- | --- |
+| Lote danificado, ou cópia que perdeu o envelope | Aceita, se a mesma cópia não puder ser baixada inteira do R2; senão, manda baixar de novo |
+| Uma das versões de uma chave em conflito, na mesma fonte ou entre fontes | Aceita, **mesmo íntegra**: o proprietário escolhe qual sai. A que fica é um lote íntegro sem conflito, e já não pode ser retirada |
+| Lote íntegro sem conflito, mesmo ao lado de uma cópia perdida | Recusa |
+| Lote que só precisa de outra chave pública | Recusa: corrija o histórico de chaves |
+| Envio que parou antes do envelope | Recusa: nunca foi um lote |
+
+O comando precisa sempre das credenciais do R2 e não tem versão `--offline`: o código vale só para aquele bucket, e é nele que se procura a cópia inteira de um lote danificado. Um lote de `local/` não é procurado no R2, que não o tem; se o do host for consertado, basta baixar de novo.
 
 ```sh
 (
 set -eu
 . ~/portfolio-restore.sh
 job "$R2_NET" "$OPS_IMAGE" "r2 restore" work \
-  dist/cli/fetch-backup.js --set-aside <erasures/key ou hold/key> --dry-run
+  dist/cli/fetch-backup.js --set-aside <erasures/key, hold/key ou local/key> --dry-run
 )
 ```
 
@@ -1913,11 +1944,13 @@ Confirme:
 set -eu
 . ~/portfolio-restore.sh
 job "$R2_NET" "$OPS_IMAGE" "r2 restore" work \
-  dist/cli/fetch-backup.js --set-aside <erasures/key ou hold/key> --confirm <código>
+  dist/cli/fetch-backup.js --set-aside <erasures/key, hold/key ou local/key> --confirm <código>
 )
 ```
 
-Os arquivos ficam em `$WORK/rejected`, como evidência, e a decisão vai para a auditoria. Ela só vale para aqueles bytes: outra versão do mesmo lote volta a bloquear, e retirá-la guarda uma segunda cópia (`<key>.2`).
+Os arquivos ficam em `$WORK/rejected`, como evidência, e a decisão vai para a auditoria. Ela só vale para aqueles bytes: outra versão do mesmo lote volta a bloquear, e retirá-la guarda uma segunda cópia (`<key>.2`). Para uma cópia que perdeu o envelope, ela só vale para aquele lugar: se a cópia voltar com outro conteúdo, ou se outra se perder, é outra decisão.
+
+Depois, baixe de novo. O R2 continua a listar o que foi retirado, e o [passo 6](#6-autorizar-e-carregar) mostra como conferir a conta.
 
 #### Abandonar a restauração
 
@@ -1981,7 +2014,7 @@ declare_loss <código> <apelido do proprietário>
 
 A declaração fica em `LOSS`, ao lado de `MARK`: guarde-a com a auditoria. Ela é definitiva: o script com `LOST=no` não volta a valer. O stack continua fechado, e nada foi apagado.
 
-**Se a origem reaparecer antes da troca**, cada passo recusa, inclusive `release`, porque ela voltaria a ser um banco com dados pessoais sem registro nem descarte. A mesma prova da declaração é refeita antes de gravar `DONE`, e uma pergunta sem resposta também recusa. Pare e leve o caso ao proprietário: com ela no host, nenhum passo segue nem abandona, e este roteiro não tem um passo para desfazer a declaração nem para descartar esse volume. Não o ligue nem o apague por conta própria.
+**Se a origem reaparecer antes da troca**, cada passo recusa, inclusive `release`, porque ela voltaria a ser um banco com dados pessoais sem registro nem descarte. A mesma prova da declaração é refeita antes de gravar `DONE`, e uma pergunta sem resposta também recusa. **Pare e leve o caso ao proprietário.** Com ela no host, nenhum passo segue nem abandona, e o roteiro não tem, de propósito, um passo para desfazer a declaração nem para descartar esse volume. Não o ligue, não o apague e não edite a reserva por conta própria. O R2 fora do ar não muda isso, e não é motivo para declarar a perda.
 
 **Depois da troca, a origem não importa para o stack.** `release` pode ser repetido mesmo que ela tenha sumido entre a gravação de `DONE` e a subida: ele só confere o banco novo, a reserva e a vez do host. Não há como declarar perda nem voltar. Se a origem já estava registrada, o registro continua pendente (veja "Retomar"); se não estava, não há o que registrar, e guarde a evidência de que ela sumiu.
 
@@ -2015,11 +2048,13 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `is not the one that this restoration loaded` ou `the API or the worker is connected` | Suspeite da URL primeiro: pode ser o banco ativo. Nada foi alterado |
 | `an incomplete erasure batch is newer than the last valid one` | Um envio parou antes do envelope assinado, e o conteúdo dele não é confiável. Com o banco original acessível, exporte de novo e baixe. Em perda total, só `acceptUncovered` do proprietário aceita o intervalo |
 | `final erasure export sequence regressed` | Siga "Exportação final que regrediu" |
-| `incomplete erasure batch: <key> (it had a signed envelope and lost a part or was damaged ...)` | O R2 perdeu parte de um lote que o lock deveria proteger, ou a cópia em `WORK` está danificada e o R2 não a repara. Descubra com o proprietário o que aconteceu no bucket antes de seguir. Se a parte não voltar, siga "Lote danificado que o R2 já não tem" |
+| `incomplete erasure batch: <key> (it had a signed envelope and lost a part or was damaged ...)` | O R2 perdeu parte de um lote que o lock deveria proteger, ou a cópia em `WORK` está danificada e o R2 não a repara. Com `<key>.2` ou `at hold/...`, foi essa cópia que se perdeu, e a outra, íntegra, não responde por ela. Descubra com o proprietário o que aconteceu no bucket antes de seguir. Se a parte não voltar, siga [Lote danificado que o R2 já não tem](#lote-danificado-que-o-r2-já-não-tem) |
+| `erasure batch comparison of <fonte>/ did not finish` | O último download parou antes de comparar todas as cópias. Baixe de novo; `--offline` não resolve |
+| `erasure batch <key> was not brought` | O R2 lista um lote completo que não foi baixado nem retirado. Repita o download; se continuar, não siga e guarde a saída |
 | `nothing proves that a valid erasure batch covers one that was set aside` | O lote retirado podia saber de algo que os válidos não sabem. Com o banco original acessível, exporte de novo e baixe. Em perda total, só `acceptUncovered` do proprietário |
-| `erasure batch <key> has two signed versions: <key> and <key>.2` | Duas cópias da mesma chave têm envelopes diferentes: a de `WORK` e a do R2, dois lugares de `hold/` ou duas fontes, como `erasures/<key> and hold/<key>`. O lock impede que isso aconteça sozinho. As duas ficam em `WORK`, e a restauração recusa ambas, mesmo que o R2 volte atrás ou que o lock acabe. Descubra com o proprietário o que aconteceu no bucket. A que ele rejeitar sai com `--set-aside`, pelo nome que a mensagem dá, e o que ela sabia ainda precisa de cobertura. Depois, baixe de novo |
+| `erasure batch <key> has two signed versions: <key> and <key>.2` | Duas cópias da mesma chave têm envelopes diferentes: a de `WORK` e a do R2, dois lugares de `hold/` ou duas fontes, como `erasures/<key> and hold/<key>`. O lock impede que isso aconteça sozinho. No `load`, a mensagem é a mesma para uma cópia que perdeu o envelope: baixe de novo para saber qual é o caso. As duas ficam em `WORK`, e a restauração recusa ambas, mesmo que o R2 volte atrás ou que o lock acabe. Descubra com o proprietário o que aconteceu no bucket. A que ele rejeitar sai com `--set-aside`, mesmo íntegra, pelo nome que a mensagem dá (veja [Lote danificado que o R2 já não tem](#lote-danificado-que-o-r2-já-não-tem)), e o que ela sabia ainda precisa de cobertura. Depois, baixe de novo |
 | `the filesystem refused the operation (EACCES)` ou `(EIO)` em um lote | O arquivo existe e não pôde ser lido, o que não é o mesmo que faltar. Corrija a permissão ou o disco e repita: `--set-aside` também recusa |
-| `erasure batch <key> is invalid` | Baixe de novo: um lote truncado é trocado pelo do R2. Se a mensagem continuar, siga "Lote danificado que o R2 já não tem" |
+| `erasure batch <key> is invalid` | Baixe de novo: um lote truncado é trocado pelo do R2. Se a mensagem continuar, siga [Lote danificado que o R2 já não tem](#lote-danificado-que-o-r2-já-não-tem) |
 | `erasure export was published without ... erased messages that no operation names` no passo 2 | O banco original tem uma mensagem eliminada que nenhum lote consegue levar, e o backup pode trazê-la de volta. Não siga. O tratamento precisa da API no ar: traga o stack de volta pelo primeiro bloco de "Abandonar a restauração", siga [Uma mensagem eliminada que nenhum pedido nomeia](#uma-mensagem-eliminada-que-nenhum-pedido-nomeia) e recomece no passo 2 |
 | `conflict:` ou `erasure-conflict` | Duas fontes se contradizem sobre um pedido, o que um registro íntegro nunca produz. A eliminação é mantida. Investigue o registro da origem antes de confirmar |
 | `erasure operation <id> names two messages` | Escolher uma traria a outra de volta, então nada segue. A mensagem cita as duas fontes, que podem ser lotes ou tabelas do banco. Siga [Uma operação que nomeia duas mensagens](#uma-operação-que-nomeia-duas-mensagens) |

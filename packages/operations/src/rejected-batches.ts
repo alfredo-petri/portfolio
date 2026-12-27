@@ -4,8 +4,10 @@ import { basename, join } from "node:path"
 
 import {
   conflictsBetween,
+  getIfPresent,
   isNewerEnvelope,
   parseJson,
+  readPlaces,
   verifiedEnvelope,
 } from "./batch-acquisition.ts"
 import { toUtcTimestamp } from "./clock.ts"
@@ -83,6 +85,24 @@ const isDamaged = (directory: string, signingPublicKeys: SigningPublicKeys): boo
   return !verifyErasureEnvelope(raw, typeof entry === "string" ? entry : entry.publicKey)
 }
 
+// Two objects with the right names may be empty or damaged, and then nothing repairs the copy.
+const isBatchAt = async (
+  storage: S3ObjectStorage,
+  objects: readonly string[],
+  place: string,
+  signingPublicKeys: SigningPublicKeys
+): Promise<boolean> => {
+  const [envelopeKey, ciphertextKey] = [`${place}/envelope.json`, `${place}/ciphertext.age`]
+  if (!objects.includes(envelopeKey) || !objects.includes(ciphertextKey)) return false
+  const envelope = await getIfPresent(storage, envelopeKey)
+  const ciphertext = await getIfPresent(storage, ciphertextKey)
+  return (
+    envelope !== null &&
+    ciphertext !== null &&
+    verifiedEnvelope(parseJson(envelope), signingPublicKeys, ciphertext) !== null
+  )
+}
+
 export type SetAsideResult = { summary: string[]; confirmationCode: string; executed: boolean }
 
 // Takes a damaged batch out of the union, which it blocks, when the storage no longer has it to
@@ -119,22 +139,26 @@ export const setAsideBatch = async ({
       throw new Error(`erasure batch ${name} never had its envelope; only a newer batch covers it`)
     }
     // Of two versions the owner chooses which one stays, also when both verify.
+    const isSigned = (other: string): boolean =>
+      (readParts(join(paths[kind], other)).envelope?.byteLength ?? 0) > 0
     const local = await createLocalErasureDestination(paths[kind]).list!()
     const hasOther =
-      local.some((other) => other !== key && baseKeyOf(other) === baseKeyOf(key)) ||
+      local.some(
+        (other) => other !== key && baseKeyOf(other) === baseKeyOf(key) && isSigned(other)
+      ) ||
       (conflictsBetween(directory, KINDS).get(key)?.includes(name) ?? false)
     if (!hasOther && !isDamaged(source, signingPublicKeys)) {
       throw new Error(`erasure batch ${name} is not damaged and stays in the union`)
     }
     // With only a part of it there, downloading again gives the same: under its lock, what is left of
-    // a damaged batch stays in the storage for months.
-    // The batches of the host are not in the storage, and each download reads them again.
-    if (!hasOther && kind !== "local") {
+    // a damaged batch stays in the storage for months. The batches of the host are not in the storage,
+    // and each download reads them again.
+    if (!(hasOther && isSigned(key)) && kind !== "local") {
       const objects = await retryTransient(() => storage.listKeys(`${kind}/`))
-      const isStored = (file: string): boolean =>
-        objects.some((object) => object.endsWith(`/${key}/${file}`))
-      if (["envelope.json", "ciphertext.age"].every(isStored)) {
-        throw new Error(`erasure batch ${name} is still in the storage; download it again`)
+      for (const place of readPlaces(source, `${kind}/${baseKeyOf(key)}`)) {
+        if (await isBatchAt(storage, objects, place, signingPublicKeys)) {
+          throw new Error(`erasure batch ${name} is still in the storage; download it again`)
+        }
       }
     }
     let latest: { name: string; envelope: ErasureEnvelope } | null = null

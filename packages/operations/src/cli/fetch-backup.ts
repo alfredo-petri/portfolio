@@ -2,6 +2,7 @@ import { parseArgs } from "node:util"
 
 import {
   countRemoteBatches,
+  describeStored,
   downloadRestoration,
   listRemoteBackupSets,
 } from "../backup-download.ts"
@@ -28,12 +29,17 @@ const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period
   --set        downloads and verifies one backup, its config packages and every erasure batch.
                hold/<path> is a copy of the owner that has a backup-manifest.json; local/<id> is
                the backup of a host that is already in backup/, which is only verified
-  --offline    asks nothing to the storage: the packages of config/ and the batches must be there
-  --set-aside  takes a damaged batch that the storage no longer has out of the union
+  --offline    only with local/<id>: checks it without asking the storage. The packages of config/ and
+               the batches must be there. It authorizes nothing, and a storage that does not answer
+               is not a total loss: load still asks for the final export or for the owner
+  --set-aside  takes out of the union a batch that is damaged and that nothing repairs, or one of two
+               versions of a batch, even if intact. Also for local/<key>. It gives no coverage
 Required: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and
 PORTFOLIO_R2_SECRET_ACCESS_KEY of a read-only token and, except for --list, PORTFOLIO_RESTORATION_DIRECTORY and
 PORTFOLIO_SIGNING_PUBLIC_KEYS. --set also needs PORTFOLIO_CONFIG_INVENTORY_FILE, and reads the batches
-that the local backups left in PORTFOLIO_HOST_ERASURE_DIRECTORY. --offline needs none of PORTFOLIO_R2_*.
+that the local backups left in PORTFOLIO_HOST_ERASURE_DIRECTORY. Only --offline needs none of
+PORTFOLIO_R2_*: --set-aside always asks for them, because the code is tied to the bucket, and looks
+there for an intact copy of a damaged batch of erasures/ or hold/.
 `
 
 const SAFE_FAILURE_PREFIXES = [
@@ -143,16 +149,17 @@ const main = async (): Promise<void> => {
         ? "latest erasure batch: none"
         : `latest erasure batch: key=${latest.key} sequence=${latest.sequence} coverage=${latest.coverageAt}`,
       ...report.expired.map((key) => `expired erasure batch, replaced by a newer one: ${key}`),
-      ...report.setAside.map((key) => `incomplete erasure batch already set aside: ${key}`),
+      ...(report.stored === null ? [] : describeStored(report)),
       ...(report.ignoredHoldObjects > 0
         ? [`hold/ has ${report.ignoredHoldObjects} objects that are not erasure batches`]
         : []),
     ]
     await write(process.stdout, `${lines.join("\n")}\n`)
-    for (const { key, blocking, reason } of report.incomplete) {
+    for (const { key, blocking, reason, place } of report.incomplete) {
+      const where = place === undefined ? "" : ` at ${printableName(place)}`
       const effect =
         reason === "lost"
-          ? "it had a signed envelope and lost a part or was damaged, and nothing proves that it expired; the restoration refuses it"
+          ? `it had a signed envelope${where} and lost a part or was damaged, and nothing proves that it expired; the restoration refuses it`
           : blocking
             ? "newer than the latest complete one; the restoration refuses it"
             : "an upload that stopped, older than the latest complete one"

@@ -13,12 +13,14 @@ import {
   isNewerEnvelope,
   parseJson,
   recallExpired,
+  requireComparedBatches,
   TEMP_PREFIX,
   tempPath,
   writeDirectory,
   writePrivate,
   type Acquired,
   type Latest,
+  type Stored,
 } from "./batch-acquisition.ts"
 
 export { countRemoteBatches } from "./batch-acquisition.ts"
@@ -56,14 +58,42 @@ export type DownloadReport = {
   // Kept as found, also when the storage no longer lists it. A blocking one is refused by the
   // restoration: an upload that stopped and that no complete batch covers, or a signed batch that
   // lost a part.
-  incomplete: Array<{ key: string; blocking: boolean; reason: "interrupted" | "lost" }>
+  incomplete: Array<{
+    key: string
+    blocking: boolean
+    reason: "interrupted" | "lost"
+    // The copy that was lost, when it is not in the usual place of its key.
+    place?: string
+  }>
   // Batches that lost their ciphertext after the lock of the storage, as its lifecycle does, and whose
   // envelope verifies and says nothing that a newer complete one does not.
   expired: string[]
-  // Batches without all their parts that the owner already took out of the union.
+  // Batches that the owner already took out of the union, and which of them have another version in it.
   setAside: string[]
+  inUnion: string[]
+  // What became of the keys that the storage has in full. Null when it was not asked.
+  stored: { erasures: Stored; hold: Stored } | null
   // Objects of hold/ that are not part of a batch, such as backup sets kept by the owner.
   ignoredHoldObjects: number
+}
+
+// What the operator compares with `fetch-backup --list` before the restoration. What is only set aside
+// is in the storage and never in the union, and nothing else explains a difference.
+export const describeStored = ({ stored, setAside, inUnion }: DownloadReport): string[] => {
+  if (stored === null) return []
+  const kinds = ["erasures", "hold"] as const
+  return [
+    `batches in the storage: ${kinds.map((kind) => `${kind}=${stored[kind].total}`).join(" ")}`,
+    ...kinds.map((kind) => {
+      const { total, union, setAside, expired } = stored[kind]
+      return `${kind}/: ${total} in the storage = ${union} in the union + ${setAside} only set aside + ${expired} expired meanwhile`
+    }),
+    ...setAside.map((name) =>
+      inUnion.includes(name)
+        ? `another version of an erasure batch already set aside: ${name}`
+        : `erasure batch already set aside: ${name}`
+    ),
+  ]
 }
 
 export const listRemoteBackupSets = async (storage: S3ObjectStorage): Promise<string[]> => {
@@ -287,6 +317,7 @@ export const downloadRestoration = async ({
   const local = await (hostBatches === undefined
     ? inspectBatches(directory, "local", signingPublicKeys)
     : acquireBatches(hostBatchStorage(hostBatches), directory, "local", signingPublicKeys))
+  requireComparedBatches(directory)
   const sources = [erasures, hold, local]
   recallExpired(directory, ["hold", "local"])
   const conflicts = conflictsBetween(directory, ["erasures", "hold", "local"])
@@ -316,7 +347,7 @@ export const downloadRestoration = async ({
   // without the proof of its age and of what it said, the loss is damage: the batch stays and the
   // restoration refuses it, even with a newer complete one, which may come from a registry that was
   // damaged too.
-  for (const { name, expired: envelope } of sources.flatMap((source) => source.lost)) {
+  for (const { name, expired: envelope, place } of sources.flatMap((source) => source.lost)) {
     const isReplaced =
       envelope !== null &&
       !conflicts.has(name.slice(name.indexOf("/") + 1)) &&
@@ -332,7 +363,7 @@ export const downloadRestoration = async ({
       expired.push(name)
     } else {
       confirmLoss(directory, join(directory, name))
-      incomplete.push({ key: name, blocking: true, reason: "lost" })
+      incomplete.push({ key: name, blocking: true, reason: "lost", ...(place && { place }) })
     }
   }
   // Everything that the storage said is on the disk by now, so the next attempt says it again.
@@ -355,6 +386,8 @@ export const downloadRestoration = async ({
     incomplete: incomplete.sort((left, right) => (left.key < right.key ? -1 : 1)),
     expired: expired.sort(),
     setAside: sources.flatMap((source) => source.setAside).sort(),
+    inUnion: sources.flatMap((source) => source.inUnion).sort(),
+    stored: erasures.stored && hold.stored && { erasures: erasures.stored, hold: hold.stored },
     ignoredHoldObjects: hold.ignored,
   }
 }

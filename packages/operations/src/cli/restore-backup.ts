@@ -3,6 +3,7 @@ import { parseArgs } from "node:util"
 
 import pg from "pg"
 
+import { requireComparedBatches } from "../batch-acquisition.ts"
 import { PostgresClock, type Clock } from "../clock.ts"
 import { createLocalErasureDestination } from "../erasure-destination.ts"
 import { verifyLocalBackup } from "../local-retention.ts"
@@ -165,6 +166,7 @@ const HINTS: ReadonlyArray<readonly [string, string]> = [
 
 const erasureSources = (directory: string): RestorationBundleOptions["erasureSources"] => {
   const paths = restorationPaths(directory)
+  requireComparedBatches(directory)
   return [
     { kind: "erasures", destination: createLocalErasureDestination(paths.erasures) },
     { kind: "hold", destination: createLocalErasureDestination(paths.hold) },
