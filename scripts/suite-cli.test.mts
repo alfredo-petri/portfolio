@@ -232,10 +232,19 @@ const dir = process.env.FAKE_GH_DIR
 if (args.includes("--paginate")) {
   process.stdout.write(fs.readFileSync(path.join(dir, "artifacts.jsonl"), "utf8"))
 } else if (/\\/actions\\/workflows\\/ci\\.yml\\/runs\\?/.test(args[1] || "")) {
-  const runs = path.join(dir, "push-runs.json")
+  const sha = /head_sha=([0-9a-f]{40})/.exec(args[1])
+  const own = path.join(dir, "runs-" + (sha ? sha[1] : "") + ".json")
+  const runs = fs.existsSync(own) ? own : path.join(dir, "push-runs.json")
   process.stdout.write(fs.existsSync(runs) ? fs.readFileSync(runs, "utf8") : JSON.stringify({ total_count: 0, workflow_runs: [] }))
 } else if (/\\/actions\\/runs\\/\\d+$/.test(args[1] || "")) {
   process.stdout.write(fs.readFileSync(path.join(dir, "run.json"), "utf8"))
+} else if (/\\/(commits\\/[0-9a-f]{40}|pulls\\/\\d+)$/.test(args[1] || "")) {
+  const name = args[1].split("/").slice(-2).join("-") + ".json"
+  process.stdout.write(fs.readFileSync(path.join(dir, name), "utf8"))
+} else if (/\\/actions\\/runs\\/\\d+\\/attempts\\/\\d+(\\/jobs\\?per_page=100)?$/.test(args[1] || "")) {
+  const [, id, attempt, jobs] = /runs\\/(\\d+)\\/attempts\\/(\\d+)(\\/jobs)?/.exec(args[1])
+  const name = "attempt-" + id + "-" + attempt + (jobs ? "-jobs" : "") + ".json"
+  process.stdout.write(fs.readFileSync(path.join(dir, name), "utf8"))
 } else if (/\\/actions\\/artifacts\\/(\\d+)\\/zip$/.test(args[1] || "")) {
   const id = args[1].match(/\\/actions\\/artifacts\\/(\\d+)\\/zip$/)[1]
   process.stdout.write(fs.readFileSync(path.join(dir, "artifact-" + id + ".zip")))
@@ -246,6 +255,25 @@ if (args.includes("--paginate")) {
 `
   )
   chmodSync(script, 0o755)
+  // Public reads go without the token, which has no permission for them.
+  const curl = join(bin, "curl")
+  writeFileSync(
+    curl,
+    `#!/usr/bin/env node
+const fs = require("node:fs")
+const path = require("node:path")
+const url = process.argv.at(-1)
+const found = /^https:\\/\\/api\\.github\\.com\\/repos\\/[^/]+\\/[^/]+\\/(check-suites\\/\\d+|commits\\/[0-9a-f]{40}\\/pulls)(\\?per_page=100)?$/.exec(url)
+if (!found || process.env.GH_TOKEN || process.env.GITHUB_TOKEN) {
+  console.error("unexpected curl " + process.argv.slice(2).join(" "))
+  process.exit(1)
+}
+const file = path.join(process.env.FAKE_GH_DIR, found[1].replaceAll("/", "-") + ".json")
+if (!fs.existsSync(file)) process.exit(22)
+process.stdout.write(fs.readFileSync(file, "utf8"))
+`
+  )
+  chmodSync(curl, 0o755)
   return { bin, dir }
 }
 
@@ -886,6 +914,226 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       )
       assert.equal(inventory.commit, current)
       assert.equal(inventory.tree, currentTree)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("CLI verify of the exact revert of a failed squash", () => {
+  const started = (attempt: number): string => `2026-01-01T0${attempt}:00:00Z`
+
+  const failedAttempts = (
+    fake: { dir: string },
+    sha: string,
+    conclusions: readonly string[] = ["failure", "failure"]
+  ): void => {
+    const runOf = (attempt: number) =>
+      mainPushRun(sha, {
+        id: 901,
+        check_suite_id: 902,
+        run_attempt: attempt,
+        run_started_at: started(attempt),
+        conclusion: conclusions[attempt - 1],
+      })
+    writeFileSync(
+      join(fake.dir, `runs-${sha}.json`),
+      JSON.stringify({ total_count: 1, workflow_runs: [runOf(conclusions.length)] })
+    )
+    for (const [index, conclusion] of conclusions.entries()) {
+      const attempt = index + 1
+      const job = (name: string, step: string) => ({
+        run_id: 901,
+        run_attempt: attempt,
+        head_sha: sha,
+        name,
+        status: "completed",
+        conclusion,
+        started_at: started(attempt),
+        steps: [{ name: step, status: "completed", conclusion }],
+      })
+      writeFileSync(join(fake.dir, `attempt-901-${attempt}.json`), JSON.stringify(runOf(attempt)))
+      writeFileSync(
+        join(fake.dir, `attempt-901-${attempt}-jobs.json`),
+        JSON.stringify({
+          total_count: 2,
+          jobs: [job("fast", "Run the job"), job("ci", "Run the gate")],
+        })
+      )
+    }
+  }
+
+  // What GitHub records of the squash of pull request 1: its push, its signature and its origin.
+  const squashOf = (fake: { dir: string }, sha: string, parent: string, tree: string): void => {
+    const proposed = "9".repeat(40)
+    const repository = { id: REPO_ID, full_name: REPO }
+    const documents: Record<string, unknown> = {
+      "check-suites-902": {
+        id: 902,
+        head_branch: "main",
+        head_sha: sha,
+        before: parent,
+        after: sha,
+        status: "completed",
+        conclusion: "failure",
+        app: { slug: "github-actions" },
+        repository,
+      },
+      [`commits-${sha}`]: {
+        sha,
+        parents: [{ sha: parent }],
+        committer: { login: "web-flow", id: 19864447 },
+        commit: { tree: { sha: tree }, verification: { verified: true, reason: "valid" } },
+      },
+      [`commits-${proposed}`]: { sha: proposed, commit: { tree: { sha: tree } } },
+      [`commits-${sha}-pulls`]: [{ number: 1 }],
+      "pulls-1": {
+        number: 1,
+        merged: true,
+        merge_commit_sha: sha,
+        head: { sha: proposed },
+        base: { ref: "main", repo: repository },
+      },
+    }
+    for (const [name, document] of Object.entries(documents)) {
+      writeFileSync(join(fake.dir, `${name}.json`), JSON.stringify(document))
+    }
+  }
+
+  it("certifies the exact revert in the pull request and the push, then its next successor", () => {
+    const root = copyRepository()
+    try {
+      const published = join(root, "test-inventory/inventory.json")
+      writeFileSync(
+        join(root, ".git/info/exclude"),
+        ["/reports", "/needs.json", "/.suite-reports.mjs", "/fake-bin", "/fake-gh"].join("\n")
+      )
+      const treeOf = (sha: string) => git(root, "rev-parse", `${sha}^{tree}`).trim()
+      const certified = commit(root, "certified")
+      const inventory = compileInventory(generateReports(root), {
+        repository: REPO,
+        commit: certified,
+        tree: treeOf(certified),
+      })
+      const fake = fakeGh(root)
+      installArtifact(fake, { artifactId: 50, runId: 60, sha: certified, inventory })
+      writePushRuns(fake, [])
+      writeFileSync(
+        join(fake.dir, `runs-${certified}.json`),
+        JSON.stringify({ total_count: 1, workflow_runs: [mainPushRun(certified)] })
+      )
+
+      const added = "scripts/failed-addition.test.mts"
+      write(root, added, `import { it } from "node:test"\nit("fails on main", () => {})\n`)
+      write(root, ".changeset/failed-change.md", `---\n"@portfolio/web": patch\n---\n\nFails.\n`)
+      const failed = commit(root, "failed squash")
+      failedAttempts(fake, failed)
+      squashOf(fake, failed, certified, treeOf(failed))
+
+      git(root, "checkout", "--quiet", "-b", "revert")
+      rmSync(join(root, added))
+      rmSync(join(root, ".changeset/failed-change.md"))
+      const note = ".changeset/revert-failed-change.md"
+      write(
+        root,
+        note,
+        `---\n"@portfolio/web": patch\n---\n\nRestore the certified tree. This reverts commit ${failed}.\n`
+      )
+      const head = commit(root, "revert")
+      git(root, "checkout", "--quiet", "main")
+      git(root, "merge", "--quiet", "--no-edit", "--no-ff", "revert")
+      const reports = generateReports(root)
+      const pullRequest = {
+        GH_TOKEN: "synthetic",
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_BASE_REF: "main",
+        GITHUB_HEAD_SHA: head,
+      }
+      const proposed = runVerify(root, fake, pullRequest)
+      assert.equal(proposed.status, 0, proposed.combined)
+      assert.match(proposed.combined, /Exact revert/)
+      assert.equal(JSON.parse(readFileSync(published, "utf8")).commit, head)
+
+      // The squash of that pull request is the push: one parent, the failed commit.
+      git(root, "reset", "--quiet", "--soft", failed)
+      const reverted = commit(root, "revert (#2)")
+      const push = {
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_EVENT_BEFORE: failed,
+        GITHUB_SHA: reverted,
+      }
+      const refuse = (pattern: RegExp, env: Record<string, string> = push): void => {
+        rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+        const refused = runVerify(root, fake, env)
+        assert.equal(refused.status, 1, refused.combined)
+        assert.match(refused.combined, pattern)
+        assert.equal(existsSync(published), false)
+      }
+
+      // The comparison is symmetric: neither an added nor a missing case is accepted.
+      const [report] = reports
+      assert.ok(report)
+      const changed = (change: (outcomes: { title: string }[]) => void): void => {
+        const copy = structuredClone(report)
+        const file = copy.units
+          .find(({ project }) => project === "tooling")
+          ?.files.find((item) => item.file === "scripts/suite-cli.test.mts")
+        assert.ok(file)
+        change(file.outcomes)
+        writeJobReport(root, copy)
+      }
+      changed((outcomes) => outcomes.push({ ...outcomes[0], title: "extra case" }))
+      refuse(/extra case.*is not in the certified inventory/)
+      changed((outcomes) => outcomes.push({ ...outcomes[0], title: outcomes[0]?.title ?? "" }))
+      refuse(/ran 2 time\(s\) instead of the certified 1/)
+      changed((outcomes) => {
+        for (const outcome of outcomes) outcome.title = "renamed case"
+      })
+      refuse(/certified case .* is missing/)
+      writeJobReport(root, report)
+
+      // Every job still has to succeed, and one failed attempt is not a persistent failure.
+      const needs = readFileSync(join(root, "needs.json"), "utf8")
+      write(root, "needs.json", JSON.stringify({ ...JSON.parse(needs), db: { result: "failure" } }))
+      refuse(/the job db ended as failure/)
+      write(root, "needs.json", needs)
+      failedAttempts(fake, failed, ["failure"])
+      refuse(/exact revert exception does not apply: .*at least two attempts/)
+      failedAttempts(fake, failed)
+      rmSync(join(fake.dir, "check-suites-902.json"))
+      refuse(/exact revert exception does not apply: public read of .*check-suites\/902 failed/)
+      squashOf(fake, failed, certified, treeOf(failed))
+
+      // The recovery dispatch gains nothing from the revert.
+      const dispatch = { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main" }
+      refuse(/manual recovery request is invalid/, {
+        ...dispatch,
+        GITHUB_SHA: reverted,
+        RECOVERY_SHA: reverted,
+      })
+
+      const pushed = runVerify(root, fake, push)
+      assert.equal(pushed.status, 0, pushed.combined)
+      const next = JSON.parse(readFileSync(published, "utf8"))
+      assert.equal(next.commit, reverted)
+      assert.equal(next.tree, treeOf(reverted))
+      assert.deepEqual(next.outcomes, inventory.outcomes)
+
+      // The revert is an ordinary certified base for the next change.
+      installArtifact(fake, { artifactId: 51, runId: 61, sha: reverted, inventory: next })
+      write(root, added, `import { it } from "node:test"\nit("works now", () => {})\n`)
+      const successor = commit(root, "successor")
+      generateReports(root)
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const followed = runVerify(root, fake, {
+        ...push,
+        GITHUB_EVENT_BEFORE: reverted,
+        GITHUB_SHA: successor,
+      })
+      assert.equal(followed.status, 0, followed.combined)
+      assert.doesNotMatch(followed.combined, /Exact revert/)
+      assert.equal(JSON.parse(readFileSync(published, "utf8")).commit, successor)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

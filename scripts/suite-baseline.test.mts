@@ -1,6 +1,15 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
@@ -25,8 +34,10 @@ import {
   validateInventoryForBase,
   type WorkflowRun,
 } from "./suite-baseline.mts"
+import { evaluateChanges, parseChangeset } from "./changeset-check.mts"
 import {
   compileInventory,
+  exactInventoryProblems,
   INVENTORY_VERSION,
   inventoryProblems,
   makeContext,
@@ -34,8 +45,16 @@ import {
   type InventoryOutcome,
   parseInventory,
 } from "./suite-report.mts"
-import { type Exceptions, EXCEPTIONS_FILE } from "./suite-projects.mts"
+import { type Exceptions, EXCEPTIONS_FILE, ROOT } from "./suite-projects.mts"
 import type { JobReport } from "./suite-report.mts"
+import {
+  certifiedRevert,
+  provePersistentFailure,
+  proveSquash,
+  type RevertApi,
+  type SquashRevert,
+  squashRevert,
+} from "./suite-revert.mts"
 
 const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
   Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
@@ -1191,6 +1210,694 @@ describe("Git identity of the tested tree", () => {
       assert.throws(() => readBaseExceptions(missing, root), /no scripts\/suite-exceptions\.json/)
     } finally {
       rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+type Json = Record<string, unknown>
+
+// Certified A, failed squash B and revert C in a small repository, with the Actions metadata of a
+// push of B that failed twice.
+const revertFixture = () => {
+  const root = mkdtempSync(join(tmpdir(), "suite-revert-"))
+  const note = ".changeset/revert.md"
+  const noteText = (sha: string, entries = '"@portfolio/web": patch') =>
+    `---\n${entries}\n---\n\nRestore the certified tree. This reverts commit ${sha}.\n`
+  treeGit(root, "init", "--quiet", "--initial-branch=main")
+  write(root, "apps/web/package.json", '{ "name": "@portfolio/web" }\n')
+  write(root, "kept.txt", "certified\n")
+  write(root, "removed.txt", "certified\n")
+  write(root, ".changeset/consumed.md", '---\n"@portfolio/web": patch\n---\n\nConsumed.\n')
+  const certified = commit(root, "certified")
+  write(root, "kept.txt", "failed\n")
+  write(root, "added.txt", "failed\n")
+  write(root, ".changeset/failed.md", '---\n"@portfolio/web": patch\n---\n\nFails.\n')
+  rmSync(join(root, "removed.txt"))
+  rmSync(join(root, ".changeset/consumed.md"))
+  const failed = commit(root, "failed squash")
+
+  const restore = (): void => {
+    treeGit(root, "rm", "-r", "-q", "--ignore-unmatch", ".")
+    treeGit(root, "checkout", certified, "--", ".")
+  }
+  // A squash of the revert on top of `parent`, after `change` touches the restored tree.
+  const revert = (change: () => void = () => {}, parent = failed): string => {
+    treeGit(root, "checkout", "--quiet", "--force", "-B", "main", parent)
+    restore()
+    write(root, note, noteText(failed))
+    change()
+    return commit(root, "revert")
+  }
+  const push = (before = failed): NodeJS.ProcessEnv => ({
+    ...cleanGitEnv(),
+    GITHUB_EVENT_NAME: "push",
+    GITHUB_REF: "refs/heads/main",
+    GITHUB_EVENT_BEFORE: before,
+    GITHUB_SHA: treeGit(root, "rev-parse", "HEAD").trim(),
+    GITHUB_REPOSITORY: REPO,
+  })
+  const shape = (env = push()) => squashRevert(resolveBaseRef(root, env), root, env)
+  return { root, note, noteText, certified, failed, revert, push, shape }
+}
+
+const startOf = (attempt: number): string => `2026-01-01T0${attempt}:00:00Z`
+
+const failedPush = (attempt: number, changes: Json = {}): Json => ({
+  ...run({ event: "push", head_branch: "main", conclusion: "failure" }),
+  check_suite_id: 30,
+  run_attempt: attempt,
+  run_started_at: startOf(attempt),
+  ...changes,
+})
+
+const failedJob = (attempt: number, changes: Json = {}): Json => ({
+  run_id: 20,
+  run_attempt: attempt,
+  head_sha: BASE_SHA,
+  name: "db",
+  status: "completed",
+  conclusion: "failure",
+  started_at: startOf(attempt),
+  steps: [
+    { name: "Install", conclusion: "success" },
+    { name: "Test", conclusion: "failure" },
+  ],
+  ...changes,
+})
+
+const listOf = (key: string, items: readonly unknown[]): Json => ({
+  total_count: items.length,
+  [key]: items,
+})
+
+const failureApi = (
+  changes: { runs?: unknown; attempts?: unknown[]; jobs?: unknown[] } = {}
+): Pick<RevertApi, "runs" | "attempt" | "jobs"> => {
+  const attempts = changes.attempts ?? [failedPush(1), failedPush(2)]
+  return {
+    runs: () => ("runs" in changes ? changes.runs : listOf("workflow_runs", attempts.slice(-1))),
+    attempt: (_repository, _run, attempt) => attempts[attempt - 1],
+    jobs: (_repository, _run, attempt) =>
+      changes.jobs?.[attempt - 1] ?? listOf("jobs", [failedJob(attempt)]),
+  }
+}
+
+// What GitHub records of a squash; the shapes come from real pushes on main.
+const squashApi = (
+  { failed, failedTree, certified }: Pick<SquashRevert, "failed" | "failedTree" | "certified">,
+  changes: { suite?: Json; commit?: Json; proposed?: Json; pulls?: unknown; pull?: Json } = {}
+): Pick<RevertApi, "suite" | "commit" | "pulls" | "pull"> => {
+  const repository = { id: REPO_ID, full_name: REPO }
+  const squash = {
+    parents: [{ sha: certified.baseSha }],
+    committer: { login: "web-flow", id: 19864447 },
+    commit: { tree: { sha: failedTree }, verification: { verified: true, reason: "valid" } },
+    ...changes.commit,
+  }
+  const proposed = { commit: { tree: { sha: failedTree } }, ...changes.proposed }
+  return {
+    suite: () => ({
+      id: 30,
+      head_branch: "main",
+      head_sha: failed,
+      before: certified.baseSha,
+      after: failed,
+      status: "completed",
+      conclusion: "failure",
+      app: { slug: "github-actions" },
+      repository,
+      ...changes.suite,
+    }),
+    commit: (_repository, sha) => ({ sha, ...(sha === failed ? squash : proposed) }),
+    pulls: () => changes.pulls ?? [{ number: 1 }],
+    pull: () => ({
+      number: 1,
+      merged: true,
+      merge_commit_sha: failed,
+      head: { sha: "8".repeat(40) },
+      base: { ref: "main", repo: repository },
+      ...changes.pull,
+    }),
+  }
+}
+
+describe("exact revert of a failed squash", () => {
+  it("proves the topology and the restored tree on a push and on a pull request", () => {
+    const { root, note, certified, failed, revert, shape, push } = revertFixture()
+    try {
+      const pushed = revert()
+      const expected = {
+        failed,
+        failedTree: treeGit(root, "rev-parse", `${failed}^{tree}`).trim(),
+        certified: {
+          baseSha: certified,
+          baseTree: treeGit(root, "rev-parse", `${certified}^{tree}`).trim(),
+          repository: REPO,
+        },
+        head: { commit: pushed, tree: treeGit(root, "rev-parse", "HEAD^{tree}").trim() },
+        note,
+      }
+      assert.deepEqual(shape(), expected)
+
+      const identity = ["-c", "user.name=test", "-c", "user.email=test@example.test"]
+      const merge = (...parents: string[]): NodeJS.ProcessEnv => {
+        const sha = treeGit(
+          root,
+          ...[...identity, "commit-tree", `${pushed}^{tree}`, "-m", "merge"],
+          ...parents.flatMap((parent) => ["-p", parent])
+        ).trim()
+        treeGit(root, "checkout", "--quiet", "--detach", sha)
+        return {
+          ...push(),
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_BASE_REF: "main",
+          GITHUB_REF: "refs/pull/2/merge",
+        }
+      }
+      const pullRequest = merge(failed, pushed)
+      assert.deepEqual(shape(pullRequest), expected)
+
+      // Only a pull request to main and a push on main; never a dispatch or a local run.
+      for (const [change, pattern] of [
+        [{ GITHUB_BASE_REF: "other" }, /only a pull request to main/],
+        [{ GITHUB_BASE_REF: undefined }, /only a pull request to main/],
+        [{ GITHUB_EVENT_NAME: "workflow_dispatch" }, /only a pull request to main/],
+        [{ GITHUB_EVENT_NAME: undefined }, /only a pull request to main/],
+        [{ GITHUB_HEAD_SHA: certified }, /differs from HEAD\^2/],
+      ] as const) {
+        assert.throws(() => shape({ ...pullRequest, ...change }), pattern)
+      }
+      // The head restores the tree, but it never contained the failed squash.
+      const orphan = treeGit(
+        root,
+        ...[...identity, "commit-tree", `${pushed}^{tree}`, "-p", certified, "-m", "orphan"]
+      ).trim()
+      assert.throws(() => shape(merge(failed, orphan)), /does not descend from the failed squash/)
+      assert.throws(() => shape(merge(failed, pushed, certified)), /not the merge of the head/)
+
+      treeGit(root, "checkout", "--quiet", "--force", "main")
+      for (const change of [
+        { GITHUB_REF: "refs/heads/other" },
+        { GITHUB_EVENT_NAME: "workflow_dispatch" },
+      ]) {
+        assert.throws(
+          () =>
+            squashRevert({ ...expected.certified, baseSha: failed }, root, {
+              ...push(),
+              ...change,
+            }),
+          /only a pull request to main or a push on main/
+        )
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("refuses more than one commit, a merge and an older squash", () => {
+    const { root, failed, certified, revert, shape, push } = revertFixture()
+    try {
+      const first = revert()
+      treeGit(root, "commit", "--allow-empty", "-q", "-m", "another", "--author=t <t@e.test>")
+      assert.throws(() => shape(push(failed)), /not a single squash/)
+      // Reverting the revert's own base never reaches the certified ancestor behind the failed one.
+      assert.throws(() => shape(push(first)), /path\(s\) differ|single new changeset/)
+
+      // B is a merge commit: there is no single certified parent.
+      treeGit(root, "checkout", "--quiet", "--force", "-B", "side", certified)
+      write(root, "side.txt", "side\n")
+      const side = commit(root, "side")
+      const merged = treeGit(
+        root,
+        ...["-c", "user.name=test", "-c", "user.email=test@example.test"],
+        ...["commit-tree", `${failed}^{tree}`, "-p", certified, "-p", side, "-m", "merge"]
+      ).trim()
+      revert(() => {}, merged)
+      assert.throws(() => shape(push(merged)), /does not have a single parent/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("refuses any difference from the certified tree besides one new valid revert note", () => {
+    const { root, note, noteText, failed, revert, shape } = revertFixture()
+    try {
+      const other = '---\n"@portfolio/web": patch\n---\n\nOther.\n'
+      const cases: [string, () => void, RegExp][] = [
+        ["kept change", () => write(root, "kept.txt", "failed\n"), /2 path\(s\) differ.*kept/],
+        ["kept addition", () => write(root, "added.txt", "failed\n"), /2 path\(s\) differ.*added/],
+        ["missing file", () => rmSync(join(root, "removed.txt")), /2 path\(s\) differ.*removed/],
+        ["mode", () => chmodSync(join(root, "kept.txt"), 0o755), /2 path\(s\) differ.*kept/],
+        ["second note", () => write(root, ".changeset/two.md", other), /2 path\(s\) differ/],
+        ["no note", () => rmSync(join(root, note)), /0 path\(s\) differ/],
+        [
+          "documentation instead of a note",
+          () => renameSync(join(root, note), join(root, "note.md")),
+          /1 path\(s\) differ: note\.md/,
+        ],
+        [
+          "changeset README",
+          () => renameSync(join(root, note), join(root, ".changeset/README.md")),
+          /1 path\(s\) differ/,
+        ],
+        [
+          "note of the failed squash rewritten",
+          () => renameSync(join(root, note), join(root, ".changeset/failed.md")),
+          /1 path\(s\) differ/,
+        ],
+        [
+          "certified note rewritten",
+          () => renameSync(join(root, note), join(root, ".changeset/consumed.md")),
+          /1 path\(s\) differ/,
+        ],
+        ["executable note", () => chmodSync(join(root, note), 0o755), /not a regular file/],
+        [
+          "symbolic link",
+          () => {
+            rmSync(join(root, note))
+            symlinkSync("../kept.txt", join(root, note))
+          },
+          /not a regular file/,
+        ],
+      ]
+      for (const [name, change, pattern] of cases) {
+        revert(change)
+        assert.throws(() => shape(), pattern, name)
+      }
+      const notes: [string, RegExp][] = [
+        ["", /not a changeset/],
+        [`This reverts commit ${failed}.\n`, /not a changeset/],
+        [`---\n---\n\nThis reverts commit ${failed}.\n`, /not a changeset/],
+        [noteText(failed, '"@portfolio/web": none'), /not a changeset/],
+        [noteText(failed, '"@portfolio/ghost": patch'), /unknown packages: @portfolio\/ghost/],
+        [noteText(failed, '"@portfolio/web": patch\n"@portfolio/web": minor'), /twice/],
+        [other, /must say exactly once/],
+        [noteText(failed.slice(0, 12)), /must say exactly once/],
+        [noteText(BASE_SHA), /must say exactly once/],
+        [`${noteText(failed)}This reverts commit ${BASE_SHA}.\n`, /must say exactly once/],
+      ]
+      for (const [content, pattern] of notes) {
+        revert(() => write(root, note, content))
+        assert.throws(() => shape(), pattern, content)
+      }
+      // Whatever this dependency-free reading accepts, the policy with the real parser accepts too.
+      for (const entries of ['"@portfolio/web": patch', '"@portfolio/web": major']) {
+        const content = noteText(failed, entries)
+        revert(() => write(root, note, content))
+        assert.equal(shape().note, note)
+        assert.equal(
+          evaluateChanges({
+            files: [
+              { path: note, status: "A" },
+              { path: "kept.txt", status: "M" },
+            ],
+            addedChangesets: [parseChangeset(note, content)],
+            versionOnlyManifests: [],
+            workspacePackages: ["@portfolio/web"],
+          }).ok,
+          true
+        )
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("requires two final attempts that failed in the same step and no success", () => {
+    const prove = (changes?: Parameters<typeof failureApi>[0]) =>
+      provePersistentFailure(REPO, BASE_SHA, failureApi(changes))
+    const proven = { runId: 20, suiteId: 30, failures: ["db / Test"] }
+    assert.deepEqual(prove(), { ...proven, attempts: [1, 2] })
+    assert.deepEqual(prove({ attempts: [1, 2, 3].map((attempt) => failedPush(attempt)) }), {
+      ...proven,
+      attempts: [2, 3],
+    })
+
+    const attempts = (...changes: Json[]) => ({
+      attempts: changes.map((change, index) => failedPush(index + 1, change)),
+    })
+    const rejectedAttempts: [string, Json[], RegExp][] = [
+      ["single attempt", [{}], /at least two attempts/],
+      ["cancelled last", [{}, { conclusion: "cancelled" }], /ended as cancelled/],
+      ["cancelled previous", [{ conclusion: "cancelled" }, {}], /completed\/cancelled/],
+      ["cancelled first", [{ conclusion: "cancelled" }, {}, {}], /completed\/cancelled/],
+      ["timed out", [{ conclusion: "timed_out" }, {}], /completed\/timed_out/],
+      ["old success", [{ conclusion: "success" }, {}, {}], /attempt 1 .*completed\/success/],
+      ["pending", [{ status: "in_progress", conclusion: null }, {}], /in_progress\/null/],
+      ["no conclusion", [{ conclusion: null }, {}], /completed\/null/],
+      ["other suite", [{ check_suite_id: 31 }, {}], /is not the Product CI push/],
+      ["other SHA", [{ head_sha: HEAD_SHA }, {}], /is not the Product CI push/],
+      ["other event", [{ event: "pull_request" }, {}], /is not the Product CI push/],
+      ["other branch", [{ head_branch: "feature" }, {}], /is not the Product CI push/],
+      ["other workflow", [{ path: ".github/workflows/docs.yml" }, {}], /is not the Product/],
+      ["other run", [{ id: 21 }, {}], /is not the Product CI push/],
+      ["repeated attempt", [{ run_attempt: 2 }, {}], /is not the Product CI push/],
+      [
+        "fork",
+        [{ head_repository: { id: 7, full_name: "f/portfolio" } }, {}],
+        /is not the Product/,
+      ],
+      ["other id", [{ head_repository: { id: 7, full_name: REPO } }, {}], /is not the Product/],
+      ["no repository", [{ repository: null }, {}], /is not the Product CI push/],
+      ["no start", [{ run_started_at: undefined }, {}], /no valid start time/],
+    ]
+    for (const [name, changes, pattern] of rejectedAttempts) {
+      assert.throws(() => prove(attempts(...changes)), pattern, name)
+    }
+
+    const last = failedPush(2)
+    const rejectedRuns: [string, unknown, RegExp][] = [
+      ["no run (expired)", listOf("workflow_runs", []), /no workflow_runs to prove/],
+      ["malformed", null, /malformed/],
+      ["malformed run", listOf("workflow_runs", [null]), /malformed/],
+      ["second page", { total_count: 101, workflow_runs: [last] }, /incomplete/],
+      ["no total", { workflow_runs: [last] }, /incomplete/],
+      ["pending", listOf("workflow_runs", [{ ...last, status: "queued" }]), /still pending/],
+      [
+        "success",
+        listOf("workflow_runs", [{ ...last, conclusion: "success" }]),
+        /ended as success/,
+      ],
+      ["no push", listOf("workflow_runs", [{ ...last, event: "schedule" }]), /one Product CI push/],
+      ["two pushes", listOf("workflow_runs", [last, { ...last, id: 21 }]), /one Product CI push/],
+      [
+        "success of another event",
+        listOf("workflow_runs", [
+          last,
+          { ...last, id: 21, event: "pull_request", conclusion: "success" },
+        ]),
+        /run 21 of .* ended as success/,
+      ],
+      [
+        "other SHA",
+        listOf("workflow_runs", [{ ...last, head_sha: HEAD_SHA }]),
+        /not a Product CI run/,
+      ],
+      [
+        "no attempt",
+        listOf("workflow_runs", [{ ...last, run_attempt: undefined }]),
+        /two attempts/,
+      ],
+    ]
+    rejectedRuns.push([
+      "no suite",
+      listOf("workflow_runs", [{ ...last, check_suite_id: null }]),
+      /no valid id or check suite/,
+    ])
+    for (const [name, runs, pattern] of rejectedRuns) {
+      assert.throws(() => prove({ runs }), pattern, name)
+    }
+
+    const jobs = (first: Json[], second: Json[]) => ({
+      jobs: [listOf("jobs", first), listOf("jobs", second)],
+    })
+    const rejectedJobs: [string, { jobs: unknown[] }, RegExp][] = [
+      // The final job alone also fails without an inventory or without the API.
+      [
+        "final job only",
+        jobs([failedJob(1, { name: "ci" })], [failedJob(2, { name: "ci" })]),
+        /share no failed step/,
+      ],
+      ["another job", jobs([failedJob(1)], [failedJob(2, { name: "nginx" })]), /share no failed/],
+      [
+        "another step",
+        jobs(
+          [failedJob(1)],
+          [failedJob(2, { steps: [{ name: "Install", conclusion: "failure" }] })]
+        ),
+        /share no failed step/,
+      ],
+      ["lost runner", jobs([failedJob(1)], [failedJob(2, { steps: [] })]), /share no failed/],
+      [
+        "cancelled job",
+        jobs([failedJob(1)], [failedJob(2, { conclusion: "cancelled" })]),
+        /share no failed step/,
+      ],
+      // GitHub lists a job that did not run again with the new attempt and its old start.
+      [
+        "kept job",
+        jobs([failedJob(1)], [failedJob(2, { started_at: startOf(1) })]),
+        /share no failed step/,
+      ],
+      ["no start", jobs([failedJob(1)], [failedJob(2, { started_at: null })]), /valid start time/],
+      ["other attempt", jobs([failedJob(1)], [failedJob(1)]), /invalid metadata/],
+      ["other SHA", jobs([failedJob(1)], [failedJob(2, { head_sha: HEAD_SHA })]), /invalid meta/],
+      ["other run", jobs([failedJob(1)], [failedJob(2, { run_id: 21 })]), /invalid metadata/],
+      ["pending job", jobs([failedJob(1)], [failedJob(2, { status: "queued" })]), /invalid meta/],
+      ["no job", jobs([failedJob(1)], []), /no jobs to prove/],
+      [
+        "second page",
+        { jobs: [listOf("jobs", [failedJob(1)]), { total_count: 2, jobs: [failedJob(2)] }] },
+        /jobs metadata is incomplete/,
+      ],
+    ]
+    for (const [name, changes, pattern] of rejectedJobs) {
+      assert.throws(() => prove(changes), pattern, name)
+    }
+    const workflow = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8")
+    assert.match(
+      workflow,
+      /\n {2}ci:\n {4}if: always\(\)\n {4}needs: \[plan, static, test, db, images\]\n/
+    )
+  })
+
+  it("requires one pull request squashed by GitHub in a single push from the certified parent", () => {
+    const revert = {
+      failed: BASE_SHA,
+      failedTree: BASE_TREE,
+      certified: { baseSha: PARENT_SHA, baseTree: HEAD_TREE, repository: REPO },
+      head: { commit: "6".repeat(40), tree: "7".repeat(40) },
+      note: ".changeset/revert.md",
+    }
+    const prove = (changes: Parameters<typeof squashApi>[1] = {}) =>
+      proveSquash(revert, 30, squashApi(revert, changes))
+    assert.deepEqual(prove(), { pull: 1 })
+
+    const inner = { tree: { sha: BASE_TREE }, verification: { verified: true, reason: "valid" } }
+    const unsigned = { ...inner, verification: { verified: false, reason: "unsigned" } }
+    const human = { login: "someone", id: 7 }
+    const cases: [string, Parameters<typeof squashApi>[1], RegExp][] = [
+      ["two commits in the push", { suite: { before: HEAD_SHA } }, /did not record one push/],
+      ["other end of the push", { suite: { after: HEAD_SHA } }, /did not record one push/],
+      ["no push record", { suite: { before: undefined } }, /did not record one push/],
+      ["other suite", { suite: { id: 31 } }, /is not the failed Product CI push/],
+      ["other application", { suite: { app: { slug: "vercel" } } }, /is not the failed Product/],
+      ["other branch", { suite: { head_branch: "feature" } }, /is not the failed Product CI/],
+      ["other suite SHA", { suite: { head_sha: HEAD_SHA } }, /is not the failed Product CI/],
+      ["suite that passed", { suite: { conclusion: "success" } }, /is not the failed Product/],
+      ["pending suite", { suite: { status: "queued" } }, /is not the failed Product CI/],
+      ["suite of a fork", { suite: { repository: { id: 7, full_name: "f/p" } } }, /is not the fa/],
+      ["other commit", { commit: { sha: HEAD_SHA } }, /does not describe/],
+      ["other parent", { commit: { parents: [{ sha: HEAD_SHA }] } }, /does not describe/],
+      [
+        "merge commit",
+        { commit: { parents: [{ sha: PARENT_SHA }, { sha: HEAD_SHA }] } },
+        /does not describe/,
+      ],
+      ["no parents", { commit: { parents: undefined } }, /does not describe/],
+      [
+        "other tree",
+        { commit: { commit: { ...inner, tree: { sha: HEAD_TREE } } } },
+        /does not describe/,
+      ],
+      // A rebase of a single commit has the same parent, tree, push and pull request as a squash.
+      [
+        "rebase of one commit",
+        { commit: { committer: human, commit: unsigned } },
+        /not a squash signed by GitHub/,
+      ],
+      [
+        "web-flow name without a signature",
+        { commit: { commit: unsigned } },
+        /not a squash signed/,
+      ],
+      ["signature of a person", { commit: { committer: human } }, /not a squash signed/],
+      [
+        "same login, other account",
+        { commit: { committer: { login: "web-flow", id: 7 } } },
+        /not a squash signed by GitHub/,
+      ],
+      [
+        "same account, other login",
+        { commit: { committer: { login: "someone", id: 19864447 } } },
+        /not a squash signed by GitHub/,
+      ],
+      [
+        "signature not valid",
+        {
+          commit: { commit: { ...inner, verification: { verified: true, reason: "expired_key" } } },
+        },
+        /not a squash signed by GitHub/,
+      ],
+      // The web editor signs a direct commit too, but no pull request introduced it.
+      ["direct commit", { pulls: [] }, /expected one pull request/],
+      ["two pull requests", { pulls: [{ number: 1 }, { number: 2 }] }, /expected one pull/],
+      ["malformed pull requests", { pulls: { message: "Not Found" } }, /expected one pull/],
+      ["other number", { pull: { number: 2 } }, /was not merged into main/],
+      ["open pull request", { pull: { merged: false } }, /was not merged into main/],
+      ["other merge", { pull: { merge_commit_sha: HEAD_SHA } }, /was not merged into main/],
+      [
+        "other base",
+        { pull: { base: { ref: "next", repo: { id: REPO_ID, full_name: REPO } } } },
+        /was not merged into main/,
+      ],
+      [
+        "base of a fork",
+        { pull: { base: { ref: "main", repo: { id: 7, full_name: "f/p" } } } },
+        /was not merged into main/,
+      ],
+      ["indirect merge", { pull: { head: { sha: BASE_SHA } } }, /merged indirectly/],
+      ["no head", { pull: { head: null } }, /merged indirectly/],
+      ["other head", { proposed: { sha: HEAD_SHA } }, /does not have the tree of the head/],
+      [
+        "head of another tree",
+        { proposed: { commit: { tree: { sha: HEAD_TREE } } } },
+        /does not have the tree of the head/,
+      ],
+    ]
+    for (const [name, changes, pattern] of cases) {
+      assert.throws(() => prove(changes), pattern, name)
+    }
+  })
+
+  it("certifies only the direct parent and never the failed squash", () => {
+    const { root, certified, failed, revert, push } = revertFixture()
+    try {
+      const head = revert()
+      const env = push()
+      const tree = treeGit(root, "rev-parse", `${certified}^{tree}`).trim()
+      const inventory = candidate(certified, tree)
+      const requested: unknown[] = []
+      const ofFailed = (raw: unknown): unknown =>
+        JSON.parse(JSON.stringify(raw).replaceAll(BASE_SHA, failed))
+      const proof = failureApi()
+      const api = (changes: Partial<RevertApi> = {}): RevertApi => ({
+        artifacts: () => [],
+        runs: (...args) => ofFailed(proof.runs(...args)),
+        attempt: (...args) => ofFailed(proof.attempt(...args)),
+        jobs: (...args) => ofFailed(proof.jobs(...args)),
+        ...squashApi({
+          failed,
+          failedTree: treeGit(root, "rev-parse", `${failed}^{tree}`).trim(),
+          certified: { baseSha: certified, baseTree: tree, repository: REPO },
+        }),
+        approval: (repository, sha) => requested.push(["approval", repository, sha]),
+        inventory: (expected) => {
+          requested.push(["inventory", expected])
+          return inventory
+        },
+        ...changes,
+      })
+      const certify = (changes?: Partial<RevertApi>, base = resolveBaseRef(root, env)) =>
+        certifiedRevert(base, { root, env, api: api(changes) })
+      const result = certify()
+      assert.equal(result.revert.head.commit, head)
+      assert.equal(result.inventory, inventory)
+      assert.equal(result.pull, 1)
+      assert.deepEqual(requested, [
+        ["approval", REPO, certified],
+        ["inventory", { baseSha: certified, baseTree: tree, repository: REPO }],
+      ])
+
+      // Any inventory of the failed SHA, even expired, shows that it passed once.
+      const published = artifact({
+        expired: true,
+        workflow_run: { ...artifact().workflow_run, head_sha: failed },
+      })
+      assert.throws(() => certify({ artifacts: () => [published] }), /already published/)
+      const unavailable = (): never => {
+        throw new Error("unavailable")
+      }
+      for (const name of [
+        "artifacts",
+        "runs",
+        "attempt",
+        "jobs",
+        "suite",
+        "commit",
+        "pulls",
+        "pull",
+        "approval",
+        "inventory",
+      ] as const) {
+        assert.throws(() => certify({ [name]: unavailable }), /unavailable/, name)
+      }
+      // The parent needs its own approval: nothing else on main stands in for it.
+      const failedRuns = [run({ event: "push", head_branch: "main", conclusion: "failure" })]
+      assert.throws(
+        () => certify({ approval: (name, sha) => assertMainPushApproval(name, sha, failedRuns) }),
+        /requires an independent completed successful Product CI push/
+      )
+      for (const changes of [{ artifacts: () => [] }, { download: () => null }]) {
+        const store = {
+          artifacts: () => [
+            artifact({ workflow_run: { ...artifact().workflow_run, head_sha: certified } }),
+          ],
+          run: () => run({ head_sha: certified }),
+          download: () => inventory as unknown,
+          ...changes,
+        }
+        assert.throws(
+          () => certify({ inventory: (expected) => fetchBaseInventory(expected, store) }),
+          /No test-inventory artifact for the exact base|Invalid test-inventory/
+        )
+      }
+      // An ordinary change stops at Git, before any request.
+      revert(() => write(root, "kept.txt", "ordinary change\n"))
+      const ordinary = push()
+      assert.throws(
+        () =>
+          certifiedRevert(resolveBaseRef(root, ordinary), {
+            root,
+            env: ordinary,
+            api: api({ artifacts: unavailable }),
+          }),
+        /path\(s\) differ/
+      )
+      assert.throws(
+        () => certify({}, { baseSha: BOOTSTRAP_BASE_SHA, baseTree: tree, repository: REPO }),
+        /adoption base cannot be reverted/
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("compares the certified cases in both directions", () => {
+    const base = [
+      nodeOutcome("a.test.mts", ["group"], "case"),
+      nodeOutcome("a.test.mts", [], "skip", "skipped"),
+    ]
+    const [first, skipped] = base
+    assert.ok(first && skipped)
+    const compare = (outcomes: InventoryOutcome[]) =>
+      exactInventoryProblems(inventoryOf(base), inventoryOf(outcomes))
+    assert.deepEqual(compare([skipped, first]), [])
+    const cases: [InventoryOutcome[], RegExp[]][] = [
+      [[first], [/skip.* is missing/]],
+      [[...base, nodeOutcome("b.test.mts", [], "new")], [/new.* is not in the certified/]],
+      [[{ ...first, count: 2 }, skipped], [/ran 2 time\(s\) instead of the certified 1/]],
+      [
+        [first, { ...skipped, status: "passed" }],
+        [/passed.* is not in/, /skipped.* is missing/],
+      ],
+      [
+        [first, { ...skipped, status: "todo" }],
+        [/skipped.* is missing/, /todo.* is not in/],
+      ],
+      [
+        [{ ...first, context: makeContext("node", [], { variant: "1.29" }) }, skipped],
+        [/1\.29.* is not in/, /is missing/],
+      ],
+      [
+        [{ ...first, groups: [] }, skipped],
+        [/is not in/, /group > case.* is missing/],
+      ],
+    ]
+    for (const [outcomes, patterns] of cases) {
+      const problems = compare(outcomes)
+      assert.equal(problems.length, patterns.length, problems.join("\n"))
+      for (const pattern of patterns) assert.match(problems.join("\n"), pattern)
     }
   })
 })

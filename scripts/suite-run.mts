@@ -52,6 +52,7 @@ import {
 } from "./suite-projects.mts"
 import {
   compileInventory,
+  exactInventoryProblems,
   type Inventory,
   type InventoryProblem,
   inventoryProblems,
@@ -66,6 +67,7 @@ import {
   unitProblems,
   type UnitReport,
 } from "./suite-report.mts"
+import { certifiedRevert } from "./suite-revert.mts"
 
 const USAGE = `Usage: node scripts/suite-run.mts <command>
   run [--part <part>] [<project or path>...]  Without arguments, every project without Docker.
@@ -857,6 +859,7 @@ const main = async (args: string[]): Promise<boolean> => {
       let baseInventory: Inventory | undefined
       let baseExceptions: Exceptions | undefined
       let baseFailure: string | undefined
+      let revertInventory: Inventory | undefined
       if (dispatch) {
         try {
           const found = recoveryDispatch()
@@ -887,6 +890,18 @@ const main = async (args: string[]): Promise<boolean> => {
             : readBaseExceptions(baseRef.baseSha)
         } catch (error) {
           baseFailure = errorText(error)
+        }
+        if (baseInventory === undefined && !isBootstrapBase(baseRef.baseSha)) {
+          try {
+            const { revert, failure, pull, inventory } = certifiedRevert(baseRef)
+            revertInventory = inventory
+            baseFailure = undefined
+            console.log(
+              `Exact revert: ${revert.failed}, the squash of pull request ${pull}, failed in attempts ${failure.attempts.join(" and ")} of run ${failure.runId} (${failure.failures.join(", ")}); ${revert.head.commit} restores the tree of its certified parent ${revert.certified.baseSha} plus ${revert.note} and must match that inventory exactly.`
+            )
+          } catch (error) {
+            problems.push(`the exact revert exception does not apply: ${errorText(error)}`)
+          }
         }
       }
       if (baseFailure !== undefined) {
@@ -926,6 +941,9 @@ const main = async (args: string[]): Promise<boolean> => {
               : removedEntriesText(compared)
           )
         }
+      }
+      if (revertInventory && inventory) {
+        problems.push(...exactInventoryProblems(revertInventory, inventory))
       }
       const canPublish =
         baseFailure === undefined &&

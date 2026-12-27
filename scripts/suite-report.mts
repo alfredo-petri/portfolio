@@ -1536,6 +1536,25 @@ export const inventoryProblems = (
   return problems
 }
 
+// The exact revert of a failed squash accepts no difference at all: identities, contexts, states and
+// multiplicities are the certified ones in both directions, without removal declarations.
+export const exactInventoryProblems = (certified: Inventory, current: Inventory): string[] => {
+  const keyed = ({ outcomes }: Inventory) =>
+    new Map(outcomes.map((outcome) => [outcomeKey(outcome), outcome]))
+  const before = keyed(certified)
+  const after = keyed(current)
+  return [...new Set([...before.keys(), ...after.keys()])].sort(compareStrings).flatMap((key) => {
+    const expected = before.get(key)
+    const found = after.get(key)
+    const outcome = expected ?? found
+    if (!outcome || expected?.count === found?.count) return []
+    const label = `${outcome.file} "${displayIdentity(outcome)}" (${outcome.status}, ${contextKey(outcome.context)})`
+    if (!expected) return [`${label} is not in the certified inventory`]
+    if (!found) return [`certified case ${label} is missing`]
+    return [`${label} ran ${found.count} time(s) instead of the certified ${expected.count}`]
+  })
+}
+
 export const newSkipped = (base: Inventory, current: Inventory): InventoryProblem[] => {
   const baseIndex = indexOutcomes(base.outcomes)
   const currentIndex = indexOutcomes(current.outcomes)

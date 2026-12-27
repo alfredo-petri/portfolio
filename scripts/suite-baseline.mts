@@ -1,6 +1,7 @@
 // The inventory of the exact base tested by this CI, from a successful Product CI run in this
 // repository. There is no fallback to an ancestor: the base must have its own complete inventory,
-// except for the single real adoption commit that predates the suite gate.
+// except for the single real adoption commit that predates the suite gate and for the exact revert of
+// a failed squash (suite-revert.mts).
 import { spawnSync } from "node:child_process"
 import { inflateRawSync } from "node:zlib"
 
@@ -377,7 +378,7 @@ export const validateInventoryForBase = (inventory: Inventory, expected: BaseRef
   return problems
 }
 
-const gh = (args: readonly string[]): string => {
+export const gh = (args: readonly string[]): string => {
   const { status, stdout, stderr } = spawnSync("gh", args, {
     cwd: ROOT,
     encoding: "utf8",
@@ -408,7 +409,7 @@ export const fetchMainPushRuns = (repository: string, sha: string): WorkflowRun[
   return parsed.workflow_runs as WorkflowRun[]
 }
 
-const fetchArtifacts = (repository: string): Artifact[] => {
+export const fetchArtifacts = (repository: string): Artifact[] => {
   const pages = gh([
     ...["api", "--paginate", "--jq", ".artifacts[]"],
     `repos/${repository}/actions/artifacts?name=${INVENTORY_ARTIFACT}&per_page=100`,
@@ -499,7 +500,7 @@ const defaultAdoptionApi = (): AdoptionApi => ({
   download: (artifact) => fetchInventory(ADOPTION_REFERENCE.repository, artifact),
 })
 
-const completeRepository = (
+export const completeRepository = (
   repository: unknown,
   expectedName: string
 ): { id: number; full_name: string } | undefined => {
