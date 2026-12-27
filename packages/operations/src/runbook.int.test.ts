@@ -9,6 +9,9 @@ import {
   HARMLESS,
   harmlessRuleOf,
   inParallel,
+  isFullSweep,
+  placesOf,
+  subsetOf,
   jobsOf,
   reachOf,
   runMutants,
@@ -43,12 +46,14 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   let harmful: Job[]
   let harmless: Job[]
   let every: Scenario[]
+  let selected: Job[]
   beforeAll(async () => {
     rehearsal = await rehearse(guide)
     every = [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES]
     jobs = jobsOf(guide, rehearsal)
     harmful = jobs.filter(({ mutant }) => harmlessRuleOf(mutant.label) === undefined)
     harmless = jobs.filter(({ mutant }) => harmlessRuleOf(mutant.label) !== undefined)
+    selected = isFullSweep(process.env) ? jobs : subsetOf(harmful)
   }, TIMEOUT)
   afterAll(() => rehearsal?.dispose())
 
@@ -123,12 +128,16 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
     "sees every removal, exchange and change of order",
     async () => {
       const shard = shardFrom(process.env)
-      const mine = shardOf(harmful, shard)
+      const mine = shardOf(isFullSweep(process.env) ? harmful : selected, shard)
       const { survived, runs, byDeadline } = await runMutants(rehearsal, mine)
       process.stderr.write(
         `runbook mutants: part ${shard.index} of ${shard.total}, ${mine.length} of ${harmful.length} in ${runs} runs, survived: ${survived.length}, only by the deadline: ${byDeadline.length}, harmless: ${harmless.length}\n`
       )
       expect(survived.sort()).toEqual([])
+      if (!isFullSweep(process.env)) {
+        // The subset of the PR runs every function and every block; the complete sweep is in the guide.
+        expect([...new Set(selected.map(({ place }) => place))].sort()).toEqual(placesOf(guide))
+      }
       // A rule about a line that is no longer there would hide the next one that looks like it.
       const labels = harmless.map(({ mutant }) => mutant.label)
       const unused = HARMLESS.flatMap(({ like, labels: named = [] }) => [
@@ -142,6 +151,16 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   )
 
   const everyOf = (job: Job): readonly Scenario[] => everyScenarioOf(job, rehearsal)
+
+  it("covers every function and every block when the CI takes only the subset", () => {
+    const subset = subsetOf(harmful)
+    expect([...new Set(subset.map(({ place }) => place))].sort()).toEqual(placesOf(guide))
+    // No block or function is left without any mutant at all, and the subset is deterministic.
+    expect(new Set(subset.map(({ mutant }) => mutant.label)).size).toBe(subset.length)
+    expect(subset.map(({ mutant }) => mutant.label)).toEqual(
+      subsetOf(harmful).map(({ mutant }) => mutant.label)
+    )
+  })
   it.runIf(IS_COMPLETE)(
     "finds no scenario that tells a harmless mutant from the right version",
     async () => {

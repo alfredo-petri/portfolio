@@ -78,13 +78,18 @@ const isBoundary = (line: string): boolean =>
   /^(?:\w+\(\) \{.*|\}|\(|\)|VARS|cat > .*|umask 077|set -euC?|\. ~\/.*)$/.test(line)
 
 // The label marks where the mistake is, so that a rule about one place never covers another.
-export type Mutant = { label: string; at: number; text: string }
+export type Mutant = {
+  label: string
+  at: number
+  text: string
+  kind: "line" | "order" | "word" | "swap"
+}
 export const mutantsOf = (block: string): Mutant[] => {
   const lines = statementsOf(block)
   const mutants: Mutant[] = []
-  const add = (label: string, at: number, replaced: string[]): void => {
+  const add = (kind: Mutant["kind"], label: string, at: number, replaced: string[]): void => {
     const text = [...lines.slice(0, at), ...replaced].join("\n")
-    mutants.push({ label, at, text: `${text}\n` })
+    mutants.push({ kind, label, at, text: `${text}\n` })
   }
   lines.forEach((line, at) => {
     const rest = lines.slice(at + 1)
@@ -92,17 +97,21 @@ export const mutantsOf = (block: string): Mutant[] => {
     if (/^(?:\(|\)|VARS|cat > .*|set -euC?|\. ~\/.*)$/.test(line)) return
     const mark = (index: number, length: number, to = ""): string =>
       `${line.slice(0, index)}«${line.slice(index, index + length)}»${to}${line.slice(index + length)}`.trim()
-    add(`without: ${line.trim()}`, at, rest)
+    add("line", `without: ${line.trim()}`, at, rest)
     const next = lines[at + 1]
     // The order of definitions and of plain assignments says nothing.
     const isFixed = (one: string): boolean => isAssignment(one) || isBoundary(one)
     if (next !== undefined && !isFixed(line) && !isFixed(next)) {
-      add(`after the next: ${line.trim()} ↓ ${next.trim()}`, at, [next, line, ...rest.slice(1)])
+      add("order", `after the next: ${line.trim()} ↓ ${next.trim()}`, at, [
+        next,
+        line,
+        ...rest.slice(1),
+      ])
     }
     const words = [...line.matchAll(/(?:"(?:[^"]|\$\([^)]*\))*"|'[^']*'|[^\s"'])+/g)]
     for (const word of words.length > 1 ? words : []) {
       const without = line.slice(0, word.index) + line.slice(word.index + word[0].length)
-      add(`without the word: ${mark(word.index, word[0].length)}`, at, [without, ...rest])
+      add("word", `without the word: ${mark(word.index, word[0].length)}`, at, [without, ...rest])
     }
     for (const [from, to] of SWAPS) {
       const pattern = new RegExp(
@@ -112,7 +121,7 @@ export const mutantsOf = (block: string): Mutant[] => {
       for (const found of line.matchAll(pattern)) {
         const swapped = line.slice(0, found.index) + to + line.slice(found.index + from.length)
         const label = `${to || "nothing"} for: ${mark(found.index, from.length)}`
-        add(label, at, [swapped, ...rest])
+        add("swap", label, at, [swapped, ...rest])
       }
     }
   })
@@ -275,6 +284,26 @@ export const jobsOf = (guide: string, rehearsal: Rehearsal): Job[] => {
     })
   )
 }
+const KINDS = ["line", "order", "word", "swap"] as const
+// The part that the CI of the PR runs by default, while the branch does not shard the whole sweep: for
+// every block and every function, the first mutant of each kind that it has. The full sweep is the
+// command with PORTFOLIO_RUNBOOK_MUTANTS=all or with the sharding variables, both in the guide.
+export const subsetOf = (jobs: readonly Job[]): Job[] => {
+  const places = new Map<string, Job[]>()
+  for (const job of jobs) {
+    const list = places.get(job.place) ?? []
+    if (!list.some(({ mutant }) => mutant.kind === job.mutant.kind)) list.push(job)
+    places.set(job.place, list)
+  }
+  const chosen = new Set([...places.values()].flat())
+  return jobs.filter((job) => chosen.has(job))
+}
+export const placesOf = (guide: string): string[] => {
+  const blocks = expectedRunbook(CYCLES[0]!)
+    .slice(1)
+    .map(({ id }) => `"${id}"`)
+  return [...blocks, ...reachOf(guide).names, "values"].sort()
+}
 export const everyScenarioOf = (
   { change, scenarios }: Job,
   rehearsal: Rehearsal
@@ -401,6 +430,13 @@ export const harmlessRuleOf = (label: string): Harmless | undefined =>
 // A part of the work for each machine, always the same one: the item at position p goes to the part
 // (p mod total) + 1. Without the variables, one machine has it all.
 export type Shard = { index: number; total: number }
+export const isSharded = (env: Readonly<Record<string, string | undefined>>): boolean =>
+  env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX !== undefined ||
+  env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL !== undefined
+// The complete sweep of every harmful mutant, on one machine or part of one: the variable all, or the
+// sharding pair. Without them, the CI of the PR runs the subset.
+export const isFullSweep = (env: Readonly<Record<string, string | undefined>>): boolean =>
+  env.PORTFOLIO_RUNBOOK_MUTANTS === "all" || isSharded(env)
 export const shardFrom = (env: Readonly<Record<string, string | undefined>>): Shard => {
   const [index = "1", total = "1"] = [
     env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX,

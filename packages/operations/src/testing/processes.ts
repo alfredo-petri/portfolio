@@ -3,24 +3,28 @@ import { readdirSync, readFileSync } from "node:fs"
 
 export type Finished = { status: number | null; stdout: string; stderr: string }
 
-// The groups of a process and of everything below it, some of which may have left its group.
-const groupsUnder = (root: number): Set<number> => {
+// The live processes of the family of a process and the groups that they are in. A zombie is not
+// live: it only waits to be collected.
+const familyOf = (root: number): Array<{ pid: number; group: number }> => {
   const processes = readdirSync("/proc").flatMap((pid) => {
     try {
       const stat = /^\d+$/.test(pid) ? readFileSync(`/proc/${pid}/stat`, "utf8") : ""
-      const [, parent, group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
-      return stat === "" ? [] : [{ pid: Number(pid), parent: Number(parent), group: Number(group) }]
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+      return stat === "" || fields[0] === "Z"
+        ? []
+        : [{ pid: Number(pid), parent: Number(fields[1]), group: Number(fields[2]) }]
     } catch {
       return []
     }
   })
-  const family = new Set([root])
-  for (let size = 0; size !== family.size; ) {
-    size = family.size
-    for (const { pid, parent } of processes) if (family.has(parent)) family.add(pid)
+  const members = new Set([root])
+  for (let size = 0; size !== members.size; ) {
+    size = members.size
+    for (const { pid, parent } of processes) if (members.has(parent)) members.add(pid)
   }
-  return new Set(processes.filter(({ pid }) => family.has(pid)).map(({ group }) => group))
+  return processes.filter(({ pid }) => members.has(pid))
 }
+const groupsUnder = (root: number): Set<number> => new Set(familyOf(root).map(({ group }) => group))
 
 const MAX_OUTPUT = 8 * 1024 * 1024
 
@@ -71,9 +75,18 @@ export const runGroup = (
       reject(error)
     })
     child.on("exit", () => kill(child.pid!))
-    child.on("close", (status) => {
+    // The signal is given, not always delivered: the answer waits until nothing of the family is left.
+    let closed: { status: number | null } | null = null
+    const settle = (): void => {
+      const group = child.pid!
+      for (const one of groupsUnder(group)) kill(one)
+      if (familyOf(group).length > 0) return void setTimeout(settle, 20)
       clearTimeout(deadline)
-      resolve({ status, stdout, stderr, pid: child.pid! })
+      resolve({ ...closed!, stdout, stderr, pid: group })
+    }
+    child.on("close", (status) => {
+      closed = { status }
+      settle()
     })
   })
 
