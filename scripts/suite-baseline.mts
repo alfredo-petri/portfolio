@@ -13,16 +13,11 @@ import {
   PRODUCT_CI_WORKFLOW,
 } from "./suite-report.mts"
 
-// Only the exact commits from before the suite gate may bootstrap: the first adoption base and the
-// main commit that merged #43 while the gate was still only in this pull request. Every later base
-// needs its own successful CI inventory and its own exceptions file, even if the script or the
-// inventory is missing from its tree.
-export const BOOTSTRAP_BASE_SHA = "4fad5cf5dfab02eb4fe60496ec89b6bf0691c11e"
-export const BOOTSTRAP_BASE_SHAS: ReadonlySet<string> = new Set([
-  BOOTSTRAP_BASE_SHA,
-  "409c096fd93f5910f27b776095bedc53fe0e09c7",
-])
-export const isBootstrapBase = (baseSha: string): boolean => BOOTSTRAP_BASE_SHAS.has(baseSha)
+// Only the exact adoption base (#44 merge) may bootstrap before the gate is merged. Every later
+// base needs its own successful CI inventory and its own exceptions file, even if the script or the
+// inventory is missing from its tree; historical pre-gate exceptions are not carried forward.
+export const BOOTSTRAP_BASE_SHA = "333b44399ccb596776eec43122005a9b5d30a945"
+export const isBootstrapBase = (baseSha: string): boolean => baseSha === BOOTSTRAP_BASE_SHA
 const isBootstrap = isBootstrapBase
 
 export type Artifact = {

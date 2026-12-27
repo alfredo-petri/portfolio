@@ -56,7 +56,7 @@
   "apps/web/src/site/build-info.test.ts": 0,
   "apps/web/src/site/indexing.build.test.ts": 0,
   "apps/web/src/site/web-adapter.build.test.ts": 29.1,
-  "apps/web/src/theme/ThemeToggle.test.tsx": 0.3,
+  "apps/web/src/theme/ThemeToggle.test.tsx": 1.3,
   "apps/web/src/theme/theme.test.ts": 0,
   "apps/worker/src/concurrency.int.test.ts": 19.8,
   "apps/worker/src/concurrency.test.ts": 0,

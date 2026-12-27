@@ -667,7 +667,8 @@ describe("Git identity of the tested tree", () => {
       // readBaseInventory also does not accept it as bootstrap: without an artifact it fails.
       assert.equal(isBootstrapBase(sha), false)
       assert.equal(isBootstrapBase(BOOTSTRAP_BASE_SHA), true)
-      assert.equal(isBootstrapBase("409c096fd93f5910f27b776095bedc53fe0e09c7"), true)
+      assert.equal(isBootstrapBase("4fad5cf5dfab02eb4fe60496ec89b6bf0691c11e"), false)
+      assert.equal(isBootstrapBase("409c096fd93f5910f27b776095bedc53fe0e09c7"), false)
       assert.throws(
         () =>
           readBaseInventory(
