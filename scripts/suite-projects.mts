@@ -19,7 +19,14 @@ export type Runner = "vitest" | "node" | "playwright"
 export type Division =
   | { kind: "shards"; total: number }
   | { kind: "variants"; variants: Readonly<Record<string, Readonly<Record<string, string>>>> }
-  | { kind: "slices"; total: number; indexVariable: string; totalVariable: string }
+  | {
+      kind: "slices"
+      total: number
+      indexVariable: string
+      totalVariable: string
+      // Extra environment every slice reads, beyond its index and total.
+      env?: Readonly<Record<string, string>>
+    }
 
 // A single file whose top-level suites (or tests) are divided among the shards by name. The file
 // stays where it is; the runner passes --test-name-pattern to select the part. The tooling test
@@ -73,6 +80,8 @@ export const runbookProject: Project = {
     total: RUNBOOK_PARTS,
     indexVariable: "PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX",
     totalVariable: "PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL",
+    // The equivalent-verdict proofs and the sample also run with the scan, not only the harmful mutants.
+    env: { PORTFOLIO_RUNBOOK_MUTANTS: "all" },
   },
   needs: { install: true },
   timeout: 12,
@@ -511,6 +520,7 @@ export const divide = (
         `${index + 1}/${total}`,
         files,
         {
+          ...division.env,
           [division.indexVariable]: String(index + 1),
           [division.totalVariable]: String(total),
         },
