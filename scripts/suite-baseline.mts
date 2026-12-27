@@ -6,7 +6,7 @@ import { join } from "node:path"
 
 import { git } from "./suite-files.mts"
 import { ROOT } from "./suite-projects.mts"
-import type { Inventory } from "./suite-report.mts"
+import { type Inventory, normalizeInventory } from "./suite-report.mts"
 
 const ARTIFACT = "test-inventory"
 // A base whose run failed, or did not finish yet, gives way to the one before it.
@@ -74,7 +74,7 @@ export const readBaseInventory = (): Inventory | undefined => {
   try {
     gh(["run", "download", String(run), "--name", ARTIFACT, "--dir", directory])
     console.log(`Tests compared with the run ${run}.`)
-    return JSON.parse(readFileSync(join(directory, "inventory.json"), "utf8")) as Inventory
+    return normalizeInventory(JSON.parse(readFileSync(join(directory, "inventory.json"), "utf8")))
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

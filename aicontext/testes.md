@@ -6,20 +6,22 @@
 
 Todo arquivo de teste pertence a exatamente um projeto e é executado por exatamente uma parte, salvo as duas divisões declaradas abaixo. O catálogo fica em [`scripts/suite-projects.mts`](../scripts/suite-projects.mts), que também define quantas partes cada projeto tem e o que cada um exige; a [configuração do Vitest](../vitest.config.mts), os comandos locais, a matriz da CI e o job final leem esse mesmo arquivo. `pnpm test:list` mostra cada arquivo e sua parte, e as durações medidas na CI ficam em [`suite-durations.json`](../scripts/suite-durations.json).
 
-| Projeto | Executor | Critério | Partes | Dependências |
-| --- | --- | --- | ---: | --- |
-| `functional` | Vitest | `*.test.ts` em Node puro, sem DOM nem processo | 1 | instalação |
-| `dom` | Vitest | Happy DOM, Testing Library ou página `.astro` | 1 | instalação |
-| `process` | Vitest | `node:child_process` ou build da web | 1 | instalação |
-| `tooling` | `node --test` | `scripts/*.test.mts` | 1 | instalação |
-| `infra` | `node --test` | `infra/*/test/unit/*.test.mts` | 2 | instalação |
-| `db` | Vitest | `*.int.test.ts` (exceto o runbook) | 1 | PostgreSQL 18 e Docker |
-| `runbook` | Vitest | `packages/operations/src/runbook.int.test.ts`, reservado | 3 fatias | instalação |
-| `nginx` | `node --test` | `infra/nginx/test/integration/*.test.mts`, nas duas imagens | 1.28.3, 1.29 | Docker |
-| `compose` | `node --test` | `infra/compose/test/integration/*.test.mts` | 4 | Docker |
-| `deploy` | `node --test` | `infra/deploy/test/integration/*.test.mts`, inclusive CLI e slots | 5 | Docker, instalação |
-| `images` | `node --test` | imagens de release, SBOM, OCI, varredura e runtime | 1 | Docker, instalação |
-| `e2e` | Playwright | `apps/web/e2e/*.spec.ts` no mesmo job de `images` | 1 | navegadores, imagens |
+| Projeto | Executor | Critério | Arquivos | Testes | Partes | Dependências |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `functional` | Vitest | `*.test.ts` em Node puro, sem DOM nem processo | 57 | 729 | 1 | instalação |
+| `dom` | Vitest | Happy DOM, Testing Library ou página `.astro` | 3 | 34 | 1 | instalação |
+| `process` | Vitest | `node:child_process` ou build da web | 14 | 219 | 1 | instalação |
+| `tooling` | `node --test` | `scripts/*.test.mts` | 17 | 154 | 1 | instalação |
+| `infra` | `node --test` | `infra/*/test/unit/*.test.mts` | 33 | 1611 | 2 | instalação |
+| `db` | Vitest | `*.int.test.ts` (exceto o runbook) | 60 | 436 | 1 | PostgreSQL 18 e Docker |
+| `runbook` | Vitest | `packages/operations/src/runbook.int.test.ts`, reservado | 1 | — | 3 fatias | instalação |
+| `nginx` | `node --test` | `infra/nginx/test/integration/*.test.mts`, nas duas imagens | 7 | 59 por imagem | 1.28.3, 1.29 | Docker |
+| `compose` | `node --test` | `infra/compose/test/integration/*.test.mts` | 12 | 29 | 4 | Docker |
+| `deploy` | `node --test` | `infra/deploy/test/integration/*.test.mts`, inclusive CLI e slots | 10 | 104 | 5 | Docker, instalação |
+| `images` | `node --test` | imagens de release, SBOM, OCI, varredura e runtime | 2 | 6 | 1 | Docker, instalação |
+| `e2e` | Playwright | `apps/web/e2e/*.spec.ts` no mesmo job de `images` | 9 | 121 (+36 declarados) | 1 | navegadores, imagens |
+
+A medição de referência (execução 52046802441 do PR #41, com #35 na base) tem 224 arquivos e 3561 testes executados; os 36 pulados do Playwright estão em `skips` de `suite-exceptions.json`, e o total confere com a `main` do #35: os 24 testes novos são as guardas desta divisão, mais 2 provenientes de dividir os testes de SigNoz e da telemetria sem perder cobertura.
 
 `functional`, `dom`, `process` e `tooling` dividem o job `fast`; as duas versões do Nginx dividem `nginx`; `images` e `e2e` dividem `images`. Os outros projetos têm um job por parte. O plano atual dá 18 jobs por execução do workflow de produto (mais o job documental em PRs e pushes), abaixo dos 20 jobs simultâneos do plano gratuito do GitHub; uma segunda execução do mesmo repositório entra em fila.
 
@@ -52,8 +54,8 @@ O job `ci` é o único que decide. Ele depende de todos os outros (`needs` expl�
 
 - **Job sem sucesso:** qualquer resultado em `needs` diferente de `success`, inclusive pulado ou cancelado. Não há job condicional.
 - **Parte ausente ou repetida:** cada parte do plano precisa de relatório, cada arquivo planejado precisa ter rodado com ao menos um teste, nenhum arquivo fora da parte pode aparecer, e nenhum teste pode rodar em duas partes do mesmo arquivo (exceto variantes e fatias declaradas).
-- **Teste pulado:** pulado não conta como executado. Os permitidos ficam em `skips` de [`suite-exceptions.json`](../scripts/suite-exceptions.json), por nome e com motivo; um permitido que deixou de pular também reprova.
-- **Teste que sumiu:** a lista de nomes executados é comparada com o artefato `test-inventory` da base, guardado por 90 dias em cada execução completa. Teste novo não exige edição e já fica protegido na próxima comparação; mudar de arquivo não conta como sumir. Para remover ou renomear de propósito, declare em `removals` do mesmo arquivo; a mensagem traz a entrada pronta, falta o motivo. Se a base não tem inventário, rode de novo a CI dela.
+- **Teste pulado:** pulado não conta como executado. Os permitidos ficam em `skips` de [`suite-exceptions.json`](../scripts/suite-exceptions.json), por nome e com motivo; um permitido que deixou de pular também reprova. O `vitest run --reporter=json` usado pelo inventário lista todas as formas (`it.skip`, `it.todo`, `describe.skip` e `ctx.skip()`), ao contrário de `vitest list --json`. Skip novo reprova mesmo declarado; um skip declarado não conta como aprovado nem permite remover o caso no PR seguinte.
+- **Teste que sumiu:** a lista de nomes executados e a identidade dos pulados são comparadas com o artefato `test-inventory` da base, guardado por 90 dias em cada execução completa. Teste novo não exige edição e já fica protegido na próxima comparação; mudar de arquivo não conta como sumir. Para remover ou renomear de propósito, declare em `removals` do mesmo arquivo; a mensagem traz a entrada pronta, falta o motivo. Se a base não tem inventário, rode de novo a CI dela.
 - **Arquivo ou teste fora dos projetos:** o job `plan` reprova arquivo em nenhum ou em dois projetos, projeto vazio e arquivo que usa `node:test`, `vitest` ou `@playwright/test` sem nome de teste nem uso por teste ou configuração; exceção declarada em `support`, com motivo.
 
 O resumo da execução mostra testes, falhas, pulados e duração por projeto e parte, o nome e o erro de cada falha e o comando local para repetir só aquele arquivo. Em cada job os relatórios viram artefatos `test-report-*` por 7 dias. Um push novo no mesmo PR cancela a execução anterior; na `main`, toda execução termina.
