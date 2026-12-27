@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { join, relative } from "node:path"
 import { describe, it } from "node:test"
 
 import {
+  classify,
   divide,
   type Exceptions,
   type ExecutionContext,
@@ -13,6 +14,7 @@ import {
   type Project,
   PROJECTS,
   type RemovalDeclaration,
+  readSources,
   runbookProject,
   ROOT,
   RUNBOOK_FILE,
@@ -446,10 +448,34 @@ describe("output of the runners with structured identities", () => {
       ],
     })
     const cases = [
-      { groups: ["A"], title: "B", fails: false, attempts: 1, retry: 0 },
-      { groups: [], title: "A B", fails: false, attempts: 1, retry: 0 },
-      { groups: ["A"], title: "skipped", fails: false, attempts: 0, retry: 0 },
-      { groups: ["A"], title: "todo", fails: false, attempts: 0, retry: 0 },
+      {
+        groups: ["A"],
+        title: "B",
+        fails: false,
+        attempts: 1,
+        retry: 0,
+        repeats: 0,
+        repeatCount: 0,
+      },
+      { groups: [], title: "A B", fails: false, attempts: 1, retry: 0, repeats: 0, repeatCount: 0 },
+      {
+        groups: ["A"],
+        title: "skipped",
+        fails: false,
+        attempts: 0,
+        retry: 0,
+        repeats: 0,
+        repeatCount: 0,
+      },
+      {
+        groups: ["A"],
+        title: "todo",
+        fails: false,
+        attempts: 0,
+        retry: 0,
+        repeats: 0,
+        repeatCount: 0,
+      },
     ].map((entry) => ({
       moduleId: join(ROOT, "a.test.ts"),
       project: "evidence",
@@ -1071,6 +1097,8 @@ describe("sliced runbook execution", () => {
                     fails: false,
                     attempts: record.status === "passed" || record.status === "failed" ? 1 : 0,
                     retry: 0,
+                    repeats: 0,
+                    repeatCount: 0,
                   })),
                 },
               },
@@ -1443,6 +1471,8 @@ describe("real runner evidence and stable context dimensions", () => {
           return (
             item.fails === false &&
             item.retry === 0 &&
+            item.repeats === 0 &&
+            item.repeatCount === 0 &&
             item.attempts === (item.title === "passes" ? 1 : 0)
           )
         })
@@ -2389,7 +2419,15 @@ describe("real runner evidence and stable context dimensions", () => {
           (entry.title === "direct retry" || entry.title === "inherited retry")
       )
       assert.equal(retryCases.length, 2)
-      assert.ok(retryCases.every((entry) => entry.attempts === 2 && entry.retry === 1))
+      assert.ok(
+        retryCases.every(
+          (entry) =>
+            entry.attempts === 2 &&
+            entry.retry === 1 &&
+            entry.repeats === 0 &&
+            entry.repeatCount === 0
+        )
+      )
       const context = makeContext("vitest", [], { vitestProject: "fails-evidence" })
       assert.throws(
         () =>
@@ -2543,7 +2581,13 @@ describe("real runner evidence and stable context dimensions", () => {
       assert.ok(
         evidence.cases.every((entry) => {
           const item = entry as Record<string, unknown>
-          return item.fails === false && item.retry === 0 && item.attempts === 1
+          return (
+            item.fails === false &&
+            item.retry === 0 &&
+            item.repeats === 0 &&
+            item.repeatCount === 0 &&
+            item.attempts === 1
+          )
         })
       )
       const files = parseVitest(rawReport, baseContext, evidence)
@@ -2606,7 +2650,9 @@ describe("real runner evidence and stable context dimensions", () => {
     mkdirSync(join(ROOT, ".tmp"), { recursive: true })
     const directory = mkdtempSync(join(ROOT, ".tmp", "suite-dom-config-"))
     const output = join(directory, "report.json")
+    const listFile = join(directory, "list.json")
     const stem = `suite-dom-probe-${process.pid}-${Date.now()}`
+    const webSrcProbe = `apps/web/src/test/${stem}.test.tsx`
     const webProbe = `apps/web/test/${stem}.test.tsx`
     const packageProbe = `packages/access/src/${stem}.test.ts`
     const env: NodeJS.ProcessEnv = {
@@ -2616,6 +2662,14 @@ describe("real runner evidence and stable context dimensions", () => {
     }
     Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
     try {
+      writeFileSync(
+        join(ROOT, webSrcProbe),
+        `// @vitest-environment happy-dom
+        import { expect, it } from "vitest"
+        it("runs the apps/web/src/test probe under dom", () => {
+          expect(document).toBeDefined()
+        })`
+      )
       writeFileSync(
         join(ROOT, webProbe),
         `// @vitest-environment happy-dom
@@ -2650,6 +2704,7 @@ describe("real runner evidence and stable context dimensions", () => {
           "--reporter=default",
           "--reporter=json",
           pages,
+          webSrcProbe,
           webProbe,
           packageProbe,
         ],
@@ -2665,12 +2720,12 @@ describe("real runner evidence and stable context dimensions", () => {
       }
       assert.equal(report.numFailedTests, 0)
       assert.ok(Array.isArray(report.testResults))
-      assert.equal(report.testResults.length, 3)
+      assert.equal(report.testResults.length, 4)
       const bySuffix = (suffix: string) =>
         report.testResults?.find(
           (entry) => typeof entry.name === "string" && entry.name.endsWith(suffix)
         )
-      for (const suffix of [pages, webProbe, packageProbe]) {
+      for (const suffix of [pages, webSrcProbe, webProbe, packageProbe]) {
         const entry = bySuffix(suffix)
         assert.ok(entry, `missing real Vitest result for ${suffix}`)
         const assertions = entry.assertionResults ?? []
@@ -2681,6 +2736,10 @@ describe("real runner evidence and stable context dimensions", () => {
         )
       }
       assert.equal(
+        bySuffix(webSrcProbe)?.assertionResults?.[0]?.title,
+        "runs the apps/web/src/test probe under dom"
+      )
+      assert.equal(
         bySuffix(webProbe)?.assertionResults?.[0]?.title,
         "runs the apps/web/test probe with setup and alias"
       )
@@ -2688,9 +2747,465 @@ describe("real runner evidence and stable context dimensions", () => {
         bySuffix(packageProbe)?.assertionResults?.[0]?.title,
         "runs the packages probe under dom"
       )
+
+      // Listing must resolve the same exact multiset as classification: the inherited web glob
+      // cannot add non-DOM files, and every classified DOM path appears once.
+      const listed = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          "list",
+          "--filesOnly",
+          "--config=vitest.config.mts",
+          "--project=dom",
+          `--json=${listFile}`,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(listed.status, 0, `${listed.stdout}\n${listed.stderr}`)
+      const listedFiles = (
+        JSON.parse(readFileSync(listFile, "utf8")) as {
+          file?: unknown
+          projectName?: unknown
+        }[]
+      ).map((entry) => {
+        assert.equal(entry.projectName, "dom")
+        assert.equal(typeof entry.file, "string")
+        return relative(ROOT, entry.file as string).replaceAll("\\", "/")
+      })
+      const plannedDom = classify(readSources()).get("dom") ?? []
+      assert.deepEqual(
+        [...listedFiles].sort(),
+        [...plannedDom].sort(),
+        "dom project listing differs from classification"
+      )
+      for (const probe of [webSrcProbe, webProbe, packageProbe]) {
+        assert.ok(plannedDom.includes(probe), `classification missed ${probe}`)
+        assert.equal(
+          listedFiles.filter((file) => file === probe).length,
+          1,
+          `listing missed or duplicated ${probe}`
+        )
+      }
+      assert.equal(
+        listedFiles.includes("apps/web/src/deploy/smoke-args.test.ts"),
+        false,
+        "non-DOM web file leaked into the dom project"
+      )
     } finally {
+      rmSync(join(ROOT, webSrcProbe), { force: true })
       rmSync(join(ROOT, webProbe), { force: true })
       rmSync(join(ROOT, packageProbe), { force: true })
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("accepts one skipped and one passed Vitest homonym in either order and rejects wrong attempt multisets", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-vitest-homonyms-"))
+    const relDirectory = directory.slice(ROOT.length + 1)
+    const config = join(directory, "vitest.config.mjs")
+    const output = join(directory, "result.json")
+    const caseFile = join(directory, "cases.jsonl")
+    const target = `${relDirectory}/homonyms.test.ts`
+    try {
+      writeFileSync(
+        config,
+        `export default { test: { projects: [{ test: {
+          name: "homonyms",
+          root: ${JSON.stringify(ROOT)},
+          include: [${JSON.stringify(`${relDirectory}/*.test.ts`)}],
+          environment: "node",
+        } }] } }\n`
+      )
+      writeFileSync(
+        join(ROOT, target),
+        `import { describe, expect, it } from "vitest"
+        it.skip("same", () => {})
+        it("same", () => { expect(1).toBe(1) })
+        describe("reverse", () => {
+          it("same2", () => { expect(1).toBe(1) })
+          it.skip("same2", () => {})
+        })
+        it("both pass", () => { expect(1).toBe(1) })
+        it("both pass", () => { expect(1).toBe(1) })
+        it.skip("both skip", () => {})
+        it.skip("both skip", () => {})`
+      )
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+        PORTFOLIO_SUITE_VITEST_CASE_EVIDENCE: caseFile,
+      }
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+      const result = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          "run",
+          "--config",
+          config,
+          "--project",
+          "homonyms",
+          `--outputFile.json=${output}`,
+          "--reporter=json",
+          "--reporter=./scripts/suite-vitest-reporter.mts",
+          target,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(result.status, 0, result.stderr)
+      const raw = readFileSync(output, "utf8")
+      const parsed = JSON.parse(raw) as {
+        testResults: { assertionResults: unknown[]; [key: string]: unknown }[]
+      }
+      const cases = readFileSync(caseFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+      const project = {
+        name: "homonyms",
+        runner: "vitest",
+        summary: "",
+        include: [`${relDirectory}/*.test.ts`],
+        division: { kind: "shards", total: 1 },
+        needs: {},
+        timeout: 5,
+      } as Project
+      const unit: Unit = { project: "homonyms", part: "local", files: [target], env: {} }
+      const baseContext = unitContext(project, unit, {})
+      const evidence: VitestEvidence = {
+        setup: [{ testPath: join(ROOT, target), environment: "node" }],
+        reporter: [{ moduleId: join(ROOT, target), project: "homonyms" }],
+        cases,
+      }
+      const files = parseVitest(raw, baseContext, evidence)
+      const statuses = files[0]?.outcomes.map(({ status }) => status) ?? []
+      assert.equal(statuses.filter((status) => status === "passed").length, 4)
+      assert.equal(statuses.filter((status) => status === "skipped").length, 4)
+      const reversedRaw = JSON.stringify({
+        ...parsed,
+        testResults: parsed.testResults.map((entry) => ({
+          ...entry,
+          assertionResults: [...entry.assertionResults].reverse(),
+        })),
+      })
+      assert.doesNotThrow(() =>
+        parseVitest(reversedRaw, baseContext, { ...evidence, cases: [...cases].reverse() })
+      )
+      assert.deepEqual(
+        cases
+          .filter((entry) => entry.title === "same")
+          .map((entry) => entry.attempts)
+          .sort(),
+        [0, 1]
+      )
+      const withAttempts = (title: string, attempts: readonly number[]) => {
+        let index = 0
+        return cases.map((entry) =>
+          entry.title === title ? { ...entry, attempts: attempts[index++] } : entry
+        )
+      }
+      for (const attempts of [
+        [0, 0],
+        [1, 1],
+      ] as const) {
+        assert.throws(
+          () =>
+            parseVitest(raw, baseContext, {
+              ...evidence,
+              cases: withAttempts("same", attempts),
+            }),
+          /invalid Vitest attempts evidence/
+        )
+      }
+      const report: UnitReport = {
+        project: "homonyms",
+        part: "local",
+        exitCode: 0,
+        durationMs: 1,
+        context: baseContext,
+        files,
+        evidence: { vitest: evidence },
+      }
+      const job: Job = {
+        name: "homonyms",
+        units: [unit],
+        install: false,
+        docker: false,
+        postgres: false,
+        postgresImage: false,
+        timeout: 5,
+      }
+      const plan = planProblems([job], [{ job: "homonyms", units: [report] }], [], [project])
+      assert.match(plan.join("\n"), /skipped "same" without a declared reason/)
+      const skipContext = {
+        runner: "vitest" as const,
+        environment: baseContext.environment,
+        vitestProject: "homonyms",
+        workerEnvironment: "node",
+      }
+      const declarations = [
+        { file: target, groups: [], title: "same", reason: "probe", context: skipContext },
+        {
+          file: target,
+          groups: ["reverse"],
+          title: "same2",
+          reason: "probe",
+          context: skipContext,
+        },
+        { file: target, groups: [], title: "both skip", reason: "probe", context: skipContext },
+        { file: target, groups: [], title: "both skip", reason: "probe", context: skipContext },
+      ]
+      assert.deepEqual(
+        planProblems([job], [{ job: "homonyms", units: [report] }], declarations, [project]),
+        []
+      )
+      for (const attempts of [
+        [0, 0],
+        [1, 1],
+      ] as const) {
+        assert.match(
+          unitProblems(
+            unit,
+            {
+              ...report,
+              evidence: {
+                vitest: { ...evidence, cases: withAttempts("same", attempts) },
+              },
+            },
+            declarations,
+            project,
+            baseContext
+          ).join("\n"),
+          /invalid Vitest attempts evidence/
+        )
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("rejects real Vitest explicit and inherited repeats while accepting the plain and skipped controls and reopening the gate", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-vitest-repeats-"))
+    const relDirectory = directory.slice(ROOT.length + 1)
+    const config = join(directory, "vitest.config.mjs")
+    const output = join(directory, "result.json")
+    const caseFile = join(directory, "cases.jsonl")
+    const repeatLog = join(directory, "repeat.log")
+    const target = `${relDirectory}/repeats.test.ts`
+    try {
+      writeFileSync(
+        config,
+        `export default { test: { projects: [{ test: {
+          name: "repeats-evidence",
+          root: ${JSON.stringify(ROOT)},
+          include: [${JSON.stringify(`${relDirectory}/*.test.ts`)}],
+          environment: "node",
+        } }] } }\n`
+      )
+      writeFileSync(
+        join(ROOT, target),
+        `import { appendFileSync } from "node:fs"
+        import { describe, expect, it } from "vitest"
+        const log = ${JSON.stringify(repeatLog)}
+        it("plain control", () => { expect(1).toBe(1) })
+        it.skip("skipped control", () => {})
+        it("repeat direct", { repeats: 1 }, () => {
+          appendFileSync(log, "direct\\n")
+          expect(1).toBe(1)
+        })
+        describe("repeat suite", { repeats: 1 }, () => {
+          it("repeat inherited", () => {
+            appendFileSync(log, "inherited\\n")
+            expect(1).toBe(1)
+          })
+        })`
+      )
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+        PORTFOLIO_SUITE_VITEST_CASE_EVIDENCE: caseFile,
+      }
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+      const result = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          "run",
+          "--config",
+          config,
+          "--project",
+          "repeats-evidence",
+          `--outputFile.json=${output}`,
+          "--reporter=json",
+          "--reporter=./scripts/suite-vitest-reporter.mts",
+          target,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+      const runs = readFileSync(repeatLog, "utf8").split("\n").filter(Boolean)
+      assert.equal(runs.filter((line) => line === "direct").length, 2)
+      assert.equal(runs.filter((line) => line === "inherited").length, 2)
+      const raw = readFileSync(output, "utf8")
+      const parsed = JSON.parse(raw) as {
+        testResults: { assertionResults: { title?: string; [key: string]: unknown }[] }[]
+      }
+      const cases = readFileSync(caseFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+      const fields = (title: string) => {
+        const entry = cases.find((item) => item.title === title)
+        assert.ok(entry, `missing real case evidence for ${title}`)
+        return {
+          attempts: entry.attempts,
+          retry: entry.retry,
+          repeats: entry.repeats,
+          repeatCount: entry.repeatCount,
+        }
+      }
+      assert.deepEqual(fields("plain control"), {
+        attempts: 1,
+        retry: 0,
+        repeats: 0,
+        repeatCount: 0,
+      })
+      assert.deepEqual(fields("skipped control"), {
+        attempts: 0,
+        retry: 0,
+        repeats: 0,
+        repeatCount: 0,
+      })
+      for (const title of ["repeat direct", "repeat inherited"]) {
+        assert.deepEqual(fields(title), {
+          attempts: 1,
+          retry: 0,
+          repeats: 1,
+          repeatCount: 1,
+        })
+      }
+      const project = {
+        name: "repeats-evidence",
+        runner: "vitest",
+        summary: "",
+        include: [`${relDirectory}/*.test.ts`],
+        division: { kind: "shards", total: 1 },
+        needs: {},
+        timeout: 5,
+      } as Project
+      const unit: Unit = { project: "repeats-evidence", part: "local", files: [target], env: {} }
+      const baseContext = unitContext(project, unit, {})
+      const evidence: VitestEvidence = {
+        setup: [{ testPath: join(ROOT, target), environment: "node" }],
+        reporter: [{ moduleId: join(ROOT, target), project: "repeats-evidence" }],
+        cases,
+      }
+      const filterAssertions = (keep: (title: string | undefined) => boolean) =>
+        JSON.stringify({
+          ...parsed,
+          testResults: parsed.testResults.map((entry) => ({
+            ...entry,
+            assertionResults: entry.assertionResults.filter((assertion) => keep(assertion.title)),
+          })),
+        })
+      assert.throws(
+        () =>
+          parseVitest(
+            filterAssertions((title) => title?.startsWith("repeat") === true),
+            baseContext,
+            {
+              ...evidence,
+              cases: cases.filter((entry) => String(entry.title).startsWith("repeat")),
+            }
+          ),
+        /Vitest repeats is not authorized/
+      )
+      const controlRaw = filterAssertions((title) => title?.startsWith("repeat") !== true)
+      const controlCases = cases.filter((entry) => !String(entry.title).startsWith("repeat"))
+      const controlEvidence: VitestEvidence = { ...evidence, cases: controlCases }
+      const controlFiles = parseVitest(controlRaw, baseContext, controlEvidence)
+      assert.deepEqual(
+        controlFiles[0]?.outcomes.map(({ title, status }) => [title, status]),
+        [
+          ["plain control", "passed"],
+          ["skipped control", "skipped"],
+        ]
+      )
+      const declaration = {
+        file: target,
+        groups: [],
+        title: "skipped control",
+        reason: "probe",
+        context: {
+          runner: "vitest" as const,
+          environment: baseContext.environment,
+          vitestProject: "repeats-evidence",
+          workerEnvironment: "node",
+        },
+      }
+      const controlReport: UnitReport = {
+        project: "repeats-evidence",
+        part: "local",
+        exitCode: 0,
+        durationMs: 1,
+        context: baseContext,
+        files: controlFiles,
+        evidence: { vitest: controlEvidence },
+      }
+      assert.deepEqual(unitProblems(unit, controlReport, [declaration], project, baseContext), [])
+      const plain = controlCases.find((entry) => entry.title === "plain control")
+      assert.ok(plain)
+      for (const [changes, pattern] of [
+        [{ repeats: 1 }, /Vitest repeats is not authorized/],
+        [{ repeatCount: 1 }, /Vitest repeats is not authorized/],
+        [{ repeats: -1 }, /malformed/],
+        [{ repeatCount: "1" }, /malformed/],
+      ] as const) {
+        assert.match(
+          unitProblems(
+            unit,
+            {
+              ...controlReport,
+              evidence: {
+                vitest: {
+                  ...controlEvidence,
+                  cases: controlCases.map((entry) =>
+                    entry === plain ? { ...entry, ...changes } : entry
+                  ),
+                },
+              },
+            },
+            [declaration],
+            project,
+            baseContext
+          ).join("\n"),
+          pattern
+        )
+      }
+      const { repeats: _repeats, ...withoutRepeats } = plain
+      void _repeats
+      assert.match(
+        unitProblems(
+          unit,
+          {
+            ...controlReport,
+            evidence: {
+              vitest: {
+                ...controlEvidence,
+                cases: controlCases.map((entry) => (entry === plain ? withoutRepeats : entry)),
+              },
+            },
+          },
+          [declaration],
+          project,
+          baseContext
+        ).join("\n"),
+        /malformed/
+      )
+    } finally {
       rmSync(directory, { recursive: true, force: true })
     }
   })

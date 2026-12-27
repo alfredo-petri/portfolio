@@ -14,8 +14,13 @@ const filesOf = (project: string): string[] => files.get(project) ?? []
 
 const alias = { "@": new URL("./apps/web/src", import.meta.url).pathname }
 // The dom project extends the web Vitest/Astro configuration rooted at apps/web. Include every
-// classified dom file (including apps/web/test and packages/*) relative to that root; files outside
-// the root are still resolved by Vitest and share the same Astro/setup configuration.
+// classified dom file (including apps/web/test and packages/*) relative to that root; the web
+// config's inherited src glob is narrowed by excluding every non-dom file under apps/web.
+const web = (file: string): boolean => file.startsWith("apps/web/")
+const nonDomWebFiles = [...files]
+  .filter(([project]) => project !== "dom")
+  .flatMap(([, own]) => own.filter(web))
+  .map((file) => relative("apps/web", file))
 const domFiles = filesOf("dom").map((file) => relative("apps/web", file))
 
 export default {
@@ -38,7 +43,7 @@ export default {
           name: "dom",
           root: "apps/web",
           include: domFiles,
-          exclude: ["**/node_modules/**"],
+          exclude: ["**/node_modules/**", ...nonDomWebFiles],
         },
       },
       {

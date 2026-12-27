@@ -427,6 +427,8 @@ type VitestCaseEvidence = {
   fails: boolean
   attempts: number
   retry: number
+  repeats: number
+  repeatCount: number
 }
 
 const parseVitestCases = (input: unknown): { valid: VitestCaseEvidence[]; problems: string[] } => {
@@ -439,7 +441,17 @@ const parseVitestCases = (input: unknown): { valid: VitestCaseEvidence[]; proble
   for (const [index, raw] of input.entries()) {
     if (
       !isObject(raw) ||
-      !exactKeys(raw, ["moduleId", "project", "groups", "title", "fails", "attempts", "retry"]) ||
+      !exactKeys(raw, [
+        "moduleId",
+        "project",
+        "groups",
+        "title",
+        "fails",
+        "attempts",
+        "retry",
+        "repeats",
+        "repeatCount",
+      ]) ||
       typeof raw.moduleId !== "string" ||
       typeof raw.project !== "string" ||
       raw.project.length === 0 ||
@@ -452,7 +464,13 @@ const parseVitestCases = (input: unknown): { valid: VitestCaseEvidence[]; proble
       raw.attempts < 0 ||
       typeof raw.retry !== "number" ||
       !Number.isSafeInteger(raw.retry) ||
-      raw.retry < 0
+      raw.retry < 0 ||
+      typeof raw.repeats !== "number" ||
+      !Number.isSafeInteger(raw.repeats) ||
+      raw.repeats < 0 ||
+      typeof raw.repeatCount !== "number" ||
+      !Number.isSafeInteger(raw.repeatCount) ||
+      raw.repeatCount < 0
     ) {
       problems.push(`Vitest test-case evidence ${index} is malformed`)
       continue
@@ -470,6 +488,8 @@ const parseVitestCases = (input: unknown): { valid: VitestCaseEvidence[]; proble
       fails: raw.fails,
       attempts: raw.attempts,
       retry: raw.retry,
+      repeats: raw.repeats,
+      repeatCount: raw.repeatCount,
     })
   }
   return { valid, problems }
@@ -479,8 +499,10 @@ const vitestCaseKey = (item: { file: string; groups: readonly string[]; title: s
   JSON.stringify([item.file, item.groups, item.title])
 
 // Every assertion recorded by the JSON reporter needs exactly one worker-side case entry with the
-// same structured identity, fails=false, retry=0 and one real attempt (or zero for skipped/todo).
-// An expected failure or a retried test is never a raw pass.
+// same structured identity, fails=false, retry=0, repeats=0, repeatCount=0 and a raw execution
+// matching the JSON multiset: executed tests need one attempt and skipped/todo need zero. The
+// matching is by multiplicity, so duplicate titles do not depend on assertion or evidence order.
+// An expected failure, a retried test or a repeated execution is never a raw pass.
 const vitestCaseProblems = (
   expected: readonly {
     file: string
@@ -494,19 +516,26 @@ const vitestCaseProblems = (
   const problems: string[] = []
   const labels = new Map<string, { file: string; groups: readonly string[]; title: string }>()
   const expectedCounts = new Map<string, number>()
-  const expectedStatus = new Map<string, OutcomeStatus>()
+  const expectedExecuted = new Map<string, number>()
+  const expectedNonExecuted = new Map<string, number>()
   for (const item of expected) {
     const key = vitestCaseKey(item)
     labels.set(key, item)
     expectedCounts.set(key, (expectedCounts.get(key) ?? 0) + 1)
-    expectedStatus.set(key, item.status)
+    const executed = item.status === "passed" || item.status === "failed"
+    const target = executed ? expectedExecuted : expectedNonExecuted
+    target.set(key, (target.get(key) ?? 0) + 1)
   }
   const caseCounts = new Map<string, number>()
+  const caseExecuted = new Map<string, number>()
+  const caseNonExecuted = new Map<string, number>()
   for (const item of cases) {
     const key = vitestCaseKey(item)
     labels.set(key, item)
     caseCounts.set(key, (caseCounts.get(key) ?? 0) + 1)
     const where = `${item.file} ${displayIdentity(item)}`
+    if (item.attempts === 0) caseNonExecuted.set(key, (caseNonExecuted.get(key) ?? 0) + 1)
+    else caseExecuted.set(key, (caseExecuted.get(key) ?? 0) + 1)
     if (expectedProject !== undefined && item.project !== expectedProject) {
       problems.push(
         `Vitest test-case evidence project divergence for ${where}: ran in ${item.project}, expected ${expectedProject}`
@@ -518,21 +547,18 @@ const vitestCaseProblems = (
     if (item.retry > 0) {
       problems.push(`Vitest retry is not authorized for ${where}: configured retry ${item.retry}`)
     }
-    const status = expectedStatus.get(key)
-    if (status === "passed" || status === "failed") {
-      if (item.attempts > 1) {
-        problems.push(`Vitest retry is not authorized for ${where}: ran ${item.attempts} attempts`)
-      } else if (item.attempts !== 1) {
-        problems.push(
-          `invalid Vitest attempts evidence for ${where}: executed test has ${item.attempts} attempts`
-        )
-      }
-    } else if (status === "skipped" || status === "todo") {
-      if (item.attempts !== 0) {
-        problems.push(
-          `invalid Vitest attempts evidence for ${where}: non-executed test has ${item.attempts} attempts`
-        )
-      }
+    if (item.attempts > 1) {
+      problems.push(`Vitest retry is not authorized for ${where}: ran ${item.attempts} attempts`)
+    }
+    if (item.repeats > 0) {
+      problems.push(
+        `Vitest repeats is not authorized for ${where}: configured repeats ${item.repeats}`
+      )
+    }
+    if (item.repeatCount > 0) {
+      problems.push(
+        `Vitest repeats is not authorized for ${where}: ran ${item.repeatCount} repeats`
+      )
     }
   }
   for (const key of new Set([...expectedCounts.keys(), ...caseCounts.keys()])) {
@@ -544,6 +570,15 @@ const vitestCaseProblems = (
       problems.push(`duplicate or unexpected Vitest test-case evidence for ${where}`)
     } else if (actual < wanted) {
       problems.push(`missing Vitest test-case evidence for ${where}`)
+    }
+    const wantedExecuted = expectedExecuted.get(key) ?? 0
+    const wantedNonExecuted = expectedNonExecuted.get(key) ?? 0
+    const actualExecuted = caseExecuted.get(key) ?? 0
+    const actualNonExecuted = caseNonExecuted.get(key) ?? 0
+    if (actualExecuted !== wantedExecuted || actualNonExecuted !== wantedNonExecuted) {
+      problems.push(
+        `invalid Vitest attempts evidence for ${where}: expected ${wantedExecuted} executed and ${wantedNonExecuted} non-executed, got ${actualExecuted} executed and ${actualNonExecuted} non-executed`
+      )
     }
   }
   return problems

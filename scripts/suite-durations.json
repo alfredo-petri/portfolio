@@ -226,6 +226,6 @@
   "scripts/suite-cli.test.mts": 23.3,
   "scripts/suite-local.test.mts": 5.6,
   "scripts/suite-projects.test.mts": 1.5,
-  "scripts/suite-report.test.mts": 9.6,
+  "scripts/suite-report.test.mts": 11.4,
   "scripts/workspace.test.mts": 0
 }

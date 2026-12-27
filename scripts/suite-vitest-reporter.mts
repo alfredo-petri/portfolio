@@ -1,5 +1,6 @@
 // Records the real Vitest project, module path and test-case outcome metadata resolved by the
-// runner, including files whose tests are all skipped and expected failures (`fails`).
+// runner, including files whose tests are all skipped, expected failures (`fails`), retries and
+// repeats.
 import { appendFileSync } from "node:fs"
 
 type VitestProject = { name?: unknown }
@@ -19,9 +20,9 @@ type VitestTestCase = {
   name?: unknown
   parent?: VitestSuite | VitestModule
   module?: VitestModule
-  options?: { fails?: unknown; retry?: unknown }
+  options?: { fails?: unknown; retry?: unknown; repeats?: unknown }
   result?: () => { state?: unknown }
-  diagnostic?: () => { retryCount?: unknown } | undefined
+  diagnostic?: () => { retryCount?: unknown; repeatCount?: unknown } | undefined
 }
 
 const projectOf = (module: VitestModule | undefined): unknown => module?.project?.name
@@ -61,28 +62,34 @@ export default class VitestEvidenceReporter {
     if (!destination) return
     const module = moduleOf(testCase)
     const state = testCase.result?.().state
-    const retryCount = testCase.diagnostic?.()?.retryCount
-    const attempts =
-      state === "passed" || state === "failed"
-        ? typeof retryCount === "number" && Number.isSafeInteger(retryCount) && retryCount >= 0
-          ? retryCount + 1
-          : null
-        : state === "skipped"
-          ? 0
-          : null
-    const rawRetry = testCase.options?.retry
-    const retry =
-      rawRetry === undefined
+    const executed = state === "passed" || state === "failed"
+    const diagnostic = testCase.diagnostic?.()
+    const nonNegativeInteger = (value: unknown): number | null =>
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null
+    const retryCount = nonNegativeInteger(diagnostic?.retryCount)
+    const repeatCount = nonNegativeInteger(diagnostic?.repeatCount)
+    const attempts = executed
+      ? retryCount === null
+        ? null
+        : retryCount + 1
+      : state === "skipped"
         ? 0
-        : typeof rawRetry === "number" && Number.isSafeInteger(rawRetry) && rawRetry >= 0
-          ? rawRetry
-          : typeof rawRetry === "object" &&
-              rawRetry !== null &&
-              typeof (rawRetry as { count?: unknown }).count === "number" &&
-              Number.isSafeInteger((rawRetry as { count: number }).count) &&
-              (rawRetry as { count: number }).count >= 0
-            ? (rawRetry as { count: number }).count
-            : null
+        : null
+    const actualRepeats = executed ? repeatCount : state === "skipped" ? 0 : null
+    const optionCount = (raw: unknown): number | null => {
+      if (raw === undefined) return 0
+      if (typeof raw === "number") return nonNegativeInteger(raw)
+      if (
+        typeof raw === "object" &&
+        raw !== null &&
+        typeof (raw as { count?: unknown }).count === "number"
+      ) {
+        return nonNegativeInteger((raw as { count: number }).count)
+      }
+      return null
+    }
+    const retry = optionCount(testCase.options?.retry)
+    const repeats = optionCount(testCase.options?.repeats)
     appendFileSync(
       destination,
       `${JSON.stringify({
@@ -93,6 +100,8 @@ export default class VitestEvidenceReporter {
         fails: testCase.options?.fails === true,
         attempts,
         retry,
+        repeats,
+        repeatCount: actualRepeats,
       })}\n`
     )
   }

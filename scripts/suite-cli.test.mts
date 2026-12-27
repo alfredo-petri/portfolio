@@ -109,7 +109,7 @@ const reportsScript = [
   "      setup.push({ testPath: resolve(root, file), environment: 'node' })",
   "      reporter.push({ moduleId: resolve(root, file), project: unit.project })",
   "      const outcomes = [{ file, groups: [], title: distributedTitle, context: outcomeContext, status: 'passed' }, ...exclusiveOutcomes(file, outcomeContext)]",
-  "      cases.push(...outcomes.map((entry) => ({ moduleId: resolve(root, file), project: unit.project, groups: [...entry.groups], title: entry.title, fails: false, attempts: entry.status === 'passed' || entry.status === 'failed' ? 1 : 0, retry: 0 })))",
+  "      cases.push(...outcomes.map((entry) => ({ moduleId: resolve(root, file), project: unit.project, groups: [...entry.groups], title: entry.title, fails: false, attempts: entry.status === 'passed' || entry.status === 'failed' ? 1 : 0, retry: 0, repeats: 0, repeatCount: 0 })))",
   "      files.push({ file, durationMs: 1, outcomes, failures: [] })",
   "    }",
   "    units.push({ ...common, files, evidence: { vitest: { setup, reporter, cases } } })",

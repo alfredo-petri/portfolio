@@ -102,6 +102,7 @@ const splitTopLevelTitles = (
     file: string
     parsed: ts.SourceFile
     bindings: Map<string, Binding>
+    imports: Map<string, { target: string | undefined }>
     edges: string[]
     unresolved: string[]
     directTest: boolean
@@ -119,7 +120,12 @@ const splitTopLevelTitles = (
     ]
     return candidates.find((candidate) => sources.has(candidate))
   }
-  const runtimeImport = (statement: ts.ImportDeclaration): boolean => {
+  // Node erases `import type`/`export type`, but keeps inline type-only import/export specifiers as
+  // runtime side-effect module loads. Track both cases conservatively.
+  const runtimeImport = (statement: ts.ImportDeclaration): boolean =>
+    !statement.importClause?.isTypeOnly
+  const runtimeExport = (statement: ts.ExportDeclaration): boolean => !statement.isTypeOnly
+  const nodeTestImportBinding = (statement: ts.ImportDeclaration): boolean => {
     const clause = statement.importClause
     if (!clause) return true
     if (clause.isTypeOnly) return false
@@ -127,13 +133,7 @@ const splitTopLevelTitles = (
     const named = clause.namedBindings
     if (!named) return true
     if (ts.isNamespaceImport(named)) return true
-    return named.elements.length === 0 || named.elements.some((element) => !element.isTypeOnly)
-  }
-  const runtimeExport = (statement: ts.ExportDeclaration): boolean => {
-    if (statement.isTypeOnly) return false
-    const clause = statement.exportClause
-    if (!clause || !ts.isNamedExports(clause)) return true
-    return clause.elements.length === 0 || clause.elements.some((element) => !element.isTypeOnly)
+    return named.elements.some((element) => !element.isTypeOnly)
   }
   const parsedModules = new Map<string, Module>()
   const parseModule = (moduleFile: string): Module => {
@@ -144,6 +144,7 @@ const splitTopLevelTitles = (
       true
     )
     const bindings = new Map<string, Binding>()
+    const imports = new Map<string, { target: string | undefined }>()
     const edges: string[] = []
     const unresolved: string[] = []
     let directTest = false
@@ -156,9 +157,9 @@ const splitTopLevelTitles = (
       ts.forEachChild(node, detectLoader)
     }
     detectLoader(parsed)
-    const addEdge = (specifier: string): void => {
+    const addEdge = (specifier: string, nodeTestBinding: boolean): void => {
       if (specifier === "node:test") {
-        directTest = true
+        if (nodeTestBinding) directTest = true
         return
       }
       if (specifier === "node:module") {
@@ -174,7 +175,21 @@ const splitTopLevelTitles = (
       if (ts.isImportDeclaration(statement) && ts.isStringLiteralLike(statement.moduleSpecifier)) {
         const specifier = statement.moduleSpecifier.text
         const clause = statement.importClause
-        if (runtimeImport(statement)) addEdge(specifier)
+        if (runtimeImport(statement)) {
+          addEdge(specifier, specifier === "node:test" ? nodeTestImportBinding(statement) : false)
+          const target = specifier.startsWith(".") ? resolveLocal(moduleFile, specifier) : undefined
+          if (clause && !clause.isTypeOnly) {
+            if (clause.name) imports.set(clause.name.text, { target })
+            const named = clause.namedBindings
+            if (named && ts.isNamespaceImport(named)) {
+              imports.set(named.name.text, { target })
+            } else if (named && ts.isNamedImports(named)) {
+              for (const element of named.elements) {
+                if (!element.isTypeOnly) imports.set(element.name.text, { target })
+              }
+            }
+          }
+        }
         if (specifier === "node:test" && clause && !clause.isTypeOnly) {
           if (clause.name) bindings.set(clause.name.text, { kind: "namespace" })
           const named = clause.namedBindings
@@ -207,10 +222,20 @@ const splitTopLevelTitles = (
         ts.isStringLiteralLike(statement.moduleSpecifier) &&
         runtimeExport(statement)
       ) {
-        addEdge(statement.moduleSpecifier.text)
+        const specifier = statement.moduleSpecifier.text
+        addEdge(specifier, specifier === "node:test")
       }
     }
-    return { file: moduleFile, parsed, bindings, edges, unresolved, directTest, loader }
+    return {
+      file: moduleFile,
+      parsed,
+      bindings,
+      imports,
+      edges,
+      unresolved,
+      directTest,
+      loader,
+    }
   }
   const queue = [file]
   while (queue.length > 0) {
@@ -239,6 +264,37 @@ const splitTopLevelTitles = (
   const problems: string[] = []
   const mark = (message: string): void => {
     if (!problems.includes(message)) problems.push(message)
+  }
+  const testAwareImport = (module: Module, name: string): boolean => {
+    const imported = module.imports.get(name)
+    return imported?.target !== undefined && testAware.get(imported.target) === true
+  }
+  const safeLocalImport = (module: Module, name: string): boolean => {
+    const imported = module.imports.get(name)
+    return imported?.target !== undefined && testAware.get(imported.target) !== true
+  }
+  const referenceIdentifier = (node: ts.Identifier): boolean => {
+    const parent = node.parent
+    const propertyName =
+      parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === node
+    const propertyKey =
+      parent !== undefined &&
+      ((ts.isPropertyAssignment(parent) && parent.name === node) ||
+        (ts.isPropertySignature(parent) && parent.name === node) ||
+        (ts.isMethodDeclaration(parent) && parent.name === node) ||
+        (ts.isMethodSignature(parent) && parent.name === node) ||
+        (ts.isJsxAttribute(parent) && parent.name === node))
+    const declarationName =
+      parent !== undefined &&
+      ((ts.isVariableDeclaration(parent) && parent.name === node) ||
+        (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+        (ts.isClassDeclaration(parent) && parent.name === node) ||
+        (ts.isParameter(parent) && parent.name === node) ||
+        ts.isImportSpecifier(parent) ||
+        ts.isImportClause(parent) ||
+        ts.isNamespaceImport(parent) ||
+        ts.isExportSpecifier(parent))
+    return !propertyName && !propertyKey && !declarationName
   }
   for (const module of parsedModules.values()) {
     for (const specifier of module.unresolved) {
@@ -297,35 +353,11 @@ const splitTopLevelTitles = (
   const scanEvaluation = (node: ts.Node, module: Module, importedModule: boolean): void => {
     if (ts.isTypeNode(node)) return
     if (ts.isFunctionLike(node)) return
-    if (ts.isIdentifier(node)) {
-      const parent = node.parent
-      const propertyName =
-        parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === node
-      const propertyKey =
-        parent !== undefined &&
-        ((ts.isPropertyAssignment(parent) && parent.name === node) ||
-          (ts.isPropertySignature(parent) && parent.name === node) ||
-          (ts.isMethodDeclaration(parent) && parent.name === node) ||
-          (ts.isMethodSignature(parent) && parent.name === node) ||
-          (ts.isJsxAttribute(parent) && parent.name === node))
-      const declarationName =
-        parent !== undefined &&
-        ((ts.isVariableDeclaration(parent) && parent.name === node) ||
-          (ts.isFunctionDeclaration(parent) && parent.name === node) ||
-          (ts.isClassDeclaration(parent) && parent.name === node) ||
-          (ts.isParameter(parent) && parent.name === node) ||
-          ts.isImportSpecifier(parent) ||
-          ts.isImportClause(parent) ||
-          ts.isNamespaceImport(parent) ||
-          ts.isExportSpecifier(parent))
-      if (!propertyName && !propertyKey && !declarationName) {
-        if (node.text === "require") {
-          mark("unproven runtime module loading (require) outside a covered top-level suite")
-        } else if (module.bindings.has(node.text)) {
-          mark(
-            `unprovable Node test API reference "${node.text}" outside a covered top-level suite`
-          )
-        }
+    if (ts.isIdentifier(node) && referenceIdentifier(node)) {
+      if (node.text === "require") {
+        mark("unproven runtime module loading (require) outside a covered top-level suite")
+      } else if (module.bindings.has(node.text)) {
+        mark(`unprovable Node test API reference "${node.text}" outside a covered top-level suite`)
       }
     }
     if (ts.isCallExpression(node)) {
@@ -348,7 +380,54 @@ const splitTopLevelTitles = (
           : "unsupported top-level construction outside a covered suite"
       )
     }
+    if (ts.isTaggedTemplateExpression(node)) {
+      mark(
+        importedModule
+          ? `imported module ${module.file} has an unsupported top-level call or registration`
+          : "unsupported top-level tagged template evaluation outside a covered suite"
+      )
+    }
     ts.forEachChild(node, (child) => scanEvaluation(child, module, importedModule))
+  }
+  const scanHookCallback = (node: ts.Node, module: Module): void => {
+    if (ts.isTypeNode(node)) return
+    if (ts.isFunctionLike(node)) return
+    if (ts.isIdentifier(node) && referenceIdentifier(node)) {
+      if (node.text === "require") {
+        mark("unproven runtime module loading (require) in top-level hook callback")
+      } else if (module.bindings.has(node.text)) {
+        mark(`unprovable Node test API reference "${node.text}" in top-level hook callback`)
+      } else if (testAwareImport(module, node.text)) {
+        mark(`top-level hook callback references test-aware helper "${node.text}"`)
+      }
+    }
+    if (ts.isCallExpression(node)) {
+      const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
+      const requireCall = ts.isIdentifier(node.expression) && node.expression.text === "require"
+      if (dynamicImport || requireCall) {
+        mark(
+          `unproven runtime module loading (${dynamicImport ? "import" : "require"}) in top-level hook callback`
+        )
+      } else if (ts.isIdentifier(node.expression)) {
+        const name = node.expression.text
+        if (module.bindings.has(name)) {
+          mark(`unprovable Node test API reference "${name}" in top-level hook callback`)
+        } else if (testAwareImport(module, name)) {
+          mark(`top-level hook callback calls test-aware helper "${name}"`)
+        } else if (!safeLocalImport(module, name)) {
+          mark(`top-level hook callback calls unproven local function "${name}"`)
+        }
+      } else if (!ts.isPropertyAccessExpression(node.expression)) {
+        mark("unsupported call expression in top-level hook callback")
+      }
+    }
+    if (ts.isTaggedTemplateExpression(node)) {
+      mark("unsupported tagged template evaluation in top-level hook callback")
+    }
+    if (ts.isNewExpression(node)) {
+      mark("unsupported construction in top-level hook callback")
+    }
+    ts.forEachChild(node, (child) => scanHookCallback(child, module))
   }
   const rootModule = parsedModules.get(file)
   if (rootModule === undefined) throw new Error(`${file}: split file module was not parsed`)
@@ -362,11 +441,18 @@ const splitTopLevelTitles = (
         (accepted.title !== undefined || accepted.hook)
       ) {
         if (accepted.title !== undefined) titles.push(accepted.title)
-        // Only the callback body is covered by the declared suite/hook; every other argument
-        // (for example an options object evaluated while registering the suite) is examined.
+        // The callback body is covered by a declared suite/test. A hook callback is not a selected
+        // group, so it is scanned conservatively for direct or helper test registration while
+        // still allowing proven imports and member calls used by real setup/cleanup hooks.
         for (const argument of accepted.call.arguments) {
           if (argument === accepted.callback) continue
           scanEvaluation(argument, rootModule, false)
+        }
+        if (
+          accepted.hook &&
+          (ts.isArrowFunction(accepted.callback) || ts.isFunctionExpression(accepted.callback))
+        ) {
+          scanHookCallback(accepted.callback.body, rootModule)
         }
         continue
       }
@@ -705,6 +791,72 @@ describe("test projects of the repository", () => {
         {},
         /unresolved local import "\.\/missing\.mts" cannot be proved safe/,
       ],
+      [
+        `import { before, describe } from "node:test"
+        import { register } from "./helpers/register.mts"
+        before(() => { register() })
+        describe("Covered", () => {})`,
+        {
+          "helpers/register.mts": `import { it } from "node:test"
+          export const register = () => { it("new case", () => {}) }`,
+        },
+        /top-level hook callback.*register/,
+      ],
+      [
+        `import { before, describe, it } from "node:test"
+        before(() => { it("escaped", () => {}) })
+        describe("Covered", () => {})`,
+        {},
+        /Node test API reference .* in top-level hook callback/,
+      ],
+      [
+        `import { before, describe } from "node:test"
+        import { register } from "./helpers/register.mts"
+        before(() => { register\`case\` })
+        describe("Covered", () => {})`,
+        {
+          "helpers/register.mts": `import { it } from "node:test"
+          export const register = () => { it("new case", () => {}) }`,
+        },
+        /tagged template evaluation in top-level hook callback/,
+      ],
+      [
+        `import { describe } from "node:test"
+        import { register } from "./helpers/register.mts"
+        register\`case\`
+        describe("Covered", () => {})`,
+        {
+          "helpers/register.mts": `import { it } from "node:test"
+          export const register = () => { it("new case", () => {}) }`,
+        },
+        /unsupported top-level tagged template/,
+      ],
+      [
+        `import { describe } from "node:test"
+        import { type Fixture } from "./helpers/register.mts"
+        describe("A", () => {})
+        describe("B", () => {})`,
+        {
+          "helpers/register.mts": `import { it } from "node:test"
+          export type Fixture = number
+          export function register() { it("new case", () => {}) }
+          register()`,
+        },
+        /imported module .*register\.mts has an unsupported top-level call or registration/,
+      ],
+      [
+        `import { describe } from "node:test"
+        export { type Fixture } from "./helpers/register.mts"
+        describe("A", () => {})
+        describe("B", () => {})`,
+        {
+          "helpers/register.mts": `import { it } from "node:test"
+          export type Fixture = number
+          export function register() { it("new case", () => {}) }
+          register()`,
+        },
+        /imported module .*register\.mts has an unsupported top-level call or registration/,
+      ],
     ] as const) {
       assert.throws(() => splitTopLevelTitles("fixture.test.mts", root, imported(modules)), pattern)
     }
@@ -723,6 +875,50 @@ describe("test projects of the repository", () => {
         imported({
           "helpers/register.mts": `import { it } from "node:test"
           export const register = () => { it("new case", () => {}) }`,
+        })
+      ),
+      ["Suite A"]
+    )
+    // Node 26 erases `import type`/`export type` but keeps inline type-only imports/reexports as
+    // runtime side-effect loads; the latter must reach the helper's top-level registration.
+    for (const source of [
+      `import { describe } from "node:test"
+      import type { Fixture } from "./helpers/register.mts"
+      describe("A", () => {})
+      describe("B", () => {})`,
+      `import { describe } from "node:test"
+      export type { Fixture } from "./helpers/register.mts"
+      describe("A", () => {})
+      describe("B", () => {})`,
+    ]) {
+      assert.deepEqual(
+        splitTopLevelTitles(
+          "fixture.test.mts",
+          source,
+          imported({
+            "helpers/register.mts": `import { it } from "node:test"
+            export type Fixture = number
+            export function register() { it("new case", () => {}) }
+            register()`,
+          })
+        ),
+        ["A", "B"]
+      )
+    }
+    // Real top-level hooks remain valid when they call a proven non-test-aware local helper or
+    // dispose an assigned resource through a member call.
+    assert.deepEqual(
+      splitTopLevelTitles(
+        "fixture.test.mts",
+        `import { after, before, describe } from "node:test"
+        import { publish } from "./helpers/setup.mts"
+        let releases: { dispose: () => void } | undefined
+        before(async () => { releases = await publish(["1"]) })
+        after(() => releases?.dispose())
+        describe("Suite A", () => {})`,
+        imported({
+          "helpers/setup.mts": `import { type TestContext } from "node:test"
+          export const publish = async (_versions: string[]) => ({ dispose: () => {} })`,
         })
       ),
       ["Suite A"]
