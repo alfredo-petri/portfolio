@@ -347,6 +347,9 @@ const writePushRuns = (fake: { dir: string }, runs: readonly Record<string, unkn
     join(fake.dir, "push-runs.json"),
     JSON.stringify({ total_count: runs.length, workflow_runs: runs })
   )
+  for (const run of runs) {
+    writeFileSync(join(fake.dir, `run-${String(run.id)}.json`), JSON.stringify(run))
+  }
 }
 
 const runVerify = (
@@ -896,6 +899,18 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       // The confirmed current-main dispatch recovers the exact tree when the prior successful
       // main push for that SHA exists independently, even though the base artifact expired.
       writePushRuns(fake, [mainPushRun(current)])
+      const detail = join(fake.dir, "run-900.json")
+      writeFileSync(detail, JSON.stringify(mainPushRun(current, { conclusion: "failure" })))
+      const contradicted = runVerify(root, fake, {
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_SHA: current,
+        RECOVERY_SHA: current,
+      })
+      assert.equal(contradicted.status, 1, contradicted.combined)
+      assert.match(contradicted.combined, /run 900 contradicts its own listing/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      writePushRuns(fake, [mainPushRun(current)])
       const recovered = runVerify(root, fake, {
         GITHUB_EVENT_NAME: "workflow_dispatch",
         GITHUB_REF: "refs/heads/main",
@@ -1095,7 +1110,15 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         if (!accepted) assert.match(result.combined, pattern)
       }
       ordinaryResult({ ...ordinaryPull, GITHUB_BASE_REF: "next" }, true)
+      // The push that authorizes the inventory of the pull request has to be green in its detail too.
+      const pushDetail = join(fake.dir, "run-901.json")
       failedRuns(sideRun, greenRun)
+      for (const detail of [{ ...greenRun, conclusion: "failure" }, redRun]) {
+        writeFileSync(pushDetail, JSON.stringify(detail))
+        ordinaryResult(ordinaryPush, false, /run 901 contradicts its own listing/)
+        ordinaryResult(ordinaryPull, false, /run 901 contradicts its own listing/)
+      }
+      writeFileSync(pushDetail, JSON.stringify(greenRun))
       ordinaryResult(ordinaryPush, true)
       ordinaryResult(ordinaryPull, true)
       const green = readFileSync(runsFile, "utf8")
@@ -1122,6 +1145,7 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       ordinaryResult(ordinaryPull, false, /run 62 contradicts its own listing/)
       writeFileSync(sideDetail, JSON.stringify(sideRun))
       failedRuns(sideRun, redRun, { ...passed, id: 903 })
+      writeFileSync(join(fake.dir, "run-903.json"), JSON.stringify({ ...passed, id: 903 }))
       ordinaryResult(ordinaryPush, true)
       failedRuns(sideRun, redRun)
       git(root, "checkout", "--quiet", "main")

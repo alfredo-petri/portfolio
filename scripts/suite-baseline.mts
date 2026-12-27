@@ -191,16 +191,23 @@ export const isMainPush = (run: RunIdentity): boolean =>
 export const isGreenPush = (run: RunIdentity): boolean =>
   isMainPush(run) && run.status === "completed" && run.conclusion === "success"
 
+// The listed push that authorizes the use of another run, or of a manual recovery.
+const authorizingPush = (runs: ReadonlyMap<number, RunIdentity>): RunIdentity | undefined =>
+  [...runs.values()].find(isGreenPush)
+
 export const assertMainPushApproval = (
   repository: string,
   sha: string,
-  runs?: readonly WorkflowRun[]
+  runs?: readonly WorkflowRun[],
+  detail: (repository: string, runId: number) => unknown = readRun
 ): RunIdentity => {
   const listed = runs ?? fetchMainPushRuns(repository, sha)
   let approval: RunIdentity | undefined
   let reason = ""
   try {
-    approval = [...coherentRuns(listed, { sha, repository }).values()].find(isGreenPush)
+    const push = authorizingPush(coherentRuns(listed, { sha, repository }))
+    if (push) confirmRun(push, runIdentity(detail(repository, push.id), repository))
+    approval = push
   } catch (error) {
     reason = `: ${errorText(error)}`
   }
@@ -339,21 +346,27 @@ export const selectInventoryArtifacts = (options: {
   requireMainPush?: boolean
 }): ArtifactSelection => {
   const { baseSha, repository, artifacts, requireMainPush = true } = options
-  let pushes = new Map<number, RunIdentity>()
-  let contradiction: string | undefined
-  try {
-    pushes = coherentRuns(options.mainPushRuns ?? [], { sha: baseSha, repository })
-  } catch (error) {
-    contradiction = errorText(error)
-  }
-  const hasGreenPush = (run: WorkflowRun): boolean =>
-    [...pushes.values()].some(
-      (push) => isGreenPush(push) && push.repositoryId === run.repository?.id
-    )
   const runOf = (id: number): WorkflowRun | undefined =>
     options.runs instanceof Map
       ? options.runs.get(id)
       : (options.runs as readonly WorkflowRun[]).find((run) => run.id === id)
+  let pushes = new Map<number, RunIdentity>()
+  let approval: RunIdentity | undefined
+  let contradiction: string | undefined
+  try {
+    pushes = coherentRuns(options.mainPushRuns ?? [], { sha: baseSha, repository })
+    const push = authorizingPush(pushes)
+    const detail = push && runOf(push.id)
+    // Without its detail the push authorizes no other run; a push artifact brings its own.
+    if (detail) {
+      confirmRun(push, runIdentity(detail, repository))
+      approval = push
+    }
+  } catch (error) {
+    contradiction = errorText(error)
+  }
+  const hasGreenPush = (run: WorkflowRun): boolean =>
+    approval !== undefined && approval.repositoryId === run.repository?.id
   const candidates = artifacts.filter(
     (artifact) =>
       artifact.name === INVENTORY_ARTIFACT && artifact.workflow_run?.head_sha === baseSha
@@ -897,7 +910,12 @@ export const fetchBaseInventory = (
   let mainPushRuns: readonly WorkflowRun[] | undefined
   if (needsMainPushApproval) {
     try {
-      mainPushRuns = (api.mainPushRuns ?? fetchMainPushRuns)(expected.repository, expected.baseSha)
+      const { baseSha: sha, repository } = expected
+      mainPushRuns = (api.mainPushRuns ?? fetchMainPushRuns)(repository, sha)
+      const push = authorizingPush(coherentRuns(mainPushRuns, { sha, repository }))
+      // The push authorizes these runs, so its detail is read too, unless an artifact brought it.
+      const borrowed = [...runs.values()].some(({ event }) => event !== "push")
+      if (push && borrowed && !runs.has(push.id)) runs.set(push.id, api.run(repository, push.id))
     } catch (error) {
       throw new Error(
         `Could not verify the independent main push approval for base ${expected.baseSha}: ${errorText(error)}`,

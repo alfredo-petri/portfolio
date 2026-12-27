@@ -377,7 +377,7 @@ describe("provenance of the base inventory", () => {
     const expected = { baseSha: BASE_SHA, baseTree: BASE_TREE, repository: REPO }
     const api = {
       artifacts: () => [recovered],
-      run: () => dispatchRun,
+      run: (_repository: string, id: number) => (id === 21 ? dispatchRun : pushRun),
       download: () => candidate(),
     }
     assert.throws(
@@ -405,7 +405,22 @@ describe("provenance of the base inventory", () => {
       }),
       candidate()
     )
-    assert.equal(assertMainPushApproval(REPO, BASE_SHA, [pushRun]).id, pushRun.id)
+    const read: number[] = []
+    const detailOf = (detail: unknown) => (_repository: string, id: number) => {
+      read.push(id)
+      return detail
+    }
+    assert.equal(
+      assertMainPushApproval(REPO, BASE_SHA, [dispatchRun, pushRun], detailOf(pushRun)).id,
+      pushRun.id
+    )
+    assert.deepEqual(read, [20])
+    for (const detail of [{ ...pushRun, conclusion: "failure" }, { ...pushRun, id: 22 }, null]) {
+      assert.throws(
+        () => assertMainPushApproval(REPO, BASE_SHA, [pushRun], detailOf(detail)),
+        /requires an independent .*contradict/
+      )
+    }
     for (const [runs, pattern] of [
       [[], /requires an independent completed successful Product CI push on main/],
       [[dispatchRun], /requires an independent completed successful Product CI push on main/],
@@ -453,7 +468,10 @@ describe("provenance of the base inventory", () => {
     // A dispatch artifact is accepted as a base only when that independent push proof is present;
     // a circular dispatch, pull request or failed run cannot stand in for it.
     const dispatchArtifact = recovered
-    const runs = new Map([[21, dispatchRun]])
+    const runs = new Map([
+      [21, dispatchRun],
+      [20, pushRun],
+    ])
     assert.throws(
       () =>
         selectInventoryArtifact({
@@ -494,7 +512,7 @@ describe("provenance of the base inventory", () => {
     const owned = { ...artifact().workflow_run, id: 21 }
     const api = (changes: Partial<NonNullable<Parameters<typeof fetchBaseInventory>[1]>> = {}) => ({
       artifacts: () => [artifact({ workflow_run: owned })],
-      run: () => side,
+      run: (_repository: string, id: number) => (id === 21 ? side : run()),
       download: (): unknown => candidate(),
       mainPushRuns: () => [run()],
       ...changes,
@@ -531,9 +549,12 @@ describe("provenance of the base inventory", () => {
         () =>
           fetchBaseInventory(
             expected,
-            api({ mainPushRuns: () => runs.map((changes) => run(changes)) })
+            api({
+              mainPushRuns: () => runs.map((changes) => run(changes)),
+              run: (_repository, id) => (id === 21 ? side : run(runs[0])),
+            })
           ),
-        /pull request inventory lacks an independent completed successful Product CI push on main/,
+        /pull request inventory lacks an independent completed successful Product CI push on main|Could not verify the independent main push approval/,
         name
       )
     }
@@ -600,6 +621,91 @@ describe("provenance of the base inventory", () => {
         pattern
       )
     }
+    // The push that authorizes the run of another event agrees with its own detail as well.
+    for (const event of ["pull_request", "workflow_dispatch"]) {
+      const branch = event === "pull_request" ? "side" : "main"
+      const borrowed = run({ id: 21, event, head_branch: branch })
+      const details: number[] = []
+      const withDetail = (detail: unknown, listed: WorkflowRun[] = [run()]) =>
+        api({
+          mainPushRuns: () => listed,
+          run: (_repository, id) => {
+            details.push(id)
+            return id === 21 ? borrowed : (detail as WorkflowRun)
+          },
+        })
+      assert.deepEqual(fetchBaseInventory(expected, withDetail(run())), candidate())
+      assert.deepEqual(details, [21, 20])
+      for (const change of [
+        { conclusion: "failure" },
+        { status: "in_progress", conclusion: null },
+        { run_attempt: 2 },
+        { event: "workflow_dispatch" },
+        { head_branch: "side" },
+        { head_sha: PARENT_SHA },
+        { repository: null },
+      ]) {
+        assert.throws(
+          () => fetchBaseInventory(expected, withDetail({ ...run(), ...change })),
+          /run 20 (?:contradicts its own listing|has incomplete or contradictory metadata)/
+        )
+      }
+      // Another green push does not make up for the contradiction of the one that authorizes.
+      const contradicted = withDetail({ ...run(), conclusion: "failure" }, [run(), run({ id: 22 })])
+      assert.throws(() => fetchBaseInventory(expected, contradicted), /run 20 contradicts/)
+      assert.throws(
+        () =>
+          fetchBaseInventory(expected, {
+            ...withDetail(run()),
+            run: (_repository, id) => {
+              if (id === 20) throw new Error("actions API unavailable")
+              return borrowed
+            },
+          }),
+        /Could not verify the independent main push approval.*actions API unavailable/
+      )
+    }
+    // The detail that an artifact of the push already brought is not read again.
+    const both: number[] = []
+    fetchBaseInventory(
+      expected,
+      api({
+        artifacts: () => [artifact(), artifact({ id: 11, workflow_run: owned })],
+        run: (_repository, id) => {
+          both.push(id)
+          return id === 21 ? side : run()
+        },
+      })
+    )
+    assert.deepEqual(both, [20, 21])
+    // Nor is the detail of a push that authorizes nothing: this artifact comes from another one.
+    const second = run({ id: 22 })
+    const only: number[] = []
+    fetchBaseInventory(
+      expected,
+      api({
+        artifacts: () => [artifact({ workflow_run: { ...owned, id: 22 } })],
+        mainPushRuns: () => [run(), second],
+        run: (_repository, id) => {
+          only.push(id)
+          return id === 22 ? second : run()
+        },
+      })
+    )
+    assert.deepEqual(only, [22])
+    // The selection itself does not trust a list without that detail.
+    assert.throws(
+      () =>
+        selectInventoryArtifact({
+          baseSha: BASE_SHA,
+          repository: REPO,
+          artifacts: [artifact({ workflow_run: owned })],
+          runs: [side],
+          mainPushRuns: [run()],
+        }),
+      /pull request inventory lacks an independent/
+    )
+
     // A single request for the list, and none for a stacked pull request.
     let requests = 0
     const counted = api({
@@ -617,7 +723,13 @@ describe("provenance of the base inventory", () => {
     // The proof does not replace the validation of the inventory itself.
     for (const [changes, pattern] of [
       [{ download: () => candidate(PARENT_SHA) }, /is not the exact base SHA/],
-      [{ run: () => ({ ...side, conclusion: "failure" }) }, /run not successful/],
+      [
+        {
+          run: (_repository: string, id: number) =>
+            id === 21 ? { ...side, conclusion: "failure" } : run(),
+        },
+        /run not successful/,
+      ],
       [
         {
           artifacts: () => [artifact({ workflow_run: owned }), artifact({ id: 11 })],
@@ -673,7 +785,7 @@ describe("provenance of the base inventory", () => {
       () =>
         fetchBaseInventory(stacked, {
           ...unproven,
-          run: () => run({ id: 21, event: "workflow_dispatch" }),
+          run: (_repository, id) => (id === 21 ? run({ id, event: "workflow_dispatch" }) : run()),
         }),
       /manual recovery dispatch lacks an independent/
     )
@@ -2545,7 +2657,7 @@ describe("exact revert of a failed squash", () => {
       const recovered = run({ id: 22, event: "workflow_dispatch", head_sha: certified })
       const recovery = (...listed: Json[]): Partial<RevertApi> => ({
         ...stored({ workflow_run: { ...owned, id: 22 } }),
-        run: () => recovered,
+        run: (_repository, id) => (id === 22 ? recovered : approved),
         runs: (repository, sha) =>
           sha === certified
             ? listOf("workflow_runs", [push20, ...listed])
