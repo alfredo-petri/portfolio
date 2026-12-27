@@ -226,7 +226,7 @@ O conteúdo de `content/` é compilado, e a imagem de release só terá o que Al
 | O que prova | Rotas, sockets, cabeçalhos, encerramento, blog e Home com artigos semeados no banco; JS das páginas que existirem (RF2); tempos e memória (RF3) | Páginas com conteúdo, formulário, acessibilidade, Lighthouse (RF1) e JS de todas as páginas (RF2) |
 | Vai para release | Sim | Nunca |
 
-Todo arquivo de JS presente nas duas precisa ser idêntico; é o que faz a medição valer para a real.
+A comparação de scripts é por página e pelo caminho sem o hash do nome (`/_astro/ilha.<hash>.js`), porque o hash muda com o conteúdo; os conjuntos por página precisam ser idênticos nas duas.
 
 **Barreiras da imagem de teste:** (1) nome `portfolio-web-test-content`, alvo próprio no Dockerfile e rótulo `io.portfolio.content=test`; (2) `<meta name="content-source" content="test">` em toda página; (3) o processo web recusa iniciar com `PORTFOLIO_RUNTIME_ENV=production`; (4) descritor, manifesto e validação OCI recusam o rótulo; (5) o build da Vercel falha se o conteúdo de teste for pedido.
 
@@ -263,7 +263,7 @@ Conferidos nos comandos da tag v0.7.0. A lista é fechada: coluna ou verbo fora 
 | `portfolio_backup` | `SELECT` em todas as tabelas e sequências de `scriptum` e em `app.content_release` |
 | `portfolio_worker`, `portfolio_erasure_trigger` | Nenhum |
 
-**`portfolio_editor`** (novo, P4n). "Todas" são todas as colunas; o Drizzle cita todas no `INSERT`, menos as de identidade.
+**`portfolio_editor`** (novo, P4n). "Todas" são todas as colunas. O Drizzle 0.45.4 cita todas no `INSERT`, inclusive as de identidade, com `default` no lugar do valor (`insert into "scriptum_events" ("organization_id", "sequence", …, "id") values ($1, default, …)`); o PostgreSQL exige `INSERT` em cada coluna citada, mesmo com `DEFAULT`.
 
 | Tabela | `SELECT` | `INSERT` | `UPDATE` | `DELETE` |
 | --- | --- | --- | --- | --- |
@@ -276,8 +276,8 @@ Conferidos nos comandos da tag v0.7.0. A lista é fechada: coluna ou verbo fora 
 | `media`, `terms` | Todas | Todas | — | — |
 | `term_localizations` | Todas | Todas | `name`, `slug`, `description`, `updated_at` | — |
 | `event_positions` | Todas | Todas | `last_position` | — |
-| `events` | — | Todas, menos `sequence` | — | — |
-| `transitions`, `publication_history` | — | Todas, menos `id` | — | — |
+| `events` | `organization_id`, `id`, `position` | Todas, inclusive `sequence` e `id` | — | — |
+| `transitions`, `publication_history` | — | Todas, inclusive `id` | — | — |
 | `proposals` | `organization_id`, `id`, `post_id`, `state`, `source_language`, `target_language` | — | `state` | — |
 | `revision_credits` | `organization_id`, `revision_id`, `contributor_id`, `role`, `ordinal` | — | — | — |
 | `contributors` | `organization_id`, `id`, `state`, `avatar_media_key` | — | — | — |
@@ -287,7 +287,8 @@ Conferidos nos comandos da tag v0.7.0. A lista é fechada: coluna ou verbo fora 
 
 - **Travas de linha:** `SELECT … FOR SHARE` e `FOR UPDATE` exigem `UPDATE` em ao menos uma coluna. Por isso `created_at`, que ninguém altera, aparece em `posts` e em `access_grant`; `revoked_at` fica fora do alcance.
 - **`policy_versions`:** `lockPolicyVersion` faz `INSERT … ON CONFLICT DO NOTHING` e `SELECT … FOR SHARE` até na leitura pública. Alterar o contador só força nova consulta à política, que fica no código do host.
-- **Tabelas de recursos desligados:** salvar rascunho marca propostas pendentes, publicar lê os créditos da revisão e conferir o uso de imagem lê os contribuidores, mesmo com agentes e comunidade desligados.
+- **`events` e `RETURNING`:** `insertEvent` devolve `id` e `position`, então essas duas colunas são as únicas com `SELECT` em `events`. Não há `UPDATE` nem `DELETE` em `events`, `transitions` e `publication_history`.
+- **Tabelas de recursos desligados:**
 
 **Quem consegue ler rascunhos no banco:** os logins da API, do backup, da migração e o editorial. Para o visitante, a barreira é a biblioteca, a política, o canal e os testes. RLS foi rejeitada: com `--enable-row-security`, o `pg_dump` funcionaria sem `BYPASSRLS`, mas uma política incompleta omitiria linhas do dump, e as contagens, lidas pelo mesmo login, concordariam com ele.
 
@@ -447,7 +448,7 @@ Erros usam o envelope da P2: `400 validation_failed`, `404 not_found`, `503 unav
 | `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Só o job `content` | Nomes do [guia de storage](../aicontext/integracoes/storage.md). Token de leitura e escrita de objetos, restrito ao bucket de mídia | Todos ou nenhum (P4m). Sem eles, `content-media` e artigo com imagem são recusados; artigo só com texto funciona |
 | `PORTFOLIO_EDITOR_PASSWORD` | Provisionamento | Como as demais senhas de papel | Em `db:provision-roles`, desde a P4n, que muda no mesmo PR o pacote `config/` e o roteiro de restauração |
 
-As credenciais de mídia ficam em `/etc/portfolio/content-media.env`, `0600`. O validador do Compose recusa `PORTFOLIO_R2_*` no job `content`, credencial `R2_*` em qualquer outro serviço e bucket igual ao de backup.
+O job `content` recebe só `/etc/portfolio/content-media.env` e `/var/lib/portfolio/content`, `0700` do UID 10005: é lá que ficam os arquivos de `--file` e `--out`. O validador aceita somente essas montagens e as redes de backup; `$WORK` do roteiro aponta para esse diretório. As credenciais de mídia ficam em `/etc/portfolio/content-media.env`, `0600`. O validador do Compose recusa `PORTFOLIO_R2_*` no job `content`, credencial `R2_*` em qualquer outro serviço e bucket igual ao de backup.
 
 ### Comandos do operador
 
@@ -465,10 +466,10 @@ Rodam no job `content` do Compose: imagem da API, login `portfolio_editor`, rede
 | `content-channel export --out <arquivo>` | Grava ID, idioma, slug, revisão e data de cada publicação | Não | Quantidade |
 | `content-channel review` | Compara, sem mudar nada | Não | Os três casos |
 | `content-channel open [--accept …]` | Abre o canal | Sim | O que ficou público |
-| `content-channel close [--restored]` | Fecha em até 10 s. Não altera um estado `restored` nem os identificadores, para não pular a conferência | Não, por ser a saída de emergência | Estado |
+| `content-channel close [--restored]` | Fecha em até 10 s. Toma a mesma trava de `open`; se `open` terminou antes, fecha o que ele abriu. Não altera um estado `restored` nem os identificadores, para não pular a conferência | Não, por ser a saída de emergência | Estado |
 
 - **Restauração:** `review` e `open` exigem `--origin-list <arquivo>` ou `--origin-lost` quando o estado é `restored` ou os identificadores diferem. Nos outros casos, recusam as duas opções.
-- **Confirmação:** onde há código, é obrigatório `--dry-run`, que mostra o plano e o código, ou `--confirm <código>`. O código cobre o plano e as revisões atuais e é recalculado logo antes do efeito. `publish`, `withdraw`, `remove` e `open` tomam a mesma trava consultiva do início ao fim, então um não cruza com o outro.
+- **Confirmação:** onde há código, é obrigatório `--dry-run`, que mostra o plano e o código, ou `--confirm <código>`. O código cobre o plano e as revisões atuais e é recalculado logo antes do efeito. `publish`, `withdraw`, `remove`, `open` e `close` tomam a mesma trava consultiva do início ao fim, então nenhum cruza com outro. `open` confere, na transação que grava, que o estado ainda é o que o código aprovou. Se `close` estava esperando, ele roda depois e o canal termina fechado.
 - **Saída:** uma linha JSON no stdout, `{ ok, command, result }` ou `{ ok: false, error: { code, line? } }`. Código `0`, feito ou simulado; `1`, recusado ou falhou, sem efeito parcial além do indicado; `2`, argumento ou arquivo inválido.
 - **Erros:** `invalid_file`, `owner_required`, `not_found`, `conflict`, `slug_changed`, `limit_reached`, `image_missing`, `image_in_use`, `stale_code`, `pending_review`, `media_not_configured`, `unavailable`. Título e texto nunca saem em erro, log ou auditoria.
 
@@ -558,11 +559,12 @@ As rotas fechadas de `page.route` passam a incluir `about`, `experience`, `proje
 | 3.3 | Nenhuma rota sob demanda; nenhum dado da requisição na renderização | Permitidas só as rotas da seção 3 e as entradas de I4. A equivalência entre builds vale para as páginas estáticas comuns |
 | 3.4, T33 | HTML idêntico nos quatro modos | Continua valendo nas estáticas. Nas sob demanda, vale para os mesmos dados |
 | 5 | Linhas Web, Rede e Réplicas: sem rota SSR nova; sockets `{web,api,rum}`; um slot com tráfego novo | Rotas da seção 3; acrescenta `content/{a,b}.sock`; exceção do canal para o slot ativo |
-| 6.1 e validador do Compose | Inventário fechado de variáveis, montagens e sockets | Acrescenta a tabela de [configuração](#configuração). Em `infra/compose/validate.mts`: montagem de `/run/portfolio/content` nos slots da API e, somente leitura, nos da web; mais de um socket por serviço; as variáveis novas da web; o job `content`, sem rede nova; o rótulo da imagem de teste, recusado |
+| 6.1 e validador do Compose | Inventário fechado de variáveis, montagens e sockets | Acrescenta a tabela de [configuração](#configuração). Em `infra/compose/validate.mts`: montagem de `/run/portfolio/content` nos slots da API e, somente leitura, nos da web; mais de um socket por serviço; as variáveis novas da web; o job `content` com as montagens e redes de backup; o rótulo da imagem de teste, recusado |
 | 6.1, 6.4, 8.2 e 11.2 | Quatro logins de banco | Acrescenta `portfolio_editor`, sua matriz de privilégios e sua senha no provisionamento, no pacote `config/` e na restauração |
 | 6.2 | Prontidão e privilégios | A API confere também as migrations do Scriptum; o worker não. Acrescenta a matriz da seção 4, inclusive a leitura de `app.content_release` pelo backup, e o fechamento dos dois pools em paralelo |
 | 6.3, P2-OP-02 | `revoke-grant` termina após gravar a revogação | Avança também a versão da política do Scriptum. A restauração não precisa: ela revoga sem nenhum comando editorial em execução |
 | 8.1, 8.2 | Contagens de `app`, `auth` e `pgboss` | Acrescenta `scriptum` e `app.content_release`, o baseline versão 2, o estado `restored` no `merge` e a conferência do canal depois da liberação |
+| 7.1, 10.2 | Job `verify` com build e E2E; Lighthouse manual no PR, sobre o build local | Acrescenta um job próprio para a imagem de teste, o Lighthouse nela e a comparação dos scripts por página; a imagem de teste nunca é publicada |
 | 10.2, 10.3 | Três rotas de RUM; orçamento da Home | Novas rotas e orçamentos por página; o teto da Home não muda |
 
 Nenhuma emenda publica porta TCP, dá rede à web, reduz verificação de backup ou altera eliminações.
@@ -590,7 +592,7 @@ A P2 e a P3 já entregam validação, idempotência, limites de envio, eliminaç
 | --- | --- | --- | --- |
 | RF1 | Lighthouse mobile ≥ 95 em desempenho e acessibilidade; CLS de laboratório 0 | Imagem de teste atrás do Nginx, no método da spec 004 (10.2): Home, Sobre, Experiência, Projetos, lista, artigo de referência e Contato com formulário, nos dois idiomas. Três execuções por página; **todas** precisam cumprir | navegador |
 | RF2 | JS com gzip: até 105.624 bytes em Home, Sobre, Experiência, Blog e artigo; 107.672 em Projetos; 150.000 em Contato | Soma dos scripts carregados, com RUM ligado, nas duas imagens | Node, navegador |
-| RF3 | Montagem da lista no canal: p95 ≤ 600 ms. Página no socket da web, até o último byte: p95 ≤ 100 ms a quente e ≤ 800 ms a frio. Memória da web ≤ 110 MiB | Imagens reais com os limites do Compose e, no banco, 300 artigos por idioma de 30 KiB e 20 termos. Páginas: Home, lista, lista filtrada e artigo. A quente: 200 requisições em sequência, depois de uma de aquecimento. A frio: 30, cada uma com o cache vencido. p95 é o valor na posição `⌈0,95·n⌉`, sem descartar amostras | banco, Docker |
+| RF3 | Montagem da lista no canal: p95 ≤ 600 ms. Página no socket da web, até o último byte: p95 ≤ 100 ms a quente e ≤ 800 ms a frio. Memória da web ≤ 110 MiB | Imagens reais com os limites do Compose e, no banco, 300 artigos por idioma de 30 KiB e 20 termos. Páginas: Home, lista, lista filtrada e artigo. A quente: 200 requisições em sequência, depois de uma de aquecimento. A frio: 30, cada uma após reiniciar a web, sem esperar os 10 s do cache. p95 é o valor na posição `⌈0,95·n⌉`, sem descartar amostras | banco, Docker |
 
 **Artigo de referência:** 1.500 palavras, 5 blocos de código, 1 tabela e 2 imagens.
 
@@ -633,7 +635,7 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-23 | Cookie, `Authorization`, `Host` e IP forjados não mudam o HTML; `POST` em página dá `405`; nenhum `Set-Cookie`; quatro modos iguais | RN3, RN7 | P4i | Docker |
 | CA-24 | RUM em página estática e sob demanda; gateway aceita rotas novas e antigas e recusa slug; build sem `client/index.html` | RN5, RN6 | P4e, P4i | Node, navegador |
 | CA-25 | Migração em banco vazio, sobre a versão atual, repetida, simultânea e interrompida; sem as tabelas, API em `503` e worker em `200`; imagem anterior funciona no banco novo | RD1 | P4f | banco |
-| CA-26 | Privilégios do catálogo do PostgreSQL iguais à seção 4, por tabela, coluna e verbo. Cada comando roda com o login real. Negados ao editorial: `revoked_at`, ler ou alterar eventos, histórico e transições, contato, sessões, filas e DDL; negada escrita de conteúdo a API e worker. Contagens e `pg_dump` com o login de backup, inclusive de `app.content_release` | RD2 | P4f, P4g, P4n | banco |
+| CA-26 | Privilégios do catálogo do PostgreSQL iguais à seção 4, por tabela, coluna e verbo. Cada comando roda com o login real, inclusive `draft`, `publish`, `withdraw`, `term` e o registro de imagem, que citam colunas de identidade no `INSERT`. Negados ao editorial: `revoked_at`, ler eventos, atualizar ou apagar eventos, histórico e transições, contato, sessões, filas e DDL; negada escrita de conteúdo a API e worker. Contagens e `pg_dump` com o login de backup, inclusive de `app.content_release` | RD2 | P4f, P4g, P4n | banco |
 | CA-27 | Backup e restauração com artigos nos dois idiomas; backup pré-migration com a imagem nova e banco ainda sem `scriptum`; baseline versões 1 e 2; alvo com `scriptum` não é vazio; contagem divergente falha | RD3 | P4f | banco, Docker |
 | CA-28 | **Backup, retirada e restauração, nessa ordem**, pelo roteiro da P3x, com origem acessível e com perda total. Retirado, corrigido e publicado depois do backup não aparecem em página, busca, feed ou sitemap antes da conferência. Retirada refeita e versão antiga aceita antes de abrir, com a auditoria de cada uma. Eliminações `pending`, `done` e `denied` iguais às da P3 | RD4, RD9 | P4p | banco, Docker |
 | CA-29 | Conexões derrubadas durante o `BEGIN`, uma a uma, em número maior que o dobro do pool: depois, 4 leituras simultâneas ainda são atendidas. Com o pool preso, contato e prontidão respondem | RD5 | P4g | banco |
@@ -643,7 +645,7 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Publicação: retirar o artigo, apagar a imagem e publicar de novo o texto antigo é recusado, ainda que o cache e o registro respondam; o mesmo com a imagem social. Restauração que traz artigo com imagem apagada: listada em `open`. Remoção: em uso recusada, sem uso apagada, cruzada com uma publicação. Página: objeto ausente e sem `R2_PUBLIC_URL`, sem deslocamento. Credencial ausente dos outros serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
 | CA-34 | axe, teclado, foco, alvos, 320 px, zoom, movimento reduzido e contraste em todas as páginas e estados. Leitor de tela por roteiro humano no PR | RA1, RA2, RA3, RA4, RA5, RA6 | Cada fatia com página | navegador |
 | CA-35 | Lighthouse na imagem de teste e JS nas duas; o relatório traz todas as amostras | RF1, RF2 | Cada fatia com página | navegador |
-| CA-36 | Trava sem linha, `closed`, `restored`, outro cluster e outro OID: `409`. Ilegível ou banco fora: `503`. `pg_restore` no mesmo banco esvaziado, pelo roteiro: fechado. Cópia física: aberta, como declarado, e fechada por `close --restored`. `close` sobre `restored` mantém a conferência; canal aberto só depois do backup também a exige; `close` e `export` sem `owner`. `open` recusado com retirada ou versão pendente, opção de origem faltando ou sobrando e código vencido | RD9 | P4g, P4p | banco, Docker |
+| CA-36 | Trava sem linha, `closed`, `restored`, outro cluster e outro OID: `409`. Ilegível ou banco fora: `503`. `pg_restore` no mesmo banco esvaziado, pelo roteiro: fechado. Cópia física: aberta, como declarado, e fechada por `close --restored`. `close` sobre `restored` mantém a conferência; canal aberto só depois do backup também a exige; `close` e `export` sem `owner`. `open` recusado com retirada ou versão pendente, opção de origem faltando ou sobrando e código vencido. `open` e `close` simultâneos, com `close` esperando a trava: o canal termina fechado, e nenhum passa por cima do outro | RD9 | P4g, P4p | banco, Docker |
 | CA-37 | Cliente com sockets falsos: ausente, recusado, cortado, `503` e travado levam ao outro slot; `409` e `404` não. Cache: prazo contado do início de uma busca lenta; renovação antecipada; busca que passa dos 2 s da página e atende o visitante seguinte; 8 MiB respeitados com artigos no tamanho máximo; uma só tentativa em 2 s após falha; buscas simultâneas viram uma | RN9, RB8, RD6 | P4q | Node |
 | CA-38 | `SIGTERM` com os dois pools presos e uma lista em montagem: saída `0` em até 4 s, sem erro não tratado | RD10 | P4g | banco |
 | CA-39 | Com 300 artigos: lista completa e slug desconhecido em `404` sem consulta. Com 301, criado por fixture: `complete: false`, evento, o mais antigo fora da lista e aberto pelo endereço, slug desconhecido em `404` depois de consultar. Lista lenta ou falhando com artigos em `200`; busca cancelada interrompe a montagem na página seguinte; duas conexões livres durante a montagem | RB11, RD5 | P4g, P4q | Node, banco |
@@ -659,7 +661,7 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 | Fatia | Entrega | Depende de | Arquivos principais | Produção |
 | --- | --- | --- | --- | --- |
 | **P4a** Rotas e conteúdo | Registro, equivalentes, navegação, schemas, arquivos vazios; lista de páginas gerada no build | — | `apps/web/src/{i18n,content,components,layouts,server}`, `apps/web/content` | Sem mudança visível |
-| **P4r** Imagem de teste | Conteúdo fictício, segunda imagem e barreiras | P4a, PR #41 | `apps/web/test/content`, `docker`, `scripts/release-*` | Nunca vai ao ar |
+| **P4r** Imagem de teste | Conteúdo fictício, segunda imagem, barreiras, job próprio da CI e Lighthouse nela | P4a, PR #41 | `apps/web/test/content`, `docker`, `.github/workflows/ci.yml`, `scripts/release-*` | Nunca vai ao ar |
 | **P4b** Sobre e Experiência | RS e RE | P4r | `apps/web/src/{pages,features/profile}` | Vercel, com o texto aprovado |
 | **P4c** Projetos | RP | P4r | `apps/web/src/features/projects` | Vercel, com o texto aprovado |
 | **P4d** Home e Contato estáticos | Seções da Home, canais diretos | P4b, P4c | `apps/web/src/{pages,features}` | Vercel, com o texto aprovado |
@@ -673,8 +675,8 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 | **P4k** Descoberta | Feed, sitemap de artigos, JSON-LD, artigos na Home | P4j, P4d | `apps/web/src/{server,components,features}` | Depois da P4p |
 | **P4l** Formulário | Tela, chave, estados, aviso e `CONTACT_FORM_ENABLED` | P4d, P4i | `apps/web/src/features/contact`, `packages/contact`, `infra/compose` | Depois do corte e de D3 |
 | **P4n** Comando editorial | `content-post`, login `portfolio_editor`, job, avanço da política na revogação; senha nova no pacote `config/` e no roteiro de restauração | P4h | `packages/{content,db,operations}`, `infra/compose`, guia de infraestrutura | Depois do corte |
-| **P4p** Abertura do canal | `content-channel`, estado `restored` no `merge`, acréscimos ao roteiro | P4k, P4n | `packages/{content,operations}`, guia de infraestrutura | **Libera o blog** |
-| **P4m** Mídia | `MediaStorage`, bloco de imagem, `content-media`, conferência na publicação | P4j, P4n | `packages/media`, `packages/content`, `apps/web/src/features/blog`, `infra/{env,compose}` | Depois de D2 |
+| **P4p** Abertura do canal | `content-channel`, estado `restored` no `merge`, acréscimos ao roteiro, `$WORK` no job `content` | P4k, P4n | `packages/{content,operations}`, `infra/compose`, guia de infraestrutura | **Libera o blog** |
+| **P4m** Mídia | `MediaStorage`, bloco de imagem, `content-media`, conferência na publicação | P4j, P4n, P4p | `packages/media`, `packages/content`, `apps/web/src/features/blog`, `infra/{env,compose}` | Depois de D2 |
 | **P4o** Fechamento | E2E completo, repetição das medições, roteiro humano, guias | Todas | `apps/web/e2e`, `scripts`, guias | — |
 
 As naturezas de teste de cada fatia são as das linhas dela na matriz.
