@@ -1,5 +1,5 @@
 // Runs the test projects, here and in the CI. Usage and rules: aicontext/testes.md.
-import { type ChildProcess, spawn } from "node:child_process"
+import { type ChildProcess, spawn, spawnSync } from "node:child_process"
 import {
   appendFileSync,
   existsSync,
@@ -24,10 +24,12 @@ import {
   DURATIONS_FILE,
   type Exceptions,
   EXCEPTIONS_FILE,
+  fileKeys,
   type Job,
   planJobs,
   type Project,
   PROJECTS,
+  POSTGRES_IMAGE,
   readDurations,
   readExceptions,
   readSources,
@@ -101,6 +103,31 @@ const runnerOf = (unit: Unit): Project => {
   return project
 }
 
+// Only the download of a pinned image is retried; the tests are never retried.
+const pulled = new Set<string>()
+const pullPinned = async (image: string): Promise<void> => {
+  if (pulled.has(image)) return
+  const context = process.env.PORTFOLIO_DOCKER_CONTEXT
+  const docker = (args: string[]) =>
+    spawnSync("docker", context ? ["--context", context, ...args] : args, {
+      encoding: "utf8",
+      timeout: 300_000,
+    })
+  const present = docker(["image", "inspect", image])
+  if (present.status !== 0) {
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const result = docker(["pull", image])
+      if (result.status === 0) break
+      if (attempt === 4) {
+        throw new Error(`docker pull ${image} failed after ${attempt} attempts:
+${result.stderr}`)
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, attempt * 5000))
+    }
+  }
+  pulled.add(image)
+}
+
 const runUnit = async (unit: Unit): Promise<UnitReport> => {
   const project = runnerOf(unit)
   const directory = mkdtempSync(join(tmpdir(), "portfolio-suite-"))
@@ -113,10 +140,12 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
       : { PORTFOLIO_DOCKER_CONTEXT: undefined, DOCKER_HOST: "unix:///nonexistent/docker.sock" }),
     ...(project.needs.postgres ? {} : { TEST_DATABASE_URL: undefined }),
   }
+  if (project.needs.postgresImage) await pullPinned(POSTGRES_IMAGE)
   const startedAt = Date.now()
   console.log(`\n${unit.project} ${unit.part}: ${unit.files.length} files`)
   try {
     let exitCode: number
+    const outputs: string[] = []
     if (project.runner === "vitest") {
       const reporters = [
         "default",
@@ -136,15 +165,33 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         }
       )
     } else if (project.runner === "node") {
-      exitCode = await execute(
-        [
-          ...["--test", `--test-concurrency=${project.concurrency ?? 1}`],
-          ...["--test-reporter=spec", "--test-reporter-destination=stdout"],
-          ...["--test-reporter=./scripts/suite-reporter.mts"],
-          ...[`--test-reporter-destination=${output}`, ...unit.files],
-        ],
-        env
-      )
+      const runNode = async (extra: string[], files: string[]): Promise<number> => {
+        const destination = `${output}-${outputs.length}`
+        const code = await execute(
+          [
+            ...["--test", `--test-concurrency=${project.concurrency ?? 1}`],
+            ...["--test-reporter=spec", "--test-reporter-destination=stdout"],
+            ...["--test-reporter=./scripts/suite-reporter.mts"],
+            ...[`--test-reporter-destination=${destination}`, ...extra, ...files],
+          ],
+          env
+        )
+        outputs.push(existsSync(destination) ? readFileSync(destination, "utf8") : "")
+        return code
+      }
+      const filters = unit.filters ?? {}
+      if (Object.keys(filters).length === 0) {
+        exitCode = await runNode([], unit.files)
+      } else {
+        exitCode = 0
+        for (const file of unit.files) {
+          const filter = filters[file]
+          const code = await runNode(filter ? [`--test-name-pattern=${filter.pattern}`] : [], [
+            file,
+          ])
+          if (code !== 0 && exitCode === 0) exitCode = code
+        }
+      }
     } else {
       exitCode = await execute(["scripts/release-e2e.mts"], {
         ...env,
@@ -155,7 +202,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
     const documents = readdirSync(directory)
       .filter((name) => name.endsWith(".json"))
       .map((name) => readFileSync(join(directory, name), "utf8"))
-    const text = read()
+    const text = project.runner === "node" ? outputs.join("") : read()
     const files =
       project.runner === "playwright"
         ? parsePlaywright(documents, "apps/web/e2e")
@@ -164,8 +211,11 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
           : project.runner === "vitest"
             ? parseVitest(text)
             : parseNode(text)
-    const { project: name, part } = unit
-    return { project: name, part, exitCode, durationMs: Date.now() - startedAt, files }
+    const { project: name, part, filters } = unit
+    return {
+      ...{ project: name, part, exitCode, durationMs: Date.now() - startedAt, files },
+      ...(filters ? { filters } : {}),
+    }
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -205,7 +255,8 @@ const report = (name: string, planned: readonly Unit[], units: UnitReport[]): bo
   const skips = declaredSkips(readExceptions())
   const problems = planned.flatMap((unit, index) => {
     const own = units[index]
-    return own ? unitProblems(unit, own, skips) : []
+    const defer = runnerOf(unit).division.kind === "slices"
+    return own ? unitProblems(unit, own, skips, defer) : []
   })
   mkdirSync(join(ROOT, REPORTS), { recursive: true })
   const document: JobReport = { job: name, units }
@@ -393,17 +444,22 @@ const main = async (args: string[]): Promise<boolean> => {
     }
     case "durations": {
       const measured = new Map<string, number[]>()
-      for (const { files } of readReports(resolve(target)).flatMap(({ units }) => units)) {
-        for (const { file, durationMs } of files) {
-          measured.set(file, [...(measured.get(file) ?? []), durationMs / 1000])
+      for (const unit of readReports(resolve(target)).flatMap(({ units }) => units)) {
+        for (const { file, durationMs } of unit.files) {
+          const filter = unit.filters?.[file]
+          const key = filter ? `${file}#${filter.part}` : file
+          measured.set(key, [...(measured.get(key) ?? []), durationMs / 1000])
         }
       }
       const known = readDurations()
-      const entries = [...classify(readSources()).values()].flat().sort()
-      const next = entries.flatMap((file) => {
-        const values = measured.get(file)
-        const value = values ? Math.max(...values) : known[file]
-        return value === undefined ? [] : [[file, Math.round(value * 10) / 10] as const]
+      const files = classify(readSources())
+      const keys = PROJECTS.flatMap((project) =>
+        fileKeys(project, files.get(project.name) ?? [])
+      ).sort()
+      const next = keys.flatMap((key) => {
+        const values = measured.get(key)
+        const value = values ? Math.max(...values) : known[key]
+        return value === undefined ? [] : [[key, Math.round(value * 10) / 10] as const]
       })
       writeFileSync(
         join(ROOT, DURATIONS_FILE),

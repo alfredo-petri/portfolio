@@ -113,7 +113,15 @@ export const dockerSocketPath = (): string => {
 
 export const pullPinned = (image: string): void => {
   const inspected = docker(["image", "inspect", image], { allowFailure: true })
-  if (inspected.status !== 0) docker(["pull", image])
+  if (inspected.status === 0) return
+  // Only the download of the pinned image is retried, never the test that needs it.
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const pulled = docker(["pull", image], { allowFailure: true, timeout: 300_000 })
+    if (pulled.status === 0) return
+    if (attempt === 4)
+      throw new Error(`docker pull ${image} failed after 4 attempts:\n${pulled.stderr}`)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt * 5000)
+  }
 }
 
 export type Registry = {

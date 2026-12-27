@@ -1,9 +1,10 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
+import * as ts from "typescript"
 
 import { type Artifact, closestRun } from "./suite-baseline.mts"
 import { affectedTests, changedFiles } from "./suite-changes.mts"
@@ -12,12 +13,18 @@ import {
   classify,
   divide,
   type Exceptions,
+  fileKeys,
+  filterFor,
   planJobs,
   type Project,
   PROJECTS,
+  projectsFor,
   readDurations,
   readSources,
   ROOT,
+  RUNBOOK_FILE,
+  RUNBOOK_PARTS,
+  runbookProject,
   shard,
 } from "./suite-projects.mts"
 import {
@@ -89,19 +96,137 @@ describe("test projects of the repository", () => {
   const units = jobs.flatMap((job) => job.units)
 
   it("runs every file in one project, and once per declared part", () => {
-    for (const [name, files] of classify(readSources())) {
-      const own = units.filter((unit) => unit.project === name).map((unit) => unit.files)
-      const kind = PROJECTS.find((item) => item.name === name)?.division.kind
-      if (kind === "shards") assert.deepEqual(own.flat().sort(), files, name)
-      else for (const part of own) assert.deepEqual(part, files, name)
+    const byFile = classify(readSources())
+    for (const project of PROJECTS) {
+      const own = units.filter((unit) => unit.project === project.name)
+      const files = byFile.get(project.name) ?? []
+      if (project.division.kind !== "shards") {
+        for (const unit of own) assert.deepEqual(unit.files, files, project.name)
+        continue
+      }
+      const seen = own.flatMap((unit) =>
+        unit.files.map((file) => {
+          const filter = unit.filters?.[file]
+          return filter ? `${file}#${filter.part}` : file
+        })
+      )
+      assert.deepEqual(
+        seen.filter((key) => !key.includes("#")).sort(),
+        fileKeys(project, files)
+          .filter((key) => !key.includes("#"))
+          .sort(),
+        project.name
+      )
+      for (const key of fileKeys(project, files).filter((item) => item.includes("#"))) {
+        assert.equal(seen.filter((item) => item === key).length, 1, key)
+      }
+      for (const file of files) {
+        const split = project.split?.find((item) => item.file === file)
+        const count = own.filter((unit) => unit.files.includes(file)).length
+        assert.equal(count, split ? split.parts.length : 1, `${project.name} ${file}`)
+      }
+      for (const unit of own) {
+        assert.deepEqual(
+          unit.files.filter((file) => unit.filters?.[file]),
+          Object.keys(unit.filters ?? {}),
+          `${project.name} ${unit.part}`
+        )
+      }
     }
   })
 
-  it("measures only files that exist", () => {
-    const files = readSources()
+  it("measures only files or declared parts that exist", () => {
+    const files = classify(readSources())
+    const keys = new Set(
+      PROJECTS.flatMap((project) => fileKeys(project, files.get(project.name) ?? []))
+    )
     assert.deepEqual(
-      Object.keys(readDurations()).filter((file) => !files.has(file)),
+      Object.keys(readDurations()).filter((key) => !keys.has(key)),
       []
+    )
+  })
+
+  it("proves that declared split titles cover every top-level test once", () => {
+    const topLevel = (file: string): string[] => {
+      const source = ts.createSourceFile(
+        file,
+        readFileSync(join(ROOT, file), "utf8"),
+        ts.ScriptTarget.Latest,
+        true
+      )
+      const titles: string[] = []
+      for (const statement of source.statements) {
+        if (!ts.isExpressionStatement(statement)) continue
+        const call = statement.expression
+        if (!ts.isCallExpression(call)) continue
+        const name = ts.isIdentifier(call.expression) ? call.expression.text : ""
+        const [first] = call.arguments
+        if (!first || !["describe", "it", "test"].includes(name)) continue
+        if (!ts.isStringLiteralLike(first)) {
+          throw new Error(`${file}: a top-level test has no literal title`)
+        }
+        titles.push(first.text)
+      }
+      return titles
+    }
+    for (const project of PROJECTS) {
+      for (const split of project.split ?? []) {
+        const declared = split.parts.flatMap(({ titles: own }) => own)
+        assert.deepEqual([...declared].sort(), topLevel(split.file).sort(), split.file)
+      }
+    }
+  })
+
+  it("reserves the runbook sweep as declared slices only while its file exists", () => {
+    assert.equal(
+      projectsFor([]).some(({ name }) => name === "runbook"),
+      false
+    )
+    assert.equal(
+      projectsFor([RUNBOOK_FILE]).some(({ name }) => name === "runbook"),
+      true
+    )
+    assert.equal(
+      PROJECTS.some(({ name }) => name === "runbook"),
+      existsSync(join(ROOT, RUNBOOK_FILE))
+    )
+    assert.equal(RUNBOOK_PARTS, 3)
+    const slices = divide(runbookProject, [RUNBOOK_FILE], {})
+    assert.deepEqual(
+      slices.map(({ part, env }) => [part, env]),
+      [
+        [
+          "1/3",
+          {
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "1",
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+          },
+        ],
+        [
+          "2/3",
+          {
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+          },
+        ],
+        [
+          "3/3",
+          {
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "3",
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+          },
+        ],
+      ]
+    )
+    const source =
+      "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL"
+    classify(new Map([[RUNBOOK_FILE, source]]), [runbookProject])
+    assert.throws(
+      () =>
+        classify(new Map([[RUNBOOK_FILE, "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX"]]), [
+          runbookProject,
+        ]),
+      /does not read PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL/
     )
   })
 })
@@ -130,7 +255,73 @@ describe("division of the test files", () => {
     ])
     assert.throws(
       () => divide(project({ division: { kind: "shards", total: 2 } }), ["a"], {}),
-      /2 shards for 1 files/
+      /2 shards for 1 pieces/
+    )
+  })
+
+  it("divides a declared split file by test name without moving it", () => {
+    const file = "rules/big.test.mts"
+    const split = project({
+      name: "split",
+      include: ["rules/big.test.mts", "rules/small.test.mts"],
+      division: { kind: "shards", total: 3 },
+      split: [
+        {
+          file,
+          parts: [
+            { name: "one", titles: ["Suite A", "Suite B"] },
+            { name: "two", titles: ["Suite (C)"] },
+          ],
+        },
+      ],
+    })
+    const files = [file, "rules/small.test.mts"]
+    const [first, second, third] = divide(split, files, {
+      [file + "#one"]: 30,
+      [file + "#two"]: 20,
+      "rules/small.test.mts": 1,
+    })
+    assert.deepEqual(first?.files, [file])
+    assert.equal(first?.filters?.[file]?.part, "one")
+    assert.equal(first?.filters?.[file]?.pattern, "^(?:Suite A|Suite B)$")
+    assert.deepEqual(second?.files, [file])
+    assert.equal(second?.filters?.[file]?.part, "two")
+    assert.equal(second?.filters?.[file]?.pattern, "^(?:Suite \\(C\\))$")
+    assert.deepEqual(third?.files, ["rules/small.test.mts"])
+    assert.deepEqual(shard(["a", "b", "c", "d", "e"], 2, { a: 100, b: 60, c: 50, d: 5 }), [
+      ["a", "c"],
+      ["b", "d", "e"],
+    ])
+    assert.equal(filterFor(["a.b (c)"]), "^(?:a\\.b \\(c\\))$")
+    const twice = project({
+      name: "twice",
+      include: ["rules/*.test.mts"],
+      split: [
+        {
+          file,
+          parts: [
+            { name: "one", titles: ["Suite A"] },
+            { name: "two", titles: ["Suite A"] },
+          ],
+        },
+      ],
+    })
+    assert.throws(() => divide(twice, [file], {}), /Suite A is in more than one part/)
+    const high = project({
+      name: "high",
+      include: ["rules/*.test.mts"],
+      division: { kind: "slices", total: 1, indexVariable: "A", totalVariable: "B" },
+    })
+    assert.throws(
+      () =>
+        classify(
+          new Map([
+            [file, ""],
+            ["rules/small.test.mts", ""],
+          ]),
+          [{ ...high, split: split.split }]
+        ),
+      /can split files only with shards/
     )
   })
 
@@ -260,16 +451,35 @@ describe("check of what ran", () => {
     assert.match(change((unit) => (unit.exitCode = 7)).join(), /the runner ended with 7/)
   })
 
-  it("refuses a new skip, and a declared one that is over", () => {
-    const skips = [{ file: SWEEP_FILE, reason: "why", variants: ["[a] "], tests: ["swept"] }]
+  it("refuses a new skip, a declared one that is over, and accepts a sliced test that ran elsewhere", () => {
+    const skips = [{ file: SWEEP_FILE, reason: "why", variants: [""], tests: ["swept"] }]
     const allowed = declaredSkips(exceptions({ skips }))
+    const projects = [...PROJECTS, sliced]
     const all = reports()
-    assert.match(planProblems(jobs, all, allowed).join(), /no longer skips "\[a\] swept"/)
-    all[1]?.units[0]?.files[0]?.skipped.push("[a] swept")
-    assert.deepEqual(planProblems(jobs, all, allowed), [])
-    assert.deepEqual(planProblems(jobs, all, none), [
-      `sweep 2/3: ${SWEEP_FILE} skipped "[a] swept"`,
+    assert.match(planProblems(jobs, all, allowed, projects).join(), /no longer skips "swept"/)
+    all[1]?.units[0]?.files[0]?.skipped.push("swept")
+    assert.deepEqual(planProblems(jobs, all, allowed, projects), [])
+    // The test runs in the other parts of the sliced file, so skipping it in one part is not new.
+    assert.deepEqual(planProblems(jobs, all, none, projects), [])
+    for (const report of all) {
+      const file = report.units[0]?.files[0]
+      if (file) file.names = {}
+    }
+    assert.deepEqual(planProblems(jobs, all, none, projects), [`${SWEEP_FILE} skipped "swept"`])
+    // A plain sharded file has no such allowance.
+    const plainFile = "plain/a.test.mts"
+    const plainJobs = planJobs(new Map([[plainFile, ""]]), {}, [
+      project({ name: "plain", include: ["plain/*.test.mts"] }),
     ])
+    const plainReports: JobReport[] = plainJobs.map(({ name, units: own }) => ({
+      job: name,
+      units: own.map(({ project: p, part, files }) => ({
+        ...{ project: p, part, exitCode: 0, durationMs: 1000 },
+        files: files.map((file) => ({ file, ...structuredClone(passed) })),
+      })),
+    }))
+    plainReports[0]?.units[0]?.files[0]?.skipped.push("new")
+    assert.deepEqual(planProblems(plainJobs, plainReports, none), [`${plainFile} skipped "new"`])
   })
 
   it("refuses a test that disappeared, unless it moved, may skip or was removed on purpose", () => {

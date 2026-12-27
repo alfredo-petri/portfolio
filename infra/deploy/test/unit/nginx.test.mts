@@ -842,9 +842,10 @@ describe("edge failures after the switch never roll back to a dead slot (item 1 
     const before = readFileSync(join(f.portfolioDir, "upstreams.conf"))
     const fakeRuntime = fakeEdgeRuntime()
     const fakeNginx = fakeNginxController()
+    // The first write only records the intent.
     let writes = 0
     f.setWriteHook((path) => {
-      if (path.endsWith("api-state.json") && ++writes === 1) throw new Error("ENOSPC")
+      if (path.endsWith("api-state.json") && ++writes === 2) throw new Error("ENOSPC")
     })
     const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
     await assert.rejects(
@@ -869,7 +870,7 @@ describe("edge failures after the switch never roll back to a dead slot (item 1 
     const fakeNginx = fakeNginxController({ keepOldWorkers: true })
     let writes = 0
     f.setWriteHook((path) => {
-      if (path.endsWith("api-state.json") && ++writes === 2) throw new Error("EIO")
+      if (path.endsWith("api-state.json") && ++writes === 3) throw new Error("EIO")
     })
     const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
     await assert.rejects(
@@ -890,7 +891,7 @@ describe("edge failures after the switch never roll back to a dead slot (item 1 
     const fakeNginx = fakeNginxController()
     let writes = 0
     f.setWriteHook((path) => {
-      if (path.endsWith("api-state.json") && ++writes === 2) throw new Error("ENOSPC")
+      if (path.endsWith("api-state.json") && ++writes === 3) throw new Error("ENOSPC")
     })
     const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
     await assert.rejects(
@@ -911,7 +912,7 @@ describe("edge failures after the switch never roll back to a dead slot (item 1 
     const fakeNginx = fakeNginxController()
     let writes = 0
     f.setWriteHook((path) => {
-      if (path.endsWith("api-state.json") && ++writes === 3) throw new Error("EIO")
+      if (path.endsWith("api-state.json") && ++writes === 4) throw new Error("EIO")
     })
     const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
     await assert.rejects(
@@ -1158,7 +1159,7 @@ describe("atomic include writes and coherent state commit failures (round 2 item
     const fakeNginx = fakeNginxController()
     let afterRenameCalls = 0
     f.setAfterRenameHook((path) => {
-      if (path.endsWith("api-state.json") && ++afterRenameCalls === 1) {
+      if (path.endsWith("api-state.json") && ++afterRenameCalls === 2) {
         throw new Error("injected directory fsync failure")
       }
     })
@@ -1195,7 +1196,8 @@ describe("atomic include writes and coherent state commit failures (round 2 item
     const fakeNginx = fakeNginxController()
     let renameCalls = 0
     f.setAfterRenameHook((path) => {
-      if (path.endsWith("api-state.json") && ++renameCalls <= 2) {
+      // The first write only records the intent.
+      if (path.endsWith("api-state.json") && [2, 3].includes(++renameCalls)) {
         throw new Error("injected directory fsync failure")
       }
     })
@@ -1408,9 +1410,10 @@ describe("coherent retire and rollback proof gates (round 3 items 1, 4, 5 and 6)
     for (const service of ["web", "api", "rum"] as const) await f.initialize(service)
     const fakeRuntime = fakeEdgeRuntime()
     const fakeNginx = fakeNginxController({ keepOldWorkers: true })
-    let failState = true
+    let writes = 0
     f.setWriteHook((path) => {
-      if (failState && path.endsWith("api-state.json")) throw new Error("ENOSPC")
+      // The first one only records the intent.
+      if (path.endsWith("api-state.json") && ++writes > 1) throw new Error("ENOSPC")
     })
     const orchestrator = buildOrchestrator(f, fakeRuntime, fakeNginx)
     await assert.rejects(
@@ -1422,7 +1425,6 @@ describe("coherent retire and rollback proof gates (round 3 items 1, 4, 5 and 6)
     const state = await f.store.readService("api")
     assert.equal(state.slots.a.state, "active")
     assert.equal(state.slots.b.state, "retired")
-    failState = false
   })
 
   it("logs the redacted terminate error cause through onLog", async () => {
