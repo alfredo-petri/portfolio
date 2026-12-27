@@ -1212,11 +1212,6 @@ if (args.includes("pull")) {
   process.exit(0)
 }
 if (args.includes("inspect")) {
-  fs.writeFileSync(process.env.FAKE_STARTED_MARKER, JSON.stringify({
-    args,
-    host: process.env.DOCKER_HOST ?? null,
-    context: process.env.DOCKER_CONTEXT ?? null,
-  }))
   process.on("SIGTERM", () => {
     fs.writeFileSync(process.env.FAKE_TERMINATED_MARKER, "terminated")
     setTimeout(() => {
@@ -1224,6 +1219,11 @@ if (args.includes("inspect")) {
       process.exit(143)
     }, 100)
   })
+  fs.writeFileSync(process.env.FAKE_STARTED_MARKER, JSON.stringify({
+    args,
+    host: process.env.DOCKER_HOST ?? null,
+    context: process.env.DOCKER_CONTEXT ?? null,
+  }))
   setInterval(() => {}, 1000)
 } else {
   fs.writeFileSync(process.env.FAKE_PULL_MARKER, "unexpected " + args.join(" "))
