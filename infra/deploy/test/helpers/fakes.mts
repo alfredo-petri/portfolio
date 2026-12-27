@@ -14,6 +14,7 @@ import {
   type EdgeService,
   type Slot,
 } from "../../state.mts"
+import { dockerIdOf, isAmong } from "./container-reference.mts"
 
 const cleanupOf = (ids: readonly string[]): ContainerCleanup => ({
   removed: ids.map((containerId) => ({ containerId, diagnostic: `output of ${containerId}` })),
@@ -86,12 +87,17 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
       if (!flags.ready) throw new Error("edge container did not become ready")
       return true
     },
-    liveInSlot: async ({ service, slot }) => {
+    liveInSlot: async ({ service, slot, except = [] }) => {
       calls.push({ action: "lookup", service, slot })
       requireObservable()
-      return [...instances.values()].filter(
-        (instance) => instance.service === service && instance.slot === slot
-      )
+      return [...instances.values()]
+        .filter(
+          (instance) =>
+            instance.service === service &&
+            instance.slot === slot &&
+            !isAmong(except, instance.containerId)
+        )
+        .map((instance) => ({ ...instance, dockerId: dockerIdOf(instance.containerId) }))
     },
     isAlive: async (instance) => {
       calls.push({
@@ -118,12 +124,23 @@ export const fakeEdgeRuntime = (options: FakeRuntimeOptions = {}) => {
       }
       return flags.terminateExits
     },
-    removeStopped: async ({ keep, recorded }) => {
-      const targets = [...new Set([...stopped, ...recorded])].filter(
-        (id) => !keep.includes(id) && stopped.has(id) && !removed.includes(id)
-      )
+    removeStopped: async ({ keep, recorded, intentSlots = [] }) => {
+      const leftBehind: { containerId: string; name: string; slot?: string }[] = []
+      const targets: string[] = []
+      for (const id of new Set([...stopped, ...recorded])) {
+        if (isAmong(keep, id) || (removed.includes(id) && !stopped.has(id))) continue
+        const instance = instances.get(id)
+        const proved =
+          isAmong(recorded, id) || (instance !== undefined && intentSlots.includes(instance.slot))
+        if (!proved) {
+          if (instance) leftBehind.push({ containerId: id, name: id, slot: instance.slot })
+          continue
+        }
+        if (stopped.has(id)) targets.push(id)
+      }
       removed.push(...targets)
-      return cleanupOf(targets)
+      const cleanup = cleanupOf(targets)
+      return { ...cleanup, leftBehind }
     },
   }
   const crash = (containerId: string) => {
@@ -181,7 +198,7 @@ export const fakeWorkerRuntime = (
         (entry) =>
           entry.slot === slot &&
           !exited.has(entry.containerId) &&
-          !knownContainerIds.includes(entry.containerId)
+          !isAmong(knownContainerIds, entry.containerId)
       )
       if (occupied) throw new OrchestratorError(ORPHAN_SLOT_CONTAINER, "slot already in use")
       const instance: WorkerInstance = {
@@ -231,21 +248,39 @@ export const fakeWorkerRuntime = (
       }
       return { exited: false, code: null, signal: null }
     },
+    liveInSlot: async ({ slot, except = [] }) => {
+      calls.push({ action: "lookup", slot })
+      requireObservable()
+      return [...instances.values()]
+        .filter((entry) => entry.slot === slot && !exited.has(entry.containerId))
+        .map(({ containerId }) => containerId)
+        .filter((id) => !isAmong(except, id))
+    },
     isAlive: async (instance) => {
       calls.push({ action: "alive", slot: instance.slot, containerId: instance.containerId })
       requireObservable()
       return !exited.has(instance.containerId)
     },
-    removeStopped: async ({ keep, recorded }) => {
-      const stopped = [...new Set([...exited, ...recorded])].filter(
-        (id) => !keep.includes(id) && exited.has(id) && !gone.has(id)
-      )
+    removeStopped: async ({ keep, recorded, intentSlots = [] }) => {
+      const leftBehind: { containerId: string; name: string; slot?: string }[] = []
+      const stopped: string[] = []
+      for (const id of new Set([...exited, ...recorded])) {
+        const instance = instances.get(id)
+        if (isAmong(keep, id)) continue
+        const proved =
+          isAmong(recorded, id) || (instance !== undefined && intentSlots.includes(instance.slot))
+        if (!proved) {
+          if (instance) leftBehind.push({ containerId: id, name: id, slot: instance.slot })
+          continue
+        }
+        if (exited.has(id) && !gone.has(id)) stopped.push(id)
+      }
       for (const id of stopped) {
         calls.push({ action: "remove", containerId: id })
         gone.add(id)
       }
       removed.push(...stopped)
-      return cleanupOf(stopped)
+      return { ...cleanupOf(stopped), leftBehind }
     },
   }
   return {
