@@ -778,6 +778,11 @@ describe("workflow of the product CI", () => {
     assert.match(final, /NEEDS: \$\{\{ toJSON\(needs\) \}\}/)
   })
 
+  it("fails the plan job when the division is invalid, behind tee", () => {
+    const plan = jobs.find(({ name }) => name === "plan")?.body ?? ""
+    assert.match(plan, /set -o pipefail[\s\S]*suite-run\.mts plan \| tee -a "\$GITHUB_OUTPUT"/)
+  })
+
   it("cancels an old run only in a pull request", () => {
     const concurrency = /^concurrency:\n((?: .*\n)+)/m.exec(workflow)?.[1] ?? ""
     assert.match(

@@ -30,7 +30,9 @@ jobs:
           node-version: 26
           package-manager-cache: false
       - id: plan
-        run: node scripts/suite-run.mts plan | tee -a "$GITHUB_OUTPUT"
+        run: |
+          set -o pipefail
+          node scripts/suite-run.mts plan | tee -a "$GITHUB_OUTPUT"
   static:
     runs-on: ubuntu-latest
     timeout-minutes: 10
