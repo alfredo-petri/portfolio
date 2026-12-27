@@ -8,6 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileS
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
+import { expectedRemoteBackupManifestCount } from "../helpers/backup-calendar.mts"
 import { productionCompose } from "../helpers/compose.mts"
 import {
   bindMountUser,
@@ -273,13 +274,16 @@ const storage = new S3Storage({
   secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
   checksum: "content-md5",
 });
-const dailyKeys = (await storage.listKeys("daily/")).filter((key) => key.endsWith("/backup-manifest.json"));
-if (dailyKeys.length !== 1) throw new Error("expected exactly one daily manifest");
-const manifest = await verifyRemoteBackupSet({
-  storage,
-  manifestKey: dailyKeys[0],
-  signingPublicKeys: { "test-key": process.env.TEST_PUBLIC_KEY },
-});
+const dailyKeys = (await storage.listKeys("daily/")).filter((key) => key.endsWith("/backup-manifest.json")).sort();
+if (dailyKeys.length < 1) throw new Error("expected at least one daily manifest");
+let manifest;
+for (const dailyKey of dailyKeys) {
+  manifest = await verifyRemoteBackupSet({
+    storage,
+    manifestKey: dailyKey,
+    signingPublicKeys: { "test-key": process.env.TEST_PUBLIC_KEY },
+  });
+}
 const destination = createS3ErasureDestination(storage);
 const batches = await destination.list();
 if (batches.length < 1) throw new Error("expected at least one erasure batch");
@@ -292,7 +296,7 @@ if (configKeys.length > 0) {
   const clear = JSON.parse(new TextDecoder().decode(await decryptAge(ciphertext, process.env.TEST_AGE_IDENTITY)));
   if (clear.version !== Number(process.env.EXPECTED_CONFIG_VERSION)) throw new Error("config version mismatch");
 }
-console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKeys[0], batches: batches.length, configKeys: configKeys.length }));
+console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKeys.at(-1), batches: batches.length, configKeys: configKeys.length, dailyKeys: dailyKeys.length }));
 `
         const configPayloadFile = join(directory, "config-payload.json")
         const configPayload = {
@@ -534,6 +538,11 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
         const backupId = must(completed[1])
         const manifestKey = must(completed[2])
         assert.match(manifestKey, /^daily\/[0-9]{4}-[0-9]{2}-[0-9]{2}\/backup-manifest\.json$/)
+        const backupDayFor = (key: string): string =>
+          must(/^daily\/([0-9]{4}-[0-9]{2}-[0-9]{2})\/backup-manifest\.json$/.exec(key)?.[1], key)
+        const backupDays = [backupDayFor(manifestKey)]
+        let latestBackupId = backupId
+        let latestManifestKey = manifestKey
 
         const verifiedRemote = compose(
           fixture,
@@ -546,6 +555,9 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           id: string
           kind: string
           key: string
+          batches: number
+          configKeys: number
+          dailyKeys: number
         }
         assert.deepEqual(remote, {
           id: backupId,
@@ -553,19 +565,36 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           key: manifestKey,
           batches: 1,
           configKeys: 0,
+          dailyKeys: 1,
         })
 
-        // Same-day retry verifies the existing daily set and writes no second valid set.
+        // Same-day retry verifies the existing daily set and writes no second valid set. If UTC
+        // midnight passes before the retry, it is a new day with its own daily set and copies.
         const retry = compose(fixture, project, ["run", "--rm", "--no-deps", "backup"], {
           env,
           allowFailure: true,
           timeout: 300_000,
         })
         assert.equal(retry.status, 0, `${retry.stderr}\n${retry.stdout}`)
-        assert.match(
-          retry.stdout,
-          new RegExp(`^external backup verified: ${backupId} \\(.+\\)$`, "m")
+        const retried = must(
+          /^external backup (verified|completed): (\S+) \((.+)\)$/m.exec(retry.stdout) ?? undefined,
+          `missing completion line: ${retry.stdout}`
         )
+        if (retried[1] === "verified") {
+          assert.equal(retried[2], backupId, "a same-day retry verifies the existing daily set")
+          assert.equal(retried[3], manifestKey)
+        } else {
+          const retryKey = must(retried[3])
+          const retryDay = backupDayFor(retryKey)
+          assert.equal(
+            backupDays.includes(retryDay),
+            false,
+            "a new daily set is only published on a different UTC day"
+          )
+          backupDays.push(retryDay)
+          latestBackupId = must(retried[2])
+          latestManifestKey = retryKey
+        }
         const remoteRetry = compose(
           fixture,
           project,
@@ -573,7 +602,14 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           { env, allowFailure: true, timeout: 120_000 }
         )
         assert.equal(remoteRetry.status, 0, `${remoteRetry.stderr}\n${remoteRetry.stdout}`)
-        assert.equal(JSON.parse(lastLine(remoteRetry.stdout)).id, backupId)
+        const afterRetry = JSON.parse(lastLine(remoteRetry.stdout)) as {
+          id: string
+          key: string
+          dailyKeys: number
+        }
+        assert.equal(afterRetry.id, latestBackupId)
+        assert.equal(afterRetry.key, latestManifestKey)
+        assert.equal(afterRetry.dailyKeys, backupDays.length)
 
         const erasureExport = compose(
           fixture,
@@ -626,10 +662,14 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           id: string
           batches: number
           configKeys: number
+          dailyKeys: number
         }
-        assert.equal(remoteAfterJobs.id, backupId)
-        assert.equal(remoteAfterJobs.batches, 2)
+        const expectedBatchesAfterJobs = backupDays.length + 1
+        assert.equal(remoteAfterJobs.id, latestBackupId)
+        assert.equal(remoteAfterJobs.dailyKeys, backupDays.length)
+        assert.equal(remoteAfterJobs.batches, expectedBatchesAfterJobs)
         assert.equal(remoteAfterJobs.configKeys, 1)
+        const expectedManifests = expectedRemoteBackupManifestCount(backupDays)
         const backupVerify = compose(
           fixture,
           project,
@@ -637,7 +677,13 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           { env, allowFailure: true, timeout: 180_000 }
         )
         assert.equal(backupVerify.status, 0, `${backupVerify.stderr}\n${backupVerify.stdout}`)
-        assert.match(backupVerify.stdout, /remote verification ok: manifests=1 batches=2/)
+        assert.match(
+          backupVerify.stdout,
+          new RegExp(
+            `^remote verification ok: manifests=${expectedManifests} batches=${expectedBatchesAfterJobs}$`,
+            "m"
+          )
+        )
 
         // A local manual backup eight days old leaves both its set and its local erasure batch for
         // local-retention to prune (T13 local removal).
@@ -726,7 +772,11 @@ console.log(JSON.stringify({ id: manifest.id, kind: manifest.kind, key: dailyKey
           ["run", "--rm", "--no-deps", "verify-remote"],
           { env, timeout: 120_000 }
         )
-        assert.equal(JSON.parse(lastLine(remoteBatches.stdout)).batches, 3, "the batch is in R2")
+        assert.equal(
+          JSON.parse(lastLine(remoteBatches.stdout)).batches,
+          backupDays.length + 2,
+          "the batch is in R2"
+        )
         assert.match(retain().stdout, /local backups pruned: removed=0 kept=1 /)
         const marked = retain([
           "dist/cli/mark-pre-migration.js",
