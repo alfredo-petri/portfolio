@@ -1,2 +1,3 @@
+# The CI runs the whole suite; here only the types and the fast tests that the change may affect.
 pnpm type-check
-pnpm test
+pnpm test:changed --quick

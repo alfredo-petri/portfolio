@@ -41,3 +41,6 @@ dist/
 # playwright
 playwright-report/
 test-results/
+
+# reports of the test projects
+/test-reports/

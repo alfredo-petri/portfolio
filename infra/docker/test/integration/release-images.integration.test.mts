@@ -49,6 +49,7 @@ import {
 } from "../../../../scripts/release-oci.mts"
 import {
   docker,
+  dockerAsync,
   dockerJson,
   dockerSocketPath,
   extractOciArchive,
@@ -385,19 +386,19 @@ describe(
         assert.equal(descriptor.ciRunRef, FIXTURE_CI_RUN_REF)
       }
       writeFileSync(buildDescriptorPath, readFileSync(descriptorPath))
-      const buildSet = (
+      const buildSet = async (
         releaseDescriptor: ReleaseDescriptor,
         releaseDescriptorSha256: string,
         layoutRoot: string,
         archivePrefix: string
-      ): Record<ReleaseService, BuiltImage> => {
+      ): Promise<Record<ReleaseService, BuiltImage>> => {
         const buildArgs = buildArgsFromDescriptor(releaseDescriptor)
         const images = {} as Record<ReleaseService, BuiltImage>
-        for (const service of SERVICES) {
+        const build = async (service: ReleaseService): Promise<void> => {
           const ociArchive = join(sandbox, `${archivePrefix}${service}.oci.tar`)
           const metadataPath = join(sandbox, `${archivePrefix}${service}.metadata.json`)
           const layout = join(sandbox, layoutRoot, service)
-          docker([
+          await dockerAsync([
             "buildx",
             "build",
             "--sbom=true",
@@ -434,9 +435,13 @@ describe(
           assert.match(digest, /^sha256:[0-9a-f]{64}$/)
           images[service] = { service, layout, digest, ref: "", metadata }
         }
+        // The first image builds the stages that all of them share; the others only add their own.
+        const [shared, ...others] = SERVICES
+        await build(must(shared))
+        await Promise.all(others.map(build))
         return images
       }
-      Object.assign(built, buildSet(descriptor, descriptorSha256, "layouts", ""))
+      Object.assign(built, await buildSet(descriptor, descriptorSha256, "layouts", ""))
       // The descriptor is immutable across the build and keeps the same bytes and digest.
       assert.equal(readReleaseDescriptor(descriptorPath).digest, descriptorSha256)
       assert.equal(readReleaseDescriptor(buildDescriptorPath).digest, descriptorSha256)
@@ -455,7 +460,7 @@ describe(
       writeFileSync(buildDescriptorPath, readFileSync(previousDescriptorPath))
       Object.assign(
         previousBuilt,
-        buildSet(
+        await buildSet(
           previousReleaseDescriptor,
           previousDescriptorSha256,
           "previous-layouts",

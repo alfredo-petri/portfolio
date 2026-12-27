@@ -70,6 +70,21 @@ export const docker = (
   return result
 }
 
+// The same as `docker`, for commands that may run beside others.
+export const dockerAsync = (args: readonly string[]): Promise<void> =>
+  new Promise((done, reject) => {
+    const child = spawnDocker(args)
+    let output = ""
+    const collect = (chunk: Buffer) => (output += chunk.toString())
+    child.stdout?.on("data", collect)
+    child.stderr?.on("data", collect)
+    child.once("error", reject)
+    child.once("close", (status) => {
+      if (status === 0) done()
+      else reject(new Error(`docker ${args.join(" ")} failed (${status}):\n${output}`))
+    })
+  })
+
 export const dockerJson = <T,>(
   args: readonly string[],
   options: { env?: NodeJS.ProcessEnv } = {}
