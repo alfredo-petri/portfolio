@@ -351,8 +351,12 @@ export const HARMLESS: readonly Harmless[] = [
       'claim: after the next: at=$(origin_place) || return 1 ↓ secret=$(cat /proc/sys/kernel/random/uuid) && install -d -m 0700 "${MARK%/*}" "$ORIGIN_ROOT" || return 1',
       'loss_plan: after the next: [ "$LOST" = yes ] || refuse "para declarar a perda, ponha antes LOST=yes no script" || return 1 ↓ absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1',
       'loss_plan: after the next: absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1 ↓ is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1',
-      'loss_plan: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
-      'loss_plan: after the next: absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1 ↓ now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1',
+      'origin_gone: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
+      'origin_gone: after the next: [ -n "$at" ] || refuse "$MARK não diz onde a origem ficava" || return 1 ↓ now=$(docker_endpoint) || return 1',
+      'loss_plan: after the next: origin_is_active && disk=$(origin_gone) || return 1 ↓ read -r host _ at <<<"$at"',
+      'release: after the next: is_current && reserved_here || return 1 ↓ exists "$DONE" || state=$?',
+      'release: after the next: [ "$state" != 2 ] || return 1 ↓ mine volume || refuse "não há volume $NEW desta restauração" || return 1',
+      'origin_gone: after the next: absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1 ↓ now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1',
       'declare_loss: after the next: [ "$1" = "$code" ] || refuse "o que foi mostrado mudou, ou o código é outro: simule de novo" || return 1 ↓ [[ ${2:-} =~ ^[A-Za-z0-9._-]{1,64}$ ]] || refuse "falta o apelido do proprietário, sem nome nem e-mail" || return 1',
       'job: after the next: env_ok "$KEYS/$name.env" || return 1 ↓ set -- --env-file "$KEYS/$name.env" "$@"',
       'claim: after the next: origin_is_active && identity=$(origin_identity) || return 1 ↓ absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1',
@@ -418,7 +422,6 @@ export const HARMLESS: readonly Harmless[] = [
       'mount_of_keys: without the word: stat -c %m "$KEYS" || refuse «"não deu para conferir a montagem de $KEYS"»',
       'disk_of: without the word: disk=$(findmnt -n -o UUID -T "$1") || refuse «"não deu para saber em que disco está $1"» || return 1',
       'env_ok: without the word: [ "$state" -le 1 ] || refuse «"não deu para ler $1"» || return 1',
-      'release: without the word: [ -e "$DONE" ] || refuse «"não há registro da troca: nada foi liberado"» || return 1',
     ],
   },
   {
@@ -450,9 +453,9 @@ export const HARMLESS: readonly Harmless[] = [
       'place_backup: without the word: cmp «-s» "$1/backup-manifest.json" "$WORK/backup/backup-manifest.json" ||',
       // The status is the one of the command in the assignment before it.
       "env_ok: without the word: bad=$(LC_ALL=C.UTF-8 grep -anvxE '([A-Za-z_][A-Za-z0-9_]*=.*|#.*|)' \"$1\") «||» state=$?",
-      // None of them has a backslash, and a text is not empty with or without the question.
-      'loss_plan: without the word: read «-r» host disk at <<<"$at"',
-      'loss_plan: without the word: [[ $reserved == "$OLD no "?* && «-n» $at ]] ||',
+      // None of them has a backslash.
+      'origin_gone: without the word: read «-r» host disk at <<<"$at"',
+      'loss_plan: without the word: read «-r» host _ at <<<"$at"',
       // The message is the only one with these words.
       "compose_refused: without the word: ! [[ $1 =~ «^failed\\» to\\ read\\ (/etc/portfolio/[a-z0-9-]+\\.env):\\ line\\ ([0-9]+): ]] ||",
     ],

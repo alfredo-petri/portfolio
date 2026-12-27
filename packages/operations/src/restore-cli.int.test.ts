@@ -995,6 +995,9 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
       "work:hold": {
         apply: () => cpSync(older, join(work, "hold", first.key), { recursive: true }),
       },
+      "work:local": {
+        apply: () => cpSync(older, join(work, "local", first.key), { recursive: true }),
+      },
       "work:rejected": { apply: rejectCovered },
       "world:clock": { apply: () => new Promise((resolve) => setTimeout(resolve, 1_100)) },
     }
@@ -1984,7 +1987,12 @@ sleep 30
     )
   }
   // Until the owner takes it out of the union, and then until something answers for what it knew.
-  const refusesWithout = async (name: string, lossAt: string): Promise<void> => {
+  const refusesWithout = async (
+    name: string,
+    lossAt: string,
+    // A later batch may reach what that one says of itself; the owner still takes it away.
+    says = "NOT covered"
+  ): Promise<void> => {
     await newTarget()
     authorize({ kind: "total-loss", lossAt })
     const blocked = await run("restore-backup", ["load", "--dry-run"])
@@ -1992,8 +2000,12 @@ sleep 30
     expect(blocked.stderr).toContain(name.split("/")[1]!.split(".")[0])
     const aside = ["--set-aside", name]
     const shown = await run("fetch-backup", [...aside, "--dry-run"])
-    expect(shown.stdout).toContain("NOT covered")
+    expect(shown.stdout).toContain(says)
     expect((await run("fetch-backup", [...aside, "--confirm", codeOf(shown)])).code).toBe(0)
+    if (says !== "NOT covered") {
+      codeOf(await run("restore-backup", ["load", "--dry-run"]))
+      return
+    }
     expect((await fetchBackup()).code).toBe(0)
     const uncovered = await run("restore-backup", ["load", "--dry-run"])
     expect(uncovered.code).toBe(1)
@@ -2011,6 +2023,19 @@ sleep 30
       acceptUncovered: { reason: "synthetic", confirmedAt: at(-60_000) },
     })
     codeOf(await run("restore-backup", ["load", "--dry-run"]))
+  }
+
+  // With a storage that answers what the test needs, over the same working directory.
+  const downloadInProcess = async (storage: S3ObjectStorage) => {
+    const sets = await run("fetch-backup", ["--list"])
+    return downloadRestoration({
+      ...{ storage, directory: work },
+      set: sets.stdout.split("\n").find((set) => set.startsWith("daily/"))!,
+      signingPublicKeys: JSON.parse(env.PORTFOLIO_SIGNING_PUBLIC_KEYS!) as Record<string, string>,
+      inventory: JSON.parse(
+        readFileSync(env.PORTFOLIO_CONFIG_INVENTORY_FILE!, "utf8")
+      ) as ConfigInventory,
+    })
   }
 
   it("does not restore over another signed version of a batch that is already here", async () => {
@@ -2046,24 +2071,158 @@ sleep 30
         return storage.getObject(key)
       },
     }
-    const sets = await run("fetch-backup", ["--list"])
-    await expect(
-      downloadRestoration({
-        storage: failing,
-        set: sets.stdout.split("\n").find((set) => set.startsWith("daily/"))!,
-        directory: work,
-        signingPublicKeys: JSON.parse(env.PORTFOLIO_SIGNING_PUBLIC_KEYS!) as Record<string, string>,
-        inventory: JSON.parse(
-          readFileSync(env.PORTFOLIO_CONFIG_INVENTORY_FILE!, "utf8")
-        ) as ConfigInventory,
-      })
-    ).rejects.toThrow("object storage is unavailable")
+    await expect(downloadInProcess(failing)).rejects.toThrow("object storage is unavailable")
     // The storage loses the envelope, and only a ciphertext is left, like in an upload that stopped.
     await removeFromBucket(`${name}/envelope.json`)
     const again = await fetchBackup()
     expect(again.code).toBe(1)
     expect(again.stderr).toContain(`${name} (it had a signed envelope`)
     await refusesWithout(name, last.coverageAt)
+  }, 180_000)
+
+  it("does not let the end of the lock hide another version of a batch from the restoration", async () => {
+    const first = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const other = await batchOfAnErasureKnownNowhereElse(first.key, first.coverageAt)
+    const storage = bucketStorage()
+    const name = `erasures/${first.key}`
+    // Older than its lock, and without its ciphertext, as the lifecycle leaves a batch for a moment.
+    await storage.putObject(`${name}/envelope.json`, new TextEncoder().encode(other.envelope))
+    await removeFromBucket(`${name}/ciphertext.age`)
+    // A newer batch, with the same sequence as the other version.
+    await requestErasure(await insertMessage(), "succeeded")
+    const last = await exportErasures()
+    const aged: S3ObjectStorage = {
+      putObject: async () => undefined,
+      getObject: (key) => storage.getObject(key),
+      listKeys: (prefix) => storage.listKeys(prefix),
+      listObjects: (prefix) => storage.listObjects(prefix),
+      listedAt: () => new Date(Date.now() + 200 * 24 * HOUR),
+    }
+    for (const _ of ["first", "second"]) {
+      await expect(downloadInProcess(aged)).rejects.toThrow("has two signed versions")
+    }
+    await refusesWithout(`${name}.2`, last.coverageAt, "covered: ")
+  }, 180_000)
+
+  it("does not restore over a copy of hold/ that knows more than the canonical one", async () => {
+    const last = await exportErasures()
+    const storage = bucketStorage()
+    const other = await batchOfAnErasureKnownNowhereElse(last.key, last.coverageAt)
+    for (const file of ["ciphertext.age", "envelope.json"]) {
+      const bytes = await storage.getObject(`erasures/${last.key}/${file}`)
+      await storage.putObject(`hold/kept-batch/${file}`, new Uint8Array(bytes))
+    }
+    await storage.putObject("hold/incident/kept-batch/ciphertext.age", other.ciphertext)
+    await storage.putObject(
+      "hold/incident/kept-batch/envelope.json",
+      new TextEncoder().encode(other.envelope)
+    )
+    const conflict = await fetchBackup()
+    expect(conflict.code).toBe(1)
+    expect(conflict.stderr).toContain("erasure batch kept-batch has two signed versions")
+    await refusesWithout("hold/kept-batch.2", last.coverageAt)
+  }, 180_000)
+
+  // A backup of the host as the Compose job makes it, which has no way to the storage.
+  const localBackup = async (): Promise<{ id: string; batches: string; directory: string }> => {
+    const [backups, batches] = [join(root, "backups"), join(root, "host-erasures")]
+    const made = await run("local-backup", [], {
+      DATABASE_URL: database.backupUrl,
+      PORTFOLIO_BACKUP_KIND: "manual",
+      PORTFOLIO_BACKUP_DIRECTORY: backups,
+      PORTFOLIO_ERASURE_DESTINATION_DIRECTORY: batches,
+      ...withoutR2,
+    })
+    expect(made.code, made.stderr).toBe(0)
+    const id = /completed: (\S+)/.exec(made.stdout)![1]!
+    return { id, batches, directory: join(backups, id) }
+  }
+  const withoutR2 = {
+    PORTFOLIO_R2_ENDPOINT: undefined,
+    PORTFOLIO_R2_BUCKET: undefined,
+    PORTFOLIO_R2_ACCESS_KEY_ID: undefined,
+    PORTFOLIO_R2_SECRET_ACCESS_KEY: undefined,
+  }
+  const isErased = (url: string, id: string): Promise<boolean> =>
+    withPool(url, async (pool) => {
+      const { rows } = await pool.query<{ erased: boolean }>(
+        `select erased_at is not null and message is null as erased
+           from app.contact_message where id = $1`,
+        [id]
+      )
+      return rows[0]!.erased
+    })
+
+  it("applies an erasure that only a batch of the host knows, also with a set of the storage", async () => {
+    // The local backup sees it, and then the registry goes back and forgets it.
+    const operation = await requestErasure(keptId, "succeeded")
+    const { batches } = await localBackup()
+    await database.pool.query("delete from app.operation where id = $1", [operation])
+    await database.pool.query("delete from app.erasure_registry where operation_id = $1", [
+      operation,
+    ])
+    const stoppedAt = at(0)
+    const last = await exportErasures()
+    // What the storage has is enough by itself, and says nothing of the other one.
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    const without = codeOf(await run("restore-backup", ["load", "--dry-run"]))
+
+    env.PORTFOLIO_HOST_ERASURE_DIRECTORY = batches
+    for (const _ of ["chosen", "right before the load"]) {
+      const fetched = await fetchBackup()
+      expect(fetched.code, fetched.stderr).toBe(0)
+      expect(fetched.stdout).toContain("erasure batches of this host: local=1")
+    }
+    expect((await run("restore-backup", ["load", "--confirm", without])).stderr).toMatch(MISMATCH)
+    // The original database went back, so its export is refused while the batch says more.
+    authorize({ kind: "available", stoppedAt, finalBatch: last.key })
+    const regressed = await run("restore-backup", ["load", "--dry-run"])
+    expect(regressed.stderr).toContain("final erasure export sequence regressed")
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    await completeRestoration(url)
+    expect(await isErased(url, keptId)).toBe(true)
+  }, 180_000)
+
+  it("restores a local backup whose coverage only its own batch in the host has", async () => {
+    await requestErasure(keptId, "succeeded")
+    const { id, batches, directory } = await localBackup()
+    backupId = id
+    cpSync(directory, join(work, "backup"), { recursive: true })
+    const set = ["--set", `local/${id}`]
+    const url = await newTarget()
+    const lossAt = at(0)
+    authorize({ kind: "total-loss", lossAt })
+    // Every batch of the storage was made before the snapshot.
+    expect((await run("fetch-backup", set)).code).toBe(0)
+    const before = await run("restore-backup", ["load", "--dry-run"])
+    expect(before.code).toBe(1)
+    expect(before.stderr).toContain("erasure batch coverage precedes the backup snapshot")
+
+    env.PORTFOLIO_HOST_ERASURE_DIRECTORY = batches
+    // Without the storage, the packages of config/ and the batches come from where they are.
+    const offline = await run("fetch-backup", [...set, "--offline"], withoutR2)
+    expect(offline.code, offline.stderr).toBe(0)
+    expect(offline.stdout).toContain("the storage was not asked")
+    expect(
+      (await run("fetch-backup", ["--set", "daily/2026-12-25", "--offline"], withoutR2)).stderr
+    ).toContain("only a set of this host")
+    expect((await run("fetch-backup", ["--list", "--offline"], withoutR2)).stderr).toContain(
+      "Usage"
+    )
+    // A file that is there and cannot be read is not a host without batches.
+    const [batch] = readdirSync(batches).filter((name) => !name.startsWith("."))
+    chmodSync(join(batches, batch!), 0o000)
+    const unreadable = await run("fetch-backup", set)
+    chmodSync(join(batches, batch!), 0o700)
+    expect(unreadable.code).toBe(1)
+    expect(unreadable.stderr).toContain("EACCES")
+    const fetched = await run("fetch-backup", set)
+    expect(fetched.code, fetched.stderr).toBe(0)
+    await completeRestoration(url)
+    expect(await isErased(url, keptId)).toBe(true)
   }, 180_000)
 
   // The bucket after every rotation expired: what the owner copied to hold/, and config/.
@@ -2300,7 +2459,14 @@ sleep 30
 
     const plannedEnv = { ...env }
     const evidence = join(work, "erasures", key, "ciphertext.age")
-    const extra = join(work, "hold", first.key)
+    const extra = join(work, "hold", "20260101T000000000Z-newer")
+    const extraLocal = join(work, "local", "20260101T000000000Z-newer")
+    const putNewer = async (directory: string): Promise<void> => {
+      const newer = await craftBatch(await readBatch(last.key), at(HOUR))
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
+      writeFileSync(join(directory, "envelope.json"), newer.envelope, { mode: 0o600 })
+      writeFileSync(join(directory, "ciphertext.age"), newer.ciphertext, { mode: 0o600 })
+    }
     const copy = join(root, "copy")
     const code = await proveInputs(
       "fetch-backup --set-aside",
@@ -2346,14 +2512,8 @@ sleep 30
         ...alternateKeyChanges(),
         "work:erasures": { apply: () => writeFileSync(evidence, "partial, changed") },
         // A newer valid batch changes what covers the damaged one.
-        "work:hold": {
-          apply: async () => {
-            const newer = await craftBatch(await readBatch(last.key), at(HOUR))
-            mkdirSync(extra, { recursive: true, mode: 0o700 })
-            writeFileSync(join(extra, "envelope.json"), newer.envelope, { mode: 0o600 })
-            writeFileSync(join(extra, "ciphertext.age"), newer.ciphertext, { mode: 0o600 })
-          },
-        },
+        "work:hold": { apply: () => putNewer(extra) },
+        "work:local": { apply: () => putNewer(extraLocal) },
         "work:rejected": {
           apply: () => mkdirSync(join(work, "rejected", "hold"), { recursive: true }),
         },
@@ -2365,7 +2525,8 @@ sleep 30
         restore: () => {
           env = { ...plannedEnv }
           writeFileSync(evidence, "partial")
-          for (const path of [extra, copy]) rmSync(path, { recursive: true, force: true })
+          for (const path of [extra, extraLocal, copy])
+            rmSync(path, { recursive: true, force: true })
         },
         unchanged: async () => readFileSync(evidence, "utf8"),
       }
@@ -2501,6 +2662,12 @@ sleep 30
               recursive: true,
             }),
         },
+        "work:local": {
+          apply: () =>
+            cpSync(join(work, "erasures", complete.key), join(work, "local", complete.key), {
+              recursive: true,
+            }),
+        },
         "work:recompose": { apply: () => mkdirSync(join(work, "recompose"), { recursive: true }) },
         "work:state": {},
         "world:clock": {},
@@ -2514,6 +2681,7 @@ sleep 30
             cpSync(join(pristine, name), join(work, name), { recursive: true })
           }
           rmSync(join(work, "hold"), { recursive: true, force: true })
+          rmSync(join(work, "local"), { recursive: true, force: true })
           mkdirSync(join(work, "hold"), { mode: 0o700 })
         },
         unchanged: async () => existsSync(request),
@@ -2707,10 +2875,11 @@ sleep 30
       expect(refused.code, JSON.stringify(wrong)).toBe(1)
     }
     await completeRestoration(url)
-    // Nothing to do for these two here, but they read the keys before they say so.
+    // Nothing to do for these here, but they read the keys before they say so.
     for (const [cli, args] of [
       ["restore-backup", ["recompose", "--dry-run"]],
       ["fetch-backup", ["--set-aside", `erasures/${last.key}`, "--dry-run"]],
+      ["fetch-backup", ["--set", "local/other", "--offline"]],
     ] as const) {
       expect((await run(cli, [...args])).code, args[0]).toBe(1)
     }

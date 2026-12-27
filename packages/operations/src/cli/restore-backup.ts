@@ -168,6 +168,7 @@ const erasureSources = (directory: string): RestorationBundleOptions["erasureSou
   return [
     { kind: "erasures", destination: createLocalErasureDestination(paths.erasures) },
     { kind: "hold", destination: createLocalErasureDestination(paths.hold) },
+    { kind: "local", destination: createLocalErasureDestination(paths.local) },
   ]
 }
 

@@ -4,16 +4,24 @@ import { join } from "node:path"
 import {
   acquireBatches,
   confirmLoss,
+  conflictsBetween,
+  forgetExpired,
   getIfPresent,
   getObject,
+  hostBatchStorage,
+  inspectBatches,
   isNewerEnvelope,
   parseJson,
+  recallExpired,
   TEMP_PREFIX,
   tempPath,
   writeDirectory,
   writePrivate,
+  type Acquired,
   type Latest,
 } from "./batch-acquisition.ts"
+
+export { countRemoteBatches } from "./batch-acquisition.ts"
 import { configPackageKey } from "./config-package.ts"
 import { fsDurability } from "./durability.ts"
 import { coverageFromBatchKey } from "./erasure-destination.ts"
@@ -43,7 +51,7 @@ export type DownloadReport = {
   manifest: BackupManifest
   configVersions: number[]
   // Verified batches now on the disk, newest last, and the ones that were already there.
-  batches: { erasures: number; hold: number }
+  batches: { erasures: number; hold: number; local: number }
   latest: { key: string; sequence: string; coverageAt: string } | null
   // Kept as found, also when the storage no longer lists it. A blocking one is refused by the
   // restoration: an upload that stopped and that no complete batch covers, or a signed batch that
@@ -181,7 +189,8 @@ const downloadConfig = async (
   storage: S3ObjectStorage,
   root: string,
   inventory: ConfigInventory,
-  manifest: BackupManifest
+  manifest: BackupManifest,
+  offline: boolean
 ): Promise<number[]> => {
   // The one of the backup proves its integrity, and only the active one is ever installed.
   const versions = [...new Set([manifest.configVersion, inventory.activeVersion])]
@@ -209,7 +218,7 @@ const downloadConfig = async (
         // A package truncated by an interrupted download is fetched again below.
       }
     }
-    if (!valid) {
+    if (!valid && !offline) {
       const bytes = await getObject(storage, configPackageKey(version))
       if (
         String(bytes.byteLength) !== expected.size ||
@@ -237,15 +246,26 @@ export const downloadRestoration = async ({
   directory,
   signingPublicKeys,
   inventory,
+  hostBatches,
+  offline = false,
 }: {
   storage: S3ObjectStorage
   set: string
   directory: string
   signingPublicKeys: SigningPublicKeys
   inventory: ConfigInventory
+  // Where the local backups of this host leave their batches. No other place has them.
+  hostBatches?: string | undefined
+  // Without the storage, only what is already in the working directory and in the host is judged.
+  offline?: boolean
 }): Promise<DownloadReport> => {
   if (!SET_PATTERN.test(set)) {
     throw new Error("backup set must be <daily|weekly|monthly>/<period>, hold/<path> or local/<id>")
+  }
+  if (offline && !set.startsWith("local/")) {
+    throw new Error(
+      "backup set must be local/<id> without the storage: only a set of this host is here"
+    )
   }
   ensurePrivateDirectory(directory)
   const temp = join(directory, ".tmp")
@@ -256,20 +276,30 @@ export const downloadRestoration = async ({
   const manifest = set.startsWith("local/")
     ? await verifyPlacedSet(set, directory, signingPublicKeys)
     : await downloadBackup(storage, set, directory, signingPublicKeys)
-  const configVersions = await downloadConfig(storage, directory, inventory, manifest)
-  const erasures = await acquireBatches(storage, directory, "erasures", signingPublicKeys)
-  const hold = await acquireBatches(storage, directory, "hold", signingPublicKeys)
-  const latest = [erasures.latest, hold.latest]
+  const configVersions = await downloadConfig(storage, directory, inventory, manifest, offline)
+  const acquire = (kind: "erasures" | "hold"): Promise<Acquired> =>
+    offline
+      ? inspectBatches(directory, kind, signingPublicKeys)
+      : acquireBatches(storage, directory, kind, signingPublicKeys)
+  const erasures = await acquire("erasures")
+  const hold = await acquire("hold")
+  // Also with a set of the storage: a local backup may be the only one that saw an erasure.
+  const local = await (hostBatches === undefined
+    ? inspectBatches(directory, "local", signingPublicKeys)
+    : acquireBatches(hostBatchStorage(hostBatches), directory, "local", signingPublicKeys))
+  const sources = [erasures, hold, local]
+  recallExpired(directory, ["hold", "local"])
+  const conflicts = conflictsBetween(directory, ["erasures", "hold", "local"])
+  const latest = sources
+    .map((source) => source.latest)
     .filter((batch) => batch !== null)
     .reduce<Latest>(
       (max, batch) => (max === null || isNewerEnvelope(batch.envelope, max.envelope) ? batch : max),
       null
     )
   const expired: string[] = []
-  const incomplete: DownloadReport["incomplete"] = [
-    ...erasures.interrupted,
-    ...hold.interrupted,
-  ].map((key) => ({
+  const interrupted = sources.flatMap((source) => source.interrupted)
+  const incomplete: DownloadReport["incomplete"] = interrupted.map((key) => ({
     key,
     reason: "interrupted",
     blocking: isUncovered(
@@ -286,9 +316,10 @@ export const downloadRestoration = async ({
   // without the proof of its age and of what it said, the loss is damage: the batch stays and the
   // restoration refuses it, even with a newer complete one, which may come from a registry that was
   // damaged too.
-  for (const { name, expired: envelope } of [...erasures.lost, ...hold.lost]) {
+  for (const { name, expired: envelope } of sources.flatMap((source) => source.lost)) {
     const isReplaced =
       envelope !== null &&
+      !conflicts.has(name.slice(name.indexOf("/") + 1)) &&
       !isUncovered(
         {
           ...{ source: "erasures", key: name, sequence: envelope.sequence },
@@ -297,7 +328,7 @@ export const downloadRestoration = async ({
         latest?.envelope ?? null
       )
     if (isReplaced) {
-      rmSync(join(directory, name), { recursive: true })
+      forgetExpired(directory, name)
       expired.push(name)
     } else {
       confirmLoss(directory, join(directory, name))
@@ -305,19 +336,17 @@ export const downloadRestoration = async ({
     }
   }
   // Everything that the storage said is on the disk by now, so the next attempt says it again.
-  const refused = [...erasures.refused, ...hold.refused]
+  const refused = [
+    ...sources.flatMap((source) => source.refused),
+    ...[...conflicts].map(
+      ([key, names]) => `erasure batch ${key} has two signed versions: ${names.join(" and ")}`
+    ),
+  ]
   if (refused.length > 0) throw new Error(refused.join("; "))
-  const misplaced = hold.misplaced.find(
-    ({ key }) => !pathExists(join(restorationPaths(directory).hold, key))
-  )
-  if (misplaced) {
-    const path = /^[A-Za-z0-9._/-]{1,300}$/.test(misplaced.path) ? misplaced.path : "<invalid name>"
-    throw new Error(`hold/ has an erasure batch outside hold/<key>/: ${path}`)
-  }
   return {
     manifest,
     configVersions,
-    batches: { erasures: erasures.count, hold: hold.count },
+    batches: { erasures: erasures.count, hold: hold.count, local: local.count },
     latest: latest && {
       key: latest.key,
       sequence: latest.envelope.sequence,
@@ -325,7 +354,7 @@ export const downloadRestoration = async ({
     },
     incomplete: incomplete.sort((left, right) => (left.key < right.key ? -1 : 1)),
     expired: expired.sort(),
-    setAside: [...erasures.setAside, ...hold.setAside].sort(),
+    setAside: sources.flatMap((source) => source.setAside).sort(),
     ignoredHoldObjects: hold.ignored,
   }
 }

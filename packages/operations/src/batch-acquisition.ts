@@ -1,5 +1,13 @@
 import { createHash, randomBytes } from "node:crypto"
-import { chmodSync, lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 
 import { fsDurability } from "./durability.ts"
@@ -11,6 +19,7 @@ import { ensurePrivateDirectory } from "./private-files.ts"
 import { readParts, rejectedCopiesOf, type BatchParts } from "./residues.ts"
 import { restorationPaths } from "./restoration-files.ts"
 import {
+  ObjectStorageError,
   isObjectNotFoundError,
   isTransientObjectStorageError,
   retryTransient,
@@ -28,7 +37,8 @@ import { resolveSigningPublicKey, type SigningPublicKeys } from "./signing-keys.
 // - each part goes to the disk as it arrives, whatever happens to the other one;
 // - ACQUIRING leaves when the batch is complete, or when the storage no longer has a part of it. The
 //   second one is a loss, and it stays one until a repair or the decision of the owner;
-// - another signed envelope under the same key is another version, with a directory of its own.
+// - another signed envelope under the same key is another version, with a directory of its own. Two
+//   versions block, wherever they came from, and neither the lock nor a newer batch settles them.
 
 const ENVELOPE = "envelope.json"
 const CIPHERTEXT = "ciphertext.age"
@@ -198,7 +208,7 @@ const forEachOf = async (
 }
 
 export type Latest = { key: string; envelope: ErasureEnvelope } | null
-export type Kind = "erasures" | "hold"
+export type Kind = "erasures" | "hold" | "local"
 export type Acquired = {
   latest: Latest
   count: number
@@ -210,9 +220,164 @@ export type Acquired = {
   setAside: string[]
   // Batches that the storage has in full and that do not verify, and keys with two versions.
   refused: string[]
-  // Objects of hold/ that are not part of a batch, and batches that are not where they are read.
+  // Objects of hold/ that are not part of a batch.
   ignored: number
-  misplaced: Array<{ key: string; path: string }>
+}
+
+const KEY = /^[A-Za-z0-9_-]{1,160}$/
+// The places of each batch in a listing. In hold/ the owner may have copied it to any directory, and
+// each copy counts: one that differs is another version.
+const placesOf = (
+  objects: Iterable<string>,
+  kind: Kind
+): { places: Map<string, string[]>; ignored: number } => {
+  const places = new Map<string, string[]>()
+  let ignored = 0
+  for (const object of objects) {
+    const path = object.slice(kind.length + 1).split("/")
+    const [key = "", file = ""] = path.slice(-2)
+    const isPart = (file === ENVELOPE || file === CIPHERTEXT) && KEY.test(key)
+    if (!isPart || (path.length > 2 && kind !== "hold")) {
+      ignored += 1
+      continue
+    }
+    const place = object.slice(0, object.lastIndexOf("/"))
+    const known = places.get(key) ?? []
+    // The usual place goes first, so its version is the one that has the key alone.
+    if (known.includes(place)) continue
+    places.set(key, path.length === 2 ? [place, ...known] : [...known, place])
+  }
+  return { places, ignored }
+}
+// The batches that the storage has in full, in the way that the download counts them.
+export const countRemoteBatches = async (
+  storage: S3ObjectStorage
+): Promise<{ erasures: number; hold: number }> => {
+  const count = async (kind: "erasures" | "hold"): Promise<number> => {
+    const objects = new Set(await retryTransient(() => storage.listKeys(`${kind}/`)))
+    const has = (places: readonly string[], file: string): boolean =>
+      places.some((place) => objects.has(`${place}/${file}`))
+    return [...placesOf(objects, kind).places.values()].filter(
+      (places) => has(places, ENVELOPE) && has(places, CIPHERTEXT)
+    ).length
+  }
+  return { erasures: await count("erasures"), hold: await count("hold") }
+}
+
+// The batches that the local backups left in the host, read like a storage. Each directory is a batch
+// that was being written with its envelope first: without it, the batch lost it.
+export const hostBatchStorage = (root: string): S3ObjectStorage => {
+  const listKeys = async (): Promise<string[]> => {
+    if (!pathExists(root)) return []
+    return readdirSync(root)
+      .filter((name) => !name.startsWith("."))
+      .flatMap((name) => {
+        if (!KEY.test(name) || !lstatSync(join(root, name)).isDirectory()) {
+          throw new Error("host erasure directory has something that is not a batch")
+        }
+        const files = readdirSync(join(root, name)).filter((file) => file === CIPHERTEXT)
+        return [ENVELOPE, ...files].map((file) => `local/${name}/${file}`)
+      })
+  }
+  return {
+    putObject: async () => {
+      throw new Error("the batches of the host are only read")
+    },
+    getObject: async (key) => {
+      const bytes = readIfPresent(join(root, key.slice("local/".length)))
+      if (bytes === null) throw new ObjectStorageError(404)
+      return bytes
+    },
+    listKeys,
+  }
+}
+
+// What an expired batch said, to compare it with whatever takes its key later.
+export const forgetExpired = (root: string, name: string): void => {
+  const target = join(restorationPaths(root).expired, name)
+  ensurePrivateDirectory(restorationPaths(root).expired)
+  ensurePrivateDirectory(join(target, ".."))
+  rmSync(target, { recursive: true, force: true })
+  renameSync(join(root, name), target)
+  fsDurability.syncDirectory(join(target, ".."))
+  fsDurability.syncDirectory(join(root, name, ".."))
+}
+
+// Without the storage, only what is already here can be judged, and nothing of it changes.
+export const inspectBatches = async (
+  root: string,
+  kind: Kind,
+  signingPublicKeys: SigningPublicKeys
+): Promise<Acquired> => {
+  const local = createLocalErasureDestination(restorationPaths(root)[kind])
+  const result: Acquired = {
+    ...{ latest: null, count: 0, interrupted: [], lost: [], setAside: [], refused: [], ignored: 0 },
+  }
+  for (const name of await local.list!()) {
+    let envelope: ErasureEnvelope | null = null
+    try {
+      const stored = await local.read(name)
+      envelope = verifiedEnvelope(stored.envelope, signingPublicKeys, stored.ciphertext)
+    } catch (error) {
+      if (isUnreadable(error)) throw error
+    }
+    if (baseKeyOf(name) !== name) {
+      result.refused.push(
+        `erasure batch ${baseKeyOf(name)} has two signed versions: ${kind}/${name}`
+      )
+    }
+    if (envelope === null) {
+      result.lost.push({ name: `${kind}/${name}`, expired: null })
+      continue
+    }
+    result.count += 1
+    if (result.latest === null || isNewerEnvelope(envelope, result.latest.envelope)) {
+      result.latest = { key: name, envelope }
+    }
+  }
+  result.interrupted = (await local.residues!()).map((name) => `${kind}/${name}`)
+  return result
+}
+
+// The same key in more than one source must be the same batch, too.
+export const conflictsBetween = (root: string, kinds: readonly Kind[]): Map<string, string[]> => {
+  const sources = new Map<string, string[]>()
+  for (const kind of kinds) {
+    const directory = restorationPaths(root)[kind]
+    for (const key of pathExists(directory) ? readdirSync(directory) : []) {
+      if (KEY.test(key)) sources.set(key, [...(sources.get(key) ?? []), `${kind}/${key}`])
+    }
+  }
+  const conflicts = new Map<string, string[]>()
+  for (const [key, names] of sources) {
+    if (names.length === 1) continue
+    const envelopes = names
+      .map((name) => readIfPresent(join(root, name, ENVELOPE)))
+      .filter((envelope) => envelope !== null && envelope.byteLength > 0)
+    if (envelopes.some((envelope) => !isSame(envelope, envelopes[0]!))) conflicts.set(key, names)
+  }
+  return conflicts
+}
+
+// What expired in erasures/ comes back when another source has something else under its key.
+export const recallExpired = (root: string, kinds: readonly Kind[]): void => {
+  const { expired, rejected } = restorationPaths(root)
+  const directory = join(expired, "erasures")
+  for (const key of pathExists(directory) ? readdirSync(directory) : []) {
+    const envelope = readIfPresent(join(directory, key, ENVELOPE))
+    const target = join(restorationPaths(root).erasures, key)
+    const others = kinds.map((kind) => readIfPresent(join(root, kind, key, ENVELOPE)))
+    const isOther = others.some(
+      (one) => one !== null && one.byteLength > 0 && !isSame(one, envelope)
+    )
+    if (!isOther || pathExists(target)) continue
+    const copies = rejectedCopiesOf(join(rejected, "erasures"), key).map(readParts)
+    if (copies.some((copy) => isSame(copy.envelope, envelope))) continue
+    rmSync(join(directory, key, ACQUIRING), { force: true })
+    renameSync(join(directory, key), target)
+    fsDurability.syncDirectory(directory)
+    fsDurability.syncDirectory(join(target, ".."))
+  }
 }
 
 export const acquireBatches = async (
@@ -270,30 +435,22 @@ export const acquireBatches = async (
   // them nothing is proved to have expired, and hold/ has no lifecycle at all.
   const now = storage.listedAt?.()?.getTime() ?? Number.NaN
   const createdAt = new Map(objects.map(({ key, modifiedAt }) => [key, modifiedAt]))
-  const remote = new Set<string>()
-  const misplaced = new Map<string, string>()
-  let ignored = 0
-  for (const { key: object } of objects) {
-    const path = object.slice(kind.length + 1).split("/")
-    const [key = "", file = ""] = path.slice(-2)
-    const isPart = (file === ENVELOPE || file === CIPHERTEXT) && /^[A-Za-z0-9_-]{1,160}$/.test(key)
-    if (isPart && path.length === 2) remote.add(key)
-    else {
-      ignored += 1
-      if (isPart && path.length > 2) misplaced.set(key, `${kind}/${path.slice(0, -1).join("/")}`)
-    }
-  }
+  const { places, ignored } = placesOf(createdAt.keys(), kind)
   if (kind === "erasures" && ignored > 0) {
     throw new Error("erasure batch prefix has unexpected objects")
   }
+  const remote = new Set(places.keys())
+  const isListed = (key: string, file: string): boolean =>
+    (places.get(key) ?? []).some((place) => createdAt.has(`${place}/${file}`))
   // The bytes, empty when the listing had the object and it is gone, or null when it never had it.
-  const fetchPart = async (key: string, file: string): Promise<Uint8Array | null> => {
-    const object = `${kind}/${key}/${file}`
+  const fetchPart = async (place: string, file: string): Promise<Uint8Array | null> => {
+    const object = `${place}/${file}`
     return (await getIfPresent(storage, object)) ?? (createdAt.has(object) ? EMPTY : null)
   }
 
   // --- a place for every batch that has an envelope, before the first request
   const start = (key: string, name: string, files: Array<readonly [string, Uint8Array]>): void => {
+    stopped.delete(name)
     const created = createdAt.get(`${kind}/${key}/${ENVELOPE}`)
     const since = new TextEncoder().encode(created?.toISOString() ?? "unknown")
     if (versionsOf(key).includes(name)) {
@@ -306,7 +463,7 @@ export const acquireBatches = async (
   }
   for (const key of remote) {
     const isNew = versionsOf(key).length === 0 || stopped.has(key)
-    if (isNew && createdAt.has(`${kind}/${key}/${ENVELOPE}`)) start(key, key, [])
+    if (isNew && isListed(key, ENVELOPE)) start(key, key, [])
   }
   const isLockOver = (key: string, name: string): boolean => {
     const since = readIfPresent(join(at(name), ACQUIRING)) ?? EMPTY
@@ -325,16 +482,15 @@ export const acquireBatches = async (
     }
   }
   for (const key of versions.keys()) {
-    const isWhole = [ENVELOPE, CIPHERTEXT].every((file) => createdAt.has(`${kind}/${key}/${file}`))
-    if (!isWhole) loseUnderLock(key)
+    if (![ENVELOPE, CIPHERTEXT].every((file) => isListed(key, file))) loseUnderLock(key)
   }
 
   // --- the envelopes, also of the batches that are complete here: a key does not say that it is the
   // same batch, and an envelope fixes its ciphertext
   const seen = new Map<string, Uint8Array | null>()
-  // The version that the storage has now.
+  // The version that each place of the storage has now.
   const current = new Map<string, string>()
-  const adopt = (key: string, envelope: Uint8Array): void => {
+  const adopt = (key: string, from: string, envelope: Uint8Array): void => {
     const names = versionsOf(key)
     const worth = worthOf(envelope, signingPublicKeys)
     const damaged = names.find((name) => {
@@ -343,35 +499,47 @@ export const acquireBatches = async (
     })
     if (damaged !== undefined) {
       place(root, at(damaged), ENVELOPE, envelope)
-      current.set(key, damaged)
+      current.set(from, damaged)
       return
     }
     // Damage on both sides says nothing new.
-    if (worth <= DAMAGED && names.length > 0 && !names.some((name) => complete.has(name))) return
+    const isWorse = (name: string): boolean =>
+      worthOf(envelopeAt(name), signingPublicKeys) <= DAMAGED
+    if (worth <= DAMAGED && names.length > 0 && names.every(isWorse)) return
     const last = Math.max(0, ...names.map((name) => Number(name.slice(key.length + 1) || 1)))
     const name = last === 0 ? key : `${key}.${last + 1}`
     start(key, name, [[ENVELOPE, envelope]])
-    current.set(key, name)
+    current.set(from, name)
   }
+  const versionWith = (key: string, envelope: Uint8Array): string | undefined =>
+    versionsOf(key).find((name) => isSame(envelopeAt(name), envelope))
   await forEachOf(remote, async (key) => {
-    const envelope = await fetchPart(key, ENVELOPE)
-    seen.set(key, envelope)
-    if (envelope === null || envelope.byteLength === 0) {
-      loseUnderLock(key)
-      return
+    let isGone = true
+    for (const from of places.get(key)!) {
+      const envelope = await fetchPart(from, ENVELOPE)
+      seen.set(from, envelope)
+      if (envelope === null || envelope.byteLength === 0) continue
+      isGone = false
+      const isDecidedEnvelope = (one: Uint8Array): boolean =>
+        decisionsOf(key).some((copy) => isSame(copy.envelope, one))
+      // What expired under this key is a version of it too, unless it is this one.
+      const expired = readIfPresent(join(restorationPaths(root).expired, kind, key, ENVELOPE))
+      if (expired !== null && !isSame(expired, envelope) && !isDecidedEnvelope(expired)) {
+        if (versionWith(key, expired) === undefined) adopt(key, `${kind}/${key} expired`, expired)
+      }
+      const same = versionWith(key, envelope)
+      if (same !== undefined) current.set(from, same)
+      // The owner may have decided about this one: its ciphertext says it, below.
+      else if (!isDecidedEnvelope(envelope)) adopt(key, from, envelope)
     }
-    const same = versionsOf(key).find((name) => isSame(envelopeAt(name), envelope))
-    if (same !== undefined) current.set(key, same)
-    // The owner may have decided about this one: its ciphertext says it, below.
-    else if (!decisionsOf(key).some((copy) => isSame(copy.envelope, envelope))) adopt(key, envelope)
+    if (isGone) loseUnderLock(key)
   })
 
   // --- the ciphertexts that are missing, and what became of each batch
   const result: Acquired = {
     ...{ latest: null, count: 0, interrupted: [], lost: [], setAside: [], refused: [], ignored },
-    misplaced: [...misplaced].map(([key, path]) => ({ key, path })),
   }
-  const placeCiphertext = (key: string, ciphertext: Uint8Array): void => {
+  const placeCiphertext = (key: string, from: string, ciphertext: Uint8Array): void => {
     const open = versionsOf(key).filter((name) => !complete.has(name))
     const completed = open.filter((name) =>
       verifiedEnvelope(parseJson(envelopeAt(name)), signingPublicKeys, ciphertext)
@@ -380,7 +548,7 @@ export const acquireBatches = async (
       for (const name of completed) place(root, at(name), CIPHERTEXT, ciphertext)
       return
     }
-    const name = current.get(key) ?? open[0]
+    const name = current.get(from) ?? open[0]
     if (name === undefined || complete.has(name)) return
     // It proves nothing with any envelope, and the longest one says the most.
     const kept = readParts(at(name))
@@ -393,32 +561,24 @@ export const acquireBatches = async (
     }
   }
   const settle = async (key: string): Promise<void> => {
-    const envelope = seen.get(key) ?? null
     const isOpen = (name: string): boolean => !complete.has(name)
-    const isUnplaced = (envelope?.byteLength ?? 0) > 0 && !current.has(key)
-    let ciphertext: Uint8Array | null = null
-    if (versionsOf(key).length === 0 || versionsOf(key).some(isOpen) || isUnplaced) {
-      ciphertext = remote.has(key) ? await fetchPart(key, CIPHERTEXT) : null
+    // The versions that the storage has in full: one that does not verify is not a loss.
+    const received = new Set<string>()
+    let isUndecided = false
+    let isDecidedHere = false
+    for (const from of places.get(key) ?? []) {
+      const envelope = seen.get(from) ?? null
+      const isUnplaced = (envelope?.byteLength ?? 0) > 0 && !current.has(from)
+      if (versionsOf(key).length > 0 && !versionsOf(key).some(isOpen) && !isUnplaced) continue
+      const ciphertext = await fetchPart(from, CIPHERTEXT)
       const decisions = decisionsOf(key)
-      const open = versionsOf(key).filter(isOpen)
-      // A place that got nothing has nothing that the owner did not see.
-      const isUntouched = open.every((name) => {
-        const parts = readParts(at(name))
-        return parts.envelope === null && parts.ciphertext === null && isAcquiring(at(name))
-      })
-      const isSettled = decisions.some((copy) => isDecided({ envelope, ciphertext }, copy))
-      if (remote.has(key) && isUntouched && isSettled) {
-        for (const name of open) rmSync(at(name), { recursive: true })
-        versions.set(
-          key,
-          versionsOf(key).filter((name) => complete.has(name))
-        )
-        result.setAside.push(`${kind}/${key}`)
-        for (const name of versionsOf(key)) await judge(key, name, null)
-        return
+      if (decisions.some((copy) => isDecided({ envelope, ciphertext }, copy))) {
+        isDecidedHere = true
+        continue
       }
+      isUndecided = true
       if (isUnplaced && decisions.some((copy) => isSame(copy.envelope, envelope))) {
-        adopt(key, envelope!)
+        adopt(key, from, envelope!)
       }
       // The storage forgot the envelope that the owner saw. It is not an upload that stopped.
       const wasSigned = decisions.some((copy) => copy.envelope !== null)
@@ -429,15 +589,33 @@ export const acquireBatches = async (
       } else if (wasSigned && (versionsOf(key).length === 0 || stopped.has(key))) {
         start(key, key, [])
       }
-      if (ciphertext !== null) placeCiphertext(key, ciphertext)
+      if (ciphertext === null) continue
+      placeCiphertext(key, from, ciphertext)
+      const name = current.get(from)
+      // In the host there is no other copy to ask for: what does not verify there is lost.
+      if (name !== undefined && ciphertext.byteLength > 0 && kind !== "local") received.add(name)
     }
-    for (const name of versionsOf(key)) await judge(key, name, ciphertext)
+    if (isDecidedHere && !isUndecided) {
+      // A place that got nothing has nothing that the owner did not see.
+      const isUntouched = (name: string): boolean => {
+        const parts = readParts(at(name))
+        return parts.envelope === null && parts.ciphertext === null && isAcquiring(at(name))
+      }
+      const empty = versionsOf(key).filter((name) => isOpen(name) && isUntouched(name))
+      for (const name of empty) rmSync(at(name), { recursive: true })
+      versions.set(
+        key,
+        versionsOf(key).filter((name) => !empty.includes(name))
+      )
+      if (!versionsOf(key).some(isOpen)) result.setAside.push(`${kind}/${key}`)
+    }
+    for (const name of versionsOf(key)) await judge(key, name, received.has(name))
     if (versionsOf(key).length > 1) {
       const names = versionsOf(key).map((name) => `${kind}/${name}`)
       result.refused.push(`erasure batch ${key} has two signed versions: ${names.join(" and ")}`)
     }
   }
-  const judge = async (key: string, name: string, received: Uint8Array | null): Promise<void> => {
+  const judge = async (key: string, name: string, isReceived: boolean): Promise<void> => {
     let envelope = complete.get(name) ?? (await readComplete(name))
     const parts = envelope === null ? readParts(at(name)) : null
     if (parts?.envelope && parts.ciphertext) {
@@ -450,8 +628,7 @@ export const acquireBatches = async (
     }
     if (envelope) {
       rmSync(join(at(name), ACQUIRING), { force: true })
-      if (!remote.has(key)) return
-      result.count += 1
+      if (remote.has(key) || kind === "local") result.count += 1
       if (result.latest === null || isNewerEnvelope(envelope, result.latest.envelope)) {
         result.latest = { key: name, envelope }
       }
@@ -463,10 +640,14 @@ export const acquireBatches = async (
       return
     }
     // The storage has all of it, and it is not what was signed.
-    const isInvalid = current.get(key) === name && (received?.byteLength ?? 0) > 0
-    if (isInvalid) result.refused.push(`erasure batch ${key} is invalid`)
+    if (isReceived) result.refused.push(`erasure batch ${key} is invalid`)
     const claimed = verifiedEnvelope(parseJson(parts!.envelope), signingPublicKeys)
-    const isExpired = since !== null && claimed !== null && !isInvalid && isLockOver(key, name)
+    const isExpired =
+      since !== null &&
+      claimed !== null &&
+      !isReceived &&
+      versionsOf(key).length === 1 &&
+      isLockOver(key, name)
     // Seen now, and no later clock may take it for an expiration.
     if (!isExpired) confirmLoss(root, at(name))
     result.lost.push({ name: `${kind}/${name}`, expired: isExpired ? claimed : null })

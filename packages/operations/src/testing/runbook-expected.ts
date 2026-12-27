@@ -134,7 +134,9 @@ const fetchBackup = (...command: string[]): Step[] =>
         ["r2", "restore"],
         {
           "/restore": "WORK rw",
-          ...(command[0] === "--set" ? keys("inventory.json") : {}),
+          ...(command[0] === "--set"
+            ? { ...keys("inventory.json"), "/host-erasures": "host-erasures ro" }
+            : {}),
         },
         ["dist/cli/fetch-backup.js", ...command]
       )
@@ -205,7 +207,7 @@ const stepsOf = (cycle: Cycle) => {
       ["restore", "target"],
       {
         ...work("rw", "state"),
-        ...work("ro", "backup", "config", "erasures", "hold", "rejected"),
+        ...work("ro", "backup", "config", "erasures", "hold", "local", "rejected"),
         ...keys("identity.txt", "inventory.json", "authorization.json"),
       },
       ["dist/cli/restore-backup.js", ...command]
@@ -216,7 +218,7 @@ const stepsOf = (cycle: Cycle) => {
       ["restore", "target"],
       {
         ...work("rw", "state", "recompose"),
-        ...work("ro", "backup", "erasures", "hold"),
+        ...work("ro", "backup", "erasures", "hold", "local"),
         ...keys("identity.txt", "authorization.json"),
       },
       ["dist/cli/restore-backup.js", "recompose", ...command]
@@ -321,13 +323,13 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
     call(`findmnt -n -o UUID -T state/volumes/${OLD}/_data`),
   ]
   // Every question that proves that the origin does not exist any more.
-  const absence = [
+  const gone = [
     call("docker volume ls --quiet"),
     call(`docker context inspect --format {{.Endpoints.docker.Host}} default`),
     call(`docker ps -aq --filter volume=${OLD}`),
     call("findmnt -n -o UUID -T state"),
-    call("sha256sum"),
   ]
+  const absence = [...gone, ...gone, call("sha256sum")]
   const lostOrigin: Difference[] = [
     { clear: `volume/${OLD}` },
     { clear: `volumes/${OLD}` },
@@ -349,14 +351,14 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
         call("mount -t ramfs -o mode=0700 portfolio-keys KEYS"),
         call("findmnt -n -o FSTYPE,OPTIONS -T KEYS"),
         call(
-          "chown 10005:10005 WORK WORK/state WORK/recompose WORK/config WORK/erasures WORK/hold WORK/rejected KEYS KEYS/clear"
+          "chown 10005:10005 WORK WORK/state WORK/recompose WORK/config WORK/erasures WORK/hold WORK/local WORK/rejected KEYS KEYS/clear"
         ),
       ],
       files: {
         ...modes(
           "700",
           ...["WORK", "WORK/state", "WORK/recompose", "WORK/config", "WORK/erasures", "WORK/hold"],
-          ...["WORK/rejected", "KEYS", "KEYS/clear"],
+          ...["WORK/local", "WORK/rejected", "KEYS", "KEYS/clear"],
           ...(isFirst ? ["RESTORATIONS", "ORIGINS"] : [])
         ),
         ...{ "WORK.id": "600", "KEYS/.mounted": "600" },
@@ -423,6 +425,19 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
           "WORK/backup/database.dump.age"
         ),
       },
+    },
+    {
+      id: "check a local backup without the storage",
+      calls: job(
+        "none",
+        OPS,
+        ["restore"],
+        {
+          ...{ "/restore": "WORK rw", "/host-erasures": "host-erasures ro" },
+          ...keys("inventory.json"),
+        },
+        ["dist/cli/fetch-backup.js", "--set", LOCAL, "--offline"]
+      ),
     },
     {
       id: "current configuration",
@@ -519,7 +534,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
       writes: ["portfolio.env"],
       // The switch is on disk before anything can write to the new database.
       calls: [
-        ...[reserved, ...mine("volume"), ...composed("config")],
+        ...[...mine("volume"), ...composed("config"), reserved],
         call(`docker ps -aq --filter volume=${NEW}`),
         ...[call("date -u +%FT%TZ"), ...openStack(NEW)],
       ],
@@ -668,6 +683,8 @@ type Difference =
   | { holder: "previous" }
   // The reservation of a restoration after a total loss.
   | { reserved: string }
+  // Where the reservation says that the origin was; <path> is what it already says.
+  | { place: string }
   | { volume: string; label?: string; mode?: string }
 export type Hazard = {
   id: string
@@ -712,6 +729,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
   const refused = { succeeds: false, without: EFFECT }
   const lost = [
     ...[{ edit: ["LOST=no", "LOST=yes"] as const }, { clear: `volume/${OLD}` }],
+    { clear: `volumes/${OLD}` },
     ...(isFirst ? [] : [{ clear: `volume/${FIRST_CYCLE.old}` }]),
     ...["postgres", "api-a", "api-b", "worker"].map((name) => ({ clear: `service-${name}` })),
   ]
@@ -814,7 +832,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ([after, step]): Hazard => ({
         id: `after a total loss, "${step}" goes on without an origin`,
         ...{ after, step, host: lostHost, succeeds: true },
-        without: new RegExp(`^docker ps -aq --filter volume=${OLD}$|-v ${OLD}:|inspect .*${OLD}$`),
+        without: new RegExp(`-v ${OLD}:|inspect .*${OLD}$`),
       })
     ),
     {
@@ -822,6 +840,130 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ...{ after: "free the new volume", step: "release", succeeds: true, prints: "stack no ar" },
       host: [...lostHost, { env: envOf(NEW) }],
     },
+    // The origin that was declared lost is back, or nobody can tell, right before the switch.
+    ...(
+      [
+        ["its volume is back", [{ volume: OLD }], `LOST=yes, mas o volume ${OLD} existe`],
+        ["its files are back", [{ file: `state/volumes/${OLD}/_data/x` }], "ainda existe"],
+        ["a container uses it", [{ mark: "container/other", value: OLD }], "ainda usa"],
+        ["another Docker answers", [{ mark: "other-engine" }], "outro Docker"],
+        [
+          "its disk is here and not in place",
+          [{ mark: "other-disk" }, { file: "disks/disk-1" }],
+          "monte-o",
+        ],
+        [
+          "nobody can examine its path",
+          [{ mark: "blind", value: `volumes/${OLD}/_data` }],
+          "não deu para conferir",
+        ],
+        ["the reservation does not say where it was", [{ place: "" }], "onde a origem ficava"],
+        [
+          "the reservation lost the path",
+          [{ place: "unix:///run/docker.sock disk-1" }],
+          "onde a origem ficava",
+        ],
+        ["there is another database", [{ volume: other }], `o volume ${other} existe`],
+      ] as const
+    ).flatMap(([what, differences, prints]): Hazard[] =>
+      (
+        [
+          ["free the new volume", "release", [{ env: envOf(NEW) }]],
+          ["verify", "free the new volume", []],
+          ["simulate the load", "load", []],
+        ] as const
+      ).map(([after, step, host]) => ({
+        id: `after a declared loss, "${step}" is refused when ${what}`,
+        ...{ after, step, host: [...lostHost, ...host, ...differences], ...refused, prints },
+        unitFile: "masked" as const,
+      }))
+    ),
+    {
+      id: "after a declared loss, an origin that waits for its discard does not stop the release",
+      ...{ after: "free the new volume", step: "release", succeeds: true, prints: "stack no ar" },
+      host: [
+        ...[{ edit: ["LOST=no", "LOST=yes"] as const }, { reserved: `${OLD} yes lost` }],
+        ...[{ clear: `volume/${OLD}` }, { clear: `volumes/${OLD}` }, { env: envOf(NEW) }],
+      ],
+    },
+    // --- the process died after the switch was recorded, and before the stack was up
+    ...(
+      [
+        ["the origin is there", []],
+        ["the origin is lost", [{ clear: `volume/${OLD}` }, { clear: `volumes/${OLD}` }]],
+        ["somebody created the origin again", [{ clear: `volume/${OLD}` }, { volume: OLD }]],
+        [
+          "Docker says nothing of the origin",
+          [{ mark: "silent-mountpoint" }, { mark: "silent-context" }],
+        ],
+      ] as const
+    ).map(
+      ([what, differences]): Hazard => ({
+        id: `a release that stopped after the switch goes on when ${what}`,
+        ...{ after: "free the new volume", step: "release", succeeds: true, prints: "stack no ar" },
+        host: [{ env: envOf(NEW) }, { file: `restoration/${id}.released` }, ...differences],
+        // Nothing of the origin is asked or touched, and the instant stays.
+        without: new RegExp(`${OLD}|^date`),
+        leaves: { unit: "loaded", enabled: "yes", "service-postgres": NEW },
+        files: { "WORK.released": undefined },
+      })
+    ),
+    ...(
+      [
+        ["the new volume is not there", [{ clear: `volume/${NEW}` }], "não há volume"],
+        [
+          "the new volume is of someone else",
+          [{ clear: `volume/${NEW}` }, { volume: NEW, label: "portfolio.restoration=other" }],
+          "não é desta restauração",
+        ],
+        ["portfolio.env names the origin", [{ env: envOf(OLD) }], "o Compose não usa o volume"],
+        ["another restoration took the host", [taken], isCurrent],
+        [
+          "the script says that the origin was lost",
+          [{ edit: ["LOST=no", "LOST=yes"] }],
+          "não é a origem que",
+        ],
+        [
+          "the script names another origin",
+          [{ edit: [`OLD=${OLD} `, `OLD=${other} `] }],
+          "não é a origem que",
+        ],
+        [
+          "nobody can examine the record",
+          [{ mark: "blind", value: `${id}.released` }],
+          "não deu para conferir",
+        ],
+        ["Docker does not answer", [{ mark: "fail-at", value: "1" }], ""],
+      ] as const
+    ).map(
+      ([what, differences, prints]): Hazard => ({
+        id: `a release that stopped after the switch is refused when ${what}`,
+        ...{ after: "free the new volume", step: "release", ...refused, prints },
+        host: [{ env: envOf(NEW) }, { file: `restoration/${id}.released` }, ...differences],
+        unitFile: "masked",
+      })
+    ),
+    {
+      id: "a release that did not start the stack is finished without the origin",
+      ...{ after: "release", step: "release", succeeds: true, prints: "stack no ar" },
+      host: [
+        ...["postgres", "api-a", "api-b", "worker"].map((name) => ({ clear: `service-${name}` })),
+        ...[{ clear: `volume/${OLD}` }, { clear: `volumes/${OLD}` }],
+      ],
+      leaves: { "service-postgres": NEW },
+    },
+    ...["back to the origin", "abandon", "declare the loss", "free the new volume"].map(
+      (step): Hazard => ({
+        id: `after the switch was recorded, "${step}" has no way back, even without the origin`,
+        ...{ after: "free the new volume", step, ...refused, prints: "já foi liberada" },
+        host: [
+          { file: `restoration/${id}.released` },
+          ...[{ clear: `volume/${OLD}` }, { clear: `volumes/${OLD}` }],
+          ...(step === "declare the loss" ? [{ edit: ["LOST=no", "LOST=yes"] as const }] : []),
+        ],
+        unitFile: "masked",
+      })
+    ),
     {
       id: "after a total loss, there is no origin to come back",
       ...{ after: "load", step: "back to the origin", ...refused },
@@ -884,6 +1026,12 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ...{ after: "simulate the declared loss", step: "simulate the declared loss" },
       ...{ host: [{ mark: "other-disk" }], succeeds: true },
       prints: "disco: disk-1, o da reserva, não está mais neste host",
+    },
+    {
+      id: "the owner sees that the reservation already did not know the disk",
+      ...{ after: "simulate the declared loss", step: "simulate the declared loss" },
+      host: [{ place: "unix:///run/docker.sock - <path>" }],
+      ...{ succeeds: true, prints: "disco: desconhecido desde a reserva" },
     },
     {
       id: "the owner sees that nobody knows the disk of the origin",
@@ -1022,6 +1170,20 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ...{ host: [{ clear: `../keys-${id}/r2.env` }], prints: "não deu para ler" },
       without: /dist.cli/,
     },
+    // --- the batches that the local backups left in the host
+    ...["download a set", "check a local backup without the storage"].flatMap((step): Hazard[] => [
+      {
+        id: `"${step}" goes on in a host that never had a local backup`,
+        ...{ after: "put a local backup in place", step, succeeds: true },
+        ...{ host: [{ clear: "../host-erasures" }], without: /host-erasures/ },
+      },
+      {
+        id: `"${step}" stops when it cannot tell whether the host has batches`,
+        ...{ after: "put a local backup in place", step, succeeds: false },
+        ...{ host: [{ mark: "blind", value: "host-erasures" }], prints: "não deu para conferir" },
+        without: /dist.cli/,
+      },
+    ]),
     // --- the set that is restored
     {
       id: "the same local backup may be put in place again",
@@ -1548,7 +1710,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     {
       id: "a reservation without its secret proves nothing",
       ...{ after: "new database", step: "new database", ...refused, prints: "não deu para ler" },
-      host: [...lostHost, { mark: `../restoration/${id}.id`, value: `\n${OLD} yes lost` }],
+      host: [...lostHost, { mark: `../restoration/${id}.id`, value: `\n${OLD} yes lost\n-` }],
     },
     {
       id: "a new volume that is not there is not free",

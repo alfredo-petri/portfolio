@@ -41,7 +41,7 @@ import {
 import { acquireOperationLock } from "./lock.ts"
 import { verifyLocalBackup, type SigningPublicKeys } from "./local-retention.ts"
 import { runPgRestore, verifyDump } from "./pg-tools.ts"
-import { isUncovered, type BatchResidue } from "./residues.ts"
+import { isUncovered, type BatchResidue, type BatchSource } from "./residues.ts"
 import { resolveSigningPublicKey } from "./signing-keys.ts"
 import {
   validateConfigForRestoration,
@@ -120,7 +120,7 @@ export type RestorationAuthorization = {
 // batches are folded into the union one at a time, and the ciphertext hash in the signed envelope
 // fixes their content.
 export type ValidatedErasureBatch = {
-  source: "erasures" | "hold" | "final"
+  source: BatchSource | "final"
   key: string
   envelope: ErasureEnvelope
 }
@@ -130,7 +130,7 @@ export type FinalErasureBatch = ValidatedErasureBatch & { entries: ErasureEntry[
 export type RestorationAlert =
   | {
       code: "erasure-batch-rejected" | "erasure-batch-incomplete"
-      source: "erasures" | "hold"
+      source: BatchSource
       key: string
     }
   | { code: "erasure-conflict"; conflict: ErasureConflict }
@@ -170,7 +170,7 @@ export type RestorationBundleOptions = {
   clock: Clock
   config: ConfigRestorationOptions
   erasureSources: readonly {
-    kind: "erasures" | "hold"
+    kind: BatchSource
     destination: ErasureDestination
   }[]
   // Damaged copies that the operator set aside; what they claimed still needs coverage.
@@ -387,6 +387,8 @@ const loadExistingBatches = async ({
   const digest = createHash("sha256")
   let maxEnvelopeSequence = "0"
   let latest: ErasureEnvelope | null = null
+  // The same key in two sources is the same batch, or two versions of it.
+  const known = new Map<string, string>()
   for (const source of sources) {
     if (typeof source.destination.list !== "function") {
       throw new Error("erasure destination cannot list batches")
@@ -416,6 +418,11 @@ const loadExistingBatches = async ({
         throw error
       }
       const { envelope, entries } = parsed
+      if ((known.get(key) ?? envelope.signature) !== envelope.signature) {
+        alert?.({ code: "erasure-batch-rejected", source: source.kind, key })
+        throw new Error(`erasure batch ${key} has two signed versions`)
+      }
+      known.set(key, envelope.signature)
       references.push({ source: source.kind, key, envelope })
       digest.update(canonicalJson({ source: source.kind, key, envelope })).update("\n")
       union.add({

@@ -84,6 +84,7 @@ const HOST_PATHS = {
   "/etc/systemd/system": "$RUNBOOK_ROOT/units",
   "/etc/portfolio": "$RUNBOOK_ROOT/etc",
   "/dev/disk/by-uuid": "$RUNBOOK_ROOT/disks",
+  "/var/lib/portfolio/erasures": "$RUNBOOK_ROOT/host-erasures",
 }
 
 // Stands for Docker, systemd and the mounts, and writes down every call. It keeps the state that the
@@ -343,7 +344,16 @@ const LOCAL_BACKUP = "backups/20261224T120000Z-local"
 export const createHost = (): Host => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-runbook-"))
   for (const name of [
-    ...["bin", "home", "etc", "units", "disks", "state/network", "state/container"],
+    ...[
+      "bin",
+      "home",
+      "etc",
+      "units",
+      "disks",
+      "host-erasures",
+      "state/network",
+      "state/container",
+    ],
     LOCAL_BACKUP,
   ]) {
     mkdirSync(join(root, name), { recursive: true })
@@ -708,6 +718,7 @@ const expectedMounts = (
   if (command.startsWith("fetch-backup")) {
     // It moves whole directories into place, so it works on the common parent.
     if (names.length > 0) mounts.set("/restore", "rw")
+    if ("batches of the host" in inputs.world) mounts.set("/host-erasures", "ro")
   } else for (const [name, { access }] of names) mounts.set(`/restore/${name}`, access)
   for (const name of Object.keys(inputs.env).filter((key) => key.endsWith("_FILE"))) {
     const path = env[name] ?? `missing ${name}`
@@ -979,6 +990,12 @@ const applyDifference = (
     const file = at(`restoration/${id}.id`)
     const [token, , place] = readFileSync(file, "utf8").split("\n")
     write(file, `${token}\n${difference.reserved}\n${place}\n`)
+  } else if ("place" in difference) {
+    const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
+    const file = at(`restoration/${id}.id`)
+    const [token, reserved, before = ""] = readFileSync(file, "utf8").split("\n")
+    const place = difference.place.replace("<path>", before.split(" ").at(-1)!)
+    write(file, `${token}\n${reserved}\n${place}\n`)
   } else if ("volume" in difference) {
     addVolume(host, difference.volume, difference.label, difference.mode)
   } else if ("script" in difference) {

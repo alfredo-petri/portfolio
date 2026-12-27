@@ -1,11 +1,14 @@
 import { parseArgs } from "node:util"
 
-import { downloadRestoration, listRemoteBackupSets } from "../backup-download.ts"
-import { createS3ErasureDestination } from "../erasure-destination.ts"
+import {
+  countRemoteBatches,
+  downloadRestoration,
+  listRemoteBackupSets,
+} from "../backup-download.ts"
 import { acquireOperationLock } from "../lock.ts"
 import { setAsideBatch } from "../rejected-batches.ts"
 import { configInventorySchema, restorationPaths } from "../restoration-files.ts"
-import { s3StorageFromEnv } from "../s3.ts"
+import { s3StorageFromEnv, type S3ObjectStorage } from "../s3.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
 import {
   describeSafely,
@@ -18,16 +21,19 @@ import {
   write,
 } from "./support.ts"
 
-const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period> | --set hold/<path> | --set local/<id>
-       fetch-backup --set-aside <erasures|hold>/<key> <--dry-run | --confirm <code>>
+const USAGE = `Usage: fetch-backup --list | --set <daily|weekly|monthly>/<period> | --set hold/<path>
+       fetch-backup --set local/<id> [--offline]
+       fetch-backup --set-aside <erasures|hold|local>/<key> <--dry-run | --confirm <code>>
   --list       shows the backups and how many complete erasure batches the storage has
   --set        downloads and verifies one backup, its config packages and every erasure batch.
                hold/<path> is a copy of the owner that has a backup-manifest.json; local/<id> is
                the backup of a host that is already in backup/, which is only verified
+  --offline    asks nothing to the storage: the packages of config/ and the batches must be there
   --set-aside  takes a damaged batch that the storage no longer has out of the union
 Required: PORTFOLIO_R2_ENDPOINT, PORTFOLIO_R2_BUCKET, PORTFOLIO_R2_ACCESS_KEY_ID and
 PORTFOLIO_R2_SECRET_ACCESS_KEY of a read-only token and, except for --list, PORTFOLIO_RESTORATION_DIRECTORY and
-PORTFOLIO_SIGNING_PUBLIC_KEYS. --set also needs PORTFOLIO_CONFIG_INVENTORY_FILE.
+PORTFOLIO_SIGNING_PUBLIC_KEYS. --set also needs PORTFOLIO_CONFIG_INVENTORY_FILE, and reads the batches
+that the local backups left in PORTFOLIO_HOST_ERASURE_DIRECTORY. --offline needs none of PORTFOLIO_R2_*.
 `
 
 const SAFE_FAILURE_PREFIXES = [
@@ -39,12 +45,21 @@ const SAFE_FAILURE_PREFIXES = [
   "config package ",
   "erasure batch ",
   "erasure object ",
-  "hold/ has an erasure batch outside ",
+  "host erasure directory ",
   "local backup ",
   "manifest signing key ",
   "remote backup ",
   "the working directory already holds another backup",
 ] as const
+
+const refuseRequest = async (): Promise<never> => {
+  throw new Error("object storage must not be used with --offline")
+}
+const withoutStorage: S3ObjectStorage = {
+  putObject: refuseRequest,
+  getObject: refuseRequest,
+  listKeys: refuseRequest,
+}
 
 const main = async (): Promise<void> => {
   process.umask(0o077)
@@ -60,26 +75,26 @@ const main = async (): Promise<void> => {
           "set-aside": { type: "string" },
           "dry-run": { type: "boolean" },
           confirm: { type: "string" },
+          offline: { type: "boolean" },
         },
       }).values
     } catch {
       throw new UsageError()
     }
-    const { list, set, "set-aside": setAside, "dry-run": dryRun, confirm } = values
+    const { list, set, "set-aside": setAside, "dry-run": dryRun, confirm, offline } = values
     const chosen = [list === true, set !== undefined, setAside !== undefined].filter(Boolean).length
     const confirmed = (dryRun === true) !== (confirm !== undefined)
     const plain = dryRun !== true && confirm === undefined
     if (chosen !== 1 || (setAside === undefined ? !plain : !confirmed)) throw new UsageError()
+    if (offline === true && set === undefined) throw new UsageError()
     for (const name of ["ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"]) {
-      requireEnv(env, `PORTFOLIO_R2_${name}`)
+      if (offline !== true) requireEnv(env, `PORTFOLIO_R2_${name}`)
     }
-    const storage = s3StorageFromEnv(env)
+    const storage = offline === true ? withoutStorage : s3StorageFromEnv(env)
     if (list === true) {
       const sets = await listRemoteBackupSets(storage)
-      const [erasures, hold] = await Promise.all(
-        ["erasures/", "hold/"].map((prefix) => createS3ErasureDestination(storage, prefix).list!())
-      )
-      const counts = `batches in the storage: erasures=${erasures!.length} hold=${hold!.length}`
+      const { erasures, hold } = await countRemoteBatches(storage)
+      const counts = `batches in the storage: erasures=${erasures} hold=${hold}`
       await write(
         process.stdout,
         `${[...(sets.length === 0 ? ["backup sets in the storage: none"] : sets), counts].join("\n")}\n`
@@ -112,12 +127,18 @@ const main = async (): Promise<void> => {
       directory,
       signingPublicKeys,
       inventory,
+      hostBatches: env.PORTFOLIO_HOST_ERASURE_DIRECTORY || undefined,
+      offline: offline === true,
     })
     const { manifest, latest } = report
     const lines = [
       `backup downloaded: id=${manifest.id} snapshot_at=${manifest.snapshotAt} erasure_sequence=${manifest.erasureSequence}`,
       `config packages: ${report.configVersions.map((version) => `v${version}`).join(", ")}`,
       `erasure batches: erasures=${report.batches.erasures} hold=${report.batches.hold}`,
+      `erasure batches of this host: local=${report.batches.local}`,
+      ...(offline === true
+        ? ["the storage was not asked: nothing proves that these are all the batches"]
+        : []),
       latest === null
         ? "latest erasure batch: none"
         : `latest erasure batch: key=${latest.key} sequence=${latest.sequence} coverage=${latest.coverageAt}`,

@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -14,6 +15,7 @@ import { join } from "node:path"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
 import {
+  countRemoteBatches,
   downloadRestoration,
   listRemoteBackupSets,
   type DownloadReport,
@@ -81,7 +83,7 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
     }
   ): void => {
     const createdAt = new Date(NOW - age)
-    const ciphertext = bytesOf(`ciphertext ${sequence} of ${name}`)
+    const ciphertext = bytesOf(`ciphertext ${sequence} of ${name.split("/").at(-1)}`)
     const envelope = signJson(
       {
         version: 1 as const,
@@ -101,9 +103,12 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
   }
   const keyOf = (age: number): string =>
     `${new Date(NOW - age).toISOString().replace(/[-:.]/g, "")}-0123456789abcdef`
-  const download = (set = "daily/2026-12-26"): Promise<DownloadReport> =>
+  const download = (
+    set = "daily/2026-12-26",
+    options: { hostBatches?: string; offline?: boolean } = {}
+  ): Promise<DownloadReport> =>
     downloadRestoration({
-      ...{ storage, set, directory, signingPublicKeys },
+      ...{ storage, set, directory, signingPublicKeys, ...options },
       inventory: {
         activeVersion: 1,
         minimumVersion: 1,
@@ -970,11 +975,271 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
     )
   })
 
-  it("does not overlook a batch that the owner copied to another place of hold/", async () => {
-    const key = keyOf(DAY)
-    batch(`hold/incident/${key}`, { age: DAY, sequence: "10" })
-    await expect(download()).rejects.toThrow(`hold/ has an erasure batch outside hold/<key>/`)
-    batch(`hold/${key}`, { age: DAY, sequence: "10" })
+  // --- one key, more than one version
+  const newest = (): void => batch(`erasures/${keyOf(30_000)}`, { age: 30_000, sequence: "11" })
+  const refusesTwice = async (name: string, text = "has two signed versions"): Promise<void> => {
+    for (const repeat of ["first", "second"]) {
+      await expect(download(), repeat).rejects.toThrow(text)
+      expect(existsSync(join(directory, name)), repeat).toBe(true)
+      expect(await isAccepted(name.split("/")[0]), repeat).toBe(false)
+    }
+  }
+
+  it("does not let the end of the lock settle two versions of a batch", async () => {
+    newest()
+    batch(old, { age: LOCK + DAY, sequence: "9" })
+    await download()
+    remove(old)
+    batch(old, { age: LOCK + DAY, sequence: "10", parts: ONLY })
+    // Alone, the envelope would be an expired one: old, signed and behind a newer batch.
+    await refusesTwice(`${old}.2`)
+    remove(old)
+    await refusesTwice(`${old}.2`)
+    // What the owner takes away is still judged by what it says, and the version here stays.
+    expect(await asideOf(`${old}.2`)).toContain("sequence=10")
+    expect(await download()).toMatchObject({ incomplete: [], expired: [] })
+    expect(snapshot(old)["envelope.json"]).toContain('"sequence":"9"')
+  })
+
+  it.each(["unavailable", "killed"] as const)(
+    "keeps two versions after the lock when the storage was %s in the middle",
+    async (how) => {
+      newest()
+      batch(old, { age: LOCK + DAY, sequence: "9" })
+      await download()
+      batch(old, { age: LOCK + DAY, sequence: "10" })
+      fail(old, "ciphertext.age", how)
+      await expect(download()).rejects.toThrow()
+      expect(await isAccepted()).toBe(false)
+      remove(old)
+      await refusesTwice(`${old}.2`)
+    }
+  )
+
+  it("does not forget the version that expired when another one appears", async () => {
+    newest()
+    batch(old, { age: LOCK + DAY, sequence: "10", parts: ONLY })
+    expect((await download()).expired).toEqual([old])
+    // The same envelope again is the same expiration.
+    expect((await download()).expired).toEqual([old])
+    batch(old, { age: LOCK + DAY, sequence: "9" })
+    await refusesTwice(old)
+    const versions = [old, `${old}.2`].map((name) => snapshot(name)["envelope.json"])
+    expect(versions.map((text) => /"sequence":"(\d+)"/.exec(text!)![1]).sort()).toEqual(["10", "9"])
+  })
+
+  it.each([
+    ["erasures", "hold"],
+    ["hold", "erasures"],
+  ])("compares a key of %s with the same key of %s", async (kind, other) => {
+    newest()
+    const key = old.split("/")[1]!
+    batch(`${kind}/${key}`, { age: LOCK + DAY, sequence: "10", parts: ONLY })
+    batch(`${other}/${key}`, { age: LOCK + DAY, sequence: "9" })
+    await refusesTwice(`${kind}/${key}`)
+    remove(`${kind}/${key}`)
+    batch(`${kind}/${key}`, { age: LOCK + DAY, sequence: "9" })
+    // The evidence of the other version is on the disk, whatever the storage says now.
+    await refusesTwice(`${kind}/${key}`)
+  })
+
+  it("does not forget the version that expired when hold/ has another one", async () => {
+    newest()
+    const key = old.split("/")[1]!
+    batch(old, { age: LOCK + DAY, sequence: "10", parts: ONLY })
+    expect((await download()).expired).toEqual([old])
+    remove(old)
+    batch(`hold/${key}`, { age: LOCK + DAY, sequence: "9" })
+    await refusesTwice(old)
+    expect(await asideOf(old)).toContain("sequence=10")
     expect(await download()).toMatchObject({ incomplete: [], batches: { hold: 1 } })
+  })
+
+  it("reports in the same download the envelope that a stopped upload got and lost", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY, parts: ["ciphertext.age"] })
+    expect((await download()).incomplete).toMatchObject([{ key: name, blocking: false }])
+    batch(name, { age: DAY })
+    vanish(name, "envelope.json")
+    for (const repeat of ["first", "second"]) {
+      expect((await download()).incomplete, repeat).toEqual(lostOf(name))
+    }
+  })
+
+  // --- every copy of a key in hold/
+  it("takes a batch from wherever the owner copied it in hold/", async () => {
+    const key = keyOf(DAY)
+    batch(`hold/incident/2026/${key}`, { age: DAY, sequence: "10" })
+    expect(await download()).toMatchObject({ incomplete: [], batches: { hold: 1 } })
+    expect(await isReadable(`hold/${key}`)).toBe(true)
+    // Equal copies say the same, and one of them is enough to complete another one.
+    batch(`hold/${key}`, { age: DAY, sequence: "10", parts: ONLY })
+    batch(`hold/other/${key}`, { age: DAY, sequence: "10", parts: ["ciphertext.age"] })
+    rmSync(join(directory, "hold"), { recursive: true })
+    for (const _ of ["first", "second"]) {
+      expect(await download()).toMatchObject({ incomplete: [], batches: { hold: 1 } })
+    }
+    expect(await countRemoteBatches(storage)).toEqual({ erasures: 1, hold: 1 })
+  })
+
+  it.each([
+    ["the canonical place", ["", "incident/"]],
+    ["two other places", ["a/", "b/c/"]],
+    ["three places", ["", "a/", "b/"]],
+  ])("refuses copies of hold/ that differ, with %s", async (_, places) => {
+    const key = keyOf(DAY)
+    for (const [index, place] of places.entries()) {
+      const isLast = index === places.length - 1
+      batch(`hold/${place}${key}`, { age: DAY, sequence: isLast ? "10" : "9" })
+    }
+    await refusesTwice(`hold/${key}.2`)
+    // Also when the storage no longer has the copy that differs.
+    remove(`hold/${places.at(-1)}${key}`)
+    await refusesTwice(`hold/${key}.2`)
+  })
+
+  it("does not accept a key of hold/ before every copy of it answered", async () => {
+    const key = keyOf(DAY)
+    batch(`hold/${key}`, { age: DAY, sequence: "9" })
+    batch(`hold/incident/${key}`, { age: DAY, sequence: "10" })
+    fail(`hold/incident/${key}`, "envelope.json")
+    for (const _ of ["first", "second"]) {
+      await expect(download()).rejects.toThrow("object storage is unavailable")
+    }
+    answer(`hold/incident/${key}`)
+    await refusesTwice(`hold/${key}.2`)
+    // The owner takes the other version away, and the storage still has it in full.
+    expect(await asideOf(`hold/${key}.2`)).toContain("sequence=10")
+    expect(await download()).toMatchObject({ setAside: [`hold/${key}`], batches: { hold: 1 } })
+  })
+
+  it("takes a damaged envelope of another copy of hold/ for a difference", async () => {
+    const key = keyOf(DAY)
+    batch(`hold/${key}`, { age: DAY })
+    put(`hold/incident/${key}/envelope.json`, bytesOf("{}"))
+    await refusesTwice(`hold/${key}.2`)
+  })
+
+  // --- the batches that the local backups left in the host
+  const hostRoot = (): string => join(directory, "host-erasures")
+  const onHost = (key: string, options: Parameters<typeof batch>[1]): string => {
+    batch(`host/${key}`, options)
+    const target = join(hostRoot(), key)
+    mkdirSync(target, { recursive: true, mode: 0o700 })
+    for (const file of FILES) {
+      const stored = objects.get(`host/${key}/${file}`)
+      rmSync(join(target, file), { force: true })
+      if (stored) writeFileSync(join(target, file), stored.bytes, { mode: 0o600 })
+      objects.delete(`host/${key}/${file}`)
+    }
+    return `local/${key}`
+  }
+  const downloadWithHost = (set?: string): Promise<DownloadReport> =>
+    download(set, { hostBatches: hostRoot() })
+
+  it("brings the batches of the host with any set, and keeps what the host removes later", async () => {
+    const name = onHost(keyOf(DAY), { age: DAY, sequence: "12" })
+    for (const _ of ["first", "second"]) {
+      expect(await downloadWithHost()).toMatchObject({
+        ...{ incomplete: [], batches: { erasures: 1, hold: 0, local: 1 } },
+        latest: { key: keyOf(DAY), sequence: "12" },
+      })
+    }
+    expect(statSync(join(directory, name)).mode & 0o777).toBe(0o700)
+    expect(statSync(join(directory, name, "envelope.json")).mode & 0o777).toBe(0o600)
+    // The host keeps them for some days.
+    rmSync(join(hostRoot(), keyOf(DAY)), { recursive: true })
+    expect((await downloadWithHost()).batches.local).toBe(1)
+    rmSync(hostRoot(), { recursive: true })
+    expect((await downloadWithHost()).batches.local).toBe(1)
+    expect((await download()).batches.local).toBe(1)
+  })
+
+  it("does not take a batch of the host that is damaged for one that is not there", async () => {
+    const [cut, only, empty] = [1, 2, 3].map((days) => keyOf(days * DAY)) as [
+      string,
+      string,
+      string,
+    ]
+    onHost(cut, { age: DAY })
+    writeFileSync(join(hostRoot(), cut, "ciphertext.age"), "cut", { mode: 0o600 })
+    onHost(only, { age: 2 * DAY, parts: ONLY })
+    mkdirSync(join(hostRoot(), empty))
+    const names = [cut, only, empty].map((key) => `local/${key}`).sort()
+    for (const _ of ["first", "second"]) {
+      expect((await downloadWithHost()).incomplete).toEqual(lostOf(...names))
+      expect(await isAccepted("local")).toBe(false)
+    }
+    for (const name of names) await asideOf(name)
+    expect(await downloadWithHost()).toMatchObject({ incomplete: [], setAside: names })
+  })
+
+  it("refuses another version of a batch of the host", async () => {
+    const name = onHost(keyOf(DAY), { age: DAY, sequence: "9" })
+    await downloadWithHost()
+    onHost(keyOf(DAY), { age: DAY, sequence: "10" })
+    for (const _ of ["first", "second"]) {
+      await expect(downloadWithHost()).rejects.toThrow("has two signed versions")
+    }
+    expect(snapshot(`${name}.2`)["envelope.json"]).toContain('"sequence":"10"')
+  })
+
+  it.each(["EACCES", "EIO"])(
+    "stops when it cannot read the batches of the host (%s)",
+    async (code) => {
+      onHost(keyOf(DAY), { age: DAY })
+      for (const [method, path] of [
+        ["readdirSync", "host-erasures"],
+        ["readdirSync", `host-erasures/${keyOf(DAY)}`],
+        ["readFileSync", `host-erasures/${keyOf(DAY)}/envelope.json`],
+        ["readFileSync", `host-erasures/${keyOf(DAY)}/ciphertext.age`],
+      ] as const) {
+        await expect(
+          withFault({ method, code, path }, downloadWithHost),
+          path
+        ).rejects.toMatchObject({
+          code,
+        })
+      }
+      expect((await downloadWithHost()).batches.local).toBe(1)
+    }
+  )
+
+  it("does not overlook something else among the batches of the host", async () => {
+    mkdirSync(join(hostRoot(), ".tmp"), { recursive: true })
+    expect((await downloadWithHost()).batches.local).toBe(0)
+    writeFileSync(join(hostRoot(), "notes"), "x")
+    await expect(downloadWithHost()).rejects.toThrow("host erasure directory has something")
+  })
+
+  it("restores a local backup without the storage, with everything that was put in place", async () => {
+    const id = held("daily/unused", "manual")
+    mkdirSync(join(directory, "backup"), { mode: 0o700 })
+    for (const file of ["backup-manifest.json", "database.dump.age", "baseline.json.age"]) {
+      writeFileSync(join(directory, "backup", file), objects.get(`daily/unused/${file}`)!.bytes, {
+        mode: 0o600,
+      })
+    }
+    onHost(keyOf(DAY), { age: DAY, sequence: "12" })
+    const offline = (set = `local/${id}`) =>
+      download(set, { hostBatches: hostRoot(), offline: true })
+    await expect(offline("daily/2026-12-26")).rejects.toThrow("only a set of this host")
+    await expect(offline()).rejects.toThrow("config package v1 is missing")
+    mkdirSync(join(directory, "config"), { recursive: true, mode: 0o700 })
+    writeFileSync(join(directory, "config", "config-v1.json.enc"), config, { mode: 0o600 })
+    requested = []
+    // A batch by hand that lost a part is as bad as one of the storage.
+    mkdirSync(join(directory, "erasures", keyOf(2 * DAY)), { recursive: true, mode: 0o700 })
+    writeFileSync(join(directory, "erasures", keyOf(2 * DAY), "ciphertext.age"), "x")
+    writeFileSync(join(directory, "erasures", keyOf(2 * DAY), "envelope.json"), "{")
+    expect((await offline()).incomplete).toEqual(lostOf(`erasures/${keyOf(2 * DAY)}`))
+    rmSync(join(directory, "erasures", keyOf(2 * DAY)), { recursive: true })
+    for (const _ of ["first", "second"]) {
+      expect(await offline()).toMatchObject({
+        ...{ incomplete: [], batches: { erasures: 0, hold: 0, local: 1 } },
+        latest: { sequence: "12" },
+      })
+    }
+    expect(requested).toEqual([])
   })
 })

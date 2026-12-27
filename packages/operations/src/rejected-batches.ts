@@ -2,7 +2,12 @@ import { createHash } from "node:crypto"
 import { lstatSync, readdirSync, readFileSync, renameSync } from "node:fs"
 import { basename, join } from "node:path"
 
-import { isNewerEnvelope, parseJson, verifiedEnvelope } from "./batch-acquisition.ts"
+import {
+  conflictsBetween,
+  isNewerEnvelope,
+  parseJson,
+  verifiedEnvelope,
+} from "./batch-acquisition.ts"
 import { toUtcTimestamp } from "./clock.ts"
 import { canonicalJson } from "./crypto.ts"
 import { fsDurability } from "./durability.ts"
@@ -21,10 +26,10 @@ import { retryTransient, type S3ObjectStorage } from "./s3.ts"
 import type { SigningPublicKeys } from "./signing-keys.ts"
 import { pathExists } from "./path-exists.ts"
 
-const KINDS = ["erasures", "hold"] as const
+const KINDS = ["erasures", "hold", "local"] as const
 type Kind = (typeof KINDS)[number]
 // With a number after the key, one of the versions of a batch that has more than one.
-const NAME = /^(erasures|hold)\/([A-Za-z0-9_-]{1,160}(?:\.[1-9][0-9]*)?)$/
+const NAME = /^(erasures|hold|local)\/([A-Za-z0-9_-]{1,160}(?:\.[1-9][0-9]*)?)$/
 
 // What a damaged batch claims about itself. Without a signature that verifies, nothing here is
 // trusted: it only makes the coverage check stricter.
@@ -99,7 +104,7 @@ export const setAsideBatch = async ({
   confirmationCode?: string
 }): Promise<SetAsideResult> => {
   const match = NAME.exec(name)
-  if (!match) throw new Error("erasure batch must be named as <erasures|hold>/<key>")
+  if (!match) throw new Error("erasure batch must be named as <erasures|hold|local>/<key>")
   const kind = match[1] as Kind
   const key = match[2]!
   const paths = restorationPaths(directory)
@@ -115,15 +120,22 @@ export const setAsideBatch = async ({
     }
     // Of two versions the owner chooses which one stays, also when both verify.
     const local = await createLocalErasureDestination(paths[kind]).list!()
-    const hasOther = local.some((other) => other !== key && baseKeyOf(other) === baseKeyOf(key))
+    const hasOther =
+      local.some((other) => other !== key && baseKeyOf(other) === baseKeyOf(key)) ||
+      (conflictsBetween(directory, KINDS).get(key)?.includes(name) ?? false)
     if (!hasOther && !isDamaged(source, signingPublicKeys)) {
       throw new Error(`erasure batch ${name} is not damaged and stays in the union`)
     }
     // With only a part of it there, downloading again gives the same: under its lock, what is left of
     // a damaged batch stays in the storage for months.
-    const stored = hasOther ? [] : await retryTransient(() => storage.listKeys(`${name}/`))
-    if (["envelope.json", "ciphertext.age"].every((file) => stored.includes(`${name}/${file}`))) {
-      throw new Error(`erasure batch ${name} is still in the storage; download it again`)
+    // The batches of the host are not in the storage, and each download reads them again.
+    if (!hasOther && kind !== "local") {
+      const objects = await retryTransient(() => storage.listKeys(`${kind}/`))
+      const isStored = (file: string): boolean =>
+        objects.some((object) => object.endsWith(`/${key}/${file}`))
+      if (["envelope.json", "ciphertext.age"].every(isStored)) {
+        throw new Error(`erasure batch ${name} is still in the storage; download it again`)
+      }
     }
     let latest: { name: string; envelope: ErasureEnvelope } | null = null
     for (const other of KINDS) {

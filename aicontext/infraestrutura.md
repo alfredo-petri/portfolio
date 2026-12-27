@@ -487,6 +487,9 @@ O pacote [`@portfolio/operations`](../packages/operations/src/restoration.ts) co
   - Antes do primeiro pedido, cada lote cujo envelope está na listagem ganha o seu diretório, com `.acquiring` e a data que o R2 deu ao objeto. Cada parte vai para o disco quando chega, sem depender da outra. Uma queda ou um erro do R2 deixa o lote incompleto, nunca com a aparência de um envio que parou.
   - `.acquiring` sai quando o lote fica completo ou quando falta uma parte com o lock ainda valendo, o que grava a perda de vez. Se o lock já tinha acabado, valem as três provas acima.
   - A chave não prova que o lote é o mesmo. A cada download, o envelope do R2 é comparado também com o de uma cópia íntegra; o ciphertext não é baixado de novo, porque o envelope fixa o hash dele. Um envelope diferente vira outra versão, em `<key>.2`, e bloqueia até o proprietário escolher.
+  - **Conflito não expira.** As três provas de expiração só valem para uma chave com uma única versão. O fim do lock, um lote mais novo, a ordem de chegada ou o desaparecimento de uma das versões não o resolvem. O que já expirou fica em `WORK/expired`, só para comparar: se outra versão da chave aparecer depois, em qualquer fonte, ele volta como conflito.
+  - **Todas as cópias contam.** Em `hold/`, o lote é lido de qualquer diretório que termine em `<key>/`, e nenhuma cópia é dispensada antes de responder. A mesma chave em duas fontes (`erasures/`, `hold/` e `local/`) precisa ter o mesmo envelope, o que o `load` confere de novo.
+  - **Lotes do host.** Os backups locais gravam o seu lote em `/var/lib/portfolio/erasures`, e o manual não o envia ao R2. Eles entram pela mesma aquisição, como a fonte `local/`. O envelope é o primeiro arquivo gravado ali: um diretório sem ele perdeu uma parte.
 - **Falhas fechadas e perda total:** lote ausente ≠ lote vazio válido (`entries: []`, `sequence: 0` assinado), assinatura/hash inválidos, `sequence` menor que o manifesto, `coverageAt` anterior ao snapshot, intervalo residual acima do limite e `hold/` antigo são recusados. Com o banco original acessível a exportação final é obrigatória após parar escritas e sua falha recusa a restauração mesmo com confirmação; o proprietário só pode aceitar intervalo sem cobertura em perda total simulada, com confirmação explícita cuja auditoria registra motivo e intervalo (nunca assinatura/envelope inválidos). Em perda total a restauração exige `incident` com evidência de revogação GitHub confirmada ou declaração explícita `noIncident: true`; omitir `incident` falha antes de tocar o alvo.
 - **Configuração e incidente:** o inventário externo do proprietário escolhe somente a versão vigente (`activeVersion >= minimumVersion`), exige publicação concluída e nunca retrocede para versão anterior quando a nova falta ou está adulterada; um backup v4 com v5 vigente usa apenas v5, mantendo a prova de integridade histórica de v4. Em incidente, a evidência da revogação das autorizações GitHub é exigida antes da restauração; depois da fusão, o owner só volta pelo bootstrap explícito.
 - **Origem isolada:** [`origin-isolation.ts`](../packages/operations/src/origin-isolation.ts) registra a origem parada com prazo padrão de 7 dias, configurável até 366. O estado fica em `/var/lib/portfolio/origins/<id>/origin.json`, o diretório que o avaliador lê para o alerta `erasure-origin-expiry`; o `tmpfiles.d` cria a raiz `origins`. O roteiro mascara `portfolio.service` e deixa o volume ilegível para o PostgreSQL; a permissão original fica em `/var/lib/portfolio/origins`, fora do `WORK`. `discardIsolatedOrigin` exige prazo vencido e confirmação do owner própria dessa origem (`origin-discard`), e audita sem PII toda recusa, falha e remoção.
@@ -665,8 +668,8 @@ Siga na ordem. Cada bloco é um subshell que carrega `~/portfolio-restore.sh` e 
 
 | Comando | Efeito |
 | --- | --- |
-| `fetch-backup --list` e `--set <conjunto>` | Baixa e confere um conjunto do R2, inclusive de `hold/`, ou confere o que já está em `WORK` (`local/<id>`), e baixa os pacotes `config/` necessários e todos os lotes de `erasures/` e `hold/`. Só precisa do token de leitura. Repita para completar, reparar ou trazer o lote final |
-| `fetch-backup --set-aside <erasures\|hold>/<key>` | Tira da união um lote danificado que o R2 já não tem |
+| `fetch-backup --list` e `--set <conjunto>` | Baixa e confere um conjunto do R2, inclusive de `hold/`, ou confere o que já está em `WORK` (`local/<id>`), e baixa os pacotes `config/` necessários e todos os lotes do host, de `erasures/` e `hold/`. Só precisa do token de leitura. Repita para completar, reparar ou trazer o lote final |
+| `fetch-backup --set-aside <erasures\|hold\|local>/<key>` | Tira da união um lote danificado que o R2 já não tem |
 | `restore-backup config` | Grava a configuração vigente decifrada em um arquivo `0600` novo |
 | `restore-backup load` | Restaura em banco novo, vazio e provisionado |
 | `restore-backup merge` | Aplica as eliminações e remove sessões, tokens e concessões, em uma só transação |
@@ -709,6 +712,7 @@ PG_IMAGE='postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf1
 R2_NET=portfolio-net-egress-r2    # sem o stack do portfolio no host, bridge
 STACK=portfolio                   # projeto do Compose que usa a origem
 UNIT=/etc/systemd/system/portfolio.service
+HOST_BATCHES=/var/lib/portfolio/erasures # os lotes que os backups locais deixam neste host
 ORIGIN_ROOT=/var/lib/portfolio/origins # o alerta de vencimento só lê este diretório
 ORIGIN_ID=origin-$ID
 ORIGIN=$ORIGIN_ROOT/$ORIGIN_ID    # o alerta lê origins/<id>/origin.json
@@ -754,7 +758,7 @@ origin_identity() { # distingue OLD de outro volume criado depois com o mesmo no
     refuse "não há volume $OLD, ou o Docker não respondeu: confira OLD; LOST=yes é só para perda total"
 }
 origin_is_active() { # antes da troca: a origem é o volume ativo; em perda total, não há banco algum
-  local active names name
+  local active
   active=$(active_volume) || return 1
   [ "$active" != "$NEW" ] ||
     refuse "portfolio.env já aponta para $NEW: desfaça as duas linhas do passo 8" || return 1
@@ -762,11 +766,35 @@ origin_is_active() { # antes da troca: a origem é o volume ativo; em perda tota
     [ "$active" = "$OLD" ] || refuse "o volume ativo é $active, e OLD é $OLD"
     return
   fi
+  origin_gone >/dev/null
+}
+origin_gone() { # LOST=yes ainda é verdade: a origem não está neste host. Mostra o disco dela
+  local names name host disk at now
   names=$(dk volume ls --quiet) || return 1
   for name in $names; do
     ! name_ok "$name" || [ "$name" = "$NEW" ] || retired "$name" ||
       refuse "LOST=yes, mas o volume $name existe neste host" || return 1
   done
+  ! absent "$MARK" || return 0
+  at=$(sed -n 3p "$MARK") || return 1
+  [ "$at" != - ] || return 0 # perda total desde a reserva: não houve origem para procurar
+  read -r host disk at <<<"$at"
+  [ -n "$at" ] || refuse "$MARK não diz onde a origem ficava" || return 1
+  now=$(docker_endpoint) || return 1
+  [ "$now" = "$host" ] || refuse "$CTX é outro Docker, e não o da reserva, $host: confira CTX" || return 1
+  now=$(dk ps -aq --filter "volume=$OLD") || return 1
+  [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1
+  absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1
+  now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1
+  if [ "$disk" = - ]; then
+    echo "disco: desconhecido desde a reserva; confira se todos estão montados"
+  elif [ "$disk" = "$now" ]; then
+    echo "disco: $disk, o mesmo da reserva"
+  else
+    absent "/dev/disk/by-uuid/$disk" ||
+      refuse "o disco da origem, $disk, está neste host e fora do lugar: monte-o" || return 1
+    echo "disco: $disk, o da reserva, não está mais neste host"
+  fi
 }
 retired() { # a origem de uma restauração já liberada, à espera do descarte: não é o banco em uso
   local secret id
@@ -815,6 +843,10 @@ claimed() { # OLD e LOST são os da reserva, e OLD ainda é o mesmo volume
   local identity
   identity=$(origin_identity) || return 1
   [ "$(sed -n 2p "$MARK")" = "$OLD $LOST $identity" ] ||
+    refuse "$OLD não é a origem que a restauração $ID reservou"
+}
+reserved_here() { # OLD e LOST são os da reserva; não pergunta nada sobre a origem
+  [[ $(sed -n 2p "$MARK") == "$OLD $LOST "* ]] ||
     refuse "$OLD não é a origem que a restauração $ID reservou"
 }
 signature() { # a linha desta restauração em CURRENT
@@ -868,30 +900,16 @@ before_switch() { # passos 2 a 8, até a troca, só na restauração vigente
   unreleased && is_current
 }
 loss_plan() { # o que prova que a origem não existe mais; qualquer dúvida recusa
-  local reserved host disk at now
+  local reserved host at disk
   [ "$LOST" = yes ] || refuse "para declarar a perda, ponha antes LOST=yes no script" || return 1
   absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1
   is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1
-  read -r host disk at <<<"$at"
-  [[ $reserved == "$OLD no "?* && -n $at ]] ||
+  [[ $reserved == "$OLD no "?* ]] ||
     refuse "a restauração $ID não reservou $OLD como origem" || return 1
-  origin_is_active && now=$(docker_endpoint) || return 1
-  [ "$now" = "$host" ] || refuse "$CTX é outro Docker, e não o da reserva, $host: confira CTX" || return 1
-  now=$(dk ps -aq --filter "volume=$OLD") || return 1
-  [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1
-  absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1
-  now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1
-  if [ "$disk" = - ]; then
-    now="disco: desconhecido desde a reserva; confira se todos estão montados"
-  elif [ "$disk" = "$now" ]; then
-    now="disco: $disk, o mesmo da reserva"
-  else
-    absent "/dev/disk/by-uuid/$disk" ||
-      refuse "o disco da origem, $disk, está neste host e fora do lugar: monte-o" || return 1
-    now="disco: $disk, o da reserva, não está mais neste host"
-  fi
+  origin_is_active && disk=$(origin_gone) || return 1
+  read -r host _ at <<<"$at"
   printf '%s\n' "origem reservada: $OLD, criada em ${reserved#"$OLD no "}" \
-    "Docker: $host, o mesmo da reserva" "$now" \
+    "Docker: $host, o mesmo da reserva" "$disk" \
     "não existem: o volume $OLD, os arquivos dele em $at, nem contêiner que o use"
 }
 declare_loss() { # declare_loss [código apelido]: a reserva passa a ser de perda total; pode repetir
@@ -1131,7 +1149,7 @@ close_keys() { # um diretório que sobra com arquivos nunca foi ramfs: não some
   rmdir "$KEYS"
 }
 job() { # job <rede> <imagem> "<ambientes>" "<montagens>" <comando...>
-  local net=$1 image=$2 vars=$3 mounts=$4 name
+  local net=$1 image=$2 vars=$3 mounts=$4 name state=0
   shift 4
   keys_in_ram || return 1
   set -- "$image" "$@"
@@ -1143,7 +1161,11 @@ job() { # job <rede> <imagem> "<ambientes>" "<montagens>" <comando...>
     case $name in
       work) set -- --mount "type=bind,src=$WORK,dst=/restore" "$@" ;;
       state | recompose) set -- --mount "type=bind,src=$WORK/$name,dst=/restore/$name" "$@" ;;
-      backup | config | erasures | hold | rejected)
+      host) # sem o diretório, este host nunca fez backup local
+        exists "$HOST_BATCHES" || state=$?
+        [ "$state" != 2 ] || return 1
+        [ "$state" = 1 ] || set -- --mount "type=bind,src=$HOST_BATCHES,dst=/host-erasures,readonly" "$@" ;;
+      backup | config | erasures | hold | local | rejected)
         set -- --mount "type=bind,src=$WORK/$name,dst=/restore/$name,readonly" "$@" ;;
       clear) set -- --mount "type=bind,src=$KEYS/clear,dst=/clear" "$@" ;;
       *) set -- --mount "type=bind,src=$KEYS/$name,dst=/keys/$name,readonly" "$@" ;;
@@ -1159,12 +1181,12 @@ database_job() { # um job que grava no banco novo, com a origem fechada
 }
 stage() { # restore-backup sobre o banco novo; só estado, trava e auditoria são graváveis
   database_job "$OPS_IMAGE" "restore target" \
-    "state backup config erasures hold rejected identity.txt inventory.json authorization.json" \
+    "state backup config erasures hold local rejected identity.txt inventory.json authorization.json" \
     dist/cli/restore-backup.js "$@"
 }
 recompose() { # restore-backup recompose; o banco novo só dá o relógio
   database_job "$OPS_IMAGE" "restore target" \
-    "state recompose backup erasures hold identity.txt authorization.json" \
+    "state recompose backup erasures hold local identity.txt authorization.json" \
     dist/cli/restore-backup.js recompose "$@"
 }
 place_backup() { # place_backup <diretório>: copia um backup deste host para WORK; pode repetir
@@ -1225,15 +1247,19 @@ free_restored() { # tira o avulso do volume novo, que fica
   remove_new container && remove_new network && new_volume_free
 }
 release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode repetir
-  is_current && claimed || return 1
+  local state=0
+  is_current && reserved_here || return 1
+  exists "$DONE" || state=$?
+  [ "$state" != 2 ] || return 1
   mine volume || refuse "não há volume $NEW desta restauração" || return 1
   stack_uses "$NEW" || return 1
-  # A troca fica em disco antes: no ar, a API já pode eliminar uma mensagem que a origem ainda tem.
-  if absent "$DONE"; then
-    new_volume_free && date -u +%FT%TZ > "$DONE.new" && sync "$DONE.new" || return 1
-    mv "$DONE.new" "$DONE" && sync "${DONE%/*}" || return 1
+  # Antes da troca, a origem é a da reserva ou comprovadamente não existe. Depois dela só o banco novo
+  # importa: a origem pode ter sumido ou voltado, e nada a sobe.
+  if [ "$state" = 1 ]; then
+    claimed && { [ "$LOST" = no ] || origin_gone >/dev/null; } && new_volume_free || return 1
+    # A troca fica em disco antes: no ar, a API já pode eliminar uma mensagem que a origem ainda tem.
+    date -u +%FT%TZ > "$DONE.new" && sync "$DONE.new" && mv "$DONE.new" "$DONE" && sync "${DONE%/*}" || return 1
   fi
-  [ -e "$DONE" ] || refuse "não há registro da troca: nada foi liberado" || return 1
   open_stack "$NEW" && cat "$DONE"
 }
 backup_restored() { # backup_restored <serviço>: só do banco que esta restauração pôs no ar
@@ -1288,8 +1314,8 @@ set -eu
 claim
 install -d -m 0700 "$WORK" "$KEYS"
 open_keys
-install -d -m 0700 "$KEYS/clear" "$WORK"/{state,recompose,config,erasures,hold,rejected}
-own "$WORK" "$WORK"/{state,recompose,config,erasures,hold,rejected} "$KEYS" "$KEYS/clear"
+install -d -m 0700 "$KEYS/clear" "$WORK"/{state,recompose,config,erasures,hold,local,rejected}
+own "$WORK" "$WORK"/{state,recompose,config,erasures,hold,local,rejected} "$KEYS" "$KEYS/clear"
 )
 ```
 
@@ -1321,6 +1347,7 @@ PORTFOLIO_SIGNING_PUBLIC_KEYS={"<keyRef>":"<pública Ed25519>"}
 PORTFOLIO_RESTORATION_DIRECTORY=/restore
 PORTFOLIO_TEMP_DIRECTORY=/tmp/restore
 PORTFOLIO_CONFIG_INVENTORY_FILE=/keys/inventory.json
+PORTFOLIO_HOST_ERASURE_DIRECTORY=/host-erasures
 PORTFOLIO_AGE_IDENTITY_FILE=/keys/identity.txt
 PORTFOLIO_RESTORATION_AUTHORIZATION_FILE=/keys/authorization.json
 PORTFOLIO_RESTORED_CONFIG_FILE=/clear/config.json
@@ -1408,7 +1435,7 @@ Para os dois primeiros:
 (
 set -eu
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work inventory.json" \
+job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work host inventory.json" \
   dist/cli/fetch-backup.js --set <conjunto>
 )
 ```
@@ -1420,20 +1447,35 @@ Para um backup deste host, `/var/lib/portfolio/backups/<id>`:
 set -eu
 . ~/portfolio-restore.sh
 place_backup <diretório do backup>
-job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work inventory.json" \
+job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work host inventory.json" \
   dist/cli/fetch-backup.js --set local/<id do backup>
 )
 ```
 
-Nos três casos o comando confere a assinatura e os arquivos do conjunto e traz o resto: o pacote de `config/` da versão gravada nele, só para provar a integridade, o vigente, que é o único instalado, e **todos os lotes** de `erasures/` e `hold/`. `WORK` só aceita um conjunto; para trocar, antes do `load`, apague `$WORK/backup`.
+Nos três casos o comando confere a assinatura e os arquivos do conjunto e traz o resto: o pacote de `config/` da versão gravada nele, só para provar a integridade, o vigente, que é o único instalado, e **todos os lotes** de `erasures/`, de `hold/` e deste host.
+
+**Lotes deste host.** Cada backup local deixa um lote em `/var/lib/portfolio/erasures`, e o manual não o envia ao R2: ele pode ser o único a saber de uma eliminação, qualquer que seja o conjunto escolhido. O download copia todos para `$WORK/local`, confere cada um e os mantém mesmo que o host os remova depois do prazo. Em um host novo o diretório não existe, e a saída diz `local=0`. Se o host original ainda pode ser lido, traga o diretório dele para o mesmo caminho antes do download, com o dono e as permissões. Um diretório que existe e não pode ser lido recusa.
+
+`WORK` só aceita um conjunto; para trocar, antes do `load`, apague `$WORK/backup`.
 
 Confira na saída o `id` do backup e a última `coverage`. Com o banco original acessível, a `key` do lote mais recente é a que o passo 2 imprimiu.
 
 Compare `TMP_SIZE` com o tamanho de `$WORK/backup/database.dump.age`: ele precisa ser maior, e `MEMORY` precisa de três vezes o tamanho do dump mais 512 MB. Ajuste os dois em `~/portfolio-restore.sh` se for preciso. O dump em claro só existe nesse `tmpfs`, que não usa swap porque o job não tem swap, e some com o contêiner, mesmo com `SIGKILL`; `load` recusa um diretório em disco.
 
-**Cópia em `hold/`.** O comando lê os dois formatos: o de `daily/`, com os arquivos em `<id>/`, e o de um backup local, com todos juntos. Os lotes precisam estar em `hold/<key>/`: em outro lugar, o download recusa e diz qual, e o proprietário o copia para lá com o token administrativo. Um `hold/` antigo cobre só até o último lote guardado. Se os posteriores já expiraram, vale a regra do passo 6: exportar do banco original ou, em perda total, `acceptUncovered`.
+**Cópia em `hold/`.** O comando lê os dois formatos: o de `daily/`, com os arquivos em `<id>/`, e o de um backup local, com todos juntos. Um lote pode estar em qualquer diretório de `hold/`, desde que termine em `<key>/`. Todas as cópias da mesma chave são comparadas: se uma difere, o download recusa, como em "duas versões" (veja "Falhas comuns"). Um `hold/` antigo cobre só até o último lote guardado. Se os posteriores já expiraram, vale a regra do passo 6: exportar do banco original ou, em perda total, `acceptUncovered`.
 
-**Sem o R2.** Copie à mão os pacotes `config-v<N>.json.enc` para `$WORK/config` e os lotes que tiver para `$WORK/erasures`. O download repetido não é possível, e nada prova que esses são todos os lotes.
+**Sem o R2.** Só dá para restaurar um backup deste host, e nada prova que os lotes disponíveis são todos. Copie os pacotes `config-v<N>.json.enc` para `$WORK/config` e os outros lotes que tiver, cada um em `<key>/`, para `$WORK/erasures`, com o dono e as permissões dos demais. Depois de `place_backup`, no lugar dos downloads dos passos 3 e 6, use:
+
+```sh
+(
+set -eu
+. ~/portfolio-restore.sh
+job none "$OPS_IMAGE" restore "work host inventory.json" \
+  dist/cli/fetch-backup.js --set local/<id do backup> --offline
+)
+```
+
+Ele faz as mesmas conferências sobre o que está no host, e a saída avisa que o R2 não foi consultado. Se o R2 voltar antes do `load`, repita o download normal.
 
 #### 4. Obter a configuração vigente
 
@@ -1530,7 +1572,7 @@ Crie `$KEYS/authorization.json`. Os instantes são UTC (`date -u +%FT%TZ` neste 
 set -eu
 . ~/portfolio-restore.sh
 job "$R2_NET" "$OPS_IMAGE" r2 "" dist/cli/fetch-backup.js --list
-job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work inventory.json" \
+job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work host inventory.json" \
   dist/cli/fetch-backup.js --set <conjunto>
 )
 ```
@@ -1937,7 +1979,11 @@ declare_loss <código> <apelido do proprietário>
 )
 ```
 
-A declaração fica em `LOSS`, ao lado de `MARK`: guarde-a com a auditoria. Ela é definitiva. Se o volume reaparecer, a restauração recusa continuar, e o script com `LOST=no` não volta a valer. O stack continua fechado, e nada foi apagado.
+A declaração fica em `LOSS`, ao lado de `MARK`: guarde-a com a auditoria. Ela é definitiva: o script com `LOST=no` não volta a valer. O stack continua fechado, e nada foi apagado.
+
+**Se a origem reaparecer antes da troca**, cada passo recusa, inclusive `release`, porque ela voltaria a ser um banco com dados pessoais sem registro nem descarte. A mesma prova da declaração é refeita antes de gravar `DONE`, e uma pergunta sem resposta também recusa. Pare e leve o caso ao proprietário: com ela no host, nenhum passo segue nem abandona, e este roteiro não tem um passo para desfazer a declaração nem para descartar esse volume. Não o ligue nem o apague por conta própria.
+
+**Depois da troca, a origem não importa para o stack.** `release` pode ser repetido mesmo que ela tenha sumido entre a gravação de `DONE` e a subida: ele só confere o banco novo, a reserva e a vez do host. Não há como declarar perda nem voltar. Se a origem já estava registrada, o registro continua pendente (veja "Retomar"); se não estava, não há o que registrar, e guarde a evidência de que ela sumiu.
 
 Depois, siga do passo em que parou, como perda total com `LOST=yes`, ou use o último bloco de "Abandonar", que libera o host para outro `ID`. A declaração não aceita intervalo sem cobertura: se a exportação final já tinha sido feita e baixada, ela continua valendo (`available`); senão, a autorização é `total-loss`, e só `acceptUncovered` aceita o que faltar.
 
@@ -1959,9 +2005,9 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `não é desta restauração` ou `já existe: use outro ID` | Há um contêiner, rede ou volume com o nome de `NEW` sem o rótulo desta reserva. Não o apague sem saber o que é; use outro `ID` |
 | `LOST=yes, mas o volume ... existe neste host` | Há um banco do Portfolio no host: não é perda total. Use `LOST=no` com o volume ativo em `OLD` |
 | `não há volume ..., ou o Docker não respondeu` depois da reserva | Confira o Docker, `CTX` e os discos. Se o volume não existe mais, siga "A origem sumiu no meio" |
-| `é outro Docker, e não o da reserva`, `ainda existe` ou `monte-o` ao declarar a perda | Os dados da origem podem estar no host. Nada foi declarado |
+| `é outro Docker, e não o da reserva`, `ainda existe` ou `monte-o` | Os dados da origem podem estar no host. Ao declarar a perda, nada foi declarado. Depois de declarada, a origem reapareceu antes da troca: veja "A origem sumiu no meio" |
 | `o Compose não entende ...`, `tem um valor com $` ou `linha ...: use NOME=valor` | Um arquivo de ambiente tem uma linha errada, e nada foi feito. A mensagem original foi omitida porque pode conter o segredo. Não rode o comando à mão em um terminal gravado |
-| `hold/ has an erasure batch outside hold/<key>/` | O proprietário copiou um lote para outro lugar de `hold/`. Peça que o copie também para `hold/<key>/` e baixe de novo |
+| `host erasure directory has something that is not a batch` | Há um arquivo ou nome estranho em `/var/lib/portfolio/erasures`. Descubra o que é antes de tirá-lo de lá: pode ser um lote que alguém renomeou |
 | `config package v<N> of the owner inventory is not the one of the backup` | O inventário tem outro pacote para a versão gravada no backup. Confira com o proprietário qual dos dois mudou |
 | `restore target database is not empty` | A URL aponta para outro banco, ou um `load` anterior parou no meio. Confira a URL; no segundo caso, veja "Retomar" |
 | `this restoration was already merged` | O banco está íntegro e nada foi alterado. Siga para o `bootstrap-owner` e o `verify`, com o mesmo `WORK` |
@@ -1971,7 +2017,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `final erasure export sequence regressed` | Siga "Exportação final que regrediu" |
 | `incomplete erasure batch: <key> (it had a signed envelope and lost a part or was damaged ...)` | O R2 perdeu parte de um lote que o lock deveria proteger, ou a cópia em `WORK` está danificada e o R2 não a repara. Descubra com o proprietário o que aconteceu no bucket antes de seguir. Se a parte não voltar, siga "Lote danificado que o R2 já não tem" |
 | `nothing proves that a valid erasure batch covers one that was set aside` | O lote retirado podia saber de algo que os válidos não sabem. Com o banco original acessível, exporte de novo e baixe. Em perda total, só `acceptUncovered` do proprietário |
-| `erasure batch <key> has two signed versions: <key> and <key>.2` | A cópia em `WORK` e a do R2 têm envelopes diferentes, o que o lock impede. As duas ficam em `WORK`, e a restauração recusa ambas, mesmo que o R2 volte atrás. Descubra com o proprietário o que aconteceu no bucket. A que ele rejeitar sai com `--set-aside erasures/<key>` ou `erasures/<key>.2`, e o que ela sabia ainda precisa de cobertura. Depois, baixe de novo |
+| `erasure batch <key> has two signed versions: <key> and <key>.2` | Duas cópias da mesma chave têm envelopes diferentes: a de `WORK` e a do R2, dois lugares de `hold/` ou duas fontes, como `erasures/<key> and hold/<key>`. O lock impede que isso aconteça sozinho. As duas ficam em `WORK`, e a restauração recusa ambas, mesmo que o R2 volte atrás ou que o lock acabe. Descubra com o proprietário o que aconteceu no bucket. A que ele rejeitar sai com `--set-aside`, pelo nome que a mensagem dá, e o que ela sabia ainda precisa de cobertura. Depois, baixe de novo |
 | `the filesystem refused the operation (EACCES)` ou `(EIO)` em um lote | O arquivo existe e não pôde ser lido, o que não é o mesmo que faltar. Corrija a permissão ou o disco e repita: `--set-aside` também recusa |
 | `erasure batch <key> is invalid` | Baixe de novo: um lote truncado é trocado pelo do R2. Se a mensagem continuar, siga "Lote danificado que o R2 já não tem" |
 | `erasure export was published without ... erased messages that no operation names` no passo 2 | O banco original tem uma mensagem eliminada que nenhum lote consegue levar, e o backup pode trazê-la de volta. Não siga. O tratamento precisa da API no ar: traga o stack de volta pelo primeiro bloco de "Abandonar a restauração", siga [Uma mensagem eliminada que nenhum pedido nomeia](#uma-mensagem-eliminada-que-nenhum-pedido-nomeia) e recomece no passo 2 |
@@ -2020,6 +2066,7 @@ in_origin rw rm /origin/18/docker/postmaster.pid
 | `merge` | Repita `--dry-run`. **Se responder `this restoration was already merged`, a fusão está completa:** não a repita, não refaça o `load` e não troque `WORK` nem `ID`; siga para o `bootstrap-owner` e o `verify`, mesmo que o owner já tenha sido recriado. Se mostrar o plano, a queda foi antes do registro: confirme com o código, porque no banco ou tudo foi aplicado, ou nada. Essa repetição revoga o owner, então recrie-o depois dela |
 | `recompose` ou `erasure-recompose` | Repita `--dry-run` e `--confirm`. Uma publicação pela metade é completada com o mesmo lote; até lá, uma união diferente é recusada |
 | `discard` | Repita `--dry-run` e `--confirm`: o que resta da origem está no volume, com o nome original ou `.portfolio-discard-*`, e a remoção continua dali. Se responder `confirmation_predates_removal`, tudo já tinha sido removido, e o proprietário precisa confirmar de novo, com instante posterior |
+| `release` | Repita. Com a troca gravada, ele sobe só o banco novo, mesmo que a origem não exista mais |
 | Reinício do host | `KEYS` se perdeu: repita o segundo bloco do passo 1 e refaça os arquivos. O banco novo volta sozinho. Depois do passo 2 a origem não volta; antes dele, no máximo o PostgreSQL dela, sem a API e o worker. Se o descarte responder `target_identity_mismatch`, use `recover` |
 
 ```sh

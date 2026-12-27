@@ -12,6 +12,10 @@ export const restorationPaths = (directory: string) => ({
   config: join(directory, "config"),
   erasures: join(directory, "erasures"),
   hold: join(directory, "hold"),
+  // The batches that the local backups left in the host.
+  local: join(directory, "local"),
+  // What the lifecycle of the storage took, only to compare it with whatever takes its key later.
+  expired: join(directory, "expired"),
   // Batches that the operator set aside because they do not verify and the storage lost them.
   rejected: join(directory, "rejected"),
   recompose: join(directory, "recompose"),

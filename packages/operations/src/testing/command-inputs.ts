@@ -72,7 +72,27 @@ const sources = {
   config: { ...IN, access: "ro" },
   erasures: { ...IN, access: "ro" },
   hold: { ...IN, access: "ro" },
+  local: { ...IN, access: "ro" },
   rejected: { ...IN, access: "ro" },
+} as const
+
+const fetched = {
+  PORTFOLIO_RESTORATION_DIRECTORY: IN,
+  PORTFOLIO_SIGNING_PUBLIC_KEYS: IN,
+  ...alternativeKeys,
+  PORTFOLIO_CONFIG_INVENTORY_FILE: IN,
+  PORTFOLIO_HOST_ERASURE_DIRECTORY: optional(IN),
+} as const
+const fetchedWork = {
+  ".tmp": { ...IN, access: "rw" },
+  backup: { ...IN, access: "rw" },
+  config: { ...IN, access: "rw" },
+  erasures: { ...IN, access: "rw" },
+  hold: { ...IN, access: "rw" },
+  local: { ...IN, access: "rw" },
+  expired: { ...IN, access: "rw" },
+  rejected: { ...IN, access: "rw" },
+  state: { ...IN, access: "rw" },
 } as const
 
 const origin = {
@@ -103,23 +123,16 @@ export const COMMANDS = {
   "fetch-backup --set": command({
     confirmation: "only adds verified copies to the working directory",
     arguments: { set: IN },
-    env: {
-      ...storage,
-      PORTFOLIO_RESTORATION_DIRECTORY: IN,
-      PORTFOLIO_SIGNING_PUBLIC_KEYS: IN,
-      ...alternativeKeys,
-      PORTFOLIO_CONFIG_INVENTORY_FILE: IN,
-    },
-    work: {
-      ".tmp": { ...IN, access: "rw" },
-      backup: { ...IN, access: "rw" },
-      config: { ...IN, access: "rw" },
-      erasures: { ...IN, access: "rw" },
-      hold: { ...IN, access: "rw" },
-      rejected: { ...IN, access: "rw" },
-      state: { ...IN, access: "rw" },
-    },
-    world: { bucket: IN },
+    env: { ...storage, ...fetched },
+    work: fetchedWork,
+    world: { bucket: IN, "batches of the host": IN },
+  }),
+  "fetch-backup --offline": command({
+    confirmation: "only adds verified copies to the working directory",
+    arguments: { set: IN },
+    env: fetched,
+    work: fetchedWork,
+    world: { "batches of the host": IN },
   }),
   "fetch-backup --set-aside": command({
     confirmation: true,
@@ -133,6 +146,7 @@ export const COMMANDS = {
     work: {
       erasures: { ...IN, access: "rw" },
       hold: { ...IN, access: "rw" },
+      local: { ...IN, access: "rw" },
       rejected: { ...out("only the destination; an existing copy is kept apart"), access: "rw" },
       state: { ...out(LOCK), access: "rw" },
     },
@@ -174,6 +188,7 @@ export const COMMANDS = {
       backup: { ...IN, access: "ro" },
       erasures: { ...IN, access: "ro" },
       hold: { ...IN, access: "ro" },
+      local: { ...IN, access: "ro" },
       recompose: {
         ...out("a half published union blocks another one, and the same one is kept"),
         access: "rw",
@@ -282,7 +297,7 @@ export const commandOf = (cli: string, args: readonly string[]): Command | null 
     cli === "erasure-recompose"
       ? cli
       : cli === "fetch-backup"
-        ? `${cli} ${args.find((arg) => /^--(list|set|set-aside)$/.test(arg)) ?? ""}`
+        ? `${cli} ${args.find((arg) => arg === "--offline") ?? args.find((arg) => /^--(list|set|set-aside)$/.test(arg)) ?? ""}`
         : `${cli} ${args[0] ?? ""}`
   return Object.hasOwn(COMMANDS, verb) ? (verb as Command) : null
 }

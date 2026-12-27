@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -2272,6 +2273,36 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
       expect((await validate(envelope)).coverage.totalLossException).toBe(false)
     }
     await expect(validate(signed(above))).rejects.toThrow(refusal)
+  })
+
+  it("refuses the same key with two envelopes in two sources, and accepts the same batch twice", async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId)
+    const backup = await takeBackup(world, database.backupUrl)
+    const [key] = await world.destination.list!()
+    const local = createLocalErasureDestination(join(world.root, "local"))
+    const other = await writeCraftedBatch(world, local, [], "0", "2026-12-24T10:05:00.000Z")
+    const target = join(world.root, "local", key!)
+    const alerts: RestorationAlert[] = []
+    const validate = () =>
+      validateRestorationBundle({
+        ...buildBundle(world, database, backup, {
+          source: { kind: "total-loss", lossAt: new Date("2026-12-24T10:10:00.000Z") },
+          erasureSources: [
+            { kind: "erasures", destination: world.destination },
+            { kind: "local", destination: local },
+          ],
+        }),
+        alert: (alert) => alerts.push(alert),
+      })
+    renameSync(join(world.root, "local", other.key), target)
+    await expect(validate()).rejects.toThrow(`erasure batch ${key} has two signed versions`)
+    expect(alerts).toContainEqual({ code: "erasure-batch-rejected", source: "local", key })
+    for (const file of ["envelope.json", "ciphertext.age"]) {
+      copyFileSync(join(world.erasures, key!, file), join(target, file))
+    }
+    expect((await validate()).batches.map(({ source }) => source)).toEqual(["erasures", "local"])
   })
 
   it("alerts and blocks the whole union when one batch is rejected despite another valid batch", async () => {

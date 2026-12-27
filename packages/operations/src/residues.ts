@@ -4,10 +4,13 @@ import { join } from "node:path"
 import type { ErasureEnvelope } from "./formats.ts"
 import { pathExists, readIfPresent } from "./path-exists.ts"
 
+// Where a batch comes from: the storage, what the owner keeps there, or the local backups of the host.
+export type BatchSource = "erasures" | "hold" | "local"
+
 // Something that was once an erasure batch and proves nothing now: an upload that stopped before
 // its signed envelope, or a damaged copy that was set aside.
 export type BatchResidue = {
-  source: "erasures" | "hold" | "rejected"
+  source: BatchSource | "rejected"
   key: string
   // What its name or its envelope claims; null when nothing can be read.
   coverageAt: number | null
