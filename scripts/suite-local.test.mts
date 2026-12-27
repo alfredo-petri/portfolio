@@ -5,10 +5,15 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
 
-import { affectedTests, changedFilesForPush, parsePushRefs } from "./suite-changes.mts"
+import {
+  affectedTests,
+  changedFilesForPush,
+  parsePushRefs,
+  verifyPushCheckout,
+} from "./suite-changes.mts"
 import { Repository } from "./suite-files.mts"
-import type { Project } from "./suite-projects.mts"
-import { selectUnits } from "./suite-run.mts"
+import { type Project, runbookProject, RUNBOOK_FILE } from "./suite-projects.mts"
+import { childEnv, quickSelection, selectUnits } from "./suite-run.mts"
 
 const git = (root: string, ...args: string[]): string => {
   const { status, stdout, stderr } = spawnSync("git", args, { cwd: root, encoding: "utf8" })
@@ -132,6 +137,133 @@ describe("local selection", () => {
       [[`${dir}/a.test.ts`, `${dir}/b.test.ts`]]
     )
   })
+  it("restricts named projects to their own files and directory selectors to descendants", () => {
+    assert.throws(
+      () => selectUnits(["db", "apps/f.test.ts"], undefined, {}, projects, files),
+      /no file of db matches/
+    )
+    // index.test.ts exists in two projects: a global basename is ambiguous, a named project is not.
+    const global = new Map<string, string[]>([
+      ["functional", ["packages/telemetry/src/index.test.ts"]],
+      ["process", ["packages/unix-socket/src/index.test.ts"]],
+    ])
+    const namedProjects = [
+      project({ name: "functional", runner: "vitest", include: ["packages/**/*.test.ts"] }),
+      project({ name: "process", runner: "vitest", include: ["packages/**/*.test.ts"] }),
+    ]
+    assert.throws(
+      () => selectUnits(["index.test.ts"], undefined, {}, namedProjects, global),
+      /ambiguous[\s\S]*packages\/telemetry\/src\/index\.test\.ts[\s\S]*packages\/unix-socket\/src\/index\.test\.ts/
+    )
+    assert.deepEqual(
+      selectUnits(["functional", "index.test.ts"], undefined, {}, namedProjects, global).map(
+        ({ files: own }) => own
+      ),
+      [["packages/telemetry/src/index.test.ts"]]
+    )
+    const themeDir = "apps/web/src/theme"
+    const themes = new Map<string, string[]>([
+      ["functional", [`${themeDir}/a.test.ts`, "apps/web/src/theme-extra/b.test.ts"]],
+    ])
+    const themeProjects = [
+      project({ name: "functional", runner: "vitest", include: ["apps/web/src/**/*.test.ts"] }),
+    ]
+    assert.deepEqual(
+      selectUnits([themeDir], undefined, {}, themeProjects, themes).map(({ files: own }) => own),
+      [[`${themeDir}/a.test.ts`]]
+    )
+  })
+
+  it("never selects the runbook sweep implicitly and runs only a local sample on explicit selection", () => {
+    const operationsDir = "packages/operations/src"
+    const runbookAware = [
+      project({
+        name: "db",
+        runner: "vitest",
+        include: [`${operationsDir}/*.int.test.ts`],
+        needs: { postgres: true, docker: true },
+      }),
+      project({ name: "functional", runner: "vitest", include: ["apps/*.test.ts"] }),
+      runbookProject,
+    ]
+    const runbookFiles = new Map<string, string[]>([
+      ["db", [`${operationsDir}/restoration.int.test.ts`]],
+      ["functional", ["apps/f.test.ts"]],
+      ["runbook", [RUNBOOK_FILE]],
+    ])
+    assert.deepEqual(
+      selectUnits([], undefined, {}, runbookAware, runbookFiles).map(({ project }) => project),
+      ["functional"]
+    )
+    const restricted = selectUnits(["db", operationsDir], undefined, {}, runbookAware, runbookFiles)
+    assert.deepEqual(
+      restricted.map(({ project, part, files: own }) => [project, part, own]),
+      [["db", "local", [`${operationsDir}/restoration.int.test.ts`]]]
+    )
+    for (const target of [[RUNBOOK_FILE], ["runbook"]]) {
+      const sample = selectUnits(target, undefined, {}, runbookAware, runbookFiles)
+      assert.deepEqual(
+        sample.map(({ project, part, files: own, env }) => [project, part, own, env]),
+        [["runbook", "local", [RUNBOOK_FILE], {}]]
+      )
+    }
+    const localSample = selectUnits([RUNBOOK_FILE], undefined, {}, runbookAware, runbookFiles)[0]
+    assert.ok(localSample)
+    const inherited = {
+      ...process.env,
+      PORTFOLIO_RUNBOOK_MUTANTS: "all",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+      ASTRO_TELEMETRY_DISABLED: "0",
+    }
+    const localEnv = childEnv(runbookProject, localSample, inherited)
+    assert.equal(localEnv.PORTFOLIO_RUNBOOK_MUTANTS, undefined)
+    assert.equal(localEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, undefined)
+    assert.equal(localEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, undefined)
+    assert.equal(localEnv.ASTRO_TELEMETRY_DISABLED, "0")
+    // The CI slices still receive the explicit full-sweep environment and base-1 shard pair.
+    const [slice] = selectUnits([RUNBOOK_FILE], undefined, {}, runbookAware, runbookFiles).map(
+      (unit) => unit
+    )
+    assert.ok(slice)
+    const fullEnv = childEnv(
+      runbookProject,
+      {
+        project: "runbook",
+        part: "2/3",
+        files: [RUNBOOK_FILE],
+        env: {
+          PORTFOLIO_RUNBOOK_MUTANTS: "all",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+        },
+      },
+      inherited
+    )
+    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS, "all")
+    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, "2")
+    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "3")
+  })
+
+  it("keeps quick/pre-push conservative for unmeasured and rounded-zero files", () => {
+    const files = ["measured.ts", "zero.ts", "missing.ts", "too-big.ts", "negative.ts"]
+    const durations = { "measured.ts": 0.4, "zero.ts": 0, "too-big.ts": 20, "negative.ts": -1 }
+    const selection = quickSelection(files, durations, 10)
+    assert.deepEqual(selection.chosen, ["measured.ts"])
+    assert.deepEqual(Object.fromEntries(selection.left.map(({ file, reason }) => [file, reason])), {
+      "missing.ts": "no measured duration",
+      "negative.ts": "rounded zero duration is not a measurement",
+      "too-big.ts": "over the quick budget",
+      "zero.ts": "rounded zero duration is not a measurement",
+    })
+    const manyZeros = quickSelection(
+      Array.from({ length: 50 }, (_, index) => `zero-${index}.test.ts`),
+      Object.fromEntries(Array.from({ length: 50 }, (_, index) => [`zero-${index}.test.ts`, 0])),
+      10
+    )
+    assert.deepEqual(manyZeros.chosen, [])
+    assert.equal(manyZeros.left.length, 50)
+  })
 })
 
 describe("pre-push refs and removed dependencies", () => {
@@ -206,6 +338,118 @@ describe("pre-push refs and removed dependencies", () => {
         "src/use.test.ts",
         "src/text.test.ts",
       ])
+    })
+  })
+  it("refuses divergent checkout trees and dirty relevant worktree content, allowing docs only", () => {
+    inGitRepo((root) => {
+      write(root, "src/a.ts", "export const a = 1\n")
+      const base = commit(root, "base")
+      write(root, "src/a.ts", "export const a = 2\n")
+      const otherTree = commit(root, "other tree")
+      git(root, "reset", "--hard", "-q", base)
+      write(root, "README.md", "docs\n")
+      const docsCommit = commit(root, "docs")
+      write(root, "src/a.ts", "export const a = 3\n")
+      const changed = commit(root, "code")
+      const sameTree = (() => {
+        git(
+          root,
+          "-c",
+          "user.name=test",
+          "-c",
+          "user.email=test@example.test",
+          "commit",
+          "--allow-empty",
+          "--quiet",
+          "-m",
+          "same tree"
+        )
+        return git(root, "rev-parse", "HEAD").trim()
+      })()
+      assert.deepEqual(
+        verifyPushCheckout(
+          `refs/heads/main ${sameTree} refs/heads/main ${base}\n` +
+            `refs/heads/twin ${changed} refs/heads/twin ${docsCommit}\n` +
+            `(delete) 0000000000000000000000000000000000000000 refs/heads/gone ${base}\n`,
+          "main",
+          root
+        ),
+        { changed: ["README.md", "src/a.ts"], deletedRefs: 1 }
+      )
+      // A ref with another checkout tree is refused before types or tests run.
+      assert.throws(
+        () =>
+          verifyPushCheckout(
+            `refs/heads/other ${otherTree} refs/heads/other ${base}\n`,
+            "main",
+            root
+          ),
+        /Refusing pre-push: .*tree.*checkout HEAD/
+      )
+      // Dirty relevant files, staged or unstaged or untracked or deleted, cannot hide a red commit.
+      write(root, "src/a.ts", "dirty\n")
+      assert.throws(
+        () =>
+          verifyPushCheckout(
+            `refs/heads/main ${sameTree} refs/heads/main ${changed}\n`,
+            "main",
+            root
+          ),
+        /worktree modifies relevant files.*src\/a\.ts/
+      )
+      git(root, "add", "src/a.ts")
+      assert.throws(
+        () =>
+          verifyPushCheckout(
+            `refs/heads/main ${sameTree} refs/heads/main ${changed}\n`,
+            "main",
+            root
+          ),
+        /worktree modifies relevant files.*src\/a\.ts/
+      )
+      git(root, "reset", "--hard", "-q", sameTree)
+      write(root, "src/untracked.ts", "new\n")
+      assert.throws(
+        () =>
+          verifyPushCheckout(
+            `refs/heads/main ${sameTree} refs/heads/main ${changed}\n`,
+            "main",
+            root
+          ),
+        /worktree modifies relevant files.*src\/untracked\.ts/
+      )
+      rmSync(join(root, "src/untracked.ts"))
+      git(root, "rm", "-q", "src/a.ts")
+      assert.throws(
+        () =>
+          verifyPushCheckout(
+            `refs/heads/main ${sameTree} refs/heads/main ${changed}\n`,
+            "main",
+            root
+          ),
+        /worktree modifies relevant files.*src\/a\.ts/
+      )
+      git(root, "reset", "--hard", "-q", sameTree)
+      // A dirty documentation file outside the pushed change is irrelevant.
+      write(root, "README.md", "local notes\n")
+      assert.deepEqual(
+        verifyPushCheckout(
+          `refs/heads/main ${sameTree} refs/heads/main ${docsCommit}\n`,
+          "main",
+          root
+        ),
+        { changed: ["src/a.ts"], deletedRefs: 0 }
+      )
+      // If the pushed change itself touches a documentation file, dirty content is relevant.
+      assert.throws(
+        () =>
+          verifyPushCheckout(`refs/heads/main ${sameTree} refs/heads/main ${base}\n`, "main", root),
+        /worktree modifies relevant files.*README\.md/
+      )
+      assert.throws(
+        () => verifyPushCheckout("not-a-four-field-line\n", "main", root),
+        /malformed pre-push ref line/
+      )
     })
   })
 })

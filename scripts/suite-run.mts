@@ -17,14 +17,17 @@ import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 
 import {
+  type RecoveryDispatch,
   isBootstrapBase,
   readBaseExceptions,
   readBaseInventory,
+  recoveryDispatch,
+  repositoryOf,
   resolveBaseRef,
   testedCommit,
+  type BaseRef,
 } from "./suite-baseline.mts"
-import { affectedTests, changedFiles, changedFilesForPush } from "./suite-changes.mts"
-import { git } from "./suite-files.mts"
+import { affectedTests, changedFiles, verifyPushCheckout } from "./suite-changes.mts"
 import {
   classify,
   divide,
@@ -42,6 +45,7 @@ import {
   readExceptions,
   readSources,
   ROOT,
+  RUNBOOK_FILE,
   slug,
   type Unit,
 } from "./suite-projects.mts"
@@ -79,9 +83,9 @@ const INVENTORY = "test-inventory"
 const IMAGES_JOB = "images"
 // Before a push: only what is fast, by the durations measured in the CI.
 const QUICK_LIMIT_SECONDS = 10
-const UNKNOWN_SECONDS = 2
 
-const lightProjects = (): Project[] => PROJECTS.filter(({ needs }) => !needs.docker)
+const lightProjects = (): Project[] =>
+  PROJECTS.filter(({ name, needs }) => !needs.docker && name !== "runbook")
 
 let current: ChildProcess | undefined
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
@@ -96,7 +100,11 @@ const execute = (args: readonly string[], env: Record<string, string | undefined
   new Promise<number>((done, reject) => {
     const child = spawn(process.execPath, args, {
       cwd: ROOT,
-      env: { ...process.env, ...env },
+      env: Object.fromEntries(
+        Object.entries({ ...process.env, ...env }).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string"
+        )
+      ),
       stdio: "inherit",
     })
     current = child
@@ -138,14 +146,49 @@ ${result.stderr}`)
   pulled.add(image)
 }
 
-// The environment of a unit: its own variables, and no Docker or database that the project does not declare.
-export const childEnv = (project: Project, unit: Unit): Record<string, string | undefined> => ({
+// The environment of a unit: its own variables, no inherited runner-control variables and no Docker
+// or database that the project does not declare. Undefined entries are removed before spawning.
+export const childEnv = (
+  project: Project,
+  unit: Unit,
+  ambient: NodeJS.ProcessEnv = process.env
+): Record<string, string | undefined> => ({
   ...unit.env,
+  ASTRO_TELEMETRY_DISABLED:
+    unit.env.ASTRO_TELEMETRY_DISABLED ?? ambient.ASTRO_TELEMETRY_DISABLED ?? "1",
+  PORTFOLIO_NGINX_IMAGE: unit.env.PORTFOLIO_NGINX_IMAGE,
+  PORTFOLIO_RUNBOOK_MUTANTS: unit.env.PORTFOLIO_RUNBOOK_MUTANTS,
+  PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: unit.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX,
+  PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: unit.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL,
   ...(project.needs.docker
     ? {}
     : { PORTFOLIO_DOCKER_CONTEXT: undefined, DOCKER_HOST: "unix:///nonexistent/docker.sock" }),
   ...(project.needs.postgres ? {} : { TEST_DATABASE_URL: undefined }),
 })
+
+const evidenceLines = (path: string): unknown[] =>
+  existsSync(path)
+    ? readFileSync(path, "utf8")
+        .split("\n")
+        .filter((line) => line.length > 0)
+        .map((line) => {
+          try {
+            return JSON.parse(line) as unknown
+          } catch {
+            return line
+          }
+        })
+    : []
+
+const evidenceJson = (path: string): unknown => {
+  if (!existsSync(path)) return undefined
+  const text = readFileSync(path, "utf8")
+  try {
+    return JSON.parse(text) as unknown
+  } catch {
+    return text
+  }
+}
 
 const runUnit = async (unit: Unit): Promise<UnitReport> => {
   const project = runnerOf(unit)
@@ -164,6 +207,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         "default",
         "json",
         ...(process.env.GITHUB_ACTIONS ? ["github-actions"] : []),
+        "./scripts/suite-vitest-reporter.mts",
       ]
       exitCode = await execute(
         [
@@ -174,6 +218,8 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         ],
         {
           ...env,
+          PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: join(directory, "vitest-setup.jsonl"),
+          PORTFOLIO_SUITE_VITEST_REPORTER_EVIDENCE: join(directory, "vitest-reporter.jsonl"),
           NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
         }
       )
@@ -218,17 +264,40 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         json: readFileSync(join(directory, name), "utf8"),
       }))
     const text = project.runner === "node" ? outputs.join("") : read()
-    const files =
-      project.runner === "playwright"
-        ? parsePlaywright(documents, "apps/web/e2e", context)
-        : text === undefined
-          ? []
-          : project.runner === "vitest"
-            ? parseVitest(text, context)
-            : parseNode(text, context)
+    let evidence: UnitReport["evidence"] | undefined
+    let files: UnitReport["files"]
+    if (project.runner === "playwright") {
+      const evidenceModes = readdirSync(directory)
+        .filter((name) => name.endsWith(".evidence"))
+        .map((name) => name.slice(0, -".evidence".length))
+      const modes = [...new Set([...documents.map(({ mode }) => mode), ...evidenceModes])].sort()
+      const playwrightEvidence = modes.map((mode) => ({
+        mode,
+        evidence: evidenceJson(join(directory, `${mode}.evidence`)),
+      }))
+      evidence = { playwright: { documents: playwrightEvidence } }
+      files = parsePlaywright(documents, "apps/web/e2e", context, playwrightEvidence)
+    } else if (project.runner === "vitest") {
+      const vitestEvidence = {
+        setup: evidenceLines(join(directory, "vitest-setup.jsonl")),
+        reporter: evidenceLines(join(directory, "vitest-reporter.jsonl")),
+      }
+      evidence = { vitest: vitestEvidence }
+      files = text === undefined ? [] : parseVitest(text, context, vitestEvidence)
+    } else {
+      files = text === undefined ? [] : parseNode(text, context)
+    }
     const { project: name, part, filters } = unit
     return {
-      ...{ project: name, part, exitCode, durationMs: Date.now() - startedAt, context, files },
+      ...{
+        project: name,
+        part,
+        exitCode,
+        durationMs: Date.now() - startedAt,
+        context,
+        files,
+        ...(evidence === undefined ? {} : { evidence }),
+      },
       ...(filters ? { filters } : {}),
     }
   } finally {
@@ -252,6 +321,11 @@ const annotate = (problems: readonly string[]): void => {
   for (const problem of problems) {
     console.error(process.env.GITHUB_ACTIONS ? `::error::${problem}` : problem)
   }
+}
+
+const errorText = (error: unknown): string => {
+  const text = error instanceof Error ? error.message : String(error)
+  return text.trim().length > 0 ? text : "unknown error"
 }
 
 const runProjects = async (jobs: readonly Job[], names: readonly string[]): Promise<boolean> => {
@@ -293,6 +367,19 @@ const runLocal = async (units: readonly Unit[]): Promise<boolean> => {
   return reports.every(({ exitCode }) => exitCode === 0)
 }
 
+const isDirectory = (path: string): boolean => {
+  try {
+    return statSync(path).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+const normalizeSelector = (raw: string): string => raw.replace(/^\.\//, "").replace(/\/+$/, "")
+
+// Local selection is deliberately separate from the CI plan. The runbook mutation sweep is never
+// implicit (neither an empty selection, changed/quick nor a broad directory), and an explicit local
+// runbook selection runs only one ordinary sample process without the full-sweep environment.
 export const selectUnits = (
   targets: readonly string[],
   part: string | undefined,
@@ -301,78 +388,106 @@ export const selectUnits = (
   files: ReadonlyMap<string, string[]> = classify(readSources(), projects)
 ): Unit[] => {
   const names = new Set(projects.map(({ name }) => name))
-  const named = targets.filter((target) => names.has(target))
-  const selectors = targets.filter((target) => !names.has(target))
-  const explicitProjects = new Set(named)
-  const allSelectorsUsed = new Set<string>()
-  const units = projects.flatMap((project) => {
-    const own = files.get(project.name) ?? []
-    const wholeByDefault = targets.length === 0 && !project.needs.docker
-    const namedProject = explicitProjects.has(project.name)
-    if (!namedProject && !wholeByDefault && selectors.length === 0) return []
-    let selected: string[]
-    if (wholeByDefault || (namedProject && selectors.length === 0)) {
-      selected = own
-    } else {
-      selected = []
-      for (const raw of selectors) {
-        const target = raw.replace(/^\.\//, "")
-        const matched = own.filter((file) => file.includes(target))
-        if (matched.length === 0 && !namedProject) continue
-        if (matched.length === 1) {
-          const only = matched[0]
-          if (only) selected.push(only)
-          allSelectorsUsed.add(raw)
-          continue
-        }
-        if (matched.length > 1) {
-          const directory = resolve(ROOT, target)
-          if (existsSync(directory) && readdirSyncStat(directory)) {
-            selected.push(...matched)
-            allSelectorsUsed.add(raw)
-            continue
-          }
-          const where = namedProject ? project.name : "the workspace"
-          throw new Error(
-            `selection "${raw}" is ambiguous in ${where} and would run several files without a directory path:\n${matched.map((file) => `  ${file}`).join("\n")}`
-          )
-        }
-        if (namedProject) throw new Error(`no file of ${project.name} matches "${raw}"`)
+  const named = new Set(targets.filter((target) => names.has(target)))
+  const selectors = targets.filter((target) => !names.has(target)).map(normalizeSelector)
+  const ownOf = (project: Project): string[] => files.get(project.name) ?? []
+  const selected = new Map<string, Set<string>>()
+  const choose = (projectName: string, own: readonly string[]): void => {
+    const set = selected.get(projectName) ?? new Set<string>()
+    for (const file of own) set.add(file)
+    selected.set(projectName, set)
+  }
+  const isExactRunbook = (raw: string): boolean => raw === RUNBOOK_FILE
+  const runbookExplicit = named.has("runbook") || selectors.some(isExactRunbook)
+
+  if (selectors.length === 0) {
+    if (targets.length === 0) {
+      for (const project of projects) {
+        if (!project.needs.docker && project.name !== "runbook")
+          choose(project.name, ownOf(project))
       }
-      selected = [...new Set(selected)]
+    } else {
+      for (const project of projects) {
+        if (!named.has(project.name)) continue
+        if (project.name === "runbook") {
+          if (ownOf(project).length === 0) continue
+          choose(
+            project.name,
+            [RUNBOOK_FILE].filter((file) => ownOf(project).includes(file))
+          )
+        } else {
+          choose(project.name, ownOf(project))
+        }
+      }
     }
-    if (selected.length === 0) return []
-    if (project.runner === "playwright") {
-      if (selectors.length > 0) {
+  } else {
+    for (const raw of selectors) {
+      if (raw.length === 0) throw new Error("empty test selection")
+      const candidates = projects
+        .filter((project) =>
+          named.size > 0
+            ? named.has(project.name)
+            : project.name !== "runbook" || isExactRunbook(raw)
+        )
+        .flatMap((project) => ownOf(project).map((file) => ({ project, file })))
+      const exact = candidates.filter(({ file }) => file === raw)
+      let matched = exact
+      if (matched.length === 0) {
+        const directoryPath = resolve(ROOT, raw)
+        if (isDirectory(directoryPath)) {
+          matched = candidates.filter(({ file }) => file.startsWith(`${raw}/`))
+        } else {
+          matched = candidates.filter(({ file }) => file.includes(raw))
+        }
+      }
+      if (matched.length === 0) {
+        if (named.size > 0) throw new Error(`no file of ${[...named].join(", ")} matches "${raw}"`)
+        throw new Error(`no test matches ${raw}`)
+      }
+      if (matched.length > 1 && !isDirectory(resolve(ROOT, raw))) {
+        const where = named.size > 0 ? [...named].join(", ") : "the workspace"
         throw new Error(
-          "Playwright e2e runs the whole release suite; a partial file selection would run every spec and mode. Use pnpm test:e2e (whole) or select another project."
+          `selection "${raw}" is ambiguous in ${where} and would run several files without a directory path:\n${matched.map(({ file }) => `  ${file}`).join("\n")}`
         )
       }
+      for (const { project, file } of matched) choose(project.name, [file])
+    }
+  }
+
+  const units: Unit[] = []
+  for (const project of projects) {
+    const own = ownOf(project)
+    const picked = [...(selected.get(project.name) ?? [])]
+    if (picked.length === 0) continue
+    if (project.name === "runbook") {
+      if (!runbookExplicit) continue
+      const file = picked.includes(RUNBOOK_FILE) ? RUNBOOK_FILE : picked[0]
+      if (file !== undefined) {
+        units.push({ project: project.name, part: "local", files: [file], env: {} })
+      }
+      continue
+    }
+    if (project.runner === "playwright" && selectors.length > 0) {
+      throw new Error(
+        "Playwright e2e runs the whole release suite; a partial file selection would run every spec and mode. Use pnpm test:e2e (whole) or select another project."
+      )
     }
     if (project.division.kind === "shards" && part === undefined) {
-      return [{ project: project.name, part: "local", files: selected, env: {} }]
+      units.push({ project: project.name, part: "local", files: picked, env: {} })
+      continue
     }
-    const units = divide(project, own, durations)
+    const divided = divide(project, own, durations)
       .filter((unit) => part === undefined || unit.part === part)
-      .map((unit) => ({ ...unit, files: unit.files.filter((file) => selected.includes(file)) }))
+      .map((unit) => ({ ...unit, files: unit.files.filter((file) => picked.includes(file)) }))
       .filter((unit) => unit.files.length > 0)
-    if (part !== undefined && units.length === 0)
+    if (part !== undefined && divided.length === 0) {
       throw new Error(`no part ${part} in ${project.name}`)
-    return units
-  })
-  // Named projects are valid; build a precise error for selectors that matched nothing.
-  const unmatched = selectors.filter((selector) => !allSelectorsUsed.has(selector))
-  if (unmatched.length > 0 && named.length === 0) {
-    throw new Error(`no test matches ${unmatched.join(", ")}`)
-  }
-  if (unmatched.length > 0 && named.length > 0) {
-    throw new Error(`no test matches ${unmatched.join(", ")} in ${named.join(", ")}`)
+    }
+    units.push(...divided)
   }
   if (units.length === 0) throw new Error("no test to run")
   return units
 }
-
-const readdirSyncStat = (path: string): boolean => statSync(path).isDirectory()
 
 const readStdin = (): string => {
   try {
@@ -382,6 +497,53 @@ const readStdin = (): string => {
   }
 }
 
+export type QuickSelection = {
+  chosen: string[]
+  left: { file: string; reason: string }[]
+}
+
+// Conservative quick/pre-push choice: only a positive measured duration is a budgetable test. A
+// missing measurement or a rounded zero is left to the CI with an explicit reason and command.
+export const quickSelection = (
+  candidates: readonly string[],
+  durations: Durations,
+  limit = QUICK_LIMIT_SECONDS
+): QuickSelection => {
+  const measured = (file: string): number | undefined => {
+    const value = durations[file]
+    return value !== undefined && Number.isFinite(value) && value > 0 ? value : undefined
+  }
+  const ordered = [...candidates].sort((a, b) => {
+    const left = measured(a) ?? Number.POSITIVE_INFINITY
+    const right = measured(b) ?? Number.POSITIVE_INFINITY
+    return left === right ? a.localeCompare(b) : left - right
+  })
+  let budget = limit
+  const chosen: string[] = []
+  const left: { file: string; reason: string }[] = []
+  for (const file of ordered) {
+    const seconds = measured(file)
+    if (seconds === undefined) {
+      const value = durations[file]
+      left.push({
+        file,
+        reason:
+          value === undefined
+            ? "no measured duration"
+            : "rounded zero duration is not a measurement",
+      })
+      continue
+    }
+    if (budget - seconds < 0) {
+      left.push({ file, reason: "over the quick budget" })
+      continue
+    }
+    budget -= seconds
+    chosen.push(file)
+  }
+  return { chosen, left }
+}
+
 const runChangedFiles = async (changed: readonly string[], quick: boolean): Promise<boolean> => {
   const files = classify(readSources())
   const durations = readDurations()
@@ -389,17 +551,29 @@ const runChangedFiles = async (changed: readonly string[], quick: boolean): Prom
   const candidates = lightProjects().filter(({ name }) => !quick || name !== "infra")
   const ofProject = (name: string) =>
     (files.get(name) ?? []).filter((file) => affected.includes(file))
-  let budget = quick ? QUICK_LIMIT_SECONDS : Infinity
-  const seconds = (file: string): number => durations[file] ?? UNKNOWN_SECONDS
-  const chosen = new Set(
-    candidates
-      .flatMap(({ name }) => ofProject(name))
-      .sort((a, b) => seconds(a) - seconds(b))
-      .filter((file) => (budget -= seconds(file)) >= 0)
-  )
+  const ordered = candidates.flatMap(({ name }) => ofProject(name))
+  const quickChoice = quick
+    ? quickSelection(ordered, durations)
+    : { chosen: ordered, left: [] as { file: string; reason: string }[] }
+  const chosen = new Set(quickChoice.chosen)
+  const quickReasons = new Map(quickChoice.left.map(({ file, reason }) => [file, reason]))
+  const candidateSet = new Set(ordered)
   const left = affected.filter((file) => !chosen.has(file))
   if (left.length > 0) {
-    console.log(`Left to the CI (${left.length}):\n${left.map((file) => `  ${file}`).join("\n")}`)
+    console.log(`Left to the CI (${left.length}):`)
+    for (const file of left) {
+      const reason = quick
+        ? !candidateSet.has(file)
+          ? "CI-only project or runbook"
+          : (quickReasons.get(file) ??
+            (durations[file] === undefined
+              ? "no measured duration"
+              : durations[file] <= 0
+                ? "rounded zero duration is not a measurement"
+                : "over the quick budget"))
+        : "not selected"
+      console.log(`  ${file} (${reason}) — run directly: pnpm test ${file}`)
+    }
   }
   if (chosen.size === 0) {
     console.log("No test to run here.")
@@ -418,7 +592,13 @@ const runChanged = async (base: string, quick: boolean): Promise<boolean> =>
 
 const runPush = async (): Promise<boolean> => {
   const input = readStdin()
-  const changed = changedFilesForPush(input)
+  let changed: string[]
+  try {
+    changed = verifyPushCheckout(input).changed
+  } catch (error) {
+    console.error(errorText(error))
+    return false
+  }
   const typecheck = await new Promise<number>((done, reject) => {
     const child = spawn("pnpm", ["type-check"], { cwd: ROOT, stdio: "inherit" })
     current = child
@@ -453,12 +633,20 @@ export const contextRuleFor = (context: {
   mode?: string
   project?: string
   slice?: string
+  browser?: string
+  database?: string
+  vitestProject?: string
+  workerEnvironment?: string
 }): unknown => {
   const environment = context.environment ?? []
   return context.variant !== undefined ||
     context.mode !== undefined ||
     context.project !== undefined ||
     context.slice !== undefined ||
+    context.browser !== undefined ||
+    context.database !== undefined ||
+    context.vitestProject !== undefined ||
+    context.workerEnvironment !== undefined ||
     environment.length > 0
     ? {
         ...(context.runner !== undefined ? { runner: context.runner } : {}),
@@ -466,6 +654,12 @@ export const contextRuleFor = (context: {
         ...(context.mode !== undefined ? { mode: context.mode } : {}),
         ...(context.project !== undefined ? { project: context.project } : {}),
         ...(context.slice !== undefined ? { slice: context.slice } : {}),
+        ...(context.browser !== undefined ? { browser: context.browser } : {}),
+        ...(context.database !== undefined ? { database: context.database } : {}),
+        ...(context.vitestProject !== undefined ? { vitestProject: context.vitestProject } : {}),
+        ...(context.workerEnvironment !== undefined
+          ? { workerEnvironment: context.workerEnvironment }
+          : {}),
         ...(environment.length > 0 ? { environment } : {}),
       }
     : undefined
@@ -567,49 +761,63 @@ const main = async (args: string[]): Promise<boolean> => {
         ...jobProblems(needs),
         ...planProblems(plan(), reports, exceptions),
       ]
-      const baseRef = resolveBaseRef()
+      const dispatch = process.env.GITHUB_EVENT_NAME === "workflow_dispatch"
+      let baseRef: BaseRef | undefined
+      let recovery: RecoveryDispatch | undefined
+      let repository: string | undefined
       let baseInventory: Inventory | undefined
       let baseExceptions: Exceptions | undefined
       let baseFailure: string | undefined
-      if (isBootstrapBase(baseRef.baseSha)) {
-        console.log(
-          `Bootstrap: base ${baseRef.baseSha} predates the suite gate; there is no inventory to compare yet.`
-        )
-      } else {
+      if (dispatch) {
         try {
-          baseInventory = readBaseInventory(baseRef)
-          baseExceptions = readBaseExceptions(baseRef.baseSha)
+          const found = recoveryDispatch()
+          if (found === undefined) throw new Error("workflow_dispatch did not request recovery")
+          recovery = found
+          repository = found.repository
+          console.log(
+            `Manual recovery: validating the complete tree of exact main SHA ${found.sha} for the inventory artifact.`
+          )
         } catch (error) {
-          baseFailure = error instanceof Error ? error.message : String(error)
+          baseFailure = errorText(error)
+          problems.push(`the manual recovery request is invalid: ${baseFailure}`)
+          repository = repositoryOf()
+        }
+      } else {
+        baseRef = resolveBaseRef()
+        repository = baseRef.repository
+        if (isBootstrapBase(baseRef.baseSha)) {
+          console.log(
+            `Bootstrap: base ${baseRef.baseSha} predates the suite gate; there is no inventory to compare yet.`
+          )
+        } else {
+          try {
+            baseInventory = readBaseInventory(baseRef)
+            baseExceptions = readBaseExceptions(baseRef.baseSha)
+          } catch (error) {
+            baseFailure = errorText(error)
+          }
         }
       }
       if (baseFailure !== undefined) {
         problems.push(`the base inventory is required and invalid: ${baseFailure}`)
       }
-      const head = (() => {
-        try {
-          return testedCommit()
-        } catch (error) {
-          console.log(
-            `Inventory not published: ${error instanceof Error ? error.message : String(error)}`
-          )
-          return {
-            commit: git(ROOT, ["rev-parse", "HEAD"]).trim(),
-            tree: git(ROOT, ["rev-parse", "HEAD^{tree}"]).trim(),
-          }
-        }
-      })()
-      let inventory: Inventory | undefined
+      let head: { commit: string; tree: string } | undefined
       try {
-        inventory = compileInventory(reports, {
-          repository: baseRef.repository,
-          commit: head.commit,
-          tree: head.tree,
-        })
+        head = testedCommit()
       } catch (error) {
-        problems.push(
-          `the reports of this run are not a valid inventory: ${error instanceof Error ? error.message : String(error)}`
-        )
+        problems.push(`the tested head cannot be certified for an inventory: ${errorText(error)}`)
+      }
+      let inventory: Inventory | undefined
+      if (head !== undefined && repository !== undefined) {
+        try {
+          inventory = compileInventory(reports, {
+            repository,
+            commit: head.commit,
+            tree: head.tree,
+          })
+        } catch (error) {
+          problems.push(`the reports of this run are not a valid inventory: ${errorText(error)}`)
+        }
       }
       if (baseInventory && inventory) {
         const compared = inventoryProblems(
@@ -619,20 +827,18 @@ const main = async (args: string[]): Promise<boolean> => {
           baseExceptions?.removals ?? []
         )
         problems.push(...inventoryProblemText(compared))
-        problems.push(removedEntriesText(compared))
+        const removed = removedEntriesText(compared)
+        if (removed.length > 0) problems.push(removed)
       }
-      const publishable =
+      const canPublish =
         baseFailure === undefined &&
         problems.length === 0 &&
         inventory !== undefined &&
-        (() => {
-          if (process.env.GITHUB_EVENT_NAME !== "pull_request") return true
-          const mergeTree = git(ROOT, ["rev-parse", "HEAD^{tree}"]).trim()
-          const headCommit = git(ROOT, ["rev-parse", "HEAD^2"]).trim()
-          const headTree = git(ROOT, ["rev-parse", `${headCommit}^{tree}`]).trim()
-          return mergeTree === headTree
-        })()
-      if (publishable && inventory) {
+        head !== undefined &&
+        (dispatch
+          ? recovery !== undefined && head.commit === recovery.sha && head.tree === recovery.tree
+          : true)
+      if (canPublish && inventory) {
         mkdirSync(join(ROOT, INVENTORY), { recursive: true })
         writeFileSync(join(ROOT, INVENTORY, "inventory.json"), `${JSON.stringify(inventory)}\n`)
       }

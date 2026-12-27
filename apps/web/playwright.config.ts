@@ -14,6 +14,8 @@ const jsonReporters = reportDirectory
       ] as const,
     ]
   : []
+const evidenceReporter = new URL("../../scripts/suite-playwright-reporter.mts", import.meta.url)
+  .pathname
 
 export default defineConfig({
   testDir: "e2e",
@@ -21,7 +23,7 @@ export default defineConfig({
   forbidOnly: Boolean(process.env.CI),
   // Fail without retries so a real browser or harness failure is never hidden.
   retries: 0,
-  reporter: [...ciReporters, ["list"], ...jsonReporters],
+  reporter: [...ciReporters, ["list"], ...jsonReporters, [evidenceReporter]],
   use: { baseURL, ignoreHTTPSErrors: true, trace: "retain-on-failure" },
   projects: [
     {

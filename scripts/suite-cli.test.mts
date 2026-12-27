@@ -1,0 +1,495 @@
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { describe, it } from "node:test"
+
+import { compileInventory, type JobReport } from "./suite-report.mts"
+import { ROOT } from "./suite-projects.mts"
+
+const REPO = "alfredo-petri/portfolio"
+const REPO_ID = 1157846958
+
+const git = (root: string, ...args: string[]): string => {
+  const result = spawnSync("git", args, { cwd: root, encoding: "utf8" })
+  assert.equal(result.status, 0, result.stderr)
+  return result.stdout
+}
+
+const write = (root: string, file: string, content: string): void => {
+  mkdirSync(dirname(join(root, file)), { recursive: true })
+  writeFileSync(join(root, file), content)
+}
+
+const commit = (root: string, message: string): string => {
+  git(root, "add", "-A")
+  git(
+    root,
+    "-c",
+    "user.name=test",
+    "-c",
+    "user.email=test@example.test",
+    "commit",
+    "--quiet",
+    "-m",
+    message
+  )
+  return git(root, "rev-parse", "HEAD").trim()
+}
+
+const copyRepository = (): string => {
+  const root = mkdtempSync(join(tmpdir(), "suite-cli-repo-"))
+  const listed = spawnSync(
+    "git",
+    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    { cwd: ROOT, encoding: "utf8" }
+  )
+  assert.equal(listed.status, 0, listed.stderr)
+  for (const file of listed.stdout.split("\0").filter(Boolean)) {
+    const source = join(ROOT, file)
+    if (!existsSync(source)) continue
+    const target = join(root, file)
+    mkdirSync(dirname(target), { recursive: true })
+    copyFileSync(source, target)
+  }
+  git(root, "init", "--quiet", "--initial-branch=main")
+  git(root, "config", "user.name", "test")
+  git(root, "config", "user.email", "test@example.test")
+  return root
+}
+
+const reportsScript = [
+  "import { writeFileSync, mkdirSync } from 'node:fs'",
+  "import { join, resolve } from 'node:path'",
+  "import { planJobs, readSources, readDurations, PROJECTS, readExceptions } from './scripts/suite-projects.mts'",
+  "import { makeContext, unitContext, PLAYWRIGHT_MODES } from './scripts/suite-report.mts'",
+  "const root = process.cwd()",
+  "const plan = planJobs(readSources(), readDurations())",
+  "const declarations = readExceptions().skips",
+  "const units = []",
+  "for (const job of plan) for (const unit of job.units) {",
+  "  const project = PROJECTS.find((p) => p.name === unit.project)",
+  "  if (!project) throw new Error('unknown project ' + unit.project)",
+  "  const context = unitContext(project, unit)",
+  "  const unique = [...new Set(unit.files)]",
+  "  const files = []",
+  "  const common = { project: unit.project, part: unit.part, exitCode: 0, durationMs: 1, context }",
+  "  if (unit.filters) common.filters = unit.filters",
+  "  if (project.runner === 'vitest') {",
+  "    const setup = []",
+  "    const reporter = []",
+  "    const outcomeContext = makeContext(context.runner, context.environment, { ...context, vitestProject: unit.project, workerEnvironment: 'node' })",
+  "    for (const file of unique) {",
+  "      setup.push({ testPath: resolve(root, file), environment: 'node' })",
+  "      reporter.push({ moduleId: resolve(root, file), project: unit.project })",
+  "      files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: 'synthetic ' + unit.part, context: outcomeContext, status: 'passed' }], failures: [] })",
+  "    }",
+  "    units.push({ ...common, files, evidence: { vitest: { setup, reporter } } })",
+  "  } else if (project.runner === 'playwright') {",
+  "    const documents = PLAYWRIGHT_MODES.map((mode) => ({ mode, evidence: { mode, projects: [{ name: 'desktop', browser: 'chromium' }, { name: 'tablet', browser: 'chromium' }, { name: 'mobile', browser: 'chromium' }] } }))",
+  "    for (const file of unique) {",
+  "      const outcomes = PLAYWRIGHT_MODES.map((mode) => ({ file, groups: [], title: 'synthetic ' + unit.part, context: makeContext('playwright', context.environment, { ...context, mode, project: 'desktop', browser: 'chromium' }), status: 'passed' }))",
+  "      for (const declaration of declarations.filter((item) => item.file === file)) {",
+  "        const rule = declaration.context",
+  "        if (!rule) continue",
+  "        outcomes.push({ file, groups: [...declaration.groups], title: declaration.title, context: makeContext('playwright', rule.environment ?? context.environment, { ...context, mode: rule.mode, project: rule.project, browser: rule.browser }), status: 'skipped' })",
+  "      }",
+  "      files.push({ file, durationMs: 1, outcomes, failures: [] })",
+  "    }",
+  "    units.push({ ...common, files, evidence: { playwright: { documents } } })",
+  "  } else {",
+  "    for (const file of unique) files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: 'synthetic ' + unit.part, context, status: 'passed' }], failures: [] })",
+  "    units.push({ ...common, files })",
+  "  }",
+  "}",
+  "mkdirSync(join(root, 'reports'), { recursive: true })",
+  "writeFileSync(join(root, 'reports', 'synthetic.json'), JSON.stringify({ job: 'synthetic', units }, null, 2) + '\\n')",
+  "const names = [...new Set(['plan', 'static', 'test', 'db', 'images', 'ci', ...plan.map((job) => job.name)])]",
+  "writeFileSync(join(root, 'needs.json'), JSON.stringify(Object.fromEntries(names.map((name) => [name, { result: 'success' }]))) + '\\n')",
+].join("\n")
+
+const generateReports = (root: string): JobReport[] => {
+  write(root, ".suite-reports.mjs", `${reportsScript}\n`)
+  const result = spawnSync(process.execPath, [".suite-reports.mjs"], {
+    cwd: root,
+    encoding: "utf8",
+  })
+  assert.equal(result.status, 0, result.stderr)
+  return [JSON.parse(readFileSync(join(root, "reports/synthetic.json"), "utf8")) as JobReport]
+}
+
+const fakeGh = (root: string): { bin: string; dir: string } => {
+  const bin = join(root, "fake-bin")
+  const dir = join(root, "fake-gh")
+  mkdirSync(bin, { recursive: true })
+  mkdirSync(dir, { recursive: true })
+  const script = join(bin, "gh")
+  writeFileSync(
+    script,
+    `#!/usr/bin/env node
+const fs = require("node:fs")
+const path = require("node:path")
+const args = process.argv.slice(2)
+const dir = process.env.FAKE_GH_DIR
+if (args.includes("--paginate")) {
+  process.stdout.write(fs.readFileSync(path.join(dir, "artifacts.jsonl"), "utf8"))
+} else if (/\\/actions\\/runs\\/\\d+$/.test(args[1] || "")) {
+  process.stdout.write(fs.readFileSync(path.join(dir, "run.json"), "utf8"))
+} else if (/\\/actions\\/artifacts\\/(\\d+)\\/zip$/.test(args[1] || "")) {
+  const id = args[1].match(/\\/actions\\/artifacts\\/(\\d+)\\/zip$/)[1]
+  process.stdout.write(fs.readFileSync(path.join(dir, "artifact-" + id + ".zip")))
+} else {
+  console.error("unexpected gh " + args.join(" "))
+  process.exit(1)
+}
+`
+  )
+  chmodSync(script, 0o755)
+  return { bin, dir }
+}
+
+const installArtifact = (
+  fake: { dir: string },
+  options: { artifactId: number; runId: number; sha: string; inventory: unknown }
+): void => {
+  const json = join(fake.dir, `inventory-${options.artifactId}.json`)
+  const zip = join(fake.dir, `artifact-${options.artifactId}.zip`)
+  writeFileSync(json, JSON.stringify(options.inventory))
+  const made = spawnSync(
+    "python3",
+    [
+      "-c",
+      "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n z.write(sys.argv[2], 'inventory.json')",
+      zip,
+      json,
+    ],
+    { encoding: "utf8" }
+  )
+  assert.equal(made.status, 0, made.stderr)
+  writeFileSync(
+    join(fake.dir, "artifacts.jsonl"),
+    `${JSON.stringify({
+      id: options.artifactId,
+      name: "test-inventory",
+      expired: false,
+      workflow_run: {
+        id: options.runId,
+        head_sha: options.sha,
+        head_repository_id: REPO_ID,
+        repository_id: REPO_ID,
+      },
+    })}\n`
+  )
+  writeFileSync(
+    join(fake.dir, "run.json"),
+    JSON.stringify({
+      id: options.runId,
+      path: ".github/workflows/ci.yml",
+      event: "push",
+      status: "completed",
+      conclusion: "success",
+      head_sha: options.sha,
+      head_branch: "main",
+      repository: { id: REPO_ID, full_name: REPO },
+      head_repository: { id: REPO_ID, full_name: REPO },
+    })
+  )
+}
+
+const runVerify = (
+  root: string,
+  fake: { dir: string; bin: string },
+  extraEnv: Record<string, string> = {}
+) => {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    PATH: `${fake.bin}:${process.env.PATH ?? ""}`,
+    FAKE_GH_DIR: fake.dir,
+    GITHUB_REPOSITORY: REPO,
+    NEEDS: readFileSync(join(root, "needs.json"), "utf8"),
+    ...extraEnv,
+  }
+  for (const name of [
+    "GITHUB_EVENT_NAME",
+    "GITHUB_HEAD_SHA",
+    "GITHUB_SHA",
+    "GITHUB_EVENT_BEFORE",
+  ]) {
+    if (!(name in extraEnv)) Reflect.deleteProperty(env, name)
+  }
+  const result = spawnSync(process.execPath, ["scripts/suite-run.mts", "verify", "reports"], {
+    cwd: root,
+    env,
+    encoding: "utf8",
+  })
+  return { ...result, combined: `${result.stdout}\n${result.stderr}` }
+}
+
+describe("CLI verify inventory provenance and recovery flows", () => {
+  it("passes equal and added successors, publishes a reusable next base and rejects unauthorized removal", () => {
+    const root = copyRepository()
+    try {
+      const base = commit(root, "base")
+      const baseTree = git(root, "rev-parse", "HEAD^{tree}").trim()
+      const baseReports = generateReports(root)
+      const baseInventory = compileInventory(baseReports, {
+        repository: REPO,
+        commit: base,
+        tree: baseTree,
+      })
+      const fake = fakeGh(root)
+      installArtifact(fake, { artifactId: 10, runId: 20, sha: base, inventory: baseInventory })
+
+      const equal = (() => {
+        git(root, "commit", "--allow-empty", "--quiet", "-m", "equal successor")
+        return git(root, "rev-parse", "HEAD").trim()
+      })()
+      const equalResult = runVerify(root, fake)
+      assert.equal(equalResult.status, 0, equalResult.combined)
+      assert.match(equalResult.stdout, /\| \*\*Total\*\*/)
+      const equalInventoryPath = join(root, "test-inventory/inventory.json")
+      assert.equal(existsSync(equalInventoryPath), true)
+      const equalInventory = JSON.parse(readFileSync(equalInventoryPath, "utf8"))
+      assert.equal(equalInventory.commit, equal)
+      assert.equal(equalInventory.tree, baseTree)
+      assert.deepEqual(equalInventory.counts, baseInventory.counts)
+
+      // A legitimate addition publishes a new candidate inventory.
+      const added = (() => {
+        write(
+          root,
+          "apps/api/src/cli-addition.test.ts",
+          `import { expect, it } from "vitest"\nit("addition", () => { expect(1).toBe(1) })\n`
+        )
+        return commit(root, "addition")
+      })()
+      const addedTree = git(root, "rev-parse", "HEAD^{tree}").trim()
+      generateReports(root)
+      installArtifact(fake, {
+        artifactId: 11,
+        runId: 21,
+        sha: equal,
+        inventory: equalInventory,
+      })
+      const addedResult = runVerify(root, fake)
+      assert.equal(addedResult.status, 0, addedResult.combined)
+      const addedInventory = JSON.parse(readFileSync(equalInventoryPath, "utf8"))
+      assert.equal(addedInventory.commit, added)
+      assert.equal(addedInventory.tree, addedTree)
+      assert.equal(addedInventory.counts.files, equalInventory.counts.files + 1)
+      assert.equal(addedInventory.counts.executed, equalInventory.counts.executed + 1)
+
+      // The new inventory serves as the next base; an unauthorized removal fails and publishes nothing.
+      rmSync(join(root, "apps/web/src/theme/theme.test.ts"))
+      commit(root, "unauthorized removal")
+      generateReports(root)
+      installArtifact(fake, {
+        artifactId: 12,
+        runId: 22,
+        sha: added,
+        inventory: addedInventory,
+      })
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const removedResult = runVerify(root, fake)
+      assert.equal(removedResult.status, 1, removedResult.combined)
+      assert.match(removedResult.combined, /no longer runs/)
+      assert.match(removedResult.combined, /theme\.test\.ts/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("refuses a pull request whose merge tree differs from its head tree without publishing", () => {
+    const root = copyRepository()
+    try {
+      const base = commit(root, "base")
+      const baseTree = git(root, "rev-parse", "HEAD^{tree}").trim()
+      write(root, "main-addition.txt", "main\n")
+      const main = commit(root, "main side")
+      const mainTree = git(root, "rev-parse", "HEAD^{tree}").trim()
+      const mainReports = generateReports(root)
+      const mainInventory = compileInventory(mainReports, {
+        repository: REPO,
+        commit: main,
+        tree: mainTree,
+      })
+      git(root, "checkout", "--quiet", "-b", "feature", base)
+      write(root, "feature-addition.txt", "feature\n")
+      const feature = commit(root, "feature side")
+      git(root, "checkout", "--quiet", "main")
+      git(root, "merge", "--quiet", "--no-edit", "--no-ff", "feature")
+      const merge = git(root, "rev-parse", "HEAD").trim()
+      assert.notEqual(merge, feature)
+      generateReports(root)
+      const fake = fakeGh(root)
+      installArtifact(fake, { artifactId: 13, runId: 23, sha: main, inventory: mainInventory })
+      const result = runVerify(root, fake, {
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_HEAD_SHA: feature,
+        GITHUB_BASE_SHA: main,
+      })
+      assert.equal(result.status, 1, result.combined)
+      assert.match(result.combined, /tested head cannot be certified/)
+      assert.match(result.combined, /differs from its head tree/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      void baseTree
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+  it("fails closed on an expired base in push and recovers only with confirmed main dispatch", () => {
+    const root = copyRepository()
+    try {
+      const base = commit(root, "base")
+      git(root, "commit", "--allow-empty", "--quiet", "-m", "current main")
+      const current = git(root, "rev-parse", "HEAD").trim()
+      const currentTree = git(root, "rev-parse", "HEAD^{tree}").trim()
+      const reports = generateReports(root)
+      const fake = fakeGh(root)
+      // An expired exact-base artifact cannot authorize a normal push.
+      installArtifact(fake, {
+        artifactId: 30,
+        runId: 40,
+        sha: base,
+        inventory: compileInventory(reports, {
+          repository: REPO,
+          commit: base,
+          tree: git(root, "rev-parse", `${base}^{tree}`).trim(),
+        }),
+      })
+      const artifactMeta = JSON.parse(
+        readFileSync(join(fake.dir, "artifacts.jsonl"), "utf8")
+      ) as Record<string, unknown>
+      artifactMeta.expired = true
+      writeFileSync(join(fake.dir, "artifacts.jsonl"), `${JSON.stringify(artifactMeta)}\n`)
+      const push = runVerify(root, fake, {
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_EVENT_BEFORE: base,
+        GITHUB_SHA: current,
+      })
+      assert.equal(push.status, 1, push.combined)
+      assert.match(push.combined, /expired/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+
+      // Invalid dispatch ref or SHA confirmation cannot bypass the gate.
+      for (const broken of [
+        { GITHUB_REF: "refs/heads/other", RECOVERY_SHA: current },
+        { GITHUB_REF: "refs/heads/main", RECOVERY_SHA: base },
+        { GITHUB_REF: "refs/heads/main", GITHUB_SHA: "0".repeat(40), RECOVERY_SHA: "0".repeat(40) },
+      ]) {
+        rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+        const rejected = runVerify(
+          root,
+          fake,
+          Object.assign(
+            {
+              GITHUB_EVENT_NAME: "workflow_dispatch",
+              GITHUB_REF: "refs/heads/main",
+              GITHUB_SHA: current,
+              RECOVERY_SHA: current,
+            },
+            broken
+          )
+        )
+        assert.equal(rejected.status, 1, rejected.combined)
+        assert.match(rejected.combined, /manual recovery request is invalid/)
+        assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      }
+
+      // The confirmed current-main dispatch recomposes its inventory while ignoring the expired base.
+      const recovered = runVerify(root, fake, {
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_SHA: current,
+        RECOVERY_SHA: current,
+      })
+      assert.equal(recovered.status, 0, recovered.combined)
+      assert.match(recovered.stdout, /Manual recovery: validating the complete tree/)
+      const inventory = JSON.parse(
+        readFileSync(join(root, "test-inventory/inventory.json"), "utf8")
+      )
+      assert.equal(inventory.commit, current)
+      assert.equal(inventory.tree, currentTree)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("CLI pre-push checkout protection", () => {
+  it("refuses divergent refs and dirty relevant worktree content before running typecheck", () => {
+    const root = copyRepository()
+    try {
+      const base = commit(root, "base")
+      write(root, "docs/pre-push-probe.md", "docs\n")
+      const docsHead = commit(root, "docs head")
+      git(root, "checkout", "--quiet", "-b", "other", base)
+      write(root, "src/other-tree.ts", "export const other = 1\n")
+      const other = commit(root, "other tree")
+      git(root, "checkout", "--quiet", "main")
+
+      const bin = mkdtempSync(join(tmpdir(), "suite-cli-bin-"))
+      const marker = join(bin, "pnpm-called")
+      const pnpm = join(bin, "pnpm")
+      writeFileSync(pnpm, `#!/bin/sh\ntouch "$FAKE_PNPM_MARKER"\nexit 0\n`)
+      chmodSync(pnpm, 0o755)
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        FAKE_PNPM_MARKER: marker,
+      }
+      const push = (input: string) => {
+        const result = spawnSync(process.execPath, ["scripts/suite-run.mts", "push"], {
+          cwd: root,
+          env,
+          encoding: "utf8",
+          input,
+        })
+        return { ...result, combined: `${result.stdout}\n${result.stderr}` }
+      }
+
+      const clean = push(`refs/heads/main ${docsHead} refs/heads/main ${base}\n`)
+      assert.equal(clean.status, 0, clean.combined)
+      assert.equal(existsSync(marker), true)
+
+      rmSync(marker, { force: true })
+      const divergent = push(`refs/heads/other ${other} refs/heads/other ${base}\n`)
+      assert.equal(divergent.status, 1, divergent.combined)
+      assert.match(divergent.combined, /Refusing pre-push: .*checkout HEAD/)
+      assert.equal(existsSync(marker), false)
+
+      write(root, "src/untracked.ts", "export const dirty = 1\n")
+      const dirty = push(`refs/heads/main ${docsHead} refs/heads/main ${base}\n`)
+      assert.equal(dirty.status, 1, dirty.combined)
+      assert.match(dirty.combined, /worktree modifies relevant files.*src\/untracked\.ts/)
+      assert.equal(existsSync(marker), false)
+      git(root, "add", "src/untracked.ts")
+      const staged = push(`refs/heads/main ${docsHead} refs/heads/main ${base}\n`)
+      assert.equal(staged.status, 1, staged.combined)
+      assert.match(staged.combined, /worktree modifies relevant files.*src\/untracked\.ts/)
+      assert.equal(existsSync(marker), false)
+      git(root, "reset", "--quiet", "HEAD", "--", "src/untracked.ts")
+      rmSync(join(root, "src/untracked.ts"))
+      // A branch deletion has no tree to compare and no changed files; typecheck still runs.
+      const deletion = push(
+        `(delete) 0000000000000000000000000000000000000000 refs/heads/gone ${base}\n`
+      )
+      assert.equal(deletion.status, 0, deletion.combined)
+      assert.equal(existsSync(marker), true)
+      rmSync(bin, { recursive: true, force: true })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})

@@ -12,16 +12,35 @@ export const EXCEPTIONS_FILE = "scripts/suite-exceptions.json"
 
 export type Runner = "vitest" | "node" | "playwright"
 export type OutcomeStatus = "passed" | "failed" | "skipped" | "todo"
+
+// Stable, relevant and secret-free environment dimensions. Test-DB credentials, release-state
+// temporary paths, CI tokens and shard index/total pairs are deliberately absent.
+export const CONTEXT_ENVIRONMENT_KEYS = [
+  "ASTRO_TELEMETRY_DISABLED",
+  "PORTFOLIO_NGINX_IMAGE",
+  "PORTFOLIO_RUNBOOK_MUTANTS",
+] as const
+export const CONTEXT_ENVIRONMENT_ALLOWLIST: ReadonlySet<string> = new Set(CONTEXT_ENVIRONMENT_KEYS)
+export const ALLOWED_BROWSERS = ["chromium", "firefox", "webkit"] as const
+export type BrowserName = (typeof ALLOWED_BROWSERS)[number]
+export const ALLOWED_DATABASES = ["postgres"] as const
+export type DatabaseName = (typeof ALLOWED_DATABASES)[number]
+
 export type ExecutionContext = {
   runner: Runner
-  // Sorted [key, value] pairs of the effective environment of the part; arrays keep unusual keys
-  // such as __proto__ safe in JSON.
+  // Sorted [key, value] pairs from the allowlist of the environment actually delivered to the
+  // process; arrays keep unusual keys safe in JSON without recording the whole environment.
   environment: [string, string][]
   // Declared variant (Nginx image), runtime mode and browser project (Playwright), or slice part.
   variant?: string
   mode?: string
   project?: string
   slice?: string
+  // Real browser or worker dimensions resolved by the runner, not only discovery/config guesses.
+  browser?: BrowserName
+  database?: DatabaseName
+  vitestProject?: string
+  workerEnvironment?: string
 }
 export type ContextRule = {
   runner?: Runner
@@ -30,6 +49,10 @@ export type ContextRule = {
   project?: string
   slice?: string
   environment?: [string, string][]
+  browser?: BrowserName
+  database?: DatabaseName
+  vitestProject?: string
+  workerEnvironment?: string
 }
 export type TestIdentity = { file: string; groups: string[]; title: string }
 export type SkipDeclaration = {
@@ -357,7 +380,18 @@ export type Exceptions = {
   support: SupportDeclaration[]
 }
 
-const contextKeys = ["runner", "variant", "mode", "project", "slice", "environment"] as const
+const contextKeys = [
+  "runner",
+  "variant",
+  "mode",
+  "project",
+  "slice",
+  "environment",
+  "browser",
+  "database",
+  "vitestProject",
+  "workerEnvironment",
+] as const
 
 const validateContext = (raw: unknown, where: string): ContextRule | undefined => {
   if (raw === undefined) return undefined
@@ -376,10 +410,29 @@ const validateContext = (raw: unknown, where: string): ContextRule | undefined =
   ) {
     throw new Error(`${EXCEPTIONS_FILE}: ${where} has invalid runner`)
   }
-  for (const key of ["variant", "mode", "project", "slice"] as const) {
-    if (value[key] !== undefined && typeof value[key] !== "string") {
+  for (const key of [
+    "variant",
+    "mode",
+    "project",
+    "slice",
+    "vitestProject",
+    "workerEnvironment",
+  ] as const) {
+    if (value[key] !== undefined && (typeof value[key] !== "string" || value[key].length === 0)) {
       throw new Error(`${EXCEPTIONS_FILE}: ${where} has invalid ${key}`)
     }
+  }
+  if (
+    value.workerEnvironment !== undefined &&
+    !/^[a-z][a-z0-9-]{0,63}$/.test(String(value.workerEnvironment))
+  ) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} has invalid workerEnvironment`)
+  }
+  if (value.browser !== undefined && !ALLOWED_BROWSERS.includes(value.browser as BrowserName)) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} has invalid browser`)
+  }
+  if (value.database !== undefined && !ALLOWED_DATABASES.includes(value.database as DatabaseName)) {
+    throw new Error(`${EXCEPTIONS_FILE}: ${where} has invalid database`)
   }
   if (value.environment !== undefined) {
     if (!Array.isArray(value.environment)) {
@@ -394,6 +447,9 @@ const validateContext = (raw: unknown, where: string): ContextRule | undefined =
         typeof entry[1] !== "string"
       ) {
         throw new Error(`${EXCEPTIONS_FILE}: ${where} has malformed environment entry`)
+      }
+      if (!CONTEXT_ENVIRONMENT_ALLOWLIST.has(entry[0])) {
+        throw new Error(`${EXCEPTIONS_FILE}: ${where} has unlisted environment key ${entry[0]}`)
       }
       if (keys.has(entry[0])) {
         throw new Error(`${EXCEPTIONS_FILE}: ${where} repeats environment key ${entry[0]}`)

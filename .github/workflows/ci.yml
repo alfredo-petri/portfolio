@@ -3,6 +3,12 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      confirm_sha:
+        description: Exact current main SHA to confirm the manual inventory recovery
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -30,8 +36,16 @@ jobs:
           node-version: 26
           package-manager-cache: false
       - id: plan
+        env:
+          RECOVERY_SHA: ${{ github.event.inputs.confirm_sha }}
         run: |
           set -o pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ] || [ -z "$RECOVERY_SHA" ] || [ "$RECOVERY_SHA" != "$GITHUB_SHA" ]; then
+              echo "Manual inventory recovery is only allowed on refs/heads/main with confirm_sha equal to the dispatched main SHA." >&2
+              exit 1
+            fi
+          fi
           node scripts/suite-run.mts plan | tee -a "$GITHUB_OUTPUT"
   static:
     runs-on: ubuntu-latest
@@ -280,11 +294,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # The inventory of a pull request records its head commit, never the synthetic merge.
           GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # On a push the exact previous main commit is github.event.before, never an ancestor.
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          # Manual recovery of the current main inventory requires this exact SHA confirmation.
+          RECOVERY_SHA: ${{ github.event.inputs.confirm_sha }}
       # The base of the next runs: written only by a complete one that tested its own commit.
       - uses: actions/upload-artifact@v4
         with:
           name: test-inventory
           path: test-inventory
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 90
           overwrite: true

@@ -13,11 +13,13 @@ import {
   type Project,
   type RemovalDeclaration,
   runbookProject,
+  ROOT,
   RUNBOOK_FILE,
   type Unit,
 } from "./suite-projects.mts"
 import {
   compileInventory,
+  contextEnvironment,
   contextKey,
   contextMatches,
   displayIdentity,
@@ -35,13 +37,15 @@ import {
   renderReport,
   unitContext,
   unitProblems,
+  PLAYWRIGHT_MODES,
   type FileReport,
   type JobReport,
   type Outcome,
+  type PlaywrightEvidenceDocument,
   type UnitReport,
+  type VitestEvidence,
 } from "./suite-report.mts"
-import { ROOT } from "./suite-projects.mts"
-
+import PlaywrightEvidenceReporter from "./suite-playwright-reporter.mts"
 const META = {
   repository: "alfredo-petri/portfolio",
   commit: "a".repeat(40),
@@ -800,8 +804,20 @@ describe("sliced runbook execution", () => {
       return [unit.part, context]
     })
   )
-  const makeOutcome = (part: string, title: string, status: OutcomeStatus): Outcome =>
-    outcome(RUNBOOK_FILE, title, status, groups, sliceContexts[part] ?? makeContext("vitest"))
+  const makeOutcome = (part: string, title: string, status: OutcomeStatus): Outcome => {
+    const base = sliceContexts[part] ?? makeContext("vitest")
+    return outcome(
+      RUNBOOK_FILE,
+      title,
+      status,
+      groups,
+      makeContext(base.runner, base.environment, {
+        ...base,
+        vitestProject: "runbook",
+        workerEnvironment: "node",
+      })
+    )
+  }
   const reportsWith = (change: (part: string) => Outcome[] | null): JobReport[] =>
     units.flatMap((unit) => {
       const records = change(unit.part)
@@ -825,6 +841,22 @@ describe("sliced runbook execution", () => {
               durationMs: 10,
               context: sliceContexts[unit.part] ?? makeContext("vitest"),
               files: [file],
+              evidence: {
+                vitest: {
+                  setup: [
+                    {
+                      testPath: join(ROOT, RUNBOOK_FILE),
+                      environment: "node",
+                    },
+                  ],
+                  reporter: [
+                    {
+                      moduleId: join(ROOT, RUNBOOK_FILE),
+                      project: "runbook",
+                    },
+                  ],
+                },
+              },
             },
           ],
         },
@@ -1009,5 +1041,483 @@ describe("sliced runbook execution", () => {
       ),
       true
     )
+  })
+})
+
+describe("real runner evidence and stable context dimensions", () => {
+  const nodeRun = (directory: string, files: string[], extra: string[] = []): string => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const output = join(directory, `node-${Math.random().toString(16).slice(2)}.jsonl`)
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    delete env.NODE_TEST_CONTEXT
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--test",
+        "--test-concurrency=1",
+        "--test-reporter=./scripts/suite-reporter.mts",
+        `--test-reporter-destination=${output}`,
+        "--test-reporter=spec",
+        "--test-reporter-destination=stdout",
+        ...extra,
+        ...files,
+      ],
+      { cwd: ROOT, env, encoding: "utf8" }
+    )
+    assert.equal(result.status, 0, result.stderr)
+    return readFileSync(output, "utf8")
+  }
+
+  it("keeps Node parent test chains when a nested test moves between parents", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-node-parents-"))
+    const file = join(directory, "parents.test.mjs")
+    try {
+      writeFileSync(
+        file,
+        `import { describe, it } from "node:test"
+        describe("suite", () => {
+          it("parent A", async (t) => { await t.test("inner", () => {}) })
+          it("parent B", async (t) => { await t.test("sibling", () => {}) })
+        })`
+      )
+      const beforeFile = parseNode(nodeRun(directory, [file]), ctx("node"))[0]
+      assert.ok(beforeFile)
+      writeFileSync(
+        file,
+        `import { describe, it } from "node:test"
+        describe("suite", () => {
+          it("parent A", async () => {})
+          it("parent B", async (t) => {
+            await t.test("inner", () => {})
+            await t.test("sibling", () => {})
+          })
+        })`
+      )
+      const afterFile = parseNode(nodeRun(directory, [file]), ctx("node"))[0]
+      assert.ok(afterFile)
+      const identity = (outcome: Outcome) => [outcome.groups, outcome.title, outcome.status]
+      assert.deepEqual(beforeFile.outcomes.map(identity), [
+        [["suite", "parent A"], "inner", "passed"],
+        [["suite"], "parent A", "passed"],
+        [["suite", "parent B"], "sibling", "passed"],
+        [["suite"], "parent B", "passed"],
+      ])
+      assert.deepEqual(afterFile.outcomes.map(identity), [
+        [["suite"], "parent A", "passed"],
+        [["suite", "parent B"], "inner", "passed"],
+        [["suite", "parent B"], "sibling", "passed"],
+        [["suite"], "parent B", "passed"],
+      ])
+      const base = inv(beforeFile.outcomes)
+      const current = inv(afterFile.outcomes)
+      const problems = inventoryProblems(base, current, noExceptions())
+      assert.equal(
+        problems.some(
+          ({ kind, groups, title }) =>
+            kind === "removed" &&
+            title === "inner" &&
+            JSON.stringify(groups) === JSON.stringify(["suite", "parent A"])
+        ),
+        true
+      )
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("does not mistake a test titled with its literal file path for the file marker", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-node-title-"))
+    const file = join(directory, "same-name.test.mjs")
+    try {
+      writeFileSync(
+        file,
+        `import { it } from "node:test"
+        it(import.meta.filename, () => {})`
+      )
+      const report = parseNode(nodeRun(directory, [file]), ctx("node"))[0]
+      assert.ok(report)
+      assert.equal(report.outcomes.length, 1)
+      assert.equal(report.outcomes[0]?.title, file)
+      assert.equal(report.outcomes[0]?.status, "passed")
+      assert.equal(report.failures.length, 0)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("captures real Vitest worker project and environment per file, including directives and all-skipped files", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-vitest-evidence-"))
+    const relDirectory = directory.slice(ROOT.length + 1)
+    const config = join(directory, "vitest.config.mjs")
+    const output = join(directory, "result.json")
+    const setupFile = join(directory, "setup.jsonl")
+    const reporterFile = join(directory, "reporter.jsonl")
+    const passFile = join(directory, "pass.test.ts")
+    const skippedFile = join(directory, "skipped.test.ts")
+    try {
+      writeFileSync(
+        config,
+        `export default { test: { projects: [{ test: {
+          name: "evidence", root: ${JSON.stringify(ROOT)},
+          include: [${JSON.stringify(`${relDirectory}/*.test.ts`)}],
+          environment: "node",
+          setupFiles: [${JSON.stringify(join(ROOT, "scripts/suite-vitest-evidence-setup.mts"))}],
+        } }] } }\n`
+      )
+      writeFileSync(
+        passFile,
+        `// @vitest-environment happy-dom
+        import { describe, expect, it } from "vitest"
+        describe("group", () => {
+          it("passes", () => { expect(1).toBe(1) })
+          it.skip("declared skip", () => {})
+        })`
+      )
+      writeFileSync(
+        skippedFile,
+        `// @vitest-environment node
+        import { describe, it } from "vitest"
+        describe.skip("all skipped", () => { it("hidden", () => {}) })`
+      )
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+        PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: setupFile,
+        PORTFOLIO_SUITE_VITEST_REPORTER_EVIDENCE: reporterFile,
+      }
+      const result = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          "run",
+          "--config",
+          config,
+          "--project",
+          "evidence",
+          `--outputFile.json=${output}`,
+          "--reporter=default",
+          "--reporter=json",
+          "--reporter=./scripts/suite-vitest-reporter.mts",
+          `${relDirectory}/pass.test.ts`,
+          `${relDirectory}/skipped.test.ts`,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(result.status, 0, result.stderr)
+      const ev = (path: string): unknown[] =>
+        readFileSync(path, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as unknown)
+      const evidence: VitestEvidence = { setup: ev(setupFile), reporter: ev(reporterFile) }
+      const project: Project = {
+        name: "evidence",
+        runner: "vitest",
+        summary: "",
+        include: [`${relDirectory}/*.test.ts`],
+        division: { kind: "shards", total: 1 },
+        needs: {},
+        timeout: 5,
+      }
+      const unit: Unit = {
+        project: "evidence",
+        part: "1/1",
+        files: [`${relDirectory}/pass.test.ts`, `${relDirectory}/skipped.test.ts`],
+        env: {},
+      }
+      const baseContext = unitContext(project, unit, {})
+      const files = parseVitest(readFileSync(output, "utf8"), baseContext, evidence)
+      assert.deepEqual(files.map(({ file }) => file).sort(), [
+        `${relDirectory}/pass.test.ts`,
+        `${relDirectory}/skipped.test.ts`,
+      ])
+      const allOutcomes = files.flatMap(({ outcomes }) => outcomes)
+      assert.equal(
+        allOutcomes.find(({ title }) => title === "passes")?.context.workerEnvironment,
+        "happy-dom"
+      )
+      assert.equal(
+        allOutcomes.find(({ title }) => title === "hidden")?.context.workerEnvironment,
+        "node"
+      )
+      assert.equal(
+        allOutcomes.find(({ title }) => title === "passes")?.context.vitestProject,
+        "evidence"
+      )
+      const skips = [
+        {
+          file: `${relDirectory}/pass.test.ts`,
+          groups: ["group"],
+          title: "declared skip",
+          reason: "declared",
+          context: {
+            runner: "vitest" as const,
+            environment: [["ASTRO_TELEMETRY_DISABLED", "1"]] as [string, string][],
+            vitestProject: "evidence",
+            workerEnvironment: "happy-dom",
+          },
+        },
+        {
+          file: `${relDirectory}/skipped.test.ts`,
+          groups: ["all skipped"],
+          title: "hidden",
+          reason: "declared",
+          context: {
+            runner: "vitest" as const,
+            environment: [["ASTRO_TELEMETRY_DISABLED", "1"]] as [string, string][],
+            vitestProject: "evidence",
+            workerEnvironment: "node",
+          },
+        },
+      ]
+      const unitReport: UnitReport = {
+        project: "evidence",
+        part: "1/1",
+        exitCode: 0,
+        durationMs: 1,
+        context: baseContext,
+        files,
+        evidence: { vitest: evidence },
+      }
+      assert.deepEqual(unitProblems(unit, unitReport, skips, project, baseContext), [])
+      // Missing evidence, duplicate evidence, divergent evidence and wrong project all fail.
+      assert.match(
+        unitProblems(
+          unit,
+          {
+            ...unitReport,
+            evidence: { vitest: { setup: evidence.setup.slice(1), reporter: evidence.reporter } },
+          },
+          skips,
+          project,
+          baseContext
+        ).join("\n"),
+        /missing setup worker environment evidence/
+      )
+      assert.match(
+        unitProblems(
+          unit,
+          {
+            ...unitReport,
+            evidence: {
+              vitest: {
+                setup: [...evidence.setup, ...evidence.setup],
+                reporter: evidence.reporter,
+              },
+            },
+          },
+          skips,
+          project,
+          baseContext
+        ).join("\n"),
+        /duplicate setup evidence|divergent setup evidence/
+      )
+      const wrongProject = evidence.reporter.map((entry) => ({
+        ...(entry as Record<string, unknown>),
+        project: "other",
+      }))
+      assert.match(
+        unitProblems(
+          unit,
+          {
+            ...unitReport,
+            evidence: { vitest: { setup: evidence.setup, reporter: wrongProject } },
+          },
+          skips,
+          project,
+          baseContext
+        ).join("\n"),
+        /project divergence/
+      )
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("records only allowlisted effective environment and PG/project context dimensions", () => {
+    const project: Project = {
+      name: "db",
+      runner: "vitest",
+      summary: "",
+      include: ["db/*.test.ts"],
+      division: { kind: "shards", total: 1 },
+      needs: { postgres: true, docker: true },
+      timeout: 5,
+    }
+    const unit: Unit = { project: "db", part: "local", files: ["db/a.test.ts"], env: {} }
+    const context = unitContext(project, unit, {
+      ASTRO_TELEMETRY_DISABLED: "0",
+      SECRET_TOKEN: "do-not-record",
+      PORTFOLIO_RUNBOOK_MUTANTS: "all",
+    })
+    assert.deepEqual(
+      contextEnvironment(
+        {},
+        {
+          ASTRO_TELEMETRY_DISABLED: "0",
+          SECRET_TOKEN: "do-not-record",
+          PORTFOLIO_RUNBOOK_MUTANTS: "all",
+        }
+      ),
+      [["ASTRO_TELEMETRY_DISABLED", "0"]]
+    )
+    assert.deepEqual(context.environment, [["ASTRO_TELEMETRY_DISABLED", "0"]])
+    assert.equal(context.database, "postgres")
+    assert.equal(context.vitestProject, "db")
+    const nginx = unitContext(
+      {
+        name: "nginx",
+        runner: "node",
+        summary: "",
+        include: [],
+        division: {
+          kind: "variants",
+          variants: {
+            "1.28.3": { PORTFOLIO_NGINX_IMAGE: "nginx-old" },
+            "1.29": { PORTFOLIO_NGINX_IMAGE: "nginx-new" },
+          },
+        },
+        needs: { docker: true },
+        timeout: 5,
+      },
+      {
+        project: "nginx",
+        part: "1.28.3",
+        files: [],
+        env: { PORTFOLIO_NGINX_IMAGE: "nginx-old", SECRET_TOKEN: "hidden" },
+      },
+      { PORTFOLIO_RUNBOOK_MUTANTS: "all", ASTRO_TELEMETRY_DISABLED: "1" }
+    )
+    assert.deepEqual(nginx.environment, [
+      ["ASTRO_TELEMETRY_DISABLED", "1"],
+      ["PORTFOLIO_NGINX_IMAGE", "nginx-old"],
+    ])
+    assert.equal(nginx.variant, "1.28.3")
+  })
+
+  it("requires resolved Playwright browser evidence for every mode and catches same-name browser swaps", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-pw-evidence-"))
+    const saved = {
+      report: process.env.PORTFOLIO_E2E_REPORT_DIR,
+      mode: process.env.PORTFOLIO_E2E_MODE,
+    }
+    try {
+      process.env.PORTFOLIO_E2E_REPORT_DIR = directory
+      process.env.PORTFOLIO_E2E_MODE = "production"
+      new PlaywrightEvidenceReporter().onBegin({
+        projects: [
+          { name: "desktop", use: { browserName: "firefox" } },
+          { name: "tablet", use: { defaultBrowserType: "chromium" } },
+        ],
+      })
+      const recorded = JSON.parse(readFileSync(join(directory, "production.evidence"), "utf8"))
+      assert.deepEqual(recorded, {
+        mode: "production",
+        projects: [
+          { name: "desktop", browser: "firefox" },
+          { name: "tablet", browser: "chromium" },
+        ],
+      })
+      const specFile = "apps/web/e2e/browser.spec.ts"
+      const project: Project = {
+        name: "e2e",
+        runner: "playwright",
+        summary: "",
+        include: ["apps/web/e2e/*.spec.ts"],
+        division: { kind: "shards", total: 1 },
+        needs: { install: true, docker: true, browsers: true },
+        timeout: 20,
+      }
+      const unit: Unit = { project: "e2e", part: "1/1", files: [specFile], env: {} }
+      const baseContext = unitContext(project, unit, {})
+      const documents = PLAYWRIGHT_MODES.map((mode) => ({
+        mode,
+        json: JSON.stringify({
+          suites: [
+            {
+              title: "browser spec",
+              file: "browser.spec.ts",
+              specs: [
+                {
+                  title: "changes browser",
+                  tests: [
+                    { projectName: "desktop", status: "expected", results: [{ duration: 1 }] },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      }))
+      const evidenceDocuments: PlaywrightEvidenceDocument[] = PLAYWRIGHT_MODES.map((mode) => ({
+        mode,
+        evidence: {
+          mode,
+          projects: [
+            { name: "desktop", browser: "firefox" },
+            { name: "tablet", browser: "chromium" },
+          ],
+        },
+      }))
+      const files = parsePlaywright(documents, "apps/web/e2e", baseContext, evidenceDocuments)
+      assert.deepEqual(
+        files[0]?.outcomes.map(({ context }) => [context.mode, context.project, context.browser]),
+        PLAYWRIGHT_MODES.map((mode) => [mode, "desktop", "firefox"])
+      )
+      const report: UnitReport = {
+        project: "e2e",
+        part: "1/1",
+        exitCode: 0,
+        durationMs: 1,
+        context: baseContext,
+        files,
+        evidence: { playwright: { documents: evidenceDocuments } },
+      }
+      assert.deepEqual(unitProblems(unit, report, [], project, baseContext), [])
+      assert.match(
+        unitProblems(
+          unit,
+          { ...report, evidence: { playwright: { documents: evidenceDocuments.slice(1) } } },
+          [],
+          project,
+          baseContext
+        ).join("\n"),
+        /missing Playwright evidence for mode production/
+      )
+      const swapped = evidenceDocuments.map((document) =>
+        document.mode === "preview"
+          ? {
+              mode: document.mode,
+              evidence: {
+                mode: "preview",
+                projects: [
+                  { name: "desktop", browser: "chromium" },
+                  { name: "tablet", browser: "chromium" },
+                ],
+              },
+            }
+          : document
+      )
+      assert.match(
+        unitProblems(
+          unit,
+          { ...report, evidence: { playwright: { documents: swapped } } },
+          [],
+          project,
+          baseContext
+        ).join("\n"),
+        /unexpected context/
+      )
+    } finally {
+      if (saved.report === undefined) delete process.env.PORTFOLIO_E2E_REPORT_DIR
+      else process.env.PORTFOLIO_E2E_REPORT_DIR = saved.report
+      if (saved.mode === undefined) delete process.env.PORTFOLIO_E2E_MODE
+      else process.env.PORTFOLIO_E2E_MODE = saved.mode
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })

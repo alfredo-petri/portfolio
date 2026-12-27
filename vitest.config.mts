@@ -7,6 +7,8 @@ import { relative } from "node:path"
 
 import { classify, readSources, ROOT } from "./scripts/suite-projects.mts"
 
+const evidenceSetup = new URL("./scripts/suite-vitest-evidence-setup.mts", import.meta.url).pathname
+
 const files = classify(readSources())
 const filesOf = (project: string): string[] => files.get(project) ?? []
 
@@ -29,7 +31,7 @@ export default {
           root: ROOT,
           environment: "node",
           include: filesOf("functional"),
-          setupFiles: ["./scripts/suite-functional-setup.mts"],
+          setupFiles: ["./scripts/suite-functional-setup.mts", evidenceSetup],
         },
       },
       {
@@ -52,6 +54,7 @@ export default {
           root: ROOT,
           environment: "node",
           include: filesOf("db"),
+          setupFiles: [evidenceSetup],
           globalSetup: ["./packages/db/src/testing/global-setup.ts"],
           testTimeout: 30_000,
           hookTimeout: 60_000,
@@ -66,6 +69,7 @@ export default {
                 root: ROOT,
                 environment: "node",
                 include: filesOf("runbook"),
+                setupFiles: [evidenceSetup],
                 testTimeout: 1_200_000,
                 hookTimeout: 1_200_000,
               },

@@ -2,9 +2,7 @@
 // repository. There is no fallback to an ancestor: the base must have its own complete inventory,
 // except for the single real adoption commit that predates the suite gate.
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { inflateRawSync } from "node:zlib"
 
 import { git } from "./suite-files.mts"
 import { type Exceptions, EXCEPTIONS_FILE, parseExceptions, ROOT } from "./suite-projects.mts"
@@ -57,20 +55,97 @@ export type BaseRef = {
   repository: string
 }
 
-const repositoryFromGit = (root: string): string => {
+export const repositoryFromGit = (root: string): string => {
   const remote = git(root, ["remote", "get-url", "origin"]).trim()
   const match = /github\.com[:/]([^/]+\/[^/.]+)(?:\.git)?$/.exec(remote)
   if (!match?.[1]) throw new Error(`cannot determine the repository from origin: ${remote}`)
   return match[1]
 }
 
+export const repositoryOf = (root = ROOT, env: NodeJS.ProcessEnv = process.env): string =>
+  env.GITHUB_REPOSITORY ?? repositoryFromGit(root)
+
+const errorText = (error: unknown): string => {
+  const text = error instanceof Error ? error.message : String(error)
+  return text.trim().length > 0 ? text : "unknown error"
+}
+
+export type RecoveryDispatch = { sha: string; tree: string; repository: string }
+
+// Manual recovery is only the Product CI workflow_dispatch on the current main commit. The caller
+// must confirm the exact SHA in the workflow input; other refs, missing input, invalid or zero SHAs
+// cannot reconstruct a base inventory or stand in for a pull-request/push run.
+export const recoveryDispatch = (
+  root = ROOT,
+  env: NodeJS.ProcessEnv = process.env
+): RecoveryDispatch | undefined => {
+  if (env.GITHUB_EVENT_NAME !== "workflow_dispatch") return undefined
+  const problems: string[] = []
+  if (env.GITHUB_REF !== "refs/heads/main") {
+    problems.push(`ref ${String(env.GITHUB_REF)} is not refs/heads/main`)
+  }
+  const sha = env.GITHUB_SHA?.trim() ?? ""
+  if (!/^[0-9a-f]{40}$/.test(sha) || /^0+$/.test(sha)) {
+    problems.push("GITHUB_SHA is missing, zero or not a full commit SHA")
+  }
+  const confirm = env.RECOVERY_SHA?.trim() ?? ""
+  if (!/^[0-9a-f]{40}$/.test(confirm) || /^0+$/.test(confirm)) {
+    problems.push("confirm_sha (RECOVERY_SHA) is missing, zero or not a full commit SHA")
+  } else if (sha.length > 0 && confirm !== sha) {
+    problems.push(`confirm_sha ${confirm} differs from the dispatched SHA ${sha}`)
+  }
+  const head = git(root, ["rev-parse", "HEAD"]).trim()
+  const tree = git(root, ["rev-parse", "HEAD^{tree}"]).trim()
+  if (sha.length > 0 && head !== sha) {
+    problems.push(`checked-out HEAD ${head} differs from the dispatched SHA ${sha}`)
+  }
+  if (confirm.length > 0 && head !== confirm) {
+    problems.push(`confirm_sha ${confirm} differs from checked-out HEAD ${head}`)
+  }
+  if (problems.length > 0) {
+    throw new Error(`manual inventory recovery rejected: ${problems.join("; ")}`)
+  }
+  return {
+    sha: head,
+    tree,
+    repository: env.GITHUB_REPOSITORY ?? repositoryFromGit(root),
+  }
+}
+
 // In a pull-request checkout HEAD is the merge commit tested; HEAD^1 is the exact base branch commit.
-// In a main push HEAD^1 is the previous main commit. The head SHA for the artifact is never the merge
-// SHA on a pull request.
+// In a main push the exact previous main commit is github.event.before: never HEAD^1 from another
+// history or an ancestor found later. The head SHA for the artifact is never the merge SHA on a PR.
 export const resolveBaseRef = (root = ROOT, env: NodeJS.ProcessEnv = process.env): BaseRef => {
+  const repository = env.GITHUB_REPOSITORY ?? repositoryFromGit(root)
+  if (env.GITHUB_EVENT_NAME === "push") {
+    const before = env.GITHUB_EVENT_BEFORE?.trim() ?? ""
+    if (!/^[0-9a-f]{40}$/.test(before) || /^0+$/.test(before)) {
+      throw new Error(
+        "the push base is unavailable: github.event.before (GITHUB_EVENT_BEFORE) must be the exact previous commit SHA"
+      )
+    }
+    const exists = spawnSync("git", ["cat-file", "-e", `${before}^{commit}`], {
+      cwd: root,
+      encoding: "utf8",
+    })
+    if (exists.status !== 0) {
+      throw new Error(`the push base ${before} is not a commit in this checkout`)
+    }
+    const head = git(root, ["rev-parse", "HEAD"]).trim()
+    const declared = env.GITHUB_SHA?.trim()
+    if (declared !== undefined) {
+      if (!/^[0-9a-f]{40}$/.test(declared) || /^0+$/.test(declared)) {
+        throw new Error("the push head SHA is invalid")
+      }
+      if (declared !== head) {
+        throw new Error(`checked-out HEAD ${head} differs from the pushed SHA ${declared}`)
+      }
+    }
+    const baseTree = git(root, ["rev-parse", `${before}^{tree}`]).trim()
+    return { baseSha: before, baseTree, repository }
+  }
   const parent = git(root, ["rev-parse", "HEAD^1"]).trim()
   const baseTree = git(root, ["rev-parse", `${parent}^{tree}`]).trim()
-  const repository = env.GITHUB_REPOSITORY ?? repositoryFromGit(root)
   return { baseSha: parent, baseTree, repository }
 }
 
@@ -97,17 +172,23 @@ export const testedCommit = (
   }
   const commit = git(root, ["rev-parse", "HEAD"]).trim()
   const tree = git(root, ["rev-parse", "HEAD^{tree}"]).trim()
+  const declared = env.GITHUB_SHA?.trim()
+  if (declared !== undefined && declared !== commit) {
+    throw new Error(`checked-out HEAD ${commit} differs from GITHUB_SHA ${declared}`)
+  }
   return { commit, tree }
 }
 
-// Validates all artifacts of the exact base SHA and returns the only valid one. An artifact from an
-// ancestor is never considered; invalid or multiple candidates fail with a diagnostic.
-export const selectInventoryArtifact = (options: {
+export type ArtifactSelection = { candidates: number; valid: Artifact[]; errors: string[] }
+
+// Validates the provenance metadata of all artifacts of the exact base SHA. Ancestor artifacts and
+// other SHAs are never considered. Content equivalence is checked by fetchBaseInventory.
+export const selectInventoryArtifacts = (options: {
   baseSha: string
   repository: string
   artifacts: readonly Artifact[]
   runs: readonly WorkflowRun[] | ReadonlyMap<number, WorkflowRun>
-}): Artifact => {
+}): ArtifactSelection => {
   const { baseSha, repository, artifacts } = options
   const runOf = (id: number): WorkflowRun | undefined =>
     options.runs instanceof Map
@@ -117,11 +198,6 @@ export const selectInventoryArtifact = (options: {
     (artifact) =>
       artifact.name === INVENTORY_ARTIFACT && artifact.workflow_run?.head_sha === baseSha
   )
-  if (candidates.length === 0) {
-    throw new Error(
-      `No ${INVENTORY_ARTIFACT} artifact for the exact base ${baseSha} of ${repository} from a successful ${PRODUCT_CI_WORKFLOW} run; run the Product CI on that exact commit and retry`
-    )
-  }
   const errors: string[] = []
   const valid: Artifact[] = []
   for (const artifact of candidates) {
@@ -137,7 +213,7 @@ export const selectInventoryArtifact = (options: {
         problems.push(`run not successful (${run.status}/${run.conclusion})`)
       }
       if (run.head_sha !== baseSha) problems.push("run head SHA differs from base")
-      if (!["push", "pull_request"].includes(run.event)) {
+      if (!["push", "pull_request", "workflow_dispatch"].includes(run.event)) {
         problems.push(`unexpected event ${run.event}`)
       }
       if (run.repository?.full_name !== repository) {
@@ -172,17 +248,34 @@ export const selectInventoryArtifact = (options: {
       )
     } else valid.push(artifact)
   }
-  if (valid.length > 1) {
+  return { candidates: candidates.length, valid, errors }
+}
+
+// Metadata-only selection for callers that hold a single artifact. Multiple candidates require
+// downloading and validating equivalent content in fetchBaseInventory, never guessing.
+export const selectInventoryArtifact = (options: {
+  baseSha: string
+  repository: string
+  artifacts: readonly Artifact[]
+  runs: readonly WorkflowRun[] | ReadonlyMap<number, WorkflowRun>
+}): Artifact => {
+  const selection = selectInventoryArtifacts(options)
+  if (selection.candidates === 0) {
     throw new Error(
-      `Ambiguous ${INVENTORY_ARTIFACT} artifacts for base ${baseSha}: ${valid.map(({ id }) => id).join(", ")}`
+      `No ${INVENTORY_ARTIFACT} artifact for the exact base ${options.baseSha} of ${options.repository} from a successful ${PRODUCT_CI_WORKFLOW} run; run the Product CI on that exact commit and retry`
     )
   }
-  if (valid.length === 0) {
+  if (selection.valid.length === 0) {
     throw new Error(
-      `No valid ${INVENTORY_ARTIFACT} artifact for base ${baseSha} of ${repository}: ${errors.join(" | ")}`
+      `No valid ${INVENTORY_ARTIFACT} artifact for base ${options.baseSha} of ${options.repository}: ${selection.errors.join(" | ")}`
     )
   }
-  const chosen = valid[0]
+  if (selection.valid.length > 1) {
+    throw new Error(
+      `Multiple ${INVENTORY_ARTIFACT} artifacts for base ${options.baseSha} need content equivalence validation: ${selection.valid.map(({ id }) => id).join(", ")}`
+    )
+  }
+  const chosen = selection.valid[0]
   if (!chosen) throw new Error("No valid inventory artifact")
   return chosen
 }
@@ -224,27 +317,72 @@ const fetchArtifacts = (repository: string): Artifact[] => {
     .map((line) => JSON.parse(line) as Artifact)
 }
 
-const fetchInventory = (repository: string, artifact: Artifact): unknown => {
-  const directory = mkdtempSync(join(tmpdir(), "portfolio-inventory-download-"))
-  try {
-    const zip = join(directory, "artifact.zip")
-    const result = spawnSync(
-      "gh",
-      ["api", `repos/${repository}/actions/artifacts/${artifact.id}/zip`],
-      { encoding: "buffer", maxBuffer: 128 * 1024 * 1024 }
-    )
-    if (result.status !== 0) {
-      throw new Error(`could not download artifact ${artifact.id}: ${result.stderr?.toString()}`)
-    }
-    writeFileSync(zip, result.stdout as Buffer)
-    const unzip = spawnSync("unzip", ["-o", "-q", zip, "-d", directory], { encoding: "utf8" })
-    if (unzip.status !== 0) {
-      throw new Error(`could not unpack artifact ${artifact.id}: ${unzip.stderr}`)
-    }
-    return JSON.parse(readFileSync(join(directory, "inventory.json"), "utf8")) as unknown
-  } finally {
-    rmSync(directory, { recursive: true, force: true })
+// Minimal single-file ZIP reader (stored or deflate) so the gate does not depend on an external
+// unzip binary. Artifacts are tiny, single-entry GitHub ZIP archives.
+export const unpackArtifactInventory = (zip: Buffer): string => {
+  const EOCD = Buffer.from([0x50, 0x4b, 0x05, 0x06])
+  const central = Buffer.from([0x50, 0x4b, 0x01, 0x02])
+  const local = Buffer.from([0x50, 0x4b, 0x03, 0x04])
+  const eocd = zip.lastIndexOf(EOCD)
+  if (eocd < 0 || eocd + 22 > zip.length) throw new Error("not a ZIP archive")
+  const entries = zip.readUInt16LE(eocd + 10)
+  const directorySize = zip.readUInt32LE(eocd + 12)
+  const directoryOffset = zip.readUInt32LE(eocd + 16)
+  if (entries === 0xffff || directorySize === 0xffffffff || directoryOffset === 0xffffffff) {
+    throw new Error("ZIP64 artifacts are not supported")
   }
+  let offset = directoryOffset
+  const end = directoryOffset + directorySize
+  for (let index = 0; index < entries; index += 1) {
+    if (offset + 46 > end || !zip.subarray(offset, offset + 4).equals(central)) {
+      throw new Error("malformed ZIP central directory")
+    }
+    const flags = zip.readUInt16LE(offset + 8)
+    const method = zip.readUInt16LE(offset + 10)
+    const compressedSize = zip.readUInt32LE(offset + 20)
+    const uncompressedSize = zip.readUInt32LE(offset + 24)
+    const nameLength = zip.readUInt16LE(offset + 28)
+    const extraLength = zip.readUInt16LE(offset + 30)
+    const commentLength = zip.readUInt16LE(offset + 32)
+    const localOffset = zip.readUInt32LE(offset + 42)
+    const name = zip.subarray(offset + 46, offset + 46 + nameLength).toString("utf8")
+    offset += 46 + nameLength + extraLength + commentLength
+    if (name !== "inventory.json") continue
+    if ((flags & 1) !== 0) throw new Error("encrypted ZIP entry")
+    if (
+      localOffset + 30 > zip.length ||
+      !zip.subarray(localOffset, localOffset + 4).equals(local)
+    ) {
+      throw new Error("malformed ZIP local header")
+    }
+    const localName = zip.readUInt16LE(localOffset + 26)
+    const localExtra = zip.readUInt16LE(localOffset + 28)
+    const dataStart = localOffset + 30 + localName + localExtra
+    if (dataStart + compressedSize > zip.length) throw new Error("truncated ZIP entry")
+    const compressed = zip.subarray(dataStart, dataStart + compressedSize)
+    let content: Buffer
+    if (method === 0) content = Buffer.from(compressed)
+    else if (method === 8) content = inflateRawSync(compressed)
+    else throw new Error(`unsupported ZIP compression ${method}`)
+    if (content.length !== uncompressedSize) throw new Error("ZIP entry size mismatch")
+    return content.toString("utf8")
+  }
+  throw new Error("artifact ZIP has no inventory.json")
+}
+
+const fetchInventory = (repository: string, artifact: Artifact): unknown => {
+  const result = spawnSync(
+    "gh",
+    ["api", `repos/${repository}/actions/artifacts/${artifact.id}/zip`],
+    { encoding: "buffer", maxBuffer: 128 * 1024 * 1024 }
+  )
+  if (result.status !== 0) {
+    throw new Error(`could not download artifact ${artifact.id}: ${String(result.stderr)}`)
+  }
+  const zip = Buffer.isBuffer(result.stdout)
+    ? result.stdout
+    : Buffer.from(result.stdout as string | Uint8Array)
+  return JSON.parse(unpackArtifactInventory(zip)) as unknown
 }
 
 export const fetchBaseInventory = (
@@ -270,23 +408,58 @@ export const fetchBaseInventory = (
       runs.set(artifact.workflow_run.id, api.run(expected.repository, artifact.workflow_run.id))
     }
   }
-  const artifact = selectInventoryArtifact({
+  const selection = selectInventoryArtifacts({
     baseSha: expected.baseSha,
     repository: expected.repository,
     artifacts,
     runs,
   })
-  const inventory = parseInventory(api.download(artifact))
-  const problems = validateInventoryForBase(inventory, expected)
-  if (problems.length > 0) {
+  if (selection.candidates === 0) {
     throw new Error(
-      `Invalid ${INVENTORY_ARTIFACT} artifact ${artifact.id} for base ${expected.baseSha}: ${problems.join("; ")}`
+      `No ${INVENTORY_ARTIFACT} artifact for the exact base ${expected.baseSha} of ${expected.repository} from a successful ${PRODUCT_CI_WORKFLOW} run; run the Product CI on that exact commit and retry`
     )
   }
-  console.log(
-    `Tests compared with the inventory of run ${artifact.workflow_run.id}, artifact ${artifact.id}.`
+  if (selection.valid.length === 0) {
+    throw new Error(
+      `No valid ${INVENTORY_ARTIFACT} artifact for base ${expected.baseSha} of ${expected.repository}: ${selection.errors.join(" | ")}`
+    )
+  }
+  const validated = selection.valid.map((artifact) => {
+    let inventory: Inventory
+    try {
+      inventory = parseInventory(api.download(artifact))
+    } catch (error) {
+      throw new Error(
+        `Invalid ${INVENTORY_ARTIFACT} artifact ${artifact.id} for base ${expected.baseSha}: ${errorText(error)}`,
+        { cause: error }
+      )
+    }
+    const problems = validateInventoryForBase(inventory, expected)
+    if (problems.length > 0) {
+      throw new Error(
+        `Invalid ${INVENTORY_ARTIFACT} artifact ${artifact.id} for base ${expected.baseSha}: ${problems.join("; ")}`
+      )
+    }
+    return { artifact, inventory }
+  })
+  const ordered = [...validated].sort(
+    (a, b) =>
+      a.artifact.id - b.artifact.id || a.artifact.workflow_run.id - b.artifact.workflow_run.id
   )
-  return inventory
+  const chosen = ordered[0]
+  if (!chosen) throw new Error("No valid inventory artifact")
+  const canonical = JSON.stringify(chosen.inventory)
+  for (const other of ordered.slice(1)) {
+    if (JSON.stringify(other.inventory) !== canonical) {
+      throw new Error(
+        `Divergent ${INVENTORY_ARTIFACT} artifacts for base ${expected.baseSha}: artifact ${chosen.artifact.id} and artifact ${other.artifact.id} disagree`
+      )
+    }
+  }
+  console.log(
+    `Tests compared with the inventory of run ${chosen.artifact.workflow_run.id}, artifact ${chosen.artifact.id}${ordered.length > 1 ? ` (${ordered.length} equivalent artifacts validated)` : ""}.`
+  )
+  return chosen.inventory
 }
 
 // The first real adoption predates the suite gate. Only that exact commit bootstraps; absence of the
@@ -304,7 +477,7 @@ export const readBaseInventory = (
   try {
     return fetchBaseInventory(expected, api)
   } catch (error) {
-    throw new Error(error instanceof Error ? error.message : String(error), { cause: error })
+    throw new Error(errorText(error), { cause: error })
   }
 }
 

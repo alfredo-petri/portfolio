@@ -3,7 +3,12 @@
 import { relative } from "node:path"
 
 import {
+  ALLOWED_BROWSERS,
+  ALLOWED_DATABASES,
+  CONTEXT_ENVIRONMENT_ALLOWLIST,
+  type BrowserName,
   type ContextRule,
+  type DatabaseName,
   type Exceptions,
   EXCEPTIONS_FILE,
   type ExecutionContext,
@@ -46,11 +51,22 @@ export type UnitReport = {
   durationMs: number
   context: ExecutionContext
   files: FileReport[]
+  // Runner-resolved evidence per file and invocation (Vitest worker project/environment and
+  // Playwright resolved browser per project and mode).
+  evidence?: UnitEvidence
   // Present in the report of a split file, to measure each part on its own.
   filters?: Record<string, Filter>
 }
 
 export type JobReport = { job: string; units: UnitReport[] }
+
+export type VitestEvidence = { setup: unknown[]; reporter: unknown[] }
+export type PlaywrightEvidenceDocument = { mode: string; evidence: unknown }
+export type UnitEvidence = {
+  vitest?: VitestEvidence
+  playwright?: { documents: PlaywrightEvidenceDocument[] }
+}
+export const PLAYWRIGHT_MODES = ["production", "preview", "isolated", "development"] as const
 
 const MESSAGE_LIMIT = 1_500
 
@@ -81,12 +97,44 @@ export const makeContext = (
   ...(extras.mode !== undefined ? { mode: extras.mode } : {}),
   ...(extras.project !== undefined ? { project: extras.project } : {}),
   ...(extras.slice !== undefined ? { slice: extras.slice } : {}),
+  ...(extras.browser !== undefined ? { browser: extras.browser } : {}),
+  ...(extras.database !== undefined ? { database: extras.database } : {}),
+  ...(extras.vitestProject !== undefined ? { vitestProject: extras.vitestProject } : {}),
+  ...(extras.workerEnvironment !== undefined
+    ? { workerEnvironment: extras.workerEnvironment }
+    : {}),
 })
 
-export const unitContext = (project: Project, unit: Unit): ExecutionContext =>
-  makeContext(project.runner, environmentPairs(unit.env), {
+// Only the stable allowlist is ever part of the context. ASTRO_TELEMETRY_DISABLED is delivered by
+// the runner even locally (value 1 unless the environment overrides it); unit-specific variables
+// are taken from unit.env, never from an inherited shell value.
+export const contextEnvironment = (
+  unitEnv: Readonly<Record<string, string>>,
+  ambient: NodeJS.ProcessEnv = process.env
+): [string, string][] => {
+  const pairs: [string, string][] = [
+    [
+      "ASTRO_TELEMETRY_DISABLED",
+      unitEnv.ASTRO_TELEMETRY_DISABLED ?? ambient.ASTRO_TELEMETRY_DISABLED ?? "1",
+    ],
+  ]
+  for (const key of ["PORTFOLIO_NGINX_IMAGE", "PORTFOLIO_RUNBOOK_MUTANTS"] as const) {
+    const value = unitEnv[key]
+    if (typeof value === "string") pairs.push([key, value])
+  }
+  return environmentPairs(pairs)
+}
+
+export const unitContext = (
+  project: Project,
+  unit: Unit,
+  ambient: NodeJS.ProcessEnv = process.env
+): ExecutionContext =>
+  makeContext(project.runner, contextEnvironment(unit.env, ambient), {
     ...(project.division.kind === "variants" ? { variant: unit.part } : {}),
     ...(project.division.kind === "slices" ? { slice: unit.part } : {}),
+    ...(project.needs.postgres ? { database: "postgres" as const } : {}),
+    ...(project.runner === "vitest" ? { vitestProject: project.name } : {}),
   })
 
 export const contextTuple = (context: ExecutionContext): unknown[] => [
@@ -96,6 +144,10 @@ export const contextTuple = (context: ExecutionContext): unknown[] => [
   context.mode ?? null,
   context.project ?? null,
   context.slice ?? null,
+  context.browser ?? null,
+  context.database ?? null,
+  context.vitestProject ?? null,
+  context.workerEnvironment ?? null,
 ]
 
 export const contextKey = (context: ExecutionContext): string =>
@@ -121,11 +173,15 @@ const contextExtrasDefault = (context: ExecutionContext): boolean =>
   context.mode === undefined &&
   context.project === undefined &&
   context.slice === undefined &&
+  context.browser === undefined &&
+  context.database === undefined &&
+  context.vitestProject === undefined &&
+  context.workerEnvironment === undefined &&
   environmentPairs(context.environment ?? []).length === 0
 
 // A skip/removal declaration with no context matches only the plain context (no variant, mode,
-// project or slice, no extra environment). A declaration with context matches every dimension
-// exactly; omitted optional dimensions must be absent in the outcome as well.
+// project, slice, browser, database worker dimensions or extra environment). A declaration with
+// context matches every dimension exactly; omitted optional dimensions must be absent as well.
 export const contextMatches = (
   rule: ContextRule | undefined,
   context: ExecutionContext
@@ -136,6 +192,10 @@ export const contextMatches = (
   if (rule.mode !== context.mode) return false
   if (rule.project !== context.project) return false
   if (rule.slice !== context.slice) return false
+  if (rule.browser !== context.browser) return false
+  if (rule.database !== context.database) return false
+  if (rule.vitestProject !== context.vitestProject) return false
+  if (rule.workerEnvironment !== context.workerEnvironment) return false
   if (rule.environment !== undefined) {
     return (
       JSON.stringify(environmentPairs(rule.environment)) ===
@@ -212,12 +272,6 @@ class Collector {
   }
 }
 
-const executed = (report: FileReport): number =>
-  report.outcomes.reduce(
-    (total, { status }) => total + (status === "passed" || status === "failed" ? 1 : 0),
-    0
-  )
-
 const failedOutcomes = (report: FileReport): number =>
   report.outcomes.filter(({ status }) => status === "failed").length
 
@@ -232,7 +286,9 @@ const byEntry = (lines: string): Map<string, NodeResult[]> => {
   for (const line of lines.split("\n").filter(Boolean)) {
     const result = JSON.parse(line) as NodeResult
     open.push(result)
-    if (result.kind === "file" || result.name === result.file) {
+    // Only the explicit summary marker closes a file. A test titled with the file's literal path
+    // is still an ordinary test and must not be mistaken for that marker.
+    if (result.kind === "file") {
       entries.set(result.file, [...(entries.get(result.file) ?? []), ...open])
       open = []
     }
@@ -255,9 +311,271 @@ const parentGroups = (events: NodeResult[], index: number): string[] => {
     }
     if (parent === undefined) return groups
     const ancestor = events[parent]
-    if (ancestor?.kind === "suite") groups.unshift(ancestor.name)
+    if (ancestor?.kind === "suite" || ancestor?.kind === "test") {
+      groups.unshift(ancestor.name)
+    }
     current = parent
   }
+}
+
+const WORKER_ENVIRONMENT = /^[a-z][a-z0-9-]{0,63}$/
+
+const evidenceFile = (raw: unknown): string | undefined => {
+  if (typeof raw !== "string" || raw.length === 0) return undefined
+  const file = raw.startsWith("/") ? relative(ROOT, raw) : raw
+  if (file.length === 0 || file.startsWith("..") || file.startsWith("/")) return undefined
+  return file
+}
+
+type VitestFileEvidence = { project: string; environment: string }
+
+const vitestEntries = (
+  input: unknown,
+  kind: "setup" | "reporter"
+): { valid: Map<string, VitestFileEvidence[]>; problems: string[] } => {
+  const valid = new Map<string, VitestFileEvidence[]>()
+  const problems: string[] = []
+  if (!Array.isArray(input)) {
+    problems.push(`${kind} evidence is not an array`)
+    return { valid, problems }
+  }
+  for (const [index, raw] of input.entries()) {
+    if (!isObject(raw)) {
+      problems.push(`${kind} evidence ${index} is malformed`)
+      continue
+    }
+    if (kind === "setup") {
+      if (
+        Object.keys(raw).length !== 2 ||
+        typeof raw.testPath !== "string" ||
+        typeof raw.environment !== "string" ||
+        !WORKER_ENVIRONMENT.test(raw.environment)
+      ) {
+        problems.push(`${kind} evidence ${index} is malformed or has an invalid environment`)
+        continue
+      }
+      const file = evidenceFile(raw.testPath)
+      if (file === undefined) {
+        problems.push(`${kind} evidence ${index} has an invalid test path`)
+        continue
+      }
+      valid.set(file, [...(valid.get(file) ?? []), { project: "", environment: raw.environment }])
+    } else {
+      if (
+        Object.keys(raw).length !== 2 ||
+        typeof raw.moduleId !== "string" ||
+        typeof raw.project !== "string" ||
+        raw.project.length === 0
+      ) {
+        problems.push(`${kind} evidence ${index} is malformed`)
+        continue
+      }
+      const file = evidenceFile(raw.moduleId)
+      if (file === undefined) {
+        problems.push(`${kind} evidence ${index} has an invalid module path`)
+        continue
+      }
+      valid.set(file, [...(valid.get(file) ?? []), { project: raw.project, environment: "" }])
+    }
+  }
+  return { valid, problems }
+}
+
+const vitestFileContexts = (
+  evidence: VitestEvidence | undefined
+): Map<string, VitestFileEvidence> => {
+  const result = new Map<string, VitestFileEvidence>()
+  if (!evidence) return result
+  const setup = vitestEntries(evidence.setup, "setup")
+  const reporter = vitestEntries(evidence.reporter, "reporter")
+  if (setup.problems.length > 0 || reporter.problems.length > 0) return result
+  for (const [file, entries] of setup.valid) {
+    const projects = reporter.valid.get(file) ?? []
+    const firstSetup = entries[0]
+    const firstProject = projects[0]
+    if (
+      entries.length === 1 &&
+      projects.length === 1 &&
+      firstSetup !== undefined &&
+      firstProject !== undefined
+    ) {
+      result.set(file, {
+        project: firstProject.project,
+        environment: firstSetup.environment,
+      })
+    }
+  }
+  return result
+}
+
+const validateVitestEvidence = (
+  files: readonly string[],
+  expectedProject: string,
+  evidence: VitestEvidence | undefined
+): { problems: string[]; byFile: Map<string, VitestFileEvidence> } => {
+  const problems: string[] = []
+  const byFile = new Map<string, VitestFileEvidence>()
+  if (!evidence) {
+    return {
+      problems: [`missing Vitest worker evidence for project ${expectedProject}`],
+      byFile,
+    }
+  }
+  const setup = vitestEntries(evidence.setup, "setup")
+  const reporter = vitestEntries(evidence.reporter, "reporter")
+  problems.push(...setup.problems, ...reporter.problems)
+  const expected = new Set(files)
+  for (const [kind, parsed] of [
+    ["setup", setup],
+    ["reporter", reporter],
+  ] as const) {
+    for (const [file, entries] of parsed.valid) {
+      if (!expected.has(file)) {
+        problems.push(`${kind} evidence names unexpected file ${file}`)
+        continue
+      }
+      if (entries.length > 1) {
+        const values = entries.map((entry) =>
+          kind === "setup" ? entry.environment : entry.project
+        )
+        const divergent = new Set(values).size > 1
+        problems.push(
+          `${divergent ? "divergent" : "duplicate"} ${kind} evidence for ${file} (${values.join(", ")})`
+        )
+      }
+    }
+  }
+  for (const file of files) {
+    const setupEntries = setup.valid.get(file) ?? []
+    const reporterEntries = reporter.valid.get(file) ?? []
+    if (setupEntries.length === 0) {
+      problems.push(`missing setup worker environment evidence for ${file}`)
+    }
+    if (reporterEntries.length === 0) {
+      problems.push(`missing reporter project evidence for ${file}`)
+    }
+    if (setupEntries.length !== 1 || reporterEntries.length !== 1) continue
+    const setupEntry = setupEntries[0]
+    const reporterEntry = reporterEntries[0]
+    if (setupEntry === undefined || reporterEntry === undefined) continue
+    if (reporterEntry.project !== expectedProject) {
+      problems.push(
+        `Vitest worker project divergence for ${file}: ran in ${reporterEntry.project}, expected ${expectedProject}`
+      )
+    }
+    byFile.set(file, {
+      project: reporterEntry.project,
+      environment: setupEntry.environment,
+    })
+  }
+  return { problems, byFile }
+}
+
+const playwrightModeMap = (
+  evidence: readonly PlaywrightEvidenceDocument[] | undefined
+): Map<string, Map<string, BrowserName>> => {
+  const result = new Map<string, Map<string, BrowserName>>()
+  for (const document of evidence ?? []) {
+    if (!isObject(document.evidence)) continue
+    const raw = document.evidence
+    if (raw.mode !== document.mode || !Array.isArray(raw.projects)) continue
+    const projects = new Map<string, BrowserName>()
+    for (const rawProject of raw.projects) {
+      if (
+        !isObject(rawProject) ||
+        Object.keys(rawProject).length !== 2 ||
+        typeof rawProject.name !== "string" ||
+        rawProject.name.length === 0 ||
+        !ALLOWED_BROWSERS.includes(rawProject.browser as BrowserName) ||
+        projects.has(rawProject.name)
+      ) {
+        continue
+      }
+      projects.set(rawProject.name, rawProject.browser as BrowserName)
+    }
+    if (!result.has(document.mode)) result.set(document.mode, projects)
+  }
+  return result
+}
+
+const validatePlaywrightEvidence = (
+  evidence: readonly PlaywrightEvidenceDocument[] | undefined
+): { problems: string[]; byMode: Map<string, Map<string, BrowserName>> } => {
+  const problems: string[] = []
+  const byMode = new Map<string, Map<string, BrowserName>>()
+  if (!evidence || evidence.length === 0) {
+    return { problems: ["missing Playwright resolved browser evidence"], byMode }
+  }
+  const seenModes = new Set<string>()
+  const projectUnion = new Set<string>()
+  for (const document of evidence) {
+    if (
+      !isObject(document) ||
+      Object.keys(document).length !== 2 ||
+      typeof document.mode !== "string" ||
+      document.mode.length === 0
+    ) {
+      problems.push("malformed Playwright evidence entry")
+      continue
+    }
+    if (seenModes.has(document.mode)) {
+      problems.push(`duplicate Playwright evidence for mode ${document.mode}`)
+    }
+    seenModes.add(document.mode)
+    if (!(PLAYWRIGHT_MODES as readonly string[]).includes(document.mode)) {
+      problems.push(`unexpected Playwright evidence mode ${document.mode}`)
+    }
+    const raw = document.evidence
+    if (
+      !isObject(raw) ||
+      Object.keys(raw).length !== 2 ||
+      raw.mode !== document.mode ||
+      !Array.isArray(raw.projects)
+    ) {
+      problems.push(`malformed Playwright evidence for mode ${document.mode}`)
+      continue
+    }
+    if (!Array.isArray(raw.projects) || raw.projects.length === 0) {
+      problems.push(`Playwright evidence for mode ${document.mode} has no projects`)
+      continue
+    }
+    const projects = new Map<string, BrowserName>()
+    for (const rawProject of raw.projects) {
+      if (
+        !isObject(rawProject) ||
+        Object.keys(rawProject).length !== 2 ||
+        typeof rawProject.name !== "string" ||
+        rawProject.name.length === 0 ||
+        typeof rawProject.browser !== "string" ||
+        !ALLOWED_BROWSERS.includes(rawProject.browser as BrowserName)
+      ) {
+        problems.push(`malformed Playwright project evidence in mode ${document.mode}`)
+        continue
+      }
+      if (projects.has(rawProject.name)) {
+        problems.push(
+          `duplicate Playwright project ${rawProject.name} in evidence for mode ${document.mode}`
+        )
+        continue
+      }
+      projects.set(rawProject.name, rawProject.browser as BrowserName)
+      projectUnion.add(rawProject.name)
+    }
+    byMode.set(document.mode, projects)
+  }
+  for (const mode of PLAYWRIGHT_MODES) {
+    if (!seenModes.has(mode)) problems.push(`missing Playwright evidence for mode ${mode}`)
+  }
+  for (const [mode, projects] of byMode) {
+    for (const projectName of projectUnion) {
+      if (!projects.has(projectName)) {
+        problems.push(
+          `incomplete Playwright evidence for mode ${mode}: missing project ${projectName}`
+        )
+      }
+    }
+  }
+  return { problems, byMode }
 }
 
 const nodeStatus = (status: string): OutcomeStatus => {
@@ -283,10 +601,6 @@ export const parseNode = (lines: string, context: ExecutionContext): FileReport[
         } else if (mapped === "failed") {
           collector.hookFailure(file, displayIdentity({ file, groups, title: name }), message)
         }
-        continue
-      }
-      if (name === entry || name === file) {
-        if (status === "failed") collector.hookFailure(file, "(the file)", message)
         continue
       }
       const mapped = nodeStatus(status)
@@ -318,12 +632,24 @@ const vitestStatus = (status: string): OutcomeStatus => {
   return "skipped"
 }
 
-export const parseVitest = (json: string, context: ExecutionContext): FileReport[] => {
+export const parseVitest = (
+  json: string,
+  context: ExecutionContext,
+  evidence?: VitestEvidence
+): FileReport[] => {
   const collector = new Collector()
+  const filesEvidence = vitestFileContexts(evidence)
   for (const result of (JSON.parse(json) as VitestJson).testResults) {
     const report = collector.file(result.name)
     const file = report.file
     report.durationMs += Math.max(0, result.endTime - result.startTime)
+    const ownEvidence = filesEvidence.get(file)
+    const outcomeContext = makeContext(context.runner, context.environment ?? [], {
+      ...context,
+      ...(ownEvidence !== undefined
+        ? { vitestProject: ownEvidence.project, workerEnvironment: ownEvidence.environment }
+        : {}),
+    })
     for (const assertion of result.assertionResults) {
       const groups = Array.isArray(assertion.ancestorTitles) ? assertion.ancestorTitles : []
       const title =
@@ -331,7 +657,7 @@ export const parseVitest = (json: string, context: ExecutionContext): FileReport
       collector.outcome(
         file,
         { file, groups: [...groups], title },
-        context,
+        outcomeContext,
         vitestStatus(assertion.status),
         (assertion.failureMessages ?? []).join("\n")
       )
@@ -364,9 +690,11 @@ export type PlaywrightDocument = { mode: string; json: string }
 export const parsePlaywright = (
   documents: readonly PlaywrightDocument[],
   directory: string,
-  context: ExecutionContext
+  context: ExecutionContext,
+  evidence?: readonly PlaywrightEvidenceDocument[]
 ): FileReport[] => {
   const collector = new Collector()
+  const browsers = playwrightModeMap(evidence)
   const visit = (suite: PlaywrightSuite, parents: string[], mode: string): void => {
     const rawPath = `${directory}/${suite.file}`
     const path = collector.file(rawPath).file
@@ -374,10 +702,12 @@ export const parsePlaywright = (
       for (const { projectName, status, results } of tests) {
         const outcomeStatus =
           status === "expected" ? "passed" : status === "skipped" ? "skipped" : "failed"
+        const browser = browsers.get(mode)?.get(projectName)
         const nextContext = makeContext(context.runner, context.environment ?? [], {
           ...context,
           mode,
           project: projectName,
+          ...(browser !== undefined ? { browser } : {}),
         })
         collector.outcome(
           path,
@@ -425,7 +755,18 @@ const isSafeCount = (value: unknown): value is number =>
 
 const parseContext = (raw: unknown, where: string): ExecutionContext => {
   if (!isObject(raw)) throw new Error(`${where}: context is not an object`)
-  const allowed = ["runner", "environment", "variant", "mode", "project", "slice"]
+  const allowed = [
+    "runner",
+    "environment",
+    "variant",
+    "mode",
+    "project",
+    "slice",
+    "browser",
+    "database",
+    "vitestProject",
+    "workerEnvironment",
+  ]
   const extra = Object.keys(raw).filter((key) => !allowed.includes(key))
   if (extra.length > 0) throw new Error(`${where}: unknown context keys: ${extra.join(", ")}`)
   if (raw.runner !== "vitest" && raw.runner !== "node" && raw.runner !== "playwright") {
@@ -443,20 +784,48 @@ const parseContext = (raw: unknown, where: string): ExecutionContext => {
     ) {
       throw new Error(`${where}: malformed environment entry`)
     }
+    if (!CONTEXT_ENVIRONMENT_ALLOWLIST.has(entry[0])) {
+      throw new Error(`${where}: unlisted environment key ${entry[0]}`)
+    }
     if (names.has(entry[0])) throw new Error(`${where}: repeated environment key ${entry[0]}`)
     names.add(entry[0])
     environment.push([entry[0], entry[1]])
   }
-  for (const field of ["variant", "mode", "project", "slice"] as const) {
-    if (raw[field] !== undefined && typeof raw[field] !== "string") {
-      throw new Error(`${where}: ${field} is not a string`)
+  for (const field of [
+    "variant",
+    "mode",
+    "project",
+    "slice",
+    "vitestProject",
+    "workerEnvironment",
+  ] as const) {
+    if (raw[field] !== undefined && (typeof raw[field] !== "string" || raw[field].length === 0)) {
+      throw new Error(`${where}: ${field} is not a non-empty string`)
     }
+  }
+  if (
+    raw.workerEnvironment !== undefined &&
+    !/^[a-z][a-z0-9-]{0,63}$/.test(String(raw.workerEnvironment))
+  ) {
+    throw new Error(`${where}: invalid workerEnvironment`)
+  }
+  if (raw.browser !== undefined && !ALLOWED_BROWSERS.includes(raw.browser as BrowserName)) {
+    throw new Error(`${where}: invalid browser`)
+  }
+  if (raw.database !== undefined && !ALLOWED_DATABASES.includes(raw.database as DatabaseName)) {
+    throw new Error(`${where}: invalid database`)
   }
   return makeContext(raw.runner, environment, {
     ...(typeof raw.variant === "string" ? { variant: raw.variant } : {}),
     ...(typeof raw.mode === "string" ? { mode: raw.mode } : {}),
     ...(typeof raw.project === "string" ? { project: raw.project } : {}),
     ...(typeof raw.slice === "string" ? { slice: raw.slice } : {}),
+    ...(typeof raw.browser === "string" ? { browser: raw.browser as BrowserName } : {}),
+    ...(typeof raw.database === "string" ? { database: raw.database as DatabaseName } : {}),
+    ...(typeof raw.vitestProject === "string" ? { vitestProject: raw.vitestProject } : {}),
+    ...(typeof raw.workerEnvironment === "string"
+      ? { workerEnvironment: raw.workerEnvironment }
+      : {}),
   })
 }
 
@@ -1025,25 +1394,59 @@ export const unitProblems = (
   const label = `${planned.project} ${planned.part}`
   if (contextKey(report.context) !== contextKey(expected)) {
     problems.push(
-      `${label}: the report context does not match the planned variant, mode or environment`
+      `${label}: the report context does not match the planned variant, mode, database, project or environment`
     )
   }
+  let vitestByFile = new Map<string, VitestFileEvidence>()
+  if (configured.runner === "vitest") {
+    const validated = validateVitestEvidence(
+      planned.files,
+      configured.name,
+      report.evidence?.vitest
+    )
+    problems.push(...validated.problems.map((problem) => `${label}: ${problem}`))
+    vitestByFile = validated.byFile
+  }
+  let playwrightByMode = new Map<string, Map<string, BrowserName>>()
+  if (configured.runner === "playwright") {
+    const validated = validatePlaywrightEvidence(report.evidence?.playwright?.documents)
+    problems.push(...validated.problems.map((problem) => `${label}: ${problem}`))
+    playwrightByMode = validated.byMode
+  }
   for (const outcome of report.files.flatMap(({ outcomes }) => outcomes)) {
-    const matches =
-      configured.runner === "playwright"
-        ? outcome.context.runner === "playwright" &&
-          typeof outcome.context.mode === "string" &&
-          outcome.context.mode.length > 0 &&
-          typeof outcome.context.project === "string" &&
-          outcome.context.project.length > 0 &&
-          contextKey(
-            makeContext(expected.runner, expected.environment, {
-              ...expected,
-              mode: outcome.context.mode,
-              project: outcome.context.project,
-            })
-          ) === contextKey(outcome.context)
-        : contextKey(outcome.context) === contextKey(expected)
+    let matches: boolean
+    if (configured.runner === "playwright") {
+      const mode = outcome.context.mode ?? ""
+      const projectName = outcome.context.project ?? ""
+      const browser = playwrightByMode.get(mode)?.get(projectName)
+      matches =
+        outcome.context.runner === "playwright" &&
+        mode.length > 0 &&
+        projectName.length > 0 &&
+        browser !== undefined &&
+        contextKey(
+          makeContext(expected.runner, expected.environment, {
+            ...expected,
+            mode,
+            project: projectName,
+            browser,
+          })
+        ) === contextKey(outcome.context)
+    } else if (configured.runner === "vitest") {
+      const fileEvidence = vitestByFile.get(outcome.file)
+      const wanted = makeContext(expected.runner, expected.environment, {
+        ...expected,
+        ...(fileEvidence !== undefined
+          ? {
+              vitestProject: fileEvidence.project,
+              workerEnvironment: fileEvidence.environment,
+            }
+          : {}),
+      })
+      matches = fileEvidence !== undefined && contextKey(wanted) === contextKey(outcome.context)
+    } else {
+      matches = contextKey(outcome.context) === contextKey(expected)
+    }
     if (!matches) {
       problems.push(`${label}: ${displayIdentity(outcome)} ran in an unexpected context`)
     }
@@ -1051,7 +1454,7 @@ export const unitProblems = (
   const ran = new Map(report.files.map((file) => [file.file, file]))
   for (const file of planned.files) {
     const own = ran.get(file)
-    if (!own || (executed(own) === 0 && own.failures.length === 0)) {
+    if (!own || (own.outcomes.length === 0 && own.failures.length === 0)) {
       problems.push(`${label}: ${file} did not run`)
     }
     if (configured.division.kind !== "slices") {

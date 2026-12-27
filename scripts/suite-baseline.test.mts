@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
@@ -12,9 +12,11 @@ import {
   isBootstrapBase,
   readBaseExceptions,
   readBaseInventory,
+  recoveryDispatch,
   resolveBaseRef,
   selectInventoryArtifact,
   testedCommit,
+  unpackArtifactInventory,
   validateInventoryForBase,
   type WorkflowRun,
 } from "./suite-baseline.mts"
@@ -204,7 +206,7 @@ describe("provenance of the base inventory", () => {
           artifacts: [artifact(), artifact({ id: 11 })],
           runs: new Map([[20, run()]]),
         }),
-      /Ambiguous/
+      /content equivalence/
     )
     assert.throws(
       () =>
@@ -349,6 +351,144 @@ describe("provenance of the base inventory", () => {
     assert.deepEqual(inventoryProblems(base, inventory, { removals: [] }), [])
     assert.equal(inventory.counts.executed, 1)
   })
+
+  it("accepts equivalent repeated artifacts deterministically and rejects divergent content", () => {
+    const expected = { baseSha: BASE_SHA, baseTree: BASE_TREE, repository: REPO }
+    const equivalent = candidate()
+    const twoArtifacts = [
+      artifact({ id: 11, workflow_run: { ...artifact().workflow_run, id: 21 } }),
+      artifact(),
+    ]
+    const runs = new Map([
+      [20, run()],
+      [21, run({ id: 21 })],
+    ])
+    const read = fetchBaseInventory(expected, {
+      artifacts: () => twoArtifacts,
+      run: (_repository, id) => runs.get(id) ?? run(),
+      download: () => equivalent,
+    })
+    assert.deepEqual(read, equivalent)
+    const reversed = fetchBaseInventory(expected, {
+      artifacts: () => [...twoArtifacts].reverse(),
+      run: (_repository, id) => runs.get(id) ?? run(),
+      download: () => equivalent,
+    })
+    assert.deepEqual(reversed, equivalent)
+    const divergent = compileInventory(
+      [
+        {
+          job: "fast",
+          units: [
+            {
+              project: "functional",
+              part: "1/1",
+              exitCode: 0,
+              durationMs: 1,
+              context: makeContext("vitest"),
+              files: [
+                {
+                  file: "packages/x/src/x.test.ts",
+                  durationMs: 1,
+                  outcomes: [
+                    {
+                      file: "packages/x/src/x.test.ts",
+                      groups: ["group"],
+                      title: "other title",
+                      context: makeContext("vitest"),
+                      status: "passed",
+                    },
+                  ],
+                  failures: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      meta()
+    )
+    assert.throws(
+      () =>
+        fetchBaseInventory(expected, {
+          artifacts: () => twoArtifacts,
+          run: (_repository, id) => runs.get(id) ?? run(),
+          download: (chosen) => (chosen.id === 10 ? equivalent : divergent),
+        }),
+      /Divergent test-inventory artifacts.*artifact 10.*artifact 11/
+    )
+    assert.throws(
+      () =>
+        fetchBaseInventory(expected, {
+          artifacts: () => twoArtifacts,
+          run: (_repository, id) => runs.get(id) ?? run(),
+          download: (chosen) => (chosen.id === 10 ? equivalent : null),
+        }),
+      /Invalid test-inventory artifact 11/
+    )
+  })
+
+  it("unpacks a real artifact ZIP without external unzip and rejects malformed archives", () => {
+    const root = mkdtempSync(join(tmpdir(), "suite-zip-"))
+    try {
+      write(root, "inventory.json", JSON.stringify(candidate()))
+      const zipPath = join(root, "artifact.zip")
+      const made = spawnSync(
+        "python3",
+        [
+          "-c",
+          "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:\n z.write(sys.argv[2], 'inventory.json')",
+          zipPath,
+          join(root, "inventory.json"),
+        ],
+        { encoding: "utf8" }
+      )
+      assert.equal(made.status, 0, made.stderr)
+      assert.deepEqual(JSON.parse(unpackArtifactInventory(readFileSync(zipPath))), candidate())
+      assert.throws(() => unpackArtifactInventory(Buffer.from("not a zip")), /not a ZIP archive/)
+      assert.throws(() => unpackArtifactInventory(readFileSync(zipPath).subarray(0, 40)), /ZIP/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("accepts manual recovery only for the dispatched current main SHA", () => {
+    const root = mkdtempSync(join(tmpdir(), "suite-recovery-"))
+    const saved = { ...process.env }
+    for (const key of Object.keys(saved))
+      if (key.startsWith("GIT_")) Reflect.deleteProperty(saved, key)
+    try {
+      write(root, "package.json", "{}\n")
+      treeGit(root, "init", "--quiet", "--initial-branch=main")
+      const sha = commit(root, "main")
+      const tree = treeGit(root, "rev-parse", "HEAD^{tree}").trim()
+      const env = {
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_SHA: sha,
+        RECOVERY_SHA: sha,
+        GITHUB_REPOSITORY: REPO,
+      }
+      assert.deepEqual(recoveryDispatch(root, env), { sha, tree, repository: REPO })
+      assert.equal(recoveryDispatch(root, { ...env, GITHUB_EVENT_NAME: "push" }), undefined)
+      const rejections = [
+        [{ ...env, GITHUB_REF: "refs/heads/other" }, /not refs\/heads\/main/],
+        [{ ...env, GITHUB_REF: "refs/tags/v1" }, /not refs\/heads\/main/],
+        [{ ...env, RECOVERY_SHA: "" }, /confirm_sha/],
+        [{ ...env, RECOVERY_SHA: "0".repeat(40) }, /confirm_sha/],
+        [{ ...env, GITHUB_SHA: "0".repeat(40), RECOVERY_SHA: "0".repeat(40) }, /GITHUB_SHA/],
+        [{ ...env, GITHUB_SHA: PARENT_SHA, RECOVERY_SHA: PARENT_SHA }, /differs/],
+        [{ ...env, RECOVERY_SHA: PARENT_SHA }, /confirm_sha/],
+        [{ ...env, GITHUB_SHA: "", RECOVERY_SHA: sha }, /GITHUB_SHA/],
+      ] as const
+      for (const [broken, pattern] of rejections) {
+        assert.throws(() => recoveryDispatch(root, broken), pattern)
+      }
+    } finally {
+      Object.assign(process.env, saved)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })
 
 describe("Git identity of the tested tree", () => {
@@ -454,6 +594,60 @@ describe("Git identity of the tested tree", () => {
       } finally {
         rmSync(root2, { recursive: true, force: true })
       }
+    } finally {
+      Object.assign(process.env, saved)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("uses the exact github.event.before on a push, never an ancestor search", () => {
+    const root = mkdtempSync(join(tmpdir(), "suite-baseline-push-"))
+    const saved = { ...process.env }
+    const env = cleanGitEnv()
+    for (const key of Object.keys(saved))
+      if (key.startsWith("GIT_")) Reflect.deleteProperty(saved, key)
+    try {
+      write(root, "package.json", "{}\n")
+      treeGit(root, "init", "--quiet", "--initial-branch=main")
+      const first = commit(root, "first")
+      write(root, "middle.txt", "never had CI\n")
+      const middle = commit(root, "middle")
+      write(root, "head.txt", "head\n")
+      const head = commit(root, "head")
+      const treeOf = (sha: string) => treeGit(root, "rev-parse", `${sha}^{tree}`).trim()
+      const base = resolveBaseRef(root, {
+        ...env,
+        GITHUB_EVENT_NAME: "push",
+        GITHUB_EVENT_BEFORE: first,
+        GITHUB_SHA: head,
+        GITHUB_REPOSITORY: REPO,
+      })
+      assert.deepEqual(base, { baseSha: first, baseTree: treeOf(first), repository: REPO })
+      assert.notEqual(base.baseSha, middle)
+      for (const invalid of [undefined, "", "0".repeat(40), "not-a-sha", PARENT_SHA]) {
+        assert.throws(
+          () =>
+            resolveBaseRef(root, {
+              ...env,
+              GITHUB_EVENT_NAME: "push",
+              GITHUB_EVENT_BEFORE: invalid,
+              GITHUB_SHA: head,
+              GITHUB_REPOSITORY: REPO,
+            }),
+          /previous commit SHA|not a commit/
+        )
+      }
+      assert.throws(
+        () =>
+          resolveBaseRef(root, {
+            ...env,
+            GITHUB_EVENT_NAME: "push",
+            GITHUB_EVENT_BEFORE: first,
+            GITHUB_SHA: middle,
+            GITHUB_REPOSITORY: REPO,
+          }),
+        /differs from the pushed SHA/
+      )
     } finally {
       Object.assign(process.env, saved)
       rmSync(root, { recursive: true, force: true })

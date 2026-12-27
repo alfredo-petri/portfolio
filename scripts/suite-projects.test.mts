@@ -409,7 +409,7 @@ describe("place and dependencies of a test", () => {
   })
 
   it("requires the exact support path instead of exempting a fixture pattern", () => {
-    const fixture = "packages/operations/src/testing/timeouts/timeouts.fixture.ts"
+    const fixture = "packages/example/src/testing/fixtures/example.fixture.ts"
     const test = `import { it } from "vitest"`
     const source = `import { it } from "vitest"\nit("fixture", () => {})`
     const files = {
@@ -447,7 +447,14 @@ describe("place and dependencies of a test", () => {
     // The real file is structured, not the old variant/fullName shape.
     assert.equal(parsed.skips.length, 36)
     assert.ok(
-      parsed.skips.every((entry) => Array.isArray(entry.groups) && typeof entry.title === "string")
+      parsed.skips.every(
+        (entry) =>
+          Array.isArray(entry.groups) &&
+          typeof entry.title === "string" &&
+          entry.context?.browser === "chromium" &&
+          JSON.stringify(entry.context?.environment) ===
+            JSON.stringify([["ASTRO_TELEMETRY_DISABLED", "1"]])
+      )
     )
     const root = mkdtempSync(join(tmpdir(), "suite-exceptions-"))
     try {
@@ -461,6 +468,22 @@ describe("place and dependencies of a test", () => {
         {
           ...valid,
           skips: [{ file: "a", reason: "r", groups: [], title: "t", context: { bogus: 1 } }],
+        },
+        {
+          ...valid,
+          skips: [
+            {
+              file: "a",
+              reason: "r",
+              groups: [],
+              title: "t",
+              context: { environment: [["SECRET_TOKEN", "value"]] },
+            },
+          ],
+        },
+        {
+          ...valid,
+          skips: [{ file: "a", reason: "r", groups: [], title: "t", context: { browser: "edge" } }],
         },
       ]
       for (const value of bad) {
@@ -521,6 +544,19 @@ describe("workflow of the product CI", () => {
     const permissions = /^ {4}permissions:\n((?: {6}.*\n)+)/m.exec(ci)?.[1] ?? ""
     assert.match(permissions, /actions: read/)
     assert.doesNotMatch(permissions, /: write/)
+  })
+
+  it("supports manual inventory recovery only from the confirmed main dispatch and fails upload if absent", () => {
+    assert.match(workflow, /^ {2}workflow_dispatch:\n {4}inputs:\n {6}confirm_sha:/m)
+    const plan = jobs.find(({ name }) => name === "plan")?.body ?? ""
+    assert.match(plan, /GITHUB_EVENT_NAME" = "workflow_dispatch"/)
+    assert.match(plan, /GITHUB_REF" != "refs\/heads\/main"/)
+    assert.match(plan, /RECOVERY_SHA" != "\$GITHUB_SHA"/)
+    assert.match(workflow, /RECOVERY_SHA: \$\{\{ github\.event\.inputs\.confirm_sha \}\}/)
+    assert.match(workflow, /GITHUB_EVENT_BEFORE: \$\{\{ github\.event\.before \}\}/)
+    const ci = jobs.find(({ name }) => name === "ci")?.body ?? ""
+    assert.doesNotMatch(ci, /if-no-files-found: ignore/)
+    assert.match(ci, /name: test-inventory[\s\S]*if-no-files-found: error/)
   })
 
   it("pre-push delegates refs to the runner instead of testing HEAD and worktree", () => {
