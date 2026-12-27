@@ -61,6 +61,7 @@ import {
   registryBlob,
   registryManifest,
   ROOT,
+  settleAllOrThrow,
   socketRequestScript,
   spawnDocker,
   startRegistry,
@@ -438,7 +439,7 @@ describe(
         // The first image builds the stages that all of them share; the others only add their own.
         const [shared, ...others] = SERVICES
         await build(must(shared))
-        await Promise.all(others.map(build))
+        await settleAllOrThrow(others.map((service) => build(service)))
         return images
       }
       Object.assign(built, await buildSet(descriptor, descriptorSha256, "layouts", ""))

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, normalize } from "node:path"
 import { describe, it } from "node:test"
 import * as ts from "typescript"
 
@@ -75,8 +75,13 @@ const inRepository = (files: Record<string, string>, work: (root: string) => voi
   }
 }
 
-const splitTopLevelTitles = (file: string, source: string): string[] => {
-  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
+const splitTopLevelTitles = (
+  file: string,
+  source: string,
+  modules: ReadonlyMap<string, string> = new Map()
+): string[] => {
+  const sources = new Map(modules)
+  sources.set(file, source)
   const testRoots = new Set([
     "test",
     "it",
@@ -87,131 +92,281 @@ const splitTopLevelTitles = (file: string, source: string): string[] => {
     "todo",
     "expectFailure",
   ])
-  const bindings = new Map<
-    string,
-    { kind: "root"; exported: string; aliased: boolean } | { kind: "namespace" }
-  >()
-  for (const statement of parsed.statements) {
-    if (
-      !ts.isImportDeclaration(statement) ||
-      !ts.isStringLiteral(statement.moduleSpecifier) ||
-      statement.moduleSpecifier.text !== "node:test"
-    ) {
-      continue
-    }
+  const hookRoots = new Set(["before", "after", "beforeEach", "afterEach"])
+  const direct = new Set(["describe", "suite", "it", "test"])
+  type Binding =
+    | { kind: "root"; exported: string; aliased: boolean }
+    | { kind: "hook"; exported: string; aliased: boolean }
+    | { kind: "namespace" }
+  type Module = {
+    file: string
+    parsed: ts.SourceFile
+    bindings: Map<string, Binding>
+    edges: string[]
+    unresolved: string[]
+    directTest: boolean
+    loader: boolean
+  }
+  const resolveLocal = (fromFile: string, specifier: string): string | undefined => {
+    if (!specifier.startsWith(".")) return undefined
+    const base = normalize(join(dirname(fromFile), specifier))
+    const candidates = [
+      base,
+      ...["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"].map(
+        (extension) => `${base}.${extension}`
+      ),
+      ...["ts", "tsx", "mts", "js", "mjs"].map((extension) => `${base}/index.${extension}`),
+    ]
+    return candidates.find((candidate) => sources.has(candidate))
+  }
+  const runtimeImport = (statement: ts.ImportDeclaration): boolean => {
     const clause = statement.importClause
-    if (!clause) continue
-    if (clause.name) bindings.set(clause.name.text, { kind: "namespace" })
+    if (!clause) return true
+    if (clause.isTypeOnly) return false
+    if (clause.name) return true
     const named = clause.namedBindings
-    if (!named) continue
-    if (ts.isNamespaceImport(named)) {
-      bindings.set(named.name.text, { kind: "namespace" })
-      continue
+    if (!named) return true
+    if (ts.isNamespaceImport(named)) return true
+    return named.elements.length === 0 || named.elements.some((element) => !element.isTypeOnly)
+  }
+  const runtimeExport = (statement: ts.ExportDeclaration): boolean => {
+    if (statement.isTypeOnly) return false
+    const clause = statement.exportClause
+    if (!clause || !ts.isNamedExports(clause)) return true
+    return clause.elements.length === 0 || clause.elements.some((element) => !element.isTypeOnly)
+  }
+  const parsedModules = new Map<string, Module>()
+  const parseModule = (moduleFile: string): Module => {
+    const parsed = ts.createSourceFile(
+      moduleFile,
+      sources.get(moduleFile) ?? "",
+      ts.ScriptTarget.Latest,
+      true
+    )
+    const bindings = new Map<string, Binding>()
+    const edges: string[] = []
+    const unresolved: string[] = []
+    let directTest = false
+    let loader = false
+    const detectLoader = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword) loader = true
+        if (ts.isIdentifier(node.expression) && node.expression.text === "require") loader = true
+      }
+      ts.forEachChild(node, detectLoader)
     }
-    for (const element of named.elements) {
-      const imported = (element.propertyName ?? element.name).text
-      const local = element.name.text
-      if (testRoots.has(imported)) {
-        bindings.set(local, {
-          kind: "root",
-          exported: imported,
-          aliased: local !== imported,
-        })
+    detectLoader(parsed)
+    const addEdge = (specifier: string): void => {
+      if (specifier === "node:test") {
+        directTest = true
+        return
+      }
+      if (specifier === "node:module") {
+        loader = true
+        return
+      }
+      if (!specifier.startsWith(".")) return
+      const target = resolveLocal(moduleFile, specifier)
+      if (target === undefined) unresolved.push(specifier)
+      else edges.push(target)
+    }
+    for (const statement of parsed.statements) {
+      if (ts.isImportDeclaration(statement) && ts.isStringLiteralLike(statement.moduleSpecifier)) {
+        const specifier = statement.moduleSpecifier.text
+        const clause = statement.importClause
+        if (runtimeImport(statement)) addEdge(specifier)
+        if (specifier === "node:test" && clause && !clause.isTypeOnly) {
+          if (clause.name) bindings.set(clause.name.text, { kind: "namespace" })
+          const named = clause.namedBindings
+          if (named && ts.isNamespaceImport(named)) {
+            bindings.set(named.name.text, { kind: "namespace" })
+          } else if (named && ts.isNamedImports(named)) {
+            for (const element of named.elements) {
+              if (element.isTypeOnly) continue
+              const imported = (element.propertyName ?? element.name).text
+              const local = element.name.text
+              if (testRoots.has(imported)) {
+                bindings.set(local, {
+                  kind: "root",
+                  exported: imported,
+                  aliased: local !== imported,
+                })
+              } else if (hookRoots.has(imported)) {
+                bindings.set(local, {
+                  kind: "hook",
+                  exported: imported,
+                  aliased: local !== imported,
+                })
+              }
+            }
+          }
+        }
+      } else if (
+        ts.isExportDeclaration(statement) &&
+        statement.moduleSpecifier !== undefined &&
+        ts.isStringLiteralLike(statement.moduleSpecifier) &&
+        runtimeExport(statement)
+      ) {
+        addEdge(statement.moduleSpecifier.text)
       }
     }
+    return { file: moduleFile, parsed, bindings, edges, unresolved, directTest, loader }
   }
-  const direct = new Set(["describe", "suite", "it", "test"])
-  const acceptedTop = (
-    expression: ts.Expression
-  ):
-    | { title?: string; call?: ts.CallExpression; callback?: ts.Expression; problem?: string }
-    | undefined => {
-    if (!ts.isCallExpression(expression) || !ts.isIdentifier(expression.expression)) return
-    const name = expression.expression.text
-    const binding = bindings.get(name)
-    if (!binding) return
-    if (binding.kind !== "root") {
-      return { problem: `unsupported Node test alias or namespace "${name}"` }
+  const queue = [file]
+  while (queue.length > 0) {
+    const moduleFile = queue.shift()
+    if (moduleFile === undefined || parsedModules.has(moduleFile)) continue
+    if (!sources.has(moduleFile)) continue
+    const module = parseModule(moduleFile)
+    parsedModules.set(moduleFile, module)
+    for (const edge of module.edges) if (!parsedModules.has(edge)) queue.push(edge)
+  }
+  const testAware = new Map<string, boolean>()
+  for (const module of parsedModules.values()) {
+    testAware.set(module.file, module.directTest || module.loader)
+  }
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const module of parsedModules.values()) {
+      if (!testAware.get(module.file) && module.edges.some((edge) => testAware.get(edge))) {
+        testAware.set(module.file, true)
+        changed = true
+      }
     }
-    if (binding.aliased || !direct.has(binding.exported)) {
-      return { problem: `unsupported Node test registration "${name}"` }
-    }
-    if (expression.questionDotToken) {
-      return { problem: `unsupported Node test modifier "${name}"` }
-    }
-    const [first] = expression.arguments
-    if (!first || !ts.isStringLiteralLike(first)) {
-      return { problem: `non-literal top-level test registration "${name}"` }
-    }
-    const last = expression.arguments[expression.arguments.length - 1]
-    if (!last || !(ts.isArrowFunction(last) || ts.isFunctionExpression(last))) {
-      return { problem: `top-level test registration "${name}" without literal callback` }
-    }
-    return { title: first.text, call: expression, callback: last }
   }
   const titles: string[] = []
   const problems: string[] = []
   const mark = (message: string): void => {
     if (!problems.includes(message)) problems.push(message)
   }
-  const scan = (node: ts.Node): void => {
-    if (ts.isCallExpression(node)) {
-      const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
-      const requireCall = ts.isIdentifier(node.expression) && node.expression.text === "require"
-      if (dynamicImport || requireCall) {
-        // Any runtime module loader outside a covered suite is an unproven origin for test
-        // registrations (including a variable holding "node:test" or a template literal).
-        mark(
-          `unproven runtime module loading (${dynamicImport ? "import" : "require"}) outside a covered top-level suite`
-        )
+  for (const module of parsedModules.values()) {
+    for (const specifier of module.unresolved) {
+      mark(`${module.file}: unresolved local import "${specifier}" cannot be proved safe`)
+    }
+  }
+  const acceptedTop = (
+    expression: ts.Expression,
+    bindings: ReadonlyMap<string, Binding>
+  ):
+    | {
+        title?: string
+        hook?: boolean
+        call?: ts.CallExpression
+        callback?: ts.Expression
+        problem?: string
+      }
+    | undefined => {
+    if (!ts.isCallExpression(expression) || !ts.isIdentifier(expression.expression)) return
+    const name = expression.expression.text
+    const binding = bindings.get(name)
+    if (!binding) return
+    if (binding.kind === "namespace") {
+      return { problem: `unsupported Node test alias or namespace "${name}"` }
+    }
+    if (binding.aliased) {
+      return {
+        problem:
+          binding.kind === "hook"
+            ? `unsupported Node test hook alias "${name}"`
+            : `unsupported Node test registration "${name}"`,
       }
     }
+    if (expression.questionDotToken) {
+      return { problem: `unsupported Node test modifier "${name}"` }
+    }
+    const last = expression.arguments[expression.arguments.length - 1]
+    if (binding.kind === "hook") {
+      if (!last || !(ts.isArrowFunction(last) || ts.isFunctionExpression(last))) {
+        return { problem: `top-level Node test hook "${name}" without literal callback` }
+      }
+      return { hook: true, call: expression, callback: last }
+    }
+    if (!direct.has(binding.exported)) {
+      return { problem: `unsupported Node test registration "${name}"` }
+    }
+    const [first] = expression.arguments
+    if (!first || !ts.isStringLiteralLike(first)) {
+      return { problem: `non-literal top-level test registration "${name}"` }
+    }
+    if (!last || !(ts.isArrowFunction(last) || ts.isFunctionExpression(last))) {
+      return { problem: `top-level test registration "${name}" without literal callback` }
+    }
+    return { title: first.text, call: expression, callback: last }
+  }
+  const scanEvaluation = (node: ts.Node, module: Module, importedModule: boolean): void => {
+    if (ts.isTypeNode(node)) return
+    if (ts.isFunctionLike(node)) return
     if (ts.isIdentifier(node)) {
-      const binding = bindings.get(node.text)
-      if (binding) {
-        const parent = node.parent
-        const propertyName =
-          parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === node
-        const propertyKey =
-          parent !== undefined &&
-          ((ts.isPropertyAssignment(parent) && parent.name === node) ||
-            (ts.isPropertySignature(parent) && parent.name === node) ||
-            (ts.isMethodDeclaration(parent) && parent.name === node) ||
-            (ts.isMethodSignature(parent) && parent.name === node) ||
-            (ts.isJsxAttribute(parent) && parent.name === node))
-        const declarationName =
-          parent !== undefined &&
-          ((ts.isVariableDeclaration(parent) && parent.name === node) ||
-            (ts.isFunctionDeclaration(parent) && parent.name === node) ||
-            (ts.isClassDeclaration(parent) && parent.name === node) ||
-            (ts.isParameter(parent) && parent.name === node) ||
-            ts.isImportSpecifier(parent) ||
-            ts.isImportClause(parent) ||
-            ts.isNamespaceImport(parent))
-        if (!propertyName && !propertyKey && !declarationName) {
+      const parent = node.parent
+      const propertyName =
+        parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === node
+      const propertyKey =
+        parent !== undefined &&
+        ((ts.isPropertyAssignment(parent) && parent.name === node) ||
+          (ts.isPropertySignature(parent) && parent.name === node) ||
+          (ts.isMethodDeclaration(parent) && parent.name === node) ||
+          (ts.isMethodSignature(parent) && parent.name === node) ||
+          (ts.isJsxAttribute(parent) && parent.name === node))
+      const declarationName =
+        parent !== undefined &&
+        ((ts.isVariableDeclaration(parent) && parent.name === node) ||
+          (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+          (ts.isClassDeclaration(parent) && parent.name === node) ||
+          (ts.isParameter(parent) && parent.name === node) ||
+          ts.isImportSpecifier(parent) ||
+          ts.isImportClause(parent) ||
+          ts.isNamespaceImport(parent) ||
+          ts.isExportSpecifier(parent))
+      if (!propertyName && !propertyKey && !declarationName) {
+        if (node.text === "require") {
+          mark("unproven runtime module loading (require) outside a covered top-level suite")
+        } else if (module.bindings.has(node.text)) {
           mark(
             `unprovable Node test API reference "${node.text}" outside a covered top-level suite`
           )
         }
       }
     }
-    ts.forEachChild(node, scan)
+    if (ts.isCallExpression(node)) {
+      const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
+      const requireCall = ts.isIdentifier(node.expression) && node.expression.text === "require"
+      if (dynamicImport || requireCall) {
+        mark(
+          `unproven runtime module loading (${dynamicImport ? "import" : "require"}) outside a covered top-level suite`
+        )
+      } else if (importedModule) {
+        mark(`imported module ${module.file} has an unsupported top-level call or registration`)
+      } else {
+        mark("unsupported top-level call expression outside a covered suite")
+      }
+    }
+    if (ts.isNewExpression(node)) {
+      mark(
+        importedModule
+          ? `imported module ${module.file} has an unsupported top-level call or registration`
+          : "unsupported top-level construction outside a covered suite"
+      )
+    }
+    ts.forEachChild(node, (child) => scanEvaluation(child, module, importedModule))
   }
-  for (const statement of parsed.statements) {
-    if (ts.isImportDeclaration(statement)) continue
+  const rootModule = parsedModules.get(file)
+  if (rootModule === undefined) throw new Error(`${file}: split file module was not parsed`)
+  for (const statement of rootModule.parsed.statements) {
+    if (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) continue
     if (ts.isExpressionStatement(statement)) {
-      const accepted = acceptedTop(statement.expression)
+      const accepted = acceptedTop(statement.expression, rootModule.bindings)
       if (
-        accepted?.title !== undefined &&
-        accepted.call !== undefined &&
-        accepted.callback !== undefined
+        accepted?.call !== undefined &&
+        accepted.callback !== undefined &&
+        (accepted.title !== undefined || accepted.hook)
       ) {
-        titles.push(accepted.title)
-        // Only the callback body is covered by the declared suite title; every other argument
+        if (accepted.title !== undefined) titles.push(accepted.title)
+        // Only the callback body is covered by the declared suite/hook; every other argument
         // (for example an options object evaluated while registering the suite) is examined.
         for (const argument of accepted.call.arguments) {
           if (argument === accepted.callback) continue
-          scan(argument)
+          scanEvaluation(argument, rootModule, false)
         }
         continue
       }
@@ -220,7 +375,14 @@ const splitTopLevelTitles = (file: string, source: string): string[] => {
         continue
       }
     }
-    scan(statement)
+    scanEvaluation(statement, rootModule, false)
+  }
+  for (const module of parsedModules.values()) {
+    if (module.file === file || !testAware.get(module.file)) continue
+    for (const statement of module.parsed.statements) {
+      if (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement)) continue
+      scanEvaluation(statement, module, true)
+    }
   }
   if (problems.length > 0) throw new Error(`${file}: ${problems.join("; ")}`)
   return titles
@@ -362,12 +524,15 @@ describe("test projects of the repository", () => {
   })
 
   it("proves that declared split titles cover every top-level test once and refuses unproven registrations", () => {
+    const repository = new Repository(ROOT)
+    const moduleSources = new Map(repository.code().map((file) => [file, repository.source(file)]))
     for (const configured of PROJECTS) {
       for (const split of configured.split ?? []) {
         const declared = split.parts.flatMap(({ titles: own }) => own)
         const topLevel = splitTopLevelTitles(
           split.file,
-          readFileSync(join(ROOT, split.file), "utf8")
+          readFileSync(join(ROOT, split.file), "utf8"),
+          moduleSources
         )
         assert.deepEqual([...declared].sort(), topLevel.sort(), split.file)
       }
@@ -475,6 +640,93 @@ describe("test projects of the repository", () => {
     ] as const) {
       assert.throws(() => splitTopLevelTitles("fixture.test.mts", source), pattern)
     }
+    const imported = (entries: Record<string, string>): ReadonlyMap<string, string> =>
+      new Map(Object.entries(entries))
+    for (const [root, modules, pattern] of [
+      [
+        `import { describe, it } from "node:test"
+        import { register } from "./helpers/register.mts"
+        register()
+        describe("Covered", () => { it("inner", () => {}) })`,
+        {
+          "helpers/register.mts": `import { it } from "node:test"
+          export const register = () => { it("new case", () => {}) }`,
+        },
+        /unsupported top-level call expression outside a covered suite/,
+      ],
+      [
+        `import { describe } from "node:test"
+        import "./helpers/escaped.mts"
+        describe("Covered", () => {})`,
+        {
+          "helpers/escaped.mts": `import { it } from "node:test"
+          it("new case", () => {})`,
+        },
+        /imported module .*escaped\.mts has an unsupported top-level call or registration/,
+      ],
+      [
+        `import { describe } from "node:test"
+        import "./helpers/wrapper.mts"
+        describe("Covered", () => {})`,
+        {
+          "helpers/wrapper.mts": `import "./escaped.mts"`,
+          "helpers/escaped.mts": `import { it } from "node:test"
+          it("new case", () => {})`,
+        },
+        /imported module .*escaped\.mts has an unsupported top-level call or registration/,
+      ],
+      [
+        `import { describe } from "node:test"
+        import "./helpers/barrel.mts"
+        describe("Covered", () => {})`,
+        {
+          "helpers/barrel.mts": `export * from "./escaped.mts"`,
+          "helpers/escaped.mts": `import { it } from "node:test"
+          it("new case", () => {})`,
+        },
+        /imported module .*escaped\.mts has an unsupported top-level call or registration/,
+      ],
+      [
+        `import { describe, it } from "node:test"
+        import { register } from "./helpers/barrel.mts"
+        register()
+        describe("Covered", () => { it("inner", () => {}) })`,
+        {
+          "helpers/barrel.mts": `export { register } from "./register.mts"`,
+          "helpers/register.mts": `import { it } from "node:test"
+          export const register = () => { it("new case", () => {}) }`,
+        },
+        /unsupported top-level call expression outside a covered suite/,
+      ],
+      [
+        `import { describe } from "node:test"
+        import { register } from "./missing.mts"
+        describe("Covered", () => {})`,
+        {},
+        /unresolved local import "\.\/missing\.mts" cannot be proved safe/,
+      ],
+    ] as const) {
+      assert.throws(() => splitTopLevelTitles("fixture.test.mts", root, imported(modules)), pattern)
+    }
+    // A helper invoked inside a selected callback stays inside its parent's identity; the same
+    // helper imported and invoked at top level is refused above.
+    assert.deepEqual(
+      splitTopLevelTitles(
+        "fixture.test.mts",
+        `import { describe } from "node:test"
+        import { register } from "./helpers/register.mts"
+        describe("Suite A", () => {
+          register()
+          another()
+        })
+        const another = () => {}`,
+        imported({
+          "helpers/register.mts": `import { it } from "node:test"
+          export const register = () => { it("new case", () => {}) }`,
+        })
+      ),
+      ["Suite A"]
+    )
   })
 
   it("selects split top-level titles with the real Node 26 filter, including dynamic children", () => {
@@ -509,6 +761,40 @@ describe("test projects of the repository", () => {
       assert.match(result.stdout, /loop child/)
       assert.match(result.stdout, /Standalone/)
       assert.doesNotMatch(result.stdout, /child two/)
+
+      // Node matches a child's own title too, and a negative skip pattern cannot safely exclude
+      // another part: skipping top-level "B" also drops the selected A > B child.
+      const childFile = join(directory, "children.test.mjs")
+      writeFileSync(
+        childFile,
+        `import { describe, it } from "node:test"
+        describe("A", () => {
+          it("B", () => { console.log("NESTED_B_RAN") })
+          it("C", () => { console.log("NESTED_C_RAN") })
+        })`
+      )
+      const byChild = spawnSync(
+        process.execPath,
+        ["--test", "--test-name-pattern=^B$", "--test-reporter=spec", childFile],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(byChild.status, 0, `${byChild.stdout}\n${byChild.stderr}`)
+      assert.match(byChild.stdout, /NESTED_B_RAN/)
+      assert.doesNotMatch(byChild.stdout, /NESTED_C_RAN/)
+      const withSkip = spawnSync(
+        process.execPath,
+        [
+          "--test",
+          "--test-name-pattern=^A$",
+          "--test-skip-pattern=^B$",
+          "--test-reporter=spec",
+          childFile,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(withSkip.status, 0, `${withSkip.stdout}\n${withSkip.stderr}`)
+      assert.match(withSkip.stdout, /NESTED_C_RAN/)
+      assert.doesNotMatch(withSkip.stdout, /NESTED_B_RAN/)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }

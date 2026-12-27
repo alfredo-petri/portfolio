@@ -446,10 +446,10 @@ describe("output of the runners with structured identities", () => {
       ],
     })
     const cases = [
-      { groups: ["A"], title: "B", fails: false },
-      { groups: [], title: "A B", fails: false },
-      { groups: ["A"], title: "skipped", fails: false },
-      { groups: ["A"], title: "todo", fails: false },
+      { groups: ["A"], title: "B", fails: false, attempts: 1, retry: 0 },
+      { groups: [], title: "A B", fails: false, attempts: 1, retry: 0 },
+      { groups: ["A"], title: "skipped", fails: false, attempts: 0, retry: 0 },
+      { groups: ["A"], title: "todo", fails: false, attempts: 0, retry: 0 },
     ].map((entry) => ({
       moduleId: join(ROOT, "a.test.ts"),
       project: "evidence",
@@ -1069,6 +1069,8 @@ describe("sliced runbook execution", () => {
                     groups: [...record.groups],
                     title: record.title,
                     fails: false,
+                    attempts: record.status === "passed" || record.status === "failed" ? 1 : 0,
+                    retry: 0,
                   })),
                 },
               },
@@ -1435,7 +1437,16 @@ describe("real runner evidence and stable context dimensions", () => {
         cases: ev(caseFile),
       }
       assert.equal(evidence.cases.length, 3)
-      assert.ok(evidence.cases.every((entry) => (entry as Record<string, unknown>).fails === false))
+      assert.ok(
+        evidence.cases.every((entry) => {
+          const item = entry as Record<string, unknown>
+          return (
+            item.fails === false &&
+            item.retry === 0 &&
+            item.attempts === (item.title === "passes" ? 1 : 0)
+          )
+        })
+      )
       const project: Project = {
         name: "evidence",
         runner: "vitest",
@@ -1567,6 +1578,82 @@ describe("real runner evidence and stable context dimensions", () => {
           baseContext
         ).join("\n"),
         /project divergence/
+      )
+      // Reopened report gate: retry evidence and absent/invalid attempt evidence are refused even
+      // after the run artifact is read back from disk.
+      const retryCase = {
+        ...(evidence.cases.find(
+          (entry) => (entry as Record<string, unknown>).title === "passes"
+        ) as Record<string, unknown>),
+        attempts: 2,
+        retry: 1,
+      }
+      assert.match(
+        unitProblems(
+          unit,
+          {
+            ...unitReport,
+            evidence: {
+              vitest: {
+                setup: evidence.setup,
+                reporter: evidence.reporter,
+                cases: evidence.cases.map((entry) =>
+                  (entry as Record<string, unknown>).title === "passes" ? retryCase : entry
+                ),
+              },
+            },
+          },
+          skips,
+          project,
+          baseContext
+        ).join("\n"),
+        /Vitest retry is not authorized/
+      )
+      const { attempts: _attempts, ...absentAttempts } = retryCase
+      void _attempts
+      assert.match(
+        unitProblems(
+          unit,
+          {
+            ...unitReport,
+            evidence: {
+              vitest: {
+                setup: evidence.setup,
+                reporter: evidence.reporter,
+                cases: evidence.cases.map((entry) =>
+                  (entry as Record<string, unknown>).title === "passes" ? absentAttempts : entry
+                ),
+              },
+            },
+          },
+          skips,
+          project,
+          baseContext
+        ).join("\n"),
+        /Vitest test-case evidence .* is malformed/
+      )
+      assert.match(
+        unitProblems(
+          unit,
+          {
+            ...unitReport,
+            evidence: {
+              vitest: {
+                setup: evidence.setup,
+                reporter: evidence.reporter,
+                cases: evidence.cases.map((entry) =>
+                  (entry as Record<string, unknown>).title === "passes"
+                    ? { ...retryCase, attempts: 0, retry: 0 }
+                    : entry
+                ),
+              },
+            },
+          },
+          skips,
+          project,
+          baseContext
+        ).join("\n"),
+        /invalid Vitest attempts evidence/
       )
     } finally {
       rmSync(directory, { recursive: true, force: true })
@@ -2063,6 +2150,60 @@ describe("real runner evidence and stable context dimensions", () => {
         ]).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)))
       )
       assert.equal(outcomes.find(({ title }) => title === "dynamically skips")?.status, "skipped")
+      // Tests defined in a shared helper are attributed to the entry spec that invoked it, even
+      // though Playwright JSON carries the helper file on the nested suite.
+      const shared = join(directory, "shared.ts")
+      writeFileSync(
+        shared,
+        `import { expect, test } from "../../apps/web/e2e/playwright-test.ts"
+        export const register = () => {
+          test("shared plain", () => { expect(1).toBe(1) })
+          test.describe("shared group", () => {
+            test("shared nested", () => { expect(1).toBe(1) })
+          })
+        }`
+      )
+      for (const spec of ["first", "second"]) {
+        writeFileSync(
+          join(directory, `${spec}.spec.ts`),
+          `import { register } from "./shared.ts"
+          register()`
+        )
+      }
+      const helperRun = run(["first.spec.ts", "second.spec.ts"])
+      const helperFiles = helperRun.evidence.occurrences.map((entry) => entry.file)
+      assert.deepEqual(helperFiles.sort(), [
+        `${relDirectory}/first.spec.ts`,
+        `${relDirectory}/first.spec.ts`,
+        `${relDirectory}/second.spec.ts`,
+        `${relDirectory}/second.spec.ts`,
+      ])
+      assert.equal(
+        helperFiles.some((file) => file.endsWith("shared.ts")),
+        false
+      )
+      const helperParsed = parsePlaywright(
+        allMode(JSON.stringify(helperRun.json), helperRun.evidence).documents,
+        relDirectory,
+        makeContext("playwright"),
+        allMode(JSON.stringify(helperRun.json), helperRun.evidence).evidence
+      )
+      assert.deepEqual(
+        helperParsed.map(({ file }) => file),
+        [`${relDirectory}/first.spec.ts`, `${relDirectory}/second.spec.ts`]
+      )
+      for (const parsedFile of helperParsed) {
+        assert.deepEqual(
+          parsedFile.outcomes
+            .filter(({ context }) => context.mode === "production")
+            .map(({ groups, title, context }) => [groups, title, context.project, context.browser])
+            .sort((left, right) => String(left[1]).localeCompare(String(right[1]))),
+          [
+            [["shared group"], "shared nested", "desktop", "chromium"],
+            [[], "shared plain", "desktop", "chromium"],
+          ]
+        )
+      }
       // A statically skipped test never starts the fixture and cannot receive a fake proof, even
       // if the spec declares a matching annotation in its static metadata.
       const staticSkip = join(directory, "static.spec.ts")
@@ -2171,6 +2312,14 @@ describe("real runner evidence and stable context dimensions", () => {
         it.fails("expected failure", () => { expect(1).toBe(2) })
         describe("suite expected failure", { fails: true }, () => {
           it("nested expected failure", () => { expect(1).toBe(2) })
+        })
+        it("direct retry", { retry: 1 }, (ctx) => {
+          if (ctx.task.result?.retryCount === 0) expect(1).toBe(2)
+        })
+        describe("suite retry", { retry: 1 }, () => {
+          it("inherited retry", (ctx) => {
+            if (ctx.task.result?.retryCount === 0) expect(1).toBe(2)
+          })
         })`
       )
       writeFileSync(
@@ -2219,6 +2368,8 @@ describe("real runner evidence and stable context dimensions", () => {
       assert.equal(assertion("fails.test.ts", "nested expected failure"), "passed")
       assert.equal(assertion("fails.test.ts", "skipped"), "skipped")
       assert.equal(assertion("fails.test.ts", "todo"), "todo")
+      assert.equal(assertion("fails.test.ts", "direct retry"), "passed")
+      assert.equal(assertion("fails.test.ts", "inherited retry"), "passed")
       const cases = readFileSync(caseFile, "utf8")
         .split("\n")
         .filter(Boolean)
@@ -2231,6 +2382,14 @@ describe("real runner evidence and stable context dimensions", () => {
       )
       assert.equal(expectedCases.length, 2)
       assert.ok(expectedCases.every((entry) => entry.fails === true))
+      const retryCases = cases.filter(
+        (entry) =>
+          typeof entry.moduleId === "string" &&
+          entry.moduleId.endsWith("fails.test.ts") &&
+          (entry.title === "direct retry" || entry.title === "inherited retry")
+      )
+      assert.equal(retryCases.length, 2)
+      assert.ok(retryCases.every((entry) => entry.attempts === 2 && entry.retry === 1))
       const context = makeContext("vitest", [], { vitestProject: "fails-evidence" })
       assert.throws(
         () =>
@@ -2240,6 +2399,28 @@ describe("real runner evidence and stable context dimensions", () => {
             cases,
           }),
         /Vitest expected failure \(fails\) is not a raw pass/
+      )
+      // Filtering to the retried assertions proves both direct and inherited retry are refused
+      // from the real worker evidence even though the JSON reporter reports passed.
+      const retryJson = JSON.stringify({
+        ...parsed,
+        testResults: parsed.testResults
+          .map((entry) => ({
+            ...entry,
+            assertionResults: entry.assertionResults.filter(
+              (result) => result.title === "direct retry" || result.title === "inherited retry"
+            ),
+          }))
+          .filter((entry) => entry.assertionResults.length > 0),
+      })
+      assert.throws(
+        () =>
+          parseVitest(retryJson, context, {
+            setup: [],
+            reporter: [],
+            cases: retryCases,
+          }),
+        /Vitest retry is not authorized/
       )
       // Filtering to the ordinary file keeps skip and todo as non-executed outcomes.
       const plainJson = JSON.stringify({
@@ -2359,7 +2540,12 @@ describe("real runner evidence and stable context dimensions", () => {
       )
       assert.equal(reportJson.numFailedTests, 0)
       assert.equal(evidence.cases.length, reportJson.numPassedTests)
-      assert.ok(evidence.cases.every((entry) => (entry as Record<string, unknown>).fails === false))
+      assert.ok(
+        evidence.cases.every((entry) => {
+          const item = entry as Record<string, unknown>
+          return item.fails === false && item.retry === 0 && item.attempts === 1
+        })
+      )
       const files = parseVitest(rawReport, baseContext, evidence)
       assert.equal(files.length, 1)
       const outcomes = files[0]?.outcomes ?? []
@@ -2412,6 +2598,99 @@ describe("real runner evidence and stable context dimensions", () => {
       ).join("\n")
       assert.match(missingAll, /missing Vitest worker evidence for project process/)
     } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("links the real root Vitest dom project for classified files outside src while keeping web setup and alias", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-dom-config-"))
+    const output = join(directory, "report.json")
+    const stem = `suite-dom-probe-${process.pid}-${Date.now()}`
+    const webProbe = `apps/web/test/${stem}.test.tsx`
+    const packageProbe = `packages/access/src/${stem}.test.ts`
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ASTRO_TELEMETRY_DISABLED: "1",
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+    }
+    Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+    try {
+      writeFileSync(
+        join(ROOT, webProbe),
+        `// @vitest-environment happy-dom
+        import { expect, it } from "vitest"
+        import { THEME_STORAGE_KEY } from "@/theme/theme"
+        it("runs the apps/web/test probe with setup and alias", () => {
+          document.body.innerHTML = '<div id="probe"></div>'
+          expect(document.getElementById("probe")).toBeInTheDocument()
+          expect(THEME_STORAGE_KEY).toBe("theme")
+        })`
+      )
+      writeFileSync(
+        join(ROOT, packageProbe),
+        `// @vitest-environment happy-dom
+        import { expect, it } from "vitest"
+        it("runs the packages probe under dom", () => {
+          expect(document).toBeDefined()
+          expect(typeof window).toBe("object")
+        })`
+      )
+      const pages = "apps/web/src/pages/_pages.test.ts"
+      const result = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          "run",
+          "--config",
+          "vitest.config.mts",
+          "--project",
+          "dom",
+          `--outputFile.json=${output}`,
+          "--reporter=default",
+          "--reporter=json",
+          pages,
+          webProbe,
+          packageProbe,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+      const report = JSON.parse(readFileSync(output, "utf8")) as {
+        numFailedTests?: unknown
+        testResults?: {
+          name?: unknown
+          assertionResults?: { title?: unknown; status?: unknown }[]
+        }[]
+      }
+      assert.equal(report.numFailedTests, 0)
+      assert.ok(Array.isArray(report.testResults))
+      assert.equal(report.testResults.length, 3)
+      const bySuffix = (suffix: string) =>
+        report.testResults?.find(
+          (entry) => typeof entry.name === "string" && entry.name.endsWith(suffix)
+        )
+      for (const suffix of [pages, webProbe, packageProbe]) {
+        const entry = bySuffix(suffix)
+        assert.ok(entry, `missing real Vitest result for ${suffix}`)
+        const assertions = entry.assertionResults ?? []
+        assert.ok(assertions.length > 0, `no assertions for ${suffix}`)
+        assert.ok(
+          assertions.every(({ status }) => status === "passed"),
+          `non-passing assertion for ${suffix}`
+        )
+      }
+      assert.equal(
+        bySuffix(webProbe)?.assertionResults?.[0]?.title,
+        "runs the apps/web/test probe with setup and alias"
+      )
+      assert.equal(
+        bySuffix(packageProbe)?.assertionResults?.[0]?.title,
+        "runs the packages probe under dom"
+      )
+    } finally {
+      rmSync(join(ROOT, webProbe), { force: true })
+      rmSync(join(ROOT, packageProbe), { force: true })
       rmSync(directory, { recursive: true, force: true })
     }
   })

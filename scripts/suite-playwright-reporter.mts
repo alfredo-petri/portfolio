@@ -14,6 +14,7 @@ type Project = { name?: unknown }
 type Suite = {
   type?: unknown
   title?: unknown
+  location?: { file?: unknown }
   parent?: Suite
   project?: () => Project | undefined
 }
@@ -71,17 +72,26 @@ const resolvedBrowser = (annotations: readonly Annotation[] | undefined): string
   return typeof description === "string" && ALLOWED_BROWSERS.has(description) ? description : null
 }
 
+const entryFile = (test: TestCase): string => {
+  let suite = test.parent
+  while (suite) {
+    if (suite.type === "file") {
+      const rawFile = suite.location?.file
+      return typeof rawFile === "string" && rawFile.length > 0
+        ? relative(ROOT, rawFile).replaceAll("\\", "/")
+        : ""
+    }
+    suite = suite.parent
+  }
+  return ""
+}
+
 export default class PlaywrightEvidenceReporter {
   private readonly occurrences: Occurrence[] = []
 
   onTestEnd(test: TestCase): void {
-    const rawFile = test.location?.file
-    const file =
-      typeof rawFile === "string" && rawFile.length > 0
-        ? relative(ROOT, rawFile).replaceAll("\\", "/")
-        : ""
     this.occurrences.push({
-      file,
+      file: entryFile(test),
       groups: describeGroups(test.parent),
       title: typeof test.title === "string" ? test.title : "",
       project: projectName(test.parent),

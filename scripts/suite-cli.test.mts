@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { spawnSync } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import {
   chmodSync,
   closeSync,
@@ -109,7 +109,7 @@ const reportsScript = [
   "      setup.push({ testPath: resolve(root, file), environment: 'node' })",
   "      reporter.push({ moduleId: resolve(root, file), project: unit.project })",
   "      const outcomes = [{ file, groups: [], title: distributedTitle, context: outcomeContext, status: 'passed' }, ...exclusiveOutcomes(file, outcomeContext)]",
-  "      cases.push(...outcomes.map((entry) => ({ moduleId: resolve(root, file), project: unit.project, groups: [...entry.groups], title: entry.title, fails: false })))",
+  "      cases.push(...outcomes.map((entry) => ({ moduleId: resolve(root, file), project: unit.project, groups: [...entry.groups], title: entry.title, fails: false, attempts: entry.status === 'passed' || entry.status === 'failed' ? 1 : 0, retry: 0 })))",
   "      files.push({ file, durationMs: 1, outcomes, failures: [] })",
   "    }",
   "    units.push({ ...common, files, evidence: { vitest: { setup, reporter, cases } } })",
@@ -712,6 +712,262 @@ describe("CLI pre-push checkout protection", () => {
           result.stderr,
           /the runbook mutation sweep runs only in GitHub Actions Product CI/
         )
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("CLI interruption and ordinary failures", () => {
+  it("forwards a signal only to the current unit, waits for it and never starts the next unit, while ordinary failures continue", async () => {
+    const root = copyRepository()
+    const signalFirst = join(root, "signal-first")
+    const signalSecond = join(root, "signal-second")
+    const failFirst = join(root, "fail-first")
+    const failSecond = join(root, "fail-second")
+    try {
+      const firstFile = "scripts/signal-first.test.mts"
+      const secondFile = "infra/probe/test/unit/signal-second.test.mts"
+      write(
+        root,
+        firstFile,
+        `import { it } from "node:test"
+        import { writeFileSync } from "node:fs"
+        it("waits for interruption", async () => {
+          writeFileSync(process.env.SIGNAL_FIRST_MARKER ?? "", "started")
+          await new Promise((resolve) => setTimeout(resolve, 60_000))
+        })`
+      )
+      write(
+        root,
+        secondFile,
+        `import { it } from "node:test"
+        import { writeFileSync } from "node:fs"
+        it("must not start after interruption", () => {
+          writeFileSync(process.env.SIGNAL_SECOND_MARKER ?? "", "started")
+        })`
+      )
+      const env: NodeJS.ProcessEnv = {
+        ...cleanGitEnvironment(),
+        ASTRO_TELEMETRY_DISABLED: "1",
+        SIGNAL_FIRST_MARKER: signalFirst,
+        SIGNAL_SECOND_MARKER: signalSecond,
+        FAIL_FIRST_MARKER: failFirst,
+        FAIL_SECOND_MARKER: failSecond,
+      }
+      for (const name of [
+        "GITHUB_ACTIONS",
+        "GITHUB_WORKFLOW",
+        "CI",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_REF",
+        "GITHUB_SHA",
+        "GITHUB_REPOSITORY",
+        "NODE_TEST_CONTEXT",
+      ]) {
+        Reflect.deleteProperty(env, name)
+      }
+      const runner = spawn(
+        process.execPath,
+        ["scripts/suite-run.mts", "run", firstFile, secondFile],
+        { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] }
+      )
+      let stdout = ""
+      let stderr = ""
+      runner.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+      runner.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolveExit) => runner.once("close", (code, signal) => resolveExit({ code, signal }))
+      )
+      let finished = false
+      try {
+        const deadline = Date.now() + 10_000
+        while (!existsSync(signalFirst)) {
+          if (Date.now() > deadline)
+            throw new Error(`first unit did not start: ${stdout}\n${stderr}`)
+          await new Promise((resolveWait) => setTimeout(resolveWait, 20))
+        }
+        assert.equal(existsSync(signalSecond), false)
+        assert.ok(runner.pid)
+        process.kill(runner.pid, "SIGTERM")
+        let waitTimer: ReturnType<typeof setTimeout> | undefined
+        try {
+          const result = await Promise.race([
+            closed,
+            new Promise<never>((_resolve, reject) => {
+              waitTimer = setTimeout(
+                () => reject(new Error(`runner did not exit: ${stdout}\n${stderr}`)),
+                10_000
+              )
+            }),
+          ])
+          finished = true
+          assert.equal(result.code, 143, `${stdout}\n${stderr}`)
+          assert.equal(result.signal, null)
+          assert.equal(existsSync(signalSecond), false)
+          assert.match(stderr, /interrupted by SIGTERM/)
+        } finally {
+          if (waitTimer) clearTimeout(waitTimer)
+        }
+      } finally {
+        if (!finished && runner.pid) {
+          try {
+            process.kill(runner.pid, "SIGKILL")
+          } catch {
+            // The runner already closed between the timeout and the forced kill.
+          }
+          let killTimer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              closed,
+              new Promise<void>((resolveWait) => {
+                killTimer = setTimeout(resolveWait, 2_000)
+              }),
+            ])
+          } finally {
+            if (killTimer) clearTimeout(killTimer)
+          }
+        }
+      }
+
+      // A normal failing test is not an interruption: the next unit still runs.
+      const failingFirst = "scripts/fail-first.test.mts"
+      const failingSecond = "infra/probe/test/unit/fail-second.test.mts"
+      write(
+        root,
+        failingFirst,
+        `import { it } from "node:test"
+        import { writeFileSync } from "node:fs"
+        it("fails normally", () => {
+          writeFileSync(process.env.FAIL_FIRST_MARKER ?? "", "started")
+          throw new Error("ordinary failure")
+        })`
+      )
+      write(
+        root,
+        failingSecond,
+        `import { it } from "node:test"
+        import { writeFileSync } from "node:fs"
+        it("runs after an ordinary failure", () => {
+          writeFileSync(process.env.FAIL_SECOND_MARKER ?? "", "started")
+        })`
+      )
+      const failedRun = spawnSync(
+        process.execPath,
+        ["scripts/suite-run.mts", "run", failingFirst, failingSecond],
+        { cwd: root, env, encoding: "utf8" }
+      )
+      assert.equal(failedRun.status, 1, `${failedRun.stdout}\n${failedRun.stderr}`)
+      assert.equal(existsSync(failFirst), true)
+      assert.equal(existsSync(failSecond), true)
+
+      // A filtered split-file loop also stops before the next file after interruption.
+      const splitFirst = "infra/deploy/test/integration/cli.integration.test.mts"
+      const splitSecond = "infra/deploy/test/integration/environment.integration.test.mts"
+      const splitFirstMarker = join(root, "split-first")
+      const splitSecondMarker = join(root, "split-second")
+      const projectsFile = join(root, "scripts/suite-projects.mts")
+      const projectsSource = readFileSync(projectsFile, "utf8")
+      const deployNeeds =
+        "    concurrency: 1,\n    needs: { install: true, docker: true, postgresImage: true },\n    timeout: 15,"
+      assert.ok(projectsSource.includes(deployNeeds))
+      writeFileSync(
+        projectsFile,
+        projectsSource.replace(
+          deployNeeds,
+          "    concurrency: 1,\n    needs: { install: true, docker: true },\n    timeout: 15,"
+        )
+      )
+      write(
+        root,
+        splitFirst,
+        `import { it } from "node:test"
+        import { writeFileSync } from "node:fs"
+        it("operator CLI: the daily path", async () => {
+          writeFileSync(process.env.SPLIT_FIRST_MARKER ?? "", "started")
+          await new Promise((resolve) => setTimeout(resolve, 60_000))
+        })`
+      )
+      write(
+        root,
+        splitSecond,
+        `import { it } from "node:test"
+        import { writeFileSync } from "node:fs"
+        it("must not start after split interruption", () => {
+          writeFileSync(process.env.SPLIT_SECOND_MARKER ?? "", "started")
+        })`
+      )
+      const splitRunner = spawn(
+        process.execPath,
+        ["scripts/suite-run.mts", "run", "--part", "3/5", splitFirst, splitSecond],
+        {
+          cwd: root,
+          env: {
+            ...env,
+            SPLIT_FIRST_MARKER: splitFirstMarker,
+            SPLIT_SECOND_MARKER: splitSecondMarker,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        }
+      )
+      let splitStdout = ""
+      let splitStderr = ""
+      splitRunner.stdout?.setEncoding("utf8").on("data", (chunk: string) => (splitStdout += chunk))
+      splitRunner.stderr?.setEncoding("utf8").on("data", (chunk: string) => (splitStderr += chunk))
+      const splitClosed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolveExit) => splitRunner.once("close", (code, signal) => resolveExit({ code, signal }))
+      )
+      let splitFinished = false
+      try {
+        const deadline = Date.now() + 10_000
+        while (!existsSync(splitFirstMarker)) {
+          if (Date.now() > deadline)
+            throw new Error(`split file did not start: ${splitStdout}\n${splitStderr}`)
+          await new Promise((resolveWait) => setTimeout(resolveWait, 20))
+        }
+        assert.equal(existsSync(splitSecondMarker), false)
+        assert.ok(splitRunner.pid)
+        process.kill(splitRunner.pid, "SIGTERM")
+        let splitWaitTimer: ReturnType<typeof setTimeout> | undefined
+        try {
+          const result = await Promise.race([
+            splitClosed,
+            new Promise<never>((_resolve, reject) => {
+              splitWaitTimer = setTimeout(
+                () =>
+                  reject(new Error(`split runner did not exit: ${splitStdout}\n${splitStderr}`)),
+                10_000
+              )
+            }),
+          ])
+          splitFinished = true
+          assert.equal(result.code, 143, `${splitStdout}\n${splitStderr}`)
+          assert.equal(result.signal, null)
+          assert.equal(existsSync(splitSecondMarker), false)
+          assert.match(splitStderr, /interrupted by SIGTERM/)
+        } finally {
+          if (splitWaitTimer) clearTimeout(splitWaitTimer)
+        }
+      } finally {
+        if (!splitFinished && splitRunner.pid) {
+          try {
+            process.kill(splitRunner.pid, "SIGKILL")
+          } catch {
+            // The runner already closed between the timeout and the forced kill.
+          }
+          let splitKillTimer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              splitClosed,
+              new Promise<void>((resolveWait) => {
+                splitKillTimer = setTimeout(resolveWait, 2_000)
+              }),
+            ])
+          } finally {
+            if (splitKillTimer) clearTimeout(splitKillTimer)
+          }
+        }
       }
     } finally {
       rmSync(root, { recursive: true, force: true })

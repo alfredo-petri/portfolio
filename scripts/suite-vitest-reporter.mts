@@ -19,7 +19,9 @@ type VitestTestCase = {
   name?: unknown
   parent?: VitestSuite | VitestModule
   module?: VitestModule
-  options?: { fails?: unknown }
+  options?: { fails?: unknown; retry?: unknown }
+  result?: () => { state?: unknown }
+  diagnostic?: () => { retryCount?: unknown } | undefined
 }
 
 const projectOf = (module: VitestModule | undefined): unknown => module?.project?.name
@@ -58,6 +60,29 @@ export default class VitestEvidenceReporter {
     const destination = process.env.PORTFOLIO_SUITE_VITEST_CASE_EVIDENCE
     if (!destination) return
     const module = moduleOf(testCase)
+    const state = testCase.result?.().state
+    const retryCount = testCase.diagnostic?.()?.retryCount
+    const attempts =
+      state === "passed" || state === "failed"
+        ? typeof retryCount === "number" && Number.isSafeInteger(retryCount) && retryCount >= 0
+          ? retryCount + 1
+          : null
+        : state === "skipped"
+          ? 0
+          : null
+    const rawRetry = testCase.options?.retry
+    const retry =
+      rawRetry === undefined
+        ? 0
+        : typeof rawRetry === "number" && Number.isSafeInteger(rawRetry) && rawRetry >= 0
+          ? rawRetry
+          : typeof rawRetry === "object" &&
+              rawRetry !== null &&
+              typeof (rawRetry as { count?: unknown }).count === "number" &&
+              Number.isSafeInteger((rawRetry as { count: number }).count) &&
+              (rawRetry as { count: number }).count >= 0
+            ? (rawRetry as { count: number }).count
+            : null
     appendFileSync(
       destination,
       `${JSON.stringify({
@@ -66,6 +91,8 @@ export default class VitestEvidenceReporter {
         groups: groupsOf(testCase),
         title: testCase.name,
         fails: testCase.options?.fails === true,
+        attempts,
+        retry,
       })}\n`
     )
   }

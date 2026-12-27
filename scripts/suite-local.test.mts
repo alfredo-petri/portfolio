@@ -1,7 +1,15 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
@@ -13,8 +21,15 @@ import {
   verifyPushCheckout,
 } from "./suite-changes.mts"
 import { Repository } from "./suite-files.mts"
+import { settleAllOrThrow } from "../infra/docker/test/helpers/containers.mts"
 import { divide, type Project, ROOT, runbookProject, RUNBOOK_FILE } from "./suite-projects.mts"
-import { assertRunbookSweepAllowed, childEnv, quickSelection, selectUnits } from "./suite-run.mts"
+import {
+  assertRunbookSweepAllowed,
+  childEnv,
+  pullPinned,
+  quickSelection,
+  selectUnits,
+} from "./suite-run.mts"
 
 const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
   Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
@@ -226,12 +241,16 @@ describe("local selection", () => {
       PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
       PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
       ASTRO_TELEMETRY_DISABLED: "0",
+      DOCKER_HOST: "tcp://inherited.invalid:2375",
+      DOCKER_CONTEXT: "inherited-context",
     }
     const localEnv = childEnv(runbookProject, localSample, inherited)
     assert.equal(localEnv.PORTFOLIO_RUNBOOK_MUTANTS, undefined)
     assert.equal(localEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, undefined)
     assert.equal(localEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, undefined)
     assert.equal(localEnv.ASTRO_TELEMETRY_DISABLED, "0")
+    assert.equal(localEnv.DOCKER_HOST, "unix:///nonexistent/docker.sock")
+    assert.equal(localEnv.DOCKER_CONTEXT, undefined)
     // The CI slices still receive the explicit full-sweep environment and base-1 shard pair.
     const [slice] = selectUnits([RUNBOOK_FILE], undefined, {}, runbookAware, runbookFiles).map(
       (unit) => unit
@@ -276,6 +295,83 @@ describe("local selection", () => {
         {}
       )
     )
+  })
+
+  it("requires an explicit non-empty Docker context before pullPinned and strips inherited Docker selectors", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "suite-pull-"))
+    const bin = join(directory, "bin")
+    const log = join(directory, "docker.jsonl")
+    mkdirSync(bin, { recursive: true })
+    const fake = join(bin, "docker")
+    writeFileSync(
+      fake,
+      `#!/usr/bin/env node
+const fs = require("node:fs")
+const args = process.argv.slice(2)
+fs.appendFileSync(
+  process.env.FAKE_DOCKER_LOG,
+  JSON.stringify({
+    args,
+    host: process.env.DOCKER_HOST ?? null,
+    context: process.env.DOCKER_CONTEXT ?? null,
+  }) + "\\n"
+)
+process.exit(args.includes("inspect") ? 1 : 0)
+`
+    )
+    chmodSync(fake, 0o755)
+    const saved = { ...process.env }
+    try {
+      const baseEnv = {
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        FAKE_DOCKER_LOG: log,
+        DOCKER_HOST: "tcp://secret-host.invalid:2375",
+        DOCKER_CONTEXT: "secret-inherited-context",
+      }
+      for (const value of [undefined, "", "   "]) {
+        Object.assign(process.env, baseEnv)
+        if (value === undefined) Reflect.deleteProperty(process.env, "PORTFOLIO_DOCKER_CONTEXT")
+        else process.env.PORTFOLIO_DOCKER_CONTEXT = value
+        await assert.rejects(pullPinned(`suite-image-missing-${String(value)}`), (error: Error) => {
+          assert.match(error.message, /PORTFOLIO_DOCKER_CONTEXT/)
+          assert.doesNotMatch(error.message, /secret-host|secret-inherited-context/)
+          return true
+        })
+        assert.equal(existsSync(log), false)
+      }
+      Object.assign(process.env, baseEnv, {
+        PORTFOLIO_DOCKER_CONTEXT: "explicit-context",
+      })
+      await pullPinned("suite-image-explicit")
+      const calls = readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { args: string[]; host: null; context: null })
+      assert.ok(calls.length >= 2)
+      for (const call of calls) {
+        assert.equal(call.args[0], "--context")
+        assert.equal(call.args[1], "explicit-context")
+        assert.equal(call.host, null)
+        assert.equal(call.context, null)
+      }
+      assert.ok(
+        calls.some(
+          ({ args }) =>
+            args.includes("image") &&
+            args.includes("inspect") &&
+            args.includes("suite-image-explicit")
+        )
+      )
+      assert.ok(
+        calls.some(({ args }) => args.includes("pull") && args.includes("suite-image-explicit"))
+      )
+    } finally {
+      for (const key of Object.keys(process.env)) {
+        if (!(key in saved)) Reflect.deleteProperty(process.env, key)
+      }
+      Object.assign(process.env, saved)
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 
   it("keeps quick/pre-push conservative for unmeasured and rounded-zero files", () => {
@@ -494,6 +590,65 @@ describe("pre-push refs and removed dependencies", () => {
       )
     })
   })
+  it("waits for all parallel build siblings before preserving the first real failure", async () => {
+    let rejectFirst!: (reason: unknown) => void
+    let rejectSecond!: (reason: unknown) => void
+    let releaseSibling!: () => void
+    let siblingFinished = false
+    let settled = false
+    let outcome:
+      | { status: "fulfilled"; value: string[] }
+      | { status: "rejected"; reason: unknown }
+      | undefined
+    const first = new Promise<string>((_resolve, reject) => {
+      rejectFirst = reject
+    })
+    const second = new Promise<string>((_resolve, reject) => {
+      rejectSecond = reject
+    })
+    const sibling = new Promise<string>((resolve) => {
+      releaseSibling = () => {
+        siblingFinished = true
+        resolve("built")
+      }
+    })
+    const all = settleAllOrThrow([first, second, sibling])
+    void all.then(
+      (value) => {
+        settled = true
+        outcome = { status: "fulfilled", value }
+      },
+      (reason: unknown) => {
+        settled = true
+        outcome = { status: "rejected", reason }
+      }
+    )
+    const firstFailure = new Error("first real build failure")
+    rejectFirst(firstFailure)
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(siblingFinished, false)
+    assert.equal(settled, false)
+    rejectSecond(new Error("second later build failure"))
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(siblingFinished, false)
+    assert.equal(settled, false)
+    releaseSibling()
+    const rejected = await all.then(
+      () => undefined,
+      (reason: unknown) => reason
+    )
+    assert.equal(siblingFinished, true)
+    assert.equal(rejected, firstFailure)
+    assert.equal(outcome?.status, "rejected")
+    assert.equal((outcome as { reason: unknown }).reason, firstFailure)
+    assert.deepEqual(await settleAllOrThrow([Promise.resolve("a"), Promise.resolve("b")]), [
+      "a",
+      "b",
+    ])
+  })
+
   it("isolates every fixture from an inherited absolute GIT_DIR without touching the sacrificial repo", () => {
     const sacrificial = mkdtempSync(join(tmpdir(), "suite-sacrificial-"))
     try {

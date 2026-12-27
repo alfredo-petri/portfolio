@@ -36,10 +36,10 @@ export const uniqueName = (purpose: string): string =>
   `portfolio-p3l-${purpose}-${process.pid}-${Date.now()}-${++sequence}-${randomBytes(3).toString("hex")}`
 
 export const dockerContext = (): string => {
-  const context = process.env.PORTFOLIO_DOCKER_CONTEXT
+  const context = process.env.PORTFOLIO_DOCKER_CONTEXT?.trim()
   if (!context) {
     throw new Error(
-      "Set PORTFOLIO_DOCKER_CONTEXT to the Docker context that may run release image tests."
+      "Set PORTFOLIO_DOCKER_CONTEXT to a non-empty Docker context that may run release image tests."
     )
   }
   return context
@@ -48,6 +48,7 @@ export const dockerContext = (): string => {
 const cleanEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
   const env = { ...process.env, ...extra }
   delete env.DOCKER_HOST
+  delete env.DOCKER_CONTEXT
   return env
 }
 
@@ -68,6 +69,25 @@ export const docker = (
     )
   }
   return result
+}
+
+// Waits for every sibling before rethrowing the first real failure. Promise.all alone rejects
+// immediately and lets an after hook delete the shared sandbox/descriptor while other builds run.
+export const settleAllOrThrow = async <T,>(promises: readonly Promise<T>[]): Promise<T[]> => {
+  let firstFailure: { reason: unknown } | undefined
+  const results = await Promise.all(
+    promises.map((promise) =>
+      promise.then(
+        (value) => ({ ok: true as const, value }),
+        (reason: unknown) => {
+          if (firstFailure === undefined) firstFailure = { reason }
+          return { ok: false as const }
+        }
+      )
+    )
+  )
+  if (firstFailure !== undefined) throw firstFailure.reason
+  return results.map((result) => (result as { ok: true; value: T }).value)
 }
 
 // The same as `docker`, for commands that may run beside others.

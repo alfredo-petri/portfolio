@@ -425,6 +425,8 @@ type VitestCaseEvidence = {
   groups: string[]
   title: string
   fails: boolean
+  attempts: number
+  retry: number
 }
 
 const parseVitestCases = (input: unknown): { valid: VitestCaseEvidence[]; problems: string[] } => {
@@ -437,14 +439,20 @@ const parseVitestCases = (input: unknown): { valid: VitestCaseEvidence[]; proble
   for (const [index, raw] of input.entries()) {
     if (
       !isObject(raw) ||
-      !exactKeys(raw, ["moduleId", "project", "groups", "title", "fails"]) ||
+      !exactKeys(raw, ["moduleId", "project", "groups", "title", "fails", "attempts", "retry"]) ||
       typeof raw.moduleId !== "string" ||
       typeof raw.project !== "string" ||
       raw.project.length === 0 ||
       !Array.isArray(raw.groups) ||
       raw.groups.some((group) => typeof group !== "string") ||
       typeof raw.title !== "string" ||
-      typeof raw.fails !== "boolean"
+      typeof raw.fails !== "boolean" ||
+      typeof raw.attempts !== "number" ||
+      !Number.isSafeInteger(raw.attempts) ||
+      raw.attempts < 0 ||
+      typeof raw.retry !== "number" ||
+      !Number.isSafeInteger(raw.retry) ||
+      raw.retry < 0
     ) {
       problems.push(`Vitest test-case evidence ${index} is malformed`)
       continue
@@ -460,6 +468,8 @@ const parseVitestCases = (input: unknown): { valid: VitestCaseEvidence[]; proble
       groups: [...(raw.groups as string[])],
       title: raw.title,
       fails: raw.fails,
+      attempts: raw.attempts,
+      retry: raw.retry,
     })
   }
   return { valid, problems }
@@ -469,34 +479,60 @@ const vitestCaseKey = (item: { file: string; groups: readonly string[]; title: s
   JSON.stringify([item.file, item.groups, item.title])
 
 // Every assertion recorded by the JSON reporter needs exactly one worker-side case entry with the
-// same structured identity and fails=false; an expected failure is never a raw pass.
+// same structured identity, fails=false, retry=0 and one real attempt (or zero for skipped/todo).
+// An expected failure or a retried test is never a raw pass.
 const vitestCaseProblems = (
-  expected: readonly { file: string; groups: readonly string[]; title: string }[],
+  expected: readonly {
+    file: string
+    groups: readonly string[]
+    title: string
+    status: OutcomeStatus
+  }[],
   cases: readonly VitestCaseEvidence[],
   expectedProject?: string
 ): string[] => {
   const problems: string[] = []
   const labels = new Map<string, { file: string; groups: readonly string[]; title: string }>()
   const expectedCounts = new Map<string, number>()
+  const expectedStatus = new Map<string, OutcomeStatus>()
   for (const item of expected) {
     const key = vitestCaseKey(item)
     labels.set(key, item)
     expectedCounts.set(key, (expectedCounts.get(key) ?? 0) + 1)
+    expectedStatus.set(key, item.status)
   }
   const caseCounts = new Map<string, number>()
   for (const item of cases) {
     const key = vitestCaseKey(item)
     labels.set(key, item)
     caseCounts.set(key, (caseCounts.get(key) ?? 0) + 1)
+    const where = `${item.file} ${displayIdentity(item)}`
     if (expectedProject !== undefined && item.project !== expectedProject) {
       problems.push(
-        `Vitest test-case evidence project divergence for ${item.file} ${displayIdentity(item)}: ran in ${item.project}, expected ${expectedProject}`
+        `Vitest test-case evidence project divergence for ${where}: ran in ${item.project}, expected ${expectedProject}`
       )
     }
     if (item.fails) {
-      problems.push(
-        `Vitest expected failure (fails) is not a raw pass for ${item.file} ${displayIdentity(item)}`
-      )
+      problems.push(`Vitest expected failure (fails) is not a raw pass for ${where}`)
+    }
+    if (item.retry > 0) {
+      problems.push(`Vitest retry is not authorized for ${where}: configured retry ${item.retry}`)
+    }
+    const status = expectedStatus.get(key)
+    if (status === "passed" || status === "failed") {
+      if (item.attempts > 1) {
+        problems.push(`Vitest retry is not authorized for ${where}: ran ${item.attempts} attempts`)
+      } else if (item.attempts !== 1) {
+        problems.push(
+          `invalid Vitest attempts evidence for ${where}: executed test has ${item.attempts} attempts`
+        )
+      }
+    } else if (status === "skipped" || status === "todo") {
+      if (item.attempts !== 0) {
+        problems.push(
+          `invalid Vitest attempts evidence for ${where}: non-executed test has ${item.attempts} attempts`
+        )
+      }
     }
   }
   for (const key of new Set([...expectedCounts.keys(), ...caseCounts.keys()])) {
@@ -517,7 +553,12 @@ const validateVitestEvidence = (
   files: readonly string[],
   expectedProject: string,
   evidence: VitestEvidence | undefined,
-  expectedCases: readonly { file: string; groups: readonly string[]; title: string }[]
+  expectedCases: readonly {
+    file: string
+    groups: readonly string[]
+    title: string
+    status: OutcomeStatus
+  }[]
 ): { problems: string[]; byFile: Map<string, VitestFileEvidence> } => {
   const problems: string[] = []
   const byFile = new Map<string, VitestFileEvidence>()
@@ -736,7 +777,12 @@ export const parseVitest = (
       const groups = Array.isArray(assertion.ancestorTitles) ? assertion.ancestorTitles : []
       const title =
         typeof assertion.title === "string" ? assertion.title : (assertion.fullName ?? "")
-      return { file: reportedFile(result.name), groups: [...groups], title }
+      return {
+        file: reportedFile(result.name),
+        groups: [...groups],
+        title,
+        status: vitestStatus(assertion.status),
+      }
     })
   )
   const cases = parseVitestCases(evidence?.cases)
@@ -936,19 +982,16 @@ export const parsePlaywright = (
     mode: string,
     suite: unknown,
     parents: string[],
-    occurrences: PlaywrightOccurrenceEvidence[]
+    occurrences: PlaywrightOccurrenceEvidence[],
+    path: string
   ): void => {
     if (
       !isObject(suite) ||
-      typeof suite.file !== "string" ||
-      suite.file.length === 0 ||
       !Array.isArray(suite.specs) ||
       (suite.suites !== undefined && !Array.isArray(suite.suites))
     ) {
       throw new Error(`Playwright ${mode}: malformed JSON suite`)
     }
-    const rawPath = `${directory}/${suite.file}`
-    const path = collector.file(rawPath).file
     for (const spec of suite.specs) {
       if (
         !isObject(spec) ||
@@ -998,7 +1041,10 @@ export const parsePlaywright = (
       if (!isObject(child) || typeof child.title !== "string") {
         throw new Error(`Playwright ${mode}: malformed JSON child suite in ${path}`)
       }
-      visit(mode, child, [...parents, child.title], occurrences)
+      // A test defined by an imported helper keeps the file of the entry spec suite: nested
+      // suites may carry the helper's file in Playwright JSON, but identity stays with the spec
+      // that imported and invoked it.
+      visit(mode, child, [...parents, child.title], occurrences, path)
     }
   }
   for (const { mode, json } of documents) {
@@ -1018,7 +1064,13 @@ export const parsePlaywright = (
       throw new Error(`Playwright ${mode}: malformed JSON report`)
     }
     const occurrences: PlaywrightOccurrenceEvidence[] = []
-    for (const suite of parsed.suites) visit(mode, suite, [], occurrences)
+    for (const suite of parsed.suites) {
+      if (!isObject(suite) || typeof suite.file !== "string" || suite.file.length === 0) {
+        throw new Error(`Playwright ${mode}: malformed JSON suite`)
+      }
+      const path = collector.file(`${directory}/${suite.file}`).file
+      visit(mode, suite, [], occurrences, path)
+    }
     if (occurrences.length === 0) {
       throw new Error(`Playwright ${mode}: JSON report has no test occurrences`)
     }

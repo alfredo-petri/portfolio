@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs"
-import { tmpdir } from "node:os"
+import { constants as osConstants, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
@@ -89,16 +89,58 @@ const lightProjects = (): Project[] =>
   PROJECTS.filter(({ name, needs }) => !needs.docker && name !== "runbook")
 
 let current: ChildProcess | undefined
+let interruptedSignal: NodeJS.Signals | undefined
+const interruptWaiters: (() => void)[] = []
+
+class RunnerInterrupted extends Error {
+  signal: NodeJS.Signals
+  constructor(signal: NodeJS.Signals) {
+    super(`suite runner interrupted by ${signal} after waiting for the current process to finish`)
+    this.signal = signal
+  }
+}
+
+const throwIfInterrupted = (): void => {
+  if (interruptedSignal !== undefined) throw new RunnerInterrupted(interruptedSignal)
+}
+
+const waitOrInterrupt = (milliseconds: number): Promise<void> =>
+  new Promise((resolveWait) => {
+    if (interruptedSignal !== undefined) {
+      resolveWait()
+      return
+    }
+    const timer = setTimeout(() => {
+      const index = interruptWaiters.indexOf(wake)
+      if (index >= 0) interruptWaiters.splice(index, 1)
+      resolveWait()
+    }, milliseconds)
+    const wake = (): void => {
+      clearTimeout(timer)
+      resolveWait()
+    }
+    interruptWaiters.push(wake)
+  })
+
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
-  // The runner cleans up after itself, so its end decides ours.
+  // The runner forward the signal to its current process, waits for it to close and then exits
+  // with failure before starting another unit or filtered file.
   process.on(signal, () => {
-    if (current) current.kill(signal)
-    else process.exit(1)
+    if (interruptedSignal === undefined) interruptedSignal = signal
+    if (current) {
+      try {
+        current.kill(signal)
+      } catch {
+        // The child closed between the lookup and kill; the awaited close event still decides.
+      }
+    }
+    for (const wake of interruptWaiters.splice(0)) wake()
   })
 }
 
 const execute = (args: readonly string[], env: Record<string, string | undefined>) =>
   new Promise<number>((done, reject) => {
+    throwIfInterrupted()
     const child = spawn(process.execPath, args, {
       cwd: ROOT,
       env: Object.fromEntries(
@@ -124,24 +166,38 @@ const runnerOf = (unit: Unit): Project => {
 
 // Only the download of a pinned image is retried; the tests are never retried.
 const pulled = new Set<string>()
-const pullPinned = async (image: string): Promise<void> => {
+export const pullPinned = async (image: string): Promise<void> => {
+  const context = process.env.PORTFOLIO_DOCKER_CONTEXT?.trim() ?? ""
+  if (context.length === 0) {
+    throw new Error(
+      "PORTFOLIO_DOCKER_CONTEXT must be set to a non-empty Docker context before pulling pinned images"
+    )
+  }
   if (pulled.has(image)) return
-  const context = process.env.PORTFOLIO_DOCKER_CONTEXT
+  const env = { ...process.env }
+  delete env.DOCKER_HOST
+  delete env.DOCKER_CONTEXT
   const docker = (args: string[]) =>
-    spawnSync("docker", context ? ["--context", context, ...args] : args, {
+    spawnSync("docker", ["--context", context, ...args], {
       encoding: "utf8",
       timeout: 300_000,
+      env,
     })
+  throwIfInterrupted()
   const present = docker(["image", "inspect", image])
+  throwIfInterrupted()
   if (present.status !== 0) {
     for (let attempt = 1; attempt <= 4; attempt += 1) {
+      throwIfInterrupted()
       const result = docker(["pull", image])
+      throwIfInterrupted()
       if (result.status === 0) break
       if (attempt === 4) {
         throw new Error(`docker pull ${image} failed after ${attempt} attempts:
 ${result.stderr}`)
       }
-      await new Promise((resolveWait) => setTimeout(resolveWait, attempt * 5000))
+      await waitOrInterrupt(attempt * 5000)
+      throwIfInterrupted()
     }
   }
   pulled.add(image)
@@ -163,7 +219,11 @@ export const childEnv = (
   PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: unit.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL,
   ...(project.needs.docker
     ? {}
-    : { PORTFOLIO_DOCKER_CONTEXT: undefined, DOCKER_HOST: "unix:///nonexistent/docker.sock" }),
+    : {
+        PORTFOLIO_DOCKER_CONTEXT: undefined,
+        DOCKER_HOST: "unix:///nonexistent/docker.sock",
+        DOCKER_CONTEXT: undefined,
+      }),
   ...(project.needs.postgres ? {} : { TEST_DATABASE_URL: undefined }),
 })
 
@@ -192,12 +252,14 @@ const evidenceJson = (path: string): unknown => {
 }
 
 const runUnit = async (unit: Unit): Promise<UnitReport> => {
+  throwIfInterrupted()
   const project = runnerOf(unit)
-  const directory = mkdtempSync(join(tmpdir(), "portfolio-suite-"))
-  const output = join(directory, "results")
   const env = childEnv(project, unit)
   const context = unitContext(project, unit)
   if (project.needs.postgresImage) await pullPinned(POSTGRES_IMAGE)
+  throwIfInterrupted()
+  const directory = mkdtempSync(join(tmpdir(), "portfolio-suite-"))
+  const output = join(directory, "results")
   const startedAt = Date.now()
   console.log(`\n${unit.project} ${unit.part}: ${unit.files.length} files`)
   try {
@@ -227,6 +289,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
       )
     } else if (project.runner === "node") {
       const runNode = async (extra: string[], files: string[]): Promise<number> => {
+        throwIfInterrupted()
         const destination = `${output}-${outputs.length}`
         const code = await execute(
           [
@@ -237,6 +300,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
           ],
           env
         )
+        throwIfInterrupted()
         outputs.push(existsSync(destination) ? readFileSync(destination, "utf8") : "")
         return code
       }
@@ -245,10 +309,12 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         exitCode = await runNode([], unit.files)
       } else {
         for (const file of unit.files) {
+          throwIfInterrupted()
           const filter = filters[file]
           const code = await runNode(filter ? [`--test-name-pattern=${filter.pattern}`] : [], [
             file,
           ])
+          throwIfInterrupted()
           if (code !== 0 && exitCode === 0) exitCode = code
         }
       }
@@ -258,6 +324,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         PORTFOLIO_E2E_REPORT_DIR: directory,
       })
     }
+    throwIfInterrupted()
     const read = () => (existsSync(output) ? readFileSync(output, "utf8") : undefined)
     const documents = readdirSync(directory)
       .filter((name) => name.endsWith(".json"))
@@ -311,7 +378,13 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
 // Every unit runs, even after a failure, so that one round shows all of them.
 const runUnits = async (units: readonly Unit[]): Promise<UnitReport[]> => {
   const reports: UnitReport[] = []
-  for (const unit of units) reports.push(await runUnit(unit))
+  throwIfInterrupted()
+  for (const unit of units) {
+    throwIfInterrupted()
+    const report = await runUnit(unit)
+    throwIfInterrupted()
+    reports.push(report)
+  }
   return reports
 }
 
@@ -898,8 +971,14 @@ const main = async (args: string[]): Promise<boolean> => {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   try {
     process.exitCode = (await main(process.argv.slice(2))) ? 0 : 1
+    throwIfInterrupted()
   } catch (error) {
-    console.error(error instanceof Error ? error.message : error)
-    process.exitCode = 2
+    if (error instanceof RunnerInterrupted) {
+      console.error(error.message)
+      process.exitCode = 128 + (osConstants.signals[error.signal] ?? 0)
+    } else {
+      console.error(error instanceof Error ? error.message : error)
+      process.exitCode = 2
+    }
   }
 }

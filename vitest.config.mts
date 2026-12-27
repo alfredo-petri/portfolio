@@ -12,14 +12,11 @@ const evidenceSetup = new URL("./scripts/suite-vitest-evidence-setup.mts", impor
 const files = classify(readSources())
 const filesOf = (project: string): string[] => files.get(project) ?? []
 
-const web = (file: string): boolean => file.startsWith("apps/web/")
-// `extends` adds to the files of the configuration of the web, which names all of them.
-const otherWebFiles = [...files]
-  .filter(([project]) => project !== "dom")
-  .flatMap(([, own]) => own.filter(web))
-  .map((file) => relative("apps/web", file))
-
 const alias = { "@": new URL("./apps/web/src", import.meta.url).pathname }
+// The dom project extends the web Vitest/Astro configuration rooted at apps/web. Include every
+// classified dom file (including apps/web/test and packages/*) relative to that root; files outside
+// the root are still resolved by Vitest and share the same Astro/setup configuration.
+const domFiles = filesOf("dom").map((file) => relative("apps/web", file))
 
 export default {
   test: {
@@ -37,7 +34,12 @@ export default {
       {
         extends: "./apps/web/vitest.config.ts",
         resolve: { alias },
-        test: { name: "dom", root: "apps/web", exclude: ["**/node_modules/**", ...otherWebFiles] },
+        test: {
+          name: "dom",
+          root: "apps/web",
+          include: domFiles,
+          exclude: ["**/node_modules/**"],
+        },
       },
       {
         resolve: { alias },
