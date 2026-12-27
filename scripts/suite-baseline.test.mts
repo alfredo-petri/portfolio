@@ -8,6 +8,7 @@ import { describe, it } from "node:test"
 import {
   type Artifact,
   BOOTSTRAP_BASE_SHA,
+  assertMainPushApproval,
   fetchBaseInventory,
   isBootstrapBase,
   readBaseExceptions,
@@ -226,6 +227,123 @@ describe("provenance of the base inventory", () => {
           runs: new Map(),
         }),
       /run metadata missing/
+    )
+  })
+
+  it("requires an independent completed successful push on main for dispatch artifacts", () => {
+    const dispatchRun = run({ event: "workflow_dispatch", head_branch: "main" })
+    const pushRun = run({ event: "push", head_branch: "main" })
+    const expected = { baseSha: BASE_SHA, baseTree: BASE_TREE, repository: REPO }
+    const api = {
+      artifacts: () => [artifact()],
+      run: () => dispatchRun,
+      download: () => candidate(),
+    }
+    assert.throws(
+      () =>
+        fetchBaseInventory(expected, {
+          ...api,
+          mainPushRuns: () => [],
+        }),
+      /manual recovery dispatch lacks an independent completed successful Product CI push on main/
+    )
+    assert.throws(
+      () =>
+        fetchBaseInventory(expected, {
+          ...api,
+          mainPushRuns: () => {
+            throw new Error("actions API unavailable")
+          },
+        }),
+      /Could not verify the independent main push approval.*actions API unavailable/
+    )
+    assert.deepEqual(
+      fetchBaseInventory(expected, {
+        ...api,
+        mainPushRuns: () => [pushRun],
+      }),
+      candidate()
+    )
+    assert.equal(assertMainPushApproval(REPO, BASE_SHA, [pushRun]).id, pushRun.id)
+    for (const [runs, pattern] of [
+      [[], /requires an independent completed successful Product CI push on main/],
+      [[dispatchRun], /requires an independent completed successful Product CI push on main/],
+      [[run({ event: "pull_request", head_branch: "main" })], /requires an independent/],
+      [[run({ event: "push", head_branch: "feature" })], /requires an independent/],
+      [
+        [run({ event: "push", head_branch: "main", head_sha: PARENT_SHA })],
+        /requires an independent/,
+      ],
+      [
+        [run({ event: "push", head_branch: "main", status: "in_progress" })],
+        /requires an independent/,
+      ],
+      [
+        [run({ event: "push", head_branch: "main", conclusion: "failure" })],
+        /requires an independent/,
+      ],
+      [
+        [run({ event: "push", head_branch: "main", path: ".github/workflows/docs.yml" })],
+        /requires an independent/,
+      ],
+      [
+        [
+          run({
+            event: "push",
+            head_branch: "main",
+            repository: { id: REPO_ID, full_name: "other/portfolio" },
+          }),
+        ],
+        /requires an independent/,
+      ],
+      [
+        [
+          run({
+            event: "push",
+            head_branch: "main",
+            head_repository: { id: REPO_ID, full_name: "fork/portfolio" },
+          }),
+        ],
+        /requires an independent/,
+      ],
+    ] as const) {
+      assert.throws(() => assertMainPushApproval(REPO, BASE_SHA, runs), pattern)
+    }
+    // A dispatch artifact is accepted as a base only when that independent push proof is present;
+    // a circular dispatch, pull request or failed run cannot stand in for it.
+    const dispatchArtifact = artifact()
+    const runs = new Map([[20, dispatchRun]])
+    assert.throws(
+      () =>
+        selectInventoryArtifact({
+          baseSha: BASE_SHA,
+          repository: REPO,
+          artifacts: [dispatchArtifact],
+          runs,
+          mainPushRuns: [],
+        }),
+      /manual recovery dispatch lacks an independent completed successful Product CI push on main/
+    )
+    assert.equal(
+      selectInventoryArtifact({
+        baseSha: BASE_SHA,
+        repository: REPO,
+        artifacts: [dispatchArtifact],
+        runs,
+        mainPushRuns: [pushRun],
+      }).id,
+      dispatchArtifact.id
+    )
+    assert.throws(
+      () =>
+        selectInventoryArtifact({
+          baseSha: BASE_SHA,
+          repository: REPO,
+          artifacts: [dispatchArtifact],
+          runs,
+          mainPushRuns: [dispatchRun],
+        }),
+      /manual recovery dispatch lacks an independent completed successful Product CI push on main/
     )
   })
 

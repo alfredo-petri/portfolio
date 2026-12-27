@@ -65,6 +65,53 @@ const errorText = (error: unknown): string => {
   return text.trim().length > 0 ? text : "unknown error"
 }
 
+export const mainPushRunProblems = (
+  run: WorkflowRun,
+  expected: { sha: string; repository: string }
+): string[] => {
+  const problems: string[] = []
+  if (run.path !== PRODUCT_CI_WORKFLOW) problems.push(`wrong workflow ${run.path}`)
+  if (run.event !== "push") problems.push(`event ${run.event} is not push`)
+  if (run.head_branch !== "main") problems.push(`branch ${String(run.head_branch)} is not main`)
+  if (run.head_sha !== expected.sha)
+    problems.push(`head SHA ${run.head_sha} differs from exact ${expected.sha}`)
+  if (run.status !== "completed" || run.conclusion !== "success") {
+    problems.push(`run not successful (${run.status}/${run.conclusion})`)
+  }
+  if (run.repository?.full_name !== expected.repository) {
+    problems.push(`different repository ${String(run.repository?.full_name)}`)
+  }
+  if (run.head_repository?.full_name !== expected.repository) {
+    problems.push(`different head repository ${String(run.head_repository?.full_name)}`)
+  }
+  if (run.repository?.id !== run.head_repository?.id) {
+    problems.push("run and head repository ids differ")
+  }
+  return problems
+}
+
+export const findMainPushApproval = (
+  runs: readonly WorkflowRun[],
+  expected: { sha: string; repository: string }
+): WorkflowRun | undefined => runs.find((run) => mainPushRunProblems(run, expected).length === 0)
+
+export const assertMainPushApproval = (
+  repository: string,
+  sha: string,
+  runs?: readonly WorkflowRun[]
+): WorkflowRun => {
+  const approval = findMainPushApproval(runs ?? fetchMainPushRuns(repository, sha), {
+    sha,
+    repository,
+  })
+  if (!approval) {
+    throw new Error(
+      `manual inventory recovery requires an independent completed successful Product CI push on main for exact SHA ${sha} of ${repository}; cannot recover without that proof`
+    )
+  }
+  return approval
+}
+
 export type RecoveryDispatch = { sha: string; tree: string; repository: string }
 
 // Manual recovery is only the Product CI workflow_dispatch on the current main commit. The caller
@@ -183,6 +230,9 @@ export const selectInventoryArtifacts = (options: {
   repository: string
   artifacts: readonly Artifact[]
   runs: readonly WorkflowRun[] | ReadonlyMap<number, WorkflowRun>
+  // Independent successful push-on-main runs for the exact base SHA. Required to trust any
+  // workflow_dispatch artifact, both during recovery and when that artifact later becomes a base.
+  mainPushRuns?: readonly WorkflowRun[]
 }): ArtifactSelection => {
   const { baseSha, repository, artifacts } = options
   const runOf = (id: number): WorkflowRun | undefined =>
@@ -210,6 +260,16 @@ export const selectInventoryArtifacts = (options: {
       if (run.head_sha !== baseSha) problems.push("run head SHA differs from base")
       if (!["push", "pull_request", "workflow_dispatch"].includes(run.event)) {
         problems.push(`unexpected event ${run.event}`)
+      }
+      if (run.event === "workflow_dispatch") {
+        if (run.head_branch !== "main") {
+          problems.push(`manual recovery dispatch is not on main (${String(run.head_branch)})`)
+        }
+        if (!findMainPushApproval(options.mainPushRuns ?? [], { sha: baseSha, repository })) {
+          problems.push(
+            "manual recovery dispatch lacks an independent completed successful Product CI push on main for the exact base SHA"
+          )
+        }
       }
       if (run.repository?.full_name !== repository) {
         problems.push(`different repository ${String(run.repository?.full_name)}`)
@@ -253,6 +313,7 @@ export const selectInventoryArtifact = (options: {
   repository: string
   artifacts: readonly Artifact[]
   runs: readonly WorkflowRun[] | ReadonlyMap<number, WorkflowRun>
+  mainPushRuns?: readonly WorkflowRun[]
 }): Artifact => {
   const selection = selectInventoryArtifacts(options)
   if (selection.candidates === 0) {
@@ -300,6 +361,24 @@ const gh = (args: readonly string[]): string => {
 
 const readRun = (repository: string, runId: number): WorkflowRun =>
   JSON.parse(gh(["api", `repos/${repository}/actions/runs/${runId}`])) as WorkflowRun
+
+export const fetchMainPushRuns = (repository: string, sha: string): WorkflowRun[] => {
+  if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`invalid exact push SHA ${sha}`)
+  const raw = gh([
+    "api",
+    `repos/${repository}/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=${sha}&per_page=100`,
+  ])
+  const parsed = JSON.parse(raw) as { total_count?: unknown; workflow_runs?: unknown } | null
+  if (typeof parsed !== "object" || parsed === null || !Array.isArray(parsed.workflow_runs)) {
+    throw new Error("GitHub Actions push-run metadata is malformed")
+  }
+  if (typeof parsed.total_count === "number" && parsed.total_count > parsed.workflow_runs.length) {
+    throw new Error(
+      `GitHub Actions push-run metadata has more than one page (${parsed.total_count} runs)`
+    )
+  }
+  return parsed.workflow_runs as WorkflowRun[]
+}
 
 const fetchArtifacts = (repository: string): Artifact[] => {
   const pages = gh([
@@ -386,10 +465,12 @@ export const fetchBaseInventory = (
     artifacts: (repository: string) => Artifact[]
     run: (repository: string, runId: number) => WorkflowRun
     download: (artifact: Artifact) => unknown
+    mainPushRuns?: (repository: string, sha: string) => readonly WorkflowRun[]
   } = {
     artifacts: fetchArtifacts,
     run: (repository, id) => readRun(repository, id),
     download: (artifact) => fetchInventory(expected.repository, artifact),
+    mainPushRuns: fetchMainPushRuns,
   }
 ): Inventory => {
   const artifacts = api.artifacts(expected.repository)
@@ -403,11 +484,26 @@ export const fetchBaseInventory = (
       runs.set(artifact.workflow_run.id, api.run(expected.repository, artifact.workflow_run.id))
     }
   }
+  const needsMainPushApproval = candidates.some(
+    (artifact) => runs.get(artifact.workflow_run.id)?.event === "workflow_dispatch"
+  )
+  let mainPushRuns: readonly WorkflowRun[] | undefined
+  if (needsMainPushApproval) {
+    try {
+      mainPushRuns = (api.mainPushRuns ?? fetchMainPushRuns)(expected.repository, expected.baseSha)
+    } catch (error) {
+      throw new Error(
+        `Could not verify the independent main push approval for base ${expected.baseSha}: ${errorText(error)}`,
+        { cause: error }
+      )
+    }
+  }
   const selection = selectInventoryArtifacts({
     baseSha: expected.baseSha,
     repository: expected.repository,
     artifacts,
     runs,
+    ...(mainPushRuns === undefined ? {} : { mainPushRuns }),
   })
   if (selection.candidates === 0) {
     throw new Error(

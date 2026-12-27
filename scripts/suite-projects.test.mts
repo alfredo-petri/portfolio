@@ -15,6 +15,7 @@ import {
   filterFor,
   planJobs,
   type Project,
+  playwrightImportProblems,
   PROJECTS,
   projectsFor,
   readDurations,
@@ -73,6 +74,147 @@ const inRepository = (files: Record<string, string>, work: (root: string) => voi
     Object.assign(process.env, saved)
     rmSync(root, { recursive: true, force: true })
   }
+}
+
+const splitTopLevelTitles = (file: string, source: string): string[] => {
+  const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
+  const testRoots = new Set([
+    "test",
+    "it",
+    "describe",
+    "suite",
+    "only",
+    "skip",
+    "todo",
+    "expectFailure",
+  ])
+  const bindings = new Map<
+    string,
+    { kind: "root"; exported: string; aliased: boolean } | { kind: "namespace" }
+  >()
+  for (const statement of parsed.statements) {
+    if (
+      !ts.isImportDeclaration(statement) ||
+      !ts.isStringLiteral(statement.moduleSpecifier) ||
+      statement.moduleSpecifier.text !== "node:test"
+    ) {
+      continue
+    }
+    const clause = statement.importClause
+    if (!clause) continue
+    if (clause.name) bindings.set(clause.name.text, { kind: "namespace" })
+    const named = clause.namedBindings
+    if (!named) continue
+    if (ts.isNamespaceImport(named)) {
+      bindings.set(named.name.text, { kind: "namespace" })
+      continue
+    }
+    for (const element of named.elements) {
+      const imported = (element.propertyName ?? element.name).text
+      const local = element.name.text
+      if (testRoots.has(imported)) {
+        bindings.set(local, {
+          kind: "root",
+          exported: imported,
+          aliased: local !== imported,
+        })
+      }
+    }
+  }
+  const direct = new Set(["describe", "suite", "it", "test"])
+  const acceptedTop = (
+    expression: ts.Expression
+  ): { title?: string; problem?: string } | undefined => {
+    if (!ts.isCallExpression(expression) || !ts.isIdentifier(expression.expression)) return
+    const name = expression.expression.text
+    const binding = bindings.get(name)
+    if (!binding) return
+    if (binding.kind !== "root") {
+      return { problem: `unsupported Node test alias or namespace "${name}"` }
+    }
+    if (binding.aliased || !direct.has(binding.exported)) {
+      return { problem: `unsupported Node test registration "${name}"` }
+    }
+    if (expression.questionDotToken) {
+      return { problem: `unsupported Node test modifier "${name}"` }
+    }
+    const [first] = expression.arguments
+    if (!first || !ts.isStringLiteralLike(first)) {
+      return { problem: `non-literal top-level test registration "${name}"` }
+    }
+    const last = expression.arguments[expression.arguments.length - 1]
+    if (!last || !(ts.isArrowFunction(last) || ts.isFunctionExpression(last))) {
+      return { problem: `top-level test registration "${name}" without literal callback` }
+    }
+    return { title: first.text }
+  }
+  const titles: string[] = []
+  const problems: string[] = []
+  const mark = (message: string): void => {
+    if (!problems.includes(message)) problems.push(message)
+  }
+  const scan = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const dynamic = node.expression.kind === ts.SyntaxKind.ImportKeyword
+      const requireCall = ts.isIdentifier(node.expression) && node.expression.text === "require"
+      const [first] = node.arguments
+      if (
+        (dynamic || requireCall) &&
+        first !== undefined &&
+        ts.isStringLiteral(first) &&
+        first.text === "node:test"
+      ) {
+        mark(`unsupported runtime load of node:test (${dynamic ? "import" : "require"})`)
+      }
+    }
+    if (ts.isIdentifier(node)) {
+      const binding = bindings.get(node.text)
+      if (binding) {
+        const parent = node.parent
+        const propertyName =
+          parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === node
+        const propertyKey =
+          parent !== undefined &&
+          ((ts.isPropertyAssignment(parent) && parent.name === node) ||
+            (ts.isPropertySignature(parent) && parent.name === node) ||
+            (ts.isMethodDeclaration(parent) && parent.name === node) ||
+            (ts.isMethodSignature(parent) && parent.name === node) ||
+            (ts.isJsxAttribute(parent) && parent.name === node))
+        const declarationName =
+          parent !== undefined &&
+          ((ts.isVariableDeclaration(parent) && parent.name === node) ||
+            (ts.isFunctionDeclaration(parent) && parent.name === node) ||
+            (ts.isClassDeclaration(parent) && parent.name === node) ||
+            (ts.isParameter(parent) && parent.name === node) ||
+            ts.isImportSpecifier(parent) ||
+            ts.isImportClause(parent) ||
+            ts.isNamespaceImport(parent))
+        if (!propertyName && !propertyKey && !declarationName) {
+          mark(
+            `unprovable Node test API reference "${node.text}" outside a covered top-level suite`
+          )
+        }
+      }
+    }
+    ts.forEachChild(node, scan)
+  }
+  for (const statement of parsed.statements) {
+    if (ts.isImportDeclaration(statement)) continue
+    if (ts.isExpressionStatement(statement)) {
+      const accepted = acceptedTop(statement.expression)
+      if (accepted?.title !== undefined) {
+        titles.push(accepted.title)
+        continue
+      }
+      if (accepted?.problem) {
+        mark(accepted.problem)
+        continue
+      }
+    }
+    scan(statement)
+  }
+  if (problems.length > 0) throw new Error(`${file}: ${problems.join("; ")}`)
+  return titles
 }
 
 describe("test projects of the repository", () => {
@@ -139,35 +281,189 @@ describe("test projects of the repository", () => {
     )
   })
 
-  it("proves that declared split titles cover every top-level test once", () => {
-    const topLevel = (file: string): string[] => {
-      const source = ts.createSourceFile(
-        file,
-        readFileSync(join(ROOT, file), "utf8"),
-        ts.ScriptTarget.Latest,
-        true
-      )
-      const titles: string[] = []
-      for (const statement of source.statements) {
-        if (!ts.isExpressionStatement(statement)) continue
-        const call = statement.expression
-        if (!ts.isCallExpression(call)) continue
-        const name = ts.isIdentifier(call.expression) ? call.expression.text : ""
-        const [first] = call.arguments
-        if (!first || !["describe", "it", "test"].includes(name)) continue
-        if (!ts.isStringLiteralLike(first)) {
-          throw new Error(`${file}: a top-level test has no literal title`)
-        }
-        titles.push(first.text)
-      }
-      return titles
-    }
+  it("proves that declared split titles cover every top-level test once and refuses unproven registrations", () => {
     for (const configured of PROJECTS) {
       for (const split of configured.split ?? []) {
         const declared = split.parts.flatMap(({ titles: own }) => own)
-        assert.deepEqual([...declared].sort(), topLevel(split.file).sort(), split.file)
+        const topLevel = splitTopLevelTitles(
+          split.file,
+          readFileSync(join(ROOT, split.file), "utf8")
+        )
+        assert.deepEqual([...declared].sort(), topLevel.sort(), split.file)
       }
     }
+    const accepted = splitTopLevelTitles(
+      "fixture.test.mts",
+      `import { after, before, describe, it, suite, test } from "node:test"
+      before(() => {})
+      after(() => {})
+      describe("Suite A", { timeout: 10 }, () => {
+        it("inside A", () => {})
+        for (const name of ["loop"]) test(name, () => {})
+        it.skip("skipped inside A", () => {})
+      })
+      suite("Suite B", () => { it("inside B", () => {}) })
+      it("Standalone", () => {})
+      test("Standalone test", () => {})`
+    )
+    assert.deepEqual(accepted.sort(), ["Standalone", "Standalone test", "Suite A", "Suite B"])
+    for (const [source, pattern] of [
+      [
+        `import { it } from "node:test"
+        for (const name of ["Generated"]) it(name, () => {})`,
+        /unprovable Node test API reference/,
+      ],
+      [
+        `import { it } from "node:test"
+        it.skip("skipped", () => {})`,
+        /unprovable Node test API reference/,
+      ],
+      [
+        `import { test } from "node:test"
+        test.todo("todo")`,
+        /unprovable Node test API reference/,
+      ],
+      [
+        `import { it as check } from "node:test"
+        check("aliased", () => {})`,
+        /unsupported Node test registration/,
+      ],
+      [
+        `import { describe as group } from "node:test"
+        group("aliased suite", () => {})`,
+        /unsupported Node test registration/,
+      ],
+      [
+        `import * as nodeTest from "node:test"
+        nodeTest.it("namespace", () => {})`,
+        /unprovable Node test API reference/,
+      ],
+      [
+        'import { describe } from "node:test"\n        describe(`Suite ${name}`, () => {})',
+        /non-literal top-level test registration/,
+      ],
+      [
+        `import { describe } from "node:test"
+        if (true) describe("inside if", () => {})`,
+        /unprovable Node test API reference/,
+      ],
+      [
+        `import { expectFailure } from "node:test"
+        expectFailure("expected", () => {})`,
+        /unsupported Node test registration/,
+      ],
+      [
+        `const { it } = require("node:test")
+        it("required", () => {})`,
+        /runtime load of node:test|unprovable/,
+      ],
+      [
+        `const nodeTest = await import("node:test")
+        nodeTest.it("dynamic", () => {})`,
+        /runtime load of node:test|unprovable/,
+      ],
+      [
+        `import { describe } from "node:test"
+        describe("callback missing", { timeout: 10 }, () => {}) // positive sibling
+        describe("no callback", { timeout: 10 })`,
+        /without literal callback/,
+      ],
+    ] as const) {
+      assert.throws(() => splitTopLevelTitles("fixture.test.mts", source), pattern)
+    }
+  })
+
+  it("selects split top-level titles with the real Node 26 filter, including dynamic children", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-filter-"))
+    const file = join(directory, "split.test.mjs")
+    try {
+      writeFileSync(
+        file,
+        `import { describe, it } from "node:test"
+        describe("Suite A", () => {
+          it("child one", () => {})
+          for (const name of ["loop child"]) it(name, () => {})
+        })
+        describe("Suite B", () => { it("child two", () => {}) })
+        it("Standalone", () => {})`
+      )
+      const env = cleanGitEnvironment()
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--test",
+          `--test-name-pattern=${filterFor(["Suite A", "Standalone"])}`,
+          "--test-reporter=spec",
+          file,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+      assert.match(result.stdout, /child one/)
+      assert.match(result.stdout, /loop child/)
+      assert.match(result.stdout, /Standalone/)
+      assert.doesNotMatch(result.stdout, /child two/)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("rejects runtime @playwright/test imports outside the central evidence helper", () => {
+    const files = new Map<string, string>([
+      [
+        "apps/web/e2e/playwright-test.ts",
+        `import { expect, test as base } from "@playwright/test"`,
+      ],
+      [
+        "apps/web/e2e/spec.spec.ts",
+        `import type { Page } from "@playwright/test"
+        import { expect, test } from "./playwright-test"
+        const request: import("@playwright/test").APIRequestContext = null as never`,
+      ],
+      ["apps/web/e2e/helper.ts", `import type { BrowserContext } from "@playwright/test"`],
+    ])
+    assert.deepEqual(playwrightImportProblems(files), [])
+    for (const [file, source, pattern] of [
+      [
+        "apps/web/e2e/direct.spec.ts",
+        `import { expect, test } from "@playwright/test"`,
+        /direct\.spec\.ts/,
+      ],
+      [
+        "apps/web/e2e/mixed.spec.ts",
+        `import { expect, type Page } from "@playwright/test"`,
+        /mixed\.spec\.ts/,
+      ],
+      [
+        "apps/web/e2e/namespace.spec.ts",
+        `import * as pw from "@playwright/test"`,
+        /namespace\.spec\.ts/,
+      ],
+      ["apps/web/e2e/side-effect.spec.ts", `import "@playwright/test"`, /side-effect\.spec\.ts/],
+      ["apps/web/e2e/dynamic.spec.ts", `await import("@playwright/test")`, /dynamic\.spec\.ts/],
+      [
+        "apps/web/e2e/required.spec.ts",
+        `const { test } = require("@playwright/test")`,
+        /required\.spec\.ts/,
+      ],
+      ["apps/web/e2e/reexport.ts", `export { test } from "@playwright/test"`, /reexport\.ts/],
+    ] as const) {
+      assert.match(playwrightImportProblems(new Map([[file, source]])).join("\n"), pattern)
+    }
+    assert.deepEqual(
+      playwrightImportProblems(
+        new Map([
+          ["apps/web/e2e/type-only.ts", `export type { Page } from "@playwright/test"`],
+          [
+            "apps/web/e2e/type-only-inline.ts",
+            `export { type BrowserContext } from "@playwright/test"`,
+          ],
+        ])
+      ),
+      []
+    )
   })
 
   it("reserves the runbook sweep as declared slices only while its file exists", () => {
@@ -571,6 +867,10 @@ describe("workflow of the product CI", () => {
     const ci = jobs.find(({ name }) => name === "ci")?.body ?? ""
     assert.doesNotMatch(ci, /if-no-files-found: ignore/)
     assert.match(ci, /name: test-inventory[\s\S]*if-no-files-found: error/)
+    // The workflow keeps the report mode for images/e2e and never publishes releases on recovery.
+    assert.match(workflow, /pnpm test:images --report/)
+    assert.match(workflow, /pnpm test:e2e --report/)
+    assert.match(workflow, /if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/)
   })
 
   it("pre-push delegates refs to the runner instead of testing HEAD and worktree", () => {

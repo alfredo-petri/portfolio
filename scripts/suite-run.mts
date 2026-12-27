@@ -18,6 +18,7 @@ import { parseArgs } from "node:util"
 
 import {
   type RecoveryDispatch,
+  assertMainPushApproval,
   isBootstrapBase,
   readBaseExceptions,
   readBaseInventory,
@@ -220,6 +221,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
           ...env,
           PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: join(directory, "vitest-setup.jsonl"),
           PORTFOLIO_SUITE_VITEST_REPORTER_EVIDENCE: join(directory, "vitest-reporter.jsonl"),
+          PORTFOLIO_SUITE_VITEST_CASE_EVIDENCE: join(directory, "vitest-cases.jsonl"),
           NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
         }
       )
@@ -281,6 +283,7 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
       const vitestEvidence = {
         setup: evidenceLines(join(directory, "vitest-setup.jsonl")),
         reporter: evidenceLines(join(directory, "vitest-reporter.jsonl")),
+        cases: evidenceLines(join(directory, "vitest-cases.jsonl")),
       }
       evidence = { vitest: vitestEvidence }
       files = text === undefined ? [] : parseVitest(text, context, vitestEvidence)
@@ -328,15 +331,31 @@ const errorText = (error: unknown): string => {
   return text.trim().length > 0 ? text : "unknown error"
 }
 
+// The runbook mutation sweep is reserved to the Product CI jobs. Locally only the directed
+// one-process sample is available; neither --report nor the CI job runner may start all slices.
+export const assertRunbookSweepAllowed = (
+  units: readonly Unit[],
+  env: NodeJS.ProcessEnv = process.env
+): void => {
+  if (env.GITHUB_ACTIONS === "true" && env.GITHUB_WORKFLOW === "Product CI") return
+  if (units.some(({ project }) => project === "runbook")) {
+    throw new Error(
+      "the runbook mutation sweep runs only in GitHub Actions Product CI; locally use pnpm test runbook or pnpm test <file> for one directed sample process"
+    )
+  }
+}
+
 const runProjects = async (jobs: readonly Job[], names: readonly string[]): Promise<boolean> => {
   const units = jobs.flatMap((job) => job.units).filter(({ project }) => names.includes(project))
   if (units.length === 0) throw new Error(`unknown projects: ${names.join(", ")}`)
+  assertRunbookSweepAllowed(units)
   return report(names.join(" "), units, await runUnits(units))
 }
 
 const runJob = async (jobs: readonly Job[], name: string): Promise<boolean> => {
   const job = jobs.find((item) => item.name === name)
   if (!job) throw new Error(`unknown job ${name}: ${jobs.map((item) => item.name).join(", ")}`)
+  assertRunbookSweepAllowed(job.units)
   return report(name, job.units, await runUnits(job.units))
 }
 
@@ -592,6 +611,9 @@ const runChanged = async (base: string, quick: boolean): Promise<boolean> =>
 
 const runPush = async (): Promise<boolean> => {
   const input = readStdin()
+  // Git invokes the hook with empty stdin when a push has no ref updates; there is nothing to
+  // check and the pushed tree already exists. Malformed non-empty lines still fail below.
+  if (input.trim().length === 0) return true
   let changed: string[]
   try {
     changed = verifyPushCheckout(input).changed
@@ -772,6 +794,7 @@ const main = async (args: string[]): Promise<boolean> => {
         try {
           const found = recoveryDispatch()
           if (found === undefined) throw new Error("workflow_dispatch did not request recovery")
+          assertMainPushApproval(found.repository, found.sha)
           recovery = found
           repository = found.repository
           console.log(

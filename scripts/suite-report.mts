@@ -60,13 +60,21 @@ export type UnitReport = {
 
 export type JobReport = { job: string; units: UnitReport[] }
 
-export type VitestEvidence = { setup: unknown[]; reporter: unknown[] }
+export type VitestEvidence = { setup: unknown[]; reporter: unknown[]; cases: unknown[] }
+export type PlaywrightOccurrenceEvidence = {
+  file: string
+  groups: string[]
+  title: string
+  project: string
+  browser: BrowserName
+}
 export type PlaywrightEvidenceDocument = { mode: string; evidence: unknown }
 export type UnitEvidence = {
   vitest?: VitestEvidence
   playwright?: { documents: PlaywrightEvidenceDocument[] }
 }
 export const PLAYWRIGHT_MODES = ["production", "preview", "isolated", "development"] as const
+export const PLAYWRIGHT_EFFECTIVE_BROWSER_ANNOTATION = "portfolio.e2e.effective-browser"
 
 const MESSAGE_LIMIT = 1_500
 
@@ -165,8 +173,11 @@ const outcomeKey = (outcome: Outcome): string =>
     outcome.status,
   ])
 
-export const displayIdentity = (identity: TestIdentity): string =>
-  [...identity.groups, identity.title].join(" > ")
+export const displayIdentity = (identity: {
+  file?: string
+  groups: readonly string[]
+  title: string
+}): string => [...identity.groups, identity.title].join(" > ")
 
 const contextExtrasDefault = (context: ExecutionContext): boolean =>
   context.variant === undefined &&
@@ -408,10 +419,105 @@ const vitestFileContexts = (
   return result
 }
 
+type VitestCaseEvidence = {
+  file: string
+  project: string
+  groups: string[]
+  title: string
+  fails: boolean
+}
+
+const parseVitestCases = (input: unknown): { valid: VitestCaseEvidence[]; problems: string[] } => {
+  const valid: VitestCaseEvidence[] = []
+  const problems: string[] = []
+  if (!Array.isArray(input)) {
+    problems.push("Vitest test-case evidence is not an array")
+    return { valid, problems }
+  }
+  for (const [index, raw] of input.entries()) {
+    if (
+      !isObject(raw) ||
+      !exactKeys(raw, ["moduleId", "project", "groups", "title", "fails"]) ||
+      typeof raw.moduleId !== "string" ||
+      typeof raw.project !== "string" ||
+      raw.project.length === 0 ||
+      !Array.isArray(raw.groups) ||
+      raw.groups.some((group) => typeof group !== "string") ||
+      typeof raw.title !== "string" ||
+      typeof raw.fails !== "boolean"
+    ) {
+      problems.push(`Vitest test-case evidence ${index} is malformed`)
+      continue
+    }
+    const file = evidenceFile(raw.moduleId)
+    if (file === undefined) {
+      problems.push(`Vitest test-case evidence ${index} has an invalid module path`)
+      continue
+    }
+    valid.push({
+      file,
+      project: raw.project,
+      groups: [...(raw.groups as string[])],
+      title: raw.title,
+      fails: raw.fails,
+    })
+  }
+  return { valid, problems }
+}
+
+const vitestCaseKey = (item: { file: string; groups: readonly string[]; title: string }): string =>
+  JSON.stringify([item.file, item.groups, item.title])
+
+// Every assertion recorded by the JSON reporter needs exactly one worker-side case entry with the
+// same structured identity and fails=false; an expected failure is never a raw pass.
+const vitestCaseProblems = (
+  expected: readonly { file: string; groups: readonly string[]; title: string }[],
+  cases: readonly VitestCaseEvidence[],
+  expectedProject?: string
+): string[] => {
+  const problems: string[] = []
+  const labels = new Map<string, { file: string; groups: readonly string[]; title: string }>()
+  const expectedCounts = new Map<string, number>()
+  for (const item of expected) {
+    const key = vitestCaseKey(item)
+    labels.set(key, item)
+    expectedCounts.set(key, (expectedCounts.get(key) ?? 0) + 1)
+  }
+  const caseCounts = new Map<string, number>()
+  for (const item of cases) {
+    const key = vitestCaseKey(item)
+    labels.set(key, item)
+    caseCounts.set(key, (caseCounts.get(key) ?? 0) + 1)
+    if (expectedProject !== undefined && item.project !== expectedProject) {
+      problems.push(
+        `Vitest test-case evidence project divergence for ${item.file} ${displayIdentity(item)}: ran in ${item.project}, expected ${expectedProject}`
+      )
+    }
+    if (item.fails) {
+      problems.push(
+        `Vitest expected failure (fails) is not a raw pass for ${item.file} ${displayIdentity(item)}`
+      )
+    }
+  }
+  for (const key of new Set([...expectedCounts.keys(), ...caseCounts.keys()])) {
+    const wanted = expectedCounts.get(key) ?? 0
+    const actual = caseCounts.get(key) ?? 0
+    const label = labels.get(key)
+    const where = label ? `${label.file} ${displayIdentity(label)}` : key
+    if (actual > wanted) {
+      problems.push(`duplicate or unexpected Vitest test-case evidence for ${where}`)
+    } else if (actual < wanted) {
+      problems.push(`missing Vitest test-case evidence for ${where}`)
+    }
+  }
+  return problems
+}
+
 const validateVitestEvidence = (
   files: readonly string[],
   expectedProject: string,
-  evidence: VitestEvidence | undefined
+  evidence: VitestEvidence | undefined,
+  expectedCases: readonly { file: string; groups: readonly string[]; title: string }[]
 ): { problems: string[]; byFile: Map<string, VitestFileEvidence> } => {
   const problems: string[] = []
   const byFile = new Map<string, VitestFileEvidence>()
@@ -423,7 +529,9 @@ const validateVitestEvidence = (
   }
   const setup = vitestEntries(evidence.setup, "setup")
   const reporter = vitestEntries(evidence.reporter, "reporter")
-  problems.push(...setup.problems, ...reporter.problems)
+  const cases = parseVitestCases(evidence.cases)
+  problems.push(...setup.problems, ...reporter.problems, ...cases.problems)
+  problems.push(...vitestCaseProblems(expectedCases, cases.valid, expectedProject))
   const expected = new Set(files)
   for (const [kind, parsed] of [
     ["setup", setup],
@@ -471,47 +579,34 @@ const validateVitestEvidence = (
   return { problems, byFile }
 }
 
-const playwrightModeMap = (
-  evidence: readonly PlaywrightEvidenceDocument[] | undefined
-): Map<string, Map<string, BrowserName>> => {
-  const result = new Map<string, Map<string, BrowserName>>()
-  for (const document of evidence ?? []) {
-    if (!isObject(document.evidence)) continue
-    const raw = document.evidence
-    if (raw.mode !== document.mode || !Array.isArray(raw.projects)) continue
-    const projects = new Map<string, BrowserName>()
-    for (const rawProject of raw.projects) {
-      if (
-        !isObject(rawProject) ||
-        Object.keys(rawProject).length !== 2 ||
-        typeof rawProject.name !== "string" ||
-        rawProject.name.length === 0 ||
-        !ALLOWED_BROWSERS.includes(rawProject.browser as BrowserName) ||
-        projects.has(rawProject.name)
-      ) {
-        continue
-      }
-      projects.set(rawProject.name, rawProject.browser as BrowserName)
-    }
-    if (!result.has(document.mode)) result.set(document.mode, projects)
-  }
-  return result
-}
+const playwrightOccurrenceKey = (occurrence: {
+  file: string
+  groups: readonly string[]
+  title: string
+  project: string
+  browser: string
+}): string =>
+  JSON.stringify([
+    occurrence.file,
+    occurrence.groups,
+    occurrence.title,
+    occurrence.project,
+    occurrence.browser,
+  ])
 
 const validatePlaywrightEvidence = (
   evidence: readonly PlaywrightEvidenceDocument[] | undefined
-): { problems: string[]; byMode: Map<string, Map<string, BrowserName>> } => {
+): { problems: string[]; byMode: Map<string, PlaywrightOccurrenceEvidence[]> } => {
   const problems: string[] = []
-  const byMode = new Map<string, Map<string, BrowserName>>()
+  const byMode = new Map<string, PlaywrightOccurrenceEvidence[]>()
   if (!evidence || evidence.length === 0) {
     return { problems: ["missing Playwright resolved browser evidence"], byMode }
   }
   const seenModes = new Set<string>()
-  const projectUnion = new Set<string>()
   for (const document of evidence) {
     if (
       !isObject(document) ||
-      Object.keys(document).length !== 2 ||
+      !exactKeys(document, ["mode", "evidence"]) ||
       typeof document.mode !== "string" ||
       document.mode.length === 0
     ) {
@@ -528,52 +623,48 @@ const validatePlaywrightEvidence = (
     const raw = document.evidence
     if (
       !isObject(raw) ||
-      Object.keys(raw).length !== 2 ||
+      !exactKeys(raw, ["mode", "occurrences"]) ||
       raw.mode !== document.mode ||
-      !Array.isArray(raw.projects)
+      !Array.isArray(raw.occurrences)
     ) {
       problems.push(`malformed Playwright evidence for mode ${document.mode}`)
       continue
     }
-    if (!Array.isArray(raw.projects) || raw.projects.length === 0) {
-      problems.push(`Playwright evidence for mode ${document.mode} has no projects`)
-      continue
+    if (raw.occurrences.length === 0) {
+      problems.push(`Playwright evidence for mode ${document.mode} has no occurrences`)
     }
-    const projects = new Map<string, BrowserName>()
-    for (const rawProject of raw.projects) {
+    const occurrences: PlaywrightOccurrenceEvidence[] = []
+    for (const rawOccurrence of raw.occurrences) {
       if (
-        !isObject(rawProject) ||
-        Object.keys(rawProject).length !== 2 ||
-        typeof rawProject.name !== "string" ||
-        rawProject.name.length === 0 ||
-        typeof rawProject.browser !== "string" ||
-        !ALLOWED_BROWSERS.includes(rawProject.browser as BrowserName)
+        !isObject(rawOccurrence) ||
+        !exactKeys(rawOccurrence, ["file", "groups", "title", "project", "browser"]) ||
+        typeof rawOccurrence.file !== "string" ||
+        rawOccurrence.file.length === 0 ||
+        evidenceFile(rawOccurrence.file) !== rawOccurrence.file ||
+        !Array.isArray(rawOccurrence.groups) ||
+        rawOccurrence.groups.some((group) => typeof group !== "string") ||
+        typeof rawOccurrence.title !== "string" ||
+        typeof rawOccurrence.project !== "string" ||
+        rawOccurrence.project.length === 0 ||
+        typeof rawOccurrence.browser !== "string" ||
+        !ALLOWED_BROWSERS.includes(rawOccurrence.browser as BrowserName)
       ) {
-        problems.push(`malformed Playwright project evidence in mode ${document.mode}`)
+        problems.push(`malformed Playwright occurrence evidence in mode ${document.mode}`)
         continue
       }
-      if (projects.has(rawProject.name)) {
-        problems.push(
-          `duplicate Playwright project ${rawProject.name} in evidence for mode ${document.mode}`
-        )
-        continue
-      }
-      projects.set(rawProject.name, rawProject.browser as BrowserName)
-      projectUnion.add(rawProject.name)
+      occurrences.push({
+        file: rawOccurrence.file,
+        groups: [...(rawOccurrence.groups as string[])],
+        title: rawOccurrence.title,
+        project: rawOccurrence.project,
+        browser: rawOccurrence.browser as BrowserName,
+      })
     }
-    byMode.set(document.mode, projects)
+    if (!byMode.has(document.mode)) byMode.set(document.mode, occurrences)
   }
   for (const mode of PLAYWRIGHT_MODES) {
     if (!seenModes.has(mode)) problems.push(`missing Playwright evidence for mode ${mode}`)
-  }
-  for (const [mode, projects] of byMode) {
-    for (const projectName of projectUnion) {
-      if (!projects.has(projectName)) {
-        problems.push(
-          `incomplete Playwright evidence for mode ${mode}: missing project ${projectName}`
-        )
-      }
-    }
+    if (!byMode.has(mode)) byMode.delete(mode)
   }
   return { problems, byMode }
 }
@@ -632,14 +723,33 @@ const vitestStatus = (status: string): OutcomeStatus => {
   return "skipped"
 }
 
+const reportedFile = (path: string): string => (path.startsWith("/") ? relative(ROOT, path) : path)
+
 export const parseVitest = (
   json: string,
   context: ExecutionContext,
   evidence?: VitestEvidence
 ): FileReport[] => {
+  const parsed = JSON.parse(json) as VitestJson
+  const expectedCases = parsed.testResults.flatMap((result) =>
+    result.assertionResults.map((assertion) => {
+      const groups = Array.isArray(assertion.ancestorTitles) ? assertion.ancestorTitles : []
+      const title =
+        typeof assertion.title === "string" ? assertion.title : (assertion.fullName ?? "")
+      return { file: reportedFile(result.name), groups: [...groups], title }
+    })
+  )
+  const cases = parseVitestCases(evidence?.cases)
+  const caseProblems = [
+    ...cases.problems,
+    ...vitestCaseProblems(expectedCases, cases.valid, context.vitestProject),
+  ]
+  if (caseProblems.length > 0) {
+    throw new Error(`Vitest test evidence rejected: ${caseProblems.join("; ")}`)
+  }
   const collector = new Collector()
   const filesEvidence = vitestFileContexts(evidence)
-  for (const result of (JSON.parse(json) as VitestJson).testResults) {
+  for (const result of parsed.testResults) {
     const report = collector.file(result.name)
     const file = report.file
     report.durationMs += Math.max(0, result.endTime - result.startTime)
@@ -669,24 +779,129 @@ export const parseVitest = (
   return collector.reports()
 }
 
-type PlaywrightSuite = {
-  title: string
-  file: string
-  suites?: PlaywrightSuite[]
-  specs: {
-    title: string
-    tests: {
-      projectName: string
-      status: string
-      results: { duration: number; error?: { message?: string } }[]
-    }[]
-  }[]
+type PlaywrightTestJson = {
+  projectName?: unknown
+  status?: unknown
+  expectedStatus?: unknown
+  annotations?: unknown
+  results?: unknown
 }
 
 export type PlaywrightDocument = { mode: string; json: string }
 
-// One document per mode of the release stack. The mode and the browser project are part of every
-// test identity: production and preview are not the same environment.
+const playwrightProofBrowser = (annotations: unknown, where: string): BrowserName => {
+  if (!Array.isArray(annotations)) {
+    throw new Error(`Playwright ${where}: annotations are missing`)
+  }
+  const proof = annotations.filter(
+    (annotation) =>
+      isObject(annotation) && annotation.type === PLAYWRIGHT_EFFECTIVE_BROWSER_ANNOTATION
+  )
+  if (proof.length === 0) {
+    throw new Error(`Playwright ${where}: missing effective browser proof`)
+  }
+  if (proof.length > 1) {
+    throw new Error(`Playwright ${where}: duplicate effective browser proof`)
+  }
+  const annotation = proof[0]
+  // The automatic fixture appends a runtime annotation with only type and description. A static
+  // test annotation declared in the spec carries a location (and cannot run the fixture), so it
+  // is never accepted as proof for a skipped test.
+  if (
+    !isObject(annotation) ||
+    Object.keys(annotation).some((key) => key !== "type" && key !== "description")
+  ) {
+    throw new Error(`Playwright ${where}: invalid effective browser proof`)
+  }
+  const description = annotation.description
+  if (typeof description !== "string" || !ALLOWED_BROWSERS.includes(description as BrowserName)) {
+    throw new Error(`Playwright ${where}: invalid effective browser proof`)
+  }
+  return description as BrowserName
+}
+
+const playwrightApprovedStatus = (raw: PlaywrightTestJson, where: string): OutcomeStatus => {
+  const results = raw.results
+  if (!Array.isArray(results) || results.length === 0) {
+    throw new Error(`Playwright ${where}: missing test result`)
+  }
+  if (results.length !== 1) {
+    throw new Error(`Playwright ${where}: retries are not authorized`)
+  }
+  const result = results[0]
+  if (!isObject(result)) throw new Error(`Playwright ${where}: malformed test result`)
+  if (result.retry !== 0) {
+    throw new Error(`Playwright ${where}: retries are not authorized`)
+  }
+  const status = raw.status
+  const expectedStatus = raw.expectedStatus
+  const actualStatus = result.status
+  if (expectedStatus === "failed") {
+    throw new Error(`Playwright ${where}: expected failure is not a raw pass`)
+  }
+  if (status === "expected" && expectedStatus === "passed" && actualStatus === "passed") {
+    return "passed"
+  }
+  if (status === "skipped" && expectedStatus === "skipped" && actualStatus === "skipped") {
+    return "skipped"
+  }
+  if (
+    status === "interrupted" ||
+    expectedStatus === "interrupted" ||
+    actualStatus === "interrupted"
+  ) {
+    throw new Error(`Playwright ${where}: interrupted result is not a raw pass`)
+  }
+  if (status === "timedOut" || expectedStatus === "timedOut" || actualStatus === "timedOut") {
+    throw new Error(`Playwright ${where}: timed out result is not a raw pass`)
+  }
+  if (status === "unexpected" || actualStatus === "failed") {
+    throw new Error(`Playwright ${where}: unexpected result is not a raw pass`)
+  }
+  throw new Error(`Playwright ${where}: unsupported or missing test result`)
+}
+
+const playwrightOccurrenceProblems = (
+  mode: string,
+  expected: readonly PlaywrightOccurrenceEvidence[],
+  actual: readonly PlaywrightOccurrenceEvidence[]
+): string[] => {
+  const expectedCounts = new Map<string, number>()
+  const actualCounts = new Map<string, number>()
+  const labels = new Map<string, PlaywrightOccurrenceEvidence>()
+  for (const item of expected) {
+    const key = playwrightOccurrenceKey(item)
+    labels.set(key, item)
+    expectedCounts.set(key, (expectedCounts.get(key) ?? 0) + 1)
+  }
+  for (const item of actual) {
+    const key = playwrightOccurrenceKey(item)
+    labels.set(key, item)
+    actualCounts.set(key, (actualCounts.get(key) ?? 0) + 1)
+  }
+  const problems: string[] = []
+  for (const key of new Set([...expectedCounts.keys(), ...actualCounts.keys()])) {
+    const wanted = expectedCounts.get(key) ?? 0
+    const have = actualCounts.get(key) ?? 0
+    if (wanted === have) continue
+    const item = labels.get(key)
+    if (!item) continue
+    const label = `${mode} ${item.project} ${item.file} ${displayIdentity(item)} browser ${item.browser}`
+    if (have > wanted) {
+      problems.push(
+        `${have - wanted > 0 && wanted > 0 ? "duplicate" : "unexpected"} Playwright evidence for ${label}`
+      )
+    }
+    if (have < wanted) {
+      problems.push(`missing Playwright occurrence evidence for ${label}`)
+    }
+  }
+  return problems
+}
+
+// One document per mode of the release stack. The mode, browser project and effective browser are
+// part of every test identity: production and preview are not the same environment, and a same-name
+// project with a different browser cannot reuse the old proof.
 export const parsePlaywright = (
   documents: readonly PlaywrightDocument[],
   directory: string,
@@ -694,36 +909,127 @@ export const parsePlaywright = (
   evidence?: readonly PlaywrightEvidenceDocument[]
 ): FileReport[] => {
   const collector = new Collector()
-  const browsers = playwrightModeMap(evidence)
-  const visit = (suite: PlaywrightSuite, parents: string[], mode: string): void => {
+  const validatedEvidence = validatePlaywrightEvidence(evidence)
+  if (validatedEvidence.problems.length > 0) {
+    throw new Error(`Playwright test evidence rejected: ${validatedEvidence.problems.join("; ")}`)
+  }
+  if (documents.length === 0) throw new Error("Playwright test JSON is missing")
+  const seenJsonModes = new Set<string>()
+  for (const document of documents) {
+    if (
+      typeof document.mode !== "string" ||
+      document.mode.length === 0 ||
+      !(PLAYWRIGHT_MODES as readonly string[]).includes(document.mode)
+    ) {
+      throw new Error(`Playwright unexpected or malformed JSON mode ${String(document.mode)}`)
+    }
+    if (seenJsonModes.has(document.mode)) {
+      throw new Error(`Playwright duplicate JSON for mode ${document.mode}`)
+    }
+    seenJsonModes.add(document.mode)
+  }
+  for (const mode of PLAYWRIGHT_MODES) {
+    if (!seenJsonModes.has(mode)) throw new Error(`Playwright missing JSON for mode ${mode}`)
+  }
+  const occurrencesByMode = new Map<string, PlaywrightOccurrenceEvidence[]>()
+  const visit = (
+    mode: string,
+    suite: unknown,
+    parents: string[],
+    occurrences: PlaywrightOccurrenceEvidence[]
+  ): void => {
+    if (
+      !isObject(suite) ||
+      typeof suite.file !== "string" ||
+      suite.file.length === 0 ||
+      !Array.isArray(suite.specs) ||
+      (suite.suites !== undefined && !Array.isArray(suite.suites))
+    ) {
+      throw new Error(`Playwright ${mode}: malformed JSON suite`)
+    }
     const rawPath = `${directory}/${suite.file}`
     const path = collector.file(rawPath).file
-    for (const { title, tests } of suite.specs) {
-      for (const { projectName, status, results } of tests) {
-        const outcomeStatus =
-          status === "expected" ? "passed" : status === "skipped" ? "skipped" : "failed"
-        const browser = browsers.get(mode)?.get(projectName)
+    for (const spec of suite.specs) {
+      if (
+        !isObject(spec) ||
+        typeof spec.title !== "string" ||
+        !Array.isArray(spec.tests) ||
+        spec.tests.length === 0
+      ) {
+        throw new Error(`Playwright ${mode}: malformed JSON spec in ${path}`)
+      }
+      for (const testRaw of spec.tests) {
+        if (!isObject(testRaw) || typeof testRaw.projectName !== "string") {
+          throw new Error(`Playwright ${mode}: malformed JSON test in ${path}`)
+        }
+        const projectName = testRaw.projectName
+        if (projectName.length === 0) {
+          throw new Error(`Playwright ${mode}: missing project name in ${path}`)
+        }
+        const where = `${mode} ${projectName} ${path} "${spec.title}"`
+        const browser = playwrightProofBrowser(testRaw.annotations, where)
+        const outcomeStatus = playwrightApprovedStatus(testRaw as PlaywrightTestJson, where)
+        const results = testRaw.results as { duration?: unknown }[]
+        const duration = Number(results[0]?.duration ?? 0)
+        const occurrence: PlaywrightOccurrenceEvidence = {
+          file: path,
+          groups: [...parents],
+          title: spec.title,
+          project: projectName,
+          browser,
+        }
+        occurrences.push(occurrence)
         const nextContext = makeContext(context.runner, context.environment ?? [], {
           ...context,
           mode,
           project: projectName,
-          ...(browser !== undefined ? { browser } : {}),
+          browser,
         })
         collector.outcome(
           path,
-          { file: path, groups: [...parents], title },
+          { file: path, groups: [...parents], title: spec.title },
           nextContext,
-          outcomeStatus,
-          results.map(({ error }) => error?.message ?? "").join("\n")
+          outcomeStatus
         )
-        collector.file(path).durationMs += results.reduce((sum, item) => sum + item.duration, 0)
+        collector.file(path).durationMs += Number.isFinite(duration) ? Math.max(0, duration) : 0
       }
     }
-    for (const child of suite.suites ?? []) visit(child, [...parents, child.title], mode)
+    for (const child of (suite.suites ?? []) as unknown[]) {
+      if (!isObject(child) || typeof child.title !== "string") {
+        throw new Error(`Playwright ${mode}: malformed JSON child suite in ${path}`)
+      }
+      visit(mode, child, [...parents, child.title], occurrences)
+    }
   }
   for (const { mode, json } of documents) {
-    for (const suite of (JSON.parse(json) as { suites: PlaywrightSuite[] }).suites) {
-      visit(suite, [], mode)
+    if (typeof json !== "string" || json.trim().length === 0) {
+      throw new Error(`Playwright ${mode}: JSON report is empty`)
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(json) as unknown
+    } catch (error) {
+      throw new Error(
+        `Playwright ${mode}: invalid JSON report: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error }
+      )
+    }
+    if (!isObject(parsed) || !Array.isArray(parsed.suites)) {
+      throw new Error(`Playwright ${mode}: malformed JSON report`)
+    }
+    const occurrences: PlaywrightOccurrenceEvidence[] = []
+    for (const suite of parsed.suites) visit(mode, suite, [], occurrences)
+    if (occurrences.length === 0) {
+      throw new Error(`Playwright ${mode}: JSON report has no test occurrences`)
+    }
+    occurrencesByMode.set(mode, occurrences)
+  }
+  for (const mode of PLAYWRIGHT_MODES) {
+    const expected = occurrencesByMode.get(mode) ?? []
+    const actual = validatedEvidence.byMode.get(mode) ?? []
+    const problems = playwrightOccurrenceProblems(mode, expected, actual)
+    if (problems.length > 0) {
+      throw new Error(`Playwright test evidence rejected: ${problems.join("; ")}`)
     }
   }
   return collector.reports()
@@ -1419,32 +1725,35 @@ export const unitProblems = (
     )
   }
   let vitestByFile = new Map<string, VitestFileEvidence>()
+  const allOutcomes = report.files.flatMap(({ outcomes }) => outcomes)
   if (configured.runner === "vitest") {
     const validated = validateVitestEvidence(
       planned.files,
       configured.name,
-      report.evidence?.vitest
+      report.evidence?.vitest,
+      allOutcomes
     )
     problems.push(...validated.problems.map((problem) => `${label}: ${problem}`))
     vitestByFile = validated.byFile
   }
-  let playwrightByMode = new Map<string, Map<string, BrowserName>>()
+  let playwrightByMode = new Map<string, PlaywrightOccurrenceEvidence[]>()
   if (configured.runner === "playwright") {
     const validated = validatePlaywrightEvidence(report.evidence?.playwright?.documents)
     problems.push(...validated.problems.map((problem) => `${label}: ${problem}`))
     playwrightByMode = validated.byMode
   }
-  for (const outcome of report.files.flatMap(({ outcomes }) => outcomes)) {
+  for (const outcome of allOutcomes) {
     let matches: boolean
     if (configured.runner === "playwright") {
       const mode = outcome.context.mode ?? ""
       const projectName = outcome.context.project ?? ""
-      const browser = playwrightByMode.get(mode)?.get(projectName)
+      const browser = outcome.context.browser
       matches =
         outcome.context.runner === "playwright" &&
-        mode.length > 0 &&
+        (PLAYWRIGHT_MODES as readonly string[]).includes(mode) &&
         projectName.length > 0 &&
         browser !== undefined &&
+        ALLOWED_BROWSERS.includes(browser) &&
         contextKey(
           makeContext(expected.runner, expected.environment, {
             ...expected,
@@ -1470,6 +1779,47 @@ export const unitProblems = (
     }
     if (!matches) {
       problems.push(`${label}: ${displayIdentity(outcome)} ran in an unexpected context`)
+    }
+  }
+  if (configured.runner === "playwright") {
+    const outcomesByMode = new Map<string, PlaywrightOccurrenceEvidence[]>()
+    for (const outcome of allOutcomes) {
+      const mode = outcome.context.mode ?? ""
+      const projectName = outcome.context.project ?? ""
+      const browser = outcome.context.browser
+      if (
+        outcome.context.runner !== "playwright" ||
+        !(PLAYWRIGHT_MODES as readonly string[]).includes(mode) ||
+        projectName.length === 0 ||
+        browser === undefined ||
+        !ALLOWED_BROWSERS.includes(browser)
+      ) {
+        continue
+      }
+      const list = outcomesByMode.get(mode) ?? []
+      list.push({
+        file: outcome.file,
+        groups: outcome.groups,
+        title: outcome.title,
+        project: projectName,
+        browser,
+      })
+      outcomesByMode.set(mode, list)
+    }
+    for (const mode of PLAYWRIGHT_MODES) {
+      const rawModeOutcomes = allOutcomes.filter(
+        (outcome) => outcome.context.runner === "playwright" && outcome.context.mode === mode
+      )
+      if (rawModeOutcomes.length === 0) {
+        problems.push(`${label}: Playwright mode ${mode} produced no results`)
+      }
+      const expectedOccurrences = outcomesByMode.get(mode) ?? []
+      const actualOccurrences = playwrightByMode.get(mode) ?? []
+      problems.push(
+        ...playwrightOccurrenceProblems(mode, expectedOccurrences, actualOccurrences).map(
+          (problem) => `${label}: ${problem}`
+        )
+      )
     }
   }
   const ran = new Map(report.files.map((file) => [file.file, file]))

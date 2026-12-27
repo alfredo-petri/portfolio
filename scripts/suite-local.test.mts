@@ -13,8 +13,8 @@ import {
   verifyPushCheckout,
 } from "./suite-changes.mts"
 import { Repository } from "./suite-files.mts"
-import { type Project, ROOT, runbookProject, RUNBOOK_FILE } from "./suite-projects.mts"
-import { childEnv, quickSelection, selectUnits } from "./suite-run.mts"
+import { divide, type Project, ROOT, runbookProject, RUNBOOK_FILE } from "./suite-projects.mts"
+import { assertRunbookSweepAllowed, childEnv, quickSelection, selectUnits } from "./suite-run.mts"
 
 const cleanGitEnvironment = (): NodeJS.ProcessEnv =>
   Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
@@ -254,6 +254,28 @@ describe("local selection", () => {
     assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS, "all")
     assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, "2")
     assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "3")
+  })
+
+  it("refuses runbook full slices from local --report or job and allows them only in Product CI", () => {
+    const slices = divide(runbookProject, [RUNBOOK_FILE], {})
+    assert.equal(slices.length, 3)
+    assert.throws(() => assertRunbookSweepAllowed(slices, {}), /only in GitHub Actions Product CI/)
+    assert.throws(
+      () => assertRunbookSweepAllowed(slices, { GITHUB_ACTIONS: "true" }),
+      /only in GitHub Actions Product CI/
+    )
+    assert.doesNotThrow(() =>
+      assertRunbookSweepAllowed(slices, {
+        GITHUB_ACTIONS: "true",
+        GITHUB_WORKFLOW: "Product CI",
+      })
+    )
+    assert.doesNotThrow(() =>
+      assertRunbookSweepAllowed(
+        [{ project: "functional", part: "local", files: ["apps/f.test.ts"], env: {} }],
+        {}
+      )
+    )
   })
 
   it("keeps quick/pre-push conservative for unmeasured and rounded-zero files", () => {

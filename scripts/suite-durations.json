@@ -222,9 +222,10 @@
   "scripts/release-oci.test.mts": 0.2,
   "scripts/release-scan.test.mts": 0,
   "scripts/release-version.test.mts": 0.2,
-  "scripts/suite-baseline.test.mts": 0.1,
-  "scripts/suite-local.test.mts": 0.1,
-  "scripts/suite-projects.test.mts": 0.6,
-  "scripts/suite-report.test.mts": 0.4,
+  "scripts/suite-baseline.test.mts": 0.8,
+  "scripts/suite-cli.test.mts": 20.0,
+  "scripts/suite-local.test.mts": 5.5,
+  "scripts/suite-projects.test.mts": 1.3,
+  "scripts/suite-report.test.mts": 6.5,
   "scripts/workspace.test.mts": 0
 }

@@ -46,7 +46,6 @@ import {
   type UnitReport,
   type VitestEvidence,
 } from "./suite-report.mts"
-import PlaywrightEvidenceReporter from "./suite-playwright-reporter.mts"
 
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
@@ -362,7 +361,21 @@ describe("output of the runners with structured identities", () => {
         },
       ],
     })
-    const report = parseVitest(json, ctx())[0]
+    const cases = [
+      { groups: ["A"], title: "B", fails: false },
+      { groups: [], title: "A B", fails: false },
+      { groups: ["A"], title: "skipped", fails: false },
+      { groups: ["A"], title: "todo", fails: false },
+    ].map((entry) => ({
+      moduleId: join(ROOT, "a.test.ts"),
+      project: "evidence",
+      ...entry,
+    }))
+    const report = parseVitest(json, ctx(), {
+      setup: [],
+      reporter: [],
+      cases,
+    })[0]
     assert.ok(report)
     assert.deepEqual(
       report.outcomes.map(({ groups, title, status }) => [groups, title, status]),
@@ -377,42 +390,70 @@ describe("output of the runners with structured identities", () => {
   })
 
   it("preserves mode, project, variant and effective environment in Playwright and variants", () => {
-    const suite = (title: string, tests: { project: string; status: string }[]) => ({
+    const marker = "portfolio.e2e.effective-browser"
+    const suite = (title: string, tests: { project: string; browser?: string }[]) => ({
       title,
       file: "rum.spec.ts",
       specs: [
         {
           title,
-          tests: tests.map(({ project, status }) => ({
+          tests: tests.map(({ project, browser = "chromium" }) => ({
             projectName: project,
-            status,
-            results: [{ duration: 1 }],
+            status: "expected",
+            expectedStatus: "passed",
+            annotations: [{ type: marker, description: browser }],
+            results: [{ status: "passed", retry: 0, duration: 1 }],
           })),
         },
       ],
     })
     const doc = (mode: string, suites: unknown[]) => ({ mode, json: JSON.stringify({ suites }) })
-    const reports = parsePlaywright(
-      [
-        doc("production", [
-          suite("same title", [
-            { project: "desktop", status: "expected" },
-            { project: "tablet", status: "expected" },
-          ]),
-        ]),
-        doc("preview", [suite("same title", [{ project: "desktop", status: "expected" }])]),
-      ],
-      "apps/web/e2e",
-      makeContext("playwright")
+    const documents = PLAYWRIGHT_MODES.map((mode) =>
+      doc(
+        mode,
+        mode === "production"
+          ? [
+              suite("same title", [
+                { project: "desktop", browser: "chromium" },
+                { project: "tablet", browser: "firefox" },
+              ]),
+            ]
+          : [suite("same title", [{ project: "desktop", browser: "chromium" }])]
+      )
     )
+    const evidence: PlaywrightEvidenceDocument[] = PLAYWRIGHT_MODES.map((mode) => {
+      const tests =
+        mode === "production"
+          ? [
+              { project: "desktop", browser: "chromium" },
+              { project: "tablet", browser: "firefox" },
+            ]
+          : [{ project: "desktop", browser: "chromium" }]
+      return {
+        mode,
+        evidence: {
+          mode,
+          occurrences: tests.map(({ project, browser }) => ({
+            file: "apps/web/e2e/rum.spec.ts",
+            groups: [],
+            title: "same title",
+            project,
+            browser,
+          })),
+        },
+      }
+    })
+    const reports = parsePlaywright(documents, "apps/web/e2e", makeContext("playwright"), evidence)
     const outcomes = reports[0]?.outcomes ?? []
-    assert.equal(outcomes.length, 3)
+    assert.equal(outcomes.length, 5)
     assert.deepEqual(
-      outcomes.map(({ context }) => [context.mode, context.project]),
+      outcomes.map(({ context }) => [context.mode, context.project, context.browser]),
       [
-        ["production", "desktop"],
-        ["production", "tablet"],
-        ["preview", "desktop"],
+        ["production", "desktop", "chromium"],
+        ["production", "tablet", "firefox"],
+        ["preview", "desktop", "chromium"],
+        ["isolated", "desktop", "chromium"],
+        ["development", "desktop", "chromium"],
       ]
     )
     const nginxA = ctx("node", {
@@ -427,14 +468,13 @@ describe("output of the runners with structured identities", () => {
     assert.equal(contextMatches({ variant: "1.28.3" }, nginxA), false)
     const skipTablet = {
       file: "apps/web/e2e/rum.spec.ts",
-      groups: ["browser RUM"],
+      groups: [],
       title: "same title",
       reason: "viewport",
-      context: { mode: "production", project: "tablet" },
+      context: { mode: "production", project: "tablet", browser: "firefox" as const },
     }
     assert.equal(contextMatches(skipTablet.context, outcomes[1]?.context ?? ctx()), true)
     assert.equal(contextMatches(skipTablet.context, outcomes[0]?.context ?? ctx()), false)
-    assert.equal(contextMatches(skipTablet.context, outcomes[2]?.context ?? ctx()), false)
   })
 })
 
@@ -939,6 +979,13 @@ describe("sliced runbook execution", () => {
                       project: "runbook",
                     },
                   ],
+                  cases: records.map((record) => ({
+                    moduleId: join(ROOT, RUNBOOK_FILE),
+                    project: "runbook",
+                    groups: [...record.groups],
+                    title: record.title,
+                    fails: false,
+                  })),
                 },
               },
             },
@@ -1239,6 +1286,7 @@ describe("real runner evidence and stable context dimensions", () => {
     const output = join(directory, "result.json")
     const setupFile = join(directory, "setup.jsonl")
     const reporterFile = join(directory, "reporter.jsonl")
+    const caseFile = join(directory, "cases.jsonl")
     const passFile = join(directory, "pass.test.ts")
     const skippedFile = join(directory, "skipped.test.ts")
     try {
@@ -1271,6 +1319,7 @@ describe("real runner evidence and stable context dimensions", () => {
         NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
         PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: setupFile,
         PORTFOLIO_SUITE_VITEST_REPORTER_EVIDENCE: reporterFile,
+        PORTFOLIO_SUITE_VITEST_CASE_EVIDENCE: caseFile,
       }
       const result = spawnSync(
         process.execPath,
@@ -1296,7 +1345,13 @@ describe("real runner evidence and stable context dimensions", () => {
           .split("\n")
           .filter(Boolean)
           .map((line) => JSON.parse(line) as unknown)
-      const evidence: VitestEvidence = { setup: ev(setupFile), reporter: ev(reporterFile) }
+      const evidence: VitestEvidence = {
+        setup: ev(setupFile),
+        reporter: ev(reporterFile),
+        cases: ev(caseFile),
+      }
+      assert.equal(evidence.cases.length, 3)
+      assert.ok(evidence.cases.every((entry) => (entry as Record<string, unknown>).fails === false))
       const project: Project = {
         name: "evidence",
         runner: "vitest",
@@ -1373,7 +1428,13 @@ describe("real runner evidence and stable context dimensions", () => {
           unit,
           {
             ...unitReport,
-            evidence: { vitest: { setup: evidence.setup.slice(1), reporter: evidence.reporter } },
+            evidence: {
+              vitest: {
+                setup: evidence.setup.slice(1),
+                reporter: evidence.reporter,
+                cases: evidence.cases,
+              },
+            },
           },
           skips,
           project,
@@ -1390,6 +1451,7 @@ describe("real runner evidence and stable context dimensions", () => {
               vitest: {
                 setup: [...evidence.setup, ...evidence.setup],
                 reporter: evidence.reporter,
+                cases: evidence.cases,
               },
             },
           },
@@ -1408,7 +1470,13 @@ describe("real runner evidence and stable context dimensions", () => {
           unit,
           {
             ...unitReport,
-            evidence: { vitest: { setup: evidence.setup, reporter: wrongProject } },
+            evidence: {
+              vitest: {
+                setup: evidence.setup,
+                reporter: wrongProject,
+                cases: evidence.cases,
+              },
+            },
           },
           skips,
           project,
@@ -1482,125 +1550,657 @@ describe("real runner evidence and stable context dimensions", () => {
     assert.equal(nginx.variant, "1.28.3")
   })
 
-  it("requires resolved Playwright browser evidence for every mode and catches same-name browser swaps", () => {
+  it("requires per-occurrence Playwright browser evidence for every mode and catches duplicates, swaps and missing modes", () => {
+    const marker = "portfolio.e2e.effective-browser"
+    const specFile = "apps/web/e2e/browser.spec.ts"
+    const project: Project = {
+      name: "e2e",
+      runner: "playwright",
+      summary: "",
+      include: ["apps/web/e2e/*.spec.ts"],
+      division: { kind: "shards", total: 1 },
+      needs: { install: true, docker: true, browsers: true },
+      timeout: 20,
+    }
+    const unit: Unit = { project: "e2e", part: "1/1", files: [specFile], env: {} }
+    const baseContext = unitContext(project, unit, {})
+    const documents = PLAYWRIGHT_MODES.map((mode) => ({
+      mode,
+      json: JSON.stringify({
+        suites: [
+          {
+            title: "browser spec",
+            file: "browser.spec.ts",
+            specs: [
+              {
+                title: "changes browser",
+                tests: [
+                  {
+                    projectName: "desktop",
+                    status: "expected",
+                    expectedStatus: "passed",
+                    annotations: [{ type: marker, description: "firefox" }],
+                    results: [{ status: "passed", retry: 0, duration: 1 }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      }),
+    }))
+    const evidenceDocuments: PlaywrightEvidenceDocument[] = PLAYWRIGHT_MODES.map((mode) => ({
+      mode,
+      evidence: {
+        mode,
+        occurrences: [
+          {
+            file: specFile,
+            groups: [],
+            title: "changes browser",
+            project: "desktop",
+            browser: "firefox",
+          },
+        ],
+      },
+    }))
+    const files = parsePlaywright(documents, "apps/web/e2e", baseContext, evidenceDocuments)
+    assert.deepEqual(
+      files[0]?.outcomes.map(({ context }) => [context.mode, context.project, context.browser]),
+      PLAYWRIGHT_MODES.map((mode) => [mode, "desktop", "firefox"])
+    )
+    const report: UnitReport = {
+      project: "e2e",
+      part: "1/1",
+      exitCode: 0,
+      durationMs: 1,
+      context: baseContext,
+      files,
+      evidence: { playwright: { documents: evidenceDocuments } },
+    }
+    assert.deepEqual(unitProblems(unit, report, [], project, baseContext), [])
+    assert.throws(
+      () => parsePlaywright(documents.slice(1), "apps/web/e2e", baseContext, evidenceDocuments),
+      /missing JSON for mode production/
+    )
+    assert.throws(
+      () => parsePlaywright(documents, "apps/web/e2e", baseContext, evidenceDocuments.slice(1)),
+      /missing Playwright evidence for mode production/
+    )
+    assert.match(
+      unitProblems(
+        unit,
+        { ...report, evidence: { playwright: { documents: evidenceDocuments.slice(1) } } },
+        [],
+        project,
+        baseContext
+      ).join("\n"),
+      /missing Playwright evidence for mode production/
+    )
+    // Removing all outcomes of one mode is not hidden by the other modes.
+    const withoutPreview = {
+      ...report,
+      files: files.map((file) => ({
+        ...file,
+        outcomes: file.outcomes.filter((outcome) => outcome.context.mode !== "preview"),
+      })),
+    }
+    const missingMode = unitProblems(unit, withoutPreview, [], project, baseContext).join("\n")
+    assert.match(missingMode, /Playwright mode preview produced no results/)
+    assert.match(missingMode, /unexpected Playwright evidence/)
+    const job: Job = {
+      name: "images",
+      units: [unit],
+      install: true,
+      docker: true,
+      postgres: false,
+      postgresImage: true,
+      timeout: 20,
+    }
+    assert.match(
+      planProblems([job], [{ job: "images", units: [withoutPreview] }], noExceptions(), [
+        project,
+      ]).join("\n"),
+      /Playwright mode preview produced no results/
+    )
+    // A same-name browser swap in the evidence no longer matches the execution proof.
+    const swapped = evidenceDocuments.map((document) =>
+      document.mode === "preview"
+        ? {
+            mode: document.mode,
+            evidence: {
+              mode: "preview",
+              occurrences: [
+                {
+                  file: specFile,
+                  groups: [],
+                  title: "changes browser",
+                  project: "desktop",
+                  browser: "chromium",
+                },
+              ],
+            },
+          }
+        : document
+    )
+    const swapProblems = unitProblems(
+      unit,
+      { ...report, evidence: { playwright: { documents: swapped } } },
+      [],
+      project,
+      baseContext
+    ).join("\n")
+    assert.match(swapProblems, /missing Playwright occurrence evidence.*browser firefox/)
+    assert.match(swapProblems, /unexpected Playwright evidence.*browser chromium/)
+    // Extra and duplicate evidence occurrences fail closed.
+    const extra = evidenceDocuments.map((document) =>
+      document.mode === "isolated"
+        ? {
+            mode: document.mode,
+            evidence: {
+              mode: "isolated",
+              occurrences: [
+                ...((document.evidence as { occurrences: unknown[] }).occurrences ?? []),
+                {
+                  file: specFile,
+                  groups: [],
+                  title: "extra",
+                  project: "desktop",
+                  browser: "chromium",
+                },
+              ],
+            },
+          }
+        : document
+    )
+    assert.match(
+      unitProblems(
+        unit,
+        { ...report, evidence: { playwright: { documents: extra } } },
+        [],
+        project,
+        baseContext
+      ).join("\n"),
+      /unexpected Playwright evidence/
+    )
+    const duplicate = evidenceDocuments.map((document) =>
+      document.mode === "development"
+        ? {
+            mode: document.mode,
+            evidence: {
+              mode: "development",
+              occurrences: [
+                ...((document.evidence as { occurrences: unknown[] }).occurrences ?? []),
+                ...((document.evidence as { occurrences: unknown[] }).occurrences ?? []),
+              ],
+            },
+          }
+        : document
+    )
+    assert.match(
+      unitProblems(
+        unit,
+        { ...report, evidence: { playwright: { documents: duplicate } } },
+        [],
+        project,
+        baseContext
+      ).join("\n"),
+      /duplicate Playwright evidence/
+    )
+  })
+
+  it("rejects Playwright expected failures, missing results, unexpected/interrupted statuses, retries and bad proof", () => {
+    const marker = "portfolio.e2e.effective-browser"
+    const specFile = "apps/web/e2e/browser.spec.ts"
+    const make = (test: Record<string, unknown>) => {
+      const json = JSON.stringify({
+        suites: [
+          {
+            title: "browser spec",
+            file: "browser.spec.ts",
+            specs: [{ title: "case", tests: [test] }],
+          },
+        ],
+      })
+      const documents = PLAYWRIGHT_MODES.map((mode) => ({ mode, json }))
+      const evidence: PlaywrightEvidenceDocument[] = PLAYWRIGHT_MODES.map((mode) => ({
+        mode,
+        evidence: {
+          mode,
+          occurrences: [
+            {
+              file: specFile,
+              groups: [],
+              title: "case",
+              project: "desktop",
+              browser: "chromium",
+            },
+          ],
+        },
+      }))
+      return { documents, evidence }
+    }
+    const baseTest = {
+      projectName: "desktop",
+      status: "expected",
+      expectedStatus: "passed",
+      annotations: [{ type: marker, description: "chromium" }],
+      results: [{ status: "passed", retry: 0, duration: 1 }],
+    }
+    const expectFailure = make({
+      ...baseTest,
+      expectedStatus: "failed",
+      results: [{ status: "failed", retry: 0, duration: 1 }],
+    })
+    assert.throws(
+      () =>
+        parsePlaywright(
+          expectFailure.documents,
+          "apps/web/e2e",
+          makeContext("playwright"),
+          expectFailure.evidence
+        ),
+      /expected failure is not a raw pass/
+    )
+    for (const [change, pattern] of [
+      [{ results: [] }, /missing test result/],
+      [
+        { status: "unexpected", results: [{ status: "failed", retry: 0, duration: 1 }] },
+        /unexpected result is not a raw pass/,
+      ],
+      [
+        { status: "unexpected", results: [{ status: "interrupted", retry: 0, duration: 1 }] },
+        /interrupted result is not a raw pass/,
+      ],
+      [
+        {
+          results: [
+            { status: "failed", retry: 0, duration: 1 },
+            { status: "passed", retry: 1, duration: 1 },
+          ],
+        },
+        /retries are not authorized/,
+      ],
+      [{ results: [{ status: "passed", retry: 1, duration: 1 }] }, /retries are not authorized/],
+      [{ annotations: [] }, /missing effective browser proof/],
+      [
+        {
+          annotations: [
+            { type: marker, description: "chromium" },
+            { type: marker, description: "chromium" },
+          ],
+        },
+        /duplicate effective browser proof/,
+      ],
+      [{ annotations: [{ type: marker, description: "edge" }] }, /invalid effective browser proof/],
+    ] as const) {
+      const invalid = make({ ...baseTest, ...change })
+      assert.throws(
+        () =>
+          parsePlaywright(
+            invalid.documents,
+            "apps/web/e2e",
+            makeContext("playwright"),
+            invalid.evidence
+          ),
+        pattern
+      )
+    }
+  })
+
+  it("records the effective browser per occurrence with real Playwright, including test.use and dynamic skip, without launching browsers", () => {
     mkdirSync(join(ROOT, ".tmp"), { recursive: true })
-    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-pw-evidence-"))
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-pw-real-"))
+    const relDirectory = directory.slice(ROOT.length + 1)
     const saved = {
       report: process.env.PORTFOLIO_E2E_REPORT_DIR,
       mode: process.env.PORTFOLIO_E2E_MODE,
     }
+    const playwrightBin = join(ROOT, "apps/web/node_modules/.bin/playwright")
+    const reporterPath = join(ROOT, "scripts/suite-playwright-reporter.mts")
+    const marker = "portfolio.e2e.effective-browser"
+    const run = (specs: string[], extra: Record<string, string> = {}) => {
+      const config = join(directory, "playwright.config.mjs")
+      const output = join(directory, "production.json")
+      writeFileSync(
+        config,
+        `export default ${JSON.stringify({
+          testDir: ".",
+          retries: 0,
+          reporter: [["json", { outputFile: output }], [reporterPath]],
+          projects: [{ name: "desktop", use: { browserName: "chromium" } }],
+        })}\n`
+      )
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        PORTFOLIO_E2E_REPORT_DIR: directory,
+        PORTFOLIO_E2E_MODE: "production",
+        ASTRO_TELEMETRY_DISABLED: "1",
+        ...extra,
+      }
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+      const result = spawnSync(playwrightBin, ["test", "--config", config, ...specs], {
+        cwd: directory,
+        env,
+        encoding: "utf8",
+      })
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+      return {
+        json: JSON.parse(readFileSync(output, "utf8")) as {
+          suites: { specs?: { title?: string; tests?: Record<string, unknown>[] }[] }[]
+        },
+        evidence: JSON.parse(readFileSync(join(directory, "production.evidence"), "utf8")) as {
+          mode: string
+          occurrences: {
+            file: string
+            groups: string[]
+            title: string
+            project: string
+            browser: string | null
+          }[]
+        },
+      }
+    }
+    const allMode = (json: string, rawEvidence: { mode: string; occurrences: unknown[] }) => ({
+      documents: PLAYWRIGHT_MODES.map((mode) => ({ mode, json })),
+      evidence: PLAYWRIGHT_MODES.map((mode) => ({
+        mode,
+        evidence: { ...rawEvidence, mode },
+      })) as PlaywrightEvidenceDocument[],
+    })
+    const flattenTests = (parsed: ReturnType<typeof run>["json"]): Record<string, unknown>[] => {
+      const tests: Record<string, unknown>[] = []
+      const visit = (suite: {
+        specs?: { title?: string; tests?: Record<string, unknown>[] }[]
+        suites?: unknown[]
+      }) => {
+        for (const spec of suite.specs ?? [])
+          tests.push(...(spec.tests ?? []).map((test) => ({ ...test, title: spec.title })))
+        for (const child of (suite.suites ?? []) as (typeof suite)[]) visit(child)
+      }
+      for (const suite of parsed.suites) visit(suite)
+      return tests
+    }
     try {
       process.env.PORTFOLIO_E2E_REPORT_DIR = directory
       process.env.PORTFOLIO_E2E_MODE = "production"
-      new PlaywrightEvidenceReporter().onBegin({
-        projects: [
-          { name: "desktop", use: { browserName: "firefox" } },
-          { name: "tablet", use: { defaultBrowserType: "chromium" } },
-        ],
-      })
-      const recorded = JSON.parse(readFileSync(join(directory, "production.evidence"), "utf8"))
-      assert.deepEqual(recorded, {
-        mode: "production",
-        projects: [
-          { name: "desktop", browser: "firefox" },
-          { name: "tablet", browser: "chromium" },
-        ],
-      })
-      const specFile = "apps/web/e2e/browser.spec.ts"
-      const project: Project = {
-        name: "e2e",
-        runner: "playwright",
-        summary: "",
-        include: ["apps/web/e2e/*.spec.ts"],
-        division: { kind: "shards", total: 1 },
-        needs: { install: true, docker: true, browsers: true },
-        timeout: 20,
-      }
-      const unit: Unit = { project: "e2e", part: "1/1", files: [specFile], env: {} }
-      const baseContext = unitContext(project, unit, {})
-      const documents = PLAYWRIGHT_MODES.map((mode) => ({
-        mode,
-        json: JSON.stringify({
-          suites: [
-            {
-              title: "browser spec",
-              file: "browser.spec.ts",
-              specs: [
-                {
-                  title: "changes browser",
-                  tests: [
-                    { projectName: "desktop", status: "expected", results: [{ duration: 1 }] },
-                  ],
-                },
-              ],
-            },
-          ],
-        }),
-      }))
-      const evidenceDocuments: PlaywrightEvidenceDocument[] = PLAYWRIGHT_MODES.map((mode) => ({
-        mode,
-        evidence: {
-          mode,
-          projects: [
-            { name: "desktop", browser: "firefox" },
-            { name: "tablet", browser: "chromium" },
-          ],
-        },
-      }))
-      const files = parsePlaywright(documents, "apps/web/e2e", baseContext, evidenceDocuments)
+      writeFileSync(join(directory, "package.json"), '{"type":"module"}\n')
+      const passes = join(directory, "passes.spec.ts")
+      writeFileSync(
+        passes,
+        `import { expect, test } from "../../apps/web/e2e/playwright-test.ts"
+        test("passes", () => { expect(1).toBe(1) })
+        test("dynamically skips", () => { test.skip(true, "dynamic") })`
+      )
+      const override = join(directory, "override.spec.ts")
+      writeFileSync(
+        override,
+        `import { expect, test } from "../../apps/web/e2e/playwright-test.ts"
+        test.use({ browserName: "firefox" })
+        test.describe("overridden browser", () => {
+          test("runs firefox", () => { expect(1).toBe(1) })
+        })`
+      )
+      const real = run(["passes.spec.ts", "override.spec.ts"])
+      assert.equal(real.evidence.occurrences.length, 3)
       assert.deepEqual(
-        files[0]?.outcomes.map(({ context }) => [context.mode, context.project, context.browser]),
-        PLAYWRIGHT_MODES.map((mode) => [mode, "desktop", "firefox"])
+        real.evidence.occurrences
+          .map((entry) => [entry.groups, entry.title, entry.project, entry.browser])
+          .sort((left, right) => String(left[1]).localeCompare(String(right[1]))),
+        [
+          [[], "dynamically skips", "desktop", "chromium"],
+          [[], "passes", "desktop", "chromium"],
+          [["overridden browser"], "runs firefox", "desktop", "firefox"],
+        ]
       )
-      const report: UnitReport = {
-        project: "e2e",
-        part: "1/1",
-        exitCode: 0,
-        durationMs: 1,
-        context: baseContext,
-        files,
-        evidence: { playwright: { documents: evidenceDocuments } },
+      const realJson = JSON.stringify(real.json)
+      const duplicated = allMode(realJson, real.evidence)
+      const parsed = parsePlaywright(
+        duplicated.documents,
+        relDirectory,
+        makeContext("playwright"),
+        duplicated.evidence
+      )
+      const outcomes = parsed.flatMap(({ outcomes: own }) => own)
+      assert.deepEqual(
+        outcomes
+          .map(({ groups, title, context }) => [
+            groups,
+            title,
+            context.mode,
+            context.browser,
+            context.project,
+          ])
+          .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right))),
+        PLAYWRIGHT_MODES.flatMap((mode) => [
+          [[], "passes", mode, "chromium", "desktop"],
+          [[], "dynamically skips", mode, "chromium", "desktop"],
+          [["overridden browser"], "runs firefox", mode, "firefox", "desktop"],
+        ]).sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)))
+      )
+      assert.equal(outcomes.find(({ title }) => title === "dynamically skips")?.status, "skipped")
+      // A statically skipped test never starts the fixture and cannot receive a fake proof, even
+      // if the spec declares a matching annotation in its static metadata.
+      const staticSkip = join(directory, "static.spec.ts")
+      writeFileSync(
+        staticSkip,
+        `import { test } from "../../apps/web/e2e/playwright-test.ts"
+        test.skip("statically skipped", () => {})
+        test.skip("forged static proof", { annotation: { type: ${JSON.stringify(marker)}, description: "chromium" } }, () => {})`
+      )
+      const skipped = run(["static.spec.ts"])
+      const skippedTests = flattenTests(skipped.json)
+      assert.equal(skippedTests.length, 2)
+      for (const test of skippedTests) {
+        assert.equal(test.status, "skipped")
+        assert.equal(
+          (test.annotations as { type?: string }[]).some(
+            (annotation) => annotation.type === marker
+          ),
+          test.title === "forged static proof"
+        )
       }
-      assert.deepEqual(unitProblems(unit, report, [], project, baseContext), [])
-      assert.match(
-        unitProblems(
-          unit,
-          { ...report, evidence: { playwright: { documents: evidenceDocuments.slice(1) } } },
-          [],
-          project,
-          baseContext
-        ).join("\n"),
-        /missing Playwright evidence for mode production/
+      const proofOf = (title: string) =>
+        skipped.evidence.occurrences.find((entry) => entry.title === title)
+      assert.equal(proofOf("statically skipped")?.browser, null)
+      assert.equal(proofOf("forged static proof")?.browser, null)
+      assert.throws(() => {
+        const bad = allMode(JSON.stringify(skipped.json), skipped.evidence)
+        parsePlaywright(bad.documents, relDirectory, makeContext("playwright"), bad.evidence)
+      }, /Playwright test evidence rejected/)
+      // Even if the evidence claims a browser for the forged static test, its JSON annotation has
+      // the static location and is not a runtime fixture proof.
+      const forgedOnly = JSON.stringify({
+        ...skipped.json,
+        suites: skipped.json.suites.map((suite) => ({
+          ...suite,
+          specs: suite.specs?.filter((spec) => spec.title === "forged static proof"),
+        })),
+      })
+      const forgedEvidence = {
+        ...skipped.evidence,
+        occurrences: skipped.evidence.occurrences
+          .filter((entry) => entry.title === "forged static proof")
+          .map((entry) => ({ ...entry, browser: "chromium" })),
+      }
+      assert.throws(() => {
+        const bad = allMode(forgedOnly, forgedEvidence)
+        parsePlaywright(bad.documents, relDirectory, makeContext("playwright"), bad.evidence)
+      }, /invalid effective browser proof/)
+      // test.fail returns CLI 0 with expected/failed raw statuses; the parser refuses it.
+      const expectedFail = join(directory, "fails.spec.ts")
+      writeFileSync(
+        expectedFail,
+        `import { expect, test } from "../../apps/web/e2e/playwright-test.ts"
+        test("passes", () => { expect(1).toBe(1) })
+        test.fail("expected failure", () => { expect(1).toBe(2) })`
       )
-      const swapped = evidenceDocuments.map((document) =>
-        document.mode === "preview"
-          ? {
-              mode: document.mode,
-              evidence: {
-                mode: "preview",
-                projects: [
-                  { name: "desktop", browser: "chromium" },
-                  { name: "tablet", browser: "chromium" },
-                ],
-              },
-            }
-          : document
+      const failed = run(["fails.spec.ts"])
+      const failedTests = flattenTests(failed.json)
+      const expected = failedTests.find((test) =>
+        (test.annotations as { type?: string }[] | undefined)?.some(
+          (annotation) => annotation.type === "fail"
+        )
       )
-      assert.match(
-        unitProblems(
-          unit,
-          { ...report, evidence: { playwright: { documents: swapped } } },
-          [],
-          project,
-          baseContext
-        ).join("\n"),
-        /unexpected context/
-      )
+      assert.ok(expected)
+      assert.equal(expected.status, "expected")
+      assert.equal(expected.expectedStatus, "failed")
+      assert.equal((expected.results as { status?: string }[])[0]?.status, "failed")
+      assert.throws(() => {
+        const bad = allMode(JSON.stringify(failed.json), failed.evidence)
+        parsePlaywright(bad.documents, relDirectory, makeContext("playwright"), bad.evidence)
+      }, /expected failure is not a raw pass/)
     } finally {
       if (saved.report === undefined) delete process.env.PORTFOLIO_E2E_REPORT_DIR
       else process.env.PORTFOLIO_E2E_REPORT_DIR = saved.report
       if (saved.mode === undefined) delete process.env.PORTFOLIO_E2E_MODE
       else process.env.PORTFOLIO_E2E_MODE = saved.mode
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("rejects real Vitest expected failures, including suite options, while preserving skip and todo", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-vitest-fails-"))
+    const relDirectory = directory.slice(ROOT.length + 1)
+    const config = join(directory, "vitest.config.mjs")
+    const output = join(directory, "result.json")
+    const caseFile = join(directory, "cases.jsonl")
+    const failsFile = join(directory, "fails.test.ts")
+    const plainFile = join(directory, "plain.test.ts")
+    try {
+      writeFileSync(
+        config,
+        `export default { test: { projects: [{ test: {
+          name: "fails-evidence",
+          root: ${JSON.stringify(ROOT)},
+          include: [${JSON.stringify(`${relDirectory}/*.test.ts`)}],
+          environment: "node",
+        } }] } }\n`
+      )
+      writeFileSync(
+        failsFile,
+        `import { describe, expect, it } from "vitest"
+        it("passes", () => { expect(1).toBe(1) })
+        it.skip("skipped", () => {})
+        it.todo("todo")
+        it.fails("expected failure", () => { expect(1).toBe(2) })
+        describe("suite expected failure", { fails: true }, () => {
+          it("nested expected failure", () => { expect(1).toBe(2) })
+        })`
+      )
+      writeFileSync(
+        plainFile,
+        `import { describe, expect, it } from "vitest"
+        it("plain pass", () => { expect(1).toBe(1) })
+        it.skip("plain skipped", () => {})
+        it.todo("plain todo")
+        describe.skip("plain skipped suite", () => { it("hidden", () => {}) })`
+      )
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+        PORTFOLIO_SUITE_VITEST_CASE_EVIDENCE: caseFile,
+      }
+      const result = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          "run",
+          "--config",
+          config,
+          "--project",
+          "fails-evidence",
+          `--outputFile.json=${output}`,
+          "--reporter=json",
+          "--reporter=./scripts/suite-vitest-reporter.mts",
+          `${relDirectory}/fails.test.ts`,
+          `${relDirectory}/plain.test.ts`,
+        ],
+        { cwd: ROOT, env, encoding: "utf8" }
+      )
+      assert.equal(result.status, 0, result.stderr)
+      const rawJson = readFileSync(output, "utf8")
+      const parsed = JSON.parse(rawJson) as {
+        testResults: {
+          name: string
+          assertionResults: { title?: string; status?: string }[]
+        }[]
+      }
+      const assertion = (file: string, title: string) =>
+        parsed.testResults
+          .find((entry) => entry.name.endsWith(file))
+          ?.assertionResults.find((entry) => entry.title === title)?.status
+      assert.equal(assertion("fails.test.ts", "expected failure"), "passed")
+      assert.equal(assertion("fails.test.ts", "nested expected failure"), "passed")
+      assert.equal(assertion("fails.test.ts", "skipped"), "skipped")
+      assert.equal(assertion("fails.test.ts", "todo"), "todo")
+      const cases = readFileSync(caseFile, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Record<string, unknown>)
+      const expectedCases = cases.filter(
+        (entry) =>
+          typeof entry.moduleId === "string" &&
+          entry.moduleId.endsWith("fails.test.ts") &&
+          (entry.title === "expected failure" || entry.title === "nested expected failure")
+      )
+      assert.equal(expectedCases.length, 2)
+      assert.ok(expectedCases.every((entry) => entry.fails === true))
+      const context = makeContext("vitest", [], { vitestProject: "fails-evidence" })
+      assert.throws(
+        () =>
+          parseVitest(rawJson, context, {
+            setup: [],
+            reporter: [],
+            cases,
+          }),
+        /Vitest expected failure \(fails\) is not a raw pass/
+      )
+      // Filtering to the ordinary file keeps skip and todo as non-executed outcomes.
+      const plainJson = JSON.stringify({
+        ...parsed,
+        testResults: parsed.testResults.filter((entry) => entry.name.endsWith("plain.test.ts")),
+      })
+      const plainCases = cases.filter(
+        (entry) => typeof entry.moduleId === "string" && entry.moduleId.endsWith("plain.test.ts")
+      )
+      const files = parseVitest(plainJson, context, { setup: [], reporter: [], cases: plainCases })
+      assert.deepEqual(
+        files[0]?.outcomes.map(({ groups, title, status }) => [groups, title, status]),
+        [
+          [[], "plain pass", "passed"],
+          [[], "plain skipped", "skipped"],
+          [[], "plain todo", "todo"],
+          [["plain skipped suite"], "hidden", "skipped"],
+        ]
+      )
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("rejects a Node test expectFailure that the runner reports as passed", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-node-expect-failure-"))
+    const file = join(directory, "expected.test.mjs")
+    try {
+      writeFileSync(
+        file,
+        `import { expectFailure, test } from "node:test"
+        import assert from "node:assert/strict"
+        test("normal", () => { assert.equal(1, 1) })
+        expectFailure("expected failure", () => { assert.equal(1, 2) })`
+      )
+      const report = parseNode(nodeRun(directory, [file]), ctx("node"))[0]
+      assert.ok(report)
+      const outcome = report.outcomes.find(({ title }) => title === "expected failure")
+      assert.equal(outcome?.status, "failed")
+      assert.match(
+        report.failures.find(({ name }) => name === "expected failure")?.message ?? "",
+        /expectFailure is not a raw pass/
+      )
+    } finally {
       rmSync(directory, { recursive: true, force: true })
     }
   })
@@ -1611,12 +2211,14 @@ describe("real runner evidence and stable context dimensions", () => {
     const output = join(directory, "report.json")
     const setupFile = join(directory, "setup.jsonl")
     const reporterFile = join(directory, "reporter.jsonl")
+    const caseFile = join(directory, "cases.jsonl")
     const target = "packages/db/src/testing/server-log.test.ts"
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
       PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: setupFile,
       PORTFOLIO_SUITE_VITEST_REPORTER_EVIDENCE: reporterFile,
+      PORTFOLIO_SUITE_VITEST_CASE_EVIDENCE: caseFile,
     }
     Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
     try {
@@ -1638,15 +2240,15 @@ describe("real runner evidence and stable context dimensions", () => {
         { cwd: ROOT, env, encoding: "utf8" }
       )
       assert.equal(result.status, 0, result.stderr)
+      const readEvidence = (path: string): unknown[] =>
+        readFileSync(path, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as unknown)
       const evidence: VitestEvidence = {
-        setup: readFileSync(setupFile, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as unknown),
-        reporter: readFileSync(reporterFile, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as unknown),
+        setup: readEvidence(setupFile),
+        reporter: readEvidence(reporterFile),
+        cases: readEvidence(caseFile),
       }
       assert.equal(evidence.setup.length, 1)
       assert.deepEqual(evidence.setup[0], {
@@ -1672,6 +2274,8 @@ describe("real runner evidence and stable context dimensions", () => {
           reportJson.numPassedTests > 0
       )
       assert.equal(reportJson.numFailedTests, 0)
+      assert.equal(evidence.cases.length, reportJson.numPassedTests)
+      assert.ok(evidence.cases.every((entry) => (entry as Record<string, unknown>).fails === false))
       const files = parseVitest(rawReport, baseContext, evidence)
       assert.equal(files.length, 1)
       const outcomes = files[0]?.outcomes ?? []
@@ -1697,7 +2301,16 @@ describe("real runner evidence and stable context dimensions", () => {
       // The real report without setup evidence must fail the CI gate, not only runLocal exit code.
       const missingSetup = unitProblems(
         unit,
-        { ...report, evidence: { vitest: { setup: [], reporter: evidence.reporter } } },
+        {
+          ...report,
+          evidence: {
+            vitest: {
+              setup: [],
+              reporter: evidence.reporter,
+              cases: evidence.cases,
+            },
+          },
+        },
         [],
         project,
         baseContext

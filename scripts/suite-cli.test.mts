@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -75,6 +76,7 @@ const copyRepository = (): string => {
   git(root, "init", "--quiet", "--initial-branch=main")
   git(root, "config", "user.name", "test")
   git(root, "config", "user.email", "test@example.test")
+  symlinkSync(join(ROOT, "node_modules"), join(root, "node_modules"), "dir")
   return root
 }
 
@@ -101,15 +103,18 @@ const reportsScript = [
   "  if (project.runner === 'vitest') {",
   "    const setup = []",
   "    const reporter = []",
+  "    const cases = []",
   "    const outcomeContext = makeContext(context.runner, context.environment, { ...context, vitestProject: unit.project, workerEnvironment: 'node' })",
   "    for (const file of unique) {",
   "      setup.push({ testPath: resolve(root, file), environment: 'node' })",
   "      reporter.push({ moduleId: resolve(root, file), project: unit.project })",
-  "      files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: distributedTitle, context: outcomeContext, status: 'passed' }, ...exclusiveOutcomes(file, outcomeContext)], failures: [] })",
+  "      const outcomes = [{ file, groups: [], title: distributedTitle, context: outcomeContext, status: 'passed' }, ...exclusiveOutcomes(file, outcomeContext)]",
+  "      cases.push(...outcomes.map((entry) => ({ moduleId: resolve(root, file), project: unit.project, groups: [...entry.groups], title: entry.title, fails: false })))",
+  "      files.push({ file, durationMs: 1, outcomes, failures: [] })",
   "    }",
-  "    units.push({ ...common, files, evidence: { vitest: { setup, reporter } } })",
+  "    units.push({ ...common, files, evidence: { vitest: { setup, reporter, cases } } })",
   "  } else if (project.runner === 'playwright') {",
-  "    const documents = PLAYWRIGHT_MODES.map((mode) => ({ mode, evidence: { mode, projects: [{ name: 'desktop', browser: 'chromium' }, { name: 'tablet', browser: 'chromium' }, { name: 'mobile', browser: 'chromium' }] } }))",
+  "    const allOutcomes = []",
   "    for (const file of unique) {",
   "      const outcomes = PLAYWRIGHT_MODES.map((mode) => ({ file, groups: [], title: distributedTitle, context: makeContext('playwright', context.environment, { ...context, mode, project: 'desktop', browser: 'chromium' }), status: 'passed' }))",
   "      for (const declaration of declarations.filter((item) => item.file === file)) {",
@@ -117,8 +122,10 @@ const reportsScript = [
   "        if (!rule) continue",
   "        outcomes.push({ file, groups: [...declaration.groups], title: declaration.title, context: makeContext('playwright', rule.environment ?? context.environment, { ...context, mode: rule.mode, project: rule.project, browser: rule.browser }), status: 'skipped' })",
   "      }",
+  "      allOutcomes.push(...outcomes)",
   "      files.push({ file, durationMs: 1, outcomes, failures: [] })",
   "    }",
+  "    const documents = PLAYWRIGHT_MODES.map((mode) => ({ mode, evidence: { mode, occurrences: allOutcomes.filter((entry) => entry.context.mode === mode).map((entry) => ({ file: entry.file, groups: [...entry.groups], title: entry.title, project: entry.context.project, browser: entry.context.browser })) } }))",
   "    units.push({ ...common, files, evidence: { playwright: { documents } } })",
   "  } else {",
   "    for (const file of unique) files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: distributedTitle, context, status: 'passed' }, ...exclusiveOutcomes(file, context)], failures: [] })",
@@ -157,6 +164,9 @@ const args = process.argv.slice(2)
 const dir = process.env.FAKE_GH_DIR
 if (args.includes("--paginate")) {
   process.stdout.write(fs.readFileSync(path.join(dir, "artifacts.jsonl"), "utf8"))
+} else if (/\\/actions\\/workflows\\/ci\\.yml\\/runs\\?/.test(args[1] || "")) {
+  const runs = path.join(dir, "push-runs.json")
+  process.stdout.write(fs.existsSync(runs) ? fs.readFileSync(runs, "utf8") : JSON.stringify({ total_count: 0, workflow_runs: [] }))
 } else if (/\\/actions\\/runs\\/\\d+$/.test(args[1] || "")) {
   process.stdout.write(fs.readFileSync(path.join(dir, "run.json"), "utf8"))
 } else if (/\\/actions\\/artifacts\\/(\\d+)\\/zip$/.test(args[1] || "")) {
@@ -217,6 +227,29 @@ const installArtifact = (
       repository: { id: REPO_ID, full_name: REPO },
       head_repository: { id: REPO_ID, full_name: REPO },
     })
+  )
+}
+
+const mainPushRun = (
+  sha: string,
+  changes: Record<string, unknown> = {}
+): Record<string, unknown> => ({
+  id: 900,
+  path: ".github/workflows/ci.yml",
+  event: "push",
+  status: "completed",
+  conclusion: "success",
+  head_sha: sha,
+  head_branch: "main",
+  repository: { id: REPO_ID, full_name: REPO },
+  head_repository: { id: REPO_ID, full_name: REPO },
+  ...changes,
+})
+
+const writePushRuns = (fake: { dir: string }, runs: readonly Record<string, unknown>[]): void => {
+  writeFileSync(
+    join(fake.dir, "push-runs.json"),
+    JSON.stringify({ total_count: runs.length, workflow_runs: runs })
   )
 }
 
@@ -285,6 +318,24 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       assert.equal(equalInventory.tree, baseTree)
       assert.deepEqual(equalInventory.counts, baseInventory.counts)
 
+      // The CI job verifies reports read from disk, not only the images job at execution time:
+      // dropping every outcome of one required Playwright mode from the artifact fails there too.
+      const reportFile = join(root, "reports/synthetic.json")
+      const synthetic = JSON.parse(readFileSync(reportFile, "utf8")) as JobReport
+      for (const unit of synthetic.units) {
+        if (unit.project !== "e2e") continue
+        for (const file of unit.files) {
+          file.outcomes = file.outcomes.filter((outcome) => outcome.context.mode !== "preview")
+        }
+      }
+      writeFileSync(reportFile, `${JSON.stringify(synthetic, null, 2)}\n`)
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const tampered = runVerify(root, fake)
+      assert.equal(tampered.status, 1, tampered.combined)
+      assert.match(tampered.combined, /Playwright mode preview produced no results/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      generateReports(root)
+
       // A legitimate addition publishes a new candidate inventory.
       const added = (() => {
         write(
@@ -312,7 +363,7 @@ describe("CLI verify inventory provenance and recovery flows", () => {
 
       // The new inventory serves as the next base; an unauthorized removal fails and publishes nothing.
       rmSync(join(root, "apps/web/src/theme/theme.test.ts"))
-      commit(root, "unauthorized removal")
+      const removed = commit(root, "unauthorized removal")
       generateReports(root)
       installArtifact(fake, {
         artifactId: 12,
@@ -325,6 +376,21 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       assert.equal(removedResult.status, 1, removedResult.combined)
       assert.match(removedResult.combined, /no longer runs/)
       assert.match(removedResult.combined, /theme\.test\.ts/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      // A dispatch on the removed main commit cannot approve the same removal without an
+      // independent completed successful push on main for that exact SHA.
+      writePushRuns(fake, [])
+      const dispatch = runVerify(root, fake, {
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_SHA: removed,
+        RECOVERY_SHA: removed,
+      })
+      assert.equal(dispatch.status, 1, dispatch.combined)
+      assert.match(
+        dispatch.combined,
+        /manual inventory recovery requires an independent completed successful Product CI push on main/
+      )
       assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -466,7 +532,24 @@ describe("CLI verify inventory provenance and recovery flows", () => {
         assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
       }
 
-      // The confirmed current-main dispatch recomposes its inventory while ignoring the expired base.
+      // Without an independent completed successful main push for the exact SHA, the dispatch
+      // cannot recover even with the exact confirmation.
+      writePushRuns(fake, [])
+      const unproven = runVerify(root, fake, {
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_SHA: current,
+        RECOVERY_SHA: current,
+      })
+      assert.equal(unproven.status, 1, unproven.combined)
+      assert.match(
+        unproven.combined,
+        /manual inventory recovery requires an independent completed successful Product CI push on main/
+      )
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      // The confirmed current-main dispatch recovers the exact tree when the prior successful
+      // main push for that SHA exists independently, even though the base artifact expired.
+      writePushRuns(fake, [mainPushRun(current)])
       const recovered = runVerify(root, fake, {
         GITHUB_EVENT_NAME: "workflow_dispatch",
         GITHUB_REF: "refs/heads/main",
@@ -522,6 +605,17 @@ describe("CLI pre-push checkout protection", () => {
       assert.equal(clean.status, 0, clean.combined)
       assert.equal(existsSync(marker), true)
 
+      // An up-to-date push gives Git an empty stdin; there is nothing to check and no typecheck
+      // or test process is started. A malformed non-empty line is still refused.
+      rmSync(marker, { force: true })
+      const nothing = push("")
+      assert.equal(nothing.status, 0, nothing.combined)
+      assert.equal(existsSync(marker), false)
+      const malformed = push("not-a-four-field-line\n")
+      assert.equal(malformed.status, 1, malformed.combined)
+      assert.match(malformed.combined, /malformed pre-push ref line/)
+      assert.equal(existsSync(marker), false)
+
       // Negative control: dirty Markdown outside the pushed diff must be refused, even though
       // this push itself only changes documentation.
       rmSync(marker, { force: true })
@@ -557,6 +651,51 @@ describe("CLI pre-push checkout protection", () => {
       assert.equal(deletion.status, 0, deletion.combined)
       assert.equal(existsSync(marker), true)
       rmSync(bin, { recursive: true, force: true })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("refuses local --report and job runbook full slices before starting any runner", () => {
+    const root = copyRepository()
+    try {
+      write(
+        root,
+        "packages/operations/src/runbook.int.test.ts",
+        "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX\nprocess.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL\n"
+      )
+      const env: NodeJS.ProcessEnv = {
+        ...cleanGitEnvironment(),
+        ASTRO_TELEMETRY_DISABLED: "1",
+      }
+      for (const name of [
+        "GITHUB_ACTIONS",
+        "GITHUB_WORKFLOW",
+        "CI",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_REF",
+        "GITHUB_SHA",
+        "GITHUB_REPOSITORY",
+      ]) {
+        Reflect.deleteProperty(env, name)
+      }
+      for (const args of [
+        ["run", "--report", "runbook"],
+        ["job", "runbook 1/3"],
+        ["job", "runbook 2/3"],
+        ["job", "runbook 3/3"],
+      ]) {
+        const result = spawnSync(process.execPath, ["scripts/suite-run.mts", ...args], {
+          cwd: root,
+          env,
+          encoding: "utf8",
+        })
+        assert.equal(result.status, 2, `${args.join(" ")}\n${result.stdout}\n${result.stderr}`)
+        assert.match(
+          result.stderr,
+          /the runbook mutation sweep runs only in GitHub Actions Product CI/
+        )
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

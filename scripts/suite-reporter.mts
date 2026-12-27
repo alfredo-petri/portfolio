@@ -7,6 +7,7 @@ type TestEvent = {
     nesting?: number
     skip?: string | boolean
     todo?: string | boolean
+    expectFailure?: boolean
     duration_ms?: number
     details?: {
       type?: string
@@ -48,15 +49,26 @@ export default async function* suiteReporter(source: AsyncIterable<TestEvent>) {
     }
     if (type !== "test:pass" && type !== "test:fail") continue
     const { details } = data
+    const expectedFailure = data.expectFailure === true
     const result: NodeResult = {
       file: data.file ?? "",
       name: data.name ?? "",
       nesting: data.nesting ?? 0,
       kind: details?.type ?? "test",
       status:
-        type === "test:fail" ? "failed" : data.todo ? "todo" : data.skip ? "skipped" : "passed",
+        type === "test:fail" || expectedFailure
+          ? "failed"
+          : data.todo
+            ? "todo"
+            : data.skip
+              ? "skipped"
+              : "passed",
       durationMs: details?.duration_ms ?? 0,
-      ...(details?.error ? { message: describeError(details.error) } : {}),
+      ...(details?.error
+        ? { message: describeError(details.error) }
+        : expectedFailure
+          ? { message: "Node test expectFailure is not a raw pass and is not accepted" }
+          : {}),
     }
     yield `${JSON.stringify(result)}\n`
   }
