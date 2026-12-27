@@ -14,6 +14,8 @@ import { join } from "node:path"
 import { describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
 
+import { scanProcessGroup, waitForProcessGroupEmpty, type ProcReader } from "./release-e2e.mts"
+
 const e2eUrl = pathToFileURL(new URL("./release-e2e.mts", import.meta.url).pathname).href
 
 // Fake Playwright processes run for at most 15 s, and each leader spawns at most one worker.
@@ -403,6 +405,111 @@ describe("release E2E Playwright child lifecycle", () => {
     } finally {
       cleanupCase(fake, child, finished)
     }
+  })
+})
+
+describe("release E2E process group scan", () => {
+  const TOKEN = "run-token"
+  const TOKEN_ENTRY = `PORTFOLIO_E2E_PROCESS_GROUP_TOKEN=${TOKEN}`
+  const stat = (pid: number, state: string, pgid: number): string =>
+    `${pid} (node) ${state} 1 ${pgid} ${pgid} 0 -1 0 0 0 0`
+  const permissionDenied = (): Error =>
+    Object.assign(new Error("permission denied"), { code: "EACCES" })
+
+  it("keeps a process that turns zombie between the stat and environ reads", () => {
+    let statReads = 0
+    const proc: ProcReader = {
+      list: () => ["4100"],
+      read: (path) => {
+        if (path === "/proc/4100/stat") {
+          statReads += 1
+          return stat(4100, statReads === 1 ? "S" : "Z", 4100)
+        }
+        if (path === "/proc/4100/environ") throw permissionDenied()
+        throw new Error(`unexpected read: ${path}`)
+      },
+    }
+    assert.deepEqual(scanProcessGroup(4100, TOKEN, proc), [
+      { pid: 4100, owned: false, zombie: true },
+    ])
+    assert.equal(statReads, 2, "the zombie state must be read again after environ fails")
+  })
+
+  it("re-reads stat after an empty or foreign environment before trusting it", () => {
+    let statReads = 0
+    const proc: ProcReader = {
+      list: () => ["4200"],
+      read: (path) => {
+        if (path === "/proc/4200/stat") {
+          statReads += 1
+          return stat(4200, statReads === 1 ? "S" : "Z", 4200)
+        }
+        if (path === "/proc/4200/environ") return "OTHER=value"
+        throw new Error(`unexpected read: ${path}`)
+      },
+    }
+    assert.deepEqual(scanProcessGroup(4200, TOKEN, proc), [
+      { pid: 4200, owned: false, zombie: true },
+    ])
+    assert.equal(statReads, 2)
+  })
+
+  it("waits for a zombie skipped during a scan to be reaped instead of returning early", async () => {
+    let listCalls = 0
+    let statReads = 0
+    const proc: ProcReader = {
+      list: () => {
+        listCalls += 1
+        return listCalls <= 2 ? ["4300"] : []
+      },
+      read: (path) => {
+        if (path === "/proc/4300/stat") {
+          statReads += 1
+          return stat(4300, statReads === 1 ? "S" : "Z", 4300)
+        }
+        if (path === "/proc/4300/environ") throw permissionDenied()
+        throw new Error(`unexpected read: ${path}`)
+      },
+    }
+    await waitForProcessGroupEmpty(4300, TOKEN, 1_000, proc)
+    assert.equal(listCalls, 3, "the zombie must be observed until the reaped scan")
+  })
+
+  it("requires two consecutive polls before treating a group as recycled and foreign", async () => {
+    let listCalls = 0
+    const proc: ProcReader = {
+      list: () => {
+        listCalls += 1
+        return ["4400"]
+      },
+      read: (path) => {
+        if (path === "/proc/4400/stat") return stat(4400, "S", 4400)
+        if (path === "/proc/4400/environ") return "OTHER=value"
+        throw new Error(`unexpected read: ${path}`)
+      },
+    }
+    await waitForProcessGroupEmpty(4400, TOKEN, 1_000, proc)
+    assert.equal(listCalls, 2)
+  })
+
+  it("still times out while an owned process remains alive", async () => {
+    let listCalls = 0
+    const proc: ProcReader = {
+      list: () => {
+        listCalls += 1
+        return ["4500"]
+      },
+      read: (path) => {
+        if (path === "/proc/4500/stat") return stat(4500, "S", 4500)
+        if (path === "/proc/4500/environ") return `HOME=/tmp\0${TOKEN_ENTRY}\0`
+        throw new Error(`unexpected read: ${path}`)
+      },
+    }
+    await assert.rejects(
+      waitForProcessGroupEmpty(4500, TOKEN, 60, proc),
+      /Playwright process group 4500 did not exit/
+    )
+    assert.ok(listCalls >= 2, "the live owned process must never be treated as gone")
   })
 })
 
