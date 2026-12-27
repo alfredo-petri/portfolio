@@ -33,6 +33,7 @@ import {
   parseNode,
   parsePlaywright,
   parseVitest,
+  newSkipped,
   planProblems,
   removedTests,
   renderReport,
@@ -482,27 +483,83 @@ describe("check of what ran", () => {
     assert.deepEqual(planProblems(plainJobs, plainReports, none), [`${plainFile} skipped "new"`])
   })
 
-  it("refuses a test that disappeared, unless it moved, may skip or was removed on purpose", () => {
-    const base = { "a.ts": { one: 1, two: 2, three: 1 }, "b.ts": { four: 1 } }
-    const removed = (current: typeof base | object, declared = exceptions()) =>
-      removedTests(base, { ...base, ...current }, declared).map(
-        ({ file, test }) => `${file} ${test}`
-      )
-    assert.deepEqual(removed({ "a.ts": { ...base["a.ts"], five: 1 }, "c.ts": { six: 1 } }), [])
-    assert.deepEqual(removed({ "a.ts": { one: 1, two: 1, three: 1 } }), ["a.ts two"])
-    assert.deepEqual(removed({ "a.ts": { one: 1, two: 2 }, "c.ts": { three: 1 } }), [])
-    assert.deepEqual(removed({ "a.ts": {}, "b.ts": {} }).length, 4)
-    const reason = "covered by b.ts"
+  it("refuses a test that disappeared, unless it moved or was removed on purpose", () => {
+    const inventory = (tests: Record<string, Record<string, number>>, skipped = {}) => ({
+      version: 2 as const,
+      tests,
+      skipped,
+    })
+    const tests = {
+      "a.ts": { one: 1, two: 2, three: 1 },
+      "b.ts": { four: 1 },
+      "c.ts": {},
+    }
+    const base = inventory(tests, { "c.ts": { skipped: 1 } })
+    const after = (
+      own: Record<string, Record<string, number>>,
+      skipped: Record<string, Record<string, number>> = { "c.ts": { skipped: 1 } }
+    ) => inventory({ ...tests, ...own }, skipped)
+    const removed = (current: ReturnType<typeof after>, declared = exceptions()) =>
+      removedTests(base, current, declared).map(({ file, test }) => `${file} ${test}`)
+    assert.deepEqual(
+      removed(
+        after(
+          { "a.ts": { one: 1, two: 2 }, "b.ts": { four: 1, three: 1 } },
+          { "c.ts": { skipped: 1 } }
+        )
+      ),
+      []
+    )
+    assert.deepEqual(removed(after({ "a.ts": { one: 1, two: 1, three: 1 } })), ["a.ts two"])
+    assert.deepEqual(
+      removed(after({ "a.ts": {}, "b.ts": {} }, { "c.ts": { skipped: 1 } })).length,
+      4
+    )
+    const reason = "covered by another test"
     const removals = [
       { file: "a.ts", test: "one", reason },
       { file: "b.ts", reason },
     ]
-    assert.deepEqual(removed({ "a.ts": {}, "b.ts": {} }, exceptions({ removals })), [
-      "a.ts two",
-      "a.ts three",
-    ])
+    assert.deepEqual(
+      removed(
+        after({ "a.ts": { two: 2, three: 1 }, "b.ts": {} }, { "c.ts": { skipped: 1 } }),
+        exceptions({ removals })
+      ),
+      []
+    )
+    // A declared skip does not count as executed and does not allow removing an existing test.
     const skips = [{ file: "a.ts", reason, variants: [""], tests: ["one"] }]
-    assert.deepEqual(removed({ "a.ts": { two: 2, three: 1 } }, exceptions({ skips })), [])
+    assert.deepEqual(removed(after({ "a.ts": { two: 2, three: 1 } }), exceptions({ skips })), [
+      "a.ts one",
+    ])
+    // A skipped test that exists in the base cannot disappear silently either.
+    assert.deepEqual(
+      removed(
+        after({}, { "c.ts": {} }),
+        exceptions({ skips: [{ file: "c.ts", reason, variants: [""], tests: ["skipped"] }] })
+      ),
+      ["c.ts skipped"]
+    )
+    // It may start running, or move while keeping its identity, and that is not a removal.
+    assert.deepEqual(removed(after({ "c.ts": { skipped: 1 } }, { "c.ts": {} })), [])
+    assert.deepEqual(
+      removed(after({ "a.ts": { one: 1, two: 2, three: 1, skipped: 1 } }, { "c.ts": {} })),
+      []
+    )
+  })
+
+  it("refuses a new skip, declared or not", () => {
+    const base = { version: 2 as const, tests: { "a.ts": { one: 1 } }, skipped: {} }
+    const current = {
+      version: 2 as const,
+      tests: { "a.ts": { one: 1 } },
+      skipped: { "a.ts": { fresh: 1, one: 1 } },
+    }
+    assert.deepEqual(newSkipped(base, current), [
+      { file: "a.ts", test: "fresh" },
+      { file: "a.ts", test: "one" },
+    ])
+    assert.deepEqual(newSkipped({ ...base, version: 1 }, current), [])
   })
 
   it("counts the tests of every variant, and compares only with a complete run of the base", () => {
@@ -510,8 +567,17 @@ describe("check of what ran", () => {
     const unit = first?.units[0]
     assert.ok(first && unit)
     const both = ["1.28.3", "1.29"].map((part) => ({ ...unit, project: "nginx", part }))
+    const skipped = structuredClone(first)
+    skipped.units[0]?.files[0]?.skipped.push("waiting")
+    assert.deepEqual(takeInventory([skipped]), {
+      version: 2,
+      tests: { [SWEEP_FILE]: { fixed: 1, swept: 1 } },
+      skipped: { [SWEEP_FILE]: { waiting: 1 } },
+    })
     assert.deepEqual(takeInventory([{ ...first, units: both }]), {
-      [SWEEP_FILE]: { fixed: 2, swept: 2 },
+      version: 2,
+      tests: { [SWEEP_FILE]: { fixed: 2, swept: 2 } },
+      skipped: {},
     })
     const artifact = (id: number, sha: string, changes: object = {}): Artifact => ({
       id,
@@ -624,6 +690,8 @@ describe("output of the runners", () => {
       { fullName: "one", status: "passed", failureMessages: [] },
       { fullName: "two", status: "failed", failureMessages: ["why"] },
       { fullName: "three", status: "pending", failureMessages: null },
+      { fullName: "four", status: "skipped", failureMessages: null },
+      { fullName: "five", status: "todo", failureMessages: null },
     ]
     const [first, second] = parseVitest(
       JSON.stringify({
@@ -639,7 +707,7 @@ describe("output of the runners", () => {
       failed: 1,
       durationMs: 20,
       names: { one: 1, two: 1 },
-      skipped: ["three"],
+      skipped: ["three", "four", "five"],
       failures: [{ name: "two", message: "why" }],
     })
     assert.deepEqual(second?.failures, [{ name: "(the file)", message: "import" }])

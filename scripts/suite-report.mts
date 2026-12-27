@@ -324,55 +324,133 @@ export const planProblems = (
 const fileProject = (file: string, jobs: readonly Job[]): string =>
   jobs.flatMap(({ units }) => units).find(({ files }) => files.includes(file))?.project ?? ""
 
-export type Inventory = Record<string, Record<string, number>>
+export type Counts = Record<string, number>
+export type Inventory = {
+  version: 1 | 2
+  tests: Record<string, Counts>
+  skipped: Record<string, Counts>
+}
 
-// How many times each test ran in the whole CI. The parts of a sliced file repeat its fixed tests, so
-// the largest count stands for all of them, whatever the number of parts.
+// The first inventory (version 1) had only the executed tests. It still reads, without the identity
+// of the skipped ones.
+export const normalizeInventory = (raw: unknown): Inventory => {
+  const value = raw as Partial<Inventory> & Record<string, unknown>
+  if (value && value.version === 2 && value.tests && value.skipped) {
+    return value as Inventory
+  }
+  return {
+    version: 1,
+    tests: (raw ?? {}) as Record<string, Counts>,
+    skipped: {},
+  }
+}
+
+const mergeCount = (
+  target: Record<string, Counts>,
+  file: string,
+  name: string,
+  count: number,
+  sliced: boolean
+): void => {
+  const known = (target[file] ??= {})
+  const before = known[name] ?? 0
+  known[name] = sliced ? Math.max(before, count) : before + count
+}
+
+// How many times each test ran, and which declared rendered tests were skipped in the whole CI. The
+// parts of a sliced file repeat their fixed tests, so the largest count stands for all of them,
+// whatever the number of parts. A skipped test is never in `tests`: it does not count as executed.
 export const takeInventory = (reports: readonly JobReport[]): Inventory => {
-  const inventory: Inventory = {}
+  const inventory: Inventory = { version: 2, tests: {}, skipped: {} }
   for (const { project, files } of reports.flatMap(({ units }) => units)) {
     const sliced = PROJECTS.find(({ name }) => name === project)?.division.kind === "slices"
-    for (const { file, names } of files) {
-      const known = (inventory[file] ??= {})
+    for (const { file, names, skipped: namesSkipped } of files) {
       for (const [name, count] of Object.entries(names)) {
-        const before = known[name] ?? 0
-        known[name] = sliced ? Math.max(before, count) : before + count
+        mergeCount(inventory.tests, file, name, count, sliced)
+      }
+      const counts = new Map<string, number>()
+      for (const name of namesSkipped) counts.set(name, (counts.get(name) ?? 0) + 1)
+      for (const [name, count] of counts) {
+        mergeCount(inventory.skipped, file, name, count, sliced)
       }
     }
   }
   return inventory
 }
 
-// Tests of the base that no longer run. One that only moved to another file still runs, and one that
-// may skip is already declared.
+const occurrences = (inventory: Inventory, field: "tests" | "skipped"): Map<string, number> => {
+  const total = new Map<string, number>()
+  for (const tests of Object.values(inventory[field])) {
+    for (const [name, runs] of Object.entries(tests)) {
+      total.set(name, (total.get(name) ?? 0) + runs)
+    }
+  }
+  return total
+}
+
+// Tests of the base that no longer run. A test that only moved still runs. A declared skip never
+// counts as an approved removal: one executed test that becomes skipped is gone, and a skipped test
+// that disappears is gone too. Only an explicit `removals` entry allows it.
 export const removedTests = (
   base: Inventory,
   current: Inventory,
   exceptions: Exceptions
 ): { file: string; test: string }[] => {
-  const skips = declaredSkips(exceptions)
-  const declared = ({ file, test }: { file: string; test: string }) =>
-    (skips.get(file)?.has(test) ?? false) ||
+  const removedOnPurpose = ({ file, test }: { file: string; test: string }) =>
     exceptions.removals.some((item) => item.file === file && (item.test ?? test) === test)
-  const count = (inventory: Inventory, file: string, test: string) => inventory[file]?.[test] ?? 0
+  const count = (inventory: Inventory, file: string, test: string) =>
+    inventory.tests[file]?.[test] ?? 0
   const moved = new Map<string, number>()
-  for (const [file, tests] of Object.entries(current)) {
+  for (const [file, tests] of Object.entries(current.tests)) {
     for (const [test, runs] of Object.entries(tests)) {
       const added = runs - count(base, file, test)
       if (added > 0) moved.set(test, (moved.get(test) ?? 0) + added)
     }
   }
   const removed: { file: string; test: string }[] = []
-  for (const [file, tests] of Object.entries(base)) {
+  for (const [file, tests] of Object.entries(base.tests)) {
     for (const [test, runs] of Object.entries(tests)) {
       const missing = runs - count(current, file, test)
       if (missing <= 0) continue
       const elsewhere = moved.get(test) ?? 0
       moved.set(test, elsewhere - missing)
-      if (elsewhere < missing && !declared({ file, test })) removed.push({ file, test })
+      if (elsewhere < missing && !removedOnPurpose({ file, test })) removed.push({ file, test })
+    }
+  }
+  if (base.version >= 2) {
+    const present = occurrences(current, "tests")
+    for (const [name, runs] of occurrences(current, "skipped")) {
+      present.set(name, (present.get(name) ?? 0) + runs)
+    }
+    for (const [file, tests] of Object.entries(base.skipped)) {
+      for (const [test, runs] of Object.entries(tests)) {
+        const now = present.get(test) ?? 0
+        const missing = runs - now
+        if (now > 0) {
+          // One occurrence stands for the skipped case that still exists somewhere.
+          present.set(test, now - Math.min(now, runs))
+        }
+        if (missing > 0 && !removedOnPurpose({ file, test })) removed.push({ file, test })
+      }
     }
   }
   return removed
+}
+
+// A skipped test that the base did not skip. Declaring it in the exceptions does not make it old.
+export const newSkipped = (
+  base: Inventory,
+  current: Inventory
+): { file: string; test: string }[] => {
+  if (base.version < 2) return []
+  const found: { file: string; test: string }[] = []
+  for (const [file, tests] of Object.entries(current.skipped)) {
+    for (const [test, runs] of Object.entries(tests)) {
+      const before = base.skipped[file]?.[test] ?? 0
+      if (runs > before) found.push({ file, test })
+    }
+  }
+  return found
 }
 
 export const minutes = (durationMs: number): string => {

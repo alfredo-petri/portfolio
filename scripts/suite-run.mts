@@ -42,6 +42,7 @@ import {
   type Inventory,
   type JobReport,
   localCommand,
+  newSkipped,
   parseNode,
   parsePlaywright,
   parseVitest,
@@ -371,13 +372,25 @@ const removalProblems = (current: Inventory, exceptions: Exceptions): string[] =
     return []
   }
   const removed = removedTests(base, current, exceptions)
-  if (removed.length === 0) return []
-  const entries = removed.map((item) => JSON.stringify({ ...item, reason: "" }))
-  return [
+  const added = newSkipped(base, current)
+  const problems = [
+    ...newSkippedText(added),
     ...removed.map(({ file, test }) => `${file} no longer runs "${test}"`),
-    `if they were removed on purpose, declare them with a reason in "removals" of ${EXCEPTIONS_FILE}: ${entries.join(", ")}`,
   ]
+  if (removed.length > 0) {
+    const entries = removed.map((item) => JSON.stringify({ ...item, reason: "" }))
+    problems.push(
+      `if they were removed on purpose, declare them with a reason in "removals" of ${EXCEPTIONS_FILE}: ${entries.join(", ")}`
+    )
+  }
+  return problems
 }
+
+const newSkippedText = (skipped: { file: string; test: string }[]): string[] =>
+  skipped.map(
+    ({ file, test }) =>
+      `${file} skipped "${test}" without being skipped at the base: a new skip does not count as executed`
+  )
 
 const printPlan = (jobs: readonly Job[]): void => {
   const matrix = (postgres: boolean): string =>
@@ -411,8 +424,12 @@ const main = async (args: string[]): Promise<boolean> => {
       return runChanged(values.base, values.quick)
     case "list":
       for (const { name, units } of plan()) {
-        for (const { project, part, files } of units) {
-          console.log(`${project} ${part} (job ${name})\n${files.map((f) => `  ${f}`).join("\n")}`)
+        for (const unit of units) {
+          const files = unit.files.map((file) => {
+            const filter = unit.filters?.[file]
+            return filter ? `  ${file} [${filter.part}]` : `  ${file}`
+          })
+          console.log(`${unit.project} ${unit.part} (job ${name})\n${files.join("\n")}`)
         }
       }
       return true
