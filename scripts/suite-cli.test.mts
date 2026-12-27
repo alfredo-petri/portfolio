@@ -316,20 +316,12 @@ const installArtifact = (
       },
     })}\n`
   )
-  writeFileSync(
-    join(fake.dir, "run.json"),
-    JSON.stringify({
-      id: options.runId,
-      path: ".github/workflows/ci.yml",
-      event: "push",
-      status: "completed",
-      conclusion: "success",
-      head_sha: options.sha,
-      head_branch: "main",
-      repository: { id: REPO_ID, full_name: REPO },
-      head_repository: { id: REPO_ID, full_name: REPO },
-    })
-  )
+  const run = mainPushRun(options.sha, { id: options.runId })
+  writeFileSync(join(fake.dir, "run.json"), JSON.stringify(run))
+  const runs = join(fake.dir, `runs-${options.sha}.json`)
+  if (!existsSync(runs)) {
+    writeFileSync(runs, JSON.stringify({ total_count: 1, workflow_runs: [run] }))
+  }
 }
 
 const mainPushRun = (
@@ -337,6 +329,8 @@ const mainPushRun = (
   changes: Record<string, unknown> = {}
 ): Record<string, unknown> => ({
   id: 900,
+  run_attempt: 1,
+  check_suite_id: 800,
   path: ".github/workflows/ci.yml",
   event: "push",
   status: "completed",
@@ -1033,7 +1027,7 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         join(fake.dir, `runs-${certified}.json`),
         JSON.stringify({
           total_count: 1,
-          workflow_runs: [mainPushRun(certified, { run_attempt: 1 })],
+          workflow_runs: [mainPushRun(certified, { id: 60 })],
         })
       )
 
@@ -1090,27 +1084,46 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       }
       const ordinaryResult = (
         event: Record<string, string> & { GITHUB_SHA: string },
-        accepted: boolean
+        accepted: boolean,
+        pattern = /pull request inventory lacks an independent completed successful Product CI push/
       ): void => {
         git(root, "checkout", "--quiet", "--detach", event.GITHUB_SHA)
         rmSync(join(root, "test-inventory"), { recursive: true, force: true })
         const result = runVerify(root, fake, event)
         assert.equal(result.status, accepted ? 0 : 1, result.combined)
         assert.equal(existsSync(published), accepted)
-        if (!accepted) {
-          assert.match(
-            result.combined,
-            /pull request inventory lacks an independent completed successful Product CI push/
-          )
-        }
+        if (!accepted) assert.match(result.combined, pattern)
       }
       ordinaryResult({ ...ordinaryPull, GITHUB_BASE_REF: "next" }, true)
       failedRuns(sideRun, greenRun)
       ordinaryResult(ordinaryPush, true)
       ordinaryResult(ordinaryPull, true)
+      const green = readFileSync(runsFile, "utf8")
+      writeFileSync(runsFile, green.replace('"total_count":2', '"total_count":3'))
+      ordinaryResult(ordinaryPush, false, /push-run metadata is incomplete/)
       failedRuns(sideRun, redRun)
       ordinaryResult(ordinaryPush, false)
       ordinaryResult(ordinaryPull, false)
+      // One run cannot have failed and passed at once, in either order; two runs can.
+      const passed = { ...redRun, conclusion: "success" }
+      for (const contradiction of [
+        [sideRun, redRun, passed],
+        [passed, sideRun, redRun],
+      ]) {
+        failedRuns(...contradiction)
+        ordinaryResult(ordinaryPush, false, /run 901 is listed more than once/)
+        ordinaryResult(ordinaryPull, false, /run 901 is listed more than once/)
+      }
+      // The detail alone cannot turn the run of the pull request into a green push.
+      const sideDetail = join(fake.dir, "run-62.json")
+      failedRuns(sideRun, redRun)
+      writeFileSync(sideDetail, JSON.stringify({ ...sideRun, event: "push", head_branch: "main" }))
+      ordinaryResult(ordinaryPush, false, /run 62 contradicts its own listing/)
+      ordinaryResult(ordinaryPull, false, /run 62 contradicts its own listing/)
+      writeFileSync(sideDetail, JSON.stringify(sideRun))
+      failedRuns(sideRun, redRun, { ...passed, id: 903 })
+      ordinaryResult(ordinaryPush, true)
+      failedRuns(sideRun, redRun)
       git(root, "checkout", "--quiet", "main")
 
       git(root, "checkout", "--quiet", "-b", "revert")
@@ -1162,6 +1175,23 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         GITHUB_BASE_SHA: [certified, /does not name the failed squash .* in GITHUB_BASE_SHA/],
         GITHUB_HEAD_SHA: [failed, /does not name the head of the pull request/],
       })
+      // The run of the inventory beside main has to be the listed one in its own metadata too.
+      const contradicted = (event: Record<string, string>): void => {
+        for (const change of [
+          { event: "workflow_dispatch", head_branch: "main" },
+          { event: "push", head_branch: "main" },
+          { run_attempt: 2 },
+          { head_repository: undefined },
+        ]) {
+          writeFileSync(sideDetail, JSON.stringify({ ...sideRun, ...change }))
+          refuse(
+            /exact revert exception does not apply: run 62 (?:contradicts|has incomplete)/,
+            event
+          )
+        }
+        writeFileSync(sideDetail, JSON.stringify(sideRun))
+      }
+      contradicted(pullRequest)
       const proposed = runVerify(root, fake, pullRequest)
       assert.equal(proposed.status, 0, proposed.combined)
       assert.match(proposed.combined, /Exact revert/)
@@ -1181,6 +1211,8 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         GITHUB_SHA: [failed, /checked-out commit in GITHUB_SHA|differs from the pushed SHA/],
         GITHUB_EVENT_BEFORE: [head, /github\.event\.before|is not a single squash on top/],
       })
+
+      contradicted(push)
 
       // The comparison is symmetric: neither an added nor a missing case is accepted.
       const [report] = reports
@@ -1233,9 +1265,9 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       altered(
         `runs-${certified}.json`,
         withoutId,
-        /is not a completed successful Product CI push of/
+        /run 60 has incomplete or contradictory metadata/
       )
-      altered("run.json", withoutId, /run 60 of the parent inventory has no complete identity/)
+      altered("run.json", withoutId, /run 60 has incomplete or contradictory metadata/)
       altered(
         "artifacts.jsonl",
         (text) => text.replace('"expired":false,', ""),

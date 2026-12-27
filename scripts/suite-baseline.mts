@@ -69,6 +69,8 @@ export type WorkflowRun = {
   conclusion: string | null
   head_sha: string
   head_branch?: string
+  run_attempt?: number
+  check_suite_id?: number
   repository: { id?: number; full_name?: string }
   head_repository: { id?: number; full_name?: string }
 }
@@ -97,48 +99,113 @@ const errorText = (error: unknown): string => {
   return text.trim().length > 0 ? text : "unknown error"
 }
 
-export const mainPushRunProblems = (
-  run: WorkflowRun,
-  expected: { sha: string; repository: string }
-): string[] => {
-  const problems: string[] = []
-  if (run.path !== PRODUCT_CI_WORKFLOW) problems.push(`wrong workflow ${run.path}`)
-  if (run.event !== "push") problems.push(`event ${run.event} is not push`)
-  if (run.head_branch !== "main") problems.push(`branch ${String(run.head_branch)} is not main`)
-  if (run.head_sha !== expected.sha)
-    problems.push(`head SHA ${run.head_sha} differs from exact ${expected.sha}`)
-  if (run.status !== "completed" || run.conclusion !== "success") {
-    problems.push(`run not successful (${run.status}/${run.conclusion})`)
-  }
-  if (run.repository?.full_name !== expected.repository) {
-    problems.push(`different repository ${String(run.repository?.full_name)}`)
-  }
-  if (run.head_repository?.full_name !== expected.repository) {
-    problems.push(`different head repository ${String(run.head_repository?.full_name)}`)
-  }
-  if (run.repository?.id !== run.head_repository?.id) {
-    problems.push("run and head repository ids differ")
-  }
-  return problems
+export const isId = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value > 0
+
+export const isText = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0
+
+// What identifies a run and says how it ended. Every authorization reads runs only through here, so
+// that a list and the detail of the same run can be compared field by field.
+export type RunIdentity = {
+  id: number
+  attempt: number
+  suiteId: number
+  path: string
+  event: string
+  sha: string
+  branch: string
+  status: string
+  conclusion: string | null
+  repositoryId: number
+  headRepositoryId: number
+  headRepository: string
 }
 
-export const findMainPushApproval = (
-  runs: readonly WorkflowRun[],
+export const runIdentity = (raw: unknown, repository: string): RunIdentity => {
+  const run = (raw ?? {}) as Partial<Record<keyof WorkflowRun, unknown>>
+  const own = completeRepository(run.repository, repository)
+  const head = (run.head_repository ?? {}) as { id?: unknown; full_name?: unknown }
+  const { id, run_attempt: attempt, check_suite_id: suiteId, path, event, status } = run
+  const { head_sha: sha, head_branch: branch, conclusion } = run
+  if (
+    !isId(id) ||
+    !isId(attempt) ||
+    !isId(suiteId) ||
+    !isText(path) ||
+    !isText(event) ||
+    !isText(sha) ||
+    !isText(branch) ||
+    !isText(status) ||
+    own === undefined ||
+    !isId(head.id) ||
+    !isText(head.full_name) ||
+    (head.id === own.id) !== (head.full_name === own.full_name) ||
+    // Only a completed run has a conclusion.
+    (status === "completed" ? !isText(conclusion) : conclusion !== null)
+  ) {
+    throw new Error(`run ${String(id)} has incomplete or contradictory metadata`)
+  }
+  return {
+    ...{ id, attempt, suiteId, path, event, sha, branch, status },
+    conclusion: isText(conclusion) ? conclusion : null,
+    repositoryId: own.id,
+    headRepositoryId: head.id,
+    headRepository: head.full_name,
+  }
+}
+
+// The runs of one commit, by id. Different runs may end differently; one run listed twice may not
+// be counted at all, because nothing says which line is true.
+export const coherentRuns = (
+  raw: readonly unknown[],
   expected: { sha: string; repository: string }
-): WorkflowRun | undefined => runs.find((run) => mainPushRunProblems(run, expected).length === 0)
+): Map<number, RunIdentity> => {
+  const runs = new Map<number, RunIdentity>()
+  for (const item of raw) {
+    const run = runIdentity(item, expected.repository)
+    if (runs.has(run.id)) throw new Error(`run ${run.id} is listed more than once`)
+    if (run.sha !== expected.sha || run.path !== PRODUCT_CI_WORKFLOW) {
+      throw new Error(`run ${run.id} is not a Product CI run of ${expected.sha}`)
+    }
+    runs.set(run.id, run)
+  }
+  if (new Set([...runs.values()].map(({ repositoryId }) => repositoryId)).size > 1) {
+    throw new Error(`the runs of ${expected.sha} belong to different repositories`)
+  }
+  return runs
+}
+
+export const confirmRun = (listed: RunIdentity, detail: RunIdentity): void => {
+  if (JSON.stringify(listed) !== JSON.stringify(detail)) {
+    throw new Error(`run ${listed.id} contradicts its own listing`)
+  }
+}
+
+// What certifies a commit of main. A pull request with the same commit as its head never does.
+export const isGreenPush = (run: RunIdentity): boolean =>
+  run.event === "push" &&
+  run.branch === "main" &&
+  run.status === "completed" &&
+  run.conclusion === "success" &&
+  run.headRepositoryId === run.repositoryId
 
 export const assertMainPushApproval = (
   repository: string,
   sha: string,
   runs?: readonly WorkflowRun[]
-): WorkflowRun => {
-  const approval = findMainPushApproval(runs ?? fetchMainPushRuns(repository, sha), {
-    sha,
-    repository,
-  })
+): RunIdentity => {
+  const listed = runs ?? fetchMainPushRuns(repository, sha)
+  let approval: RunIdentity | undefined
+  let reason = ""
+  try {
+    approval = [...coherentRuns(listed, { sha, repository }).values()].find(isGreenPush)
+  } catch (error) {
+    reason = `: ${errorText(error)}`
+  }
   if (!approval) {
     throw new Error(
-      `manual inventory recovery requires an independent completed successful Product CI push on main for exact SHA ${sha} of ${repository}; cannot recover without that proof`
+      `manual inventory recovery requires an independent completed successful Product CI push on main for exact SHA ${sha} of ${repository}; cannot recover without that proof${reason}`
     )
   }
   return approval
@@ -255,17 +322,6 @@ export const testedCommit = (
   return { commit, tree }
 }
 
-// What certifies a base on main: a completed successful push of that exact commit. A pull request
-// that has the same commit as its head never stands in for it.
-const isCertifiedPush = (
-  run: WorkflowRun,
-  expected: { sha: string; repository: string }
-): boolean =>
-  mainPushRunProblems(run, expected).length === 0 &&
-  Number.isSafeInteger(run.id) &&
-  run.id > 0 &&
-  completeRepository(run.repository, expected.repository) !== undefined
-
 export type ArtifactSelection = { candidates: number; valid: Artifact[]; errors: string[] }
 
 // Validates the provenance metadata of all artifacts of the exact base SHA. Ancestor artifacts and
@@ -282,11 +338,16 @@ export const selectInventoryArtifacts = (options: {
   requireMainPush?: boolean
 }): ArtifactSelection => {
   const { baseSha, repository, artifacts, requireMainPush = true } = options
+  let pushes = new Map<number, RunIdentity>()
+  let contradiction: string | undefined
+  try {
+    pushes = coherentRuns(options.mainPushRuns ?? [], { sha: baseSha, repository })
+  } catch (error) {
+    contradiction = errorText(error)
+  }
   const hasGreenPush = (run: WorkflowRun): boolean =>
-    (options.mainPushRuns ?? []).some(
-      (push) =>
-        isCertifiedPush(push, { sha: baseSha, repository }) &&
-        push.repository.id === run.repository?.id
+    [...pushes.values()].some(
+      (push) => isGreenPush(push) && push.repositoryId === run.repository?.id
     )
   const runOf = (id: number): WorkflowRun | undefined =>
     options.runs instanceof Map
@@ -301,6 +362,7 @@ export const selectInventoryArtifacts = (options: {
   for (const artifact of candidates) {
     const problems: string[] = []
     if (artifact.expired) problems.push("artifact expired")
+    if (contradiction !== undefined) problems.push(contradiction)
     if (
       requireMainPush &&
       (typeof artifact.expired !== "boolean" ||
@@ -313,6 +375,18 @@ export const selectInventoryArtifacts = (options: {
       problems.push("workflow run metadata missing")
     } else {
       if (run.id !== artifact.workflow_run.id) problems.push("run id mismatch")
+      if (requireMainPush) {
+        try {
+          const own = runIdentity(run, repository)
+          const listed = pushes.get(own.id)
+          if (listed !== undefined) confirmRun(listed, own)
+          if (own.event === "push" && (listed === undefined || !isGreenPush(own))) {
+            problems.push("run is not a certified push on main")
+          }
+        } catch (error) {
+          problems.push(errorText(error))
+        }
+      }
       if (run.path !== PRODUCT_CI_WORKFLOW) problems.push(`wrong workflow ${run.path}`)
       if (run.status !== "completed" || run.conclusion !== "success") {
         problems.push(`run not successful (${run.status}/${run.conclusion})`)
@@ -325,10 +399,7 @@ export const selectInventoryArtifacts = (options: {
         if (run.head_branch !== "main") {
           problems.push(`manual recovery dispatch is not on main (${String(run.head_branch)})`)
         }
-        const proven = requireMainPush
-          ? hasGreenPush(run)
-          : findMainPushApproval(options.mainPushRuns ?? [], { sha: baseSha, repository })
-        if (!proven) {
+        if (!hasGreenPush(run)) {
           problems.push(
             "manual recovery dispatch lacks an independent completed successful Product CI push on main for the exact base SHA"
           )
@@ -338,13 +409,6 @@ export const selectInventoryArtifacts = (options: {
         problems.push(
           "pull request inventory lacks an independent completed successful Product CI push on main for the exact base SHA"
         )
-      }
-      if (
-        requireMainPush &&
-        run.event === "push" &&
-        !isCertifiedPush(run, { sha: baseSha, repository })
-      ) {
-        problems.push("run is not a certified push on main")
       }
       if (run.repository?.full_name !== repository) {
         problems.push(`different repository ${String(run.repository?.full_name)}`)
@@ -447,9 +511,9 @@ export const fetchMainPushRuns = (repository: string, sha: string): WorkflowRun[
   if (typeof parsed !== "object" || parsed === null || !Array.isArray(parsed.workflow_runs)) {
     throw new Error("GitHub Actions push-run metadata is malformed")
   }
-  if (typeof parsed.total_count === "number" && parsed.total_count > parsed.workflow_runs.length) {
+  if (parsed.total_count !== parsed.workflow_runs.length) {
     throw new Error(
-      `GitHub Actions push-run metadata has more than one page (${parsed.total_count} runs)`
+      `GitHub Actions push-run metadata is incomplete (${String(parsed.total_count)} runs, ${parsed.workflow_runs.length} listed)`
     )
   }
   return parsed.workflow_runs as WorkflowRun[]
@@ -823,10 +887,12 @@ export const fetchBaseInventory = (
     }
   }
   const requireMainPush = expected.stacked !== true
-  const needsMainPushApproval = candidates.some((artifact) => {
-    const event = runs.get(artifact.workflow_run.id)?.event
-    return event === "workflow_dispatch" || (requireMainPush && event === "pull_request")
-  })
+  // One request for a base on main, whatever its artifact says of itself: the list of its pushes
+  // decides, and the detail of the run has to agree.
+  const needsMainPushApproval = candidates.some(
+    (artifact) =>
+      requireMainPush || runs.get(artifact.workflow_run.id)?.event === "workflow_dispatch"
+  )
   let mainPushRuns: readonly WorkflowRun[] | undefined
   if (needsMainPushApproval) {
     try {

@@ -9,20 +9,27 @@ import { basename } from "node:path"
 import {
   type Artifact,
   type BaseRef,
+  coherentRuns,
   completeArtifactWorkflowRun,
   completeRepository,
+  confirmRun,
   fetchArtifacts,
   fetchBaseInventory,
   fetchInventory,
   gh,
   isBootstrapBase,
+  isGreenPush,
+  isId,
+  isText,
   readRun,
+  type RunIdentity,
+  runIdentity,
   testedCommit,
   type WorkflowRun,
 } from "./suite-baseline.mts"
 import { git } from "./suite-files.mts"
 import { ROOT } from "./suite-projects.mts"
-import { type Inventory, INVENTORY_ARTIFACT, PRODUCT_CI_WORKFLOW } from "./suite-report.mts"
+import { type Inventory, INVENTORY_ARTIFACT } from "./suite-report.mts"
 
 // The final job also fails when an inventory or the GitHub API is unavailable, so its own failure
 // proves nothing about the commit.
@@ -58,7 +65,7 @@ export type FailureProof = {
   repositoryId: number
   attempts: [number, number]
   // Pull requests whose head is the failed commit: their results say nothing about the push.
-  sideRuns: { id: number; headRepositoryId: number }[]
+  sideRuns: RunIdentity[]
   failures: string[]
 }
 
@@ -286,9 +293,6 @@ export const squashRevert = (
 
 type Raw = Record<string, unknown>
 
-const isId = (value: unknown): value is number =>
-  typeof value === "number" && Number.isSafeInteger(value) && value > 0
-
 const isObject = (value: unknown): value is Raw =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
@@ -317,8 +321,6 @@ const checkTimes = (item: Raw, earliest: number, where: string): void => {
     throw new Error(`${where} has contradictory times`)
   }
 }
-
-const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0
 
 type Step = Raw & { name: string; number: number }
 
@@ -380,89 +382,53 @@ export const provePersistentFailure = (
   api: Pick<RevertApi, "runs" | "attempt" | "jobs"> = defaultApi
 ): FailureProof => {
   if (!SHA.test(sha)) throw new Error(`invalid failed SHA ${sha}`)
-  const runs = completeList(api.runs(repository, sha), "workflow_runs")
-  if (new Set(runs.map(({ id }) => id)).size !== runs.length) {
-    throw new Error(`the Product CI runs of ${sha} have a repeated id`)
-  }
-  for (const run of runs) {
-    if (run.head_sha !== sha || run.path !== PRODUCT_CI_WORKFLOW) {
-      throw new Error(`run ${String(run.id)} is not a Product CI run of ${sha}`)
-    }
-    if (run.event === "pull_request") continue
+  const runs = [
+    ...coherentRuns(completeList(api.runs(repository, sha), "workflow_runs"), {
+      sha,
+      repository,
+    }).values(),
+  ]
+  for (const run of runs.filter(({ event }) => event !== "pull_request")) {
     if (run.event !== "push" && run.event !== "workflow_dispatch") {
-      throw new Error(
-        `run ${String(run.id)} of ${sha} has the unexpected event ${String(run.event)}`
-      )
+      throw new Error(`run ${run.id} of ${sha} has the unexpected event ${run.event}`)
     }
-    if (run.status !== "completed") throw new Error(`run ${String(run.id)} is still pending`)
+    if (run.status !== "completed") throw new Error(`run ${run.id} is still pending`)
     if (run.conclusion !== "failure") {
-      throw new Error(`run ${String(run.id)} of ${sha} ended as ${String(run.conclusion)}`)
+      throw new Error(`run ${run.id} of ${sha} ended as ${String(run.conclusion)}`)
     }
   }
   const [push, ...others] = runs.filter(({ event }) => event === "push")
   if (push === undefined || others.length > 0) {
     throw new Error(`expected one Product CI push run of ${sha}`)
   }
-  const { id: runId, run_attempt: last, check_suite_id: suiteId } = push
-  if (!isId(runId) || !isId(suiteId)) throw new Error("the push run has no valid id or check suite")
-  if (!isId(last) || last < 2) {
+  const { id: runId, attempt: last, suiteId, repositoryId } = push
+  if (last < 2) {
     throw new Error(`run ${runId} needs at least two attempts to prove a persistent failure`)
   }
   const failures: Set<string>[] = []
-  let repositoryId: number | undefined
   for (let attempt = 1; attempt <= last; attempt += 1) {
     const where = `attempt ${attempt} of run ${runId}`
-    const run = api.attempt(repository, runId, attempt)
-    if (!isObject(run)) throw new Error(`${where} has malformed metadata`)
-    const own = completeRepository(run.repository, repository)
-    const head = completeRepository(run.head_repository, repository)
-    if (
-      run.id !== runId ||
-      run.check_suite_id !== suiteId ||
-      run.run_attempt !== attempt ||
-      run.path !== PRODUCT_CI_WORKFLOW ||
-      run.event !== "push" ||
-      run.head_branch !== "main" ||
-      run.head_sha !== sha ||
-      own === undefined ||
-      own.id !== head?.id ||
-      own.id !== (repositoryId ?? own.id)
-    ) {
-      throw new Error(`${where} is not the Product CI push of ${sha} on main of ${repository}`)
-    }
-    repositoryId = own.id
+    const raw = api.attempt(repository, runId, attempt)
+    const run = runIdentity(raw, repository)
     if (run.status !== "completed" || run.conclusion !== "failure") {
-      throw new Error(`${where} ended as ${String(run.status)}/${String(run.conclusion)}`)
+      throw new Error(`${where} ended as ${run.status}/${String(run.conclusion)}`)
     }
+    // Every attempt is the listed run, with nothing but its own number changed.
+    confirmRun({ ...push, attempt }, run)
     if (attempt < last - 1) continue
-    const startedAt = instant(run.run_started_at, where)
+    const startedAt = instant(property(raw, "run_started_at"), where)
     failures.push(
       failedSteps(api.jobs(repository, runId, attempt), { runId, attempt, sha, startedAt })
     )
   }
   const [previous, latest] = failures
   const common = [...(latest ?? [])].filter((step) => previous?.has(step)).sort()
-  if (repositoryId === undefined || common.length === 0) {
+  if (common.length === 0) {
     throw new Error(
       `the last two attempts of run ${runId} share no failed step outside the ${GATE_JOB} job`
     )
   }
-  const sideRuns = runs
-    .filter(({ event }) => event === "pull_request")
-    .map((run) => {
-      const { id } = run
-      const headRepositoryId = property(run, "head_repository", "id")
-      if (
-        !isId(id) ||
-        !isText(run.head_branch) ||
-        completeRepository(run.repository, repository)?.id !== repositoryId ||
-        !isId(headRepositoryId) ||
-        !isText(property(run, "head_repository", "full_name"))
-      ) {
-        throw new Error(`pull request run ${String(id)} of ${sha} has no complete identity`)
-      }
-      return { id, headRepositoryId }
-    })
+  const sideRuns = runs.filter(({ event }) => event === "pull_request")
   const labels = common.map((step) => {
     const [job, , name] = JSON.parse(step) as [string, number, string]
     return `${job} / ${name}`
@@ -583,10 +549,6 @@ const completeArtifacts = (raw: unknown): Artifact[] => {
   return raw as Artifact[]
 }
 
-const hasIdentity = (run: unknown, repository: string, repositoryId: number): boolean =>
-  completeRepository(property(run, "repository"), repository)?.id === repositoryId &&
-  completeRepository(property(run, "head_repository"), repository)?.id === repositoryId
-
 // The parent is certified by its own completed successful push on main and by its own inventory,
 // both from the repository in which the squash failed.
 const certifiedInventory = (
@@ -596,36 +558,28 @@ const certifiedInventory = (
   api: Pick<RevertApi, "runs" | "run" | "download">
 ): Inventory => {
   const { repository, baseSha } = certified
-  const runs = completeList(api.runs(repository, baseSha), "workflow_runs")
-  const [push, ...others] = runs.filter(({ event }) => event === "push")
+  const listed = completeList(api.runs(repository, baseSha), "workflow_runs")
+  const runs = coherentRuns(listed, { sha: baseSha, repository })
+  const [push, ...others] = [...runs.values()].filter(({ event }) => event === "push")
   if (push === undefined || others.length > 0) {
     throw new Error(`expected one Product CI push run of the parent ${baseSha}`)
   }
-  if (
-    !isId(push.id) ||
-    !isId(push.run_attempt) ||
-    push.path !== PRODUCT_CI_WORKFLOW ||
-    push.head_branch !== "main" ||
-    push.head_sha !== baseSha ||
-    push.status !== "completed" ||
-    push.conclusion !== "success" ||
-    !hasIdentity(push, repository, repositoryId)
-  ) {
+  if (!isGreenPush(push) || push.repositoryId !== repositoryId) {
     throw new Error(
-      `run ${String(push.id)} is not a completed successful Product CI push of the parent ${baseSha}`
+      `run ${push.id} is not a completed successful Product CI push of the parent ${baseSha}`
     )
   }
   return fetchBaseInventory(certified, {
     artifacts: () => [...artifacts],
     run: (_repository, runId) => {
       const run = api.run(repository, runId)
-      if (property(run, "id") !== runId || !hasIdentity(run, repository, repositoryId)) {
-        throw new Error(`run ${runId} of the parent inventory has no complete identity`)
-      }
+      const known = runs.get(runId)
+      if (known === undefined) throw new Error(`run ${runId} is not a listed run of ${baseSha}`)
+      confirmRun(known, runIdentity(run, repository))
       return run as WorkflowRun
     },
     download: (artifact) => api.download(repository, artifact),
-    mainPushRuns: () => [push as unknown as WorkflowRun],
+    mainPushRuns: () => listed as unknown as WorkflowRun[],
   })
 }
 
@@ -642,17 +596,25 @@ export const certifiedRevert = (
   const artifacts = completeArtifacts(api.artifacts(repository))
   const failure = provePersistentFailure(repository, failed, api)
   // An inventory exists only after a complete success, even if it expired or was superseded. Only
-  // one of a pull request that is known to be beside main leaves the failure of the push standing.
-  const beside = ({ workflow_run: run }: Artifact): boolean =>
-    run.repository_id === failure.repositoryId &&
-    failure.sideRuns.some(
-      ({ id, headRepositoryId }) => id === run.id && headRepositoryId === run.head_repository_id
-    )
-  const published = artifacts.filter(({ workflow_run: run }) => run.head_sha === failed)
-  if (!published.every(beside)) {
-    throw new Error(
-      `there is an inventory of ${failed} that does not come from a side pull request, so the push did not always fail`
-    )
+  // one of a pull request that is known to be beside main leaves the failure of the push standing,
+  // and the detail of that run has to agree with the list.
+  const confirmed = new Set<number>()
+  for (const { workflow_run: owner } of artifacts) {
+    if (owner.head_sha !== failed) continue
+    const side = failure.sideRuns.find(({ id }) => id === owner.id)
+    if (
+      side === undefined ||
+      side.repositoryId !== owner.repository_id ||
+      side.headRepositoryId !== owner.head_repository_id
+    ) {
+      throw new Error(
+        `there is an inventory of ${failed} that does not come from a side pull request, so the push did not always fail`
+      )
+    }
+    if (!confirmed.has(side.id)) {
+      confirmRun(side, runIdentity(api.run(repository, side.id), repository))
+      confirmed.add(side.id)
+    }
   }
   const { pull } = proveSquash(revert, failure, api)
   const inventory = certifiedInventory(certified, failure.repositoryId, artifacts, api)
