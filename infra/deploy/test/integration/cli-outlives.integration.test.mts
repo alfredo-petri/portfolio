@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 import { cliSuite, RELOAD, SIGNAL } from "../helpers/cli-suite.mts"
-import { installation, Installation } from "../helpers/cli-env.mts"
+import { installation, type Installation } from "../helpers/cli-env.mts"
 import { docker, waitFor } from "../helpers/deploy-env.mts"
 import { dockerCommands, wayOut } from "../helpers/guide.mts"
 

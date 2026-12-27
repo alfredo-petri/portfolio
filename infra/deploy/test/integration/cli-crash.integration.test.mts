@@ -4,7 +4,7 @@ import { join } from "node:path"
 import { describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
 import { cliSuite, RELOAD, SIGNAL } from "../helpers/cli-suite.mts"
-import { SERVICE_NAMES, installation, Installation } from "../helpers/cli-env.mts"
+import { SERVICE_NAMES, installation, type Installation } from "../helpers/cli-env.mts"
 import { docker, waitFor } from "../helpers/deploy-env.mts"
 
 const suite = cliSuite()
