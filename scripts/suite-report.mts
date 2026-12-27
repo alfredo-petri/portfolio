@@ -990,6 +990,35 @@ const indexOutcomes = (
   return index
 }
 
+const canonicalRemovalContext = (context: ContextRule | undefined): unknown => {
+  if (context === undefined) return null
+  const normalized = {
+    runner: context.runner ?? null,
+    variant: context.variant ?? null,
+    environment: environmentPairs(context.environment ?? []),
+    mode: context.mode ?? null,
+    project: context.project ?? null,
+    slice: context.slice ?? null,
+    browser: context.browser ?? null,
+    database: context.database ?? null,
+    vitestProject: context.vitestProject ?? null,
+    workerEnvironment: context.workerEnvironment ?? null,
+  }
+  const empty =
+    normalized.runner === null &&
+    normalized.variant === null &&
+    normalized.environment.length === 0 &&
+    normalized.mode === null &&
+    normalized.project === null &&
+    normalized.slice === null &&
+    normalized.browser === null &&
+    normalized.database === null &&
+    normalized.vitestProject === null &&
+    normalized.workerEnvironment === null
+  return empty ? null : normalized
+}
+
+// Key order, environment pair order and reason do not alter the historical/active identity.
 const removalKey = (declaration: {
   file: string
   groups: readonly string[]
@@ -1000,7 +1029,7 @@ const removalKey = (declaration: {
     declaration.file,
     declaration.groups,
     declaration.title,
-    declaration.context ?? null,
+    canonicalRemovalContext(declaration.context),
   ])
 
 // Declaration entries that are present in the base are old authorizations: only entries introduced by
@@ -1044,17 +1073,9 @@ export const inventoryProblems = (
   const baseIndex = indexOutcomes(base.outcomes)
   const currentIndex = indexOutcomes(current.outcomes)
   const keys = new Set([...baseIndex.keys(), ...currentIndex.keys()])
-  const { active, expired } = activeRemovals(declarations.removals, baseRemovals)
-  for (const declaration of expired) {
-    problems.push({
-      file: declaration.file,
-      groups: [...declaration.groups],
-      title: declaration.title,
-      context: makeContext("node"),
-      count: 1,
-      kind: "expired-removal",
-    })
-  }
+  // Base declarations are historical and inert: they neither authorize another removal nor
+  // block maintenance, addition or reintroduction. Only the multiset difference is active.
+  const { active } = activeRemovals(declarations.removals, baseRemovals)
   const activeLeft = active.map(() => 1)
   for (const key of [...keys].sort()) {
     const before = baseIndex.get(key)?.counts ?? emptyCounts()

@@ -597,50 +597,129 @@ describe("removals, skips, todos and transitions", () => {
     Array.from({ length: count }, () => outcome("a.test.ts", X[1], status, [X[0]]))
   const declaration = removal("a.test.ts", X[1], [X[0]])
 
-  it("authorizes one transition only and never reuses an old declaration", () => {
+  it("keeps base declarations historical and inert across maintenance, addition and reintroduction", () => {
+    const stays = plain("other.test.ts", "stays")
     const present = inv(xOutcome())
-    const absent = inv([plain("other.test.ts", "stays")])
-    const currentPresent = inv([...xOutcome(), plain("other.test.ts", "stays")])
-    const first = inventoryProblems(present, absent, noExceptions({ removals: [declaration] }))
-    assert.deepEqual(first, [])
-    const maintenance = inventoryProblems(
-      absent,
-      absent,
-      noExceptions({ removals: [declaration] }),
-      [declaration]
-    )
-    assert.deepEqual(kinds(maintenance), ["expired-removal"])
-    const cleaned = inventoryProblems(absent, absent, noExceptions(), [declaration])
-    assert.deepEqual(cleaned, [])
-    const returned = inventoryProblems(absent, currentPresent, noExceptions(), [declaration])
-    assert.deepEqual(returned, [])
-    const maintaining = inventoryProblems(currentPresent, currentPresent, noExceptions(), [
-      declaration,
-    ])
-    assert.deepEqual(kinds(maintaining), [])
-    const unused = inventoryProblems(
-      currentPresent,
-      currentPresent,
-      noExceptions({ removals: [declaration] }),
-      [declaration]
-    )
-    assert.deepEqual(kinds(unused), ["expired-removal"])
-    const again = inventoryProblems(
-      currentPresent,
-      absent,
-      noExceptions({ removals: [declaration] }),
-      [declaration]
-    )
-    assert.deepEqual(kinds(again), ["expired-removal", "removed"])
-    const fresh = inventoryProblems(
-      currentPresent,
-      absent,
-      noExceptions({ removals: [declaration] }),
+    const absent = inv([stays])
+    const readded = inv([...xOutcome(), stays])
+    const oneMore = inv([...xOutcome(), stays, plain("added.test.ts", "new test")])
+    assert.deepEqual(
+      inventoryProblems(present, absent, noExceptions({ removals: [declaration] })),
       []
     )
-    assert.deepEqual(fresh, [])
-    const withoutNew = inventoryProblems(currentPresent, absent, noExceptions(), [declaration])
-    assert.deepEqual(kinds(withoutNew), ["removed"])
+    // A declaration already in the base is historical and does not block maintenance/addition.
+    assert.deepEqual(
+      inventoryProblems(absent, absent, noExceptions({ removals: [declaration] }), [declaration]),
+      []
+    )
+    assert.deepEqual(
+      inventoryProblems(absent, oneMore, noExceptions({ removals: [declaration] }), [declaration]),
+      []
+    )
+    // It also does not block reintroduction, and removing the old declaration is maintenance.
+    assert.deepEqual(
+      inventoryProblems(absent, readded, noExceptions({ removals: [declaration] }), [declaration]),
+      []
+    )
+    assert.deepEqual(inventoryProblems(readded, readded, noExceptions(), [declaration]), [])
+    // A new authorization without a removal still fails.
+    assert.deepEqual(
+      kinds(inventoryProblems(readded, readded, noExceptions({ removals: [declaration] }), [])),
+      ["unused-removal"]
+    )
+    // A historical declaration cannot authorize a later removal after reintroduction.
+    assert.deepEqual(
+      kinds(
+        inventoryProblems(readded, absent, noExceptions({ removals: [declaration] }), [declaration])
+      ),
+      ["removed"]
+    )
+    // Only a fresh declaration (absent from the base) authorizes that later transition.
+    assert.deepEqual(
+      inventoryProblems(readded, absent, noExceptions({ removals: [declaration] }), []),
+      []
+    )
+    assert.deepEqual(kinds(inventoryProblems(readded, absent, noExceptions(), [declaration])), [
+      "removed",
+    ])
+    assert.deepEqual(
+      inventoryProblems(present, absent, noExceptions(), []).map(({ kind }) => kind),
+      kinds(inventoryProblems(present, absent, noExceptions(), []))
+    )
+  })
+
+  it("canonicalizes context order and ignores reason when matching historical removals", () => {
+    const environment: [string, string][] = [
+      ["ASTRO_TELEMETRY_DISABLED", "1"],
+      ["PORTFOLIO_NGINX_IMAGE", "nginx-old"],
+    ]
+    const context = makeContext("vitest", environment, {
+      mode: "production",
+      project: "tablet",
+      browser: "chromium",
+    })
+    const present = inv([
+      outcome("y.test.ts", "same", "passed", ["g"], context),
+      outcome("y.test.ts", "same", "passed", ["g"], context),
+    ])
+    const absent = inv([plain("other.test.ts", "stays")])
+    const historical: RemovalDeclaration = {
+      file: "y.test.ts",
+      groups: ["g"],
+      title: "same",
+      reason: "old reason",
+      context: {
+        mode: "production",
+        project: "tablet",
+        browser: "chromium",
+        environment,
+      },
+    }
+    const reordered: RemovalDeclaration = {
+      file: "y.test.ts",
+      groups: ["g"],
+      title: "same",
+      reason: "changed reason",
+      context: {
+        environment: [...environment].reverse(),
+        browser: "chromium",
+        project: "tablet",
+        mode: "production",
+      },
+    }
+    // Reordering context keys/environment pairs or changing reason never makes it new.
+    const oneMissing = inventoryProblems(
+      inv([outcome("y.test.ts", "same", "passed", ["g"], context)]),
+      absent,
+      noExceptions({ removals: [reordered] }),
+      [historical]
+    )
+    assert.deepEqual(kinds(oneMissing), ["removed"])
+    // A genuinely new canonical declaration still detects a partial homonym as ambiguous.
+    const activePartial = inventoryProblems(
+      present,
+      inv([outcome("y.test.ts", "same", "passed", ["g"], context)]),
+      noExceptions({ removals: [reordered] }),
+      []
+    )
+    assert.deepEqual(kinds(activePartial), ["ambiguous-removal"])
+    const firstHistorical = inventoryProblems(
+      present,
+      absent,
+      noExceptions({ removals: [reordered] }),
+      [historical]
+    )
+    assert.deepEqual(kinds(firstHistorical), ["removed"])
+    assert.equal(firstHistorical.find(({ kind }) => kind === "removed")?.count, 2)
+    // One extra multiset occurrence authorizes only one of the two missing occurrences.
+    const oneNew = inventoryProblems(
+      present,
+      absent,
+      noExceptions({ removals: [reordered, reordered] }),
+      [historical]
+    )
+    assert.deepEqual(kinds(oneNew), ["removed"])
+    assert.equal(oneNew.find(({ kind }) => kind === "removed")?.count, 1)
   })
 
   it("counts occurrences one by one and refuses partial homonyms left running", () => {
@@ -1582,12 +1661,25 @@ describe("real runner evidence and stable context dimensions", () => {
       assert.ok(project)
       const unit: Unit = { project: "process", part: "local", files: [target], env: {} }
       const baseContext = unitContext(project, unit, {})
-      const files = parseVitest(readFileSync(output, "utf8"), baseContext, evidence)
-      assert.equal(files.length, 1)
-      assert.equal(files[0]?.outcomes.length, 4)
-      assert.ok(files[0]?.outcomes.every(({ status }) => status === "passed"))
+      const rawReport = readFileSync(output, "utf8")
+      const reportJson = JSON.parse(rawReport) as {
+        numPassedTests?: unknown
+        numFailedTests?: unknown
+      }
       assert.ok(
-        files[0]?.outcomes.every(
+        typeof reportJson.numPassedTests === "number" &&
+          Number.isSafeInteger(reportJson.numPassedTests) &&
+          reportJson.numPassedTests > 0
+      )
+      assert.equal(reportJson.numFailedTests, 0)
+      const files = parseVitest(rawReport, baseContext, evidence)
+      assert.equal(files.length, 1)
+      const outcomes = files[0]?.outcomes ?? []
+      assert.ok(outcomes.length > 0)
+      assert.equal(outcomes.length, reportJson.numPassedTests)
+      assert.ok(outcomes.every(({ status }) => status === "passed"))
+      assert.ok(
+        outcomes.every(
           ({ context }) =>
             context.vitestProject === "process" && context.workerEnvironment === "node"
         )

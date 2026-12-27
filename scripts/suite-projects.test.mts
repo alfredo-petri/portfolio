@@ -446,7 +446,12 @@ describe("place and dependencies of a test", () => {
           groups: ["group"],
           title: "test",
           reason: "viewport",
-          context: { mode: "production", project: "tablet" },
+          context: {
+            mode: "production",
+            project: "tablet",
+            browser: "chromium",
+            environment: [["ASTRO_TELEMETRY_DISABLED", "1"]],
+          },
         },
       ],
       removals: [{ file: "a.spec.ts", groups: ["group"], title: "gone", reason: "covered" }],
@@ -454,16 +459,15 @@ describe("place and dependencies of a test", () => {
     }
     const parsed = readExceptions(ROOT)
     assert.ok(Array.isArray(parsed.skips))
-    // The real file is structured, not the old variant/fullName shape.
-    assert.equal(parsed.skips.length, 36)
+    // The real file parses and keeps the structured shape without pinning a skip count or one
+    // browser for every product declaration; the literal context/browser format is covered below.
     assert.ok(
       parsed.skips.every(
         (entry) =>
           Array.isArray(entry.groups) &&
           typeof entry.title === "string" &&
-          entry.context?.browser === "chromium" &&
-          JSON.stringify(entry.context?.environment) ===
-            JSON.stringify([["ASTRO_TELEMETRY_DISABLED", "1"]])
+          !("variants" in entry) &&
+          !("tests" in entry)
       )
     )
     const root = mkdtempSync(join(tmpdir(), "suite-exceptions-"))
