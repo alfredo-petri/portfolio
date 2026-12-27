@@ -181,30 +181,33 @@ export const buildReleaseImages = (images: Record<string, string>): void => {
     const descriptor = JSON.parse(descriptorText) as Record<string, string>
     const digest = generate.stdout.trim()
     writeFileSync(buildDescriptorPath, descriptorText)
-    const args = [
-      "--build-arg",
-      `SERVICE_VERSION=${descriptor.version}`,
-      "--build-arg",
-      `SERVICE_COMMIT_SHA=${descriptor.commit}`,
-      "--build-arg",
-      `PUBLIC_ORIGIN=${descriptor.publicOrigin}`,
-      "--build-arg",
-      `DEPLOYMENT_ENVIRONMENT=${descriptor.deploymentEnvironment}`,
-      "--build-arg",
-      `CREATED_AT=${descriptor.createdAt}`,
-      "--build-arg",
-      `MIGRATIONS_HASH=${descriptor.migrationsHash}`,
-      "--build-arg",
-      `CI_RUN_REF=${descriptor.ciRunRef}`,
-      "--build-arg",
-      `DESCRIPTOR_SHA256=${digest}`,
-      "-f",
-      join(ROOT, "docker/Dockerfile"),
-      ROOT,
-    ]
-    for (const [target, tag] of Object.entries(images)) {
-      docker(["build", "--target", target, "-t", tag, ...args], { timeout: 900_000 })
-    }
+    // One build of all targets, so that they share the common stages and run side by side.
+    const target = (name: string, tag: string) => ({
+      context: ROOT,
+      dockerfile: join(ROOT, "docker/Dockerfile"),
+      target: name,
+      tags: [tag],
+      args: {
+        SERVICE_VERSION: descriptor.version,
+        SERVICE_COMMIT_SHA: descriptor.commit,
+        PUBLIC_ORIGIN: descriptor.publicOrigin,
+        DEPLOYMENT_ENVIRONMENT: descriptor.deploymentEnvironment,
+        CREATED_AT: descriptor.createdAt,
+        MIGRATIONS_HASH: descriptor.migrationsHash,
+        CI_RUN_REF: descriptor.ciRunRef,
+        DESCRIPTOR_SHA256: digest,
+      },
+    })
+    const targets = Object.entries(images).map(([name, tag]) => [name, target(name, tag)] as const)
+    const bakeFile = join(temporary, "docker-bake.json")
+    writeFileSync(bakeFile, JSON.stringify({ target: Object.fromEntries(targets) }))
+    docker(
+      [
+        ...["buildx", "bake", "--allow", `fs.read=${ROOT}`, "--load", "--file", bakeFile],
+        ...Object.keys(images),
+      ],
+      { timeout: 900_000 }
+    )
   } finally {
     if (previous) writeFileSync(buildDescriptorPath, previous)
     else rmSync(buildDescriptorPath, { force: true })

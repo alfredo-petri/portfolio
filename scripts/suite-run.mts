@@ -15,7 +15,7 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 
-import { readBaseInventory } from "./suite-baseline.mts"
+import { readBaseInventory, testsItsOwnCommit } from "./suite-baseline.mts"
 import { affectedTests, changedFiles } from "./suite-changes.mts"
 import {
   classify,
@@ -381,8 +381,10 @@ const main = async (args: string[]): Promise<boolean> => {
         ...planProblems(plan(), reports, declaredSkips(exceptions)),
         ...removalProblems(inventory, exceptions),
       ]
-      mkdirSync(join(ROOT, INVENTORY), { recursive: true })
-      writeFileSync(join(ROOT, INVENTORY, "inventory.json"), JSON.stringify(inventory))
+      if (problems.length === 0 && testsItsOwnCommit()) {
+        mkdirSync(join(ROOT, INVENTORY), { recursive: true })
+        writeFileSync(join(ROOT, INVENTORY, "inventory.json"), JSON.stringify(inventory))
+      }
       const text = renderReport(reports, problems)
       console.log(text)
       summarize(text)

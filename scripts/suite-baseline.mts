@@ -35,6 +35,14 @@ export const closestRun = (
   return undefined
 }
 
+// The CI of a pull request tests the merge with its base. When the branch is behind, the tests that ran
+// are not the ones of its commit, and a pull request on top of it would miss the difference.
+export const testsItsOwnCommit = (): boolean => {
+  if (process.env.GITHUB_EVENT_NAME !== "pull_request") return true
+  const [merged, own] = git(ROOT, ["rev-parse", "HEAD^{tree}", "HEAD^2^{tree}"]).split("\n")
+  return merged === own
+}
+
 const gh = (args: readonly string[]): string => {
   const { status, stdout, stderr } = spawnSync("gh", args, {
     cwd: ROOT,
