@@ -13,7 +13,6 @@ import {
   EXCEPTIONS_FILE,
   type ExecutionContext,
   type ExclusiveRule,
-  type Filter,
   type Job,
   type OutcomeStatus,
   type Project,
@@ -54,8 +53,6 @@ export type UnitReport = {
   // Runner-resolved evidence per file and invocation (Vitest worker project/environment and
   // Playwright resolved browser per project and mode).
   evidence?: UnitEvidence
-  // Present in the report of a split file, to measure each part on its own.
-  filters?: Record<string, Filter>
 }
 
 export type JobReport = { job: string; units: UnitReport[] }

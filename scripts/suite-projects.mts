@@ -95,13 +95,6 @@ export type Division =
       env?: Readonly<Record<string, string>>
     }
 
-// A single file whose top-level suites (or tests) are divided among the shards by name. The file
-// stays where it is; the runner passes --test-name-pattern to select the part. The tooling test
-// proves that the parts cover every top-level suite and test of the file exactly once.
-export type SplitPart = { name: string; titles: readonly string[] }
-export type Split = { file: string; parts: readonly SplitPart[] }
-export type Filter = { part: string; pattern: string }
-
 export type Project = {
   name: string
   runner: Runner
@@ -111,8 +104,6 @@ export type Project = {
   // Narrows `include` by the source of the file and of the test helpers that it imports.
   source?: (source: string) => boolean
   division: Division
-  // Declared partitions of files that would exceed the job limit alone.
-  split?: readonly Split[]
   // Tests that run only in declared parts of a sliced file.
   exclusive?: readonly ExclusiveRule[]
   // Files that the runner executes at the same time; Vitest and Playwright decide on their own.
@@ -279,36 +270,6 @@ const METADATA_PROJECTS: readonly Project[] = [
     summary: "Slots, operator CLI and recovery with real containers",
     include: ["infra/deploy/test/integration/*.test.mts"],
     division: { kind: "shards", total: 5 },
-    split: [
-      {
-        file: "infra/deploy/test/integration/cli.integration.test.mts",
-        parts: [
-          {
-            name: "day",
-            titles: [
-              "operator CLI: the daily path",
-              "operator CLI: a service that is down is never exit 0",
-              "operator CLI: the worker is asked where it answers",
-              "operator CLI: first installation",
-            ],
-          },
-          {
-            name: "proven",
-            titles: [
-              "operator CLI: what is down or unproven at the end is never exit 0",
-              "operator CLI: two at the same time",
-            ],
-          },
-        ],
-      },
-      {
-        file: "infra/deploy/test/integration/cli-crash.integration.test.mts",
-        parts: [
-          { name: "killed", titles: ["operator CLI: killed in the middle"] },
-          { name: "outlives", titles: ["operator CLI: a client that outlives its operation"] },
-        ],
-      },
-    ],
     concurrency: 1,
     needs: { install: true, docker: true, postgresImage: true },
     timeout: 15,
@@ -341,8 +302,6 @@ export type Unit = {
   // "1/2" for a shard or slice, or the name of the variant.
   part: string
   files: string[]
-  // The declared test-name filter of a split file that runs in this unit.
-  filters?: Record<string, Filter>
   env: Record<string, string>
 }
 
@@ -582,33 +541,6 @@ export const readSources = (
 export const readDurations = (root = ROOT): Durations =>
   JSON.parse(readFileSync(resolve(root, DURATIONS_FILE), "utf8")) as Durations
 
-const escapeRegex = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-export const filterFor = (titles: readonly string[]): string =>
-  `^(?:${titles.map(escapeRegex).join("|")})$`
-
-const splitPartsOf = (project: Project): Map<string, readonly SplitPart[]> => {
-  const splits = new Map<string, readonly SplitPart[]>()
-  for (const split of project.split ?? []) {
-    if (splits.has(split.file)) throw new Error(`${project.name}: ${split.file} split twice`)
-    const names = new Set<string>()
-    const titles = new Set<string>()
-    if (split.parts.length === 0) throw new Error(`${project.name}: ${split.file} has no parts`)
-    for (const part of split.parts) {
-      if (!part.name || names.has(part.name)) throw new Error(`${project.name}: bad part name`)
-      if (part.titles.length === 0) throw new Error(`${project.name}: ${part.name} has no titles`)
-      names.add(part.name)
-      for (const title of part.titles) {
-        if (titles.has(title)) {
-          throw new Error(`${project.name}: ${title} is in more than one part of ${split.file}`)
-        }
-        titles.add(title)
-      }
-    }
-    splits.set(split.file, split.parts)
-  }
-  return splits
-}
-
 const belongs = (project: Project, file: string, source: string): boolean =>
   project.include.some((glob) => matchesGlob(file, glob)) &&
   !(project.exclude ?? []).some((glob) => matchesGlob(file, glob)) &&
@@ -634,12 +566,6 @@ export const classify = (
     const { name, division } = project
     const own = files.get(name) ?? []
     if (own.length === 0) problems.push(`the project ${name} has no file`)
-    if (project.split && project.runner !== "node") {
-      problems.push(`the project ${name} cannot split files of the ${project.runner} runner`)
-    }
-    if (project.split && project.split.length > 0 && division.kind !== "shards") {
-      problems.push(`the project ${name} can split files only with shards`)
-    }
     if (project.exclusive && project.exclusive.length > 0 && division.kind !== "slices") {
       problems.push(`the project ${name} can declare exclusive tests only with slices`)
     }
@@ -660,10 +586,6 @@ export const classify = (
         problems.push(`the project ${name} has an exclusive rule for an unknown part`)
       }
     }
-    for (const splitFile of splitPartsOf(project).keys()) {
-      if (!own.includes(splitFile))
-        problems.push(`${project.name}: ${splitFile} split is not in it`)
-    }
     if (division.kind !== "slices") continue
     const [file] = own
     if (file === undefined || own.length > 1) {
@@ -682,63 +604,24 @@ export const classify = (
   return files
 }
 
-export type Piece = { file: string; key: string; filter?: Filter }
-
-// A file with declared split parts becomes one piece per part; every other file is a single piece.
-export const piecesOf = (project: Project, files: readonly string[]): Piece[] => {
-  const splits = splitPartsOf(project)
-  return files.flatMap((file) => {
-    const parts = splits.get(file)
-    if (!parts) return [{ file, key: file }]
-    return parts.map((part) => ({
-      file,
-      key: `${file}#${part.name}`,
-      filter: { part: part.name, pattern: filterFor(part.titles) },
-    }))
-  })
-}
-
-export const fileKeys = (project: Project, files: readonly string[]): string[] =>
-  piecesOf(project, files).map(({ key }) => key)
-
-// The longest piece goes first to the emptiest shard. A file without a measurement counts as the
-// average of its project. Pieces of one file never share a shard: a shard that lacks two parts of
-// the same file is safer for a test file and keeps each part in a unit of its own.
-export const shard = (files: readonly string[], total: number, durations: Durations): string[][] =>
-  shardPieces(
-    files.map((file) => ({ file, key: file })),
-    total,
-    durations
-  ).map(({ files: own }) => own)
-
-export const shardPieces = (
-  pieces: readonly Piece[],
+// The longest file goes first to the emptiest shard. A file without a measurement counts as the
+// average of its project.
+export const shard = (
+  files: readonly string[],
   total: number,
   durations: Durations
-): { files: string[]; filters: Record<string, Filter> }[] => {
-  const known = pieces.flatMap(({ key }) => durations[key] ?? [])
+): string[][] => {
+  const known = files.flatMap((file) => durations[file] ?? [])
   const average = known.length > 0 ? known.reduce((sum, value) => sum + value, 0) / known.length : 1
-  const weight = ({ key }: Piece): number => durations[key] ?? average
-  const shards = Array.from({ length: total }, () => ({
-    load: 0,
-    files: [] as string[],
-    filters: {} as Record<string, Filter>,
-  }))
-  const ordered = [...pieces].sort((x, y) => weight(y) - weight(x) || (x.key < y.key ? -1 : 1))
-  for (const piece of ordered) {
-    const candidates = shards.filter((item) => !item.files.includes(piece.file))
-    if (candidates.length === 0) throw new Error(`${piece.file}: not enough shards for its parts`)
-    const target = candidates.reduce((least, item) => (item.load < least.load ? item : least))
-    if (!target.files.includes(piece.file)) target.files.push(piece.file)
-    if (piece.filter) target.filters[piece.file] = piece.filter
-    target.load += weight(piece)
+  const weight = (file: string): number => durations[file] ?? average
+  const shards = Array.from({ length: total }, () => ({ load: 0, files: [] as string[] }))
+  const ordered = [...files].sort((x, y) => weight(y) - weight(x) || (x < y ? -1 : 1))
+  for (const file of ordered) {
+    const target = shards.reduce((least, item) => (item.load < least.load ? item : least))
+    target.files.push(file)
+    target.load += weight(file)
   }
-  return shards.map(({ files, filters }) => ({
-    files: [...files].sort(),
-    filters: Object.fromEntries(
-      [...files].sort().flatMap((file) => (filters[file] ? [[file, filters[file]]] : []))
-    ),
-  }))
+  return shards.map(({ files: own }) => [...own].sort())
 }
 
 export const divide = (
@@ -747,16 +630,10 @@ export const divide = (
   durations: Durations
 ): Unit[] => {
   const { name, division } = project
-  const unit = (
-    part: string,
-    own: readonly string[],
-    env: Record<string, string> = {},
-    filters?: Record<string, Filter>
-  ): Unit => ({
+  const unit = (part: string, own: readonly string[], env: Record<string, string> = {}): Unit => ({
     project: name,
     part,
     files: [...own],
-    ...(filters && Object.keys(filters).length > 0 ? { filters } : {}),
     env,
   })
   if (division.kind === "variants") {
@@ -764,25 +641,18 @@ export const divide = (
   }
   const { total } = division
   if (!Number.isSafeInteger(total) || total < 1) throw new Error(`${name}: invalid division`)
+  if (new Set(files).size !== files.length) throw new Error(`${name}: duplicate test file`)
   if (division.kind === "slices") {
     return Array.from({ length: total }, (_, index) =>
-      unit(
-        `${index + 1}/${total}`,
-        files,
-        {
-          ...division.env,
-          [division.indexVariable]: String(index + 1),
-          [division.totalVariable]: String(total),
-        },
-        undefined
-      )
+      unit(`${index + 1}/${total}`, files, {
+        ...division.env,
+        [division.indexVariable]: String(index + 1),
+        [division.totalVariable]: String(total),
+      })
     )
   }
-  const pieces = piecesOf(project, files)
-  if (total > pieces.length) throw new Error(`${name}: ${total} shards for ${pieces.length} pieces`)
-  return shardPieces(pieces, total, durations).map(({ files: own, filters }, index) =>
-    unit(`${index + 1}/${total}`, own, {}, filters)
-  )
+  if (total > files.length) throw new Error(`${name}: ${total} shards for ${files.length} pieces`)
+  return shard(files, total, durations).map((own, index) => unit(`${index + 1}/${total}`, own))
 }
 
 const partCount = ({ division }: Project): number =>

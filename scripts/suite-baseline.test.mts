@@ -1,16 +1,21 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
 
 import {
+  ADOPTION_GUARD_FILES,
+  ADOPTION_REFERENCE,
   type Artifact,
   BOOTSTRAP_BASE_SHA,
+  adoptionReferenceCachePath,
   assertMainPushApproval,
+  fetchAdoptionReference,
   fetchBaseInventory,
   isBootstrapBase,
+  projectAdoptionReference,
   readBaseExceptions,
   readBaseInventory,
   recoveryDispatch,
@@ -27,6 +32,7 @@ import {
   inventoryProblems,
   makeContext,
   type Inventory,
+  type InventoryOutcome,
   parseInventory,
 } from "./suite-report.mts"
 import { type Exceptions, EXCEPTIONS_FILE } from "./suite-projects.mts"
@@ -85,6 +91,117 @@ const meta = (commit = BASE_SHA, tree = BASE_TREE) => ({
 
 const candidate = (commit = BASE_SHA, tree = BASE_TREE): Inventory =>
   compileInventory(report(), meta(commit, tree))
+
+const inventoryOf = (
+  outcomes: readonly InventoryOutcome[],
+  metadata: { repository: string; commit: string; tree: string } = {
+    repository: ADOPTION_REFERENCE.repository,
+    commit: ADOPTION_REFERENCE.headSha,
+    tree: ADOPTION_REFERENCE.tree,
+  }
+): Inventory => {
+  const files = new Set(outcomes.map(({ file }) => file))
+  let executed = 0
+  let skipped = 0
+  let todo = 0
+  for (const outcome of outcomes) {
+    if (outcome.status === "passed" || outcome.status === "failed") executed += outcome.count
+    else if (outcome.status === "skipped") skipped += outcome.count
+    else todo += outcome.count
+  }
+  return parseInventory({
+    version: INVENTORY_VERSION,
+    repository: metadata.repository,
+    commit: metadata.commit,
+    tree: metadata.tree,
+    workflow: ".github/workflows/ci.yml",
+    counts: { files: files.size, executed, skipped, todo },
+    outcomes,
+  })
+}
+
+const nodeOutcome = (
+  file: string,
+  groups: string[],
+  title: string,
+  status: InventoryOutcome["status"] = "passed"
+): InventoryOutcome => ({
+  file,
+  groups,
+  title,
+  context: makeContext("node"),
+  status,
+  count: 1,
+})
+
+const adoptionReferenceInventory = (): Inventory => {
+  const cli = "infra/deploy/test/integration/cli.integration.test.mts"
+  const crash = "infra/deploy/test/integration/cli-crash.integration.test.mts"
+  return inventoryOf([
+    nodeOutcome("scripts/suite-projects.test.mts", [], "old guard case"),
+    nodeOutcome(cli, ["operator CLI: the daily path"], "daily case"),
+    nodeOutcome(
+      cli,
+      ["operator CLI: what is down or unproven at the end is never exit 0"],
+      "unproven case"
+    ),
+    nodeOutcome(cli, ["operator CLI: two at the same time"], "concurrent case"),
+    nodeOutcome(crash, ["operator CLI: killed in the middle"], "killed case"),
+    nodeOutcome(crash, ["operator CLI: a client that outlives its operation"], "outlives case"),
+    {
+      ...nodeOutcome("apps/web/e2e/release-rum.spec.ts", [], "release case"),
+      context: makeContext("playwright", [], {
+        mode: "production",
+        project: "desktop",
+        browser: "chromium",
+      }),
+    },
+    {
+      ...nodeOutcome("apps/web/e2e/release-rum.spec.ts", [], "declared skip", "skipped"),
+      context: makeContext("playwright", [], {
+        mode: "production",
+        project: "tablet",
+        browser: "chromium",
+      }),
+    },
+  ])
+}
+
+const adoptionApi = (
+  inventory: unknown = adoptionReferenceInventory(),
+  changes: {
+    artifacts?: Artifact[]
+    run?: WorkflowRun
+    download?: (artifact: Artifact) => unknown
+  } = {}
+) => {
+  const referenceArtifact = artifact({
+    id: ADOPTION_REFERENCE.artifactId,
+    workflow_run: {
+      id: ADOPTION_REFERENCE.runId,
+      head_sha: ADOPTION_REFERENCE.headSha,
+      head_repository_id: REPO_ID,
+      repository_id: REPO_ID,
+    },
+  })
+  const referenceRun = run({
+    id: ADOPTION_REFERENCE.runId,
+    event: "pull_request",
+    head_sha: ADOPTION_REFERENCE.headSha,
+    head_branch: "ci/test-projects",
+  })
+  return {
+    artifacts: () => changes.artifacts ?? [referenceArtifact],
+    run: () => changes.run ?? referenceRun,
+    download: changes.download ?? (() => inventory),
+  }
+}
+
+const bootstrapRef = {
+  baseSha: BOOTSTRAP_BASE_SHA,
+  baseTree: BASE_TREE,
+  repository: REPO,
+}
 
 const artifact = (changes: Partial<Artifact> = {}): Artifact => ({
   id: 10,
@@ -419,38 +536,150 @@ describe("provenance of the base inventory", () => {
     )
   })
 
-  it("bootstraps only the pinned adoption and never bypasses later absence", () => {
-    let called = false
-    const api = {
-      artifacts: () => {
-        called = true
-        return []
-      },
-      run: () => {
-        called = true
-        return run()
-      },
-      download: () => {
-        called = true
-        return null
-      },
-    }
+  it("requires the validated r5 transition reference only for the pinned adoption base", () => {
+    const reference = adoptionReferenceInventory()
+    const expected = bootstrapRef
+    assert.deepEqual(fetchAdoptionReference(expected, adoptionApi(reference)), reference)
+    const projected = projectAdoptionReference(reference)
     assert.equal(
-      readBaseInventory(
-        { baseSha: BOOTSTRAP_BASE_SHA, baseTree: BASE_TREE, repository: REPO },
-        api
-      ),
-      undefined
+      projected.outcomes.some(({ file }) => ADOPTION_GUARD_FILES.has(file)),
+      false,
+      "guard files from r5 are excluded from adoption maintenance requirements"
     )
-    assert.equal(called, false)
+    assert.ok(
+      projected.outcomes.some(
+        ({ file, title }) =>
+          file === "infra/deploy/test/integration/cli-proven.integration.test.mts" &&
+          title === "unproven case"
+      )
+    )
+    assert.ok(
+      projected.outcomes.some(
+        ({ file, title }) =>
+          file === "infra/deploy/test/integration/cli-proven.integration.test.mts" &&
+          title === "concurrent case"
+      )
+    )
+    assert.ok(
+      projected.outcomes.some(
+        ({ file, title }) =>
+          file === "infra/deploy/test/integration/cli-outlives.integration.test.mts" &&
+          title === "outlives case"
+      )
+    )
+    assert.ok(
+      projected.outcomes.some(
+        ({ file, title }) =>
+          file === "infra/deploy/test/integration/cli.integration.test.mts" &&
+          title === "daily case"
+      )
+    )
+    assert.equal(readBaseInventory(expected, adoptionApi(reference)).counts.executed, 6)
+    assert.equal(
+      adoptionReferenceCachePath(),
+      join(homedir(), ".cache", "gh", "portfolio-52091344488", "17969341646.zip")
+    )
+
+    const candidateOutcomes = [
+      ...projected.outcomes,
+      nodeOutcome("scripts/suite-report.test.mts", [], "new guard case"),
+      nodeOutcome("infra/deploy/test/integration/environment.integration.test.mts", [], "addition"),
+    ]
+    const candidate = inventoryOf(candidateOutcomes, {
+      repository: REPO,
+      commit: HEAD_SHA,
+      tree: HEAD_TREE,
+    })
+    assert.deepEqual(inventoryProblems(projected, candidate, { removals: [] }), [])
+
+    const removal = inventoryOf(
+      candidateOutcomes.filter(({ title }) => title !== "release case"),
+      { repository: REPO, commit: HEAD_SHA, tree: HEAD_TREE }
+    )
+    assert.deepEqual(
+      inventoryProblems(projected, removal, { removals: [] }).map(({ kind, title }) => [
+        kind,
+        title,
+      ]),
+      [["removed", "release case"]]
+    )
+    const skipped = inventoryOf(
+      [
+        ...candidateOutcomes,
+        nodeOutcome("scripts/suite-report.test.mts", [], "new guard skip", "skipped"),
+      ],
+      { repository: REPO, commit: HEAD_SHA, tree: HEAD_TREE }
+    )
+    assert.ok(
+      inventoryProblems(projected, skipped, { removals: [] }).some(
+        ({ kind, title }) => kind === "new-skip" && title === "new guard skip"
+      )
+    )
+
+    for (const [api, pattern] of [
+      [adoptionApi(reference, { artifacts: [] }), /missing adoption transition reference artifact/],
+      [
+        adoptionApi(reference, {
+          artifacts: [
+            artifact({
+              id: ADOPTION_REFERENCE.artifactId,
+              expired: true,
+              workflow_run: {
+                id: ADOPTION_REFERENCE.runId,
+                head_sha: ADOPTION_REFERENCE.headSha,
+                head_repository_id: REPO_ID,
+                repository_id: REPO_ID,
+              },
+            }),
+          ],
+        }),
+        /expired/,
+      ],
+      [
+        adoptionApi(reference, {
+          run: run({
+            id: ADOPTION_REFERENCE.runId,
+            event: "push",
+            head_sha: ADOPTION_REFERENCE.headSha,
+            head_branch: "ci/test-projects",
+          }),
+        }),
+        /invalid adoption transition reference artifact/,
+      ],
+      [
+        adoptionApi(reference, {
+          run: run({
+            id: ADOPTION_REFERENCE.runId,
+            event: "pull_request",
+            conclusion: "failure",
+            head_sha: ADOPTION_REFERENCE.headSha,
+            head_branch: "ci/test-projects",
+          }),
+        }),
+        /invalid adoption transition reference artifact/,
+      ],
+      [
+        adoptionApi(reference, { download: () => ({ ...reference, tree: BASE_TREE }) }),
+        /Invalid adoption transition reference inventory/,
+      ],
+      [
+        adoptionApi(reference, { download: () => ({ ...reference, commit: BASE_SHA }) }),
+        /Invalid adoption transition reference inventory/,
+      ],
+    ] as const) {
+      assert.throws(() => fetchAdoptionReference(expected, api), pattern)
+    }
     assert.throws(
-      () => readBaseInventory({ baseSha: PARENT_SHA, baseTree: BASE_TREE, repository: REPO }, api),
+      () => fetchAdoptionReference({ ...expected, baseSha: PARENT_SHA }, adoptionApi(reference)),
+      /applies only to base/
+    )
+    assert.throws(
+      () => readBaseInventory({ ...expected, baseSha: PARENT_SHA }, adoptionApi(reference)),
       /No test-inventory artifact for the exact base/
     )
     assert.equal(readBaseExceptions(BOOTSTRAP_BASE_SHA), undefined)
     assert.throws(() => readBaseExceptions(PARENT_SHA), /no scripts\/suite-exceptions\.json/)
   })
-
   it("publishes a candidate usable as the base of the next cycle", () => {
     const mainCommit = BASE_SHA
     const mainTree = BASE_TREE

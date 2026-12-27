@@ -4,6 +4,7 @@ type TestEvent = {
   data: {
     name?: string
     file?: string
+    entryFile?: string
     nesting?: number
     skip?: string | boolean
     todo?: string | boolean
@@ -48,6 +49,10 @@ export default async function* suiteReporter(source: AsyncIterable<TestEvent>) {
       yield `${JSON.stringify(total)}\n`
     }
     if (type !== "test:pass" && type !== "test:fail") continue
+    // Node 26 emits a synthetic test:pass named like the file when a file registers no test.
+    // Real test events always carry entryFile; the synthetic marker does not, so it must never
+    // become a test outcome or close another file's entry.
+    if (type === "test:pass" && data.entryFile === undefined) continue
     const { details } = data
     const expectedFailure = data.expectFailure === true
     // Node 26 represents an empty skip/todo message as an empty string, not as a boolean. Any
@@ -75,5 +80,17 @@ export default async function* suiteReporter(source: AsyncIterable<TestEvent>) {
           : {}),
     }
     yield `${JSON.stringify(result)}\n`
+    // A file that fails while loading has no entryFile either and Node emits no per-file summary.
+    // Keep the failure but close its entry here so it cannot be attributed to the next file.
+    if (type === "test:fail" && data.entryFile === undefined && data.file) {
+      yield `${JSON.stringify({
+        file: data.file,
+        name: data.file,
+        nesting: 0,
+        kind: "file",
+        status: "failed",
+        durationMs: 0,
+      })}\n`
+    }
   }
 }

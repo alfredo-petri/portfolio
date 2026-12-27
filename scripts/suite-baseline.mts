@@ -2,6 +2,9 @@
 // repository. There is no fallback to an ancestor: the base must have its own complete inventory,
 // except for the single real adoption commit that predates the suite gate.
 import { spawnSync } from "node:child_process"
+import { existsSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { inflateRawSync } from "node:zlib"
 
 import { git } from "./suite-files.mts"
@@ -9,6 +12,7 @@ import { type Exceptions, EXCEPTIONS_FILE, parseExceptions, ROOT } from "./suite
 import {
   INVENTORY_ARTIFACT,
   type Inventory,
+  type InventoryOutcome,
   parseInventory,
   PRODUCT_CI_WORKFLOW,
 } from "./suite-report.mts"
@@ -18,7 +22,34 @@ import {
 // inventory is missing from its tree; historical pre-gate exceptions are not carried forward.
 export const BOOTSTRAP_BASE_SHA = "333b44399ccb596776eec43122005a9b5d30a945"
 export const isBootstrapBase = (baseSha: string): boolean => baseSha === BOOTSTRAP_BASE_SHA
-const isBootstrap = isBootstrapBase
+
+// The r5 Product CI artifact independently verified against the recorded job logs is the only
+// reference for the adoption base. It is a transition proof for this exact base, not an inventory
+// of 333b4439; later bases must use their own inventory without this projection.
+export const ADOPTION_REFERENCE = {
+  repository: "alfredo-petri/portfolio",
+  runId: 52091344488,
+  artifactId: 17969341646,
+  logsId: 52068787936,
+  headSha: "6134f6cbb625a35eb3de614d4255b7b92c9fa3fb",
+  tree: "eef7f728da70e21adcfa33e002a591272852528c",
+} as const
+export const ADOPTION_GUARD_FILES = new Set([
+  "scripts/suite-baseline.test.mts",
+  "scripts/suite-cli.test.mts",
+  "scripts/suite-local.test.mts",
+  "scripts/suite-projects.test.mts",
+  "scripts/suite-report.test.mts",
+])
+const DEPLOY_CLI = "infra/deploy/test/integration/cli.integration.test.mts"
+const DEPLOY_CRASH = "infra/deploy/test/integration/cli-crash.integration.test.mts"
+const DEPLOY_PROVEN = "infra/deploy/test/integration/cli-proven.integration.test.mts"
+const DEPLOY_OUTLIVES = "infra/deploy/test/integration/cli-outlives.integration.test.mts"
+const PROVEN_GROUPS = new Set([
+  "operator CLI: what is down or unproven at the end is never exit 0",
+  "operator CLI: two at the same time",
+])
+const OUTLIVES_GROUP = "operator CLI: a client that outlives its operation"
 
 export type Artifact = {
   id: number
@@ -459,6 +490,166 @@ const fetchInventory = (repository: string, artifact: Artifact): unknown => {
   return JSON.parse(unpackArtifactInventory(zip)) as unknown
 }
 
+export const adoptionReferenceCachePath = (
+  reference: Pick<
+    typeof ADOPTION_REFERENCE,
+    "repository" | "runId" | "artifactId"
+  > = ADOPTION_REFERENCE
+): string =>
+  join(
+    homedir(),
+    ".cache",
+    "gh",
+    `${reference.repository.split("/").at(-1) ?? reference.repository}-${reference.runId}`,
+    `${reference.artifactId}.zip`
+  )
+
+type AdoptionApi = {
+  artifacts: (repository: string) => Artifact[]
+  run: (repository: string, runId: number) => WorkflowRun
+  download?: (artifact: Artifact) => unknown
+}
+
+const defaultAdoptionApi = (): AdoptionApi => ({
+  artifacts: fetchArtifacts,
+  run: readRun,
+  download: (artifact) => {
+    try {
+      return fetchInventory(ADOPTION_REFERENCE.repository, artifact)
+    } catch (error) {
+      const cached = adoptionReferenceCachePath()
+      if (!existsSync(cached)) throw error
+      return JSON.parse(unpackArtifactInventory(readFileSync(cached))) as unknown
+    }
+  },
+})
+
+export const fetchAdoptionReference = (
+  expected: BaseRef = resolveBaseRef(),
+  api?: AdoptionApi
+): Inventory => {
+  const reference = ADOPTION_REFERENCE
+  if (expected.baseSha !== BOOTSTRAP_BASE_SHA) {
+    throw new Error(
+      `the validated adoption transition reference applies only to base ${BOOTSTRAP_BASE_SHA}, not ${expected.baseSha}`
+    )
+  }
+  if (expected.repository !== reference.repository) {
+    throw new Error(
+      `the validated adoption transition reference belongs to ${reference.repository}, not ${expected.repository}`
+    )
+  }
+  const resolved = api ?? defaultAdoptionApi()
+  const artifacts = resolved.artifacts(reference.repository)
+  const artifact = artifacts.find(({ id }) => id === reference.artifactId)
+  if (!artifact) {
+    throw new Error(
+      `missing adoption transition reference artifact ${reference.artifactId} of run ${reference.runId} for ${reference.repository}`
+    )
+  }
+  if (artifact.expired) {
+    throw new Error(
+      `adoption transition reference artifact ${reference.artifactId} of run ${reference.runId} is expired`
+    )
+  }
+  const run = resolved.run(reference.repository, reference.runId)
+  const fixedProblems: string[] = []
+  if (run.id !== reference.runId) {
+    fixedProblems.push(`run id ${run.id} is not the fixed ${reference.runId}`)
+  }
+  if (run.event !== "pull_request") {
+    fixedProblems.push(`run event ${run.event} is not pull_request`)
+  }
+  if (run.head_sha !== reference.headSha) {
+    fixedProblems.push(`run head SHA ${run.head_sha} differs from ${reference.headSha}`)
+  }
+  const selection = selectInventoryArtifacts({
+    baseSha: reference.headSha,
+    repository: reference.repository,
+    artifacts: [artifact],
+    runs: new Map([[run.id, run]]),
+  })
+  fixedProblems.push(...selection.errors)
+  if (fixedProblems.length > 0) {
+    throw new Error(
+      `invalid adoption transition reference artifact ${reference.artifactId} of run ${reference.runId}: ${fixedProblems.join("; ")}`
+    )
+  }
+  let inventory: Inventory
+  try {
+    inventory = parseInventory(
+      (resolved.download ?? defaultAdoptionApi().download ?? (() => null))(artifact)
+    )
+  } catch (error) {
+    throw new Error(
+      `Invalid adoption transition reference inventory for artifact ${reference.artifactId}: ${errorText(error)}`,
+      { cause: error }
+    )
+  }
+  const expectedReference: BaseRef = {
+    baseSha: reference.headSha,
+    baseTree: reference.tree,
+    repository: reference.repository,
+  }
+  const problems = validateInventoryForBase(inventory, expectedReference)
+  if (problems.length > 0) {
+    throw new Error(
+      `Invalid adoption transition reference inventory for artifact ${reference.artifactId}: ${problems.join("; ")}`
+    )
+  }
+  return inventory
+}
+
+export const projectAdoptionReference = (reference: Inventory): Inventory => {
+  const outcomes: InventoryOutcome[] = []
+  const seen = new Set<string>()
+  for (const outcome of reference.outcomes) {
+    if (ADOPTION_GUARD_FILES.has(outcome.file)) continue
+    let file = outcome.file
+    const group = outcome.groups.length === 1 ? outcome.groups[0] : undefined
+    if (file === DEPLOY_CLI && group !== undefined && PROVEN_GROUPS.has(group)) {
+      file = DEPLOY_PROVEN
+    } else if (file === DEPLOY_CRASH && group === OUTLIVES_GROUP) {
+      file = DEPLOY_OUTLIVES
+    }
+    const projected: InventoryOutcome = {
+      ...structuredClone(outcome),
+      file,
+      groups: [...outcome.groups],
+      context: structuredClone(outcome.context),
+    }
+    const key = JSON.stringify([
+      projected.file,
+      projected.groups,
+      projected.title,
+      projected.context,
+      projected.status,
+    ])
+    if (seen.has(key)) {
+      throw new Error(`adoption reference projection has duplicate outcome ${key}`)
+    }
+    seen.add(key)
+    outcomes.push(projected)
+  }
+  const outcomeSort = (item: InventoryOutcome): string =>
+    JSON.stringify([item.file, item.groups, item.title, item.context, item.status, item.count])
+  outcomes.sort((a, b) => outcomeSort(a).localeCompare(outcomeSort(b)))
+  const files = new Set(outcomes.map(({ file }) => file))
+  let executed = 0
+  let skipped = 0
+  let todo = 0
+  for (const outcome of outcomes) {
+    if (outcome.status === "passed" || outcome.status === "failed") executed += outcome.count
+    else if (outcome.status === "skipped") skipped += outcome.count
+    else todo += outcome.count
+  }
+  return {
+    ...reference,
+    counts: { files: files.size, executed, skipped, todo },
+    outcomes,
+  }
+}
+
 export const fetchBaseInventory = (
   expected: BaseRef,
   api: {
@@ -553,27 +744,26 @@ export const fetchBaseInventory = (
   return chosen.inventory
 }
 
-// The first real adoption predates the suite gate. Only that exact commit bootstraps; absence of the
-// script or inventory on any later base fails like any other missing base inventory.
+// The first real adoption predates the suite gate and has no own inventory; only that exact base
+// uses the validated r5 transition reference. Any later base needs its own exact inventory.
 export const readBaseInventory = (
   expected: BaseRef = resolveBaseRef(),
-  api?: Parameters<typeof fetchBaseInventory>[1]
-): Inventory | undefined => {
-  if (isBootstrap(expected.baseSha)) {
-    console.log(
-      `Bootstrap: base ${expected.baseSha} predates the suite gate; there is no inventory to compare yet.`
-    )
-    return undefined
-  }
+  api?: Parameters<typeof fetchBaseInventory>[1] | AdoptionApi
+): Inventory => {
   try {
-    return fetchBaseInventory(expected, api)
+    if (isBootstrapBase(expected.baseSha)) {
+      return projectAdoptionReference(
+        fetchAdoptionReference(expected, api as AdoptionApi | undefined)
+      )
+    }
+    return fetchBaseInventory(expected, api as Parameters<typeof fetchBaseInventory>[1] | undefined)
   } catch (error) {
     throw new Error(errorText(error), { cause: error })
   }
 }
 
 export const readBaseExceptions = (baseSha: string, root = ROOT): Exceptions | undefined => {
-  if (isBootstrap(baseSha)) return undefined
+  if (isBootstrapBase(baseSha)) return undefined
   const exists = spawnSync("git", ["cat-file", "-e", `${baseSha}:${EXCEPTIONS_FILE}`], {
     cwd: root,
     encoding: "utf8",

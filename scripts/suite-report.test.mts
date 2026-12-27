@@ -1,7 +1,17 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
-import { join, relative } from "node:path"
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join, relative } from "node:path"
 import { describe, it } from "node:test"
 
 import {
@@ -48,6 +58,7 @@ import {
   type UnitReport,
   type VitestEvidence,
 } from "./suite-report.mts"
+import { Repository } from "./suite-files.mts"
 import suiteReporter from "./suite-reporter.mts"
 
 for (const key of Object.keys(process.env)) {
@@ -235,12 +246,22 @@ describe("output of the runners with structured identities", () => {
               data: {
                 name: event.name,
                 file: "flags.test.mjs",
+                entryFile: "flags.test.mjs",
                 nesting: 0,
                 skip: event.skip,
                 todo: event.todo,
                 details: { type: event.kind, duration_ms: 1 },
               },
             }
+          }
+          yield {
+            type: "test:pass",
+            data: {
+              name: "empty.test.mjs",
+              file: "empty.test.mjs",
+              nesting: 0,
+              details: { type: "test", duration_ms: 1 },
+            },
           }
         })()
       )) {
@@ -329,6 +350,148 @@ describe("output of the runners with structured identities", () => {
           title
         )
       }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("ignores the synthetic empty-file pass marker and preserves real path-like titles and import failures", () => {
+    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
+    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-empty-node-"))
+    const rel = (file: string) => file.slice(ROOT.length + 1)
+    const empty = join(directory, "empty.test.mjs")
+    const real = join(directory, "real.test.mjs")
+    const helper = join(directory, "title-helper.mjs")
+    const helperTest = join(directory, "helper.test.mjs")
+    const fail = join(directory, "fail.test.mjs")
+    const other = join(directory, "other.test.mjs")
+    try {
+      writeFileSync(
+        empty,
+        `import { it } from "node:test"
+        if (false) it("never", () => {})`
+      )
+      writeFileSync(
+        real,
+        `import { it } from "node:test"
+        it(import.meta.filename, () => {})`
+      )
+      writeFileSync(
+        helper,
+        `import { it } from "node:test"
+        export const define = (title) => { it(title, () => {}) }`
+      )
+      writeFileSync(
+        helperTest,
+        `import { define } from "./title-helper.mjs"
+        define(import.meta.filename)`
+      )
+      writeFileSync(fail, `throw new Error("import boom")`)
+      writeFileSync(
+        other,
+        `import { it } from "node:test"
+        it("other file", () => {})`
+      )
+      const context = makeContext("node")
+      assert.deepEqual(parseNode(runNode(directory, [empty]).lines, context), [])
+      for (const order of [
+        [empty, real],
+        [real, empty],
+      ]) {
+        const reports = parseNode(runNode(directory, order).lines, context)
+        assert.equal(reports.length, 1)
+        assert.equal(reports[0]?.file, rel(real))
+        assert.deepEqual(
+          reports[0]?.outcomes.map(({ title, status }) => [title, status]),
+          [[real, "passed"]]
+        )
+        assert.equal(reports[0]?.failures.length, 0)
+      }
+      const helperReport = parseNode(runNode(directory, [helperTest]).lines, context)[0]
+      assert.ok(helperReport)
+      assert.deepEqual(
+        helperReport.outcomes.map(({ title, status }) => [title, status]),
+        [[helperTest, "passed"]]
+      )
+      const project = {
+        name: "rules",
+        runner: "node",
+        summary: "",
+        include: [`${rel(directory)}/*.test.mjs`],
+        division: { kind: "shards", total: 1 },
+        needs: {},
+        timeout: 5,
+      } as Project
+      const files = [rel(empty), rel(real)]
+      const unit: Unit = { project: "rules", part: "1/1", files, env: {} }
+      const reports = parseNode(runNode(directory, [empty, real]).lines, context)
+      const unitReport: UnitReport = {
+        project: "rules",
+        part: "1/1",
+        exitCode: 0,
+        durationMs: 1,
+        context,
+        files: reports,
+      }
+      assert.match(
+        unitProblems(unit, unitReport, [], project, context).join("\n"),
+        new RegExp(`${rel(empty).replaceAll(".", "\\.")} did not run`)
+      )
+      const baseFiles = parseNode(runNode(directory, [real]).lines, context)
+      const base = compileInventory(
+        [
+          {
+            job: "rules",
+            units: [
+              {
+                ...unitReport,
+                files: baseFiles,
+              },
+            ],
+          },
+        ],
+        META,
+        [project]
+      )
+      const currentFiles = parseNode(runNode(directory, [empty, other]).lines, context)
+      assert.deepEqual(
+        currentFiles.map(({ file }) => file),
+        [rel(other)]
+      )
+      const current = compileInventory(
+        [
+          {
+            job: "rules",
+            units: [
+              {
+                ...unitReport,
+                files: currentFiles,
+              },
+            ],
+          },
+        ],
+        META,
+        [project]
+      )
+      assert.ok(
+        inventoryProblems(base, current, noExceptions()).some(
+          ({ kind, title }) => kind === "removed" && title === real
+        )
+      )
+      // An import failure has no entryFile and no per-file summary; it stays a failure of its own
+      // file and never becomes an outcome of the following file.
+      const failed = parseNode(runNode(directory, [fail, real]).lines, context)
+      const failedFile = failed.find(({ file }) => file === rel(fail))
+      const realFile = failed.find(({ file }) => file === rel(real))
+      assert.ok(failedFile)
+      assert.equal(failedFile.outcomes[0]?.status, "failed")
+      assert.ok(failedFile.failures.length > 0)
+      assert.ok(realFile)
+      assert.deepEqual(
+        realFile.outcomes.map(({ title, status }) => [title, status]),
+        [[real, "passed"]]
+      )
+      assert.equal(realFile.failures.length, 0)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
@@ -2646,24 +2809,63 @@ describe("real runner evidence and stable context dimensions", () => {
     }
   })
 
-  it("links the real root Vitest dom project for classified files outside src while keeping web setup and alias", () => {
-    mkdirSync(join(ROOT, ".tmp"), { recursive: true })
-    const directory = mkdtempSync(join(ROOT, ".tmp", "suite-dom-config-"))
-    const output = join(directory, "report.json")
-    const listFile = join(directory, "list.json")
+  it("links the real root Vitest dom project in an external copy for classified files outside src while keeping web setup and alias", () => {
+    const cleanEnv = (): NodeJS.ProcessEnv =>
+      Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")))
+    const holder = mkdtempSync(join(tmpdir(), "suite-dom-copy-"))
+    const root = join(holder, "checkout")
+    const output = join(holder, "report.json")
+    const listFile = join(holder, "list.json")
     const stem = `suite-dom-probe-${process.pid}-${Date.now()}`
     const webSrcProbe = `apps/web/src/test/${stem}.test.tsx`
     const webProbe = `apps/web/test/${stem}.test.tsx`
     const packageProbe = `packages/access/src/${stem}.test.ts`
+    const probes = [webSrcProbe, webProbe, packageProbe]
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...cleanEnv(),
       ASTRO_TELEMETRY_DISABLED: "1",
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
     }
     Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
     try {
+      mkdirSync(root, { recursive: true })
+      const listed = spawnSync(
+        "git",
+        ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        { cwd: ROOT, env: cleanEnv(), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
+      )
+      assert.equal(listed.status, 0, listed.stderr)
+      for (const file of listed.stdout.split("\0").filter(Boolean)) {
+        const source = join(ROOT, file)
+        if (!existsSync(source)) continue
+        const target = join(root, file)
+        mkdirSync(dirname(target), { recursive: true })
+        copyFileSync(source, target)
+      }
+      const initialized = spawnSync("git", ["init", "--quiet", "--initial-branch=main"], {
+        cwd: root,
+        env: cleanEnv(),
+        encoding: "utf8",
+      })
+      assert.equal(initialized.status, 0, initialized.stderr)
+      for (const modules of [
+        "node_modules",
+        "apps/web/node_modules",
+        "apps/api/node_modules",
+        "packages/access/node_modules",
+      ]) {
+        const source = join(ROOT, modules)
+        if (existsSync(source)) symlinkSync(source, join(root, modules), "dir")
+      }
+      for (const probe of probes) {
+        assert.equal(
+          existsSync(join(ROOT, probe)),
+          false,
+          `probe already exists in original: ${probe}`
+        )
+      }
       writeFileSync(
-        join(ROOT, webSrcProbe),
+        join(root, webSrcProbe),
         `// @vitest-environment happy-dom
         import { expect, it } from "vitest"
         it("runs the apps/web/src/test probe under dom", () => {
@@ -2671,7 +2873,7 @@ describe("real runner evidence and stable context dimensions", () => {
         })`
       )
       writeFileSync(
-        join(ROOT, webProbe),
+        join(root, webProbe),
         `// @vitest-environment happy-dom
         import { expect, it } from "vitest"
         import { THEME_STORAGE_KEY } from "@/theme/theme"
@@ -2682,7 +2884,7 @@ describe("real runner evidence and stable context dimensions", () => {
         })`
       )
       writeFileSync(
-        join(ROOT, packageProbe),
+        join(root, packageProbe),
         `// @vitest-environment happy-dom
         import { expect, it } from "vitest"
         it("runs the packages probe under dom", () => {
@@ -2694,7 +2896,7 @@ describe("real runner evidence and stable context dimensions", () => {
       const result = spawnSync(
         process.execPath,
         [
-          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          join(root, "apps/api/node_modules/vitest/vitest.mjs"),
           "run",
           "--config",
           "vitest.config.mts",
@@ -2708,7 +2910,7 @@ describe("real runner evidence and stable context dimensions", () => {
           webProbe,
           packageProbe,
         ],
-        { cwd: ROOT, env, encoding: "utf8" }
+        { cwd: root, env, encoding: "utf8" }
       )
       assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
       const report = JSON.parse(readFileSync(output, "utf8")) as {
@@ -2750,19 +2952,19 @@ describe("real runner evidence and stable context dimensions", () => {
 
       // Listing must resolve the same exact multiset as classification: the inherited web glob
       // cannot add non-DOM files, and every classified DOM path appears once.
-      const listed = spawnSync(
+      const listedDom = spawnSync(
         process.execPath,
         [
-          join(ROOT, "apps/api/node_modules/vitest/vitest.mjs"),
+          join(root, "apps/api/node_modules/vitest/vitest.mjs"),
           "list",
           "--filesOnly",
           "--config=vitest.config.mts",
           "--project=dom",
           `--json=${listFile}`,
         ],
-        { cwd: ROOT, env, encoding: "utf8" }
+        { cwd: root, env, encoding: "utf8" }
       )
-      assert.equal(listed.status, 0, `${listed.stdout}\n${listed.stderr}`)
+      assert.equal(listedDom.status, 0, `${listedDom.stdout}\n${listedDom.stderr}`)
       const listedFiles = (
         JSON.parse(readFileSync(listFile, "utf8")) as {
           file?: unknown
@@ -2771,15 +2973,15 @@ describe("real runner evidence and stable context dimensions", () => {
       ).map((entry) => {
         assert.equal(entry.projectName, "dom")
         assert.equal(typeof entry.file, "string")
-        return relative(ROOT, entry.file as string).replaceAll("\\", "/")
+        return relative(root, entry.file as string).replaceAll("\\", "/")
       })
-      const plannedDom = classify(readSources()).get("dom") ?? []
+      const plannedDom = classify(readSources(new Repository(root), [])).get("dom") ?? []
       assert.deepEqual(
         [...listedFiles].sort(),
         [...plannedDom].sort(),
         "dom project listing differs from classification"
       )
-      for (const probe of [webSrcProbe, webProbe, packageProbe]) {
+      for (const probe of probes) {
         assert.ok(plannedDom.includes(probe), `classification missed ${probe}`)
         assert.equal(
           listedFiles.filter((file) => file === probe).length,
@@ -2792,11 +2994,15 @@ describe("real runner evidence and stable context dimensions", () => {
         false,
         "non-DOM web file leaked into the dom project"
       )
+      for (const probe of probes) {
+        assert.equal(
+          existsSync(join(ROOT, probe)),
+          false,
+          `test wrote probe into the original checkout: ${probe}`
+        )
+      }
     } finally {
-      rmSync(join(ROOT, webSrcProbe), { force: true })
-      rmSync(join(ROOT, webProbe), { force: true })
-      rmSync(join(ROOT, packageProbe), { force: true })
-      rmSync(directory, { recursive: true, force: true })
+      rmSync(holder, { recursive: true, force: true })
     }
   })
 

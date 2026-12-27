@@ -16,6 +16,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
 
+import { ADOPTION_GUARD_FILES, ADOPTION_REFERENCE, BOOTSTRAP_BASE_SHA } from "./suite-baseline.mts"
 import { compileInventory, type JobReport } from "./suite-report.mts"
 import { ROOT } from "./suite-projects.mts"
 
@@ -96,7 +97,6 @@ const reportsScript = [
   "  const unique = [...new Set(unit.files)]",
   "  const files = []",
   "  const common = { project: unit.project, part: unit.part, exitCode: 0, durationMs: 1, context }",
-  "  if (unit.filters) common.filters = unit.filters",
   "  const slice = project.division.kind === 'slices'",
   "  const distributedTitle = slice ? 'synthetic distributed' : 'synthetic ' + unit.part",
   "  const exclusiveOutcomes = (file, outcomeContext) => slice ? (project.exclusive ?? []).filter((rule) => !rule.file || rule.file === file).map((rule) => ({ file, groups: [...rule.groups], title: rule.title, context: outcomeContext, status: rule.parts.includes(unit.part) ? 'passed' : 'skipped' })) : []",
@@ -147,6 +147,58 @@ const generateReports = (root: string): JobReport[] => {
   })
   assert.equal(result.status, 0, result.stderr)
   return [JSON.parse(readFileSync(join(root, "reports/synthetic.json"), "utf8")) as JobReport]
+}
+
+const copyRepositoryAtAdoptionBase = (): { root: string; feature: string } => {
+  const root = copyRepository()
+  git(root, "fetch", "--quiet", ROOT, BOOTSTRAP_BASE_SHA)
+  git(root, "add", "-A")
+  const tree = git(root, "write-tree").trim()
+  const commitTree = (...parents: string[]) =>
+    git(
+      root,
+      "-c",
+      "user.name=test",
+      "-c",
+      "user.email=test@example.test",
+      "commit-tree",
+      tree,
+      ...parents.flatMap((parent) => ["-p", parent]),
+      "-m",
+      "fixture"
+    ).trim()
+  const feature = commitTree(BOOTSTRAP_BASE_SHA)
+  const merge = commitTree(BOOTSTRAP_BASE_SHA, feature)
+  git(root, "update-ref", "refs/heads/main", merge)
+  git(root, "reset", "--mixed", "--quiet", merge)
+  return { root, feature }
+}
+
+const writeJobReport = (root: string, report: JobReport): void => {
+  write(root, "reports/synthetic.json", `${JSON.stringify(report, null, 2)}\n`)
+}
+
+const installAdoptionArtifact = (fake: { dir: string }, inventory: unknown): void => {
+  installArtifact(fake, {
+    artifactId: ADOPTION_REFERENCE.artifactId,
+    runId: ADOPTION_REFERENCE.runId,
+    sha: ADOPTION_REFERENCE.headSha,
+    inventory,
+  })
+  writeFileSync(
+    join(fake.dir, "run.json"),
+    JSON.stringify({
+      id: ADOPTION_REFERENCE.runId,
+      path: ".github/workflows/ci.yml",
+      event: "pull_request",
+      status: "completed",
+      conclusion: "success",
+      head_sha: ADOPTION_REFERENCE.headSha,
+      head_branch: "ci/test-projects",
+      repository: { id: REPO_ID, full_name: REPO },
+      head_repository: { id: REPO_ID, full_name: REPO },
+    })
+  )
 }
 
 const fakeGh = (root: string): { bin: string; dir: string } => {
@@ -435,6 +487,206 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       rmSync(root, { recursive: true, force: true })
     }
   })
+  it("verifies the pinned adoption base against the fixed r5 transition reference with API simulation", () => {
+    const { root, feature } = copyRepositoryAtAdoptionBase()
+    const fake = fakeGh(root)
+    try {
+      const reports = generateReports(root)
+      const report = reports[0]
+      assert.ok(report)
+      const newDeployFiles = new Map<string, { groups: string[]; title: string }[]>([
+        [
+          "infra/deploy/test/integration/cli-proven.integration.test.mts",
+          [
+            {
+              groups: ["operator CLI: what is down or unproven at the end is never exit 0"],
+              title: "synthetic unproven",
+            },
+            {
+              groups: ["operator CLI: two at the same time"],
+              title: "synthetic concurrent",
+            },
+          ],
+        ],
+        [
+          "infra/deploy/test/integration/cli-outlives.integration.test.mts",
+          [
+            {
+              groups: ["operator CLI: a client that outlives its operation"],
+              title: "synthetic outlives",
+            },
+          ],
+        ],
+      ])
+      for (const unit of report.units) {
+        for (const file of unit.files) {
+          const outcomes = newDeployFiles.get(file.file)
+          if (!outcomes) continue
+          const base = file.outcomes[0]
+          assert.ok(base)
+          file.outcomes = outcomes.map(({ groups, title }) => ({
+            ...base,
+            groups,
+            title,
+          }))
+        }
+      }
+      writeJobReport(root, report)
+      const referenceReport = structuredClone(report)
+      for (const unit of referenceReport.units) {
+        for (const file of unit.files) {
+          if (ADOPTION_GUARD_FILES.has(file.file)) {
+            const base = file.outcomes[0]
+            assert.ok(base)
+            file.outcomes = [
+              {
+                ...base,
+                groups: [],
+                title: `old guard ${file.file}`,
+              },
+            ]
+            continue
+          }
+          if (file.file.endsWith("/cli-proven.integration.test.mts")) {
+            file.file = "infra/deploy/test/integration/cli.integration.test.mts"
+          } else if (file.file.endsWith("/cli-outlives.integration.test.mts")) {
+            file.file = "infra/deploy/test/integration/cli-crash.integration.test.mts"
+          }
+        }
+      }
+      const reference = compileInventory([referenceReport], {
+        repository: REPO,
+        commit: ADOPTION_REFERENCE.headSha,
+        tree: ADOPTION_REFERENCE.tree,
+      })
+      const env = {
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_HEAD_SHA: feature,
+        GITHUB_REPOSITORY: REPO,
+      }
+      const exceptionsFile = join(root, "scripts/suite-exceptions.json")
+      const originalExceptions = readFileSync(exceptionsFile, "utf8")
+
+      // Positive: matching projection and additions pass; no fixed counts are used.
+      const findFile = (source: JobReport, target: string) =>
+        source.units.flatMap((unit) => unit.files).find((file) => file.file === target)
+      const deployFile = findFile(
+        report,
+        "infra/deploy/test/integration/environment.integration.test.mts"
+      )
+      assert.ok(deployFile)
+      const deployBase = deployFile.outcomes[0]
+      assert.ok(deployBase)
+      const addition = structuredClone(report)
+      const additionFile = findFile(addition, deployFile.file)
+      assert.ok(additionFile)
+      additionFile.outcomes.push({ ...deployBase, title: "added transition case" })
+      writeJobReport(root, addition)
+      installAdoptionArtifact(fake, reference)
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const passed = runVerify(root, fake, env)
+      assert.equal(passed.status, 0, passed.combined)
+      assert.match(passed.combined, /Adoption transition reference/)
+      assert.match(passed.combined, /not an inventory of 333b44399ccb596776eec43122005a9b5d30a945/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), true)
+
+      // Removal of one release case is refused even with a matching declaration.
+      const removedReport = structuredClone(report)
+      let releaseFile
+      let releaseUnit
+      for (const unit of removedReport.units) {
+        const found = unit.files.find(({ file }) => file === "apps/web/e2e/release-t33.spec.ts")
+        if (found) {
+          releaseFile = found
+          releaseUnit = unit
+          break
+        }
+      }
+      assert.ok(releaseFile)
+      assert.ok(releaseUnit)
+      const removedIndex = releaseFile.outcomes.findIndex(
+        (outcome) => outcome.context.mode === "production"
+      )
+      assert.ok(removedIndex >= 0)
+      const [removed] = releaseFile.outcomes.splice(removedIndex, 1)
+      assert.ok(removed)
+      const evidence = releaseUnit.evidence?.playwright?.documents
+      assert.ok(evidence)
+      const productionEvidence = evidence.find(({ mode }) => mode === "production")
+      assert.ok(productionEvidence)
+      const occurrences = (productionEvidence.evidence as { occurrences: unknown[] }).occurrences
+      const occurrenceIndex = occurrences.findIndex(
+        (occurrence) =>
+          typeof occurrence === "object" &&
+          occurrence !== null &&
+          (occurrence as { file?: string }).file === removed.file &&
+          (occurrence as { title?: string }).title === removed.title
+      )
+      assert.ok(occurrenceIndex >= 0)
+      occurrences.splice(occurrenceIndex, 1)
+      writeJobReport(root, removedReport)
+      const exceptions = JSON.parse(originalExceptions) as {
+        skips: unknown[]
+        removals: unknown[]
+        support: unknown[]
+      }
+      exceptions.removals.push({
+        file: removed.file,
+        groups: [...removed.groups],
+        title: removed.title,
+        reason: "attempted removal on adoption",
+        context: removed.context,
+      })
+      writeFileSync(exceptionsFile, JSON.stringify(exceptions))
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const removedResult = runVerify(root, fake, env)
+      assert.equal(removedResult.status, 1, removedResult.combined)
+      assert.match(removedResult.combined, /No removal is authorized on the adoption base/)
+      assert.match(removedResult.combined, /release-t33\.spec\.ts/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      writeFileSync(exceptionsFile, originalExceptions)
+
+      // A new skip on a new guard file still fails, despite guard maintenance exclusion.
+      const skippedReport = structuredClone(report)
+      const guardFile = findFile(skippedReport, "scripts/suite-report.test.mts")
+      assert.ok(guardFile)
+      const guardBase = guardFile.outcomes[0]
+      assert.ok(guardBase)
+      guardFile.outcomes.push({ ...guardBase, title: "new guard skip", status: "skipped" })
+      writeJobReport(root, skippedReport)
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const skippedResult = runVerify(root, fake, env)
+      assert.equal(skippedResult.status, 1, skippedResult.combined)
+      assert.match(skippedResult.combined, /new guard skip/)
+      assert.match(
+        skippedResult.combined,
+        /without being skipped at the base|without a declared reason/
+      )
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+
+      // Missing and invalid references fail before publishing anything.
+      writeJobReport(root, report)
+      writeFileSync(join(fake.dir, "artifacts.jsonl"), "")
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const missing = runVerify(root, fake, env)
+      assert.equal(missing.status, 1, missing.combined)
+      assert.match(missing.combined, /missing adoption transition reference artifact/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+
+      installAdoptionArtifact(fake, {
+        ...reference,
+        tree: "f".repeat(40),
+      })
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const invalid = runVerify(root, fake, env)
+      assert.equal(invalid.status, 1, invalid.combined)
+      assert.match(invalid.combined, /Invalid adoption transition reference inventory/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("keeps synthetic slices distributed and models every exclusive rule when runbook is present", () => {
     const root = copyRepository()
     try {
@@ -861,111 +1113,148 @@ describe("CLI interruption and ordinary failures", () => {
       assert.equal(failedRun.status, 1, `${failedRun.stdout}\n${failedRun.stderr}`)
       assert.equal(existsSync(failFirst), true)
       assert.equal(existsSync(failSecond), true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
 
-      // A filtered split-file loop also stops before the next file after interruption.
-      const splitFirst = "infra/deploy/test/integration/cli.integration.test.mts"
-      const splitSecond = "infra/deploy/test/integration/environment.integration.test.mts"
-      const splitFirstMarker = join(root, "split-first")
-      const splitSecondMarker = join(root, "split-second")
-      const projectsFile = join(root, "scripts/suite-projects.mts")
-      const projectsSource = readFileSync(projectsFile, "utf8")
-      const deployNeeds =
-        "    concurrency: 1,\n    needs: { install: true, docker: true, postgresImage: true },\n    timeout: 15,"
-      assert.ok(projectsSource.includes(deployNeeds))
-      writeFileSync(
-        projectsFile,
-        projectsSource.replace(
-          deployNeeds,
-          "    concurrency: 1,\n    needs: { install: true, docker: true },\n    timeout: 15,"
-        )
-      )
+describe("CLI pinned image interruption", () => {
+  it("forwards SIGTERM to a blocking docker inspect, waits for it and never starts the pull", async () => {
+    const root = copyRepository()
+    const bin = join(root, "fake-bin")
+    const started = join(root, "inspect-started.json")
+    const terminated = join(root, "inspect-terminated")
+    const closed = join(root, "inspect-closed")
+    const pulled = join(root, "pull-started")
+    try {
+      mkdirSync(bin, { recursive: true })
+      const fake = join(bin, "docker")
       write(
         root,
-        splitFirst,
-        `import { it } from "node:test"
-        import { writeFileSync } from "node:fs"
-        it("operator CLI: the daily path", async () => {
-          writeFileSync(process.env.SPLIT_FIRST_MARKER ?? "", "started")
-          await new Promise((resolve) => setTimeout(resolve, 60_000))
-        })`
+        "fake-bin/docker",
+        `#!/usr/bin/env node
+const fs = require("node:fs")
+const args = process.argv.slice(2)
+if (args.includes("pull")) {
+  fs.writeFileSync(process.env.FAKE_PULL_MARKER, args.join(" "))
+  process.exit(0)
+}
+if (args.includes("inspect")) {
+  fs.writeFileSync(process.env.FAKE_STARTED_MARKER, JSON.stringify({
+    args,
+    host: process.env.DOCKER_HOST ?? null,
+    context: process.env.DOCKER_CONTEXT ?? null,
+  }))
+  process.on("SIGTERM", () => {
+    fs.writeFileSync(process.env.FAKE_TERMINATED_MARKER, "terminated")
+    setTimeout(() => {
+      fs.writeFileSync(process.env.FAKE_CLOSED_MARKER, "closed")
+      process.exit(143)
+    }, 100)
+  })
+  setInterval(() => {}, 1000)
+} else {
+  fs.writeFileSync(process.env.FAKE_PULL_MARKER, "unexpected " + args.join(" "))
+  process.exit(2)
+}
+`
       )
-      write(
-        root,
-        splitSecond,
-        `import { it } from "node:test"
-        import { writeFileSync } from "node:fs"
-        it("must not start after split interruption", () => {
-          writeFileSync(process.env.SPLIT_SECOND_MARKER ?? "", "started")
-        })`
-      )
-      const splitRunner = spawn(
+      chmodSync(fake, 0o755)
+      const env: NodeJS.ProcessEnv = {
+        ...cleanGitEnvironment(),
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        ASTRO_TELEMETRY_DISABLED: "1",
+        PORTFOLIO_DOCKER_CONTEXT: "explicit-context",
+        DOCKER_HOST: "tcp://secret.invalid:2375",
+        DOCKER_CONTEXT: "secret-inherited-context",
+        FAKE_STARTED_MARKER: started,
+        FAKE_TERMINATED_MARKER: terminated,
+        FAKE_CLOSED_MARKER: closed,
+        FAKE_PULL_MARKER: pulled,
+      }
+      for (const name of [
+        "GITHUB_ACTIONS",
+        "GITHUB_WORKFLOW",
+        "CI",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_EVENT_BEFORE",
+        "GITHUB_HEAD_SHA",
+        "GITHUB_REF",
+        "GITHUB_SHA",
+        "GITHUB_REPOSITORY",
+        "NODE_TEST_CONTEXT",
+      ]) {
+        Reflect.deleteProperty(env, name)
+      }
+      const runner = spawn(
         process.execPath,
-        ["scripts/suite-run.mts", "run", "--part", "3/5", splitFirst, splitSecond],
-        {
-          cwd: root,
-          env: {
-            ...env,
-            SPLIT_FIRST_MARKER: splitFirstMarker,
-            SPLIT_SECOND_MARKER: splitSecondMarker,
-          },
-          stdio: ["ignore", "pipe", "pipe"],
-        }
+        ["scripts/suite-run.mts", "run", "infra/docker/test/integration/dockerignore.test.mts"],
+        { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] }
       )
-      let splitStdout = ""
-      let splitStderr = ""
-      splitRunner.stdout?.setEncoding("utf8").on("data", (chunk: string) => (splitStdout += chunk))
-      splitRunner.stderr?.setEncoding("utf8").on("data", (chunk: string) => (splitStderr += chunk))
-      const splitClosed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
-        (resolveExit) => splitRunner.once("close", (code, signal) => resolveExit({ code, signal }))
+      let stdout = ""
+      let stderr = ""
+      runner.stdout?.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
+      runner.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      const runnerClosed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        (resolveExit) => runner.once("close", (code, signal) => resolveExit({ code, signal }))
       )
-      let splitFinished = false
+      let finished = false
       try {
         const deadline = Date.now() + 10_000
-        while (!existsSync(splitFirstMarker)) {
-          if (Date.now() > deadline)
-            throw new Error(`split file did not start: ${splitStdout}\n${splitStderr}`)
+        while (!existsSync(started)) {
+          if (Date.now() > deadline) throw new Error(`inspect did not start: ${stdout}\n${stderr}`)
           await new Promise((resolveWait) => setTimeout(resolveWait, 20))
         }
-        assert.equal(existsSync(splitSecondMarker), false)
-        assert.ok(splitRunner.pid)
-        process.kill(splitRunner.pid, "SIGTERM")
-        let splitWaitTimer: ReturnType<typeof setTimeout> | undefined
+        assert.ok(runner.pid)
+        process.kill(runner.pid, "SIGTERM")
+        let waitTimer: ReturnType<typeof setTimeout> | undefined
         try {
           const result = await Promise.race([
-            splitClosed,
+            runnerClosed,
             new Promise<never>((_resolve, reject) => {
-              splitWaitTimer = setTimeout(
-                () =>
-                  reject(new Error(`split runner did not exit: ${splitStdout}\n${splitStderr}`)),
+              waitTimer = setTimeout(
+                () => reject(new Error(`runner did not exit: ${stdout}\n${stderr}`)),
                 10_000
               )
             }),
           ])
-          splitFinished = true
-          assert.equal(result.code, 143, `${splitStdout}\n${splitStderr}`)
+          finished = true
+          assert.equal(result.code, 143, `${stdout}\n${stderr}`)
           assert.equal(result.signal, null)
-          assert.equal(existsSync(splitSecondMarker), false)
-          assert.match(splitStderr, /interrupted by SIGTERM/)
+          assert.equal(existsSync(terminated), true)
+          assert.equal(existsSync(closed), true)
+          assert.equal(existsSync(pulled), false)
+          assert.match(stderr, /interrupted by SIGTERM/)
+          const call = JSON.parse(readFileSync(started, "utf8")) as {
+            args: string[]
+            host: null
+            context: null
+          }
+          assert.deepEqual(call.args.slice(0, 2), ["--context", "explicit-context"])
+          assert.ok(call.args.includes("inspect"))
+          assert.equal(call.host, null)
+          assert.equal(call.context, null)
         } finally {
-          if (splitWaitTimer) clearTimeout(splitWaitTimer)
+          if (waitTimer) clearTimeout(waitTimer)
         }
       } finally {
-        if (!splitFinished && splitRunner.pid) {
+        if (!finished && runner.pid) {
           try {
-            process.kill(splitRunner.pid, "SIGKILL")
+            process.kill(runner.pid, "SIGKILL")
           } catch {
             // The runner already closed between the timeout and the forced kill.
           }
-          let splitKillTimer: ReturnType<typeof setTimeout> | undefined
+          let killTimer: ReturnType<typeof setTimeout> | undefined
           try {
             await Promise.race([
-              splitClosed,
+              runnerClosed,
               new Promise<void>((resolveWait) => {
-                splitKillTimer = setTimeout(resolveWait, 2_000)
+                killTimer = setTimeout(resolveWait, 2_000)
               }),
             ])
           } finally {
-            if (splitKillTimer) clearTimeout(splitKillTimer)
+            if (killTimer) clearTimeout(killTimer)
           }
         }
       }

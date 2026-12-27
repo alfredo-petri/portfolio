@@ -1,5 +1,5 @@
 // Runs the test projects, here and in the CI. Usage and rules: aicontext/testes.md.
-import { type ChildProcess, spawn, spawnSync } from "node:child_process"
+import { type ChildProcess, spawn } from "node:child_process"
 import {
   appendFileSync,
   existsSync,
@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 
 import {
+  ADOPTION_REFERENCE,
   type RecoveryDispatch,
   assertMainPushApproval,
   isBootstrapBase,
@@ -36,7 +37,6 @@ import {
   DURATIONS_FILE,
   type Exceptions,
   EXCEPTIONS_FILE,
-  fileKeys,
   type Job,
   planJobs,
   type Project,
@@ -178,18 +178,42 @@ export const pullPinned = async (image: string): Promise<void> => {
   delete env.DOCKER_HOST
   delete env.DOCKER_CONTEXT
   const docker = (args: string[]) =>
-    spawnSync("docker", ["--context", context, ...args], {
-      encoding: "utf8",
-      timeout: 300_000,
-      env,
+    new Promise<{ status: number | null; stderr: string }>((done, reject) => {
+      throwIfInterrupted()
+      const child = spawn("docker", ["--context", context, ...args], {
+        cwd: ROOT,
+        env,
+        stdio: ["ignore", "ignore", "pipe"],
+      })
+      current = child
+      let stderr = ""
+      let settled = false
+      const finish = (): void => {
+        clearTimeout(timer)
+        if (current === child) current = undefined
+      }
+      const timer = setTimeout(() => child.kill("SIGKILL"), 300_000)
+      child.stderr?.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
+      child.once("error", (error) => {
+        if (settled) return
+        settled = true
+        finish()
+        reject(error)
+      })
+      child.once("close", (status) => {
+        if (settled) return
+        settled = true
+        finish()
+        done({ status, stderr })
+      })
     })
   throwIfInterrupted()
-  const present = docker(["image", "inspect", image])
+  const present = await docker(["image", "inspect", image])
   throwIfInterrupted()
   if (present.status !== 0) {
     for (let attempt = 1; attempt <= 4; attempt += 1) {
       throwIfInterrupted()
-      const result = docker(["pull", image])
+      const result = await docker(["pull", image])
       throwIfInterrupted()
       if (result.status === 0) break
       if (attempt === 4) {
@@ -288,36 +312,18 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         }
       )
     } else if (project.runner === "node") {
-      const runNode = async (extra: string[], files: string[]): Promise<number> => {
-        throwIfInterrupted()
-        const destination = `${output}-${outputs.length}`
-        const code = await execute(
-          [
-            ...["--test", `--test-concurrency=${project.concurrency ?? 1}`],
-            ...["--test-reporter=spec", "--test-reporter-destination=stdout"],
-            ...["--test-reporter=./scripts/suite-reporter.mts"],
-            ...[`--test-reporter-destination=${destination}`, ...extra, ...files],
-          ],
-          env
-        )
-        throwIfInterrupted()
-        outputs.push(existsSync(destination) ? readFileSync(destination, "utf8") : "")
-        return code
-      }
-      const filters = unit.filters ?? {}
-      if (Object.keys(filters).length === 0) {
-        exitCode = await runNode([], unit.files)
-      } else {
-        for (const file of unit.files) {
-          throwIfInterrupted()
-          const filter = filters[file]
-          const code = await runNode(filter ? [`--test-name-pattern=${filter.pattern}`] : [], [
-            file,
-          ])
-          throwIfInterrupted()
-          if (code !== 0 && exitCode === 0) exitCode = code
-        }
-      }
+      const destination = `${output}-${outputs.length}`
+      exitCode = await execute(
+        [
+          ...["--test", `--test-concurrency=${project.concurrency ?? 1}`],
+          ...["--test-reporter=spec", "--test-reporter-destination=stdout"],
+          ...["--test-reporter=./scripts/suite-reporter.mts"],
+          ...[`--test-reporter-destination=${destination}`, ...unit.files],
+        ],
+        env
+      )
+      throwIfInterrupted()
+      outputs.push(existsSync(destination) ? readFileSync(destination, "utf8") : "")
     } else {
       exitCode = await execute(["scripts/release-e2e.mts"], {
         ...env,
@@ -357,18 +363,15 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
     } else {
       files = text === undefined ? [] : parseNode(text, context)
     }
-    const { project: name, part, filters } = unit
+    const { project: name, part } = unit
     return {
-      ...{
-        project: name,
-        part,
-        exitCode,
-        durationMs: Date.now() - startedAt,
-        context,
-        files,
-        ...(evidence === undefined ? {} : { evidence }),
-      },
-      ...(filters ? { filters } : {}),
+      project: name,
+      part,
+      exitCode,
+      durationMs: Date.now() - startedAt,
+      context,
+      files,
+      ...(evidence === undefined ? {} : { evidence }),
     }
   } finally {
     rmSync(directory, { recursive: true, force: true })
@@ -828,10 +831,7 @@ const main = async (args: string[]): Promise<boolean> => {
     case "list":
       for (const { name, units } of plan()) {
         for (const unit of units) {
-          const files = unit.files.map((file) => {
-            const filter = unit.filters?.[file]
-            return filter ? `  ${file} [${filter.part}]` : `  ${file}`
-          })
+          const files = unit.files.map((file) => `  ${file}`)
           console.log(`${unit.project} ${unit.part} (job ${name})\n${files.join("\n")}`)
         }
       }
@@ -877,15 +877,16 @@ const main = async (args: string[]): Promise<boolean> => {
         repository = baseRef.repository
         if (isBootstrapBase(baseRef.baseSha)) {
           console.log(
-            `Bootstrap: base ${baseRef.baseSha} predates the suite gate; there is no inventory to compare yet.`
+            `Adoption transition reference: base ${baseRef.baseSha} predates the suite gate and has no own inventory; validating the fixed r5 Product CI reference run ${ADOPTION_REFERENCE.runId}, artifact ${ADOPTION_REFERENCE.artifactId}, head ${ADOPTION_REFERENCE.headSha}, tree ${ADOPTION_REFERENCE.tree} of ${ADOPTION_REFERENCE.repository} (independently checked against job logs ${ADOPTION_REFERENCE.logsId}); this is not an inventory of ${baseRef.baseSha}.`
           )
-        } else {
-          try {
-            baseInventory = readBaseInventory(baseRef)
-            baseExceptions = readBaseExceptions(baseRef.baseSha)
-          } catch (error) {
-            baseFailure = errorText(error)
-          }
+        }
+        try {
+          baseInventory = readBaseInventory(baseRef)
+          baseExceptions = isBootstrapBase(baseRef.baseSha)
+            ? undefined
+            : readBaseExceptions(baseRef.baseSha)
+        } catch (error) {
+          baseFailure = errorText(error)
         }
       }
       if (baseFailure !== undefined) {
@@ -910,15 +911,21 @@ const main = async (args: string[]): Promise<boolean> => {
         }
       }
       if (baseInventory && inventory) {
+        const adoption = baseRef !== undefined && isBootstrapBase(baseRef.baseSha)
         const compared = inventoryProblems(
           baseInventory,
           inventory,
-          exceptions,
-          baseExceptions?.removals ?? []
+          adoption ? { removals: [] } : exceptions,
+          adoption ? [] : (baseExceptions?.removals ?? [])
         )
         problems.push(...inventoryProblemText(compared))
-        const removed = removedEntriesText(compared)
-        if (removed.length > 0) problems.push(removed)
+        if (compared.some(({ kind }) => kind === "removed" || kind === "ambiguous-removal")) {
+          problems.push(
+            adoption
+              ? `No removal is authorized on the adoption base ${baseRef?.baseSha}; the validated r5 transition reference is compared structurally without accepting removal declarations.`
+              : removedEntriesText(compared)
+          )
+        }
       }
       const canPublish =
         baseFailure === undefined &&
@@ -942,16 +949,12 @@ const main = async (args: string[]): Promise<boolean> => {
       const measured = new Map<string, number[]>()
       for (const unit of readReports(resolve(target)).flatMap(({ units }) => units)) {
         for (const { file, durationMs } of unit.files) {
-          const filter = unit.filters?.[file]
-          const key = filter ? `${file}#${filter.part}` : file
-          measured.set(key, [...(measured.get(key) ?? []), durationMs / 1000])
+          measured.set(file, [...(measured.get(file) ?? []), durationMs / 1000])
         }
       }
       const known = readDurations()
       const files = classify(readSources())
-      const keys = PROJECTS.flatMap((project) =>
-        fileKeys(project, files.get(project.name) ?? [])
-      ).sort()
+      const keys = PROJECTS.flatMap((project) => files.get(project.name) ?? []).sort()
       const next = keys.flatMap((key) => {
         const values = measured.get(key)
         const value = values ? Math.max(...values) : known[key]
