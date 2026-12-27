@@ -374,7 +374,17 @@ describe("Git identity of the tested tree", () => {
       write(root, "main.txt", "main\n")
       commit(root, "main after branch")
       git("checkout", "-q", "main")
-      git("merge", "-q", "--no-edit", "--no-ff", "feature")
+      git(
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.test",
+        "merge",
+        "-q",
+        "--no-edit",
+        "--no-ff",
+        "feature"
+      )
       const merge = git("rev-parse", "HEAD").trim()
       const firstParent = git("rev-parse", "HEAD^1").trim()
       const secondParent = git("rev-parse", "HEAD^2").trim()
@@ -407,7 +417,17 @@ describe("Git identity of the tested tree", () => {
         const feature2 = commit(root2, "feature")
         const featureTree2 = git2("rev-parse", "HEAD^{tree}").trim()
         git2("checkout", "-q", "main")
-        git2("merge", "-q", "--no-edit", "--no-ff", "feature")
+        git2(
+          "-c",
+          "user.name=test",
+          "-c",
+          "user.email=test@example.test",
+          "merge",
+          "-q",
+          "--no-edit",
+          "--no-ff",
+          "feature"
+        )
         assert.deepEqual(
           testedCommit(root2, {
             ...env,

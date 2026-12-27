@@ -11,7 +11,7 @@ Todo arquivo de teste pertence a exatamente um projeto e é executado por exatam
 | `functional` | Vitest | `*.test.ts` em Node puro, sem DOM nem processo | 57 | 729 | 1 | instalação |
 | `dom` | Vitest | Happy DOM, Testing Library ou página `.astro` | 3 | 34 | 1 | instalação |
 | `process` | Vitest | `node:child_process` ou build da web | 15 | 223 | 1 | instalação |
-| `tooling` | `node --test` | `scripts/*.test.mts` | 20 | 178 | 1 | instalação |
+| `tooling` | `node --test` | `scripts/*.test.mts` | 20 | 180 | 1 | instalação |
 | `infra` | `node --test` | `infra/*/test/unit/*.test.mts` | 33 | 1611 | 2 | instalação |
 | `db` | Vitest | `*.int.test.ts` (exceto o runbook) | 60 | 436 | 1 | PostgreSQL 18 e Docker |
 | `runbook` | Vitest | `packages/operations/src/runbook.int.test.ts`, reservado | 1 | — | 3 fatias | instalação |
@@ -21,7 +21,7 @@ Todo arquivo de teste pertence a exatamente um projeto e é executado por exatam
 | `images` | `node --test` | imagens de release, SBOM, OCI, varredura e runtime | 2 | 6 | 1 | Docker, instalação |
 | `e2e` | Playwright | `apps/web/e2e/*.spec.ts` no mesmo job de `images` | 9 | 121 (+36 declarados) | 1 | navegadores, imagens |
 
-A medição de referência do PR #41, já com #43 (`409c096`) na base, tem 226 arquivos e 3589 testes executados (2046 Node, 1422 Vitest e 121 Playwright); os 36 pulados do Playwright estão em `skips` de [`suite-exceptions.json`](../scripts/suite-exceptions.json). A base `409c096` tem 3539 executados (3535 do #35 mais os 4 casos de `packages/db/src/testing/server-log.test.ts`, do #43, no projeto `process`; o comando dirigido é `pnpm test packages/db/src/testing/server-log.test.ts`) e 36 pulados. Os 50 testes de `scripts/suite-*.test.mts` são as guardas desta divisão no #41: 3539 + 50 = 3589. O total não atribui ao #41 os 4 casos do #43.
+A medição de referência do PR #41, já com #43 (`409c096`) na base, tem 226 arquivos e 3591 testes executados (2048 Node, 1422 Vitest e 121 Playwright); os 36 pulados do Playwright estão em `skips` de [`suite-exceptions.json`](../scripts/suite-exceptions.json). A base `409c096` tem 3539 executados (3535 do #35 mais os 4 casos de `packages/db/src/testing/server-log.test.ts`, do #43, no projeto `process`; o comando dirigido é `pnpm test packages/db/src/testing/server-log.test.ts`) e 36 pulados. Os 52 testes de `scripts/suite-*.test.mts` são as guardas desta divisão no #41: 3539 + 52 = 3591. O total não atribui ao #41 os 4 casos do #43.
 
 `functional`, `dom`, `process` e `tooling` dividem o job `fast`; as duas versões do Nginx dividem `nginx`; `images` e `e2e` dividem `images`. Os outros projetos têm um job por parte. O plano atual tem 15 jobs de matriz; somados a `static` e `images`, o pico simultâneo é 17 jobs do produto, mais o job documental em PRs e pushes (18 no total). O `plan` termina antes da matriz e o `ci` só começa depois de todos os outros: eles não competem com a matriz. O limite do plano gratuito é de 20 jobs simultâneos. O #36 acrescenta 3 partes de `runbook` (18 na matriz, 20 jobs do produto no pico e 21 com o job documental); a fila real nesse cenário precisa ser medida. Nenhum timeout ou retentativa de teste foi aumentado.
 
