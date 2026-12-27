@@ -5,7 +5,9 @@ import { relative } from "node:path"
 import {
   type Exceptions,
   EXCEPTIONS_FILE,
+  type Filter,
   type Job,
+  type Project,
   PROJECTS,
   ROOT,
   type Unit,
@@ -32,6 +34,8 @@ export type UnitReport = {
   exitCode: number
   durationMs: number
   files: FileReport[]
+  // Present in the report of a split file, to measure each part on its own.
+  filters?: Record<string, Filter>
 }
 
 export type JobReport = { job: string; units: UnitReport[] }
@@ -204,7 +208,12 @@ export const declaredSkips = ({ skips }: Exceptions): Skips => {
 }
 
 // What makes a unit fail even when the runner says that all is well.
-export const unitProblems = (planned: Unit, report: UnitReport, skips: Skips): string[] => {
+export const unitProblems = (
+  planned: Unit,
+  report: UnitReport,
+  skips: Skips,
+  deferSkips = false
+): string[] => {
   const problems: string[] = []
   const label = `${planned.project} ${planned.part}`
   const ran = new Map(report.files.map((file) => [file.file, file]))
@@ -212,8 +221,10 @@ export const unitProblems = (planned: Unit, report: UnitReport, skips: Skips): s
     const own = ran.get(file)
     if (!own || (own.tests === 0 && own.failed === 0))
       problems.push(`${label}: ${file} did not run`)
-    for (const name of own?.skipped ?? []) {
-      if (!skips.get(file)?.has(name)) problems.push(`${label}: ${file} skipped "${name}"`)
+    if (!deferSkips) {
+      for (const name of own?.skipped ?? []) {
+        if (!skips.get(file)?.has(name)) problems.push(`${label}: ${file} skipped "${name}"`)
+      }
     }
   }
   for (const file of ran.keys()) {
@@ -234,7 +245,8 @@ const key = ({ project, part }: { project: string; part: string }): string => `$
 export const planProblems = (
   jobs: readonly Job[],
   reports: readonly JobReport[],
-  skips: Skips
+  skips: Skips,
+  projects: readonly Project[] = PROJECTS
 ): string[] => {
   const problems: string[] = []
   const found = new Map<string, UnitReport>()
@@ -244,18 +256,61 @@ export const planProblems = (
       found.set(key(unit), unit)
     }
   }
+  const byProject = new Map(projects.map((project) => [project.name, project]))
+  const executedByFile = new Map<string, Set<string>>()
+  for (const { file, names } of reports
+    .flatMap(({ units }) => units)
+    .flatMap(({ files }) => files)) {
+    const owned = executedByFile.get(file) ?? new Set<string>()
+    for (const [name, runs] of Object.entries(names)) if (runs > 0) owned.add(name)
+    executedByFile.set(file, owned)
+  }
+  const seen = new Map<string, Set<string>>()
+  const skipped = new Map<string, Set<string>>()
   for (const planned of jobs.flatMap(({ units }) => units)) {
+    const project = byProject.get(planned.project)
     const report = found.get(key(planned))
     found.delete(key(planned))
-    problems.push(
-      ...(report ? unitProblems(planned, report, skips) : [`${key(planned)} did not run`])
-    )
+    if (report) {
+      // Skips are judged together below, because a sliced file may skip a test in one part when
+      // another part runs it.
+      problems.push(...unitProblems(planned, report, skips, true))
+      for (const { file, names, skipped: namesSkipped } of report?.files ?? []) {
+        const skippedKnown = skipped.get(file) ?? new Set<string>()
+        for (const name of namesSkipped) skippedKnown.add(name)
+        skipped.set(file, skippedKnown)
+        if (!project || project.division.kind !== "shards") continue
+        for (const [name, runs] of Object.entries(names)) {
+          if (runs === 0) continue
+          const seenKey = `${file}\0${name}`
+          const where = seen.get(seenKey) ?? new Set<string>()
+          where.add(`${planned.project} ${planned.part}`)
+          seen.set(seenKey, where)
+        }
+      }
+    } else {
+      problems.push(`${key(planned)} did not run`)
+    }
+  }
+  for (const [seenKey, where] of seen) {
+    if (where.size > 1) {
+      const [file = "", name = ""] = seenKey.split("\0")
+      problems.push(`${file} ran "${name}" more than once across parts: ${[...where].join(", ")}`)
+    }
+  }
+  for (const [file, names] of skipped) {
+    const executed = executedByFile.get(file) ?? new Set<string>()
+    for (const name of names) {
+      const declared = skips.get(file)?.has(name) ?? false
+      // A sliced file may skip a test in a part when another part executes it.
+      const inOtherPart = executed.has(name) && name !== "" && !declared
+      if (declared) continue
+      if (byProject.get(fileProject(file, jobs))?.division.kind === "slices" && inOtherPart)
+        continue
+      problems.push(`${file} skipped "${name}"`)
+    }
   }
   problems.push(...[...found.keys()].map((name) => `${name} is not in the plan`))
-  const skipped = new Map<string, Set<string>>()
-  for (const { file, skipped: names } of reports.flatMap(filesOf)) {
-    skipped.set(file, new Set([...(skipped.get(file) ?? []), ...names]))
-  }
   for (const [file, names] of skips) {
     for (const name of names) {
       if (!skipped.get(file)?.has(name)) {
@@ -266,7 +321,8 @@ export const planProblems = (
   return problems
 }
 
-const filesOf = ({ units }: JobReport): FileReport[] => units.flatMap(({ files }) => files)
+const fileProject = (file: string, jobs: readonly Job[]): string =>
+  jobs.flatMap(({ units }) => units).find(({ files }) => files.includes(file))?.project ?? ""
 
 export type Inventory = Record<string, Record<string, number>>
 

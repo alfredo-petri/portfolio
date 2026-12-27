@@ -57,6 +57,21 @@ export default {
           hookTimeout: 60_000,
         },
       },
+      // Reserved for the mutation sweep of the runbook (#36): it appears with its file.
+      ...(filesOf("runbook").length > 0
+        ? [
+            {
+              test: {
+                name: "runbook",
+                root: ROOT,
+                environment: "node",
+                include: filesOf("runbook"),
+                testTimeout: 1_200_000,
+                hookTimeout: 1_200_000,
+              },
+            },
+          ]
+        : []),
     ],
     coverage: {
       provider: "v8",

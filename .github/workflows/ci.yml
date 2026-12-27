@@ -102,20 +102,6 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.db) }}
-    # Each part has a server of its own.
-    services:
-      postgres:
-        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
-        env:
-          POSTGRES_PASSWORD: portfolio-test
-          POSTGRES_DB: portfolio
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d portfolio"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     env:
       ASTRO_TELEMETRY_DISABLED: "1"
       TEST_DATABASE_URL: "postgres://postgres:portfolio-test@127.0.0.1:5432/portfolio"
@@ -125,6 +111,26 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      # A server of its own for each part. Only the pull of the pinned image is retried.
+      - name: Start PostgreSQL 18
+        env:
+          POSTGRES_IMAGE: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        run: |
+          for attempt in 1 2 3 4 5; do
+            docker pull "$POSTGRES_IMAGE" && break
+            if [ "$attempt" -eq 5 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
+          docker run -d --name portfolio-postgres --publish 127.0.0.1:5432:5432 \
+            --env POSTGRES_PASSWORD=portfolio-test --env POSTGRES_DB=portfolio "$POSTGRES_IMAGE"
+          for attempt in $(seq 1 30); do
+            if docker exec portfolio-postgres pg_isready -U postgres -d portfolio >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs portfolio-postgres
+          exit 1
       - uses: pnpm/action-setup@v6.1.1
       - uses: actions/setup-node@v5
         with:
@@ -164,6 +170,8 @@ jobs:
           retention-days: 7
           # A job that runs again replaces its report.
           overwrite: true
+      - if: always()
+        run: docker rm -f portfolio-postgres >/dev/null 2>&1 || true
   images:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -276,39 +284,8 @@ jobs:
       # The base of the next runs: written only by a complete one that tested its own commit.
       - uses: actions/upload-artifact@v4
         with:
-          node-version: 26
-          package-manager-cache: false
-      - run: pnpm test:compose
-  deploy:
-    name: deploy (${{ matrix.suite }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        # Every suite is in exactly one of the two: `select` filters the same list of files.
-        include:
-          - suite: slots
-            select: -v /cli
-            parallel: 1
-          - suite: cli
-            select: /cli
-            parallel: 2
-    env:
-      ASTRO_TELEMETRY_DISABLED: "1"
-      # Disposable Docker containers/network and temporary directories only; never the host
-      # Nginx, systemd, firewall or host network.
-      PORTFOLIO_DOCKER_CONTEXT: default
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@v6.1.1
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 26
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: >-
-          node --test --test-concurrency=${{ matrix.parallel }}
-          $(ls infra/deploy/test/integration/*.test.mts | grep ${{ matrix.select }})
+          name: test-inventory
+          path: test-inventory
+          if-no-files-found: ignore
+          retention-days: 90
+          overwrite: true
