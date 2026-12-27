@@ -1,6 +1,6 @@
 # 005 — Site público
 
-**Aprovação pendente.** Etapa P4: Home, Sobre, Experiência, Projetos, Blog, Contato, mídia no R2, SEO e navegação por ID entre idiomas. Base: `main` em `1a538b9`. Esta spec não autoriza implementação, merge, deploy, DNS, bucket nem credencial.
+**Aprovação pendente.** Etapa P4: Home, Sobre, Experiência, Projetos, Blog, Contato, mídia no R2, SEO e navegação por ID entre idiomas. Base: `main` em `409c096f`. Esta spec não autoriza implementação, merge, deploy, DNS, bucket nem credencial.
 
 **Bibliotecas lidas nas tags:** [Scriptum v0.7.0](https://github.com/alfredo-petri/scriptum/tree/v0.7.0/docs) e [Morpheus v0.9.0](https://github.com/alfredo-petri/morpheus/tree/v0.9.0/docs). Onde um guia interno discorda da tag, vale a tag ([divergências](#divergências-encontradas)).
 
@@ -22,7 +22,7 @@
 
 1. Permitir que engenheiros e gestores avaliem trajetória, projetos e decisões técnicas, em inglês e português.
 2. Fazer uma publicação aparecer, mudar e sair do ar sem novo build.
-3. Manter no ar o site atual da Vercel em cada merge, antes e depois do corte da P3.
+3. Manter o build da Vercel válido a cada merge e respeitar o congelamento do alias no corte da P3.
 4. Nunca mostrar rascunho, conteúdo de outro idioma como se fosse tradução, nem fato não fornecido por Alfredo.
 
 ### Exclusões
@@ -128,10 +128,10 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | --- | --- | --- |
 | RM1 | `MediaStorage` mantém `getPublicUrl(key)` e `upload(file)`. O bucket é público, próprio e distinto do bucket de backup. A credencial de escrita existe só no job `content`, nunca na web, na API ou nos jobs de backup. | banco, Docker, navegador |
 | RM2 | O envio aceita PNG, JPEG e WebP pelos bytes, até 5 MiB e 8.192 px por lado, e recusa arquivo com EXIF ou XMP, que pode trazer localização. | banco, Docker, navegador |
-| RM3 | A chave é `blog/<uuid>-<largura>x<altura>.<ext>`, gravada com `If-None-Match: *` e `Cache-Control: public, max-age=86400`. | banco, Docker, navegador |
+| RM3 | Cada envio usa uma chave nova `blog/<uuid>-<largura>x<altura>.<ext>`, nunca reutilizada, com `If-None-Match: *` e `Cache-Control: public, max-age=86400`. | banco, Docker, navegador |
 | RM4 | A imagem tem largura e altura reservadas, `alt` ou `decorative`, legenda opcional, `loading="lazy"` fora da primeira imagem e `referrerpolicy="no-referrer"`. | banco, Docker, navegador |
 | RM5 | Com o arquivo indisponível, ficam texto alternativo, legenda e o espaço reservado. Sem `R2_PUBLIC_URL`, a figura mostra só texto alternativo e legenda. | banco, Docker, navegador |
-| RM6 | `content-media remove` apaga a imagem que nenhuma publicação usa. `content-post publish` confere no próprio bucket, sem passar pelo cache, cada imagem da revisão, inclusive a social, e recusa a que falta, mesmo que o Scriptum ainda a tenha registrada. `content-channel open` lista as que faltam no que ficará público. Cópias em cache duram até 24 h. | banco, Docker, navegador |
+| RM6 | Antes de apagar imagem sem uso, `remove` [marca a chave no bucket](#imagens-limites-da-retirada) para sempre. `publish` recusa imagem ausente ou marcada, inclusive a social. `review` e `open` distinguem ausência confirmada de remoção pendente, mesmo após restaurar um backup anterior. | banco, Docker, navegador |
 
 ### SEO
 
@@ -215,7 +215,7 @@ Vencido o prazo, não se usa dado antigo: com a API fora, blog e artigo responde
 
 ### O que muda com o corte
 
-Cada merge publica na Vercel na hora, então texto pessoal só entra depois de aprovado por Alfredo. O código sob demanda pode ser integrado antes do corte, porque não aparece nesse build. O alias congelado da contingência da P3 não tem blog: `blogInNavigation` só é ligado depois da aposentadoria dela (spec 004, seção 9) e da abertura do canal (P4p).
+Texto pessoal só entra depois de aprovado por Alfredo. Com deploys automáticos ativos, a Vercel publica os merges de `main`. Durante o corte e a observação, o congelamento mantém o alias no deployment observado (versão e SHA), sem seguir os merges. Só a reativação autorizada retoma a publicação automática e aposenta a contingência, após validar a borda local (spec 004, seção 9). O alias congelado não tem blog: `blogInNavigation` só é ligado após essa aposentadoria e a abertura do canal (P4p).
 
 ### Imagem real e imagem de teste
 
@@ -311,11 +311,15 @@ Conferidos nos comandos da tag v0.7.0. A lista é fechada: coluna ou verbo fora 
 
 **Cópia física:** fora da garantia do roteiro, pois preserva até os identificadores e pode nascer aberta. Antes de servir tráfego, executar `content-channel close --restored`: cria ou muda a linha para `restored`, mesmo com IDs iguais. `close` comum preserva `restored`; só `open` com conferência o desfaz.
 
-**Acréscimos ao [roteiro da P3x](https://github.com/alfredo-petri/portfolio/pull/36) (`79cec136`).** As regras de eliminação não mudam.
+**Pré-condição do [roteiro da P3x](https://github.com/alfredo-petri/portfolio/pull/36).** Em `79cec136`, `stop_services api-a api-b worker` procura rótulos do Compose. Isso não prova a parada dos slots promovidos pela CLI. A P4 exige o contrato de manutenção da segunda parte da P3, integrado entre CLI, Compose, systemd e restauração:
+
+- Antes de **qualquer** exportação final, gravar em disco a manutenção do ciclo vigente, vinculada a `$ID`, ambiente e origem. Sob a trava comum à CLI e aos timers, impedir novas partidas, inclusive por reinício automático ou reboot. Esperar operações de deploy pendentes, drenar ou interromper escritas da API e do worker e provar que não restam sessões desses serviços capazes de confirmá-las.
+- Conferir estado e contêineres reais de API e worker nos slots `a` e `b`, tanto da CLI como do Compose, inclusive o worker único antigo, gerações em drenagem, órfãos e contêineres reiniciando. Todos devem estar parados e impedidos de voltar. Identidade incerta, inspeção falha ou prova incompleta interrompe o roteiro.
+- Revalidar a prova antes de cada exportação, ao retomar e antes de isolar. Manter a proteção até a liberação do destino ou o abandono seguro. Se houver intervalo sem prova, invalidar as exportações e refazê-las com a origem protegida; sem isso, parar. Manter as verificações de `close_stack` e `origin_closed` da P3x, inclusive na instalação só com Compose.
 
 | Passo do roteiro | Acréscimo | Fatia |
 | --- | --- | --- |
-| 2. Fechar a origem | Depois de `close_stack` e da parada de API e worker, com origem acessível, bloquear, drenar e exportar antes de `close_origin` | P4p |
+| 2. Fechar a origem | Com a prova acima e origem acessível, bloquear e drenar a edição, exportar a lista e fazer a exportação final obrigatória de eliminações, com cobertura até a parada das escritas (004, 8.1). Fazer também o backup final se possível. Ele não substitui nenhuma das exportações. Só então `close_origin` | P4p |
 | 5. Criar o banco novo | Senha editorial em `provision.env`, vinda do pacote `config/` | P4n |
 | 7. Migrar e aplicar | Na transação que revoga concessões, `merge` cria ou atualiza a linha para `restored`, registra instante do backup e referência da restauração atual e limpa o bloqueio de origem herdado do dump. Vale até no mesmo banco esvaziado | P4p |
 | 8. Conferir e liberar | `verify` exige esses valores antes de `release`. Com o stack no ar e o canal fechado, fazer `review`, retiradas e `open`, ou seguir o caso de perda total | P4p |
@@ -325,8 +329,13 @@ Conferidos nos comandos da tag v0.7.0. A lista é fechada: coluna ou verbo fora 
 1. Desde a P4n, `term`, `draft`, `publish`, `withdraw` e, quando entrarem, `upload`, `remove` e `open` tomam a mesma trava consultiva exclusiva por organização antes de ler o bloqueio. Só entram se ele estiver vazio. Todas as escritas usam a sessão que detém a trava, mantida até o último efeito, inclusive no bucket. Perder a sessão interrompe o comando, sem reconectar para gravar.
 2. O roteiro confere `before_switch` e o banco da origem. Em transação curta, `export` cria ou atualiza a linha com o bloqueio de `$ID` e fecha o canal como `close`, sem esperar a trava consultiva. Recusa bloqueio de outro ID. A partir do commit, novas edições são recusadas (`conflict`). **Depois** toma a trava, sem segurar linha, espera terminar a edição já admitida e relê o bloqueio. Só com o mesmo ID exporta todas as publicações, inclusive além de 300, numa única fotografia do banco. `close` e revogação continuam disponíveis e não apagam o bloqueio.
 3. Após gravar a lista completa na área editorial, o roteiro registra em `$WORK/state` só a prova: `$ID`, organização, banco de origem, quantidade e hash do arquivo. Ambos devem estar em disco antes de `close_origin`. Com origem acessível, sem prova válida não há isolamento nem `merge`. O plano confirmado de `merge` inclui essa referência; `review` e `open` recusam lista trocada, truncada ou de outro ciclo. Falha de exportação não é perda total.
-4. O bloqueio sobrevive à saída do job, queda e reinício, inclusive entre a exportação e a prova `origin_closed`. Retomar com o mesmo `$ID`: conferir a prova ou, ainda na origem bloqueada, repetir a drenagem e exportação. Nunca desbloquear por prazo. Na dúvida, parar. A P4p acrescenta ao roteiro uma trava no host, comum aos ciclos, para revalidar `.current` e serializar reserva, exportação, isolamento, troca e abandono. Ela não substitui o bloqueio no banco.
-5. Abandono só antes da troca: `back_to_origin` verifica a restauração vigente e remove o destino antes de reativar a origem. Registrar a desistência e invalidar a exportação em disco antes de devolver o host. Só o roteiro, com essa prova, `$DONE` ausente e a origem novamente ativa, retira o bloqueio do mesmo ID, sob a trava, sem reabrir o canal. A limpeza é repetível após queda; outro ciclo, inclusive um roteiro antigo, não pode liberar a edição.
+4. O bloqueio sobrevive à saída do job, queda e reinício. Retomar com o mesmo `$ID`, sem desbloquear por prazo. Usar a trava de manutenção do host para revalidar `.current` e serializar reserva, exportações, isolamento, troca e abandono entre ciclos. Ela não substitui o bloqueio no banco.
+
+**Abandono antes da troca (`back_to_origin`):**
+
+1. Sob essa trava, conferir ciclo, origem e ausência de `$DONE`. Remover o destino (`drop_restored`) e desfazer o isolamento (`unseal_origin`). Antes de `leave_host`, invalidar as exportações e registrar em disco, fora de `$WORK`, a devolução pendente com ID do ciclo, identidade da origem e quem reassume o host. Não esperar `open_stack "$OLD"` para devolver o host.
+2. Após `leave_host`, inclusive na retomada, não repetir `take_host`. Sob a trava, conferir a devolução pendente, `.current` e a ausência de sucessor antes de `open_stack "$OLD"`. Confirmar a mesma origem ativa e saudável, retirar apenas o bloqueio daquele ID por atualização condicional e encerrar a pendência. Repetir após queda aceita uma limpeza já concluída. O canal continua fechado.
+3. Se a origem não subir, a pendência não impede outro ciclo. Na reserva, o sucessor assume em disco a pendência comprovada da mesma origem e invalida o roteiro anterior. Sob manutenção, antes de `export`, transfere o bloqueio comprovado diretamente ao próprio ID, sem intervalo livre. Se a limpeza já ocorreu, aplica a barreira normal. Registrar o ID efetivo até concluir a transferência, inclusive em queda ou novo abandono. Identidade divergente ou bloqueio alheio interrompe a operação. Em perda total, vale a exceção da 004, sem desbloquear a origem.
 
 `review` compara o banco com a lista exportada:
 
@@ -342,7 +351,25 @@ O aceite não tem estado intermediário: vale só para aquele `open`, entra no c
 
 ### Imagens: limites da retirada
 
-A imagem é pública desde o envio, em um endereço com UUID que só aparece quando o artigo sai. Retirar o artigo não a apaga, porque outro pode usá-la. Apagada, ela ainda pode vir por até 24 h do cache da Cloudflare ou do navegador; em urgência, Alfredo limpa o da Cloudflare no painel. A limpeza automática foi dispensada para não guardar mais uma credencial. O bucket não faz parte da restauração do banco: imagem apagada continua apagada.
+A imagem é pública desde o envio. Retirar o artigo não a apaga. Depois de apagada pode vir do cache por até 24 h; em urgência, Alfredo limpa o da Cloudflare no painel.
+
+**Uma chave retirada não volta.** A trava do banco não cancela um `DELETE` em trânsito. A P4m guarda no mesmo bucket de mídia, fora da restauração do banco, um objeto vazio `retired/<sha256 da chave canônica>`, sem metadados próprios, expiração, sobrescrita ou remoção. Em [bucket público](https://developers.cloudflare.com/r2/buckets/public-buckets/) a marca também é pública para quem souber o endereço. Não expor listagem nem aceitar esse prefixo como mídia. Só o job `content` escreve, com a credencial de D2.
+
+**Remoção sob a trava editorial:**
+
+1. Com confirmação e concessão válidas, conferir que nenhuma publicação em nenhum idioma usa a chave no corpo ou na imagem social, inclusive com canal fechado. Exigir visão completa: `getMediaUsage` da v0.7.0 filtra por permissão. Em dúvida, recusar.
+2. Criar a marca com `If-None-Match: *` e confirmar por `GET` assinado no endpoint S3, inclusive se já existia. Sem confirmação, não despachar `DELETE`. Um `PUT` sem resposta pode terminar depois de uma leitura negativa; uma marca tardia sozinha nunca dispara remoção.
+3. Antes de cada `DELETE`, exigir a mesma sessão com a trava, marca confirmada e nova verificação de uso e da concessão original. Queda ou revogação interrompe os próximos passos, sem desfazer a marca. Se o resultado for incerto, informar a chave e falhar; sem repetição automática. Retomar com nova confirmação e todas as conferências, inclusive se a marca já existe. Se a imagem já sumiu, basta confirmar a ausência. Um novo envio usa outro UUID.
+
+**Leitura direta, [sem cache](https://developers.cloudflare.com/r2/reference/consistency/):** para provar ausência, exigir `404 NoSuchKey` por `GET` assinado. Erro ou resposta ambígua bloqueia a operação. Sob a mesma trava, aplicar a regra ao corpo e à imagem social:
+
+| Comando | Conferência |
+| --- | --- |
+| `upload` | Exigir UUID novo e ausência da marca antes do envio. Nunca repetir envio incerto na mesma chave |
+| `publish` | Exigir imagem presente e marca ausente. `HEAD` positivo da imagem ou registro no Scriptum não basta |
+| `review` e `open` | Relatar pendências e faltas. `open` repete a leitura, inclusive com `--origin-lost`, e inclui o resultado na confirmação. Imagem presente e marcada impede abrir enquanto houver a referência. Imagem comprovadamente ausente no restauro, mesmo marcada, só gera aviso |
+
+O [cliente S3 atual](../packages/operations/src/s3.ts) já assina `GET`, `HEAD` e `PUT` condicional. Na P4m, restringir o novo `DELETE` à chave de imagem validada no adaptador de mídia; os jobs de backup não ganham essa operação.
 
 ## 5. Contratos
 
@@ -475,16 +502,16 @@ Rodam no job `content` do Compose: imagem da API, login `portfolio_editor`, `net
 | `content-post publish --post --locale --revision` | Envia à revisão, aprova e publica. Repetir depois de uma falha continua de onde parou | Sim | `revisionId` |
 | `content-post withdraw --post --locale` | Retira do ar | Sim | Chaves das imagens sem uso |
 | `content-media upload --file <imagem>` | Valida, grava no bucket e registra | Não | `key`, `width`, `height` |
-| `content-media remove --key` | Apaga do bucket imagem sem uso | Sim | `key` |
+| `content-media remove --key` | Marca em definitivo e apaga imagem sem uso (RM6); a simulação não grava | Sim | `key` |
 | `content-channel export --restore-id <ID> --out <arquivo>` | Só no passo 2 da restauração vigente: bloqueia, drena e grava ID, idioma, slug, revisão e data de cada publicação | Não | Quantidade |
-| `content-channel review --origin-list <arquivo>` | Compara, sem mudar nada | Não | Os três casos |
+| `content-channel review --origin-list <arquivo>` | Compara, sem mudar nada | Não | Os três casos e a situação das imagens (P4m) |
 | `content-channel open [--accept …]` | Abre o canal | Sim | O que ficou público |
 | `content-channel close [--restored]` | Fecha em até 10 s sem tomar a trava consultiva. Cria a linha se faltar. Com a opção, grava `restored`; sem ela, preserva `restored` ou grava `closed`. Sempre incrementa a versão; preserva identificadores e bloqueio existentes | Não, por ser a saída de emergência | Estado |
 
 - **Origem:** `restored` ou identificadores divergentes exigem em `open` exatamente uma opção: `--origin-list <arquivo>` (mesma lista de `review`) ou `--origin-lost` só em perda total. Pelo roteiro, a opção deve corresponder ao que `merge` registrou. Fora dele, inclusive na cópia física marcada, vale a mesma conferência. Nos demais casos, inclusive primeira abertura sem linha, recusar as duas opções.
 - **Confirmação:** `--dry-run` mostra plano e código; `--confirm <código>` exige o mesmo plano, concessão, estado, versão, lista e revisões. Após as chamadas externas, a transação final de `open` revalida a concessão, depois trava `content_release` com `FOR UPDATE`. Recusa bloqueio, mudança ou linha desaparecida. Se o plano previa ausência, só aceita `INSERT` sem conflito. Grava abertura, identificadores atuais e auditoria juntos e encerra a pendência dessa restauração. `close` anterior à conferência invalida o código, mesmo de `closed` para `closed`; se chegar depois da trava de linha, fecha logo após o commit.
 - **Revogação (RD11):** fixar o ID da concessão inicial. Em cada transação protegida, inclusive nas etapas do Scriptum, o adaptador do host relê essa mesma concessão da organização com `FOR SHARE` na conexão da escrita, antes de travar política ou conteúdo. Exige `owner` ativo até o commit; outra concessão não serve. A autorização prévia da biblioteca não basta. `revoke-grant` mantém a ordem da P3: organização (`FOR NO KEY UPDATE`), concessão (`FOR UPDATE`), commit; só depois toca na política. A edição não trava a organização.
-- **Bucket:** nenhuma transação fica aberta durante a chamada. Revalidar e auditar a autorização de cada envio ou remoção imediatamente antes de despachar. Revogar impede as etapas seguintes, inclusive o registro de mídia, mas não desfaz uma operação externa já despachada. Informar o efeito parcial pela chave.
+- **Bucket:** nenhuma transação fica aberta durante a chamada. Revalidar e auditar separadamente cada envio, criação da marca e remoção imediatamente antes do despacho (RD11). Revogar impede as etapas seguintes, inclusive o registro de mídia, mas não desfaz uma operação já despachada. Informar o efeito parcial pela chave.
 - **Saída:** uma linha JSON no stdout, `{ ok, command, result }` ou `{ ok: false, error: { code, line?, key? } }`. Código `0`, feito ou simulado; `1`, recusado ou falhou, sem efeito parcial além do indicado; `2`, argumento ou arquivo inválido.
 - **Erros:** `invalid_file`, `owner_required`, `not_found`, `conflict`, `slug_changed`, `limit_reached`, `image_missing`, `image_in_use`, `stale_code`, `pending_review`, `media_not_configured`, `unavailable`. Título e texto nunca saem em erro, log ou auditoria.
 
@@ -513,7 +540,7 @@ Categorias e tags são slugs já criados nesse idioma. O corpo aceita CommonMark
 
 ### Primeira promoção
 
-Com a CLI da [P3y integrada](https://github.com/alfredo-petri/portfolio/pull/35) (`4fad5cf5`), exigir antes da produção a verificação dos digests contra o manifesto final selado da P3u. Os rótulos e o aviso `release_manifest_not_verified` da P3y não bastam.
+O [PR #35](https://github.com/alfredo-petri/portfolio/pull/35) (`4fad5cf5`) integrou o código da CLI. Para ativar os slots ou promover em produção, exigir autorização própria, as [pendências da P3](../aicontext/infraestrutura.md#pendências-obrigatórias-antes-do-uso-em-produção-p3o) resolvidas, o [contrato de manutenção](#conferência-depois-de-restaurar) integrado e o ensaio de restauração com slot promovido no mesmo digest (004, 7.2 e T41). Conferir os digests contra o manifesto final selado da P3u; rótulos e `release_manifest_not_verified` não bastam.
 
 1. Criar os diretórios com `systemd-tmpfiles`.
 2. `db:provision-roles`, backup pré-migration e `db:migrate`.
@@ -579,7 +606,7 @@ As rotas fechadas de `page.route` passam a incluir `about`, `experience`, `proje
 | 6.1, 6.4, 8.2 e 11.2 | Quatro logins de banco | Acrescenta `portfolio_editor`, sua matriz de privilégios e sua senha no provisionamento, no pacote `config/` e na restauração |
 | 6.2 | Prontidão e privilégios | A API confere também as migrations do Scriptum; o worker não. Acrescenta a matriz da seção 4, inclusive a leitura de `app.content_release` pelo backup, e o fechamento dos dois pools em paralelo |
 | 6.3, P2-OP-02 | `revoke-grant` termina após gravar a revogação | Em transação seguinte, avança a versão da política do Scriptum e só então sai com 0. A restauração não precisa: não há comando editorial em execução |
-| 8.1, 8.2 | Contagens de `app`, `auth` e `pgboss`; roteiro da P3x | Acrescenta `scriptum` e `app.content_release`, baseline versão 2, barreira antes de exportar, `restored` no `merge` e [conferência](#conferência-depois-de-restaurar) |
+| 8.1, 8.2, T41 | Contagens de `app`, `auth` e `pgboss`; roteiro da P3x | Acrescenta `scriptum` e `app.content_release`, baseline versão 2, prova de manutenção nas duas topologias, barreira editorial, `restored` no `merge` e [conferência](#conferência-depois-de-restaurar) |
 | 7.1, 10.2 | E2E nas imagens de release; Lighthouse no build estático e no digest real atrás do Nginx | Mantém essas provas. `ci` exige também o [job da imagem de teste](#imagem-real-e-imagem-de-teste), RF1, RF2 e comparação por página. A imagem de teste só supre páginas ou estados ausentes da real; nunca é publicada |
 | 10.2, 10.3 | Três rotas de RUM; orçamento da Home | Novas rotas e orçamentos por página; o teto da Home não muda |
 
@@ -655,12 +682,12 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-25 | Migração em banco vazio, sobre a versão atual, repetida, simultânea e interrompida; sem as tabelas, API em `503` e worker em `200`; imagem anterior funciona no banco novo | RD1 | P4f | banco |
 | CA-26 | Catálogo igual à seção 4 por tabela, coluna e verbo, para mais e para menos. Cada comando com login real, inclusive rascunho com proposta pendente. Conferir `RETURNING last_position` no contador e `INSERT` puro em `events`. Em eventos, transições e histórico, somente `INSERT`, inclusive identidades; negar leitura até de `id` e `position` dos eventos. Negar ao editorial `UPDATE` de `revoked_at`, contato, sessões, filas e DDL; à API e ao worker, escrita de conteúdo. Contagens e `pg_dump` pelo backup, incluindo `app.content_release` | RD2 | P4f, P4g, P4n, P4p, P4m | banco |
 | CA-27 | Backup e restauração com artigos nos dois idiomas; backup pré-migration com a imagem nova e banco ainda sem `scriptum`; baseline versões 1 e 2; alvo com `scriptum` não é vazio; contagem divergente falha | RD3 | P4f | banco, Docker |
-| CA-28 | Após backup, pausar retirada admitida antes do commit. Passo 2 barra nova edição, espera a retirada e exporta sem o artigo. Tentar cada mutação em outro job entre exportação e isolamento e após queda: nenhuma grava; `close` e revogação funcionam. Retomar com o mesmo ID; lista trocada ou ID alheio bloqueiam. Só abandono antes da troca devolve edição. No destino, página, busca, feed e sitemap não expõem conteúdo antes da conferência. `open` recusa até refazer retirada e resolver revisão divergente; conferir auditoria, perda total e eliminações `pending`, `done`, `denied` como na P3 | RD4, RD9 | P4p, P4m | banco, Docker |
+| CA-28 | Após backup, pausar retirada antes do commit. Com a manutenção de CA-45, barrar nova edição, esperar a retirada e exportar sem o artigo. Até o isolamento, inclusive após queda, nenhuma edição confirma; `close` e revogação funcionam. Retomar com o mesmo ID; lista trocada ou ID alheio bloqueiam. No destino, página, busca, feed e sitemap não expõem conteúdo antes da conferência. `open` recusa até refazer retirada e resolver revisão divergente; conferir auditoria, perda total e eliminações `pending`, `done`, `denied` como na P3 | RD4, RD9 | P4p, P4m | banco, Docker |
 | CA-29 | Conexões derrubadas durante o `BEGIN`, uma a uma, em número maior que o dobro do pool: depois, 4 leituras simultâneas ainda são atendidas. Com o pool preso, contato e prontidão respondem | RD5 | P4g | banco |
 | CA-30 | Com a web real: promoção, drenagem, rollback e queda da API sob leitura contínua, sem erro enquanto houver slot pronto; um slot que responde `503` ou trava leva ao outro dentro dos 2 s da página, mesmo com o cache vazio; web nova com API antiga e o inverso | RD6 | P4i | Docker |
-| CA-31 | Canal nos dois slots: só o UID da web conecta; sem contato, autenticação, administração ou TCP; validador recusa variável, montagem ou slot errado. Primeira promoção: digest divergente bloqueia; simular troca efetiva com saída `3` por outro serviço e provar que não se promove o próximo nem se repete a troca | RD6, RD8 | P4h | Node, Docker |
+| CA-31 | Canal nos dois slots: só o UID da web conecta; sem contato, autenticação, administração ou TCP; validador recusa variável, montagem ou slot errado. Promoção: sem contrato de manutenção, ensaio ou digest correto, bloquear. Simular troca efetiva com saída `3` por outro serviço e provar que não se promove o próximo nem se repete a troca | RD6, RD8 | P4h | Node, Docker |
 | CA-32 | Artigos e termos: saída, códigos, auditoria, sem `owner`, código vencido, slug alterado, revisão antiga, tradução, 301ª publicação e falha entre aprovar e publicar. Markdown: blocos, linha da recusa e campo extra. Revogar entre autorização e transação do Scriptum impede escrita; repetir após falha no avanço da política | RD7, RD8, RD11, RB11 | P4n | Node, banco |
-| CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Publicação: retirar o artigo, apagar a imagem e publicar de novo o texto antigo é recusado, ainda que o cache e o registro respondam; o mesmo com a imagem social. Restauração que traz artigo com imagem apagada: listada em `open`. Remoção: em uso recusada, sem uso apagada, cruzada com uma publicação. Página: objeto ausente e sem `R2_PUBLIC_URL`, sem deslocamento. Credencial ausente dos outros serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
+| CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Remoção em uso recusada; sem uso, marcada antes de apagar. Republicar revisão antiga com imagem apagada falha, apesar do cache e do registro. Repetir com imagem social e com a corrida de CA-47. Página sem objeto ou sem `R2_PUBLIC_URL`: sem deslocamento. Marca vazia, sem listagem pública; credencial ausente dos demais serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
 | CA-34 | axe, teclado, foco, alvos, 320 px, zoom, movimento reduzido e contraste em todas as páginas e estados. Leitor de tela por roteiro humano no PR | RA1, RA2, RA3, RA4, RA5, RA6 | Cada fatia com página | navegador |
 | CA-35 | RF1 e RF2 conforme seção 7 desde cada entrega, incluindo build estático em RF1. Relatório com ausências na real e todas as amostras. Página de erro rápida ou `200` sem o conteúdo esperado reprova | RF1, RF2 | P4r, cada fatia com página, P4o | navegador |
 | CA-36 | Sem linha, `closed`, `restored`, outro cluster ou OID: `409`; ilegível: `503`. Primeira abertura sem origem; linha sumida, conflito de criação ou código vencido recusam. `merge` mesmo sem linha no backup ou no mesmo banco exige conferência. Cópia física aberta, IDs iguais: `close --restored`, depois `close` comum, ainda `restored`; `open` sem conferência ou com opção indevida falha. `close` e `export` sem `owner`. Pausar `open`, `publish` ou `remove`: `close` termina em até 10 s e invalida `open`; após a trava de linha, fecha em seguida | RD9 | P4g, P4p, P4m | banco, Docker |
@@ -672,6 +699,9 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-42 | Dados estruturados: `WebSite` na Home; `Person` em Sobre; `BlogPosting` no artigo, com datas, idioma e imagem quando houver. Campo ausente no conteúdo não aparece no JSON, e JSON-LD válido nos dois idiomas | RX5 | P4b, P4j, P4k | Node |
 | CA-43 | Pausar `open` antes da transação final (P4p) e no bucket (P4m): revogar termina antes de soltar a espera; mesmo com novo `owner`, a confirmação falha e o canal fica fechado. Inverter: com a concessão já travada, a escrita confirma antes da revogação, sem deadlock. Repetir nas etapas de publicação e mídia, inclusive após despacho ao bucket | RD11 | P4n, P4p, P4m | banco, Docker |
 | CA-44 | Conferir montagens reais do job e do roteiro. Recusar gate ausente, arquivo extra, link, entrada gravável, troca de UID e montagem de `$WORK`; o job não lê outros arquivos da restauração | RD7 | P4n, P4p | Docker |
+| CA-45 | T41 no Compose anterior e com slot promovido pela CLI, outro drenando, órfão e reinício. Disputar a manutenção com CLI e timers; simular inspeção falha, queda e reboot. Sem prova, nenhuma exportação final. Com prova, tentar confirmar eliminação nos dois slots após o lote e até o isolamento: nada confirma, o worker não volta e nenhuma mensagem eliminada reaparece. Conferir cobertura, backup final e restauração | RD4, RD9 | P4p | banco, Docker |
+| CA-46 | Interromper abandono antes e depois de `leave_host`, na subida da origem e após limpar o bloqueio. Retomar sem reabrir o canal. Com origem que não sobe, reservar outro ciclo, testar transferência sem intervalo e recusar o roteiro antigo, identidade trocada e abandono após `$DONE` | RD9 | P4p | banco, Docker |
+| CA-47 | Reter `DELETE` após despacho, perder a sessão, restaurar backup anterior. Mesmo com `HEAD` positivo, `publish` e `open` recusam a referência e `review` aponta a pendência. Soltar `DELETE`: falta listada, abertura permitida, republicação recusada. Reter também o `PUT` da marca: queda, revogação, conflito, erro e timeout; sem prova não há `DELETE`. Se houve publicação antes da marca tardia, nova tentativa recusa por uso. Repetir sem uso e com nova autorização não reutiliza a chave | RM6 | P4m | banco, Docker |
 
 **Primeiro teste a falhar (P4a):** em `routes.test.ts`, "omits the Portuguese alternate when a page exists only in English". Ele falha pela asserção, porque o registro atual sempre emite os dois idiomas.
 
@@ -689,15 +719,15 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 | **P4e** Rotas de RUM no gateway | Lista fechada ampliada | — | `apps/rum-gateway/src/rum` | Depois do corte |
 | **P4f** Scriptum no banco | Schema, migração, privilégios dos papéis atuais, prontidão da API, backup e restauração | PR #36 | `packages/{db,operations}`, `apps/api/src/health` | Depois do corte |
 | **P4g** Leitura editorial | Política, registro de blocos, canal opcional na API, trava com privilégios de API e backup, encerramento, medição da lista | P4f | `packages/{content,access,db}`, `apps/api` | Canal desligado |
-| **P4h** Canal na infraestrutura | Diretório, ACL, Compose, validador, ambientes da CI e a exigência das duas variáveis, no mesmo PR; ordem de promoção com #35 integrado | P4g, PR #41 | `infra/{compose,tmpfiles.d,deploy}`, `scripts/release-e2e*`, configuração de `apps/{api,web}` | Depois do corte |
+| **P4h** Canal na infraestrutura | Diretório, ACL, Compose, validador, ambientes da CI e as duas variáveis no mesmo PR; ordem de promoção | P4g, PR #41; ativação sujeita à seção 5 | `infra/{compose,tmpfiles.d,deploy}`, `scripts/release-e2e*`, configuração de `apps/{api,web}` | Depois do corte |
 | **P4q** Cliente do canal | Cliente, troca de slot, cache e pausa, sem nenhuma rota | P4g | `apps/web/src/server/content` | Sem mudança visível |
 | **P4i** Web sob demanda | Rotas só no Node, `build-info`, cabeçalhos, RUM | P4r, P4e, P4h, P4q | `apps/web/src/{server,site,rum}`, `astro.config.ts`, `docker` | Depois do corte |
 | **P4j** Blog | Lista, busca, filtros, artigo, estados, medição de tempo e memória | P4i | `apps/web/src/features/blog` | Depois da P4p |
 | **P4k** Descoberta | Feed, sitemap de artigos, JSON-LD, artigos na Home | P4j, P4d | `apps/web/src/{server,components,features}` | Depois da P4p |
 | **P4l** Formulário | Tela, chave, estados, aviso e `CONTACT_FORM_ENABLED` | P4d, P4i | `apps/web/src/features/contact`, `packages/contact`, `infra/compose` | Depois do corte e de D3 |
 | **P4n** Comando editorial | `content-post`, login `portfolio_editor`, job, trava e consulta do bloqueio, revalidação e revogação; senha nova em `config/` e no roteiro | P4h | `packages/{content,db,operations}`, `infra/compose`, guia de infraestrutura | Depois do corte |
-| **P4p** Abertura do canal | `content-channel`, barreira, lista isolada, `restored` no `merge`, `verify`, retomada e abandono no roteiro | P4k, P4n | `packages/{content,operations}`, `infra/compose`, guia de infraestrutura | **Libera o blog** |
-| **P4m** Mídia | `MediaStorage`, bloco de imagem, `content-media`, conferência na publicação | P4j, P4n, P4p | `packages/media`, `packages/content`, `apps/web/src/features/blog`, `infra/{env,compose}` | Depois de D2 |
+| **P4p** Abertura do canal | `content-channel`, barreira, lista isolada, `restored` no `merge`, `verify`, retomada e abandono no roteiro | P4k, P4n, contrato de manutenção integrado da P3 | `packages/{content,operations}`, `infra/compose`, guia de infraestrutura | Permite abrir o blog após o corte autorizado |
+| **P4m** Mídia | `MediaStorage`, bloco de imagem, `content-media`, marca permanente e conferência na publicação e no restauro | P4j, P4n, P4p | `packages/media`, `packages/content`, `apps/web/src/features/blog`, `infra/{env,compose}` | Depois de D2 |
 | **P4o** Fechamento | E2E completo, repetição das medições, roteiro humano, guias | Todas | `apps/web/e2e`, `scripts`, guias | — |
 
 As naturezas de teste de cada fatia são as das linhas dela na matriz.
@@ -708,9 +738,9 @@ As naturezas de teste de cada fatia são as das linhas dela na matriz.
 
 **Canal aberto só em teste:** da P4i à P4k ainda não existe comando de abertura. Uma fixture em `packages/content/src/testing`, fora do pacote de produção, grava a trava. Ela recusa banco que não seja `portfolio_test_*` nem o do E2E, reconhecido por um comentário que só o harness grava.
 
-**A `main` continua implantável a cada merge:** o canal é opcional até a P4h, e entre a P4i e a P4p o contêiner responde `503` no blog, sem link para ele. Se D4 for "esperar a P5", P4n, P4p e P4m passam para ela.
+**Compatibilidade:** o canal é opcional até a P4h, e entre a P4i e a P4p o contêiner responde `503` no blog, sem link para ele. Se D4 for "esperar a P5", P4n, P4p e P4m passam para ela.
 
-**Dependência da P3:** nenhuma fatia espera o corte para ser integrada. Entre a release candidata da P3 e o fim da janela de contingência, só entra fatia da P4 com liberação da sessão principal, para não mudar o digest ensaiado.
+**Dependência da P3:** desenvolvimento e ensaios isolados não exigem corte real. Integrar código não autoriza ativação. Entre a release candidata da P3 e o fim da contingência, só entra fatia da P4 com liberação da sessão principal, para não mudar o digest ensaiado. P4o confere a regra de [congelamento e reativação](#o-que-muda-com-o-corte).
 
 ## 10. Riscos, alternativas e migração
 
@@ -756,7 +786,7 @@ Experiência em página própria e perfil, experiência e projetos em arquivos a
 ### Migração e reversão
 
 - URLs e banco só recebem acréscimos. A imagem anterior funciona com o banco novo.
-- **Antes do corte:** `git revert` da fatia; a Vercel republica. **Depois:** voltar os slots ao digest anterior; o blog passa a `404`, e o schema continua no backup.
+- **Antes do corte:** `git revert` da fatia; a Vercel republica se os deploys estiverem ativos. **Depois:** voltar os slots ao digest anterior; o blog passa a `404`, e o schema continua no backup.
 - **Sem deploy:** `CONTACT_FORM_ENABLED=false` e reinício da web, `content-post withdraw` ou `content-channel close`.
 - **SemVer:** `minor` por fatia com efeito para quem usa ou opera. As notas da P4f e da P4n pedem repetir `db:provision-roles` e `db:migrate`; a da P4n avisa da senha nova.
 
