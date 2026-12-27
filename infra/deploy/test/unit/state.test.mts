@@ -23,6 +23,7 @@ import {
   assertPromotionAllowed,
   DEPLOYMENT_LOCK_UNAVAILABLE,
   DEPLOYMENT_LOCKED,
+  LATE_COMMAND_RUNNING,
   OrchestratorError,
   PROMOTION_BLOCKED_BY_DRAINING,
   parseActiveSlotFromUpstreams,
@@ -704,6 +705,89 @@ setInterval(() => {}, 1000)
       owner.kill("SIGKILL")
       process.kill(orphan, "SIGKILL")
     }
+  })
+
+  it("waits for the commands of a dead owner, and names them when they do not end in time", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-slot-state-"))
+    directories.push(directory)
+    const at = (name: string) => pathToFileURL(join(import.meta.dirname, "../..", name)).href
+    const script = join(directory, "owner.mts")
+    writeFileSync(
+      script,
+      `import { runProcess } from "${at("process.mts")}"
+import { StateStore } from "${at("state.mts")}"
+const release = await new StateStore({ directory: process.argv[2] }).acquireLock("owner")
+const command = runProcess("sh", ["-c", "echo $$ > \\"$1\\"; sleep 60 & wait", "sh", process.argv[2] + "/pid"],
+  { env: process.env, timeoutMs: Number(process.argv[3]), label: "sh" })
+await command.catch(() => release())
+`
+    )
+    const start = async (timeoutMs: number) => {
+      rmSync(join(directory, "pid"), { force: true })
+      const owner = spawn(process.execPath, [script, directory, String(timeoutMs)], {
+        stdio: "ignore",
+      })
+      const closed = once(owner, "close")
+      while (!existsSync(join(directory, "pid")) || !readFileSync(join(directory, "pid"), "utf8")) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      return { owner, closed, pid: Number(readFileSync(join(directory, "pid"), "utf8")) }
+    }
+    const refusal = async (): Promise<number[]> => {
+      const store = new StateStore({ directory, lateCommandTimeoutMs: 300 })
+      const error: unknown = await store.acquireLock("next").then(
+        () => undefined,
+        (caught: unknown) => caught
+      )
+      assert.ok(error instanceof OrchestratorError)
+      assert.equal(error.code, LATE_COMMAND_RUNNING)
+      const commands = error.details["commands"] as { pid: number; command: string }[]
+      assert.ok(commands.some(({ command }) => command === "sleep 60"))
+      return commands.map(({ pid }) => pid)
+    }
+    // Killed, or gave up at its limit and left a grandchild behind.
+    for (const ending of ["killed", "gave up"] as const) {
+      const { owner, closed, pid } = await start(ending === "killed" ? 60_000 : 300)
+      if (ending === "killed") owner.kill("SIGKILL")
+      await closed
+      if (ending === "gave up") {
+        // A command that timed out took its whole session: nothing holds the lock of the commands.
+        const immediate = new StateStore({ directory, lateCommandTimeoutMs: 300 }).acquireLock(
+          "next"
+        )
+        setTimeout(() => {
+          try {
+            process.kill(pid, "SIGKILL")
+          } catch {
+            // It already ended.
+          }
+        }, 300)
+        await (
+          await immediate
+        )()
+        continue
+      }
+      const pids = await refusal()
+      assert.ok(pids.includes(pid))
+      // The refusal frees the deployment lock.
+      await refusal()
+      const patient = new StateStore({ directory, lateCommandTimeoutMs: 20_000 }).acquireLock(
+        "next"
+      )
+      setTimeout(() => {
+        pids.forEach((entry) => {
+          try {
+            process.kill(entry, "SIGKILL")
+          } catch {
+            // It already ended.
+          }
+        })
+      }, 300)
+      await (
+        await patient
+      )()
+    }
+    assert.equal(statSync(join(directory, ".deploy.children.flock")).mode & 0o777, 0o600)
   })
 
   it("never overlaps owners while processes acquire and release continuously", async () => {

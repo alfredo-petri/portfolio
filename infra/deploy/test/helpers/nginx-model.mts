@@ -20,6 +20,8 @@ import {
   type EdgeService,
   type Slot,
 } from "../../state.mts"
+import { dockerIdOf, isAmong, refersTo } from "./container-reference.mts"
+import type { VirtualTime } from "./virtual-time.mts"
 
 const EDGE_SERVICES = ["web", "api", "rum"] as const
 
@@ -52,6 +54,7 @@ type ModelState = {
 
 export type NginxModelOptions = {
   readonly includePath: string
+  readonly time: VirtualTime
   readonly file?: string
   readonly workerCount?: number
   // Duration of the n-th configuration cycle (from 1), between reading the include and creating the
@@ -144,7 +147,7 @@ export class NginxModel {
       const slots = this.readInclude()
       const cycle = ++this.cycles
       const duration = this.options.cycleMs?.(cycle) ?? 0
-      if (duration > 0) await new Promise((resolve) => setTimeout(resolve, duration))
+      if (duration > 0) await this.options.time.sleep(duration)
       if (this.disposed) return
       if (this.options.cycleApplies?.(cycle) !== false) this.finishCycle(slots)
     }
@@ -189,7 +192,7 @@ export class NginxModel {
   }
 
   private find(containerId: string) {
-    return this.state.containers.find((entry) => entry.containerId === containerId)
+    return this.state.containers.find((entry) => refersTo(containerId, entry.containerId))
   }
 
   private require(containerId: string) {
@@ -305,36 +308,42 @@ export class NginxModel {
       return instance
     },
     waitReady: async (instance, timeoutMs) => {
-      const deadline = Date.now() + timeoutMs
+      const { time } = this.options
+      const deadline = time.now() + timeoutMs
       for (;;) {
         const health = this.unobservable.has(instance.containerId)
           ? "unavailable"
           : (this.find(instance.containerId)?.health ?? "stopped")
         if (health === "stopped") throw new Error("edge container exited before readiness")
         if (health === "ready") return true
-        if (Date.now() >= deadline) {
+        if (time.now() >= deadline) {
           if (health !== "unavailable") {
             throw new Error(`edge container did not become ready: ${health}`)
           }
           throw new OrchestratorError(SLOT_OBSERVATION_FAILED, "could not probe the edge container")
         }
-        await new Promise((resolve) => setTimeout(resolve, 5))
+        await time.spend(5)
       }
     },
     isAlive: async ({ containerId }) => {
       if (this.unobservable.has(containerId)) throw new Error("docker inspect failed: daemon error")
       return (this.find(containerId)?.health ?? "stopped") !== "stopped"
     },
-    liveInSlot: async ({ service, slot }) => {
+    liveInSlot: async ({ service, slot, except = [] }) => {
       if (this.listingFails) throw new Error("docker ps failed: daemon error")
       return this.state.containers
         .filter(
-          (entry) => entry.service === service && entry.slot === slot && entry.health !== "stopped"
+          (entry) =>
+            entry.service === service &&
+            entry.slot === slot &&
+            entry.health !== "stopped" &&
+            !isAmong(except, entry.containerId)
         )
         .map(({ containerId, digest, generation }) => ({
           service,
           slot,
           containerId,
+          dockerId: dockerIdOf(containerId),
           digest,
           generation,
         }))
@@ -344,15 +353,21 @@ export class NginxModel {
       if ((this.find(containerId)?.health ?? "stopped") !== "stopped") this.signal(containerId)
       return true
     },
-    removeStopped: async ({ service, keep, recorded }) => {
+    removeStopped: async ({ service, keep, recorded, intentSlots = [] }) => {
       const removed: { containerId: string; diagnostic: string }[] = []
       const failures: { containerId: string; error: string }[] = []
+      const leftBehind: { containerId: string; name: string; slot?: string }[] = []
       const listed = this.containersOf(service)
         .filter((entry) => !entry.alive)
         .map((entry) => entry.containerId)
-      for (const containerId of new Set([...listed, ...recorded])) {
-        const container = this.find(containerId)
-        if (keep.includes(containerId) || !container) continue
+      for (const container of new Set([...listed, ...recorded].map((name) => this.find(name)))) {
+        if (!container || isAmong(keep, container.containerId)) continue
+        const { containerId } = container
+        const proved = isAmong(recorded, containerId) || intentSlots.includes(container.slot)
+        if (!proved) {
+          leftBehind.push({ containerId, name: containerId, slot: container.slot })
+          continue
+        }
         const alive = container.health !== "stopped"
         if (alive || this.removalFails) {
           failures.push({ containerId, error: alive ? "is running" : "daemon error" })
@@ -362,7 +377,7 @@ export class NginxModel {
         this.save()
         removed.push({ containerId, diagnostic: `output of ${containerId}` })
       }
-      return { removed, failures }
+      return { removed, failures, leftBehind }
     },
   }
 }

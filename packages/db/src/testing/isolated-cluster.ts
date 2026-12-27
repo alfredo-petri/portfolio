@@ -2,6 +2,8 @@ import { spawnSync } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 
+import { captureLogUntilMarker } from "./server-log.ts"
+
 const SCRIPT = fileURLToPath(new URL("../../scripts/test-postgres.sh", import.meta.url))
 
 export type CommandResult = { status: number | null; stdout: string; stderr: string }
@@ -10,8 +12,8 @@ export type IsolatedCluster = {
   adminUrl: string
   // Runs a command inside the container, with the given variables only in its environment.
   exec: (command: string[], env?: Record<string, string>) => CommandResult
-  // Everything the server has logged so far.
-  serverLog: () => string
+  // Everything the server has logged up to a marker that was causally emitted after those events.
+  serverLogUntil: (marker: string) => Promise<string>
   stop: () => void
 }
 
@@ -41,13 +43,11 @@ export const startIsolatedCluster = (): IsolatedCluster => {
       )
       return { status, stdout, stderr }
     },
-    serverLog: () => {
-      const { stdout, stderr } = spawnSync("docker", ["--context", context, "logs", container], {
-        encoding: "utf8",
-        maxBuffer: 64 * 1024 * 1024,
-      })
-      return stdout + stderr
-    },
+    serverLogUntil: (marker) =>
+      captureLogUntilMarker(
+        { command: "docker", args: ["--context", context, "logs", "--follow", container] },
+        { marker }
+      ),
     stop: () => void script("stop"),
   }
 }
