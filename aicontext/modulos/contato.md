@@ -1,6 +1,6 @@
 # Contato
 
-**Implementado na P2 ([Spec 003](../../specs/003-api-worker.md)):** API Fastify e worker. O formulário React isolado, com React Hook Form e o mesmo schema Zod, pertence à spec das páginas públicas.
+**Implementado na P2 ([Spec 003](../../specs/003-api-worker.md)):** API Fastify e worker. O formulário React isolado, com React Hook Form e o mesmo schema Zod, pertence à [Spec 005](../../specs/005-site-publico.md), com aprovação pendente.
 
 | Campo | Regra |
 | --- | --- |

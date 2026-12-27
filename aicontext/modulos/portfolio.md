@@ -1,6 +1,6 @@
 # Portfólio público
 
-**Objetivo:** ajudar engenheiros e gestores a avaliar trajetória, resultados e decisões técnicas. Existe uma Home inicial. Apresentação, Sobre, Projetos e Blog são planejados.
+**Objetivo:** ajudar engenheiros e gestores a avaliar trajetória, resultados e decisões técnicas. Existe uma Home inicial. Apresentação, Sobre, Projetos e Blog são planejados. Proposta na [Spec 005](../../specs/005-site-publico.md), com aprovação pendente.
 
 - Home: apresentação profissional, especialidades, projetos em destaque, experiência resumida, últimos artigos e contato. Sobre aprofunda histórico, credenciais relevantes e links profissionais.
 - Projetos: showcase filtrável por tecnologia, com links opcionais e destaque. Modelo planejado: `slug`, `title`, `description`, `stack: string[]`, `links: {github?, live?}`, `featured: boolean`, `type: web | mobile | api | library | other`. Conteúdo por idioma, stack compartilhada. Grid inicial 1/2/3 colunas com cards flat e `gap-4`, respeitando a variante selecionada.
