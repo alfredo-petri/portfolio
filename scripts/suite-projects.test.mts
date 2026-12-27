@@ -189,7 +189,7 @@ describe("check of what ran", () => {
 })
 
 describe("output of the runners", () => {
-  it("reads node --test, with a file that does not load and one without tests", () => {
+  it("reads node --test, with shared tests, a file that does not load and one without tests", () => {
     const directory = mkdtempSync(join(tmpdir(), "suite-reporter-"))
     try {
       const sources = {
@@ -201,10 +201,18 @@ describe("output of the runners", () => {
           })`,
         "crash.test.mjs": `throw new Error("does not load")`,
         "empty.test.mjs": "",
+        "shared.mjs": `import { it } from "node:test"
+          export const contract = (name) => it(name, () => {})`,
+        "x.test.mjs": `import { contract } from "./shared.mjs"
+          await new Promise((done) => setTimeout(done, 200))
+          contract("slow model")`,
+        "y.test.mjs": `import { contract } from "./shared.mjs"
+          contract("fast adapter")
+          contract("fast fixture")`,
       }
-      const files = Object.entries(sources).map(([name, source]) => {
+      const files = Object.entries(sources).flatMap(([name, source]) => {
         writeFileSync(join(directory, name), source)
-        return join(directory, name)
+        return name.includes(".test.") ? [join(directory, name)] : []
       })
       const output = join(directory, "output")
       const reporter = join(ROOT, "scripts/suite-reporter.mts")
@@ -213,18 +221,23 @@ describe("output of the runners", () => {
       spawnSync(
         process.execPath,
         [
-          ...["--test", `--test-reporter=${reporter}`, `--test-reporter-destination=${output}`],
+          ...["--test", "--test-concurrency=2"],
+          ...[`--test-reporter=${reporter}`, `--test-reporter-destination=${output}`],
           ...files,
         ],
         { env }
       )
-      const [first, crash, empty] = parseNode(readFileSync(output, "utf8"))
+      const reports = parseNode(readFileSync(output, "utf8"))
+      const [first, crash, empty, slow, fast] = reports
+      assert.equal(reports.length, files.length)
       assert.deepEqual([first?.tests, first?.failed, first?.skipped], [4, 1, 1])
       assert.ok((first?.durationMs ?? 0) > 0)
       assert.equal(first?.failures[0]?.name, "fails")
       assert.match(first?.failures[0]?.message ?? "", /broken rule/)
       assert.deepEqual([crash?.tests, crash?.failed], [0, 1])
       assert.deepEqual([empty?.tests, empty?.failed], [0, 0])
+      // Tests of a shared contract count for the file that runs them.
+      assert.deepEqual([slow?.tests, fast?.tests], [1, 2])
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }

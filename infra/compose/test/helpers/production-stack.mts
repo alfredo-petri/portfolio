@@ -1,7 +1,7 @@
 // The production Compose file as a disposable project: real images and the repository files in place
 // of /opt/portfolio, with an implicit TLS mail server in place of the relay.
 import { spawnSync } from "node:child_process"
-import { chmodSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import {
@@ -257,6 +257,13 @@ export class ProductionStack {
     return this.compose(["config", "--services"])
       .stdout.split("\n")
       .filter((name) => name && name !== RELAY)
+  }
+
+  // The services whose images come from a registry.
+  externalServices(): string[] {
+    const local = Object.values(this.options.images ?? {})
+    const { services } = JSON.parse(readFileSync(this.file, "utf8")) as RenderedCompose
+    return Object.keys(services).filter((name) => !local.includes(String(services[name]?.image)))
   }
 
   inspect(service: string, format: string): string | undefined {

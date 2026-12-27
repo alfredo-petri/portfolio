@@ -146,7 +146,7 @@ export const PROJECTS: readonly Project[] = [
     runner: "node",
     summary: "Compose stacks, telemetry, firewall and units under systemd in containers",
     include: ["infra/compose/test/integration/*.test.mts"],
-    division: { kind: "shards", total: 3 },
+    division: { kind: "shards", total: 5 },
     concurrency: 1,
     needs: { docker: true },
     timeout: 20,

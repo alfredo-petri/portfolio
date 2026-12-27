@@ -55,33 +55,43 @@ class Collector {
   }
 }
 
-export const parseNode = (lines: string): FileReport[] => {
-  const collector = new Collector()
-  const suites: NodeResult[] = []
+// A test defined by a helper carries the path of the helper. Node writes the files one after the other,
+// even when they run together, and closes each one with its total or with its own failure.
+const byEntry = (lines: string): Map<string, NodeResult[]> => {
+  const entries = new Map<string, NodeResult[]>()
+  let open: NodeResult[] = []
   for (const line of lines.split("\n").filter(Boolean)) {
     const result = JSON.parse(line) as NodeResult
-    const report = collector.file(result.file)
-    if (result.kind === "file") report.durationMs = result.durationMs
-    else if (result.kind === "suite") suites.push(result)
-    else if (result.name === result.file) {
-      // Node reports a file without tests, or one that did not load, as a test with its path.
-      if (result.status === "failed") {
-        report.failed += 1
-        report.failures.push({ name: "(the file)", message: result.message ?? "" })
-      }
-    } else {
-      collector.test(result.file, result.status, {
-        name: result.name,
-        message: result.message ?? "",
-      })
-    }
+    open.push(result)
+    if (result.name !== result.file) continue
+    entries.set(result.file, [...(entries.get(result.file) ?? []), ...open])
+    open = []
   }
-  // A failed hook leaves a failed suite and maybe no failed test.
-  for (const { file, name, status, message = "" } of suites) {
-    const report = collector.file(file)
-    if (status !== "failed" || report.failures.length > 0) continue
-    report.failed += 1
-    report.failures.push({ name, message: message.slice(0, MESSAGE_LIMIT) })
+  for (const result of open) entries.set(result.file, [...(entries.get(result.file) ?? []), result])
+  return entries
+}
+
+export const parseNode = (lines: string): FileReport[] => {
+  const collector = new Collector()
+  for (const [entry, results] of byEntry(lines)) {
+    const report = collector.file(entry)
+    for (const { kind, name, status, durationMs, message = "" } of results) {
+      if (kind === "file") report.durationMs = durationMs
+      else if (kind === "suite") continue
+      else if (name !== entry) collector.test(entry, status, { name, message })
+      else if (status === "failed") {
+        // Node reports a file without tests, or one that did not load, as a test with its path.
+        report.failed += 1
+        report.failures.push({ name: "(the file)", message })
+      }
+    }
+    // A failed hook leaves a failed suite and maybe no failed test.
+    const suite = results.find(({ kind, status }) => kind === "suite" && status === "failed")
+    if (suite && report.failures.length === 0) {
+      report.failed += 1
+      const message = (suite.message ?? "").slice(0, MESSAGE_LIMIT)
+      report.failures.push({ name: suite.name, message })
+    }
   }
   return collector.reports()
 }
