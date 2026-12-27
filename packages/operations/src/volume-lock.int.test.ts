@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
+import { DOCKER_DEADLINE, runGroup } from "./testing/processes.ts"
 import { readRunbook } from "./testing/runbook.ts"
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url))
@@ -23,20 +24,22 @@ describe("lock of the restored volume (Spec 004, 8.2, T41)", () => {
   let postgres: string
 
   const bash = (command: string) =>
-    spawnSync("bash", ["-uc", `. "$SCRIPT"\n${command}`], {
-      encoding: "utf8",
+    runGroup("bash", ["-euc", `. "$SCRIPT"\n${command}`], {
       timeout: 120_000,
       env: { PATH: process.env.PATH, HOME: process.env.HOME, SCRIPT: join(root, "script.sh") },
     })
   const docker = (...args: string[]) =>
-    spawnSync("docker", ["--context", CONTEXT, ...args], { encoding: "utf8", timeout: 120_000 })
+    spawnSync("docker", ["--context", CONTEXT, ...args], {
+      encoding: "utf8",
+      ...DOCKER_DEADLINE,
+    })
   const dockerOk = (...args: string[]): string => {
     const result = docker(...args)
     expect(result.status, result.stderr).toBe(0)
     return result.stdout.trim()
   }
-  const startRestored = (): void => {
-    const started = bash("start_restored")
+  const startRestored = async (): Promise<void> => {
+    const started = await bash("start_restored")
     expect(started.status, started.stderr).toBe(0)
   }
   const isReady = (name: string): boolean =>
@@ -73,6 +76,7 @@ describe("lock of the restored volume (Spec 004, 8.2, T41)", () => {
     postgres = /^PG_IMAGE='(.+)'$/m.exec(script)![1]!
     for (const [from, to] of [
       [/^CTX=\S+/m, `CTX=${CONTEXT}`],
+      [/^WORK=\S+/m, `WORK=${join(root, "work")}`],
       [/^KEYS=\S+/m, `KEYS=${join(root, "keys")}`],
       [/^NEW=\S+/m, `NEW=${restored}`],
       ["src=/opt/portfolio/", `src=${ROOT}`],
@@ -83,6 +87,7 @@ describe("lock of the restored volume (Spec 004, 8.2, T41)", () => {
       script = script.replace(from, to)
     }
     writeFileSync(join(root, "script.sh"), `${script}\n`)
+    writeFileSync(join(root, "work.id"), `${id}\n`)
     const compose = readFileSync(join(ROOT, "infra/compose/compose.production.yml"), "utf8")
     const service = /^ {2}postgres:\n(?: {4}.*\n|\n)+/m.exec(compose)![0]
     expect(service).toContain(`entrypoint:\n      - /bin/sh\n      - ${LOCK}\n`)
@@ -96,8 +101,8 @@ describe("lock of the restored volume (Spec 004, 8.2, T41)", () => {
     rmSync(root, { recursive: true, force: true })
   })
 
-  it("keeps the server of the stack out while the restored database runs", () => {
-    startRestored()
+  it("keeps the server of the stack out while the restored database runs", async () => {
+    await startRestored()
     until("the restored database", () => isReady(restored))
     sql(restored, "create table marker as select 'restored' as name")
     const rival = docker("run", "--rm", ...stackArguments(stack))
@@ -106,7 +111,7 @@ describe("lock of the restored volume (Spec 004, 8.2, T41)", () => {
     expect(sql(restored, "insert into marker values ('after') returning name")).toContain("after")
   }, 180_000)
 
-  it("keeps the restored database out while the stack uses its volume, and back in later", () => {
+  it("keeps the restored database out while the stack uses its volume, and back in later", async () => {
     // Step 8 of the guide: the container goes away and the volume becomes the one of the stack.
     dockerOk("stop", restored)
     dockerOk("rm", restored)
@@ -115,7 +120,7 @@ describe("lock of the restored volume (Spec 004, 8.2, T41)", () => {
     expect(sql(stack, "select count(*) from marker")).toBe("2")
 
     // Docker starts the container again and again, and each time the lock refuses it.
-    startRestored()
+    await startRestored()
     const refusals = (): number => {
       const { stdout, stderr } = docker("logs", restored)
       return `${stdout}${stderr}`.split(`postgres volume: ${holder(stack)}`).length - 1

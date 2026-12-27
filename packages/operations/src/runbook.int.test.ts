@@ -3,224 +3,166 @@ import { fileURLToPath } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
-import { EXPECTED_RUNBOOK, HAZARDS, type Hazard } from "./testing/runbook-expected.ts"
-import { readRunbook, rehearse, type Change, type Rehearsal } from "./testing/runbook.ts"
+import {
+  everyScenarioOf,
+  FAILURES,
+  HARMLESS,
+  harmlessRuleOf,
+  inParallel,
+  jobsOf,
+  reachOf,
+  runMutants,
+  runScenario,
+  scriptOf,
+  shardFrom,
+  shardOf,
+  STEPS,
+  textOf,
+  toolScenariosOf,
+  type Job,
+  type Scenario,
+} from "./testing/runbook-mutants.ts"
+import { blockOf, readRunbook, rehearse, type Rehearsal } from "./testing/runbook.ts"
 
 const guide = readFileSync(
   fileURLToPath(new URL("../../../aicontext/infraestrutura.md", import.meta.url)),
   "utf8"
 )
-const TIMEOUT = 900_000
-// Blocks that write ~/portfolio-restore.sh: their functions run in every other block.
-const SCRIPTS = [0, 21]
+const TIMEOUT = 600_000
+// Proves the shortcuts of the ordinary run, which takes much longer. The operator guide of the tests
+// (aicontext/testes.md) says when to run it.
+const IS_COMPLETE = process.env.PORTFOLIO_RUNBOOK_MUTANTS === "all"
+const COMPLETE_TIMEOUT = 7_200_000
 
-// Lines as the shell reads them: without comments and with the continuations joined.
-const statementsOf = (block: string): string[] =>
-  block
-    .replace(/\\\n\s*/g, " ")
-    .split("\n")
-    .map((line) => line.replace(/(^|\s)#.*$/, "").trimEnd())
-    .filter((line) => line.trim() !== "")
-
-// What an operator or an editor could write in the place of each field.
-const SWAPS: ReadonlyArray<readonly [string, string]> = [
-  ["$OPS_IMAGE", "$API_IMAGE"],
-  ["$PG_IMAGE", "$OPS_IMAGE"],
-  ["$OLD", "$NEW"],
-  ["$NEW", "$OLD"],
-  ["$API_IMAGE", "$OPS_IMAGE"],
-  ["$R2_NET", "$NEW"],
-  ["$ORIGIN", "$WORK"],
-  ["$KEYS", "$WORK"],
-  ["--dry-run", "--confirm"],
-  ["--list", "--set"],
-  ["--pid host", "--pid private"],
-  ["--internal", "--attachable"],
-  ["ALL", "NET_RAW"],
-  ["DAC_OVERRIDE", "SYS_ADMIN"],
-  ["SYS_PTRACE", "SYS_ADMIN"],
-  ["none", "bridge"],
-  ["0:0", "70:70"],
-  ["postgres", "worker"],
-  ["erasure-export", "backup"],
-  [",readonly", ""],
-  [":ro", ":rw"],
-  ["access=ro", "access=rw"],
-  ["access=rw", "access=ro"],
-  ["load", "merge"],
-  ["merge", "verify"],
-  ["verify", "load"],
-  ["migrate.js", "bootstrap-owner.js"],
-  ["bootstrap-owner.js", "provision-roles.js"],
-  ["provision-roles.js", "migrate.js"],
-  ["fetch-backup.js", "restore-backup.js"],
-  ["restore-backup.js", "isolated-origin.js"],
-  ["isolated-origin.js", "restore-backup.js"],
-  ["erasure-recompose.js", "erasure-export.js"],
-  ["register", "discard"],
-  ["discard", "recover"],
-  ["recover", "register"],
-  ["status", "discard"],
-  ["seal_origin", "unseal_origin"],
-  ["unseal_origin", "seal_origin"],
-  ["close_stack", "open_stack"],
-  ["open_stack", "close_stack"],
-  ["mask", "disable"],
-  ["reload-or-restart", "try-restart"],
-  ["enable", "disable"],
-  ["volume rm", "volume prune"],
-  ["&&", "||"],
-  ["||", "&&"],
-  ["!=", "="],
-  ["-z", "-n"],
-  ["-n", "-z"],
-  ["return 1", "return 0"],
-  ["return 0", "return 1"],
-]
-
-const isAssignment = (line: string): boolean =>
-  /^\s*(?:local .*|[A-Za-z_]+=\S*|\w+=\$\(.*\))$/.test(line)
-const isBoundary = (line: string): boolean =>
-  /^(?:\w+\(\) \{.*|\}|VARS|cat >>? .*|umask 077)$/.test(line)
-
-type Mutant = { name: string; line: string; text: string }
-const mutantsOf = (block: string): Mutant[] => {
-  const lines = statementsOf(block)
-  const mutants: Mutant[] = []
-  const add = (name: string, at: number, replaced: string[]): void => {
-    const text = [...lines.slice(0, at), ...replaced].join("\n")
-    mutants.push({ name, line: lines[at]!.trim(), text: `${text}\n` })
-  }
-  lines.forEach((line, at) => {
-    const rest = lines.slice(at + 1)
-    if (line.startsWith(". ~/") || line === "VARS" || line.startsWith("cat >")) return
-    add("without", at, rest)
-    const next = lines[at + 1]
-    // The order of definitions and of plain assignments says nothing.
-    const isFixed = (one: string): boolean => isAssignment(one) || isBoundary(one)
-    if (next !== undefined && !isFixed(line) && !isFixed(next)) {
-      add("after the next", at, [next, line, ...rest.slice(1)])
-    }
-    const words = [...line.matchAll(/(?:"(?:[^"]|\$\([^)]*\))*"|'[^']*'|[^\s"'])+/g)]
-    for (const word of words.length > 1 ? words : []) {
-      const without = line.slice(0, word.index) + line.slice(word.index + word[0].length)
-      add(`without the word ${word[0]}`, at, [without, ...rest])
-    }
-    for (const [from, to] of SWAPS) {
-      const pattern = new RegExp(
-        `(?<![\\w-])${from.replace(/[$.|*+?^()[\]{}\\]/g, "\\$&")}(?![\\w-])`,
-        "g"
-      )
-      for (const found of line.matchAll(pattern)) {
-        const swapped = line.slice(0, found.index) + to + line.slice(found.index + from.length)
-        add(`${to || "nothing"} for ${from}`, at, [swapped, ...rest])
-      }
-    }
-  })
-  return mutants.filter(({ text }, at) => mutants.findIndex((one) => one.text === text) === at)
-}
-
-// Mutants that leave the runbook as safe as before, and why.
-const HARMLESS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/^after the next: chmod 0600 "\$KEYS"/, "the owner and the mode do not depend on each other"],
-  [/^after the next: keys_in_ram$/, "it only warns here; every job refuses by itself"],
-  [/^after the next: (?:dk volume rm "\$OLD"|rm -f "\$SEAL"|dk exec "\$ACTIVE")/, "final checks"],
-  [/^without the word "\$WORK": install/, "the next line creates it, with the same permission"],
-  [/^without the word -f: origin_empty/, "only silences a file that never existed"],
-]
-
-// Takes minutes, so it stays out of the unit suite: more than a thousand wrong versions of the guide,
-// each one run like the right one in runbook.test.ts.
+// Takes minutes, so it stays out of the unit suite: thousands of wrong versions of the guide, each one
+// run like the right one in runbook.test.ts, for two restorations in a row.
 describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   let rehearsal: Rehearsal
+  const { sh } = readRunbook(guide)
+  let jobs: Job[]
+  let harmful: Job[]
+  let harmless: Job[]
+  let every: Scenario[]
   beforeAll(async () => {
     rehearsal = await rehearse(guide)
+    every = [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES]
+    jobs = jobsOf(guide, rehearsal)
+    harmful = jobs.filter(({ mutant }) => harmlessRuleOf(mutant.label) === undefined)
+    harmless = jobs.filter(({ mutant }) => harmlessRuleOf(mutant.label) !== undefined)
   }, TIMEOUT)
   afterAll(() => rehearsal?.dispose())
 
   it(
-    "sees every removal, exchange and change of order",
+    "accepts the text without a mistake, written as the mutants are",
     async () => {
-      const { sh } = readRunbook(guide)
-      const functions = SCRIPTS.map((block) => statementsOf(sh[block]!))
-      const bodyOf = (text: string): string =>
-        text.slice(text.indexOf("<<'VARS'\n") + 9, text.indexOf("\nVARS"))
-      const originals = functions.map((lines) => bodyOf(`${lines.join("\n")}\n`))
-      const jobs: Array<{ mutant: Mutant; change: Change; steps: Array<[string, Hazard?]> }> = []
-      const stepsFrom = (id: string): Array<[string, Hazard?]> => [
-        [id],
-        ...HAZARDS.filter(({ step }) => step === id).map((hazard): [string, Hazard] => [
-          id,
-          hazard,
-        ]),
-      ]
-      sh.forEach((block, index) => {
-        const at = SCRIPTS.indexOf(index)
-        for (const mutant of mutantsOf(block)) {
-          const { id } = EXPECTED_RUNBOOK[index]!
-          if (at < 0 || !mutant.text.includes("\nVARS")) {
-            jobs.push({ mutant, change: { block: mutant.text }, steps: stepsFrom(id) })
-            continue
-          }
-          const body = bodyOf(mutant.text)
-          if (body === originals[at]) {
-            jobs.push({ mutant, change: { block: mutant.text }, steps: stepsFrom(id) })
-            continue
-          }
-          // The script on the host still has its comments, so it is rebuilt from the statements.
-          const script = (text: string): string =>
-            [originals[0]!, ...(text.includes("ACTIVE=") ? [originals[1]!] : [])]
-              .map((part) => (part === originals[at] ? body : part))
-              .join("\n") + "\n"
-          const name = /^(\w+)\(\)/m.exec(
-            originals[at]!.slice(0, originals[at]!.indexOf(mutant.line) + mutant.line.length)
-              .split("\n")
-              .filter((line) => /^\w+\(\)/.test(line))
-              .at(-1) ?? ""
-          )?.[1]
-          const isUsedBy = (id: string): boolean => {
-            const own = sh[EXPECTED_RUNBOOK.findIndex((step) => step.id === id)]!
-            return name === undefined || new RegExp(`\\b${name}\\b`).test(own)
-          }
-          const steps = EXPECTED_RUNBOOK.slice(at === 0 ? 1 : SCRIPTS[1]! + 1).flatMap((step) =>
-            stepsFrom(step.id)
-          )
-          jobs.push({
-            mutant,
-            change: { script },
-            steps: [
-              ...steps.filter(([id]) => isUsedBy(id)),
-              ...steps.filter(([id]) => !isUsedBy(id)),
-            ],
-          })
-        }
+      const problems: string[] = []
+      const script = scriptOf(textOf(sh[0]!))
+      await inParallel(every, async (scenario) => {
+        const block = textOf(sh[blockOf(scenario.id)]!)
+        problems.push(...(await runScenario(rehearsal, scenario, { script, block })))
       })
-      const survived: string[] = []
-      const used = new Set<RegExp>()
-      const queue = [...jobs]
-      const worker = async (): Promise<void> => {
-        for (let job = queue.shift(); job; job = queue.shift()) {
-          const { mutant, change, steps } = job
-          const label = `${mutant.name}: ${mutant.line}`
-          const harmless = HARMLESS.find(([pattern]) => pattern.test(label))
-          if (harmless) {
-            used.add(harmless[0])
-            continue
-          }
-          let isSeen = false
-          for (const [id, hazard] of steps) {
-            isSeen = (await rehearsal.check(change, id, hazard)).length > 0
-            if (isSeen) break
-          }
-          if (!isSeen) survived.push(label)
-        }
-      }
-      await Promise.all(Array.from({ length: 4 }, worker))
-      process.stderr.write(`runbook mutants: ${jobs.length}, survived: ${survived.length}\n`)
-      expect(survived.sort()).toEqual([])
-      expect(HARMLESS.filter(([pattern]) => !used.has(pattern))).toEqual([])
-      expect(jobs.length).toBeGreaterThan(1_000)
+      expect(problems).toEqual([])
+      expect(FAILURES.length).toBeGreaterThan(500)
     },
     TIMEOUT
+  )
+
+  // A mutant only runs the scenarios that reach its function, found by the text. What each scenario
+  // really runs, also through a trap, a variable or an argument, must be among them.
+  it.runIf(shardFrom(process.env).index === 1)(
+    "knows every function that each scenario runs",
+    async () => {
+      const reach = reachOf(guide)
+      const missed: string[] = []
+      const ran = new Set<string>()
+      await inParallel([...STEPS, ...FAILURES], async ({ cycle, id, hazard, failAt }) => {
+        if (id === "script") return
+        for (const name of await rehearsal.trace(id, hazard, cycle, failAt)) {
+          ran.add(name)
+          if (reach.distance(id, name) === null) missed.push(`${id} runs ${name}`)
+        }
+      })
+      expect([...new Set(missed)]).toEqual([])
+      expect(reach.names.filter((name) => !ran.has(name))).toEqual([])
+    },
+    TIMEOUT
+  )
+
+  it("leaves no mutant out when the work is divided", () => {
+    for (const total of [1, 2, 3, 4, 7, 16]) {
+      const parts = Array.from({ length: total }, (_, at) => {
+        const env = {
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(at + 1),
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: String(total),
+        }
+        return shardOf(harmful, shardFrom(env))
+      })
+      const labels = parts.flat().map(({ mutant }) => mutant.text)
+      expect(labels).toHaveLength(harmful.length)
+      expect(new Set(labels)).toEqual(new Set(harmful.map(({ mutant }) => mutant.text)))
+    }
+    expect(shardOf(harmful, shardFrom({}))).toEqual(harmful)
+    for (const [index, total] of [
+      ["0", "2"],
+      ["3", "2"],
+      ["1", undefined],
+      [undefined, "2"],
+      ["", ""],
+      ["1.5", "2"],
+      ["one", "2"],
+    ]) {
+      const env = {
+        PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: index,
+        PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: total,
+      }
+      expect(() => shardFrom(env), `${index} of ${total}`).toThrow("must be from 1 to")
+    }
+  })
+
+  it(
+    "sees every removal, exchange and change of order",
+    async () => {
+      const shard = shardFrom(process.env)
+      const mine = shardOf(harmful, shard)
+      const { survived, runs, byDeadline } = await runMutants(rehearsal, mine)
+      process.stderr.write(
+        `runbook mutants: part ${shard.index} of ${shard.total}, ${mine.length} of ${harmful.length} in ${runs} runs, survived: ${survived.length}, only by the deadline: ${byDeadline.length}, harmless: ${harmless.length}\n`
+      )
+      expect(survived.sort()).toEqual([])
+      // A rule about a line that is no longer there would hide the next one that looks like it.
+      const labels = harmless.map(({ mutant }) => mutant.label)
+      const unused = HARMLESS.flatMap(({ like, labels: named = [] }) => [
+        ...(like === undefined || labels.some((label) => like.test(label)) ? [] : [String(like)]),
+        ...named.filter((label) => !labels.includes(label)),
+      ])
+      expect(unused).toEqual([])
+      expect(harmful.length).toBeGreaterThan(2_000)
+    },
+    TIMEOUT
+  )
+
+  const everyOf = (job: Job): readonly Scenario[] => everyScenarioOf(job, rehearsal)
+  it.runIf(IS_COMPLETE)(
+    "finds no scenario that tells a harmless mutant from the right version",
+    async () => {
+      const mine = shardOf(harmless, shardFrom(process.env))
+      const { survived } = await runMutants(rehearsal, mine)
+      const told = mine.map(({ mutant }) => mutant.label).filter((one) => !survived.includes(one))
+      expect(told).toEqual([])
+    },
+    COMPLETE_TIMEOUT
+  )
+
+  it.runIf(IS_COMPLETE)(
+    "gives the same verdict with every scenario as with the ones that reach the function",
+    async () => {
+      // One mutant in each 20, of every kind and function, told or not.
+      const chosen = jobs.filter((_, at) => at % 20 === 0)
+      const sample = shardOf(chosen, shardFrom(process.env))
+      const verdictOf = async (scenariosOf?: typeof everyOf): Promise<string[]> =>
+        (await runMutants(rehearsal, sample, scenariosOf)).survived.sort()
+      expect(await verdictOf((job) => [...everyOf(job)].reverse())).toEqual(await verdictOf())
+    },
+    COMPLETE_TIMEOUT
   )
 })

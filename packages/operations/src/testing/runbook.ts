@@ -1,6 +1,4 @@
-import { spawn } from "node:child_process"
 import {
-  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -12,13 +10,25 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs"
+import { randomUUID } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { isDeepStrictEqual } from "node:util"
 
+import { ALREADY_MERGED } from "../staged-restoration.ts"
 import { COMMANDS, commandOf, type CommandInputs } from "./command-inputs.ts"
-import { EXPECTED_RUNBOOK, HAZARDS, type ExpectedStep, type Hazard } from "./runbook-expected.ts"
+import { runGroup } from "./processes.ts"
+import {
+  CYCLES,
+  EFFECT,
+  expectedRunbook,
+  hazardsOf,
+  NEXT_CYCLE_AFTER,
+  type Cycle,
+  type ExpectedStep,
+  type Hazard,
+} from "./runbook-expected.ts"
 
 const ROOT = fileURLToPath(new URL("../../../../", import.meta.url))
 const START = "### Roteiro de restauração e descarte da origem (P3x)"
@@ -62,7 +72,7 @@ const PLACEHOLDERS: Record<string, string> = {
 // Paths of the host, moved into the temporary directory of each run. The variable stays in the text,
 // so a copy of the directory works in another place.
 const HOST_PATHS = {
-  "/var/lib/portfolio/restoration/2026-12-25": "$RUNBOOK_ROOT/work",
+  "/var/lib/portfolio/restoration": "$RUNBOOK_ROOT/restoration",
   "/run/portfolio-restore": "$RUNBOOK_ROOT/keys",
   "/var/lib/portfolio/origins": "$RUNBOOK_ROOT/origins",
   "/etc/systemd/system": "$RUNBOOK_ROOT/units",
@@ -70,12 +80,24 @@ const HOST_PATHS = {
 }
 
 // Stands for Docker, systemd and the mounts, and writes down every call. It keeps the state that the
-// guide depends on: which containers exist and on which volume, the mode of the origin and the unit.
-// Like the real one, systemd only sees a change of the unit files after it reads them again, refuses
-// to mask over a file, and only starts a stack whose PostgreSQL can read its volume.
+// guide depends on: volumes, networks and containers with their label, the mode and the files of each
+// volume, and the unit. Like the real ones, Docker accepts to create a volume that exists and creates
+// the ones that a container names, and systemd only sees a change of the unit files after it reads
+// them again, refuses to mask over a file, and only starts a stack whose volume it accepts.
 const STUB = `#!/usr/bin/env bash
+PATH=/usr/local/bin:/usr/bin:/bin
+# Like the real ones, it says so when it fails. Waiting for the database is quiet.
+trap '[ $? = 0 ] || [[ $line == *pg_isready* ]] || echo "$name: failed" >&2' EXIT
 root=$RUNBOOK_ROOT state=$RUNBOOK_ROOT/state name=\${0##*/} line=" $* " last=\${!#}
 unit=$root/units/portfolio.service
+# The real one, except for a path that cannot be examined. Only the question about the mount is an
+# effect that the test compares.
+if [ "$name" = stat ]; then
+  if [ -e "$state/blind" ] && [[ $last == *"$(<"$state/blind")" ]]; then
+    echo "stat: cannot statx '$last': Permission denied" >&2; exit 1
+  fi
+  [ "$2" = %m ] || exec /usr/bin/stat "$@"
+fi
 { printf '%s\\0' "$name" "$@"; printf '\\1'
   previous=
   for arg in "$@"; do
@@ -84,14 +106,35 @@ unit=$root/units/portfolio.service
   done; printf '\\2'; } >> "$root/calls"
 has() { [ -e "$state/$1" ]; }
 get() { printf '%s\\n' "$(<"$state/$1")"; }
-filter() { [[ $line =~ $1([^\ ]+) ]] && printf %s "\${BASH_REMATCH[1]}"; }
+# The call that a test makes fail, by its position in the block.
+if has fail-at; then
+  left=$(($(<"$state/fail-at") - 1)); echo "$left" > "$state/fail-at"
+  [ "$left" != 0 ] || { echo "$name: failed on purpose" >&2; exit 1; }
+fi
+filter() { [[ $line =~ $1([^\\ ]+) ]] && printf %s "\${BASH_REMATCH[1]}"; }
 active() { local v; ! has ignores-volume || { echo portfolio_postgres-data; return; }; v=$(grep -s ^PORTFOLIO_POSTGRES_VOLUME= "$root/etc/portfolio.env"); v=\${v#*=}
   echo "\${v:-portfolio_postgres-data}"; }
 reload() { if [ -L "$unit" ]; then echo masked; elif [ -f "$unit" ]; then echo loaded
   else echo not-found; fi > "$state/unit"; }
+volume() { # volume <name> [label]: a new one, with an empty root
+  [ ! -e "$state/volume/$1" ] || return 0
+  mkdir -p "$state/volume/$1/data"; echo "$2" > "$state/volume/$1/label"; echo 1777 > "$state/volume/$1/mode"
+  echo "created $(cat /proc/sys/kernel/random/uuid)" > "$state/volume/$1/created"; }
+users() { # who mounts a volume
+  ! has service-postgres || [ "$(get service-postgres)" != "$1" ] || echo id-postgres
+  for file in "$state"/container/*; do [ ! -e "$file" ] || [ "$(head -n 1 "$file")" != "$1" ] || echo "id-\${file##*/}"; done; }
+list() { # the resource of a kind with this name and, if asked, this label
+  local name label found; name=$(filter 'name=\\^'); name=\${name%?}; label=$(filter 'label=portfolio.restoration=')
+  case $1 in
+    volume) [ -d "$state/volume/$name" ] || return 0; found=$(<"$state/volume/$name/label") ;;
+    network) [ -f "$state/network/$name" ] || return 0; found=$(<"$state/network/$name") ;;
+    container) [ -f "$state/container/$name" ] || return 0; found=$(sed -n 2p "$state/container/$name") ;;
+  esac
+  [[ $line != *" label="* ]] || [ "$found" = "portfolio.restoration=$label" ] || return 0
+  echo "id-$1-$name"; }
 [ "$name $1" != "docker --context" ] || name="docker $3"
 case $name in
-  "docker compose") [[ $line != *" config "* ]] || echo "    name: $(active)" ;;
+  "docker compose") [[ $line != *" config "* ]] || if has other-config; then echo "    name: other"; else echo "    name: $(active)"; fi ;;
   "docker ps")
     volume=$(filter volume=) service=$(filter service=)
     if [ -n "$service" ]; then
@@ -99,47 +142,67 @@ case $name in
       [[ $line != *health=healthy* ]] || ! has "unhealthy-$service" || exit 0
       [ -z "$volume" ] || [ "$volume" = "$(get "service-$service")" ] || exit 0
       echo "id-$service"
-    else
-      for file in "$state"/service-postgres "$state"/container-*; do
-        [ ! -e "$file" ] || [ "$(<"$file")" != "$volume" ] || echo "id-\${file##*/}"
-      done
-    fi ;;
+    else users "$volume"; fi ;;
+  "docker container") list container ;;
+  "docker start") [ -f "$state/container/$last" ] ;;
+  "docker stop") [ -e "$state/service-\${last#id-}" ] || [ -f "$state/container/$last" ] ;;
   "docker rm")
     case $last in
       id-*) rm "$state/service-\${last#id-}" ;;
-      *) rm "$state/container-$last" ;;
+      *) rm "$state/container/$last" ;;
     esac ;;
   "docker volume")
     case $4 in
-      inspect) for volume in "\${@:5}"; do has "volume-$volume" || exit 1; done ;;
-      create) : > "$state/volume-$last" ;;
-      rm) ! has stuck-volume && rm "$state/volume-$last" ;;
-      ls) ! has "volume-$(filter 'name=\\^' | tr -d '$')" || echo volume ;;
+      ls) if [[ $line == *name=* ]]; then list volume; else ls "$state/volume"; fi ;;
+      inspect)
+        for arg in "\${@:5}"; do
+          case $arg in --format | {{*) continue ;; esac
+          [ -d "$state/volume/$arg" ] || { echo "no such volume: $arg" >&2; exit 1; }
+          [[ $line != *--format* ]] || cat "$state/volume/$arg/created"
+        done ;;
+      create) volume "$last" "$(filter '--label ')"; echo "$last" ;;
+      rm) ! has stuck-volume && [ -d "$state/volume/$last" ] && [ -z "$(users "$last")" ] &&
+        rm -r "\${state:?}/volume/$last" ;;
     esac ;;
   "docker network")
     case $4 in
-      create) : > "$state/network-$last" ;;
-      rm) rm "$state/network-$last" ;;
+      ls) list network ;;
+      create) [ ! -e "$state/network/$last" ] && filter '--label ' > "$state/network/$last" ;;
+      rm) rm "$state/network/$last" ;;
     esac ;;
   "docker run")
     previous=
     for arg in "$@"; do
       [ "$previous" != --env-file ] || [ -r "$arg" ] || exit 125
+      # Docker creates a volume that does not exist, without asking.
+      if [ "$previous" = -v ]; then case $arg in /*) ;; *) volume "\${arg%%:*}" ;; esac; fi
       previous=$arg
     done
+    [[ ! $line =~ \\ -v\\ ([a-z][^:\\ ]*): ]] || volume=\${BASH_REMATCH[1]}
+    data=$state/volume/$volume
     case $line in
-      *" -d "*) volume=$(filter '-v ') && echo "\${volume%%:*}" > "$state/container-$(filter '--name ')" ;;
+      *"[ ! -r /var/lib/postgresql ]"*) [ "$(<"$data/mode")" = 0 ] ;;
+      *" -d "*)
+        new=$(filter '--name ')
+        [ ! -e "$state/container/$new" ] || { echo "the name $new is in use" >&2; exit 125; }
+        printf '%s\\n' "$volume" "$(filter '--label ')" > "$state/container/$new"
+        mkdir -p "$data/data/18/docker"; : > "$data/data/.portfolio-database.lock" ;;
       *"stat -c %a /origin"*)
-        [ -z "$last" ] || has stuck-mode || echo "$last" > "$state/origin-mode"
-        get origin-mode ;;
-      *PG_VERSION*) [ "$(get origin-mode)" = 0 ] ;;
+        [ -z "$last" ] || has stuck-mode || echo "$last" > "$data/mode"
+        cat "$data/mode" ;;
       *"--entrypoint find "*) # What the discard left, filtered by the real find.
-        ! has find-fails || exit 1
         while [ "$#" -gt 0 ] && [ "$1" != /origin ]; do shift; done
         [ "$#" -gt 0 ] || exit 1
-        args=("\${@/#\\/origin/$state/origin}")
-        find "\${args[@]}" | sed "s|^$state/|/|" ;;
+        args=("\${@/#\\/origin/$data/data}")
+        find "\${args[@]}" | sed "s|^$data/data|/origin|" ;;
+      # The state of the restoration, which the stages read before anything else.
+      *"restore-backup.js load"* | *"restore-backup.js merge"*)
+        ! has "merged-$(filter '--network ')" || { echo "restoration failed: ${ALREADY_MERGED}" >&2; exit 1; }
+        [[ $line != *"merge --confirm"* ]] || : > "$state/merged-$(filter '--network ')" ;;
+      *"restore-backup.js verify"*)
+        has "merged-$(filter '--network ')" || { echo "the erasures were not merged yet; run merge first" >&2; exit 1; } ;;
       *"isolated-origin.js status"*) ! has status-fails ;;
+      *"isolated-origin.js discard --confirm"*) rm -r "$data/data/18/docker" ;;
     esac ;;
   systemctl)
     case $1 in
@@ -151,21 +214,45 @@ case $name in
       reload-or-restart)
         [ "$(get unit)" = loaded ] || exit 1
         volume=$(active)
-        [ "$volume" != portfolio_postgres-data ] || [ "$(get origin-mode)" != 0 ] || exit 1
+        [ -d "$state/volume/$volume" ] && [ "$(<"$state/volume/$volume/mode")" != 0 ] || exit 1
+        ! users "$volume" | grep -qvx id-postgres || exit 1
         ! has start-fails || exit 1
         for service in postgres api-a api-b worker web-a web-b rum-a rum-b; do
           echo "$volume" > "$state/service-$service"
         done ;;
     esac ;;
   findmnt) if has keys-on-disk; then echo "tmpfs rw,mode=0700"; else echo "ramfs rw,mode=0700"; fi ;;
-  "docker exec") [ "$4" != portfolio-restored ] || has ready || { : > "$state/ready"; exit 1; } ;;
-  mountpoint) exit 1 ;;
-  mount) [ -d "$last" ] ;;
+  "docker exec") ! has never-ready && has "ready-$4" || { : > "$state/ready-$4"; exit 1; } ;;
+  stat) if [ -e "$last/.mounted" ]; then echo "$last"; else echo /run; fi ;;
+  date) exec /usr/bin/date "$@" ;;
+  mount) rm -rf "\${last:?}"/*; : > "$last/.mounted" ;; # what was there before is hidden
   chown) for path in "\${@:2}"; do [ -e "$path" ] || exit 1; done ;;
-  umount) ! has stuck-keys || exit 1; rm -rf "\${1:?}"/* ;;
+  umount) ! has stuck-keys || exit 1; rm -rf "\${1:?}"/* "$1/.mounted" ;;
 esac
 `
-const STUBBED = ["docker", "systemctl", "findmnt", "mountpoint", "mount", "umount", "chown"]
+const STUBBED = [
+  "sleep",
+  "date",
+  "docker",
+  "systemctl",
+  "findmnt",
+  "stat",
+  "mount",
+  "umount",
+  "chown",
+]
+
+// The tools that read and write files, only for the scenarios about the disk: each one writes down its
+// use, and one of them may fail. What grep did not find is 1, so its failure is 2.
+const TOOLS = ["cat", "cut", "grep", "head", "install", "mv", "rm", "rmdir", "sync"]
+const TOOL = `#!/usr/bin/env bash
+name=\${0##*/} state=$RUNBOOK_ROOT/state
+{ printf '%s ' "$name" "$@"; echo; } >> "$RUNBOOK_ROOT/tools"
+if [ "$(wc -l < "$RUNBOOK_ROOT/tools")" = "$(<"$state/fail-tool")" ]; then
+  echo "$name: failed on purpose" >&2; exit 2
+fi
+exec "/usr/bin/$name" "$@"
+`
 
 export type Call = { block: number; name: string; args: string[]; env: Record<string, string> }
 export type Outcome = {
@@ -173,10 +260,15 @@ export type Outcome = {
   stdout: string
   stderr: string
   calls: Call[]
-  // Marks of the host after the run, to check what the calls alone do not show.
+  // Marks and volumes of the host after the run, to check what the calls alone do not show.
   state: Record<string, string>
+  volumes: Record<string, string>
   // What the run created, removed (null) or gave another permission.
   files: Record<string, string | null>
+  // Uses of the tools, when they are watched.
+  tools: string[]
+  // What is wrong with the reservation of the restoration and with the seal of its origin.
+  records: string[]
 }
 
 // A host that ran the guide up to some block. Every run works on a copy of it.
@@ -188,19 +280,16 @@ const OLD_VOLUME = "portfolio_postgres-data"
 
 export const createHost = (): Host => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-runbook-"))
-  for (const name of ["bin", "home", "state", "etc", "units", "state/origin/18"]) {
+  for (const name of ["bin", "home", "etc", "units", "state/network", "state/container"]) {
     mkdirSync(join(root, name), { recursive: true })
   }
-  for (const name of STUBBED) {
-    writeFileSync(join(root, "bin", name), STUB)
-    chmodSync(join(root, "bin", name), 0o700)
+  for (const [name, text] of STUBBED.map((name) => [name, STUB] as const)) {
+    writeFileSync(join(root, "bin", name!), text!, { mode: 0o700 })
   }
+  addVolume({ root }, OLD_VOLUME)
   const files: Record<string, string> = {
     "state/unit": "loaded\n",
     "state/enabled": "",
-    "state/origin-mode": "1777\n",
-    [`state/volume-${OLD_VOLUME}`]: "",
-    "state/origin/.portfolio-database.lock": "container 0123456789ab\n",
     "units/portfolio.service": "unit\n",
     "etc/portfolio.env": "",
     calls: "",
@@ -217,6 +306,26 @@ export const createHost = (): Host => {
   for (const [path, content] of Object.entries(files)) writeFileSync(join(root, path), content)
   return { root }
 }
+// A volume with a database that nobody closed, as the stand-in for Docker keeps it.
+const addVolume = ({ root }: Host, name: string, label = "", mode = "1777"): void => {
+  const directory = join(root, "state/volume", name)
+  mkdirSync(join(directory, "data/18/docker"), { recursive: true })
+  writeFileSync(join(directory, "data/.portfolio-database.lock"), "container 0123456789ab\n")
+  writeFileSync(join(directory, "label"), `${label}\n`)
+  writeFileSync(join(directory, "mode"), `${mode}\n`)
+  writeFileSync(join(directory, "created"), `created ${randomUUID()}\n`)
+}
+const volumesOf = ({ root }: Host): Record<string, string> => {
+  const volumes = join(root, "state/volume")
+  return Object.fromEntries(
+    readdirSync(volumes).map((name) => {
+      const file = join(volumes, name, "mode")
+      const mode = existsSync(file) ? readFileSync(file, "utf8").trim() : "unknown"
+      const content = existsSync(join(volumes, name, "data/18/docker")) ? "database" : "empty"
+      return [name, `${mode}:${content}`]
+    })
+  )
+}
 export const copyHost = ({ root }: Host): Host => {
   const copy = mkdtempSync(join(tmpdir(), "portfolio-runbook-"))
   cpSync(root, copy, { recursive: true, verbatimSymlinks: true })
@@ -224,73 +333,140 @@ export const copyHost = ({ root }: Host): Host => {
 }
 export const dropHost = ({ root }: Host): void => removed(root)
 
+// The guide as the operator fills it in for one restoration.
+const textFor = (text: string, { id, old }: Cycle): string =>
+  text.replaceAll("2026-12-25", id).replace(/^OLD=\S+/m, `OLD=${old}`)
+const forCycle = (runbook: Runbook, cycle: Cycle): Runbook => ({
+  sh: runbook.sh.map((block) => textFor(block, cycle)),
+  json: runbook.json.map((block) => textFor(block, cycle)),
+  dotenv: runbook.dotenv.map((block) => textFor(block, cycle)),
+  text: textFor(runbook.text, cycle),
+})
+
 // What the operator writes by hand before a step, with the permission of an ordinary editor.
-const writeFiles = ({ root }: Host, runbook: Runbook, names: readonly string[]): void => {
+const writeFiles = (
+  { root }: Host,
+  runbook: Runbook,
+  { id }: Cycle,
+  names: readonly string[]
+): void => {
   for (const name of names) {
     const index = (ENV_FILES as readonly string[]).indexOf(name.replace(/\.env$/, ""))
     const directory =
       name === "portfolio.env"
         ? "etc"
         : ["origin.env", "audit.jsonl"].includes(name)
-          ? "origins/origin-2026-12-25"
-          : "keys"
+          ? `origins/origin-${id}`
+          : `keys-${id}`
+    // Without its directory, the step before already failed and says why.
+    if (!existsSync(join(root, directory))) continue
     const file = join(root, directory, name)
     rmSync(file, { force: true })
     writeFileSync(file, index < 0 ? "{}\n" : (runbook.dotenv[index] ?? ""), { mode: 0o644 })
   }
 }
 
+// The names of a restoration do not depend on its ID in what is expected.
+const placesOf = (root: string, { id }: Cycle): ReadonlyArray<readonly [string, string]> => [
+  [`${root}/restoration/${id}`, "WORK"],
+  [`${root}/keys-${id}`, "KEYS"],
+  [`${root}/origins`, "ORIGINS"],
+  [`${root}/restoration`, "RESTORATIONS"],
+  [`${root}/home/portfolio-restore.sh`, "SCRIPT"],
+]
 // Files and directories that the guide creates, with their permission.
-const treeOf = (root: string): Record<string, string> => {
+const treeOf = (root: string, cycle: Cycle): Record<string, string> => {
   const tree: Record<string, string> = {}
-  const add = (path: string, name: string): void => {
+  const add = (path: string): void => {
     if (!existsSync(path)) return
     const stat = statSync(path)
-    tree[name] = (stat.mode & 0o777).toString(8)
+    const place = placesOf(root, cycle).find(([from]) => path.startsWith(from))
+    tree[place ? path.replace(...place) : path.slice(root.length + 1)] = (
+      stat.mode & 0o777
+    ).toString(8)
     if (!stat.isDirectory()) return
-    for (const entry of readdirSync(path)) add(join(path, entry), `${name}/${entry}`)
+    for (const entry of readdirSync(path)) add(join(path, entry))
   }
-  add(join(root, "home", "portfolio-restore.sh"), "SCRIPT")
-  for (const name of ["work", "keys", "origins"]) add(join(root, name), name.toUpperCase())
+  add(join(root, "home/portfolio-restore.sh"))
+  for (const name of readdirSync(root)) {
+    if (/^(?:restoration|origins|keys-.*)$/.test(name)) add(join(root, name))
+  }
   return tree
 }
 
-const MARKS = ["unit", "enabled", "origin-mode", "service-postgres"] as const
+const MARKS = ["unit", "enabled", "service-postgres"] as const
+const TIMEOUT = 20_000
 
-// `strict` stops at the first command that fails. The shell of the operator goes on.
+// The text of the guide with what the operator fills in and the paths of the simulated host.
+const onHost = (text: string): string =>
+  Object.entries({ ...PLACEHOLDERS, ...HOST_PATHS }).reduce(
+    (current, [from, to]) => current.replaceAll(from, to),
+    text
+  )
+
+// The block is pasted into an interactive shell, as the operator does: nothing but the block itself
+// stops at the first command that fails.
 export const runScript = async (
-  { root }: Host,
+  host: Host,
   script: string,
-  { block = 0, strict = true } = {}
+  {
+    block = 0,
+    cycle = CYCLES[0]!,
+    timeout = TIMEOUT,
+    failAt = 0,
+    // Watches the tools too, and makes this use fail. Zero only watches.
+    failTool,
+  }: {
+    block?: number
+    cycle?: Cycle
+    timeout?: number
+    failAt?: number
+    failTool?: number | undefined
+  } = {}
 ): Promise<Outcome> => {
-  const before = treeOf(root)
+  const { root } = host
+  const before = treeOf(root, cycle)
   writeFileSync(join(root, "calls"), "")
-  let text = script
-  for (const [from, to] of Object.entries({ ...PLACEHOLDERS, ...HOST_PATHS })) {
-    text = text.replaceAll(from, to)
+  if (failAt > 0) writeFileSync(join(root, "state/fail-at"), `${failAt}\n`)
+  const text = onHost(script)
+  const watched = failTool === undefined ? "" : `${join(root, "tools-bin")}:`
+  if (failTool !== undefined) {
+    mkdirSync(join(root, "tools-bin"), { recursive: true })
+    for (const name of TOOLS) writeFileSync(join(root, "tools-bin", name), TOOL, { mode: 0o700 })
+    writeFileSync(join(root, "tools"), "")
+    writeFileSync(join(root, "state/fail-tool"), `${failTool}\n`)
   }
-  const child = spawn("bash", [strict ? "-eu" : "-u", "-c", text], {
-    cwd: root,
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 20_000,
-    env: {
-      PATH: `${join(root, "bin")}:/usr/local/bin:/usr/bin:/bin`,
-      HOME: join(root, "home"),
-      RUNBOOK_ROOT: root,
-      TZ: "Asia/Tokyo",
-    },
-  })
-  let stdout = ""
-  let stderr = ""
-  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (stdout += chunk))
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
-  const status = await new Promise<number | null>((resolve) => child.on("close", resolve))
-  const named = (value: string): string =>
-    value
-      .replaceAll(`${root}/work`, "WORK")
-      .replaceAll(`${root}/keys`, "KEYS")
-      .replaceAll(`${root}/origins`, "ORIGINS")
-      .replaceAll(`${root}/`, "")
+  const { status, stdout, stderr } = await runGroup(
+    "bash",
+    ["--noprofile", "--norc", "--noediting", "-i"],
+    {
+      cwd: root,
+      timeout,
+      input: text.endsWith("\n") ? text : `${text}\n`,
+      env: {
+        PATH: `${watched}${join(root, "bin")}:/usr/local/bin:/usr/bin:/bin`,
+        HOME: join(root, "home"),
+        ...{ HISTFILE: "/dev/null", PS1: "", PS2: "" },
+        RUNBOOK_ROOT: root,
+        TZ: "Asia/Tokyo",
+      },
+    }
+  )
+  rmSync(join(root, "state/fail-at"), { force: true })
+  const mark = join(root, "restoration", `${cycle.id}.id`)
+  const reserved = existsSync(mark) ? readFileSync(mark, "utf8") : null
+  const seal = join(root, "origins", `.seal-${cycle.old}`)
+  const sealed = existsSync(seal) ? readFileSync(seal, "utf8") : null
+  const isReserved =
+    reserved === null ||
+    (/^[0-9a-f-]{36}\n\S+ (?:yes lost|no \S.*)\n$/.test(reserved) &&
+      reserved.split("\n")[1]!.startsWith(`${cycle.old} `))
+  const token = isReserved ? (reserved ?? "").split("\n")[0]! : ""
+  const named = (value: string): string => {
+    let name = value
+    for (const [from, to] of placesOf(root, cycle)) name = name.replaceAll(from, to)
+    return (token === "" ? name : name.replaceAll(token, "TOKEN")).replaceAll(`${root}/`, "")
+  }
   const calls = readFileSync(join(root, "calls"), "utf8")
     .split("\u0002")
     .slice(0, -1)
@@ -306,17 +482,30 @@ export const runScript = async (
       return { block, name: name!, args, env }
     })
   const state: Record<string, string> = {}
-  for (const mark of MARKS) {
-    const file = join(root, "state", mark)
-    state[mark] = existsSync(file) ? readFileSync(file, "utf8").trim() || "yes" : "no"
+  for (const name of MARKS) {
+    const file = join(root, "state", name)
+    state[name] = existsSync(file) ? readFileSync(file, "utf8").trim() || "yes" : "no"
   }
-  const tree = treeOf(root)
+  const tree = treeOf(root, cycle)
   const files = Object.fromEntries(
     [...new Set([...Object.keys(before), ...Object.keys(tree)])]
       .filter((path) => before[path] !== tree[path])
       .map((path) => [path, tree[path] ?? null])
   )
-  return { status, stdout: named(stdout), stderr: named(stderr), calls, state, files }
+  return {
+    ...{ status, stdout: named(stdout), stderr: named(stderr), calls, state, files },
+    volumes: volumesOf(host),
+    tools:
+      failTool === undefined
+        ? []
+        : readFileSync(join(root, "tools"), "utf8").split("\n").slice(0, -1).map(named),
+    records: [
+      ...(isReserved ? [] : [`reservation ${JSON.stringify(reserved)}`]),
+      ...(sealed === null || /^\d+ [0-9a-f-]{36}\n$/.test(sealed)
+        ? []
+        : [`seal ${JSON.stringify(sealed)}`]),
+    ],
+  }
 }
 
 // --- the calls as fields -------------------------------------------------------------------------
@@ -335,10 +524,13 @@ export type Run = {
 export type Step = { run: Run } | { call: string }
 
 const FLAGS = new Set(["--rm", "--init", "--read-only", "-d"])
-export const stepOf = ({ name, args }: Call): Step => {
+const textOf = ({ name, args }: Call): string =>
+  [name, ...args].join(" ").replace("docker --context default ", "docker ")
+export const stepOf = (one: Call): Step => {
+  const { name, args } = one
   const [context, value, verb] = args
   if (name !== "docker" || context !== "--context" || value !== "default" || verb !== "run") {
-    return { call: [name, ...args].join(" ").replace("docker --context default ", "docker ") }
+    return { call: textOf(one) }
   }
   const run: Run = {
     ...{ image: "", command: [], network: "default", mounts: {}, env: [], user: "image" },
@@ -501,7 +693,7 @@ export const inspectJobs = (calls: readonly Call[]): string[] => {
         : reads(/^PORTFOLIO_R2_/)
           ? network === "portfolio-net-egress-r2"
           : reads(/DATABASE_URL$/)
-            ? network === "portfolio-restored"
+            ? network.startsWith("portfolio-restored-")
             : network === "none"
       if (!right) fail(`network ${network}`)
     } else if (database) {
@@ -534,6 +726,7 @@ const unusedCommands = (calls: readonly Call[]): string[] => {
 
 type Expectation = Pick<ExpectedStep, "calls" | "prints" | "files"> & {
   state: Record<string, string>
+  volumes: Record<string, string>
 }
 
 const compareRun = (actual: Run, expected: Run): string[] =>
@@ -544,7 +737,9 @@ const compareRun = (actual: Run, expected: Run): string[] =>
     )
 
 export const compareStep = (outcome: Outcome, expected: Expectation): string[] => {
-  const problems: string[] = []
+  const problems: string[] = [...shellErrors(outcome), ...outcome.records]
+  const spoken = spokenIn(outcome)
+  if (outcome.status === 0 && spoken.length > 0) problems.push(`says ${spoken[0]}`)
   if (outcome.status !== 0) problems.push(`exit ${outcome.status}: ${outcome.stderr.slice(0, 200)}`)
   const actual = outcome.calls.map(stepOf)
   for (let at = 0; at < Math.max(actual.length, expected.calls.length); at += 1) {
@@ -570,103 +765,306 @@ export const compareStep = (outcome: Outcome, expected: Expectation): string[] =
   for (const [mark, value] of Object.entries(expected.state)) {
     if (outcome.state[mark] !== value) problems.push(`leaves ${mark} ${outcome.state[mark]}`)
   }
+  if (!isDeepStrictEqual(outcome.volumes, expected.volumes)) {
+    problems.push(`volumes ${JSON.stringify(outcome.volumes)}`)
+  }
   return problems
 }
 
+// What bash itself says of a line that it cannot run, which no version of the guide may cause. The
+// first two lines are of a shell without a terminal.
+const spokenIn = ({ stderr }: Outcome): string[] =>
+  stderr
+    .split("\n")
+    .filter(
+      (line) =>
+        line !== "" &&
+        line !== "exit" &&
+        !/^bash: (?:cannot set terminal|no job control)/.test(line)
+    )
+const isFromShell = (line: string): boolean =>
+  /^(?:bash|SCRIPT|\S*portfolio-restore\S*\.sh): /.test(line) &&
+  !line.includes("cannot overwrite existing file")
+const shellErrors = (outcome: Outcome): string[] => {
+  const line = spokenIn(outcome).find(isFromShell)
+  return line === undefined ? [] : [line]
+}
+const STOPPED = "bloco interrompido"
+
 const compareHazard = (outcome: Outcome, hazard: Hazard): string[] => {
-  const problems: string[] = []
+  const problems: string[] = shellErrors(outcome)
+  // Whoever pastes the block sees that it stopped, whatever the reason.
+  if (hazard.step !== "script" && outcome.stderr.includes(STOPPED) === hazard.succeeds) {
+    problems.push(`${hazard.succeeds ? "says" : "does not say"} that it stopped`)
+  }
+  const spoken = spokenIn(outcome).filter((line) => !line.includes(STOPPED))
+  if (!hazard.succeeds && spoken.length === 0) problems.push("does not say why")
+  // A refusal before any effect leaves the files as they were, too.
+  if (!hazard.succeeds && hazard.without === EFFECT && Object.keys(outcome.files).length > 0) {
+    problems.push(`files ${JSON.stringify(outcome.files)}`)
+  }
+  if (hazard.calls && !outcome.calls.some((one) => hazard.calls!.test(textOf(one)))) {
+    problems.push(`does not call ${hazard.calls}`)
+  }
   const said = `${outcome.stdout}${outcome.stderr}`
-  const calls = outcome.calls.map(({ name, args }) => [name, ...args].join(" "))
+  const calls = outcome.calls.map(textOf)
+  if (outcome.status === null) problems.push("did not end")
   if ((outcome.status === 0) !== hazard.succeeds) problems.push(`exit ${outcome.status}`)
   if (hazard.prints && !said.includes(hazard.prints)) problems.push(`does not say ${hazard.prints}`)
-  if (hazard.lacks && said.includes(hazard.lacks)) problems.push(`says ${hazard.lacks}`)
+  if (hazard.lacks && outcome.stdout.includes(hazard.lacks)) problems.push(`says ${hazard.lacks}`)
   const forbidden = calls.find((text) => hazard.without?.test(text))
   if (forbidden) problems.push(`calls ${forbidden}`)
   for (const [mark, value] of Object.entries(hazard.leaves ?? {})) {
     if (outcome.state[mark] !== value) problems.push(`leaves ${mark} ${outcome.state[mark]}`)
   }
+  for (const [path, mode] of Object.entries(hazard.files ?? {})) {
+    if (outcome.files[path] !== mode) problems.push(`file ${path} ${outcome.files[path]}`)
+  }
+  if (hazard.volumes && !isDeepStrictEqual(outcome.volumes, hazard.volumes)) {
+    problems.push(`volumes ${JSON.stringify(outcome.volumes)}`)
+  }
   return problems
 }
 
-const SCRIPT = ["home", "portfolio-restore.sh"] as const
-const INITIAL = { unit: "loaded", enabled: "yes", "origin-mode": "1777" }
+const SCRIPT = "home/portfolio-restore.sh"
+export const blockOf = (step: string): number =>
+  expectedRunbook(CYCLES[0]!).findIndex(({ id }) => id === step)
+const archiveOf = ({ id }: Cycle): string => `home/portfolio-restore-${id}.sh`
+const INITIAL = { unit: "loaded", enabled: "yes", "service-postgres": OLD_VOLUME }
 
-// The guide, run step by step from the state that each one expects.
+const applyDifference = (
+  host: Host,
+  difference: Hazard["host"][number],
+  runbook: Runbook,
+  script?: string
+): void => {
+  const at = (path: string): string => join(host.root, path)
+  const write = (path: string, text: string): void => {
+    mkdirSync(join(path, ".."), { recursive: true })
+    writeFileSync(path, text)
+  }
+  if ("mark" in difference) write(at(`state/${difference.mark}`), `${difference.value ?? ""}\n`)
+  else if ("clear" in difference) {
+    rmSync(join(at("state"), difference.clear), { recursive: true, force: true })
+  } else if ("move" in difference) renameSync(at(difference.move[0]), at(difference.move[1]))
+  else if ("env" in difference) write(at("etc/portfolio.env"), difference.env)
+  else if ("file" in difference) write(at(difference.file), "")
+  else if ("reserved" in difference) {
+    const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
+    const file = at(`restoration/${id}.id`)
+    const [token] = readFileSync(file, "utf8").split("\n")
+    write(file, `${token}\n${difference.reserved}\n`)
+  } else if ("volume" in difference) {
+    addVolume(host, difference.volume, difference.label, difference.mode)
+  } else if ("script" in difference) {
+    const archived = at(archiveOf(difference.script))
+    write(
+      at(SCRIPT),
+      script === undefined
+        ? readFileSync(existsSync(archived) ? archived : at(SCRIPT), "utf8")
+        : onHost(textFor(script, difference.script))
+    )
+  } else {
+    const text = existsSync(at(SCRIPT)) ? readFileSync(at(SCRIPT), "utf8") : runbook.sh[0]!
+    // The mutants have no comments, so only the value of the line counts.
+    const [from, to] = difference.edit.map((one) => one.trim()) as [string, string]
+    const line = new RegExp(`^${from.split("=")[0]}=\\S*`, "m")
+    if (line.exec(text)?.[0] !== from) throw new Error(`no ${from} to edit`)
+    writeFileSync(at(SCRIPT), text.replace(line, to))
+  }
+}
+
+// The guide, run step by step from the state that each one expects, for two restorations in a row.
 export type Rehearsal = {
   problems: string[]
   calls: Call[]
   // Runs a step, or a hazard of it, with other text and says how it differs from what is expected.
-  check(change: Change, step: string, hazard?: Hazard): Promise<string[]>
+  check(change: Change, step: string, hazard?: Hazard, cycle?: Cycle): Promise<string[]>
+  // Makes one external command of the step fail and says what still happened after it.
+  checkFailure(step: string, failAt: number, cycle?: Cycle, change?: Change): Promise<string[]>
+  // Makes one use of a file tool fail, or, with zero, compares what the step sends to the disk.
+  checkTool(step: string, failTool: number, change?: Change): Promise<string[]>
+  // The uses of the file tools in each step of the first restoration.
+  tools: ReadonlyMap<string, readonly string[]>
+  // The functions of the script that a step, or a hazard of it, runs.
+  trace(step: string, hazard?: Hazard, cycle?: Cycle, failAt?: number): Promise<string[]>
   dispose(): void
 }
-// Another text for the block itself, or for the functions that every block loads.
-export type Change = { block?: string; script?: (text: string) => string }
+// Another text for the block itself, or for the script that every block loads.
+export type Change = { block?: string; script?: string }
 
 export const rehearse = async (guide: string): Promise<Rehearsal> => {
-  const runbook = readRunbook(guide)
-  const problems = inspectNames(runbook)
-  if (runbook.sh.length !== EXPECTED_RUNBOOK.length) {
-    problems.push(`${runbook.sh.length} shell blocks, instead of ${EXPECTED_RUNBOOK.length}`)
-  }
+  const original = readRunbook(guide)
+  const problems = inspectNames(original)
   const calls: Call[] = []
-  const before = new Map<string, Host>()
-  const after = new Map<string, { host: Host; state: Record<string, string> }>()
   const hosts: Host[] = []
   const keep = (host: Host): Host => {
     hosts.push(host)
     return host
   }
+  type Done = { host: Host; state: Record<string, string>; volumes: Record<string, string> }
+  const before = new Map<string, Host>()
+  const after = new Map<string, Done>()
   const expectations = new Map<string, Expectation>()
-  const indexOf = (id: string): number => EXPECTED_RUNBOOK.findIndex((step) => step.id === id)
-  for (const [index, step] of EXPECTED_RUNBOOK.entries()) {
-    const previous = after.get(step.after ?? EXPECTED_RUNBOOK[index - 1]?.id ?? "")
-    const host = keep(previous ? copyHost(previous.host) : createHost())
-    writeFiles(host, runbook, step.writes ?? [])
-    before.set(step.id, host)
-    const state = {
-      ...(previous?.state ?? { ...INITIAL, "service-postgres": "portfolio_postgres-data" }),
-      ...step.leaves,
-    }
-    const expectation = { calls: step.calls, prints: step.prints, files: step.files, state }
-    expectations.set(step.id, expectation)
-    const done = keep(copyHost(host))
-    const outcome = await runScript(done, runbook.sh[index] ?? "exit 1", { block: index })
-    calls.push(...outcome.calls)
-    problems.push(...compareStep(outcome, expectation).map((text) => `${step.id}: ${text}`))
-    after.set(step.id, { host: done, state })
+  const keyOf = (cycle: Cycle, step: string): string => `${cycle.id} ${step}`
+
+  let start: Done = {
+    ...{ host: keep(createHost()), state: INITIAL },
+    volumes: { [OLD_VOLUME]: "1777:database" },
   }
-  const check: Rehearsal["check"] = async (change, id, hazard) => {
-    const host = copyHost(hazard ? after.get(hazard.after)!.host : before.get(id)!)
+  for (const [at, cycle] of CYCLES.entries()) {
+    const runbook = forCycle(original, cycle)
+    const steps = expectedRunbook(cycle)
+    if (runbook.sh.length !== steps.length) {
+      problems.push(`${runbook.sh.length} shell blocks, instead of ${steps.length}`)
+    }
+    for (const [index, step] of steps.entries()) {
+      const previous =
+        index === 0 ? start : after.get(keyOf(cycle, step.after ?? steps[index - 1]!.id))!
+      const host = keep(copyHost(previous.host))
+      writeFiles(host, runbook, cycle, step.writes ?? [])
+      before.set(keyOf(cycle, step.id), host)
+      const volumes = Object.fromEntries(
+        Object.entries({ ...previous.volumes, ...step.volumes }).filter(
+          (entry): entry is [string, string] => entry[1] !== null
+        )
+      )
+      const state = { ...previous.state, ...step.leaves }
+      const expectation = {
+        calls: step.calls,
+        prints: step.prints,
+        files: step.files,
+        state,
+        volumes,
+      }
+      expectations.set(keyOf(cycle, step.id), expectation)
+      const done = keep(copyHost(host))
+      const outcome = await runScript(done, runbook.sh[index] ?? "exit 1", { block: index, cycle })
+      if (at === 0) calls.push(...outcome.calls)
+      problems.push(
+        ...compareStep(outcome, expectation).map((text) => `${keyOf(cycle, step.id)}: ${text}`)
+      )
+      after.set(keyOf(cycle, step.id), { host: done, state, volumes })
+    }
+    // The next restoration begins with the origin of this one still waiting for its discard.
+    const next = after.get(keyOf(cycle, NEXT_CYCLE_AFTER))!
+    const host = keep(copyHost(next.host))
+    if (existsSync(join(host.root, SCRIPT))) {
+      renameSync(join(host.root, SCRIPT), join(host.root, archiveOf(cycle)))
+    }
+    start = { ...next, host }
+  }
+
+  // Runs a step on a copy of the host that it expects, with the change and the hazard.
+  const runStep = async (
+    id: string,
+    cycle: Cycle,
+    given: { change?: Change; hazard?: Hazard; failAt?: number; failTool?: number },
+    use: (host: Host) => void = () => undefined
+  ): Promise<Outcome> => {
+    const { change = {}, hazard, failAt = 0, failTool } = given
+    const runbook = forCycle(original, cycle)
+    const host = copyHost(
+      hazard ? after.get(keyOf(cycle, hazard.after))!.host : before.get(keyOf(cycle, id))!
+    )
     try {
-      const { root } = host
-      const script = join(root, ...SCRIPT)
-      const edit = (use: (text: string) => string): void => {
-        if (existsSync(script)) writeFileSync(script, use(readFileSync(script, "utf8")))
+      const script = join(host.root, SCRIPT)
+      if (change.script !== undefined && existsSync(script)) {
+        writeFileSync(script, onHost(textFor(change.script, cycle)))
       }
-      if (change.script) edit(change.script)
       for (const difference of hazard?.host ?? []) {
-        if ("mark" in difference) {
-          writeFileSync(join(root, "state", difference.mark), `${difference.value ?? ""}\n`)
-        } else if ("clear" in difference) rmSync(join(root, "state", difference.clear))
-        else if ("move" in difference) {
-          renameSync(join(root, difference.move[0]), join(root, difference.move[1]))
-        } else edit((text) => text.replaceAll(...difference.edit))
+        applyDifference(host, difference, runbook, change.script)
       }
-      const block = indexOf(id)
-      const text = change.block ?? runbook.sh[block] ?? "exit 1"
-      const outcome = await runScript(host, text, { block, strict: hazard === undefined })
-      return hazard ? compareHazard(outcome, hazard) : compareStep(outcome, expectations.get(id)!)
+      const block = blockOf(id)
+      const text = change.block === undefined ? runbook.sh[block]! : textFor(change.block, cycle)
+      const outcome = await runScript(host, text, { block, cycle, failAt, failTool })
+      use(host)
+      return outcome
     } finally {
       dropHost(host)
     }
   }
-  for (const hazard of HAZARDS) {
-    for (const problem of await check({}, hazard.step, hazard)) {
-      problems.push(`${hazard.id}: ${problem}`)
+  const check: Rehearsal["check"] = async (change, id, hazard, cycle = CYCLES[0]!) => {
+    const outcome = await runStep(id, cycle, { change, hazard })
+    return hazard
+      ? compareHazard(outcome, hazard)
+      : compareStep(outcome, expectations.get(keyOf(cycle, id))!)
+  }
+  const checkFailure: Rehearsal["checkFailure"] = async (
+    id,
+    failAt,
+    cycle = CYCLES[0]!,
+    change = {}
+  ) => {
+    const outcome = await runStep(id, cycle, { change, failAt })
+    const found = shellErrors(outcome)
+    const made = outcome.calls.map(textOf)
+    const effect = made.slice(failAt).find((text) => EFFECT.test(text))
+    if (effect !== undefined) found.push(`goes on with ${effect}`)
+    if (outcome.status === null) found.push("did not end")
+    if (outcome.status === 0) found.push("ends well")
+    if (!outcome.stderr.includes(STOPPED)) found.push("does not say that it stopped")
+    return found.map((text) => `${id}, after "${made[failAt - 1]}" failed: ${text}`)
+  }
+  const syncsOf = ({ tools }: Outcome): string[] =>
+    tools.filter((text) => text.startsWith("sync ")).map((text) => text.trim())
+  const checkTool: Rehearsal["checkTool"] = async (id, failTool, change = {}) => {
+    const cycle = CYCLES[0]!
+    const outcome = await runStep(id, cycle, { change, failTool })
+    const found = [...shellErrors(outcome), ...outcome.records]
+    if (failTool === 0) {
+      const { syncs = [] } = expectedRunbook(cycle).find((step) => step.id === id)!
+      if (!isDeepStrictEqual(syncsOf(outcome), syncs)) {
+        found.push(`sends to the disk ${JSON.stringify(syncsOf(outcome))}`)
+      }
+      return found
+    }
+    if (outcome.status === null) found.push("did not end")
+    if (outcome.status === 0) found.push("ends well")
+    if (id !== "script" && !outcome.stderr.includes(STOPPED)) {
+      found.push("does not say that it stopped")
+    }
+    return found.map((text) => `${id}, after "${outcome.tools[failTool - 1]}" failed: ${text}`)
+  }
+  const tools = new Map<string, readonly string[]>()
+  for (const { id } of expectedRunbook(CYCLES[0]!)) {
+    tools.set(id, (await runStep(id, CYCLES[0]!, { failTool: 0 })).tools)
+  }
+  const trace: Rehearsal["trace"] = async (id, hazard, cycle = CYCLES[0]!, failAt = 0) => {
+    const { sh } = original
+    const script = sh[0]!.slice(sh[0]!.indexOf("<<'VARS'\n") + 9, sh[0]!.indexOf("\nVARS") + 1)
+    const record = `set -T; trap '[ -z "\${FUNCNAME-}" ] || echo "$FUNCNAME" >> "$RUNBOOK_ROOT/functions"' DEBUG\n`
+    const found = new Set<string>()
+    await runStep(
+      id,
+      cycle,
+      { change: { script: record + script }, hazard, failAt },
+      ({ root }) => {
+        const file = join(root, "functions")
+        const names = existsSync(file) ? readFileSync(file, "utf8").split("\n") : []
+        for (const name of names) if (name !== "") found.add(name)
+      }
+    )
+    return [...found]
+  }
+  for (const cycle of CYCLES) {
+    for (const hazard of hazardsOf(cycle)) {
+      for (const problem of await check({}, hazard.step, hazard, cycle)) {
+        problems.push(`${hazard.id}: ${problem}`)
+      }
     }
   }
   problems.push(...unusedCommands(calls))
-  return { problems, calls, check, dispose: () => hosts.forEach(dropHost) }
+  return {
+    problems,
+    calls,
+    check,
+    checkFailure,
+    checkTool,
+    tools,
+    trace,
+    dispose: () => hosts.forEach(dropHost),
+  }
 }
 
 export const inspectNames = (runbook: Runbook): string[] => {

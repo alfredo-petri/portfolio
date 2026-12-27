@@ -5,22 +5,53 @@ import type { Run, Step } from "./runbook.ts"
 // and how it leaves the host. `docker run` is split into fields: image, command, mounts with their
 // access, network, environment files, user and options.
 
+// Two restorations in a row on the same host: the volume that the first one released is the origin
+// of the second, which begins while the origin of the first still waits for its discard.
+export type Cycle = { id: string; old: string }
+export const newVolumeOf = ({ id }: Cycle): string => `portfolio-restored-${id}`
+const FIRST_CYCLE: Cycle = { id: "2026-12-25", old: "portfolio_postgres-data" }
+const SECOND_CYCLE: Cycle = { id: "2026-12-30", old: newVolumeOf(FIRST_CYCLE) }
+export const CYCLES: readonly Cycle[] = [FIRST_CYCLE, SECOND_CYCLE]
+// The step of the first restoration after which the second one begins.
+export const NEXT_CYCLE_AFTER = "register"
+
 const OPS = "ops-image"
 const API = "api-image"
 const PG =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
-const OLD = "portfolio_postgres-data"
-const NEW = "portfolio-restored"
 const R2 = "portfolio-net-egress-r2"
 const CODE = "0123456789ab"
 const DAILY = "daily/2026-12-25"
 const BATCH = "erasures/20260101T000000000Z-key"
-const ORIGIN = "ORIGINS/origin-2026-12-25"
+const LOCK = "/usr/local/libexec/portfolio/postgres-lock.sh"
+
+// A volume as `mode:content`: closed or readable, and with a database or not.
+export type Volumes = Record<string, "0:database" | "1777:database" | "0:empty">
+
+export type ExpectedStep = {
+  id: string
+  // The step from which the operator arrives, when it is not the one before.
+  after?: string
+  // What the operator writes by hand before it.
+  writes?: string[]
+  calls: Step[]
+  prints?: string[]
+  // What it creates, removes (null) or gives another permission. Nothing else may change.
+  files?: Record<string, string | null>
+  // Marks of the host after the step; the ones that are not here stay as they were.
+  leaves?: Partial<Record<"unit" | "enabled" | "service-postgres", string>>
+  // Volumes that the step creates, changes or removes (null).
+  volumes?: Record<string, Volumes[string] | null>
+  // What must be on the disk before the step goes on, in order.
+  syncs?: string[]
+}
 
 const call = (text: string): Step => ({ call: text })
 const run = (fields: Partial<Run> & Pick<Run, "image" | "command">): Step => ({
   run: { network: "none", mounts: {}, env: [], user: "0:0", options: ["--rm"], ...fields },
 })
+const service = (name: string): string =>
+  `--filter label=com.docker.compose.project=portfolio --filter label=com.docker.compose.service=${name}`
 
 // Every job of the restoration: nothing is writable except its mounts, and no swap.
 const JOB_OPTIONS = [
@@ -51,39 +82,16 @@ const work = (access: "ro" | "rw", ...names: string[]): Record<string, string> =
 const keys = (...names: string[]): Record<string, string> =>
   Object.fromEntries(names.map((name) => [`/keys/${name}`, `KEYS/${name} ro`]))
 
-// The proof that nothing can start the origin, before anything touches the new database.
-const ORIGIN_CLOSED: Step[] = [
-  call("systemctl show -p LoadState --value portfolio.service"),
-  call(`docker ps -aq --filter volume=${OLD}`),
-  call(`docker volume inspect ${OLD}`),
-  run({
-    image: PG,
-    command: ["-c", "[ ! -r /var/lib/postgresql/18/docker/PG_VERSION ]"],
-    mounts: { "/var/lib/postgresql": `${OLD} ro` },
-    user: "postgres",
-    options: ["--entrypoint sh", "--rm"],
-  }),
-]
-const originMode = (mode: string): Step =>
-  run({
-    image: PG,
-    command: ["-c", '[ -z "$1" ] || chmod "$1" /origin; stat -c %a /origin', "sh", mode],
-    mounts: { "/origin": `${OLD} rw` },
-    options: ["--entrypoint sh", "--rm"],
-  })
-const service = (name: string): string =>
-  `--filter label=com.docker.compose.project=portfolio --filter label=com.docker.compose.service=${name}`
+const compose = (command: string): Step =>
+  call(
+    `docker compose --project-name portfolio --project-directory /opt/portfolio --env-file etc/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml --profile jobs ${command}`
+  )
 const stopService = (name: string): Step[] => [
   call(`docker ps -aq ${service(name)}`),
   call(`docker stop id-${name}`),
   call(`docker rm id-${name}`),
 ]
-const compose = (command: string): Step =>
-  call(
-    `docker compose --project-name portfolio --project-directory /opt/portfolio --env-file etc/portfolio.env -f /opt/portfolio/infra/compose/compose.production.yml --profile jobs ${command}`
-  )
 const openStack = (volume: string): Step[] => [
-  compose("config"),
   ...["unmask portfolio.service", "daemon-reload", "enable portfolio.service"].map((verb) =>
     call(`systemctl ${verb}`)
   ),
@@ -109,7 +117,10 @@ const modes = (mode: string | null, ...paths: string[]): Record<string, string |
   Object.fromEntries(paths.map((path) => [path, mode]))
 const secrets = (...names: string[]): Record<string, string | null> =>
   modes("600", ...names.map((name) => `KEYS/${name}`))
-
+const noKeys = (...names: string[]): Record<string, null> => ({
+  ...Object.fromEntries(names.map((name) => [`KEYS/${name}`, null])),
+  ...{ KEYS: null, "KEYS/clear": null, "KEYS/.mounted": null },
+})
 const fetchBackup = (...command: string[]): Step[] =>
   command[0] === "--list"
     ? job(R2, OPS, ["r2"], {}, ["dist/cli/fetch-backup.js", ...command])
@@ -123,337 +134,465 @@ const fetchBackup = (...command: string[]): Step[] =>
         },
         ["dist/cli/fetch-backup.js", ...command]
       )
-const stage = (...command: string[]): Step[] => [
-  ...ORIGIN_CLOSED,
-  ...job(
-    NEW,
-    OPS,
-    ["restore", "target"],
-    {
-      ...work("rw", "state"),
-      ...work("ro", "backup", "config", "erasures", "hold", "rejected"),
-      ...keys("identity.txt", "inventory.json", "authorization.json"),
-    },
-    ["dist/cli/restore-backup.js", ...command]
-  ),
-]
-const recompose = (...command: string[]): Step[] =>
-  job(
-    NEW,
-    OPS,
-    ["restore", "target"],
-    {
-      ...work("rw", "state", "recompose"),
-      ...work("ro", "backup", "erasures", "hold"),
-      ...keys("identity.txt", "authorization.json"),
-    },
-    ["dist/cli/restore-backup.js", "recompose", ...command]
-  )
 const sign = (...command: string[]): Step[] =>
   job(R2, OPS, ["signing"], work("rw", "recompose"), ["dist/cli/erasure-recompose.js", ...command])
-const database = (env: string[], mounts: Record<string, string>, command: string): Step[] =>
-  job(NEW, API, env, mounts, [`node_modules/@portfolio/db/dist/cli/${command}.js`])
-// Only the discard writes to the origin, and it can never write to the active database.
-const origin = (verb: string, ...command: string[]): Step[] => [
-  call(`docker volume inspect ${OLD} ${NEW}`),
-  run({
-    image: OPS,
-    command: ["dist/cli/isolated-origin.js", verb, ...command, "--origin-id", "origin-2026-12-25"],
-    network: "container:id-postgres",
-    env: [`${ORIGIN}/origin.env`],
-    mounts: {
-      "/state": `${ORIGIN} rw`,
-      ...(verb === "status"
-        ? {}
-        : {
-            "/origin": `${OLD} ${verb === "discard" ? "rw" : "ro"}`,
-            "/active": `${NEW} ro`,
-          }),
-    },
-    options: [
-      "--cap-add DAC_OVERRIDE",
-      ...(verb === "status" ? [] : ["--cap-add SYS_PTRACE"]),
-      "--cap-drop ALL",
-      "--init",
-      ...(verb === "status" ? [] : ["--pid host"]),
-      "--read-only",
-      "--rm",
-      "--security-opt no-new-privileges:true",
-      "--tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m",
-    ],
-  }),
-]
-const inspectOrigin = (entrypoint: string, access: string, ...command: string[]): Step =>
-  run({
-    image: OPS,
-    command,
-    mounts: { "/origin": `${OLD} ${access}` },
-    options: [`--entrypoint ${entrypoint}`, "--rm"],
-  })
-// After the release the active database is a container of the stack, looked up by the script.
-const ACTIVE = call(`docker ps -aq ${service("postgres")}`)
 
-export type ExpectedStep = {
-  id: string
-  // The step from which the operator arrives, when it is not the one before.
-  after?: string
-  // What the operator writes by hand before it.
-  writes?: string[]
-  calls: Step[]
-  prints?: string[]
-  // What it creates, removes (null) or gives another permission. Nothing else may change.
-  files?: Record<string, string | null>
-  // Marks of the host after the step; the ones that are not here stay as they were.
-  leaves?: Partial<Record<"unit" | "enabled" | "origin-mode" | "service-postgres", string>>
-}
-
-const noKeys = (...names: string[]): Record<string, null> => ({
-  ...Object.fromEntries(names.map((name) => [`KEYS/${name}`, null])),
-  ...{ KEYS: null, "KEYS/clear": null },
-})
 const CLOSED = "origem protegida"
-const SEAL = `ORIGINS/.seal-${OLD}`
-export const EXPECTED_RUNBOOK: readonly ExpectedStep[] = [
-  { id: "script", calls: [], files: { SCRIPT: "600" } },
-  {
-    id: "keys in memory",
-    calls: [
-      call("mountpoint -q KEYS"),
-      call("mount -t ramfs -o mode=0700 portfolio-keys KEYS"),
-      call("findmnt -n -o FSTYPE,OPTIONS -T KEYS"),
-      call(
-        "chown 10005:10005 WORK WORK/state WORK/recompose WORK/config WORK/erasures WORK/hold WORK/rejected KEYS KEYS/clear"
-      ),
-    ],
-    files: modes(
-      "700",
-      ...["WORK", "WORK/state", "WORK/recompose", "WORK/config", "WORK/erasures", "WORK/hold"],
-      ...["WORK/rejected", "KEYS", "KEYS/clear", "ORIGINS"]
-    ),
-  },
-  {
-    id: "files of the owner",
-    writes: FIRST,
-    calls: [ownKeys(...FIRST)],
-    files: secrets(...FIRST),
-  },
-  {
-    id: "close the stack",
-    calls: [
-      call("systemctl show -p LoadState --value portfolio.service"),
-      call("systemctl mask portfolio.service"),
-      ...["api-a", "api-b", "worker"].flatMap(stopService),
-    ],
-    prints: ["<now>"],
-    leaves: { unit: "masked", enabled: "no" },
-  },
-  { id: "final export", calls: [compose("run --rm --no-deps erasure-export")] },
-  {
-    id: "close the origin",
-    calls: [
-      ...stopService("postgres"),
-      call(`docker volume inspect ${OLD}`),
-      originMode(""),
-      originMode("0"),
-      ...ORIGIN_CLOSED,
-    ],
-    prints: [CLOSED],
-    files: { [SEAL]: "600" },
-    leaves: { "origin-mode": "0", "service-postgres": "no" },
-  },
-  { id: "list the sets", calls: fetchBackup("--list") },
-  { id: "download a set", calls: fetchBackup("--set", DAILY) },
-  {
-    id: "current configuration",
-    calls: job(
-      "none",
+
+// The calls that depend on the names of one restoration.
+const stepsOf = (cycle: Cycle) => {
+  const { id, old: OLD } = cycle
+  const NEW = newVolumeOf(cycle)
+  const ORIGIN = `ORIGINS/origin-${id}`
+  // OLD is still the volume that this restoration reserved.
+  const reserved = call(`docker volume inspect --format {{.CreatedAt}} ${OLD}`)
+  const found = (kind: string, rest = ""): Step =>
+    call(
+      `docker ${kind} ls --quiet --filter name=^${NEW}$${kind === "container" ? " --all" : ""}${rest}`
+    )
+  // Whether what has the name of the new database has the label of this restoration.
+  const mine = (kind: string): Step[] => [
+    found(kind),
+    found(kind, " --filter label=portfolio.restoration=TOKEN"),
+  ]
+  const allMine = ["container", "network", "volume"].flatMap(mine)
+  const originMode = (mode: string): Step =>
+    run({
+      image: PG,
+      command: ["-c", '[ -z "$1" ] || chmod "$1" /origin; stat -c %a /origin', "sh", mode],
+      mounts: { "/origin": `${OLD} rw` },
+      options: ["--entrypoint sh", "--rm"],
+    })
+  // The proof that nothing can start the origin, before anything touches the new database.
+  const originClosed: Step[] = [
+    reserved,
+    call("systemctl show -p LoadState --value portfolio.service"),
+    call(`docker ps -aq --filter volume=${OLD}`),
+    run({
+      image: PG,
+      command: [
+        "-c",
+        "[ -d /var/lib/postgresql ] && [ ! -r /var/lib/postgresql ] && [ ! -x /var/lib/postgresql ]",
+      ],
+      mounts: { "/var/lib/postgresql": `${OLD} ro` },
+      user: "postgres",
+      options: ["--entrypoint sh", "--rm"],
+    }),
+  ]
+  const databaseOnOrigin: Step[] = [
+    call(`docker ps -aq ${service("postgres")}`),
+    call(`docker ps -aq ${service("postgres")} --filter volume=${OLD}`),
+  ]
+  const databaseJob = (...rest: [string, string[], Record<string, string>, string[]]): Step[] => [
+    ...originClosed,
+    ...mine("container"),
+    ...job(NEW, ...rest),
+  ]
+  const database = (env: string[], mounts: Record<string, string>, command: string): Step[] =>
+    databaseJob(API, env, mounts, [`node_modules/@portfolio/db/dist/cli/${command}.js`])
+  const stage = (...command: string[]): Step[] =>
+    databaseJob(
       OPS,
-      ["restore"],
+      ["restore", "target"],
       {
         ...work("rw", "state"),
-        ...work("ro", "backup", "config"),
-        ...keys("identity.txt", "inventory.json"),
-        "/clear": "KEYS/clear rw",
+        ...work("ro", "backup", "config", "erasures", "hold", "rejected"),
+        ...keys("identity.txt", "inventory.json", "authorization.json"),
       },
-      ["dist/cli/restore-backup.js", "config"]
-    ),
-  },
-  { id: "origin still closed", calls: ORIGIN_CLOSED, prints: [CLOSED] },
-  {
-    id: "new database",
-    writes: FOR_DATABASE,
-    calls: [
-      call(`docker network create --internal ${NEW}`),
-      call(`docker volume create ${NEW}`),
-      run({
-        image: PG,
-        // The same entrypoint as the server of the stack, which holds the lock of the volume.
-        command: ["/usr/local/libexec/portfolio/postgres-lock.sh", "postgres"],
-        network: NEW,
-        mounts: {
-          "/var/lib/postgresql": `${NEW} rw`,
-          "/usr/local/libexec/portfolio/postgres-lock.sh":
-            "/opt/portfolio/infra/compose/postgres-lock.sh ro",
-        },
-        env: ["KEYS/pg.env"],
-        user: "image",
-        options: [
-          "--entrypoint /bin/sh",
-          "--name portfolio-restored",
-          "--network-alias restored-db",
-          "--restart unless-stopped",
-          "--security-opt no-new-privileges:true",
-          "-d",
-        ],
-      }),
-      // The first answer is that it is still starting.
-      call(`docker exec ${NEW} pg_isready -q -h 127.0.0.1 -U postgres -d portfolio`),
-      call(`docker exec ${NEW} pg_isready -q -h 127.0.0.1 -U postgres -d portfolio`),
-      ...database(["provision"], {}, "provision-roles"),
-    ],
-  },
-  { id: "download again", calls: [...fetchBackup("--list"), ...fetchBackup("--set", DAILY)] },
-  {
-    id: "simulate the load",
-    writes: FOR_LOAD,
-    calls: [ownKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD), ...stage("load", "--dry-run")],
-    files: secrets(...FOR_DATABASE, ...FOR_LOAD),
-  },
-  { id: "load", calls: stage("load", "--confirm", CODE) },
-  {
-    id: "migrate and simulate the merge",
-    calls: [...database(["migration"], {}, "migrate"), ...stage("merge", "--dry-run")],
-  },
-  { id: "merge", calls: stage("merge", "--confirm", CODE) },
-  {
-    id: "owner",
-    writes: FOR_OWNER,
-    files: secrets(...FOR_OWNER),
-    calls: [
-      ownKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD, ...FOR_OWNER),
-      ...database(["migration", "owner"], keys("owner.json"), "bootstrap-owner"),
-    ],
-  },
-  { id: "verify", calls: stage("verify") },
-  {
-    id: "free the new volume",
-    calls: [
-      call(`docker stop ${NEW}`),
-      call(`docker rm ${NEW}`),
-      call(`docker network rm ${NEW}`),
-      call(`docker ps -aq --filter volume=${NEW}`),
-    ],
-    prints: ["volume livre"],
-  },
-  {
-    id: "release",
-    writes: ["portfolio.env"],
-    calls: openStack(NEW),
-    prints: ["stack no ar com o banco novo", "<now>"],
-    leaves: { unit: "loaded", enabled: "yes", "service-postgres": NEW },
-  },
-  {
-    id: "erase the keys",
-    calls: [call("umount KEYS")],
-    files: noKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD, ...FOR_OWNER),
-  },
-  { id: "script of the origin", calls: [ACTIVE], files: { [ORIGIN]: "700" } },
-  {
-    id: "simulate the registration",
-    writes: ["origin.env", "audit.jsonl"],
-    calls: [ACTIVE, ...origin("register", "--dry-run")],
-  },
-  { id: "register", calls: [ACTIVE, ...origin("register", "--confirm", CODE)] },
-  { id: "deadline", calls: [ACTIVE, ...origin("status")] },
-  { id: "simulate the discard", calls: [ACTIVE, ...origin("discard", "--dry-run")] },
-  { id: "discard", calls: [ACTIVE, ...origin("discard", "--confirm", CODE)] },
-  {
-    id: "remove the volume of the origin",
-    calls: [
-      ACTIVE,
-      inspectOrigin(
-        ...["find", "ro", "/origin", "-mindepth", "1"],
-        ...["-not", "(", "-path", "/origin/18", "-type", "d", ")"],
-        ...["-not", "(", "-path", "/origin/.portfolio-database.lock", "-type", "f", ")"]
-      ),
-      ...origin("status"),
-      call(`docker volume rm ${OLD}`),
-      call("docker exec id-postgres pg_isready -h 127.0.0.1 -U postgres -d portfolio"),
-    ],
-    prints: ["volume da origem removido", "{}"],
-    files: { [SEAL]: null },
-  },
-  {
-    id: "simulate the recomposition",
-    after: "simulate the load",
-    calls: recompose("--dry-run"),
-  },
-  { id: "recompose", calls: recompose("--confirm", CODE) },
-  {
-    id: "simulate the signature",
-    calls: sign("--dry-run"),
-    files: { "KEYS/signing.env": "600" },
-  },
-  { id: "sign", calls: sign("--confirm", CODE), files: { "KEYS/signing.env": null } },
-  {
-    id: "simulate setting a batch aside",
-    after: "simulate the load",
-    calls: fetchBackup("--set-aside", BATCH, "--dry-run"),
-  },
-  { id: "set a batch aside", calls: fetchBackup("--set-aside", BATCH, "--confirm", CODE) },
-  {
-    id: "abandon",
-    after: "load",
-    calls: [
-      call("umount KEYS"),
-      call(`docker rm -f ${NEW}`),
-      call(`docker volume rm ${NEW}`),
-      call(`docker network rm ${NEW}`),
-      call(`docker volume ls -q --filter name=^${NEW}$`),
-    ],
-    prints: ["restauração abandonada"],
-    files: noKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD),
-  },
-  {
-    id: "back to the origin",
-    calls: [originMode(""), originMode("1777"), ...openStack(OLD)],
-    prints: ["origem de volta"],
-    leaves: { unit: "loaded", enabled: "yes", "origin-mode": "1777", "service-postgres": OLD },
-  },
-  {
-    id: "who uses the origin",
-    after: "register",
-    calls: [ACTIVE, call(`docker ps -a --filter volume=${OLD} --format {{.Names}} {{.Status}}`)],
-  },
-  {
-    id: "stale process file",
-    calls: [ACTIVE, inspectOrigin("rm", "rw", "/origin/18/docker/postmaster.pid")],
-  },
-  {
-    id: "identity of the origin",
-    calls: [ACTIVE, inspectOrigin("stat", "ro", "-c", "%d %i", "/origin/18/docker")],
-  },
-  { id: "simulate the recovery", calls: [ACTIVE, ...origin("recover", "--dry-run")] },
-  { id: "recover", calls: [ACTIVE, ...origin("recover", "--confirm", CODE)] },
-]
+      ["dist/cli/restore-backup.js", ...command]
+    )
+  const recompose = (...command: string[]): Step[] =>
+    databaseJob(
+      OPS,
+      ["restore", "target"],
+      {
+        ...work("rw", "state", "recompose"),
+        ...work("ro", "backup", "erasures", "hold"),
+        ...keys("identity.txt", "authorization.json"),
+      },
+      ["dist/cli/restore-backup.js", "recompose", ...command]
+    )
+  // OLD is the closed origin of this restoration, and the database in service is another volume.
+  const afterSwitch: Step[] = [
+    reserved,
+    call(`docker ps -aq ${service("postgres")} --filter volume=${NEW}`),
+  ]
+  // Only the discard writes to the origin, and it can never write to the active database.
+  const origin = (verb: string, ...command: string[]): Step[] => [
+    ...afterSwitch,
+    call(`docker volume inspect ${OLD} ${NEW}`),
+    run({
+      image: OPS,
+      command: ["dist/cli/isolated-origin.js", verb, ...command, "--origin-id", `origin-${id}`],
+      network: "container:id-postgres",
+      env: [`${ORIGIN}/origin.env`],
+      mounts: {
+        "/state": `${ORIGIN} rw`,
+        ...(verb === "status"
+          ? {}
+          : {
+              "/origin": `${OLD} ${verb === "discard" ? "rw" : "ro"}`,
+              "/active": `${NEW} ro`,
+            }),
+      },
+      options: [
+        "--cap-add DAC_OVERRIDE",
+        ...(verb === "status" ? [] : ["--cap-add SYS_PTRACE"]),
+        "--cap-drop ALL",
+        "--init",
+        ...(verb === "status" ? [] : ["--pid host"]),
+        "--read-only",
+        "--rm",
+        "--security-opt no-new-privileges:true",
+        "--tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m",
+      ],
+    }),
+  ]
+  const inOrigin = (entrypoint: string, access: string, ...command: string[]): Step[] => [
+    ...afterSwitch,
+    run({
+      image: OPS,
+      command,
+      mounts: { "/origin": `${OLD} ${access}` },
+      options: [`--entrypoint ${entrypoint}`, "--rm"],
+    }),
+  ]
+  const removeContainer = [
+    ...mine("container"),
+    call(`docker stop ${NEW}`),
+    call(`docker rm ${NEW}`),
+  ]
+  const removeNetwork = [...mine("network"), call(`docker network rm ${NEW}`)]
+  const dropRestored = [
+    ...[reserved, ...allMine, ...removeContainer],
+    ...[...mine("volume"), reserved, ...mine("volume"), call(`docker volume rm ${NEW}`)],
+    ...removeNetwork,
+  ]
+  return {
+    ...{
+      OLD,
+      NEW,
+      ORIGIN,
+      SEAL: `ORIGINS/.seal-${OLD}`,
+      reserved,
+      found,
+      mine,
+      allMine,
+      originMode,
+    },
+    ...{
+      originClosed,
+      databaseOnOrigin,
+      database,
+      stage,
+      recompose,
+      afterSwitch,
+      origin,
+      inOrigin,
+    },
+    ...{ removeContainer, removeNetwork, dropRestored },
+  }
+}
 
-// What a step must refuse, or finish, when the host is not as expected. `host` marks the state that
-// is different; `lacks` is what must not be printed and `without` a call that must not happen.
+export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
+  const use = stepsOf(cycle)
+  const { OLD, NEW, ORIGIN, SEAL, reserved, found, mine, allMine } = use
+  const isFirst = cycle === FIRST_CYCLE
+  return [
+    { id: "script", calls: [], files: { SCRIPT: "600" } },
+    {
+      id: "keys in memory",
+      calls: [
+        ...[reserved, found("container"), found("network"), found("volume")],
+        call("stat -c %m KEYS"),
+        call("mount -t ramfs -o mode=0700 portfolio-keys KEYS"),
+        call("findmnt -n -o FSTYPE,OPTIONS -T KEYS"),
+        call(
+          "chown 10005:10005 WORK WORK/state WORK/recompose WORK/config WORK/erasures WORK/hold WORK/rejected KEYS KEYS/clear"
+        ),
+      ],
+      files: {
+        ...modes(
+          "700",
+          ...["WORK", "WORK/state", "WORK/recompose", "WORK/config", "WORK/erasures", "WORK/hold"],
+          ...["WORK/rejected", "KEYS", "KEYS/clear"],
+          ...(isFirst ? ["RESTORATIONS", "ORIGINS"] : [])
+        ),
+        ...{ "WORK.id": "600", "KEYS/.mounted": "600" },
+      },
+      syncs: ["sync WORK.id.new", "sync RESTORATIONS"],
+    },
+    {
+      id: "files of the owner",
+      writes: FIRST,
+      calls: [ownKeys(...FIRST)],
+      files: secrets(...FIRST),
+    },
+    {
+      id: "close the stack",
+      calls: [
+        ...[reserved, ...use.databaseOnOrigin],
+        call("systemctl show -p LoadState --value portfolio.service"),
+        call("systemctl mask portfolio.service"),
+        ...["api-a", "api-b", "worker"].flatMap(stopService),
+        // The instant of the stop is after the last one stopped.
+        call("date -u +%FT%TZ"),
+      ],
+      prints: ["<now>"],
+      leaves: { unit: "masked", enabled: "no" },
+    },
+    { id: "final export", calls: [reserved, compose("run --rm --no-deps erasure-export")] },
+    {
+      id: "close the origin",
+      calls: [
+        ...[reserved, ...use.databaseOnOrigin, ...stopService("postgres")],
+        ...[reserved, use.originMode(""), use.originMode("0")],
+        ...use.originClosed,
+      ],
+      prints: [CLOSED],
+      files: { [SEAL]: "600" },
+      syncs: [`sync ${SEAL} ORIGINS`],
+      leaves: { "service-postgres": "no" },
+      volumes: { [OLD]: "0:database" },
+    },
+    { id: "list the sets", calls: fetchBackup("--list") },
+    { id: "download a set", calls: fetchBackup("--set", DAILY) },
+    {
+      id: "current configuration",
+      calls: job(
+        "none",
+        OPS,
+        ["restore"],
+        {
+          ...work("rw", "state"),
+          ...work("ro", "backup", "config"),
+          ...keys("identity.txt", "inventory.json"),
+          "/clear": "KEYS/clear rw",
+        },
+        ["dist/cli/restore-backup.js", "config"]
+      ),
+    },
+    { id: "origin still closed", calls: use.originClosed, prints: [CLOSED] },
+    {
+      id: "new database",
+      writes: FOR_DATABASE,
+      calls: [
+        ...[...use.originClosed, ...allMine],
+        ...mine("network"),
+        call(`docker network create --internal --label portfolio.restoration=TOKEN ${NEW}`),
+        ...mine("volume"),
+        call(`docker volume create --label portfolio.restoration=TOKEN ${NEW}`),
+        ...[...mine("volume"), ...mine("container")],
+        run({
+          image: PG,
+          // The same entrypoint as the server of the stack, which holds the lock of the volume.
+          command: [LOCK, "postgres"],
+          network: NEW,
+          mounts: {
+            "/var/lib/postgresql": `${NEW} rw`,
+            [LOCK]: "/opt/portfolio/infra/compose/postgres-lock.sh ro",
+          },
+          env: ["KEYS/pg.env"],
+          user: "image",
+          options: [
+            "--entrypoint /bin/sh",
+            "--label portfolio.restoration=TOKEN",
+            `--name ${NEW}`,
+            "--network-alias restored-db",
+            "--restart unless-stopped",
+            "--security-opt no-new-privileges:true",
+            "-d",
+          ],
+        }),
+        call(`docker start ${NEW}`),
+        // The first answer is that it is still starting.
+        call(`docker exec ${NEW} pg_isready -q -h 127.0.0.1 -U postgres -d portfolio`),
+        call("sleep 1"),
+        call(`docker exec ${NEW} pg_isready -q -h 127.0.0.1 -U postgres -d portfolio`),
+        ...use.database(["provision"], {}, "provision-roles"),
+      ],
+      prints: [NEW],
+      volumes: { [NEW]: "1777:database" },
+    },
+    { id: "download again", calls: [...fetchBackup("--list"), ...fetchBackup("--set", DAILY)] },
+    {
+      id: "simulate the load",
+      writes: FOR_LOAD,
+      calls: [ownKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD), ...use.stage("load", "--dry-run")],
+      files: secrets(...FOR_DATABASE, ...FOR_LOAD),
+    },
+    { id: "load", calls: use.stage("load", "--confirm", CODE) },
+    {
+      id: "migrate and simulate the merge",
+      calls: [...use.database(["migration"], {}, "migrate"), ...use.stage("merge", "--dry-run")],
+    },
+    { id: "merge", calls: use.stage("merge", "--confirm", CODE) },
+    {
+      id: "owner",
+      writes: FOR_OWNER,
+      files: secrets(...FOR_OWNER),
+      calls: [
+        ownKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD, ...FOR_OWNER),
+        ...use.database(["migration", "owner"], keys("owner.json"), "bootstrap-owner"),
+      ],
+    },
+    { id: "verify", calls: use.stage("verify") },
+    {
+      id: "free the new volume",
+      calls: [
+        ...[reserved, ...allMine, ...mine("volume")],
+        ...[...use.removeContainer, ...use.removeNetwork],
+        call(`docker ps -aq --filter volume=${NEW}`),
+      ],
+      prints: ["volume livre"],
+    },
+    {
+      id: "release",
+      writes: ["portfolio.env"],
+      // The switch is on disk before anything can write to the new database.
+      calls: [
+        ...[reserved, ...mine("volume"), compose("config")],
+        call(`docker ps -aq --filter volume=${NEW}`),
+        ...[call("date -u +%FT%TZ"), ...openStack(NEW)],
+      ],
+      syncs: ["sync WORK.released.new", "sync RESTORATIONS"],
+      prints: ["<now>", "stack no ar com o banco novo"],
+      files: { "WORK.released": "600" },
+      leaves: { unit: "loaded", enabled: "yes", "service-postgres": NEW },
+    },
+    { id: "external backup", calls: [compose("run --rm --no-deps backup")] },
+    { id: "local backup", calls: [compose("run --rm --no-deps local-backup")] },
+    {
+      id: "erase the keys",
+      calls: [call("stat -c %m KEYS"), call("umount KEYS")],
+      files: noKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD, ...FOR_OWNER),
+    },
+    { id: "directory of the origin", calls: use.afterSwitch, files: { [ORIGIN]: "700" } },
+    {
+      id: "simulate the registration",
+      writes: ["origin.env", "audit.jsonl"],
+      calls: use.origin("register", "--dry-run"),
+    },
+    { id: "register", calls: use.origin("register", "--confirm", CODE) },
+    { id: "deadline", calls: use.origin("status") },
+    { id: "simulate the discard", calls: use.origin("discard", "--dry-run") },
+    {
+      id: "discard",
+      calls: use.origin("discard", "--confirm", CODE),
+      volumes: { [OLD]: "0:empty" },
+    },
+    {
+      id: "remove the volume of the origin",
+      calls: [
+        ...use.afterSwitch,
+        ...use.inOrigin(
+          ...(["find", "ro", "/origin", "-mindepth", "1"] as const),
+          ...["-not", "(", "-path", "/origin/18", "-type", "d", ")"],
+          ...["-not", "(", "-path", "/origin/.portfolio-database.lock", "-type", "f", ")"]
+        ),
+        ...use.origin("status"),
+        call(`docker volume rm ${OLD}`),
+      ],
+      prints: ["volume da origem removido", "{}"],
+      files: { [SEAL]: null },
+      volumes: { [OLD]: null },
+    },
+    {
+      id: "simulate the recomposition",
+      after: "simulate the load",
+      calls: use.recompose("--dry-run"),
+    },
+    { id: "recompose", calls: use.recompose("--confirm", CODE) },
+    {
+      id: "simulate the signature",
+      calls: sign("--dry-run"),
+      files: { "KEYS/signing.env": "600" },
+    },
+    { id: "sign", calls: sign("--confirm", CODE), files: { "KEYS/signing.env": null } },
+    {
+      id: "simulate setting a batch aside",
+      after: "simulate the load",
+      calls: fetchBackup("--set-aside", BATCH, "--dry-run"),
+    },
+    { id: "set a batch aside", calls: fetchBackup("--set-aside", BATCH, "--confirm", CODE) },
+    {
+      id: "back to the origin",
+      after: "load",
+      calls: [
+        // Once the origin receives data again, the new database lacks the erasures that follow.
+        ...[reserved, compose("config"), use.originMode(""), ...use.dropRestored],
+        ...[reserved, use.originMode(""), use.originMode("1777")],
+        ...openStack(OLD),
+      ],
+      prints: ["origem de volta"],
+      files: { [SEAL]: null },
+      leaves: { unit: "loaded", enabled: "yes", "service-postgres": OLD },
+      volumes: { [OLD]: "1777:database", [NEW]: null },
+    },
+    {
+      id: "abandon",
+      after: "load",
+      calls: [...use.dropRestored, call("stat -c %m KEYS"), call("umount KEYS")],
+      prints: ["restauração abandonada"],
+      files: noKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD),
+      volumes: { [NEW]: null },
+    },
+    {
+      id: "who uses the origin",
+      after: "register",
+      calls: [call(`docker ps -a --filter volume=${OLD} --format {{.Names}} {{.Status}}`)],
+    },
+    {
+      id: "stale process file",
+      calls: use.inOrigin("rm", "rw", "/origin/18/docker/postmaster.pid"),
+    },
+    {
+      id: "drop a partial load",
+      after: "load",
+      calls: use.dropRestored,
+      volumes: { [NEW]: null },
+    },
+    {
+      id: "identity of the origin",
+      after: "register",
+      calls: use.inOrigin("stat", "ro", "-c", "%d %i", "/origin/18/docker"),
+    },
+    { id: "simulate the recovery", calls: use.origin("recover", "--dry-run") },
+    { id: "recover", calls: use.origin("recover", "--confirm", CODE) },
+  ]
+}
+
+// What a step must refuse, or finish, when the host is not as expected.
+type Difference =
+  // A mark of the simulated host, set or cleared.
+  | { mark: string; value?: string }
+  | { clear: string }
+  | { move: readonly [string, string] }
+  // The script of the operator with another text, or the one of another restoration.
+  | { edit: readonly [string, string] }
+  | { script: Cycle }
+  // The file of the host that names the active volume, or any other file.
+  | { env: string }
+  | { file: string }
+  // The reservation of a restoration after a total loss.
+  | { reserved: string }
+  | { volume: string; label?: string; mode?: string }
 export type Hazard = {
   id: string
   after: string
   step: string
-  host: ReadonlyArray<
-    | { mark: string; value?: string }
-    | { clear: string }
-    | { move: readonly [string, string] }
-    | { edit: readonly [string, string] }
-  >
+  host: readonly Difference[]
   succeeds: boolean
   prints?: string
+  // What must not be printed and a call that must not happen.
   lacks?: string
   without?: RegExp
+  // A call that must happen.
+  calls?: RegExp
   leaves?: ExpectedStep["leaves"]
+  volumes?: Volumes
+  // Files that it creates or removes, among others.
+  files?: Record<string, string | null | undefined>
 }
 const UNIT = "units/portfolio.service"
 // A crash after the unit left its place and before the mask. After the reboot systemd finds nothing.
@@ -462,172 +601,759 @@ const CRASHED = [
   { mark: "unit", value: "not-found" },
   { clear: "enabled" },
 ] as const
-const NEW_WORK = { edit: ["/work", "/work-2"] } as const
-const BACK = { unit: "loaded", enabled: "yes", "origin-mode": "1777", "service-postgres": OLD }
+// Every call that changes something: a refusal comes before all of them.
+export const EFFECT =
+  /^docker (?:stop|rm|start|run|volume (?:create|rm)|network (?:create|rm)|compose .* run)\b|^systemctl (?!show)|^u?mount\b|^chown/
 
-export const HAZARDS: readonly Hazard[] = [
-  {
-    id: "the crash before the mask is completed by the same step",
-    ...{ after: "files of the owner", step: "close the stack", host: CRASHED, succeeds: true },
-    leaves: { unit: "masked" },
-  },
-  {
-    id: "closing twice changes nothing",
-    ...{ after: "close the stack", step: "close the stack", host: [], succeeds: true },
-    without: /systemctl mask/,
-    leaves: { unit: "masked" },
-  },
-  {
-    id: "a host without the stack has nothing to close",
-    ...{ after: "files of the owner", step: "close the stack", succeeds: true },
-    host: [{ move: [UNIT, "units/other"] }, { mark: "unit", value: "not-found" }],
-    without: /systemctl mask/,
-    leaves: { unit: "not-found" },
-  },
-  {
-    id: "a unit out of place and without the mask is not closed",
-    ...{ after: "files of the owner", step: "close the origin", host: CRASHED, succeeds: false },
-    lacks: CLOSED,
-  },
-  {
-    id: "a unit that may still start is not closed",
-    ...{ after: "files of the owner", step: "close the origin", host: [], succeeds: false },
-    ...{ prints: "ainda pode subir", lacks: CLOSED },
-  },
-  {
-    id: "a container on the origin stops every stage",
-    ...{ after: "new database", step: "load", succeeds: false },
-    host: [{ mark: "container-other", value: OLD }],
-    ...{ prints: "ainda usa a origem", without: /restore-backup/ },
-  },
-  {
-    id: "an origin that PostgreSQL can read stops every stage",
-    ...{ after: "new database", step: "load", succeeds: false },
-    host: [{ mark: "origin-mode", value: "1777" }],
-    ...{ prints: "ainda consegue ler", without: /restore-backup/ },
-  },
-  {
-    id: "an origin that keeps its mode is not protected",
-    ...{ after: "final export", step: "close the origin", succeeds: false },
-    ...{ host: [{ mark: "stuck-mode" }], lacks: CLOSED },
-  },
-  {
-    id: "closing the origin again keeps the mode that it had",
-    ...{ after: "close the origin", step: "origin still closed", host: [], succeeds: true },
-    prints: CLOSED,
-    leaves: { "origin-mode": "0" },
-  },
-  {
-    id: "a total loss has no volume to close",
-    ...{ after: "final export", step: "close the origin", succeeds: true },
-    host: [{ clear: `volume-${OLD}` }],
-    ...{ prints: CLOSED, without: /chmod/ },
-  },
-  {
-    id: "keys on a disk stop every job",
-    ...{ after: "close the origin", step: "current configuration", succeeds: false },
-    ...{ host: [{ mark: "keys-on-disk" }], prints: "pode ir para o disco", without: /docker run/ },
-  },
-  {
-    id: "the origin comes back after a crash before the mask",
-    ...{ after: "files of the owner", step: "back to the origin", host: CRASHED, succeeds: true },
-    ...{ prints: "origem de volta", leaves: BACK },
-  },
-  {
-    id: "the origin comes back with another working directory",
-    ...{ after: "abandon", step: "back to the origin", host: [NEW_WORK], succeeds: true },
-    ...{ prints: "origem de volta", leaves: BACK },
-  },
-  {
-    id: "coming back twice is harmless",
-    ...{ after: "back to the origin", step: "back to the origin", host: [], succeeds: true },
-    ...{ prints: "origem de volta", without: /stat -c %a \/origin sh 1777/, leaves: BACK },
-  },
-  {
-    id: "a crash before the unit is enabled again is completed",
-    ...{ after: "back to the origin", step: "back to the origin", succeeds: true },
-    ...{ host: [{ clear: "enabled" }], prints: "origem de volta", leaves: BACK },
-  },
-  {
-    id: "the origin is not back when its mode was lost",
-    ...{ after: "abandon", step: "back to the origin", succeeds: false },
-    host: [{ edit: ["/.seal-", "/.lost-"] }],
-    ...{ prints: "falta a permissão original", lacks: "origem de volta" },
-    without: /systemctl/,
-  },
-  {
-    id: "the origin is not back when its mode does not change",
-    ...{ after: "abandon", step: "back to the origin", succeeds: false },
-    ...{ host: [{ mark: "stuck-mode" }], lacks: "origem de volta", without: /systemctl/ },
-  },
-  {
-    id: "the origin is not back when the unit fails",
-    ...{ after: "abandon", step: "back to the origin", succeeds: false },
-    ...{ host: [{ mark: "start-fails" }], lacks: "origem de volta" },
-  },
-  ...["postgres", "api-a", "api-b", "worker", "web-a", "web-b", "rum-a", "rum-b"].map((name) => ({
-    id: `the origin is not back while ${name} is not healthy`,
-    ...{ after: "abandon", step: "back to the origin", succeeds: false },
-    host: [{ mark: `unhealthy-${name}` }],
-    ...{ prints: "saudável", lacks: "origem de volta" },
-  })),
-  {
-    id: "the origin is not back on a host without the unit",
-    ...{ after: "abandon", step: "back to the origin", succeeds: false },
-    host: [{ move: [`${UNIT}.closed`, "units/other"] }],
-    ...{ prints: "não está instalado", lacks: "origem de volta" },
-  },
-  {
-    id: "the stack is not released on the volume of the origin",
-    ...{ after: "free the new volume", step: "release", succeeds: false },
-    host: [{ mark: "ignores-volume" }],
-    ...{ prints: "o Compose não usa o volume", lacks: "stack no ar", without: /systemctl/ },
-    leaves: { unit: "masked" },
-  },
-  {
-    id: "a restored database that is still running is seen",
-    ...{ after: "verify", step: "free the new volume", succeeds: false },
-    ...{ host: [{ mark: "container-other", value: NEW }], lacks: "volume livre" },
-  },
-  {
-    id: "abandoning works after the container was already removed",
-    ...{ after: "free the new volume", step: "abandon", host: [], succeeds: true },
-    prints: "restauração abandonada",
-  },
-  ...["stuck-volume", "stuck-keys"].map((mark) => ({
-    id: `the restoration is not abandoned with a ${mark}`,
-    ...{ after: "load", step: "abandon", host: [{ mark }], succeeds: false },
-    lacks: "restauração abandonada",
-  })),
-  ...["portfolio_restored", "portfolio-", "portfolio-Restored", `portfolio-${"a".repeat(55)}`].map(
-    (name) => ({
-      id: `the name ${name}, which the unit refuses, stops the restoration before the database`,
-      ...{ after: "close the origin", step: "origin still closed", succeeds: false },
-      host: [{ edit: ["NEW=portfolio-restored ", `NEW=${name} `] as const }],
-      ...{ prints: "NEW precisa começar", lacks: CLOSED },
-    })
-  ),
-  ...["origin/18/docker", "origin/other", "origin/.portfolio-database.lock.old"].map((path) => ({
-    id: `the volume is not removed while it has ${path}`,
-    ...{ after: "discard", step: "remove the volume of the origin", succeeds: true },
-    host: [{ mark: path }],
-    ...{ prints: `sobrou na origem: /${path}`, lacks: "removido", without: /volume rm/ },
-  })),
-  {
-    id: "the volume is not removed when its files cannot be listed",
-    ...{ after: "discard", step: "remove the volume of the origin", succeeds: true },
-    host: [{ mark: "find-fails" }],
-    ...{ lacks: "removido", without: /volume rm/ },
-  },
-  {
-    id: "the volume is not removed while the state does not say that the origin was discarded",
-    ...{ after: "discard", step: "remove the volume of the origin", succeeds: true },
-    host: [{ mark: "status-fails" }],
-    ...{ lacks: "removido", without: /volume rm/ },
-  },
-  {
-    id: "a missing volume is never created in its place",
-    ...{ after: "register", step: "discard", succeeds: false },
-    ...{ host: [{ clear: `volume-${NEW}` }], without: /docker run/ },
-  },
-]
+export const hazardsOf = (cycle: Cycle): Hazard[] => {
+  const { OLD, NEW } = stepsOf(cycle)
+  const { id } = cycle
+  const isFirst = cycle === FIRST_CYCLE
+  const other = "portfolio-restored-other"
+  const back = { unit: "loaded", enabled: "yes", "service-postgres": OLD }
+  const envOf = (volume: string): string => `PORTFOLIO_POSTGRES_VOLUME=${volume}\n`
+  const refused = { succeeds: false, without: EFFECT }
+  const lost = [
+    ...[{ edit: ["LOST=no", "LOST=yes"] as const }, { clear: `volume/${OLD}` }],
+    ...(isFirst ? [] : [{ clear: `volume/${FIRST_CYCLE.old}` }]),
+    ...["postgres", "api-a", "api-b", "worker"].map((name) => ({ clear: `service-${name}` })),
+  ]
+  const lostHost = [...lost, { reserved: `${OLD} yes lost` }]
+  const hazards: Hazard[] = [
+    // --- the origin is the active volume
+    ...[
+      ["another volume", envOf(other), `o volume ativo é ${other}`],
+      ["quotes", `PORTFOLIO_POSTGRES_VOLUME="${OLD}"\n`, "em uma linha só"],
+      ["a space", ` ${envOf(OLD)}`, "em uma linha só"],
+      ["two lines", `${envOf(OLD)}${envOf(OLD)}`, "em uma linha só"],
+      ["a volume of another service", envOf("portfolio_signoz-metadata-data"), "em uma linha só"],
+      ["the new volume", envOf(NEW), "já aponta para"],
+    ].flatMap(([what, env, prints]): Hazard[] =>
+      (
+        [
+          ["script", "keys in memory"],
+          ["files of the owner", "close the stack"],
+          ["close the stack", "final export"],
+          ["final export", "close the origin"],
+          ["current configuration", "new database"],
+          ["load", "back to the origin"],
+          ["load", "abandon"],
+          ["load", "drop a partial load"],
+          ["verify", "free the new volume"],
+        ] as const
+      ).map(([after, step]) => ({
+        id: `with ${what} in portfolio.env, "${step}" changes nothing`,
+        ...{ after, step, host: [{ env: env! }], ...refused, prints },
+      }))
+    ),
+    {
+      id: "a commented line and an empty value do not name the active volume",
+      ...{ after: "script", step: "keys in memory", succeeds: isFirst },
+      host: [{ env: `# ${envOf(other)}PORTFOLIO_POSTGRES_VOLUME=\n` }],
+      ...(isFirst ? {} : { prints: "o volume ativo é portfolio_postgres-data", without: EFFECT }),
+    },
+    {
+      id: "the volume of the origin must exist, unless the loss is declared",
+      ...{ after: "script", step: "keys in memory", ...refused },
+      ...{ host: [{ clear: `volume/${OLD}` }], prints: "não há volume" },
+    },
+    {
+      id: "a volume created again with the name of the origin is not the origin",
+      ...{ after: "files of the owner", step: "close the stack", ...refused },
+      host: [{ clear: `volume/${OLD}` }, { volume: OLD }],
+      prints: "não é a origem que a restauração",
+    },
+    {
+      id: "a database that runs on another volume is not closed",
+      ...{ after: "files of the owner", step: "close the stack", ...refused },
+      host: [{ volume: other }, { mark: "service-postgres", value: other }],
+      prints: "não usa",
+    },
+    {
+      id: "a database that changed its volume is not stopped",
+      ...{ after: "final export", step: "close the origin", ...refused },
+      host: [{ volume: other }, { mark: "service-postgres", value: other }],
+      prints: "não usa",
+    },
+    // --- total loss
+    ...["keys in memory", "close the stack", "close the origin"].map(
+      (step, at): Hazard => ({
+        id: `a declared loss is accepted by "${step}" on a host without a database`,
+        ...{ after: "script", step, host: lost, succeeds: at === 0 },
+        ...(at === 0 ? {} : { without: EFFECT }),
+      })
+    ),
+    {
+      id: "a loss is not declared over a database that exists",
+      ...{ after: "script", step: "keys in memory", ...refused },
+      ...{ host: [{ edit: ["LOST=no", "LOST=yes"] }], prints: `LOST=yes, mas o volume` },
+    },
+    {
+      id: "a loss is not declared in the middle of a restoration",
+      ...{ after: "close the origin", step: "new database", ...refused },
+      ...{ host: lost, prints: "não é a origem que a restauração" },
+    },
+    // The rest of a restoration after a total loss: there is no origin to close, to open or to discard.
+    ...(
+      [
+        ["files of the owner", "close the stack"],
+        ["close the stack", "close the origin"],
+        ["close the origin", "origin still closed"],
+        ["new database", "new database"],
+        ["simulate the load", "load"],
+        ["verify", "free the new volume"],
+        ["load", "abandon"],
+        ["load", "drop a partial load"],
+      ] as const
+    ).map(
+      ([after, step]): Hazard => ({
+        id: `after a total loss, "${step}" goes on without an origin`,
+        ...{ after, step, host: lostHost, succeeds: true },
+        without: new RegExp(`^docker ps -aq --filter volume=${OLD}$|-v ${OLD}:|inspect .*${OLD}$`),
+      })
+    ),
+    {
+      id: "after a total loss, the new database is released",
+      ...{ after: "free the new volume", step: "release", succeeds: true, prints: "stack no ar" },
+      host: [...lostHost, { env: envOf(NEW) }],
+    },
+    {
+      id: "after a total loss, there is no origin to come back",
+      ...{ after: "load", step: "back to the origin", ...refused },
+      ...{ host: lostHost, prints: "não há origem para onde voltar" },
+    },
+    ...["directory of the origin", "deadline", "remove the volume of the origin"].map(
+      (step): Hazard => ({
+        id: `after a total loss, "${step}" has no origin`,
+        ...{ after: "erase the keys", step, ...refused },
+        ...{ host: lostHost, prints: "não há origem para registrar" },
+      })
+    ),
+    {
+      id: "a loss is refused in the middle when a database appears",
+      ...{ after: "load", step: "drop a partial load", ...refused },
+      ...{ host: [...lostHost, { volume: other }], prints: `o volume ${other} existe neste host` },
+    },
+    // --- what changes from one host to another
+    {
+      id: "without another user, the secrets keep their owner",
+      ...{ after: "files of the owner", step: "files of the owner", succeeds: true },
+      ...{ host: [{ edit: ["JOB_USER=10005:10005", "JOB_USER=0:0"] }], without: /^chown/ },
+    },
+    ...[[{ file: "etc/signoz.env" }], [{ mark: "blind", value: "etc/signoz.env" }]].map(
+      (host, at): Hazard => ({
+        id:
+          at === 0
+            ? "the stack takes signoz.env"
+            : "a signoz.env that cannot be examined is not left out",
+        ...{ after: "close the stack", step: "final export", host, succeeds: true },
+        calls:
+          /--project-directory \/opt\/portfolio --env-file etc\/portfolio.env .* --env-file etc\/signoz.env --profile jobs run/,
+      })
+    ),
+    ...["external backup", "local backup"].map(
+      (step): Hazard => ({
+        id: `"${step}" is not of the new database before the release`,
+        ...{ after: "free the new volume", step, host: [], ...refused },
+      })
+    ),
+    // --- names that were used before
+    ...[
+      ["an ID that is empty", [`ID=${id} `, "ID= "]],
+      ["an ID with other characters", [`ID=${id} `, "ID=2026_12 "]],
+      ["an ID that is too long", [`ID=${id} `, `ID=${"a".repeat(46)} `]],
+      ["the volume of another service", [`OLD=${OLD} `, "OLD=portfolio_signoz-metadata-data "]],
+      ["the new volume as the origin", [`OLD=${OLD} `, `OLD=${NEW} `]],
+      ["another word for the loss", ["LOST=no ", "LOST=maybe "]],
+    ].flatMap(([what, edit]): Hazard[] =>
+      ["keys in memory", "close the stack", "new database", "abandon"].map((step) => ({
+        id: `with ${what as string}, "${step}" changes nothing`,
+        ...{ after: "script", step, host: [{ edit: edit as [string, string] }], ...refused },
+        prints: "confira ID, OLD e LOST",
+      }))
+    ),
+    ...["container", "network"].map(
+      (kind): Hazard => ({
+        id: `a ${kind} with the name of the new database is not adopted at the beginning`,
+        ...{ after: "script", step: "keys in memory", ...refused },
+        host: [{ mark: `${kind}/${NEW}`, value: "\nother=1" }],
+        prints: `${kind} ${NEW} já existe`,
+      })
+    ),
+    {
+      id: "a volume with the name of the new database is not adopted at the beginning",
+      ...{ after: "script", step: "keys in memory", ...refused },
+      ...{ host: [{ volume: NEW }], prints: `volume ${NEW} já existe` },
+    },
+    ...[
+      `restoration/${id}`,
+      `restoration/${id}.released`,
+      `keys-${id}`,
+      `origins/origin-${id}`,
+    ].map(
+      (file): Hazard => ({
+        id: `${file} of another restoration is not adopted`,
+        ...{ after: "script", step: "keys in memory", ...refused },
+        ...{ host: [{ file }], prints: "já existe: use outro ID" },
+      })
+    ),
+    {
+      id: "a script that exists is not overwritten",
+      ...{ after: "script", step: "script", host: [], succeeds: false },
+      prints: "cannot overwrite existing file",
+    },
+    // --- what has the name of the new database must have its label
+    ...["container", "network"].flatMap((kind): Hazard[] =>
+      (
+        [
+          ["current configuration", "new database"],
+          ["load", "abandon"],
+          ["load", "back to the origin"],
+          ["load", "drop a partial load"],
+          ["verify", "free the new volume"],
+        ] as const
+      ).map(([after, step]) => ({
+        id: `"${step}" changes nothing with a ${kind} of someone else`,
+        ...{ after, step, succeeds: false, prints: `${kind} ${NEW} não é desta restauração` },
+        host: [{ mark: `${kind}/${NEW}`, value: "\nportfolio.restoration=other" }],
+        without: /^docker (?:stop|rm|start|volume (?:create|rm)|network (?:create|rm))|--name/,
+      }))
+    ),
+    ...(
+      [
+        ["current configuration", "new database"],
+        ["load", "abandon"],
+        ["verify", "free the new volume"],
+        ["free the new volume", "release"],
+      ] as const
+    ).map(
+      ([after, step]): Hazard => ({
+        id: `"${step}" changes nothing with a volume of someone else`,
+        ...{ after, step, succeeds: false, prints: `volume ${NEW} não é desta restauração` },
+        host: [
+          ...(after === "current configuration" ? [] : [{ clear: `volume/${NEW}` }]),
+          ...[{ volume: NEW, label: "portfolio.restoration=other" }],
+          ...(step === "release" ? [{ env: envOf(NEW) }] : []),
+        ],
+        without:
+          /^docker (?:stop|rm|start|volume (?:create|rm)|network (?:create|rm))|--name|^systemctl (?!show)/,
+      })
+    ),
+    {
+      id: "the release needs the volume of this restoration",
+      ...{ after: "free the new volume", step: "release", succeeds: false },
+      host: [{ clear: `volume/${NEW}` }, { env: envOf(NEW) }],
+      ...{ prints: "não há volume", without: /^systemctl (?!show)/ },
+    },
+    {
+      id: "a job does not write without the container of this restoration",
+      ...{ after: "simulate the load", step: "load", succeeds: false },
+      host: [{ clear: `container/${NEW}` }],
+      ...{ prints: "não há banco novo", without: /restore-backup/ },
+    },
+    // --- after the merge, the only way is forward
+    ...["simulate the load", "load", "migrate and simulate the merge", "merge"].flatMap((step) =>
+      ["merge", "owner"].map(
+        (after): Hazard => ({
+          id: `"${step}" is not repeated after "${after}"`,
+          ...{
+            after,
+            step,
+            host: [],
+            succeeds: false,
+            prints: "run bootstrap-owner and then verify",
+          },
+        })
+      )
+    ),
+    {
+      id: "the owner can be created again before the last check",
+      ...{ after: "owner", step: "owner", host: [], succeeds: true },
+    },
+    // The process died after the commit and before its own record, and the owner was created.
+    ...["migrate and simulate the merge", "merge"].map(
+      (step): Hazard => ({
+        id: `"${step}" is repeated when the merge was not recorded`,
+        ...{ after: "owner", step, host: [{ clear: `merged-${NEW}` }], succeeds: true },
+      })
+    ),
+    {
+      id: "the last check does not accept a merge that was not recorded",
+      ...{ after: "owner", step: "verify", host: [{ clear: `merged-${NEW}` }], succeeds: false },
+      prints: "run merge first",
+    },
+    // --- what cannot be examined is not absent
+    ...(
+      [
+        ["script", "keys in memory", `restoration/${id}.id`, []],
+        ["script", "keys in memory", `origins/.seal-${OLD}`, []],
+        ["script", "keys in memory", `restoration/${id}`, []],
+        ["script", "keys in memory", `restoration/${id}.released`, []],
+        ["files of the owner", "close the stack", `${UNIT}.closed`, []],
+        ["files of the owner", "close the stack", `restoration/${id}.released`, []],
+        ["load", "back to the origin", `restoration/${id}.released`, []],
+        ["load", "abandon", `restoration/${id}.released`, []],
+        ["free the new volume", "release", `restoration/${id}.released`, [{ env: envOf(NEW) }]],
+        [
+          "files of the owner",
+          "close the origin",
+          `${UNIT}.closed`,
+          [{ move: [UNIT, "units/other"] }, { mark: "unit", value: "not-found" }],
+        ],
+      ] as const
+    ).map(
+      ([after, step, path, host]): Hazard => ({
+        id: `"${step}" stops when ${path} cannot be examined`,
+        ...{ after, step, succeeds: false, prints: "não deu para conferir" },
+        host: [...host, { mark: "blind", value: path }],
+        // Closing the origin may stop its containers first: they never come back by themselves.
+        ...(step === "close the origin" ? { lacks: CLOSED } : { without: EFFECT }),
+      })
+    ),
+    {
+      id: "keys that cannot be examined are not forgotten",
+      ...{ after: "load", step: "abandon", succeeds: false, prints: "não deu para conferir" },
+      ...{ host: [{ mark: "blind", value: `keys-${id}` }], lacks: "restauração abandonada" },
+    },
+    ...["keys in memory", "close the stack", "back to the origin"].map(
+      (step): Hazard => ({
+        id: `"${step}" stops when portfolio.env cannot be read`,
+        after:
+          { "keys in memory": "script", "close the stack": "files of the owner" }[step] ?? "load",
+        ...{ step, ...refused, prints: "não deu para ler" },
+        host: [{ clear: "../etc/portfolio.env" }, { file: "etc/portfolio.env/other" }],
+      })
+    ),
+    // --- resuming
+    {
+      id: "a creation that stopped after the volume is completed",
+      ...{ after: "new database", step: "new database", succeeds: true },
+      ...{ host: [{ clear: `container/${NEW}` }], without: /(?:volume|network) create/ },
+    },
+    {
+      id: "a creation that stopped after the container starts it again",
+      ...{ after: "new database", step: "new database", host: [], succeeds: true },
+      without: /(?:volume|network) create|--name/,
+    },
+    {
+      id: "a database that does not answer stops the block",
+      ...{ after: "new database", step: "new database", succeeds: false },
+      ...{
+        host: [{ clear: `container/${NEW}` }, { mark: "never-ready" }],
+        prints: "não ficou pronto",
+        calls: /^docker logs --tail 20 portfolio-restored-/,
+        without: /provision-roles/,
+      },
+    },
+    {
+      id: "a partial creation is dropped",
+      ...{ after: "new database", step: "drop a partial load", succeeds: true },
+      host: [{ clear: `container/${NEW}` }, { clear: `network/${NEW}` }],
+      prints: `container ${NEW} não existe`,
+    },
+    {
+      id: "the first step can be repeated, and does not mount over the secrets",
+      ...{ after: "close the origin", step: "keys in memory", host: [], succeeds: true },
+      without: /^mount /,
+    },
+    {
+      id: "a host without portfolio.env has the default volume",
+      ...{ after: "script", step: "keys in memory", host: [{ clear: "../etc/portfolio.env" }] },
+      succeeds: isFirst,
+    },
+    {
+      id: "a commented line alone does not name the active volume",
+      ...{ after: "script", step: "keys in memory", succeeds: isFirst },
+      host: [{ env: `# ${envOf(other)}` }],
+    },
+    {
+      id: "what was abandoned can be abandoned again",
+      ...{ after: "abandon", step: "abandon", host: [], succeeds: true },
+      prints: "restauração abandonada",
+    },
+    {
+      id: "the first step can be repeated after a reboot",
+      ...{ after: "close the origin", step: "keys in memory", succeeds: true },
+      host: [{ clear: `../keys-${id}` }],
+    },
+    // --- closing the stack and the origin
+    {
+      id: "the crash before the mask is completed by the same step",
+      ...{ after: "files of the owner", step: "close the stack", host: CRASHED, succeeds: true },
+      leaves: { unit: "masked" },
+    },
+    {
+      id: "closing twice changes nothing",
+      ...{ after: "close the stack", step: "close the stack", host: [], succeeds: true },
+      ...{ without: /systemctl mask/, leaves: { unit: "masked" } },
+    },
+    {
+      id: "a host without the stack has nothing to close",
+      ...{ after: "files of the owner", step: "close the stack", succeeds: true },
+      host: [{ move: [UNIT, "units/other"] }, { mark: "unit", value: "not-found" }],
+      ...{ without: /systemctl mask/, leaves: { unit: "not-found" } },
+    },
+    {
+      id: "a unit installed again does not replace the one that was closed",
+      ...{ after: "files of the owner", step: "close the stack", ...refused },
+      ...{ host: [{ file: `${UNIT}.closed` }], prints: "guarde só a unidade certa" },
+    },
+    {
+      id: "a unit out of place and without the mask is not closed",
+      ...{ after: "files of the owner", step: "close the origin", host: CRASHED, succeeds: false },
+      lacks: CLOSED,
+    },
+    {
+      id: "a unit that may still start is not closed",
+      ...{ after: "files of the owner", step: "close the origin", host: [], succeeds: false },
+      ...{ prints: "ainda pode subir", lacks: CLOSED },
+    },
+    {
+      id: "the origin is not said to be protected before the check",
+      ...{ after: "load", step: "origin still closed", succeeds: false, lacks: CLOSED },
+      ...{ host: [{ mark: "container/other", value: OLD }], prints: "ainda usa a origem" },
+    },
+    {
+      id: "a database on another volume is not closed when Docker does not answer",
+      ...{ after: "final export", step: "close the origin", ...refused },
+      host: [
+        ...[{ volume: other }, { mark: "service-postgres", value: other }],
+        // The second question: which container is the database.
+        { mark: "fail-at", value: "2" },
+      ],
+    },
+    {
+      id: "a loss is not taken for granted when Docker does not answer",
+      ...{ after: "files of the owner", step: "close the stack", ...refused },
+      host: [...lostHost, { mark: "fail-at", value: "1" }],
+    },
+    {
+      id: "a container on the origin stops every stage",
+      ...{ after: "new database", step: "load", succeeds: false },
+      host: [{ mark: "container/other", value: OLD }],
+      ...{ prints: "ainda usa a origem", without: /restore-backup/ },
+    },
+    {
+      id: "an origin that PostgreSQL can read stops every stage",
+      ...{ after: "new database", step: "load", succeeds: false },
+      host: [{ mark: `volume/${OLD}/mode`, value: "1777" }],
+      ...{ prints: "ainda consegue ler", without: /restore-backup/ },
+    },
+    {
+      id: "an origin that keeps its mode is not protected",
+      ...{ after: "final export", step: "close the origin", succeeds: false },
+      ...{ host: [{ mark: "stuck-mode" }], lacks: CLOSED },
+    },
+    {
+      id: "closing the origin again keeps the mode that it had",
+      ...{ after: "close the origin", step: "close the origin", host: [], succeeds: true },
+      ...{ prints: CLOSED, without: /stat -c %a \/origin sh 0/ },
+    },
+    {
+      id: "an origin closed by someone else is not taken as closed by this restoration",
+      ...{ after: "final export", step: "close the origin", succeeds: false },
+      host: [{ mark: `volume/${OLD}/mode`, value: "0" }],
+      ...{ prints: "não há prova", lacks: CLOSED },
+    },
+    ...(
+      [
+        ["close the origin", "close the origin"],
+        ["load", "back to the origin"],
+        ["register", "simulate the discard"],
+        ["register", "discard"],
+        ["discard", "remove the volume of the origin"],
+      ] as const
+    ).map(
+      ([after, step]): Hazard => ({
+        id: `"${step}" is refused on an origin that another restoration closed`,
+        ...{ after, step, succeeds: false, prints: "não há prova de que esta restauração fechou" },
+        host: [
+          { mark: `../origins/.seal-${OLD}`, value: "1777 00000000-0000-4000-8000-000000000000" },
+        ],
+        without: /^systemctl (?!show)|isolated-origin|volume rm|chmod.* sh \d/,
+      })
+    ),
+    {
+      id: "a reservation without its secret proves nothing",
+      ...{ after: "new database", step: "new database", ...refused, prints: "não deu para ler" },
+      host: [...lostHost, { mark: `../restoration/${id}.id`, value: `\n${OLD} yes lost` }],
+    },
+    {
+      id: "a new volume that is not there is not free",
+      ...{ after: "verify", step: "free the new volume", ...refused, prints: "não há volume" },
+      host: [{ clear: `volume/${NEW}` }],
+    },
+    {
+      id: "an origin closed by another restoration is not reserved",
+      ...{ after: "script", step: "keys in memory", ...refused },
+      host: [{ file: `origins/.seal-${OLD}` }],
+      prints: "foi fechado por outra restauração",
+    },
+    {
+      id: "keys on a disk stop every job",
+      ...{ after: "close the origin", step: "current configuration", succeeds: false },
+      ...{
+        host: [{ mark: "keys-on-disk" }],
+        prints: "pode ir para o disco",
+        without: /docker run/,
+      },
+    },
+    // --- back to the origin
+    {
+      id: "the origin comes back after a crash before the mask",
+      ...{ after: "files of the owner", step: "back to the origin", host: CRASHED, succeeds: true },
+      ...{ prints: "origem de volta", leaves: back },
+    },
+    {
+      id: "the origin does not come back while the new database is still there",
+      ...{ after: "load", step: "back to the origin", succeeds: false },
+      ...{ host: [{ mark: "stuck-volume" }], lacks: "origem de volta" },
+      without: /stat -c %a \/origin sh \d|systemctl/,
+    },
+    {
+      id: "the rest is erased after the origin came back",
+      ...{ after: "back to the origin", step: "abandon", host: [], succeeds: true },
+      prints: "restauração abandonada",
+    },
+    {
+      id: "a crash after the origin was opened does not leave its seal behind",
+      ...{ after: "load", step: "back to the origin", succeeds: true, prints: "origem de volta" },
+      host: [{ mark: `volume/${OLD}/mode`, value: "1777" }],
+      files: { [`ORIGINS/.seal-${OLD}`]: null },
+    },
+    {
+      id: "coming back twice is harmless",
+      ...{ after: "back to the origin", step: "back to the origin", host: [], succeeds: true },
+      ...{ prints: "origem de volta", without: /stat -c %a \/origin sh 1777/, leaves: back },
+    },
+    {
+      id: "the origin comes back after portfolio.env was changed and changed back",
+      ...{ after: "free the new volume", step: "back to the origin", host: [], succeeds: true },
+      ...{ prints: "origem de volta", leaves: back },
+    },
+    // From the first start on, the API may erase a message that the origin still has.
+    ...["start-fails", "unhealthy-postgres", "unhealthy-api-a", "unhealthy-rum-b"].map(
+      (mark): Hazard => ({
+        id: `a release with ${mark} is already the switch`,
+        ...{ after: "free the new volume", step: "release", succeeds: false },
+        host: [{ env: envOf(NEW) }, { mark }],
+        ...{ lacks: "stack no ar", files: { "WORK.released": "600" } },
+      })
+    ),
+    {
+      id: "a volume that something else still mounts is not released",
+      ...{ after: "verify", step: "release", succeeds: false, prints: "ainda usa" },
+      host: [{ env: envOf(NEW) }],
+      ...{ without: /systemctl/, files: { "WORK.released": undefined } },
+    },
+    {
+      id: "a crash before the unit is enabled again is completed",
+      ...{ after: "back to the origin", step: "back to the origin", succeeds: true },
+      ...{ host: [{ clear: "enabled" }], prints: "origem de volta", leaves: back },
+    },
+    {
+      id: "the origin is not opened without the proof of who closed it",
+      ...{ after: "load", step: "back to the origin", succeeds: false },
+      host: [{ clear: `../origins/.seal-${OLD}` }],
+      ...{ prints: "não há prova", lacks: "origem de volta" },
+      without: /stat -c %a \/origin sh \d|systemctl/,
+    },
+    {
+      id: "the origin is not back when its mode does not change",
+      ...{ after: "load", step: "back to the origin", succeeds: false },
+      ...{ host: [{ mark: "stuck-mode" }], lacks: "origem de volta", without: /systemctl/ },
+    },
+    {
+      id: "the origin stays closed when the stack does not use it",
+      ...{ after: "load", step: "back to the origin", succeeds: false },
+      ...(isFirst ? { host: [{ mark: "other-config" }] } : { host: [{ mark: "ignores-volume" }] }),
+      ...{ prints: "o Compose não usa o volume", without: /stat -c %a \/origin|systemctl/ },
+    },
+    {
+      id: "the origin is not back when the unit fails",
+      ...{ after: "load", step: "back to the origin", succeeds: false },
+      ...{ host: [{ mark: "start-fails" }], lacks: "origem de volta" },
+    },
+    ...["postgres", "api-a", "api-b", "worker", "web-a", "web-b", "rum-a", "rum-b"].map(
+      (name): Hazard => ({
+        id: `the origin is not back while ${name} is not healthy`,
+        ...{ after: "load", step: "back to the origin", succeeds: false },
+        host: [{ mark: `unhealthy-${name}` }],
+        ...{ prints: "saudável", lacks: "origem de volta" },
+      })
+    ),
+    {
+      id: "the origin is not back on a host without the unit",
+      ...{ after: "load", step: "back to the origin", succeeds: false },
+      host: [{ move: [`${UNIT}.closed`, "units/other"] }],
+      ...{ prints: "não está instalado", lacks: "origem de volta", without: /systemctl unmask/ },
+    },
+    // --- after the switch, nothing goes back
+    ...[
+      ...["keys in memory", "close the stack", "final export", "close the origin", "new database"],
+      ...["load", "free the new volume", "back to the origin", "abandon", "drop a partial load"],
+    ].flatMap((step): Hazard[] =>
+      [NEW, OLD].map((volume) => ({
+        id: `after the release, "${step}" changes nothing with ${volume === OLD ? "the origin" : "the new volume"} in portfolio.env`,
+        ...{ after: "register", step, host: [{ env: envOf(volume) }], ...refused },
+      }))
+    ),
+    {
+      id: "a release can be repeated and keeps its instant",
+      ...{ after: "register", step: "release", host: [], succeeds: true },
+      prints: "stack no ar",
+    },
+    {
+      id: "a release is not repeated over another volume",
+      ...{ after: "register", step: "release", host: [{ env: envOf(OLD) }], ...refused },
+      prints: "o Compose não usa o volume",
+    },
+    {
+      id: "the stack is not released on the volume of the origin",
+      ...{ after: "free the new volume", step: "release", succeeds: false },
+      host: [{ env: envOf(NEW) }, { mark: "ignores-volume" }],
+      ...{ prints: "o Compose não usa o volume", lacks: "stack no ar", without: /systemctl/ },
+      ...{ leaves: { unit: "masked" }, files: { "WORK.released": undefined } },
+    },
+    {
+      id: "the stack is not released before portfolio.env changes",
+      ...{ after: "free the new volume", step: "release", host: [], succeeds: false },
+      ...{ prints: "o Compose não usa o volume", lacks: "stack no ar", without: /systemctl/ },
+    },
+    {
+      id: "a volume that something still mounts is not free",
+      ...{ after: "verify", step: "free the new volume", succeeds: false },
+      ...{ host: [{ mark: "container/other", value: NEW }], lacks: "volume livre" },
+    },
+    {
+      id: "abandoning works after the container was already removed",
+      ...{ after: "free the new volume", step: "abandon", host: [], succeeds: true },
+      prints: "restauração abandonada",
+    },
+    ...["stuck-volume", "stuck-keys"].map(
+      (mark): Hazard => ({
+        id: `the restoration is not abandoned with a ${mark}`,
+        ...{ after: "load", step: "abandon", host: [{ mark }], succeeds: false },
+        lacks: "restauração abandonada",
+      })
+    ),
+    {
+      id: "keys that were on a disk are not forgotten",
+      ...{ after: "load", step: "abandon", succeeds: false },
+      host: [{ clear: `../keys-${id}/.mounted` }],
+      lacks: "restauração abandonada",
+    },
+    // --- the origin after the switch
+    ...[
+      ...["directory of the origin", "register", "simulate the discard", "discard", "recover"],
+      ...["remove the volume of the origin", "stale process file", "identity of the origin"],
+    ].flatMap((step): Hazard[] => [
+      {
+        id: `"${step}" is refused before the release`,
+        ...{ after: "verify", step, host: [], ...refused },
+        // Until then the origin is the active volume, which the removal finds first.
+        prints: step.startsWith("remove") ? "é o volume ativo" : "ainda não foi liberada",
+      },
+      {
+        id: `"${step}" is refused when the origin is the active volume`,
+        ...{ after: "register", step, ...refused, prints: `${OLD} é o volume ativo` },
+        // With the database of the stack on it.
+        host: [{ env: envOf(OLD) }, { mark: "service-postgres", value: OLD }],
+      },
+      {
+        id: `"${step}" is refused with a database on the new volume that nobody released`,
+        ...{ after: "verify", step, ...refused, prints: "ainda não foi liberada" },
+        host: [{ env: envOf(NEW) }, { mark: "service-postgres", value: NEW }],
+      },
+      {
+        id: `"${step}" is refused without the proof of who closed the origin`,
+        ...{ after: "register", step, ...refused, prints: "não há prova" },
+        host: [{ clear: `../origins/.seal-${OLD}` }],
+      },
+      {
+        id: `"${step}" is refused on a volume created again with that name`,
+        ...{ after: "register", step, ...refused, prints: "não é a origem que a restauração" },
+        host: [{ clear: `volume/${OLD}` }, { volume: OLD, mode: "0" }],
+      },
+      {
+        id: `"${step}" is refused while the active database is not there`,
+        ...{ after: "register", step, ...refused, prints: "não há contêiner do banco ativo" },
+        host: [{ clear: "service-postgres" }],
+      },
+    ]),
+    {
+      id: "the volume of the origin is not removed before its discard",
+      ...{ after: "register", step: "remove the volume of the origin", succeeds: false },
+      ...{ host: [], prints: "sobrou na origem: /origin/18/docker", without: /volume rm/ },
+    },
+    ...["other", ".portfolio-database.lock.old", "18/other"].map(
+      (path): Hazard => ({
+        id: `the volume is not removed while it has ${path}`,
+        ...{ after: "discard", step: "remove the volume of the origin", succeeds: false },
+        host: [{ mark: `volume/${OLD}/data/${path}` }],
+        ...{ prints: `sobrou na origem: /origin/${path}`, lacks: "removido", without: /volume rm/ },
+      })
+    ),
+    {
+      id: "the volume is not said to be removed when the active one is not known",
+      ...{ after: "discard", step: "remove the volume of the origin", ...refused },
+      ...{ host: [{ env: `PORTFOLIO_POSTGRES_VOLUME="${NEW}"\n` }], lacks: "removido" },
+    },
+    {
+      id: "the volume is not removed while the state does not say that the origin was discarded",
+      ...{ after: "discard", step: "remove the volume of the origin", succeeds: false },
+      ...{ host: [{ mark: "status-fails" }], lacks: "removido", without: /volume rm/ },
+    },
+  ]
+  if (isFirst) return hazards
+  // The script of the first restoration, still in the home of the operator.
+  const first = FIRST_CYCLE
+  const stale = [{ script: first }] as const
+  const both: Volumes = { [first.old]: "0:database", [OLD]: "1777:database" }
+  return [
+    ...hazards,
+    ...[
+      ...["keys in memory", "close the stack", "final export", "close the origin", "new database"],
+      ...["load", "free the new volume", "back to the origin", "abandon", "drop a partial load"],
+    ].flatMap((step): Hazard[] =>
+      [OLD, first.old].map((volume) => ({
+        id: `with the values of the first restoration, "${step}" changes nothing with ${volume} active`,
+        ...{ after: "script", step, host: [...stale, { env: envOf(volume) }], ...refused },
+        volumes: both,
+      }))
+    ),
+    ...["keys in memory", "close the stack", "new database", "abandon"].flatMap(
+      (step): Hazard[] => [
+        {
+          id: `with a new ID and the old origin, "${step}" changes nothing`,
+          ...{ after: "script", step, ...refused, volumes: both },
+          host: [{ edit: [`OLD=${OLD} `, `OLD=${first.old} `] }],
+        },
+        {
+          id: `with the old ID and the right origin, "${step}" changes nothing`,
+          ...{ after: "script", step, ...refused, volumes: both },
+          ...{
+            host: [{ edit: [`ID=${id} `, `ID=${first.id} `] }],
+            prints: "confira ID, OLD e LOST",
+          },
+        },
+      ]
+    ),
+    {
+      id: "the origin of the first restoration is not reserved, even as the active volume",
+      ...{ after: "script", step: "keys in memory", ...refused, volumes: both },
+      host: [{ edit: [`OLD=${OLD} `, `OLD=${first.old} `] }, { env: envOf(first.old) }],
+      prints: "foi fechado por outra restauração",
+    },
+    {
+      id: "the first restoration still discards its own origin after the second release",
+      ...{ after: "register", step: "discard", host: stale, succeeds: true },
+      volumes: { [first.old]: "0:empty", [OLD]: "0:database", [NEW]: "1777:database" },
+    },
+    {
+      id: "the first restoration does not discard anything while no database is active",
+      ...{ after: "load", step: "discard", host: stale, ...refused },
+      prints: "não há contêiner do banco ativo",
+    },
+  ].map((hazard) => ({ ...hazard, id: `second restoration: ${hazard.id}` }) as Hazard)
+}

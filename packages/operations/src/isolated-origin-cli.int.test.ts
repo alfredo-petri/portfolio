@@ -15,6 +15,7 @@ import {
   type CommandInputs,
   type InputOf,
 } from "./testing/command-inputs.ts"
+import { DOCKER_DEADLINE, removeContainers, runGroup } from "./testing/processes.ts"
 
 const POSTGRES =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
@@ -27,13 +28,15 @@ const LOCK = "/usr/local/libexec/portfolio/postgres-lock.sh"
 const PASSWORD = "synthetic-backup-password"
 const ORIGIN_ID = "origin-cli"
 
-const docker = (...args: string[]) => {
+const TEST = `portfolio.test=origin-cli-${randomUUID()}`
+const docker = (...given: string[]) => {
   const env = { ...process.env }
   delete env.DOCKER_HOST
+  const args = given[0] === "run" ? ["run", "--label", TEST, ...given.slice(1)] : given
   const result = spawnSync(
     "docker",
     ["--context", process.env.PORTFOLIO_DOCKER_CONTEXT ?? "missing", ...args],
-    { encoding: "utf8", env, timeout: 120_000 }
+    { encoding: "utf8", env, ...DOCKER_DEADLINE }
   )
   if (result.error) throw result.error
   return { code: result.status, stdout: result.stdout, stderr: result.stderr }
@@ -244,24 +247,24 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       ...[JOB, "-c", "cd /data && find . -type f -exec sha256sum {} + | sort | sha256sum"]
     )
 
-  // The function of the guide, as the operator has it.
+  // The functions of the guide, as the operator has them. That it is the origin of this restoration
+  // is proved by runbook.test.ts.
   const originEmpty = () => {
     const guide = readFileSync(join(ROOT, "aicontext/infraestrutura.md"), "utf8")
-    const definition = /^origin_empty\(\)[\s\S]*?^\}$/m.exec(guide)![0]
-    return spawnSync(
-      "bash",
-      ["-uc", `dk() { docker --context "$CTX" "$@"; }\n${definition}\norigin_empty`],
-      {
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          HOME: process.env.HOME,
-          CTX: process.env.PORTFOLIO_DOCKER_CONTEXT,
-          OLD: names.origin,
-          OPS_IMAGE: JOB,
-        },
-      }
+    const definitions = ["refuse", "in_origin", "origin_empty"].map(
+      (name) => new RegExp(`^${name}\\(\\) \\{(?:.*\\}|[^]*?\\n\\})$`, "m").exec(guide)![0]
     )
+    const given = `dk() { docker --context "$CTX" "$@"; }\nafter_switch() { :; }`
+    return runGroup("bash", ["-euc", `${given}\n${definitions.join("\n")}\norigin_empty`], {
+      timeout: 60_000,
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        CTX: process.env.PORTFOLIO_DOCKER_CONTEXT,
+        OLD: names.origin,
+        OPS_IMAGE: JOB,
+      },
+    })
   }
 
   beforeAll(() => {
@@ -270,6 +273,7 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     query(names.active, `create role portfolio_backup login password '${PASSWORD}'`)
   }, 180_000)
   afterAll(() => {
+    removeContainers(TEST)
     for (const name of [names.other, names.origin, names.active, names.third]) {
       docker("rm", "-f", "-v", name)
     }
@@ -278,7 +282,7 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
     }
   })
 
-  it("registers, waits, shows and discards only the stopped origin", () => {
+  it("registers, waits, shows and discards only the stopped origin", async () => {
     // The origin still runs, and both volumes given in the wrong order are refused.
     expect(cli(["register"]).stderr).toContain("Usage:")
     const running = cli(["register", "--dry-run"])
@@ -335,7 +339,10 @@ print(json.dumps({"origins": len(origins), "before": sorted(before.problems["era
           stateDir,
           join(stateDir, ORIGIN_ID, "origin.json"),
         ],
-        { encoding: "utf8", env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" } }
+        {
+          ...{ encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" },
+          env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
+        }
       )
       expect(evaluated.status, evaluated.stderr).toBe(0)
       const report = JSON.parse(evaluated.stdout) as {
@@ -447,7 +454,7 @@ print(json.dumps({"origins": len(origins), "before": sorted(before.problems["era
       "/data/18",
     ])
     // The last check of the guide accepts exactly that.
-    expect(originEmpty()).toMatchObject({ status: 0, stdout: "" })
+    expect(await originEmpty()).toMatchObject({ status: 0, stdout: "" })
     for (const [plant, undo, left] of [
       ["touch /data/other", "rm /data/other", "/origin/other"],
       ["mkdir /data/18/docker", "rmdir /data/18/docker", "/origin/18/docker"],
@@ -459,13 +466,13 @@ print(json.dumps({"origins": len(origins), "before": sorted(before.problems["era
       ],
     ] as const) {
       inVolume(names.origin, plant)
-      const refused = originEmpty()
+      const refused = await originEmpty()
       expect(refused.status, plant).toBe(1)
-      expect(refused.stdout, plant).toContain("sobrou na origem")
-      expect(refused.stdout.split(/\s/), plant).toContain(left)
+      expect(refused.stderr, plant).toContain("sobrou na origem")
+      expect(refused.stderr.split(/\s/), plant).toContain(left)
       inVolume(names.origin, undo)
     }
-    expect(originEmpty().status).toBe(0)
+    expect((await originEmpty()).status).toBe(0)
     // The active database never stopped, and the discard is not repeated.
     expect(query(names.active, "select count(*) from pg_class")).toMatch(/^[0-9]+$/)
     expect(cli(["status"])).toMatchObject({ code: 0 })
