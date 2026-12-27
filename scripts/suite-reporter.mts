@@ -50,6 +50,10 @@ export default async function* suiteReporter(source: AsyncIterable<TestEvent>) {
     if (type !== "test:pass" && type !== "test:fail") continue
     const { details } = data
     const expectedFailure = data.expectFailure === true
+    // Node 26 represents an empty skip/todo message as an empty string, not as a boolean. Any
+    // string (including "") is a skip/todo; only booleans must be true, so false stays a pass.
+    const skipped = typeof data.skip === "string" || data.skip === true
+    const todo = typeof data.todo === "string" || data.todo === true
     const result: NodeResult = {
       file: data.file ?? "",
       name: data.name ?? "",
@@ -58,9 +62,9 @@ export default async function* suiteReporter(source: AsyncIterable<TestEvent>) {
       status:
         type === "test:fail" || expectedFailure
           ? "failed"
-          : data.todo
+          : todo
             ? "todo"
-            : data.skip
+            : skipped
               ? "skipped"
               : "passed",
       durationMs: details?.duration_ms ?? 0,

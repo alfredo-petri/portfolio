@@ -15,7 +15,6 @@ import {
   filterFor,
   planJobs,
   type Project,
-  playwrightImportProblems,
   PROJECTS,
   projectsFor,
   readDurations,
@@ -124,7 +123,9 @@ const splitTopLevelTitles = (file: string, source: string): string[] => {
   const direct = new Set(["describe", "suite", "it", "test"])
   const acceptedTop = (
     expression: ts.Expression
-  ): { title?: string; problem?: string } | undefined => {
+  ):
+    | { title?: string; call?: ts.CallExpression; callback?: ts.Expression; problem?: string }
+    | undefined => {
     if (!ts.isCallExpression(expression) || !ts.isIdentifier(expression.expression)) return
     const name = expression.expression.text
     const binding = bindings.get(name)
@@ -146,7 +147,7 @@ const splitTopLevelTitles = (file: string, source: string): string[] => {
     if (!last || !(ts.isArrowFunction(last) || ts.isFunctionExpression(last))) {
       return { problem: `top-level test registration "${name}" without literal callback` }
     }
-    return { title: first.text }
+    return { title: first.text, call: expression, callback: last }
   }
   const titles: string[] = []
   const problems: string[] = []
@@ -155,16 +156,14 @@ const splitTopLevelTitles = (file: string, source: string): string[] => {
   }
   const scan = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
-      const dynamic = node.expression.kind === ts.SyntaxKind.ImportKeyword
+      const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
       const requireCall = ts.isIdentifier(node.expression) && node.expression.text === "require"
-      const [first] = node.arguments
-      if (
-        (dynamic || requireCall) &&
-        first !== undefined &&
-        ts.isStringLiteral(first) &&
-        first.text === "node:test"
-      ) {
-        mark(`unsupported runtime load of node:test (${dynamic ? "import" : "require"})`)
+      if (dynamicImport || requireCall) {
+        // Any runtime module loader outside a covered suite is an unproven origin for test
+        // registrations (including a variable holding "node:test" or a template literal).
+        mark(
+          `unproven runtime module loading (${dynamicImport ? "import" : "require"}) outside a covered top-level suite`
+        )
       }
     }
     if (ts.isIdentifier(node)) {
@@ -202,8 +201,18 @@ const splitTopLevelTitles = (file: string, source: string): string[] => {
     if (ts.isImportDeclaration(statement)) continue
     if (ts.isExpressionStatement(statement)) {
       const accepted = acceptedTop(statement.expression)
-      if (accepted?.title !== undefined) {
+      if (
+        accepted?.title !== undefined &&
+        accepted.call !== undefined &&
+        accepted.callback !== undefined
+      ) {
         titles.push(accepted.title)
+        // Only the callback body is covered by the declared suite title; every other argument
+        // (for example an options object evaluated while registering the suite) is examined.
+        for (const argument of accepted.call.arguments) {
+          if (argument === accepted.callback) continue
+          scan(argument)
+        }
         continue
       }
       if (accepted?.problem) {
@@ -215,6 +224,77 @@ const splitTopLevelTitles = (file: string, source: string): string[] => {
   }
   if (problems.length > 0) throw new Error(`${file}: ${problems.join("; ")}`)
   return titles
+}
+
+const PLAYWRIGHT_TEST_HELPER = "apps/web/e2e/playwright-test.ts"
+const isPlaywrightPackage = (specifier: string): boolean =>
+  specifier === "@playwright/test" || specifier.startsWith("@playwright/test/")
+
+// Mandatory tooling AST guard: only the central helper may load @playwright/test at runtime.
+// Type imports stay allowed, but any direct runtime import (including dynamic import and require)
+// would bypass the automatic effective-browser proof. Keeping this guard in tooling means the
+// CI plan/verify/job runner never loads TypeScript or depends on installed packages.
+const playwrightImportProblems = (files: ReadonlyMap<string, string>): string[] => {
+  const problems: string[] = []
+  for (const [file, source] of files) {
+    if (file === PLAYWRIGHT_TEST_HELPER) continue
+    const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
+    let violation = false
+    const visit = (node: ts.Node): void => {
+      if (
+        ts.isImportDeclaration(node) &&
+        ts.isStringLiteralLike(node.moduleSpecifier) &&
+        isPlaywrightPackage(node.moduleSpecifier.text)
+      ) {
+        const clause = node.importClause
+        const typeOnly =
+          clause?.isTypeOnly === true ||
+          (clause?.name === undefined &&
+            clause?.namedBindings !== undefined &&
+            ts.isNamedImports(clause.namedBindings) &&
+            clause.namedBindings.elements.length > 0 &&
+            clause.namedBindings.elements.every((element) => element.isTypeOnly))
+        if (!typeOnly) violation = true
+      } else if (ts.isExportDeclaration(node)) {
+        const specifier = node.moduleSpecifier
+        const namedExport = node.exportClause
+        const exportIsTypeOnly =
+          node.isTypeOnly ||
+          (namedExport !== undefined &&
+            ts.isNamedExports(namedExport) &&
+            namedExport.elements.length > 0 &&
+            namedExport.elements.every((element) => element.isTypeOnly))
+        if (
+          specifier !== undefined &&
+          ts.isStringLiteralLike(specifier) &&
+          isPlaywrightPackage(specifier.text) &&
+          !exportIsTypeOnly
+        ) {
+          violation = true
+        }
+      } else if (ts.isCallExpression(node)) {
+        const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
+        const requireCall = ts.isIdentifier(node.expression) && node.expression.text === "require"
+        const [first] = node.arguments
+        if (
+          (dynamicImport || requireCall) &&
+          first !== undefined &&
+          ts.isStringLiteralLike(first) &&
+          isPlaywrightPackage(first.text)
+        ) {
+          violation = true
+        }
+      }
+      ts.forEachChild(node, visit)
+    }
+    visit(sourceFile)
+    if (violation) {
+      problems.push(
+        `${file}: runtime import of @playwright/test bypasses ${PLAYWRIGHT_TEST_HELPER}`
+      )
+    }
+  }
+  return problems
 }
 
 describe("test projects of the repository", () => {
@@ -355,12 +435,36 @@ describe("test projects of the repository", () => {
       [
         `const { it } = require("node:test")
         it("required", () => {})`,
-        /runtime load of node:test|unprovable/,
+        /unproven runtime module loading|unprovable/,
       ],
       [
         `const nodeTest = await import("node:test")
         nodeTest.it("dynamic", () => {})`,
-        /runtime load of node:test|unprovable/,
+        /unproven runtime module loading|unprovable/,
+      ],
+      [
+        [
+          'import { describe, it } from "node:test"',
+          'describe("A", () => { it("inner", () => {}) })',
+          "const { test: check } = await import(`node:test`)",
+          'check("Gone", () => {})',
+        ].join("\n"),
+        /unproven runtime module loading/,
+      ],
+      [
+        [
+          'import { describe, it } from "node:test"',
+          'describe("A", () => { it("inner", () => {}) })',
+          'const moduleName = "node:test"',
+          "const { test: check } = await import(moduleName)",
+          'check("Gone", () => {})',
+        ].join("\n"),
+        /unproven runtime module loading/,
+      ],
+      [
+        `import { describe, it } from "node:test"
+        describe("A", { timeout: (it("Gone", () => {}), 1000) }, () => { it("inner", () => {}) })`,
+        /unprovable Node test API reference/,
       ],
       [
         `import { describe } from "node:test"
@@ -411,6 +515,18 @@ describe("test projects of the repository", () => {
   })
 
   it("rejects runtime @playwright/test imports outside the central evidence helper", () => {
+    const repository = new Repository(ROOT)
+    const actual = new Map(
+      [...repository.files]
+        .filter((file) => file.startsWith("apps/web/e2e/") && file.endsWith(".ts"))
+        .map((file) => [file, repository.source(file)])
+    )
+    assert.equal(actual.has(PLAYWRIGHT_TEST_HELPER), true)
+    assert.equal(
+      [...actual.keys()].some((file) => file.endsWith(".spec.ts")),
+      true
+    )
+    assert.deepEqual(playwrightImportProblems(actual), [])
     const files = new Map<string, string>([
       [
         "apps/web/e2e/playwright-test.ts",
@@ -444,9 +560,19 @@ describe("test projects of the repository", () => {
       ["apps/web/e2e/side-effect.spec.ts", `import "@playwright/test"`, /side-effect\.spec\.ts/],
       ["apps/web/e2e/dynamic.spec.ts", `await import("@playwright/test")`, /dynamic\.spec\.ts/],
       [
+        "apps/web/e2e/dynamic-template.spec.ts",
+        "await import(`@playwright/test`)",
+        /dynamic-template\.spec\.ts/,
+      ],
+      [
         "apps/web/e2e/required.spec.ts",
         `const { test } = require("@playwright/test")`,
         /required\.spec\.ts/,
+      ],
+      [
+        "apps/web/e2e/required-template.spec.ts",
+        "const { test } = require(`@playwright/test`)",
+        /required-template\.spec\.ts/,
       ],
       ["apps/web/e2e/reexport.ts", `export { test } from "@playwright/test"`, /reexport\.ts/],
     ] as const) {

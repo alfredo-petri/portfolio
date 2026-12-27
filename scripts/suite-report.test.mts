@@ -46,6 +46,7 @@ import {
   type UnitReport,
   type VitestEvidence,
 } from "./suite-report.mts"
+import suiteReporter from "./suite-reporter.mts"
 
 for (const key of Object.keys(process.env)) {
   if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
@@ -159,7 +160,7 @@ describe("output of the runners with structured identities", () => {
     }
   }
 
-  it("captures skipped/todo suites with a green sibling and rejects them unless declared", () => {
+  it("captures skipped/todo suites with a green sibling and rejects them unless declared", async () => {
     const { directory, file, rel } = fixture(
       "skip.test.mjs",
       `import { describe, it } from "node:test"
@@ -169,6 +170,10 @@ describe("output of the runners with structured identities", () => {
         it.todo("todo test")
       })
       describe.skip("skipped suite", () => { it("hidden", () => {}) })
+      it("dynamic skip empty", (t) => { t.skip("") })
+      it("dynamic todo empty", (t) => { t.todo("") })
+      describe("suite skip empty", { skip: "" }, () => {})
+      describe("suite todo empty", { todo: "" }, () => {})
       describe("__proto__", () => { it("toString", () => {}) })`
     )
     try {
@@ -193,10 +198,65 @@ describe("output of the runners with structured identities", () => {
       assert.ok(skippedSuite)
       assert.equal(skippedSuite.status, "skipped")
       assert.deepEqual(skippedSuite.groups, [])
+      for (const [title, status] of [
+        ["dynamic skip empty", "skipped"],
+        ["dynamic todo empty", "todo"],
+        ["suite skip empty", "skipped"],
+        ["suite todo empty", "todo"],
+      ] as const) {
+        const outcome = report.outcomes.find((entry) => entry.title === title)
+        assert.ok(outcome, title)
+        assert.equal(outcome.status, status, title)
+        assert.deepEqual(outcome.groups, [], title)
+      }
       assert.ok(
         report.outcomes.some(
           ({ groups, title }) => groups.includes("__proto__") && title === "toString"
         )
+      )
+      // Node 26 sends empty strings for empty skip/todo messages; false is not a skip/todo.
+      const emitted: { name: string; kind: string; status: string }[] = []
+      const events = [
+        { name: "test skip false", kind: "test", skip: false, todo: false },
+        { name: "test todo false", kind: "test", skip: false, todo: false },
+        { name: "suite skip false", kind: "suite", skip: false, todo: false },
+        { name: "test skip empty", kind: "test", skip: "", todo: undefined },
+        { name: "test todo empty", kind: "test", skip: undefined, todo: "" },
+        { name: "suite skip empty", kind: "suite", skip: "", todo: undefined },
+        { name: "suite todo empty", kind: "suite", skip: undefined, todo: "" },
+      ]
+      for await (const line of suiteReporter(
+        (async function* () {
+          for (const event of events) {
+            yield {
+              type: "test:pass",
+              data: {
+                name: event.name,
+                file: "flags.test.mjs",
+                nesting: 0,
+                skip: event.skip,
+                todo: event.todo,
+                details: { type: event.kind, duration_ms: 1 },
+              },
+            }
+          }
+        })()
+      )) {
+        const parsed = JSON.parse(line) as { name: string; kind: string; status: string }
+        if (parsed.kind === "file") continue
+        emitted.push({ name: parsed.name, kind: parsed.kind, status: parsed.status })
+      }
+      assert.deepEqual(
+        emitted.map(({ name, kind, status }) => [name, kind, status]),
+        [
+          ["test skip false", "test", "passed"],
+          ["test todo false", "test", "passed"],
+          ["suite skip false", "suite", "passed"],
+          ["test skip empty", "test", "skipped"],
+          ["test todo empty", "test", "todo"],
+          ["suite skip empty", "suite", "skipped"],
+          ["suite todo empty", "suite", "todo"],
+        ]
       )
       const project = {
         name: "rules",
@@ -217,8 +277,16 @@ describe("output of the runners with structured identities", () => {
         files: reports,
       }
       const undeclared = unitProblems(unit, unitReport, [], project, context)
-      assert.match(undeclared.join("\n"), /skipped suite/)
-      assert.match(undeclared.join("\n"), /todo test/)
+      for (const title of [
+        "skipped suite",
+        "todo test",
+        "dynamic skip empty",
+        "dynamic todo empty",
+        "suite skip empty",
+        "suite todo empty",
+      ]) {
+        assert.match(undeclared.join("\n"), new RegExp(title))
+      }
       const declared = (title: string, groups: string[] = []) => ({
         file: rel,
         groups,
@@ -229,6 +297,10 @@ describe("output of the runners with structured identities", () => {
         declared("skipped test", ["outer"]),
         declared("todo test", ["outer"]),
         declared("skipped suite"),
+        declared("dynamic skip empty"),
+        declared("dynamic todo empty"),
+        declared("suite skip empty"),
+        declared("suite todo empty"),
       ]
       assert.deepEqual(unitProblems(unit, unitReport, declaredSkips, project, context), [])
       // A skipped suite is still reported as a skip, not counted as executed.
@@ -243,6 +315,18 @@ describe("output of the runners with structured identities", () => {
           ({ title, status }) => title === "skipped test" && status === "passed"
         )
       )
+      for (const [title, status] of [
+        ["dynamic skip empty", "skipped"],
+        ["dynamic todo empty", "todo"],
+        ["suite skip empty", "skipped"],
+        ["suite todo empty", "todo"],
+      ] as const) {
+        assert.equal(
+          inventory.outcomes.find((outcome) => outcome.title === title)?.status,
+          status,
+          title
+        )
+      }
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }

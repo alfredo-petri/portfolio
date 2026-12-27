@@ -2,13 +2,14 @@ import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import {
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -76,7 +77,6 @@ const copyRepository = (): string => {
   git(root, "init", "--quiet", "--initial-branch=main")
   git(root, "config", "user.name", "test")
   git(root, "config", "user.email", "test@example.test")
-  symlinkSync(join(ROOT, "node_modules"), join(root, "node_modules"), "dir")
   return root
 }
 
@@ -615,6 +615,23 @@ describe("CLI pre-push checkout protection", () => {
       assert.equal(malformed.status, 1, malformed.combined)
       assert.match(malformed.combined, /malformed pre-push ref line/)
       assert.equal(existsSync(marker), false)
+      // A real stdin read error (a directory descriptor returns EISDIR) is not an empty EOF; it
+      // reaches main's error handling and never authorizes the push.
+      const directoryFd = openSync(root, "r")
+      try {
+        const unreadable = spawnSync(process.execPath, ["scripts/suite-run.mts", "push"], {
+          cwd: root,
+          env,
+          encoding: "utf8",
+          stdio: [directoryFd, "pipe", "pipe"],
+        })
+        assert.equal(unreadable.status, 2, `${unreadable.stdout}\n${unreadable.stderr}`)
+        assert.match(unreadable.stderr, /EISDIR|illegal operation on a directory|directory/i)
+        assert.doesNotMatch(unreadable.stderr, /malformed pre-push ref line|no refs/)
+        assert.equal(existsSync(marker), false)
+      } finally {
+        closeSync(directoryFd)
+      }
 
       // Negative control: dirty Markdown outside the pushed diff must be refused, even though
       // this push itself only changes documentation.
@@ -696,6 +713,55 @@ describe("CLI pre-push checkout protection", () => {
           /the runbook mutation sweep runs only in GitHub Actions Product CI/
         )
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("CLI startup without installed packages", () => {
+  it("starts plan, verify and job from an archive checkout without node_modules or TypeScript", () => {
+    const root = copyRepository()
+    try {
+      assert.equal(existsSync(join(root, "node_modules")), false)
+      const env: NodeJS.ProcessEnv = {
+        ...cleanGitEnvironment(),
+        ASTRO_TELEMETRY_DISABLED: "1",
+      }
+      for (const name of [
+        "GITHUB_ACTIONS",
+        "GITHUB_WORKFLOW",
+        "CI",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_EVENT_BEFORE",
+        "GITHUB_HEAD_SHA",
+        "GITHUB_REF",
+        "GITHUB_SHA",
+        "GITHUB_REPOSITORY",
+        "RECOVERY_SHA",
+        "NEEDS",
+      ]) {
+        Reflect.deleteProperty(env, name)
+      }
+      const run = (args: readonly string[]) =>
+        spawnSync(process.execPath, ["scripts/suite-run.mts", ...args], {
+          cwd: root,
+          env,
+          encoding: "utf8",
+        })
+      const plan = run(["plan"])
+      assert.equal(plan.status, 0, `${plan.stdout}\n${plan.stderr}`)
+      assert.match(plan.stdout, /^tests=/m)
+      assert.match(plan.stdout, /^db=/m)
+      assert.doesNotMatch(`${plan.stdout}\n${plan.stderr}`, /ERR_MODULE_NOT_FOUND/)
+      const verify = run(["verify", "reports"])
+      assert.equal(verify.status, 2, `${verify.stdout}\n${verify.stderr}`)
+      assert.match(verify.stderr, /NEEDS has no job/)
+      assert.doesNotMatch(`${verify.stdout}\n${verify.stderr}`, /ERR_MODULE_NOT_FOUND/)
+      const job = run(["job", "no-such-job"])
+      assert.equal(job.status, 2, `${job.stdout}\n${job.stderr}`)
+      assert.match(job.stderr, /unknown job no-such-job/)
+      assert.doesNotMatch(`${job.stdout}\n${job.stderr}`, /ERR_MODULE_NOT_FOUND/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

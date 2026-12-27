@@ -3,7 +3,6 @@
 // the final check all read it from here. Guide: aicontext/testes.md.
 import { readFileSync } from "node:fs"
 import { matchesGlob, resolve } from "node:path"
-import * as ts from "typescript"
 
 import { modulesIn, reach, Repository } from "./suite-files.mts"
 
@@ -561,17 +560,6 @@ export const readSources = (
   repository = new Repository(ROOT),
   support = readExceptions(repository.root).support
 ): Sources => {
-  const e2e = new Map(
-    [...repository.files]
-      .filter((file) => file.startsWith("apps/web/e2e/") && file.endsWith(".ts"))
-      .map((file) => [file, repository.source(file)])
-  )
-  const bypass = playwrightImportProblems(e2e)
-  if (bypass.length > 0) {
-    throw new Error(
-      `Playwright e2e files must use the central evidence test helper instead of importing @playwright/test at runtime:\n${bypass.join("\n")}`
-    )
-  }
   const stray = strayTests(repository, support)
   if (stray.length > 0) {
     throw new Error(
@@ -589,76 +577,6 @@ export const readSources = (
         [...reach([file], helpers)].map((name) => repository.source(name)).join("\n"),
       ])
   )
-}
-
-const PLAYWRIGHT_TEST_HELPER = "apps/web/e2e/playwright-test.ts"
-const isPlaywrightPackage = (specifier: string): boolean =>
-  specifier === "@playwright/test" || specifier.startsWith("@playwright/test/")
-
-// Only the central helper may load @playwright/test at runtime. Every other e2e file may use type
-// imports, but a direct runtime import (including dynamic import and require) would bypass the
-// automatic effective-browser proof; specs therefore fail closed at classification/plan time.
-export const playwrightImportProblems = (files: ReadonlyMap<string, string>): string[] => {
-  const problems: string[] = []
-  for (const [file, source] of files) {
-    if (file === PLAYWRIGHT_TEST_HELPER) continue
-    const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true)
-    let violation = false
-    const visit = (node: ts.Node): void => {
-      if (
-        ts.isImportDeclaration(node) &&
-        ts.isStringLiteral(node.moduleSpecifier) &&
-        isPlaywrightPackage(node.moduleSpecifier.text)
-      ) {
-        const clause = node.importClause
-        const typeOnly =
-          clause?.isTypeOnly === true ||
-          (clause?.name === undefined &&
-            clause?.namedBindings !== undefined &&
-            ts.isNamedImports(clause.namedBindings) &&
-            clause.namedBindings.elements.length > 0 &&
-            clause.namedBindings.elements.every((element) => element.isTypeOnly))
-        if (!typeOnly) violation = true
-      } else if (ts.isExportDeclaration(node)) {
-        const specifier = node.moduleSpecifier
-        const namedExport = node.exportClause
-        const exportIsTypeOnly =
-          node.isTypeOnly ||
-          (namedExport !== undefined &&
-            ts.isNamedExports(namedExport) &&
-            namedExport.elements.length > 0 &&
-            namedExport.elements.every((element) => element.isTypeOnly))
-        if (
-          specifier !== undefined &&
-          ts.isStringLiteral(specifier) &&
-          isPlaywrightPackage(specifier.text) &&
-          !exportIsTypeOnly
-        ) {
-          violation = true
-        }
-      } else if (ts.isCallExpression(node)) {
-        const dynamicImport = node.expression.kind === ts.SyntaxKind.ImportKeyword
-        const requireCall = ts.isIdentifier(node.expression) && node.expression.text === "require"
-        const [first] = node.arguments
-        if (
-          (dynamicImport || requireCall) &&
-          first !== undefined &&
-          ts.isStringLiteral(first) &&
-          isPlaywrightPackage(first.text)
-        ) {
-          violation = true
-        }
-      }
-      ts.forEachChild(node, visit)
-    }
-    visit(sourceFile)
-    if (violation) {
-      problems.push(
-        `${file}: runtime import of @playwright/test bypasses ${PLAYWRIGHT_TEST_HELPER}`
-      )
-    }
-  }
-  return problems
 }
 
 export const readDurations = (root = ROOT): Durations =>

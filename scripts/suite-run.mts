@@ -508,13 +508,7 @@ export const selectUnits = (
   return units
 }
 
-const readStdin = (): string => {
-  try {
-    return readFileSync(0, "utf8")
-  } catch {
-    return ""
-  }
-}
+const readStdin = (): string => readFileSync(0, "utf8")
 
 export type QuickSelection = {
   chosen: string[]
