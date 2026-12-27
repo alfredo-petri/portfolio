@@ -18,6 +18,8 @@ No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` no
 
 **Texto de link:** o `primary` (cyan-500 no claro) tem cerca de 2,4:1 sobre o fundo branco e não serve como cor de texto. Links de texto usam `text-foreground` com sublinhado `decoration-primary`, como na [página 404](../apps/web/src/pages/404.astro), sem alterar os tokens aprovados. Um token específico para texto (por exemplo cyan-700) depende de decisão de marca.
 
+**Menu aberto por teclado:** Enter, Espaço ou seta para baixo no botão focam o primeiro item habilitado, inclusive quando a própria tecla faz a ilha hidratar. O Radix reconhece o teclado por um listener no `document`, instalado por efeito, que não vê essa primeira tecla; por isso a [ilha](../apps/web/src/theme/ThemeToggle.tsx) registra a tecla no botão e move o foco uma única vez por abertura, quando o menu o recebe. Abertura por mouse ou toque mantém o foco no menu. Antes de o JavaScript chegar, o botão não responde.
+
 **Movimento:** com `prefers-reduced-motion: reduce`, uma regra global reduz animações e transições, inclusive as dos menus do shadcn/ui. A troca de tema suspende transições até o próximo frame.
 
 ## Estados e acessibilidade
