@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 import { once } from "node:events"
 import fs, {
   chmodSync,
@@ -13,9 +13,10 @@ import fs, {
   symlinkSync,
   writeFileSync,
 } from "node:fs"
+import https from "node:https"
 import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import { afterEach, describe, it } from "node:test"
 import { pathToFileURL } from "node:url"
 
@@ -28,6 +29,7 @@ import {
 } from "../../runtime.mts"
 import { OrchestratorError, StateStore } from "../../state.mts"
 import { WorkerOrchestrator } from "../../worker.mts"
+import { startNginxFixture } from "../helpers/deploy-env.mts"
 import { fakeEdgeRuntime, fakeNginxController } from "../helpers/fakes.mts"
 
 const tempDirectories: string[] = []
@@ -36,6 +38,7 @@ const originalLog = process.env.FAKE_DOCKER_LOG
 const originalPsIds = process.env.FAKE_DOCKER_PS_IDS
 const originalMode = process.env.FAKE_DOCKER_MODE
 const originalWorkers = process.env.FAKE_DOCKER_WORKERS
+const originalContext = process.env.PORTFOLIO_DOCKER_CONTEXT
 
 afterEach(() => {
   process.env.PATH = originalPath
@@ -47,6 +50,8 @@ afterEach(() => {
   else process.env.FAKE_DOCKER_MODE = originalMode
   if (originalWorkers === undefined) delete process.env.FAKE_DOCKER_WORKERS
   else process.env.FAKE_DOCKER_WORKERS = originalWorkers
+  if (originalContext === undefined) delete process.env.PORTFOLIO_DOCKER_CONTEXT
+  else process.env.PORTFOLIO_DOCKER_CONTEXT = originalContext
   for (const directory of tempDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -1296,5 +1301,151 @@ await runtime.start({ slot: "b", digest: "sha256:next", generation: 4 })
     } finally {
       restore()
     }
+  })
+})
+
+describe("ports of the disposable Nginx of the integration tests", () => {
+  // Answers `docker port` with what the test says that Docker published, and records every call.
+  const publishing = (ports: { http?: string; https?: string }, run = "exit 0") => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-fake-docker-"))
+    tempDirectories.push(directory)
+    const log = join(directory, "calls")
+    if (ports.http !== undefined) writeFileSync(join(directory, "80"), ports.http)
+    if (ports.https !== undefined) writeFileSync(join(directory, "443"), ports.https)
+    writeFileSync(
+      join(directory, "docker"),
+      `#!/bin/sh
+printf '%s\\n' "$*" >> '${log}'
+case "$3" in
+  run) ${run};;
+  port) exec cat '${directory}'/"\${5%/tcp}";;
+esac
+`
+    )
+    chmodSync(join(directory, "docker"), 0o755)
+    process.env.PATH = `${directory}:${originalPath ?? ""}`
+    process.env.PORTFOLIO_DOCKER_CONTEXT = "fixture-context"
+    return () => {
+      const calls = readFileSync(log, "utf8").trim().split("\n")
+      const started = calls[0] ?? ""
+      return {
+        started,
+        others: calls.slice(1),
+        name: / run .*--name (\S+)/.exec(started)?.[1] ?? "",
+        root: dirname(/-v (\S+):\/etc\/nginx\/nginx\.conf:ro/.exec(started)?.[1] ?? ""),
+      }
+    }
+  }
+
+  // Stands for the Nginx behind the published port.
+  const withHttps = async (work: (port: number, requests: () => number) => Promise<void>) => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-fake-nginx-"))
+    tempDirectories.push(directory)
+    const [key, cert] = [join(directory, "key.pem"), join(directory, "cert.pem")]
+    const made = spawnSync(
+      "openssl",
+      [
+        ...["req", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "2"],
+        ...["-subj", "/CN=alfredopetri.dev.br", "-keyout", key, "-out", cert],
+      ],
+      { encoding: "utf8" }
+    )
+    assert.equal(made.status, 0, made.stderr)
+    let requests = 0
+    const server = https.createServer(
+      { key: readFileSync(key), cert: readFileSync(cert) },
+      (_request, response) => {
+        requests += 1
+        response.end("ok")
+      }
+    )
+    server.listen(0, "127.0.0.1")
+    await once(server, "listening")
+    try {
+      const address = server.address()
+      assert.ok(typeof address === "object" && address)
+      await work(address.port, () => requests)
+    } finally {
+      server.closeAllConnections()
+      server.close()
+      await once(server, "close")
+    }
+  }
+
+  it("come from Docker in the run that publishes them, and are read before the readiness", async () => {
+    await withHttps(async (httpsPort, requests) => {
+      const httpPort = httpsPort === 40_123 ? 40_124 : 40_123
+      const calls = publishing({
+        http: `127.0.0.1:${httpPort}\n`,
+        https: `127.0.0.1:${httpsPort}\n`,
+      })
+      const fixture = await startNginxFixture(undefined)
+      const { started, name, root } = calls()
+      try {
+        assert.deepEqual([fixture.httpPort, fixture.httpsPort], [httpPort, httpsPort])
+        assert.deepEqual(
+          [...started.matchAll(/ -p (\S+)/g)].map(([, port]) => port),
+          ["127.0.0.1::80", "127.0.0.1::443"]
+        )
+        assert.equal(fixture.container, name)
+        assert.ok(requests() > 0)
+        assert.equal(existsSync(root), true)
+      } finally {
+        await fixture.stop()
+      }
+      assert.deepEqual(calls().others, [
+        `--context fixture-context port ${name} 80/tcp`,
+        `--context fixture-context port ${name} 443/tcp`,
+        `--context fixture-context rm -f ${name}`,
+      ])
+      assert.equal(existsSync(root), false)
+    })
+  })
+
+  it("are refused unless each is one valid port of its own on loopback, and only its container is removed", async () => {
+    await withHttps(async (httpsPort, requests) => {
+      const good = `127.0.0.1:${httpsPort}`
+      const other = `127.0.0.1:${httpsPort === 40_123 ? 40_124 : 40_123}`
+      const refuse = async (
+        name: string,
+        pattern: RegExp,
+        ...published: Parameters<typeof publishing>
+      ): Promise<string[]> => {
+        const calls = publishing(...published)
+        await assert.rejects(startNginxFixture(undefined), pattern, name)
+        const { others, name: container, root } = calls()
+        assert.match(container, /^portfolio-p3o-nginx-/, name)
+        assert.equal(others.at(-1), `--context fixture-context rm -f ${container}`, name)
+        assert.equal(others.filter((call) => / (?:run|rm) /.test(call)).length, 1, name)
+        assert.match(root, /portfolio-p3o-nginx-/, name)
+        assert.equal(existsSync(root), false, name)
+        return others
+      }
+      for (const [name, mapping] of [
+        ["nothing", ""],
+        ["every interface", `0.0.0.0:${httpsPort}`],
+        ["IPv6", `[::1]:${httpsPort}`],
+        ["two mappings", `${good}\n${other}`],
+        ["two families", `${good}\n[::]:${httpsPort}`],
+        ["port zero", "127.0.0.1:0"],
+        ["port out of range", "127.0.0.1:65536"],
+        ["not a port", "127.0.0.1:https"],
+      ] as const) {
+        const pattern = /is not published on one loopback port/
+        await refuse(`https: ${name}`, pattern, { http: other, https: mapping })
+        await refuse(`http: ${name}`, pattern, { http: mapping, https: good })
+      }
+      await refuse("same port", /share the host port/, { http: good, https: good })
+      await refuse("no answer", /docker port .* failed/, { http: other })
+      const bind = "Bind for 127.0.0.1:40123 failed: port is already allocated"
+      const failedRun = await refuse(
+        "failed run",
+        /port is already allocated/,
+        { http: other, https: good },
+        `echo '${bind}' >&2; exit 125`
+      )
+      assert.equal(failedRun.length, 1)
+      assert.equal(requests(), 0)
+    })
   })
 })
