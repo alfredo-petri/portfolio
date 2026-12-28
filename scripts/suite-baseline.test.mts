@@ -2351,13 +2351,14 @@ describe("exact revert of a failed squash", () => {
       runId: 20,
       suiteId: 30,
       repositoryId: REPO_ID,
-      sideRuns: [],
+      runs: [runIdentity(failedPush(2), REPO)],
       failures: ["db / Test"],
     }
     assert.deepEqual(prove(), { ...proven, attempts: [1, 2] })
     assert.deepEqual(prove({ attempts: [1, 2, 3].map((attempt) => failedPush(attempt)) }), {
       ...proven,
       attempts: [2, 3],
+      runs: [runIdentity(failedPush(3), REPO)],
     })
 
     const attempts = (...changes: Json[]) => ({
@@ -2486,11 +2487,11 @@ describe("exact revert of a failed squash", () => {
       assert.deepEqual(beside(changes), {
         ...proven,
         attempts: [1, 2],
-        sideRuns: [runIdentity({ ...side, ...changes }, REPO)],
+        runs: [runIdentity({ ...side, ...changes }, REPO), ...proven.runs],
       })
     }
     const fork = beside({ head_repository: { id: 7, full_name: "fork/portfolio" } })
-    assert.equal(fork.sideRuns[0]?.headRepositoryId, 7)
+    assert.equal(fork.runs[0]?.headRepositoryId, 7)
     for (const changes of [
       { id: undefined },
       { repository: null },
@@ -2753,15 +2754,21 @@ describe("exact revert of a failed squash", () => {
       const ofFailed = (raw: unknown): unknown =>
         JSON.parse(JSON.stringify(raw).replaceAll(BASE_SHA, failed))
       const proof = failureApi()
-      const owned = { ...artifact().workflow_run, head_sha: certified }
-      const approved = run({ event: "push", head_branch: "main", head_sha: certified })
-      const push20 = { ...approved, run_attempt: 1 }
+      const owned = {
+        ...artifact().workflow_run,
+        id: 18,
+        head_sha: certified,
+        head_branch: "main",
+      }
+      const approved = run({ id: 18, event: "push", head_branch: "main", head_sha: certified })
+      const push18 = { ...approved, run_attempt: 1 }
+      const red = ofFailed(failedPush(2)) as WorkflowRun
       const api = (changes: Partial<RevertApi> = {}): RevertApi => ({
         artifacts: () => [artifact({ workflow_run: owned })],
         runs: (repository, sha) => {
           requested.push(sha)
           return sha === certified
-            ? listOf("workflow_runs", [push20])
+            ? listOf("workflow_runs", [push18])
             : ofFailed(proof.runs(repository, sha))
         },
         attempt: (...args) => ofFailed(proof.attempt(...args)),
@@ -2771,7 +2778,7 @@ describe("exact revert of a failed squash", () => {
           failedTree: treeGit(root, "rev-parse", `${failed}^{tree}`).trim(),
           certified: { baseSha: certified, baseTree: tree, repository: REPO },
         }),
-        run: () => approved,
+        run: (_repository, id) => (id === 20 ? red : approved),
         download: () => inventory,
         tip: () => assert.fail("a push asked for the tip of main"),
         ...changes,
@@ -2782,7 +2789,7 @@ describe("exact revert of a failed squash", () => {
       assert.equal(result.revert.head.commit, head)
       assert.deepEqual(result.inventory, inventory)
       assert.equal(result.pull, 1)
-      assert.deepEqual(requested, [failed, certified])
+      assert.deepEqual(requested, [failed, certified, failed])
 
       const unavailable = (): never => {
         throw new Error("unavailable")
@@ -2803,10 +2810,13 @@ describe("exact revert of a failed squash", () => {
       const artifacts: [string, Partial<RevertApi>, RegExp][] = [
         [
           "inventory of the failed squash",
-          stored({}, { expired: true, workflow_run: { ...owned, head_sha: failed } }),
+          stored(
+            {},
+            { id: 11, expired: true, workflow_run: { ...owned, id: 20, head_sha: failed } }
+          ),
           /inventory of .* that does not come from a side pull request/,
         ],
-        ["none", stored(), /no test-inventory of the push run 20/],
+        ["none", stored(), /no test-inventory of the push run 18/],
         ["expired", stored({ expired: true }), /artifact expired/],
         ["unknown expiration", stored({ expired: undefined }), /incomplete metadata/],
         ["textual expiration", stored({ expired: "false" }), /incomplete metadata/],
@@ -2828,7 +2838,7 @@ describe("exact revert of a failed squash", () => {
         [
           "other repository",
           stored({ workflow_run: { ...owned, repository_id: 7, head_repository_id: 7 } }),
-          /repository id differs/,
+          /artifact 10 of run 18 contradicts the runs of/,
         ],
         ["invalid content", { download: () => null }, /Invalid test-inventory/],
       ]
@@ -2851,7 +2861,7 @@ describe("exact revert of a failed squash", () => {
         artifacts.push([
           `run: ${name}`,
           { run: () => ({ ...approved, ...changes }) },
-          /run 2[01] (?:contradicts its own listing|has incomplete or contradictory metadata)/,
+          /run (?:18|21) (?:contradicts its own listing|has incomplete or contradictory metadata)/,
         ])
       }
       for (const [name, changes, pattern] of artifacts) {
@@ -2864,7 +2874,7 @@ describe("exact revert of a failed squash", () => {
         ...run({ id: 21, event: "pull_request", head_branch: "side", head_sha: failed }),
         run_attempt: 1,
       }
-      const sideOwned = { ...owned, id: 21, head_sha: failed }
+      const sideOwned = { ...owned, id: 21, head_sha: failed, head_branch: "side" }
       const beside = (
         runChange: Json = {},
         artifactChange: Json = {},
@@ -2873,17 +2883,15 @@ describe("exact revert of a failed squash", () => {
         ...stored({}, { id: 11, workflow_run: { ...sideOwned, ...artifactChange } }),
         runs: (_repository, sha) =>
           sha === certified
-            ? listOf("workflow_runs", [push20])
-            : listOf("workflow_runs", [{ ...sideRun, ...runChange }, ofFailed(failedPush(2))]),
-        run: (_repository, id) => (id === 21 ? { ...sideRun, ...detail } : approved),
+            ? listOf("workflow_runs", [push18])
+            : listOf("workflow_runs", [{ ...sideRun, ...runChange }, red]),
+        run: (_repository, id) =>
+          id === 21 ? { ...sideRun, ...detail } : id === 20 ? red : approved,
       })
       assert.deepEqual(certify(beside()).inventory, inventory)
       for (const [name, changes] of [
         ["dispatch", beside({ event: "workflow_dispatch", conclusion: "failure" })],
-        ["push", beside({}, { id: 20 })],
-        ["unknown run", beside({}, { id: 22 })],
-        ["other repository", beside({}, { repository_id: 7 })],
-        ["other head repository", beside({}, { head_repository_id: 7 })],
+        ["push", beside({}, { id: 20, head_branch: "main" })],
       ] as const) {
         assert.throws(
           () => certify(changes),
@@ -2899,7 +2907,7 @@ describe("exact revert of a failed squash", () => {
             certify({
               runs: (repository, sha) =>
                 sha === certified
-                  ? listOf("workflow_runs", [push20])
+                  ? listOf("workflow_runs", [push18])
                   : ofFailed(coherent.runs(repository, sha)),
               attempt: (...args) => ofFailed(coherent.attempt(...args)),
             }),
@@ -2923,7 +2931,7 @@ describe("exact revert of a failed squash", () => {
       ]) {
         assert.throws(() => certify(beside({}, {}, detail)), /run (?:21|22) .*contradict/)
       }
-      // One more request, and only for a run that published an inventory of the failed squash.
+      // One more request for the detail, and only for a run that published an inventory of the failed squash.
       const details: number[] = []
       const twice = stored(
         {},
@@ -2932,25 +2940,25 @@ describe("exact revert of a failed squash", () => {
       )
       const counting: RevertApi["run"] = (_repository, id) => {
         details.push(id)
-        return id === 21 ? sideRun : approved
+        return id === 21 ? sideRun : id === 20 ? red : approved
       }
       certify({ ...beside(), ...twice, run: counting })
       certify({ run: counting })
-      assert.deepEqual(details, [21, 20, 20])
+      assert.deepEqual(details, [21, 18, 20, 18, 20])
 
       // The parent needs its own approval: nothing else on main stands in for it.
       const approvals: [string, unknown, RegExp][] = [
         ["no runs", listOf("workflow_runs", []), /no workflow_runs/],
-        ["second page", { total_count: 2, workflow_runs: [push20] }, /incomplete/],
+        ["second page", { total_count: 2, workflow_runs: [push18] }, /incomplete/],
         [
           "two pushes",
-          listOf("workflow_runs", [push20, { ...push20, id: 21, run_number: 21 }]),
+          listOf("workflow_runs", [push18, { ...push18, id: 21, run_number: 21 }]),
           /one Product CI/,
         ],
         [
           "one run twice",
-          listOf("workflow_runs", [push20, { ...push20, conclusion: "failure" }]),
-          /run 20 is listed more than once/,
+          listOf("workflow_runs", [push18, { ...push18, conclusion: "failure" }]),
+          /run 18 is listed more than once/,
         ],
         ...(
           [
@@ -2971,7 +2979,7 @@ describe("exact revert of a failed squash", () => {
           ] as [string, Json][]
         ).map(([name, changes]): [string, unknown, RegExp] => [
           name,
-          listOf("workflow_runs", [{ ...push20, ...changes }]),
+          listOf("workflow_runs", [{ ...push18, ...changes }]),
           /expected one Product CI push|is not a completed successful|contradictory|is not a Product CI/,
         ]),
       ]
@@ -2989,7 +2997,7 @@ describe("exact revert of a failed squash", () => {
             sha === certified
               ? listOf("workflow_runs", [latest])
               : ofFailed(proof.runs(repository, sha)),
-          run: () => latest,
+          run: (_repository, id) => (id === 20 ? red : latest),
         }
       }
       for (const changes of [
@@ -3008,7 +3016,7 @@ describe("exact revert of a failed squash", () => {
           certify({
             runs: (repository, sha) =>
               sha === certified
-                ? listOf("workflow_runs", [push20])
+                ? listOf("workflow_runs", [push18])
                 : ofFailed(passedOnce.runs(repository, sha)),
             attempt: (...args) => ofFailed(passedOnce.attempt(...args)),
           }),
@@ -3021,19 +3029,22 @@ describe("exact revert of a failed squash", () => {
         ["pull request", { event: "pull_request", head_branch: "side" }],
       ] as const) {
         const other = run({ id: 22, head_sha: certified, ...event })
-        const lateral = { id: 11, workflow_run: { ...owned, id: 22 } }
+        const lateral = {
+          id: 11,
+          workflow_run: { ...owned, id: 22, head_branch: other.head_branch },
+        }
         const withOther = (...items: Json[]): Partial<RevertApi> => ({
           ...stored(...items),
-          run: (_repository, id) => (id === 22 ? other : approved),
+          run: (_repository, id) => (id === 22 ? other : id === 20 ? red : approved),
           runs: (repository, sha) =>
             sha === certified
-              ? listOf("workflow_runs", [push20, other])
+              ? listOf("workflow_runs", [push18, other])
               : ofFailed(proof.runs(repository, sha)),
           download: (_repository, { id }) => (id === 11 ? null : inventory),
         })
         assert.throws(
           () => certify(withOther(lateral)),
-          /no test-inventory of the push run 20/,
+          /no test-inventory of the push run 18/,
           name
         )
         assert.throws(
@@ -3043,6 +3054,178 @@ describe("exact revert of a failed squash", () => {
         )
         assert.deepEqual(certify(withOther(lateral, {})).inventory, inventory, name)
       }
+
+      // An artifact belongs to a commit by its run or by its SHA, and both have to say the same: one
+      // that names the failed push with another SHA is not a foreign one.
+      const foreign = { id: 12, workflow_run: { ...owned, id: 99, head_sha: HEAD_SHA } }
+      const ofParent = run({ id: 17, event: "workflow_dispatch", head_sha: certified })
+      const redDispatch = { ...red, id: 23, run_number: 23, event: "workflow_dispatch" }
+      const among = (...items: Json[]): Partial<RevertApi> => ({
+        ...beside(),
+        ...stored({}, foreign, ...items),
+        runs: (_repository, sha) =>
+          sha === certified
+            ? listOf("workflow_runs", [push18, ofParent])
+            : listOf("workflow_runs", [sideRun, red, redDispatch]),
+      })
+      const claims = (workflowRun: Json, changes: Json = {}): Json => ({
+        id: 11,
+        workflow_run: { ...owned, ...workflowRun },
+        ...changes,
+      })
+      const accepted: [string, Partial<RevertApi>][] = [
+        ["foreign", among()],
+        [
+          "foreign without branch",
+          among({
+            ...foreign,
+            id: 13,
+            workflow_run: artifact({
+              workflow_run: { ...artifact().workflow_run, id: 98, head_sha: HEAD_SHA },
+            }).workflow_run,
+          }),
+        ],
+        ["side pull request", among(claims(sideOwned))],
+        ["dispatch of the parent", among(claims({ id: 17 }))],
+      ]
+      const contradiction = /artifact 1[01] of run \d+ contradicts the runs of/
+      const contradictions: [string, Partial<RevertApi>, RegExp][] = [
+        ["failed push, other SHA", among(claims({ id: 20, head_sha: HEAD_SHA })), contradiction],
+        ["failed push, SHA of the parent", among(claims({ id: 20 })), contradiction],
+        [
+          "failed push, other SHA, expired",
+          among(claims({ id: 20, head_sha: HEAD_SHA }, { expired: true })),
+          contradiction,
+        ],
+        [
+          "failed dispatch, other SHA",
+          among(claims({ id: 23, head_sha: HEAD_SHA })),
+          contradiction,
+        ],
+        ["unknown run, failed SHA", among(claims({ id: 99, head_sha: failed })), contradiction],
+        ["parent push, failed SHA", among(claims({ head_sha: failed })), contradiction],
+        ...(
+          [
+            ["other SHA", { head_sha: HEAD_SHA }],
+            ["other branch", { head_branch: "main" }],
+            ["no branch", { head_branch: undefined }],
+            ["other repository", { repository_id: 7 }],
+            ["other head repository", { head_repository_id: 7 }],
+          ] as [string, Json][]
+        ).map(([name, change]): [string, Partial<RevertApi>, RegExp] => [
+          `side pull request, ${name}`,
+          among(claims({ ...sideOwned, ...change })),
+          contradiction,
+        ]),
+        ["parent push, other SHA", among(claims({ head_sha: HEAD_SHA })), contradiction],
+        ["parent push, other branch", among(claims({ head_branch: "side" })), contradiction],
+        ["parent push, no branch", among(claims({ head_branch: undefined })), contradiction],
+        [
+          "parent dispatch, other SHA",
+          among(claims({ id: 17, head_sha: HEAD_SHA })),
+          contradiction,
+        ],
+        ["unknown run, parent SHA", among(claims({ id: 99 })), contradiction],
+        ["same artifact twice", among({}), /artifact 10 is listed more than once/],
+        ["foreign artifact twice", among(foreign), /artifact 12 is listed more than once/],
+      ]
+
+      // GitHub cannot be read all at once: these change after the inventory of the parent was read.
+      const steps: string[] = []
+      const during = (change: {
+        detail?: Json
+        listed?: Json
+        added?: Json[]
+        fails?: "run" | "runs"
+      }): Partial<RevertApi> => {
+        let late = false
+        const now = (own: Json | undefined) => ({ ...red, ...(late ? own : {}) })
+        const step = (name: "run" | "runs"): void => {
+          if (!late) return
+          steps.push(name)
+          if (change.fails === name) throw new Error("unavailable")
+        }
+        return {
+          // The first request of each certification.
+          artifacts: () => {
+            late = false
+            return [artifact({ workflow_run: owned })]
+          },
+          download: () => {
+            late = true
+            steps.length = 0
+            return inventory
+          },
+          run: (_repository, id) => {
+            if (id !== 20) return approved
+            step("run")
+            return now(change.detail)
+          },
+          runs: (_repository, sha) => {
+            if (sha === certified) return listOf("workflow_runs", [push18])
+            step("runs")
+            return listOf("workflow_runs", [
+              now(change.listed),
+              ...(late ? (change.added ?? []) : []),
+            ])
+          },
+        }
+      }
+      const changed = /the runs of .* changed while its revert was being certified/
+      const third = { run_attempt: 3 }
+      for (const [name, change] of [
+        ["third attempt in progress", { ...third, status: "in_progress", conclusion: null }],
+        ["third attempt queued", { ...third, status: "queued", conclusion: null }],
+        ["third attempt green", { ...third, conclusion: "success" }],
+        ["third attempt red", third],
+        ["third attempt cancelled", { ...third, conclusion: "cancelled" }],
+        ["same attempt green", { conclusion: "success" }],
+        ["same attempt pending", { status: "in_progress", conclusion: null }],
+        ["other suite", { check_suite_id: 31 }],
+        ["other number", { run_number: 25 }],
+        ["other branch", { head_branch: "side" }],
+        ["other event", { event: "workflow_dispatch" }],
+      ] as [string, Json][]) {
+        // Either answer may arrive before the other one is up to date.
+        contradictions.push(
+          [`detail: ${name}`, during({ detail: change }), changed],
+          [`list: ${name}`, during({ listed: change }), changed],
+          [`both: ${name}`, during({ detail: change, listed: change }), changed]
+        )
+      }
+      const newRun = { ...red, id: 24, run_number: 24, run_attempt: 1 }
+      const pending = { status: "in_progress", conclusion: null }
+      contradictions.push(
+        ["detail: other run", during({ detail: { id: 24 } }), changed],
+        ["detail: other SHA", during({ detail: { head_sha: HEAD_SHA } }), changed],
+        ["detail: incomplete", during({ detail: { head_branch: undefined } }), /incomplete/],
+        ["new push event", during({ added: [{ ...newRun, ...pending }] }), changed],
+        ["new red push event", during({ added: [newRun] }), changed],
+        [
+          "new dispatch",
+          during({ added: [{ ...newRun, ...pending, event: "workflow_dispatch" }] }),
+          changed,
+        ],
+        ["no detail", during({ fails: "run" }), /unavailable/],
+        ["no list", during({ fails: "runs" }), /unavailable/]
+      )
+      accepted.push(
+        ["nothing changed", during({})],
+        [
+          "new pull request beside main",
+          during({
+            added: [{ ...newRun, ...pending, event: "pull_request", head_branch: "side" }],
+          }),
+        ]
+      )
+      for (const [name, changes, pattern] of contradictions) {
+        assert.throws(() => certify(changes), pattern, `push, ${name}`)
+      }
+      for (const [name, changes] of accepted) {
+        assert.deepEqual(certify(changes).inventory, inventory, `push, ${name}`)
+      }
+      certify(during({}))
+      assert.deepEqual(steps, ["runs", "run"])
 
       // A rerun repeats the event of the pull request, so main itself has to be still at the failed
       // squash. A push never asks: its own event says what it follows.
@@ -3061,8 +3244,12 @@ describe("exact revert of a failed squash", () => {
         GITHUB_BASE_SHA: failed,
         GITHUB_HEAD_SHA: head,
       }
-      const propose = (tip: RevertApi["tip"]) =>
-        certifiedRevert(resolveBaseRef(root, pullEnv), { root, env: pullEnv, api: api({ tip }) })
+      const propose = (tip: RevertApi["tip"], changes: Partial<RevertApi> = {}) =>
+        certifiedRevert(resolveBaseRef(root, pullEnv), {
+          root,
+          env: pullEnv,
+          api: api({ ...changes, tip }),
+        })
       const tipAt = (sha: unknown, changes: Json = {}) => ({
         ref: "refs/heads/main",
         object: { type: "commit", sha },
@@ -3081,6 +3268,21 @@ describe("exact revert of a failed squash", () => {
         assert.throws(() => propose(() => tip), /main is not at the failed squash/)
       }
       assert.throws(() => propose(unavailable), /unavailable/)
+      // The same proofs hold in the pull request, and the tip of main is the last one.
+      const last = () => {
+        steps.push("tip")
+        return tipAt(failed)
+      }
+      for (const [name, changes, pattern] of contradictions) {
+        steps.length = 0
+        assert.throws(() => propose(last, changes), pattern, `pull request, ${name}`)
+        assert.equal(steps.includes("tip"), false, name)
+      }
+      for (const [name, changes] of accepted) {
+        assert.deepEqual(propose(last, changes).inventory, inventory, `pull request, ${name}`)
+      }
+      propose(last, during({}))
+      assert.deepEqual(steps, ["runs", "run", "tip"])
       treeGit(root, "checkout", "--quiet", "main")
       // An ordinary change stops at Git, before any request.
       revert(() => write(root, "kept.txt", "ordinary change\n"))

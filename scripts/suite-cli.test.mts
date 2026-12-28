@@ -1116,7 +1116,13 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       const artifactsFile = join(fake.dir, "artifacts.jsonl")
       const ofParent = readFileSync(artifactsFile, "utf8")
       const parentRun = readFileSync(join(fake.dir, "run.json"), "utf8")
-      installArtifact(fake, { artifactId: 52, runId: 62, sha: failed, inventory: failedInventory })
+      installArtifact(fake, {
+        artifactId: 52,
+        runId: 62,
+        sha: failed,
+        branch: "side",
+        inventory: failedInventory,
+      })
       writeFileSync(artifactsFile, ofParent + readFileSync(artifactsFile, "utf8"))
       writeFileSync(join(fake.dir, "run.json"), parentRun)
       const sideRun = mainPushRun(failed, { id: 62, event: "pull_request", head_branch: "side" })
@@ -1218,6 +1224,7 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       failedRuns(sideRun, old, { ...redRun, run_number: 899 })
       ordinaryResult(ordinaryPush, false, /have the same run number 899/)
       failedRuns(sideRun, redRun)
+      writeFileSync(pushDetail, JSON.stringify(redRun))
       git(root, "checkout", "--quiet", "main")
 
       git(root, "checkout", "--quiet", "-b", "revert")
@@ -1284,6 +1291,32 @@ describe("CLI verify of the exact revert of a failed squash", () => {
           )
         }
         writeFileSync(sideDetail, JSON.stringify(sideRun))
+        // Neither may an artifact name the failed push with another SHA, nor the side run with the
+        // branch of another one.
+        const listedArtifacts = readFileSync(artifactsFile, "utf8")
+        const ofSide = listedArtifacts.trim().split("\n").at(-1) ?? ""
+        for (const text of [
+          `${listedArtifacts}${ofSide.replace('"id":52', '"id":53').replace('"id":62', '"id":901').replace(failed, ordinary)}\n`,
+          listedArtifacts.replace('"head_branch":"side"', '"head_branch":"main"'),
+        ]) {
+          assert.notEqual(text, listedArtifacts)
+          writeFileSync(artifactsFile, text)
+          refuse(
+            /exact revert exception does not apply: artifact 5[23] of run .* contradicts/,
+            event
+          )
+        }
+        writeFileSync(artifactsFile, listedArtifacts)
+        // The failed push ran again after its attempts were read.
+        for (const change of [
+          { status: "in_progress", conclusion: null },
+          { conclusion: "success" },
+          { conclusion: "failure" },
+        ]) {
+          writeFileSync(pushDetail, JSON.stringify({ ...redRun, run_attempt: 3, ...change }))
+          refuse(/exact revert exception does not apply: the runs of .* changed while/, event)
+        }
+        writeFileSync(pushDetail, JSON.stringify(redRun))
       }
       contradicted(pullRequest)
       // The rerun of this pull request after main advanced, or without a proof of where it is.

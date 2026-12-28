@@ -65,8 +65,9 @@ export type FailureProof = {
   suiteId: number
   repositoryId: number
   attempts: [number, number]
-  // Pull requests whose head is the failed commit: their results say nothing about the push.
-  sideRuns: RunIdentity[]
+  // Every listed run of the failed commit. Pull requests that have it as their head say nothing about
+  // the push.
+  runs: RunIdentity[]
   failures: string[]
 }
 
@@ -377,6 +378,13 @@ const failedSteps = (
 const property = (value: unknown, ...path: string[]): unknown =>
   path.reduce<unknown>((own, key) => (isObject(own) ? own[key] : undefined), value)
 
+const listedRuns = (
+  repository: string,
+  sha: string,
+  api: Pick<RevertApi, "runs">
+): Map<number, RunIdentity> =>
+  coherentRuns(completeList(api.runs(repository, sha), "workflow_runs"), { sha, repository })
+
 // Positive proof from the Actions API that the exact push on main failed for good: at least two
 // attempts, every one of them ended as failure, and the last two in the same step of the same job.
 export const provePersistentFailure = (
@@ -385,12 +393,7 @@ export const provePersistentFailure = (
   api: Pick<RevertApi, "runs" | "attempt" | "jobs"> = defaultApi
 ): FailureProof => {
   if (!SHA.test(sha)) throw new Error(`invalid failed SHA ${sha}`)
-  const runs = [
-    ...coherentRuns(completeList(api.runs(repository, sha), "workflow_runs"), {
-      sha,
-      repository,
-    }).values(),
-  ]
+  const runs = [...listedRuns(repository, sha, api).values()]
   for (const run of runs.filter(({ event }) => event !== "pull_request")) {
     if (run.event !== "push" && run.event !== "workflow_dispatch") {
       throw new Error(`run ${run.id} of ${sha} has the unexpected event ${run.event}`)
@@ -432,12 +435,11 @@ export const provePersistentFailure = (
       `the last two attempts of run ${runId} share no failed step outside the ${GATE_JOB} job`
     )
   }
-  const sideRuns = runs.filter(({ event }) => event === "pull_request")
   const labels = common.map((step) => {
     const [job, , name] = JSON.parse(step) as [string, number, string]
     return `${job} / ${name}`
   })
-  return { runId, suiteId, repositoryId, attempts: [last - 1, last], sideRuns, failures: labels }
+  return { runId, suiteId, repositoryId, attempts: [last - 1, last], runs, failures: labels }
 }
 
 // Git shows a single parent for a squash, for a rebase of one commit and for a direct push alike.
@@ -537,6 +539,7 @@ export const proveSquash = (
 // does not could belong to the failed squash.
 const completeArtifacts = (raw: unknown): Artifact[] => {
   if (!Array.isArray(raw)) throw new Error("the artifact metadata is malformed")
+  const ids = new Set<number>()
   for (const artifact of raw as unknown[]) {
     if (
       !isObject(artifact) ||
@@ -549,9 +552,34 @@ const completeArtifacts = (raw: unknown): Artifact[] => {
         `an artifact ${INVENTORY_ARTIFACT} has incomplete metadata (id ${String(property(artifact, "id"))})`
       )
     }
+    if (ids.has(artifact.id)) throw new Error(`artifact ${artifact.id} is listed more than once`)
+    ids.add(artifact.id)
   }
   return raw as Artifact[]
 }
+
+// The artifacts of one commit, each with its run. One belongs to the commit by its run or by its SHA,
+// and then all that it says has to agree with that run; only the others are somebody else's.
+const artifactsOf = (
+  sha: string,
+  runs: ReadonlyMap<number, RunIdentity>,
+  artifacts: readonly Artifact[]
+): { artifact: Artifact; run: RunIdentity }[] =>
+  artifacts.flatMap((artifact) => {
+    const owner = artifact.workflow_run
+    const run = runs.get(owner.id)
+    if (run === undefined && owner.head_sha !== sha) return []
+    if (
+      run === undefined ||
+      owner.head_sha !== run.sha ||
+      owner.head_branch !== run.branch ||
+      owner.repository_id !== run.repositoryId ||
+      owner.head_repository_id !== run.headRepositoryId
+    ) {
+      throw new Error(`artifact ${artifact.id} of run ${owner.id} contradicts the runs of ${sha}`)
+    }
+    return [{ artifact, run }]
+  })
 
 // The parent is certified by its own completed successful push on main and by the inventory which that
 // push published, both from the repository in which the squash failed. No other run stands in for it.
@@ -573,7 +601,9 @@ const certifiedInventory = (
       `run ${push.id} is not a completed successful Product CI push of the parent ${baseSha}`
     )
   }
-  const own = artifacts.filter(({ workflow_run: owner }) => owner.id === push.id)
+  const own = artifactsOf(baseSha, runs, artifacts)
+    .filter(({ run }) => run.id === push.id)
+    .map(({ artifact }) => artifact)
   if (own.length === 0) {
     throw new Error(
       `there is no ${INVENTORY_ARTIFACT} of the push run ${push.id} of the parent ${baseSha} itself`
@@ -589,6 +619,27 @@ const certifiedInventory = (
     download: (artifact) => api.download(repository, artifact),
     mainPushRuns: () => listed as unknown as WorkflowRun[],
   })
+}
+
+// GitHub cannot be read all at once, and the failed push may run again, or another event of its commit
+// may begin, while the parent is certified. What decided is read once more: the list for new runs, and
+// the detail of the push because the list may be late. Pull requests still decide nothing.
+const reconfirmFailure = (
+  repository: string,
+  sha: string,
+  { runId, runs }: Pick<FailureProof, "runId" | "runs">,
+  api: Pick<RevertApi, "runs" | "run">
+): void => {
+  const decisive = (items: readonly RunIdentity[]): string =>
+    JSON.stringify(
+      items.filter(({ event }) => event !== "pull_request").sort((a, b) => a.id - b.id)
+    )
+  const listed = [...listedRuns(repository, sha, api).values()]
+  const current = runIdentity(api.run(repository, runId), repository)
+  const push = runs.filter(({ id }) => id === runId)
+  if (decisive(listed) !== decisive(runs) || JSON.stringify([current]) !== JSON.stringify(push)) {
+    throw new Error(`the runs of ${sha} changed while its revert was being certified`)
+  }
 }
 
 // A rerun of a pull request repeats its old event, although main may have moved on since. Only the
@@ -621,14 +672,9 @@ export const certifiedRevert = (
   // one of a pull request that is known to be beside main leaves the failure of the push standing,
   // and the detail of that run has to agree with the list.
   const confirmed = new Set<number>()
-  for (const { workflow_run: owner } of artifacts) {
-    if (owner.head_sha !== failed) continue
-    const side = failure.sideRuns.find(({ id }) => id === owner.id)
-    if (
-      side === undefined ||
-      side.repositoryId !== owner.repository_id ||
-      side.headRepositoryId !== owner.head_repository_id
-    ) {
+  const runs = new Map(failure.runs.map((run) => [run.id, run]))
+  for (const { run: side } of artifactsOf(failed, runs, artifacts)) {
+    if (side.event !== "pull_request") {
       throw new Error(
         `there is an inventory of ${failed} that does not come from a side pull request, so the push did not always fail`
       )
@@ -640,7 +686,8 @@ export const certifiedRevert = (
   }
   const { pull } = proveSquash(revert, failure, api)
   const inventory = certifiedInventory(certified, failure.repositoryId, artifacts, api)
-  // The last proof, as close as possible to the result.
+  // The last proofs, as close as possible to the result.
+  reconfirmFailure(repository, failed, failure, api)
   if ((options.env ?? process.env).GITHUB_EVENT_NAME === "pull_request") {
     proveTip(repository, failed, api)
   }
