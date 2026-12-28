@@ -9,6 +9,11 @@ const list = (output: string): string[] => output.split("\0").filter(Boolean)
 
 const ZERO_SHA = /^0+$/
 
+// Both names of a rename: Git would list only the destination, and the tests that still name the
+// origin are the ones that break.
+const changedPaths = (root: string, ...revisions: string[]): string[] =>
+  list(git(root, ["diff", "--name-only", "--no-renames", "-z", ...revisions]))
+
 export type PushRef = { local: string; localSha: string; remote: string; remoteSha: string }
 
 export const parsePushRefs = (input: string): PushRef[] =>
@@ -42,9 +47,7 @@ export const changedFilesForPush = (input: string, base = "origin/main", root = 
     } else {
       from = remoteSha
     }
-    for (const file of list(git(root, ["diff", "--name-only", "-z", from, localSha]))) {
-      changed.add(file)
-    }
+    for (const file of changedPaths(root, from, localSha)) changed.add(file)
   }
   return [...changed].sort()
 }
@@ -104,7 +107,7 @@ export const changedFiles = (base: string, root = ROOT): string[] => {
   const ancestor = git(root, ["merge-base", base, "HEAD"]).trim()
   return [
     ...new Set([
-      ...list(git(root, ["diff", "--name-only", "-z", ancestor])),
+      ...changedPaths(root, ancestor),
       ...list(git(root, ["ls-files", "-z", "--others", "--exclude-standard"])),
     ]),
   ].sort()

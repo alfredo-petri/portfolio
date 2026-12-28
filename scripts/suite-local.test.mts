@@ -16,6 +16,7 @@ import { describe, it } from "node:test"
 
 import {
   affectedTests,
+  changedFiles,
   changedFilesForPush,
   parsePushRefs,
   verifyPushCheckout,
@@ -469,6 +470,37 @@ describe("pre-push refs and removed dependencies", () => {
       ])
     })
   })
+
+  it("follows both names of a renamed file, staged or committed", () => {
+    inGitRepo((root) => {
+      // Git detects renames by default; set it here so that no personal setting hides the case.
+      git(root, "config", "diff.renames", "true")
+      write(root, "src/origin.ts", "export const value = 1\n")
+      write(root, "src/origin.test.ts", `const path = "src/origin.ts"`)
+      write(root, "src/destination.test.ts", `const path = "src/destination.ts"`)
+      write(root, "src/other.test.ts", `export {}`)
+      const base = commit(root, "base")
+      git(root, "checkout", "-q", "-b", "feature")
+      git(root, "mv", "src/origin.ts", "src/destination.ts")
+      const tests = ["src/origin.test.ts", "src/destination.test.ts", "src/other.test.ts"]
+      const follows = (changed: string[]): void => {
+        assert.deepEqual(changed, ["src/destination.ts", "src/origin.ts"])
+        assert.deepEqual(affectedTests(changed, tests, root), [
+          "src/origin.test.ts",
+          "src/destination.test.ts",
+        ])
+      }
+      follows(changedFiles("main", root))
+      const renamed = commit(root, "rename")
+      follows(changedFiles("main", root))
+      for (const remote of [base, "0".repeat(40)]) {
+        const input = `refs/heads/feature ${renamed} refs/heads/feature ${remote}\n`
+        follows(changedFilesForPush(input, "main", root))
+        follows(verifyPushCheckout(input, "main", root).changed)
+      }
+    })
+  })
+
   it("refuses divergent checkout trees and every dirty tracked or untracked file", () => {
     inGitRepo((root) => {
       write(root, "src/a.ts", "export const a = 1\n")

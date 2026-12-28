@@ -1467,6 +1467,62 @@ describe("CLI pre-push checkout protection", () => {
     }
   })
 
+  it("runs the tests that name either side of a rename, in test:changed and in the pre-push", () => {
+    const root = copyRepository()
+    const bin = mkdtempSync(join(tmpdir(), "suite-cli-bin-"))
+    try {
+      // Built from parts, so that this file does not name them and is not selected in the copy.
+      const pathOf = (side: string): string => `scripts/rename-probe-${side}.mts`
+      const testOf = (side: string): string => `scripts/names-${side}.test.mts`
+      const sides = ["origin", "destination"]
+      write(root, pathOf("origin"), "export const value = 1\n")
+      for (const side of sides) {
+        write(
+          root,
+          testOf(side),
+          `import { it } from "node:test"\nconst named = "${pathOf(side)}"\nit("names the ${side}", () => { void named })\n`
+        )
+      }
+      // Only a measured file fits the budget of the pre-push.
+      const durationsFile = join(root, "scripts/suite-durations.json")
+      const durations = JSON.parse(readFileSync(durationsFile, "utf8")) as Record<string, number>
+      for (const side of sides) durations[testOf(side)] = 0.1
+      writeFileSync(durationsFile, JSON.stringify(durations))
+      git(root, "config", "diff.renames", "true")
+      const base = commit(root, "base")
+      git(root, "checkout", "--quiet", "-b", "rename")
+      git(root, "mv", pathOf("origin"), pathOf("destination"))
+
+      const pnpm = join(bin, "pnpm")
+      writeFileSync(pnpm, "#!/bin/sh\nexit 0\n")
+      chmodSync(pnpm, 0o755)
+      const env: NodeJS.ProcessEnv = {
+        ...cleanGitEnvironment(),
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+      }
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+      const runsBoth = (args: string[], input = ""): void => {
+        const result = spawnSync(process.execPath, ["scripts/suite-run.mts", ...args], {
+          cwd: root,
+          env,
+          encoding: "utf8",
+          input,
+        })
+        const combined = `${result.stdout}\n${result.stderr}`
+        assert.equal(result.status, 0, combined)
+        assert.match(result.stdout, /tooling local: 2 files/)
+        for (const side of sides) assert.match(result.stdout, new RegExp(`names the ${side}`))
+      }
+      runsBoth(["changed", "--base", "main"])
+      const renamed = commit(root, "rename")
+      runsBoth(["changed", "--base", "main"])
+      runsBoth(["push"], `refs/heads/rename ${renamed} refs/heads/rename ${base}\n`)
+    } finally {
+      rmSync(bin, { recursive: true, force: true })
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("refuses local --report and job runbook full slices before starting any runner", () => {
     const root = copyRepository()
     try {
