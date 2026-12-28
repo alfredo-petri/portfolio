@@ -2773,6 +2773,7 @@ describe("exact revert of a failed squash", () => {
         }),
         run: () => approved,
         download: () => inventory,
+        tip: () => assert.fail("a push asked for the tip of main"),
         ...changes,
       })
       const certify = (changes?: Partial<RevertApi>, base = resolveBaseRef(root, env)) =>
@@ -2805,7 +2806,7 @@ describe("exact revert of a failed squash", () => {
           stored({}, { expired: true, workflow_run: { ...owned, head_sha: failed } }),
           /inventory of .* that does not come from a side pull request/,
         ],
-        ["none", stored(), /No test-inventory artifact for the exact base/],
+        ["none", stored(), /no test-inventory of the push run 20/],
         ["expired", stored({ expired: true }), /artifact expired/],
         ["unknown expiration", stored({ expired: undefined }), /incomplete metadata/],
         ["textual expiration", stored({ expired: "false" }), /incomplete metadata/],
@@ -3013,18 +3014,74 @@ describe("exact revert of a failed squash", () => {
           }),
         /attempt 1 .*completed\/success/
       )
-      // A recovered inventory of the parent stays valid, with the same independent approval.
-      const recovered = run({ id: 22, event: "workflow_dispatch", head_sha: certified })
-      const recovery = (...listed: Json[]): Partial<RevertApi> => ({
-        ...stored({ workflow_run: { ...owned, id: 22 } }),
-        run: (_repository, id) => (id === 22 ? recovered : approved),
-        runs: (repository, sha) =>
-          sha === certified
-            ? listOf("workflow_runs", [push20, ...listed])
-            : ofFailed(proof.runs(repository, sha)),
+      // Only what the green push of the parent published itself certifies it. The inventory of a pull
+      // request or of a recovery neither stands in for it nor is compared with it.
+      for (const [name, event] of [
+        ["dispatch", { event: "workflow_dispatch" }],
+        ["pull request", { event: "pull_request", head_branch: "side" }],
+      ] as const) {
+        const other = run({ id: 22, head_sha: certified, ...event })
+        const lateral = { id: 11, workflow_run: { ...owned, id: 22 } }
+        const withOther = (...items: Json[]): Partial<RevertApi> => ({
+          ...stored(...items),
+          run: (_repository, id) => (id === 22 ? other : approved),
+          runs: (repository, sha) =>
+            sha === certified
+              ? listOf("workflow_runs", [push20, other])
+              : ofFailed(proof.runs(repository, sha)),
+          download: (_repository, { id }) => (id === 11 ? null : inventory),
+        })
+        assert.throws(
+          () => certify(withOther(lateral)),
+          /no test-inventory of the push run 20/,
+          name
+        )
+        assert.throws(
+          () => certify(withOther({ expired: true }, lateral)),
+          /artifact expired/,
+          name
+        )
+        assert.deepEqual(certify(withOther(lateral, {})).inventory, inventory, name)
+      }
+
+      // A rerun repeats the event of the pull request, so main itself has to be still at the failed
+      // squash. A push never asks: its own event says what it follows.
+      const merge = treeGit(
+        root,
+        ...["-c", "user.name=test", "-c", "user.email=test@example.test"],
+        ...["commit-tree", `${head}^{tree}`, "-p", failed, "-p", head, "-m", "merge"]
+      ).trim()
+      treeGit(root, "checkout", "--quiet", "--detach", merge)
+      const pullEnv = {
+        ...env,
+        GITHUB_EVENT_NAME: "pull_request",
+        GITHUB_REF: "refs/pull/2/merge",
+        GITHUB_SHA: merge,
+        GITHUB_BASE_REF: "main",
+        GITHUB_BASE_SHA: failed,
+        GITHUB_HEAD_SHA: head,
+      }
+      const propose = (tip: RevertApi["tip"]) =>
+        certifiedRevert(resolveBaseRef(root, pullEnv), { root, env: pullEnv, api: api({ tip }) })
+      const tipAt = (sha: unknown, changes: Json = {}) => ({
+        ref: "refs/heads/main",
+        object: { type: "commit", sha },
+        ...changes,
       })
-      assert.deepEqual(certify(recovery({ ...recovered })).inventory, inventory)
-      assert.throws(() => certify(recovery()), /run 22 is not a listed run/)
+      assert.deepEqual(propose(() => tipAt(failed)).inventory, inventory)
+      for (const tip of [
+        ...[HEAD_SHA, certified, head, merge, "", undefined, null].map((sha) => tipAt(sha)),
+        tipAt(failed, { ref: "refs/heads/main-next" }),
+        tipAt(failed, { ref: undefined }),
+        tipAt(failed, { object: { type: "tag", sha: failed } }),
+        tipAt(failed, { object: null }),
+        [tipAt(failed)],
+        null,
+      ]) {
+        assert.throws(() => propose(() => tip), /main is not at the failed squash/)
+      }
+      assert.throws(() => propose(unavailable), /unavailable/)
+      treeGit(root, "checkout", "--quiet", "main")
       // An ordinary change stops at Git, before any request.
       revert(() => write(root, "kept.txt", "ordinary change\n"))
       const ordinary = push()

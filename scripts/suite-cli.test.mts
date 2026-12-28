@@ -236,6 +236,8 @@ if (args.includes("--paginate")) {
 } else if (/\\/actions\\/runs\\/\\d+$/.test(args[1] || "")) {
   const own = path.join(dir, "run-" + args[1].split("/").at(-1) + ".json")
   process.stdout.write(fs.readFileSync(fs.existsSync(own) ? own : path.join(dir, "run.json"), "utf8"))
+} else if (/\\/git\\/ref\\/heads\\/main$/.test(args[1] || "")) {
+  process.stdout.write(fs.readFileSync(path.join(dir, "main-ref.json"), "utf8"))
 } else if (/\\/(commits\\/[0-9a-f]{40}|pulls\\/\\d+)$/.test(args[1] || "")) {
   const name = args[1].split("/").slice(-2).join("-") + ".json"
   process.stdout.write(fs.readFileSync(path.join(dir, name), "utf8"))
@@ -1284,6 +1286,16 @@ describe("CLI verify of the exact revert of a failed squash", () => {
         writeFileSync(sideDetail, JSON.stringify(sideRun))
       }
       contradicted(pullRequest)
+      // The rerun of this pull request after main advanced, or without a proof of where it is.
+      const mainAt = (sha: string): void =>
+        writeFileSync(
+          join(fake.dir, "main-ref.json"),
+          JSON.stringify({ ref: "refs/heads/main", object: { type: "commit", sha } })
+        )
+      refuse(/exact revert exception does not apply: .*git\/ref\/heads\/main failed/, pullRequest)
+      mainAt(ordinary)
+      refuse(/exact revert exception does not apply: main is not at the failed squash/, pullRequest)
+      mainAt(failed)
       const proposed = runVerify(root, fake, pullRequest)
       assert.equal(proposed.status, 0, proposed.combined)
       assert.match(proposed.combined, /Exact revert/)
@@ -1305,6 +1317,8 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       })
 
       contradicted(push)
+      // The push is already on main, which is no longer at the failed squash.
+      mainAt(reverted)
 
       // The comparison is symmetric: neither an added nor a missing case is accepted.
       const [report] = reports

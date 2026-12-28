@@ -81,6 +81,7 @@ export type RevertApi = {
   pull: (repository: string, number: number) => unknown
   run: (repository: string, runId: number) => unknown
   download: (repository: string, artifact: Artifact) => unknown
+  tip: (repository: string) => unknown
 }
 
 const read = (path: string): unknown => JSON.parse(gh(["api", path])) as unknown
@@ -118,6 +119,7 @@ const defaultApi: RevertApi = {
   pull: (repository, number) => read(`repos/${repository}/pulls/${number}`),
   run: readRun,
   download: fetchInventory,
+  tip: (repository) => read(`repos/${repository}/git/ref/heads/main`),
 }
 
 const treeOf = (root: string, commit: string): string =>
@@ -551,8 +553,8 @@ const completeArtifacts = (raw: unknown): Artifact[] => {
   return raw as Artifact[]
 }
 
-// The parent is certified by its own completed successful push on main and by its own inventory,
-// both from the repository in which the squash failed.
+// The parent is certified by its own completed successful push on main and by the inventory which that
+// push published, both from the repository in which the squash failed. No other run stands in for it.
 const certifiedInventory = (
   certified: BaseRef,
   repositoryId: number,
@@ -571,18 +573,36 @@ const certifiedInventory = (
       `run ${push.id} is not a completed successful Product CI push of the parent ${baseSha}`
     )
   }
+  const own = artifacts.filter(({ workflow_run: owner }) => owner.id === push.id)
+  if (own.length === 0) {
+    throw new Error(
+      `there is no ${INVENTORY_ARTIFACT} of the push run ${push.id} of the parent ${baseSha} itself`
+    )
+  }
   return fetchBaseInventory(certified, {
-    artifacts: () => [...artifacts],
+    artifacts: () => own,
     run: (_repository, runId) => {
       const run = api.run(repository, runId)
-      const known = runs.get(runId)
-      if (known === undefined) throw new Error(`run ${runId} is not a listed run of ${baseSha}`)
-      confirmRun(known, runIdentity(run, repository))
+      confirmRun(push, runIdentity(run, repository))
       return run as WorkflowRun
     },
     download: (artifact) => api.download(repository, artifact),
     mainPushRuns: () => listed as unknown as WorkflowRun[],
   })
+}
+
+// A rerun of a pull request repeats its old event, although main may have moved on since. Only the
+// remote says where main is now; the event of a push already names the commit that it follows.
+const proveTip = (repository: string, failed: string, api: Pick<RevertApi, "tip">): void => {
+  const tip = api.tip(repository)
+  const sha = property(tip, "object", "sha")
+  if (
+    property(tip, "ref") !== "refs/heads/main" ||
+    property(tip, "object", "type") !== "commit" ||
+    sha !== failed
+  ) {
+    throw new Error(`main is not at the failed squash ${failed} any more, but at ${String(sha)}`)
+  }
 }
 
 // The certified inventory that stands in for the missing one of the failed squash, or an error with
@@ -620,5 +640,9 @@ export const certifiedRevert = (
   }
   const { pull } = proveSquash(revert, failure, api)
   const inventory = certifiedInventory(certified, failure.repositoryId, artifacts, api)
+  // The last proof, as close as possible to the result.
+  if ((options.env ?? process.env).GITHUB_EVENT_NAME === "pull_request") {
+    proveTip(repository, failed, api)
+  }
   return { revert, failure, pull, inventory }
 }
