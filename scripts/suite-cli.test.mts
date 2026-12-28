@@ -197,6 +197,7 @@ const installAdoptionArtifact = (
     artifactId: ADOPTION_REFERENCE.artifactId,
     runId: ADOPTION_REFERENCE.runId,
     sha: ADOPTION_REFERENCE.headSha,
+    branch: "ci/test-projects",
     inventory,
     ...(rawInventory === undefined ? {} : { rawInventory }),
   })
@@ -280,6 +281,7 @@ const installArtifact = (
     artifactId: number
     runId: number
     sha: string
+    branch?: string
     inventory: unknown
     rawInventory?: string
   }
@@ -307,6 +309,7 @@ const installArtifact = (
       workflow_run: {
         id: options.runId,
         head_sha: options.sha,
+        head_branch: options.branch ?? "main",
         head_repository_id: REPO_ID,
         repository_id: REPO_ID,
       },
@@ -659,6 +662,14 @@ describe("CLI verify inventory provenance and recovery flows", () => {
           assert.match(refused.combined, /has incomplete or contradictory metadata/, field)
           assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
         }
+      }
+      writeFileSync(runFile, JSON.stringify({ ...referenceRun, head_branch: "other" }))
+      for (const event of [env, pushEnv]) {
+        rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+        const refused = runVerify(root, fake, event)
+        assert.equal(refused.status, 1, refused.combined)
+        assert.match(refused.combined, /artifact head branch .* is missing or differs from its run/)
+        assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
       }
       writeFileSync(runFile, JSON.stringify(referenceRun))
 

@@ -56,6 +56,7 @@ export type Artifact = {
   workflow_run: {
     id: number
     head_sha: string
+    head_branch?: string
     head_repository_id: number
     repository_id: number
   }
@@ -777,6 +778,12 @@ export const fetchAdoptionReference = (
     runRepository.id !== runHeadRepository.id
   ) {
     fixedProblems.push("run and head repository ids differ")
+  }
+  const artifactBranch = artifact.workflow_run?.head_branch
+  if (!isText(artifactBranch) || artifactBranch !== run.head_branch) {
+    fixedProblems.push(
+      `artifact head branch ${String(artifactBranch)} is missing or differs from its run ${String(run.head_branch)}`
+    )
   }
   if (artifactRun !== undefined) {
     if (runRepository !== undefined && artifactRun.repository_id !== runRepository.id) {

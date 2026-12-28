@@ -207,6 +207,7 @@ const adoptionApi = (
     workflow_run: {
       id: ADOPTION_REFERENCE.runId,
       head_sha: ADOPTION_REFERENCE.headSha,
+      head_branch: "ci/test-projects",
       head_repository_id: REPO_ID,
       repository_id: REPO_ID,
     },
@@ -1019,6 +1020,7 @@ describe("provenance of the base inventory", () => {
       workflow_run: {
         id: ADOPTION_REFERENCE.runId,
         head_sha: ADOPTION_REFERENCE.headSha,
+        head_branch: "ci/test-projects",
         head_repository_id: REPO_ID,
         repository_id: REPO_ID,
       },
@@ -1114,6 +1116,7 @@ describe("provenance of the base inventory", () => {
               workflow_run: {
                 id: ADOPTION_REFERENCE.runId,
                 head_sha: ADOPTION_REFERENCE.headSha,
+                head_branch: "ci/test-projects",
                 head_repository_id: REPO_ID,
                 repository_id: REPO_ID,
               },
@@ -1222,6 +1225,33 @@ describe("provenance of the base inventory", () => {
         )
         assert.equal(downloads, 0, where)
       }
+    }
+    // The artifact and its run name the same branch, before anything is downloaded.
+    for (const [ofArtifact, ofRun] of [
+      [undefined, "ci/test-projects"],
+      ["", "ci/test-projects"],
+      [null, "ci/test-projects"],
+      ["main", "ci/test-projects"],
+      ["ci/test-projects", "main"],
+      ["ci/test-projects", undefined],
+      [undefined, undefined],
+      ["", ""],
+    ] as [unknown, unknown][]) {
+      const api = adoptionApi(reference, {
+        artifacts: [
+          {
+            ...exactArtifact,
+            workflow_run: { ...exactArtifact.workflow_run, head_branch: ofArtifact },
+          } as Artifact,
+        ],
+        run: { ...referenceRun, head_branch: ofRun } as WorkflowRun,
+        download: () => assert.fail("downloaded"),
+      })
+      assert.throws(
+        () => readBaseInventory(expected, api),
+        /invalid adoption transition reference .*artifact head branch .* is missing or differs from its run/,
+        `${String(ofArtifact)} and ${String(ofRun)}`
+      )
     }
     assert.throws(
       () => fetchAdoptionReference({ ...expected, baseSha: PARENT_SHA }, adoptionApi(reference)),
