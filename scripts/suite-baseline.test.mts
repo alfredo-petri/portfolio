@@ -800,6 +800,71 @@ describe("provenance of the base inventory", () => {
     )
   })
 
+  it("follows only the latest attempt of a run, never an earlier success", () => {
+    const expected = { baseSha: BASE_SHA, baseTree: BASE_TREE, repository: REPO }
+    const rerun = (
+      attempt: number,
+      conclusion: string | null,
+      changes: Partial<WorkflowRun> = {}
+    ) =>
+      run({
+        run_attempt: attempt,
+        status: conclusion === null ? "in_progress" : "completed",
+        conclusion,
+        ...changes,
+      })
+    const recover = (push: WorkflowRun) =>
+      assertMainPushApproval(REPO, BASE_SHA, [push], () => push)
+    const sources: [string, Partial<WorkflowRun>][] = [
+      ["the push itself", {}],
+      ["pull request", { id: 21, event: "pull_request", head_branch: "side" }],
+      ["dispatch", { id: 21, event: "workflow_dispatch" }],
+    ]
+    // The list and the detail agree, and the inventory of the green attempt is still there.
+    for (const [name, changes] of sources) {
+      const read = (
+        push: WorkflowRun,
+        owner = changes.id === undefined ? push : run(changes),
+        stored: Partial<Artifact>[] = [{}],
+        inventory = candidate()
+      ) =>
+        fetchBaseInventory(expected, {
+          artifacts: () =>
+            stored.map((item) =>
+              artifact({ workflow_run: { ...artifact().workflow_run, id: owner.id }, ...item })
+            ),
+          run: (_repository, id) => (id === owner.id ? owner : push),
+          download: () => inventory,
+          mainPushRuns: () => [push],
+        })
+      for (const conclusion of ["failure", "cancelled", null]) {
+        const where = `${name}: ${String(conclusion)}`
+        assert.throws(
+          () => read(rerun(2, conclusion)),
+          /is not a certified push on main|lacks an independent completed successful/,
+          where
+        )
+        if (changes.id === undefined) continue
+        const owner = rerun(2, conclusion, changes)
+        assert.throws(() => read(run(), owner), /run not successful/, where)
+      }
+      // A later green attempt authorizes again, but it does not replace the inventory.
+      const green = rerun(3, "success")
+      assert.deepEqual(read(green), candidate(), name)
+      assert.throws(() => read(green, undefined, []), /No test-inventory artifact/, name)
+      assert.throws(() => read(green, undefined, [{ expired: true }]), /artifact expired/, name)
+      assert.throws(
+        () => read(green, undefined, undefined, candidate(PARENT_SHA)),
+        /is not the exact base SHA/,
+        name
+      )
+    }
+    for (const conclusion of ["failure", "cancelled", null]) {
+      assert.throws(() => recover(rerun(2, conclusion)), /requires an independent completed/)
+    }
+    assert.equal(recover(rerun(3, "success")).attempt, 3)
+  })
+
   it("rejects null, legacy and invalid inventory JSON without empty fallback", () => {
     for (const raw of [
       null,
@@ -2662,6 +2727,40 @@ describe("exact revert of a failed squash", () => {
           sha === certified ? raw : ofFailed(proof.runs(repository, sha))
         assert.throws(() => certify({ runs: own }), pattern, name)
       }
+      // The latest attempt decides for the parent too, although the inventory of its earlier green
+      // attempt remains, and one success of the failed squash is enough to refuse.
+      const parentRerun = (changes: Json): Partial<RevertApi> => {
+        const latest = { ...approved, run_attempt: 2, ...changes } as WorkflowRun
+        return {
+          runs: (repository, sha) =>
+            sha === certified
+              ? listOf("workflow_runs", [latest])
+              : ofFailed(proof.runs(repository, sha)),
+          run: () => latest,
+        }
+      }
+      for (const changes of [
+        { conclusion: "failure" },
+        { conclusion: "cancelled" },
+        { status: "in_progress", conclusion: null },
+      ]) {
+        assert.throws(() => certify(parentRerun(changes)), /is not a completed successful/)
+      }
+      assert.deepEqual(certify(parentRerun({ run_attempt: 3 })).inventory, inventory)
+      const passedOnce = failureApi({
+        attempts: [failedPush(1, { conclusion: "success" }), failedPush(2), failedPush(3)],
+      })
+      assert.throws(
+        () =>
+          certify({
+            runs: (repository, sha) =>
+              sha === certified
+                ? listOf("workflow_runs", [push20])
+                : ofFailed(passedOnce.runs(repository, sha)),
+            attempt: (...args) => ofFailed(passedOnce.attempt(...args)),
+          }),
+        /attempt 1 .*completed\/success/
+      )
       // A recovered inventory of the parent stays valid, with the same independent approval.
       const recovered = run({ id: 22, event: "workflow_dispatch", head_sha: certified })
       const recovery = (...listed: Json[]): Partial<RevertApi> => ({
