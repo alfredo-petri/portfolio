@@ -319,11 +319,17 @@ const instant = (value: unknown, where: string, moment = "start"): number => {
   return time
 }
 
-const checkTimes = (item: Raw, earliest: number, where: string): void => {
+type Period = { start: number; end: number }
+
+// When a job or a step ran, inside the period of what it belongs to. Equal times are coherent: GitHub
+// counts whole seconds.
+const periodOf = (item: Raw, outer: Period, where: string): Period => {
   const start = instant(item.started_at, where)
-  if (start < earliest || instant(item.completed_at, where, "end") < start) {
+  const end = instant(item.completed_at, where, "end")
+  if (start < outer.start || end < start || end > outer.end) {
     throw new Error(`${where} has contradictory times`)
   }
+  return { start, end }
 }
 
 type Step = Raw & { name: string; number: number }
@@ -359,7 +365,7 @@ const failedSteps = (
     }
     if (job.conclusion !== "failure" || job.name === GATE_JOB) continue
     if (instant(job.started_at, where) < expected.startedAt) continue
-    checkTimes(job, expected.startedAt, where)
+    const period = periodOf(job, { start: expected.startedAt, end: Infinity }, where)
     const steps: unknown[] = Array.isArray(job.steps) ? job.steps : [undefined]
     if (
       !steps.every(isFinishedStep) ||
@@ -367,9 +373,11 @@ const failedSteps = (
     ) {
       throw new Error(`${where} has invalid steps`)
     }
-    for (const step of steps.filter(({ conclusion }) => conclusion === "failure")) {
-      checkTimes(step, expected.startedAt, `step ${step.name} of ${where}`)
-      found.add(JSON.stringify([job.name, step.number, step.name]))
+    for (const step of steps) {
+      periodOf(step, period, `step ${step.name} of ${where}`)
+      if (step.conclusion === "failure") {
+        found.add(JSON.stringify([job.name, step.number, step.name]))
+      }
     }
   }
   return found

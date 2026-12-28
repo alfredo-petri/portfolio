@@ -2600,6 +2600,69 @@ describe("exact revert of a failed squash", () => {
         /share no failed step/,
       ]
     )
+    // Every step of a job that proves the failure tells when it ran, inside its job; the clock of
+    // GitHub has whole seconds, so a step may start and end in the same one, also at either edge.
+    const at = (seconds: number): string => `2026-01-01T02:00:${String(seconds).padStart(2, "0")}Z`
+    const timed = (job: [number, number], ...own: Json[]) =>
+      jobs(
+        [failedJob(1)],
+        [
+          failedJob(2, {
+            started_at: at(job[0]),
+            completed_at: at(job[1]),
+            steps: own.map((change, index) =>
+              jobStep(2, {
+                name: `Step ${index}`,
+                number: index + 10,
+                conclusion: "success",
+                ...change,
+              })
+            ),
+          }),
+        ]
+      )
+    const red = { name: "Test", number: 2, conclusion: "failure" }
+    const lasting = (from: number, to: number): Json => ({
+      started_at: at(from),
+      completed_at: at(to),
+    })
+    const inside = { ...red, ...lasting(10, 20) }
+    for (const own of [
+      [inside],
+      [lasting(5, 5), inside, { ...lasting(20, 20), conclusion: "skipped" }, lasting(30, 30)],
+      [lasting(5, 30), { ...red, ...lasting(5, 30) }],
+      [lasting(5, 5), { ...red, ...lasting(30, 30) }],
+    ]) {
+      assert.deepEqual(prove(timed([5, 30], ...own)).failures, ["db / Test"])
+    }
+    assert.deepEqual(prove(timed([0, 0], { ...red, ...lasting(0, 0) })).failures, ["db / Test"])
+    for (const [name, change, pattern] of [
+      ["starts before its job", lasting(4, 10), /contradictory times/],
+      ["ends after its job", lasting(10, 31), /contradictory times/],
+      ["runs before its job", lasting(1, 2), /contradictory times/],
+      ["runs after its job", lasting(40, 41), /contradictory times/],
+      ["ends before it starts", lasting(12, 11), /contradictory times/],
+      ["has no start", { ...lasting(10, 11), started_at: null }, /no valid start time/],
+      ["has no end", { ...lasting(10, 11), completed_at: undefined }, /no valid end time/],
+      ["has an invalid start", { ...lasting(10, 11), started_at: "soon" }, /no valid start time/],
+      ["has an invalid end", { ...lasting(10, 11), completed_at: 11 }, /no valid end time/],
+    ] as [string, Json, RegExp][]) {
+      rejectedJobs.push([`failed step ${name}`, timed([5, 30], { ...red, ...change }), pattern])
+      for (const conclusion of ["success", "skipped", "cancelled", "failure"]) {
+        rejectedJobs.push(
+          [
+            `${conclusion} step before it ${name}`,
+            timed([5, 30], { ...change, conclusion }, inside),
+            pattern,
+          ],
+          [
+            `${conclusion} step after it ${name}`,
+            timed([5, 30], inside, { ...change, conclusion }),
+            pattern,
+          ]
+        )
+      }
+    }
     for (const [name, changes, pattern] of rejectedJobs) {
       assert.throws(() => prove(changes), pattern, name)
     }
