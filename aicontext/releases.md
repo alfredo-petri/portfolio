@@ -10,7 +10,7 @@ A versão do produto fica no [manifesto da raiz](../package.json), que o leitor 
   2. Confira se a execução verde tem o artefato `test-inventory` e então reexecute os jobs que falharam no PR bloqueado.
 
      Na `main` ou no PR, o job `ci` lê os relatórios `test-report-*` de todos os jobs, e eles duram só 7 dias, enquanto a reexecução é aceita por até 30. **Re-run failed jobs** refaz apenas os relatórios dos jobs que rodam de novo. Se algum dos outros já expirou ou sumiu, use **Re-run all jobs** na execução certa: a do push mais recente do commit na `main` ou a mais recente do PR. Isso nunca vale para a referência da adoção, citada abaixo.
-  3. Se a última conclusão é verde, mas o inventário sumiu ou expirou, rode a Product CI por `workflow_dispatch` na `main` atual, com `confirm_sha` igual ao SHA dela. O dispatch não substitui um push que não está verde.
+  3. Se a última conclusão é verde, mas o inventário sumiu ou expirou, rode a Product CI por `workflow_dispatch` na `main` atual, com `confirm_sha` igual ao SHA dela. O dispatch não substitui um push que não está verde. A `main` precisa continuar nesse SHA, e o push dele, na mesma tentativa verde, até o fim: se algo mudar durante a execução, ela reprova sem gravar inventário.
   4. Se não for possível obter nova conclusão verde, por exemplo porque o prazo acabou, pare e leve o caso ao proprietário: a regra terá de ser revista. O sucesso antigo não libera a base e ainda impede a reversão exata.
 
   Nunca reexecute a execução `52091344488`, a referência fixa da adoção: uma tentativa verde substituiria o artefato fixado, e qualquer outra invalidaria a referência.

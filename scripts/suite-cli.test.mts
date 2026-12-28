@@ -226,6 +226,13 @@ const fs = require("node:fs")
 const path = require("node:path")
 const args = process.argv.slice(2)
 const dir = process.env.FAKE_GH_DIR
+// What changes on GitHub after it answered the request that the trigger names.
+process.on("exit", () => {
+  const late = path.join(dir, "late")
+  if (!fs.existsSync(late) || !args.join(" ").includes(fs.readFileSync(path.join(late, "trigger"), "utf8"))) return
+  for (const name of fs.readdirSync(late)) fs.copyFileSync(path.join(late, name), path.join(dir, name))
+  fs.rmSync(late, { recursive: true })
+})
 if (args.includes("--paginate")) {
   process.stdout.write(fs.readFileSync(path.join(dir, "artifacts.jsonl"), "utf8"))
 } else if (/\\/actions\\/workflows\\/ci\\.yml\\/runs\\?/.test(args[1] || "")) {
@@ -354,6 +361,37 @@ const writePushRuns = (fake: { dir: string }, runs: readonly Record<string, unkn
     writeFileSync(join(fake.dir, `run-${String(run.id)}.json`), JSON.stringify(run))
   }
 }
+
+// Runs `work` while GitHub changes in the middle of it, and puts back what it had said before.
+const changingAfter = (
+  fake: { dir: string },
+  trigger: string,
+  files: Record<string, unknown>,
+  work: () => void
+): void => {
+  const before = Object.keys(files).map((name): [string, string | undefined] => {
+    const path = join(fake.dir, name)
+    return [path, existsSync(path) ? readFileSync(path, "utf8") : undefined]
+  })
+  const late = join(fake.dir, "late")
+  mkdirSync(late)
+  writeFileSync(join(late, "trigger"), trigger)
+  for (const [name, content] of Object.entries(files)) {
+    writeFileSync(join(late, name), typeof content === "string" ? content : JSON.stringify(content))
+  }
+  work()
+  assert.equal(existsSync(late), false, `nothing asked for ${trigger}`)
+  for (const [path, content] of before) {
+    if (content === undefined) rmSync(path, { force: true })
+    else writeFileSync(path, content)
+  }
+}
+
+const mainAt = (fake: { dir: string }, sha: string): void =>
+  writeFileSync(
+    join(fake.dir, "main-ref.json"),
+    JSON.stringify({ ref: "refs/heads/main", object: { type: "commit", sha } })
+  )
 
 const runVerify = (
   root: string,
@@ -965,12 +1003,64 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       assert.match(superseded.combined, /requires an independent completed successful/)
       assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
       writePushRuns(fake, [mainPushRun(current)])
-      const recovered = runVerify(root, fake, {
+      const dispatched = {
         GITHUB_EVENT_NAME: "workflow_dispatch",
         GITHUB_REF: "refs/heads/main",
         GITHUB_SHA: current,
         RECOVERY_SHA: current,
+      }
+      const unconfirmed = (pattern: RegExp): void => {
+        const refused = runVerify(root, fake, dispatched)
+        assert.equal(refused.status, 1, refused.combined)
+        assert.match(refused.combined, pattern)
+        assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      }
+      // The remote main has to be still at the confirmed commit right before publishing.
+      unconfirmed(/not confirmed before publishing: .*git\/ref\/heads\/main failed/)
+      const tipFile = join(fake.dir, "main-ref.json")
+      for (const answer of [
+        { ref: "refs/heads/main", object: { type: "commit", sha: base } },
+        { ref: "refs/heads/main", object: { type: "commit" } },
+        { ref: "refs/heads/main", object: { sha: current } },
+        { object: { type: "commit", sha: current } },
+        { message: "Not Found", status: "404" },
+      ]) {
+        writeFileSync(tipFile, JSON.stringify(answer))
+        unconfirmed(/not confirmed before publishing: main is not at /)
+      }
+      // main moves on, or its push runs again, after the first proof.
+      mainAt(fake, current)
+      changingAfter(
+        fake,
+        "/actions/runs/900",
+        { "main-ref.json": { ref: "refs/heads/main", object: { type: "commit", sha: base } } },
+        () => unconfirmed(/not confirmed before publishing: main is not at /)
+      )
+      const pushRuns = (...runs: Record<string, unknown>[]) => ({
+        total_count: runs.length,
+        workflow_runs: runs,
       })
+      const released = mainPushRun(current)
+      const states = [
+        { status: "in_progress", conclusion: null },
+        { conclusion: "failure" },
+        { conclusion: "cancelled" },
+        { conclusion: "success" },
+      ].flatMap((state) => {
+        const again = mainPushRun(current, { run_attempt: 2, ...state })
+        const another = mainPushRun(current, { id: 950, ...state })
+        return [
+          { "push-runs.json": pushRuns(released, another), "run-950.json": another },
+          { "run-900.json": again },
+          { "push-runs.json": pushRuns(again), "run-900.json": again },
+        ]
+      })
+      for (const files of [...states, { "push-runs.json": "" }]) {
+        changingAfter(fake, "/actions/runs/900", files, () =>
+          unconfirmed(/not confirmed before publishing: the push run 900 that released/)
+        )
+      }
+      const recovered = runVerify(root, fake, dispatched)
       assert.equal(recovered.status, 0, recovered.combined)
       assert.match(recovered.stdout, /Manual recovery: validating the complete tree/)
       const inventory = JSON.parse(
@@ -1223,6 +1313,68 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       }
       failedRuns(sideRun, old, { ...redRun, run_number: 899 })
       ordinaryResult(ordinaryPush, false, /have the same run number 899/)
+      // The push that released the base has to be the same one when the result is published, whoever
+      // owns the inventory and whichever answer is already up to date.
+      failedRuns(sideRun, greenRun)
+      writeFileSync(pushDetail, JSON.stringify(greenRun))
+      const runsName = `runs-${failed}.json`
+      const listOfRuns = (...runs: Record<string, unknown>[]) => ({
+        total_count: runs.length,
+        workflow_runs: runs,
+      })
+      const pendingRerun = { ...greenRun, run_attempt: 2, status: "in_progress", conclusion: null }
+      const nextPush = { ...greenRun, id: 903, run_number: 903 }
+      const changes: [string, Record<string, unknown>][] = [
+        ["rerun", { [runsName]: listOfRuns(pendingRerun), "run-901.json": pendingRerun }],
+        ["rerun in the detail", { "run-901.json": pendingRerun }],
+        [
+          "green rerun",
+          {
+            [runsName]: listOfRuns({ ...greenRun, run_attempt: 2 }),
+            "run-901.json": { ...greenRun, run_attempt: 2 },
+          },
+        ],
+        ["later push", { [runsName]: listOfRuns(greenRun, nextPush), "run-903.json": nextPush }],
+        ["no list", { [runsName]: "" }],
+        ["no detail", { "run-901.json": "" }],
+      ]
+      const lost = /not confirmed before publishing: the push run 901 that released/
+      const allArtifacts = readFileSync(artifactsFile, "utf8")
+      const ofRun = (id: number): string => allArtifacts.replace('"id":62', `"id":${id}`)
+      const recoveryRun = mainPushRun(failed, { id: 63, event: "workflow_dispatch" })
+      writeFileSync(join(fake.dir, "run-63.json"), JSON.stringify(recoveryRun))
+      for (const event of [ordinaryPush, ordinaryPull]) {
+        for (const [, files] of changes) {
+          changingAfter(fake, "/artifacts/52/zip", files, () => ordinaryResult(event, false, lost))
+        }
+        for (const owner of [901, 63]) {
+          writeFileSync(artifactsFile, ofRun(owner))
+          ordinaryResult(event, true)
+          changingAfter(fake, "/artifacts/52/zip", changes[0]?.[1] ?? {}, () =>
+            ordinaryResult(event, false, lost)
+          )
+        }
+        writeFileSync(artifactsFile, allArtifacts)
+        // What only a pull request beside main does decides nothing.
+        const besideAgain = { ...sideRun, run_attempt: 2, status: "in_progress", conclusion: null }
+        changingAfter(
+          fake,
+          "/artifacts/52/zip",
+          { [runsName]: listOfRuns(besideAgain, greenRun), "run-62.json": besideAgain },
+          () => ordinaryResult(event, true)
+        )
+      }
+      // Stacked on another branch, only the inventory of a recovery depends on that push.
+      const stackedPull = { ...ordinaryPull, GITHUB_BASE_REF: "next" }
+      changingAfter(fake, "/artifacts/52/zip", changes[0]?.[1] ?? {}, () =>
+        ordinaryResult(stackedPull, true)
+      )
+      writeFileSync(artifactsFile, ofRun(63))
+      ordinaryResult(stackedPull, true)
+      changingAfter(fake, "/artifacts/52/zip", changes[0]?.[1] ?? {}, () =>
+        ordinaryResult(stackedPull, false, lost)
+      )
+      writeFileSync(artifactsFile, allArtifacts)
       failedRuns(sideRun, redRun)
       writeFileSync(pushDetail, JSON.stringify(redRun))
       git(root, "checkout", "--quiet", "main")
@@ -1314,21 +1466,37 @@ describe("CLI verify of the exact revert of a failed squash", () => {
           { conclusion: "failure" },
         ]) {
           writeFileSync(pushDetail, JSON.stringify({ ...redRun, run_attempt: 3, ...change }))
-          refuse(/exact revert exception does not apply: the runs of .* changed while/, event)
+          refuse(/not confirmed before publishing: the runs of .* changed while/, event)
         }
         writeFileSync(pushDetail, JSON.stringify(redRun))
+        // The parent stopped being released after its inventory was downloaded.
+        const parentPush = mainPushRun(certified, { id: 60 })
+        const parentRuns = (...runs: Record<string, unknown>[]) => ({
+          total_count: runs.length,
+          workflow_runs: runs,
+        })
+        const again = { ...parentPush, run_attempt: 2, status: "in_progress", conclusion: null }
+        for (const files of [
+          { [`runs-${certified}.json`]: parentRuns(again), "run.json": again },
+          {
+            [`runs-${certified}.json`]: parentRuns(parentPush, {
+              ...parentPush,
+              id: 70,
+              run_number: 70,
+            }),
+          },
+        ]) {
+          changingAfter(fake, "/artifacts/50/zip", files, () =>
+            refuse(/not confirmed before publishing: the push run 60 that released/, event)
+          )
+        }
       }
       contradicted(pullRequest)
       // The rerun of this pull request after main advanced, or without a proof of where it is.
-      const mainAt = (sha: string): void =>
-        writeFileSync(
-          join(fake.dir, "main-ref.json"),
-          JSON.stringify({ ref: "refs/heads/main", object: { type: "commit", sha } })
-        )
-      refuse(/exact revert exception does not apply: .*git\/ref\/heads\/main failed/, pullRequest)
-      mainAt(ordinary)
-      refuse(/exact revert exception does not apply: main is not at the failed squash/, pullRequest)
-      mainAt(failed)
+      refuse(/not confirmed before publishing: .*git\/ref\/heads\/main failed/, pullRequest)
+      mainAt(fake, ordinary)
+      refuse(/not confirmed before publishing: main is not at /, pullRequest)
+      mainAt(fake, failed)
       const proposed = runVerify(root, fake, pullRequest)
       assert.equal(proposed.status, 0, proposed.combined)
       assert.match(proposed.combined, /Exact revert/)
@@ -1351,7 +1519,7 @@ describe("CLI verify of the exact revert of a failed squash", () => {
 
       contradicted(push)
       // The push is already on main, which is no longer at the failed squash.
-      mainAt(reverted)
+      mainAt(fake, reverted)
 
       // The comparison is symmetric: neither an added nor a missing case is accepted.
       const [report] = reports

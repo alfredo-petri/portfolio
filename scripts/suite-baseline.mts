@@ -212,19 +212,69 @@ const authorizingPush = (runs: ReadonlyMap<number, RunIdentity>): RunIdentity | 
   return latest && isGreenPush(latest) ? latest : undefined
 }
 
+type PushApi = {
+  runs: (repository: string, sha: string) => readonly unknown[]
+  run: (repository: string, runId: number) => unknown
+}
+
+// What releases the commit right now, in the list and in the detail.
+const readApproval = (repository: string, sha: string, api: PushApi): RunIdentity | undefined => {
+  const push = authorizingPush(coherentRuns(api.runs(repository, sha), { sha, repository }))
+  if (push) confirmRun(push, runIdentity(api.run(repository, push.id), repository))
+  return push
+}
+
+// Between the first proof and the result there are downloads and checks, and meanwhile the push may
+// run again or stop being the latest. Whoever publishes calls this at the very end, once: only the
+// same event and attempt still release the commit, not another one, even if it is green too.
+export const reconfirmApproval = (
+  repository: string,
+  approval: RunIdentity,
+  api: PushApi = { runs: fetchMainPushRuns, run: readRun }
+): void => {
+  let current: RunIdentity | undefined
+  let reason = ""
+  try {
+    current = readApproval(repository, approval.sha, api)
+  } catch (error) {
+    reason = `: ${errorText(error)}`
+  }
+  if (JSON.stringify(current) !== JSON.stringify(approval)) {
+    throw new Error(
+      `the push run ${approval.id} that released ${approval.sha} is not confirmed at the end${reason}`
+    )
+  }
+}
+
+export const readMainTip = (repository: string): unknown =>
+  JSON.parse(gh(["api", `repos/${repository}/git/ref/heads/main`])) as unknown
+
+// Only the remote says where main is now: an event that runs again repeats its old commit.
+export const assertMainTip = (
+  repository: string,
+  sha: string,
+  read: (repository: string) => unknown = readMainTip
+): void => {
+  const tip = read(repository) as { ref?: unknown; object?: Record<string, unknown> } | null
+  const current = tip?.object?.sha
+  if (tip?.ref !== "refs/heads/main" || tip.object?.type !== "commit" || current !== sha) {
+    throw new Error(`main is not at ${sha} any more, but at ${String(current)}`)
+  }
+}
+
 export const assertMainPushApproval = (
   repository: string,
   sha: string,
   runs?: readonly WorkflowRun[],
   detail: (repository: string, runId: number) => unknown = readRun
 ): RunIdentity => {
-  const listed = runs ?? fetchMainPushRuns(repository, sha)
   let approval: RunIdentity | undefined
   let reason = ""
   try {
-    const push = authorizingPush(coherentRuns(listed, { sha, repository }))
-    if (push) confirmRun(push, runIdentity(detail(repository, push.id), repository))
-    approval = push
+    approval = readApproval(repository, sha, {
+      runs: () => runs ?? fetchMainPushRuns(repository, sha),
+      run: detail,
+    })
   } catch (error) {
     reason = `: ${errorText(error)}`
   }
@@ -908,7 +958,11 @@ export const projectAdoptionReference = (reference: Inventory): Inventory => {
   }
 }
 
-export const fetchBaseInventory = (
+// An inventory and the push that released it, to be confirmed before the result is published. Without
+// a push, another rule approved it: the adoption reference or a stacked pull request.
+export type BaseInventory = { inventory: Inventory; approval?: RunIdentity }
+
+const releasedInventory = (
   expected: BaseRef,
   api: {
     artifacts: (repository: string) => Artifact[]
@@ -921,7 +975,7 @@ export const fetchBaseInventory = (
     download: (artifact) => fetchInventory(expected.repository, artifact),
     mainPushRuns: fetchMainPushRuns,
   }
-): Inventory => {
+): BaseInventory => {
   const artifacts = api.artifacts(expected.repository)
   const candidates = artifacts.filter(
     ({ name, workflow_run }) =>
@@ -941,11 +995,12 @@ export const fetchBaseInventory = (
       requireMainPush || runs.get(artifact.workflow_run.id)?.event === "workflow_dispatch"
   )
   let mainPushRuns: readonly WorkflowRun[] | undefined
+  let push: RunIdentity | undefined
   if (needsMainPushApproval) {
     try {
       const { baseSha: sha, repository } = expected
       mainPushRuns = (api.mainPushRuns ?? fetchMainPushRuns)(repository, sha)
-      const push = authorizingPush(coherentRuns(mainPushRuns, { sha, repository }))
+      push = authorizingPush(coherentRuns(mainPushRuns, { sha, repository }))
       // The push authorizes these runs, so its detail is read too, unless an artifact brought it.
       if (push && !runs.has(push.id)) runs.set(push.id, api.run(repository, push.id))
     } catch (error) {
@@ -1008,8 +1063,14 @@ export const fetchBaseInventory = (
   console.log(
     `Tests compared with the inventory of run ${chosen.artifact.workflow_run.id}, artifact ${chosen.artifact.id}${ordered.length > 1 ? ` (${ordered.length} equivalent artifacts validated)` : ""}.`
   )
-  return chosen.inventory
+  const released =
+    requireMainPush ||
+    selection.valid.some(({ workflow_run: { id } }) => runs.get(id)?.event === "workflow_dispatch")
+  return { inventory: chosen.inventory, ...(released && push ? { approval: push } : {}) }
 }
+
+export const fetchBaseInventory = (...args: Parameters<typeof releasedInventory>): Inventory =>
+  releasedInventory(...args).inventory
 
 // The first real adoption predates the suite gate and has no own inventory; only that exact base
 // uses the validated r5 transition reference. Any later base needs its own exact inventory; the
@@ -1017,14 +1078,13 @@ export const fetchBaseInventory = (
 export const readBaseInventory = (
   expected: BaseRef = resolveBaseRef(),
   api?: Parameters<typeof fetchBaseInventory>[1] | AdoptionApi
-): Inventory => {
+): BaseInventory => {
   try {
     if (isBootstrapBase(expected.baseSha)) {
-      return projectAdoptionReference(
-        fetchAdoptionReference(expected, api as AdoptionApi | undefined)
-      )
+      const reference = fetchAdoptionReference(expected, api as AdoptionApi | undefined)
+      return { inventory: projectAdoptionReference(reference) }
     }
-    return fetchBaseInventory(expected, api as Parameters<typeof fetchBaseInventory>[1] | undefined)
+    return releasedInventory(expected, api as Parameters<typeof fetchBaseInventory>[1] | undefined)
   } catch (error) {
     throw new Error(errorText(error), { cause: error })
   }

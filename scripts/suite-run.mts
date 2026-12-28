@@ -20,9 +20,11 @@ import {
   ADOPTION_REFERENCE,
   type RecoveryDispatch,
   assertMainPushApproval,
+  assertMainTip,
   isBootstrapBase,
   readBaseExceptions,
   readBaseInventory,
+  reconfirmApproval,
   recoveryDispatch,
   repositoryOf,
   resolveBaseRef,
@@ -869,11 +871,17 @@ const main = async (args: string[]): Promise<boolean> => {
       let baseExceptions: Exceptions | undefined
       let baseFailure: string | undefined
       let revertInventory: Inventory | undefined
+      // What authorizes the result is read again right before it is published.
+      let confirm: (() => void) | undefined
       if (dispatch) {
         try {
           const found = recoveryDispatch()
           if (found === undefined) throw new Error("workflow_dispatch did not request recovery")
-          assertMainPushApproval(found.repository, found.sha)
+          const approval = assertMainPushApproval(found.repository, found.sha)
+          confirm = () => {
+            reconfirmApproval(found.repository, approval)
+            assertMainTip(found.repository, found.sha)
+          }
           recovery = found
           repository = found.repository
           console.log(
@@ -893,7 +901,11 @@ const main = async (args: string[]): Promise<boolean> => {
           )
         }
         try {
-          baseInventory = readBaseInventory(baseRef)
+          const base = readBaseInventory(baseRef)
+          const { approval } = base
+          baseInventory = base.inventory
+          const { repository: owner } = baseRef
+          if (approval) confirm = () => reconfirmApproval(owner, approval)
           baseExceptions = isBootstrapBase(baseRef.baseSha)
             ? undefined
             : readBaseExceptions(baseRef.baseSha)
@@ -902,8 +914,9 @@ const main = async (args: string[]): Promise<boolean> => {
         }
         if (baseInventory === undefined && !isBootstrapBase(baseRef.baseSha)) {
           try {
-            const { revert, failure, pull, inventory } = certifiedRevert(baseRef)
+            const { revert, failure, pull, inventory, ...last } = certifiedRevert(baseRef)
             revertInventory = inventory
+            confirm = last.confirm
             baseFailure = undefined
             console.log(
               `Exact revert: ${revert.failed}, the squash of pull request ${pull}, failed in attempts ${failure.attempts.join(" and ")} of run ${failure.runId} (${failure.failures.join(", ")}); ${revert.head.commit} restores the tree of its certified parent ${revert.certified.baseSha} plus ${revert.note} and must match that inventory exactly.`
@@ -962,7 +975,14 @@ const main = async (args: string[]): Promise<boolean> => {
         (dispatch
           ? recovery !== undefined && head.commit === recovery.sha && head.tree === recovery.tree
           : true)
-      if (canPublish && inventory) {
+      if (canPublish) {
+        try {
+          confirm?.()
+        } catch (error) {
+          problems.push(`the result is not confirmed before publishing: ${errorText(error)}`)
+        }
+      }
+      if (canPublish && inventory && problems.length === 0) {
         mkdirSync(join(ROOT, INVENTORY), { recursive: true })
         writeFileSync(join(ROOT, INVENTORY, "inventory.json"), `${JSON.stringify(inventory)}\n`)
       }

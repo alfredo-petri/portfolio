@@ -20,12 +20,14 @@ import {
   type Artifact,
   BOOTSTRAP_BASE_SHA,
   assertMainPushApproval,
+  assertMainTip,
   fetchAdoptionReference,
   fetchBaseInventory,
   isBootstrapBase,
   projectAdoptionReference,
   readBaseExceptions,
   readBaseInventory,
+  reconfirmApproval,
   recoveryDispatch,
   resolveBaseRef,
   runIdentity,
@@ -1002,6 +1004,144 @@ describe("provenance of the base inventory", () => {
     }
   })
 
+  it("confirms at the end the same push that released the base, with a new list and a new detail", () => {
+    const expected = { baseSha: BASE_SHA, baseTree: BASE_TREE, repository: REPO }
+    const old = run()
+    const latest = run({ id: 22 })
+    const side = run({ id: 21, event: "pull_request", head_branch: "side" })
+    const dispatch = run({ id: 21, event: "workflow_dispatch" })
+    const read = (owner: WorkflowRun, stacked = false, pushes = [old, latest]) => {
+      let downloads = 0
+      const result = () =>
+        readBaseInventory(stacked ? { ...expected, stacked: true } : expected, {
+          artifacts: () => [
+            artifact({ workflow_run: { ...artifact().workflow_run, id: owner.id } }),
+          ],
+          run: (_repository, id) => [owner, ...pushes].find((item) => item.id === id) ?? owner,
+          download: () => {
+            downloads += 1
+            return candidate()
+          },
+          mainPushRuns: () => pushes,
+        })
+      return { result, downloads: () => downloads }
+    }
+    // Whatever the source of the inventory, what released it is the latest push.
+    const approval = runIdentity(latest, REPO)
+    for (const owner of [old, latest, side, dispatch]) {
+      assert.deepEqual(read(owner).result(), { inventory: candidate(), approval }, owner.event)
+      const unproven = read(owner, false, [old, { ...latest, conclusion: "failure" }])
+      assert.throws(() => unproven.result())
+      assert.equal(unproven.downloads(), 0, "nothing is downloaded without the first proof")
+    }
+    // A stacked pull request depends on a push only for the inventory of a recovery.
+    assert.deepEqual(read(side, true).result(), { inventory: candidate() })
+    assert.deepEqual(read(old, true).result(), { inventory: candidate() })
+    assert.deepEqual(read(dispatch, true).result(), { inventory: candidate(), approval })
+
+    // A recovery that was refused does not make the pull request depend on the push.
+    const beside = readBaseInventory(
+      { ...expected, stacked: true },
+      {
+        artifacts: () => [
+          artifact({ workflow_run: { ...artifact().workflow_run, id: 20 } }),
+          artifact({
+            id: 11,
+            expired: true,
+            workflow_run: { ...artifact().workflow_run, id: 21 },
+          }),
+        ],
+        run: (_repository, id) => [old, dispatch, latest].find((item) => item.id === id) ?? old,
+        download: () => candidate(),
+        mainPushRuns: () => [old, latest],
+      }
+    )
+    assert.deepEqual(beside, { inventory: candidate() })
+
+    const confirm = (listed: unknown[], detail: unknown = latest) =>
+      reconfirmApproval(REPO, approval, {
+        runs: () => listed as WorkflowRun[],
+        run: (_repository, id) => {
+          assert.equal(id, 22)
+          return detail
+        },
+      })
+    confirm([old, latest])
+    confirm([latest, old])
+    // What happens to an earlier event changes nothing.
+    confirm([{ ...old, run_attempt: 2, conclusion: "failure" }, latest])
+    const rerun = { ...latest, run_attempt: 2 }
+    const later = run({ id: 23 })
+    const pending = { status: "in_progress", conclusion: null }
+    const lost = /the push run 22 that released .* is not confirmed at the end/
+    for (const [name, listed, detail] of [
+      ["rerun pending", [old, { ...rerun, ...pending }], { ...rerun, ...pending }],
+      [
+        "rerun red",
+        [old, { ...rerun, conclusion: "failure" }],
+        { ...rerun, conclusion: "failure" },
+      ],
+      ["rerun cancelled", [{ ...rerun, conclusion: "cancelled" }], latest],
+      // Even green: the result was compared under another authorization.
+      ["rerun green", [old, rerun], rerun],
+      ["rerun only in the list", [old, rerun], latest],
+      ["rerun only in the detail", [old, latest], { ...rerun, ...pending }],
+      ["green rerun only in the detail", [old, latest], rerun],
+      ["same attempt red in the detail", [old, latest], { ...latest, conclusion: "failure" }],
+      ["later push green", [old, latest, later], latest],
+      ["later push pending", [old, latest, { ...later, ...pending }], latest],
+      ["later push red", [{ ...later, conclusion: "failure" }, latest], latest],
+      ["gone from the list", [old], latest],
+      ["empty list", [], latest],
+      ["listed twice", [latest, latest], latest],
+      ["other suite", [{ ...latest, check_suite_id: 31 }], { ...latest, check_suite_id: 31 }],
+      ["incomplete list", [{ ...latest, run_number: undefined }], latest],
+      ["incomplete detail", [latest], { ...latest, head_branch: undefined }],
+      ["no detail", [latest], null],
+    ] as [string, unknown[], unknown][]) {
+      assert.throws(
+        () =>
+          reconfirmApproval(REPO, approval, {
+            runs: () => listed as WorkflowRun[],
+            run: () => detail,
+          }),
+        lost,
+        name
+      )
+    }
+    const unavailable = (): never => {
+      throw new Error("actions API unavailable")
+    }
+    for (const api of [
+      { runs: unavailable, run: () => latest },
+      { runs: () => [latest], run: unavailable },
+    ]) {
+      assert.throws(
+        () => reconfirmApproval(REPO, approval, api),
+        /is not confirmed at the end: actions API unavailable/
+      )
+    }
+
+    const tip = { ref: "refs/heads/main", object: { type: "commit", sha: BASE_SHA } }
+    assertMainTip(REPO, BASE_SHA, () => tip)
+    for (const answer of [
+      { ...tip, object: { type: "commit", sha: PARENT_SHA } },
+      { ...tip, object: { type: "tag", sha: BASE_SHA } },
+      { ...tip, object: { sha: BASE_SHA } },
+      { ...tip, object: { type: "commit" } },
+      { ...tip, object: null },
+      { ...tip, ref: "refs/heads/main-next" },
+      { object: tip.object },
+      [tip],
+      {},
+      null,
+      "main",
+    ]) {
+      assert.throws(() => assertMainTip(REPO, BASE_SHA, () => answer), /main is not at 1{40}/)
+    }
+    assert.throws(() => assertMainTip(REPO, BASE_SHA, unavailable), /actions API unavailable/)
+  })
+
   it("rejects null, legacy and invalid inventory JSON without empty fallback", () => {
     for (const raw of [
       null,
@@ -1113,7 +1253,9 @@ describe("provenance of the base inventory", () => {
           title === "daily case"
       )
     )
-    assert.equal(readBaseInventory(expected, adoptionApi(reference)).counts.executed, 6)
+    assert.equal(readBaseInventory(expected, adoptionApi(reference)).inventory.counts.executed, 6)
+    // Its own rule approves the reference: there is no push to confirm at the end.
+    assert.equal(readBaseInventory(expected, adoptionApi(reference)).approval, undefined)
 
     const candidateOutcomes = [
       ...projected.outcomes,
@@ -2846,13 +2988,18 @@ describe("exact revert of a failed squash", () => {
         tip: () => assert.fail("a push asked for the tip of main"),
         ...changes,
       })
+      // As the gate does: the last proofs run after everything else.
+      const confirmed = (own: ReturnType<typeof certifiedRevert>) => {
+        own.confirm()
+        return own
+      }
       const certify = (changes?: Partial<RevertApi>, base = resolveBaseRef(root, env)) =>
-        certifiedRevert(base, { root, env, api: api(changes) })
+        confirmed(certifiedRevert(base, { root, env, api: api(changes) }))
       const result = certify()
       assert.equal(result.revert.head.commit, head)
       assert.deepEqual(result.inventory, inventory)
       assert.equal(result.pull, 1)
-      assert.deepEqual(requested, [failed, certified, failed])
+      assert.deepEqual(requested, [failed, certified, certified, failed])
 
       const unavailable = (): never => {
         throw new Error("unavailable")
@@ -3007,7 +3154,7 @@ describe("exact revert of a failed squash", () => {
       }
       certify({ ...beside(), ...twice, run: counting })
       certify({ run: counting })
-      assert.deepEqual(details, [21, 18, 20, 18, 20])
+      assert.deepEqual(details, [21, 18, 18, 20, 18, 18, 20])
 
       // The parent needs its own approval: nothing else on main stands in for it.
       const approvals: [string, unknown, RegExp][] = [
@@ -3274,11 +3421,13 @@ describe("exact revert of a failed squash", () => {
         detail?: Json
         listed?: Json
         added?: Json[]
-        fails?: "run" | "runs"
+        parent?: { detail?: Json; listed?: Json; added?: Json[] }
+        fails?: "run" | "runs" | "parent run" | "parent runs"
       }): Partial<RevertApi> => {
         let late = false
         const now = (own: Json | undefined) => ({ ...red, ...(late ? own : {}) })
-        const step = (name: "run" | "runs"): void => {
+        const parent = (own: Json | undefined) => ({ ...approved, ...(late ? own : {}) })
+        const step = (name: "run" | "runs" | "parent run" | "parent runs"): void => {
           if (!late) return
           steps.push(name)
           if (change.fails === name) throw new Error("unavailable")
@@ -3295,12 +3444,15 @@ describe("exact revert of a failed squash", () => {
             return inventory
           },
           run: (_repository, id) => {
-            if (id !== 20) return approved
-            step("run")
-            return now(change.detail)
+            step(id === 20 ? "run" : "parent run")
+            return (id === 20 ? now(change.detail) : parent(change.parent?.detail)) as WorkflowRun
           },
           runs: (_repository, sha) => {
-            if (sha === certified) return listOf("workflow_runs", [push18])
+            if (sha === certified) {
+              step("parent runs")
+              const added = late ? (change.parent?.added ?? []) : []
+              return listOf("workflow_runs", [parent(change.parent?.listed), ...added])
+            }
             step("runs")
             return listOf("workflow_runs", [
               now(change.listed),
@@ -3347,8 +3499,48 @@ describe("exact revert of a failed squash", () => {
         ["no detail", during({ fails: "run" }), /unavailable/],
         ["no list", during({ fails: "runs" }), /unavailable/]
       )
+      // The parent is confirmed as well: its latest push may run again or stop being the latest.
+      const unreleased = /the push run 18 that released .* is not confirmed at the end/
+      for (const [name, change] of [
+        ["rerun in progress", { run_attempt: 2, ...pending }],
+        ["rerun red", { run_attempt: 2, conclusion: "failure" }],
+        ["rerun green", { run_attempt: 2 }],
+        ["same attempt red", { conclusion: "failure" }],
+      ] as [string, Json][]) {
+        contradictions.push(
+          [`parent detail: ${name}`, during({ parent: { detail: change } }), unreleased],
+          [`parent list: ${name}`, during({ parent: { listed: change } }), unreleased],
+          [
+            `parent, both: ${name}`,
+            during({ parent: { detail: change, listed: change } }),
+            unreleased,
+          ]
+        )
+      }
+      const nextPush = { ...approved, id: 19, run_number: 19 }
+      contradictions.push(
+        ["later push of the parent", during({ parent: { added: [nextPush] } }), unreleased],
+        [
+          "later pending push of the parent",
+          during({ parent: { added: [{ ...nextPush, ...pending }] } }),
+          unreleased,
+        ],
+        ["no detail of the parent", during({ fails: "parent run" }), /at the end: unavailable/],
+        ["no list of the parent", during({ fails: "parent runs" }), /at the end: unavailable/]
+      )
       accepted.push(
         ["nothing changed", during({})],
+        [
+          "new recovery and new pull request of the parent",
+          during({
+            parent: {
+              added: [
+                { ...nextPush, ...pending, event: "workflow_dispatch" },
+                { ...nextPush, id: 17, run_number: 17, event: "pull_request", head_branch: "side" },
+              ],
+            },
+          }),
+        ],
         [
           "new pull request beside main",
           during({
@@ -3363,7 +3555,7 @@ describe("exact revert of a failed squash", () => {
         assert.deepEqual(certify(changes).inventory, inventory, `push, ${name}`)
       }
       certify(during({}))
-      assert.deepEqual(steps, ["runs", "run"])
+      assert.deepEqual(steps, ["parent runs", "parent run", "runs", "run"])
 
       // A rerun repeats the event of the pull request, so main itself has to be still at the failed
       // squash. A push never asks: its own event says what it follows.
@@ -3383,11 +3575,13 @@ describe("exact revert of a failed squash", () => {
         GITHUB_HEAD_SHA: head,
       }
       const propose = (tip: RevertApi["tip"], changes: Partial<RevertApi> = {}) =>
-        certifiedRevert(resolveBaseRef(root, pullEnv), {
-          root,
-          env: pullEnv,
-          api: api({ ...changes, tip }),
-        })
+        confirmed(
+          certifiedRevert(resolveBaseRef(root, pullEnv), {
+            root,
+            env: pullEnv,
+            api: api({ ...changes, tip }),
+          })
+        )
       const tipAt = (sha: unknown, changes: Json = {}) => ({
         ref: "refs/heads/main",
         object: { type: "commit", sha },
@@ -3403,7 +3597,7 @@ describe("exact revert of a failed squash", () => {
         [tipAt(failed)],
         null,
       ]) {
-        assert.throws(() => propose(() => tip), /main is not at the failed squash/)
+        assert.throws(() => propose(() => tip), /main is not at [0-9a-f]{40} any more/)
       }
       assert.throws(() => propose(unavailable), /unavailable/)
       // The same proofs hold in the pull request, and the tip of main is the last one.
@@ -3420,7 +3614,7 @@ describe("exact revert of a failed squash", () => {
         assert.deepEqual(propose(last, changes).inventory, inventory, `pull request, ${name}`)
       }
       propose(last, during({}))
-      assert.deepEqual(steps, ["runs", "run", "tip"])
+      assert.deepEqual(steps, ["parent runs", "parent run", "runs", "run", "tip"])
       treeGit(root, "checkout", "--quiet", "main")
       // An ordinary change stops at Git, before any request.
       revert(() => write(root, "kept.txt", "ordinary change\n"))

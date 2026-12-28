@@ -8,6 +8,7 @@ import { basename } from "node:path"
 
 import {
   type Artifact,
+  assertMainTip,
   type BaseRef,
   coherentRuns,
   completeArtifactWorkflowRun,
@@ -23,7 +24,9 @@ import {
   isMainPush,
   isText,
   latestMainPush,
+  readMainTip,
   readRun,
+  reconfirmApproval,
   type RunIdentity,
   runIdentity,
   testedCommit,
@@ -121,7 +124,7 @@ const defaultApi: RevertApi = {
   pull: (repository, number) => read(`repos/${repository}/pulls/${number}`),
   run: readRun,
   download: fetchInventory,
-  tip: (repository) => read(`repos/${repository}/git/ref/heads/main`),
+  tip: readMainTip,
 }
 
 const treeOf = (root: string, commit: string): string =>
@@ -598,7 +601,7 @@ const certifiedInventory = (
   repositoryId: number,
   artifacts: readonly Artifact[],
   api: Pick<RevertApi, "runs" | "run" | "download">
-): Inventory => {
+): { inventory: Inventory; push: RunIdentity } => {
   const { repository, baseSha } = certified
   const listed = completeList(api.runs(repository, baseSha), "workflow_runs")
   const runs = coherentRuns(listed, { sha: baseSha, repository })
@@ -620,7 +623,7 @@ const certifiedInventory = (
       `there is no ${INVENTORY_ARTIFACT} of the push run ${push.id} of the parent ${baseSha} itself`
     )
   }
-  return fetchBaseInventory(certified, {
+  const inventory = fetchBaseInventory(certified, {
     artifacts: () => own,
     run: (_repository, runId) => {
       const run = api.run(repository, runId)
@@ -630,6 +633,7 @@ const certifiedInventory = (
     download: (artifact) => api.download(repository, artifact),
     mainPushRuns: () => listed as unknown as WorkflowRun[],
   })
+  return { inventory, push }
 }
 
 // GitHub cannot be read all at once, and the failed push may run again, or another event of its commit
@@ -653,26 +657,19 @@ const reconfirmFailure = (
   }
 }
 
-// A rerun of a pull request repeats its old event, although main may have moved on since. Only the
-// remote says where main is now; the event of a push already names the commit that it follows.
-const proveTip = (repository: string, failed: string, api: Pick<RevertApi, "tip">): void => {
-  const tip = api.tip(repository)
-  const sha = property(tip, "object", "sha")
-  if (
-    property(tip, "ref") !== "refs/heads/main" ||
-    property(tip, "object", "type") !== "commit" ||
-    sha !== failed
-  ) {
-    throw new Error(`main is not at the failed squash ${failed} any more, but at ${String(sha)}`)
-  }
-}
-
 // The certified inventory that stands in for the missing one of the failed squash, or an error with
-// the first proof that is missing. Git is checked first: ordinary changes never reach the API.
+// the first proof that is missing. Git is checked first: ordinary changes never reach the API. The
+// caller has to run `confirm` right before it publishes the result.
 export const certifiedRevert = (
   base: BaseRef,
   options: { root?: string; env?: NodeJS.ProcessEnv; api?: RevertApi } = {}
-): { revert: SquashRevert; failure: FailureProof; pull: number; inventory: Inventory } => {
+): {
+  revert: SquashRevert
+  failure: FailureProof
+  pull: number
+  inventory: Inventory
+  confirm: () => void
+} => {
   const api = options.api ?? defaultApi
   const revert = squashRevert(base, options.root, options.env)
   const { failed, certified } = revert
@@ -696,11 +693,18 @@ export const certifiedRevert = (
     }
   }
   const { pull } = proveSquash(revert, failure, api)
-  const inventory = certifiedInventory(certified, failure.repositoryId, artifacts, api)
-  // The last proofs, as close as possible to the result.
-  reconfirmFailure(repository, failed, failure, api)
-  if ((options.env ?? process.env).GITHUB_EVENT_NAME === "pull_request") {
-    proveTip(repository, failed, api)
+  const { inventory, push } = certifiedInventory(certified, failure.repositoryId, artifacts, api)
+  const confirm = (): void => {
+    reconfirmApproval(repository, push, {
+      runs: (...args) => completeList(api.runs(...args), "workflow_runs"),
+      run: api.run,
+    })
+    reconfirmFailure(repository, failed, failure, api)
+    // The event of a push already names the commit that it follows; the one of a pull request may be
+    // running again after main moved on.
+    if ((options.env ?? process.env).GITHUB_EVENT_NAME === "pull_request") {
+      assertMainTip(repository, failed, api.tip)
+    }
   }
-  return { revert, failure, pull, inventory }
+  return { revert, failure, pull, inventory, confirm }
 }
