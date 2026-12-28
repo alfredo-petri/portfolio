@@ -22,6 +22,7 @@ import {
   isId,
   isMainPush,
   isText,
+  latestMainPush,
   readRun,
   type RunIdentity,
   runIdentity,
@@ -589,8 +590,9 @@ const artifactsOf = (
     return [{ artifact, run }]
   })
 
-// The parent is certified by its own completed successful push on main and by the inventory which that
-// push published, both from the repository in which the squash failed. No other run stands in for it.
+// The parent is certified like any base on main, by its latest push event with the last attempt green,
+// and here also by the inventory which that very event published, both from the repository in which the
+// squash failed. No other run stands in for it, not even an earlier push.
 const certifiedInventory = (
   certified: BaseRef,
   repositoryId: number,
@@ -600,13 +602,14 @@ const certifiedInventory = (
   const { repository, baseSha } = certified
   const listed = completeList(api.runs(repository, baseSha), "workflow_runs")
   const runs = coherentRuns(listed, { sha: baseSha, repository })
-  const [push, ...others] = [...runs.values()].filter(({ event }) => event === "push")
-  if (push === undefined || others.length > 0) {
-    throw new Error(`expected one Product CI push run of the parent ${baseSha}`)
+  if ([...runs.values()].some((run) => run.event === "push" && !isMainPush(run))) {
+    throw new Error(`the parent ${baseSha} has a push run that is not on main of ${repository}`)
   }
+  const push = latestMainPush(runs)
+  if (push === undefined) throw new Error(`the parent ${baseSha} has no Product CI push run`)
   if (!isGreenPush(push) || push.repositoryId !== repositoryId) {
     throw new Error(
-      `run ${push.id} is not a completed successful Product CI push of the parent ${baseSha}`
+      `the latest push run ${push.id} of the parent ${baseSha} is not a completed successful one`
     )
   }
   const own = artifactsOf(baseSha, runs, artifacts)

@@ -200,11 +200,15 @@ export const isMainPush = (run: RunIdentity): boolean =>
 export const isGreenPush = (run: RunIdentity): boolean =>
   isMainPush(run) && run.status === "completed" && run.conclusion === "success"
 
-// The push that releases a commit of main: only its latest push event, by the run number of GitHub,
-// and only while its last attempt is green. main may return to a commit, and an earlier event says
-// nothing about the later one; a recent rerun of it does not make it later.
+// main may return to a commit in another push. Its latest event is the one with the greatest run
+// number of GitHub: a recent rerun of an earlier event does not make it later.
+export const latestMainPush = (runs: ReadonlyMap<number, RunIdentity>): RunIdentity | undefined =>
+  [...runs.values()].filter(isMainPush).sort((a, b) => b.number - a.number)[0]
+
+// The push that releases a commit of main: only the latest one, and only while its last attempt is
+// green. An earlier event says nothing about it.
 const authorizingPush = (runs: ReadonlyMap<number, RunIdentity>): RunIdentity | undefined => {
-  const [latest] = [...runs.values()].filter(isMainPush).sort((a, b) => b.number - a.number)
+  const latest = latestMainPush(runs)
   return latest && isGreenPush(latest) ? latest : undefined
 }
 

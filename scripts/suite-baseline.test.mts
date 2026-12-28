@@ -3014,9 +3014,17 @@ describe("exact revert of a failed squash", () => {
         ["no runs", listOf("workflow_runs", []), /no workflow_runs/],
         ["second page", { total_count: 2, workflow_runs: [push18] }, /incomplete/],
         [
-          "two pushes",
+          "a later push without an inventory of its own",
           listOf("workflow_runs", [push18, { ...push18, id: 21, run_number: 21 }]),
-          /one Product CI/,
+          /no test-inventory of the push run 21/,
+        ],
+        [
+          "a push event of another branch beside it",
+          listOf("workflow_runs", [
+            push18,
+            { ...push18, id: 17, run_number: 17, head_branch: "x" },
+          ]),
+          /has a push run that is not on main/,
         ],
         [
           "one run twice",
@@ -3043,7 +3051,7 @@ describe("exact revert of a failed squash", () => {
         ).map(([name, changes]): [string, unknown, RegExp] => [
           name,
           listOf("workflow_runs", [{ ...push18, ...changes }]),
-          /expected one Product CI push|is not a completed successful|contradictory|is not a Product CI/,
+          /has no Product CI push run|not on main|is not a completed successful|contradictory|is not a Product CI/,
         ]),
       ]
       for (const [name, raw, pattern] of approvals) {
@@ -3085,6 +3093,73 @@ describe("exact revert of a failed squash", () => {
           }),
         /attempt 1 .*completed\/success/
       )
+      // main may have returned to the parent in another push. Only its latest event certifies it, with
+      // its last attempt green and with the inventory that this very event published.
+      const latest = { ...approved, id: 19, run_number: 19 } as WorkflowRun
+      const lateral = run({ id: 17, head_sha: certified, event: "workflow_dispatch" })
+      const ofRun = (id: number, artifactId: number, changes: Json = {}): Json => ({
+        id: artifactId,
+        workflow_run: { ...owned, id },
+        ...changes,
+      })
+      const twicePushed = (
+        [first, second]: [WorkflowRun, WorkflowRun],
+        items: Json[],
+        detail: Json = {}
+      ): Partial<RevertApi>[] =>
+        [
+          [first, second, lateral],
+          [lateral, second, first],
+        ].map((listed) => ({
+          ...stored(...items),
+          run: (_repository, id) =>
+            id === 20
+              ? red
+              : ({ ...(id === second.id ? second : first), ...detail } as WorkflowRun),
+          runs: (_repository, sha) =>
+            sha === certified ? listOf("workflow_runs", listed) : listOf("workflow_runs", [red]),
+          // Only the inventory of the latest event is read.
+          download: (_repository, { id }) => (id === 19 ? inventory : null),
+        }))
+      const all = [ofRun(18, 10), ofRun(19, 19), ofRun(17, 11)]
+      const notGreen: Json[] = [
+        { conclusion: "failure" },
+        { conclusion: "cancelled" },
+        { status: "in_progress", conclusion: null },
+      ]
+      for (const old of [{}, ...notGreen, { run_attempt: 7 }]) {
+        const pair: [WorkflowRun, WorkflowRun] = [{ ...approved, ...old } as WorkflowRun, latest]
+        for (const changes of twicePushed(pair, all)) {
+          assert.deepEqual(certify(changes).inventory, inventory, JSON.stringify(old))
+        }
+        for (const changes of twicePushed(pair, [ofRun(18, 10), ofRun(17, 11)])) {
+          assert.throws(() => certify(changes), /no test-inventory of the push run 19/)
+        }
+        for (const changes of twicePushed(pair, [
+          ...all.slice(0, 1),
+          ofRun(19, 19, { expired: true }),
+        ])) {
+          assert.throws(() => certify(changes), /artifact expired/)
+        }
+        for (const change of [{ run_attempt: 2 }, { conclusion: "failure" }, { run_number: 30 }]) {
+          for (const changes of twicePushed(pair, all, change)) {
+            assert.throws(() => certify(changes), /run 19 contradicts its own listing/)
+          }
+        }
+      }
+      for (const change of notGreen) {
+        const pair: [WorkflowRun, WorkflowRun] = [approved, { ...latest, ...change } as WorkflowRun]
+        for (const changes of twicePushed(pair, all)) {
+          assert.throws(
+            () => certify(changes),
+            /latest push run 19 .* is not a completed successful/
+          )
+        }
+      }
+      for (const changes of twicePushed([approved, { ...latest, run_number: 18 }], all)) {
+        assert.throws(() => certify(changes), /have the same run number 18/)
+      }
+
       // Only what the green push of the parent published itself certifies it. The inventory of a pull
       // request or of a recovery neither stands in for it nor is compared with it.
       for (const [name, event] of [
