@@ -4,15 +4,18 @@
 // pnpm workspace symlinks resolve to their real paths once. The `vitest.config.ts` of a package only
 // serves `pnpm --filter <package> test`.
 import { relative } from "node:path"
+import { fileURLToPath } from "node:url"
 
 import { classify, readSources, ROOT } from "./scripts/suite-projects.mts"
 
-const evidenceSetup = new URL("./scripts/suite-vitest-evidence-setup.mts", import.meta.url).pathname
+const evidenceSetup = fileURLToPath(
+  new URL("./scripts/suite-vitest-evidence-setup.mts", import.meta.url)
+)
 
 const files = classify(readSources())
 const filesOf = (project: string): string[] => files.get(project) ?? []
 
-const alias = { "@": new URL("./apps/web/src", import.meta.url).pathname }
+const alias = { "@": fileURLToPath(new URL("./apps/web/src", import.meta.url)) }
 // The dom project extends the web Vitest/Astro configuration rooted at apps/web. Include every
 // classified dom file (including apps/web/test and packages/*) relative to that root; the web
 // config's inherited src glob is narrowed by excluding every non-dom file under apps/web.

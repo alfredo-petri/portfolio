@@ -1449,6 +1449,42 @@ describe("sliced runbook execution", () => {
   })
 })
 
+// The real sources in a repository of their own, with the installed packages of this checkout.
+const copyCheckout = (root: string): void => {
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))
+  )
+  const git = (cwd: string, ...args: string[]): string => {
+    const result = spawnSync("git", args, {
+      cwd,
+      env,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    })
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout
+  }
+  mkdirSync(root, { recursive: true })
+  const listed = git(ROOT, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+  for (const file of listed.split("\0").filter(Boolean)) {
+    const source = join(ROOT, file)
+    if (!existsSync(source)) continue
+    const target = join(root, file)
+    mkdirSync(dirname(target), { recursive: true })
+    copyFileSync(source, target)
+  }
+  git(root, "init", "--quiet", "--initial-branch=main")
+  for (const modules of [
+    "node_modules",
+    "apps/web/node_modules",
+    "apps/api/node_modules",
+    "packages/access/node_modules",
+  ]) {
+    const source = join(ROOT, modules)
+    if (existsSync(source)) symlinkSync(source, join(root, modules), "dir")
+  }
+}
+
 describe("real runner evidence and stable context dimensions", () => {
   const nodeRun = (directory: string, files: string[], extra: string[] = []): string => {
     mkdirSync(join(ROOT, ".tmp"), { recursive: true })
@@ -2825,35 +2861,7 @@ describe("real runner evidence and stable context dimensions", () => {
     }
     Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
     try {
-      mkdirSync(root, { recursive: true })
-      const listed = spawnSync(
-        "git",
-        ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        { cwd: ROOT, env: cleanEnv(), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }
-      )
-      assert.equal(listed.status, 0, listed.stderr)
-      for (const file of listed.stdout.split("\0").filter(Boolean)) {
-        const source = join(ROOT, file)
-        if (!existsSync(source)) continue
-        const target = join(root, file)
-        mkdirSync(dirname(target), { recursive: true })
-        copyFileSync(source, target)
-      }
-      const initialized = spawnSync("git", ["init", "--quiet", "--initial-branch=main"], {
-        cwd: root,
-        env: cleanEnv(),
-        encoding: "utf8",
-      })
-      assert.equal(initialized.status, 0, initialized.stderr)
-      for (const modules of [
-        "node_modules",
-        "apps/web/node_modules",
-        "apps/api/node_modules",
-        "packages/access/node_modules",
-      ]) {
-        const source = join(ROOT, modules)
-        if (existsSync(source)) symlinkSync(source, join(root, modules), "dir")
-      }
+      copyCheckout(root)
       for (const probe of probes) {
         assert.equal(
           existsSync(join(ROOT, probe)),
@@ -3008,6 +3016,77 @@ describe("real runner evidence and stable context dimensions", () => {
           `test wrote probe into the original checkout: ${probe}`
         )
       }
+    } finally {
+      rmSync(holder, { recursive: true, force: true })
+    }
+  })
+
+  it("loads the real setups, alias and reporters from a checkout whose path has spaces and accents", () => {
+    const holder = mkdtempSync(join(tmpdir(), "suite-path-copy-"))
+    const root = join(holder, "código do portfólio")
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ASTRO_TELEMETRY_DISABLED: "1",
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --conditions=development`.trim(),
+      PORTFOLIO_SUITE_VITEST_SETUP_EVIDENCE: join(holder, "setup.jsonl"),
+      PORTFOLIO_E2E_REPORT_DIR: holder,
+      PORTFOLIO_E2E_MODE: "production",
+    }
+    Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+    const run = (cwd: string, args: string[]): string => {
+      const result = spawnSync(process.execPath, args, { cwd, env, encoding: "utf8" })
+      assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+      return result.stdout
+    }
+    try {
+      copyCheckout(root)
+      // Vitest also accepts a URL-encoded setup, so the run below would not notice one.
+      const setups = run(root, [
+        ...["--input-type=module", "--eval"],
+        `import config from "./vitest.config.mts"
+        const own = config.test.projects.filter(({ extends: base }) => base === undefined)
+        process.stdout.write(JSON.stringify(own.map(({ test }) => test.setupFiles.at(-1))))`,
+      ])
+      const setup = join(root, "scripts/suite-vitest-evidence-setup.mts")
+      assert.deepEqual([...new Set(JSON.parse(setups) as string[])], [setup])
+      const probe = "packages/access/src/suite-path-probe.test.ts"
+      writeFileSync(
+        join(root, probe),
+        `import { expect, it } from "vitest"
+        import { THEME_STORAGE_KEY } from "@/theme/theme"
+        it("resolves the alias", () => { expect(THEME_STORAGE_KEY).toBe("theme") })`
+      )
+      run(root, [
+        "apps/api/node_modules/vitest/vitest.mjs",
+        ...["run", "--config", "vitest.config.mts", "--project", "functional", probe],
+      ])
+      assert.deepEqual(JSON.parse(readFileSync(join(holder, "setup.jsonl"), "utf8")), {
+        testPath: join(root, probe),
+        environment: "node",
+      })
+
+      const spec = "apps/web/e2e/suite-path-probe.spec.ts"
+      writeFileSync(
+        join(root, spec),
+        `import { expect, test } from "./playwright-test"
+        test("needs no page", () => { expect(1).toBe(1) })`
+      )
+      run(join(root, "apps/web"), [
+        "node_modules/@playwright/test/cli.js",
+        ...["test", "--project=desktop", "suite-path-probe"],
+      ])
+      assert.deepEqual(JSON.parse(readFileSync(join(holder, "production.evidence"), "utf8")), {
+        mode: "production",
+        occurrences: [
+          {
+            file: spec,
+            groups: [],
+            title: "needs no page",
+            project: "desktop",
+            browser: "chromium",
+          },
+        ],
+      })
     } finally {
       rmSync(holder, { recursive: true, force: true })
     }

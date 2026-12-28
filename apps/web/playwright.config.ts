@@ -1,3 +1,5 @@
+import { fileURLToPath } from "node:url"
+
 import { defineConfig, devices } from "@playwright/test"
 
 /** Runs against the release images behind the test Nginx, supplied by scripts/release-e2e.mts. */
@@ -14,8 +16,9 @@ const jsonReporters = reportDirectory
       ] as const,
     ]
   : []
-const evidenceReporter = new URL("../../scripts/suite-playwright-reporter.mts", import.meta.url)
-  .pathname
+const evidenceReporter = fileURLToPath(
+  new URL("../../scripts/suite-playwright-reporter.mts", import.meta.url)
+)
 
 export default defineConfig({
   testDir: "e2e",
