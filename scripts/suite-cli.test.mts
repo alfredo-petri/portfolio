@@ -202,17 +202,13 @@ const installAdoptionArtifact = (
   })
   writeFileSync(
     join(fake.dir, "run.json"),
-    JSON.stringify({
-      id: ADOPTION_REFERENCE.runId,
-      path: ".github/workflows/ci.yml",
-      event: "pull_request",
-      status: "completed",
-      conclusion: "success",
-      head_sha: ADOPTION_REFERENCE.headSha,
-      head_branch: "ci/test-projects",
-      repository: { id: REPO_ID, full_name: REPO },
-      head_repository: { id: REPO_ID, full_name: REPO },
-    })
+    JSON.stringify(
+      mainPushRun(ADOPTION_REFERENCE.headSha, {
+        id: ADOPTION_REFERENCE.runId,
+        event: "pull_request",
+        head_branch: "ci/test-projects",
+      })
+    )
   )
 }
 
@@ -639,16 +635,32 @@ describe("CLI verify inventory provenance and recovery flows", () => {
 
       // The same exact adoption base is valid on a push when github.event.before is that base.
       rmSync(join(root, "test-inventory"), { recursive: true, force: true })
-      const pushed = runVerify(root, fake, {
+      const pushEnv = {
         GITHUB_EVENT_NAME: "push",
         GITHUB_EVENT_BEFORE: base,
         GITHUB_SHA: git(root, "rev-parse", "HEAD").trim(),
         GITHUB_REPOSITORY: REPO,
-      })
+      }
+      const pushed = runVerify(root, fake, pushEnv)
       assert.equal(pushed.status, 0, pushed.combined)
       assert.match(pushed.combined, /Adoption transition reference/)
       assert.ok(pushed.combined.includes(`not an inventory of ${base}`))
       assert.equal(existsSync(join(root, "test-inventory/inventory.json")), true)
+
+      // Without the whole identity of the fixed run, neither event publishes an inventory.
+      const runFile = join(fake.dir, "run.json")
+      const referenceRun = JSON.parse(readFileSync(runFile, "utf8")) as Record<string, unknown>
+      for (const field of ["run_attempt", "check_suite_id", "head_branch"]) {
+        writeFileSync(runFile, JSON.stringify({ ...referenceRun, [field]: undefined }))
+        for (const event of [env, pushEnv]) {
+          rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+          const refused = runVerify(root, fake, event)
+          assert.equal(refused.status, 1, refused.combined)
+          assert.match(refused.combined, /has incomplete or contradictory metadata/, field)
+          assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+        }
+      }
+      writeFileSync(runFile, JSON.stringify(referenceRun))
 
       // Removal of one release case is refused even with a matching declaration.
       const removedReport = structuredClone(report)
@@ -771,6 +783,19 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       assert.equal(corrupt.status, 1, corrupt.combined)
       assert.match(corrupt.combined, /Invalid adoption transition reference inventory/)
       assert.match(corrupt.combined, /not a ZIP archive/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+
+      // Sound JSON with the right size is not enough when the archive says that it was another one.
+      installAdoptionArtifact(fake, reference)
+      const archive = join(fake.dir, `artifact-${ADOPTION_REFERENCE.artifactId}.zip`)
+      const altered = readFileSync(archive)
+      const checksum = altered.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 16
+      altered.writeUInt8(altered.readUInt8(checksum) ^ 1, checksum)
+      writeFileSync(archive, altered)
+      rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+      const mismatched = runVerify(root, fake, env)
+      assert.equal(mismatched.status, 1, mismatched.combined)
+      assert.match(mismatched.combined, /ZIP entry checksum mismatch/)
       assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
 
       installAdoptionArtifact(fake, reference, "{")

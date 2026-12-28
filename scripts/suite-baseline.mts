@@ -3,7 +3,7 @@
 // except for the single real adoption commit that predates the suite gate and for the exact revert of
 // a failed squash (suite-revert.mts).
 import { spawnSync } from "node:child_process"
-import { inflateRawSync } from "node:zlib"
+import { crc32, inflateRawSync } from "node:zlib"
 
 import { git } from "./suite-files.mts"
 import { type Exceptions, EXCEPTIONS_FILE, parseExceptions, ROOT } from "./suite-projects.mts"
@@ -566,6 +566,8 @@ export const unpackArtifactInventory = (zip: Buffer): string => {
     }
     const flags = zip.readUInt16LE(offset + 8)
     const method = zip.readUInt16LE(offset + 10)
+    // The local header may leave the checksum and the sizes for after the data, as GitHub does.
+    const checksum = zip.readUInt32LE(offset + 16)
     const compressedSize = zip.readUInt32LE(offset + 20)
     const uncompressedSize = zip.readUInt32LE(offset + 24)
     const nameLength = zip.readUInt16LE(offset + 28)
@@ -592,6 +594,7 @@ export const unpackArtifactInventory = (zip: Buffer): string => {
     else if (method === 8) content = inflateRawSync(compressed)
     else throw new Error(`unsupported ZIP compression ${method}`)
     if (content.length !== uncompressedSize) throw new Error("ZIP entry size mismatch")
+    if (crc32(content) !== checksum) throw new Error("ZIP entry checksum mismatch")
     return content.toString("utf8")
   }
   throw new Error("artifact ZIP has no inventory.json")
@@ -740,6 +743,11 @@ export const fetchAdoptionReference = (
     }
   }
   const run = resolved.run(reference.repository, reference.runId)
+  try {
+    runIdentity(run, reference.repository)
+  } catch (error) {
+    fixedProblems.push(errorText(error))
+  }
   if (run.id !== reference.runId) {
     fixedProblems.push(`run id ${run.id} is not the fixed ${reference.runId}`)
   }

@@ -1184,6 +1184,45 @@ describe("provenance of the base inventory", () => {
     ] as const) {
       assert.throws(() => fetchAdoptionReference(expected, api), pattern)
     }
+    // The fixed run is read like any other one: whole and coherent, or not at all.
+    const referenceRun = adoptionApi(reference).run()
+    const invalid: Record<string, unknown[]> = {
+      id: ["52091344488"],
+      run_attempt: [0, 1.5, "1", null],
+      check_suite_id: [0, "30", null],
+      path: [""],
+      event: [""],
+      head_sha: [""],
+      head_branch: ["", 1, null],
+      status: [""],
+      conclusion: ["", null],
+      repository: [null, { full_name: REPO }],
+      head_repository: [
+        null,
+        { full_name: REPO },
+        { id: REPO_ID, full_name: "fork/portfolio" },
+        { id: REPO_ID + 1, full_name: REPO },
+      ],
+    }
+    for (const [field, values] of Object.entries(invalid)) {
+      for (const value of [undefined, ...values]) {
+        let downloads = 0
+        const api = adoptionApi(reference, {
+          run: { ...referenceRun, [field]: value } as WorkflowRun,
+          download: () => {
+            downloads += 1
+            return reference
+          },
+        })
+        const where = `${field}: ${JSON.stringify(value)}`
+        assert.throws(
+          () => readBaseInventory(expected, api),
+          /invalid adoption transition reference .*has incomplete or contradictory metadata/,
+          where
+        )
+        assert.equal(downloads, 0, where)
+      }
+    }
     assert.throws(
       () => fetchAdoptionReference({ ...expected, baseSha: PARENT_SHA }, adoptionApi(reference)),
       /applies only to base/
@@ -1323,6 +1362,44 @@ describe("provenance of the base inventory", () => {
       assert.deepEqual(JSON.parse(unpackArtifactInventory(readFileSync(zipPath))), candidate())
       assert.throws(() => unpackArtifactInventory(Buffer.from("not a zip")), /not a ZIP archive/)
       assert.throws(() => unpackArtifactInventory(readFileSync(zipPath).subarray(0, 40)), /ZIP/)
+
+      // GitHub writes the archive as a stream: the checksum and the sizes come after the data, and
+      // the local header has none of them.
+      const streamed = (method: "STORED" | "DEFLATED", text: string): Buffer => {
+        const result = spawnSync(
+          "python3",
+          [
+            "-c",
+            "import sys, zipfile\nclass Stream:\n def write(self, data): return sys.stdout.buffer.write(data)\n def flush(self): sys.stdout.buffer.flush()\nwith zipfile.ZipFile(Stream(), 'w', getattr(zipfile, 'ZIP_' + sys.argv[1])) as z:\n z.writestr('inventory.json', sys.stdin.buffer.read())",
+            method,
+          ],
+          { input: text }
+        )
+        assert.equal(result.status, 0, String(result.stderr))
+        return result.stdout
+      }
+      const text = JSON.stringify(candidate())
+      const altered = text.replace('"passes"', '"passed"')
+      assert.notEqual(altered, text)
+      assert.equal(altered.length, text.length)
+      assert.doesNotThrow(() => parseInventory(JSON.parse(altered)))
+      const checksumOf = (zip: Buffer): number =>
+        zip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02])) + 16
+      for (const method of ["STORED", "DEFLATED"] as const) {
+        const zip = streamed(method, text)
+        assert.equal(zip.readUInt16LE(6) & 8, 8, method)
+        assert.equal(zip.readUInt32LE(14), 0, method)
+        assert.equal(unpackArtifactInventory(zip), text, method)
+        // Another title, with the same size and sound JSON, under the checksum of the original.
+        const corrupted = streamed(method, altered)
+        assert.equal(unpackArtifactInventory(corrupted), altered, method)
+        zip.copy(corrupted, checksumOf(corrupted), checksumOf(zip), checksumOf(zip) + 4)
+        assert.throws(
+          () => unpackArtifactInventory(corrupted),
+          /ZIP entry checksum mismatch/,
+          method
+        )
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
