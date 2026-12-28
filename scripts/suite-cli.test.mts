@@ -328,6 +328,8 @@ const mainPushRun = (
   changes: Record<string, unknown> = {}
 ): Record<string, unknown> => ({
   id: 900,
+  // Later runs have greater numbers, and these fixtures give greater ids to later runs.
+  run_number: changes.id ?? 900,
   run_attempt: 1,
   check_suite_id: 800,
   path: ".github/workflows/ci.yml",
@@ -946,6 +948,20 @@ describe("CLI verify inventory provenance and recovery flows", () => {
       assert.equal(contradicted.status, 1, contradicted.combined)
       assert.match(contradicted.combined, /run 900 contradicts its own listing/)
       assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
+      // An older green event of the same commit does not make up for the latest one.
+      writePushRuns(fake, [
+        mainPushRun(current),
+        mainPushRun(current, { id: 950, conclusion: "failure" }),
+      ])
+      const superseded = runVerify(root, fake, {
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_SHA: current,
+        RECOVERY_SHA: current,
+      })
+      assert.equal(superseded.status, 1, superseded.combined)
+      assert.match(superseded.combined, /requires an independent completed successful/)
+      assert.equal(existsSync(join(root, "test-inventory/inventory.json")), false)
       writePushRuns(fake, [mainPushRun(current)])
       const recovered = runVerify(root, fake, {
         GITHUB_EVENT_NAME: "workflow_dispatch",
@@ -1180,9 +1196,25 @@ describe("CLI verify of the exact revert of a failed squash", () => {
       ordinaryResult(ordinaryPush, false, /run 62 contradicts its own listing/)
       ordinaryResult(ordinaryPull, false, /run 62 contradicts its own listing/)
       writeFileSync(sideDetail, JSON.stringify(sideRun))
-      failedRuns(sideRun, redRun, { ...passed, id: 903 })
-      writeFileSync(join(fake.dir, "run-903.json"), JSON.stringify({ ...passed, id: 903 }))
+      // Only the latest push event of the commit releases it, in any order of the list.
+      const later = { ...passed, id: 903, run_number: 903 }
+      const old = { ...passed, id: 899, run_number: 899 }
+      for (const run of [later, old]) {
+        writeFileSync(join(fake.dir, `run-${run.id}.json`), JSON.stringify(run))
+      }
+      failedRuns(sideRun, redRun, later)
       ordinaryResult(ordinaryPush, true)
+      for (const pushes of [
+        [old, redRun],
+        [redRun, old],
+        [old, { ...redRun, status: "in_progress", conclusion: null }],
+      ]) {
+        failedRuns(sideRun, ...pushes)
+        ordinaryResult(ordinaryPush, false)
+        ordinaryResult(ordinaryPull, false)
+      }
+      failedRuns(sideRun, old, { ...redRun, run_number: 899 })
+      ordinaryResult(ordinaryPush, false, /have the same run number 899/)
       failedRuns(sideRun, redRun)
       git(root, "checkout", "--quiet", "main")
 

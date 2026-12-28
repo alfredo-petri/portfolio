@@ -70,6 +70,7 @@ export type WorkflowRun = {
   conclusion: string | null
   head_sha: string
   head_branch?: string
+  run_number?: number
   run_attempt?: number
   check_suite_id?: number
   repository: { id?: number; full_name?: string }
@@ -110,6 +111,8 @@ export const isText = (value: unknown): value is string =>
 // that a list and the detail of the same run can be compared field by field.
 export type RunIdentity = {
   id: number
+  // Its place among the runs of the workflow. A rerun keeps it.
+  number: number
   attempt: number
   suiteId: number
   path: string
@@ -127,10 +130,11 @@ export const runIdentity = (raw: unknown, repository: string): RunIdentity => {
   const run = (raw ?? {}) as Partial<Record<keyof WorkflowRun, unknown>>
   const own = completeRepository(run.repository, repository)
   const head = (run.head_repository ?? {}) as { id?: unknown; full_name?: unknown }
-  const { id, run_attempt: attempt, check_suite_id: suiteId, path, event, status } = run
-  const { head_sha: sha, head_branch: branch, conclusion } = run
+  const { id, run_number: number, run_attempt: attempt, check_suite_id: suiteId } = run
+  const { path, event, status, head_sha: sha, head_branch: branch, conclusion } = run
   if (
     !isId(id) ||
+    !isId(number) ||
     !isId(attempt) ||
     !isId(suiteId) ||
     !isText(path) ||
@@ -148,7 +152,7 @@ export const runIdentity = (raw: unknown, repository: string): RunIdentity => {
     throw new Error(`run ${String(id)} has incomplete or contradictory metadata`)
   }
   return {
-    ...{ id, attempt, suiteId, path, event, sha, branch, status },
+    ...{ id, number, attempt, suiteId, path, event, sha, branch, status },
     conclusion: isText(conclusion) ? conclusion : null,
     repositoryId: own.id,
     headRepositoryId: head.id,
@@ -166,6 +170,10 @@ export const coherentRuns = (
   for (const item of raw) {
     const run = runIdentity(item, expected.repository)
     if (runs.has(run.id)) throw new Error(`run ${run.id} is listed more than once`)
+    const twin = [...runs.values()].find(({ number }) => number === run.number)
+    if (twin) {
+      throw new Error(`runs ${twin.id} and ${run.id} have the same run number ${run.number}`)
+    }
     if (run.sha !== expected.sha || run.path !== PRODUCT_CI_WORKFLOW) {
       throw new Error(`run ${run.id} is not a Product CI run of ${expected.sha}`)
     }
@@ -192,9 +200,13 @@ export const isMainPush = (run: RunIdentity): boolean =>
 export const isGreenPush = (run: RunIdentity): boolean =>
   isMainPush(run) && run.status === "completed" && run.conclusion === "success"
 
-// The listed push that authorizes the use of another run, or of a manual recovery.
-const authorizingPush = (runs: ReadonlyMap<number, RunIdentity>): RunIdentity | undefined =>
-  [...runs.values()].find(isGreenPush)
+// The push that releases a commit of main: only its latest push event, by the run number of GitHub,
+// and only while its last attempt is green. main may return to a commit, and an earlier event says
+// nothing about the later one; a recent rerun of it does not make it later.
+const authorizingPush = (runs: ReadonlyMap<number, RunIdentity>): RunIdentity | undefined => {
+  const [latest] = [...runs.values()].filter(isMainPush).sort((a, b) => b.number - a.number)
+  return latest && isGreenPush(latest) ? latest : undefined
+}
 
 export const assertMainPushApproval = (
   repository: string,
@@ -397,6 +409,8 @@ export const selectInventoryArtifacts = (options: {
           if (listed !== undefined) confirmRun(listed, own)
           if (own.event === "push" && (listed === undefined || !isGreenPush(own))) {
             problems.push("run is not a certified push on main")
+          } else if (own.event === "push" && !hasGreenPush(run)) {
+            problems.push("the latest push on main of the exact base SHA is not green")
           }
         } catch (error) {
           problems.push(errorText(error))
@@ -929,8 +943,7 @@ export const fetchBaseInventory = (
       mainPushRuns = (api.mainPushRuns ?? fetchMainPushRuns)(repository, sha)
       const push = authorizingPush(coherentRuns(mainPushRuns, { sha, repository }))
       // The push authorizes these runs, so its detail is read too, unless an artifact brought it.
-      const borrowed = [...runs.values()].some(({ event }) => event !== "push")
-      if (push && borrowed && !runs.has(push.id)) runs.set(push.id, api.run(repository, push.id))
+      if (push && !runs.has(push.id)) runs.set(push.id, api.run(repository, push.id))
     } catch (error) {
       throw new Error(
         `Could not verify the independent main push approval for base ${expected.baseSha}: ${errorText(error)}`,
