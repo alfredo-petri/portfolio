@@ -53,6 +53,7 @@ import {
 import {
   compileInventory,
   exactInventoryProblems,
+  filesWithoutCases,
   type Inventory,
   type InventoryProblem,
   inventoryProblems,
@@ -460,8 +461,16 @@ const runLocal = async (units: readonly Unit[]): Promise<boolean> => {
       .filter((file) => file.failures.length > 0)
       .map((file) => `${file.file}: ${localCommand(unit, file.file)}`)
   )
-  if (failed.length > 0) console.error(`\nRepeat only what failed:\n${failed.join("\n")}`)
-  return reports.every(({ exitCode }) => exitCode === 0)
+  const empty = units.flatMap((unit, index) => {
+    const own = reports[index]
+    if (!own) return []
+    return filesWithoutCases(unit, own).map(
+      (file) => `${file} ran no test: ${localCommand(own, file)}`
+    )
+  })
+  const repeat = [...failed, ...empty]
+  if (repeat.length > 0) console.error(`\nRepeat only what failed:\n${repeat.join("\n")}`)
+  return empty.length === 0 && reports.every(({ exitCode }) => exitCode === 0)
 }
 
 const isDirectory = (path: string): boolean => {

@@ -1368,7 +1368,8 @@ describe("CLI pre-push checkout protection", () => {
     const root = copyRepository()
     try {
       const base = commit(root, "base")
-      write(root, "docs/pre-push-probe.md", "docs\n")
+      // Built from parts: a path named by this file would select the guard suites in the copy.
+      write(root, ["docs", "pre-push-probe.md"].join("/"), "docs\n")
       const docsHead = commit(root, "docs head")
       git(root, "checkout", "--quiet", "-b", "other", base)
       write(root, "src/other-tree.ts", "export const other = 1\n")
@@ -1385,6 +1386,7 @@ describe("CLI pre-push checkout protection", () => {
         PATH: `${bin}:${process.env.PATH ?? ""}`,
         FAKE_PNPM_MARKER: marker,
       }
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
       const push = (input: string) => {
         const result = spawnSync(process.execPath, ["scripts/suite-run.mts", "push"], {
           cwd: root,
@@ -1397,6 +1399,7 @@ describe("CLI pre-push checkout protection", () => {
 
       const clean = push(`refs/heads/main ${docsHead} refs/heads/main ${base}\n`)
       assert.equal(clean.status, 0, clean.combined)
+      assert.match(clean.stdout, /No test to run here/)
       assert.equal(existsSync(marker), true)
 
       // An up-to-date push gives Git an empty stdin; there is nothing to check and no typecheck
@@ -1711,6 +1714,60 @@ describe("CLI interruption and ordinary failures", () => {
       assert.equal(failedRun.status, 1, `${failedRun.stdout}\n${failedRun.stderr}`)
       assert.equal(existsSync(failFirst), true)
       assert.equal(existsSync(failSecond), true)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("CLI directed files without a test", () => {
+  it("fails a Node file that runs no case, alone or beside others, and keeps path titles, skips and diagnostics", () => {
+    const root = copyRepository()
+    try {
+      const probe = (name: string, body: string): string => {
+        const file = `scripts/${name}-probe.test.mts`
+        write(root, file, `import { describe, it } from "node:test"\n${body}\n`)
+        return file
+      }
+      const empty = probe("empty", `if (process.argv.length === 0) it("never", describe)`)
+      const group = probe("group", `describe("only a group", () => { void it })`)
+      const titled = probe("titled", `void describe\nit(import.meta.filename, () => {})`)
+      const skipped = probe("skipped", `void describe\nit.skip("skipped case", () => {})`)
+      const failing = probe(
+        "failing",
+        `void describe\nit("fails", () => { throw new Error("probe failure") })`
+      )
+      const env: NodeJS.ProcessEnv = cleanGitEnvironment()
+      Reflect.deleteProperty(env, "NODE_TEST_CONTEXT")
+      const run = (...files: string[]) => {
+        const result = spawnSync(process.execPath, ["scripts/suite-run.mts", "run", ...files], {
+          cwd: root,
+          env,
+          encoding: "utf8",
+        })
+        const repeat = result.stderr.split("Repeat only what failed:\n")[1] ?? ""
+        return { ...result, repeat: repeat.trim().split("\n").filter(Boolean) }
+      }
+      const silent = (file: string): string => `${file} ran no test: pnpm test ${file}`
+
+      for (const file of [empty, group]) {
+        const alone = run(file)
+        assert.equal(alone.status, 1, `${alone.stdout}\n${alone.stderr}`)
+        assert.deepEqual(alone.repeat, [silent(file)])
+      }
+      // The neighbour runs and is not blamed, although its title is a path like the empty marker.
+      const beside = run(empty, titled)
+      assert.equal(beside.status, 1, `${beside.stdout}\n${beside.stderr}`)
+      assert.match(beside.stdout, /titled-probe\.test\.mts/)
+      assert.deepEqual(beside.repeat, [silent(empty)])
+      const mixed = run(empty, failing)
+      assert.equal(mixed.status, 1, `${mixed.stdout}\n${mixed.stderr}`)
+      assert.match(mixed.stdout, /probe failure/)
+      assert.deepEqual(mixed.repeat, [`${failing}: pnpm test ${failing}`, silent(empty)])
+
+      const accepted = run(titled, skipped)
+      assert.equal(accepted.status, 0, `${accepted.stdout}\n${accepted.stderr}`)
+      assert.deepEqual(accepted.repeat, [])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

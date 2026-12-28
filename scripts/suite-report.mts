@@ -1809,6 +1809,16 @@ export const planProblems = (
   return problems
 }
 
+// Planned files without a single case, not even a skipped one. Node ends well with such a file.
+export const filesWithoutCases = (planned: Unit, report: UnitReport): string[] => {
+  const ran = new Set(
+    report.files
+      .filter(({ outcomes, failures }) => outcomes.length > 0 || failures.length > 0)
+      .map(({ file }) => file)
+  )
+  return planned.files.filter((file) => !ran.has(file))
+}
+
 // What makes a unit fail even when the runner says that all is well.
 export const unitProblems = (
   planned: Unit,
@@ -1926,11 +1936,10 @@ export const unitProblems = (
     }
   }
   const ran = new Map(report.files.map((file) => [file.file, file]))
+  const withoutCases = new Set(filesWithoutCases(planned, report))
   for (const file of planned.files) {
     const own = ran.get(file)
-    if (!own || (own.outcomes.length === 0 && own.failures.length === 0)) {
-      problems.push(`${label}: ${file} did not run`)
-    }
+    if (withoutCases.has(file)) problems.push(`${label}: ${file} did not run`)
     if (configured.division.kind !== "slices") {
       for (const outcome of own?.outcomes ?? []) {
         if (outcome.status !== "skipped" && outcome.status !== "todo") continue
