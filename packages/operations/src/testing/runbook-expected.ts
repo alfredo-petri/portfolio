@@ -144,6 +144,8 @@ const sign = (...command: string[]): Step[] =>
   job(R2, OPS, ["signing"], work("rw", "recompose"), ["dist/cli/erasure-recompose.js", ...command])
 
 const CLOSED = "origem protegida"
+// Which instance of the new database the last check finished on.
+const VERIFIED = "WORK.verified"
 // Which restorations took the host, as `mode ids`, the current one first.
 const CURRENT = "RESTORATIONS/.current"
 const holders = (...ids: string[]): Record<string, string | null> => ({
@@ -310,6 +312,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
   const { id } = cycle
   const { OLD, NEW, ORIGIN, SEAL, reserved, found, mine, allMine } = use
   const originIs = `origin: id=origin-${id} path="/origin/18/docker"`
+  const created = call(`docker volume inspect --format {{.CreatedAt}} ${NEW}`)
   const isFirst = cycle === FIRST_CYCLE
   const earlier = isFirst ? [] : [FIRST_CYCLE.id]
   // Only of the database that is in service, which is the new one.
@@ -506,7 +509,8 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
       calls: [ownKeys(...FIRST, ...FOR_DATABASE, ...FOR_LOAD), ...use.stage("load", "--dry-run")],
       files: secrets(...FOR_DATABASE, ...FOR_LOAD),
     },
-    { id: "load", calls: use.stage("load", "--confirm", CODE) },
+    // What an earlier check proved is forgotten, on the disk, before anything changes.
+    { id: "load", calls: use.stage("load", "--confirm", CODE), syncs: ["sync RESTORATIONS"] },
     {
       id: "migrate and simulate the merge",
       calls: [...use.database(["migration"], {}, "migrate"), ...use.stage("merge", "--dry-run")],
@@ -521,11 +525,21 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
         ...use.database(["migration", "owner"], keys("owner.json"), "bootstrap-owner"),
       ],
     },
-    { id: "verify", calls: use.stage("verify") },
+    {
+      id: "verify",
+      // The volume is the same before and after, by the instant in which it was created.
+      calls: [created, ...use.stage("verify"), created],
+      prints: ["restoration verify completed"],
+      files: { [VERIFIED]: "600" },
+      syncs: [
+        ...["sync RESTORATIONS", "sync RESTORATIONS"],
+        ...[`sync ${VERIFIED}.new`, "sync RESTORATIONS"],
+      ],
+    },
     {
       id: "free the new volume",
       calls: [
-        ...[reserved, ...allMine, ...mine("volume")],
+        ...[reserved, ...allMine, ...mine("volume"), created],
         ...[...use.removeContainer, ...use.removeNetwork],
         call(`docker ps -aq --filter volume=${NEW}`),
       ],
@@ -537,7 +551,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
       // The switch is on disk before anything can write to the new database.
       calls: [
         ...[...mine("volume"), ...composed("config"), reserved],
-        call(`docker ps -aq --filter volume=${NEW}`),
+        ...[call(`docker ps -aq --filter volume=${NEW}`), created],
         ...[call("date -u +%FT%TZ"), ...openStack(NEW)],
       ],
       syncs: ["sync WORK.released.new", "sync RESTORATIONS"],
@@ -611,7 +625,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
       ],
       prints: ["origem de volta"],
       files: { [SEAL]: null, ...holders(...earlier) },
-      syncs: [`sync ${CURRENT}.new`, "sync RESTORATIONS"],
+      syncs: ["sync RESTORATIONS", `sync ${CURRENT}.new`, "sync RESTORATIONS"],
       leaves: { unit: "loaded", enabled: "yes", "service-postgres": OLD },
       volumes: { [OLD]: "1777:database", [NEW]: null },
     },
@@ -687,6 +701,7 @@ type Difference =
   | { reserved: string }
   // Where the reservation says that the origin was; <path> is what it already says.
   | { place: string }
+  // With the label "own", it has the one of this restoration.
   | { volume: string; label?: string; mode?: string }
 export type Hazard = {
   id: string
@@ -744,6 +759,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     value: `${rival} 00000000-0000-4000-8000-000000000000`,
   }
   const isCurrent = "a restauração vigente deste host é"
+  const proof = `../restoration/${id}.verified`
   const hazards: Hazard[] = [
     // --- the origin is the active volume
     ...[
@@ -912,6 +928,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
           "Docker says nothing of the origin",
           [{ mark: "silent-mountpoint" }, { mark: "silent-context" }],
         ],
+        ["the proof of the check is gone", [{ clear: `../restoration/${id}.verified` }]],
       ] as const
     ).map(
       ([what, differences]): Hazard => ({
@@ -1444,6 +1461,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       `restoration/${id}`,
       `restoration/${id}.released`,
       `restoration/${id}.loss`,
+      `restoration/${id}.verified`,
       `keys-${id}`,
       `origins/origin-${id}`,
     ].map(
@@ -1507,6 +1525,112 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       host: [{ clear: `container/${NEW}` }],
       ...{ prints: "não há banco novo", without: /restore-backup/ },
     },
+    // --- nothing is released without a check that finished on this very database
+    ...(
+      [
+        ["nobody checked it", [{ clear: proof }]],
+        [
+          "the check stopped before its end",
+          [{ clear: proof }, { mark: `${proof}.new`, value: "x" }],
+        ],
+        ["the proof is empty", [{ mark: proof }]],
+        [
+          "the proof is of another restoration",
+          [{ mark: proof, value: "00000000-0000-4000-8000-000000000000 created" }],
+        ],
+        [
+          "the volume was created again, with the same name and label",
+          [{ clear: `volume/${NEW}` }, { volume: NEW, label: "own" }],
+        ],
+        [
+          "the volume changed its instance",
+          [{ mark: `volume/${NEW}/created`, value: "created again" }],
+        ],
+      ] as const
+    ).flatMap(([what, differences]): Hazard[] => [
+      {
+        id: `the new volume is not freed when ${what}`,
+        ...{ after: "verify", step: "free the new volume", host: differences, ...refused },
+        ...{ prints: `nada prova o verify deste ${NEW}`, lacks: "volume livre" },
+      },
+      {
+        id: `the new database is not released when ${what}`,
+        ...{ after: "verify", step: "release", ...refused, prints: `verify deste ${NEW}` },
+        // Somebody took the container and the network away by hand.
+        host: [
+          ...[{ env: envOf(NEW) }, { clear: `container/${NEW}` }, { clear: `network/${NEW}` }],
+          ...differences,
+        ],
+        ...{ unitFile: "masked", files: { "WORK.released": undefined } },
+      },
+    ]),
+    // Whatever runs next may change what was checked, also when it is refused after it began.
+    ...(
+      [
+        ["migrate and simulate the merge", false],
+        ["simulate the load", false],
+        ["load", false],
+        ["merge", false],
+        ["owner", true],
+        ["recompose", true],
+        ["download again", true],
+        ["set a batch aside", true],
+        ["new database", true],
+        ["drop a partial load", true],
+        ["abandon", true],
+      ] as const
+    ).map(
+      ([step, succeeds]): Hazard => ({
+        id: `"${step}" after the check takes its proof away`,
+        ...{ after: "verify", step, host: [], succeeds, files: { [VERIFIED]: null } },
+      })
+    ),
+    ...(
+      [
+        ["is refused", [{ clear: `volume/${NEW}/merged` }], "run merge first"],
+        ["could not be audited", [{ mark: "unaudited" }], "restoration failed"],
+        ["does not begin", [{ mark: "container/other", value: OLD }], "ainda usa a origem"],
+        [
+          "does not know its volume",
+          [{ mark: `volume/${NEW}/created` }],
+          `não disse quando criou ${NEW}`,
+        ],
+        ["ends on another volume", [{ mark: "swaps-volume" }], `${NEW} mudou durante o verify`],
+      ] as const
+    ).map(
+      ([what, host, prints]): Hazard => ({
+        id: `a second check that ${what} leaves no proof, not even the first one`,
+        ...{ after: "verify", step: "verify", host, succeeds: false, prints },
+        files: { [VERIFIED]: null, [`${VERIFIED}.new`]: undefined },
+      })
+    ),
+    {
+      id: "a check can be repeated",
+      ...{ after: "verify", step: "verify", host: [], succeeds: true },
+      files: { [VERIFIED]: undefined },
+    },
+    {
+      id: "a check that stopped before its end does not get in the way of the next one",
+      ...{ after: "owner", step: "verify", succeeds: true },
+      host: [{ mark: `${proof}.new`, value: "x" }],
+      files: { [VERIFIED]: "600", [`${VERIFIED}.new`]: null },
+    },
+    {
+      id: "a volume that was freed with a stale proof gets its database back, to be checked again",
+      ...{ after: "free the new volume", step: "new database", succeeds: true },
+      host: [{ mark: proof, value: "of another volume" }],
+      ...{ without: /volume create/, files: { [VERIFIED]: null } },
+    },
+    {
+      id: "a volume that lost its proof waits until the active volume is the origin again",
+      ...{ after: "free the new volume", step: "new database", ...refused },
+      ...{ host: [{ env: envOf(NEW) }, { clear: proof }], prints: "desfaça as duas linhas" },
+    },
+    {
+      id: "nothing runs on the new database while the proof cannot be taken away",
+      ...{ after: "owner", step: "owner", succeeds: false, without: /bootstrap-owner/ },
+      host: [{ file: `restoration/${id}.verified/other` }],
+    },
     // --- after the merge, the only way is forward
     ...["simulate the load", "load", "migrate and simulate the merge", "merge"].flatMap((step) =>
       ["merge", "owner"].map(
@@ -1530,12 +1654,17 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     ...["migrate and simulate the merge", "merge"].map(
       (step): Hazard => ({
         id: `"${step}" is repeated when the merge was not recorded`,
-        ...{ after: "owner", step, host: [{ clear: `merged-${NEW}` }], succeeds: true },
+        ...{ after: "owner", step, host: [{ clear: `volume/${NEW}/merged` }], succeeds: true },
       })
     ),
     {
       id: "the last check does not accept a merge that was not recorded",
-      ...{ after: "owner", step: "verify", host: [{ clear: `merged-${NEW}` }], succeeds: false },
+      ...{
+        after: "owner",
+        step: "verify",
+        host: [{ clear: `volume/${NEW}/merged` }],
+        succeeds: false,
+      },
       prints: "run merge first",
     },
     // --- what cannot be examined is not absent

@@ -27,6 +27,7 @@ import {
   EFFECT,
   expectedRunbook,
   hazardsOf,
+  newVolumeOf,
   NEXT_CYCLE_AFTER,
   type Cycle,
   type ExpectedStep,
@@ -229,10 +230,15 @@ case $name in
         find "\${args[@]}" | sed "s|^$data/data|/origin|" ;;
       # The state of the restoration, which the stages read before anything else.
       *"restore-backup.js load"* | *"restore-backup.js merge"*)
-        ! has "merged-$(filter '--network ')" || { echo "restoration failed: ${ALREADY_MERGED}" >&2; exit 1; }
-        [[ $line != *"merge --confirm"* ]] || : > "$state/merged-$(filter '--network ')" ;;
+        ! has "volume/$(filter '--network ')/merged" || { echo "restoration failed: ${ALREADY_MERGED}" >&2; exit 1; }
+        [[ $line != *"merge --confirm"* ]] || : > "$state/volume/$(filter '--network ')/merged" ;;
       *"restore-backup.js verify"*)
-        has "merged-$(filter '--network ')" || { echo "the erasures were not merged yet; run merge first" >&2; exit 1; } ;;
+        new=$(filter '--network ')
+        has "volume/$new/merged" || { echo "the erasures were not merged yet; run merge first" >&2; exit 1; }
+        # Everything is right, and the audit of the check could not be written.
+        ! has unaudited || { echo "restoration failed" >&2; exit 1; }
+        ! has swaps-volume || echo "created again" > "$state/volume/$new/created"
+        echo "restoration verify completed" ;;
       # The tree of the origin, its state and the audit of its discard are three facts.
       *"isolated-origin.js register --confirm"*) echo isolated > "$state/origin-$last" ;;
       *"isolated-origin.js discard --confirm"*)
@@ -351,7 +357,8 @@ export type Outcome = {
   files: Record<string, string | null>
   // Uses of the tools, when they are watched.
   tools: string[]
-  // What is wrong with the reservation of the restoration and with the seal of its origin.
+  // What is wrong with the reservation of the restoration, with the seal of its origin and with the
+  // proof that its new database was checked.
   records: string[]
   // The unit file of portfolio.service: masked, a regular file or missing.
   unitFile: "masked" | "file" | "missing" | "link"
@@ -599,6 +606,11 @@ export const runScript = async (
   const reserved = existsSync(mark) ? readFileSync(mark, "utf8") : null
   const seal = join(root, "origins", `.seal-${cycle.old}`)
   const sealed = existsSync(seal) ? readFileSync(seal, "utf8") : null
+  const proof = join(root, "restoration", `${cycle.id}.verified`)
+  // A scenario puts a directory in its place.
+  const isProof = lstatSync(proof, { throwIfNoEntry: false })?.isFile() === true
+  const proved = isProof ? readFileSync(proof, "utf8") : null
+  const instance = join(root, "state/volume", newVolumeOf(cycle), "created")
   const isReserved =
     reserved === null ||
     (/^[0-9a-f-]{36}\n\S+ (?:yes lost|no \S.*)\n(?:-|unix:\S+ \S+ \/\S+)\n$/.test(reserved) &&
@@ -657,6 +669,10 @@ export const runScript = async (
       ...(sealed === null || /^\d+ [0-9a-f-]{36}\n$/.test(sealed)
         ? []
         : [`seal ${JSON.stringify(sealed)}`]),
+      ...(proved === null ||
+      (existsSync(instance) && proved === `${token} ${readFileSync(instance, "utf8")}`)
+        ? []
+        : [`proof ${JSON.stringify(proved)}`]),
     ],
   }
 }
@@ -1039,7 +1055,14 @@ const applyDifference = (
     const place = difference.place.replace("<path>", before.split(" ").at(-1)!)
     write(file, `${token}\n${reserved}\n${place}\n`)
   } else if ("volume" in difference) {
-    addVolume(host, difference.volume, difference.label, difference.mode)
+    const { volume, label, mode } = difference
+    const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
+    // The same label as the resources of this restoration, whose secret each run has its own.
+    const own = (): string => {
+      const [token] = readFileSync(at(`restoration/${id}.id`), "utf8").split("\n")
+      return `portfolio.restoration=${token}`
+    }
+    addVolume(host, volume, label === "own" ? own() : label, mode)
   } else if ("script" in difference) {
     const archived = at(archiveOf(difference.script))
     write(

@@ -718,6 +718,7 @@ WORK=/var/lib/portfolio/restoration/$ID
 MARK=$WORK.id                     # reserva do ID e prova de posse; não a apague com WORK
 DONE=$WORK.released               # instante da troca, gravado antes de o banco novo ir ao ar
 LOSS=$WORK.loss                   # se a origem sumiu no meio: o que o proprietário declarou
+VERIFIED=$WORK.verified           # em qual instância do banco novo o último verify terminou
 CURRENT=${WORK%/*}/.current       # quem tomou este host: a restauração vigente na primeira linha
 KEYS=/run/portfolio-restore-$ID
 NEW=portfolio-restored-$ID        # contêiner, volume e rede do banco novo
@@ -835,7 +836,7 @@ claim() { # reserva o ID, sem mudar mais nada; repetir continua a mesma restaura
   origin_is_active && identity=$(origin_identity) || return 1
   absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1
   host_free || return 1
-  for path in "$WORK" "$DONE" "$LOSS" "$KEYS" "$ORIGIN"; do
+  for path in "$WORK" "$DONE" "$LOSS" "$VERIFIED" "$KEYS" "$ORIGIN"; do
     absent "$path" || refuse "$path já existe: use outro ID" || return 1
   done
   for kind in container network volume; do
@@ -1166,7 +1167,7 @@ close_keys() { # um diretório que sobra com arquivos nunca foi ramfs: não some
 job() { # job <rede> <imagem> "<ambientes>" "<montagens>" <comando...>
   local net=$1 image=$2 vars=$3 mounts=$4 name state=0
   shift 4
-  keys_in_ram || return 1
+  keys_in_ram && unverify || return 1
   set -- "$image" "$@"
   for name in $vars; do
     env_ok "$KEYS/$name.env" || return 1
@@ -1198,6 +1199,28 @@ stage() { # restore-backup sobre o banco novo; só estado, trava e auditoria sã
   database_job "$OPS_IMAGE" "restore target" \
     "state backup config erasures hold local rejected identity.txt inventory.json authorization.json" \
     dist/cli/restore-backup.js "$@"
+}
+new_instance() { # distingue $NEW de outro volume criado depois com o mesmo nome e rótulo
+  local secret created
+  secret=$(token) && created=$(dk volume inspect --format '{{.CreatedAt}}' "$NEW") || return 1
+  [ -n "$created" ] || refuse "o Docker não disse quando criou $NEW" || return 1
+  echo "$secret $created"
+}
+unverify() { # antes de cada job e de criar ou apagar o banco: o verify anterior deixa de valer, já em disco
+  rm -f "$VERIFIED" "$VERIFIED.new" && sync "${VERIFIED%/*}"
+}
+verify_restored() { # o único que deixa a prova que free_restored e release exigem; pode repetir
+  local instance
+  unverify && instance=$(new_instance) || return 1
+  # Ele só sai com zero depois de gravar a própria auditoria.
+  stage verify || return 1
+  [ "$(new_instance)" = "$instance" ] || refuse "$NEW mudou durante o verify" || return 1
+  echo "$instance" > "$VERIFIED.new" && sync "$VERIFIED.new" && mv "$VERIFIED.new" "$VERIFIED" && sync "${VERIFIED%/*}"
+}
+verified() { # nada rodou no banco novo depois do verify, e ele é o mesmo
+  local instance
+  instance=$(new_instance) || return 1
+  [ "$(cat "$VERIFIED")" = "$instance" ] || refuse "nada prova o verify deste $NEW: repita o passo 8"
 }
 recompose() { # restore-backup recompose; o banco novo só dá o relógio
   database_job "$OPS_IMAGE" "restore target" \
@@ -1234,7 +1257,7 @@ create_missing() { # create_missing <tipo> <comando...>: só cria o que comprova
 }
 create_restored() { # cria o que falta; o que já existe precisa ser desta restauração
   local label count
-  origin_closed && none_foreign && label=portfolio.restoration=$(token) || return 1
+  origin_closed && none_foreign && unverify && label=portfolio.restoration=$(token) || return 1
   create_missing network dk network create --internal --label "$label" "$NEW" || return 1
   # O Docker aceita criar um volume que já existe: a posse é conferida de novo depois.
   create_missing volume dk volume create --label "$label" "$NEW" && mine volume || return 1
@@ -1248,7 +1271,7 @@ create_restored() { # cria o que falta; o que já existe precisa ser desta resta
 }
 drop_restored() { # apaga o banco novo; a origem e o banco ativo ficam
   local kind
-  unreleased && none_foreign || return 1
+  unreleased && none_foreign && unverify || return 1
   for kind in container volume network; do remove_new "$kind" || return 1; done
 }
 new_volume_free() {
@@ -1259,7 +1282,7 @@ new_volume_free() {
 free_restored() { # tira o avulso do volume novo, que fica
   before_switch && none_foreign || return 1
   mine volume || refuse "não há volume $NEW desta restauração" || return 1
-  remove_new container && remove_new network && new_volume_free
+  verified && remove_new container && remove_new network && new_volume_free
 }
 release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode repetir
   local state=0
@@ -1271,7 +1294,7 @@ release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode 
   # Antes da troca, a origem é a da reserva ou comprovadamente não existe. Depois dela só o banco novo
   # importa: a origem pode ter sumido ou voltado, e nada a sobe.
   if [ "$state" = 1 ]; then
-    claimed && { [ "$LOST" = no ] || origin_gone >/dev/null; } && new_volume_free || return 1
+    claimed && { [ "$LOST" = no ] || origin_gone >/dev/null; } && new_volume_free && verified || return 1
     # A troca fica em disco antes: no ar, a API já pode eliminar uma mensagem que a origem ainda tem.
     date -u +%FT%TZ > "$DONE.new" && sync "$DONE.new" && mv "$DONE.new" "$DONE" && sync "${DONE%/*}" || return 1
   fi
@@ -1687,11 +1710,11 @@ database_job "$API_IMAGE" "migration owner" owner.json \
 (
 set -eu
 . ~/portfolio-restore.sh
-stage verify
+verify_restored
 )
 ```
 
-Só libere tráfego depois de `restoration verify completed`.
+Só libere tráfego depois de `restoration verify completed`. Se tudo confere e a auditoria do próprio `verify` foi gravada, o bloco escreve em `VERIFIED` a reserva e o instante em que o Docker criou o volume, e os dois blocos seguintes recusam sem essa prova. Ela só vale para este banco e enquanto nada mais rodar: cada job, `create_restored` e `drop_restored` a apagam antes de começar, inclusive outro `verify` e um `merge --dry-run` que recusa. Se depois do `verify` você repetir qualquer etapa, repita o `verify` por último. Não crie nem copie `VERIFIED` à mão.
 
 A liberação troca o [volume ativo](#volume-ativo-do-postgresql) de `portfolio.service`. Pare e remova o contêiner avulso, mantendo o volume. A unidade recusa um volume que outro contêiner monta, mesmo parado:
 
@@ -2048,6 +2071,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `não é a origem que a restauração ... reservou`, `foi fechado por outra restauração` ou `não há prova de que esta restauração fechou` | O volume é de outra restauração, ou foi recriado com o mesmo nome. Não force: abri-lo pode trazer de volta mensagens eliminadas. Troque para o script daquela restauração |
 | `a restauração vigente deste host é ..., e não ...` | O script é de uma restauração anterior, ou esta já devolveu o host. Nada foi feito. Troque para o script da vigente. Com `nenhuma`, ou se quer retomar uma que voltou à origem, repita o segundo bloco do passo 1 |
 | `a restauração ... está em andamento` | Outra restauração tomou o host e não foi liberada. Conclua-a, ou use "Abandonar" com o script dela. Não edite `CURRENT` para passar |
+| `nada prova o verify deste ...`, `mudou durante o verify` ou `não disse quando criou` | Nada foi removido nem liberado. Algo rodou depois do último `verify`, ele não terminou, ou o volume é outro. Se `portfolio.env` já aponta para `NEW`, desfaça primeiro as duas linhas do passo 8. Se o contêiner avulso já saiu, repita `create_restored` (passo 5), que mantém o volume e os dados. Depois repita o passo 8 desde o `verify` |
 | `não é desta restauração` ou `já existe: use outro ID` | Há um contêiner, rede ou volume com o nome de `NEW` sem o rótulo desta reserva. Não o apague sem saber o que é; use outro `ID` |
 | `LOST=yes, mas o volume ... existe neste host` | Há um banco do Portfolio no host: não é perda total. Use `LOST=no` com o volume ativo em `OLD` |
 | `não há volume ..., ou o Docker não respondeu` depois da reserva | Confira o Docker, `CTX` e os discos. Se o volume não existe mais, siga "A origem sumiu no meio" |
@@ -2115,7 +2139,7 @@ in_origin rw rm /origin/18/docker/postmaster.pid
 | Download | Repita o mesmo comando: ele completa o que falta e troca o que ficou truncado |
 | Criação do banco | Repita o bloco: ele completa o que falta |
 | `load` | O banco parcial não serve. Apague-o com `drop_restored`, no bloco abaixo, e repita os passos 5 e 6 |
-| Migrações, `bootstrap-owner` ou `verify` | Repita |
+| Migrações, `bootstrap-owner` ou `verify` | Repita. Qualquer etapa repetida pede outro `verify` depois dela |
 | `merge` | Repita `--dry-run`. **Se responder `this restoration was already merged`, a fusão está completa:** não a repita, não refaça o `load` e não troque `WORK` nem `ID`; siga para o `bootstrap-owner` e o `verify`, mesmo que o owner já tenha sido recriado. Se mostrar o plano, a queda foi antes do registro: confirme com o código, porque no banco ou tudo foi aplicado, ou nada. Essa repetição revoga o owner, então recrie-o depois dela |
 | `recompose` ou `erasure-recompose` | Repita `--dry-run` e `--confirm`. Uma publicação pela metade é completada com o mesmo lote; até lá, uma união diferente é recusada |
 | `discard` | Repita `--dry-run` e `--confirm`: o que resta da origem está no volume, com o nome original ou `.portfolio-discard-*`, e a remoção continua dali. Se responder `confirmation_predates_removal`, tudo já tinha sido removido, e o proprietário precisa confirmar de novo, com instante posterior |

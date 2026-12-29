@@ -437,7 +437,7 @@ export const EXCUSES: readonly Excuse[] = [
       'backup_restored: after the next: is_current || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
       'claim: after the next: absent "$MARK" || { unreleased && take_host; return; } ↓ origin_is_active && identity=$(origin_identity) || return 1',
       'claim: after the next: absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1 ↓ host_free || return 1',
-      'claim: after the next: host_free || return 1 ↓ for path in "$WORK" "$DONE" "$LOSS" "$KEYS" "$ORIGIN"; do',
+      'claim: after the next: host_free || return 1 ↓ for path in "$WORK" "$DONE" "$LOSS" "$VERIFIED" "$KEYS" "$ORIGIN"; do',
       'loss_plan: after the next: [ "$LOST" = yes ] || refuse "para declarar a perda, ponha antes LOST=yes no script" || return 1 ↓ absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1',
       'loss_plan: after the next: absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1 ↓ is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1',
       'origin_gone: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
@@ -452,8 +452,8 @@ export const EXCUSES: readonly Excuse[] = [
       'host_free: after the next: [ -n "$first" ] || return 0 ↓ first=${first%% *}',
       'create_missing: after the next: shift ↓ [ "$state" = 1 ] || return "$state"',
       "in_origin: after the next: shift 2 ↓ after_switch || return 1",
-      'job: after the next: keys_in_ram || return 1 ↓ set -- "$image" "$@"',
-      "job: after the next: shift 4 ↓ keys_in_ram || return 1",
+      'job: after the next: keys_in_ram && unverify || return 1 ↓ set -- "$image" "$@"',
+      "job: after the next: shift 4 ↓ keys_in_ram && unverify || return 1",
       'job: after the next: work) set -- --mount "type=bind,src=$WORK,dst=/restore" "$@" ;; ↓ state | recompose) set -- --mount "type=bind,src=$WORK/$name,dst=/restore/$name" "$@" ;;',
       'origin: after the next: [ "$verb" != discard ] || access=rw ↓ set -- "$OPS_IMAGE" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"',
       'origin: after the next: dk volume inspect "$OLD" "$ACTIVE_VOLUME" >/dev/null && env_ok "$ORIGIN/origin.env" || return 1 ↓ [ "$verb" != discard ] || access=rw',
@@ -485,6 +485,10 @@ export const EXCUSES: readonly Excuse[] = [
       // Without the line of the current one, it is not this one, and host_free asks again.
       "is_current: without the word: first=$(current) «&&» own=$(signature) || return 1",
       "take_host: without the word: first=$(current) «&&» own=$(signature) || return 1",
+      // A proof without the secret is not the one of this restoration, and whoever asks for the
+      // instance looks at the status or compares it with the one that has an instant.
+      "new_instance: without the word: secret=$(token) «&&» created=$(dk volume inspect --format '{{.CreatedAt}}' \"$NEW\") || return 1",
+      'new_instance: after the next: [ -n "$created" ] || refuse "o Docker não disse quando criou $NEW" || return 1 ↓ echo "$secret $created"',
       // The volume of someone else is never equal to an empty name.
       'mine: after the next: [ -n "$any" ] || return 1 ↓ [ "$any" = "$own" ] || { refuse "$1 $NEW não é desta restauração"; return 2; }',
       "stack_uses: without the word: active=$(active_volume) «&&» config=$(compose config) || return 1",
@@ -495,9 +499,7 @@ export const EXCUSES: readonly Excuse[] = [
   {
     ...{ why: "the function is called by itself, where set -e stops the block", proof: "survival" },
     labels: [
-      'job: without the word: env_ok "$KEYS/$name.env" «||» return 1',
       "place_backup: without the word: before_switch «||» return 1",
-      "job: without the word: keys_in_ram «||» return 1",
       "backup_restored: without the word: is_current «||» return 1",
       'backup_restored: without the word: stack_uses "$NEW" «||» return 1',
       "claim: without the word: host_free «||» return 1",
