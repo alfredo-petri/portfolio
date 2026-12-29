@@ -207,7 +207,6 @@ const METADATA_PROJECTS: readonly Project[] = [
     include: ["scripts/*.test.mts"],
     division: { kind: "shards", total: 1 },
     concurrency: 1,
-    job: "fast",
     needs: { install: true },
     timeout: 10,
   },
