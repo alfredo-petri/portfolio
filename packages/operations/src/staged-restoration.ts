@@ -9,12 +9,13 @@ import { fsDurability } from "./durability.ts"
 import {
   compareStates,
   erasesMessage,
+  LAST_SEQUENCE,
   type ErasureConflict,
   type ErasureMergeResult,
 } from "./erasure-merge.ts"
 import { directoryIdentity } from "./filesystem-isolation.ts"
 import { erasureEntrySchema, utcTimestampSchema, type ErasureEntry } from "./formats.ts"
-import { readKnownErasures } from "./known-erasures.ts"
+import { readKnownErasures, readNextErasureSequence } from "./known-erasures.ts"
 import { appendPrivateLine, ensurePrivateDirectory } from "./private-files.ts"
 import { restorationPaths } from "./restoration-files.ts"
 import { createSealedState } from "./restoration-state.ts"
@@ -371,8 +372,9 @@ const proveRestoredDatabase = async (
     united.maxSequence,
     registeredSequence,
   ].reduce((max, value) => (BigInt(value) > BigInt(max) ? value : max))
-  const behind = "from app.erasure_registry_sequence where last_value < $1::bigint"
-  if ((await count(client, behind, [maxSequence])) > 0) refuse("the erasure sequence went back")
+  const next = await readNextErasureSequence(client)
+  if (next <= BigInt(maxSequence)) refuse("the erasure sequence went back")
+  if (next > LAST_SEQUENCE) refuse("the erasure sequence has no other number")
   return {
     registryEntries: expected.entries.length,
     erasedMessages: new Set(expected.entries.filter(erasesMessage).map(messageKey)).size,

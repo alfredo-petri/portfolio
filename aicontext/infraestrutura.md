@@ -530,7 +530,7 @@ Um banco tem quatro testemunhas de uma eliminação: a linha de `app.erasure_reg
 | União dos lotes, da exportação final e da recomposição (`restoration.ts`) | Lotes assinados | `createErasureUnion` |
 | O que o `merge` vai aplicar (`restoration.ts`) | União dos lotes, do `load` e do banco agora | `uniteKnownErasures`, sobre `createErasureUnion` |
 | Prova do `verify` (`staged-restoration.ts`) | As linhas do registro, comparadas com o que o `merge` prometeu, e o conteúdo das mensagens | `readKnownErasures().registry` |
-| Próximo número do gerador, sem usá-lo, no `merge` (`restoration.ts`) | Só o gerador, sem ler pedido nenhum | `readNextErasureSequence` |
+| Próximo número do gerador, sem usá-lo, no `merge` (`restoration.ts`) e no `verify` (`staged-restoration.ts`), que recusa se ele já foi usado ou não existe | Só o gerador, sem ler pedido nenhum | `readNextErasureSequence` |
 | Sequência do manifesto (`snapshot.ts`) | Só o número máximo, sem estado de nenhum pedido | `readErasureSequence` |
 | Pedidos abertos e estado de um pedido, no worker (`stalled-erasures.ts`, `unit-of-work.ts`) | Um pedido por vez, sem reduzir o conjunto | `app.erasure_registry_state` |
 | Ensaio local com dados sintéticos (`backup-restore.sh`) | Contagem e máximo, para conferir o próprio ensaio | `psql` |

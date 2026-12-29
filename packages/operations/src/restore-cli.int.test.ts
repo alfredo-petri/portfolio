@@ -1334,6 +1334,22 @@ sleep 30
         /the erasure sequence went back/,
       ],
       [
+        "sequence that gives its last number again",
+        `select setval('app.erasure_registry_sequence',
+           (select max(sequence) from app.erasure_registry), false)`,
+        `select setval('app.erasure_registry_sequence',
+           (select max(sequence) from app.erasure_registry), true)`,
+        /the erasure sequence went back/,
+      ],
+      [
+        "sequence without another number",
+        `select setval('app.erasure_registry_sequence', 9223372036854775807, true)`,
+        // Not used yet, and above everything: the next request gets it.
+        `select setval('app.erasure_registry_sequence',
+           (select max(sequence) + 1 from app.erasure_registry), false)`,
+        /the erasure sequence has no other number/,
+      ],
+      [
         "erased message intact",
         `update app.contact_message set erased_at = null, name = 'Synthetic Person',
            email = 'person@example.com', message = 'back' where id = '${erasedId}'`,
@@ -1783,6 +1799,25 @@ sleep 30
       11n,
     ])
     expect(await requestIn(url)).toBe(12n)
+  }, 240_000)
+
+  it("releases a database that never had an erasure, whose first number is still free", async () => {
+    const last = await fetchOnly(await emptySource())
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    await completeRestoration(url)
+    const generator = () =>
+      withPool(url, async (pool) => {
+        const { rows } = await pool.query(
+          "select last_value::text as value, is_called as called from app.erasure_registry_sequence"
+        )
+        return rows as unknown[]
+      })
+    expect(await generator()).toEqual([{ value: "1", called: false }])
+    await withPool(url, (pool) => pool.query("select nextval('app.erasure_registry_sequence')"))
+    expect(await generator()).toEqual([{ value: "1", called: true }])
+    const verified = await run("restore-backup", ["verify"])
+    expect(verified.code, verified.stderr).toBe(0)
   }, 240_000)
 
   it("believes any witness of the backup that knows an erasure against the others", async () => {
