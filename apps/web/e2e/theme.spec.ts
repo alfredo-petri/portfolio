@@ -1,6 +1,6 @@
 import { expect, test } from "./playwright-test"
 
-import { preferTheme } from "./fixtures"
+import { preferTheme, waitForThemeToggle } from "./fixtures"
 
 test("applies a saved dark theme before any island script runs (CA-09)", async ({ page }) => {
   await preferTheme(page, "dark")
@@ -60,6 +60,7 @@ test("loads without layout shift (CA-09)", async ({ page }) => {
 
 test("keeps the chosen theme after a reload", async ({ page }) => {
   await page.goto("/")
+  await waitForThemeToggle(page)
   await page.getByRole("button", { name: "Theme" }).click()
   await page.getByRole("menuitemradio", { name: "Dark" }).click()
   await expect(page.locator("html")).toHaveClass(/dark/)
@@ -78,6 +79,7 @@ test("opens the theme menu without animation when reduced motion is requested", 
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" })
   await page.goto("/")
+  await waitForThemeToggle(page)
   await page.getByRole("button", { name: "Theme" }).click()
   const menu = page.getByRole("menu")
   await expect(menu).toBeVisible()
