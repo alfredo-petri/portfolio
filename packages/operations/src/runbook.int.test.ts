@@ -3,7 +3,9 @@ import { fileURLToPath } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
+import { evidenceOf, guardEvidenceOf, headerOf, type Pass } from "./testing/runbook-evidence.ts"
 import {
+  COMPLETE_TIMEOUT,
   countsOf,
   describeVerdict,
   everyScenarioOf,
@@ -12,22 +14,26 @@ import {
   isExpected,
   isFullSweep,
   jobsOf,
-  oneIn,
   placesOf,
   reachOf,
   runMutants,
   runScenario,
+  sampleProblemsOf,
   scriptOf,
   shardFrom,
-  shardOf,
+  sharesOf,
   STEPS,
   subsetOf,
+  sweepTimeoutOf,
   textOf,
+  TIMEOUT,
   toolScenariosOf,
+  TRACED,
   unprovenExcuses,
   type Job,
   type MutantClass,
   type Scenario,
+  type Share,
   type Verdict,
 } from "./testing/runbook-mutants.ts"
 import { blockOf, readRunbook, rehearse, type Rehearsal } from "./testing/runbook.ts"
@@ -36,11 +42,9 @@ const guide = readFileSync(
   fileURLToPath(new URL("../../../aicontext/infraestrutura.md", import.meta.url)),
   "utf8"
 )
-const TIMEOUT = 600_000
 // Proves the shortcuts of the sweep, which takes much longer. Only the CI sets it, in every part
 // (aicontext/testes.md).
 const IS_COMPLETE = process.env.PORTFOLIO_RUNBOOK_MUTANTS === "all"
-const COMPLETE_TIMEOUT = 7_200_000
 
 // Takes minutes, so it stays out of the unit suite: thousands of wrong versions of the guide, each one
 // run like the right one in runbook.test.ts, for two restorations in a row. The class of each one is
@@ -50,24 +54,42 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   const { sh } = readRunbook(guide)
   let jobs: Job[]
   let every: Scenario[]
+  let share: Share
   const of = (name: MutantClass): Job[] => jobs.filter((job) => job.class === name)
   const shard = shardFrom(process.env)
   const say = (text: string): void => {
     process.stderr.write(`runbook mutants, part ${shard.index} of ${shard.total}: ${text}\n`)
   }
-  // At once, because a part that the deadline of the job stops reports nothing at the end.
-  const onVerdict = (verdict: Verdict): void => {
-    if (!isExpected(verdict)) say(`UNEXPECTED ${describeVerdict(verdict)}`)
-    else if (verdict.byDeadline) say(describeVerdict(verdict))
+  // One line for each proof, which runbook-evidence.ts checks in the log without this test.
+  const prove = (line: string): void => {
+    if (IS_COMPLETE) process.stderr.write(`${line}\n`)
   }
+  // At once, because a part that the deadline of the job stops reports nothing at the end.
+  const reportOf =
+    (pass: Exclude<Pass, "guard">) =>
+    (verdict: Verdict): void => {
+      prove(evidenceOf(verdict, pass, shard))
+      if (!isExpected(verdict)) say(`UNEXPECTED ${pass}: ${describeVerdict(verdict)}`)
+      else if (verdict.byDeadline) say(`${pass}: ${describeVerdict(verdict)}`)
+    }
   const unexpected = (verdicts: readonly Verdict[]): string[] =>
     verdicts
       .filter((verdict) => !isExpected(verdict))
       .map(describeVerdict)
       .sort()
+  const everyOf = (job: Job): readonly Scenario[] => everyScenarioOf(job, rehearsal)
   const runsOf = (verdicts: readonly Verdict[]): number =>
-    verdicts.reduce((total, { runs }) => total + runs, 0)
+    verdicts.reduce((total, { ran }) => total + ran.length, 0)
+  // What a scenario costs in the CI, to divide the sweep again. The second time of a scenario that did
+  // not end takes time and is not another pair.
+  const costOf = (verdicts: readonly Verdict[], since: number): string => {
+    const repeated = verdicts.reduce((total, one) => total + one.repeated, 0)
+    return `${runsOf(verdicts)} runs (${repeated} repeated after a deadline) in ${secondsFrom(since)}`
+  }
+  const secondsFrom = (since: number): string =>
+    `${((performance.now() - since) / 1000).toFixed(1)} s`
   beforeAll(async () => {
+    const since = performance.now()
     rehearsal = await rehearse(guide)
     every = [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES]
     jobs = jobsOf(guide, rehearsal)
@@ -75,18 +97,25 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
     say(
       `${jobs.length} in all: ${structural} structural, ${harmful} harmful, ${equivalent} equivalent`
     )
+    const shares = sharesOf(jobs, everyOf, shard.total)
+    share = shares[shard.index - 1]!
+    const all = shares.reduce((total, { load }) => total + load, 0)
+    prove(headerOf(guide, jobs, shard))
+    say(`expected load: ${share.load} of ${all} scenarios; rehearsal in ${secondsFrom(since)}`)
   }, TIMEOUT)
   afterAll(() => rehearsal?.dispose())
 
   it(
     "accepts the text without a mistake, written as the mutants are",
     async () => {
+      const since = performance.now()
       const problems: string[] = []
       const script = scriptOf(textOf(sh[0]!))
       await inParallel(every, async (scenario) => {
         const block = textOf(sh[blockOf(scenario.id)]!)
         problems.push(...(await runScenario(rehearsal, scenario, { script, block })))
       })
+      say(`right text: ${every.length} runs in ${secondsFrom(since)}`)
       expect(problems).toEqual([])
       expect(FAILURES.length).toBeGreaterThan(500)
     },
@@ -98,6 +127,7 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   it.runIf(shard.index === 1)(
     "knows every function that each scenario runs",
     async () => {
+      const since = performance.now()
       const reach = reachOf(guide)
       const missed: string[] = []
       const ran = new Set<string>()
@@ -108,6 +138,7 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
           if (reach.distance(id, name) === null) missed.push(`${id} runs ${name}`)
         }
       })
+      say(`trace: ${TRACED} runs in ${secondsFrom(since)}`)
       expect([...new Set(missed)]).toEqual([])
       expect(reach.names.filter((name) => !ran.has(name))).toEqual([])
     },
@@ -118,18 +149,22 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
     const ids = (list: readonly Job[]): string[] => list.map(({ id }) => id).sort()
     expect(new Set(ids(jobs)).size).toBe(jobs.length)
     expect(ids([...of("structural"), ...of("harmful"), ...of("equivalent")])).toEqual(ids(jobs))
-    for (const total of [1, 2, 3, 4, 7, 16]) {
-      const parts = Array.from({ length: total }, (_, at) =>
-        shardFrom({
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(at + 1),
+    for (const total of [1, 2, 3, 4, 7, 8, 16]) {
+      const shares = sharesOf(jobs, everyOf, total)
+      for (let index = 1; index <= total; index += 1) {
+        const env = {
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: String(total),
-        })
-      )
-      for (const list of [of("harmful"), of("equivalent")]) {
-        expect(ids(parts.flatMap((part) => shardOf(list, part)))).toEqual(ids(list))
+        }
+        expect(shardFrom(env)).toEqual({ index, total })
       }
+      expect(shares).toHaveLength(total)
+      expect(ids(shares.flatMap((one) => one.structural))).toEqual(ids(of("structural")))
+      expect(ids(shares.flatMap((one) => one.harmful))).toEqual(ids(of("harmful")))
+      expect(ids(shares.flatMap((one) => one.equivalent))).toEqual(ids(of("equivalent")))
     }
-    expect(shardOf(jobs, shardFrom({}))).toEqual(jobs)
+    expect(shardFrom({})).toEqual({ index: 1, total: 1 })
+    for (const job of share.structural) prove(guardEvidenceOf(job, shard))
     for (const [index, total] of [
       ["0", "2"],
       ["3", "2"],
@@ -151,11 +186,12 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
     "sees every removal, exchange and change of order",
     async () => {
       const harmful = of("harmful")
-      const mine = shardOf(isFullSweep(process.env) ? harmful : subsetOf(harmful), shard)
-      const verdicts = await runMutants(rehearsal, mine, { onVerdict })
+      const mine = isFullSweep(process.env) ? share.harmful : subsetOf(harmful)
+      const since = performance.now()
+      const verdicts = await runMutants(rehearsal, mine, { onVerdict: reportOf("sweep") })
       const byDeadline = verdicts.filter((verdict) => verdict.byDeadline)
       say(
-        `harmful: ${mine.length} of ${harmful.length} in ${runsOf(verdicts)} runs, survived: ${unexpected(verdicts).length}, only by the deadline: ${byDeadline.length}`
+        `harmful: ${mine.length} of ${harmful.length} in ${costOf(verdicts, since)}, survived: ${unexpected(verdicts).length}, only by the deadline: ${byDeadline.length}`
       )
       expect(verdicts).toHaveLength(mine.length)
       expect(unexpected(verdicts)).toEqual([])
@@ -166,10 +202,8 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
       expect(unprovenExcuses(jobs)).toEqual([])
       expect(harmful.length).toBeGreaterThan(2_000)
     },
-    TIMEOUT
+    sweepTimeoutOf(process.env)
   )
-
-  const everyOf = (job: Job): readonly Scenario[] => everyScenarioOf(job, rehearsal)
 
   it("covers every function and every block when a local run takes only the sample", () => {
     const subset = subsetOf(of("harmful"))
@@ -181,13 +215,15 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   it.runIf(IS_COMPLETE)(
     "finds no scenario that tells a harmless mutant from the right version",
     async () => {
-      const mine = shardOf(of("equivalent"), shard)
+      const mine = share.equivalent
+      const since = performance.now()
       const pairs = mine.reduce((total, { scenarios }) => total + scenarios.length, 0)
-      const verdicts = await runMutants(rehearsal, mine, { onVerdict })
+      const verdicts = await runMutants(rehearsal, mine, { onVerdict: reportOf("sweep") })
       say(
-        `equivalent: ${mine.length} of ${of("equivalent").length} in ${runsOf(verdicts)} of ${pairs} runs, told: ${unexpected(verdicts).length}`
+        `equivalent: ${mine.length} of ${of("equivalent").length} for ${pairs} pairs, ${costOf(verdicts, since)}, told: ${unexpected(verdicts).length}`
       )
       expect(unexpected(verdicts)).toEqual([])
+      expect(pairs).toBeGreaterThan(0)
       expect([verdicts.length, runsOf(verdicts)]).toEqual([mine.length, pairs])
     },
     COMPLETE_TIMEOUT
@@ -196,27 +232,22 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   it.runIf(IS_COMPLETE)(
     "gives the same verdict with every scenario as with the ones that reach the function",
     async () => {
-      // One in each 20 of those that run, told or not. The structural ones do not count, or the
-      // sample would be smaller than it says.
-      const chosen = [...oneIn(20, of("harmful")), ...oneIn(20, of("equivalent"))]
-      const sample = shardOf(chosen, shard)
-      const near = await runMutants(rehearsal, sample)
+      const { sample } = share
+      let since = performance.now()
+      const near = await runMutants(rehearsal, sample, { onVerdict: reportOf("near") })
+      const nearCost = costOf(near, since)
+      since = performance.now()
       const all = await runMutants(rehearsal, sample, {
         scenariosOf: (job) => [...everyOf(job)].reverse(),
+        onVerdict: reportOf("every"),
       })
-      const byId = new Map(all.map((verdict) => [verdict.job.id, verdict]))
-      const different = near.flatMap((one) => {
-        const other = byId.get(one.job.id)!
-        return (one.witness === null) === (other.witness === null)
-          ? []
-          : [`${describeVerdict(one)} | with every scenario: ${describeVerdict(other)}`]
-      })
+      const problems = sampleProblemsOf(sample, near, all)
+      const { harmful, equivalent } = countsOf(sample)
       say(
-        `sample: ${sample.length} of ${chosen.length} in ${runsOf(near)} and ${runsOf(all)} runs, survived: ${near.filter(({ witness }) => witness === null).length}, different: ${different.length}`
+        `sample: ${harmful} harmful and ${equivalent} equivalent, near: ${nearCost}, every: ${costOf(all, since)}, problems: ${problems.length}`
       )
-      for (const text of different) say(`UNEXPECTED ${text}`)
-      expect(different.sort()).toEqual([])
-      expect(byId.size).toBe(sample.length)
+      expect(sample.length).toBeGreaterThan(0)
+      expect(problems).toEqual([])
     },
     COMPLETE_TIMEOUT
   )

@@ -959,8 +959,8 @@ const compareHazard = (outcome: Outcome, hazard: Hazard): string[] => {
 }
 
 const SCRIPT = "home/portfolio-restore.sh"
-export const blockOf = (step: string): number =>
-  expectedRunbook(CYCLES[0]!).findIndex(({ id }) => id === step)
+const STEP_IDS = expectedRunbook(CYCLES[0]!).map(({ id }) => id)
+export const blockOf = (step: string): number => STEP_IDS.indexOf(step)
 const archiveOf = ({ id }: Cycle): string => `home/portfolio-restore-${id}.sh`
 const INITIAL = { unit: "loaded", enabled: "yes", "service-postgres": OLD_VOLUME }
 

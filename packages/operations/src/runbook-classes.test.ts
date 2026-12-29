@@ -3,26 +3,43 @@ import { fileURLToPath } from "node:url"
 
 import { describe, expect, it } from "vitest"
 
+import {
+  evidenceOf,
+  evidenceProblems,
+  guardEvidenceOf,
+  headerOf,
+} from "./testing/runbook-evidence.ts"
 import { GUARDS, rejectionsOf } from "./testing/runbook-guards.ts"
 import {
   CLASSES,
   classifiedOf,
   countsOf,
+  COMPLETE_TIMEOUT,
   describeVerdict,
+  everyScenarioOf,
+  HARMFUL_RUNS,
   isExpected,
+  jobsOf,
   mutantsOf,
   oneIn,
   runMutants,
+  sampleProblemsOf,
+  scenarioNameOf,
   scriptOf,
-  shardOf,
+  sharesOf,
+  sweepTimeoutOf,
   textOf,
+  TIMEOUT,
+  TRACED,
   unprovenExcuses,
   type Classified,
   type Job,
   type MutantClass,
   type Scenario,
+  type Share,
+  type Verdict,
 } from "./testing/runbook-mutants.ts"
-import { CYCLES } from "./testing/runbook-expected.ts"
+import { CYCLES, expectedRunbook } from "./testing/runbook-expected.ts"
 import { readRunbook, type Rehearsal } from "./testing/runbook.ts"
 
 const guide = readFileSync(
@@ -178,15 +195,6 @@ describe(
       expect(unprovenExcuses(all)).toHaveLength(1)
     })
 
-    it("divides each class between the machines without losing or repeating a mutant", () => {
-      for (const total of [1, 3, 7]) {
-        const parts = Array.from({ length: total }, (_, at) =>
-          CLASSES.flatMap((name) => shardOf(of(name), { index: at + 1, total }))
-        ).flat()
-        expect(parts.map(({ id }) => id).sort()).toEqual(mutants.map(({ id }) => id).sort())
-      }
-    })
-
     it("takes the independent sample from each class that runs, and not from the structural one", () => {
       for (const name of ["harmful", "equivalent"] as const) {
         expect(oneIn(20, of(name))).toHaveLength(Math.ceil(of(name).length / 20))
@@ -196,15 +204,99 @@ describe(
   }
 )
 
+// As many uses of the file tools as a block has, more or less: they only make the costs different.
+const uses = expectedRunbook(CYCLES[0]!).map(({ id }, at) => [id, Array(at % 23).fill("cat")])
+const simulated = { tools: new Map(uses as Array<[string, string[]]>) } as unknown as Rehearsal
+const jobs = jobsOf(guide, simulated)
+const everyOf = (job: Job): readonly Scenario[] => everyScenarioOf(job, simulated)
+const ids = (list: readonly Classified[]): string[] => list.map(({ id }) => id).sort()
+const jobsIn = (name: MutantClass): Job[] => jobs.filter((job) => job.class === name)
+const sampled = [...oneIn(20, jobsIn("harmful")), ...oneIn(20, jobsIn("equivalent"))]
+
+describe("scenarios of a mutant", { timeout: 30_000 }, () => {
+  it("has at least one for each mutant that runs, and never the same one twice", () => {
+    const lists = new Map(jobs.map(({ scenarios, label }) => [scenarios, label]))
+    for (const [scenarios, label] of lists) {
+      const names = scenarios.map(scenarioNameOf)
+      expect(names.length, label).toBeGreaterThan(0)
+      expect(new Set(names).size, label).toBe(names.length)
+    }
+    const all = jobs.find(({ change }) => change.script !== undefined)!
+    expect(new Set(everyOf(all).map(scenarioNameOf)).size).toBe(everyOf(all).length)
+  })
+
+  it("finds every scenario again without the list that the sample puts to the proof", () => {
+    for (const job of sampled) {
+      const names = new Set(everyOf({ ...job, scenarios: [] }).map(scenarioNameOf))
+      expect(
+        job.scenarios.filter((one) => !names.has(scenarioNameOf(one))),
+        job.label
+      ).toEqual([])
+    }
+    // A mistake in a block only runs in its step.
+    const block = jobs.find(({ change, step }) => change.block !== undefined && step === "load")!
+    expect(new Set(everyOf(block).map(({ id }) => id))).toEqual(new Set(["load"]))
+    expect(everyOf(block)).toHaveLength(block.scenarios.length)
+  })
+})
+
+// Each part of the CI runs its share, and the shares only depend on the guide.
+describe("shares of the sweep", { timeout: 30_000 }, () => {
+  it("gives every proof to one part, whatever the number of parts", () => {
+    for (const total of [1, 3, 8, 16, 999]) {
+      const shares = sharesOf(jobs, everyOf, total)
+      expect(shares).toHaveLength(total)
+      expect(ids(shares.flatMap(({ structural }) => structural))).toEqual(ids(jobsIn("structural")))
+      expect(ids(shares.flatMap(({ harmful }) => harmful))).toEqual(ids(jobsIn("harmful")))
+      expect(ids(shares.flatMap(({ equivalent }) => equivalent))).toEqual(ids(jobsIn("equivalent")))
+      expect(ids(shares.flatMap(({ sample }) => sample))).toEqual(ids(sampled))
+    }
+    const [all] = sharesOf(jobs, everyOf, 1)
+    expect(all!.harmful).toEqual(jobsIn("harmful"))
+  })
+
+  it("balances the parts of the CI by what they run, with the trace in the first one", () => {
+    const shares = sharesOf(jobs, everyOf, 8)
+    const loads = shares.map(({ load }) => load)
+    expect(Math.max(...loads) - Math.min(...loads)).toBeLessThanOrEqual(HARMFUL_RUNS)
+    for (const { harmful, equivalent, sample } of shares) {
+      for (const list of [harmful, equivalent, sample]) expect(list.length).toBeGreaterThan(0)
+    }
+    // The cost of a survivor is known: every scenario that gets to it, and in the sample all of them.
+    const sum = (list: readonly number[]): number => list.reduce((total, one) => total + one, 0)
+    const known = sum([
+      TRACED,
+      ...jobsIn("equivalent").map(({ scenarios }) => scenarios.length),
+      ...oneIn(20, jobsIn("equivalent")).map((job) => job.scenarios.length + everyOf(job).length),
+    ])
+    const estimated = sum(loads) - known
+    expect(estimated).toBeGreaterThanOrEqual(jobsIn("harmful").length * HARMFUL_RUNS)
+    expect(sharesOf(jobs, everyOf, 8).map((share) => ids(share.harmful))).toEqual(
+      shares.map((share) => ids(share.harmful))
+    )
+  })
+
+  it("gives more time to the harmful ones only in the complete sweep of the CI", () => {
+    const sharded = {
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "1",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
+    }
+    expect(sweepTimeoutOf({ ...sharded, PORTFOLIO_RUNBOOK_MUTANTS: "all" })).toBe(COMPLETE_TIMEOUT)
+    expect(sweepTimeoutOf({})).toBe(TIMEOUT)
+    expect(sweepTimeoutOf(sharded)).toBe(TIMEOUT)
+    expect([TIMEOUT, COMPLETE_TIMEOUT]).toEqual([600_000, 7_200_000])
+  })
+})
+
 // The one that runs the mutants, over a rehearsal that answers what the test says.
 describe("verdict of a mutant", () => {
   const cycle = CYCLES[0]!
-  const scenarios: Scenario[] = [
+  const scenarios: [Scenario, Scenario, Scenario] = [
     { cycle, id: "load" },
     { cycle, id: "load", failAt: 2 },
     { cycle, id: "load", failTool: 1 },
   ]
-  const jobOf = (name: MutantClass): Job => ({ ...of(name)[0]!, scenarios })
+  const jobOf = (name: MutantClass): Job => ({ ...jobsIn(name)[0]!, scenarios })
   const rehearsalOf = (
     answers: Partial<Record<"check" | "checkFailure" | "checkTool", string[]>>
   ) => {
@@ -222,17 +314,63 @@ describe("verdict of a mutant", () => {
     const [verdict] = await runMutants(rehearsalOf({}), [job], {
       onVerdict: (one) => seen.push(describeVerdict(one)),
     })
-    expect(verdict).toMatchObject({ runs: 3, witness: null, byDeadline: false })
+    expect(verdict).toMatchObject({ repeated: 0, witness: null, byDeadline: false })
     expect(isExpected(verdict!)).toBe(false)
-    expect(seen).toEqual([`${job.id} harmful, survived 3 scenarios: ${job.label}`])
+    expect(seen).toEqual([`${job.id} harmful, survived 3 of 3 scenarios: ${job.label}`])
     const [equivalent] = await runMutants(rehearsalOf({}), [jobOf("equivalent")])
     expect(isExpected(equivalent!)).toBe(true)
+  })
+
+  it("accepts a survivor only after every scenario that it owes, once each", async () => {
+    const job = jobOf("equivalent")
+    const verdictOf = async (planned: readonly Scenario[]): Promise<Verdict> =>
+      (await runMutants(rehearsalOf({}), [job], { scenariosOf: () => planned }))[0]!
+    const whole = await verdictOf(scenarios)
+    expect(isExpected(whole)).toBe(true)
+    // Nothing to run is not a proof.
+    expect(isExpected(await verdictOf([]))).toBe(false)
+    expect(isExpected(await verdictOf([scenarios[0], scenarios[0]]))).toBe(false)
+    const twice = [scenarios[0], scenarios[0]]
+    expect(isExpected({ ...whole, planned: twice, ran: twice })).toBe(false)
+    expect(isExpected({ ...whole, ran: scenarios.slice(1) })).toBe(false)
+    expect(isExpected({ ...whole, ran: [scenarios[0], scenarios[0], scenarios[1]] })).toBe(false)
+    expect(describeVerdict({ ...whole, ran: scenarios.slice(1) })).toContain("survived 2 of 3")
+    expect(isExpected({ ...whole, job: jobOf("structural") })).toBe(false)
+  })
+
+  it("sees in the wide pass the scenario that the near one lost", async () => {
+    // The scenario that tells it is a failure of a command, and the list of the mutant lost it.
+    const block = jobs.find(
+      (one) => one.class === "harmful" && one.change.block !== undefined && one.step === "load"
+    )!
+    const lost: Job = {
+      ...block,
+      scenarios: block.scenarios.filter(({ failAt }) => failAt === undefined),
+    }
+    expect(lost.scenarios.length).toBeLessThan(block.scenarios.length)
+    const tells = rehearsalOf({ checkFailure: ["goes on"] })
+    const near = await runMutants(tells, [lost])
+    const all = await runMutants(tells, [lost], { scenariosOf: everyOf })
+    expect([near[0]!.witness, all[0]!.witness?.scenario.failAt]).toEqual([null, 1])
+    expect(sampleProblemsOf([lost], near, all)).toEqual([`near: ${describeVerdict(near[0]!)}`])
+  })
+
+  it("compares both passes with the class, not only with each other", async () => {
+    const job = jobOf("equivalent")
+    const told = await runMutants(rehearsalOf({ check: ["exit 1"] }), [job])
+    expect(sampleProblemsOf([job], told, told)).toHaveLength(2)
+    const survived = await runMutants(rehearsalOf({}), [job])
+    expect(sampleProblemsOf([job], survived, survived)).toEqual([])
+    expect(sampleProblemsOf([job], survived, [])).toEqual([`every: ${job.id} has 0 verdicts`])
+    expect(sampleProblemsOf([job], [...survived, ...survived], survived)).toEqual([
+      `near: ${job.id} has 2 verdicts`,
+    ])
   })
 
   it("names the scenario that tells an equivalent, and does not change its class", async () => {
     const job = jobOf("equivalent")
     const [verdict] = await runMutants(rehearsalOf({ checkFailure: ["goes on\nwith more"] }), [job])
-    expect(verdict).toMatchObject({ runs: 2, byDeadline: false })
+    expect(verdict).toMatchObject({ byDeadline: false })
     expect(verdict!.job.class).toBe("equivalent")
     expect(isExpected(verdict!)).toBe(false)
     expect(describeVerdict(verdict!)).toBe(
@@ -242,7 +380,103 @@ describe("verdict of a mutant", () => {
 
   it("keeps apart what only the deadline told", async () => {
     const [verdict] = await runMutants(rehearsalOf({ check: ["did not end"] }), [jobOf("harmful")])
-    expect(verdict).toMatchObject({ runs: 1, byDeadline: true })
+    // The second time is not another pair of the sweep.
+    expect(verdict).toMatchObject({ repeated: 1, byDeadline: true })
     expect(describeVerdict(verdict!)).toContain("told only by the deadline in")
+  })
+
+  it("runs again what did not end, and believes the second time", async () => {
+    let times = 0
+    const slow = {
+      ...rehearsalOf({}),
+      check: () => Promise.resolve((times += 1) === 1 ? ["did not end"] : []),
+    } as Rehearsal
+    const [verdict] = await runMutants(slow, [jobOf("equivalent")])
+    expect(times).toBe(2)
+    expect(verdict).toMatchObject({ repeated: 1, witness: null, byDeadline: false })
+  })
+})
+
+// The lines that the CI writes, checked by something that is not the test that wrote them.
+describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
+  const verdictOf = (job: Job, planned: readonly Scenario[]): Verdict => ({
+    ...{ job, planned, repeated: 0, byDeadline: false },
+    ran: job.class === "equivalent" ? [...planned].reverse() : planned.slice(0, 1),
+    witness:
+      job.class === "equivalent" ? null : { scenario: planned[0]!, problem: "exit 1: SENTINEL" },
+  })
+  const shares = sharesOf(jobs, everyOf, 8)
+  const linesOf = (share: Share, at: number): string[] => {
+    const part = { index: at + 1, total: shares.length }
+    return [
+      headerOf(guide, jobs, part),
+      ...share.structural.map((job) => guardEvidenceOf(job, part)),
+      ...[...share.harmful, ...share.equivalent].map((job) =>
+        evidenceOf(verdictOf(job, job.scenarios), "sweep", part)
+      ),
+      ...share.sample.flatMap((job) => [
+        evidenceOf(verdictOf(job, job.scenarios), "near", part),
+        evidenceOf(verdictOf(job, everyOf(job)), "every", part),
+      ]),
+    ]
+  }
+  // As in the log of GitHub, with the time before each line and other text between them.
+  const log = shares.flatMap(linesOf).map((line) => `2026-12-28T10:00:00.0000000Z ${line}`)
+  const problems = (lines: readonly string[]): string[] =>
+    evidenceProblems(guide, ["Run node scripts/suite-run.mts", ...lines].join("\n"), mutants)
+      .problems
+  const at = (pattern: RegExp): number => {
+    const found = log.findIndex((line) => pattern.test(line))
+    expect(found, String(pattern)).toBeGreaterThanOrEqual(0)
+    return found
+  }
+  const changed = (pattern: RegExp, from: RegExp, to: string): string[] =>
+    log.map((line, index) => (index === at(pattern) ? line.replace(from, to) : line))
+
+  it("proves the whole sweep from the lines alone", () => {
+    const { problems: found, deadlines, counts } = evidenceProblems(guide, log.join("\n"))
+    expect(found).toEqual([])
+    expect(deadlines).toEqual([])
+    expect(counts).toEqual({ ...countsOf(mutants), sample: sampled.length, parts: 8 })
+  })
+
+  it("is short and has nothing of what a scenario said", () => {
+    expect(log.length).toBeLessThan(5_500)
+    for (const line of log) {
+      expect(line.length).toBeLessThan(230)
+      expect(line).toMatch(/^\S+ runbook-evidence(?: [a-z]+=[\w:./,-]+)+$/)
+      expect(line).not.toContain("SENTINEL")
+    }
+  })
+
+  it.each<readonly [string, (lines: string[]) => string[], RegExp]>([
+    ["a missing mutant", () => log.filter((_, one) => one !== at(/sweep .*harmful/)), /has 0/],
+    ["a repeated mutant", () => [...log, log[at(/sweep .*equivalent/)]!], /has 2/],
+    ["a missing guard", () => log.filter((_, one) => one !== at(/pass=guard/)), /has 0/],
+    ["a missing pass", () => log.filter((_, one) => one !== at(/pass=every/)), /has 0/],
+    ["a missing part", () => log.filter((line) => !/part=7\/8/.test(line)), /part 7/],
+    ["another division", () => changed(/part=2\/8/, /2\/8/, "2/9"), /divisions/],
+    [
+      "another guide",
+      () => changed(/part=3\/8 guide=/, /guide=\w+/, "guide=0123456789ab"),
+      /guide/,
+    ],
+    ["another class", () => changed(/sweep .*equivalent/, /=equivalent/, "=harmful"), /class/],
+    ["no witness", () => changed(/sweep .*harmful/, /witness=\S+/, "witness=none"), /witness/],
+    ["an unknown witness", () => changed(/sweep .*harmful/, /:\w+$/, ":000000000000"), /witness/],
+    ["nothing to run", () => changed(/sweep .*equivalent/, /pairs=\S+/, "pairs=0/0"), /pairs/],
+    ["a pair less", () => changed(/every .*equivalent/, /pairs=\d+/, "pairs=1"), /pairs/],
+    ["other pairs", () => changed(/near .*equivalent/, /set=\w+/, "set=0123456789ab"), /pairs/],
+    ["another guard", () => changed(/pass=guard/, /guards=\S+/, "guards=none"), /guard/],
+  ])("refuses %s", (_name, change, expected) => {
+    expect(problems(change([...log])).join("\n")).toMatch(expected)
+  })
+
+  it("keeps in sight what only the deadline told", () => {
+    const line = changed(/sweep .*harmful/, /deadline=no/, "deadline=yes")
+    const { problems: found, deadlines } = evidenceProblems(guide, line.join("\n"), mutants)
+    expect(found).toEqual([])
+    expect(deadlines).toHaveLength(1)
+    expect(deadlines[0]).toMatch(/^[0-9a-f]{12} sweep, part \d\/8: /)
   })
 })

@@ -314,10 +314,12 @@ export const jobsOf = (guide: string, rehearsal: Rehearsal): Job[] => {
     known.set(name, found)
     return found
   }
+  const steps = new Map(
+    expectedRunbook(CYCLES[0]!).map(({ id: step }) => [step, every.filter(({ id }) => id === step)])
+  )
   return classifiedOf(guide).map((one) => ({
     ...one,
-    scenarios:
-      one.name === undefined ? every.filter(({ id }) => id === one.step) : scenariosOf(one.name),
+    scenarios: one.name === undefined ? steps.get(one.step)! : scenariosOf(one.name),
   }))
 }
 const KINDS = ["line", "order", "word", "swap"] as const
@@ -340,13 +342,15 @@ export const placesOf = (guide: string): string[] => {
     .map(({ id }) => `"${id}"`)
   return [...blocks, ...reachOf(guide).names, "values"].sort()
 }
+// Every scenario of the step for a mistake in a block, which nothing else runs, and all of them for
+// one in the script. It never looks at the list of the mutant: the sample puts that list to the proof.
 export const everyScenarioOf = (
-  { change, scenarios }: Job,
+  { change, step }: Classified,
   rehearsal: Rehearsal
 ): readonly Scenario[] =>
-  change.script === undefined
-    ? scenarios
-    : [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES].filter(({ id }) => id !== "script")
+  [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES].filter(({ id }) =>
+    change.script === undefined ? id === step : id !== "script"
+  )
 
 // Mutants that no scenario has to tell, and why. A list only proposes, and its proof decides: with
 // "guard", the guard rejects the changed text; with "survival", the CI runs every scenario that gets
@@ -552,8 +556,8 @@ export const unprovenExcuses = (all: readonly Classified[]): string[] => {
   ])
 }
 
-// A part of the work for each machine, always the same one: the item at position p goes to the part
-// (p mod total) + 1. Without the variables, one machine has it all.
+// A part of the work for each machine, always the same one. Without the variables, one machine has it
+// all.
 export type Shard = { index: number; total: number }
 export const isSharded = (env: Readonly<Record<string, string | undefined>>): boolean =>
   env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX !== undefined ||
@@ -579,12 +583,78 @@ export const shardFrom = (env: Readonly<Record<string, string | undefined>>): Sh
   }
   return { index: Number(index), total: Number(total) }
 }
-export const shardOf = <T>(items: readonly T[], { index, total }: Shard): T[] =>
-  items.filter((_, position) => position % total === index - 1)
+
+// A time limit for each test. Only the complete sweep of the CI has more, because one of its parts runs
+// hundreds of harmful mutants; the job of the CI ends it before (scripts/suite-projects.mts).
+export const TIMEOUT = 600_000
+export const COMPLETE_TIMEOUT = 7_200_000
+export const sweepTimeoutOf = (env: Readonly<Record<string, string | undefined>>): number =>
+  env.PORTFOLIO_RUNBOOK_MUTANTS === "all" ? COMPLETE_TIMEOUT : TIMEOUT
 
 // One item in each `size`, for the proofs that are too long for all of them.
 export const oneIn = <T>(size: number, items: readonly T[]): T[] =>
   items.filter((_, at) => at % size === 0)
+
+// One in each 20 of each class that runs, told or not. The structural ones do not count, or the sample
+// would be smaller than it says.
+export const sampleOf = <T extends Classified>(all: readonly T[]): T[] =>
+  (["harmful", "equivalent"] as const).flatMap((name) =>
+    oneIn(
+      20,
+      all.filter((one) => one.class === name)
+    )
+  )
+
+// What a part runs. The cost is counted in scenarios.
+export type Share = Record<MutantClass, Job[]> & { sample: Job[]; load: number }
+// Nobody knows before the run which scenario tells a harmful mutant. These two are what one costs on
+// average, by the measurements in aicontext/testes.md; they balance the parts and leave nothing out.
+export const HARMFUL_RUNS = 20
+export const SAMPLED_HARMFUL_RUNS = 170
+// The scenarios of the test that only the first part runs.
+export const TRACED = [...STEPS, ...FAILURES].filter(({ id }) => id !== "script").length
+
+// Divides the whole sweep: the most expensive first, always to the part with the least to do. A
+// survivor goes through all of its scenarios, and in the sample through every scenario too.
+export const sharesOf = (
+  jobs: readonly Job[],
+  everyOf: (job: Job) => readonly Scenario[],
+  total: number
+): Share[] => {
+  const harmful = jobs.filter((job) => job.class === "harmful")
+  const equivalent = jobs.filter((job) => job.class === "equivalent")
+  const parts = Array.from({ length: total }, (_, at) => ({
+    load: at === 0 ? TRACED : 0,
+    harmful: new Set<Job>(),
+    equivalent: new Set<Job>(),
+    sample: new Set<Job>(),
+  }))
+  const sample = sampleOf(jobs)
+  const work = [
+    ...equivalent.map((job) => ({ job, proof: "equivalent", cost: job.scenarios.length }) as const),
+    ...sample.map((job) => {
+      const cost =
+        job.class === "harmful" ? SAMPLED_HARMFUL_RUNS : job.scenarios.length + everyOf(job).length
+      return { job, proof: "sample", cost } as const
+    }),
+    ...harmful.map((job) => ({ job, proof: "harmful", cost: HARMFUL_RUNS }) as const),
+  ].sort((left, right) => right.cost - left.cost)
+  for (const { job, proof, cost } of work) {
+    const part = parts.reduce((least, one) => (one.load < least.load ? one : least))
+    part[proof].add(job)
+    part.load += cost
+  }
+  // In the order of the guide, where neighbours are told by the same scenarios.
+  const structural = jobs.filter((job) => job.class === "structural")
+  return parts.map((part, index) => ({
+    // These run no scenario: the part only asks the guard again.
+    structural: structural.filter((_, at) => at % total === index),
+    harmful: harmful.filter((job) => part.harmful.has(job)),
+    equivalent: equivalent.filter((job) => part.equivalent.has(job)),
+    sample: sample.filter((job) => part.sample.has(job)),
+    load: part.load,
+  }))
+}
 
 export const inParallel = async <T>(
   items: readonly T[],
@@ -600,12 +670,16 @@ export const inParallel = async <T>(
 // `witness` is the first scenario that told the mutant, and null when it survived all of them.
 export type Verdict = {
   job: Job
-  runs: number
+  // What it had to go through, and what it went through until the witness.
+  planned: readonly Scenario[]
+  ran: readonly Scenario[]
+  // How many of them ran again because they did not end. The second time is not another scenario.
+  repeated: number
   witness: { scenario: Scenario; problem: string } | null
   // Even the second time, the block did not end: this may be the machine and not the mistake.
   byDeadline: boolean
 }
-const nameOf = ({ cycle, id, hazard, failAt, failTool }: Scenario): string =>
+export const scenarioNameOf = ({ cycle, id, hazard, failAt, failTool }: Scenario): string =>
   [
     ...[cycle.id, id],
     ...(hazard ? [hazard.id] : []),
@@ -613,16 +687,44 @@ const nameOf = ({ cycle, id, hazard, failAt, failTool }: Scenario): string =>
     ...(failTool === undefined ? [] : [`failTool ${failTool}`]),
   ].join("/")
 // Enough to find the mutant and the scenario again without another sweep.
-export const describeVerdict = ({ job, runs, witness, byDeadline }: Verdict): string => {
+export const describeVerdict = ({ job, planned, ran, witness, byDeadline }: Verdict): string => {
   const answer =
     witness === null
-      ? `survived ${runs} scenarios`
-      : `told ${byDeadline ? "only by the deadline in" : "by"} ${nameOf(witness.scenario)} (${witness.problem.replace(/\s+/g, " ").slice(0, 160)})`
+      ? `survived ${ran.length} of ${planned.length} scenarios`
+      : `told ${byDeadline ? "only by the deadline in" : "by"} ${scenarioNameOf(witness.scenario)} (${witness.problem.replace(/\s+/g, " ").slice(0, 160)})`
   return `${job.id} ${job.class}, ${answer}: ${job.label}`
 }
+// Each scenario that it owes, once, and at least one: nothing to run proves nothing.
+const wentThroughAll = ({ planned, ran }: Verdict): boolean => {
+  const owed = new Set(planned.map(scenarioNameOf))
+  const done = new Set(ran.map(scenarioNameOf))
+  return (
+    planned.length > 0 &&
+    owed.size === planned.length &&
+    ran.length === planned.length &&
+    [...owed].every((name) => done.has(name))
+  )
+}
 // The class says what must happen, and the verdict never changes the class.
-export const isExpected = ({ job, witness }: Verdict): boolean =>
-  (witness === null) === (job.class === "equivalent")
+export const isExpected = (verdict: Verdict): boolean => {
+  const { job, witness } = verdict
+  if (job.class === "harmful") return witness !== null
+  return job.class === "equivalent" && witness === null && wentThroughAll(verdict)
+}
+// What is wrong with the two passes of the sample: with its own scenarios and with every one. Both
+// must say what the class says, so two equal mistakes do not hide each other.
+export const sampleProblemsOf = (
+  sample: readonly Job[],
+  near: readonly Verdict[],
+  every: readonly Verdict[]
+): string[] =>
+  Object.entries({ near, every }).flatMap(([pass, verdicts]) =>
+    sample.flatMap(({ id }) => {
+      const own = verdicts.filter(({ job }) => job.id === id)
+      if (own.length !== 1) return [`${pass}: ${id} has ${own.length} verdicts`]
+      return isExpected(own[0]!) ? [] : [`${pass}: ${describeVerdict(own[0]!)}`]
+    })
+  )
 
 // Runs each mutant until a scenario tells it. What saw the last mistakes in the same place comes
 // first, which changes the time and never which scenarios a survivor went through.
@@ -646,24 +748,27 @@ export const runMutants = async (
   }
   await inParallel(jobs, async (job) => {
     const { change, place } = job
-    const scenarios = scenariosOf(job)
-    const first = (useful.get(place) ?? []).filter((one) => scenarios.includes(one))
-    let runs = 0
-    for (const one of new Set([...first, ...scenarios])) {
-      runs += 1
+    const planned = scenariosOf(job)
+    const first = (useful.get(place) ?? []).filter((one) => planned.includes(one))
+    const ran: Scenario[] = []
+    let repeated = 0
+    for (const one of new Set([...first, ...planned])) {
+      ran.push(one)
       let found = await runScenario(rehearsal, one, change)
       let byDeadline = false
       // A machine without time to spare is not a mistake of the guide.
       if (found.some((text) => text.includes("did not end"))) {
+        repeated += 1
         found = await runScenario(rehearsal, one, change)
         byDeadline = found.some((text) => text.includes("did not end"))
       }
       if (found.length === 0) continue
       const others = (useful.get(place) ?? []).filter((other) => other !== one)
       useful.set(place, [one, ...others])
-      return answer({ job, runs, witness: { scenario: one, problem: found[0]! }, byDeadline })
+      const witness = { scenario: one, problem: found[0]! }
+      return answer({ job, planned, ran, repeated, witness, byDeadline })
     }
-    answer({ job, runs, witness: null, byDeadline: false })
+    answer({ job, planned, ran, repeated, witness: null, byDeadline: false })
   })
   return verdicts
 }
