@@ -5,6 +5,11 @@
 import { isDeepStrictEqual } from "node:util"
 
 import { FIREWALL_SUBNETS } from "../firewall/validate.mts"
+import {
+  isTestContentReference,
+  releaseImageProblem,
+  type InspectedImage,
+} from "../deploy/image-content.mts"
 import { composeTexts, hostVariables, literalSecrets } from "./literal-secrets.mts"
 
 type ComposeService = {
@@ -486,6 +491,9 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (service.build !== undefined) add(`service ${name} must not build images in production`)
     if (typeof service.image !== "string" || !DIGEST_IMAGE.test(service.image)) {
       add(`service ${name} image must be pinned by @sha256 digest`)
+    }
+    if (isTestContentReference(String(service.image))) {
+      add(`service ${name} must not run the image with test content`)
     }
     if (!securityOptions.includes("no-new-privileges:true")) {
       add(`service ${name} must set no-new-privileges`)
@@ -1057,6 +1065,19 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
 
   return errors
 }
+
+// The render has only the reference of each image. This checks the image that `inspect` found for it,
+// with the same rule that the operator CLI applies before it starts or reactivates a slot.
+export const productionImageErrors = (
+  config: ComposeConfig,
+  inspect: (reference: string) => InspectedImage | undefined
+): string[] =>
+  Object.entries(config.services).flatMap(([name, { image = "" }]) => {
+    if (!REQUIRED_IMAGES[name]?.startsWith("PORTFOLIO_")) return []
+    const found = inspect(image)
+    const problem = found ? releaseImageProblem(image, found) : "was not inspected"
+    return problem ? [`service ${name}: image ${image} ${problem}`] : []
+  })
 
 // Without interpolation Compose keeps a list as a list. An item without "=", or a key without a value,
 // takes the host variable of the same name.

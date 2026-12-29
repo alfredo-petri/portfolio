@@ -565,7 +565,11 @@ const temporaryRoot = (t: TestContext): string => {
   return root
 }
 
-const verifyByCli = (root: string, { value, merged, manifest }: ReturnType<typeof makeRelease>) => {
+const verifyByCli = (
+  root: string,
+  { value, merged, manifest }: ReturnType<typeof makeRelease>,
+  extra: readonly string[] = []
+) => {
   const manifestPath = join(root, "release-manifest.intermediate.json")
   const descriptorPath = join(root, "release-descriptor.json")
   writeFileSync(manifestPath, serializeReleaseArtifact(manifest))
@@ -575,6 +579,7 @@ const verifyByCli = (root: string, { value, merged, manifest }: ReturnType<typeo
     [
       ...[join(import.meta.dirname, "release-oci.mts"), "verify", "--layout", merged],
       ...["--manifest", manifestPath, "--descriptor", descriptorPath],
+      ...extra,
     ],
     { encoding: "utf8" }
   )
@@ -607,6 +612,19 @@ describe("the image with test content is never a release image (CA-40)", () => {
     )
     assert.deepEqual([marked.status, marked.stdout], [1, ""])
     assert.match(marked.stderr, /web.*test content/)
+  })
+
+  it("refuses an option that the command would ignore", (t) => {
+    const root = temporaryRoot(t)
+    const release = makeRelease(root)
+    for (const [extra, refusal] of [
+      [["--content", "test"], /unknown option --content/],
+      [["--layout", release.merged], /option --layout is repeated/],
+    ] as const) {
+      const refused = verifyByCli(root, release, extra)
+      assert.deepEqual([refused.status, refused.stdout], [1, ""])
+      assert.match(refused.stderr, refusal)
+    }
   })
 
   it("finds the mark in any service, by its title too, whatever the manifest calls the image", (t) => {

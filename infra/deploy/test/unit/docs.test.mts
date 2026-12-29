@@ -37,6 +37,7 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       "recovery_slot_not_ready",
       "slot_observation_failed",
       "rollback_slot_not_ready",
+      "image_refused",
       "recovery_required",
       "service-unavailable",
       "active_slot_not_ready",

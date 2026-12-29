@@ -10,3 +10,32 @@ export const testContentMark = (labels: Readonly<Record<string, unknown>>): stri
   if (Object.hasOwn(labels, CONTENT_LABEL)) return CONTENT_LABEL
   return labels[TITLE_LABEL] === TEST_CONTENT_IMAGE ? TITLE_LABEL : undefined
 }
+
+// The name is only the first barrier: whoever has the image also checks its labels.
+export const isTestContentReference = (reference: string): boolean =>
+  reference
+    .replace(/@.*$/, "")
+    .split("/")
+    .some((segment) => segment.replace(/:.*$/, "") === TEST_CONTENT_IMAGE)
+
+export type InspectedImage = {
+  // What Docker calls RepoDigests: each repository@digest that this image was pulled by.
+  readonly digests: readonly string[]
+  readonly labels: Readonly<Record<string, unknown>>
+}
+
+// Why the image that Docker found for a pinned reference may not run, if there is a reason. Neither
+// the reference nor the service that uses it says what is inside, so both have to match the image.
+export const releaseImageProblem = (
+  reference: string,
+  image: InspectedImage
+): string | undefined => {
+  if (isTestContentReference(reference)) return "is the image with test content"
+  const digest = /@sha256:[0-9a-f]{64}$/.exec(reference)?.[0]
+  if (!digest) return "is not pinned by digest"
+  if (!image.digests.some((entry) => entry.endsWith(digest))) {
+    return "does not have the digest of its reference"
+  }
+  const mark = testContentMark(image.labels)
+  return mark ? `has test content (label ${mark})` : undefined
+}

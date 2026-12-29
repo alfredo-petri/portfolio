@@ -44,6 +44,7 @@ import {
   OrchestratorError,
   parseActiveSlotFromUpstreams,
   renderUpstreams,
+  IMAGE_REFUSED,
   ORPHAN_SLOT_CONTAINER,
   RECOVERY_REQUIRED,
   RECOVERY_SLOT_NOT_READY,
@@ -248,6 +249,10 @@ export type NginxEdgeOptions = {
   readonly paths: NginxPaths
   readonly controller: NginxController
   readonly runtime: EdgeSlotRuntime
+  // Called with a container that is about to get traffic without being started now, before anything
+  // changes: the draining one that a rollback reactivates, or the one that recover() adopts. It
+  // throws to refuse it.
+  readonly admit?: (instance: EdgeSlotInstance) => Promise<void>
   readonly timing: DeployTiming
   readonly pollIntervalMs?: number
   // For tests: what the deadlines of `timing` run on.
@@ -1111,6 +1116,19 @@ export class NginxEdgeOrchestrator {
     return moved
   }
 
+  private async admit(instance: EdgeSlotInstance): Promise<void> {
+    try {
+      await this.options.admit?.(instance)
+    } catch (error) {
+      const { service, slot, containerId } = instance
+      throw new OrchestratorError(
+        IMAGE_REFUSED,
+        `${service} slot ${slot} (${containerId}) must not receive traffic: ${messageOf(error)}`,
+        { service, slot, containerId }
+      )
+    }
+  }
+
   private observationFailure(instance: EdgeSlotInstance, error: unknown): OrchestratorError {
     const { service, slot, containerId } = instance
     return new OrchestratorError(
@@ -1238,6 +1256,7 @@ export class NginxEdgeOrchestrator {
             { service, slot: target, containerId: instance.containerId }
           )
         }
+        await this.admit(instance)
         return this.swapTo(service, states, {
           mode: "rollback",
           targetSlot: target,
@@ -1733,6 +1752,10 @@ export class NginxEdgeOrchestrator {
             )
           }
         }
+      }
+
+      for (const { service, destination, instance } of plans) {
+        if (destination !== activeSlotOf(states[service]) && instance) await this.admit(instance)
       }
 
       const adopted: EdgeSlotInstance[] = []

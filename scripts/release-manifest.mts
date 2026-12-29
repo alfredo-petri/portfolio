@@ -4,12 +4,14 @@ import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 
+import { isTestContentReference } from "../infra/deploy/image-content.mts"
 import {
   CI_RUN_REF_PATTERN,
   SHA256_PATTERN,
   UTC_PATTERN,
   createReleaseDescriptor,
   descriptorDigest,
+  parseOptions,
   type ReleaseDescriptor,
 } from "./release-descriptor.mts"
 
@@ -121,6 +123,9 @@ function assertRepository(name: string, value: unknown): asserts value is string
   }
   if (!REPOSITORY_PATTERN.test(value)) {
     throw new Error(`${name} must be a lowercase repository name`)
+  }
+  if (isTestContentReference(value)) {
+    throw new Error(`${name} must not be the image with test content`)
   }
 }
 
@@ -444,30 +449,23 @@ export const verifyReleaseManifestFile = ({
 
 const CLI = () => {
   const [command, ...rest] = process.argv.slice(2)
-  const args = new Map<string, string>()
-  for (let index = 0; index < rest.length; index += 2) {
-    const key = rest[index]
-    const value = rest[index + 1]
-    if (!key?.startsWith("--") || value === undefined) throw new Error("invalid argument list")
-    args.set(key.slice(2), value)
+  if (command !== "verify") {
+    throw new Error(
+      "usage: release-manifest.mts verify --manifest <path> [--descriptor <path> --intermediate <path>]"
+    )
   }
+  const args = parseOptions(rest, ["manifest", "descriptor", "intermediate"])
   const required = (name: string): string => {
     const value = args.get(name)
     if (value === undefined || value === "") throw new Error(`--${name} is required`)
     return value
   }
-  if (command === "verify") {
-    const digest = verifyReleaseManifestFile({
-      manifestPath: required("manifest"),
-      ...(args.get("descriptor") ? { descriptorPath: args.get("descriptor") } : {}),
-      ...(args.get("intermediate") ? { intermediatePath: args.get("intermediate") } : {}),
-    })
-    process.stdout.write(`${digest}\n`)
-    return
-  }
-  throw new Error(
-    "usage: release-manifest.mts verify --manifest <path> [--descriptor <path> --intermediate <path>]"
-  )
+  const digest = verifyReleaseManifestFile({
+    manifestPath: required("manifest"),
+    ...(args.get("descriptor") ? { descriptorPath: args.get("descriptor") } : {}),
+    ...(args.get("intermediate") ? { intermediatePath: args.get("intermediate") } : {}),
+  })
+  process.stdout.write(`${digest}\n`)
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

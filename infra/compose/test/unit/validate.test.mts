@@ -16,9 +16,11 @@ import {
 import {
   developmentComposeErrors,
   productionComposeErrors,
+  productionImageErrors,
   productionReferenceErrors,
   productionSourceErrors,
 } from "../../validate.mts"
+import type { InspectedImage } from "../../../deploy/image-content.mts"
 
 const clone = <T,>(value: T): T => structuredClone(value)
 
@@ -79,6 +81,60 @@ describe("production Compose validation (T02/T07/T44)", () => {
     const missing = clone(productionCompose())
     delete missing.services["local-retention"]
     assert.ok(productionComposeErrors(missing).some((error) => /local-retention/.test(error)))
+  })
+
+  it("refuses the image with test content, by its name and by the image that it resolves to (CA-40)", () => {
+    const pinned = (name: string, fill: string) =>
+      `ghcr.io/alfredo-petri/${name}@sha256:${fill.repeat(64)}`
+    const errorsWith = (image: string) =>
+      productionComposeErrors(productionCompose({}, { PORTFOLIO_WEB_IMAGE: image }))
+    assert.deepEqual(errorsWith(pinned("portfolio-web", "a")), [])
+    assert.deepEqual(errorsWith(pinned("portfolio-web-test-content", "a")), [
+      "service web-a must not run the image with test content",
+      "service web-b must not run the image with test content",
+    ])
+    // Only the host variable decides the image, so the file itself cannot name it either.
+    const named = productionSource().replace(
+      /\$\{PORTFOLIO_WEB_IMAGE:[^}]*\}/,
+      pinned("portfolio-web-test-content", "a")
+    )
+    assert.notEqual(named, productionSource())
+    assert.ok(productionReferenceErrors(productionReferences(named)).length > 0)
+    // A label of the service is not the label of the image, and production accepts none of them.
+    const labelled = productionCompose({
+      "web-b": { labels: { "io.portfolio.content": "test" } },
+    })
+    assert.deepEqual(productionComposeErrors(labelled), ["service web-b must not set labels"])
+
+    // What the render cannot show is in the image that Docker finds for each reference.
+    const config = productionCompose()
+    const clean = Object.fromEntries(
+      Object.entries(config.services).map(([, { image = "" }]) => [
+        image,
+        { digests: [image], labels: { "org.opencontainers.image.title": "portfolio" } },
+      ])
+    )
+    const web = service(config, "web-a").image ?? ""
+    const errorsFor = (image: InspectedImage | undefined) =>
+      productionImageErrors(config, (reference) => (reference === web ? image : clean[reference]))
+    assert.deepEqual(errorsFor(clean[web]), [])
+    for (const [image, cause] of [
+      [undefined, "was not inspected"],
+      [
+        { digests: [web], labels: { "io.portfolio.content": "test" } },
+        "has test content (label io.portfolio.content)",
+      ],
+      // The labels of another image say nothing about the one that would run.
+      [
+        { digests: [pinned("portfolio-web", "b")], labels: {} },
+        "does not have the digest of its reference",
+      ],
+    ] as const) {
+      assert.deepEqual(errorsFor(image), [
+        `service web-a: image ${web} ${cause}`,
+        `service web-b: image ${web} ${cause}`,
+      ])
+    }
   })
 
   it("requires internal:true + gateway_mode_ipv4=isolated and the class labels on service networks", () => {

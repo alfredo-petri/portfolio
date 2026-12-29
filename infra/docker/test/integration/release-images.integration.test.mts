@@ -40,6 +40,7 @@ import {
   type ReleaseImages,
   type ReleaseService,
 } from "../../../../scripts/release-manifest.mts"
+import { releaseImageProblem } from "../../../deploy/image-content.mts"
 import { runReleaseCleanup } from "../../../../scripts/release-cleanup.mts"
 import { scanImage } from "../../../../scripts/release-scan.mts"
 import {
@@ -189,6 +190,16 @@ const must = <T,>(value: T | undefined, message = "missing item"): T => {
 }
 
 const first = <T,>(values: readonly T[]): T => must(values[0], "missing item")
+
+// The rule of the operator CLI on what Docker says about the pulled image: its digest and its labels.
+const admissionProblem = (
+  reference: string,
+  image: { RepoDigests: string[]; Config: { Labels?: Record<string, string> } }
+): string | undefined =>
+  releaseImageProblem(reference, {
+    digests: image.RepoDigests,
+    labels: image.Config.Labels ?? {},
+  })
 
 const fetchWebSocket = (
   container: string,
@@ -671,7 +682,7 @@ describe(
           descriptor.commit
         )
         assert.equal(inspect.Config.Labels?.["io.portfolio.descriptor.sha256"], descriptorSha256)
-        assert.ok(inspect.RepoDigests.some((entry) => entry.endsWith(`@${image.digest}`)))
+        assert.equal(admissionProblem(image.ref, inspect), undefined)
       }
 
       // The previous release has genuinely different image digests and its own intermediate
@@ -682,6 +693,15 @@ describe(
         descriptorSha256: previousDescriptorSha256,
         images: previousImages,
       })
+      // Its references are only used after its own images were read, as the current ones were.
+      const previousLayout = join(sandbox, "previous-oci-layout")
+      mergeOciLayouts(
+        Object.fromEntries(
+          SERVICES.map((service) => [service, previousBuilt[service].layout])
+        ) as Record<ReleaseService, string>,
+        previousLayout
+      )
+      validateOciLayout(previousLayout, previousRelease, previousReleaseDescriptor)
       const previousText = serializeReleaseArtifact(previousRelease)
       const previousSha = manifestDigest(previousRelease)
       const currentSha = manifestDigest(intermediate)
@@ -760,11 +780,7 @@ describe(
           previousInspect.Config.Labels?.["org.opencontainers.image.created"],
           previousReleaseDescriptor.createdAt
         )
-        assert.ok(
-          previousInspect.RepoDigests.some((entry) =>
-            entry.endsWith(`@${previousBuilt[service].digest}`)
-          )
-        )
+        assert.equal(admissionProblem(previousBuilt[service].ref, previousInspect), undefined)
       }
       // A fixture final manifest binds the intermediate hash and every evidence kind to the digests;
       // it is a disposable test fixture, not a production seal.

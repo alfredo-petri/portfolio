@@ -1,3 +1,10 @@
+## 2026-12-29 — Recusa da imagem com conteúdo de teste (Spec 005, CA-40, P4r)
+
+- **Formatos inalterados:** descritor e manifestos continuam fechados e na mesma versão, sem campo que diga a origem do conteúdo. A prova fica na imagem do digest exato, pelo rótulo dela no layout OCI ou no Docker depois do `pull`. Um campo no manifesto só repetiria o que quem o escreveu declarou.
+- **Qualquer valor do rótulo recusa:** a imagem real não tem `io.portfolio.content`. Aceitar outro valor criaria um segundo modo de dizer que a imagem é boa.
+- **Admissão também sem início:** conferir só no `docker create` deixava passar o contêiner que já roda. `init`, `rollback` de slot em `draining` e a adoção por `recover` conferem a imagem que ele executa. **Consequência:** com o ativo fora do ar e o anterior recusado, o serviço fica indisponível até promover uma versão aprovada; a [saída](infraestrutura.md#recuperação-do-orquestrador) é a de `image_refused`.
+- **Opções desconhecidas recusadas nos comandos de release:** eram ignoradas em silêncio, e um pedido de conteúdo de teste parecia aceito.
+
 ## 2026-12-28 — Prova editorial fora da VPS (Spec 005)
 
 - **[Cópia pelo operador](../specs/005-site-publico.md#cópia-pelo-operador):** perder a VPS não pode apagar uma retirada ou correção posterior ao backup. O comando salva e relê no equipamento do operador o pacote cumulativo antes do efeito e na consolidação. A versão vigente vem de registro independente protegido contra regressão. Dois arquivos antigos concordantes não comprovam atualidade.

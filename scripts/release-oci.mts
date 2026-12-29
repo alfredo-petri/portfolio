@@ -9,6 +9,7 @@ import {
   COMMIT_PATTERN,
   PRODUCT_REPOSITORY,
   RELEASE_VERSION_PATTERN,
+  parseOptions,
   readReleaseDescriptor,
   type ReleaseDescriptor,
 } from "./release-descriptor.mts"
@@ -386,22 +387,17 @@ export const manifestImagesFromLayouts = (layouts: Record<ReleaseService, string
 
 const CLI = () => {
   const [command, ...rest] = process.argv.slice(2)
-  const args = new Map<string, string>()
-  for (let index = 0; index < rest.length; index += 2) {
-    const key = rest[index]
-    const value = rest[index + 1]
-    if (!key?.startsWith("--") || value === undefined) throw new Error("invalid argument list")
-    args.set(key.slice(2), value)
+  if (command !== "verify") {
+    throw new Error(
+      "usage: release-oci.mts verify --layout <dir> --manifest <path> --descriptor <path>"
+    )
   }
+  const args = parseOptions(rest, ["layout", "manifest", "descriptor"])
   const required = (name: string): string => {
     const value = args.get(name)
     if (value === undefined || value === "") throw new Error(`--${name} is required`)
     return value
   }
-  if (command !== "verify")
-    throw new Error(
-      "usage: release-oci.mts verify --layout <dir> --manifest <path> --descriptor <path>"
-    )
   const descriptorFile = readReleaseDescriptor(resolve(required("descriptor")))
   const manifest = validateIntermediateManifest(
     JSON.parse(readFileSync(resolve(required("manifest")), "utf8")),
