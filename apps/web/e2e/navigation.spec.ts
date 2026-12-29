@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test"
 import { gzipSync } from "node:zlib"
 
+import { languageStop, walkFocus } from "./fixtures"
 import { expect, test } from "./playwright-test"
 
 test("switches language with a link and keeps the focus order (CA-10)", async ({ page }) => {
@@ -9,18 +10,12 @@ test("switches language with a link and keeps the focus order (CA-10)", async ({
   const toPortuguese = page.getByRole("link", { name: "Português" })
   await expect(toPortuguese).toHaveAttribute("hreflang", "pt-BR")
 
-  const focusOrder = async () =>
-    page.evaluate(() =>
-      [...document.querySelectorAll<HTMLElement>("a[href], button")].map((element) =>
-        element.hasAttribute("hreflang") ? "language" : element.tagName
-      )
-    )
-  const englishOrder = await focusOrder()
+  expect(await languageStop(page)).toBe(3)
 
   await toPortuguese.click()
   await expect(page).toHaveURL(/\/pt-br$/)
   await expect(page.locator("html")).toHaveAttribute("lang", "pt-BR")
-  expect(await focusOrder()).toEqual(englishOrder)
+  expect(await languageStop(page)).toBe(3)
 
   await page.keyboard.press("Tab")
   await expect(page.getByRole("link", { name: "Pular para o conteúdo" })).toBeFocused()
@@ -39,17 +34,10 @@ const HOME_FOCUS_ORDER = [
 const expectHomeFocusOrder = async (page: Page) => {
   for (const [path, names] of HOME_FOCUS_ORDER) {
     await page.goto(path)
-    const stops = names.map((name, index) =>
-      page.getByRole(index === names.length - 1 ? "button" : "link", { name, exact: true })
+    await walkFocus(
+      page,
+      names.map((name, index) => [index === names.length - 1 ? "button" : "link", name])
     )
-    for (const stop of stops) {
-      await page.keyboard.press("Tab")
-      await expect(stop).toBeFocused()
-    }
-    for (const stop of stops.slice(0, -1).reverse()) {
-      await page.keyboard.press("Shift+Tab")
-      await expect(stop).toBeFocused()
-    }
     await expect(page.locator("header [aria-current]")).toHaveText(names[1])
     await expect(page.locator("[tabindex]:not(main)")).toHaveCount(0)
   }

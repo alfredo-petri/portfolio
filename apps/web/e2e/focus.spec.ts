@@ -2,6 +2,7 @@ import type { Page } from "@playwright/test"
 import { expect, test } from "./playwright-test"
 
 import { focusIndicatorContrasts, type IndicatorContrast } from "./contrast"
+import { holdRequest } from "./held-request"
 import { preferTheme, readyThemeToggle, type Theme, waitForThemeToggle } from "./fixtures"
 
 const THEMES: Theme[] = ["light", "dark"]
@@ -55,37 +56,50 @@ const expectVisibleIndicator = async (page: Page, name: string, container?: stri
   }
 }
 
-test("opens the theme menu with one key press when the island arrives late", async ({ page }) => {
+/** Holds the script of the theme menu, whose real address only the server HTML has. */
+const holdThemeToggle = async (page: Page, matches?: (url: URL) => boolean) => {
   const html = await (await page.request.get("/")).text()
   const island = /<astro-island[^>]*component-export="ThemeToggle"[^>]*>/.exec(html)?.[0]
   const component = /component-url="([^"]+)"/.exec(island ?? "")?.[1]
-  expect(component).toBeDefined()
-  const { promise: released, resolve: release } = Promise.withResolvers<undefined>()
-  await page.route(
-    ({ pathname }) => pathname === component,
-    async (route) => {
-      await released
-      await route.continue()
-    }
-  )
+  if (!component) throw new Error("the home has no ThemeToggle island")
+  return holdRequest(page, component, matches)
+}
 
-  await page.goto("/")
-  for (let stop = 0; stop < 4; stop++) await page.keyboard.press("Tab")
+const serverThemeToggle = (page: Page) =>
+  page.locator('astro-island[component-export="ThemeToggle"][ssr]')
+
+test("opens the theme menu with one key press when the island arrives late", async ({ page }) => {
+  const island = await holdThemeToggle(page)
   const button = page.getByRole("button", { name: "Theme" })
+  try {
+    await page.goto("/", { waitUntil: "commit" })
+    expect(await island.arrival()).toBe("held")
+    await expect(serverThemeToggle(page)).toBeAttached()
+    for (let stop = 0; stop < 4; stop++) await page.keyboard.press("Tab")
+    await expect(button).toBeFocused()
+    await expect(readyThemeToggle(page)).toHaveCount(0)
+  } finally {
+    island.release()
+  }
+
+  // A key sent before the island is ready is always lost, so there is only one, sent after it.
+  await waitForThemeToggle(page)
   await expect(button).toBeFocused()
-
-  // The key waits for the island and the island for the checks: a key sent too early is always lost.
-  await Promise.all([
-    waitForThemeToggle(page).then(() => page.keyboard.press("Enter")),
-    (async () => {
-      await expect(page.locator('astro-island[component-export="ThemeToggle"][ssr]')).toBeAttached()
-      await expect(readyThemeToggle(page)).toHaveCount(0)
-      await expect(button).toBeFocused()
-      release(undefined)
-    })(),
-  ])
-
+  await page.keyboard.press("Enter")
   await expect(page.getByRole("menuitemradio", { name: "Light" })).toBeFocused()
+})
+
+test("says that the island was not intercepted, although it still looks late", async ({ page }) => {
+  const island = await holdThemeToggle(page, ({ pathname }) => pathname === "/another-script.js")
+  try {
+    await page.goto("/", { waitUntil: "commit" })
+    expect(await island.arrival()).toBe("not intercepted")
+    // What the page shows is the same as in the test above, so it cannot be the proof.
+    await expect(serverThemeToggle(page)).toBeAttached()
+    await expect(readyThemeToggle(page)).toHaveCount(0)
+  } finally {
+    island.release()
+  }
 })
 
 for (const theme of THEMES) {

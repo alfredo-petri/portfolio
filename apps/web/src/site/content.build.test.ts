@@ -2,30 +2,26 @@ import { spawnSync } from "node:child_process"
 import {
   cpSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, relative, resolve } from "node:path"
+import { join, relative } from "node:path"
 
 import { afterAll, describe, expect, it } from "vitest"
 
 import { TEST_CONTENT_MARK } from "../server/content-mark.ts"
 import { PAGES_FILE, readPages } from "../server/pages.ts"
 import { sitemap } from "../server/sitemap.ts"
-import { emptyContent, experienceItem, profileText, projectItem } from "../test/content.ts"
+import { addAboutPage, biography, copyApp, derive, writeContent } from "../test/app-copy.ts"
+import { type emptyContent, experienceItem, projectItem } from "../test/content.ts"
 import { INVENTED } from "../test/test-content.ts"
 
-const APP = resolve(import.meta.dirname, "../..")
-const ROOT = resolve(APP, "../..")
 const TMP = mkdtempSync(join(tmpdir(), "web-content-"))
 const ORIGIN = "https://alfredopetri.dev.br"
-const LOCAL_FOLDERS = ["node_modules", "dist", ".astro", "test-results", "playwright-report"]
 const BUILD_KEYS = [
   "WEB_ADAPTER",
   "WEB_RUM",
@@ -37,27 +33,6 @@ const BUILD_KEYS = [
 ]
 
 afterAll(() => rmSync(TMP, { recursive: true, force: true }))
-
-const writeContent = (app: string, files: Partial<ReturnType<typeof emptyContent>>) => {
-  for (const [file, value] of Object.entries({ ...emptyContent(), ...files })) {
-    writeFileSync(join(app, "content", `${file}.json`), JSON.stringify(value))
-  }
-}
-
-/** A copy of the app with other content, as the checkout itself has none (CA-04). */
-const copyApp = (name: string, files: Partial<ReturnType<typeof emptyContent>> = {}) => {
-  const app = join(TMP, name, "apps", "web")
-  rmSync(join(TMP, name), { recursive: true, force: true })
-  mkdirSync(app, { recursive: true })
-  cpSync(APP, app, {
-    recursive: true,
-    filter: (source) => !LOCAL_FOLDERS.includes(relative(APP, source).split("/")[0] ?? ""),
-  })
-  symlinkSync(join(APP, "node_modules"), join(app, "node_modules"))
-  cpSync(join(ROOT, "package.json"), join(TMP, name, "package.json"))
-  writeContent(app, files)
-  return app
-}
 
 const runBuild = (
   app: string,
@@ -97,39 +72,9 @@ const buildCopy = (
   edit: (app: string) => void = () => {},
   colors?: "FORCE_COLOR" | "NO_COLOR"
 ) => {
-  const app = copyApp(name, files)
+  const app = copyApp(join(TMP, name), files)
   edit(app)
   return runBuild(app, { colors })
-}
-
-/** Writes `source` with one part replaced, so that a renamed part cannot pass unnoticed. */
-const derive = (source: string, target: string, from: string, to: string) => {
-  const text = readFileSync(source, "utf8")
-  expect(text).toContain(from)
-  writeFileSync(target, text.replace(from, to))
-}
-
-/** Adds an English About page, which this slice does not have, from the home. */
-const addAboutPage = (app: string) => {
-  const registry = join(app, "src/content/pages.ts")
-  derive(registry, registry, 'RouteId[] = ["home"]', 'RouteId[] = ["home", "about"]')
-  const pages = join(app, "src/pages")
-  derive(
-    join(pages, "index.astro"),
-    join(pages, "about.astro"),
-    'routeId="home"',
-    'routeId="about"'
-  )
-}
-
-const biography = (locales: readonly string[]) => {
-  const text = profileText({ biography: ["Example biography."] })
-  return {
-    profile: {
-      en: locales.includes("en") ? text : null,
-      "pt-BR": locales.includes("pt-BR") ? text : null,
-    },
-  }
 }
 
 const hreflangs = (html: string) =>
@@ -304,7 +249,7 @@ const filesOf = (root: string): Map<string, Buffer> =>
 
 describe("builds with the test content (CA-40)", () => {
   it("only add one mark to each page, and leave nothing for the real build that follows", () => {
-    const app = copyApp("test-then-real")
+    const app = copyApp(join(TMP, "test-then-real"))
     const real = runBuild(app)
     expect(real.status, real.output).toBe(0)
     expect(real.output).toContain("no content in en: home introduction, about, experience")
@@ -351,12 +296,12 @@ describe("builds with the test content (CA-40)", () => {
 
   it("read one source only: a defect in the other one changes nothing", () => {
     const broken = "{"
-    const real = copyApp("broken-test-files")
+    const real = copyApp(join(TMP, "broken-test-files"))
     writeFileSync(join(real, "test/content/projects.json"), broken)
     const built = runBuild(real)
     expect(built.status, built.output).toBe(0)
 
-    const test = copyApp("broken-real-files")
+    const test = copyApp(join(TMP, "broken-real-files"))
     writeFileSync(join(test, "content/projects.json"), broken)
     mountTestContent(test)
     const isolated = runBuild(test, TEST_BUILD)
@@ -393,7 +338,7 @@ describe("builds with the test content (CA-40)", () => {
   ])(
     "stop with %s",
     (name, change, options, problem) => {
-      const app = copyApp(name.replaceAll(/\W+/g, "-"))
+      const app = copyApp(join(TMP, name.replaceAll(/\W+/g, "-")))
       change(app)
       const { status, output } = runBuild(app, options)
       expect(status).not.toBe(0)
