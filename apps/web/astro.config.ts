@@ -12,7 +12,11 @@ import type { AstroIntegration } from "astro"
 import { defineConfig } from "astro/config"
 import ts from "typescript"
 
+import { content, pages } from "./src/content/index.ts"
+import { builtPagesProblems, missingContent } from "./src/content/pages.ts"
+import { type Equivalents, LOCALES } from "./src/i18n/routes.ts"
 import { isRumEnabled } from "./src/rum/enabled.ts"
+import { PAGES_FILE, serializePages } from "./src/server/pages.ts"
 
 const adapter = process.env.WEB_ADAPTER
 if (adapter !== undefined && adapter !== "node") {
@@ -80,6 +84,28 @@ const browserRum = (): AstroIntegration => ({
   },
 })
 
+/** Reports missing content, keeps the build equal to the registry and records it for the server. */
+const publishedPages = (): AstroIntegration => {
+  let serverDir: URL | undefined
+  return {
+    name: "portfolio-published-pages",
+    hooks: {
+      "astro:config:done": ({ config }) => {
+        if (nodeAdapter) serverDir = config.build.server
+      },
+      "astro:build:done": ({ pages: built, logger }) => {
+        const problems = builtPagesProblems(
+          pages,
+          built.map(({ pathname }) => pathname)
+        )
+        if (problems.length > 0) throw new Error(`Unexpected pages: ${problems.join("; ")}`)
+        for (const line of missingContent(content)) logger.info(`no content in ${line}`)
+        if (serverDir) writeFileSync(new URL(PAGES_FILE, serverDir), serializePages(pages))
+      },
+    },
+  }
+}
+
 const buildOrigin = (): string => {
   if (!nodeAdapter) return CANONICAL_ORIGIN
   const value = process.env.PUBLIC_ORIGIN
@@ -97,6 +123,19 @@ const buildOrigin = (): string => {
 
 const site = buildOrigin()
 
+/** The sitemap plugin only pairs equal paths, so the translations come from the registry (RX3). */
+const sitemapLinks = (url: string): { url: string; lang: string }[] | undefined => {
+  const path = new URL(url).pathname
+  const equivalents = Object.values<Equivalents>(pages).find((versions) =>
+    Object.values(versions).includes(path)
+  )
+  const links = LOCALES.flatMap((lang) => {
+    const version = equivalents?.[lang]
+    return version === undefined ? [] : [{ url: new URL(version, site).href, lang }]
+  })
+  return links.length > 1 ? links : undefined
+}
+
 export default defineConfig({
   site,
   output: "static",
@@ -112,8 +151,9 @@ export default defineConfig({
   integrations: [
     react(),
     browserRum(),
+    publishedPages(),
     sitemap({
-      i18n: { defaultLocale: "en", locales: { en: "en", "pt-br": "pt-BR" } },
+      serialize: (item) => ({ ...item, links: sitemapLinks(item.url) }),
       filter: (page) => !page.endsWith("/404") && !page.endsWith("/404/"),
     }),
   ],

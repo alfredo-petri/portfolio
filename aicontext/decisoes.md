@@ -1,4 +1,4 @@
-## 2026-12-28 — Prova editorial fora da VPS (Spec 005, em revisão)
+## 2026-12-28 — Prova editorial fora da VPS (Spec 005)
 
 - **[Cópia pelo operador](../specs/005-site-publico.md#cópia-pelo-operador):** perder a VPS não pode apagar uma retirada ou correção posterior ao backup. O comando salva e relê no equipamento do operador o pacote cumulativo antes do efeito e na consolidação. A versão vigente vem de registro independente protegido contra regressão. Dois arquivos antigos concordantes não comprovam atualidade.
 - **Impacto:** sem prova atual, manter o blog bloqueado. A recuperação dos demais serviços preserva os controles da 004. Não mudar o contrato do R2 nem confiar a custódia ao job editorial.

@@ -2,7 +2,7 @@ import type { Page } from "@playwright/test"
 import { expect, test } from "./playwright-test"
 
 import { focusIndicatorContrasts, type IndicatorContrast } from "./contrast"
-import { preferTheme, type Theme } from "./fixtures"
+import { preferTheme, readyThemeToggle, type Theme, waitForThemeToggle } from "./fixtures"
 
 const THEMES: Theme[] = ["light", "dark"]
 
@@ -55,6 +55,39 @@ const expectVisibleIndicator = async (page: Page, name: string, container?: stri
   }
 }
 
+test("opens the theme menu with one key press when the island arrives late", async ({ page }) => {
+  const html = await (await page.request.get("/")).text()
+  const island = /<astro-island[^>]*component-export="ThemeToggle"[^>]*>/.exec(html)?.[0]
+  const component = /component-url="([^"]+)"/.exec(island ?? "")?.[1]
+  expect(component).toBeDefined()
+  const { promise: released, resolve: release } = Promise.withResolvers<undefined>()
+  await page.route(
+    ({ pathname }) => pathname === component,
+    async (route) => {
+      await released
+      await route.continue()
+    }
+  )
+
+  await page.goto("/")
+  for (let stop = 0; stop < 4; stop++) await page.keyboard.press("Tab")
+  const button = page.getByRole("button", { name: "Theme" })
+  await expect(button).toBeFocused()
+
+  // The key waits for the island and the island for the checks: a key sent too early is always lost.
+  await Promise.all([
+    waitForThemeToggle(page).then(() => page.keyboard.press("Enter")),
+    (async () => {
+      await expect(page.locator('astro-island[component-export="ThemeToggle"][ssr]')).toBeAttached()
+      await expect(readyThemeToggle(page)).toHaveCount(0)
+      await expect(button).toBeFocused()
+      release(undefined)
+    })(),
+  ])
+
+  await expect(page.getByRole("menuitemradio", { name: "Light" })).toBeFocused()
+})
+
 for (const theme of THEMES) {
   test.describe(`focus visibility in the ${theme} theme`, () => {
     test("skip link, home, language and theme button show a 3:1 indicator", async ({ page }) => {
@@ -100,7 +133,10 @@ for (const theme of THEMES) {
       await page.keyboard.press("Tab")
       await page.keyboard.press("Tab")
       await page.keyboard.press("Tab")
-      await expect(page.getByRole("button", { name: "Theme" })).toBeFocused()
+      const button = page.getByRole("button", { name: "Theme" })
+      await expect(button).toBeFocused()
+      await waitForThemeToggle(page)
+      await expect(button).toBeFocused()
       await page.keyboard.press("Enter")
 
       const menu = page.getByRole("menu")

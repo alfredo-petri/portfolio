@@ -3,10 +3,11 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { hydrateRoot, type Root } from "react-dom/client"
 import { renderToString } from "react-dom/server"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { mockSystemDark } from "@/test/match-media"
 
+import { applyTheme } from "./theme"
 import { ThemeToggle } from "./ThemeToggle"
 
 const LABELS = { label: "Theme", light: "Light", dark: "Dark", system: "System" }
@@ -16,6 +17,7 @@ const root = () => document.documentElement
 beforeEach(() => {
   window.localStorage.clear()
   root().className = ""
+  root().style.colorScheme = ""
   mockSystemDark(false)
 })
 
@@ -233,5 +235,19 @@ describe("ThemeToggle keyboard focus", () => {
     await user.hover(screen.getByRole("menu"))
 
     expect(screen.getByRole("menu")).toHaveFocus()
+  })
+})
+
+describe("ThemeToggle test isolation", () => {
+  // Runs before the shared beforeEach, as a theme left behind by a previous test would.
+  beforeAll(() => {
+    applyTheme(root(), "dark")
+    window.localStorage.setItem("theme", "dark")
+  })
+
+  it("starts each test without the theme of the previous one", () => {
+    expect(root()).not.toHaveClass("dark")
+    expect(root().style.colorScheme).toBe("")
+    expect(window.localStorage.getItem("theme")).toBeNull()
   })
 })

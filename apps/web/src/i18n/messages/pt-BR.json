@@ -5,10 +5,12 @@
   },
   "nav": {
     "label": "Principal",
+    "pages": "Páginas do site",
     "home": "Início",
     "blog": "Blog",
     "projects": "Projetos",
     "about": "Sobre",
+    "experience": "Experiência",
     "contact": "Contato"
   },
   "a11y": {
@@ -16,7 +18,10 @@
   },
   "language": {
     "label": "Idioma",
-    "switchTo": "English"
+    "switchTo": "English",
+    "switchToHome": "English: home page",
+    "switchToBlog": "English: blog",
+    "untranslated": "Esta página não está disponível em inglês."
   },
   "theme": {
     "label": "Tema",

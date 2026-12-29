@@ -2,6 +2,7 @@ import { createServer as createHttpServer, type Server } from "node:http"
 
 import { listenUnixSocket } from "@portfolio/unix-socket"
 
+import type { SitePages } from "../i18n/routes.ts"
 import { createWebHandler, type MiddlewareHandler } from "./app.ts"
 import type { WebConfig } from "./config.ts"
 
@@ -79,6 +80,7 @@ export type ServeWebOptions = {
   config: WebConfig
   clientDir: string
   middlewareHandler: MiddlewareHandler
+  pages: SitePages
   installSignals?: boolean
   processRef?: ProcessLike
   lifecycle?: WebLifecycle
@@ -108,13 +110,14 @@ export const serveWeb = async ({
   config,
   clientDir,
   middlewareHandler,
+  pages,
   installSignals = true,
   processRef = process,
   lifecycle,
 }: ServeWebOptions): Promise<RunningWeb> => {
   let ready = false
   const server = createHttpServer(
-    createWebHandler({ config, clientDir, middlewareHandler, isReady: () => ready })
+    createWebHandler({ config, clientDir, middlewareHandler, pages, isReady: () => ready })
   )
   const signals =
     lifecycle ??
