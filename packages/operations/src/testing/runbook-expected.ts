@@ -553,7 +553,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
     { id: "directory of the origin", calls: use.afterSwitch, files: { [ORIGIN]: "700" } },
     {
       id: "simulate the registration",
-      writes: ["origin.env", "audit.jsonl"],
+      writes: ["origin.env"],
       calls: use.origin("register", "--dry-run"),
     },
     { id: "register", calls: use.origin("register", "--confirm", CODE) },
@@ -576,7 +576,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
         ...use.origin("status"),
         call(`docker volume rm ${OLD}`),
       ],
-      prints: ["volume da origem removido", "{}"],
+      prints: ["volume da origem removido"],
       files: { [SEAL]: null },
       volumes: { [OLD]: null },
     },

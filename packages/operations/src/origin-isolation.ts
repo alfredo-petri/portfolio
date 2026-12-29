@@ -122,8 +122,9 @@ export const identityConfirmationSchema = z.discriminatedUnion("kind", [
   }),
 ])
 
-export type OriginAuditEntry = {
-  action: "origin.discard" | "origin.identity"
+type OriginAction = "origin.discard" | "origin.identity"
+type DatedOriginAuditEntry = {
+  action: OriginAction
   originId: string
   target: string
   decision: "allowed" | "denied"
@@ -132,6 +133,18 @@ export type OriginAuditEntry = {
   occurredAt: string
   result?: "removed" | "failed" | "identity-recorded"
 }
+// The active database is the only clock. An attempt that it does not answer is refused, and its entry
+// says so instead of having an instant of another clock. No other entry may come without one.
+const CLOCK_UNAVAILABLE = "clock_unavailable"
+type UndatedOriginRefusal = {
+  action: OriginAction
+  originId: string
+  target: string
+  decision: "denied"
+  reason: typeof CLOCK_UNAVAILABLE
+  clock: "unavailable"
+}
+export type OriginAuditEntry = DatedOriginAuditEntry | UndatedOriginRefusal
 
 export type DiscardOriginResult = { discarded: true } | { discarded: false; reason: string }
 
@@ -340,16 +353,75 @@ const appendAudit = (
   report?.(entry)
 }
 
+const readClock = async (clock: Clock | null): Promise<Date | null> => {
+  try {
+    const now = await clock?.now()
+    return now === undefined || Number.isNaN(now.getTime()) ? null : now
+  } catch {
+    return null
+  }
+}
+const undatedRefusal = (
+  state: IsolatedOriginState,
+  action: OriginAction
+): UndatedOriginRefusal => ({
+  action,
+  originId: state.originId,
+  target: state.targetPath,
+  decision: "denied",
+  reason: CLOCK_UNAVAILABLE,
+  clock: "unavailable",
+})
+
+// Records an attempt that its caller refused before calling the discard or the recovery, which audit
+// their own refusals. It acts on nothing, and what it writes comes from the recorded state and from a
+// fixed word: no argument, no error and no text of a file. The caller holds the lock.
+export const auditOriginRefusal = async ({
+  directory,
+  action,
+  reason,
+  clock,
+  confirmedAt,
+  durability = fsDurability,
+}: {
+  directory: string
+  action: OriginAction
+  reason: string
+  // Null when there was no connection to ask.
+  clock: Clock | null
+  confirmedAt?: UtcTimestamp | undefined
+  durability?: Durability
+}): Promise<void> => {
+  if (!/^[a-z]+(?:_[a-z]+)*$/.test(reason) || reason.length > 64) {
+    throw new Error("origin refusal reason is invalid")
+  }
+  const state = readState(directory)
+  const now = await readClock(clock)
+  const entry: OriginAuditEntry =
+    now === null
+      ? undatedRefusal(state, action)
+      : {
+          ...{ action, originId: state.originId, target: state.targetPath, decision: "denied" },
+          reason,
+          ...(confirmedAt === undefined ? {} : { confirmedAt }),
+          occurredAt: toUtcTimestamp(now),
+        }
+  appendAudit(directory, entry, durability)
+}
+
+// The last removal that the audit has of this origin and, when given, of this instant. Whatever comes
+// after it, as a refusal, does not count, and neither does an entry without a clock.
 const previousSuccessAudit = (
   directory: string,
   originId: string,
-  target: string
-): OriginAuditEntry | null => {
+  target: string,
+  at?: string
+): DatedOriginAuditEntry | null => {
   const path = join(directory, AUDIT_FILE)
   if (!pathExists(path)) return null
   assertPrivateFile(path, "origin state")
   const lines = readFileSync(path, "utf8").trim().split("\n")
-  let previous: OriginAuditEntry | null = null
+  let previous: DatedOriginAuditEntry | null = null
   for (const line of lines) {
     if (line === "") continue
     let parsed: unknown
@@ -359,8 +431,10 @@ const previousSuccessAudit = (
       continue
     }
     if (typeof parsed !== "object" || parsed === null) continue
-    const entry = parsed as Partial<OriginAuditEntry>
+    const entry = parsed as Partial<DatedOriginAuditEntry>
     if (
+      !("clock" in parsed) &&
+      (at === undefined || entry.occurredAt === at) &&
       entry.action === "origin.discard" &&
       entry.originId === originId &&
       entry.target === target &&
@@ -368,7 +442,7 @@ const previousSuccessAudit = (
       entry.result === "removed" &&
       validInstant(entry.occurredAt)
     ) {
-      previous = entry as OriginAuditEntry
+      previous = entry as DatedOriginAuditEntry
     }
   }
   return previous
@@ -517,6 +591,15 @@ const validInstant = (value: unknown): value is string => {
   return parsed.success && !Number.isNaN(Date.parse(value))
 }
 
+// The entry of the audit that proves the discard that the state records: the same action, origin,
+// target and instant, and a removal that finished. Null when nothing does.
+export const provenDiscard = (directory: string): DatedOriginAuditEntry | null => {
+  const { originId, targetPath, discardedAt } = readState(directory)
+  return discardedAt === null
+    ? null
+    : previousSuccessAudit(directory, originId, resolve(targetPath), discardedAt)
+}
+
 export const SIMULATED: DiscardOriginResult = { discarded: false, reason: "simulated" }
 
 export const readIsolatedOrigin = (directory: string): IsolatedOriginState => readState(directory)
@@ -574,15 +657,25 @@ export const discardIsolatedOrigin = async ({
   durability = fsDurability,
 }: DiscardOriginOptions): Promise<DiscardOriginResult> => {
   const state = readState(directory)
-  const now = await clock.now()
+  const now = await readClock(clock)
+  if (now === null) {
+    if (!simulate) {
+      appendAudit(directory, undatedRefusal(state, "origin.discard"), durability, audit)
+    }
+    return { discarded: false, reason: CLOCK_UNAVAILABLE }
+  }
   const occurredAt = toUtcTimestamp(now) as UtcTimestamp
-  const deny = (reason: string, extra: Partial<OriginAuditEntry> = {}): DiscardOriginResult => {
+  const deny = (
+    reason: string,
+    extra: Partial<DatedOriginAuditEntry> = {}
+  ): DiscardOriginResult => {
     if (simulate) return { discarded: false, reason }
     appendAudit(
       directory,
       {
         action: "origin.discard",
-        originId,
+        // The registered one: the name that was asked for may be another, and is not repeated.
+        originId: state.originId,
         target: state.targetPath,
         decision: "denied",
         reason,
@@ -648,7 +741,7 @@ export const discardIsolatedOrigin = async ({
     } catch {
       return deny("removal_not_durable", { confirmedAt })
     }
-    const freshAuditEntry: OriginAuditEntry = {
+    const freshAuditEntry: DatedOriginAuditEntry = {
       action: "origin.discard",
       originId,
       target,
@@ -696,7 +789,10 @@ export const discardIsolatedOrigin = async ({
     writeState(directory, next, durability)
     current = next
   }
-  const failure = (reason: string, extra: Partial<OriginAuditEntry> = {}): DiscardOriginResult => {
+  const failure = (
+    reason: string,
+    extra: Partial<DatedOriginAuditEntry> = {}
+  ): DiscardOriginResult => {
     // A failed removal while the origin is still present must not leave removalStartedAt behind:
     // if it later disappears, that is target_missing, not a completed crash recovery.
     const { path, quarantined } = originLocation(current, target)
@@ -840,18 +936,25 @@ export const recoverLegacyOriginIdentity = async ({
   durability = fsDurability,
 }: RecoverOriginIdentityOptions): Promise<RecoverOriginIdentityResult> => {
   const state = readState(directory)
-  const now = await clock.now()
+  const now = await readClock(clock)
+  if (now === null) {
+    if (!simulate) {
+      appendAudit(directory, undatedRefusal(state, "origin.identity"), durability, audit)
+    }
+    return { recovered: false, reason: CLOCK_UNAVAILABLE }
+  }
   const occurredAt = toUtcTimestamp(now) as UtcTimestamp
   const deny = (
     reason: string,
-    extra: Partial<OriginAuditEntry> = {}
+    extra: Partial<DatedOriginAuditEntry> = {}
   ): RecoverOriginIdentityResult => {
     if (simulate) return { recovered: false, reason }
     appendAudit(
       directory,
       {
         action: "origin.identity",
-        originId,
+        // The registered one: the name that was asked for may be another, and is not repeated.
+        originId: state.originId,
         target: state.targetPath,
         decision: "denied",
         reason,
@@ -973,7 +1076,7 @@ export const recoverLegacyOriginIdentity = async ({
     removalStartedAt: null,
     ...(state.quarantinePath && !location.quarantined ? { quarantinePath: null } : {}),
   }
-  const auditEntry: OriginAuditEntry = {
+  const auditEntry: DatedOriginAuditEntry = {
     action: "origin.identity",
     originId,
     target,

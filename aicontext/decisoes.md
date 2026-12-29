@@ -72,6 +72,8 @@
 | Prazo da origem contado do instante da troca, informado no registro | Contar do registro | É o que a Spec 004, 8.2, define; o instante não pode anteceder o cluster ativo |
 | Comparar o identificador do cluster conectado com `pg_control` dos dois caminhos | Confiar no caminho declarado | Pega volumes trocados, que nenhuma comparação de caminhos percebe |
 | Job de descarte como root do contêiner, só com `DAC_OVERRIDE` e `SYS_PTRACE` | UID do servidor (70 ou 999) | No layout do PostgreSQL 18 o diretório pai é do root: o UID do servidor esvazia a origem e não conclui |
+| Sem o banco ativo, a tentativa de descarte é recusada e auditada sem horário | Usar a hora do host; ou não gravar nada | O prazo e a auditoria têm um só relógio, e outra hora pareceria comparável. Sem entrada, a tentativa sumia |
+| `status` mostra a entrada que prova o descarte, por ação, origem, alvo e instante | Mostrar a última linha da auditoria | Uma tentativa repetida depois do sucesso grava uma recusa no fim |
 | Exigir que o PostgreSQL ativo esteja visível ao job | Documentar `--pid host` | Quem não vê o ativo também não veria um servidor usando a origem |
 | Instante de criação mais impressão do conteúdo | Só o instante de criação | Há filesystem sem ele, e o inode é reaproveitado |
 | Não publicar cópia sem as datas dos objetos | Publicar e avisar | A perda posterior dentro do lock viraria só um aviso; a tentativa seguinte completa a cópia |

@@ -442,6 +442,14 @@ print(json.dumps({"origins": len(origins), "before": sorted(before.problems["era
       "origin confirmation code does not match this plan"
     )
     expect(cli(["discard", "--confirm", code], { ...swapped, confirmation }).code).toBe(1)
+    // The origin was free in the simulation, and something mounts it before the confirmation.
+    const free = codeOf(cli(["discard", "--dry-run"], { confirmation }))
+    dockerOk(
+      ...["run", "-d", "--name", names.other, "-v", `${names.origin}:/data:ro`],
+      ...["--entrypoint", "sleep", JOB, "300"]
+    )
+    expect(cli(["discard", "--confirm", free], { confirmation }).stderr).toContain("target_in_use")
+    dockerOk("rm", "-f", names.other)
     expect(digest(names.origin)).not.toBe(before)
 
     const fresh = cli(["discard", "--dry-run"], { confirmation })
@@ -477,6 +485,34 @@ print(json.dumps({"origins": len(origins), "before": sorted(before.problems["era
     expect(query(names.active, "select count(*) from pg_class")).toMatch(/^[0-9]+$/)
     expect(cli(["status"])).toMatchObject({ code: 0 })
     expect(cli(["discard", "--dry-run"], { confirmation }).stderr).toContain("already_discarded")
+    expect(cli(["discard", "--confirm", freshCode], { confirmation }).stderr).toContain(
+      "already_discarded"
+    )
+    // One entry for each attempt with a code, by whoever refused it, and none for a simulation.
+    const audited = inVolume(names.state, "cat /data/audit.jsonl")
+    expect(audited).not.toMatch(/Synthetic|synthetic|000000000000/)
+    const entries = audited.split("\n").map((line) => JSON.parse(line) as Record<string, string>)
+    expect(entries.map(({ reason, result }) => result ?? reason)).toEqual([
+      ...["confirmation_code_mismatch", "confirmation_code_mismatch", "confirmation_invalid"],
+      ...["confirmation_code_mismatch", expect.stringMatching(/^(?:target|active)_/)],
+      ...["target_in_use", "removed", "already_discarded"],
+    ])
+    for (const { action, originId, target, occurredAt } of entries) {
+      expect([action, originId, target]).toEqual(["origin.discard", ORIGIN_ID, "/origin/18/docker"])
+      expect(occurredAt).toMatch(/^\d{4}-\d\d-\d\dT[\d:.]+Z$/)
+    }
+    // The state proves the discard by its own entry, and not by the last one.
+    const success = entries.find(({ result }) => result === "removed")!
+    expect(cli(["status"]).stdout.split("\n").slice(-3)).toEqual([
+      `origin discarded at ${success.occurredAt}`,
+      `discard audited: action=origin.discard origin=${ORIGIN_ID} target="/origin/18/docker" at=${success.occurredAt} result=removed`,
+      "",
+    ])
+    inVolume(names.state, `sed -i '/"result":"removed"/d' /data/audit.jsonl`)
+    expect(cli(["status"])).toMatchObject({
+      code: 0,
+      stdout: expect.stringContaining("discard audited: no\n") as string,
+    })
   }, 300_000)
 
   it("recovers a changed device and a legacy state only after its own simulation", () => {

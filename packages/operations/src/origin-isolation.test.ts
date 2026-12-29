@@ -16,11 +16,13 @@ import { dirname, join } from "node:path"
 
 import { afterEach, describe, expect, it, vi } from "vitest"
 
-import { ManualClock } from "./clock.ts"
+import { ManualClock, type Clock } from "./clock.ts"
 import { directoryIdentity, type TreeSummary } from "./filesystem-isolation.ts"
 import {
+  auditOriginRefusal,
   checkIsolatedOriginExpiry,
   discardIsolatedOrigin,
+  provenDiscard,
   recoverLegacyOriginIdentity,
   registerIsolatedOrigin,
   summarizeOrigin,
@@ -1211,6 +1213,182 @@ describe("isolated origin recovery after interrupted or changed states (Spec 004
     writeFileSync(auditPath, success, { mode: 0o600 })
     expect(await discard()).toEqual({ discarded: true })
     expect(readFileSync(auditPath, "utf8")).toBe(success)
+  })
+
+  // --- the clock is the active database, and it may not answer
+  const linesOf = (auditPath: string): Array<Record<string, unknown>> =>
+    existsSync(auditPath)
+      ? readFileSync(auditPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as Record<string, unknown>)
+      : []
+  const BROKEN: ReadonlyArray<readonly [string, Clock]> = [
+    ["fails", { now: () => Promise.reject(new Error("SENTINEL")) }],
+    ["answers no instant", { now: async () => new Date(Number.NaN) }],
+  ]
+  const undated = (originDirectory: string, action: string) => ({
+    ...{ action, originId: ORIGIN_ID, target: originDirectory, decision: "denied" },
+    ...{ reason: "clock_unavailable", clock: "unavailable" },
+  })
+
+  it.each(BROKEN)(
+    "refuses and records an attempt without an instant when the clock %s",
+    async (_, clock) => {
+      const { originDirectory, auditPath, base, readState } = await expired()
+      const before = readState()
+      const seen: unknown[] = []
+      const discard = { ...base, clock, confirmation: discardConfirmation }
+      const recover = {
+        ...{ ...base, clock },
+        confirmation: { ...discardConfirmation, kind: "origin-identity" as const },
+      }
+      // A simulation says the same, and leaves nothing behind.
+      expect(await discardIsolatedOrigin({ ...discard, simulate: true })).toEqual({
+        ...{ discarded: false, reason: "clock_unavailable" },
+      })
+      expect(await recoverLegacyOriginIdentity({ ...recover, simulate: true })).toEqual({
+        ...{ recovered: false, reason: "clock_unavailable" },
+      })
+      expect(existsSync(auditPath)).toBe(false)
+      const audit = (entry: unknown): void => void seen.push(entry)
+      expect(await discardIsolatedOrigin({ ...discard, audit })).toEqual({
+        ...{ discarded: false, reason: "clock_unavailable" },
+      })
+      expect(await recoverLegacyOriginIdentity({ ...recover, audit })).toEqual({
+        ...{ recovered: false, reason: "clock_unavailable" },
+      })
+      const expected = [
+        undated(originDirectory, "origin.discard"),
+        undated(originDirectory, "origin.identity"),
+      ]
+      expect([linesOf(auditPath), seen]).toEqual([expected, expected])
+      expect(readFileSync(auditPath, "utf8")).not.toMatch(/\d{4}-\d\d-\d\dT|SENTINEL|Synthetic/)
+      expect([readState(), existsSync(originDirectory)]).toEqual([before, true])
+    }
+  )
+
+  it("does nothing when a refusal without an instant cannot be written", async () => {
+    const { originDirectory, auditPath, base, readState } = await expired()
+    const before = readState()
+    mkdirSync(auditPath)
+    const attempt = { ...base, clock: BROKEN[0]![1], confirmation: discardConfirmation }
+    await expect(discardIsolatedOrigin(attempt)).rejects.toThrow()
+    expect([readState(), existsSync(originDirectory)]).toEqual([before, true])
+  })
+
+  it("never takes an entry without an instant for a discard, whatever it says", async () => {
+    const { originDirectory, auditPath, patchState, readState, discard } = await expired()
+    const absent = undated(originDirectory, "origin.discard")
+    const forged = { ...absent, reason: undefined, decision: "allowed", result: "removed" }
+    const lines = [
+      absent,
+      forged,
+      { ...forged, occurredAt: "2026-12-30T10:00:00.000Z" },
+      { ...forged, clock: undefined },
+      { ...forged, clock: undefined, occurredAt: null },
+    ].map((entry) => JSON.stringify(entry))
+    writeFileSync(auditPath, `${lines.join("\n")}\n`, { mode: 0o600 })
+    // Without the origin, only a removal that began and a later confirmation prove anything.
+    renameSync(originDirectory, `${originDirectory}-moved`)
+    expect(await discard()).toEqual({ discarded: false, reason: "target_missing" })
+    expect(readState().discardedAt).toBeNull()
+    rmSync(`${originDirectory}-moved`, { recursive: true })
+    const parent = statSync(dirname(originDirectory), { bigint: true })
+    patchState({
+      removalStartedAt: "2026-12-31T09:00:00.000Z",
+      parentIno: parent.ino.toString(),
+      parentBirthtime: parent.birthtimeNs.toString(),
+    })
+    expect(await discard()).toEqual({ discarded: true })
+    // It wrote its own success, with its own instant.
+    expect(linesOf(auditPath).slice(lines.length)).toEqual([
+      expect.objectContaining({ decision: "denied", reason: "target_missing" }),
+      expect.objectContaining({ result: "removed", occurredAt: "2026-12-31T10:00:02.000Z" }),
+    ])
+    expect(readState().discardedAt).toBe("2026-12-31T10:00:02.000Z")
+  })
+
+  it("resumes a discard that was audited before attempts without a clock, with its first instant", async () => {
+    const { stateDirectory, originDirectory, auditPath, base, patchState, readState, discard } =
+      await expired()
+    rmSync(originDirectory, { recursive: true })
+    const parent = statSync(dirname(originDirectory), { bigint: true })
+    const success = {
+      ...{ action: "origin.discard", originId: ORIGIN_ID, target: originDirectory },
+      ...{ decision: "allowed", confirmedAt: "2026-12-31T09:00:00.000Z" },
+      ...{ occurredAt: "2026-12-31T09:00:01.000Z", result: "removed" },
+    }
+    patchState({
+      removalStartedAt: "2026-12-31T09:00:00.000Z",
+      parentIno: parent.ino.toString(),
+      parentBirthtime: parent.birthtimeNs.toString(),
+    })
+    writeFileSync(auditPath, `${JSON.stringify(success)}\n`, { mode: 0o600 })
+    expect(provenDiscard(stateDirectory)).toBeNull()
+    const attempt = { ...base, clock: BROKEN[0]![1], confirmation: discardConfirmation }
+    expect(await discardIsolatedOrigin(attempt)).toMatchObject({ reason: "clock_unavailable" })
+    expect(await discard()).toEqual({ discarded: true })
+    expect(readState().discardedAt).toBe(success.occurredAt)
+    expect(linesOf(auditPath)).toEqual([success, undated(originDirectory, "origin.discard")])
+    // Trying again after the success adds a refusal, and what proves the discard stays the same.
+    expect(await discard()).toEqual({ discarded: false, reason: "already_discarded" })
+    expect(linesOf(auditPath).at(-1)).toMatchObject({ reason: "already_discarded" })
+    expect(provenDiscard(stateDirectory)).toEqual(success)
+  })
+
+  it.each<readonly [string, Record<string, unknown>]>([
+    ["another action", { action: "origin.identity" }],
+    ["another origin", { originId: "origin-other" }],
+    ["another target", { target: "/elsewhere" }],
+    ["a refusal", { decision: "denied" }],
+    ["a failure", { result: "failed" }],
+    ["another instant", { occurredAt: "2026-12-31T10:00:03.000Z" }],
+    ["no instant", { occurredAt: undefined }],
+    ["no clock", { clock: "unavailable" }],
+  ])("does not prove a discard with an entry of %s", async (_label, change) => {
+    const { stateDirectory, auditPath, discard } = await expired()
+    expect(await discard()).toEqual({ discarded: true })
+    const [entry] = linesOf(auditPath)
+    expect(provenDiscard(stateDirectory)).toEqual(entry)
+    const other = JSON.stringify({ ...entry, ...change, note: '"result":"removed"' })
+    writeFileSync(auditPath, `${other}\n`, { mode: 0o600 })
+    expect(provenDiscard(stateDirectory)).toBeNull()
+    // The right one counts wherever it is, also with something else after it.
+    writeFileSync(auditPath, `${other}\n${JSON.stringify(entry)}\n{"half\n${other}\n`, {
+      mode: 0o600,
+    })
+    expect(provenDiscard(stateDirectory)).toEqual(entry)
+  })
+
+  it("records a refusal of the caller with the instant of the clock, and only words of its own", async () => {
+    const { stateDirectory, originDirectory, auditPath, clock, base } = await expired()
+    const refusal = { directory: stateDirectory, action: "origin.discard" as const, clock }
+    await auditOriginRefusal({ ...refusal, reason: "confirmation_code_mismatch" })
+    await auditOriginRefusal({ ...refusal, reason: "target_in_use", clock: null })
+    const about = { action: "origin.discard", originId: ORIGIN_ID, target: originDirectory }
+    expect(linesOf(auditPath)).toEqual([
+      {
+        ...{ ...about, decision: "denied", reason: "confirmation_code_mismatch" },
+        occurredAt: "2026-12-31T10:00:02.000Z",
+      },
+      undated(originDirectory, "origin.discard"),
+    ])
+    for (const reason of ["", "with spaces", "SENTINEL", "a\nb", "x".repeat(65), "e@example.com"]) {
+      await expect(auditOriginRefusal({ ...refusal, reason })).rejects.toThrow(
+        "origin refusal reason is invalid"
+      )
+    }
+    expect(linesOf(auditPath)).toHaveLength(2)
+    // The name that somebody asked for is not the one of the origin, and it is not repeated.
+    expect(
+      await discardIsolatedOrigin({
+        ...base,
+        originId: "SENTINEL",
+        confirmation: discardConfirmation,
+      })
+    ).toEqual({ discarded: false, reason: "origin_mismatch" })
+    expect(linesOf(auditPath).at(-1)).toMatchObject({ ...about, reason: "origin_mismatch" })
   })
 
   it("resumes an interrupted removal from its quarantine and never reports moved data as removed", async () => {

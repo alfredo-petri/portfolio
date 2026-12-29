@@ -461,7 +461,7 @@ const writeFiles = (
     const directory =
       name === "portfolio.env"
         ? "etc"
-        : ["origin.env", "audit.jsonl"].includes(name)
+        : name === "origin.env"
           ? `origins/origin-${id}`
           : `keys-${id}`
     // Without its directory, the step before already failed and says why.
