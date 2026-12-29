@@ -899,9 +899,12 @@ host_free() { # nenhuma restauração tomou o host, ou a que tomou já foi liber
 take_host() { # as restaurações anteriores não mudam mais o stack nem fazem backup; pode repetir
   local first own
   first=$(current) && own=$(signature) || return 1
-  [ "$first" != "$own" ] || return 0
-  host_free && { echo "$own" && { [ -z "$first" ] || cat "$CURRENT"; }; } > "$CURRENT.new" || return 1
-  sync "$CURRENT.new" && mv "$CURRENT.new" "$CURRENT" && sync "${CURRENT%/*}"
+  if [ "$first" != "$own" ]; then
+    host_free && { echo "$own" && { [ -z "$first" ] || cat "$CURRENT"; }; } > "$CURRENT.new" || return 1
+    sync "$CURRENT.new" && mv "$CURRENT.new" "$CURRENT" || return 1
+  fi
+  # Também ao repetir: a execução que pôs a linha à vista pode ter parado antes daqui.
+  sync "${CURRENT%/*}" || refuse "não deu para confirmar em disco que a restauração vigente é $ID"
 }
 leave_host() { # a restauração anterior, se houver, volta a ser a vigente; pode repetir
   local first own
@@ -935,7 +938,10 @@ declare_loss() { # declare_loss [código apelido]: a reserva passa a ser de perd
   local plan code secret at reserved
   secret=$(token) && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1
   if [ "$reserved" = "$OLD yes lost" ]; then
-    is_current && echo "a perda de $OLD já foi declarada: siga como perda total"
+    is_current || return 1
+    # A execução que mudou a reserva pode ter parado antes de ela chegar ao disco.
+    sync "${MARK%/*}" || refuse "não deu para confirmar em disco a perda de $OLD" || return 1
+    echo "a perda de $OLD já foi declarada: siga como perda total"
     return
   fi
   plan=$(loss_plan) && code=$(sha256sum <<<"$secret"$'\n'"$plan") || return 1
@@ -1367,7 +1373,7 @@ VARS
 )
 ```
 
-Este bloco confere `OLD`, reserva o `ID`, toma o host, monta `KEYS` e cria os diretórios. Uma recusa não muda nada. Repita-o depois de um reinício do host:
+Este bloco confere `OLD`, reserva o `ID`, toma o host, monta `KEYS` e cria os diretórios. Se ele recusar, não siga para os próximos passos: corrija a causa e repita-o. A reserva e a tomada do host não se duplicam. Repita-o também depois de um reinício do host:
 
 ```sh
 (
@@ -2066,7 +2072,7 @@ declare_loss <código> <apelido do proprietário>
 )
 ```
 
-A declaração fica em `LOSS`, ao lado de `MARK`: guarde-a com a auditoria. Ela é definitiva: o script com `LOST=no` não volta a valer. O stack continua fechado, e nada foi apagado.
+A declaração fica em `LOSS`, ao lado de `MARK`: guarde-a com a auditoria. Ela é definitiva: o script com `LOST=no` não volta a valer. Só siga depois de `siga como perda total`: se o bloco parar antes, repita-o. Ele não declara outra vez, só confirma que a reserva já mudada está em disco. O stack continua fechado, e nada foi apagado.
 
 **Se a origem reaparecer antes da troca**, cada passo recusa, inclusive `release`, porque ela voltaria a ser um banco com dados pessoais sem registro nem descarte. A mesma prova da declaração é refeita antes de gravar `DONE`, e uma pergunta sem resposta também recusa. **Pare e leve o caso ao proprietário.** Com ela no host, nenhum passo segue nem abandona, e o roteiro não tem, de propósito, um passo para desfazer a declaração nem para descartar esse volume. Não o ligue, não o apague e não edite a reserva por conta própria. O R2 fora do ar não muda isso, e não é motivo para declarar a perda.
 
@@ -2090,7 +2096,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `a restauração vigente deste host é ..., e não ...` | O script é de uma restauração anterior, ou esta já devolveu o host. Nada foi feito. Troque para o script da vigente. Com `nenhuma`, ou se quer retomar uma que voltou à origem, repita o segundo bloco do passo 1 |
 | `a restauração ... está em andamento` | Outra restauração tomou o host e não foi liberada. Conclua-a, ou use "Abandonar" com o script dela. Não edite `CURRENT` para passar |
 | `nada prova o verify deste ...`, `mudou durante o verify` ou `não disse quando criou` | Nada foi removido nem liberado. Algo rodou depois do último `verify`, ele não terminou, ou o volume é outro. Se `portfolio.env` já aponta para `NEW`, desfaça primeiro as duas linhas do passo 8. Se o contêiner avulso já saiu, repita `create_restored` (passo 5), que mantém o volume e os dados. Depois repita o passo 8 desde o `verify` |
-| `não deu para confirmar em disco a prova do verify` ou `... a troca` | O registro está à vista, mas o disco não confirmou que o guardou. O bloco parou antes de mudar o banco ou o stack. Confira o disco (`dmesg`, espaço) e repita o mesmo bloco: ele confirma de novo antes de seguir. Não recrie `VERIFIED` nem `DONE` à mão |
+| `não deu para confirmar em disco ...` (a prova do `verify`, a troca, a restauração vigente ou a perda) | O registro está à vista, mas o disco não confirmou que o guardou. O bloco parou antes de mudar o banco, o stack ou a origem. Confira o disco (`dmesg`, espaço) e repita o mesmo bloco: ele confirma de novo antes de seguir, sem renovar a reserva nem declarar outra vez. Não recrie `VERIFIED`, `DONE`, `CURRENT` nem `MARK` à mão |
 | `não é desta restauração` ou `já existe: use outro ID` | Há um contêiner, rede ou volume com o nome de `NEW` sem o rótulo desta reserva. Não o apague sem saber o que é; use outro `ID` |
 | `LOST=yes, mas o volume ... existe neste host` | Há um banco do Portfolio no host: não é perda total. Use `LOST=no` com o volume ativo em `OLD` |
 | `não há volume ..., ou o Docker não respondeu` depois da reserva | Confira o Docker, `CTX` e os discos. Se o volume não existe mais, siga "A origem sumiu no meio" |

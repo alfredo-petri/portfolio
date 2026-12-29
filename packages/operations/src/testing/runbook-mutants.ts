@@ -443,6 +443,7 @@ export const EXCUSES: readonly Excuse[] = [
       'release: after the next: is_current && reserved_here || return 1 ↓ exists "$DONE" || state=$?',
       'release: after the next: [ "$state" != 2 ] || return 1 ↓ mine volume || refuse "não há volume $NEW desta restauração" || return 1',
       'origin_gone: after the next: absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1 ↓ now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1',
+      'declare_loss: after the next: if [ "$reserved" = "$OLD yes lost" ]; then ↓ is_current || return 1',
       'declare_loss: after the next: [ "$1" = "$code" ] || refuse "o que foi mostrado mudou, ou o código é outro: simule de novo" || return 1 ↓ [[ ${2:-} =~ ^[A-Za-z0-9._-]{1,64}$ ]] || refuse "falta o apelido do proprietário, sem nome nem e-mail" || return 1',
       'claimed: after the next: identity=$(origin_identity) || return 1 ↓ reserved=$(sed -n 2p "$MARK") || refuse "não deu para ler $MARK" || return 1',
       'job: after the next: env_ok "$KEYS/$name.env" || return 1 ↓ set -- --env-file "$KEYS/$name.env" "$@"',
@@ -496,6 +497,7 @@ export const EXCUSES: readonly Excuse[] = [
     labels: [
       "place_backup: without the word: before_switch «||» return 1",
       "backup_restored: without the word: is_current «||» return 1",
+      "declare_loss: without the word: is_current «||» return 1",
       'backup_restored: without the word: stack_uses "$NEW" «||» return 1',
       "claim: without the word: host_free «||» return 1",
       'release: without the word: stack_uses "$NEW" «||» return 1',

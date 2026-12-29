@@ -628,7 +628,11 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
       ],
       prints: ["origem de volta"],
       files: { [SEAL]: null, ...holders(...earlier) },
-      syncs: ["sync RESTORATIONS", `sync ${CURRENT}.new`, "sync RESTORATIONS"],
+      // This restoration has the host, its proof is forgotten, and then it leaves the host.
+      syncs: [
+        ...["sync RESTORATIONS", "sync RESTORATIONS"],
+        ...[`sync ${CURRENT}.new`, "sync RESTORATIONS"],
+      ],
       leaves: { unit: "loaded", enabled: "yes", "service-postgres": OLD },
       volumes: { [OLD]: "1777:database", [NEW]: null },
     },
@@ -649,6 +653,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
         ...lossPlan,
         "nada mudou; para declarar a perda: declare_loss 0123456789ab e o apelido do proprietário",
       ],
+      syncs: [],
       volumes: { [OLD]: null },
     },
     {
@@ -772,6 +777,8 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
   const unreadMark = "não deu para ler WORK.id"
   const unsafeProof = "não deu para confirmar em disco a prova do verify"
   const unsafeSwitch = "não deu para confirmar em disco a troca"
+  const unsafeHost = `não deu para confirmar em disco que a restauração vigente é ${id}`
+  const unsafeLoss = `não deu para confirmar em disco a perda de ${OLD}`
   const ofUnit = [
     "systemctl",
     "show -p LoadState",
@@ -1667,6 +1674,37 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       host: [{ env: envOf(NEW) }, { late: "sync", args: RECORDS, use: 2 }],
       ...{ without: /^systemctl (?!show)/, unitFile: "masked", lacks: "stack no ar" },
       files: { "WORK.released": "600", "WORK.released.new": undefined },
+    },
+    // The host was taken, or the loss declared, by a run that may have stopped before the disk.
+    ...(
+      [
+        ["files of the owner", "keys in memory", unsafeHost, "file"],
+        ["load", "back to the origin", unsafeHost, "masked"],
+        ["declare the loss", "simulate the declared loss", unsafeLoss, "masked"],
+        ["declare the loss", "declare the loss", unsafeLoss, "masked"],
+      ] as const
+    ).map(
+      ([after, step, prints, unitFile]): Hazard => ({
+        id: `"${step}" repeated after "${after}" changes nothing while its directory does not reach the disk`,
+        ...{ after, step, ...refused, prints, unitFile, lacks: "siga como perda total" },
+        host: [{ late: "sync", args: RECORDS, use: "every" }],
+      })
+    ),
+    // Whoever has the host now is asked first, and the disk only after it.
+    ...["simulate the declared loss", "declare the loss"].flatMap((step) =>
+      ([[], [{ late: "sync", args: RECORDS, use: "every" }]] as const).map(
+        (host): Hazard => ({
+          id: `"${step}" is not repeated after another restoration took the host${host.length > 0 ? ", with a disk that fails" : ""}`,
+          ...{ after: "declare the loss", step, host: [taken, ...host], ...refused },
+          ...{ prints: `${isCurrent} ${rival}, e não ${id}`, lacks: "siga como perda total" },
+        })
+      )
+    ),
+    {
+      id: "a declared loss is not simulated again, only confirmed on the disk",
+      ...{ after: "declare the loss", step: "simulate the declared loss", host: [] },
+      ...{ succeeds: true, prints: `a perda de ${OLD} já foi declarada`, lacks: "nada mudou" },
+      ...{ without: /sha256sum|^date/, files: { "WORK.loss": undefined, "WORK.id": undefined } },
     },
     {
       id: "a check whose proof did not reach the disk does not end well",

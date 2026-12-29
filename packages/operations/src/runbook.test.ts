@@ -151,26 +151,19 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
   describe("a record that was published and may not be on the disk", () => {
     const BLOCK = (command: string): string =>
       `(\nset -eu\n. ~/portfolio-restore.sh\n${command}\n)\n`
+    // After the block of the guide come the others: the same one again, or some commands.
+    const AGAIN = Symbol("the same block")
     const run = (
       cycle: Cycle,
       start: Pick<Hazard, "after" | "step" | "host">,
-      commands: readonly string[],
+      others: ReadonlyArray<string | typeof AGAIN>,
       expected: Partial<Hazard>
     ): Promise<string[]> => {
-      const first = commands[0]!
-      const typed = [
-        `${first}\n)\n`,
-        `${first}\n)\n${commands.slice(1).map(BLOCK).join("")}exit $?\n`,
-      ]
-      const text = readRunbook(guide).sh[blockOf(start.step)]!.replace(/^echo .*\n/gm, "")
-      expect(text).toContain(typed[0])
+      const text = readRunbook(guide).sh[blockOf(start.step)]!
+      expect(text).toMatch(/^\(\nset -eu\n[^]*\n\)\n$/)
+      const block = [text, ...others.map((one) => (one === AGAIN ? text : BLOCK(one as string)))]
       const hazard = { id: "again", succeeds: false, ...start, ...expected }
-      return rehearsal.check(
-        { block: text.replace(typed[0]!, () => typed[1]!) },
-        start.step,
-        hazard,
-        cycle
-      )
+      return rehearsal.check({ block: `${block.join("")}exit $?\n` }, start.step, hazard, cycle)
     }
     const sync = (use: number[] | "every") => ({ late: "sync", args: RECORDS, use })
     // A run that stopped says so, whatever the last one did.
@@ -185,12 +178,12 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       const without = /^docker (?:stop|rm|network rm)\b/
       const prints = "não deu para confirmar em disco a prova do verify"
       expect(
-        await run(cycle, start([3, 4, 5]), ["verify_restored", "free_restored", "free_restored"], {
+        await run(cycle, start([3, 4, 5]), ["free_restored", "free_restored"], {
           ...{ without, files, prints },
         })
       ).toEqual([])
       expect(
-        await run(cycle, start([3, 4]), ["verify_restored", "free_restored", "free_restored"], {
+        await run(cycle, start([3, 4]), ["free_restored", "free_restored"], {
           ...{ succeeds: true, files, prints, calls: /^docker network rm / },
         })
       ).toEqual(STOPPED_BEFORE)
@@ -208,14 +201,14 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       const closed = { without, unitFile: "masked" } as const
       // It never works: with the proof, nothing is even published.
       expect(
-        await run(cycle, start("every"), ["release", "release"], {
+        await run(cycle, start("every"), [AGAIN], {
           ...{ ...closed, files: { "WORK.released": undefined } },
         })
       ).toEqual([])
       // The second is the one that publishes the switch.
       const files = { "WORK.released": "600" }
       expect(
-        await run(cycle, start([2, 3, 4]), ["release", "release", "release"], {
+        await run(cycle, start([2, 3, 4]), [AGAIN, AGAIN], {
           ...{ ...closed, files, prints },
         })
       ).toEqual([])
@@ -223,9 +216,55 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       const gone = `rm -r "$RUNBOOK_ROOT/state/volume/$OLD" "$RUNBOOK_ROOT/state/volumes/$OLD"`
       for (const shown of [prints, `${instant}\n`]) {
         expect(
-          await run(cycle, start([2, 3]), ["release", `${mark}; ${gone}`, "release", "release"], {
+          await run(cycle, start([2, 3]), [`${mark}; ${gone}`, AGAIN, AGAIN], {
             ...{ succeeds: true, files, prints: shown },
             leaves: { unit: "loaded", "service-postgres": `portfolio-restored-${cycle.id}` },
+          })
+        ).toEqual(STOPPED_BEFORE)
+      }
+    })
+
+    // The reservation, what is in the pile of the host and the declaration, as the first run left them.
+    const KEEP = 'cat "$MARK" "$CURRENT" > ~/kept; ! [ -e "$LOSS" ] || cat "$LOSS" >> ~/kept'
+    const SAME = `${KEEP.replaceAll("~/kept", "~/now")}; cmp ~/kept ~/now; echo "the same records"`
+
+    it.each(CYCLES)("does not go on with the host of $id before taking it is", async (cycle) => {
+      const earlier = CYCLES.slice(0, CYCLES.indexOf(cycle)).map(({ id }) => id)
+      const start = (use: number[]) => ({
+        ...{ after: "script", step: "keys in memory", host: [sync(use)] },
+      })
+      const files = { "RESTORATIONS/.current": `600 ${[cycle.id, ...earlier].join(" ")}` }
+      const prints = `não deu para confirmar em disco que a restauração vigente é ${cycle.id}`
+      // The first is the one of the reservation, and the second publishes who has the host.
+      expect(
+        await run(cycle, start([2, 3, 4]), [AGAIN, AGAIN], {
+          ...{ without: /^(?:u?mount|chown)\b/, files, prints },
+        })
+      ).toEqual([])
+      for (const shown of [prints, "the same records"]) {
+        expect(
+          await run(cycle, start([2, 3]), [KEEP, AGAIN, AGAIN, AGAIN, SAME], {
+            ...{ succeeds: true, files, prints: shown, calls: /^mount / },
+          })
+        ).toEqual(STOPPED_BEFORE)
+      }
+    })
+
+    it.each(CYCLES)("does not go on with the loss of $id before declaring it is", async (cycle) => {
+      const start = (use: number[]) => ({
+        ...{ after: "simulate the declared loss", step: "declare the loss", host: [sync(use)] },
+      })
+      const files = { "WORK.loss": "600 owner 0123456789ab 4" }
+      const prints = `não deu para confirmar em disco a perda de ${cycle.old}`
+      const lacks = "siga como perda total"
+      // The first is the one of the declaration, and the second publishes the reservation.
+      expect(
+        await run(cycle, start([2, 3, 4]), [AGAIN, "declare_loss"], { files, prints, lacks })
+      ).toEqual([])
+      for (const shown of [prints, "the same records", `${cycle.old} já foi declarada`]) {
+        expect(
+          await run(cycle, start([2, 3]), [KEEP, AGAIN, AGAIN, "declare_loss", SAME], {
+            ...{ succeeds: true, files, prints: shown, lacks: "nada mudou" },
           })
         ).toEqual(STOPPED_BEFORE)
       }
