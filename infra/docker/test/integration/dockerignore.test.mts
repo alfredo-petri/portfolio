@@ -8,6 +8,28 @@ import { describe, it } from "node:test"
 import { docker, ROOT } from "../helpers/containers.mts"
 
 describe("Docker build context exclusions (T02/T03)", { timeout: 120_000 }, () => {
+  it("keeps the test content out of the context of the releases (CA-40)", () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-dockerignore-"))
+    try {
+      const build = (path: string) => {
+        const dockerfile = join(directory, "Dockerfile")
+        writeFileSync(dockerfile, `FROM scratch\nCOPY ${path} /copied\n`)
+        const output = ["--output", `type=local,dest=${join(directory, "out")}`]
+        return docker(["buildx", "build", "--progress=plain", ...output, "-f", dockerfile, ROOT], {
+          allowFailure: true,
+        })
+      }
+      assert.equal(existsSync(join(ROOT, "apps/web/test/content/projects.json")), true)
+      const rejected = build("apps/web/test/content/projects.json")
+      assert.notEqual(rejected.status, 0)
+      assert.match(rejected.stdout + rejected.stderr, /not found|failed to compute cache key/i)
+      const accepted = build("apps/web/content/projects.json")
+      assert.equal(accepted.status, 0, accepted.stdout + accepted.stderr)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it("keeps nested .env files out of the build context while copying normal files", () => {
     const sentinel = join(ROOT, "apps/web/.env.context-probe")
     const directory = mkdtempSync(join(tmpdir(), "portfolio-dockerignore-"))

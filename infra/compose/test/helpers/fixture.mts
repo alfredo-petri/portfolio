@@ -5,6 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
+import { TEST_CONTENT_IMAGE } from "../../../deploy/image-content.mts"
+
 export const dockerContext = (): string => {
   const context = process.env.PORTFOLIO_DOCKER_CONTEXT
   if (!context) {
@@ -150,9 +152,13 @@ const FIXTURE_COMMIT = "a".repeat(40)
 const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
 const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
 
-// Builds release targets of the versioned Dockerfile with a fixture descriptor, by target and tag;
-// the descriptor file is restored/removed after the build.
-export const buildReleaseImages = (images: Record<string, string>): void => {
+// Builds targets of the versioned Dockerfile with a fixture descriptor, by target and tag; the
+// descriptor file is restored/removed after the build. Only the target with test content takes the
+// context of its files, and none does without `testContent`.
+export const buildReleaseImages = (
+  images: Record<string, string>,
+  { testContent }: { testContent?: string } = {}
+): void => {
   const temporary = sandbox("descriptor")
   const descriptorPath = join(temporary, "release-descriptor.json")
   const buildDescriptorPath = join(ROOT, "release-descriptor.json")
@@ -187,6 +193,9 @@ export const buildReleaseImages = (images: Record<string, string>): void => {
       dockerfile: join(ROOT, "docker/Dockerfile"),
       target: name,
       tags: [tag],
+      ...(name === TEST_CONTENT_IMAGE && testContent
+        ? { contexts: { "web-test-content": testContent } }
+        : {}),
       args: {
         SERVICE_VERSION: descriptor.version,
         SERVICE_COMMIT_SHA: descriptor.commit,
@@ -204,6 +213,7 @@ export const buildReleaseImages = (images: Record<string, string>): void => {
     docker(
       [
         ...["buildx", "bake", "--allow", `fs.read=${ROOT}`, "--load", "--file", bakeFile],
+        ...(testContent ? ["--allow", `fs.read=${testContent}`] : []),
         ...Object.keys(images),
       ],
       { timeout: 900_000 }

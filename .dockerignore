@@ -28,6 +28,8 @@ dist
 **/*.tsbuildinfo
 docs
 specs
+# Only the image that is never released receives them, by a context of its own.
+apps/web/test/content
 aicontext
 .agents
 .changeset

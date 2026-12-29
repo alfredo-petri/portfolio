@@ -41,7 +41,8 @@ RUN pnpm install --frozen-lockfile
 FROM deps AS dev
 CMD ["node", "--version"]
 
-FROM deps AS build
+# The release metadata is verified once; the release build and the one with test content start here.
+FROM deps AS verified
 ARG SERVICE_VERSION
 ARG SERVICE_COMMIT_SHA
 ARG PUBLIC_ORIGIN
@@ -69,6 +70,8 @@ RUN node scripts/release-descriptor.mts verify-build \
     --migrations-hash "$MIGRATIONS_HASH" \
     --ci-run-ref "$CI_RUN_REF" \
     --descriptor-sha256 "$DESCRIPTOR_SHA256"
+
+FROM verified AS build
 # Vercel variables are deliberately absent; only descriptor metadata reaches the web build.
 RUN WEB_ADAPTER=node \
     WEB_RUM=true \
@@ -77,7 +80,25 @@ RUN WEB_ADAPTER=node \
     SERVICE_COMMIT_SHA="$SERVICE_COMMIT_SHA" \
     pnpm -r --if-present run build
 
+# The image with test content is never released (Spec 005, CA-40). Its files are not in the context of
+# the releases: only this build receives them, by the named context `web-test-content`, that takes the
+# place of this empty stage. Without it the build stops, and no registry is asked for the name.
+FROM scratch AS web-test-content
+
+FROM verified AS build-web-test-content
+RUN --mount=type=bind,from=web-test-content,target=/src/apps/web/content \
+    WEB_CONTENT=test \
+    WEB_ADAPTER=node \
+    WEB_RUM=true \
+    PUBLIC_ORIGIN="$PUBLIC_ORIGIN" \
+    SERVICE_VERSION="$SERVICE_VERSION" \
+    SERVICE_COMMIT_SHA="$SERVICE_COMMIT_SHA" \
+    pnpm --filter "@portfolio/web..." --if-present run build
+
 FROM build AS export-web
+RUN node scripts/release-runtime.mts --package @portfolio/web --target /runtime/app
+
+FROM build-web-test-content AS export-web-test-content
 RUN node scripts/release-runtime.mts --package @portfolio/web --target /runtime/app
 
 FROM build AS export-api
@@ -101,7 +122,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm \
       /usr/local/bin/npx \
       /usr/local/bin/corepack
 
-FROM runtime-base AS runtime-web
+FROM runtime-base AS runtime-web-base
 ARG SERVICE_VERSION
 ARG SERVICE_COMMIT_SHA
 ARG PUBLIC_ORIGIN
@@ -119,11 +140,18 @@ LABEL org.opencontainers.image.title="portfolio-web" \
 RUN groupadd --system --gid 10001 portfolio \
     && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /app --shell /usr/sbin/nologin portfolio
 WORKDIR /app
-COPY --from=export-web /runtime/app /app
 USER 10001:10001
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["node"]
 CMD ["dist/server/main.js"]
+
+FROM runtime-web-base AS runtime-web
+COPY --from=export-web /runtime/app /app
+
+FROM runtime-web-base AS portfolio-web-test-content
+LABEL org.opencontainers.image.title="portfolio-web-test-content" \
+      io.portfolio.content="test"
+COPY --from=export-web-test-content /runtime/app /app
 
 FROM runtime-base AS runtime-api
 ARG SERVICE_VERSION

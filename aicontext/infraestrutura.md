@@ -30,6 +30,16 @@ As cinco imagens de release — os serviços `web`, `api`, `worker` e `rum-gatew
 
 **Verificar:** `pnpm test` cobre os contratos de descritor/manifesto/OCI/scan e os invariantes estáticos dos Dockerfiles/CI em `scripts/release-*.test.mts`; com Docker, `PORTFOLIO_DOCKER_CONTEXT=rootless pnpm test:images` executa o ciclo completo de imagens (na CI `default`). O teste de imagem falha primeiro no manifesto com tag mutável; a varredura falha fechado em vulnerabilidade alta/crítica corrigível.
 
+### Imagem web com conteúdo de teste (P4r)
+
+O alvo `portfolio-web-test-content` do [`Dockerfile`](../docker/Dockerfile) serve só para testes e medições. Nunca é publicado nem entra no manifesto.
+
+- **Mesmo código, builds separados:** os dois partem do estágio `verified`, que confere os metadados, e usam o mesmo RUM, empacotamento, Node e usuário (`runtime-web-base`). O de teste não herda nada do build real, nem o contrário.
+- **Origem dos arquivos:** o `.dockerignore` tira `apps/web/test/content` do contexto. Só o build de teste os recebe, pelo contexto nomeado `web-test-content`, montado sobre `apps/web/content` durante a compilação: `docker buildx build --target portfolio-web-test-content --build-context web-test-content=apps/web/test/content ...`, com os mesmos argumentos do release. No lugar dele há um estágio vazio de mesmo nome. Sem o contexto o build para, em vez de usar o conteúdo real ou procurar uma imagem com esse nome em um registro.
+- **Barreiras:** título e rótulo `io.portfolio.content=test`; `<meta name="content-source" content="test">` uma vez em toda página, inclusive a 404, depois do script de tema; e o arquivo `dist/server/test-content`, que não é público. O processo web recusa iniciar com `PORTFOLIO_RUNTIME_ENV=production` se esse arquivo existir, antes de criar o socket e seja qual for o nome da imagem ou o ambiente. Em `isolated` ela sobe com `noindex`. `pages.json` não muda. A Vercel recusa o pedido no build ([regras](modulos/portfolio.md#conteúdo-versionado)), e a promoção, na [CLI](#cli-de-operação-p3y).
+
+**Verificar:** `content.build.test.ts`, `web-adapter.build.test.ts` e `main.test.ts` da web, e `release-images.test.mts`, sem Docker; `web-test-content.integration.test.mts` constrói e executa a imagem no projeto `images`.
+
 ## Configuração da API e do worker
 
 A API e o worker validam o ambiente antes de escutar, pelas regras de [`@portfolio/runtime-config`](../packages/runtime-config/src/index.ts). O inventário completo está em 6.1 da [spec 004](../specs/004-infraestrutura.md). Os erros citam o nome da variável, nunca o valor.

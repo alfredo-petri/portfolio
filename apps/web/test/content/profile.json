@@ -1,0 +1,42 @@
+{
+  "en": {
+    "headline": "Fictional engineer of invented systems",
+    "introduction": "This fictional introduction only exists to test the pages.",
+    "professionalLinks": [
+      {
+        "kind": "linkedin",
+        "url": "https://example.com/fictional-profile"
+      },
+      {
+        "kind": "github",
+        "url": "https://example.com/fictional-code"
+      }
+    ],
+    "biography": [
+      "This fictional biography describes nobody. It has enough words to fill a paragraph and to wrap in a narrow window.",
+      "A second fictional paragraph keeps the page close to its real size."
+    ],
+    "specialties": ["Fictional interfaces", "Fictional services", "Fictional delivery"],
+    "credentials": ["Fictional certificate of an invented school"]
+  },
+  "pt-BR": {
+    "headline": "Engenheiro fictício de sistemas inventados",
+    "introduction": "Esta introdução fictícia só existe para testar as páginas.",
+    "professionalLinks": [
+      {
+        "kind": "linkedin",
+        "url": "https://example.com/fictional-profile"
+      },
+      {
+        "kind": "github",
+        "url": "https://example.com/fictional-code"
+      }
+    ],
+    "biography": [
+      "Esta biografia fictícia não descreve ninguém. Ela tem palavras suficientes para um parágrafo que quebra numa janela estreita.",
+      "Um segundo parágrafo fictício mantém a página perto do tamanho real."
+    ],
+    "specialties": ["Interfaces fictícias", "Serviços fictícios", "Entrega fictícia"],
+    "credentials": ["Certificado fictício de uma escola inventada"]
+  }
+}

@@ -1,0 +1,50 @@
+{
+  "channels": {
+    "en": [
+      {
+        "kind": "email",
+        "url": "mailto:fictional.person@example.com"
+      },
+      {
+        "kind": "linkedin",
+        "url": "https://example.com/fictional-profile"
+      },
+      {
+        "kind": "github",
+        "url": "https://example.com/fictional-code"
+      }
+    ],
+    "pt-BR": [
+      {
+        "kind": "email",
+        "url": "mailto:fictional.person@example.com"
+      },
+      {
+        "kind": "linkedin",
+        "url": "https://example.com/fictional-profile"
+      },
+      {
+        "kind": "github",
+        "url": "https://example.com/fictional-code"
+      }
+    ]
+  },
+  "blogInNavigation": {
+    "en": false,
+    "pt-BR": false
+  },
+  "privacyNotice": {
+    "en": {
+      "stored": "Fictional notice: name, address and message of a test.",
+      "purpose": "Fictional purpose: to test this page.",
+      "retention": "Fictional retention: until the test ends.",
+      "erasure": "Fictional erasure: nobody has to be asked."
+    },
+    "pt-BR": {
+      "stored": "Aviso fictício: nome, endereço e mensagem de um teste.",
+      "purpose": "Finalidade fictícia: testar esta página.",
+      "retention": "Retenção fictícia: até o fim do teste.",
+      "erasure": "Eliminação fictícia: não é preciso pedir a ninguém."
+    }
+  }
+}

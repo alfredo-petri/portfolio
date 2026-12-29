@@ -1,0 +1,62 @@
+[
+  {
+    "id": "fictional-harbor",
+    "start": "2022-03",
+    "end": null,
+    "technologies": ["Fictional DB", "Fictional Queue"],
+    "text": {
+      "en": {
+        "organization": "Fictional Harbor Company",
+        "role": "Senior engineer in a fictional team",
+        "summary": "Invented work for the fictional Harbor product.",
+        "results": ["Fictional result that no company measured.", "Second fictional result."]
+      },
+      "pt-BR": {
+        "organization": "Empresa Fictícia Harbor",
+        "role": "Engenheiro sênior de um time fictício",
+        "summary": "Trabalho inventado para o produto fictício Harbor.",
+        "results": ["Resultado fictício que nenhuma empresa mediu.", "Segundo resultado fictício."]
+      }
+    }
+  },
+  {
+    "id": "fictional-orchard",
+    "start": "2018",
+    "end": "2022-02",
+    "technologies": ["Fictional DB", "Fictional Queue"],
+    "text": {
+      "en": {
+        "organization": "Fictional Orchard Company",
+        "role": "Engineer in a fictional team",
+        "summary": "Invented work for the fictional Orchard product.",
+        "results": ["Fictional result that no company measured.", "Second fictional result."]
+      },
+      "pt-BR": {
+        "organization": "Empresa Fictícia Orchard",
+        "role": "Engenheiro de um time fictício",
+        "summary": "Trabalho inventado para o produto fictício Orchard.",
+        "results": ["Resultado fictício que nenhuma empresa mediu.", "Segundo resultado fictício."]
+      }
+    }
+  },
+  {
+    "id": "fictional-lantern",
+    "start": "2015-06",
+    "end": "2017",
+    "technologies": ["Fictional DB", "Fictional Queue"],
+    "text": {
+      "en": {
+        "organization": "Fictional Lantern Company",
+        "role": "Junior engineer in a fictional team",
+        "summary": "Invented work for the fictional Lantern product.",
+        "results": ["Fictional result that no company measured.", "Second fictional result."]
+      },
+      "pt-BR": {
+        "organization": "Empresa Fictícia Lantern",
+        "role": "Engenheiro júnior de um time fictício",
+        "summary": "Trabalho inventado para o produto fictício Lantern.",
+        "results": ["Resultado fictício que nenhuma empresa mediu.", "Segundo resultado fictício."]
+      }
+    }
+  }
+]

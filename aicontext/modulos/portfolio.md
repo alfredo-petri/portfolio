@@ -23,13 +23,14 @@ Implementado na P4a. Perfil, experiência, projetos e configuração do site fic
 - O ano zero é recusado, porque `<time datetime>` exige ano positivo. Datas comparam na precisão comum: `2024` não é antes nem depois de `2024-05`. Nenhuma pode passar do mês do build.
 - [`pages.ts`](../../apps/web/src/content/pages.ts) decide quais páginas existem por idioma. Ao criar uma página, incluir a rota em `BUILT_ROUTES` na mesma fatia e atualizar a lista esperada no [teste da imagem](../../infra/docker/test/integration/release-images.integration.test.mts). O servidor só aceita na lista os caminhos do registro, cada um na sua página e idioma. O build falha se as páginas geradas diferirem das publicadas.
 - Imagem social: o [par de URL e descrição](../../apps/web/src/site/seo.ts) só sai com origem pública de mídia, que ainda não existe. A ligação com `site.json` fica para quando ela for provisionada (D2, P4m).
-- **Convenções pendentes de confirmação do proprietário.** O schema já as aplica como proposta, mas a spec não as define. Não tratar como regra aprovada nem ampliar antes da resposta:
-  - IDs e slugs de projeto: minúsculas ASCII, dígitos e hífens simples.
-  - Chaves em `site/`: minúsculas ASCII e dígitos, com `.`, `_` ou `-` simples entre eles.
+- **Convenções confirmadas pelo proprietário**, que o schema aplica e a spec não detalha. Mudar uma delas exige nova decisão:
+  - IDs de experiência e de projeto e slugs de projeto: minúsculas ASCII, dígitos e hífens simples.
+  - Segmentos das chaves em `site/`: minúsculas ASCII e dígitos, com `.`, `_` ou `-` simples entre eles.
   - Esquema por tipo: e-mail só `mailto:`, com um endereço e sem parâmetros; LinkedIn, GitHub e links de projeto só `https://`.
   - Mês do build calculado em UTC.
   - Ao menos um valor em `technologies`, `stack` e `results`: é a leitura da tabela de [insumos mínimos](../../specs/005-site-publico.md#insumos-para-publicação); o tipo do contrato aceitaria lista vazia.
-- Conteúdo de teste é sempre inventado e fica em [`src/test/content.ts`](../../apps/web/src/test/content.ts). O Tailwind não lê `content/`.
+- Conteúdo de teste é sempre inventado, e há dois. [`src/test/content.ts`](../../apps/web/src/test/content.ts) monta itens avulsos para os testes de unidade. [`test/content/`](../../apps/web/test/content) tem os quatro JSON completos, nos dois idiomas e com 12 projetos, de que só a [imagem de teste](../infraestrutura.md#imagem-web-com-conteúdo-de-teste-p4r) é construída. Neles, todo ID começa com `fictional-`, todo texto tem “fictional” ou “fictício”, e os endereços são `example.com` ou `example.org`: é o que permite provar que nada deles chegou à imagem real. Nenhum ID real pode começar com `fictional-`. O Tailwind não lê nenhuma das duas pastas de JSON.
+- O build lê sempre `content/`. `WEB_CONTENT=test` não escolhe arquivos: declara que os de teste foram montados ali, e [`source.ts`](../../apps/web/src/content/source.ts) para o build se o pedido e o conteúdo lido divergirem, nos dois sentidos. Exige `WEB_ADAPTER=node` e é recusado sempre que houver `VERCEL` ou `VERCEL_ENV`.
 
 ## Como verificar
 

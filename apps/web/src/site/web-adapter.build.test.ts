@@ -37,6 +37,8 @@ const RUNTIME_GENERATED_FILES = ["robots.txt", "sitemap-0.xml", "sitemap-index.x
 const BUILD_KEYS = [
   "WEB_ADAPTER",
   "WEB_RUM",
+  "WEB_CONTENT",
+  "VERCEL",
   "VERCEL_ENV",
   "VERCEL_GIT_COMMIT_SHA",
   "GITHUB_SHA",
@@ -92,6 +94,11 @@ const walk = (root: string): string[] => {
   return files.sort()
 }
 
+const ADAPTERS: [string, Record<string, string>][] = [
+  ["without the adapter", {}],
+  ["with the adapter", { WEB_ADAPTER: "node", PUBLIC_ORIGIN: ORIGIN }],
+]
+
 let nodeOut: string
 let staticOut: string
 
@@ -106,6 +113,7 @@ beforeAll(() => {
     PUBLIC_ORIGIN: ORIGIN,
     SERVICE_VERSION: VERSION,
     SERVICE_COMMIT_SHA: COMMIT,
+    VERCEL: "1",
     VERCEL_ENV: "preview",
     VERCEL_GIT_COMMIT_SHA: OTHER_COMMIT,
     GITHUB_SHA: OTHER_COMMIT,
@@ -358,6 +366,22 @@ describe("web build with WEB_ADAPTER=node", () => {
       },
       /Invalid PUBLIC_ORIGIN/,
     ],
+    ...["production", "preview"].flatMap((target) =>
+      ADAPTERS.map(([name, adapter]): [string, Record<string, string>, RegExp] => [
+        `test content on Vercel ${target} ${name}`,
+        {
+          ...adapter,
+          WEB_CONTENT: "test",
+          VERCEL: "1",
+          VERCEL_ENV: target,
+          VERCEL_GIT_COMMIT_SHA: COMMIT,
+          SERVICE_VERSION: VERSION,
+          SERVICE_COMMIT_SHA: COMMIT,
+        },
+        /test content is never built on Vercel/,
+      ])
+    ),
+    ["test content in the static mode", { WEB_CONTENT: "test" }, /needs WEB_ADAPTER=node/],
   ])(
     "refuses %s",
     (name, env, expected) => {

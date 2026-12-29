@@ -40,6 +40,7 @@ import {
   type ReleaseImages,
   type ReleaseService,
 } from "../../../../scripts/release-manifest.mts"
+import { TEST_CONTENT_MARK } from "../../../../apps/web/src/server/content-mark.ts"
 import { releaseImageProblem } from "../../../deploy/image-content.mts"
 import { runReleaseCleanup } from "../../../../scripts/release-cleanup.mts"
 import { scanImage } from "../../../../scripts/release-scan.mts"
@@ -902,6 +903,10 @@ describe(
             service === "web"
               ? "test -f /app/dist/client/index.html && test -f /app/dist/server/main.js && test -f /app/dist/server/entry.mjs && echo web-build"
               : "echo web-build-na",
+            // CA-40: neither the mark nor a word of the invented texts, of any file of the image.
+            service === "web"
+              ? `if test -e /app/dist/server/${TEST_CONTENT_MARK} || grep -RlaiE 'fictional|fict[íi]ci|name="content-source"' /app/dist; then echo test-content; else echo own-content; fi`
+              : "echo content-na",
           ].join("; "),
         ]).stdout
         assert.match(listing, /no-src/)
@@ -912,6 +917,7 @@ describe(
         assert.match(listing, /no-typescript/)
         assert.match(listing, /no-seam/)
         assert.match(listing, service === "web" ? /web-build/ : /web-build-na/)
+        assert.match(listing, service === "web" ? /own-content/ : /content-na/)
         if (service === "api" || service === "worker") {
           assert.match(listing, /migrations/)
         }
