@@ -6,10 +6,14 @@
 | --- | --- |
 | `/` | `/pt-br` |
 | `/about` | `/pt-br/sobre` |
+| `/experience` | `/pt-br/experiencia` |
 | `/projects` | `/pt-br/projetos` |
+| `/contact` | `/pt-br/contato` |
 | `/blog/software-architecture` | `/pt-br/blog/arquitetura-de-software` |
 
-**Implementado (0.3.0):** o [registro de rotas](../apps/web/src/i18n/routes.ts) define `en` sem prefixo e `pt-BR` em `/pt-br`, troca de idioma por ID de rota e `alternates` absolutos com `x-default`. Os [catálogos](../apps/web/src/i18n/messages/en.json) em inglês e [português](../apps/web/src/i18n/messages/pt-BR.json) têm as mesmas chaves; o inglês define o tipo, e `t(locale, chave)` resolve as mensagens. O site não detecta idioma por `Accept-Language` nem lê o cookie `NEXT_LOCALE` do protótipo. As URLs antigas (`/en`, `/pt-BR`, com ou sem barra final) chegam ao destino em um salto pelas [regras ordenadas](../apps/web/src/i18n/legacy-redirects.ts) geradas no `vercel.json`; as cadeias aceitas estão na [spec 002](../specs/002-web-astro.md#redirecionamentos-antigos).
+**Implementado (0.3.0):** o [registro de rotas](../apps/web/src/i18n/routes.ts) define `en` sem prefixo e `pt-BR` em `/pt-br`, troca de idioma por ID de rota e `alternates` absolutos com `x-default`. Desde a P4a, ele registra todas as páginas do site, e `alternates` recebe só os [caminhos publicados](modulos/portfolio.md#conteúdo-versionado): sem inglês, não há `x-default`. Registrar um caminho não publica a página. Os [catálogos](../apps/web/src/i18n/messages/en.json) em inglês e [português](../apps/web/src/i18n/messages/pt-BR.json) têm as mesmas chaves; o inglês define o tipo, e `t(locale, chave)` resolve as mensagens. O site não detecta idioma por `Accept-Language` nem lê o cookie `NEXT_LOCALE` do protótipo. As URLs antigas (`/en`, `/pt-BR`, com ou sem barra final) chegam ao destino em um salto pelas [regras ordenadas](../apps/web/src/i18n/legacy-redirects.ts) geradas no `vercel.json`; as cadeias aceitas estão na [spec 002](../specs/002-web-astro.md#redirecionamentos-antigos).
+
+**Uma só fonte de disponibilidade (P4a):** cabeçalho, alternador, `hreflang` e sitemap leem o mesmo mapa por ID e idioma. Sem equivalente, o [alternador](../apps/web/src/i18n/language-target.ts) leva à saída (Home ou lista do blog), diz o destino e nunca entra no `hreflang`. O alternador vem antes dos links variáveis no HTML. O build Node grava o mapa em `dist/server/pages.json`; o servidor monta o sitemap com ele e não inicia sem uma lista válida. No build estático, os pares do sitemap também vêm do mapa, porque o plugin do Astro só reconhece caminhos iguais.
 
 ## Critérios para a web e o CMS
 
@@ -17,4 +21,4 @@
 - Cada tradução tem slug, corpo, resumo, título, alt, SEO, estado e data próprios. Unicidade por organização, idioma e slug. Marcar a tradução desatualizada se a base mudar; nunca publicar por fallback implícito.
 - Usar `html[lang]`, canonical próprio, `hreflang` recíproco entre versões publicadas, Open Graph, Twitter Cards, JSON-LD e robots. Incluir URLs do CMS no sitemap além das páginas de build. Não indexar admin, prévias ou rascunhos.
 - Validar navegação direta, alternância, texto longo, ausência de tradução e metadata por idioma. Um slug privado não deve surgir na listagem de outra língua.
-- Na [P4 em revisão](../specs/005-site-publico.md#rotas-e-urls), preservar a posição ordinal nativa do alternador mesmo com menus assimétricos. Um destino alternativo de navegação não é um par de SEO. A imagem social exige descrição explícita no idioma da página, inclusive quando as duas versões usam o mesmo arquivo.
+- Na [P4](../specs/005-site-publico.md#rotas-e-urls), preservar a posição ordinal nativa do alternador mesmo com menus assimétricos. Um destino alternativo de navegação não é um par de SEO. A imagem social exige descrição explícita no idioma da página, inclusive quando as duas versões usam o mesmo arquivo.

@@ -5,6 +5,7 @@ import BaseHead from "@/components/BaseHead.astro"
 import SeoHead from "@/components/SeoHead.astro"
 import SiteHeader from "@/components/SiteHeader.astro"
 import SkipLink from "@/components/SkipLink.astro"
+import { pages } from "@/content"
 import { t } from "@/i18n/messages"
 import type { Locale, RouteId } from "@/i18n/routes"
 import { ThemeToggle } from "@/theme/ThemeToggle"
@@ -26,11 +27,11 @@ const themeLabels = {
 <html lang={locale} class="h-full antialiased">
   <head>
     <BaseHead />
-    <SeoHead locale={locale} routeId={routeId} />
+    <SeoHead locale={locale} routeId={routeId} equivalents={pages[routeId]} />
   </head>
   <body class="bg-background text-foreground flex min-h-full flex-col">
     <SkipLink locale={locale} />
-    <SiteHeader locale={locale} routeId={routeId}>
+    <SiteHeader locale={locale} routeId={routeId} pages={pages}>
       <!-- Reserves the button size so hydration can never shift the header (CLS 0). -->
       <div slot="actions" class="flex size-8 shrink-0 items-center justify-center">
         <ThemeToggle client:load labels={themeLabels} />

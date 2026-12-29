@@ -1,15 +1,22 @@
 ---
+import { navigationLinks } from "@/content/pages"
+import { languageTarget } from "@/i18n/language-target"
 import { t } from "@/i18n/messages"
-import { type Locale, localizePath, type RouteId } from "@/i18n/routes"
+import { type Locale, localizePath, type RouteId, type SitePages } from "@/i18n/routes"
 
 import LanguageSwitcher from "./LanguageSwitcher.astro"
 
 interface Props {
   locale: Locale
   routeId: RouteId
+  pages: SitePages
 }
 
-const { locale, routeId } = Astro.props
+const { locale, routeId, pages } = Astro.props
+const target = languageTarget(locale, pages[routeId])
+// Rendered after the switcher, whose focus position is then the same in both languages (RG3).
+const links = navigationLinks(pages, locale)
+const warningId = target.untranslated ? "language-warning" : undefined
 ---
 
 <header class="border-border border-b">
@@ -24,8 +31,30 @@ const { locale, routeId } = Astro.props
       </a>
     </nav>
     <div class="flex h-8 items-center gap-2">
-      <LanguageSwitcher locale={locale} routeId={routeId} />
+      <LanguageSwitcher locale={locale} target={target} describedBy={warningId} />
       <slot name="actions" />
     </div>
   </div>
+  {warningId && (
+    <p id={warningId} class="text-muted-foreground mx-auto max-w-5xl px-6 pb-2 text-sm md:px-8">
+      {t(locale, "language.untranslated")}
+    </p>
+  )}
+  {links.length > 0 && (
+    <nav aria-label={t(locale, "nav.pages")} class="mx-auto max-w-5xl px-4 pb-2 md:px-6">
+      <ul class="flex flex-wrap gap-2">
+        {links.map(({ id, href }) => (
+          <li>
+            <a
+              href={href}
+              aria-current={routeId === id ? "page" : undefined}
+              class="text-muted-foreground hover:text-foreground aria-[current=page]:text-foreground inline-block rounded-md px-2 py-1 text-sm aria-[current=page]:underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
+            >
+              {t(locale, `nav.${id}`)}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </nav>
+  )}
 </header>
