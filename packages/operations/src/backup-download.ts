@@ -20,6 +20,7 @@ import {
   writePrivate,
   type Acquired,
   type Latest,
+  type LostEnvelope,
   type Stored,
 } from "./batch-acquisition.ts"
 
@@ -68,6 +69,8 @@ export type DownloadReport = {
     // The copy that was lost, when it is not in the usual place of its key.
     place?: string
   }>
+  // The lost ones of which no signature was verified, and why. The others had a signed envelope.
+  unproven: Array<{ key: string; envelope: Exclude<LostEnvelope, "verified"> }>
   // Batches that lost their ciphertext after the lock of the storage, as its lifecycle does, and whose
   // envelope verifies and says nothing that a newer complete one does not.
   expired: string[]
@@ -356,7 +359,9 @@ export const downloadRestoration = async ({
   // without the proof of its age and of what it said, the loss is damage: the batch stays and the
   // restoration refuses it, even with a newer complete one, which may come from a registry that was
   // damaged too.
-  for (const { name, expired: envelope, place } of sources.flatMap((source) => source.lost)) {
+  const unproven: DownloadReport["unproven"] = []
+  for (const lost of sources.flatMap((source) => source.lost)) {
+    const { name, expired: envelope, place } = lost
     const isReplaced =
       envelope !== null &&
       !conflicts.has(name.slice(name.indexOf("/") + 1)) &&
@@ -373,6 +378,7 @@ export const downloadRestoration = async ({
     } else {
       confirmLoss(directory, join(directory, name))
       incomplete.push({ key: name, blocking: true, reason: "lost", ...(place && { place }) })
+      if (lost.envelope !== "verified") unproven.push({ key: name, envelope: lost.envelope })
     }
   }
   // Everything that the storage said is on the disk by now, so the next attempt says it again.
@@ -394,6 +400,7 @@ export const downloadRestoration = async ({
       coverageAt: latest.envelope.coverageAt,
     },
     incomplete: incomplete.sort((left, right) => (left.key < right.key ? -1 : 1)),
+    unproven: unproven.sort((left, right) => (left.key < right.key ? -1 : 1)),
     expired: expired.sort(),
     setAside: sources.flatMap((source) => source.setAside).sort(),
     inUnion: sources.flatMap((source) => source.inUnion).sort(),

@@ -2361,7 +2361,7 @@ sleep 30
       const lost = await fetchBackup()
       expect(lost.code).toBe(1)
       expect(lost.stderr).toContain(
-        "hold/kept-batch.2 (it had a signed envelope at hold/incident/kept-batch and lost a part"
+        "hold/kept-batch.2 (its envelope at hold/incident/kept-batch was listed and came missing or empty"
       )
     }
     await refusesWithout("hold/kept-batch.2", last.coverageAt)

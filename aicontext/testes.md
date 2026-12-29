@@ -10,7 +10,7 @@ Todo arquivo de teste pertence a exatamente um projeto e é executado por exatam
 
 | Projeto | Executor | Critério | Arquivos | Testes | Partes | Dependências |
 | --- | --- | --- | ---: | ---: | ---: | --- |
-| `functional` | Vitest | `*.test.ts` em Node puro, sem DOM nem processo | 64 | 1485 | 1 | instalação |
+| `functional` | Vitest | `*.test.ts` em Node puro, sem DOM nem processo | 64 | 1492 | 1 | instalação |
 | `dom` | Vitest | Happy DOM, Testing Library ou página `.astro` | 3 | 42 | 1 | instalação |
 | `process` | Vitest | `node:child_process` ou build da web | 19 | 403 | 1 | instalação |
 | `tooling` | `node --test` | `scripts/*.test.mts` | 21 | 239 | 1 | instalação |
@@ -23,7 +23,7 @@ Todo arquivo de teste pertence a exatamente um projeto e é executado por exatam
 | `images` | `node --test` | imagens de release, SBOM, OCI, varredura e runtime | 2 | 6 | 1 | Docker, instalação |
 | `e2e` | Playwright | `apps/web/e2e/*.spec.ts` no mesmo job de `images` | 9 | 121 (+36 declarados) | 1 | navegadores, imagens |
 
-O inventário da `main` em `61d4b95` (#41) tem 3659 execuções aprovadas (2108 Node, 1430 Vitest e 121 Playwright), em 229 arquivos, e os 36 pulados do Playwright declarados em `skips` de [`suite-exceptions.json`](../scripts/suite-exceptions.json). O #36 mantém todas essas identidades e acrescenta 21 arquivos e 1088 execuções: 756 em `functional`, 180 em `process`, 102 em `db`, 49 nas fatias de `runbook` e 1 em `tooling`. O total coletado, 4747 em 250 arquivos, ainda precisa ser reconciliado na CI; a contagem não é contrato nem trava a entrega. O `plan`, o `verify` e o `job` do runner carregam sem `node_modules`; as guardas AST e o resto do `tooling` rodam no projeto que instala dependências, preservando os jobs sem instalação.
+O inventário da `main` em `61d4b95` (#41) tem 3659 execuções aprovadas (2108 Node, 1430 Vitest e 121 Playwright), em 229 arquivos, e os 36 pulados do Playwright declarados em `skips` de [`suite-exceptions.json`](../scripts/suite-exceptions.json). O #36 mantém todas essas identidades e acrescenta 21 arquivos e 1095 execuções: 763 em `functional`, 180 em `process`, 102 em `db`, 49 nas fatias de `runbook` e 1 em `tooling`. O total coletado, 4754 em 250 arquivos, ainda precisa ser reconciliado na CI; a contagem não é contrato nem trava a entrega. O `plan`, o `verify` e o `job` do runner carregam sem `node_modules`; as guardas AST e o resto do `tooling` rodam no projeto que instala dependências, preservando os jobs sem instalação.
 
 `functional`, `dom` e `process` dividem o job `fast`; as duas versões do Nginx dividem `nginx`; `images` e `e2e` dividem `images`. Os outros projetos têm um job por parte. O `tooling` tem o seu porque, somado aos outros três, ficaria perto dos 10 minutos do `fast`. O plano atual tem 24 jobs de matriz, 8 deles do `runbook`; somados a `static` e `images`, são até 26 jobs do produto ao mesmo tempo, mais o documental em PRs e pushes (27 no total). O `plan` termina antes da matriz e o `ci` só começa depois de todos os outros: eles não competem com a matriz. O limite do plano gratuito é de 20 jobs simultâneos. Em teoria, se todos ficarem prontos juntos, até sete esperam uma vaga; essa fila ainda não foi observada nem medida. Só o `runbook` tem prazo de 60 minutos por job, provisório; nenhum outro teto mudou, e os testes não têm retentativa; só os cinco casos que chamam o `pnpm lint` real têm prazo próprio.
 

@@ -253,6 +253,17 @@ const forEachOf = async (
   if (failed) throw failed.reason
 }
 
+// What was read of the envelope of a lost batch: a signature that verifies, something that does not
+// verify with these keys, or nothing at all. A listing alone, or another copy, proves no signature.
+export type LostEnvelope = "verified" | "unverified" | "unread"
+const lostEnvelopeOf = (
+  bytes: Uint8Array | null,
+  signingPublicKeys: SigningPublicKeys
+): LostEnvelope => {
+  if (bytes === null || bytes.byteLength === 0) return "unread"
+  return verifiedEnvelope(parseJson(bytes), signingPublicKeys) ? "verified" : "unverified"
+}
+
 export type Latest = { key: string; envelope: ErasureEnvelope } | null
 export type Kind = "erasures" | "hold" | "local"
 export type Acquired = {
@@ -265,7 +276,12 @@ export type Acquired = {
   interrupted: string[]
   // Batches that lost a part. With an envelope, the storage proved that its lock had ended: it only
   // has to be replaced by a newer batch.
-  lost: Array<{ name: string; expired: ErasureEnvelope | null; place?: string }>
+  lost: Array<{
+    name: string
+    expired: ErasureEnvelope | null
+    place?: string
+    envelope: LostEnvelope
+  }>
   setAside: string[]
   // The ones of setAside with another version that stays.
   inUnion: string[]
@@ -401,14 +417,16 @@ export const inspectBatches = async (
     } catch (error) {
       if (isUnreadable(error)) throw error
     }
-    const isSigned = (readIfPresent(join(directory, name, ENVELOPE))?.byteLength ?? 0) > 0
+    const bytes = readIfPresent(join(directory, name, ENVELOPE))
+    const isSigned = (bytes?.byteLength ?? 0) > 0
     if (baseKeyOf(name) !== name && isSigned) {
       result.refused.push(
         `erasure batch ${baseKeyOf(name)} has two signed versions: ${kind}/${name}`
       )
     }
     if (envelope === null) {
-      result.lost.push({ name: `${kind}/${name}`, expired: null })
+      const envelope = lostEnvelopeOf(bytes, signingPublicKeys)
+      result.lost.push({ name: `${kind}/${name}`, expired: null, envelope })
       continue
     }
     result.count += 1
@@ -877,6 +895,7 @@ export const acquireBatches = async (
     const [from] = seenAt(key, name)
     result.lost.push({
       ...{ name: `${kind}/${name}`, expired: isExpired ? claimed : null },
+      envelope: lostEnvelopeOf(parts!.envelope, signingPublicKeys),
       ...(from === usualOf(key) ? {} : { place: from! }),
     })
   }

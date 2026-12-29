@@ -12,6 +12,7 @@ import { configInventorySchema, restorationPaths } from "../restoration-files.ts
 import { s3StorageFromEnv, type S3ObjectStorage } from "../s3.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
 import {
+  describeLoss,
   describeSafely,
   INPUT_PREFIXES,
   printableName,
@@ -155,11 +156,11 @@ const main = async (): Promise<void> => {
         : []),
     ]
     await write(process.stdout, `${lines.join("\n")}\n`)
-    for (const { key, blocking, reason, place } of report.incomplete) {
-      const where = place === undefined ? "" : ` at ${printableName(place)}`
+    for (const one of report.incomplete) {
+      const { key, blocking, reason } = one
       const effect =
         reason === "lost"
-          ? `it had a signed envelope${where} and lost a part or was damaged, and nothing proves that it expired; the restoration refuses it`
+          ? describeLoss(one, report.unproven)
           : blocking
             ? "newer than the latest complete one; the restoration refuses it"
             : "an upload that stopped, older than the latest complete one"

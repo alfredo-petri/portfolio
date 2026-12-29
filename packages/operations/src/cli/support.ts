@@ -2,6 +2,7 @@ import { lstatSync, readFileSync } from "node:fs"
 
 import type { z } from "zod"
 
+import type { DownloadReport } from "../backup-download.ts"
 import { describeOperationLockFailure } from "../lock.ts"
 
 export const write = (stream: NodeJS.WriteStream, text: string): Promise<void> =>
@@ -115,3 +116,19 @@ export const S3_PREFIXES = [
 // Names found on the disk or in the storage are only printed when they cannot carry anything else.
 export const printableName = (name: string): string =>
   /^[A-Za-z0-9._/-]{1,200}$/.test(name) ? name : "<invalid name>"
+
+// Says of a lost batch only what was read of it. Whatever it is, the restoration refuses it.
+export const describeLoss = (
+  { key, place }: DownloadReport["incomplete"][number],
+  unproven: DownloadReport["unproven"]
+): string => {
+  const at = place === undefined ? "" : ` at ${printableName(place)}`
+  const envelope = unproven.find((one) => one.key === key)?.envelope
+  const seen =
+    envelope === "unread"
+      ? `its envelope${at} was listed and came missing or empty, so no signature was checked`
+      : envelope === "unverified"
+        ? `it has an envelope${at} whose signature does not verify with the keys of the inventory`
+        : `it had a signed envelope${at} and lost a part or was damaged`
+  return `${seen}, and nothing proves that it expired; the restoration refuses it`
+}

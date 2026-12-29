@@ -21,7 +21,8 @@ import {
   listRemoteBackupSets,
   type DownloadReport,
 } from "./backup-download.ts"
-import { requireComparedBatches } from "./batch-acquisition.ts"
+import { inspectBatches, requireComparedBatches } from "./batch-acquisition.ts"
+import { describeLoss } from "./cli/support.ts"
 import { generateEd25519KeyPair, signJson } from "./crypto.ts"
 import { createLocalErasureDestination, verifyStoredErasureBatch } from "./erasure-destination.ts"
 import { setAsideBatch } from "./rejected-batches.ts"
@@ -1407,6 +1408,104 @@ describe("batches that lost a part, in the download of a restoration (Spec 004, 
       }
     }
   )
+
+  // --- what the message of a loss may say
+  const UNREAD = "was listed and came missing or empty, so no signature was checked"
+  const UNVERIFIED = "whose signature does not verify with the keys of the inventory"
+  const SIGNED = "it had a signed envelope and lost a part or was damaged"
+  const messageOf = ({ incomplete, unproven }: DownloadReport): string[] =>
+    incomplete.map((one) => describeLoss(one, unproven))
+  it.each<readonly [string, string, (name: string) => void]>([
+    ["an envelope that was only listed (404)", UNREAD, (name) => lose(name, "404")],
+    ["an envelope that came empty", UNREAD, (name) => lose(name, "zero")],
+    [
+      "an envelope that is not one",
+      UNVERIFIED,
+      (name) => {
+        put(`${name}/envelope.json`, bytesOf('{"sequence":"SENTINEL"}'), new Date(NOW - DAY))
+        vanish(name, "ciphertext.age")
+      },
+    ],
+    [
+      "an envelope that somebody changed",
+      UNVERIFIED,
+      (name) => {
+        const text = envelopeText(name).replace('"sequence":"8"', '"sequence":"999"')
+        put(`${name}/envelope.json`, bytesOf(text), new Date(NOW - DAY))
+        vanish(name, "ciphertext.age")
+      },
+    ],
+    ["a ciphertext, after its envelope verified", SIGNED, (name) => vanish(name, "ciphertext.age")],
+  ])("says of a batch what was read of it, and not more: %s", async (_, text, change) => {
+    for (const kind of ["erasures", "hold"]) {
+      const name = `${kind}/${keyOf(DAY)}`
+      batch(name, { age: DAY, sequence: "8" })
+      change(name)
+      const first = await download()
+      expect(first.incomplete).toEqual(lostOf(name))
+      expect(messageOf(first)).toEqual([expect.stringContaining(text)])
+      expect(messageOf(first).join()).toMatch(/nothing proves that it expired; the restoration/)
+      expect(messageOf(first).join()).not.toMatch(/SENTINEL|999/)
+      // The storage forgets it, and what is here still says the same, also without the storage.
+      remove(name)
+      const again = await download()
+      expect([again.incomplete, messageOf(again)]).toEqual([lostOf(name), messageOf(first)])
+      rmSync(join(directory, name), { recursive: true })
+    }
+  })
+
+  it("does not lend the signature of an intact copy to the one that was lost", async () => {
+    const key = keyOf(DAY)
+    const [canonical, nested] = [`hold/${key}`, `hold/incident/${key}`]
+    for (const how of ["404", "zero"] as const) {
+      batch(canonical, { age: DAY, sequence: "8" })
+      batch(nested, { age: DAY, sequence: "8" })
+      lose(nested, how)
+      const report = await download()
+      expect(report).toMatchObject({
+        incomplete: [{ key: `${canonical}.2`, blocking: true, place: nested }],
+        unproven: [{ key: `${canonical}.2`, envelope: "unread" }],
+        batches: { hold: 1 },
+      })
+      expect(messageOf(report)).toEqual([
+        `its envelope at ${nested} ${UNREAD}, and nothing proves that it expired; the restoration refuses it`,
+      ])
+      expect(describeLoss({ ...report.incomplete[0]!, place: "hold/\u001b[31mSENTINEL" }, [])).toBe(
+        `${SIGNED.replace("envelope", "envelope at <invalid name>")}, and nothing proves that it expired; the restoration refuses it`
+      )
+      expect(await isAccepted("hold")).toBe(false)
+      rmSync(join(directory, "hold"), { recursive: true })
+    }
+    // One that verified here before says nothing of what its place has lost since.
+    batch(canonical, { age: DAY, sequence: "8" })
+    remove(nested)
+    expect((await download()).unproven).toEqual([])
+    lose(canonical, "404")
+    expect((await download()).unproven).toEqual([{ key: `${canonical}.2`, envelope: "unread" }])
+  })
+
+  it("does not call a batch unsigned because the inventory lacks its key", async () => {
+    const name = `erasures/${keyOf(DAY)}`
+    batch(name, { age: DAY, sequence: "8" })
+    vanish(name, "ciphertext.age")
+    await download()
+    const { incomplete, unproven } = await inspectWith({
+      "other:1": generateEd25519KeyPair().publicKey,
+    })
+    expect(unproven).toContainEqual({ key: name, envelope: "unverified" })
+    const [loss] = incomplete.filter(({ key }) => key === name)
+    expect(describeLoss(loss!, unproven)).toContain(UNVERIFIED)
+  })
+  // What the working directory says by itself, with other keys.
+  const inspectWith = async (keys: Record<string, string>) => {
+    const { lost } = await inspectBatches(directory, "erasures", keys)
+    return {
+      incomplete: lost.map(({ name }) => ({ key: name, blocking: true, reason: "lost" as const })),
+      unproven: lost.flatMap(({ name, envelope }) =>
+        envelope === "verified" ? [] : [{ key: name, envelope }]
+      ),
+    }
+  }
 
   // --- what lets an intact version leave
   const dryAside = (name: string, confirmationCode?: string, keys: object = signingPublicKeys) =>
