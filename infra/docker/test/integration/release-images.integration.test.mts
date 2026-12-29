@@ -40,6 +40,7 @@ import {
   type ReleaseImages,
   type ReleaseService,
 } from "../../../../scripts/release-manifest.mts"
+import { distinctiveTextsOf } from "../../../../apps/web/src/content/origin.ts"
 import { TEST_CONTENT_MARK } from "../../../../apps/web/src/server/content-mark.ts"
 import { releaseImageProblem } from "../../../deploy/image-content.mts"
 import { runReleaseCleanup } from "../../../../scripts/release-cleanup.mts"
@@ -88,6 +89,15 @@ const UIDS: Record<ReleaseService, number> = {
   "rum-gateway": 10004,
   operations: 10005,
 }
+// What a page of the image with test content could show, and no other one.
+const TEST_TEXTS = [
+  '<meta name="content-source"',
+  ...["profile", "experience", "projects", "site"].flatMap((file) =>
+    distinctiveTextsOf(
+      JSON.parse(readFileSync(join(ROOT, `apps/web/test/content/${file}.json`), "utf8"))
+    )
+  ),
+]
 const FIXTURE_COMMIT = "a".repeat(40)
 const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
 const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
@@ -889,6 +899,8 @@ describe(
           "run",
           "--rm",
           "--read-only",
+          "-e",
+          `TEST_TEXTS=${TEST_TEXTS.join("\n")}`,
           "--entrypoint",
           "sh",
           ref,
@@ -903,9 +915,9 @@ describe(
             service === "web"
               ? "test -f /app/dist/client/index.html && test -f /app/dist/server/main.js && test -f /app/dist/server/entry.mjs && echo web-build"
               : "echo web-build-na",
-            // CA-40: neither the mark nor a word of the invented texts, of any file of the image.
+            // CA-40: neither the marks nor a text of the test files, in any file of the web.
             service === "web"
-              ? `if test -e /app/dist/server/${TEST_CONTENT_MARK} || grep -RlaiE 'fictional|fict[íi]ci|name="content-source"' /app/dist; then echo test-content; else echo own-content; fi`
+              ? `if test -e /app/dist/server/${TEST_CONTENT_MARK} || printf '%s\\n' "$TEST_TEXTS" | grep -RlaF -f - /app/dist; then echo test-content; else echo own-content; fi`
               : "echo content-na",
           ].join("; "),
         ]).stdout

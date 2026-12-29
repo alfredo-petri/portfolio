@@ -294,6 +294,16 @@ describe("builds with the test content (CA-40)", () => {
     }
   }, 180_000)
 
+  it("take a real project whatever its valid ID, also one that sounds invented", () => {
+    const id = "fictional-atlas"
+    const text = { ...projectItem().text.en, slug: id }
+    const { status, output } = buildCopy("fictional-id", {
+      experience: [experienceItem({ id: "fictional-harbor" })],
+      projects: [projectItem({ id, text: { en: text, "pt-BR": null } })],
+    })
+    expect(status, output).toBe(0)
+  }, 90_000)
+
   it("read one source only: a defect in the other one changes nothing", () => {
     const broken = "{"
     const real = copyApp(join(TMP, "broken-test-files"))
@@ -335,6 +345,24 @@ describe("builds with the test content (CA-40)", () => {
       "WEB_CONTENT=test needs the files of apps/web/test/content",
     ],
     ["the test files without the request", mountTestContent, {}, "without WEB_CONTENT=test"],
+    ...["profile", "site"].flatMap((file): [string, (app: string) => void, object, string][] => [
+      [
+        `only ${file}.json of the site in the isolated build`,
+        (app) => {
+          const own = readFileSync(join(app, "content", `${file}.json`))
+          mountTestContent(app)
+          writeFileSync(join(app, "content", `${file}.json`), own)
+        },
+        TEST_BUILD,
+        `in place of content: ${file}.json`,
+      ],
+      [
+        `only ${file}.json of the test files in the real build`,
+        (app) => cpSync(join(app, `test/content/${file}.json`), join(app, `content/${file}.json`)),
+        {},
+        `without WEB_CONTENT=test: ${file}.json`,
+      ],
+    ]),
   ])(
     "stop with %s",
     (name, change, options, problem) => {

@@ -12,9 +12,11 @@ import type { AstroIntegration } from "astro"
 import { defineConfig } from "astro/config"
 import ts from "typescript"
 
-import { content, pages } from "./src/content/index.ts"
+import { content, files, pages } from "./src/content/index.ts"
+import { assertContentSource } from "./src/content/origin.ts"
 import { builtPagesProblems, missingContent } from "./src/content/pages.ts"
-import { assertContentSource, contentSource } from "./src/content/source.ts"
+import { contentSource } from "./src/content/source.ts"
+import testContent from "./src/content/test-content-digests.json"
 import { type Equivalents, LOCALES } from "./src/i18n/routes.ts"
 import { isRumEnabled } from "./src/rum/enabled.ts"
 import { TEST_CONTENT_MARK } from "./src/server/content-mark.ts"
@@ -27,7 +29,7 @@ if (adapter !== undefined && adapter !== "node") {
 const nodeAdapter = adapter === "node"
 const rumEnabled = isRumEnabled(process.env)
 const source = contentSource(process.env)
-assertContentSource(source, content)
+assertContentSource(source, files, content, testContent)
 
 const injectBrowserRum = (dir: URL): void => {
   if (!rumEnabled) return
