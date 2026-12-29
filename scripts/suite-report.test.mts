@@ -26,6 +26,7 @@ import {
   runbookProject,
   ROOT,
   RUNBOOK_FILE,
+  RUNBOOK_PARTS,
   type Unit,
 } from "./suite-projects.mts"
 import {
@@ -1190,7 +1191,7 @@ describe("sliced runbook execution", () => {
     docker: false,
     postgres: false,
     postgresImage: false,
-    timeout: 12,
+    timeout: runbookProject.timeout,
   }))
   const sliceContexts: Record<string, ExecutionContext> = Object.fromEntries(
     units.map((unit) => {
@@ -1268,7 +1269,7 @@ describe("sliced runbook execution", () => {
       ]
     })
   const standard = (part: string): Outcome[] => [
-    makeOutcome(part, exclusiveTitle, part === "1/3" ? "passed" : "skipped"),
+    makeOutcome(part, exclusiveTitle, part === "1/8" ? "passed" : "skipped"),
     ...distributed.map(([title, status]) => makeOutcome(part, title, status)),
   ]
   const noSkips = noExceptions()
@@ -1281,11 +1282,12 @@ describe("sliced runbook execution", () => {
         env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX,
         env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL,
       ]),
-      [
-        ["1/3", "all", "1", "3"],
-        ["2/3", "all", "2", "3"],
-        ["3/3", "all", "3", "3"],
-      ]
+      Array.from({ length: RUNBOOK_PARTS }, (_, at) => [
+        `${at + 1}/${RUNBOOK_PARTS}`,
+        "all",
+        String(at + 1),
+        String(RUNBOOK_PARTS),
+      ])
     )
     const reports = reportsWith(standard)
     assert.deepEqual(planProblems(jobs, reports, noSkips, [runbookProject]), [])
@@ -1295,12 +1297,12 @@ describe("sliced runbook execution", () => {
     const exclusiveOutcomes = inventory.outcomes.filter(({ title }) => title === exclusiveTitle)
     assert.equal(exclusiveOutcomes.length, 1)
     assert.equal(exclusiveOutcomes[0]?.status, "passed")
-    assert.equal(exclusiveOutcomes[0]?.context.slice, "1/3")
+    assert.equal(exclusiveOutcomes[0]?.context.slice, "1/8")
     const distributedOutcomes = inventory.outcomes.filter(({ title }) => title !== exclusiveTitle)
-    assert.equal(distributedOutcomes.length, distributed.length * 3)
-    assert.ok(exclusiveSkip(runbookProject, makeOutcome("2/3", exclusiveTitle, "skipped")))
+    assert.equal(distributedOutcomes.length, distributed.length * RUNBOOK_PARTS)
+    assert.ok(exclusiveSkip(runbookProject, makeOutcome("2/8", exclusiveTitle, "skipped")))
     assert.equal(
-      exclusiveSkip(runbookProject, makeOutcome("1/3", exclusiveTitle, "skipped")),
+      exclusiveSkip(runbookProject, makeOutcome("1/8", exclusiveTitle, "skipped")),
       false
     )
 
@@ -1313,14 +1315,21 @@ describe("sliced runbook execution", () => {
   })
 
   it("does not let a missing, skipped, or unexecuted slice pass through its siblings", () => {
-    const missingSlice = reportsWith((part) => (part === "2/3" ? null : standard(part)))
+    const missingSlice = reportsWith((part) => (part === "2/8" ? null : standard(part)))
     assert.match(
       planProblems(jobs, missingSlice, noSkips, [runbookProject]).join("\n"),
-      /runbook 2\/3 did not run/
+      /runbook 2\/8 did not run/
+    )
+
+    const [again] = reportsWith((part) => (part === "8/8" ? standard(part) : null))
+    assert.ok(again)
+    assert.match(
+      planProblems(jobs, [...reportsWith(standard), again], noSkips, [runbookProject]).join("\n"),
+      /runbook 8\/8 ran more than once/
     )
 
     const missingOutcome = reportsWith((part) =>
-      part === "2/3"
+      part === "2/8"
         ? standard(part).filter(({ title }) => title !== exclusiveTitle)
         : standard(part)
     )
@@ -1330,7 +1339,7 @@ describe("sliced runbook execution", () => {
     )
 
     const skippedDistributed = reportsWith((part) =>
-      part === "2/3"
+      part === "2/8"
         ? standard(part).map((record) =>
             record.title === distributed[0][0] ? { ...record, status: "skipped" } : record
           )
@@ -1355,7 +1364,7 @@ describe("sliced runbook execution", () => {
     )
 
     const skippedExclusivePart1 = reportsWith((part) =>
-      part === "1/3"
+      part === "1/8"
         ? standard(part).map((record) =>
             record.title === exclusiveTitle ? { ...record, status: "skipped" } : record
           )
@@ -1367,7 +1376,7 @@ describe("sliced runbook execution", () => {
     )
 
     const ranExclusivePart2 = reportsWith((part) =>
-      part === "2/3"
+      part === "2/8"
         ? standard(part).map((record) =>
             record.title === exclusiveTitle ? { ...record, status: "passed" } : record
           )
@@ -1379,7 +1388,7 @@ describe("sliced runbook execution", () => {
     )
 
     const missingDistributedOutcome = reportsWith((part) =>
-      part === "2/3"
+      part === "2/8"
         ? standard(part).filter(({ title }) => title !== distributed[2][0])
         : standard(part)
     )
@@ -1389,7 +1398,7 @@ describe("sliced runbook execution", () => {
     )
 
     const missingDistributedPart2 = reportsWith((part) =>
-      part === "2/3"
+      part === "2/8"
         ? standard(part).filter(({ title }) => title !== distributed[2][0])
         : standard(part)
     )
@@ -1408,7 +1417,7 @@ describe("sliced runbook execution", () => {
         jobs,
         allSkipped,
         noExceptions({
-          skips: ["1/3", "2/3", "3/3"].map((slice) => ({
+          skips: units.map(({ part: slice }) => ({
             file: RUNBOOK_FILE,
             groups,
             title: distributed[1][0],
@@ -1425,7 +1434,7 @@ describe("sliced runbook execution", () => {
   it("still rejects a new skip or todo of a distributed test per slice", () => {
     const base = compileInventory(reportsWith(standard), META, [runbookProject])
     const skippedNew = reportsWith((part) =>
-      part === "2/3"
+      part === "2/8"
         ? [...standard(part), makeOutcome(part, "a brand new skipped case", "skipped")]
         : standard(part)
     )
@@ -1436,7 +1445,7 @@ describe("sliced runbook execution", () => {
       true
     )
     const todoNew = reportsWith((part) =>
-      part === "2/3"
+      part === "2/8"
         ? [...standard(part), makeOutcome(part, "a todo case", "todo")]
         : standard(part)
     )

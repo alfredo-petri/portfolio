@@ -324,16 +324,27 @@ describe("test projects of the repository", () => {
       PROJECTS.some(({ name }) => name === "runbook"),
       existsSync(join(ROOT, RUNBOOK_FILE))
     )
-    assert.equal(RUNBOOK_PARTS, 3)
+    assert.equal(RUNBOOK_PARTS, 8)
+    assert.deepEqual(
+      runbookProject.exclusive?.map(({ parts }) => parts),
+      [["1/8"]]
+    )
+    // The sweep is the only one that needs more than 20 minutes.
+    assert.equal(runbookProject.timeout, 60)
+    assert.deepEqual(
+      PROJECTS.filter(({ timeout }) => timeout > 20).map(({ name }) => name),
+      ["runbook"]
+    )
+    const indexes = Array.from({ length: RUNBOOK_PARTS }, (_, at) => at + 1)
     const slices = divide(runbookProject, [RUNBOOK_FILE], {})
     assert.deepEqual(
       slices.map(({ part, env }) => [part, env]),
-      [1, 2, 3].map((index) => [
-        `${index}/3`,
+      indexes.map((index) => [
+        `${index}/8`,
         {
           PORTFOLIO_RUNBOOK_MUTANTS: "all",
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
         },
       ])
     )
@@ -341,19 +352,19 @@ describe("test projects of the repository", () => {
       const environment = childEnv(runbookProject, slice)
       assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS, "all")
       assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, String(index + 1))
-      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "3")
+      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "8")
     }
     const fixture =
       "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL"
     const planned = planJobs(new Map([[RUNBOOK_FILE, fixture]]), {}, [runbookProject])
     assert.deepEqual(
       planned.map(({ name, units: [unit] }) => [name, unit?.env]),
-      [1, 2, 3].map((index) => [
-        `runbook ${index}/3`,
+      indexes.map((index) => [
+        `runbook ${index}/8`,
         {
           PORTFOLIO_RUNBOOK_MUTANTS: "all",
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
         },
       ])
     )

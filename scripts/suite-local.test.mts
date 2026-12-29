@@ -23,7 +23,14 @@ import {
 } from "./suite-changes.mts"
 import { Repository } from "./suite-files.mts"
 import { settleAllOrThrow } from "../infra/docker/test/helpers/containers.mts"
-import { divide, type Project, ROOT, runbookProject, RUNBOOK_FILE } from "./suite-projects.mts"
+import {
+  divide,
+  type Project,
+  ROOT,
+  runbookProject,
+  RUNBOOK_FILE,
+  RUNBOOK_PARTS,
+} from "./suite-projects.mts"
 import {
   assertRunbookSweepAllowed,
   childEnv,
@@ -240,7 +247,7 @@ describe("local selection", () => {
       ...process.env,
       PORTFOLIO_RUNBOOK_MUTANTS: "all",
       PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
-      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
       ASTRO_TELEMETRY_DISABLED: "0",
       DOCKER_HOST: "tcp://inherited.invalid:2375",
       DOCKER_CONTEXT: "inherited-context",
@@ -261,24 +268,24 @@ describe("local selection", () => {
       runbookProject,
       {
         project: "runbook",
-        part: "2/3",
+        part: "2/8",
         files: [RUNBOOK_FILE],
         env: {
           PORTFOLIO_RUNBOOK_MUTANTS: "all",
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "3",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
         },
       },
       inherited
     )
     assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS, "all")
     assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, "2")
-    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "3")
+    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "8")
   })
 
   it("refuses runbook full slices from local --report or job and allows them only in Product CI", () => {
     const slices = divide(runbookProject, [RUNBOOK_FILE], {})
-    assert.equal(slices.length, 3)
+    assert.equal(slices.length, RUNBOOK_PARTS)
     assert.throws(() => assertRunbookSweepAllowed(slices, {}), /only in GitHub Actions Product CI/)
     assert.throws(
       () => assertRunbookSweepAllowed(slices, { GITHUB_ACTIONS: "true" }),
