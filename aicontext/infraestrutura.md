@@ -478,7 +478,7 @@ Depois provisione os papéis, rode `migration` e só então `systemctl enable --
 
 ### Restauração isolada, fusão de eliminações e origem (P3r)
 
-**Extensão planejada na [P4, em revisão](../specs/005-site-publico.md#cópia-pelo-operador):** o cliente no equipamento do operador usa SSH para acionar o controlador de execução única na VPS. A prova editorial cumulativa fica fora da VPS, separada dos backups R2. Consultar o inventário independente vigente antes de confirmar intenção e resultado. A prova não pode reconstituir seu próprio inventário.
+**Extensão planejada na [P4, aprovada](../specs/005-site-publico.md#cópia-pelo-operador):** o cliente no equipamento do operador usa SSH para acionar o controlador de execução única na VPS. A prova editorial cumulativa fica fora da VPS, separada dos backups R2. Consultar o inventário independente vigente antes de confirmar intenção e resultado. A prova não pode reconstituir seu próprio inventário.
 
 Na [sucessão editorial](../specs/005-site-publico.md#referência-entre-ciclos), preservar intenção e vetos se a comunicação cair. Com `$DONE` comprovado, reconciliar só o destino verificado. Em host limpo, não depender de arquivos da VPS perdida. Sem prova atual, manter o blog bloqueado mesmo com declaração de perda. Isso não impede `close`, revogação ou recuperação dos demais serviços, nem dispensa a exportação final obrigatória de eliminações com origem legível.
 
