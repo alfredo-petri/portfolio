@@ -593,7 +593,7 @@ Não insira operação, evento ou registro à mão.
 
 #### Uma operação que nomeia duas mensagens
 
-A mensagem é `erasure operation <id> names two messages, in <fonte> and in <fonte>`. O produto grava sempre a mesma mensagem no registro, na operação e nos eventos de um pedido, então isso indica dano ou edição manual. **Não há reparo suportado pelo produto:** nenhum comando corrige a operação, e um novo pedido de eliminação tem outro ID e não desfaz a contradição.
+A mensagem é `erasure operation <id> names two messages, in <fonte> and in <fonte>`. O produto grava sempre a mesma mensagem no registro, na operação e nos eventos de um pedido, então isso indica dano ou edição manual. A recusa vale também quando o registro ainda tem o pedido aberto e a operação já foi negada ou falhou: só o estado dela fica fora da união, nunca a mensagem. **Não há reparo suportado pelo produto:** nenhum comando corrige a operação, e um novo pedido de eliminação tem outro ID e não desfaz a contradição.
 
 **O que para**, sem publicar lote nem backup novo, até a contradição sair do banco:
 

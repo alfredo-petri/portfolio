@@ -2,6 +2,7 @@ import {
   compareStates,
   createErasureUnion,
   erasesMessage,
+  namesTwoMessages,
   sortConflicts,
   type ErasureConflict,
   type ErasureMergeResult,
@@ -135,6 +136,12 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
   const isHidden = (entry: ErasureEntry): boolean =>
     !erasesMessage(entry) && registered.get(keyOf(entry))?.state === "pending"
   const hidden = operations.filter(isHidden)
+  // Only the state stays out of the union, never the message that the operation names.
+  for (const { organizationId, operationId, messageId } of hidden) {
+    if (registered.get(`${organizationId}:${operationId}`)?.messageId !== messageId) {
+      throw namesTwoMessages(operationId, "the erasure registry", "the operations")
+    }
+  }
   const unread = hidden.map(({ organizationId, operationId }) => ({
     kind: "regression" as const,
     organizationId,

@@ -46,6 +46,7 @@ import {
 import { createLocalErasureDestination, createS3ErasureDestination } from "./erasure-destination.ts"
 import { createExternalBackup } from "./external-backup.ts"
 import type { ErasureEntry } from "./formats.ts"
+import { createLocalBackup } from "./local-backup.ts"
 import { signRecomposition } from "./recomposition.ts"
 import type { ConfigInventory } from "./restoration-config.ts"
 import { createSealedState } from "./restoration-state.ts"
@@ -1818,6 +1819,80 @@ sleep 30
     expect(await generator()).toEqual([{ value: "1", called: true }])
     const verified = await run("restore-backup", ["verify"])
     expect(verified.code, verified.stderr).toBe(0)
+  }, 240_000)
+
+  it("publishes no batch and no backup of an operation that names two messages", async () => {
+    const storage = bucketStorage()
+    const local = join(root, "local")
+    const stored = async () => [
+      await storage.listKeys("erasures/"),
+      await storage.listKeys("daily/"),
+      ...[local, `${local}-erasures`].map((path) =>
+        existsSync(path) ? readdirSync(path).filter((name) => !name.startsWith(".")) : []
+      ),
+    ]
+    const localBackup = (kind: "manual" | "pre-migration") =>
+      createLocalBackup({
+        connectionString: database.backupUrl,
+        directory: local,
+        kind,
+        clock: new ManualClock(Date.now()),
+        ageRecipient: env.PORTFOLIO_AGE_RECIPIENT!,
+        signingPrivateKey: env.PORTFOLIO_SIGNING_PRIVATE_KEY!,
+        keyRef: KEY_REF,
+        configVersion: 4,
+        configSha256: env.PORTFOLIO_CONFIG_SHA256!,
+        configSize: env.PORTFOLIO_CONFIG_SIZE!,
+        erasureDestination: createLocalErasureDestination(`${local}-erasures`),
+        remoteErasureDestination: createS3ErasureDestination(storage),
+        pgDumpBinary: tools.pgDump,
+        pgRestoreBinary: tools.pgRestore,
+      })
+    const operation = await requestErasure(keptId, "denied")
+    const openFor = (message: string) =>
+      database.adminPool.query(
+        `update app.erasure_registry set state = 'pending', state_version = 1, reason = null,
+           message_id = $2 where operation_id = $1`,
+        [operation, message]
+      )
+    try {
+      for (const status of ["denied", "failed"]) {
+        await database.adminPool.query("update app.operation set status = $2 where id = $1", [
+          operation,
+          status,
+        ])
+        await openFor(randomUUID())
+        const before = await stored()
+        const refusal = `erasure operation ${operation} names two messages`
+        const exported = await run("erasure-export", [], { DATABASE_URL: database.backupUrl })
+        expect([exported.code, exported.stderr], status).toEqual([
+          1,
+          expect.stringContaining(refusal),
+        ])
+        await expect(backupOfYesterday(storage), status).rejects.toThrow(refusal)
+        await expect(localBackup("manual"), status).rejects.toThrow(refusal)
+        await expect(localBackup("pre-migration"), status).rejects.toThrow(refusal)
+        expect(await stored(), status).toEqual(before)
+      }
+      // With one message only the state is in doubt, and nothing is held back.
+      await openFor(keptId)
+      const exported = await run("erasure-export", [], { DATABASE_URL: database.backupUrl })
+      expect(exported.code, exported.stderr).toBe(0)
+      expect(exported.stderr).toContain(
+        `erasure evidence: erasure-registry-contradiction operation=${operation}`
+      )
+      await localBackup("pre-migration")
+      await backupOfYesterday(storage)
+      expect((await stored()).map((names) => names.length > 0)).toEqual([true, true, true, true])
+    } finally {
+      await database.adminPool.query(
+        "update app.erasure_registry set state = 'denied', state_version = 2, reason = 'denied', message_id = $2 where operation_id = $1",
+        [operation, keptId]
+      )
+      await database.adminPool.query("update app.operation set status = 'denied' where id = $1", [
+        operation,
+      ])
+    }
   }, 240_000)
 
   it("believes any witness of the backup that knows an erasure against the others", async () => {

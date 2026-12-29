@@ -96,6 +96,10 @@ const observe = (winner: Winner, entry: ErasureEntry): void => {
   }
 }
 
+// One entry has room for one message, and choosing it could bring the other one back.
+export const namesTwoMessages = (operationId: string, one: string, other: string): Error =>
+  new Error(`erasure operation ${operationId} names two messages, in ${one} and in ${other}`)
+
 export type ErasureUnion = {
   addSnapshot(entries: readonly ErasureEntry[], label: string): void
   add(batch: ErasureMergeBatch): void
@@ -133,9 +137,7 @@ export const createErasureUnion = (): ErasureUnion => {
       }
       observe(winner, entry)
       if (winner.entry.messageId !== entry.messageId) {
-        throw new Error(
-          `erasure operation ${entry.operationId} names two messages, in ${winner.label} and in ${label}`
-        )
+        throw namesTwoMessages(entry.operationId, winner.label, label)
       }
       winner.sequence = maxDecimal(winner.sequence, entry.sequence)
       const order =

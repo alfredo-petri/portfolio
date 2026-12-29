@@ -298,6 +298,65 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
     await forget()
   }, 60_000)
 
+  // The registry still has the request open and the operation was denied, so the operation stays out
+  // of the union. No event names the message either.
+  it.each(["denied", "failed"])(
+    "checks the message of a %s operation that the open registry hides",
+    async (status) => {
+      const organizationId = await database.createOrganization()
+      const [named, other] = [randomUUID(), randomUUID()]
+      const { operation } = await record(
+        organizationId,
+        {
+          ...{ registry: null, operation: "denied", event: null, message: "content" },
+        } as Witnesses,
+        { message: named, operation: randomUUID() }
+      )
+      await database.adminPool.query("update app.operation set status = $2 where id = $1", [
+        operation,
+        status,
+      ])
+      const openFor = async (message: string) => {
+        await database.adminPool.query("delete from app.erasure_registry where operation_id = $1", [
+          operation,
+        ])
+        await database.adminPool.query(
+          `insert into app.erasure_registry (organization_id, operation_id, message_id, state,
+             state_version, occurred_at, sequence)
+           values ($1, $2, $3, 'pending', 1, now(), nextval('app.erasure_registry_sequence'))`,
+          [organizationId, operation, message]
+        )
+      }
+      const published: string[] = []
+      const cycle = () =>
+        runErasureExportCycle({
+          ...options(),
+          onAlert: () => undefined,
+          publish: async ({ envelope }) => void published.push(envelope.sequence),
+        })
+      await openFor(other)
+      const refusal = `erasure operation ${operation} names two messages, in the erasure registry and in the operations`
+      await expect(readKnownErasures(database.adminPool)).rejects.toThrow(refusal)
+      await expect(cycle()).rejects.toThrow(refusal)
+      expect(published).toEqual([])
+
+      // About the same message they only disagree about the state, and the batch goes out.
+      await openFor(named)
+      const { entries, alerts } = await exported()
+      expect(entries).toMatchObject([
+        { operationId: operation, messageId: named, state: "pending" },
+      ])
+      expect(alerts.map(({ code }) => code).sort()).toEqual([
+        "erasure-conflict",
+        "erasure-registry-contradiction",
+      ])
+      await cycle()
+      expect(published).toHaveLength(1)
+      await forget()
+    },
+    60_000
+  )
+
   it("reads the next number of the registry without using it", async () => {
     const set = (value: string, called: boolean) =>
       database.adminPool.query("select setval('app.erasure_registry_sequence', $1::bigint, $2)", [
