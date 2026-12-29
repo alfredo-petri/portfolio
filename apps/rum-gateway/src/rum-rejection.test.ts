@@ -366,30 +366,56 @@ describe("RUM-04 and RUM-04b types, values, limits and descriptor SHA", () => {
 
   it("rejects raw paths, slugs, searches, filters and unknown routes in both span types without echo, log or export", async () => {
     const { gateway, socket, collector, lines } = await setup()
-    const sentinels = [
-      "/pt-br/blog/artigo-sentinela",
-      "blog_post_pt_br/artigo-sentinela",
-      "blog_pt_br?q=busca-sentinela",
-      "projects_en?filter=filtro-sentinela",
-      "unknown-route-sentinela",
+    const cases = [
+      {
+        route: "/pt-br/blog/artigo-sentinela",
+        fragments: [
+          "/pt-br/blog/artigo-sentinela",
+          "pt-br/blog/artigo-sentinela",
+          "artigo-sentinela",
+        ],
+      },
+      {
+        route: "blog_post_pt_br/artigo-sentinela",
+        fragments: ["blog_post_pt_br/artigo-sentinela", "artigo-sentinela"],
+      },
+      { route: "artigo-sentinela", fragments: ["artigo-sentinela"] },
+      {
+        route: "blog_pt_br?q=busca-sentinela",
+        fragments: ["blog_pt_br?q=busca-sentinela", "busca-sentinela", "q=busca-sentinela"],
+      },
+      {
+        route: "projects_en?filter=filtro-sentinela",
+        fragments: [
+          "projects_en?filter=filtro-sentinela",
+          "filtro-sentinela",
+          "filter=filtro-sentinela",
+        ],
+      },
+      { route: "unknown-route-sentinela", fragments: ["unknown-route-sentinela"] },
     ]
-    for (const sentinel of sentinels) {
+    for (const { route, fragments } of cases) {
       for (const payload of [
-        validPayload({ spans: [validSpan("web_vitals", { route: sentinel })] }),
-        validPayload({ spans: [validSpan("js_error", { route: sentinel })] }),
+        validPayload({ spans: [validSpan("web_vitals", { route })] }),
+        validPayload({ spans: [validSpan("js_error", { route })] }),
       ]) {
         const response = await request(socket, {
           headers: { "content-type": "application/json" },
           body: JSON.stringify(payload),
         })
         await expectRejectedGeneric(response)
-        expect(response.text).not.toContain(sentinel)
         expect(response.headers["cache-control"]).toBe("no-store")
+        for (const fragment of fragments) {
+          expect(response.text).not.toContain(fragment)
+          expect(JSON.stringify(response.headers)).not.toContain(fragment)
+        }
       }
     }
     expect(browserTracePayloads(collector.requests)).toHaveLength(0)
     await gateway.telemetry.forceFlush()
-    for (const sentinel of sentinels) await expectNoLeak(collector, lines, sentinel)
+    for (const { fragments } of cases) {
+      for (const fragment of fragments) await expectNoLeak(collector, lines, fragment)
+    }
   })
 
   it.each([

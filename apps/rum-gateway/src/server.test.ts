@@ -144,16 +144,19 @@ describe("RUM-01 valid payload", () => {
       "contact_en",
       "contact_pt_br",
     ]
-    const spans = routes.flatMap((route, index) => [
-      validSpan("web_vitals", {
-        route,
+    const expected = routes.flatMap((route, index) => [
+      {
         spanId: (index * 2 + 1).toString(16).padStart(16, "0"),
-      }),
-      validSpan("js_error", {
+        name: "web_vitals" as const,
         route,
+      },
+      {
         spanId: (index * 2 + 2).toString(16).padStart(16, "0"),
-      }),
+        name: "js_error" as const,
+        route,
+      },
     ])
+    const spans = expected.map(({ spanId, name, route }) => validSpan(name, { route, spanId }))
     const response = await request(socket, {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(validPayload({ spans })),
@@ -161,11 +164,17 @@ describe("RUM-01 valid payload", () => {
     expect(response.status).toBe(200)
     expect(JSON.parse(response.text)).toEqual({})
     const payload = forwardedSpans(collector)
-    const receivedRoutes = payload.resourceSpans[0]!.scopeSpans[0]!.spans.map((span) => {
+    const actual = payload.resourceSpans[0]!.scopeSpans[0]!.spans.map((span) => {
       const attributes = span.attributes as { key: string; value: { stringValue?: string } }[]
-      return attributes.find((attribute) => attribute.key === "page.route")?.value.stringValue
+      return {
+        spanId: span.spanId as string,
+        name: span.name as string,
+        route: attributes.find((attribute) => attribute.key === "page.route")?.value.stringValue,
+      }
     })
-    expect(receivedRoutes.toSorted()).toEqual(routes.flatMap((route) => [route, route]).toSorted())
+    const bySpanId = (left: { spanId: string }, right: { spanId: string }) =>
+      left.spanId.localeCompare(right.spanId)
+    expect(actual.toSorted(bySpanId)).toEqual(expected.toSorted(bySpanId))
   })
 
   it("stamps deployment.environment from the runtime mode in production, preview and isolated", async () => {
