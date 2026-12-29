@@ -3,6 +3,7 @@ import { createHash } from "node:crypto"
 import type pg from "pg"
 import { z } from "zod"
 
+import { requireComparedBatches } from "./batch-acquisition.ts"
 import { toUtcTimestamp } from "./clock.ts"
 import { ageRecipientOf, canonicalJson } from "./crypto.ts"
 import { fsDurability } from "./durability.ts"
@@ -17,6 +18,7 @@ import { directoryIdentity } from "./filesystem-isolation.ts"
 import { erasureEntrySchema, utcTimestampSchema, type ErasureEntry } from "./formats.ts"
 import { readKnownErasures, readNextErasureSequence } from "./known-erasures.ts"
 import { appendPrivateLine, ensurePrivateDirectory } from "./private-files.ts"
+import { listRejectedBatches } from "./rejected-batches.ts"
 import { restorationPaths } from "./restoration-files.ts"
 import { createSealedState } from "./restoration-state.ts"
 import {
@@ -99,7 +101,10 @@ export type RestorationStage = "load" | "merge" | "verify"
 export type StagedRestorationOptions = {
   // Working directory. Only its state directory, with the lock and the audit, is written here.
   directory: string
-  bundle: RestorationInspectionOptions & { preserveCurrentState?: () => Promise<void> }
+  // What the owner set aside is not here: each stage reads it under the lock, like the batches.
+  bundle: Omit<RestorationInspectionOptions, "rejectedBatches"> & {
+    preserveCurrentState?: () => Promise<void>
+  }
   incident: GithubRevocationEvidence
   connectionString: string
   expectedMigrationsHash: string
@@ -484,6 +489,9 @@ export const runRestorationStage = async (
     throw new Error("restoration temporary directory must be in memory (tmpfs)")
   }
   return withRestorationLock({ lockDirectory: directory, tempRoot }, async (operation) => {
+    // Under the lock that a download and --set-aside take too, so nothing here changes until the end.
+    requireComparedBatches(options.directory)
+    const rejectedBatches = listRejectedBatches(options.directory, options.bundle.signingPublicKeys)
     assertIncident(options.incident, options.bundle.source)
     const target = await readRestoreTarget(connectionString)
     const sealed = createSealedState(directory, options.bundle.ageIdentity)
@@ -506,7 +514,7 @@ export const runRestorationStage = async (
     const requested = withKnownEnd(options.bundle, startedAt)
     // The audit of the total-loss exception and the preservation of the current state only happen
     // after the code is checked.
-    const bundle = await inspectRestorationBundle(requested)
+    const bundle = await inspectRestorationBundle({ ...requested, rejectedBatches })
     operation.abortIfRequested()
     const { united, effect } =
       stage === "load"

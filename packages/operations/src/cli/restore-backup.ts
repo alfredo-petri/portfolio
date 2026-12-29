@@ -3,13 +3,11 @@ import { parseArgs } from "node:util"
 
 import pg from "pg"
 
-import { requireComparedBatches } from "../batch-acquisition.ts"
 import { PostgresClock, type Clock } from "../clock.ts"
 import { createLocalErasureDestination } from "../erasure-destination.ts"
 import { verifyLocalBackup } from "../local-retention.ts"
 import { requestRecomposition, type RecompositionStep } from "../recomposition.ts"
 import { acquireOperationLock } from "../lock.ts"
-import { listRejectedBatches } from "../rejected-batches.ts"
 import { validateConfigForRestoration } from "../restoration-config.ts"
 import {
   configInventorySchema,
@@ -166,7 +164,6 @@ const HINTS: ReadonlyArray<readonly [string, string]> = [
 
 const erasureSources = (directory: string): RestorationInspectionOptions["erasureSources"] => {
   const paths = restorationPaths(directory)
-  requireComparedBatches(directory)
   return [
     { kind: "erasures", destination: createLocalErasureDestination(paths.erasures) },
     { kind: "hold", destination: createLocalErasureDestination(paths.hold) },
@@ -387,7 +384,6 @@ const main = async (): Promise<void> => {
         clock,
         config,
         erasureSources: erasureSources(directory),
-        rejectedBatches: listRejectedBatches(directory, signingPublicKeys),
         maxCoverageGapMs: maxCoverageGapSeconds * 1_000,
         source: sourceFrom(authorization, directory),
         authorization: authorizationFrom(authorization),

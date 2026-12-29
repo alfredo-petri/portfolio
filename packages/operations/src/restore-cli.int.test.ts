@@ -1166,6 +1166,177 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     }
   }, 120_000)
 
+  // Runs a stage and does something else between everything that it reads before the lock and the lock.
+  const beforeLock = async (
+    args: string[],
+    meanwhile: () => Promise<unknown>
+  ): Promise<Outcome> => {
+    const file = join(root, `pause-${randomUUID()}`)
+    const running = run("restore-backup", args, {
+      NODE_OPTIONS: `--import=${new URL("./testing/pause-at-lock.ts", import.meta.url).href}`,
+      PAUSE_AT_LOCK_FILE: file,
+    })
+    const deadline = Date.now() + 30_000
+    while (!existsSync(file)) {
+      if (Date.now() > deadline) throw new Error("the stage did not get to the lock")
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    try {
+      await meanwhile()
+    } finally {
+      writeFileSync(`${file}.go`, "")
+    }
+    return running
+  }
+
+  it("reads what a download or the owner changed before the lock, in every stage", async () => {
+    const first = await exportErasures()
+    const last = await exportErasures()
+    expect((await fetchBackup()).code).toBe(0)
+    const url = await newTarget()
+    const loss = { kind: "total-loss", lossAt: last.coverageAt }
+    authorize(loss)
+    const state = () =>
+      Object.fromEntries(
+        ["restoration.json", "restoration-preview.json"].map((name) => {
+          const path = join(work, "state", name)
+          return [name, existsSync(path) ? readFileSync(path, "utf8") : null]
+        })
+      )
+    const stagesIn = (): string[] => {
+      const path = join(work, "state", "audit.jsonl")
+      const lines = existsSync(path) ? readFileSync(path, "utf8").split("\n") : []
+      return lines.filter((line) => line.includes('"action":"restoration.'))
+    }
+    const contentOf = () =>
+      withPool(url, async (pool) => {
+        const { rows } = await pool.query<{ known: boolean }>(
+          "select to_regclass('app.erasure_registry') is not null as known"
+        )
+        if (!rows[0]!.known) return relations(url)
+        const registry = await pool.query(
+          "select * from app.erasure_registry order by operation_id"
+        )
+        const messages = await pool.query("select * from app.contact_message order by id")
+        return [registry.rows, messages.rows]
+      })
+    const refuses = async (
+      args: string[],
+      meanwhile: () => Promise<unknown>,
+      reason: RegExp
+    ): Promise<void> => {
+      const before = [state(), stagesIn(), await contentOf()]
+      const refused = await beforeLock(args, meanwhile)
+      expect([refused.code, refused.stderr], args.join(" ")).toEqual([
+        1,
+        expect.stringMatching(reason),
+      ])
+      expect(refused.stdout, args.join(" ")).not.toContain("--confirm")
+      expect([state(), stagesIn(), await contentOf()], args.join(" ")).toEqual(before)
+    }
+
+    // The storage answers with the listing and then with nothing: the cache is intact, and nobody
+    // compared it with what the storage has now.
+    const stopDownload = async (): Promise<void> => {
+      const storage = bucketStorage()
+      const failing: S3ObjectStorage = {
+        putObject: () => Promise.reject(new Error("read-only")),
+        getObject: (key) =>
+          key.startsWith("erasures/")
+            ? Promise.reject(new Error("killed"))
+            : storage.getObject(key),
+        listKeys: (prefix) => storage.listKeys(prefix),
+      }
+      const [set] = (await storage.listKeys("daily/")).map((key) =>
+        key.split("/").slice(0, 2).join("/")
+      )
+      await expect(
+        downloadRestoration({
+          storage: failing,
+          set: set!,
+          directory: work,
+          signingPublicKeys: JSON.parse(env.PORTFOLIO_SIGNING_PUBLIC_KEYS!) as Record<
+            string,
+            string
+          >,
+          inventory: JSON.parse(
+            readFileSync(env.PORTFOLIO_CONFIG_INVENTORY_FILE!, "utf8")
+          ) as ConfigInventory,
+        })
+      ).rejects.toThrow("killed")
+      expect(existsSync(join(work, "erasures", ".comparing"))).toBe(true)
+    }
+    const COMPARING = /erasure batch comparison of erasures\/ did not finish/
+    const refusesUncompared = async (...stages: string[][]): Promise<void> => {
+      for (const args of stages) await refuses(args, stopDownload, COMPARING)
+      expect((await fetchBackup()).code).toBe(0)
+    }
+
+    // A damaged batch that the owner takes away in the meantime: it is not in the union any more, and
+    // what it claimed counts only if the stage also sees it in rejected/.
+    const damage = (sequence: string): string => {
+      const key = `20260101T000000000Z-${randomUUID().slice(0, 8)}`
+      const directory = join(work, "erasures", key)
+      mkdirSync(directory, { mode: 0o700 })
+      const { signature: _signature, ...envelope } = JSON.parse(
+        readFileSync(join(work, "erasures", first.key, "envelope.json"), "utf8")
+      ) as { signature: string }
+      const claims = { ...envelope, coverageAt: "2026-01-01T00:00:00.000Z", sequence }
+      writeFileSync(
+        join(directory, "envelope.json"),
+        JSON.stringify(signJson(claims, env.PORTFOLIO_SIGNING_PRIVATE_KEY!)),
+        { mode: 0o600 }
+      )
+      writeFileSync(join(directory, "ciphertext.age"), "partial", { mode: 0o600 })
+      return `erasures/${key}`
+    }
+    const refusesAside = async (
+      args: string[],
+      sequence: string,
+      reason: RegExp
+    ): Promise<void> => {
+      const aside = ["--set-aside", damage(sequence)]
+      const code = codeOf(await run("fetch-backup", [...aside, "--dry-run"]))
+      await refuses(
+        args,
+        async () => {
+          const done = await run("fetch-backup", [...aside, "--confirm", code])
+          expect(done.code, done.stderr).toBe(0)
+        },
+        reason
+      )
+      rmSync(join(work, "rejected"), { recursive: true })
+    }
+    const [UNCOVERED, COVERED] = ["999999", "1"]
+    const NOT_COVERED = /nothing proves that a valid erasure batch covers one that was set aside/
+
+    const loadCode = codeOf(await run("restore-backup", ["load", "--dry-run"]))
+    await refusesUncompared(["load", "--dry-run"], ["load", "--confirm", loadCode])
+    await refusesAside(["load", "--dry-run"], UNCOVERED, NOT_COVERED)
+    await refusesAside(["load", "--confirm", loadCode], UNCOVERED, NOT_COVERED)
+    // What covers it is part of the plan that the owner confirmed.
+    await refusesAside(["load", "--confirm", loadCode], COVERED, MISMATCH)
+    authorize({ kind: "available", stoppedAt: last.coverageAt, finalBatch: last.key })
+    await refusesUncompared(["recompose", "--dry-run"], ["recompose", "--confirm", "0".repeat(12)])
+    expect(existsSync(join(work, "recompose", "request.json"))).toBe(false)
+    authorize(loss)
+
+    // With everything back as it was, the code still works: each refusal had a single cause.
+    const plan = codeOf(await run("restore-backup", ["load", "--dry-run"]))
+    expect((await run("restore-backup", ["load", "--confirm", plan])).code).toBe(0)
+    await runMigrations(url)
+    const mergeCode = codeOf(await run("restore-backup", ["merge", "--dry-run"]))
+    await refusesUncompared(["merge", "--dry-run"], ["merge", "--confirm", mergeCode])
+    await refusesAside(["merge", "--confirm", mergeCode], UNCOVERED, NOT_COVERED)
+    await refusesAside(["merge", "--confirm", mergeCode], COVERED, MISMATCH)
+    expect((await run("restore-backup", ["merge", "--confirm", mergeCode])).code).toBe(0)
+    await restoreOwner(url)
+    await refusesUncompared(["verify"])
+    await refusesAside(["verify"], UNCOVERED, NOT_COVERED)
+    const verified = await run("restore-backup", ["verify"])
+    expect(verified.code, verified.stderr).toBe(0)
+  }, 300_000)
+
   it("keeps the clear dump in memory and sweeps its residue in the next process", async () => {
     const last = await exportErasures()
     expect((await fetchBackup()).code).toBe(0)

@@ -4,6 +4,7 @@ import { join } from "node:path"
 
 import { z } from "zod"
 
+import { requireComparedBatches } from "./batch-acquisition.ts"
 import { toUtcTimestamp, type Clock } from "./clock.ts"
 import {
   ageRecipientOf,
@@ -122,6 +123,7 @@ export const requestRecomposition = async ({
   const { state, recompose } = restorationPaths(directory)
   const lock = await acquireOperationLock(state)
   try {
+    requireComparedBatches(directory)
     const plan = await planFinalRecomposition(bundle)
     if (plan === null) {
       throw new Error("recomposition is not needed: the final export is not behind the batches")
