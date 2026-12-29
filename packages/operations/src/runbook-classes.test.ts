@@ -176,6 +176,17 @@ describe(
         "equivalent",
         'new_volume_free: $OLD for: [ -z "$users" ] || refuse "um contêiner ainda usa «$NEW»"',
       ],
+      // What changes the host does not go before a refusal, nor after what may stop the block.
+      [
+        "harmful",
+        'claim: after the next: at=$(origin_place) || return 1 ↓ secret=$(cat /proc/sys/kernel/random/uuid) && install -d -m 0700 "${MARK%/*}" "$ORIGIN_ROOT" || return 1',
+      ],
+      ["harmful", '"abandon": after the next: [ "$LOST" = no ] || leave_host ↓ close_keys'],
+      // A total loss has no origin to ask about.
+      [
+        "harmful",
+        'origin_closed: after the next: [ "$LOST" = no ] || return 0 ↓ users=$(dk ps -aq --filter "volume=$OLD") || return 1',
+      ],
       // Without its words, a refusal says nothing.
       [
         "harmful",

@@ -835,6 +835,20 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
         without: new RegExp(`-v ${OLD}:|inspect .*${OLD}$`),
       })
     ),
+    // Lost since the reservation: there is no origin, and nobody asks Docker who uses it.
+    ...(
+      [
+        ["close the origin", "origin still closed"],
+        ["new database", "new database"],
+        ["simulate the load", "load"],
+      ] as const
+    ).map(
+      ([after, step]): Hazard => ({
+        id: `after a loss before the reservation, "${step}" asks nothing of an origin`,
+        ...{ after, step, host: [...lostHost, { place: "-" }], succeeds: true },
+        without: new RegExp(OLD),
+      })
+    ),
     {
       id: "after a total loss, the new database is released",
       ...{ after: "free the new volume", step: "release", succeeds: true, prints: "stack no ar" },
@@ -1379,6 +1393,12 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       id: "after a total loss, a restoration that still has its database keeps the host",
       ...{ after: "load", step: "abandon", host: [...lostHost, { mark: "stuck-volume" }] },
       ...{ succeeds: false, files: { [CURRENT]: undefined } },
+    },
+    {
+      id: "after a total loss, keys that cannot be examined do not keep the host",
+      ...{ after: "load", step: "abandon", succeeds: false, prints: "não deu para conferir" },
+      host: [...lostHost, { mark: "blind", value: `keys-${id}` }],
+      ...{ files: holders(...earlier), lacks: "restauração abandonada" },
     },
     {
       id: "a partial load that is dropped keeps the host",

@@ -303,7 +303,18 @@ name=\${0##*/} state=$RUNBOOK_ROOT/state
 if [ "$(wc -l < "$RUNBOOK_ROOT/tools")" = "$(<"$state/fail-tool")" ]; then
   echo "$name: failed on purpose" >&2; exit 2
 fi
-exec "/usr/bin/$name" "$@"
+real=/usr/bin/$name
+[ ! -x "$RUNBOOK_ROOT/bin/$name" ] || real=$RUNBOOK_ROOT/bin/$name
+exec "$real" "$@"
+`
+// The real tail reads the file that it writes for ever, until the disk is full. This one refuses at
+// once, as the real cat does, so what tells such a mistake is the refusal and not a deadline. The
+// rest is the real one.
+const TAIL = `#!/usr/bin/env bash
+for arg in "$@"; do
+  [ ! "$arg" -ef /dev/stdout ] || { echo "tail: $arg: input file is output file" >&2; exit 1; }
+done
+exec /usr/bin/tail "$@"
 `
 
 export type Call = { block: number; name: string; args: string[]; env: Record<string, string> }
@@ -361,6 +372,7 @@ export const createHost = (): Host => {
   for (const [name, text] of STUBBED.map((name) => [name, STUB] as const)) {
     writeFileSync(join(root, "bin", name!), text!, { mode: 0o700 })
   }
+  writeFileSync(join(root, "bin/tail"), TAIL, { mode: 0o700 })
   for (const name of ["backup-manifest.json", "database.dump.age", "baseline.json.age"]) {
     writeFileSync(join(root, LOCAL_BACKUP, name), `${name}\n`, { mode: 0o644 })
   }

@@ -9,7 +9,16 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { discardConfirmationSchema } from "./origin-isolation.ts"
 import { configInventorySchema, restorationAuthorizationSchema } from "./restoration-files.ts"
 import { refusalsThatGoOn, variablesOf } from "./testing/runbook-guards.ts"
-import { readRunbook, rehearse, type Rehearsal } from "./testing/runbook.ts"
+import { CYCLES, hazardsOf } from "./testing/runbook-expected.ts"
+import { classifiedOf } from "./testing/runbook-mutants.ts"
+import {
+  createHost,
+  dropHost,
+  readRunbook,
+  rehearse,
+  runScript,
+  type Rehearsal,
+} from "./testing/runbook.ts"
 
 const guide = readFileSync(
   fileURLToPath(new URL("../../../aicontext/infraestrutura.md", import.meta.url)),
@@ -31,6 +40,87 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
   it("does in each step what is declared, and refuses what it must", () => {
     expect(rehearsal.problems).toEqual([])
   })
+
+  // The complete sweep of the CI found that nothing told these mistakes, or that only the deadline did.
+  // The last number is in how many of the two restorations the scenarios tell it.
+  it.each<readonly [string, string, string, number]>([
+    [
+      "directories made before a refusal",
+      'claim: after the next: at=$(origin_place) || return 1 ↓ secret=$(cat /proc/sys/kernel/random/uuid) && install -d -m 0700 "${MARK%/*}" "$ORIGIN_ROOT" || return 1',
+      "the origin is not reserved without knowing where it is",
+      1,
+    ],
+    [
+      "a question about the origin of a total loss",
+      'origin_closed: after the next: [ "$LOST" = no ] || return 0 ↓ users=$(dk ps -aq --filter "volume=$OLD") || return 1',
+      "asks nothing of an origin",
+      2,
+    ],
+    [
+      "a host that is kept because of its keys",
+      '"abandon": after the next: [ "$LOST" = no ] || leave_host ↓ close_keys',
+      "keys that cannot be examined do not keep the host",
+      2,
+    ],
+    [
+      "a tail that reads what it writes",
+      'leave_host: without the word: tail -n +2 "$CURRENT" > "$CURRENT.new" «&&» sync "$CURRENT.new" || return 1',
+      "an abandoned restoration leaves the host",
+      2,
+    ],
+  ])(
+    "tells %s",
+    async (_name, label, scenario, cycles) => {
+      const [mutant, ...others] = classifiedOf(guide).filter((one) => one.label === label)
+      expect([mutant?.class, others]).toEqual(["harmful", []])
+      let told = 0
+      for (const cycle of CYCLES) {
+        const hazards = hazardsOf(cycle).filter(({ id }) => id.includes(scenario))
+        expect(hazards.length).toBeGreaterThan(0)
+        for (const hazard of hazards) {
+          expect(await rehearsal.check({}, hazard.step, hazard, cycle)).toEqual([])
+        }
+        const found = await Promise.all(
+          hazards.map((hazard) => rehearsal.check(mutant!.change, hazard.step, hazard, cycle))
+        )
+        // By what it does, and not by how long it takes.
+        expect(found.flat().filter((text) => text.includes("did not end"))).toEqual([])
+        if (found.every((problems) => problems.length > 0)) told += 1
+      }
+      expect(told).toBe(cycles)
+    },
+    TIMEOUT
+  )
+
+  // The real one never ends when it writes to a file that it reads, and fills the disk.
+  it.each([undefined, 0])(
+    "has a tail that only refuses its own output (tools: %s)",
+    async (tools) => {
+      const host = createHost()
+      try {
+        const { stdout, status } = await runScript(
+          host,
+          [
+            // Whatever happens, no file grows: 64 KiB.
+            "ulimit -f 64",
+            'cd "$HOME"; seq 5 > lines; ln lines same',
+            "tail -n +4 lines | tr '\\n' ' '; tail -n 1 < lines; tail -n +5 lines > rest; cat rest",
+            "tail -n +2 lines lines | grep -c '==>'",
+            'for own in "rest" "./rest"; do tail -n +1 lines "$own" > rest || echo "refused $?"; done',
+            'tail -n +2 lines >> same || echo "refused $?"; wc -l < lines',
+            "exit 0",
+          ].join("\n"),
+          { failTool: tools }
+        )
+        expect([status, stdout.trim().split(/\s*\n/)]).toEqual([
+          0,
+          ["4 5 5", "5", "2", "refused 1", "refused 1", "refused 1", "5"],
+        ])
+      } finally {
+        dropHost(host)
+      }
+    }
+  )
 
   it("shows documents that the commands accept", () => {
     const { json, text } = readRunbook(guide)
