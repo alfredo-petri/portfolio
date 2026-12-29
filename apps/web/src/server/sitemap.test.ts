@@ -63,6 +63,50 @@ describe("list of pages written by the build (RX3)", () => {
     expect(readPages(directory)).toEqual(pages)
   })
 
+  it("accepts every registered path under its own page and language", () => {
+    const all = {
+      home: HOME,
+      about: { en: "/about", "pt-BR": "/pt-br/sobre" },
+      experience: { en: "/experience", "pt-BR": "/pt-br/experiencia" },
+      projects: { en: "/projects", "pt-BR": "/pt-br/projetos" },
+      blog: { en: "/blog", "pt-BR": "/pt-br/blog" },
+      contact: { en: "/contact", "pt-BR": "/pt-br/contato" },
+    }
+    write(serializePages(all))
+    expect(readPages(directory)).toEqual(all)
+  })
+
+  it.each([
+    ["only English", { en: "/about" }],
+    ["only Portuguese", { "pt-BR": "/pt-br/sobre" }],
+    ["no language", {}],
+  ])("accepts a page with %s", (_name, about) => {
+    const pages = { ...NONE, home: HOME, about }
+    write(serializePages(pages))
+    expect(readPages(directory)).toEqual(pages)
+  })
+
+  it.each([
+    ["the path of another page and language", { home: { ...HOME, en: "/pt-br/sobre" } }],
+    ["the languages of the home swapped", { home: { en: "/pt-br", "pt-BR": "/" } }],
+    ["the languages of a page swapped", { about: { en: "/pt-br/sobre", "pt-BR": "/about" } }],
+    ["the path of another page", { about: { en: "/projects" } }],
+    ["the home under another page", { about: { en: "/" } }],
+    ["a trailing slash", { about: { en: "/about/" } }],
+    ["the index file", { home: { ...HOME, en: "/index.html" } }],
+    ["another case", { home: { ...HOME, "pt-BR": "/pt-BR" } }],
+    ["an encoded path", { about: { en: "/%61bout" } }],
+    ["a relative segment", { about: { en: "/x/../about" } }],
+    ["a query", { about: { en: "/about?x=1" } }],
+    ["an unregistered path", { about: { en: "/about-me" } }],
+    ["a post in place of the blog", { blog: { en: "/blog/example" } }],
+    ["a null path", { about: { en: null } }],
+    ["one home missing", { home: { en: "/" } }],
+  ])("refuses to start with %s", (_name, changed) => {
+    write(JSON.stringify({ ...NONE, home: HOME, ...changed }))
+    expect(() => readPages(directory)).toThrow("Invalid dist/server/pages.json")
+  })
+
   it.each([
     ["that is missing", undefined],
     ["that is truncated", '{"home":{"en":"/"'],

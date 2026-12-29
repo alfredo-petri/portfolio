@@ -3,20 +3,25 @@ import { join } from "node:path"
 
 import { z } from "zod"
 
-import type { SitePages } from "../i18n/routes.ts"
+import { localizePath, type RouteId, type SitePages } from "../i18n/routes.ts"
 
 /** Written by the Node build in `dist/server`: the image has no `content/` to read (RX3). */
 export const PAGES_FILE = "pages.json"
 
-const path = z.string().regex(/^\/(?!\/)/)
-const versions = z.strictObject({ en: path.optional(), "pt-BR": path.optional() })
+/** Each path must be the one registered for that page and language; an absent one is unpublished. */
+const versions = (id: RouteId) =>
+  z.strictObject({
+    en: z.literal(localizePath(id, "en")).optional(),
+    "pt-BR": z.literal(localizePath(id, "pt-BR")).optional(),
+  })
+
 const sitePagesSchema = z.strictObject({
-  home: versions.required(),
-  about: versions,
-  experience: versions,
-  projects: versions,
-  blog: versions,
-  contact: versions,
+  home: versions("home").required(),
+  about: versions("about"),
+  experience: versions("experience"),
+  projects: versions("projects"),
+  blog: versions("blog"),
+  contact: versions("contact"),
 })
 
 export const serializePages = (pages: SitePages): string => `${JSON.stringify(pages, null, 2)}\n`

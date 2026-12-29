@@ -19,7 +19,7 @@ Implementado na P4a. Perfil, experiência, projetos e configuração do site fic
 - Declarar sempre os dois idiomas; `null` é ausência. O build lista o que falta (`no content in …`) e segue.
 - `technologies`, `stack` e `results` precisam de ao menos um valor. E-mail usa `mailto:`; LinkedIn, GitHub e links de projeto, `https://`. IDs e slugs usam minúsculas, dígitos e hífens.
 - Datas comparam na precisão comum: `2024` não é antes nem depois de `2024-05`. O limite é o mês do build em UTC.
-- [`pages.ts`](../../apps/web/src/content/pages.ts) decide quais páginas existem por idioma. Ao criar uma página, incluir a rota em `BUILT_ROUTES` na mesma fatia. O build falha se as páginas geradas diferirem das publicadas.
+- [`pages.ts`](../../apps/web/src/content/pages.ts) decide quais páginas existem por idioma. Ao criar uma página, incluir a rota em `BUILT_ROUTES` na mesma fatia e atualizar a lista esperada no [teste da imagem](../../infra/docker/test/integration/release-images.integration.test.mts). O servidor só aceita na lista os caminhos do registro, cada um na sua página e idioma. O build falha se as páginas geradas diferirem das publicadas.
 - Imagem social: o [par de URL e descrição](../../apps/web/src/site/seo.ts) só sai com origem pública de mídia, que ainda não existe. A ligação com `site.json` fica para quando ela for provisionada (D2, P4m).
 - Conteúdo de teste é sempre inventado e fica em [`src/test/content.ts`](../../apps/web/src/test/content.ts). O Tailwind não lê `content/`.
 
