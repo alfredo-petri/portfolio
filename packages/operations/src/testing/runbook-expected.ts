@@ -766,6 +766,15 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
   const ofNew = `volume inspect --format {{.CreatedAt}} ${NEW}`
   const afterAnswer = (tool: string): string => `${tool}: failed after its answer`
   const unreadMark = "não deu para ler WORK.id"
+  const ofUnit = [
+    "systemctl",
+    "show -p LoadState",
+    "não deu para conferir portfolio.service",
+  ] as const
+  const ofKeys = [
+    ...(["findmnt", "FSTYPE,OPTIONS"] as const),
+    "não deu para conferir a montagem de KEYS",
+  ] as const
   const hazards: Hazard[] = [
     // --- the origin is the active volume
     ...[
@@ -1624,7 +1633,126 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       host: [{ late: "docker", args: ofNew, use: 2 }],
       files: { [VERIFIED]: null, [`${VERIFIED}.new`]: undefined },
     },
+    // Nothing can start the origin, and the keys never go to the disk, or no job runs.
+    ...(
+      [
+        ["what may start the origin", "simulate the load", "load", ...ofUnit],
+        ["what may start the origin", "final export", "origin still closed", ...ofUnit],
+        ["what may start the origin", "close the origin", "new database", ...ofUnit],
+        ["where the keys are", "simulate the load", "load", ...ofKeys],
+        ["where the keys are", "script", "keys in memory", ...ofKeys],
+      ] as const
+    ).map(
+      ([what, after, step, late, args, prints]): Hazard => ({
+        id: `"${step}" is refused when asking ${what} fails after the right answer`,
+        ...{ after, step, succeeds: false, prints, lacks: "origem protegida" },
+        host: [{ late, args, use: 1 }],
+        without: /restore-backup|provision-roles|^docker (?:network|volume) create|^chown/,
+      })
+    ),
+    // Here the answer is a refusal by itself, in functions that go on after what they call.
+    ...(
+      [
+        ["simulate the load", "load"],
+        ["close the origin", "new database"],
+      ] as const
+    ).map(
+      ([after, step]): Hazard => ({
+        id: `"${step}" does not run while portfolio.service may start the origin`,
+        ...{ after, step, ...refused, prints: "portfolio.service ainda pode subir a origem" },
+        host: [{ mark: "unit", value: "loaded" }],
+      })
+    ),
+    // Whether the origin was closed or opened is not known, so the record of who closed it stays.
+    {
+      id: "an origin whose new permission nobody could read is not closed yet, and keeps its seal",
+      ...{ after: "final export", step: "close the origin", succeeds: false },
+      host: [{ late: "docker", args: "/origin sh 0", use: 1 }],
+      ...{ prints: `não deu para confirmar a permissão de ${OLD}`, without: /--user postgres/ },
+      files: { [`ORIGINS/.seal-${OLD}`]: "600" },
+    },
+    {
+      id: "an origin whose permission nobody could read again is not started, and keeps its seal",
+      ...{ after: "load", step: "back to the origin", succeeds: false, unitFile: "masked" },
+      host: [{ late: "docker", args: "/origin sh 1777", use: 1 }],
+      ...{ prints: `não deu para confirmar a permissão de ${OLD}`, lacks: "origem de volta" },
+      without: /^systemctl (?!show)/,
+      files: { [`ORIGINS/.seal-${OLD}`]: undefined, [CURRENT]: undefined },
+    },
+    {
+      id: "an origin that was opened and kept its seal goes back to work when the step is repeated",
+      ...{ after: "load", step: "back to the origin", succeeds: true, prints: "origem de volta" },
+      host: [{ mark: `volume/${OLD}/mode`, value: "1777" }],
+      ...{ leaves: back, files: { [`ORIGINS/.seal-${OLD}`]: null } },
+    },
+    // The stack is up only when each service said so, before and after the record of the switch.
+    ...(["postgres", "worker", "rum-b"] as const).flatMap((name): Hazard[] =>
+      (
+        [
+          ["load", "back to the origin", OLD, [], undefined],
+          ["free the new volume", "release", NEW, [{ env: envOf(NEW) }], "600"],
+          [
+            "free the new volume",
+            "release",
+            NEW,
+            [{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
+            undefined,
+          ],
+          ["release", "release", NEW, [], undefined],
+        ] as const
+      ).map(([after, step, volume, host, released], at) => ({
+        id: `"${step}" does not say that ${name} is up when asking it fails after the answer (${at < 2 ? "before the switch" : at === 2 ? "after the switch" : "already up"})`,
+        ...{ after, step, succeeds: false },
+        host: [
+          ...host,
+          { late: "docker", args: `service=${name} --filter health=healthy`, use: 1 },
+        ],
+        prints: name === "postgres" ? `não está saudável sobre ${volume}` : `${name} não está`,
+        lacks: step === "release" ? "stack no ar" : "origem de volta",
+        // What follows is not asked, and the instant of the switch is recorded only once.
+        ...(name === "rum-b" ? {} : { without: /service=rum-b/ }),
+        files: { "WORK.released": released },
+      }))
+    ),
+    ...["external backup", "local backup"].map(
+      (step): Hazard => ({
+        id: `"${step}" does not run when asking about the database fails after the answer`,
+        ...{ after: "release", step, ...refused, prints: `não está saudável sobre ${NEW}` },
+        host: [{ late: "docker", args: "health=healthy --filter volume=", use: 1 }],
+      })
+    ),
+    // Where the origin is, and what the reservation says of it, are also read before they are used.
+    {
+      id: "nothing is reserved when asking which Docker it is fails after the right answer",
+      ...{ after: "script", step: "keys in memory", ...refused, prints: afterAnswer("docker") },
+      host: [{ late: "docker", args: "context inspect", use: 1 }],
+    },
+    {
+      id: "the loss is not simulated when reading the reservation fails after the right answer",
+      ...{ after: "close the origin", step: "simulate the declared loss", ...refused },
+      host: [
+        ...[{ clear: `volume/${OLD}` }, { clear: `volumes/${OLD}` }],
+        ...[{ edit: ["LOST=no", "LOST=yes"] as const }, { late: "sed", args: "-n 2p", use: 2 }],
+      ],
+      ...{ prints: "sed: failed after its answer", lacks: "nada mudou" },
+    },
     // The same tools in the place of the real ones, without a failure: what refuses is the failure.
+    ...(
+      [
+        ["simulate the load", "load", [], "systemctl", "show -p LoadState"],
+        ["simulate the load", "load", [], "findmnt", "FSTYPE,OPTIONS"],
+        ["final export", "close the origin", [], "docker", "/origin sh 0"],
+        ["load", "back to the origin", [], "docker", "/origin sh 1777"],
+        ["free the new volume", "release", [{ env: envOf(NEW) }], "docker", "health=healthy"],
+        ["release", "release", [], "docker", "health=healthy"],
+        ["release", "external backup", [], "docker", "health=healthy"],
+      ] as const
+    ).map(
+      ([after, step, host, late, args], at): Hazard => ({
+        id: `"${step}" goes on after "${after}" when ${at === 0 ? "systemd" : at === 1 ? "the mount" : "Docker"} answers and ends well`,
+        ...{ after, step, host: [...host, { late, args, use: 99 }], succeeds: true },
+      })
+    ),
     ...(
       [
         ["verify", "free the new volume", []],
@@ -1921,6 +2049,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       id: "an origin that keeps its mode is not protected",
       ...{ after: "final export", step: "close the origin", succeeds: false },
       ...{ host: [{ mark: "stuck-mode" }], lacks: CLOSED },
+      prints: `a permissão de ${OLD} não mudou`,
     },
     {
       id: "closing the origin again keeps the mode that it had",
@@ -2040,6 +2169,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       id: "the origin is not back when its mode does not change",
       ...{ after: "load", step: "back to the origin", succeeds: false },
       ...{ host: [{ mark: "stuck-mode" }], lacks: "origem de volta", without: /systemctl/ },
+      prints: `a permissão de ${OLD} não voltou`,
     },
     {
       id: "the origin stays closed when the stack does not use it",

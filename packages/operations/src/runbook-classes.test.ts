@@ -143,7 +143,7 @@ describe(
       ...["without the word", "&& for"].flatMap((how) => [
         [
           "harmful",
-          `unseal_origin: ${how}: [ "$(origin_mode "$mode")" = "$mode" ] || refuse "a permissão de $OLD não voltou" «||» return 1`,
+          `unseal_origin: ${how}: [ "$now" = "$mode" ] || refuse "a permissão de $OLD não voltou" «||» return 1`,
         ] as const,
         [
           "harmful",

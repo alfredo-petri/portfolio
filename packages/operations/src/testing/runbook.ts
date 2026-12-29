@@ -112,7 +112,7 @@ if [ "$name" = stat ]; then
   fi
   [ "$2" = %m ] || exec /usr/bin/stat "$@"
 fi
-{ printf '%s\\0' "$name" "$@"; printf '\\1'
+[ -n "$AGAIN" ] || { printf '%s\\0' "$name" "$@"; printf '\\1'
   previous=
   for arg in "$@"; do
     [ "$previous" != --env-file ] || { [ ! -r "$arg" ] || printf '%s\\n' "$(<"$arg")"; }
@@ -120,10 +120,11 @@ fi
   done; printf '\\2'; } >> "$root/calls"
 has() { [ -e "$state/$1" ]; }
 get() { printf '%s\\n' "$(<"$state/$1")"; }
-# The call that a test makes fail, by its position in the block.
-if has fail-at; then
+# The call that a test makes fail, by its position in the block: before it does anything, or after it
+# did all of it and gave the right answer.
+if [ -z "$AGAIN" ] && has fail-at; then
   left=$(($(<"$state/fail-at") - 1)); echo "$left" > "$state/fail-at"
-  [ "$left" != 0 ] || { echo "$name: failed on purpose" >&2; exit 1; }
+  [ "$left" != 0 ] || { ! has fail-late || AGAIN=yes "$0" "$@"; echo "$name: failed on purpose" >&2; exit 1; }
 fi
 filter() { [[ $line =~ $1([^\\ ]+) ]] && printf %s "\${BASH_REMATCH[1]}"; }
 active() { local v; ! has ignores-volume || { echo portfolio_postgres-data; return; }; v=$(grep -s ^PORTFOLIO_POSTGRES_VOLUME= "$root/etc/portfolio.env"); v=\${v#*=}
@@ -586,6 +587,7 @@ export const runScript = async (
     cycle = CYCLES[0]!,
     timeout = TIMEOUT,
     failAt = 0,
+    isLate = false,
     // Watches the tools too, and makes this use fail. Zero only watches.
     failTool,
   }: {
@@ -593,6 +595,7 @@ export const runScript = async (
     cycle?: Cycle
     timeout?: number
     failAt?: number
+    isLate?: boolean
     failTool?: number | undefined
   } = {}
 ): Promise<Outcome> => {
@@ -600,6 +603,7 @@ export const runScript = async (
   const before = treeOf(root, cycle)
   writeFileSync(join(root, "calls"), "")
   if (failAt > 0) writeFileSync(join(root, "state/fail-at"), `${failAt}\n`)
+  if (isLate) writeFileSync(join(root, "state/fail-late"), "")
   const text = onHost(script)
   const watched = failTool === undefined ? "" : `${join(root, "tools-bin")}:`
   if (failTool !== undefined) {
@@ -1122,8 +1126,15 @@ export type Rehearsal = {
   calls: Call[]
   // Runs a step, or a hazard of it, with other text and says how it differs from what is expected.
   check(change: Change, step: string, hazard?: Hazard, cycle?: Cycle): Promise<string[]>
-  // Makes one external command of the step fail and says what still happened after it.
-  checkFailure(step: string, failAt: number, cycle?: Cycle, change?: Change): Promise<string[]>
+  // Makes one external command of the step fail and says what still happened after it. Late, it fails
+  // only after it did all of its work and gave the right answer.
+  checkFailure(
+    step: string,
+    failAt: number,
+    cycle?: Cycle,
+    change?: Change,
+    isLate?: boolean
+  ): Promise<string[]>
   // Makes one use of a file tool fail, or, with zero, compares what the step sends to the disk.
   checkTool(step: string, failTool: number, change?: Change): Promise<string[]>
   // The uses of the file tools in each step of the first restoration.
@@ -1217,10 +1228,16 @@ const rehearseOn = async (guide: string, hosts: Host[]): Promise<Rehearsal> => {
   const runStep = async (
     id: string,
     cycle: Cycle,
-    given: { change?: Change; hazard?: Hazard; failAt?: number; failTool?: number },
+    given: {
+      change?: Change
+      hazard?: Hazard
+      failAt?: number
+      isLate?: boolean
+      failTool?: number
+    },
     use: (host: Host) => void = () => undefined
   ): Promise<Outcome> => {
-    const { change = {}, hazard, failAt = 0, failTool } = given
+    const { change = {}, hazard, failAt = 0, isLate = false, failTool } = given
     const runbook = forCycle(original, cycle)
     const host = copyHost(
       hazard ? after.get(keyOf(cycle, hazard.after))!.host : before.get(keyOf(cycle, id))!
@@ -1239,7 +1256,7 @@ const rehearseOn = async (guide: string, hosts: Host[]): Promise<Rehearsal> => {
       const block = blockOf(id)
       let text = change.block === undefined ? runbook.sh[block]! : textFor(change.block, cycle)
       if (hazard?.typed) text = text.replace(...hazard.typed)
-      const outcome = await runScript(host, text, { block, cycle, failAt, failTool })
+      const outcome = await runScript(host, text, { block, cycle, failAt, isLate, failTool })
       use(host)
       return outcome
     } finally {
@@ -1256,9 +1273,10 @@ const rehearseOn = async (guide: string, hosts: Host[]): Promise<Rehearsal> => {
     id,
     failAt,
     cycle = CYCLES[0]!,
-    change = {}
+    change = {},
+    isLate = false
   ) => {
-    const outcome = await runStep(id, cycle, { change, failAt })
+    const outcome = await runStep(id, cycle, { change, failAt, isLate })
     const found = shellErrors(outcome)
     const made = outcome.calls.map(textOf)
     const effect = made.slice(failAt).find((text) => EFFECT.test(text))

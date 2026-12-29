@@ -14,6 +14,7 @@ import { evidenceOf } from "./testing/runbook-evidence.ts"
 import {
   classifiedOf,
   FAILURES,
+  inParallel,
   isExpected,
   jobsOf,
   runMutants,
@@ -140,6 +141,23 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
         // What stops it is that the proof was removed, and not anything that Docker says.
         expect(await check({ succeeds: true, prints: "volume livre" }, keepsTheProof)).toEqual([])
       }
+    },
+    TIMEOUT
+  )
+
+  // The scenarios of a failure give no answer, which every comparison refuses by itself. Here the
+  // answer is the right one, for each command of the right text.
+  it(
+    "takes no answer from a command that failed after it",
+    async () => {
+      const [cycle] = CYCLES
+      const found: string[] = []
+      const each = FAILURES.filter((one) => one.cycle === cycle)
+      await inParallel(each, async ({ id, failAt }) => {
+        found.push(...(await rehearsal.checkFailure(id, failAt!, cycle, {}, true)))
+      })
+      expect(found).toEqual([])
+      expect(each.length).toBeGreaterThan(300)
     },
     TIMEOUT
   )

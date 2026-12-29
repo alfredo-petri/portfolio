@@ -403,15 +403,12 @@ export const EXCUSES: readonly Excuse[] = [
       'loss_plan: $NEW for: refuse "a restauração $ID não reservou «$OLD» como origem" || return 1',
       'database_on_origin: $NEW for: [ "$all" = "$own" ] || refuse "o contêiner do banco não usa «$OLD»: portfolio.env mudou sem recarregar?"',
       'sealed_here: $NEW for: refuse "não há prova de que esta restauração fechou «$OLD»"',
-      'seal_origin: $NEW for: [ "$(origin_mode 0)" = 0 ] || refuse "a permissão de «$OLD» não mudou"',
-      'unseal_origin: $NEW for: [ "$(origin_mode "$mode")" = "$mode" ] || refuse "a permissão de «$OLD» não voltou" || return 1',
       'origin_closed: open_stack for: refuse "portfolio.service está fora do lugar sem máscara; repita «close_stack»" || return 1 ;;',
       'mount_of_keys: $WORK for: stat -c %m "$KEYS" || refuse "não deu para conferir a montagem de «$KEYS»"',
       'place_backup: merge for: refuse "$WORK/backup já tem outro conjunto: apague-o só se ainda não fez o «load»"',
       'new_volume_free: $OLD for: [ -z "$users" ] || refuse "um contêiner ainda usa «$NEW»"',
       'free_restored: $OLD for: mine volume || refuse "não há volume «$NEW» desta restauração" || return 1',
       'release: $OLD for: mine volume || refuse "não há volume «$NEW» desta restauração" || return 1',
-      'backup_restored: $OLD for: refuse "o PostgreSQL não está saudável sobre «$NEW»" || return 1',
     ],
   },
   {
@@ -476,9 +473,6 @@ export const EXCUSES: readonly Excuse[] = [
       'compose: return 0 for: { compose_refused "$said"; «return 1»; }',
       'compose_refused: return 0 for: { refuse "o Compose não entende ${BASH_REMATCH[1]}, perto da linha ${BASH_REMATCH[2]}: confira nomes e aspas"; «return 1»; }',
       'compose_refused: return 0 for: refuse "um arquivo de /etc/portfolio tem um valor com \\$, que o Compose trocaria: use aspas simples" || «return 1»',
-      // An answer that did not come is empty, and that is refused next.
-      "origin_place: without the word: host=$(docker_endpoint) «&&» at=$(dk volume inspect --format '{{.Mountpoint}}' \"$OLD\") || return 1",
-      'loss_plan: without the word: is_current && reserved=$(sed -n 2p "$MARK") «&&» at=$(sed -n 3p "$MARK") || return 1',
       // The stack does not start on a volume that is still closed.
       "unseal_origin: return 0 for: sealed_here && mode=$(cut -d ' ' -f 1 \"$SEAL\") || «return 1»",
       // Without KEYS, the mount cannot be asked either.

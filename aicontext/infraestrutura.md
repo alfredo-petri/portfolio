@@ -1067,7 +1067,7 @@ stack_uses() { # portfolio.env e o Compose apontam para este volume
     refuse "o Compose não usa o volume $1: confira portfolio.env"
 }
 open_stack() { # open_stack <volume>, depois de stack_uses: desfaz close_stack e sobe o stack; pode repetir
-  local name
+  local name up
   # O mv também tira a máscara, que ocupa o mesmo caminho, e serve se a queda foi antes dela.
   absent "$UNIT.closed" || mv -f "$UNIT.closed" "$UNIT" || return 1
   [ -f "$UNIT" ] || refuse "portfolio.service não está instalado" || return 1
@@ -1075,10 +1075,10 @@ open_stack() { # open_stack <volume>, depois de stack_uses: desfaz close_stack e
   systemctl daemon-reload || return 1
   systemctl enable portfolio.service || return 1 # a máscara a tirou do boot
   systemctl reload-or-restart portfolio.service || return 1
-  [ -n "$(healthy postgres --filter "volume=$1")" ] ||
+  up=$(healthy postgres --filter "volume=$1") && [ -n "$up" ] ||
     refuse "o PostgreSQL não está saudável sobre $1" || return 1
   for name in api-a api-b worker web-a web-b rum-a rum-b; do
-    [ -n "$(healthy "$name")" ] || refuse "$name não está saudável" || return 1
+    up=$(healthy "$name") && [ -n "$up" ] || refuse "$name não está saudável" || return 1
   done
 }
 origin_mode() { # origin_mode [modo]: mostra ou muda a permissão da raiz do volume da origem
@@ -1092,21 +1092,23 @@ sealed_here() {
     refuse "não há prova de que esta restauração fechou $OLD"
 }
 seal_origin() { # o PostgreSQL não consegue mais ler o volume, suba quem subir; os dados não mudam
-  local mode secret
+  local mode secret now
   before_switch || return 1
   [ "$LOST" = no ] || return 0
   secret=$(token) && mode=$(origin_mode) || return 1
   [ "$mode" != 0 ] || { sealed_here; return; }
   # A permissão precisa estar em disco antes de sair do volume.
   echo "$mode $secret" > "$SEAL" && sync "$SEAL" "$ORIGIN_ROOT" || return 1
-  [ "$(origin_mode 0)" = 0 ] || refuse "a permissão de $OLD não mudou"
+  now=$(origin_mode 0) || refuse "não deu para confirmar a permissão de $OLD" || return 1
+  [ "$now" = 0 ] || refuse "a permissão de $OLD não mudou"
 }
 unseal_origin() { # só a origem desta restauração, e só antes da troca; pode repetir
-  local mode
+  local mode now
   before_switch && mode=$(origin_mode) || return 1
   if [ "$mode" = 0 ]; then
     sealed_here && mode=$(cut -d ' ' -f 1 "$SEAL") || return 1
-    [ "$(origin_mode "$mode")" = "$mode" ] || refuse "a permissão de $OLD não voltou" || return 1
+    now=$(origin_mode "$mode") || refuse "não deu para confirmar a permissão de $OLD" || return 1
+    [ "$now" = "$mode" ] || refuse "a permissão de $OLD não voltou" || return 1
   fi
   rm -f "$SEAL"
 }
@@ -1114,9 +1116,12 @@ close_origin() {
   before_switch && database_on_origin && stop_services postgres && seal_origin && origin_closed
 }
 origin_closed() { # confere o resultado, não a lista de unidades
-  local users
+  local users state
   before_switch || return 1
-  case "$(systemctl show -p LoadState --value portfolio.service)" in
+  # Sem a unidade, o systemd responde not-found e sai com zero: outro código é falha da consulta.
+  state=$(systemctl show -p LoadState --value portfolio.service) ||
+    refuse "não deu para conferir portfolio.service" || return 1
+  case $state in
     masked) ;;
     not-found)
       absent "$UNIT.closed" ||
@@ -1146,7 +1151,10 @@ back_to_origin() { # confere tudo antes de apagar o banco novo e de devolver a l
 
 # --- os jobs e o banco novo
 keys_in_ram() {
-  case "$(findmnt -n -o FSTYPE,OPTIONS -T "$KEYS")" in
+  local mounted
+  mounted=$(findmnt -n -o FSTYPE,OPTIONS -T "$KEYS") ||
+    refuse "não deu para conferir a montagem de $KEYS" || return 1
+  case $mounted in
     ramfs* | tmpfs*noswap*) ;;
     *) refuse "KEYS pode ir para o disco: monte ramfs ou tmpfs com noswap" ;;
   esac
@@ -1305,10 +1313,11 @@ release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode 
   open_stack "$NEW" && cat "$DONE"
 }
 backup_restored() { # backup_restored <serviço>: só do banco que esta restauração pôs no ar
+  local up
   is_current || return 1
   [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1
   stack_uses "$NEW" || return 1
-  [ -n "$(healthy postgres --filter "volume=$NEW")" ] ||
+  up=$(healthy postgres --filter "volume=$NEW") && [ -n "$up" ] ||
     refuse "o PostgreSQL não está saudável sobre $NEW" || return 1
   compose run --rm --no-deps "$1"
 }
@@ -2085,7 +2094,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `config package v<N> of the owner inventory is not the one of the backup` | O inventário tem outro pacote para a versão gravada no backup. Confira com o proprietário qual dos dois mudou |
 | `restore target database is not empty` | A URL aponta para outro banco, ou um `load` anterior parou no meio. Confira a URL; no segundo caso, veja "Retomar" |
 | `this restoration was already merged` | O banco está íntegro e nada foi alterado. Siga para o `bootstrap-owner` e o `verify`, com o mesmo `WORK` |
-| `não deu para conferir` ou `não deu para ler` | O script não conseguiu saber se algo existe, por permissão ou erro de disco, e não supôs a resposta. Corrija a causa e repita |
+| `não deu para conferir`, `não deu para ler` ou `não deu para confirmar a permissão` | O script não conseguiu saber, por permissão, erro de disco ou uma consulta que falhou, mesmo que ela tenha respondido, e não supôs a resposta. Corrija a causa e repita o bloco. Na origem, o registro de quem a fechou continua guardado |
 | `is not the one that this restoration loaded` ou `the API or the worker is connected` | Suspeite da URL primeiro: pode ser o banco ativo. Nada foi alterado |
 | `an incomplete erasure batch is newer than the last valid one` | Um envio parou antes do envelope assinado, e o conteúdo dele não é confiável. Com o banco original acessível, exporte de novo e baixe. Em perda total, só `acceptUncovered` do proprietário aceita o intervalo |
 | `final erasure export sequence regressed` | Siga "Exportação final que regrediu" |
