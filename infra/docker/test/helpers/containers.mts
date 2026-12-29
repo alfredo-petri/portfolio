@@ -36,10 +36,10 @@ export const uniqueName = (purpose: string): string =>
   `portfolio-p3l-${purpose}-${process.pid}-${Date.now()}-${++sequence}-${randomBytes(3).toString("hex")}`
 
 export const dockerContext = (): string => {
-  const context = process.env.PORTFOLIO_DOCKER_CONTEXT
+  const context = process.env.PORTFOLIO_DOCKER_CONTEXT?.trim()
   if (!context) {
     throw new Error(
-      "Set PORTFOLIO_DOCKER_CONTEXT to the Docker context that may run release image tests."
+      "Set PORTFOLIO_DOCKER_CONTEXT to a non-empty Docker context that may run release image tests."
     )
   }
   return context
@@ -48,6 +48,7 @@ export const dockerContext = (): string => {
 const cleanEnv = (extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => {
   const env = { ...process.env, ...extra }
   delete env.DOCKER_HOST
+  delete env.DOCKER_CONTEXT
   return env
 }
 
@@ -69,6 +70,40 @@ export const docker = (
   }
   return result
 }
+
+// Waits for every sibling before rethrowing the first real failure. Promise.all alone rejects
+// immediately and lets an after hook delete the shared sandbox/descriptor while other builds run.
+export const settleAllOrThrow = async <T,>(promises: readonly Promise<T>[]): Promise<T[]> => {
+  let firstFailure: { reason: unknown } | undefined
+  const results = await Promise.all(
+    promises.map((promise) =>
+      promise.then(
+        (value) => ({ ok: true as const, value }),
+        (reason: unknown) => {
+          if (firstFailure === undefined) firstFailure = { reason }
+          return { ok: false as const }
+        }
+      )
+    )
+  )
+  if (firstFailure !== undefined) throw firstFailure.reason
+  return results.map((result) => (result as { ok: true; value: T }).value)
+}
+
+// The same as `docker`, for commands that may run beside others.
+export const dockerAsync = (args: readonly string[]): Promise<void> =>
+  new Promise((done, reject) => {
+    const child = spawnDocker(args)
+    let output = ""
+    const collect = (chunk: Buffer) => (output += chunk.toString())
+    child.stdout?.on("data", collect)
+    child.stderr?.on("data", collect)
+    child.once("error", reject)
+    child.once("close", (status) => {
+      if (status === 0) done()
+      else reject(new Error(`docker ${args.join(" ")} failed (${status}):\n${output}`))
+    })
+  })
 
 export const dockerJson = <T,>(
   args: readonly string[],
@@ -98,7 +133,15 @@ export const dockerSocketPath = (): string => {
 
 export const pullPinned = (image: string): void => {
   const inspected = docker(["image", "inspect", image], { allowFailure: true })
-  if (inspected.status !== 0) docker(["pull", image])
+  if (inspected.status === 0) return
+  // Only the download of the pinned image is retried, never the test that needs it.
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    const pulled = docker(["pull", image], { allowFailure: true, timeout: 300_000 })
+    if (pulled.status === 0) return
+    if (attempt === 4)
+      throw new Error(`docker pull ${image} failed after 4 attempts:\n${pulled.stderr}`)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt * 5000)
+  }
 }
 
 export type Registry = {

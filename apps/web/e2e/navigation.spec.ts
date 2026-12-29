@@ -1,6 +1,6 @@
 import { gzipSync } from "node:zlib"
 
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./playwright-test"
 
 test("switches language with a link and keeps the focus order (CA-10)", async ({ page }) => {
   await page.goto("/")

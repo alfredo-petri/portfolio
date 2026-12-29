@@ -16,7 +16,7 @@ Use Node 26 LTS e **somente pnpm** para dependências e scripts. A versão de pn
 
 1. **DDD:** identifique contexto, vocabulário, ator, agregado, invariantes e efeitos. Separe regra de domínio, caso de uso e adapters. Use estrutura proporcional ao problema; não crie abstrações vazias.
 2. **SDD:** em uma única spec numerada registre objetivo, escopo, exclusões, requisitos, critérios de aceite, contratos, plano técnico, testes e tarefas. Ordem: specification → contracts → planning → tasks → implementação. Esclareça ambiguidades de arquitetura, contrato ou domínio antes de implementar. Exija spec e plano aprovados.
-3. **TDD:** reproduza o comportamento ausente ou bug com teste falhando pelo motivo esperado. Implemente o mínimo, confirme verde, refatore e rode os testes afetados. Cubra caminho principal e borda relevante. Consulte [testes](testes.md).
+3. **TDD:** reproduza o comportamento ausente ou bug com teste falhando pelo motivo esperado. Implemente o mínimo, confirme verde, refatore e rode os testes afetados (`pnpm test:changed` ou `pnpm test <arquivo>`). Cubra caminho principal e borda relevante. Consulte [testes](testes.md).
 4. Mantenha UI, API, MCP e worker sobre o mesmo caso de uso. Alterações em contratos, payloads, comportamento ou invariantes precisam de avaliação de impacto, consentimento e migração explícita.
 
 ## Convenções
@@ -29,4 +29,5 @@ Use Node 26 LTS e **somente pnpm** para dependências e scripts. A versão de pn
 
 - Conferir diff, contratos, comportamento e documentação. Registrar componentes no [design system](design-system.md), regras nos módulos, decisões confirmadas e exemplos públicos junto da implementação.
 - Atualizar notas e Changeset de toda implementação conforme [releases](releases.md). Informar comandos, resultados, pendências e guias alterados ou por que já estavam válidos.
-- Pre-commit: lint-staged, ESLint e Prettier em arquivos staged. Pre-push: tipos e testes unitários/de componentes. Build e E2E completos ficam na CI de produto. Alterações exclusivamente documentais usam o contrato de documentação.
+- **A CI decide:** a suíte completa roda só no GitHub, e o job `ci` precisa passar no SHA entregue. Localmente, rode só os testes do que a etapa tocou. Não repita na máquina o que a CI já cobre, nem para revisar. Comandos e divisão em [testes](testes.md#projetos-e-ci).
+- Pre-commit: lint-staged, ESLint e Prettier em arquivos staged. Pre-push: tipos e os testes rápidos afetados pela mudança, em cerca de um minuto, sem Docker nem banco. Alterações exclusivamente documentais usam o contrato de documentação.
