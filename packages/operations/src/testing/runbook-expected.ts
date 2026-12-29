@@ -146,6 +146,8 @@ const sign = (...command: string[]): Step[] =>
 const CLOSED = "origem protegida"
 // Which instance of the new database the last check finished on.
 const VERIFIED = "WORK.verified"
+// The directory of every record, as the last argument of a command.
+export const RECORDS = "/restoration "
 // Which restorations took the host, as `mode ids`, the current one first.
 const CURRENT = "RESTORATIONS/.current"
 const holders = (...ids: string[]): Record<string, string | null> => ({
@@ -543,6 +545,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
         ...[...use.removeContainer, ...use.removeNetwork],
         call(`docker ps -aq --filter volume=${NEW}`),
       ],
+      syncs: ["sync RESTORATIONS"],
       prints: ["volume livre"],
     },
     {
@@ -554,7 +557,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
         ...[call(`docker ps -aq --filter volume=${NEW}`), created],
         ...[call("date -u +%FT%TZ"), ...openStack(NEW)],
       ],
-      syncs: ["sync WORK.released.new", "sync RESTORATIONS"],
+      syncs: ["sync RESTORATIONS", "sync WORK.released.new", "sync RESTORATIONS"],
       prints: ["<now>", "stack no ar com o banco novo"],
       files: { "WORK.released": "600" },
       leaves: { unit: "loaded", enabled: "yes", "service-postgres": NEW },
@@ -683,6 +686,8 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
   ]
 }
 
+// The uses of a tool, among the ones with these arguments, that fail after they did their work.
+export type Late = { late: string; args: string; use: number | readonly number[] | "every" }
 // What a step must refuse, or finish, when the host is not as expected.
 type Difference =
   // A mark of the simulated host, set or cleared.
@@ -695,8 +700,7 @@ type Difference =
   // The file of the host that names the active volume, or any other file.
   | { env: string }
   | { file: string }
-  // One use of a tool, among the ones with these arguments, fails after it gave the right answer.
-  | { late: string; args: string; use: number }
+  | Late
   // The current restoration leaves the host to the one before it.
   | { holder: "previous" }
   // The reservation of a restoration after a total loss.
@@ -766,6 +770,8 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
   const ofNew = `volume inspect --format {{.CreatedAt}} ${NEW}`
   const afterAnswer = (tool: string): string => `${tool}: failed after its answer`
   const unreadMark = "não deu para ler WORK.id"
+  const unsafeProof = "não deu para confirmar em disco a prova do verify"
+  const unsafeSwitch = "não deu para confirmar em disco a troca"
   const ofUnit = [
     "systemctl",
     "show -p LoadState",
@@ -1632,6 +1638,42 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ...{ after: "verify", step: "verify", succeeds: false, prints: afterAnswer("docker") },
       host: [{ late: "docker", args: ofNew, use: 2 }],
       files: { [VERIFIED]: null, [`${VERIFIED}.new`]: undefined },
+    },
+    // --- what is seen after a rename may not be on the disk yet: an earlier run may have stopped
+    // between the two, and only the directory that reached the disk lets anything else happen
+    ...(
+      [
+        ["verify", "free the new volume", [], unsafeProof],
+        ["free the new volume", "release", [{ env: envOf(NEW) }], unsafeProof],
+        [
+          "free the new volume",
+          "release",
+          [{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
+          unsafeSwitch,
+        ],
+        ["release", "release", [], unsafeSwitch],
+      ] as const
+    ).map(
+      ([after, step, host, prints], at): Hazard => ({
+        id: `"${step}" changes nothing while its directory does not reach the disk (${["the proof", "the proof, before the switch", "a switch recorded before", "a switch in service"][at]!})`,
+        ...{ after, step, ...refused, prints },
+        host: [...host, { late: "sync", args: RECORDS, use: "every" }],
+        ...{ unitFile: at === 3 ? "file" : "masked", files: { "WORK.released": undefined } },
+      })
+    ),
+    {
+      id: "a switch that was recorded and did not reach the disk does not start the stack",
+      ...{ after: "free the new volume", step: "release", succeeds: false, prints: unsafeSwitch },
+      host: [{ env: envOf(NEW) }, { late: "sync", args: RECORDS, use: 2 }],
+      ...{ without: /^systemctl (?!show)/, unitFile: "masked", lacks: "stack no ar" },
+      files: { "WORK.released": "600", "WORK.released.new": undefined },
+    },
+    {
+      id: "a check whose proof did not reach the disk does not end well",
+      ...{ after: "owner", step: "verify", succeeds: false },
+      host: [{ late: "sync", args: RECORDS, use: 3 }],
+      prints: "sync: failed after its answer",
+      files: { [VERIFIED]: "600", [`${VERIFIED}.new`]: undefined },
     },
     // Nothing can start the origin, and the keys never go to the disk, or no job runs.
     ...(

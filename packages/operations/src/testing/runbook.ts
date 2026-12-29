@@ -31,6 +31,7 @@ import {
   type Cycle,
   type ExpectedStep,
   type Hazard,
+  type Late,
 } from "./runbook-expected.ts"
 
 const ROOT = fileURLToPath(new URL("../../../../", import.meta.url))
@@ -351,17 +352,17 @@ exit 127
 `
 
 // A tool that gives the right answer and only then fails, as with an error of the disk after what was
-// already read. Only one of the uses with these arguments fails, so nothing later notices it.
+// already read or written. Only the chosen uses with these arguments fail, so nothing later notices it.
 const lateTool = (
   tool: string,
   real: string,
   args: string,
-  use: number
+  use: Late["use"]
 ): string => `#!/usr/bin/env bash
 "${real}" "$@" || exit
 [[ " $* " == *"${args}"* ]] || exit 0
 echo >> "$RUNBOOK_ROOT/state/late-${tool}"
-[ "$(wc -l < "$RUNBOOK_ROOT/state/late-${tool}")" = ${use} ] || exit 0
+${use === "every" ? "" : `[[ " ${[use].flat().join(" ")} " == *" $(wc -l < "$RUNBOOK_ROOT/state/late-${tool}") "* ]] || exit 0`}
 echo "${tool}: failed after its answer" >&2; exit 1
 `
 

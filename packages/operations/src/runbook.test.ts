@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { discardConfirmationSchema } from "./origin-isolation.ts"
 import { configInventorySchema, restorationAuthorizationSchema } from "./restoration-files.ts"
 import { refusalsThatGoOn, variablesOf } from "./testing/runbook-guards.ts"
-import { CYCLES, hazardsOf, type Hazard } from "./testing/runbook-expected.ts"
+import { CYCLES, hazardsOf, RECORDS, type Cycle, type Hazard } from "./testing/runbook-expected.ts"
 import { evidenceOf } from "./testing/runbook-evidence.ts"
 import {
   classifiedOf,
@@ -144,6 +144,93 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
     },
     TIMEOUT
   )
+
+  // The error comes right after the rename, so what it published is there for the next run. Each run is
+  // a block of its own, on the same host. These blocks are more than the one of the guide, so this is
+  // not a scenario of the sweep.
+  describe("a record that was published and may not be on the disk", () => {
+    const BLOCK = (command: string): string =>
+      `(\nset -eu\n. ~/portfolio-restore.sh\n${command}\n)\n`
+    const run = (
+      cycle: Cycle,
+      start: Pick<Hazard, "after" | "step" | "host">,
+      commands: readonly string[],
+      expected: Partial<Hazard>
+    ): Promise<string[]> => {
+      const first = commands[0]!
+      const typed = [
+        `${first}\n)\n`,
+        `${first}\n)\n${commands.slice(1).map(BLOCK).join("")}exit $?\n`,
+      ]
+      const text = readRunbook(guide).sh[blockOf(start.step)]!.replace(/^echo .*\n/gm, "")
+      expect(text).toContain(typed[0])
+      const hazard = { id: "again", succeeds: false, ...start, ...expected }
+      return rehearsal.check(
+        { block: text.replace(typed[0]!, () => typed[1]!) },
+        start.step,
+        hazard,
+        cycle
+      )
+    }
+    const sync = (use: number[] | "every") => ({ late: "sync", args: RECORDS, use })
+    // A run that stopped says so, whatever the last one did.
+    const STOPPED_BEFORE = ["says that it stopped"]
+
+    it.each(CYCLES)("does not free the new volume of $id before the proof is", async (cycle) => {
+      const start = (use: number[] | "every") => ({
+        ...{ after: "owner", step: "verify", host: [sync(use)] },
+      })
+      // The third is the one that publishes the proof.
+      const files = { "WORK.verified": "600" }
+      const without = /^docker (?:stop|rm|network rm)\b/
+      const prints = "não deu para confirmar em disco a prova do verify"
+      expect(
+        await run(cycle, start([3, 4, 5]), ["verify_restored", "free_restored", "free_restored"], {
+          ...{ without, files, prints },
+        })
+      ).toEqual([])
+      expect(
+        await run(cycle, start([3, 4]), ["verify_restored", "free_restored", "free_restored"], {
+          ...{ succeeds: true, files, prints, calls: /^docker network rm / },
+        })
+      ).toEqual(STOPPED_BEFORE)
+    })
+
+    it.each(CYCLES)("does not start the stack of $id before the switch is", async (cycle) => {
+      const env = `PORTFOLIO_POSTGRES_VOLUME=portfolio-restored-${cycle.id}\n`
+      const start = (use: number[] | "every") => ({
+        ...{ after: "free the new volume", step: "release", host: [{ env }, sync(use)] },
+      })
+      const instant = "2026-01-01T00:00:00Z"
+      const mark = `echo ${instant} > "$DONE"`
+      const without = /^systemctl (?!show)/
+      const prints = "não deu para confirmar em disco a troca"
+      const closed = { without, unitFile: "masked" } as const
+      // It never works: with the proof, nothing is even published.
+      expect(
+        await run(cycle, start("every"), ["release", "release"], {
+          ...{ ...closed, files: { "WORK.released": undefined } },
+        })
+      ).toEqual([])
+      // The second is the one that publishes the switch.
+      const files = { "WORK.released": "600" }
+      expect(
+        await run(cycle, start([2, 3, 4]), ["release", "release", "release"], {
+          ...{ ...closed, files, prints },
+        })
+      ).toEqual([])
+      // It goes on by itself, with the same instant and without the origin.
+      const gone = `rm -r "$RUNBOOK_ROOT/state/volume/$OLD" "$RUNBOOK_ROOT/state/volumes/$OLD"`
+      for (const shown of [prints, `${instant}\n`]) {
+        expect(
+          await run(cycle, start([2, 3]), ["release", `${mark}; ${gone}`, "release", "release"], {
+            ...{ succeeds: true, files, prints: shown },
+            leaves: { unit: "loaded", "service-postgres": `portfolio-restored-${cycle.id}` },
+          })
+        ).toEqual(STOPPED_BEFORE)
+      }
+    })
+  })
 
   // The scenarios of a failure give no answer, which every comparison refuses by itself. Here the
   // answer is the right one, for each command of the right text.

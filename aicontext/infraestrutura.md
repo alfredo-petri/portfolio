@@ -1232,7 +1232,10 @@ verify_restored() { # o único que deixa a prova que free_restored e release exi
 verified() { # nenhum bloco mexeu no banco novo depois do verify; uma leitura que falha não prova nada
   local instance proof
   instance=$(new_instance) || return 1
-  proof=$(cat "$VERIFIED") && [ "$proof" = "$instance" ] || refuse "nada prova o verify deste $NEW: repita o passo 8"
+  proof=$(cat "$VERIFIED") && [ "$proof" = "$instance" ] ||
+    refuse "nada prova o verify deste $NEW: repita o passo 8" || return 1
+  # Quem a publicou pode ter parado entre o mv e o disco: à vista ainda não é gravada.
+  sync "${VERIFIED%/*}" || refuse "não deu para confirmar em disco a prova do verify"
 }
 recompose() { # restore-backup recompose; o banco novo só dá o relógio
   database_job "$OPS_IMAGE" "restore target" \
@@ -1308,8 +1311,10 @@ release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode 
   if [ "$state" = 1 ]; then
     claimed && { [ "$LOST" = no ] || origin_gone >/dev/null; } && new_volume_free && verified || return 1
     # A troca fica em disco antes: no ar, a API já pode eliminar uma mensagem que a origem ainda tem.
-    date -u +%FT%TZ > "$DONE.new" && sync "$DONE.new" && mv "$DONE.new" "$DONE" && sync "${DONE%/*}" || return 1
+    date -u +%FT%TZ > "$DONE.new" && sync "$DONE.new" && mv "$DONE.new" "$DONE" || return 1
   fi
+  # Também ao retomar: a execução que publicou DONE pode ter parado antes daqui.
+  sync "${DONE%/*}" || refuse "não deu para confirmar em disco a troca: o stack não subiu agora" || return 1
   open_stack "$NEW" && cat "$DONE"
 }
 backup_restored() { # backup_restored <serviço>: só do banco que esta restauração pôs no ar
@@ -1727,7 +1732,7 @@ verify_restored
 )
 ```
 
-Só libere tráfego depois de `restoration verify completed`. Se tudo confere e a auditoria do próprio `verify` foi gravada, o bloco escreve em `VERIFIED` a reserva e o instante em que o Docker criou o volume, e os dois blocos seguintes recusam sem essa prova. Ela só vale enquanto nada mais rodar: cada job, `create_restored` e `drop_restored` a apagam antes de começar, inclusive outro `verify` e um `merge --dry-run` que recusa. É essa remoção que impede a prova de passar para um banco recriado. A data que o Docker guarda está em segundos e não identifica um volume: dois podem ter o mesmo nome, rótulo e data. Por isso, a garantia vale para um bloco por vez, e só com as funções do script. Não remova, recrie nem troque o volume por fora do roteiro: se a troca mantiver os três, nada a denuncia. Se depois do `verify` você repetir qualquer etapa, repita o `verify` por último. Não crie nem copie `VERIFIED` à mão.
+Só libere tráfego depois de `restoration verify completed`. Se tudo confere e a auditoria do próprio `verify` foi gravada, o bloco escreve em `VERIFIED` a reserva e o instante em que o Docker criou o volume, e os dois blocos seguintes recusam sem essa prova. Ela só vale enquanto nada mais rodar: cada job, `create_restored` e `drop_restored` a apagam antes de começar, inclusive outro `verify` e um `merge --dry-run` que recusa. É essa remoção que impede a prova de passar para um banco recriado. Os dois blocos também confirmam que ela chegou ao disco antes de mudar algo, porque a execução que a publicou pode ter parado logo antes disso. A data que o Docker guarda está em segundos e não identifica um volume: dois podem ter o mesmo nome, rótulo e data. Por isso, a garantia vale para um bloco por vez, e só com as funções do script. Não remova, recrie nem troque o volume por fora do roteiro: se a troca mantiver os três, nada a denuncia. Se depois do `verify` você repetir qualquer etapa, repita o `verify` por último. Não crie nem copie `VERIFIED` à mão.
 
 A liberação troca o [volume ativo](#volume-ativo-do-postgresql) de `portfolio.service`. Pare e remova o contêiner avulso, mantendo o volume. A unidade recusa um volume que outro contêiner monta, mesmo parado:
 
@@ -1747,7 +1752,7 @@ PORTFOLIO_POSTGRES_VOLUME=portfolio-restored-2026-12-25
 PORTFOLIO_POSTGRES_ADMIN_PASSWORD=<senha administrativa nova>
 ```
 
-Suba o stack. **Daqui não se volta:** a troca é gravada antes de o stack subir, porque a API pode eliminar uma mensagem que a origem ainda tem. O instante impresso é o dela, e é dele que correm os 7 dias da origem. Repetir o bloco mostra o mesmo instante, que fica em `DONE`.
+Suba o stack. **Daqui não se volta:** a troca é gravada antes de o stack subir, porque a API pode eliminar uma mensagem que a origem ainda tem. Toda execução, também a que retoma, confirma que a troca está em disco antes de subir o stack: sem isso, uma queda poderia apagá-la com o banco novo já em uso. O instante impresso é o dela, e é dele que correm os 7 dias da origem. Repetir o bloco mostra o mesmo instante, que fica em `DONE`.
 
 ```sh
 (
@@ -2085,6 +2090,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `a restauração vigente deste host é ..., e não ...` | O script é de uma restauração anterior, ou esta já devolveu o host. Nada foi feito. Troque para o script da vigente. Com `nenhuma`, ou se quer retomar uma que voltou à origem, repita o segundo bloco do passo 1 |
 | `a restauração ... está em andamento` | Outra restauração tomou o host e não foi liberada. Conclua-a, ou use "Abandonar" com o script dela. Não edite `CURRENT` para passar |
 | `nada prova o verify deste ...`, `mudou durante o verify` ou `não disse quando criou` | Nada foi removido nem liberado. Algo rodou depois do último `verify`, ele não terminou, ou o volume é outro. Se `portfolio.env` já aponta para `NEW`, desfaça primeiro as duas linhas do passo 8. Se o contêiner avulso já saiu, repita `create_restored` (passo 5), que mantém o volume e os dados. Depois repita o passo 8 desde o `verify` |
+| `não deu para confirmar em disco a prova do verify` ou `... a troca` | O registro está à vista, mas o disco não confirmou que o guardou. O bloco parou antes de mudar o banco ou o stack. Confira o disco (`dmesg`, espaço) e repita o mesmo bloco: ele confirma de novo antes de seguir. Não recrie `VERIFIED` nem `DONE` à mão |
 | `não é desta restauração` ou `já existe: use outro ID` | Há um contêiner, rede ou volume com o nome de `NEW` sem o rótulo desta reserva. Não o apague sem saber o que é; use outro `ID` |
 | `LOST=yes, mas o volume ... existe neste host` | Há um banco do Portfolio no host: não é perda total. Use `LOST=no` com o volume ativo em `OLD` |
 | `não há volume ..., ou o Docker não respondeu` depois da reserva | Confira o Docker, `CTX` e os discos. Se o volume não existe mais, siga "A origem sumiu no meio" |
@@ -2156,7 +2162,7 @@ in_origin rw rm /origin/18/docker/postmaster.pid
 | `merge` | Repita `--dry-run`. **Se responder `this restoration was already merged`, a fusão está completa:** não a repita, não refaça o `load` e não troque `WORK` nem `ID`; siga para o `bootstrap-owner` e o `verify`, mesmo que o owner já tenha sido recriado. Se mostrar o plano, a queda foi antes do registro: confirme com o código, porque no banco ou tudo foi aplicado, ou nada. Essa repetição revoga o owner, então recrie-o depois dela |
 | `recompose` ou `erasure-recompose` | Repita `--dry-run` e `--confirm`. Uma publicação pela metade é completada com o mesmo lote; até lá, uma união diferente é recusada |
 | `discard` | Repita `--dry-run` e `--confirm`: o que resta da origem está no volume, com o nome original ou `.portfolio-discard-*`, e a remoção continua dali. Se responder `confirmation_predates_removal`, tudo já tinha sido removido, e o proprietário precisa confirmar de novo, com instante posterior |
-| `release` | Repita. Com a troca gravada, ele sobe só o banco novo, mesmo que a origem não exista mais |
+| `release` | Repita. Com a troca gravada e confirmada em disco, ele sobe só o banco novo, mesmo que a origem não exista mais. Não apague nem edite `DONE` |
 | Reinício do host | `KEYS` se perdeu: repita o segundo bloco do passo 1 e refaça os arquivos. O banco novo volta sozinho. Depois do passo 2 a origem não volta; antes dele, no máximo o PostgreSQL dela, sem a API e o worker. Se o descarte responder `target_identity_mismatch`, use `recover` |
 
 ```sh
