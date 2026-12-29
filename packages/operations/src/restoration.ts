@@ -1541,6 +1541,9 @@ export const restoreIsolatedDatabase = async (
   return withRestorationLock(
     { lockDirectory: tempRoot, tempRoot, signal: target.signal },
     async (operation) => {
+      if (options.bundle.performEffects === false) {
+        throw new Error("restoration effects cannot be left out of its execution")
+      }
       if (target.sanitize === false) {
         throw new Error("restorations always sanitize restored authentication")
       }

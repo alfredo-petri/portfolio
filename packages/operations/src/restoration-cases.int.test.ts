@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { createServer, type AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -2884,6 +2885,160 @@ describe("restoration fail-closed validation (Spec 004, 8.1, T31/T41)", () => {
   })
 })
 
+describe("effects of a restoration belong to its execution (Spec 004, 8.1/8.2, T31/T41)", () => {
+  const database = setupTestDatabase()
+
+  // An original database that is still there, and everything that somebody asks of it.
+  const observed = async () => {
+    const world = await createWorld()
+    const organizationId = await database.createOrganization()
+    await insertMessageAndOperation(database.pool, organizationId, { status: "succeeded" })
+    const backup = await takeBackup(world, database.backupUrl)
+    world.clock.set("2026-12-24T10:11:00.000Z")
+    const batch = await exportErasureBatch({
+      connectionString: database.backupUrl,
+      clock: world.clock,
+      ageRecipient: world.age.recipient,
+      signingPrivateKey: world.signing.privateKey,
+      keyRef: "host-ed25519:test-1",
+    })
+    const events: string[] = []
+    const note = <T>(name: string, value: T): T => {
+      events.push(name)
+      return value
+    }
+    const source: Extract<RestorationSource, { kind: "available" }> = {
+      kind: "available",
+      stoppedAt: new Date("2026-12-24T10:10:00.000Z"),
+      exportFinal: async () => note("export", batch),
+      recomposeFinal: async () => note("recompose", batch),
+      auditRecomposition: () => note("audit recomposition", undefined),
+      destination: {
+        ...world.destination,
+        write: (one) => note("write", world.destination.write(one)),
+        read: (key) => note("read back", world.destination.read(key)),
+      },
+    }
+    const bundle: RestorationBundleOptions = {
+      ...buildBundle(world, database, backup, { source }),
+      preserveCurrentState: async () => note("preserve", undefined),
+    }
+    return { world, bundle, source, batch, events, backup }
+  }
+  const target = (world: World, connectionString: string, events: string[]) => ({
+    connectionString,
+    expectedMigrationsHash: "0".repeat(32),
+    migrate: async () => void events.push("migrate"),
+    bootstrapOwner: async () => void events.push("bootstrap"),
+    pgRestoreBinary: world.tools.pgRestore,
+    tempRoot: join(world.root, "tmp-effects"),
+  })
+  const incident = { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" }
+  // A database that nobody may ask anything.
+  const listening = async () => {
+    let connections = 0
+    const server = createServer((socket) => {
+      connections += 1
+      socket.destroy()
+    })
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const { port } = server.address() as AddressInfo
+    return {
+      url: `postgres://nobody@127.0.0.1:${port}/none`,
+      connections: () => connections,
+      close: () => new Promise((resolve) => server.close(resolve)),
+    }
+  }
+
+  it("still exports, writes and reads back the final batch when it runs for real", async () => {
+    const { bundle, events, batch } = await observed()
+    const validated = await validateRestorationBundle(bundle)
+    expect(events).toEqual(["preserve", "export", "write", "read back"])
+    expect(validated.finalBatch!.envelope).toEqual(batch.envelope)
+  })
+
+  // Without the batches, only the audited exception of the owner accepts the loss.
+  const uncoveredLoss = (
+    world: World,
+    backup: Awaited<ReturnType<typeof takeBackup>>,
+    confirmation: TotalLossConfirmation
+  ) => ({
+    ...buildBundle(world, database, backup, {
+      erasureSources: [
+        {
+          kind: "erasures",
+          destination: createLocalErasureDestination(join(world.root, "no-batches")),
+        },
+      ],
+    }),
+    source: {
+      kind: "total-loss" as const,
+      lossAt: new Date("2026-12-24T10:10:00.000Z"),
+      confirmation,
+    },
+  })
+  // Refused with nothing done and nobody asked, but without the dump that a dead restoration left.
+  const refusesToRun = async (
+    { world, events }: Awaited<ReturnType<typeof observed>>,
+    bundle: object,
+    reason: string
+  ): Promise<void> => {
+    const nobody = await listening()
+    const planted = join(world.root, "tmp-effects", "portfolio-restore-planted")
+    mkdirSync(planted, { recursive: true, mode: 0o700 })
+    writeFileSync(join(planted, "database.dump"), "PGDMP PLAINTEXT PII", { mode: 0o600 })
+    const before = await world.destination.list!()
+    try {
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: bundle as RestorationBundleOptions,
+          incident,
+          target: target(world, nobody.url, events),
+        })
+      ).rejects.toThrow(reason)
+      expect([events, nobody.connections()]).toEqual([[], 0])
+      expect(await world.destination.list!()).toEqual(before)
+      expect(readdirSync(join(world.root, "tmp-effects"))).toEqual([])
+    } finally {
+      await nobody.close()
+    }
+  }
+
+  it("does not run without its effects", async () => {
+    const all = await observed()
+    const { world, bundle, events, backup } = all
+    const audit: TotalLossAuditRecord[] = []
+    const uncovered = uncoveredLoss(world, backup, totalLossConfirmation(audit))
+    const reason = "restoration effects cannot be left out of its execution"
+    for (const one of [uncovered, bundle]) {
+      await refusesToRun(all, { ...one, performEffects: false }, reason)
+    }
+    expect(audit).toEqual([])
+    // When nobody can write the audit it does not get to the database either.
+    const failing = {
+      ...totalLossConfirmation(audit),
+      audit: () => Promise.reject(new Error("the audit was not written")),
+    }
+    await refusesToRun(all, uncoveredLoss(world, backup, failing), "the audit was not written")
+    // The same exception, with its audit, does.
+    const nobody = await listening()
+    try {
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: uncovered,
+          incident,
+          target: target(world, nobody.url, events),
+        })
+      ).rejects.toThrow()
+      expect(audit).toHaveLength(1)
+      expect(nobody.connections()).toBeGreaterThan(0)
+      expect(events).toEqual([])
+    } finally {
+      await nobody.close()
+    }
+  })
+})
+
 describe("legacy 0.4.2 backup restoration (Spec 004, 8.1/8.2, T31)", () => {
   const database = setupTestDatabase()
 
@@ -3443,6 +3598,15 @@ sleep 30
               window: { from: "2026-12-23T00:00:00.000Z", to: "2026-12-24T09:00:00.000Z" },
             },
           },
+          incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
+          target,
+        })
+      ).rejects.toThrow(/already running|operation lock/)
+      expect(existsSync(activeDumpPath)).toBe(true)
+      // Nor by one that is refused for what it asks.
+      await expect(
+        restoreIsolatedDatabase({
+          bundle: { ...bundle, performEffects: false } as RestorationBundleOptions,
           incident: { confirmed: true, evidence: "GitHub OAuth grant revoked (204)" },
           target,
         })
