@@ -26,13 +26,13 @@
 
 # Decisões de engenharia
 
-## 2026-12-28 — Prova dos mutantes do roteiro de restauração (D-085 e D-086)
+## 2026-12-28 — Prova dos mutantes do roteiro de restauração
 
 | Decisão | Alternativa avaliada | Motivo |
 | --- | --- | --- |
-| Três classes, decididas antes de rodar: estrutural, com a guarda real sobre o texto modificado; nocivo, com testemunha; equivalente, com sobrevivência a todos os cenários (D-085) | Uma lista de inofensivos por padrão de texto | Quatro das regras da lista estavam erradas, e uma delas escondia uma recusa que seguia adiante sem nenhum cenário que a visse. O que nenhuma lista cita precisa de testemunha |
+| Três classes, decididas antes de rodar: estrutural, com a guarda real sobre o texto modificado; nocivo, com testemunha; equivalente, com sobrevivência a todos os cenários | Uma lista de inofensivos por padrão de texto | Quatro das regras da lista estavam erradas, e uma delas escondia uma recusa que seguia adiante sem nenhum cenário que a visse. O que nenhuma lista cita precisa de testemunha |
 | Uma linha de evidência por prova no log da CI, conferida por um programa fora do Vitest | Confiar no resultado do teste | O teste que classifica e julga é o mesmo que diz que passou. O log mostra o que cada mutante exigiu e recebeu, inclusive o que só o prazo denunciou |
-| Varredura integral em cada PR e em cada push na `main`, em 8 partes por carga e com 60 minutos provisórios por job, em runners gratuitos (D-086) | Varredura agendada ou só por amostra; ou 16 partes | Um erro do roteiro precisa aparecer antes da integração. Mais partes repetem a preparação e aumentam a fila. Partes e prazo serão recalibrados com a primeira medição |
+| Varredura integral em cada PR e em cada push na `main`, em 8 partes por carga e com 60 minutos provisórios por job, em runners gratuitos | Varredura agendada ou só por amostra; ou 16 partes | Um erro do roteiro precisa aparecer antes da integração. Mais partes repetem a preparação e aumentam a fila. Partes e prazo serão recalibrados com a primeira medição |
 
 ## 2026-12-25 — CLI de restauração e de descarte da origem (Spec 004, P3x)
 

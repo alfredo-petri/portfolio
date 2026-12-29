@@ -161,7 +161,7 @@ export const runScenario = (
       : rehearsal.checkFailure(id, failAt, cycle, change)
 
 // Each use of a file tool that may fail, and the steps that must reach the disk.
-export const toolScenariosOf = ({ tools }: Rehearsal): Scenario[] => {
+export const toolScenariosOf = ({ tools }: Pick<Rehearsal, "tools">): Scenario[] => {
   const cycle = CYCLES[0]!
   return expectedRunbook(cycle).flatMap(({ id, syncs }) => [
     ...(syncs === undefined ? [] : [{ cycle, id, failTool: 0 }]),
@@ -293,7 +293,7 @@ export const countsOf = (all: readonly Classified[]): Record<MutantClass, number
   return counts
 }
 
-export const jobsOf = (guide: string, rehearsal: Rehearsal): Job[] => {
+export const jobsOf = (guide: string, rehearsal: Pick<Rehearsal, "tools">): Job[] => {
   const reach = reachOf(guide)
   const every = [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES]
   const known = new Map<string | null, readonly Scenario[]>()
@@ -346,7 +346,7 @@ export const placesOf = (guide: string): string[] => {
 // one in the script. It never looks at the list of the mutant: the sample puts that list to the proof.
 export const everyScenarioOf = (
   { change, step }: Classified,
-  rehearsal: Rehearsal
+  rehearsal: Pick<Rehearsal, "tools">
 ): readonly Scenario[] =>
   [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES].filter(({ id }) =>
     change.script === undefined ? id === step : id !== "script"

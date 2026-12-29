@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs"
+import { spawnSync } from "node:child_process"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { describe, expect, it } from "vitest"
@@ -8,6 +11,7 @@ import {
   evidenceProblems,
   guardEvidenceOf,
   headerOf,
+  provableOf,
 } from "./testing/runbook-evidence.ts"
 import { GUARDS, rejectionsOf } from "./testing/runbook-guards.ts"
 import {
@@ -46,6 +50,7 @@ const guide = readFileSync(
   fileURLToPath(new URL("../../../aicontext/infraestrutura.md", import.meta.url)),
   "utf8"
 )
+const EVIDENCE = new URL("./testing/runbook-evidence.ts", import.meta.url)
 const { sh } = readRunbook(guide)
 const mutants = classifiedOf(guide)
 const of = (name: MutantClass): Classified[] => mutants.filter((one) => one.class === name)
@@ -422,9 +427,10 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
   }
   // As in the log of GitHub, with the time before each line and other text between them.
   const log = shares.flatMap(linesOf).map((line) => `2026-12-28T10:00:00.0000000Z ${line}`)
-  const problems = (lines: readonly string[]): string[] =>
-    evidenceProblems(guide, ["Run node scripts/suite-run.mts", ...lines].join("\n"), mutants)
-      .problems
+  // The checker does not know how many tools a block uses, so it never sees the ones of the test.
+  const expected = provableOf(guide)
+  const check = (lines: readonly string[]) => evidenceProblems(guide, lines.join("\n"), expected)
+  const problems = (lines: readonly string[]): string[] => check(lines).problems
   const at = (pattern: RegExp): number => {
     const found = log.findIndex((line) => pattern.test(line))
     expect(found, String(pattern)).toBeGreaterThanOrEqual(0)
@@ -449,34 +455,153 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
     }
   })
 
-  it.each<readonly [string, (lines: string[]) => string[], RegExp]>([
-    ["a missing mutant", () => log.filter((_, one) => one !== at(/sweep .*harmful/)), /has 0/],
-    ["a repeated mutant", () => [...log, log[at(/sweep .*equivalent/)]!], /has 2/],
-    ["a missing guard", () => log.filter((_, one) => one !== at(/pass=guard/)), /has 0/],
-    ["a missing pass", () => log.filter((_, one) => one !== at(/pass=every/)), /has 0/],
-    ["a missing part", () => log.filter((line) => !/part=7\/8/.test(line)), /part 7/],
-    ["another division", () => changed(/part=2\/8/, /2\/8/, "2/9"), /divisions/],
+  it("reads the log as GitHub gives it, and nothing of ours that only names the program", () => {
+    const [first] = log
+    const plain = log.map((line) => line.slice(line.indexOf(" ") + 1))
+    expect(problems(plain)).toEqual([])
+    const named = log.map((line) => `runbook 1/8\tRun node scripts/suite-run.mts job\t${line}\r`)
+    expect(problems([`\uFEFF${first}`, ...named.slice(1)])).toEqual([])
+    const other = [
+      "2026-12-28T10:00:00.0000000Z ##[group]Run node scripts/suite-run.mts job",
+      "2026-12-28T10:00:00.0000000Z runbook mutants, part 1 of 8: 4594 in all",
+      "2026-12-28T10:00:00.0000000Z node src/testing/runbook-evidence.ts ci.log",
+    ]
+    expect(problems([...other, ...log])).toEqual([])
+  })
+
+  const sweepOf = (name: string): RegExp => new RegExp(`pass=sweep .*class=${name}`)
+  const [harmful, equivalent] = [sweepOf("harmful"), sweepOf("equivalent")]
+  // A mistake in the block of one step, and the same proof told by the first command of another one.
+  const ofBlock = jobsIn("harmful").find(({ name, step }) => name === undefined && step === "load")!
+  const block = new RegExp(`pass=sweep id=${ofBlock.id} `)
+  const position = (step: string): number =>
+    expectedRunbook(CYCLES[0]!).findIndex(({ id }) => id === step) + 1
+
+  it.each<readonly [string, () => string[], RegExp]>([
+    ["an empty log", () => ["nothing here"], /no evidence/],
+    ["a missing mutant", () => log.filter((_, one) => one !== at(harmful)), /has 0 lines/],
+    ["a repeated mutant", () => [...log, log[at(equivalent)]!], /has 2 lines/],
+    ["a missing guard", () => log.filter((_, one) => one !== at(/pass=guard/)), /has 0 lines/],
+    ["a missing pass", () => log.filter((_, one) => one !== at(/pass=every/)), /has 0 lines/],
+    ["a mutant of no class", () => changed(harmful, /id=\w+/, "id=0123456789ab"), /nobody asked/],
+    // The part of a line.
+    ["a missing part", () => log.filter((line) => !/part=7\/8/.test(line)), /part 7\/8 has 0/],
+    ["a second header", () => [...log, log[at(/part=4\/8 guide=/)]!], /part 4\/8 has 2/],
+    ["another division", () => changed(harmful, /\/8/, "/9"), /2 divisions/],
+    ["a part after the last", () => changed(harmful, /part=\d/, "part=9"), /part 9\/8/],
+    ["a part before the first", () => changed(harmful, /part=\d/, "part=0"), /malformed/],
+    ["a part with zeros before", () => changed(harmful, /part=/, "part=0"), /malformed/],
+    ["a part that is not whole", () => changed(harmful, /\/8/, "/8.0"), /malformed/],
+    ["a guard of another part", () => changed(/part=1\/8 pass=guard/, /=1\/8/, "=2/8"), /belongs/],
+    ["passes in two parts", () => changed(/part=1\/8 pass=near/, /=1\/8/, "=2/8"), /same part/],
+    // The guide and the class.
+    ["another guide", () => changed(/=3\/8 guide=/, /guide=\w+/, "guide=0123456789ab"), /guide/],
+    ["fewer mutants", () => changed(/=3\/8 guide=/, /mutants=\d+/, "mutants=1"), /mutants/],
+    ["another class", () => changed(equivalent, /=equivalent/, "=harmful"), /class harmful/],
+    ["a guard that ran", () => changed(/pass=guard/, /=structural/, "=harmful"), /malformed/],
+    ["no guard", () => changed(/pass=guard/, /guards=\S+/, "guards="), /malformed/],
+    ["another guard", () => changed(/pass=guard/, /guards=\S+/, "guards=none"), /guards none/],
+    // The counts.
+    ["nothing to run", () => changed(equivalent, /pairs=\S+/, "pairs=0/0"), /malformed/],
+    ["half a pair", () => changed(harmful, /pairs=\d+/, "pairs=1.5"), /malformed/],
+    ["a negative count", () => changed(harmful, /repeated=0/, "repeated=-1"), /malformed/],
+    ["a count in another form", () => changed(harmful, /pairs=\d+/, "pairs=1e0"), /malformed/],
+    ["more pairs than planned", () => changed(harmful, /pairs=\S+/, "pairs=9999/999"), /pairs/],
+    ["fewer planned than known", () => changed(harmful, /pairs=\S+/, "pairs=1/1"), /pairs/],
+    ["another plan", () => changed(harmful, /pairs=1\/\d+/, "$&0"), /others/],
+    ["a pair less", () => changed(equivalent, /pairs=\d+/, "pairs=1"), /did not finish/],
+    ["no repetitions", () => changed(harmful, / repeated=0/, ""), /malformed/],
+    ["more repetitions than pairs", () => changed(harmful, /repeated=0/, "repeated=2"), /repeated/],
+    ["a deadline without them", () => changed(harmful, /=no/, "=yes"), /deadline/],
     [
-      "another guide",
-      () => changed(/part=3\/8 guide=/, /guide=\w+/, "guide=0123456789ab"),
-      /guide/,
+      "a survivor told by the deadline",
+      () => changed(equivalent, /repeated=0 deadline=no/, "repeated=1 deadline=yes"),
+      /deadline/,
     ],
-    ["another class", () => changed(/sweep .*equivalent/, /=equivalent/, "=harmful"), /class/],
-    ["no witness", () => changed(/sweep .*harmful/, /witness=\S+/, "witness=none"), /witness/],
-    ["an unknown witness", () => changed(/sweep .*harmful/, /:\w+$/, ":000000000000"), /witness/],
-    ["nothing to run", () => changed(/sweep .*equivalent/, /pairs=\S+/, "pairs=0/0"), /pairs/],
-    ["a pair less", () => changed(/every .*equivalent/, /pairs=\d+/, "pairs=1"), /pairs/],
-    ["other pairs", () => changed(/near .*equivalent/, /set=\w+/, "set=0123456789ab"), /pairs/],
-    ["another guard", () => changed(/pass=guard/, /guards=\S+/, "guards=none"), /guard/],
-  ])("refuses %s", (_name, change, expected) => {
-    expect(problems(change([...log])).join("\n")).toMatch(expected)
+    // What proves each one.
+    ["a set without digests", () => changed(equivalent, /set=\S+/, "set=x/x"), /malformed/],
+    ["two sets", () => changed(equivalent, /set=\w+/, "set=0123456789ab"), /set/],
+    [
+      "another set in both places",
+      () => changed(equivalent, /set=\S+/, "set=0123456789ab/0123456789ab"),
+      /others/,
+    ],
+    [
+      "a survivor among the harmful",
+      () => changed(harmful, /witness=\S+/, `set=${"a".repeat(12)}/${"a".repeat(12)}`),
+      /witness/,
+    ],
+    [
+      "a witness of a survivor",
+      () => changed(equivalent, /set=\S+/, "witness=step/1/2"),
+      /witness/,
+    ],
+    ["no witness", () => changed(harmful, /witness=\S+/, "witness=none"), /malformed/],
+    [
+      "a step that does not exist",
+      () => changed(harmful, /witness=\S+/, "witness=step/1/99"),
+      /witness/,
+    ],
+    [
+      "a witness of another step",
+      () => changed(block, /witness=\S+/, `witness=step/1/${position("release")}`),
+      /witness/,
+    ],
+    [
+      "a command that the step does not run",
+      () => changed(block, /witness=\S+/, `witness=failAt/1/${position("load")}/99`),
+      /witness/,
+    ],
+    [
+      "a tool of another step",
+      () => changed(block, /witness=\S+/, `witness=failTool/1/${position("release")}/1`),
+      /witness/,
+    ],
+    [
+      "more tools than pairs",
+      () => changed(block, /witness=\S+/, `witness=failTool/1/${position("load")}/999`),
+      /witness/,
+    ],
+    // The line itself.
+    ["one more field", () => changed(harmful, /$/, " note=ok"), /malformed/],
+    ["a field twice", () => changed(harmful, / class=/, " class=equivalent class="), /malformed/],
+    [
+      "fields in another order",
+      () => changed(harmful, /(pass=\S+) (id=\S+)/, "$2 $1"),
+      /malformed/,
+    ],
+    ["text before the line", () => changed(harmful, /Z runbook/, "Z echo runbook"), /malformed/],
+  ])("refuses %s", (_name, change, reason) => {
+    expect(problems(change()).join("\n")).toMatch(reason)
   })
 
   it("keeps in sight what only the deadline told", () => {
-    const line = changed(/sweep .*harmful/, /deadline=no/, "deadline=yes")
-    const { problems: found, deadlines } = evidenceProblems(guide, line.join("\n"), mutants)
+    const { problems: found, deadlines } = check(
+      changed(harmful, /repeated=0 deadline=no/, "repeated=1 deadline=yes")
+    )
     expect(found).toEqual([])
     expect(deadlines).toHaveLength(1)
     expect(deadlines[0]).toMatch(/^[0-9a-f]{12} sweep, part \d\/8: /)
+  })
+
+  // In a process of its own: a loop until the number of the log would never give the test back.
+  it("ends at once whatever the log says that the division is", () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-evidence-"))
+    try {
+      const path = join(directory, "ci.log")
+      const [header] = log.map((line) => line.slice(line.indexOf(" ") + 1))
+      const totals = ["9".repeat(15), "9".repeat(400), "1e999", "Infinity", "NaN", "-1", "999"]
+      writeFileSync(path, totals.map((total) => header!.replace("1/8", `1/${total}`)).join("\n"))
+      const { status, signal, stdout } = spawnSync(
+        process.execPath,
+        ["--conditions=development", fileURLToPath(EVIDENCE), path],
+        { encoding: "utf8", timeout: 25_000, killSignal: "SIGKILL" }
+      )
+      expect([status, signal]).toEqual([1, null])
+      expect(stdout.match(/malformed/g)).toHaveLength(6)
+      expect(stdout).toContain("part 999/999 has 0 headers")
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
