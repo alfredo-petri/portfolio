@@ -28,7 +28,9 @@ Salvar proposta e evento na mesma transação. Chave de operação estável por 
 
 `PostPublished` invalida caches e atualiza sitemap; traduções só são agendadas conforme política. `DesignRevisionPublished` afeta apenas organização e superfície correspondentes. Não invalidar outras organizações. Propostas de IA nunca substituem publicação diretamente.
 
-**Exceção proposta na [P4, em revisão](../specs/005-site-publico.md#como-uma-publicação-aparece):** para o blog público, cada processo web expira as leituras locais em até 10 s desde o início da busca, sem servir dados vencidos. Feed e sitemap de artigos são recompostos sob demanda, sem depender de `PostPublished`. Isso cobre também correções de termos sem nova revisão. Com os 60 s de cache HTTP, o limite para quem já tinha a página é 70 s.
+**Exceção proposta na [P4, em revisão](../specs/005-site-publico.md#como-uma-publicação-aparece):** para o blog público, cada processo web expira as leituras locais em até 10 s desde o início da busca, sem servir dados vencidos. Feed e sitemap de artigos são recompostos sob demanda, sem depender de `PostPublished`. Após consolidação externa e liberação local, inclusive de correções de nome ou slug de termo sem nova revisão, o limite é 10 s para requisição nova e 70 s com os 60 s de cache HTTP.
+
+Em ambos os slots, cada [leitura do canal](../specs/005-site-publico.md#canal-de-conteúdo) usa a mesma conexão e fotografia desde a verificação de abertura até o resultado de lista ou detalhe, inclusive ausência, política e equivalentes. Uma leitura anterior à reserva não pode incorporar dados da alteração pendente.
 
 ## MCP
 
