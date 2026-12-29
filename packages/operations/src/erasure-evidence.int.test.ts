@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 
 import pg from "pg"
-import { beforeAll, describe, expect, inject, it } from "vitest"
+import { afterEach, beforeAll, describe, expect, inject, it } from "vitest"
 
 import { createEmptyDatabase, dropDatabase, uniqueTestDatabaseName } from "@portfolio/db/testing"
 import { setupTestDatabase } from "@portfolio/db/testing/vitest"
@@ -117,6 +117,8 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
     database.adminPool.query(
       "truncate app.domain_event, app.operation, app.erasure_registry, app.contact_message cascade"
     )
+  // A failure does not leave its messages to the next test.
+  afterEach(async () => void (await forget()))
 
   it("believes whichever witness says that the message was erased", async () => {
     expect(STATES).toHaveLength(48)
@@ -150,8 +152,13 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
       const erased =
         registry === "done" || operation === "succeeded" || event !== null || message === "clear"
       if (isNamed) {
-        // A request that is still open erases the message too.
-        const open = registry === "pending" && operation !== "succeeded" && event === null
+        // A request that is still open erases the message too, and a message that has no content any
+        // more proves that it did.
+        const open =
+          registry === "pending" &&
+          operation !== "succeeded" &&
+          event === null &&
+          message === "content"
         const state = open ? "pending" : erased ? "done" : "denied"
         expect(found[0]!.state, name).toBe(state)
         expect(found[0]!.operationId, name).toBe(ids.operation)
@@ -165,6 +172,11 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
         (registry === (found[0]!.state as string) &&
           !(registry === "pending" && operation === "denied"))
       expect(codes.includes("erasure-registry-contradiction"), name).toBe(!agrees)
+      // Each witness that disagrees is one line of the journal.
+      expect(new Set(codes).size, name).toBe(
+        codes.filter((code) => code !== "erasure-conflict").length +
+          (codes.includes("erasure-conflict") ? 1 : 0)
+      )
     }
     // The query of the guide finds the same messages as the alert.
     const [unnamed] = await runGuideSql(
@@ -178,6 +190,156 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
     )
     await forget()
   }, 180_000)
+
+  // Requests about one message, in the order in which they are written, so the registry numbers them.
+  type Request = { id: string; at: string; status: "pending" | "denied" | "failed" | "succeeded" }
+  const requestAll = async (organizationId: string, message: string, requests: Request[]) => {
+    for (const { id, at, status } of requests) {
+      await database.adminPool.query(
+        `insert into app.operation (organization_id, id, actor_key, action, resource_type,
+           resource_id, idempotency_key, request_hash, status, created_at, completed_at)
+         values ($1, $2, 'user:owner', 'contact-message.erase', 'contact-message', $3, $4, 'hash',
+           $5, $6, case when $5 = 'pending' then null else $6::timestamptz end)`,
+        [organizationId, id, message, randomUUID(), status, at]
+      )
+    }
+  }
+  const [ONE, TWO, THREE] = [1, 2, 3].map((n) => `0190d5a0-0000-7000-8000-00000000000${n}`) as [
+    string,
+    string,
+    string,
+  ]
+  const [EARLY, LATE] = ["2026-12-20T10:00:00.000Z", "2026-12-21T10:00:00.000Z"]
+  it.each<readonly [string, Request[], Record<string, string>, string[]]>([
+    [
+      "the open one, and not a denial that came later",
+      [
+        { id: ONE, at: EARLY, status: "pending" },
+        { id: TWO, at: LATE, status: "denied" },
+      ],
+      { [ONE]: "done", [TWO]: "denied" },
+      [],
+    ],
+    [
+      "the open one, and not a failure that came later",
+      [
+        { id: ONE, at: EARLY, status: "pending" },
+        { id: TWO, at: LATE, status: "failed" },
+      ],
+      { [ONE]: "done", [TWO]: "failed" },
+      [],
+    ],
+    [
+      "the last of the open ones",
+      [
+        { id: TWO, at: EARLY, status: "pending" },
+        { id: ONE, at: LATE, status: "pending" },
+        { id: THREE, at: LATE, status: "denied" },
+      ],
+      { [ONE]: "done", [TWO]: "pending", [THREE]: "denied" },
+      [],
+    ],
+    [
+      "of two open ones of the same instant, the one with the higher ID",
+      [
+        { id: ONE, at: LATE, status: "pending" },
+        { id: TWO, at: LATE, status: "pending" },
+      ],
+      { [ONE]: "pending", [TWO]: "done" },
+      [],
+    ],
+    [
+      "the last one, when all were denied",
+      [
+        { id: TWO, at: EARLY, status: "denied" },
+        { id: ONE, at: LATE, status: "failed" },
+      ],
+      { [ONE]: "done", [TWO]: "denied" },
+      [ONE],
+    ],
+    [
+      "of two denials of the same instant, the one with the higher ID",
+      [
+        { id: ONE, at: LATE, status: "denied" },
+        { id: TWO, at: LATE, status: "denied" },
+      ],
+      { [ONE]: "denied", [TWO]: "done" },
+      [TWO],
+    ],
+    [
+      "none, when one was done before",
+      [
+        { id: ONE, at: EARLY, status: "succeeded" },
+        { id: TWO, at: LATE, status: "pending" },
+        { id: THREE, at: LATE, status: "denied" },
+      ],
+      { [ONE]: "done", [TWO]: "pending", [THREE]: "denied" },
+      [],
+    ],
+  ])(
+    "gives an erased message to %s",
+    async (_name, requests, states, conflicts) => {
+      const organizationId = await database.createOrganization()
+      // Neither the order in which they were written nor the one of the registry decides.
+      for (const written of [requests, [...requests].reverse()]) {
+        const message = randomUUID()
+        await database.adminPool.query(
+          `insert into app.contact_message (organization_id, id, locale, received_at, erased_at)
+         values ($1, $2, 'en', now(), now())`,
+          [organizationId, message]
+        )
+        await requestAll(organizationId, message, written)
+        const { entries, alerts } = await exported()
+        expect(
+          Object.fromEntries(
+            entries.map(({ operationId, state, reason }) => [
+              operationId,
+              reason === "failed" ? "failed" : state,
+            ])
+          )
+        ).toEqual(states)
+        expect(
+          alerts.flatMap((alert) =>
+            alert.code === "erasure-conflict"
+              ? [[alert.conflict.kind, alert.conflict.operationId]]
+              : []
+          )
+        ).toEqual(conflicts.map((id) => ["terminal-state", id]))
+        // The registry is told once of each request that it has in a weaker state.
+        const contradicted = alerts.flatMap((alert) =>
+          alert.code === "erasure-registry-contradiction" ? [alert.operationId] : []
+        )
+        const proved = Object.keys(states).filter(
+          (id) =>
+            states[id] === "done" && requests.find((one) => one.id === id)!.status !== "succeeded"
+        )
+        expect(contradicted).toEqual(proved)
+        await forget()
+      }
+    },
+    60_000
+  )
+
+  it("gives an erased message to a request that only the registry has open, and says it once", async () => {
+    const organizationId = await database.createOrganization()
+    const { operation, message } = await record(organizationId, {
+      ...{ registry: "pending", operation: "denied", event: null, message: "clear" },
+    } as Witnesses)
+    const { entries, alerts } = await exported()
+    expect(entries).toMatchObject([{ operationId: operation, messageId: message, state: "done" }])
+    const about = { organizationId, operationId: operation }
+    expect(alerts).toEqual([
+      { code: "erasure-conflict", conflict: { kind: "regression", ...about } },
+      { code: "erasure-registry-contradiction", ...about },
+    ])
+    // The message that the denied operation names still counts, whatever the erased one proves.
+    await database.adminPool.query(
+      "update app.erasure_registry set message_id = $2 where operation_id = $1",
+      [operation, randomUUID()]
+    )
+    await expect(exported()).rejects.toThrow(`erasure operation ${operation} names two messages`)
+    await forget()
+  }, 60_000)
 
   it("keeps the numbering of the batches that are already published", async () => {
     const organizationId = await database.createOrganization()

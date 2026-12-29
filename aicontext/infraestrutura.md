@@ -523,6 +523,8 @@ O pacote [`@portfolio/operations`](../packages/operations/src/restoration.ts) co
 
 Um banco tem quatro testemunhas de uma eliminação: a linha de `app.erasure_registry`, a operação, o evento e a própria mensagem sem conteúdo. Qualquer uma pode se perder ou ser alterada, então ninguém lê o registro sozinho. `readKnownErasures` ([`known-erasures.ts`](../packages/operations/src/known-erasures.ts)) lê as quatro e as entrega, **cada uma como fonte separada**, à única união, `createErasureUnion` ([`erasure-merge.ts`](../packages/operations/src/erasure-merge.ts)). Escolher uma antes da união esconde o que as outras dizem.
 
+A mensagem sem conteúdo não tem pedido próprio. Se algum que a nomeia já consta `done`, nada muda. Senão, ela prova a eliminação pelo pedido aberto mais recente e, se todos foram negados, pelo último, na ordem do instante e do ID da operação. O lote leva esse pedido como `done`, com a contradição do registro no journal: só `pending` perderia para outro lote que o dá como negado, e a mensagem voltaria.
+
 | Ponto | O que lê | Função |
 | --- | --- | --- |
 | Lote periódico, final, do backup diário e do pré-migration (`erasure-export.ts`) | As quatro testemunhas | `readKnownErasures` |
@@ -548,7 +550,7 @@ As migrações `0002` e `0003` escrevem o registro. O preenchimento inicial da `
 | Código | Causa | Efeito |
 | --- | --- | --- |
 | `erasure-registry-missing` | A linha do registro sumiu | O pedido entra pelas outras testemunhas, com `sequence` 0. A fusão usa a maior `sequence` que outra fonte tenha para ele. Se nenhuma tiver, ele fica com 0, a não ser que outro pedido já o ocupe ou que a própria fusão conclua um pedido aberto: aí recebe um número novo |
-| `erasure-registry-contradiction` | O registro diz algo mais fraco que as outras | Vale a eliminação |
+| `erasure-registry-contradiction` | O registro diz algo mais fraco que as outras. Sai uma vez por pedido | Vale a eliminação |
 | `erasure-conflict` | Dois estados terminais para um pedido | Vale `done` |
 | `erasure-witness-missing` | A tabela de mensagens não existe | O export segue com as outras. Só um banco que não é o do Portfolio chega aqui |
 | `erasure-unexplained` | Mensagem sem conteúdo que nenhuma operação nomeia | O lote leva todo o resto, mas não tem como levar esta até o owner [nomeá-la em um pedido](#uma-mensagem-eliminada-que-nenhum-pedido-nomeia). `erasure-export` publica, **sai com 1** e não imprime a `key`; o avaliador alerta `erasure-coverage-delay`. O backup segue: o dump já tem a mensagem sem conteúdo |

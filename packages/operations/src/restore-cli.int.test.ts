@@ -2066,6 +2066,64 @@ sleep 30
     }
   }, 240_000)
 
+  it("does not bring back a message whose only proof is that it has no content", async () => {
+    const message = await insertMessage()
+    await database.pool.query(
+      `insert into app.operation (organization_id, id, actor_key, action, resource_type, resource_id,
+         idempotency_key, request_hash, status, created_at, completed_at)
+       values ($1, gen_random_uuid(), 'anonymous', 'contact-message.submit', 'contact-message', $2,
+         gen_random_uuid(), 'hash', 'succeeded', now(), now())`,
+      [organizationId, message]
+    )
+    const other = await backupOfYesterday(bucketStorage())
+    backupId = other.manifest.id
+    // Erased after the backup. The request is still open in every table that names it.
+    const operation = await requestErasure(message, "pending")
+    await clearMessage(message)
+    const last = await exportErasures()
+    const entries = await readBatch(last.key)
+    expect(entries.find((entry) => entry.operationId === operation)).toMatchObject({
+      messageId: message,
+      state: "done",
+    })
+    expect((await run("fetch-backup", ["--set", `daily/${other.date}`])).code).toBe(0)
+    // A valid batch, just as recent, says that the same request was denied.
+    await placeBatch(
+      entries.map((entry) =>
+        entry.operationId === operation
+          ? {
+              ...entry,
+              state: "denied" as const,
+              stateVersion: 2 as const,
+              reason: "denied" as const,
+            }
+          : entry
+      ),
+      last.coverageAt
+    )
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    const planned = await run("restore-backup", ["load", "--dry-run"])
+    expect(planned.stdout).toContain(`conflict: terminal-state operation=${operation}`)
+    await completeRestoration(url)
+    await withPool(url, async (pool) => {
+      const { rows } = await pool.query(
+        `select (select json_build_array(name, email, message, erased_at is not null)
+                   from app.contact_message where id = $1) as message,
+                (select count(*)::int from app.operation
+                  where action = 'contact-message.submit' and resource_id = $1) as submissions,
+                (select state from app.erasure_registry where operation_id = $2) as state`,
+        [message, operation]
+      )
+      expect(rows).toEqual([{ message: [null, null, null, true], submissions: 0, state: "done" }])
+    })
+    await database.pool.query("delete from app.operation where id = $1", [operation])
+    await database.adminPool.query("delete from app.erasure_registry where operation_id = $1", [
+      operation,
+    ])
+    await database.pool.query("delete from app.contact_message where id = $1", [message])
+  }, 240_000)
+
   it("believes any witness of the backup that knows an erasure against the others", async () => {
     const message = await insertMessage()
     const operation = await requestErasure(message, "succeeded")

@@ -116,6 +116,14 @@ const keyOf = ({ organizationId, operationId }: ErasureEntry): string =>
 const messageKeyOf = ({ organizationId, messageId }: ErasureEntry): string =>
   `${organizationId}:${messageId}`
 
+// An open request before one that was answered, then the latest one, and then the highest ID.
+const testifiesBefore = (one: ErasureEntry, other: ErasureEntry): boolean => {
+  const order =
+    Number(one.state === "pending") - Number(other.state === "pending") ||
+    Date.parse(one.occurredAt) - Date.parse(other.occurredAt)
+  return order === 0 ? one.operationId > other.operationId : order > 0
+}
+
 export const readKnownErasures = async (client: Queryable): Promise<KnownErasures> => {
   const { rows: existsRows } = await client.query<{ registry: boolean; messages: boolean }>(
     "select to_regclass('app.erasure_registry') is not null as registry, to_regclass('app.contact_message') is not null as messages"
@@ -157,22 +165,21 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
     messagesExists ? ERASED_MESSAGES_SQL : EVENT_ERASED_MESSAGES_SQL
   )
   const erasedMessages = rows.map(({ message }) => message)
-  // A message without content contradicts requests that were all denied. It has no operation of its
-  // own, so it testifies through the last request that names it.
+  // A message without content proves an erasure that no request says that it finished. It has no
+  // operation of its own, so it testifies through the last open request that names it: one that was
+  // denied keeps its answer. Only when none is open does the last of all of them contradict itself.
   const uncovered = new Set(erasedMessages)
   const named = union.result().entries
-  for (const entry of named) if (erasesMessage(entry)) uncovered.delete(messageKeyOf(entry))
-  const denials = new Map<string, ErasureEntry>()
+  for (const entry of named) if (entry.state === "done") uncovered.delete(messageKeyOf(entry))
+  const proved = new Map<string, ErasureEntry>()
   for (const entry of named) {
     const key = messageKeyOf(entry)
-    const last = denials.get(key)
+    const other = proved.get(key)
     if (!uncovered.has(key)) continue
-    if (last === undefined || Date.parse(entry.occurredAt) >= Date.parse(last.occurredAt)) {
-      denials.set(key, entry)
-    }
+    if (other === undefined || testifiesBefore(entry, other)) proved.set(key, entry)
   }
   union.addSnapshot(
-    [...denials.values()].map((entry) => ({
+    [...proved.values()].map((entry) => ({
       ...entry,
       state: "done" as const,
       stateVersion: 2 as const,
@@ -191,6 +198,7 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
   if (!messagesExists) {
     alerts.push({ code: "erasure-witness-missing", table: "app.contact_message" })
   }
+  const hiddenKeys = new Set(hidden.map(keyOf))
   for (const { organizationId, operationId } of hidden) {
     alerts.push({ code: "erasure-registry-contradiction", organizationId, operationId })
   }
@@ -206,7 +214,8 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
       }
       continue
     }
-    if (compareStates(row, entry) !== 0) {
+    // What was hidden is already told above.
+    if (compareStates(row, entry) !== 0 && !hiddenKeys.has(keyOf(entry))) {
       alerts.push({
         code: "erasure-registry-contradiction",
         organizationId: entry.organizationId,
@@ -215,7 +224,7 @@ export const readKnownErasures = async (client: Queryable): Promise<KnownErasure
     }
   }
   for (const message of uncovered) {
-    if (denials.has(message)) continue
+    if (proved.has(message)) continue
     const at = message.indexOf(":")
     alerts.push({
       code: "erasure-unexplained",
