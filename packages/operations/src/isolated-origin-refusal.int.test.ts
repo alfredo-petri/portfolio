@@ -179,22 +179,60 @@ describe("refused attempts on an isolated origin (Spec 004, 8.2, T41)", () => {
     }
   })
 
-  it.each<readonly [Verb, string, string, Parameters<typeof cli>[2]]>([
-    ["discard", "retention_period_not_elapsed", "retention_period_not_elapsed", {}],
-    ["recover", "identity_already_recorded", "identity_already_recorded", {}],
-    ["discard", "origin_mismatch", "origin_mismatch", { originId: "SENTINEL-other" }],
-    ["recover", "origin_mismatch", "origin_mismatch", { originId: "SENTINEL-other" }],
+  // The second one is only for the name of the test: one reason may have more than one cause.
+  it.each<readonly [Verb, string, string, string, Parameters<typeof cli>[2]]>([
     [
       "discard",
+      "retention_period_not_elapsed",
+      "retention_period_not_elapsed",
+      "retention_period_not_elapsed",
+      {},
+    ],
+    [
+      "recover",
+      "identity_already_recorded",
+      "identity_already_recorded",
+      "identity_already_recorded",
+      {},
+    ],
+    [
+      "discard",
+      "origin_mismatch",
+      "origin_mismatch",
+      "origin_mismatch",
+      { originId: "SENTINEL-other" },
+    ],
+    [
+      "recover",
+      "origin_mismatch",
+      "origin_mismatch",
+      "origin_mismatch",
+      { originId: "SENTINEL-other" },
+    ],
+    [
+      "discard",
+      "confirmation_invalid, with invalid fields",
       "confirmation_invalid",
       "has invalid fields",
       { confirmation: { kind: "SENTINEL" } },
     ],
-    ["recover", "confirmation_invalid", "is not valid JSON", { confirmation: "SENTINEL {" }],
-    ["discard", "confirmation_invalid", "is not readable", { confirmation: null }],
+    [
+      "recover",
+      "confirmation_invalid",
+      "confirmation_invalid",
+      "is not valid JSON",
+      { confirmation: "SENTINEL {" },
+    ],
+    [
+      "discard",
+      "confirmation_invalid, in a file that cannot be read",
+      "confirmation_invalid",
+      "is not readable",
+      { confirmation: null },
+    ],
   ])(
     "records a refused %s with the instant of the database: %s",
-    async (verb, reason, said, how) => {
+    async (verb, _, reason, said, how) => {
       const before = untouched()
       const from = Date.now()
       const refused = await cli(verb, EXECUTE, how)
