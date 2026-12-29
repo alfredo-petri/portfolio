@@ -196,7 +196,7 @@ const runPlaywright = (
         env: {
           ...env,
           [PLAYWRIGHT_GROUP_TOKEN_ENV]: token,
-          ASTRO_TELEMETRY_DISABLED: "1",
+          ASTRO_TELEMETRY_DISABLED: env.ASTRO_TELEMETRY_DISABLED ?? "1",
           PORTFOLIO_E2E_BASE_URL: `https://127.0.0.1:${stack.httpsPort}`,
           PORTFOLIO_E2E_NGINX_PORT: String(stack.httpsPort),
           PORTFOLIO_E2E_MODE: mode,

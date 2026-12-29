@@ -217,6 +217,19 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
       assert.ok(client.includes(image), `test helper must pin ${image}`)
     }
     const integration = read("infra/docker/test/integration/release-images.integration.test.mts")
+    assert.match(integration, /Object\.assign\(built, await buildSet\(/)
+    assert.match(integration, /Object\.assign\(\s*previousBuilt,\s*await buildSet\(/)
+    assert.match(
+      integration,
+      /await settleAllOrThrow\(others\.map\(\(service\) => build\(service\)\)\)/
+    )
+    assert.doesNotMatch(
+      integration.slice(
+        integration.indexOf("const buildSet ="),
+        integration.indexOf("Object.assign(built,")
+      ),
+      /Promise\.all\(/
+    )
     assert.match(integration, /for \(const name of names\)[\s\S]*forbiddenDev\.has\(name\)/)
     assert.match(integration, /name\.startsWith\("@types\/"\)/)
     const dockerfile = read("docker/Dockerfile")

@@ -2,6 +2,7 @@ import { rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
+import { stripVTControlCharacters } from "node:util"
 
 import { ESLint } from "eslint"
 import { describe, expect, it } from "vitest"
@@ -20,13 +21,29 @@ const lint = async (packageDir: string, file: string, code: string) => {
   }))
 }
 
-const cliFails = (packageDir: string, file: string, code: string) => {
+// Starting the real pnpm and ESLint passes the default 5 s on a busy runner, so its tests have 20 s.
+// The command ends before that, because spawnSync blocks the timer of Vitest.
+const CLI_COMMAND_TIMEOUT = 15_000
+
+const cliFails = (packageDir: string, file: string, code: string, rule: string) => {
   const path = join(root, file)
-  writeFileSync(path, code)
+  // Refuses an existing file, so only the fixture written here is ever removed.
+  writeFileSync(path, code, { flag: "wx" })
   try {
-    const result = spawnSync("pnpm", ["lint"], { cwd: join(root, packageDir), encoding: "utf8" })
-    expect(result.status).not.toBe(0)
-    expect(`${result.stdout}\n${result.stderr}`).toContain("portfolio/")
+    const { error, signal, status, stdout, stderr } = spawnSync("pnpm", ["lint"], {
+      cwd: join(root, packageDir),
+      encoding: "utf8",
+      timeout: CLI_COMMAND_TIMEOUT,
+    })
+    expect({ error, signal, status }, `${stdout}\n${stderr}`).toEqual({
+      error: undefined,
+      signal: null,
+      status: 1,
+    })
+    // ESLint prints the file and then its findings: the first one has to be exactly this rule.
+    const lines = stripVTControlCharacters(stdout).split("\n")
+    expect(lines).toContain(path)
+    expect(lines[lines.indexOf(path) + 1]).toMatch(new RegExp(`^ +\\d+:\\d+ +error .* ${rule}$`))
   } finally {
     rmSync(path, { force: true })
   }
@@ -60,28 +77,40 @@ describe("ESLint AST boundaries (CA23)", () => {
   })
 
   it("fails the real contact lint command for a forbidden fixture", () => {
-    cliFails("packages/contact", "packages/contact/src/__eslint_fixture__.ts", 'import "fastify"')
-  })
+    cliFails(
+      "packages/contact",
+      "packages/contact/src/__eslint_fixture__.ts",
+      'import "fastify"',
+      "portfolio/no-domain-forbidden-imports"
+    )
+  }, 20_000)
 
   it("fails the real access lint command for a forbidden fixture", () => {
-    cliFails("packages/access", "packages/access/src/__eslint_fixture__.ts", 'import "drizzle-orm"')
-  })
+    cliFails(
+      "packages/access",
+      "packages/access/src/__eslint_fixture__.ts",
+      'import "drizzle-orm"',
+      "portfolio/no-domain-forbidden-imports"
+    )
+  }, 20_000)
 
   it("fails the real runtime-config lint command for a forbidden fixture", () => {
     cliFails(
       "packages/runtime-config",
       "packages/runtime-config/src/__eslint_fixture__.ts",
-      'import "pg"'
+      'import "pg"',
+      "portfolio/no-domain-forbidden-imports"
     )
-  })
+  }, 20_000)
 
   it("fails the real unix-socket lint command for a forbidden fixture", () => {
     cliFails(
       "packages/unix-socket",
       "packages/unix-socket/src/__eslint_fixture__.ts",
-      'import "fastify"'
+      'import "fastify"',
+      "portfolio/no-domain-forbidden-imports"
     )
-  })
+  }, 20_000)
 })
 
 describe("ESLint AST usage boundaries (CA24)", () => {
@@ -128,7 +157,8 @@ describe("ESLint AST usage boundaries (CA24)", () => {
     cliFails(
       "apps/worker",
       "apps/worker/src/handlers/__eslint_fixture__.ts",
-      'export const q = "delete from app.contact_message"'
+      'export const q = "delete from app.contact_message"',
+      "portfolio/no-direct-table-access"
     )
-  })
+  }, 20_000)
 })

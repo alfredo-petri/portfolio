@@ -1,0 +1,438 @@
+{
+  "skips": [
+    {
+      "file": "apps/web/e2e/release-rum.spec.ts",
+      "groups": ["release image RUM browser flow"],
+      "title": "rejects malformed payloads, forbidden fields, PII, transport headers and Origin generically",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-rum.spec.ts",
+      "groups": ["release image RUM browser flow"],
+      "title": "replaces the reserved deployment.environment and keeps the stamped environment",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-rum.spec.ts",
+      "groups": ["release image RUM browser flow"],
+      "title": "sends Web Vitals and JS errors through Nginx and the gateway with the stamped environment",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-rum.spec.ts",
+      "groups": ["release image RUM browser flow"],
+      "title": "rejects malformed payloads, forbidden fields, PII, transport headers and Origin generically",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-rum.spec.ts",
+      "groups": ["release image RUM browser flow"],
+      "title": "replaces the reserved deployment.environment and keeps the stamped environment",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-rum.spec.ts",
+      "groups": ["release image RUM browser flow"],
+      "title": "sends Web Vitals and JS errors through Nginx and the gateway with the stamped environment",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-t33.spec.ts",
+      "groups": [],
+      "title": "browser receives the runtime metadata and indexing headers for its mode (T33)",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-t33.spec.ts",
+      "groups": [],
+      "title": "serves the same release digest HTML with the mode indexing contract (T33)",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-t33.spec.ts",
+      "groups": [],
+      "title": "browser receives the runtime metadata and indexing headers for its mode (T33)",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/release-t33.spec.ts",
+      "groups": [],
+      "title": "serves the same release digest HTML with the mode indexing contract (T33)",
+      "reason": "The runtime modes do not depend on the viewport and run in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "bounds error sends under a storm of 1000 errors to exactly 20 spans",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "clamps old vital timestamps into the D-059 window",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "deduplicates identical errors into one span and one send",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "discards LCP entries observed after the first hidden",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "does not send CLS when a page loaded hidden is never shown",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "keeps the Home JavaScript budget with browser RUM enabled",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "reports INP and updated CLS after the tab returns from hidden",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "sends LCP records taken on hidden only when they predate the first hidden",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "sends Web Vitals and JS errors through the same-origin gateway in each runtime mode",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "sends exactly three batches for four distinct errors spaced beyond the delay",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "skips LCP when the page was loaded hidden",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "uses not_found on the 404 page and a fresh instance id per page load",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "uses the largest CLS session window instead of summing separate shifts",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "tablet",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "bounds error sends under a storm of 1000 errors to exactly 20 spans",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "clamps old vital timestamps into the D-059 window",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "deduplicates identical errors into one span and one send",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "discards LCP entries observed after the first hidden",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "does not send CLS when a page loaded hidden is never shown",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "keeps the Home JavaScript budget with browser RUM enabled",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "reports INP and updated CLS after the tab returns from hidden",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "sends LCP records taken on hidden only when they predate the first hidden",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "sends Web Vitals and JS errors through the same-origin gateway in each runtime mode",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "sends exactly three batches for four distinct errors spaced beyond the delay",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "skips LCP when the page was loaded hidden",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "uses not_found on the 404 page and a fresh instance id per page load",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    },
+    {
+      "file": "apps/web/e2e/rum.spec.ts",
+      "groups": ["browser RUM"],
+      "title": "uses the largest CLS session window instead of summing separate shifts",
+      "reason": "The RUM harness does not depend on the viewport and runs in the desktop project",
+      "context": {
+        "mode": "production",
+        "project": "mobile",
+        "browser": "chromium",
+        "environment": [["ASTRO_TELEMETRY_DISABLED", "1"]]
+      }
+    }
+  ],
+  "removals": [],
+  "support": []
+}
