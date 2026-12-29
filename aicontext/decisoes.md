@@ -1,3 +1,8 @@
+## 2026-12-28 — Prova editorial fora da VPS (Spec 005, em revisão)
+
+- **[Cópia pelo operador](../specs/005-site-publico.md#cópia-pelo-operador):** perder a VPS não pode apagar uma retirada ou correção posterior ao backup. O comando salva e relê no equipamento do operador o pacote cumulativo antes do efeito e na consolidação. A versão vigente vem de registro independente protegido contra regressão. Dois arquivos antigos concordantes não comprovam atualidade.
+- **Impacto:** sem prova atual, manter o blog bloqueado. A recuperação dos demais serviços preserva os controles da 004. Não mudar o contrato do R2 nem confiar a custódia ao job editorial.
+
 ## 2026-12-25 — Volume ativo, limite de e-mails e backups locais no Compose (Spec 004, P3)
 
 - **Volume do banco externo ao Compose:** a restauração deixa o banco em outro volume, e o Compose fixava o antigo. O nome passou a vir do host, com `external: true`, porque o Compose criaria em silêncio um volume que não existe. **Consequência:** a primeira instalação cria o volume com um comando próprio.

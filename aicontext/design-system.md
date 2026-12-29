@@ -22,6 +22,14 @@ No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` no
 
 **Movimento:** com `prefers-reduced-motion: reduce`, uma regra global reduz animações e transições, inclusive as dos menus do shadcn/ui. A troca de tema suspende transições até o próximo frame.
 
+## Direção alpina da P4
+
+Direção escolhida para o site público, com [spec e plano em revisão](../specs/005-site-publico.md#7-acessibilidade-e-desempenho). Na abertura da Home, uma composição original de montanhas e neve mostra uma trilha com marcos até o cume. Usar Geist Sans e Mono, planos Zinc e um único acento ciano pelos tokens atuais, nos dois temas. Reservar o ciano de baixo contraste para detalhes decorativos. Morpheus fica para a P5.
+
+Em Experiência e Projetos, retomar discretamente a trilha sem competir com datas, filtros e links. Contato encerra o percurso sem sugerir que uma mensagem foi enviada. Em Sobre e nos artigos, preservar a coluna de leitura. A metáfora não cria etapas de navegação nem muda rotas, telas ou ordem das seções.
+
+Uma animação breve e finita destaca o percurso na abertura. A cena estática já mostra a chegada ao cume. Com movimento reduzido, exibi-la diretamente, sem depender da redução global de duração. Sem JS decorativo obrigatório, captura da rolagem ou sobreposição ao texto. Conferir o [roteiro de acessibilidade e movimento](../specs/005-site-publico.md#roteiro-de-acessibilidade-e-movimento).
+
 ## Estados e acessibilidade
 
 Usar HTML semântico (`header`, `nav`, `main`, `article`, `aside`, `footer`), teclado, foco visível com contorno `foreground` de 2px e contraste mínimo de 3:1 contra os fundos adjacentes nos dois temas, nomes acessíveis e `aria-label` só quando necessário. Itens de menu recebem o mesmo contorno, desenhado para dentro (`outline-offset: -2px`) para não ser recortado; a seleção é indicada pelo ícone de marca e pelo peso da fonte, separada do foco. O teste de navegador mede o contraste renderizado de cada controle e de todos os itens do menu de tema com Tab e setas nos dois temas. Verificar WCAG 2.2 AA, contraste nos dois temas, leitura em telas pequenas, leitor de tela e zoom. Mínimo 4,5:1 para texto normal e 3:1 para texto grande e indicadores essenciais. Usar `eslint-plugin-jsx-a11y` nas superfícies JSX.
