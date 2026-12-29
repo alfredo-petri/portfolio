@@ -239,7 +239,7 @@ const nearestFailures = (scenarios: readonly Scenario[]): Scenario[] => {
 // The proof that each mutant needs, decided before any of them runs:
 // - structural: a guard of runbook.test.ts rejects its text, so the guide cannot have it;
 // - equivalent: a list says why it is as safe as the right text, and every scenario must agree;
-// - harmful: everything else, and at least one scenario must tell it.
+// - harmful: everything else, and at least one scenario that ended must tell it.
 export const CLASSES = ["structural", "harmful", "equivalent"] as const
 export type MutantClass = (typeof CLASSES)[number]
 export type Classified = {
@@ -683,8 +683,9 @@ export type Verdict = {
   // How many of them ran again because they did not end. The second time is not another scenario.
   repeated: number
   witness: { scenario: Scenario; problem: string } | null
-  // Even the second time, the block did not end: this may be the machine and not the mistake. The name
-  // is the one of the evidence, but the deadline is only one of the causes (UNFINISHED in runbook.ts).
+  // Even the second time, the block did not end: this may be the machine and not the mistake, so it
+  // proves nothing, and the witness only says where to look. The name is the one of the evidence, but
+  // the deadline is only one of the causes (UNFINISHED in runbook.ts).
   byDeadline: boolean
 }
 export const scenarioNameOf = ({ cycle, id, hazard, failAt, failTool }: Scenario): string =>
@@ -715,8 +716,8 @@ const wentThroughAll = ({ planned, ran }: Verdict): boolean => {
 }
 // The class says what must happen, and the verdict never changes the class.
 export const isExpected = (verdict: Verdict): boolean => {
-  const { job, witness } = verdict
-  if (job.class === "harmful") return witness !== null
+  const { job, witness, byDeadline } = verdict
+  if (job.class === "harmful") return witness !== null && !byDeadline
   return job.class === "equivalent" && witness === null && wentThroughAll(verdict)
 }
 // What is wrong with the two passes of the sample: with its own scenarios and with every one. Both

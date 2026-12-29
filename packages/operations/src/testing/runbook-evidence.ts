@@ -66,7 +66,8 @@ export const evidenceOf = (
 
 export type EvidenceReport = {
   problems: string[]
-  // Told only because a block did not end, twice. Somebody has to look at each one before the merge.
+  // Told only because a block did not end, twice. The test of the part fails, and somebody has to look
+  // at each one.
   deadlines: string[]
   counts: Record<MutantClass, number> & { sample: number; parts: number }
 }

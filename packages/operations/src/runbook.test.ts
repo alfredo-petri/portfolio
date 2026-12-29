@@ -14,6 +14,7 @@ import { evidenceOf } from "./testing/runbook-evidence.ts"
 import {
   classifiedOf,
   FAILURES,
+  isExpected,
   jobsOf,
   runMutants,
   runScenario,
@@ -301,24 +302,25 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
             const line = evidenceOf(verdict!, "sweep", { index: 1, total: 1 })
             return [
               verdict!.witness === null ? "survived" : "told",
+              isExpected(verdict!) ? "proved" : "not proved",
               /repeated=.*?(?= witness| set)/.exec(line)![0],
             ]
           }
-          // Twice without an end: told, and somebody has to look at it.
+          // Twice without an end proves nothing, and somebody has to look at it.
           expect([kind, ...(await verdictOf("kill -KILL $$\n"))]).toEqual([
-            ...[kind, "told", "repeated=1 deadline=yes"],
+            ...[kind, "told", "not proved", "repeated=1 deadline=yes"],
           ])
           // The second time decides, whatever it says.
           expect([kind, ...(await verdictOf(once("right") + right))]).toEqual([
-            ...[kind, "survived", "repeated=1 deadline=no"],
+            ...[kind, "survived", "not proved", "repeated=1 deadline=no"],
           ])
           const wrong = 'echo "did not end"; echo "bash: did not end" >&2; exit 1\n'
           expect([kind, ...(await verdictOf(once("wrong") + wrong))]).toEqual([
-            ...[kind, "told", "repeated=1 deadline=no"],
+            ...[kind, "told", "proved", "repeated=1 deadline=no"],
           ])
           // The words of a block that ended are not an interruption.
           expect([kind, ...(await verdictOf(wrong))]).toEqual([
-            ...[kind, "told", "repeated=0 deadline=no"],
+            ...[kind, "told", "proved", "repeated=0 deadline=no"],
           ])
         }
       } finally {

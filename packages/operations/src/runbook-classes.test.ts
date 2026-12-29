@@ -394,11 +394,40 @@ describe("verdict of a mutant", () => {
     )
   })
 
-  it("keeps apart what only the deadline told", async () => {
-    const [verdict] = await runMutants(rehearsalOf({ check: ["did not end"] }), [jobOf("harmful")])
-    // The second time is not another pair of the sweep.
-    expect(verdict).toMatchObject({ repeated: 1, byDeadline: true })
-    expect(describeVerdict(verdict!)).toContain("told only by the deadline in")
+  it("does not take twice without an end for a proof, in any pass", async () => {
+    for (const job of [jobOf("harmful"), jobOf("equivalent")]) {
+      let times = 0
+      const stuck = {
+        ...rehearsalOf({}),
+        check: () => Promise.resolve((times += 1) > 0 ? ["did not end", "exit null"] : []),
+      } as Rehearsal
+      const verdicts = await runMutants(stuck, [job])
+      // The second time is not another pair of the sweep, and there is no third one.
+      expect([times, verdicts[0]!.ran.length]).toEqual([2, 1])
+      expect(verdicts[0]).toMatchObject({ repeated: 1, byDeadline: true })
+      expect(isExpected(verdicts[0]!)).toBe(false)
+      const said = describeVerdict(verdicts[0]!)
+      expect(said).toContain("told only by the deadline in")
+      const told = (await runMutants(rehearsalOf({ check: ["goes on"] }), [job])).filter(isExpected)
+      const right = job.class === "harmful" ? told : await runMutants(rehearsalOf({}), [job])
+      expect(sampleProblemsOf([job], right, right)).toEqual([])
+      expect(sampleProblemsOf([job], verdicts, right)).toEqual([`near: ${said}`])
+      expect(sampleProblemsOf([job], right, verdicts)).toEqual([`every: ${said}`])
+    }
+  })
+
+  it("takes what the second time tells for a proof", async () => {
+    let times = 0
+    const slow = {
+      ...rehearsalOf({}),
+      check: () => Promise.resolve((times += 1) === 1 ? ["did not end"] : ["goes on"]),
+    } as Rehearsal
+    const [verdict] = await runMutants(slow, [jobOf("harmful")])
+    expect(times).toBe(2)
+    expect(verdict).toMatchObject({
+      ...{ repeated: 1, byDeadline: false, witness: { problem: "goes on" } },
+    })
+    expect(isExpected(verdict!)).toBe(true)
   })
 
   it("runs again what did not end, and believes the second time", async () => {
@@ -416,6 +445,7 @@ describe("verdict of a mutant", () => {
     const said = "prints did not end"
     const [verdict] = await runMutants(rehearsalOf({ check: [said] }), [jobOf("harmful")])
     expect(verdict).toMatchObject({ repeated: 0, byDeadline: false, witness: { problem: said } })
+    expect(isExpected(verdict!)).toBe(true)
   })
 })
 

@@ -70,7 +70,6 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
     (verdict: Verdict): void => {
       prove(evidenceOf(verdict, pass, shard))
       if (!isExpected(verdict)) say(`UNEXPECTED ${pass}: ${describeVerdict(verdict)}`)
-      else if (verdict.byDeadline) say(`${pass}: ${describeVerdict(verdict)}`)
     }
   const unexpected = (verdicts: readonly Verdict[]): string[] =>
     verdicts
@@ -189,9 +188,10 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
       const mine = isFullSweep(process.env) ? share.harmful : subsetOf(harmful)
       const since = performance.now()
       const verdicts = await runMutants(rehearsal, mine, { onVerdict: reportOf("sweep") })
+      const survived = verdicts.filter(({ witness }) => witness === null)
       const byDeadline = verdicts.filter((verdict) => verdict.byDeadline)
       say(
-        `harmful: ${mine.length} of ${harmful.length} in ${costOf(verdicts, since)}, survived: ${unexpected(verdicts).length}, only by the deadline: ${byDeadline.length}`
+        `harmful: ${mine.length} of ${harmful.length} in ${costOf(verdicts, since)}, survived: ${survived.length}, only by the deadline: ${byDeadline.length}`
       )
       expect(verdicts).toHaveLength(mine.length)
       expect(unexpected(verdicts)).toEqual([])
