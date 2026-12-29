@@ -16,7 +16,6 @@ import {
 } from "node:fs"
 import http, { type IncomingHttpHeaders } from "node:http"
 import https from "node:https"
-import { createServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
@@ -198,16 +197,18 @@ export const waitFor = async <T,>(
   }
 }
 
-export const freePort = (): Promise<number> =>
-  new Promise((resolvePort, reject) => {
-    const server = createServer()
-    server.once("error", reject)
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address()
-      const port = typeof address === "object" && address ? address.port : 0
-      server.close(() => resolvePort(port))
-    })
-  })
+// The host port that Docker chose for a container. A port chosen here first could be taken, even by
+// the next choice, before Docker binds it.
+const publishedPort = (container: string, privatePort: string): number => {
+  const mapping = dockerText(["port", container, privatePort])
+  const port = Number(/^127\.0\.0\.1:(\d+)$/.exec(mapping)?.[1])
+  if (!(port >= 1 && port <= 65_535)) {
+    throw new Error(
+      `${container} ${privatePort} is not published on one loopback port: ${JSON.stringify(mapping)}`
+    )
+  }
+  return port
+}
 
 export const uniqueName = (purpose: string): string =>
   `portfolio-p3o-${purpose}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
@@ -735,8 +736,6 @@ http {
 }
 `
   )
-  const httpPort = await freePort()
-  const httpsPort = await freePort()
   const container = uniqueContainerName("portfolio-p3o", "nginx")
   const fixture: NginxFixture = {
     root,
@@ -753,8 +752,9 @@ http {
     otherSitePath,
     ...(sitesEnabledDir ? { sitesEnabledDir } : {}),
     ...(sitesAvailableDir ? { sitesAvailableDir } : {}),
-    httpPort,
-    httpsPort,
+    // Known only after Docker publishes them, below.
+    httpPort: 0,
+    httpsPort: 0,
     container,
     stop: async () => {
       docker(["rm", "-f", container], { allowFailure: true })
@@ -769,9 +769,9 @@ http {
       "--name",
       container,
       "-p",
-      `127.0.0.1:${httpPort}:80`,
+      "127.0.0.1::80",
       "-p",
-      `127.0.0.1:${httpsPort}:443`,
+      "127.0.0.1::443",
       "-v",
       `${mainConfigPath}:/etc/nginx/nginx.conf:ro`,
       "-v",
@@ -798,10 +798,15 @@ http {
       `${proxyDir}:/var/lib/nginx/proxy:rw`,
       NGINX_IMAGE,
     ])
+    fixture.httpPort = publishedPort(container, "80/tcp")
+    fixture.httpsPort = publishedPort(container, "443/tcp")
+    if (fixture.httpPort === fixture.httpsPort) {
+      throw new Error(`${container} 80/tcp and 443/tcp share the host port ${fixture.httpPort}`)
+    }
     await waitFor(
       async () => {
         try {
-          const response = await requestHttps({ port: httpsPort, path: "/health/live" })
+          const response = await requestHttps({ port: fixture.httpsPort, path: "/health/live" })
           return response.status > 0 ? true : undefined
         } catch {
           return undefined

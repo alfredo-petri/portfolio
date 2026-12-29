@@ -1,6 +1,8 @@
 // @vitest-environment happy-dom
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
+import { hydrateRoot, type Root } from "react-dom/client"
+import { renderToString } from "react-dom/server"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { mockSystemDark } from "@/test/match-media"
@@ -136,5 +138,100 @@ describe("ThemeToggle", () => {
     expect(blocker()).toBeDefined()
     frames.forEach((frame) => frame(0))
     expect(blocker()).toBeUndefined()
+  })
+})
+
+describe("ThemeToggle keyboard focus", () => {
+  let root: Root | undefined
+  let island: HTMLDivElement | undefined
+
+  afterEach(() => {
+    act(() => root?.unmount())
+    island?.remove()
+    root = undefined
+    island = undefined
+  })
+
+  const item = (name: string) => screen.getByRole("menuitemradio", { name })
+
+  /**
+   * Starts hydrating the server markup and returns before React runs. An event dispatched right
+   * away makes React hydrate while handling it, after the document capture listeners have run, so
+   * whatever an effect adds to the document never sees that event.
+   */
+  const startHydration = () => {
+    island = document.createElement("div")
+    island.innerHTML = renderToString(<ThemeToggle labels={LABELS} />)
+    document.body.append(island)
+    const trigger = screen.getByRole("button", { name: "Theme" })
+    trigger.focus()
+    root = hydrateRoot(island, <ThemeToggle labels={LABELS} />)
+    return trigger
+  }
+
+  const press = (target: Element, key: string) =>
+    target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }))
+
+  it.each(["Enter", " ", "ArrowDown"])(
+    "focuses the first item when %j opens the menu while the island hydrates",
+    async (key) => {
+      const trigger = startHydration()
+      press(trigger, key)
+
+      await waitFor(() => expect(item("Light")).toHaveFocus())
+    }
+  )
+
+  it("closes with Escape and focuses the first item again on reopening", async () => {
+    const trigger = startHydration()
+    press(trigger, "Enter")
+    await waitFor(() => expect(item("Light")).toHaveFocus())
+    const user = userEvent.setup()
+
+    await user.keyboard("{ArrowDown}")
+    await waitFor(() => expect(item("Dark")).toHaveFocus())
+    await user.keyboard("{Escape}")
+    await waitFor(() => expect(trigger).toHaveFocus())
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument()
+
+    await user.keyboard("{Enter}")
+    await waitFor(() => expect(item("Light")).toHaveFocus())
+    await user.keyboard("{ArrowDown}{Enter}")
+    await waitFor(() => expect(window.localStorage.getItem("theme")).toBe("dark"))
+  })
+
+  it.each(["mouse", "touch"])(
+    "leaves the focus on the menu when %s opens it while the island hydrates",
+    async (pointerType) => {
+      const trigger = startHydration()
+      trigger.dispatchEvent(
+        new PointerEvent("pointerdown", { pointerType, button: 0, bubbles: true, cancelable: true })
+      )
+
+      await waitFor(() => expect(screen.getByRole("menu")).toHaveFocus())
+    }
+  )
+
+  it("does not treat a pointer reopening as keyboard after a keyboard one", async () => {
+    render(<ThemeToggle labels={LABELS} />)
+    const user = await openWithKeyboard()
+    await waitFor(() => expect(item("Light")).toHaveFocus())
+    await user.keyboard("{Escape}")
+
+    await user.click(screen.getByRole("button", { name: "Theme" }))
+
+    await waitFor(() => expect(screen.getByRole("menu")).toHaveFocus())
+  })
+
+  it("does not move the focus back to the first item when the mouse leaves another", async () => {
+    render(<ThemeToggle labels={LABELS} />)
+    const user = await openWithKeyboard()
+    await waitFor(() => expect(item("Light")).toHaveFocus())
+
+    await user.hover(item("Dark"))
+    expect(item("Dark")).toHaveFocus()
+    await user.hover(screen.getByRole("menu"))
+
+    expect(screen.getByRole("menu")).toHaveFocus()
   })
 })

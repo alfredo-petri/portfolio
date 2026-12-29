@@ -1,4 +1,5 @@
-import { expect, type Page, test } from "@playwright/test"
+import type { Page } from "@playwright/test"
+import { expect, test } from "./playwright-test"
 
 import { focusIndicatorContrasts, type IndicatorContrast } from "./contrast"
 import { preferTheme, type Theme } from "./fixtures"

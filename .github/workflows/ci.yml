@@ -3,17 +3,53 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      confirm_sha:
+        description: Exact current main SHA to confirm the manual inventory recovery
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
-  # Runs on main always finish: merges are gated by convention on a green main run.
+  # Runs on main always finish: merges are gated by convention on a green main run. Each one has a
+  # group of its own, because a waiting run of a group gives way to the next one.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   ASTRO_TELEMETRY_DISABLED: "1"
 jobs:
-  verify:
+  # Every test file belongs to one project and runs in one part (scripts/suite-projects.mts); the
+  # division of the projects among the jobs below comes from there too.
+  plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tests: ${{ steps.plan.outputs.tests }}
+      db: ${{ steps.plan.outputs.db }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - id: plan
+        env:
+          RECOVERY_SHA: ${{ github.event.inputs.confirm_sha }}
+        run: |
+          set -o pipefail
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$GITHUB_REF" != "refs/heads/main" ] || [ -z "$RECOVERY_SHA" ] || [ "$RECOVERY_SHA" != "$GITHUB_SHA" ]; then
+              echo "Manual inventory recovery is only allowed on refs/heads/main with confirm_sha equal to the dispatched main SHA." >&2
+              exit 1
+            fi
+          fi
+          node scripts/suite-run.mts plan | tee -a "$GITHUB_OUTPUT"
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
         with:
@@ -34,23 +70,54 @@ jobs:
       - run: pnpm lint
       - run: pnpm format:check
       - run: pnpm type-check
-      - run: pnpm test
       - run: pnpm -r --if-present build
-  integration:
+  test:
+    name: ${{ matrix.name }}
+    needs: plan
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.tests) }}
+    env:
+      # Disposable containers, networks and temporary directories of the runner only; never the
+      # Nginx, systemd, firewall or network of a host.
+      PORTFOLIO_DOCKER_CONTEXT: default
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - if: matrix.install
+        uses: pnpm/action-setup@v6.1.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: ${{ matrix.install && 'pnpm' || '' }}
+          package-manager-cache: ${{ matrix.install }}
+      - if: matrix.install
+        run: pnpm install --frozen-lockfile
+      - run: node scripts/suite-run.mts job "$JOB"
         env:
-          POSTGRES_PASSWORD: portfolio-test
-          POSTGRES_DB: portfolio
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d portfolio"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+          JOB: ${{ matrix.name }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-${{ matrix.slug }}
+          path: test-reports
+          if-no-files-found: error
+          retention-days: 7
+          # A job that runs again replaces its report.
+          overwrite: true
+  db:
+    name: ${{ matrix.name }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.db) }}
     env:
       ASTRO_TELEMETRY_DISABLED: "1"
       TEST_DATABASE_URL: "postgres://postgres:portfolio-test@127.0.0.1:5432/portfolio"
@@ -60,6 +127,26 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      # A server of its own for each part. Only the pull of the pinned image is retried.
+      - name: Start PostgreSQL 18
+        env:
+          POSTGRES_IMAGE: postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        run: |
+          for attempt in 1 2 3 4 5; do
+            docker pull "$POSTGRES_IMAGE" && break
+            if [ "$attempt" -eq 5 ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
+          docker run -d --name portfolio-postgres --publish 127.0.0.1:5432:5432 \
+            --env POSTGRES_PASSWORD=portfolio-test --env POSTGRES_DB=portfolio "$POSTGRES_IMAGE"
+          for attempt in $(seq 1 30); do
+            if docker exec portfolio-postgres pg_isready -U postgres -d portfolio >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs portfolio-postgres
+          exit 1
       - uses: pnpm/action-setup@v6.1.1
       - uses: actions/setup-node@v5
         with:
@@ -87,9 +174,23 @@ jobs:
       - run: pnpm --filter @portfolio/db db:check
       # Integration tests use PostgreSQL 18 with the real least-privilege roles; CA22 runs its
       # disposable backup/restore container.
-      - run: pnpm test:integration
+      - run: node scripts/suite-run.mts job "$JOB"
+        env:
+          JOB: ${{ matrix.name }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-${{ matrix.slug }}
+          path: test-reports
+          if-no-files-found: error
+          retention-days: 7
+          # A job that runs again replaces its report.
+          overwrite: true
+      - if: always()
+        run: docker rm -f portfolio-postgres >/dev/null 2>&1 || true
   images:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       ASTRO_TELEMETRY_DISABLED: "1"
       # The runner's Docker daemon builds the five release images once and runs the loopback registry.
@@ -107,15 +208,22 @@ jobs:
       - run: docker buildx version
       # Builds the four release images with SBOM/provenance, pushes/pulls only on the disposable
       # loopback registry, scans with the pinned Trivy image and exercises T01/T02/T03/T26/T27/T33/T39.
-      - run: pnpm test:images
+      # The browser setup runs after these timing-sensitive tests, not beside them.
+      - run: pnpm test:images --report
         env:
           PORTFOLIO_RELEASE_OUTPUT_DIR: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'release-artifacts' || '' }}
           # Written once by test:images and reused by the Playwright E2E step below (no rebuild).
           PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
+      - id: playwright
+        run: echo "version=$(pnpm --filter @portfolio/web exec playwright --version | tr -dc '0-9.')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
       - run: pnpm --filter @portfolio/web exec playwright install --with-deps chromium firefox webkit
       # Playwright runs against the release images already built above behind the test Nginx;
       # no astro preview is started (Q6(i), T17/T20/T33).
-      - run: pnpm test:e2e
+      - run: pnpm test:e2e --report
         env:
           PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
       - if: failure()
@@ -124,6 +232,15 @@ jobs:
           name: playwright-report
           path: apps/web/test-results
           retention-days: 7
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-images
+          path: test-reports
+          if-no-files-found: error
+          retention-days: 7
+          # A job that runs again replaces its report.
+          overwrite: true
       # Only the main release build preserves the OCI layout and intermediate manifest; PR CI uses
       # a disposable fixture and never seals the final manifest. The artifact path is not hidden,
       # because upload-artifact@v4 skips hidden files unless include-hidden-files is enabled.
@@ -145,75 +262,49 @@ jobs:
           test -f downloaded-release-artifacts/release-manifest.intermediate.json
           node scripts/release-manifest.mts verify --manifest downloaded-release-artifacts/release-manifest.intermediate.json --descriptor downloaded-release-artifacts/release-descriptor.json
           node scripts/release-oci.mts verify --layout downloaded-release-artifacts/oci-layout --manifest downloaded-release-artifacts/release-manifest.intermediate.json --descriptor downloaded-release-artifacts/release-descriptor.json
-  nginx:
+  # The only check that decides: every job succeeded and every test file ran in its part, and no
+  # test of the base disappeared.
+  ci:
+    if: always()
+    needs: [plan, static, test, db, images]
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        nginx:
-          # Production reference (Nginx 1.28.3 on the host) and the next 1.29 line.
-          - nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
-          - nginx:1.29-alpine@sha256:5616878291a2eed594aee8db4dade5878cf7edcb475e59193904b198d9b830de
-    env:
-      # Explicit context; the test harness drops any inherited DOCKER_HOST and runs only its own
-      # container on high loopback ports with a pinned Nginx digest.
-      PORTFOLIO_DOCKER_CONTEXT: default
-      PORTFOLIO_NGINX_IMAGE: ${{ matrix.nginx }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      # Reads the inventory of tests of the base, an artifact of another run.
+      actions: read
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@v6.1.1
+          fetch-depth: 0
       - uses: actions/setup-node@v5
         with:
           node-version: 26
           package-manager-cache: false
-      - run: pnpm test:nginx
-  compose:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      # Disposable Docker networks/containers only; no host firewall or systemd changes are made.
-      PORTFOLIO_DOCKER_CONTEXT: default
-    steps:
-      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        # Without any report the check below fails and says what is missing.
+        continue-on-error: true
         with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@v6.1.1
-      - uses: actions/setup-node@v5
+          pattern: test-report-*
+          path: reports
+      - run: node scripts/suite-run.mts verify reports
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          # The inventory of a pull request records its head commit, never the synthetic merge.
+          GITHUB_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # The exact revert of a failed squash checks the tested merge against the base of the event.
+          GITHUB_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # On a push the exact previous main commit is github.event.before, never an ancestor.
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          # Manual recovery of the current main inventory requires this exact SHA confirmation.
+          RECOVERY_SHA: ${{ github.event.inputs.confirm_sha }}
+      # The base of the next runs: written only by a complete one that tested its own commit.
+      - uses: actions/upload-artifact@v4
         with:
-          node-version: 26
-          package-manager-cache: false
-      - run: pnpm test:compose
-  deploy:
-    name: deploy (${{ matrix.suite }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        # Every suite is in exactly one of the two: `select` filters the same list of files.
-        include:
-          - suite: slots
-            select: -v /cli
-            parallel: 1
-          - suite: cli
-            select: /cli
-            parallel: 2
-    env:
-      ASTRO_TELEMETRY_DISABLED: "1"
-      # Disposable Docker containers/network and temporary directories only; never the host
-      # Nginx, systemd, firewall or host network.
-      PORTFOLIO_DOCKER_CONTEXT: default
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@v6.1.1
-      - uses: actions/setup-node@v5
-        with:
-          node-version: 26
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: >-
-          node --test --test-concurrency=${{ matrix.parallel }}
-          $(ls infra/deploy/test/integration/*.test.mts | grep ${{ matrix.select }})
+          name: test-inventory
+          path: test-inventory
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true

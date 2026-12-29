@@ -16,6 +16,33 @@ export default defineConfig([
     languageOptions: { globals: { ...globals.browser, ...globals.node } },
   },
   {
+    files: ["e2e/**/*.ts"],
+    ignores: ["e2e/playwright-test.ts"],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            {
+              name: "@playwright/test",
+              message:
+                "Import test and expect from ./playwright-test; a direct runtime import bypasses the effective browser proof.",
+              allowTypeImports: true,
+            },
+          ],
+          patterns: [
+            {
+              group: ["@playwright/test/*"],
+              message:
+                "Import test and expect from ./playwright-test; a direct runtime import bypasses the effective browser proof.",
+              allowTypeImports: true,
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     files: ["**/*.tsx"],
     extends: [jsxA11y.flatConfigs.recommended, reactHooks.configs.flat.recommended],
   },

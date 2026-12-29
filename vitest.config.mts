@@ -1,94 +1,92 @@
-// Root Vitest project graph for coverage measurement. Regular package test suites keep their own
-// `vitest.config.ts`; `pnpm test:coverage` runs all projects together through this config from the
-// workspace root so every apps/* and packages/* source file shares one denominator and pnpm
-// workspace symlinks resolve to their real paths once.
-const ROOT = "."
+// Root Vitest project graph: one project per nature of test, with the files that
+// scripts/suite-projects.mts gives to each. The commands of the root, the CI and
+// `pnpm test:coverage` run it, so every apps/* and packages/* source file shares one denominator and
+// pnpm workspace symlinks resolve to their real paths once. The `vitest.config.ts` of a package only
+// serves `pnpm --filter <package> test`.
+import { relative } from "node:path"
+import { fileURLToPath } from "node:url"
 
-const unitExclude = ["**/*.int.test.ts", "**/node_modules/**"]
+import { classify, readSources, ROOT } from "./scripts/suite-projects.mts"
 
-const packageUnit = (name: string, dir: string, include: string[]) => ({
-  test: {
-    name,
-    root: ROOT,
-    environment: "node",
-    include,
-    exclude: unitExclude,
-  },
-})
+const evidenceSetup = fileURLToPath(
+  new URL("./scripts/suite-vitest-evidence-setup.mts", import.meta.url)
+)
 
-const integration = (name: string, include: string[], globalSetup: string) => ({
-  test: {
-    name,
-    root: ROOT,
-    environment: "node",
-    include,
-    globalSetup: [globalSetup],
-    testTimeout: 30_000,
-    hookTimeout: 60_000,
-  },
-})
+const files = classify(readSources())
+const filesOf = (project: string): string[] => files.get(project) ?? []
+
+const alias = { "@": fileURLToPath(new URL("./apps/web/src", import.meta.url)) }
+// The dom project extends the web Vitest/Astro configuration rooted at apps/web. Include every
+// classified dom file (including apps/web/test and packages/*) relative to that root; the web
+// config's inherited src glob is narrowed by excluding every non-dom file under apps/web.
+const web = (file: string): boolean => file.startsWith("apps/web/")
+const nonDomWebFiles = [...files]
+  .filter(([project]) => project !== "dom")
+  .flatMap(([, own]) => own.filter(web))
+  .map((file) => relative("apps/web", file))
+const domFiles = filesOf("dom").map((file) => relative("apps/web", file))
 
 export default {
   test: {
     projects: [
-      packageUnit("api-unit", "apps/api", [
-        "apps/api/src/**/*.test.ts",
-        "apps/api/test/**/*.test.ts",
-      ]),
-      integration(
-        "api-integration",
-        ["apps/api/src/**/*.int.test.ts", "apps/api/test/**/*.int.test.ts"],
-        "./apps/api/test/global-setup.ts"
-      ),
-      packageUnit("worker-unit", "apps/worker", [
-        "apps/worker/src/**/*.test.ts",
-        "apps/worker/test/**/*.test.ts",
-      ]),
-      packageUnit("rum-gateway-unit", "apps/rum-gateway", [
-        "apps/rum-gateway/src/**/*.test.ts",
-        "apps/rum-gateway/test/**/*.test.ts",
-      ]),
-      integration(
-        "worker-integration",
-        ["apps/worker/src/**/*.int.test.ts", "apps/worker/test/**/*.int.test.ts"],
-        "./apps/worker/test/global-setup.ts"
-      ),
-      packageUnit("db-unit", "packages/db", [
-        "packages/db/src/**/*.test.ts",
-        "packages/db/scripts/**/*.test.ts",
-      ]),
-      integration(
-        "db-integration",
-        ["packages/db/src/**/*.int.test.ts"],
-        "./packages/db/src/testing/global-setup.ts"
-      ),
-      packageUnit("access-unit", "packages/access", ["packages/access/src/**/*.test.ts"]),
-      packageUnit("contact-unit", "packages/contact", ["packages/contact/src/**/*.test.ts"]),
-      packageUnit("telemetry-unit", "packages/telemetry", ["packages/telemetry/src/**/*.test.ts"]),
-      packageUnit("runtime-config-unit", "packages/runtime-config", [
-        "packages/runtime-config/src/**/*.test.ts",
-      ]),
-      packageUnit("unix-socket-unit", "packages/unix-socket", [
-        "packages/unix-socket/src/**/*.test.ts",
-      ]),
-      packageUnit("operations-unit", "packages/operations", [
-        "packages/operations/src/**/*.test.ts",
-      ]),
-      integration(
-        "operations-integration",
-        ["packages/operations/src/**/*.int.test.ts"],
-        "./packages/db/src/testing/global-setup.ts"
-      ),
-      packageUnit("shared-kernel-unit", "packages/shared-kernel", [
-        "packages/shared-kernel/src/**/*.test.ts",
-      ]),
       {
-        extends: "./apps/web/vitest.config.ts",
-        test: { name: "web-unit", root: "apps/web" },
-        resolve: {
-          alias: { "@": new URL("./apps/web/src", import.meta.url).pathname },
+        resolve: { alias },
+        test: {
+          name: "functional",
+          root: ROOT,
+          environment: "node",
+          include: filesOf("functional"),
+          setupFiles: ["./scripts/suite-functional-setup.mts", evidenceSetup],
         },
       },
+      {
+        extends: "./apps/web/vitest.config.ts",
+        resolve: { alias },
+        test: {
+          name: "dom",
+          root: "apps/web",
+          include: domFiles,
+          exclude: ["**/node_modules/**", ...nonDomWebFiles],
+        },
+      },
+      {
+        resolve: { alias },
+        test: {
+          name: "process",
+          root: ROOT,
+          environment: "node",
+          include: filesOf("process"),
+          setupFiles: [evidenceSetup],
+        },
+      },
+      {
+        test: {
+          name: "db",
+          root: ROOT,
+          environment: "node",
+          include: filesOf("db"),
+          setupFiles: [evidenceSetup],
+          globalSetup: ["./packages/db/src/testing/global-setup.ts"],
+          testTimeout: 30_000,
+          hookTimeout: 60_000,
+        },
+      },
+      // Reserved for the mutation sweep of the runbook (#36): it appears with its file.
+      ...(filesOf("runbook").length > 0
+        ? [
+            {
+              test: {
+                name: "runbook",
+                root: ROOT,
+                environment: "node",
+                include: filesOf("runbook"),
+                setupFiles: [evidenceSetup],
+                testTimeout: 1_200_000,
+                hookTimeout: 1_200_000,
+              },
+            },
+          ]
+        : []),
     ],
     coverage: {
       provider: "v8",
