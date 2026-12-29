@@ -43,7 +43,7 @@ import {
   generateEd25519KeyPair,
   signJson,
 } from "./crypto.ts"
-import { createS3ErasureDestination } from "./erasure-destination.ts"
+import { createLocalErasureDestination, createS3ErasureDestination } from "./erasure-destination.ts"
 import { createExternalBackup } from "./external-backup.ts"
 import type { ErasureEntry } from "./formats.ts"
 import { signRecomposition } from "./recomposition.ts"
@@ -399,10 +399,10 @@ describe("restoration CLIs (Spec 004, 8.1/8.2, T31/T41)", () => {
     )
   }
   // Another set of the same bucket, with the database as it is now.
-  const backupOfYesterday = (storage: S3Storage) =>
+  const backupOfYesterday = (storage: S3Storage, connectionString = database.backupUrl) =>
     createExternalBackup({
       storage,
-      connectionString: database.backupUrl,
+      connectionString,
       clock: new ManualClock(Date.now() - 24 * HOUR),
       ageRecipient: env.PORTFOLIO_AGE_RECIPIENT!,
       signingPrivateKey: env.PORTFOLIO_SIGNING_PRIVATE_KEY!,
@@ -1671,6 +1671,119 @@ sleep 30
       expect(rows).toEqual([{ message: null }])
     })
   }, 180_000)
+
+  // Another original database, with an organization and nothing in its registry.
+  const emptySource = async (): Promise<string> => {
+    const name = uniqueTestDatabaseName("portfolio_test_empty_source")
+    databases.push(name)
+    const url = await createEmptyDatabase(inject("adminDatabaseUrl"), name)
+    await runMigrations(url)
+    await withPool(url, (pool) =>
+      pool.query("insert into app.organization (id, name) values ($1, 'Synthetic')", [
+        organizationId,
+      ])
+    )
+    return testDatabaseUrlForRole(inject("adminDatabaseUrl"), name, "backup")
+  }
+  // Brings a backup of a database and leaves in the working directory only its last batch.
+  const fetchOnly = async (source: string): Promise<{ key: string; coverageAt: string }> => {
+    const backup = await backupOfYesterday(bucketStorage(), source)
+    backupId = backup.manifest.id
+    const last = await run("erasure-export", [], { DATABASE_URL: source })
+    expect(last.code, last.stderr).toBe(0)
+    const [, coverageAt, key] = /coverage=(\S+) key=(\S+)/.exec(last.stdout)!
+    expect((await run("fetch-backup", ["--set", `daily/${backup.date}`])).code).toBe(0)
+    keepOnly(key!)
+    return { key: key!, coverageAt: coverageAt! }
+  }
+  const keepOnly = (key: string): void => {
+    for (const other of readdirSync(join(work, "erasures"))) {
+      if (other !== key) rmSync(join(work, "erasures", other), { recursive: true })
+    }
+  }
+  const placeBatch = async (entries: ErasureEntry[], coverageAt: string): Promise<void> => {
+    const { envelope, ciphertext } = await craftBatch(entries, coverageAt)
+    await createLocalErasureDestination(join(work, "erasures")).write({
+      envelope: JSON.parse(envelope) as never,
+      ciphertext,
+    })
+  }
+  // An erasure of a message that the backup does not have.
+  const erasureAt = (sequence: bigint): ErasureEntry => ({
+    organizationId,
+    ...{ operationId: randomUUID(), messageId: randomUUID(), occurredAt: at(-HOUR) },
+    ...{ state: "done", stateVersion: 2, reason: null, sequence: sequence.toString() },
+  })
+  const numbersOf = (url: string) =>
+    withPool(url, async (pool) => {
+      const { rows } = await pool.query<{ operation: string; sequence: string }>(
+        "select operation_id::text as operation, sequence::text as sequence from app.erasure_registry"
+      )
+      return new Map(rows.map(({ operation, sequence }) => [operation, BigInt(sequence)]))
+    })
+  // What the next request of the restored database gets.
+  const requestIn = (url: string) =>
+    withPool(url, async (pool) => {
+      const id = randomUUID()
+      await pool.query(
+        `insert into app.operation (organization_id, id, actor_key, action, resource_type,
+           resource_id, idempotency_key, request_hash, status, created_at)
+         values ($1, $2, 'user:x', 'contact-message.erase', 'contact-message', $3, $4, 'h',
+           'pending', now())`,
+        [organizationId, id, randomUUID(), randomUUID()]
+      )
+      return (await numbersOf(url)).get(id)
+    })
+
+  it("numbers again what two lost batches had under one number, above everything", async () => {
+    const source = await emptySource()
+    const last = await fetchOnly(source)
+    const lost = [erasureAt(1n), erasureAt(1n)]
+    for (const entry of lost) await placeBatch([entry], last.coverageAt)
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    expect((await execute("load")).code).toBe(0)
+    await runMigrations(url)
+    // The manifest and the batch that is left say 0, and still cover the backup.
+    keepOnly(last.key)
+    const merged = await execute("merge")
+    expect(merged.code, merged.stderr).toBe(0)
+    await restoreOwner(url)
+    const verified = await run("restore-backup", ["verify"])
+    expect(verified.code, verified.stderr).toBe(0)
+    const numbers = await numbersOf(url)
+    expect([...numbers.keys()].sort()).toEqual(lost.map((one) => one.operationId).sort())
+    expect([...numbers.values()].sort()).toEqual([1n, 2n])
+    expect(await requestIn(url)).toBe(3n)
+  }, 240_000)
+
+  it("keeps every number of the union and of the generator when it has to give another one", async () => {
+    const last = await fetchOnly(await emptySource())
+    const [first, second, later] = [erasureAt(1n), erasureAt(1n), erasureAt(2n)]
+    await placeBatch([first, later], last.coverageAt)
+    await placeBatch([second], last.coverageAt)
+    const url = await newTarget()
+    authorize({ kind: "total-loss", lossAt: last.coverageAt })
+    expect((await execute("load")).code).toBe(0)
+    await runMigrations(url)
+    keepOnly(last.key)
+    // Numbers that transactions without effect, or rows that were lost, already used.
+    await withPool(url, (pool) =>
+      pool.query("select setval('app.erasure_registry_sequence', $1::bigint, true)", ["10"])
+    )
+    const merged = await execute("merge")
+    expect(merged.code, merged.stderr).toBe(0)
+    await restoreOwner(url)
+    const verified = await run("restore-backup", ["verify"])
+    expect(verified.code, verified.stderr).toBe(0)
+    const numbers = await numbersOf(url)
+    expect(numbers.get(later.operationId)).toBe(2n)
+    expect([first, second].map(({ operationId }) => numbers.get(operationId)).sort()).toEqual([
+      1n,
+      11n,
+    ])
+    expect(await requestIn(url)).toBe(12n)
+  }, 240_000)
 
   it("believes any witness of the backup that knows an erasure against the others", async () => {
     const message = await insertMessage()

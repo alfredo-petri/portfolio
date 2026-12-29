@@ -204,6 +204,34 @@ export const createErasureUnion = (): ErasureUnion => {
   }
 }
 
+// The last value that the generator of the registry has.
+export const LAST_SEQUENCE = 9_223_372_036_854_775_807n
+
+// Two entries may come with one number, when it is the 0 of a legacy batch or when the registries that
+// gave it were not the same one. The first keeps it, and each other one gets a new number above the
+// floor and above every entry, also the ones that come after it, so no number is used twice.
+export const assignSequences = (
+  entries: readonly ErasureEntry[],
+  floor: bigint
+): { entries: ErasureEntry[]; maxSequence: string } => {
+  let last = entries.reduce(
+    (max, { sequence }) => (BigInt(sequence) > max ? BigInt(sequence) : max),
+    floor
+  )
+  const used = new Set<bigint>()
+  const numbered = entries.map((entry) => {
+    let sequence = BigInt(entry.sequence)
+    if (used.has(sequence)) {
+      last += 1n
+      sequence = last
+    }
+    used.add(sequence)
+    return { ...entry, sequence: sequence.toString() }
+  })
+  if (last > LAST_SEQUENCE) throw new Error("erasure registry sequence is exhausted")
+  return { entries: numbered, maxSequence: last.toString() }
+}
+
 export const sortConflicts = (conflicts: Iterable<ErasureConflict>): ErasureConflict[] => {
   const unique = new Map<string, ErasureConflict>()
   for (const conflict of conflicts) unique.set(`${keyOf(conflict)}:${conflict.kind}`, conflict)

@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest"
 
-import { createErasureUnion, mergeErasureRegistry, type ErasureConflict } from "./erasure-merge.ts"
+import {
+  assignSequences,
+  createErasureUnion,
+  mergeErasureRegistry,
+  type ErasureConflict,
+} from "./erasure-merge.ts"
 import type { ErasureEntry } from "./formats.ts"
 
 const org = "0190d5a0-0000-7000-8000-00000000b301"
@@ -372,5 +377,43 @@ describe("erasure registry merge (Spec 004, 8.1, P3r)", () => {
         occurredAt: "2026-12-23T10:00:00.000Z",
       },
     ])
+  })
+})
+
+describe("numbers of the merged registry", () => {
+  const assign = (sequences: readonly string[], floor = 0n) => {
+    const entries = sequences.map((sequence) => entry("done", { sequence }))
+    const { entries: rows, maxSequence } = assignSequences(entries, floor)
+    expect(rows.map((row) => ({ ...row, sequence: "" }))).toEqual(
+      entries.map((one) => ({ ...one, sequence: "" }))
+    )
+    return [rows.map(({ sequence }) => sequence), maxSequence]
+  }
+  const MAX = "9223372036854775807"
+
+  it.each<readonly [string, string[], bigint, string[], string]>([
+    ["nothing", [], 0n, [], "0"],
+    ["nothing, below what is outside", [], 7n, [], "7"],
+    ["two of a batch that is gone", ["1", "1"], 0n, ["1", "2"], "2"],
+    ["one that is free up to a higher one after it", ["1", "1", "2"], 0n, ["1", "3", "2"], "3"],
+    ["three of the same", ["4", "4", "4", "9"], 5n, ["4", "10", "11", "9"], "11"],
+    ["what the envelopes already used", ["1", "1"], 8n, ["1", "9"], "9"],
+    ["placeholders of the legacy batches", ["0", "0", "3"], 0n, ["0", "4", "3"], "4"],
+    [
+      "numbers that a double does not hold",
+      ["9007199254740993", "9007199254740993"],
+      0n,
+      ["9007199254740993", "9007199254740994"],
+      "9007199254740994",
+    ],
+    ["the last number of all, once", [MAX], 0n, [MAX], MAX],
+  ])("gives a new one only above everything: %s", (_name, sequences, floor, rows, max) => {
+    expect(assign(sequences, floor)).toEqual([rows, max])
+  })
+
+  it("refuses a number that the database cannot hold", () => {
+    expect(() => assign([MAX, MAX])).toThrow("erasure registry sequence is exhausted")
+    expect(() => assign([`${BigInt(MAX) + 1n}`])).toThrow("erasure registry sequence is exhausted")
+    expect(() => assign(["1", "1"], BigInt(MAX))).toThrow("erasure registry sequence is exhausted")
   })
 })

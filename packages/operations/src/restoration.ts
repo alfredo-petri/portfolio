@@ -15,6 +15,7 @@ import {
 } from "./erasure-destination.ts"
 import { decryptErasureBatch, type ErasureBatch } from "./erasure-export.ts"
 import {
+  assignSequences,
   createErasureUnion,
   erasesMessage,
   type ErasureConflict,
@@ -35,6 +36,7 @@ import {
 } from "./formats.ts"
 import {
   readKnownErasures,
+  readNextErasureSequence,
   uniteKnownErasures,
   type ErasureKnowledge,
   type KnownErasures,
@@ -1075,29 +1077,14 @@ const applyRestorationMerge = async (
     }
   }
 
-  // A sequence is never reused or reduced. Legacy batches carry placeholder 0; collisions are
-  // reassigned above every observed maximum before the generator is advanced.
-  let baseMax = BigInt(externalMax)
-  let next = baseMax + 1n
-  const used = new Set<string>()
-  const rowsToInsert = merged.entries.map((entry) => {
-    let sequence = BigInt(entry.sequence)
-    if (baseMax < sequence) baseMax = sequence
-    let text = sequence.toString()
-    if (used.has(text)) {
-      sequence = next
-      next += 1n
-      text = sequence.toString()
-    }
-    used.add(text)
-    if (sequence > baseMax) baseMax = sequence
-    return { ...entry, sequence: text }
-  })
-  let maxUsed = baseMax
-  for (const row of rowsToInsert) {
-    const sequence = BigInt(row.sequence)
-    if (sequence > maxUsed) maxUsed = sequence
-  }
+  // A sequence is never reused or reduced: neither one that the envelopes and the manifest know, nor
+  // one that the generator of the backup already gave, whose row may be lost.
+  const given = (await readNextErasureSequence(client)) - 1n
+  const outside = BigInt(externalMax)
+  const { entries: rowsToInsert, maxSequence: maxUsed } = assignSequences(
+    merged.entries,
+    given > outside ? given : outside
+  )
 
   await client.query("delete from app.erasure_registry")
   for (const row of rowsToInsert) {
@@ -1117,9 +1104,9 @@ const applyRestorationMerge = async (
       ]
     )
   }
-  if (maxUsed > 0n) {
+  if (maxUsed !== "0") {
     await client.query("select setval('app.erasure_registry_sequence', $1::bigint, true)", [
-      maxUsed.toString(),
+      maxUsed,
     ])
   } else {
     await client.query("select setval('app.erasure_registry_sequence', 1, false)")
@@ -1284,7 +1271,7 @@ const applyRestorationMerge = async (
       discardedJobs,
       failedRequests: merged.failedRequests,
       conflicts: merged.conflicts,
-      maxSequence: maxUsed.toString(),
+      maxSequence: maxUsed,
     },
     expected: {
       entries: closePending(merged.entries),

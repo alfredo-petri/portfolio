@@ -245,6 +245,16 @@ export const readErasureSequence = async (
   return { exists: true, sequence: sequenceRows[0]?.sequence ?? "0" }
 }
 
+// What the generator gives next, read without using it: the last value itself while nobody took it.
+// Above LAST_SEQUENCE there is no other one.
+export const readNextErasureSequence = async (queryable: Queryable): Promise<bigint> => {
+  const { rows } = await queryable.query<{ value: string; called: boolean }>(
+    "select last_value::text as value, is_called as called from app.erasure_registry_sequence"
+  )
+  const { value, called } = rows[0]!
+  return BigInt(value) + (called ? 1n : 0n)
+}
+
 export type ErasureKnowledge = Pick<KnownErasures, "entries" | "erasedMessages" | "conflicts">
 
 // Union of the batches with what the backup knew when it was loaded and what the database says now.

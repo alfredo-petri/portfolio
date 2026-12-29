@@ -11,7 +11,11 @@ import { generateAgeIdentity, generateEd25519KeyPair } from "./crypto.ts"
 import { decryptErasureBatch, exportErasureBatch, runErasureExportCycle } from "./erasure-export.ts"
 import { mergeErasureRegistry } from "./erasure-merge.ts"
 import type { ErasureEntry } from "./formats.ts"
-import { readKnownErasures, type ErasureEvidenceAlert } from "./known-erasures.ts"
+import {
+  readKnownErasures,
+  readNextErasureSequence,
+  type ErasureEvidenceAlert,
+} from "./known-erasures.ts"
 import { runGuideSql } from "./testing/guide-sql.ts"
 
 // What each witness of one request may say. `null` is a witness that was lost.
@@ -293,6 +297,29 @@ describe("witnesses of an erasure in the export (Spec 004, 8.1)", () => {
     )
     await forget()
   }, 60_000)
+
+  it("reads the next number of the registry without using it", async () => {
+    const set = (value: string, called: boolean) =>
+      database.adminPool.query("select setval('app.erasure_registry_sequence', $1::bigint, $2)", [
+        value,
+        called,
+      ])
+    for (const [value, called, next] of [
+      ["1", false, 1n],
+      ["1", true, 2n],
+      ["9007199254740993", false, 9007199254740993n],
+      ["9007199254740993", true, 9007199254740994n],
+      // There is none after the last one, and the answer says it.
+      ["9223372036854775807", false, 9223372036854775807n],
+      ["9223372036854775807", true, 9223372036854775808n],
+    ] as const) {
+      await set(value, called)
+      for (const _time of [1, 2]) {
+        expect(await readNextErasureSequence(database.adminPool), `${value} ${called}`).toBe(next)
+      }
+    }
+    await set("1", false)
+  })
 
   it("reads every witness with the login of the backup", async () => {
     const organizationId = await database.createOrganization()
