@@ -32,8 +32,8 @@ const guide = readFileSync(
   "utf8"
 )
 const TIMEOUT = 600_000
-// Proves the shortcuts of the ordinary run, which takes much longer. The operator guide of the tests
-// (aicontext/testes.md) says when to run it.
+// Proves the shortcuts of the sweep, which takes much longer. Only the CI sets it, in every part
+// (aicontext/testes.md).
 const IS_COMPLETE = process.env.PORTFOLIO_RUNBOOK_MUTANTS === "all"
 const COMPLETE_TIMEOUT = 7_200_000
 
@@ -135,7 +135,7 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
       )
       expect(survived.sort()).toEqual([])
       if (!isFullSweep(process.env)) {
-        // The subset of the PR runs every function and every block; the complete sweep is in the guide.
+        // The local sample runs every function and every block; the CI runs the complete sweep.
         expect([...new Set(selected.map(({ place }) => place))].sort()).toEqual(placesOf(guide))
       }
       // A rule about a line that is no longer there would hide the next one that looks like it.
@@ -152,7 +152,7 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
 
   const everyOf = (job: Job): readonly Scenario[] => everyScenarioOf(job, rehearsal)
 
-  it("covers every function and every block when the CI takes only the subset", () => {
+  it("covers every function and every block when a local run takes only the sample", () => {
     const subset = subsetOf(harmful)
     expect([...new Set(subset.map(({ place }) => place))].sort()).toEqual(placesOf(guide))
     // No block or function is left without any mutant at all, and the subset is deterministic.

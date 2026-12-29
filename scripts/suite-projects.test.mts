@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, relative, resolve } from "node:path"
 import { describe, it } from "node:test"
 import * as ts from "typescript"
 
@@ -261,6 +261,25 @@ describe("test projects of the repository", () => {
       ),
       []
     )
+  })
+
+  it("traces the stages only in the database tests and keeps the evidence last in every project", async () => {
+    const { default: config } = await import("../vitest.config.mts")
+    const setups = config.test.projects.flatMap(({ test: { name, setupFiles } }) =>
+      setupFiles === undefined
+        ? []
+        : [[name, setupFiles.map((file) => relative(ROOT, resolve(ROOT, file)))] as const]
+    )
+    const evidence = "scripts/suite-vitest-evidence-setup.mts"
+    assert.deepEqual(Object.fromEntries(setups), {
+      functional: ["scripts/suite-functional-setup.mts", evidence],
+      process: [evidence],
+      db: ["packages/operations/src/testing/stage-trace.ts", evidence],
+      runbook: [evidence],
+    })
+    for (const file of setups.flatMap(([, files]) => files)) {
+      assert.ok(existsSync(join(ROOT, file)), file)
+    }
   })
 
   it("reserves the runbook sweep as declared slices only while its file exists", () => {

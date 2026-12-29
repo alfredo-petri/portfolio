@@ -285,9 +285,9 @@ export const jobsOf = (guide: string, rehearsal: Rehearsal): Job[] => {
   )
 }
 const KINDS = ["line", "order", "word", "swap"] as const
-// The part that the CI of the PR runs by default, while the branch does not shard the whole sweep: for
-// every block and every function, the first mutant of each kind that it has. The full sweep is the
-// command with PORTFOLIO_RUNBOOK_MUTANTS=all or with the sharding variables, both in the guide.
+// The sample of a local run: for every block and every function, the first mutant of each kind that it
+// has. The full sweep, with PORTFOLIO_RUNBOOK_MUTANTS=all and the sharding pair, belongs to the project
+// runbook of the CI (scripts/suite-projects.mts).
 export const subsetOf = (jobs: readonly Job[]): Job[] => {
   const places = new Map<string, Job[]>()
   for (const job of jobs) {
@@ -473,7 +473,7 @@ export const isSharded = (env: Readonly<Record<string, string | undefined>>): bo
   env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX !== undefined ||
   env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL !== undefined
 // The complete sweep of every harmful mutant, on one machine or part of one: the variable all, or the
-// sharding pair. Without them, the CI of the PR runs the subset.
+// sharding pair. Without them, a local run takes the sample.
 export const isFullSweep = (env: Readonly<Record<string, string | undefined>>): boolean =>
   env.PORTFOLIO_RUNBOOK_MUTANTS === "all" || isSharded(env)
 export const shardFrom = (env: Readonly<Record<string, string | undefined>>): Shard => {
