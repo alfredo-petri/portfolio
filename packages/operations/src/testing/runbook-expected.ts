@@ -527,7 +527,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
     },
     {
       id: "verify",
-      // The volume is the same before and after, by the instant in which it was created.
+      // Nobody changed the volume in the middle, as far as the second of its creation tells.
       calls: [created, ...use.stage("verify"), created],
       prints: ["restoration verify completed"],
       files: { [VERIFIED]: "600" },
@@ -695,13 +695,16 @@ type Difference =
   // The file of the host that names the active volume, or any other file.
   | { env: string }
   | { file: string }
+  // One use of a tool, among the ones with these arguments, fails after it gave the right answer.
+  | { late: string; args: string; use: number }
   // The current restoration leaves the host to the one before it.
   | { holder: "previous" }
   // The reservation of a restoration after a total loss.
   | { reserved: string }
   // Where the reservation says that the origin was; <path> is what it already says.
   | { place: string }
-  // With the label "own", it has the one of this restoration.
+  // Somebody else created it, in another second. With the label "own", it has the one of this
+  // restoration.
   | { volume: string; label?: string; mode?: string }
 export type Hazard = {
   id: string
@@ -760,6 +763,9 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
   }
   const isCurrent = "a restauração vigente deste host é"
   const proof = `../restoration/${id}.verified`
+  const ofNew = `volume inspect --format {{.CreatedAt}} ${NEW}`
+  const afterAnswer = (tool: string): string => `${tool}: failed after its answer`
+  const unreadMark = "não deu para ler WORK.id"
   const hazards: Hazard[] = [
     // --- the origin is the active volume
     ...[
@@ -1539,12 +1545,12 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
           [{ mark: proof, value: "00000000-0000-4000-8000-000000000000 created" }],
         ],
         [
-          "the volume was created again, with the same name and label",
+          "somebody created the volume again in another second, with the same name and label",
           [{ clear: `volume/${NEW}` }, { volume: NEW, label: "own" }],
         ],
         [
-          "the volume changed its instance",
-          [{ mark: `volume/${NEW}/created`, value: "created again" }],
+          "the volume is of another second",
+          [{ mark: `volume/${NEW}/created`, value: "another second" }],
         ],
       ] as const
     ).flatMap(([what, differences]): Hazard[] => [
@@ -1564,6 +1570,110 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
         ...{ unitFile: "masked", files: { "WORK.released": undefined } },
       },
     ]),
+    // Dropped and created again by the guide itself, in the same second: nothing that Docker says of
+    // the volume changed, and the proof is gone all the same.
+    ...(
+      [
+        ["is the same for Docker", "same reservation, same instant"],
+        ["needs another check", `nada prova o verify deste ${NEW}`],
+      ] as const
+    ).map(
+      ([what, prints]): Hazard => ({
+        id: `a new database created again in the same second ${what}`,
+        ...{ after: "verify", step: "free the new volume", host: [], succeeds: false, prints },
+        typed: [
+          "free_restored\n",
+          [
+            ...["before=$(new_instance)", "drop_restored", "create_restored"],
+            '[ "$(new_instance)" = "$before" ]',
+            'echo "same reservation, same instant"',
+            ...["free_restored", ""],
+          ].join("\n"),
+        ],
+        ...{ lacks: "volume livre", files: { [VERIFIED]: null } },
+      })
+    ),
+    // --- the answer was right and the reading failed: it is a doubt, and a doubt changes nothing
+    ...(
+      [
+        ["the proof", "free the new volume", "cat", ".verified", 1, `verify deste ${NEW}`],
+        ["the new volume", "free the new volume", "docker", ofNew, 1, afterAnswer("docker")],
+        ["the reservation", "free the new volume", "sed", "-n 2p", 1, unreadMark],
+        ["the proof", "release", "cat", ".verified", 1, `verify deste ${NEW}`],
+        ["the new volume", "release", "docker", ofNew, 1, afterAnswer("docker")],
+        // One of them before it asks for the record of the switch, and the other with the origin.
+        ["the reservation", "release", "sed", "-n 2p", 1, unreadMark],
+        ["the origin in the reservation", "release", "sed", "-n 2p", 2, unreadMark],
+      ] as const
+    ).map(
+      ([what, step, late, args, use, prints]): Hazard => ({
+        id: `"${step}" is refused when reading ${what} fails after the right answer`,
+        ...{
+          after: step === "release" ? "free the new volume" : "verify",
+          step,
+          ...refused,
+          prints,
+        },
+        host: [...(step === "release" ? [{ env: envOf(NEW) }] : []), { late, args, use }],
+        ...{ unitFile: "masked", files: { "WORK.released": undefined } },
+      })
+    ),
+    {
+      id: "a release after the switch is refused when reading the reservation fails after the answer",
+      ...{ after: "free the new volume", step: "release", ...refused, prints: unreadMark },
+      host: [
+        ...[{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
+        { late: "sed", args: "-n 2p", use: 1 },
+      ],
+      unitFile: "masked",
+    },
+    ...(
+      [
+        ["files of the owner", "close the stack"],
+        ["load", "back to the origin"],
+        ["load", "abandon"],
+        ["discard", "remove the volume of the origin"],
+      ] as const
+    ).map(
+      ([after, step]): Hazard => ({
+        id: `"${step}" is refused when reading the reservation fails after the right answer`,
+        ...{ after, step, ...refused, prints: unreadMark },
+        host: [{ late: "sed", args: "-n 2p", use: 1 }],
+      })
+    ),
+    {
+      id: "a check leaves no proof when the last question about its volume fails after the answer",
+      ...{ after: "verify", step: "verify", succeeds: false, prints: afterAnswer("docker") },
+      host: [{ late: "docker", args: ofNew, use: 2 }],
+      files: { [VERIFIED]: null, [`${VERIFIED}.new`]: undefined },
+    },
+    // The same tools in the place of the real ones, without a failure: what refuses is the failure.
+    ...(
+      [
+        ["verify", "free the new volume", []],
+        ["free the new volume", "release", [{ env: envOf(NEW) }]],
+        [
+          "free the new volume",
+          "release",
+          [
+            ...[{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
+            ...[{ clear: `volume/${OLD}` }, { clear: `volumes/${OLD}` }],
+          ],
+        ],
+      ] as const
+    ).map(
+      ([after, step, host]): Hazard => ({
+        id: `"${step}" goes on when every reading ends well${host.length > 1 ? ", without the origin after the switch" : ""}`,
+        ...{ after, step, succeeds: true },
+        host: [
+          ...host,
+          { late: "cat", args: ".verified", use: 99 },
+          { late: "sed", args: "-n 2p", use: 99 },
+          { late: "docker", args: ofNew, use: 99 },
+        ],
+        ...(host.length > 1 ? { without: new RegExp(`${OLD}|^date`) } : {}),
+      })
+    ),
     // Whatever runs next may change what was checked, also when it is refused after it began.
     ...(
       [

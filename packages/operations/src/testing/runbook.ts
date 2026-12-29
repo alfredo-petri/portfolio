@@ -13,7 +13,6 @@ import {
   writeFileSync,
 } from "node:fs"
 import { spawnSync } from "node:child_process"
-import { randomUUID } from "node:crypto"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -93,6 +92,12 @@ const HOST_PATHS = {
 // volume, and the unit. Like the real ones, Docker accepts to create a volume that exists and creates
 // the ones that a container names, and systemd only sees a change of the unit files after it reads
 // them again, refuses to mask over a file, and only starts a stack whose volume it accepts.
+// Docker tells when it created a volume in seconds. Here, every volume that the guide creates is of the
+// same second, so nothing may take that instant for the identity of a volume. What is on the host
+// before the guide, and what somebody else creates again, are of other ones.
+const CREATED = "2026-01-02T03:04:05Z"
+const CREATED_BEFORE = "2025-06-07T08:09:10Z"
+const CREATED_BY_OTHERS = "2026-01-02T03:04:06Z"
 const STUB = `#!/usr/bin/env bash
 PATH=/usr/local/bin:/usr/bin:/bin
 # Like the real ones, it says so when it fails. Waiting for the database is quiet.
@@ -128,7 +133,7 @@ reload() { if [ -L "$unit" ]; then echo masked; elif [ -f "$unit" ]; then echo l
 volume() { # volume <name> [label]: a new one, with an empty root
   [ ! -e "$state/volume/$1" ] || return 0
   mkdir -p "$state/volume/$1/data" "$state/volumes/$1/_data"; echo "$2" > "$state/volume/$1/label"; echo 1777 > "$state/volume/$1/mode"
-  echo "created $(cat /proc/sys/kernel/random/uuid)" > "$state/volume/$1/created"; }
+  echo ${CREATED} > "$state/volume/$1/created"; }
 users() { # who mounts a volume
   ! has service-postgres || [ "$(get service-postgres)" != "$1" ] || echo id-postgres
   for file in "$state"/container/*; do [ ! -e "$file" ] || [ "$(head -n 1 "$file")" != "$1" ] || echo "id-\${file##*/}"; done; }
@@ -344,6 +349,21 @@ echo "bash: yes: command not found" >&2
 exit 127
 `
 
+// A tool that gives the right answer and only then fails, as with an error of the disk after what was
+// already read. Only one of the uses with these arguments fails, so nothing later notices it.
+const lateTool = (
+  tool: string,
+  real: string,
+  args: string,
+  use: number
+): string => `#!/usr/bin/env bash
+"${real}" "$@" || exit
+[[ " $* " == *"${args}"* ]] || exit 0
+echo >> "$RUNBOOK_ROOT/state/late-${tool}"
+[ "$(wc -l < "$RUNBOOK_ROOT/state/late-${tool}")" = ${use} ] || exit 0
+echo "${tool}: failed after its answer" >&2; exit 1
+`
+
 export type Call = { block: number; name: string; args: string[]; env: Record<string, string> }
 export type Outcome = {
   status: number | null
@@ -405,7 +425,7 @@ export const createHost = (): Host => {
   for (const name of ["backup-manifest.json", "database.dump.age", "baseline.json.age"]) {
     writeFileSync(join(root, LOCAL_BACKUP, name), `${name}\n`, { mode: 0o644 })
   }
-  addVolume({ root }, OLD_VOLUME)
+  addVolume({ root }, OLD_VOLUME, CREATED_BEFORE)
   const files: Record<string, string> = {
     "state/unit": "loaded\n",
     "state/enabled": "",
@@ -426,14 +446,20 @@ export const createHost = (): Host => {
   return { root }
 }
 // A volume with a database that nobody closed, as the stand-in for Docker keeps it.
-const addVolume = ({ root }: Host, name: string, label = "", mode = "1777"): void => {
+const addVolume = (
+  { root }: Host,
+  name: string,
+  created: string,
+  label = "",
+  mode = "1777"
+): void => {
   const directory = join(root, "state/volume", name)
   mkdirSync(join(directory, "data/18/docker"), { recursive: true })
   mkdirSync(join(root, "state/volumes", name, "_data"), { recursive: true })
   writeFileSync(join(directory, "data/.portfolio-database.lock"), "container 0123456789ab\n")
   writeFileSync(join(directory, "label"), `${label}\n`)
   writeFileSync(join(directory, "mode"), `${mode}\n`)
-  writeFileSync(join(directory, "created"), `created ${randomUUID()}\n`)
+  writeFileSync(join(directory, "created"), `${created}\n`)
 }
 const volumesOf = ({ root }: Host): Record<string, string> => {
   const volumes = join(root, "state/volume")
@@ -927,10 +953,10 @@ export const compareStep = (outcome: Outcome, expected: Expectation): string[] =
     }
   }
   const printed = outcome.stdout
+    .replace(new RegExp(`${CREATED}|${CREATED_BEFORE}`, "g"), "<created>")
     .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ/g, (instant) =>
       Math.abs(Date.parse(instant) - Date.now()) < 600_000 ? "<now>" : "<another time zone>"
     )
-    .replace(/created [0-9a-f-]{36}/g, "<created>")
     .split("\n")
     .filter((line) => line !== "")
   if (!isDeepStrictEqual(printed, expected.prints ?? []))
@@ -1039,7 +1065,16 @@ const applyDifference = (
   } else if ("move" in difference) renameSync(at(difference.move[0]), at(difference.move[1]))
   else if ("env" in difference) write(at("etc/portfolio.env"), difference.env)
   else if ("file" in difference) write(at(difference.file), "")
-  else if ("holder" in difference) {
+  else if ("late" in difference) {
+    const { late: tool, args, use } = difference
+    let real = `/usr/bin/${tool}`
+    if (STUBBED.includes(tool)) {
+      real = `$RUNBOOK_ROOT/bin/late/${tool}`
+      mkdirSync(at("bin/late"))
+      renameSync(at(`bin/${tool}`), at(`bin/late/${tool}`))
+    }
+    writeFileSync(at(`bin/${tool}`), lateTool(tool, real, args, use), { mode: 0o700 })
+  } else if ("holder" in difference) {
     const [, ...earlier] = readFileSync(at(CURRENT), "utf8").split("\n")
     if (earlier.join("") === "") rmSync(at(CURRENT))
     else write(at(CURRENT), earlier.join("\n"))
@@ -1062,7 +1097,7 @@ const applyDifference = (
       const [token] = readFileSync(at(`restoration/${id}.id`), "utf8").split("\n")
       return `portfolio.restoration=${token}`
     }
-    addVolume(host, volume, label === "own" ? own() : label, mode)
+    addVolume(host, volume, CREATED_BY_OTHERS, label === "own" ? own() : label, mode)
   } else if ("script" in difference) {
     const archived = at(archiveOf(difference.script))
     write(

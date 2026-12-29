@@ -524,7 +524,7 @@ O pacote [`@portfolio/operations`](../packages/operations/src/restoration.ts) co
 
 Um banco tem quatro testemunhas de uma eliminação: a linha de `app.erasure_registry`, a operação, o evento e a própria mensagem sem conteúdo. Qualquer uma pode se perder ou ser alterada, então ninguém lê o registro sozinho. `readKnownErasures` ([`known-erasures.ts`](../packages/operations/src/known-erasures.ts)) lê as quatro e as entrega, **cada uma como fonte separada**, à única união, `createErasureUnion` ([`erasure-merge.ts`](../packages/operations/src/erasure-merge.ts)). Escolher uma antes da união esconde o que as outras dizem.
 
-A mensagem sem conteúdo não tem pedido próprio. Se algum que a nomeia já consta `done`, nada muda. Senão, ela prova a eliminação pelo pedido aberto mais recente e, se todos foram negados, pelo último, na ordem do instante e do ID da operação. O lote leva esse pedido como `done`, com a contradição do registro no journal: só `pending` perderia para outro lote que o dá como negado, e a mensagem voltaria.
+A mensagem sem conteúdo não tem pedido próprio. Se algum que a nomeia já consta `done`, nada muda. Senão, ela prova a eliminação pelo pedido aberto mais recente e, se não há pedido aberto, pelo último, negado ou com falha, na ordem do instante e do ID da operação. O lote leva esse pedido como `done`, com a contradição do registro no journal: só `pending` perderia para outro lote que o dá como negado, e a mensagem voltaria.
 
 | Ponto | O que lê | Função |
 | --- | --- | --- |
@@ -661,7 +661,7 @@ Siga na ordem. Cada bloco é um subshell que carrega `~/portfolio-restore.sh` e 
 1. Nenhuma eliminação já feita volta. Entra na união tudo o que sabe de uma: todo lote válido e, no próprio backup, o registro, as operações, os eventos e as mensagens já sem conteúdo. Entre fontes que se contradizem, `done` sempre vence, com alerta `erasure-conflict`; data, sequência e origem nunca decidem. Uma operação que aponta duas mensagens é recusada. O `verify` compara o banco, pedido a pedido, com o que o `load` leu e o `merge` prometeu, e não com o registro do próprio banco.
 2. O banco ativo nunca é alvo, mesmo com caminhos ou URLs trocados. `load` só aceita banco vazio; `merge` e `verify`, só o banco que o `load` gravou; o descarte compara o identificador do cluster conectado com o dos dois diretórios.
 3. Nada é declarado descartado sem prova: identidade registrada, remoção iniciada depois da conferência e ausência gravada em disco no mesmo diretório.
-4. Toda dúvida recusa antes de mudar algo, sai com código diferente de zero e diz o que fazer. "Não existe" só vale com a ausência provada: uma consulta ao Docker, ao systemd ou ao disco que falha é dúvida.
+4. Toda dúvida recusa antes de mudar algo, sai com código diferente de zero e diz o que fazer. "Não existe" só vale com a ausência provada: uma consulta ao Docker, ao systemd ou ao disco que falha é dúvida, mesmo que ela tenha respondido antes de falhar.
 5. Segredo e dado pessoal entram só por arquivo `0600`, nunca por argumento, log ou erro. O Compose e o Docker repetem a linha de um arquivo que não entendem, e o Compose repete parte de um valor com `$`: o roteiro confere os arquivos antes e só diz onde está o erro.
 6. Duas restaurações nunca partilham nem sobrescrevem nada. Tudo deriva de `ID`, que é reservado no passo 1 e não se repete. Volume, rede e contêiner levam um rótulo com o segredo da reserva, e nada sem esse rótulo é reutilizado ou removido.
 7. O selo só sai da origem desta restauração, e só antes da troca, que é gravada antes de o banco novo receber a primeira conexão do stack. A origem de uma restauração já liberada nunca é reaberta, nem com `portfolio.env` apontando para ela.
@@ -768,7 +768,7 @@ active_volume() { # o volume que portfolio.service sobe, com o padrão e as regr
     refuse "portfolio.env: deixe PORTFOLIO_POSTGRES_VOLUME em uma linha só, sem aspas nem espaços" || return 1
   echo "$name"
 }
-origin_identity() { # distingue OLD de outro volume criado depois com o mesmo nome
+origin_identity() { # a data de criação de OLD, em segundos: outra data prova outro volume; a mesma, não
   [ "$LOST" = no ] || { echo lost; return; }
   dk volume inspect --format '{{.CreatedAt}}' "$OLD" ||
     refuse "não há volume $OLD, ou o Docker não respondeu: confira OLD; LOST=yes é só para perda total"
@@ -855,14 +855,17 @@ token() { # nunca vazio: duas leituras que falham não podem parecer iguais
   value=$(head -n 1 "$MARK") && [ -n "$value" ] || refuse "não deu para ler $MARK" || return 1
   echo "$value"
 }
-claimed() { # OLD e LOST são os da reserva, e OLD ainda é o mesmo volume
-  local identity
+claimed() { # OLD e LOST são os da reserva, e a data de OLD também; uma leitura que falha não vale
+  local identity reserved
   identity=$(origin_identity) || return 1
-  [ "$(sed -n 2p "$MARK")" = "$OLD $LOST $identity" ] ||
+  reserved=$(sed -n 2p "$MARK") || refuse "não deu para ler $MARK" || return 1
+  [ "$reserved" = "$OLD $LOST $identity" ] ||
     refuse "$OLD não é a origem que a restauração $ID reservou"
 }
 reserved_here() { # OLD e LOST são os da reserva; não pergunta nada sobre a origem
-  [[ $(sed -n 2p "$MARK") == "$OLD $LOST "* ]] ||
+  local reserved
+  reserved=$(sed -n 2p "$MARK") || refuse "não deu para ler $MARK" || return 1
+  [[ $reserved == "$OLD $LOST "* ]] ||
     refuse "$OLD não é a origem que a restauração $ID reservou"
 }
 signature() { # a linha desta restauração em CURRENT
@@ -1200,7 +1203,7 @@ stage() { # restore-backup sobre o banco novo; só estado, trava e auditoria sã
     "state backup config erasures hold local rejected identity.txt inventory.json authorization.json" \
     dist/cli/restore-backup.js "$@"
 }
-new_instance() { # distingue $NEW de outro volume criado depois com o mesmo nome e rótulo
+new_instance() { # a reserva e a data de $NEW, em segundos: não é um identificador único
   local secret created
   secret=$(token) && created=$(dk volume inspect --format '{{.CreatedAt}}' "$NEW") || return 1
   [ -n "$created" ] || refuse "o Docker não disse quando criou $NEW" || return 1
@@ -1210,17 +1213,18 @@ unverify() { # antes de cada job e de criar ou apagar o banco: o verify anterior
   rm -f "$VERIFIED" "$VERIFIED.new" && sync "${VERIFIED%/*}"
 }
 verify_restored() { # o único que deixa a prova que free_restored e release exigem; pode repetir
-  local instance
+  local instance after
   unverify && instance=$(new_instance) || return 1
   # Ele só sai com zero depois de gravar a própria auditoria.
   stage verify || return 1
-  [ "$(new_instance)" = "$instance" ] || refuse "$NEW mudou durante o verify" || return 1
+  after=$(new_instance) || return 1
+  [ "$after" = "$instance" ] || refuse "$NEW mudou durante o verify" || return 1
   echo "$instance" > "$VERIFIED.new" && sync "$VERIFIED.new" && mv "$VERIFIED.new" "$VERIFIED" && sync "${VERIFIED%/*}"
 }
-verified() { # nada rodou no banco novo depois do verify, e ele é o mesmo
-  local instance
+verified() { # nenhum bloco mexeu no banco novo depois do verify; uma leitura que falha não prova nada
+  local instance proof
   instance=$(new_instance) || return 1
-  [ "$(cat "$VERIFIED")" = "$instance" ] || refuse "nada prova o verify deste $NEW: repita o passo 8"
+  proof=$(cat "$VERIFIED") && [ "$proof" = "$instance" ] || refuse "nada prova o verify deste $NEW: repita o passo 8"
 }
 recompose() { # restore-backup recompose; o banco novo só dá o relógio
   database_job "$OPS_IMAGE" "restore target" \
@@ -1714,7 +1718,7 @@ verify_restored
 )
 ```
 
-Só libere tráfego depois de `restoration verify completed`. Se tudo confere e a auditoria do próprio `verify` foi gravada, o bloco escreve em `VERIFIED` a reserva e o instante em que o Docker criou o volume, e os dois blocos seguintes recusam sem essa prova. Ela só vale para este banco e enquanto nada mais rodar: cada job, `create_restored` e `drop_restored` a apagam antes de começar, inclusive outro `verify` e um `merge --dry-run` que recusa. Se depois do `verify` você repetir qualquer etapa, repita o `verify` por último. Não crie nem copie `VERIFIED` à mão.
+Só libere tráfego depois de `restoration verify completed`. Se tudo confere e a auditoria do próprio `verify` foi gravada, o bloco escreve em `VERIFIED` a reserva e o instante em que o Docker criou o volume, e os dois blocos seguintes recusam sem essa prova. Ela só vale enquanto nada mais rodar: cada job, `create_restored` e `drop_restored` a apagam antes de começar, inclusive outro `verify` e um `merge --dry-run` que recusa. É essa remoção que impede a prova de passar para um banco recriado. A data que o Docker guarda está em segundos e não identifica um volume: dois podem ter o mesmo nome, rótulo e data. Por isso, a garantia vale para um bloco por vez, e só com as funções do script. Não remova, recrie nem troque o volume por fora do roteiro: se a troca mantiver os três, nada a denuncia. Se depois do `verify` você repetir qualquer etapa, repita o `verify` por último. Não crie nem copie `VERIFIED` à mão.
 
 A liberação troca o [volume ativo](#volume-ativo-do-postgresql) de `portfolio.service`. Pare e remova o contêiner avulso, mantendo o volume. A unidade recusa um volume que outro contêiner monta, mesmo parado:
 
