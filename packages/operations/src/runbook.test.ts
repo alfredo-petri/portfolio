@@ -28,6 +28,7 @@ import {
   readRunbook,
   rehearse,
   runScript,
+  UNFINISHED,
   type Rehearsal,
 } from "./testing/runbook.ts"
 
@@ -180,6 +181,75 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       for (const scenario of [...lost, last]) {
         expect(await runScenario(rehearsal, scenario)).toEqual([])
       }
+    },
+    TIMEOUT
+  )
+
+  // Calls itself until the level that it gets, and never more than 40: it ends with or without a limit.
+  const nested = async (levels: 20 | 40, tools?: number) => {
+    const host = createHost()
+    try {
+      const script = [
+        ...["(", "set -eu", "level=0"],
+        `down() { level=$((level + 1)); [ "$level" -lt ${levels} ] || return 0; down; }`,
+        ...["down", 'echo "reached $level"', ")", ""],
+      ].join("\n")
+      const { status, stdout, stderr } = await runScript(host, script, { failTool: tools })
+      const isRefused = stderr.includes("down: maximum function nesting level exceeded (20)")
+      return { status, stdout: stdout.trim(), isRefused }
+    } finally {
+      dropHost(host)
+    }
+  }
+  const FITS = { status: 0, stdout: "reached 20", isRefused: false }
+  const REFUSED = { status: 1, stdout: "", isRefused: true }
+
+  it.each([undefined, 0])(
+    "ends a function that calls itself without an end (tools: %s)",
+    async (tools) => {
+      expect(await nested(20, tools)).toEqual(FITS)
+      expect(await nested(40, tools)).toEqual(REFUSED)
+    }
+  )
+
+  it(
+    "tells by what it runs a compose that calls itself",
+    async () => {
+      // Before any mistake that has no end of its own.
+      expect(await nested(40)).toEqual(REFUSED)
+      const label = 'compose: without the word: «dk» compose "${options[@]}" "$@"'
+      const [job, ...others] = jobsOf(guide, rehearsal).filter((one) => one.label === label)
+      expect([job?.class, others]).toEqual(["harmful", []])
+      const [step] = job!.scenarios
+      expect(step).toEqual({ cycle: CYCLES[0], id: "final export" })
+      const options = String.raw`docker compose --project-name \S+ [^"]* --profile jobs`
+
+      // The third command fails, so both texts end by themselves: it is the export, and never a second
+      // validation of the files.
+      const third = {
+        ...{ id: "the third command fails", after: "close the stack", step: step!.id },
+        ...{ host: [{ mark: "fail-at", value: "3" }], succeeds: false },
+        calls: new RegExp(`^${options} run --rm --no-deps erasure-export$`),
+      }
+      expect(await rehearsal.check({}, third.step, third)).toEqual([])
+      expect(await rehearsal.check(job!.change, third.step, third)).toEqual([
+        `does not call ${third.calls}`,
+      ])
+
+      // The pair of the sweep, which only the limit ends. The message of bash is not enough.
+      expect(await runScenario(rehearsal, step!)).toEqual([])
+      const found = await runScenario(rehearsal, step!, job!.change)
+      expect(found).not.toContain(UNFINISHED)
+      expect(found).toContainEqual(expect.stringMatching(/^exit 1: /))
+      expect(found.find((text) => text.startsWith("call "))).toMatch(
+        new RegExp(
+          `^call 2: \\{"call":"${options} config --quiet"\\}, not \\{"call":"${options} run --rm --no-deps erasure-export"\\}$`
+        )
+      )
+      const [verdict] = await runMutants(rehearsal, [{ ...job!, scenarios: [step!] }])
+      expect(evidenceOf(verdict!, "sweep", { index: 1, total: 1 })).toMatch(
+        / pairs=1\/1 repeated=0 deadline=no witness=step\/1\/5$/
+      )
     },
     TIMEOUT
   )

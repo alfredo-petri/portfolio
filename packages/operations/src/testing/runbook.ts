@@ -573,6 +573,9 @@ export const runScript = async (
         HOME: join(root, "home"),
         ...{ HISTFILE: "/dev/null", PS1: "", PS2: "" },
         RUNBOOK_ROOT: root,
+        // A function that a mistake makes call itself ends here, with an error of bash, and not at the
+        // deadline. The right text fits with room to spare.
+        FUNCNEST: "20",
         TZ: "Asia/Tokyo",
       },
     }
