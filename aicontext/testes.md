@@ -4,7 +4,7 @@
 
 **A CI decide.** A suíte completa roda só no GitHub. Localmente roda só o que a etapa tocou, e uma revisão se apoia no resultado da CI do SHA revisado.
 
-Para o site público, a [matriz proposta da P4](../specs/005-site-publico.md#8-matriz-de-testes) distribui os aceites por fatia. O [roteiro de CA-34](../specs/005-site-publico.md#roteiro-de-acessibilidade-e-movimento) complementa as provas atuais de tema, hidratação e foco com navegação assimétrica e movimento estático, normal e reduzido. As medições com conteúdo fictício complementam as da imagem real.
+Para o site público, a [matriz da P4](../specs/005-site-publico.md#8-matriz-de-testes) distribui os aceites por fatia. O [roteiro de CA-34](../specs/005-site-publico.md#roteiro-de-acessibilidade-e-movimento) complementa as provas atuais de tema, hidratação e foco com navegação assimétrica e movimento estático, normal e reduzido. As medições com conteúdo fictício complementam as da imagem real.
 
 Todo arquivo de teste pertence a exatamente um projeto e é executado por exatamente uma parte, salvo as divisões declaradas abaixo. O catálogo fica em [`scripts/suite-projects.mts`](../scripts/suite-projects.mts), que também define quantas partes cada projeto tem e o que cada um exige; a [configuração do Vitest](../vitest.config.mts), os comandos locais, a matriz da CI e o job final leem esse mesmo arquivo. `pnpm test:list` mostra cada arquivo e sua parte, e as durações medidas na CI ficam em [`suite-durations.json`](../scripts/suite-durations.json).
 
@@ -163,7 +163,7 @@ A CI usa `docker pull` só para o `postgres:18-alpine` fixado por digest que os 
 
 Testar o que uma pessoa ou consumidor observa. Não testar texto estático, CSS trivial, componentes sem comportamento ou cópias da implementação. Corrigir bugs com teste de regressão. Quando o DOM simulado não representar o comportamento, usar navegador real.
 
-Na [P4 em revisão, CA-28 e CA-46](../specs/005-site-publico.md#ciclos-de-ca-28-e-ca-46), separar operador, inventário independente e VPS. Em T31, destruir o host intermediário sem abrir o blog e restaurar em host limpo. Em T41, inverter a ordem entre retirada e barreira (CA-45) e cortar a comunicação dos dois lados de `$DONE`, inclusive na retomada. Provar que pacote e inventário antigos concordantes não autorizam abertura, que correções de termos e retiradas sobrevivem e que os demais serviços se recuperam com os controles da 004. Medir RPO e RTO, incluindo a conferência e o TTL integral.
+Na [P4, CA-28 e CA-46](../specs/005-site-publico.md#ciclos-de-ca-28-e-ca-46), separar operador, inventário independente e VPS. Em T31, destruir o host intermediário sem abrir o blog e restaurar em host limpo. Em T41, inverter a ordem entre retirada e barreira (CA-45) e cortar a comunicação dos dois lados de `$DONE`, inclusive na retomada. Provar que pacote e inventário antigos concordantes não autorizam abertura, que correções de termos e retiradas sobrevivem e que os demais serviços se recuperam com os controles da 004. Medir RPO e RTO, incluindo a conferência e o TTL integral.
 
 Pausar a [leitura por slug](../specs/005-site-publico.md#limites-de-ca-39) após verificar o canal e antes de resolver o slug. Uma escrita confirmada no banco ainda sem consolidação externa não pode aparecer na resposta ou no cache. Medir os [prazos de CA-12](../specs/005-site-publico.md#visibilidade-de-ca-12) também após correção de termo, a frio e a quente.
 

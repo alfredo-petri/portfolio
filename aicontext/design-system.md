@@ -24,7 +24,7 @@ No padrão inicial, usar `border border-border bg-card rounded-lg p-4 md:p-6` no
 
 ## Direção alpina da P4
 
-Direção escolhida para o site público, com [spec e plano em revisão](../specs/005-site-publico.md#7-acessibilidade-e-desempenho). Na abertura da Home, uma composição original de montanhas e neve mostra uma trilha com marcos até o cume. Usar Geist Sans e Mono, planos Zinc e um único acento ciano pelos tokens atuais, nos dois temas. Reservar o ciano de baixo contraste para detalhes decorativos. Morpheus fica para a P5.
+Direção escolhida para o site público, com [spec e plano aprovados](../specs/005-site-publico.md#7-acessibilidade-e-desempenho). Na abertura da Home, uma composição original de montanhas e neve mostra uma trilha com marcos até o cume. Usar Geist Sans e Mono, planos Zinc e um único acento ciano pelos tokens atuais, nos dois temas. Reservar o ciano de baixo contraste para detalhes decorativos. Morpheus fica para a P5.
 
 Em Experiência e Projetos, retomar discretamente a trilha sem competir com datas, filtros e links. Contato encerra o percurso sem sugerir que uma mensagem foi enviada. Em Sobre e nos artigos, preservar a coluna de leitura. A metáfora não cria etapas de navegação nem muda rotas, telas ou ordem das seções.
 
@@ -40,12 +40,12 @@ Toda listagem e operação assíncrona acima de 200 ms exige carregamento contex
 
 | Componente | Local e tipo | Responsabilidade e entradas |
 | --- | --- | --- |
-| BaseLayout | [layout](../apps/web/src/layouts/BaseLayout.astro), Astro | Página localizada: `locale`, `routeId`; `html[lang]`, cabeçalho, `main#main` e rodapé |
+| BaseLayout | [layout](../apps/web/src/layouts/BaseLayout.astro), Astro | Página localizada: `locale`, `routeId`; lê as páginas publicadas do conteúdo; `html[lang]`, cabeçalho, `main#main` e rodapé |
 | BaseHead | [componente](../apps/web/src/components/BaseHead.astro), Astro | Charset, script inline de tema (primeiro script, bloqueante), viewport, favicon, fontes e `<meta name="version">` (R20) em toda página, inclusive a 404 |
-| SeoHead | [componente](../apps/web/src/components/SeoHead.astro), Astro | `locale`, `routeId`; título, descrição, canonical, `hreflang` com `x-default`, Open Graph, Twitter Card, JSON-LD `WebSite` e `noindex` fora de produção |
+| SeoHead | [componente](../apps/web/src/components/SeoHead.astro), Astro | `locale`, `routeId`, `equivalents`, `image?`; título, descrição, canonical, `hreflang` só das versões publicadas, Open Graph, Twitter Card, imagem social com descrição, JSON-LD `WebSite` na Home e `noindex` fora de produção |
 | SkipLink | [componente](../apps/web/src/components/SkipLink.astro), Astro | `locale`; primeiro foco da página, leva a `main#main` |
-| SiteHeader | [componente](../apps/web/src/components/SiteHeader.astro), Astro | `locale`, `routeId`, slot `actions`; navegação principal e alternador de idioma |
-| LanguageSwitcher | [componente](../apps/web/src/components/LanguageSwitcher.astro), Astro, sem JS | `locale`, `routeId`; link para a mesma rota no outro idioma, com `hreflang` e `lang` |
+| SiteHeader | [componente](../apps/web/src/components/SiteHeader.astro), Astro | `locale`, `routeId`, `pages`, slot `actions`; Home, alternador, ações e, depois deles, os links das páginas publicadas no idioma, com `aria-current`. Avisa quando a página não tem tradução |
+| LanguageSwitcher | [componente](../apps/web/src/components/LanguageSwitcher.astro), Astro, sem JS | `locale`, `target`, `describedBy?`; link para o equivalente ou, sem ele, para a saída que o texto nomeia, com `hreflang` e `lang` |
 | HomeContent | [componente](../apps/web/src/components/HomeContent.astro), Astro | `locale`; conteúdo da Home |
 | ThemeToggle | [ilha](../apps/web/src/theme/ThemeToggle.tsx), React `client:load` | `labels` (`label`, `light`, `dark`, `system`); menu de rádio Radix com o [hook](../apps/web/src/theme/use-theme.ts) `useTheme` |
 | Button, DropdownMenu | [ui](../apps/web/src/components/ui/), shadcn/ui (Radix) | Primitivos gerados pelo CLI do shadcn; variantes `default`, `ghost` e tamanhos, entre outras. O foco usa `outline-foreground`; os itens do menu usam contorno interno e não animam o contorno |
