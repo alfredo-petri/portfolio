@@ -1,6 +1,6 @@
 // Runs only inside the disposable container of origin-isolation.int.test.ts. Every path lives under
 // the anonymous volume mounted at /data; each scenario prints one JSON line with what happened.
-import { spawn, spawnSync } from "node:child_process"
+import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
 import {
   chmodSync,
@@ -31,6 +31,7 @@ import {
   recoverLegacyOriginIdentity,
   registerIsolatedOrigin,
 } from "../origin-isolation.ts"
+import { beside, requireRegistered } from "./origin-isolation-steps.ts"
 
 const REGISTERED_AT = "2026-12-24T10:00:00.000Z"
 const DISCARDED_AT = "2027-01-02T10:00:00.000Z"
@@ -287,7 +288,7 @@ for (const [name, scenario] of Object.entries(scenarios)) {
   scenario.prepare?.(late)
   const overlay = name === "active-is-overlay-with-layer-inside-origin"
   if (overlay) scenario.connect(late)
-  else await register(name, late)
+  else requireRegistered(`${name}-late`, await register(name, late))
   if (!overlay) scenario.connect(late)
   // The recorded identity always matches the directory now at the path, so the only barrier left
   // is the isolation check. The recovery starts from a legacy state without identity.
@@ -350,7 +351,7 @@ symlinkSync(legitimate.active, join(legitimate.origin, "link-to-active"))
 tmpfs(join(legitimate.root, "unrelated"))
 bind(join(legitimate.active, "base"), join(legitimate.root, "active-alias"))
 const activeBefore = digest(legitimate.active)
-const registered = await register("legitimate", legitimate)
+requireRegistered("legitimate", await register("legitimate", legitimate))
 const discarded = await discardIsolatedOrigin({
   directory: legitimate.state,
   originId: ORIGIN_ID,
@@ -361,7 +362,7 @@ const discarded = await discardIsolatedOrigin({
 results.push({
   name: "legitimate",
   phase: "discard",
-  outcome: registered === "registered" && discarded.discarded ? "discarded" : registered,
+  outcome: discarded.discarded ? "discarded" : discarded.reason,
   intact: activeBefore === digest(legitimate.active),
   leftovers: readdirSync(legitimate.root).sort(),
 })
@@ -439,65 +440,54 @@ for (const [name, prepare] of Object.entries(races)) {
 // same path of this namespace is an unrelated empty directory.
 const magic = withPlace("magic-link")
 put(join(magic.origin, "18/docker/base/1/2619"), "active rows")
-const other = spawn(
-  "unshare",
+await beside(
   [
-    "--mount",
-    "sh",
-    "-c",
-    'mount --bind "$1" "$2" && echo ready && exec sleep 60',
-    "sh",
-    join(magic.origin, "18/docker"),
-    magic.active,
+    "unshare",
+    ...["--mount", "sh", "-c", 'mount --bind "$1" "$2" && echo ready && exec sleep 60', "sh"],
+    ...[join(magic.origin, "18/docker"), magic.active],
   ],
-  { stdio: ["ignore", "pipe", "inherit"] }
+  async (other) => {
+    results.push({
+      name: "active-through-another-process-root",
+      phase: "discard",
+      outcome: inspectOriginIsolation({
+        targetPath: magic.origin,
+        activePath: `/proc/${other.pid}/root${magic.active}`,
+        stateDirectory: magic.state,
+      }),
+      intact: true,
+    })
+  }
 )
-await new Promise((ready) => other.stdout.once("data", ready))
-results.push({
-  name: "active-through-another-process-root",
-  phase: "discard",
-  outcome: inspectOriginIsolation({
-    targetPath: magic.origin,
-    activePath: `/proc/${other.pid}/root${magic.active}`,
-    stateDirectory: magic.state,
-  }),
-  intact: true,
-})
-other.kill("SIGKILL")
 
 // A container that still uses the origin has its own mount table.
 const foreign = withPlace("foreign-namespace")
 put(join(foreign.active, "base/1/2619"), "active rows")
 put(join(foreign.origin, "18/docker/base/1/2619"), "rows in use elsewhere")
-await register("foreign-namespace", foreign)
-const container = spawn(
-  "unshare",
+requireRegistered("foreign-namespace", await register("foreign-namespace", foreign))
+await beside(
   [
-    "--mount",
-    "sh",
-    "-c",
-    'mount --bind "$1" /mnt && echo ready && exec sleep 60',
-    "sh",
+    "unshare",
+    ...["--mount", "sh", "-c", 'mount --bind "$1" /mnt && echo ready && exec sleep 60', "sh"],
     join(foreign.origin, "18"),
   ],
-  { stdio: ["ignore", "pipe", "inherit"] }
+  async () => {
+    const before = digest(foreign.origin)
+    const discard = await discardIsolatedOrigin({
+      directory: foreign.state,
+      originId: ORIGIN_ID,
+      clock: clock(DISCARDED_AT),
+      activeTargetPath: foreign.active,
+      confirmation,
+    })
+    results.push({
+      name: "origin-mounted-in-another-namespace",
+      phase: "discard",
+      outcome: discard.discarded ? "discarded" : discard.reason,
+      intact: before === digest(foreign.origin),
+    })
+  }
 )
-await new Promise((ready) => container.stdout.once("data", ready))
-const foreignBefore = digest(foreign.origin)
-const foreignDiscard = await discardIsolatedOrigin({
-  directory: foreign.state,
-  originId: ORIGIN_ID,
-  clock: clock(DISCARDED_AT),
-  activeTargetPath: foreign.active,
-  confirmation,
-})
-results.push({
-  name: "origin-mounted-in-another-namespace",
-  phase: "discard",
-  outcome: foreignDiscard.discarded ? "discarded" : foreignDiscard.reason,
-  intact: foreignBefore === digest(foreign.origin),
-})
-container.kill("SIGKILL")
 
 // Official PostgreSQL 18 layout: the volume holds <version>/docker, and only the last directory
 // belongs to the server user.
@@ -555,7 +545,7 @@ const registerLayout = async (
   name: string,
   targetPath: string,
   overrides: Partial<Parameters<typeof registerIsolatedOrigin>[0]> = {}
-): Promise<void> => {
+): Promise<string> => {
   let outcome = "registered"
   try {
     await registerIsolatedOrigin({
@@ -574,6 +564,7 @@ const registerLayout = async (
     stateWritten: existsSync(stateFile(layout)),
     intact: true,
   })
+  return outcome
 }
 
 // Both paths swapped by the operator, with the active server running and without its lock file.
@@ -589,7 +580,7 @@ await registerLayout("swapped-paths-without-lock-file", activeData, swapped)
 writeFileSync(lockFile, lockContent, { mode: 0o600 })
 chownSync(lockFile, POSTGRES_UID, POSTGRES_UID)
 
-await registerLayout("official-layout", originData)
+requireRegistered("official-layout", await registerLayout("official-layout", originData))
 
 startCluster(originData)
 await attempt("origin-server-running", {}, join(originData, "PG_VERSION"))
@@ -599,25 +590,20 @@ await attempt("origin-server-killed")
 unlinkSync(join(originData, "postmaster.pid"))
 
 // Another container mounts the volume that contains the data directory.
-const volumeUser = spawn(
-  "unshare",
+await beside(
   [
-    "--mount",
-    "sh",
-    "-c",
+    "unshare",
+    ...["--mount", "sh", "-c"],
     'mount --bind "$1" /mnt && umount -l /data && echo ready && exec sleep 60',
-    "sh",
-    layout.origin,
+    ...["sh", layout.origin],
   ],
-  { stdio: ["ignore", "pipe", "inherit"] }
+  async () => {
+    await attempt("origin-volume-mounted-elsewhere")
+    await registerLayout("volume-mounted-elsewhere", originData, {
+      directory: join(layout.root, "other-state"),
+    })
+  }
 )
-await new Promise((ready) => volumeUser.stdout.once("data", ready))
-await attempt("origin-volume-mounted-elsewhere")
-await registerLayout("volume-mounted-elsewhere", originData, {
-  directory: join(layout.root, "other-state"),
-})
-volumeUser.kill("SIGKILL")
-await new Promise((ended) => volumeUser.once("exit", ended))
 
 await attempt("active-path-of-another-cluster", { activeSystemIdentifier: "1" })
 await attempt("origin-is-the-connected-cluster", { activeSystemIdentifier: originId })
