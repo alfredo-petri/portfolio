@@ -241,6 +241,7 @@ describe("content that fails the build with the path of the field", () => {
     ["plain", "SENTINEL"],
     ["with a line break", "SENTINEL\nprofile.json: forged"],
     ["with a terminal sequence", "\u001b[31mSENTINEL\u0007"],
+    ["with a lone escape", "SENTINEL\u001b"],
     ["with a direction override", "\u202eSENTINEL"],
     ["with a path", "SENTINEL.en.headline"],
     ["named like the prototype", "__proto__"],

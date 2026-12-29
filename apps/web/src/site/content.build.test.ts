@@ -32,7 +32,8 @@ afterAll(() => rmSync(TMP, { recursive: true, force: true }))
 const buildCopy = (
   name: string,
   files: Partial<ReturnType<typeof emptyContent>>,
-  edit: (app: string) => void = () => {}
+  edit: (app: string) => void = () => {},
+  colors?: "FORCE_COLOR" | "NO_COLOR"
 ) => {
   const app = join(TMP, name, "apps", "web")
   rmSync(join(TMP, name), { recursive: true, force: true })
@@ -48,12 +49,15 @@ const buildCopy = (
   }
   edit(app)
   const env = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
+    Object.entries(process.env).filter(
+      ([key]) => !BUILD_KEYS.includes(key) && !(colors && /^(?:FORCE|NO)_COLOR$/.test(key))
+    )
   )
   const result = spawnSync(join(app, "node_modules/.bin/astro"), ["build"], {
     cwd: app,
     env: {
       ...env,
+      ...(colors ? { [colors]: "1" } : {}),
       ASTRO_TELEMETRY_DISABLED: "1",
       WEB_ADAPTER: "node",
       PUBLIC_ORIGIN: ORIGIN,
@@ -108,6 +112,13 @@ const hreflangs = (html: string) =>
 
 // Joined here because Tailwind also reads this file.
 const UTILITY_CLASS = ["snap", "mandatory"].join("-")
+
+const ESCAPE = "\u001b"
+// Astro colors its own messages in some terminals and in the CI, but never with this sequence. It
+// also removes complete sequences from an error, so the text ends its line with a lone escape, which
+// Astro prints. The schema test compares the message before Astro changes it.
+const HOSTILE_COLOR = "[38;5;213m"
+const HOSTILE_TEXT = `SENTINEL${ESCAPE}${HOSTILE_COLOR}${ESCAPE}\nforged`
 
 describe("builds with invented content", () => {
   it("does not link, list or print content whose page does not exist yet", () => {
@@ -175,28 +186,40 @@ describe("builds with invented content", () => {
     expect(output).toContain("/pt-br/sobre is published but was not built")
   }, 90_000)
 
-  it.each([
+  it.each<[string, (text: string) => string, string]>([
     [
       "a syntax error",
-      '{\n  "en": SENTINEL,\n  "pt-BR": null\n}\n',
+      (text) => `{\n  "en": ${text},\n  "pt-BR": null\n}\n`,
       "profile.json: is not valid JSON at line 2, column 9",
     ],
     [
       "a key that forges a line and colors the terminal",
-      '{"en": null, "pt-BR": null, "SENTINEL\\u001b[31m\\nforged": "SENTINEL"}',
+      (text) => `{"en": null, "pt-BR": null, ${JSON.stringify(text)}: "SENTINEL"}`,
       "profile.json: has an unknown key (number 3 of 3)",
     ],
   ])(
     "fails without printing any text of a file with %s",
-    (_name, text, problem) => {
-      const { app, status, output } = buildCopy("private-text", {}, (copy) =>
-        writeFileSync(join(copy, "content/profile.json"), text)
-      )
-      expect(status).not.toBe(0)
-      expect(output).toContain(problem)
-      expect(output).not.toMatch(/SENTINEL|forged/)
-      expect(output).not.toContain("\u001b[31m")
-      expect(existsSync(join(app, "dist/client/index.html"))).toBe(false)
+    (_name, fileWith, problem) => {
+      for (const colors of ["FORCE_COLOR", "NO_COLOR"] as const) {
+        const buildWith = (text: string) => {
+          const write = (copy: string) =>
+            writeFileSync(join(copy, "content/profile.json"), fileWith(text))
+          const { app, status, output } = buildCopy("private-text", {}, write, colors)
+          expect(status, colors).not.toBe(0)
+          expect(existsSync(join(app, "dist/client/index.html")), colors).toBe(false)
+          return output
+        }
+        const harmless = buildWith("plain")
+        expect(harmless.includes(ESCAPE), colors).toBe(colors === "FORCE_COLOR")
+        expect(harmless, colors).not.toContain(HOSTILE_COLOR)
+
+        const hostile = buildWith(HOSTILE_TEXT)
+        expect(hostile.split("\n"), colors).toContain(`  ${problem}`)
+        expect(hostile, colors).not.toMatch(/SENTINEL|forged/)
+        expect(hostile, colors).not.toContain(HOSTILE_COLOR)
+        // The same defect prints the same bytes, so not even a lone control character came through.
+        expect(hostile, colors).toBe(harmless)
+      }
     },
     90_000
   )
