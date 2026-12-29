@@ -4,15 +4,16 @@ import { fileURLToPath } from "node:url"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import {
+  countsOf,
+  describeVerdict,
   everyScenarioOf,
   FAILURES,
-  HARMLESS,
-  harmlessRuleOf,
   inParallel,
+  isExpected,
   isFullSweep,
-  placesOf,
-  subsetOf,
   jobsOf,
+  oneIn,
+  placesOf,
   reachOf,
   runMutants,
   runScenario,
@@ -20,10 +21,14 @@ import {
   shardFrom,
   shardOf,
   STEPS,
+  subsetOf,
   textOf,
   toolScenariosOf,
+  unprovenExcuses,
   type Job,
+  type MutantClass,
   type Scenario,
+  type Verdict,
 } from "./testing/runbook-mutants.ts"
 import { blockOf, readRunbook, rehearse, type Rehearsal } from "./testing/runbook.ts"
 
@@ -38,22 +43,38 @@ const IS_COMPLETE = process.env.PORTFOLIO_RUNBOOK_MUTANTS === "all"
 const COMPLETE_TIMEOUT = 7_200_000
 
 // Takes minutes, so it stays out of the unit suite: thousands of wrong versions of the guide, each one
-// run like the right one in runbook.test.ts, for two restorations in a row.
+// run like the right one in runbook.test.ts, for two restorations in a row. The class of each one is
+// decided before it runs, and runbook-classes.test.ts proves the structural ones by the text alone.
 describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   let rehearsal: Rehearsal
   const { sh } = readRunbook(guide)
   let jobs: Job[]
-  let harmful: Job[]
-  let harmless: Job[]
   let every: Scenario[]
-  let selected: Job[]
+  const of = (name: MutantClass): Job[] => jobs.filter((job) => job.class === name)
+  const shard = shardFrom(process.env)
+  const say = (text: string): void => {
+    process.stderr.write(`runbook mutants, part ${shard.index} of ${shard.total}: ${text}\n`)
+  }
+  // At once, because a part that the deadline of the job stops reports nothing at the end.
+  const onVerdict = (verdict: Verdict): void => {
+    if (!isExpected(verdict)) say(`UNEXPECTED ${describeVerdict(verdict)}`)
+    else if (verdict.byDeadline) say(describeVerdict(verdict))
+  }
+  const unexpected = (verdicts: readonly Verdict[]): string[] =>
+    verdicts
+      .filter((verdict) => !isExpected(verdict))
+      .map(describeVerdict)
+      .sort()
+  const runsOf = (verdicts: readonly Verdict[]): number =>
+    verdicts.reduce((total, { runs }) => total + runs, 0)
   beforeAll(async () => {
     rehearsal = await rehearse(guide)
     every = [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES]
     jobs = jobsOf(guide, rehearsal)
-    harmful = jobs.filter(({ mutant }) => harmlessRuleOf(mutant.label) === undefined)
-    harmless = jobs.filter(({ mutant }) => harmlessRuleOf(mutant.label) !== undefined)
-    selected = isFullSweep(process.env) ? jobs : subsetOf(harmful)
+    const { structural, harmful, equivalent } = countsOf(jobs)
+    say(
+      `${jobs.length} in all: ${structural} structural, ${harmful} harmful, ${equivalent} equivalent`
+    )
   }, TIMEOUT)
   afterAll(() => rehearsal?.dispose())
 
@@ -74,7 +95,7 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
 
   // A mutant only runs the scenarios that reach its function, found by the text. What each scenario
   // really runs, also through a trap, a variable or an argument, must be among them.
-  it.runIf(shardFrom(process.env).index === 1)(
+  it.runIf(shard.index === 1)(
     "knows every function that each scenario runs",
     async () => {
       const reach = reachOf(guide)
@@ -94,19 +115,21 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   )
 
   it("leaves no mutant out when the work is divided", () => {
+    const ids = (list: readonly Job[]): string[] => list.map(({ id }) => id).sort()
+    expect(new Set(ids(jobs)).size).toBe(jobs.length)
+    expect(ids([...of("structural"), ...of("harmful"), ...of("equivalent")])).toEqual(ids(jobs))
     for (const total of [1, 2, 3, 4, 7, 16]) {
-      const parts = Array.from({ length: total }, (_, at) => {
-        const env = {
+      const parts = Array.from({ length: total }, (_, at) =>
+        shardFrom({
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(at + 1),
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: String(total),
-        }
-        return shardOf(harmful, shardFrom(env))
-      })
-      const labels = parts.flat().map(({ mutant }) => mutant.text)
-      expect(labels).toHaveLength(harmful.length)
-      expect(new Set(labels)).toEqual(new Set(harmful.map(({ mutant }) => mutant.text)))
+        })
+      )
+      for (const list of [of("harmful"), of("equivalent")]) {
+        expect(ids(parts.flatMap((part) => shardOf(list, part)))).toEqual(ids(list))
+      }
     }
-    expect(shardOf(harmful, shardFrom({}))).toEqual(harmful)
+    expect(shardOf(jobs, shardFrom({}))).toEqual(jobs)
     for (const [index, total] of [
       ["0", "2"],
       ["3", "2"],
@@ -127,24 +150,20 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   it(
     "sees every removal, exchange and change of order",
     async () => {
-      const shard = shardFrom(process.env)
-      const mine = shardOf(isFullSweep(process.env) ? harmful : selected, shard)
-      const { survived, runs, byDeadline } = await runMutants(rehearsal, mine)
-      process.stderr.write(
-        `runbook mutants: part ${shard.index} of ${shard.total}, ${mine.length} of ${harmful.length} in ${runs} runs, survived: ${survived.length}, only by the deadline: ${byDeadline.length}, harmless: ${harmless.length}\n`
+      const harmful = of("harmful")
+      const mine = shardOf(isFullSweep(process.env) ? harmful : subsetOf(harmful), shard)
+      const verdicts = await runMutants(rehearsal, mine, { onVerdict })
+      const byDeadline = verdicts.filter((verdict) => verdict.byDeadline)
+      say(
+        `harmful: ${mine.length} of ${harmful.length} in ${runsOf(verdicts)} runs, survived: ${unexpected(verdicts).length}, only by the deadline: ${byDeadline.length}`
       )
-      expect(survived.sort()).toEqual([])
+      expect(verdicts).toHaveLength(mine.length)
+      expect(unexpected(verdicts)).toEqual([])
       if (!isFullSweep(process.env)) {
         // The local sample runs every function and every block; the CI runs the complete sweep.
-        expect([...new Set(selected.map(({ place }) => place))].sort()).toEqual(placesOf(guide))
+        expect([...new Set(mine.map(({ place }) => place))].sort()).toEqual(placesOf(guide))
       }
-      // A rule about a line that is no longer there would hide the next one that looks like it.
-      const labels = harmless.map(({ mutant }) => mutant.label)
-      const unused = HARMLESS.flatMap(({ like, labels: named = [] }) => [
-        ...(like === undefined || labels.some((label) => like.test(label)) ? [] : [String(like)]),
-        ...named.filter((label) => !labels.includes(label)),
-      ])
-      expect(unused).toEqual([])
+      expect(unprovenExcuses(jobs)).toEqual([])
       expect(harmful.length).toBeGreaterThan(2_000)
     },
     TIMEOUT
@@ -153,21 +172,23 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   const everyOf = (job: Job): readonly Scenario[] => everyScenarioOf(job, rehearsal)
 
   it("covers every function and every block when a local run takes only the sample", () => {
-    const subset = subsetOf(harmful)
+    const subset = subsetOf(of("harmful"))
     expect([...new Set(subset.map(({ place }) => place))].sort()).toEqual(placesOf(guide))
     // No block or function is left without any mutant at all, and the subset is deterministic.
-    expect(new Set(subset.map(({ mutant }) => mutant.label)).size).toBe(subset.length)
-    expect(subset.map(({ mutant }) => mutant.label)).toEqual(
-      subsetOf(harmful).map(({ mutant }) => mutant.label)
-    )
+    expect(new Set(subset.map(({ id }) => id)).size).toBe(subset.length)
+    expect(subset).toEqual(subsetOf(of("harmful")))
   })
   it.runIf(IS_COMPLETE)(
     "finds no scenario that tells a harmless mutant from the right version",
     async () => {
-      const mine = shardOf(harmless, shardFrom(process.env))
-      const { survived } = await runMutants(rehearsal, mine)
-      const told = mine.map(({ mutant }) => mutant.label).filter((one) => !survived.includes(one))
-      expect(told).toEqual([])
+      const mine = shardOf(of("equivalent"), shard)
+      const pairs = mine.reduce((total, { scenarios }) => total + scenarios.length, 0)
+      const verdicts = await runMutants(rehearsal, mine, { onVerdict })
+      say(
+        `equivalent: ${mine.length} of ${of("equivalent").length} in ${runsOf(verdicts)} of ${pairs} runs, told: ${unexpected(verdicts).length}`
+      )
+      expect(unexpected(verdicts)).toEqual([])
+      expect([verdicts.length, runsOf(verdicts)]).toEqual([mine.length, pairs])
     },
     COMPLETE_TIMEOUT
   )
@@ -175,12 +196,27 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
   it.runIf(IS_COMPLETE)(
     "gives the same verdict with every scenario as with the ones that reach the function",
     async () => {
-      // One mutant in each 20, of every kind and function, told or not.
-      const chosen = jobs.filter((_, at) => at % 20 === 0)
-      const sample = shardOf(chosen, shardFrom(process.env))
-      const verdictOf = async (scenariosOf?: typeof everyOf): Promise<string[]> =>
-        (await runMutants(rehearsal, sample, scenariosOf)).survived.sort()
-      expect(await verdictOf((job) => [...everyOf(job)].reverse())).toEqual(await verdictOf())
+      // One in each 20 of those that run, told or not. The structural ones do not count, or the
+      // sample would be smaller than it says.
+      const chosen = [...oneIn(20, of("harmful")), ...oneIn(20, of("equivalent"))]
+      const sample = shardOf(chosen, shard)
+      const near = await runMutants(rehearsal, sample)
+      const all = await runMutants(rehearsal, sample, {
+        scenariosOf: (job) => [...everyOf(job)].reverse(),
+      })
+      const byId = new Map(all.map((verdict) => [verdict.job.id, verdict]))
+      const different = near.flatMap((one) => {
+        const other = byId.get(one.job.id)!
+        return (one.witness === null) === (other.witness === null)
+          ? []
+          : [`${describeVerdict(one)} | with every scenario: ${describeVerdict(other)}`]
+      })
+      say(
+        `sample: ${sample.length} of ${chosen.length} in ${runsOf(near)} and ${runsOf(all)} runs, survived: ${near.filter(({ witness }) => witness === null).length}, different: ${different.length}`
+      )
+      for (const text of different) say(`UNEXPECTED ${text}`)
+      expect(different.sort()).toEqual([])
+      expect(byId.size).toBe(sample.length)
     },
     COMPLETE_TIMEOUT
   )

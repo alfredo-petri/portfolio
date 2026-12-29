@@ -1668,6 +1668,12 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ...{ prints: "ainda usa a origem", without: /restore-backup/ },
     },
     {
+      id: "a unit that lost its mask stops every stage",
+      ...{ after: "new database", step: "load", ...refused },
+      host: [{ clear: `../${UNIT}` }, { mark: "unit", value: "not-found" }],
+      prints: "fora do lugar sem máscara",
+    },
+    {
       id: "an origin that PostgreSQL can read stops every stage",
       ...{ after: "new database", step: "load", succeeds: false },
       host: [{ mark: `volume/${OLD}/mode`, value: "1777" }],

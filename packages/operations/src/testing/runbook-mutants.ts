@@ -1,16 +1,12 @@
+import { createHash } from "node:crypto"
+
 import { CYCLES, expectedRunbook, hazardsOf, type Cycle, type Hazard } from "./runbook-expected.ts"
+import { GUARDS, rejectionsOf, statementsOf, type Guards } from "./runbook-guards.ts"
 import { blockOf, readRunbook, type Change, type Rehearsal, type Step } from "./runbook.ts"
 
 // Wrong versions of the restoration runbook, one mistake at a time, and the scenarios that must tell
 // each one from the right version.
 
-// Lines as the shell reads them: without comments and with the continuations joined.
-export const statementsOf = (block: string): string[] =>
-  block
-    .replace(/\\\n\s*/g, " ")
-    .split("\n")
-    .map((line) => line.replace(/(^|\s)#.*$/, "").trimEnd())
-    .filter((line) => line.trim() !== "")
 export const textOf = (block: string): string => `${statementsOf(block).join("\n")}\n`
 // What the first block writes to the home of the operator.
 export const scriptOf = (text: string): string =>
@@ -233,16 +229,71 @@ const nearestFailures = (scenarios: readonly Scenario[]): Scenario[] => {
   })
 }
 
-export type Job = {
+// The proof that each mutant needs, decided before any of them runs:
+// - structural: a guard of runbook.test.ts rejects its text, so the guide cannot have it;
+// - equivalent: a list says why it is as safe as the right text, and every scenario must agree;
+// - harmful: everything else, and at least one scenario must tell it.
+export const CLASSES = ["structural", "harmful", "equivalent"] as const
+export type MutantClass = (typeof CLASSES)[number]
+export type Classified = {
+  // The same in every machine and every run of one guide.
+  id: string
+  label: string
+  class: MutantClass
+  // The guards that reject it.
+  guards: string[]
   mutant: Mutant
   change: Change
-  // The block or the function that has the mistake, and the scenarios that get to it.
+  // The block or the function that has the mistake.
   place: string
-  scenarios: readonly Scenario[]
+  // The function, or null for the values of the script; undefined for a block of its own.
+  name: string | null | undefined
+  step: string
 }
-export const jobsOf = (guide: string, rehearsal: Rehearsal): Job[] => {
+export type Job = Classified & { scenarios: readonly Scenario[] }
+
+export const classifiedOf = (guide: string, guards: Guards = GUARDS): Classified[] => {
   const { sh } = readRunbook(guide)
   const original = scriptOf(textOf(sh[0]!))
+  const reach = reachOf(guide)
+  return sh.flatMap((block, index): Classified[] => {
+    const step = expectedRunbook(CYCLES[0]!)[index]!.id
+    return mutantsOf(block).map((found) => {
+      // The same line may be in two places, for different reasons.
+      const name = index === 0 ? reach.functionAt(found.at) : undefined
+      const place = index > 0 ? `"${step}"` : (name ?? "values")
+      const label = `${place}: ${found.label}`
+      const script = index === 0 ? scriptOf(found.text) : original
+      const isBlock = script === original
+      const change = isBlock ? { block: found.text } : { script }
+      const id = createHash("sha256").update(`${index}\n${found.text}`).digest("hex").slice(0, 12)
+      return {
+        ...{ id, label, mutant: { ...found, label }, change, place, step },
+        ...{ name: isBlock ? undefined : name, ...classOf(label, change, guards) },
+      }
+    })
+  })
+}
+// A list only proposes. Without the guard or the survival that it promises, a witness is missing.
+const classOf = (
+  label: string,
+  { script }: Change,
+  guards: Guards
+): Pick<Classified, "class" | "guards"> => {
+  const excuses = EXCUSES.filter((one) => isExcusedBy(one, label))
+  if (excuses.length === 0) return { class: "harmful", guards: [] }
+  const rejected = script === undefined ? [] : rejectionsOf(script, guards)
+  if (rejected.length > 0) return { class: "structural", guards: rejected }
+  const survives = excuses.some(({ proof }) => proof === "survival")
+  return { class: survives ? "equivalent" : "harmful", guards: [] }
+}
+export const countsOf = (all: readonly Classified[]): Record<MutantClass, number> => {
+  const counts = { structural: 0, harmful: 0, equivalent: 0 }
+  for (const one of all) counts[one.class] += 1
+  return counts
+}
+
+export const jobsOf = (guide: string, rehearsal: Rehearsal): Job[] => {
   const reach = reachOf(guide)
   const every = [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES]
   const known = new Map<string | null, readonly Scenario[]>()
@@ -263,26 +314,11 @@ export const jobsOf = (guide: string, rehearsal: Rehearsal): Job[] => {
     known.set(name, found)
     return found
   }
-  return sh.flatMap((block, index): Job[] =>
-    mutantsOf(block).map((found) => {
-      const { id } = expectedRunbook(CYCLES[0]!)[index]!
-      // The same line may be in two places, for different reasons.
-      const name = index === 0 ? reach.functionAt(found.at) : null
-      const place = index > 0 ? `"${id}"` : (name ?? "values")
-      const mutant = { ...found, label: `${place}: ${found.label}` }
-      const own = (): Job => ({
-        ...{ mutant, change: { block: mutant.text }, place },
-        scenarios: every.filter((one) => one.id === id),
-      })
-      if (index > 0) return own()
-      const script = scriptOf(mutant.text)
-      if (script === original) return own()
-      return {
-        ...{ mutant, change: { script }, place },
-        scenarios: scenariosOf(name),
-      }
-    })
-  )
+  return classifiedOf(guide).map((one) => ({
+    ...one,
+    scenarios:
+      one.name === undefined ? every.filter(({ id }) => id === one.step) : scenariosOf(one.name),
+  }))
 }
 const KINDS = ["line", "order", "word", "swap"] as const
 // The sample of a local run: for every block and every function, the first mutant of each kind that it
@@ -312,28 +348,72 @@ export const everyScenarioOf = (
     ? scenarios
     : [...STEPS, ...toolScenariosOf(rehearsal), ...FAILURES].filter(({ id }) => id !== "script")
 
-// Mutants that leave the runbook as safe as before, and why. The patterns are only for what is true of
-// every line, and the rest is named one by one. The complete run proves that no scenario tells them
-// from the right version.
-export type Harmless = { why: string; like?: RegExp; labels?: readonly string[] }
-export const HARMLESS: readonly Harmless[] = [
+// Mutants that no scenario has to tell, and why. A list only proposes, and its proof decides: with
+// "guard", the guard rejects the changed text; with "survival", the CI runs every scenario that gets
+// to the change and all of them must accept it. Without its proof, the mutant is harmful.
+// The patterns are only for what is true of every line, and the rest is named one by one.
+export type Excuse = {
+  why: string
+  proof: "guard" | "survival"
+  like?: RegExp
+  labels?: readonly string[]
+}
+export const EXCUSES: readonly Excuse[] = [
   {
-    why: "runbook.test.ts proves that every variable is declared",
+    ...{ why: "a function declares every variable that it sets", proof: "guard" },
     like: /^[^«]*: without: local |: without the word: (?:«local»|local .*«)/,
   },
   {
-    why: "return alone answers the failure before it, which is never zero",
+    ...{ why: "every refusal leaves the function", proof: "guard" },
+    like: /refuse "[^"]*" «\|\|» return [12](?: ;;)?$/,
+  },
+  {
+    ...{ why: "read sets it, and the caller sets its own again", proof: "survival" },
+    labels: [
+      "origin_gone: without the word: local names name «host» disk at now",
+      "origin_gone: without the word: local names name host «disk» at now",
+      "loss_plan: without the word: local reserved «host» at disk",
+    ],
+  },
+  {
+    ...{ why: "return alone answers the failure before it, never zero", proof: "survival" },
     like: /\|\| return «1»(?: ;;|; done|; fi)?$/,
   },
   {
-    why: "runbook.test.ts proves that every refusal leaves the function",
-    like: /refuse "[^"]*" «\|\|» return [12](?: ;;)?$/,
+    ...{ why: "no scenario reads this word of the refusal", proof: "survival" },
+    labels: [
+      'origin_identity: $NEW for: refuse "não há volume «$OLD», ou o Docker não respondeu: confira OLD; LOST=yes é só para perda total"',
+      'origin_is_active: $OLD for: refuse "portfolio.env já aponta para «$NEW»: desfaça as duas linhas do passo 8" || return 1',
+      'origin_is_active: $NEW for: [ "$active" = "$OLD" ] || refuse "o volume ativo é $active, e OLD é «$OLD»"',
+      'origin_place: $NEW for: [ -n "$host" ] && [ -n "$at" ] || refuse "o Docker não disse onde guarda «$OLD»" || return 1',
+      'claim: $NEW for: absent "$SEAL" || refuse "«$OLD» foi fechado por outra restauração: conclua ou abandone aquela" || return 1',
+      'claimed: $NEW for: refuse "«$OLD» não é a origem que a restauração $ID reservou"',
+      'reserved_here: $NEW for: refuse "«$OLD» não é a origem que a restauração $ID reservou"',
+      'loss_plan: $NEW for: refuse "a restauração $ID não reservou «$OLD» como origem" || return 1',
+      'database_on_origin: $NEW for: [ "$all" = "$own" ] || refuse "o contêiner do banco não usa «$OLD»: portfolio.env mudou sem recarregar?"',
+      'sealed_here: $NEW for: refuse "não há prova de que esta restauração fechou «$OLD»"',
+      'seal_origin: $NEW for: [ "$(origin_mode 0)" = 0 ] || refuse "a permissão de «$OLD» não mudou"',
+      'unseal_origin: $NEW for: [ "$(origin_mode "$mode")" = "$mode" ] || refuse "a permissão de «$OLD» não voltou" || return 1',
+      'origin_closed: open_stack for: refuse "portfolio.service está fora do lugar sem máscara; repita «close_stack»" || return 1 ;;',
+      'mount_of_keys: $WORK for: stat -c %m "$KEYS" || refuse "não deu para conferir a montagem de «$KEYS»"',
+      'place_backup: merge for: refuse "$WORK/backup já tem outro conjunto: apague-o só se ainda não fez o «load»"',
+      'new_volume_free: $OLD for: [ -z "$users" ] || refuse "um contêiner ainda usa «$NEW»"',
+      'free_restored: $OLD for: mine volume || refuse "não há volume «$NEW» desta restauração" || return 1',
+      'release: $OLD for: mine volume || refuse "não há volume «$NEW» desta restauração" || return 1',
+      'backup_restored: $OLD for: refuse "o PostgreSQL não está saudável sobre «$NEW»" || return 1',
+    ],
   },
-  { why: "only the text of the refusal changes", like: /refuse "[^"]*«[^"»]+»[^"]*"/ },
-  { why: "the last case needs no end", like: /: without the word: \*\) .*«;;»$/ },
-  { why: "[ text ] also asks whether it is empty", like: /\[ «-n» / },
   {
-    why: "neither depends on the other",
+    why: "the last case needs no end",
+    proof: "survival",
+    like: /: without the word: \*\) .*«;;»$/,
+  },
+  {
+    ...{ why: "[ text ] also asks whether it is empty", proof: "survival" },
+    like: /: without the word: .*\[ «-n» /,
+  },
+  {
+    ...{ why: "neither depends on the other", proof: "survival" },
     labels: [
       ...["files of the owner", "simulate the load", "owner"].map(
         (id) => `"${id}": after the next: chmod 0600 "$KEYS"/*.* ↓ own "$KEYS"/*.*`
@@ -378,7 +458,7 @@ export const HARMLESS: readonly Harmless[] = [
     ],
   },
   {
-    why: "what follows refuses for the same reason",
+    ...{ why: "what follows refuses for the same reason", proof: "survival" },
     labels: [
       // Docker does not start a container that was not created.
       'start_restored: return 0 for: secret=$(token) && env_ok "$KEYS/pg.env" || «return 1»',
@@ -404,7 +484,7 @@ export const HARMLESS: readonly Harmless[] = [
     ],
   },
   {
-    why: "the function is called by itself, where set -e stops the block",
+    ...{ why: "the function is called by itself, where set -e stops the block", proof: "survival" },
     labels: [
       'job: without the word: env_ok "$KEYS/$name.env" «||» return 1',
       "place_backup: without the word: before_switch «||» return 1",
@@ -417,15 +497,14 @@ export const HARMLESS: readonly Harmless[] = [
     ],
   },
   {
-    why: "the tool or the function before it already said why",
+    ...{ why: "the tool or the function before it already said why", proof: "survival" },
     labels: [
       'mount_of_keys: without the word: stat -c %m "$KEYS" || refuse «"não deu para conferir a montagem de $KEYS"»',
       'disk_of: without the word: disk=$(findmnt -n -o UUID -T "$1") || refuse «"não deu para saber em que disco está $1"» || return 1',
-      'env_ok: without the word: [ "$state" -le 1 ] || refuse «"não deu para ler $1"» || return 1',
     ],
   },
   {
-    why: "no block asks for another volume",
+    ...{ why: "no block asks for another volume", proof: "survival" },
     labels: [
       'remove_volume: without: *) refuse "$1 não é desta restauração" ;;',
       'remove_volume: without the word: *) refuse «"$1 não é desta restauração"» ;;',
@@ -433,7 +512,7 @@ export const HARMLESS: readonly Harmless[] = [
     ],
   },
   {
-    why: "the word only matters in a case that does not happen here",
+    ...{ why: "the word only matters in a case that does not happen here", proof: "survival" },
     labels: [
       // The next line creates it, with the same permission.
       '"keys in memory": without the word: install -d -m 0700 «"$WORK"» "$KEYS"',
@@ -461,10 +540,17 @@ export const HARMLESS: readonly Harmless[] = [
     ],
   },
 ]
-export const harmlessRuleOf = (label: string): Harmless | undefined =>
-  HARMLESS.find(
-    ({ like, labels }) => like?.test(label) === true || labels?.includes(label) === true
-  )
+const isExcusedBy = ({ like, labels }: Excuse, label: string): boolean =>
+  like?.test(label) === true || labels?.includes(label) === true
+// The excuses of mistakes that the guide cannot have any more, or of more than one mistake: they
+// would hide the next one that looks like them.
+export const unprovenExcuses = (all: readonly Classified[]): string[] => {
+  const excused = all.filter((one) => one.class !== "harmful").map(({ label }) => label)
+  return EXCUSES.flatMap(({ like, labels = [] }) => [
+    ...(like === undefined || excused.some((label) => like.test(label)) ? [] : [String(like)]),
+    ...labels.filter((named) => excused.filter((label) => label === named).length !== 1),
+  ])
+}
 
 // A part of the work for each machine, always the same one: the item at position p goes to the part
 // (p mod total) + 1. Without the variables, one machine has it all.
@@ -496,6 +582,10 @@ export const shardFrom = (env: Readonly<Record<string, string | undefined>>): Sh
 export const shardOf = <T>(items: readonly T[], { index, total }: Shard): T[] =>
   items.filter((_, position) => position % total === index - 1)
 
+// One item in each `size`, for the proofs that are too long for all of them.
+export const oneIn = <T>(size: number, items: readonly T[]): T[] =>
+  items.filter((_, at) => at % size === 0)
+
 export const inParallel = async <T>(
   items: readonly T[],
   use: (item: T) => Promise<void>
@@ -507,35 +597,73 @@ export const inParallel = async <T>(
   await Promise.all(Array.from({ length: 4 }, worker))
 }
 
-export type Verdicts = { survived: string[]; runs: number; byDeadline: string[] }
+// `witness` is the first scenario that told the mutant, and null when it survived all of them.
+export type Verdict = {
+  job: Job
+  runs: number
+  witness: { scenario: Scenario; problem: string } | null
+  // Even the second time, the block did not end: this may be the machine and not the mistake.
+  byDeadline: boolean
+}
+const nameOf = ({ cycle, id, hazard, failAt, failTool }: Scenario): string =>
+  [
+    ...[cycle.id, id],
+    ...(hazard ? [hazard.id] : []),
+    ...(failAt === undefined ? [] : [`failAt ${failAt}`]),
+    ...(failTool === undefined ? [] : [`failTool ${failTool}`]),
+  ].join("/")
+// Enough to find the mutant and the scenario again without another sweep.
+export const describeVerdict = ({ job, runs, witness, byDeadline }: Verdict): string => {
+  const answer =
+    witness === null
+      ? `survived ${runs} scenarios`
+      : `told ${byDeadline ? "only by the deadline in" : "by"} ${nameOf(witness.scenario)} (${witness.problem.replace(/\s+/g, " ").slice(0, 160)})`
+  return `${job.id} ${job.class}, ${answer}: ${job.label}`
+}
+// The class says what must happen, and the verdict never changes the class.
+export const isExpected = ({ job, witness }: Verdict): boolean =>
+  (witness === null) === (job.class === "equivalent")
+
 // Runs each mutant until a scenario tells it. What saw the last mistakes in the same place comes
 // first, which changes the time and never which scenarios a survivor went through.
 export const runMutants = async (
   rehearsal: Rehearsal,
   jobs: readonly Job[],
-  scenariosOf: (job: Job) => readonly Scenario[] = ({ scenarios }) => scenarios
-): Promise<Verdicts> => {
-  const verdicts: Verdicts = { survived: [], runs: 0, byDeadline: [] }
+  {
+    scenariosOf = ({ scenarios }) => scenarios,
+    onVerdict = () => undefined,
+  }: {
+    scenariosOf?: (job: Job) => readonly Scenario[]
+    // Called as soon as each one is known, so that a sweep that stops in the middle says something.
+    onVerdict?: (verdict: Verdict) => void
+  } = {}
+): Promise<Verdict[]> => {
+  const verdicts: Verdict[] = []
   const useful = new Map<string, Scenario[]>()
+  const answer = (verdict: Verdict): void => {
+    verdicts.push(verdict)
+    onVerdict(verdict)
+  }
   await inParallel(jobs, async (job) => {
-    const { mutant, change, place } = job
+    const { change, place } = job
     const scenarios = scenariosOf(job)
     const first = (useful.get(place) ?? []).filter((one) => scenarios.includes(one))
+    let runs = 0
     for (const one of new Set([...first, ...scenarios])) {
-      verdicts.runs += 1
+      runs += 1
       let found = await runScenario(rehearsal, one, change)
+      let byDeadline = false
       // A machine without time to spare is not a mistake of the guide.
       if (found.some((text) => text.includes("did not end"))) {
         found = await runScenario(rehearsal, one, change)
-        if (found.some((text) => text.includes("did not end")))
-          verdicts.byDeadline.push(mutant.label)
+        byDeadline = found.some((text) => text.includes("did not end"))
       }
       if (found.length === 0) continue
       const others = (useful.get(place) ?? []).filter((other) => other !== one)
       useful.set(place, [one, ...others])
-      return
+      return answer({ job, runs, witness: { scenario: one, problem: found[0]! }, byDeadline })
     }
-    verdicts.survived.push(mutant.label)
+    answer({ job, runs, witness: null, byDeadline: false })
   })
   return verdicts
 }

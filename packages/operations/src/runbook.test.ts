@@ -8,7 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { discardConfirmationSchema } from "./origin-isolation.ts"
 import { configInventorySchema, restorationAuthorizationSchema } from "./restoration-files.ts"
-import { statementsOf } from "./testing/runbook-mutants.ts"
+import { refusalsThatGoOn, variablesOf } from "./testing/runbook-guards.ts"
 import { readRunbook, rehearse, type Rehearsal } from "./testing/runbook.ts"
 
 const guide = readFileSync(
@@ -89,53 +89,15 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
     }
   })
 
-  // Inside && or ||, bash ignores set -e: a function that only prints the refusal would go on.
   it("leaves the function at every refusal", () => {
-    const lines = statementsOf(readRunbook(guide).sh[0]!)
-    const goesOn: string[] = []
-    let depth: string | null = null
-    lines.forEach((line, at) => {
-      if (/^\w+\(\) \{/.test(line)) depth = line
-      if (depth !== null && line.includes('refuse "')) {
-        const isLast = /^(?:\}|\s+(?:esac|fi))$/.test(lines[at + 1] ?? "")
-        const leaves = /(?:\|\| return [12]|; return [12];? \}?|;;)(?: ;;)?$/.test(line)
-        if (!isLast && !leaves && !/^\s+return(?: [12])?$/.test(lines[at + 1]!))
-          goesOn.push(line.trim())
-      }
-      if (line === "}" || (/^\w+\(\) \{/.test(line) && line.endsWith("}"))) depth = null
-    })
-    expect(goesOn).toEqual([])
+    expect(refusalsThatGoOn(readRunbook(guide).sh[0]!)).toEqual([])
   })
 
-  // The mutants cannot show this: a variable that leaks only matters when two functions happen to use
-  // the same name, one inside the other.
+  // The mutants show this only when the leak changes what another function does.
   it("declares in each function every variable that it sets", () => {
-    const lines = statementsOf(readRunbook(guide).sh[0]!)
-    // In capitals are the values of the script, and what after_switch answers.
-    const leaked: string[] = []
-    const set = new Set<string>()
-    let name = ""
-    let declared = new Set<string>()
-    for (const line of lines) {
-      const start = /^(\w+)\(\) \{/.exec(line)
-      if (start) {
-        name = start[1]!
-        declared = new Set()
-      }
-      const local = /^\s+local (.+)$/.exec(line)?.[1]
-      for (const word of local?.split(" ") ?? []) declared.add(word.split("=")[0]!)
-      const assigned = [
-        ...line.matchAll(/(?:^|[;({!]|&&|\|\||\bthen|\bdo)\s*([a-z_]+)=/g),
-        ...line.matchAll(/\bfor \(?\(?(\w+)/g),
-      ].map(([, variable]) => variable!)
-      for (const variable of name === "" || local !== undefined ? [] : assigned) {
-        set.add(variable)
-        if (!declared.has(variable)) leaked.push(`${name}: ${variable}`)
-      }
-      if (line === "}" || (start && line.endsWith("}"))) name = ""
-    }
+    const { set, leaked } = variablesOf(readRunbook(guide).sh[0]!)
     expect(leaked).toEqual([])
-    expect([...set]).toEqual(expect.arrayContaining(["name", "mode", "count", "kind", "state"]))
+    expect(set).toEqual(expect.arrayContaining(["name", "mode", "count", "kind", "state"]))
   })
 
   // Runs a function of the guide by itself, with the file that it reads in another place.
