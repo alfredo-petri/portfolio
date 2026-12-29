@@ -19,11 +19,16 @@ Implementado na P4a. Perfil, experiência, projetos e configuração do site fic
 - O diagnóstico nunca repete texto dos arquivos, nem nome de chave desconhecida: informa linha e coluna do erro de sintaxe e a ordem da chave no objeto. Por isso os JSON são importados como texto (`?raw`) e lidos por [`read.ts`](../../apps/web/src/content/read.ts). Não trocar por importação direta de JSON nem repassar a mensagem do `JSON.parse`, que cita o conteúdo.
 - Arquivo ausente falha o build; idioma ausente é `null` e não falha.
 - No [Compose de desenvolvimento](../../infra/compose/compose.development.yml), a observação de arquivos do serviço `web` cobre `apps/web/src`, não `apps/web/content`. Depois de editar os JSON, reconstruir o serviço, na raiz: `docker compose -f infra/compose/compose.development.yml up --build web`. Com `pnpm dev`, isso não é necessário.
-- Declarar sempre os dois idiomas; `null` é ausência. O build lista o que falta (`no content in …`) e segue.
-- `technologies`, `stack` e `results` precisam de ao menos um valor. E-mail usa `mailto:`; LinkedIn, GitHub e links de projeto, `https://`. IDs e slugs usam minúsculas, dígitos e hífens.
-- O ano zero é recusado, porque `<time datetime>` exige ano positivo. Datas comparam na precisão comum: `2024` não é antes nem depois de `2024-05`. O limite é o mês do build em UTC.
+- Declarar sempre os dois idiomas; `null` é ausência. O build lista o que falta por idioma (`no content in …`) e segue. Um item sem versão no idioma aparece pela coleção e pela posição no arquivo, a partir de 1 (`projects item 2 of 2`), nunca pelo ID, que pode conter nomes.
+- O ano zero é recusado, porque `<time datetime>` exige ano positivo. Datas comparam na precisão comum: `2024` não é antes nem depois de `2024-05`. Nenhuma pode passar do mês do build.
 - [`pages.ts`](../../apps/web/src/content/pages.ts) decide quais páginas existem por idioma. Ao criar uma página, incluir a rota em `BUILT_ROUTES` na mesma fatia e atualizar a lista esperada no [teste da imagem](../../infra/docker/test/integration/release-images.integration.test.mts). O servidor só aceita na lista os caminhos do registro, cada um na sua página e idioma. O build falha se as páginas geradas diferirem das publicadas.
 - Imagem social: o [par de URL e descrição](../../apps/web/src/site/seo.ts) só sai com origem pública de mídia, que ainda não existe. A ligação com `site.json` fica para quando ela for provisionada (D2, P4m).
+- **Convenções pendentes de confirmação do proprietário.** O schema já as aplica como proposta, mas a spec não as define. Não tratar como regra aprovada nem ampliar antes da resposta:
+  - IDs e slugs de projeto: minúsculas ASCII, dígitos e hífens simples.
+  - Chaves em `site/`: minúsculas ASCII e dígitos, com `.`, `_` ou `-` simples entre eles.
+  - Esquema por tipo: e-mail só `mailto:`, com um endereço e sem parâmetros; LinkedIn, GitHub e links de projeto só `https://`.
+  - Mês do build calculado em UTC.
+  - Ao menos um valor em `technologies`, `stack` e `results`: é a leitura da tabela de [insumos mínimos](../../specs/005-site-publico.md#insumos-para-publicação); o tipo do contrato aceitaria lista vazia.
 - Conteúdo de teste é sempre inventado e fica em [`src/test/content.ts`](../../apps/web/src/test/content.ts). O Tailwind não lê `content/`.
 
 ## Como verificar

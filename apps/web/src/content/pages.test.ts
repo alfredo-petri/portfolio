@@ -132,7 +132,30 @@ describe("missing content reported by the build (RG5)", () => {
         }),
       ],
     })
-    expect(missingContent(content)).toEqual(["pt-BR: projects/only-english"])
+    expect(missingContent(content)).toEqual(["pt-BR: projects item 2 of 2"])
+  })
+
+  it("gives the place of each item in its file and never its ID, which may hold a name", () => {
+    const { en: experienceText } = experienceItem().text
+    const { en: projectText } = projectItem().text
+    const both = { en: experienceText, "pt-BR": experienceText }
+    const content = contentOf({
+      ...contentIn(["en", "pt-BR"]),
+      experience: [
+        experienceItem({ id: "private-one", text: both }),
+        experienceItem({ id: "private-two" }),
+        experienceItem({ id: "private-three", text: { en: null, "pt-BR": experienceText } }),
+        experienceItem({ id: "private-four" }),
+      ],
+      projects: [
+        projectItem({ id: "private-five", text: { en: null, "pt-BR": projectText } }),
+        projectItem({ id: "private-six", text: { en: projectText, "pt-BR": null } }),
+      ],
+    })
+    expect(missingContent(content)).toEqual([
+      "en: experience item 3 of 4, projects item 1 of 2",
+      "pt-BR: experience item 2 of 4, experience item 4 of 4, projects item 2 of 2",
+    ])
   })
 
   it("lists nothing when both languages are complete", () => {

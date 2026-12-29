@@ -113,6 +113,8 @@ const hreflangs = (html: string) =>
 // Joined here because Tailwind also reads this file.
 const UTILITY_CLASS = ["snap", "mandatory"].join("-")
 
+const inBoth = <T>(text: T) => ({ en: text, "pt-BR": text })
+
 const ESCAPE = "\u001b"
 // Astro colors its own messages in some terminals and in the CI, but never with this sequence. It
 // also removes complete sequences from an error, so the text ends its line with a lone escape, which
@@ -124,15 +126,26 @@ describe("builds with invented content", () => {
   it("does not link, list or print content whose page does not exist yet", () => {
     const { app, status, output, html } = buildCopy("no-page-yet", {
       ...biography(["en"]),
-      experience: [experienceItem({ technologies: [UTILITY_CLASS] })],
-      projects: [projectItem()],
+      experience: [
+        experienceItem({ id: "private-employer", text: inBoth(experienceItem().text.en) }),
+        experienceItem({ id: "private-client", technologies: [UTILITY_CLASS] }),
+      ],
+      projects: [
+        projectItem({ id: "private-product", text: inBoth(projectItem().text.en) }),
+        projectItem({
+          id: "private-tool",
+          text: { en: { ...projectItem().text.en, slug: "other" }, "pt-BR": null },
+        }),
+      ],
     })
     expect(status, output).toBe(0)
     expect(output).toContain("no content in en: contact")
     expect(output).toContain(
-      "no content in pt-BR: home introduction, about, experience, projects, contact, " +
-        "experience/example-company, projects/example-project"
+      "no content in pt-BR: home introduction, about, contact, " +
+        "experience item 2 of 2, projects item 2 of 2\n"
     )
+    // The IDs may hold names, and the log of a build is public.
+    expect(output).not.toMatch(/private-|Example/)
     for (const page of ["index.html", "pt-br/index.html"]) {
       expect(html(page).match(/<nav/g), page).toHaveLength(1)
     }

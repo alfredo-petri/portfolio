@@ -59,6 +59,35 @@ describe("content files as text", () => {
     expect(message).not.toContain(SENTINEL)
   })
 
+  it.each([
+    ["CR", "\r"],
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+  ])("counts each %s line break once", (_name, eol) => {
+    const cases: [string, number, number][] = [
+      [`{${eol}  "en": ${SENTINEL}${eol}}`, 2, 9],
+      [`{${eol}  "en": "${SENTINEL}"${eol}  "pt-BR": null}`, 3, 3],
+      [`{${eol}  "en": `, 2, 9],
+      [`{${eol}${eol}  "en": "${SENTINEL}",${eol}`, 4, 1],
+    ]
+    for (const [profile, line, column] of cases) {
+      const message = messageOf({ profile })
+      expect(message.split("\n")).toContain(
+        `  profile.json: is not valid JSON at line ${line}, column ${column}`
+      )
+      expect(message).not.toContain(SENTINEL)
+      expect(message).not.toContain("\r")
+    }
+  })
+
+  it("keeps the line breaks of valid content", () => {
+    const profile = '{\r\n"en": {"headline": "a\\r\\nb", "introduction": "c\\rd"},\r"pt-BR": null}'
+    expect(readContent(textsOf({ profile }), NOW).profile.en).toEqual({
+      headline: "a\r\nb",
+      introduction: "c\rd",
+    })
+  })
+
   it("finds the position in a large file", () => {
     const profile = `[${`"${"x".repeat(98)}",\n`.repeat(20_000)}${SENTINEL}]`
     expect(messageOf({ profile })).toContain(

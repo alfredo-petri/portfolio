@@ -54,14 +54,19 @@ export const navigationLinks = (pages: SitePages, locale: Locale): NavigationLin
     return id === "home" || href === undefined ? [] : [{ id, href }]
   })
 
-/** One line per language, for the build log. Absence is not an error (RG5). */
+/**
+ * One line per language, for the build log. Absence is not an error (RG5). Items are given by their
+ * place in the file: an ID may hold a name, and the log is public.
+ */
 export const missingContent = (content: SiteContent): string[] =>
   LOCALES.flatMap((locale) => {
     const surfaces = (["about", "experience", "projects", "contact"] as const).filter(
       (id) => !hasContent[id](content, locale)
     )
     const items = (["experience", "projects"] as const).flatMap((file) =>
-      content[file].flatMap(({ id, text }) => (text[locale] === null ? [`${file}/${id}`] : []))
+      content[file].flatMap(({ text }, index, { length }) =>
+        text[locale] === null ? [`${file} item ${index + 1} of ${length}`] : []
+      )
     )
     const introduction = content.profile[locale] === null ? ["home introduction"] : []
     const missing = [...introduction, ...surfaces, ...items]

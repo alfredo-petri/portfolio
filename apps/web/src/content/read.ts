@@ -43,7 +43,9 @@ export const readContent = (
   const read = (file: ContentFile): unknown => {
     const result = tryParse(texts[file])
     if ("value" in result) return result.value
-    const before = texts[file].slice(0, failurePosition(texts[file], result.failure)).split("\n")
+    const before = texts[file]
+      .slice(0, failurePosition(texts[file], result.failure))
+      .split(/\r\n|\r|\n/)
     const column = (before.at(-1)?.length ?? 0) + 1
     problems.push(`${file}.json: is not valid JSON at line ${before.length}, column ${column}`)
     return undefined
