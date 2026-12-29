@@ -11,6 +11,7 @@ import {
   type DeployStage,
   type DeployTiming,
   type NginxAlert,
+  type NginxEdgeOptions,
 } from "../../nginx.mts"
 import { OrchestratorError, StateStore, renderUpstreams } from "../../state.mts"
 import type { CrashRequest } from "./crash-child.mts"
@@ -140,7 +141,8 @@ const openModelFixture = (
   const logs: Readonly<Record<string, unknown>>[] = []
   const build = (
     hook?: (stage: DeployStage) => Promise<void> | void,
-    target: Pick<NginxModel, "controller" | "runtime"> = model
+    target: Pick<NginxModel, "controller" | "runtime"> = model,
+    admit?: NginxEdgeOptions["admit"]
   ) =>
     new NginxEdgeOrchestrator({
       store,
@@ -158,6 +160,7 @@ const openModelFixture = (
         ...timing,
       },
       ...(hook ? { hook } : {}),
+      ...(admit ? { admit } : {}),
       onAlert: (alert) => alerts.push(alert),
       onLog: (entry) => logs.push(entry),
     })

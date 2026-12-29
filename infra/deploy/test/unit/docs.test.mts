@@ -93,6 +93,14 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     assert.doesNotMatch(guide, /retomada pela operação seguinte sem pendência no estado/)
   })
 
+  it("tells the way out of a refused image for each command that refuses it (CA-40)", () => {
+    const [stop, inspect, ...rest] = dockerCommands(wayOut("image_refused", "`recover()`"), "web-x")
+    assert.deepEqual(stop, ["stop", "web-x"])
+    assert.deepEqual(inspect, ["inspect", "--format", "{{.State.Status}}", "web-x"])
+    assert.deepEqual(rest, [])
+    assert.deepEqual(dockerCommands(wayOut("image_refused", "`rollback`"), "web-x"), [])
+  })
+
   it("uses in the example of deploy.json the Docker context of the units", () => {
     const guide = readFileSync(GUIDE, "utf8")
     const [, json = ""] =

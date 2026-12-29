@@ -153,12 +153,20 @@ const temporaryRoot = (t: TestContext): string => {
 }
 
 // Every service serves ACTIVE from slot a. With `draining`, web moved to slot b and slot a, which runs
-// PREVIOUS, still drains; with `down` too, the active container of web has stopped.
+// PREVIOUS, still drains; with `down` too, the active container of web has stopped. With `diverging`,
+// the include names slot b, as after a promotion that died and whose container is gone.
 const installed = async (
   t: TestContext,
   world: World,
-  { draining = false, down = false }: { draining?: boolean; down?: boolean } = {}
+  options: {
+    draining?: boolean
+    down?: boolean
+    diverging?: boolean
+    // What happened to the images and containers after they were recorded.
+    change?: (world: World) => void
+  } = {}
 ) => {
+  const { draining = false, down = false, diverging = false } = options
   const root = temporaryRoot(t)
   const stateDirectory = join(root, "state")
   mkdirSync(stateDirectory, { mode: 0o700 })
@@ -196,7 +204,9 @@ const installed = async (
     await store.readService("api"),
     await store.readService("rum"),
   ]
-  writeFileSync(include, renderUpstreams({ web, api, rum }))
+  const upstreams = renderUpstreams({ web, api, rum })
+  writeFileSync(include, diverging ? upstreams.replace("web/a.sock", "web/b.sock") : upstreams)
+  options.change?.(world)
   const { directory, path, calls } = programs(root, world)
   writeFileSync(join(root, "nginx.conf"), "")
   writeFileSync(join(root, "compose.yml"), "")
@@ -415,6 +425,37 @@ describe("the container that gets traffic again without being started (CA-40)", 
       }
     }
     await Promise.all([recover(TEST_CONTENT), recover({})])
+  })
+})
+
+describe("the recorded container that Nginx had already left (CA-40)", () => {
+  it("only gets the traffic back after its own image is read", async (t) => {
+    const recover = async (change: (world: World) => void) => {
+      const world = newWorld()
+      const d = await installed(t, world, { diverging: true, change })
+      const before = d.recorded()
+      const { code, message } = await d.run(["recover"])
+      const changed = d.recorded().some((text, index) => text !== before[index])
+      return { code, message, changed, include: d.recorded().at(-1) ?? "" }
+    }
+    const [clean, marked, unreadable] = await Promise.all([
+      recover(() => {}),
+      recover((world) => void addImage(world, "web", ACTIVE, TEST_CONTENT)),
+      recover((world) => {
+        const container = world.containers["web-active"]
+        assert.ok(container)
+        world.containers["web-active"] = { ...container, Image: sha("f") }
+      }),
+    ])
+    for (const refused of [marked, unreadable]) {
+      assert.deepEqual([refused.code, refused.changed], ["image_refused", false], refused.message)
+      assert.match(refused.message, /web slot a \(web-active\)/)
+    }
+    assert.match(marked.message, /has test content/)
+    assert.match(unreadable.message, /is not on this machine/)
+    // Only the Nginx that always fails stops the clean one, after its include was written.
+    assert.equal(clean.code, "deployment_failed", clean.message)
+    assert.match(clean.include, /web\/a\.sock/)
   })
 })
 

@@ -365,12 +365,11 @@ describe("operator CLI: the image with test content (CA-40)", { timeout: 300_000
     assert.match(init.out.error?.message ?? "", marked)
     assert.deepEqual(d.stateBytes(), ["", "", "", ""])
 
-    // As a CLI without this check would have left it: recorded, and then draining.
+    // As a CLI without this check would have left it: recorded and proven, and then draining.
     await d.store.ensureService("web", {
       activeSlot: "a",
       activeDigest: suite.digest(TEST_CONTENT),
       activeContainerId: d.composeId("web-a"),
-      loadedIncludeUnproven: true,
     })
     await d.expectCode(0, ["init"])
     const killed = await d.cli(["promote", "web", suite.digest("1.1.0")], { env: switched })
