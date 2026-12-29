@@ -35,6 +35,7 @@ const buildCopy = (
   edit: (app: string) => void = () => {}
 ) => {
   const app = join(TMP, name, "apps", "web")
+  rmSync(join(TMP, name), { recursive: true, force: true })
   mkdirSync(app, { recursive: true })
   cpSync(APP, app, {
     recursive: true,
@@ -123,7 +124,11 @@ describe("builds with invented content", () => {
     )
     for (const page of ["index.html", "pt-br/index.html"]) {
       expect(html(page).match(/<nav/g), page).toHaveLength(1)
-      expect(html(page), page).not.toMatch(/Example/)
+    }
+    const written = readdirSync(join(app, "dist"), { recursive: true, encoding: "utf8" })
+    expect(written).toContain("client/index.html")
+    for (const file of written.filter((name) => /\.(?:html|m?js|json|xml|css|txt)$/.test(name))) {
+      expect(readFileSync(join(app, "dist", file), "utf8"), file).not.toMatch(/Example/)
     }
     const assets = join(app, "dist/client/_astro")
     const styles = readdirSync(assets).filter((name) => name.endsWith(".css"))
@@ -168,6 +173,41 @@ describe("builds with invented content", () => {
     const { status, output } = buildCopy("unbuilt-page", biography(["en", "pt-BR"]), addAboutPage)
     expect(status).not.toBe(0)
     expect(output).toContain("/pt-br/sobre is published but was not built")
+  }, 90_000)
+
+  it.each([
+    [
+      "a syntax error",
+      '{\n  "en": SENTINEL,\n  "pt-BR": null\n}\n',
+      "profile.json: is not valid JSON at line 2, column 9",
+    ],
+    [
+      "a key that forges a line and colors the terminal",
+      '{"en": null, "pt-BR": null, "SENTINEL\\u001b[31m\\nforged": "SENTINEL"}',
+      "profile.json: has an unknown key (number 3 of 3)",
+    ],
+  ])(
+    "fails without printing any text of a file with %s",
+    (_name, text, problem) => {
+      const { app, status, output } = buildCopy("private-text", {}, (copy) =>
+        writeFileSync(join(copy, "content/profile.json"), text)
+      )
+      expect(status).not.toBe(0)
+      expect(output).toContain(problem)
+      expect(output).not.toMatch(/SENTINEL|forged/)
+      expect(output).not.toContain("\u001b[31m")
+      expect(existsSync(join(app, "dist/client/index.html"))).toBe(false)
+    },
+    90_000
+  )
+
+  it("fails when a file is missing, which is not the same as content without a language", () => {
+    const { app, status, output } = buildCopy("missing-file", {}, (copy) =>
+      rmSync(join(copy, "content/site.json"))
+    )
+    expect(status).not.toBe(0)
+    expect(output).toContain("content/site.json")
+    expect(existsSync(join(app, "dist/client/index.html"))).toBe(false)
   }, 90_000)
 
   it("fails with the path of an invalid field and without its value", () => {

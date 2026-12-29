@@ -69,6 +69,8 @@ describe("content that is accepted", () => {
     ["2024-05", "2024"],
     ["2024", "2024-01"],
     ["2023-12", "2024-01"],
+    ["0001", "0001-01"],
+    ["1000-10", "2000"],
     ["2026-06", "2026-06"],
     ["2026", "2026"],
   ])("accepts the period from %s to %s", (start, end) => {
@@ -127,7 +129,11 @@ describe("content that fails the build with the path of the field", () => {
     ],
     ["a project without a stack", { projects: [projectItem({ stack: [] })] }, "0.stack"],
     ["an omitted end", { experience: [experienceItem({ end: undefined })] }, "0.end"],
-    ["an unknown key", { projects: [projectItem({ stars: 5 })] }, "projects.json: 0.stars"],
+    [
+      "an unknown key",
+      { projects: [projectItem({ stars: 5 })] },
+      "projects.json: 0: has an unknown key (number 7 of 7)",
+    ],
     [
       "an unknown key in a localized text",
       {
@@ -135,9 +141,13 @@ describe("content that fails the build with the path of the field", () => {
           projectItem({ text: { en: { ...projectText.en, author: "x" }, "pt-BR": null } }),
         ],
       },
-      "projects.json: 0.text.en.author",
+      "projects.json: 0.text.en: has an unknown key (number 4 of 4)",
     ],
-    ["an unknown language", { profile: { en: null, "pt-BR": null, es: null } }, "profile.json: es"],
+    [
+      "an unknown language",
+      { profile: { en: null, "pt-BR": null, es: null } },
+      "profile.json: has an unknown key (number 3 of 3)",
+    ],
     [
       "a repeated experience ID",
       { experience: [experienceItem(), experienceItem()] },
@@ -185,6 +195,10 @@ describe("content that fails the build with the path of the field", () => {
     ["a blank image description", photo("site/photo.webp", " "), "profile.json: en.photo.alt"],
     ["a month that does not exist", period("2024-13", null), "experience.json: 0.start"],
     ["a month zero", period("2024-00", null), "experience.json: 0.start"],
+    ["a start in the year zero", period("0000", null), "experience.json: 0.start"],
+    ["a start in a month of the year zero", period("0000-01", null), "experience.json: 0.start"],
+    ["an end in the year zero", period("0000", "0000"), "experience.json: 0.end"],
+    ["an end in a month of the year zero", period("2024", "0000-01"), "experience.json: 0.end"],
     ["a date with a day", period("2024-03-01", null), "experience.json: 0.start"],
     ["an end before the start", period("2024-03", "2024-02"), "experience.json: 0.end"],
     ["an end in an earlier year", period("2024-03", "2023"), "experience.json: 0.end"],
@@ -221,6 +235,41 @@ describe("content that fails the build with the path of the field", () => {
       })
     expect(attempt).toThrow(/profile\.json: en\.headline[\s\S]*projects\.json: 0\.links\.live/)
     expect(attempt).not.toThrow(/secret-value/)
+  })
+
+  it.each([
+    ["plain", "SENTINEL"],
+    ["with a line break", "SENTINEL\nprofile.json: forged"],
+    ["with a terminal sequence", "\u001b[31mSENTINEL\u0007"],
+    ["with a direction override", "\u202eSENTINEL"],
+    ["with a path", "SENTINEL.en.headline"],
+    ["named like the prototype", "__proto__"],
+  ])("counts an unknown key %s without repeating its name", (_name, key) => {
+    const text = JSON.stringify({ ...profileText(), KEY: "SENTINEL-VALUE" }).replace(
+      '"KEY"',
+      JSON.stringify(key)
+    )
+    let message = ""
+    try {
+      parse({ profile: { en: JSON.parse(text), "pt-BR": null } })
+    } catch (error) {
+      message = (error as Error).message
+    }
+    expect(message).toBe(
+      "Invalid site content in apps/web/content:\n" +
+        "  profile.json: en: has an unknown key (number 3 of 3)"
+    )
+  })
+
+  it("points at each of several unknown keys", () => {
+    const profile = { first: 1, en: null, second: 2, "pt-BR": null }
+    expect(() => parse({ profile })).toThrow("profile.json: has 2 unknown keys (numbers 1, 3 of 4)")
+  })
+
+  it("leaves the positions out when the order of the file is not known", () => {
+    // JavaScript moves keys such as "7" to the front of the object.
+    const profile = JSON.parse('{"en": null, "pt-BR": null, "other": 1, "7": 2}')
+    expect(() => parse({ profile })).toThrow(/profile\.json: has 2 unknown keys$/)
   })
 
   it("compares with the month of the build in UTC", () => {

@@ -14,11 +14,14 @@ Na P4, a [direção alpina](../design-system.md#direção-alpina-da-p4) acompanh
 
 ## Conteúdo versionado
 
-Implementado na P4a. Perfil, experiência, projetos e configuração do site ficam em [`apps/web/content/`](../../apps/web/content), um JSON por assunto, hoje vazios. O [contrato](../../specs/005-site-publico.md#conteúdo-versionado) é validado pelo [schema](../../apps/web/src/content/schema.ts) quando a configuração do Astro carrega: conteúdo inválido impede build, `dev` e checagem de tipos, com o arquivo e o caminho do campo, sem repetir o valor.
+Implementado na P4a. Perfil, experiência, projetos e configuração do site ficam em [`apps/web/content/`](../../apps/web/content), um JSON por assunto, hoje vazios. O [contrato](../../specs/005-site-publico.md#conteúdo-versionado) é validado pelo [schema](../../apps/web/src/content/schema.ts) quando a configuração do Astro carrega: conteúdo inválido impede build, `dev` e checagem de tipos, com o arquivo e o caminho do campo.
 
+- O diagnóstico nunca repete texto dos arquivos, nem nome de chave desconhecida: informa linha e coluna do erro de sintaxe e a ordem da chave no objeto. Por isso os JSON são importados como texto (`?raw`) e lidos por [`read.ts`](../../apps/web/src/content/read.ts). Não trocar por importação direta de JSON nem repassar a mensagem do `JSON.parse`, que cita o conteúdo.
+- Arquivo ausente falha o build; idioma ausente é `null` e não falha.
+- No [Compose de desenvolvimento](../../infra/compose/compose.development.yml), a observação de arquivos do serviço `web` cobre `apps/web/src`, não `apps/web/content`. Depois de editar os JSON, reconstruir o serviço, na raiz: `docker compose -f infra/compose/compose.development.yml up --build web`. Com `pnpm dev`, isso não é necessário.
 - Declarar sempre os dois idiomas; `null` é ausência. O build lista o que falta (`no content in …`) e segue.
 - `technologies`, `stack` e `results` precisam de ao menos um valor. E-mail usa `mailto:`; LinkedIn, GitHub e links de projeto, `https://`. IDs e slugs usam minúsculas, dígitos e hífens.
-- Datas comparam na precisão comum: `2024` não é antes nem depois de `2024-05`. O limite é o mês do build em UTC.
+- O ano zero é recusado, porque `<time datetime>` exige ano positivo. Datas comparam na precisão comum: `2024` não é antes nem depois de `2024-05`. O limite é o mês do build em UTC.
 - [`pages.ts`](../../apps/web/src/content/pages.ts) decide quais páginas existem por idioma. Ao criar uma página, incluir a rota em `BUILT_ROUTES` na mesma fatia e atualizar a lista esperada no [teste da imagem](../../infra/docker/test/integration/release-images.integration.test.mts). O servidor só aceita na lista os caminhos do registro, cada um na sua página e idioma. O build falha se as páginas geradas diferirem das publicadas.
 - Imagem social: o [par de URL e descrição](../../apps/web/src/site/seo.ts) só sai com origem pública de mídia, que ainda não existe. A ligação com `site.json` fica para quando ela for provisionada (D2, P4m).
 - Conteúdo de teste é sempre inventado e fica em [`src/test/content.ts`](../../apps/web/src/test/content.ts). O Tailwind não lê `content/`.

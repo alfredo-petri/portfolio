@@ -52,7 +52,7 @@ const profile = localized(
 
 const yearOrMonth = z
   .string()
-  .regex(/^\d{4}(?:-(?:0[1-9]|1[0-2]))?$/, "must be a year (YYYY) or a month (YYYY-MM)")
+  .regex(/^(?!0000)\d{4}(?:-(?:0[1-9]|1[0-2]))?$/, "must be a year (YYYY) or a month (YYYY-MM)")
 
 /** Compares at the precision that both dates have: 2024 is neither before nor after 2024-05. */
 const isAfter = (date: string, other: string): boolean => {
@@ -140,22 +140,46 @@ const siteContent = (buildMonth: string) =>
 
 export type SiteContent = z.infer<ReturnType<typeof siteContent>>
 
-/** Zod reports an unknown key on its parent; the message must point at the key itself. */
-const describeIssue = (issue: z.core.$ZodIssue): string[] => {
-  const at = ([file, ...field]: readonly PropertyKey[]) =>
-    `${String(file)}.json: ${field.map(String).join(".")}`
-  return issue.code === "unrecognized_keys"
-    ? issue.keys.map((key) => `${at([...issue.path, key])}: is not a known key`)
-    : [`${at(issue.path)}: ${issue.message}`]
+/** The name of an unknown key is free text from the file, so the message only counts it. */
+const describeUnknownKeys = (parent: unknown, unknown: readonly string[]): string => {
+  const keys = Object.keys(parent ?? {})
+  // JavaScript lists integer keys first, whatever their place in the file.
+  const inFileOrder = !keys.some((key) => /^\d+$/.test(key))
+  const numbers = unknown.map((key) => keys.indexOf(key) + 1).join(", ")
+  const plural = unknown.length > 1
+  const count = plural ? `${unknown.length} unknown keys` : "an unknown key"
+  const position = ` (number${plural ? "s" : ""} ${numbers} of ${keys.length})`
+  return `has ${count}${inFileOrder ? position : ""}`
 }
 
-/** Validates the content files. The error names the fields, never their values. */
+const valueAt = (root: unknown, path: readonly PropertyKey[]): unknown =>
+  path.reduce<unknown>(
+    (value, key) =>
+      typeof value === "object" && value !== null ? Reflect.get(value, key) : undefined,
+    root
+  )
+
+/** The path holds only names of the schema and positions of lists. */
+const describeIssue = (files: unknown, issue: z.core.$ZodIssue): string => {
+  const [file, ...field] = issue.path
+  const message =
+    issue.code === "unrecognized_keys"
+      ? describeUnknownKeys(valueAt(files, issue.path), issue.keys)
+      : issue.message
+  return [`${String(file)}.json`, ...(field.length > 0 ? [field.join(".")] : []), message].join(
+    ": "
+  )
+}
+
+export const invalidContent = (problems: readonly string[]): Error =>
+  new Error(`Invalid site content in apps/web/content:\n  ${problems.join("\n  ")}`)
+
+/** Validates the content files. The error never repeats a text that came from them. */
 export const parseContent = (
   files: Readonly<Record<keyof SiteContent, unknown>>,
   now: Date
 ): SiteContent => {
   const result = siteContent(now.toISOString().slice(0, "YYYY-MM".length)).safeParse(files)
   if (result.success) return result.data
-  const problems = result.error.issues.flatMap(describeIssue)
-  throw new Error(`Invalid site content in apps/web/content:\n  ${problems.join("\n  ")}`)
+  throw invalidContent(result.error.issues.map((issue) => describeIssue(files, issue)))
 }
