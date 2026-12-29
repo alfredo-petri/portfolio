@@ -364,6 +364,34 @@ describe("RUM-04 and RUM-04b types, values, limits and descriptor SHA", () => {
     expect(browserTracePayloads(collector.requests)).toHaveLength(2)
   })
 
+  it("rejects raw paths, slugs, searches, filters and unknown routes in both span types without echo, log or export", async () => {
+    const { gateway, socket, collector, lines } = await setup()
+    const sentinels = [
+      "/pt-br/blog/artigo-sentinela",
+      "blog_post_pt_br/artigo-sentinela",
+      "blog_pt_br?q=busca-sentinela",
+      "projects_en?filter=filtro-sentinela",
+      "unknown-route-sentinela",
+    ]
+    for (const sentinel of sentinels) {
+      for (const payload of [
+        validPayload({ spans: [validSpan("web_vitals", { route: sentinel })] }),
+        validPayload({ spans: [validSpan("js_error", { route: sentinel })] }),
+      ]) {
+        const response = await request(socket, {
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+        })
+        await expectRejectedGeneric(response)
+        expect(response.text).not.toContain(sentinel)
+        expect(response.headers["cache-control"]).toBe("no-store")
+      }
+    }
+    expect(browserTracePayloads(collector.requests)).toHaveLength(0)
+    await gateway.telemetry.forceFlush()
+    for (const sentinel of sentinels) await expectNoLeak(collector, lines, sentinel)
+  })
+
   it.each([
     {
       name: "an earlier invalid attribute",

@@ -141,6 +141,119 @@ describe("validateRumPayload", () => {
     })
   })
 
+  it("accepts a valid event with blog_post_pt_br and keeps rejecting a raw path", () => {
+    const validEvent = virtualSpan({
+      attributes: [
+        string("page.route", "blog_post_pt_br"),
+        string("web_vital.name", "LCP"),
+        double("web_vital.value", 1234.5),
+        string("web_vital.rating", "good"),
+      ],
+    })
+    expect(validate(payload([validEvent])).ok).toBe(true)
+    const rawPath = virtualSpan({
+      attributes: [
+        string("page.route", "/pt-br/blog/artigo-ficticio"),
+        string("web_vital.name", "LCP"),
+        double("web_vital.value", 1234.5),
+        string("web_vital.rating", "good"),
+      ],
+    })
+    expect(validate(payload([rawPath])).ok).toBe(false)
+  })
+
+  it("accepts the 3 legacy and 12 new closed routes in both web_vitals and js_error", () => {
+    const routes = [
+      "home_en",
+      "home_pt_br",
+      "not_found",
+      "about_en",
+      "about_pt_br",
+      "experience_en",
+      "experience_pt_br",
+      "projects_en",
+      "projects_pt_br",
+      "blog_en",
+      "blog_pt_br",
+      "blog_post_en",
+      "blog_post_pt_br",
+      "contact_en",
+      "contact_pt_br",
+    ]
+    expect(routes).toHaveLength(15)
+    for (const route of routes) {
+      const vitalResult = validate(
+        payload([
+          virtualSpan({
+            attributes: [
+              string("page.route", route),
+              string("web_vital.name", "LCP"),
+              double("web_vital.value", 1234.5),
+              string("web_vital.rating", "good"),
+            ],
+          }),
+        ])
+      )
+      expect(vitalResult.ok, `web_vitals ${route}`).toBe(true)
+      if (vitalResult.ok) {
+        expect(
+          vitalResult.payload.resourceSpans[0]?.scopeSpans[0]?.spans[0]?.attributes
+        ).toContainEqual(string("page.route", route))
+      }
+
+      const errorResult = validate(
+        payload([
+          errorSpan({
+            attributes: [string("page.route", route), string("error.type", "error")],
+          }),
+        ])
+      )
+      expect(errorResult.ok, `js_error ${route}`).toBe(true)
+      if (errorResult.ok) {
+        expect(
+          errorResult.payload.resourceSpans[0]?.scopeSpans[0]?.spans[0]?.attributes
+        ).toContainEqual(string("page.route", route))
+      }
+    }
+  })
+
+  it("rejects raw paths, slugs, searches, filters and unknown routes in both span types", () => {
+    const invalidRoutes = [
+      "/pt-br/blog/artigo-ficticio",
+      "blog_post_pt_br/artigo-ficticio",
+      "blog_pt_br?q=busca-ficticia",
+      "projects_en?filter=ensaio-ficticio",
+      "unknown_route_en",
+    ]
+    for (const route of invalidRoutes) {
+      expect(
+        validate(
+          payload([
+            virtualSpan({
+              attributes: [
+                string("page.route", route),
+                string("web_vital.name", "LCP"),
+                double("web_vital.value", 1234.5),
+                string("web_vital.rating", "good"),
+              ],
+            }),
+          ])
+        ),
+        `web_vitals ${route}`
+      ).toMatchObject({ ok: false, reason: "invalid", replaced: false })
+      expect(
+        validate(
+          payload([
+            errorSpan({
+              attributes: [string("page.route", route), string("error.type", "error")],
+            }),
+          ])
+        ),
+        `js_error ${route}`
+      ).toMatchObject({ ok: false, reason: "invalid", replaced: false })
+    }
+  })
+
   it("strips and replaces deployment.environment with any value or type and marks replacement", () => {
     const values: unknown[] = [
       { stringValue: "evil-sentinel" },

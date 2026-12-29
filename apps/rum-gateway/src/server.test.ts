@@ -125,6 +125,49 @@ describe("RUM-01 valid payload", () => {
     expect(metricTotals(metricExporter)["portfolio.rum.deployment_environment_replaced"]).toBe(1)
   })
 
+  it("accepts all 15 closed routes in both web_vitals and js_error", async () => {
+    const { socket, collector } = await setup()
+    const routes = [
+      "home_en",
+      "home_pt_br",
+      "not_found",
+      "about_en",
+      "about_pt_br",
+      "experience_en",
+      "experience_pt_br",
+      "projects_en",
+      "projects_pt_br",
+      "blog_en",
+      "blog_pt_br",
+      "blog_post_en",
+      "blog_post_pt_br",
+      "contact_en",
+      "contact_pt_br",
+    ]
+    const spans = routes.flatMap((route, index) => [
+      validSpan("web_vitals", {
+        route,
+        spanId: (index * 2 + 1).toString(16).padStart(16, "0"),
+      }),
+      validSpan("js_error", {
+        route,
+        spanId: (index * 2 + 2).toString(16).padStart(16, "0"),
+      }),
+    ])
+    const response = await request(socket, {
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(validPayload({ spans })),
+    })
+    expect(response.status).toBe(200)
+    expect(JSON.parse(response.text)).toEqual({})
+    const payload = forwardedSpans(collector)
+    const receivedRoutes = payload.resourceSpans[0]!.scopeSpans[0]!.spans.map((span) => {
+      const attributes = span.attributes as { key: string; value: { stringValue?: string } }[]
+      return attributes.find((attribute) => attribute.key === "page.route")?.value.stringValue
+    })
+    expect(receivedRoutes.toSorted()).toEqual(routes.flatMap((route) => [route, route]).toSorted())
+  })
+
   it("stamps deployment.environment from the runtime mode in production, preview and isolated", async () => {
     const cases = [
       {
