@@ -265,3 +265,112 @@ describe("failed requests", () => {
     expect(mergeErasureRegistry([failed, erased], []).failedRequests).toEqual([])
   })
 })
+
+// The rule of ties changed with the absorbing `done`; what each case protects did not.
+describe("erasure registry merge (Spec 004, 8.1, P3r)", () => {
+  const early = "2026-12-22T00:00:00.000Z"
+  const late = "2026-12-23T00:00:00.000Z"
+  const batch = (
+    value: ErasureEntry,
+    { sequence = value.sequence, coverageAt = COVERAGE["later batch"] } = {}
+  ) => ({ entries: [value], sequence, coverageAt })
+
+  it("keeps a denied batch over a pending snapshot (case a)", () => {
+    const denied = entry("denied", { sequence: "7" })
+    const result = mergeErasureRegistry([entry("pending")], [batch(denied)])
+    expect(result.entries).toEqual([denied])
+    expect(result.failedRequests).toEqual([])
+    expect(result.conflicts).toEqual([])
+  })
+
+  it("lets the higher state version win and the batch tie-break even when older than the snapshot", () => {
+    // A later batch does not take a finished request back; only its sequence counts.
+    for (const state of ["done", "denied"] as const) {
+      expect(
+        mergeErasureRegistry(
+          [entry(state, { sequence: "10" })],
+          [batch(entry("pending", { sequence: "11" }))]
+        ).entries
+      ).toEqual([entry(state, { sequence: "11" })])
+    }
+
+    // Same state: the batch wins, although older, and the sequence of the snapshot stays.
+    const older = { sequence: "4", coverageAt: "2026-12-22T12:00:00.000Z" }
+    for (const state of names) {
+      const result = mergeErasureRegistry(
+        [entry(state, { sequence: "10", occurredAt: late })],
+        [batch(entry(state, { sequence: "4", occurredAt: early }), older)]
+      )
+      expect(result.entries).toEqual([entry(state, { sequence: "10", occurredAt: early })])
+      expect(result.conflicts).toEqual([])
+    }
+
+    // Two different terminal states are not a tie: `done` stays, on either side, and it is reported.
+    const conflicts = [{ kind: "terminal-state", organizationId: org, operationId: op }]
+    const doneFirst = mergeErasureRegistry(
+      [entry("done", { sequence: "10" })],
+      [batch(entry("denied", { sequence: "4" }), older)]
+    )
+    expect(doneFirst.entries).toEqual([entry("done", { sequence: "10" })])
+    expect(doneFirst.conflicts).toEqual(conflicts)
+    const deniedLast = mergeErasureRegistry(
+      [entry("pending")],
+      [batch(entry("done", { sequence: "4" }), older), batch(entry("denied", { sequence: "9" }))]
+    )
+    expect(deniedLast.entries).toEqual([entry("done", { sequence: "9" })])
+    expect(deniedLast.conflicts).toContainEqual(conflicts[0])
+  })
+
+  it("sorts batches by sequence and coverageAt regardless of input order", () => {
+    // The batch that must win has the older instant, so no other rule could choose it.
+    const chosen = entry("done", { sequence: "3", occurredAt: early })
+    const other = entry("done", { sequence: "4", occurredAt: late })
+    for (const [winner, loser] of [
+      // The sequence comes before the coverage.
+      [
+        batch(chosen, { sequence: "9", coverageAt: COVERAGE["earlier batch"] }),
+        batch(other, { sequence: "4", coverageAt: COVERAGE["later batch"] }),
+      ],
+      // With the same sequence, the coverage decides.
+      [
+        batch(chosen, { sequence: "9", coverageAt: COVERAGE["later batch"] }),
+        batch(other, { sequence: "9", coverageAt: COVERAGE["earlier batch"] }),
+      ],
+    ] as const) {
+      for (const order of [
+        [winner, loser],
+        [loser, winner],
+      ]) {
+        const result = mergeErasureRegistry([entry("pending", { sequence: "2" })], order)
+        // The highest sequence of the entries, neither the one of the winner nor of an envelope.
+        expect(result.entries).toEqual([{ ...chosen, sequence: "4" }])
+        expect(result.maxSequence).toBe("4")
+      }
+    }
+  })
+
+  it("omits failed requests once another operation erased the same message", () => {
+    const failed = entry("failed", { sequence: "8" })
+    const erased = entry("done", {
+      operationId: "0190d5a0-0000-7000-8000-00000000b304",
+      sequence: "9",
+    })
+    const result = mergeErasureRegistry([failed, erased], [])
+    expect(result.failedRequests).toEqual([])
+    expect(result.entries).toEqual([failed, erased])
+  })
+
+  it("reports failed denials separately without personal data", () => {
+    const failed = entry("failed", { sequence: "8" })
+    const result = mergeErasureRegistry([entry("pending")], [batch(failed)])
+    expect(result.entries).toEqual([failed])
+    expect(result.failedRequests).toEqual([
+      {
+        organizationId: org,
+        operationId: op,
+        messageId: message,
+        occurredAt: "2026-12-23T10:00:00.000Z",
+      },
+    ])
+  })
+})

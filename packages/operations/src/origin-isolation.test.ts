@@ -1,7 +1,9 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -12,7 +14,7 @@ import {
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { ManualClock } from "./clock.ts"
 import { directoryIdentity, type TreeSummary } from "./filesystem-isolation.ts"
@@ -25,8 +27,24 @@ import {
   type IsolatedOriginAlert,
 } from "./origin-isolation.ts"
 
+// Runs after the last verification of the origin, right before its first entry is removed.
+let beforeRemoval: () => void = () => undefined
+vi.mock("./filesystem-isolation.ts", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./filesystem-isolation.ts")>()
+  const removeThroughQuarantine: typeof original.removeThroughQuarantine = (options) =>
+    original.removeThroughQuarantine({
+      ...options,
+      onVerified: () => {
+        options.onVerified()
+        beforeRemoval()
+      },
+    })
+  return { ...original, removeThroughQuarantine }
+})
+
 const roots: string[] = []
 afterEach(() => {
+  beforeRemoval = () => undefined
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 const makeRoot = (): string => {
@@ -1236,5 +1254,35 @@ describe("isolated origin recovery after interrupted or changed states (Spec 004
     ).toMatchObject({ recovered: true })
     expect(await remounted.discard()).toEqual({ discarded: true })
     expect(existsSync(remounted.quarantinePath)).toBe(false)
+  })
+
+  it("gives the origin its name back when the removal fails halfway", async () => {
+    // With the birth time of the origin and without it, as in a filesystem that does not record one.
+    for (const change of [{}, { targetBirthtime: null }]) {
+      const { root, originDirectory, patchState, readState, discard } = await expired()
+      const locked = join(originDirectory, "locked")
+      mkdirSync(locked)
+      writeFileSync(join(locked, "data"), "origin")
+      patchState({
+        ...change,
+        targetFingerprint: directoryIdentity(originDirectory)!.fingerprint,
+      })
+      beforeRemoval = () => {
+        expect(existsSync(originDirectory)).toBe(false)
+        const [quarantine] = readdirSync(root).filter((name) => name.startsWith(".portfolio-"))
+        chmodSync(join(root, quarantine!, "locked"), 0o500)
+      }
+      expect(await discard()).toEqual({ discarded: false, reason: "removal_failed" })
+      expect(readdirSync(root).sort()).toEqual(["active-db-volume", "origin-db-volume", "state"])
+      // It had already removed the first entry.
+      expect(readdirSync(originDirectory)).toEqual(["locked"])
+      expect(readFileSync(join(locked, "data"), "utf8")).toBe("origin")
+      expect(readState()).toMatchObject({ quarantinePath: null, removalStartedAt: null })
+
+      beforeRemoval = () => undefined
+      chmodSync(locked, 0o700)
+      expect(await discard()).toEqual({ discarded: true })
+      expect(readdirSync(root).sort()).toEqual(["active-db-volume", "state"])
+    }
   })
 })
