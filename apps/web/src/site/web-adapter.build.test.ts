@@ -136,6 +136,42 @@ describe("web build with WEB_ADAPTER=node", () => {
     }
   })
 
+  it("publishes only the homes and the not-found page while there is no content (CA-04, CA-05)", () => {
+    const files = walk(staticOut)
+    const pages = files.filter((file) => file.endsWith(".html"))
+    expect(pages).toEqual(["404.html", "index.html", "pt-br/index.html"])
+    expect(files).not.toContain("pages.json")
+    for (const page of pages) {
+      const html = readFileSync(join(staticOut, page), "utf8")
+      expect(html, page).not.toMatch(/<form|<article|Content-Security-Policy|rum-client/i)
+      expect(html, page).not.toMatch(/about|sobre|projects|projetos|blog|contact|contato/)
+    }
+    for (const home of ["index.html", "pt-br/index.html"]) {
+      const html = readFileSync(join(staticOut, home), "utf8")
+      expect(html, home).toMatch(/<h1[^>]*>Alfredo - Portfolio<\/h1>/)
+      expect(html.match(/<nav/g), home).toHaveLength(1)
+    }
+    const locations = readFileSync(join(staticOut, "sitemap-0.xml"), "utf8").match(/<loc>[^<]*/g)
+    expect(locations).toEqual([`<loc>${ORIGIN}/`, `<loc>${ORIGIN}/pt-br`])
+  })
+
+  it("records the published pages for the server, outside the public files (CA-17)", () => {
+    expect(JSON.parse(readFileSync(join(nodeOut, "server", "pages.json"), "utf8"))).toEqual({
+      home: { en: "/", "pt-BR": "/pt-br" },
+      about: {},
+      experience: {},
+      projects: {},
+      blog: {},
+      contact: {},
+    })
+    expect(walk(join(nodeOut, "client"))).not.toContain("pages.json")
+    // The image packages only these folders, so the server cannot depend on content/.
+    const manifest = JSON.parse(readFileSync(join(APP, "package.json"), "utf8")) as {
+      files: string[]
+    }
+    expect(manifest.files).toEqual(["dist"])
+  })
+
   it("keeps the default CSS independent of the generated changelog and test files, and detects removal of the RUM exclusion", () => {
     const cssProbe = ["cursor", "progress"].join("-")
     const changelogProbe = ["snap", "proximity"].join("-")

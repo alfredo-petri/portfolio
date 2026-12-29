@@ -5,6 +5,7 @@
 
 @source not "../rum";
 @source not "../../CHANGELOG.md";
+@source not "../../content";
 
 @custom-variant dark (&:is(.dark *));
 

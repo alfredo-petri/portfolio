@@ -1,32 +1,45 @@
 ---
 import { t } from "@/i18n/messages"
-import { alternates, type Locale, localizePath, LOCALES, type RouteId } from "@/i18n/routes"
+import {
+  alternates,
+  type Equivalents,
+  type Locale,
+  localizePath,
+  otherLocale,
+  type RouteId,
+} from "@/i18n/routes"
 import { isIndexable } from "@/site/build-info"
+import { jsonForScript, type SocialImage } from "@/site/seo"
 
 interface Props {
   locale: Locale
   routeId: RouteId
+  /** Published versions of this page; the exit of the language switcher is not one of them. */
+  equivalents: Equivalents
+  image?: SocialImage | undefined
 }
 
-const { locale, routeId } = Astro.props
+const { locale, routeId, equivalents, image } = Astro.props
 const site = Astro.site ?? new URL("https://alfredopetri.dev.br")
 const title = t(locale, "metadata.title")
 const description = t(locale, "metadata.description")
 const canonical = new URL(localizePath(routeId, locale), site).href
 const OG_LOCALE = { en: "en_US", "pt-BR": "pt_BR" } as const
-const jsonLd = JSON.stringify({
+const translated = equivalents[otherLocale(locale)] !== undefined
+const jsonLd = jsonForScript({
   "@context": "https://schema.org",
   "@type": "WebSite",
   name: title,
   url: canonical,
   inLanguage: locale,
+  image: image?.url,
 })
 ---
 
 <title>{title}</title>
 <meta name="description" content={description} />
 <link rel="canonical" href={canonical} />
-{alternates(routeId, site).map(({ hreflang, href }) => (
+{alternates(equivalents, site).map(({ hreflang, href }) => (
   <link rel="alternate" hreflang={hreflang} href={href} />
 ))}
 {!isIndexable() && <meta name="robots" content="noindex" />}
@@ -36,10 +49,12 @@ const jsonLd = JSON.stringify({
 <meta property="og:description" content={description} />
 <meta property="og:url" content={canonical} />
 <meta property="og:locale" content={OG_LOCALE[locale]} />
-{LOCALES.filter((other) => other !== locale).map((other) => (
-  <meta property="og:locale:alternate" content={OG_LOCALE[other]} />
-))}
+{translated && <meta property="og:locale:alternate" content={OG_LOCALE[otherLocale(locale)]} />}
+{image && <meta property="og:image" content={image.url} />}
+{image && <meta property="og:image:alt" content={image.alt} />}
 <meta name="twitter:card" content="summary" />
 <meta name="twitter:title" content={title} />
 <meta name="twitter:description" content={description} />
-<script is:inline type="application/ld+json" set:html={jsonLd} />
+{image && <meta name="twitter:image" content={image.url} />}
+{image && <meta name="twitter:image:alt" content={image.alt} />}
+{routeId === "home" && <script is:inline type="application/ld+json" set:html={jsonLd} />}
