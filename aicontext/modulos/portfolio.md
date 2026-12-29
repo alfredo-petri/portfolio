@@ -9,6 +9,7 @@ Na P4, a [direção alpina](../design-system.md#direção-alpina-da-p4) acompanh
 - Projetos: showcase filtrável por tecnologia, com links opcionais e destaque. Modelo planejado: `slug`, `title`, `description`, `stack: string[]`, `links: {github?, live?}`, `featured: boolean`, `type: web | mobile | api | library | other`. Conteúdo por idioma, stack compartilhada. Grid inicial 1/2/3 colunas com cards flat e `gap-4`, respeitando a variante selecionada.
 - Blog: consultar [Scriptum](../integracoes/scriptum.md). Mostrar apenas publicações do idioma solicitado. Prever sumário, data, tempo de leitura, categorias e exemplos acessíveis. Estados de lista, tipografia e contraste seguem o [design system](../design-system.md).
 - Datas por idioma: atualizar sem retirar preserva o início do período ativo e a posição na lista e no feed. Retirar e republicar reinicia o período e a ordenação pela data da republicação. Ver o [mapeamento das datas](../../specs/005-site-publico.md#portas-editoriais).
+- Corrigir nome ou slug de termo compartilhado muda artigos e filtros do idioma sem nova revisão ou data do artigo. Na [conferência após restauração](../../specs/005-site-publico.md#referência-entre-ciclos), verificar também associações, ordem, localizações ausentes e colisões. Aceitar uma revisão ou republicar não libera termo vetado.
 - Contato segue o [fluxo de mensagem](contato.md). Comentários serão autenticados e moderáveis; critérios de abertura do cadastro ficam para a spec de comunidade.
 
 ## Como verificar
