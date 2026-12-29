@@ -17,3 +17,4 @@
 - Cada tradução tem slug, corpo, resumo, título, alt, SEO, estado e data próprios. Unicidade por organização, idioma e slug. Marcar a tradução desatualizada se a base mudar; nunca publicar por fallback implícito.
 - Usar `html[lang]`, canonical próprio, `hreflang` recíproco entre versões publicadas, Open Graph, Twitter Cards, JSON-LD e robots. Incluir URLs do CMS no sitemap além das páginas de build. Não indexar admin, prévias ou rascunhos.
 - Validar navegação direta, alternância, texto longo, ausência de tradução e metadata por idioma. Um slug privado não deve surgir na listagem de outra língua.
+- Na [P4 em revisão](../specs/005-site-publico.md#rotas-e-urls), preservar a posição ordinal nativa do alternador mesmo com menus assimétricos. Um destino alternativo de navegação não é um par de SEO. A imagem social exige descrição explícita no idioma da página, inclusive quando as duas versões usam o mesmo arquivo.
