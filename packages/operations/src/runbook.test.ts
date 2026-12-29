@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -10,7 +10,7 @@ import { discardConfirmationSchema } from "./origin-isolation.ts"
 import { configInventorySchema, restorationAuthorizationSchema } from "./restoration-files.ts"
 import { refusalsThatGoOn, variablesOf } from "./testing/runbook-guards.ts"
 import { CYCLES, hazardsOf } from "./testing/runbook-expected.ts"
-import { classifiedOf } from "./testing/runbook-mutants.ts"
+import { classifiedOf, runScenario, STEPS } from "./testing/runbook-mutants.ts"
 import {
   createHost,
   dropHost,
@@ -120,6 +120,57 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
         dropHost(host)
       }
     }
+  )
+
+  // The real one never ends, and inside $(...) no limit of the output sees it. LOST=yes is a value that
+  // a mistake may run as a command.
+  it.each([undefined, 0])("has no yes that a value could run (tools: %s)", async (tools) => {
+    const host = createHost()
+    try {
+      const { stdout, stderr, status } = await runScript(
+        host,
+        [
+          // The real one never runs here, whatever happens.
+          '[ "$(type -P yes)" = "$RUNBOOK_ROOT/bin/yes" ] || exit 3',
+          'LOST=yes; said=$("$LOST" = yes ]) || echo "refused $? <$said>"',
+          "exit 0",
+        ].join("\n"),
+        { failTool: tools }
+      )
+      expect([status, stdout.trim()]).toEqual([0, "refused 127 <>"])
+      expect(stderr).toContain("bash: yes: command not found")
+    } finally {
+      dropHost(host)
+    }
+  })
+
+  it(
+    "tells at once a total loss that runs as a command",
+    async () => {
+      const host = createHost()
+      const isSafe = existsSync(join(host.root, "bin/yes"))
+      dropHost(host)
+      expect(isSafe).toBe(true)
+      const mutants = classifiedOf(guide).filter(({ label }) => label.includes('«[» "$LOST" = '))
+      expect(mutants.map((one) => one.class)).toEqual(mutants.map(() => "harmful"))
+      expect(mutants.length).toBeGreaterThan(5)
+      // The steps of a total loss, and the last command of its declaration when it fails.
+      const lost = STEPS.filter(({ id, hazard }) => !hazard && /\bloss$/.test(id))
+      const last = { cycle: CYCLES[1]!, id: "declare the loss", failAt: 10 }
+      const told = new Set<string>()
+      for (const { label, change } of mutants) {
+        for (const scenario of [...lost, last]) {
+          const found = await runScenario(rehearsal, scenario, change)
+          expect(found.filter((text) => /did not end|exit null/.test(text))).toEqual([])
+          if (found.some((text) => text.includes("yes: command not found"))) told.add(label)
+        }
+      }
+      expect([...told].some((label) => label.startsWith("loss_plan: "))).toBe(true)
+      for (const scenario of [...lost, last]) {
+        expect(await runScenario(rehearsal, scenario)).toEqual([])
+      }
+    },
+    TIMEOUT
   )
 
   it("shows documents that the commands accept", () => {

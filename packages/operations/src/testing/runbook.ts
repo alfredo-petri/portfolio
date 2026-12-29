@@ -316,6 +316,13 @@ for arg in "$@"; do
 done
 exec /usr/bin/tail "$@"
 `
+// The real yes prints for ever, and inside $(...) only the memory ends it. No step uses it, but LOST=yes
+// is a value that a mistake may run as a command. This host has none, as it has no "no": the shell says
+// so at once, in its own words.
+const YES = `#!/usr/bin/env bash
+echo "bash: yes: command not found" >&2
+exit 127
+`
 
 export type Call = { block: number; name: string; args: string[]; env: Record<string, string> }
 export type Outcome = {
@@ -373,6 +380,7 @@ export const createHost = (): Host => {
     writeFileSync(join(root, "bin", name!), text!, { mode: 0o700 })
   }
   writeFileSync(join(root, "bin/tail"), TAIL, { mode: 0o700 })
+  writeFileSync(join(root, "bin/yes"), YES, { mode: 0o700 })
   for (const name of ["backup-manifest.json", "database.dump.age", "baseline.json.age"]) {
     writeFileSync(join(root, LOCAL_BACKUP, name), `${name}\n`, { mode: 0o644 })
   }
