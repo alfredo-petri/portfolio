@@ -4,6 +4,8 @@
 
 **A CI decide.** A suíte completa roda só no GitHub. Localmente roda só o que a etapa tocou, e uma revisão se apoia no resultado da CI do SHA revisado.
 
+Para o site público, a [matriz proposta da P4](../specs/005-site-publico.md#8-matriz-de-testes) distribui os aceites por fatia. O [roteiro de CA-34](../specs/005-site-publico.md#roteiro-de-acessibilidade-e-movimento) complementa as provas atuais de tema, hidratação e foco com navegação assimétrica e movimento estático, normal e reduzido. As medições com conteúdo fictício complementam as da imagem real.
+
 Todo arquivo de teste pertence a exatamente um projeto e é executado por exatamente uma parte, salvo as divisões declaradas abaixo. O catálogo fica em [`scripts/suite-projects.mts`](../scripts/suite-projects.mts), que também define quantas partes cada projeto tem e o que cada um exige; a [configuração do Vitest](../vitest.config.mts), os comandos locais, a matriz da CI e o job final leem esse mesmo arquivo. `pnpm test:list` mostra cada arquivo e sua parte, e as durações medidas na CI ficam em [`suite-durations.json`](../scripts/suite-durations.json).
 
 | Projeto | Executor | Critério | Arquivos | Testes | Partes | Dependências |

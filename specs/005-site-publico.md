@@ -1,10 +1,10 @@
 # 005 — Site público
 
-**Aprovação pendente.** Etapa P4: Home, Sobre, Experiência, Projetos, Blog, Contato, mídia no R2, SEO e navegação por ID entre idiomas. Base: `main` em `409c096f`. Esta spec não autoriza implementação, merge, deploy, DNS, bucket nem credencial.
+**Aprovação pendente de revisão final.** Etapa P4: Home, Sobre, Experiência, Projetos, Blog, Contato, mídia no R2, SEO e navegação por ID entre idiomas. Base: `main` em `61d4b95e`. Esta spec não autoriza implementação, merge, publicação de conteúdo, deploy, DNS, bucket nem credencial.
 
 **Bibliotecas lidas nas tags:** [Scriptum v0.7.0](https://github.com/alfredo-petri/scriptum/tree/v0.7.0/docs) e [Morpheus v0.9.0](https://github.com/alfredo-petri/morpheus/tree/v0.9.0/docs). Onde um guia interno discorda da tag, vale a tag ([divergências](#divergências-encontradas)).
 
-**Ao aprovar, o proprietário aceita também** as [emendas à spec 004](#emendas-propostas-à-spec-004). A principal é um canal local, só de leitura, entre a web e a API; as outras incluem um quinto login no banco. As escolhas que são dele estão em [Decisões para Alfredo](#decisões-para-alfredo).
+O proprietário definiu as [escolhas da P4](#decisões-da-p4). A aprovação final abrange a spec, o plano e as [emendas à spec 004](#emendas-propostas-à-spec-004), incluindo o canal local de leitura entre web e API e o quinto login no banco.
 
 ## 1. Contexto, objetivos e limites
 
@@ -16,14 +16,14 @@
 | **Editorial** | Artigos por idioma, revisão, publicação, categorias e tags | Scriptum, no schema `scriptum` |
 | **Mídia** | Arquivo público por chave | Portfolio (`MediaStorage`), em bucket R2 próprio |
 | **Contato** | Tela do envio que a P2 e a P3 já implementam | Portfolio, sem mudança de contrato |
-| **Aparência** | Tokens e composição atuais; Morpheus entra na P5 (D5) | Portfolio |
+| **Aparência** | Direção alpina sobre o Hybrid e os tokens atuais; Morpheus entra na P5 (D5) | Portfolio |
 
 ### Objetivos
 
 1. Permitir que engenheiros e gestores avaliem trajetória, projetos e decisões técnicas, em inglês e português.
 2. Fazer uma publicação aparecer, mudar e sair do ar sem novo build.
 3. Manter o build da Vercel válido a cada merge e respeitar o congelamento do alias no corte da P3.
-4. Nunca mostrar rascunho, conteúdo de outro idioma como se fosse tradução, nem fato não fornecido por Alfredo.
+4. Mostrar apenas conteúdo validado e autorizado para publicação por item e idioma, sem inferir fatos ou autoria nem substituir uma tradução ausente.
 
 ### Exclusões
 
@@ -60,18 +60,18 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | --- | --- | --- |
 | RG1 | O registro de rotas passa a ter `home`, `about`, `experience`, `projects`, `blog` e `contact`, com os caminhos da [seção 5](#rotas-e-urls). Artigo é uma rota com ID de publicação e slug por idioma. | Node |
 | RG2 | A navegação lista só páginas publicadas no idioma atual, marca a atual com `aria-current` e funciona sem JavaScript. | navegador |
-| RG3 | O alternador de idioma é sempre um link, na mesma posição. Com equivalente, leva a ele. Sem equivalente, leva à lista do blog (artigo) ou à Home do outro idioma e diz o destino. Só avisa que falta tradução em página publicada sem equivalente. | banco, navegador |
-| RG4 | Perfil, experiência, projetos e canais ficam em `apps/web/content/`, fora de `src/`, validados com Zod no build. Arquivo inválido, ID ou slug repetido, URL fora de `https:`/`mailto:` ou chave desconhecida falham o build com o caminho do campo. | Node |
-| RG5 | Conteúdo ausente não é erro. A página não é gerada, não aparece em navegação, sitemap ou `hreflang`, e responde `404`. O build lista o que falta. Nenhum texto provisório é publicado. | Node |
+| RG3 | O alternador é um link com `lang` e `hreflang` na mesma posição ordinal do foco nativo nos dois idiomas, mesmo com menus de tamanhos diferentes (002, CA-10). Com equivalente, leva a ele. Sem equivalente, leva à lista do blog (artigo) ou à Home do outro idioma e diz o destino. Só avisa que falta tradução em página publicada sem equivalente. | banco, navegador |
+| RG4 | Perfil, experiência, projetos e configuração do site ficam em `apps/web/content/`, fora de `src/`, validados com Zod no build. Arquivo inválido, ID repetido, slug repetido no mesmo idioma, URL fora de `https:`/`mailto:` ou chave desconhecida falham o build com o caminho do campo. | Node |
+| RG5 | Ausência de conteúdo localizado não é erro. Sem os [insumos mínimos](#insumos-para-publicação), a página estática desse idioma não é gerada, fica fora da navegação, sitemap e `hreflang`, e responde `404`. A Home segue RG7, o blog segue a tabela de estados e Contato segue RC1. O build lista as ausências sem publicar texto provisório. | Node |
 | RG6 | Toda string de interface nova entra nos dois catálogos tipados. | Node |
 | RG7 | As páginas atuais continuam iguais até haver conteúdo: sem ele, a Home mantém o título de hoje. | Node |
-| RG8 | A CI não depende do conteúdo de Alfredo. Uma segunda imagem da web, com conteúdo fictício e o mesmo código, serve aos testes e às medições, e não pode ser publicada ([imagens](#imagem-real-e-imagem-de-teste)). | Node, Docker |
+| RG8 | A CI não depende de conteúdo pessoal. Uma segunda imagem da web, com conteúdo fictício e o mesmo código, serve aos testes e às medições, e não pode ser publicada ([imagens](#imagem-real-e-imagem-de-teste)). | Node, Docker |
 
 ### Home
 
 | ID | Requisito | Teste |
 | --- | --- | --- |
-| RH1 | Mostrar, nesta ordem e só quando houver conteúdo: apresentação (`headline` e `introduction`), especialidades, até 3 projetos em destaque, 3 experiências mais recentes, 3 últimos artigos e contato. A Home não exige `biography`. | Node, navegador |
+| RH1 | Mostrar, nesta ordem e só quando houver conteúdo no idioma: apresentação (`headline` e `introduction`), especialidades, até 3 projetos em destaque, até 3 experiências mais recentes, até 3 últimos artigos e contato. A apresentação não exige `biography` nem especialidades. Sem perfil, manter o título atual e avaliar as demais seções de forma independente. | Node, navegador |
 | RH2 | No contêiner, a Home é servida sob demanda para incluir os últimos artigos. Sem artigo no idioma, ou com o canal de conteúdo fora do ar, a seção some e a página responde `200`. | Node, navegador |
 | RH3 | Na Vercel, a Home é estática e não tem a seção de artigos. | Node |
 
@@ -79,7 +79,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 
 | ID | Requisito | Teste |
 | --- | --- | --- |
-| RS1 | Sobre exige `biography` e mostra foto opcional, especialidades, credenciais e links profissionais fornecidos. Texto em `prose`, coluna de leitura de até 72 caracteres. | DOM, navegador |
+| RS1 | Sobre exige perfil com `biography` não vazia. Foto com descrição localizada, especialidades, credenciais e links profissionais autorizados para a página são opcionais. Texto em `prose`, coluna de leitura de até 72 caracteres. | DOM, navegador |
 | RE1 | Experiência lista os itens do mais recente ao mais antigo. Ordem: fim, com atual antes de qualquer data; depois início; desempate pelo ID crescente. Só ano vale como janeiro para comparar com ano e mês. Mostra organização, cargo, período, resumo, resultados e tecnologias. Âncora igual ao ID nos dois idiomas. | DOM, navegador |
 | RE2 | O período usa `AAAA` ou `AAAA-MM`; sem fim (`null`), mostra "atual". O fim não pode ser anterior ao início, comparado na precisão comum aos dois, e nenhum pode estar depois do mês do build. `<time datetime>` leva o valor exato do arquivo; "atual" não usa `<time>`. | Node, DOM, navegador |
 
@@ -114,13 +114,13 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | ID | Requisito | Teste |
 | --- | --- | --- |
 | RC1 | A página mostra os canais diretos fornecidos e, quando o formulário puder aparecer (RC2), nome, e-mail e mensagem. Sem canal e sem formulário, a página não existe. | navegador |
-| RC2 | O formulário aparece em um idioma quando `CONTACT_FORM_ENABLED=true` e o aviso de privacidade existe nesse idioma. Ligado sem o aviso, a web inicia, mostra só os canais e registra `contact.form-without-notice`. A chave não exige rebuild; o aviso, sim. A Vercel nunca mostra o formulário. | Node, navegador |
+| RC2 | No contêiner, o formulário exige `CONTACT_FORM_ENABLED=true` e aviso completo no idioma. A ativação em produção depende de [D3](#decisões-da-p4). Ligado com aviso `null`, a web inicia, registra `contact.form-without-notice` e aplica RC1 sem formulário nesse idioma. A chave não exige rebuild; o aviso, sim. A Vercel nunca mostra o formulário. | Node, navegador |
 | RC3 | Validação com o schema da P2, em módulo que não leve código de servidor ao navegador, com React Hook Form. O servidor sempre valida de novo. | Node, DOM, banco, navegador |
 | RC4 | Cada intenção de envio tem uma `Idempotency-Key` UUID v4, mantida em memória e reutilizada em toda nova tentativa, inclusive com o texto corrigido. Só o sucesso ou a escolha explícita "enviar como nova mensagem" cria outra. | DOM, banco, navegador |
 | RC5 | Os estados seguem a [tabela de respostas](#respostas-do-envio). O texto digitado é preservado em todos, menos no sucesso. | DOM, banco, navegador |
 | RC6 | Antes da hidratação, o botão fica desabilitado e o formulário usa `method="post"`. Sem JavaScript, `<noscript>` mostra os canais diretos. Assim, nenhum dado pessoal vai para a URL. | navegador |
 | RC7 | O sucesso diz "mensagem recebida", nunca "entregue" ou "lida", e recebe o foco. | DOM, banco, navegador |
-| RC8 | O aviso fica ao lado do botão e informa o que é guardado, para quê, por quanto tempo e como pedir a eliminação. São quatro campos obrigatórios de `Site.privacyNotice`, por idioma. | navegador |
+| RC8 | Ao lado do botão, informar dados guardados (`stored`), finalidade (`purpose`), retenção (`retention`) e como pedir eliminação (`erasure`). Se presente, `Site.privacyNotice` exige os quatro textos não vazios no idioma; objeto parcial ou campo em branco falha no build (RG4). | Node, navegador |
 
 ### Mídia
 
@@ -137,12 +137,12 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 
 | ID | Requisito | Teste |
 | --- | --- | --- |
-| RX1 | Cada página tem título e descrição próprios, canonical absoluto a partir da origem do build, `hreflang` só entre equivalentes publicados, Open Graph (imagem de compartilhamento com texto alternativo quando houver) e Twitter Card. | Node, Docker |
+| RX1 | Cada página tem título e descrição próprios, canonical absoluto a partir da origem do build, `hreflang` só entre equivalentes publicados, Open Graph e Twitter Card. Para imagem social, emitir juntos `og:image` e `og:image:alt`, `twitter:image` e `twitter:image:alt`, com URL absoluta e descrição do idioma. Sem par ou URL pública disponível, omitir essas tags. | Node, Docker |
 | RX2 | `x-default` aponta para a versão em inglês; sem ela, é omitido. | Node |
-| RX3 | O sitemap tem as páginas estáticas e, no contêiner, `sitemap-posts.xml` com a lista do blog, quando houver artigo, e as publicações indexáveis com `lastmod`. O índice só cita esse arquivo com `blogInNavigation` ligado em algum idioma. O build grava a lista de páginas em `dist/server`, e o wrapper lê esse arquivo; `content/` não entra na imagem. Os alternates saem do registro de rotas, porque o plugin do Astro só pareia caminhos iguais. | Node, banco, Docker, navegador |
+| RX3 | O sitemap inclui as páginas estáticas, a Home e, quando disponível no idioma, Contato (RC1). No contêiner, `sitemap-posts.xml` inclui a lista do blog quando houver artigo e as publicações indexáveis com `lastmod`. O índice só cita esse arquivo com `blogInNavigation` ligado em algum idioma. O build Node grava a lista de páginas em `dist/server`; o wrapper lê esse arquivo e aplica RC2 em execução. `content/` não entra na imagem. Os alternates saem do registro de rotas, porque o plugin do Astro só pareia caminhos iguais. | Node, banco, Docker, navegador |
 | RX4 | Feed RSS 2.0 por idioma com as 50 publicações mais recentes: título, resumo, link, data e identificador estável. | Node, banco, Docker, navegador |
-| RX5 | JSON-LD: `WebSite` na Home, `Person` em Sobre só com campos fornecidos, `BlogPosting` no artigo. O JSON é escapado para não fechar a tag `<script>`. | Node, navegador |
-| RX6 | Busca, filtros e lista vazia têm `noindex` e canonical da lista. Artigo com `seo.noindex` fica fora de sitemap e feed. | Node, Docker, navegador |
+| RX5 | JSON-LD: `WebSite` na Home, `Person` em Sobre, `BlogPosting` no artigo. Usar apenas dados públicos validados para essa versão, sem deduzir autoria, vínculos ou resultados. Escapar o JSON para não fechar a tag `<script>`. | Node, navegador |
+| RX6 | Busca, filtros e lista vazia têm `noindex` e canonical da lista. Artigo com `seo.noindex` no Scriptum (`PostSummary.noindex` na porta) fica fora de sitemap e feed. | Node, Docker, navegador |
 
 ### Renderização, segurança e privacidade
 
@@ -200,7 +200,7 @@ Toda página de erro é HTML com título próprio e saída para a Home. Artigo a
 | --- | --- | --- |
 | Sobre, Experiência, Projetos, 404 | Estática | Estática, mesmo HTML |
 | Home | Estática, sem artigos | Sob demanda, com últimos artigos |
-| Contato | Estática, só canais diretos | Sob demanda, com formulário se `CONTACT_FORM_ENABLED=true` |
+| Contato | Estática, só canais diretos | Sob demanda, conforme RC1, RC2 e RC8 |
 | Blog, artigo, feed, sitemap de artigos | Não existem (`404`) e não têm link | Sob demanda |
 | Imagens de artigos | Não se aplica | R2 público |
 
@@ -218,11 +218,11 @@ Vencido o prazo, não se usa dado antigo: com a API fora, blog e artigo responde
 
 ### O que muda com o corte
 
-Texto pessoal só entra depois de aprovado por Alfredo. Com deploys automáticos ativos, a Vercel publica os merges de `main`. Durante o corte e a observação, o congelamento mantém o alias no deployment observado (versão e SHA), sem seguir os merges. Só a reativação autorizada retoma a publicação automática e aposenta a contingência, após validar a borda local (spec 004, seção 9). O alias congelado não tem blog: `blogInNavigation` só é ligado após essa aposentadoria e a abertura do canal (P4p).
+A [validação editorial](#insumos-para-publicação) precede a inclusão no repositório público. Com deploys automáticos ativos, a Vercel publica os merges de `main`. Durante o corte e a observação, o congelamento mantém o alias no deployment observado (versão e SHA), sem seguir os merges. Só a reativação autorizada retoma a publicação automática e aposenta a contingência, após validar a borda local (spec 004, seção 9). O alias congelado não tem blog: `blogInNavigation` só é ligado após essa aposentadoria e a abertura do canal (P4p).
 
 ### Imagem real e imagem de teste
 
-O conteúdo de `content/` é compilado, e a imagem de release só terá o que Alfredo fornecer. Por isso a CI constrói a web duas vezes, do mesmo commit:
+O conteúdo de `content/` é compilado, e a imagem de release só inclui material autorizado. Por isso a CI constrói a web duas vezes, do mesmo commit:
 
 | | Imagem real | Imagem de teste |
 | --- | --- | --- |
@@ -230,7 +230,7 @@ O conteúdo de `content/` é compilado, e a imagem de release só terá o que Al
 | O que prova | E2E da P3, rotas, sockets, cabeçalhos, encerramento, blog e Home com artigos no banco; RF1 e RF2 nas páginas existentes; RF3 | Páginas com conteúdo, formulário, acessibilidade, RF1 e RF2 em toda a matriz implementada |
 | Vai para release | Sim | Nunca |
 
-Sobre a interface do [PR #41](https://github.com/alfredo-petri/portfolio/pull/41) (`3052bcac`), P4r mantém em `images` as cinco imagens de release construídas uma vez e T17/T20/T33. Acrescenta as medições reais e entrega ao job de medição, por artefato temporário da mesma execução, as imagens auxiliares e o inventário de scripts por página (SHA da revisão, digest da web e bytes de cada script). O job constrói só a web de teste do mesmo commit. Entra diretamente em `needs` de `ci`: falha, cancelamento, job pulado ou evidência ausente reprovam.
+Com o [PR #41](https://github.com/alfredo-petri/portfolio/pull/41) integrado (`61d4b95e`), P4r mantém em `images` as cinco imagens de release construídas uma vez e T17/T20/T33. Acrescenta as medições reais e entrega ao job de medição, por artefato temporário da mesma execução, as imagens auxiliares e o inventário de scripts por página (SHA da revisão, digest da web e bytes de cada script). O job constrói só a web de teste do mesmo commit. Entra diretamente em `needs` de `ci`: falha, cancelamento, job pulado ou evidência ausente reprovam.
 
 Para cada página comum, comparar o conjunto completo de scripts carregados: nome inteiro (hash incluído) e bytes. Script a mais, a menos ou diferente reprova. As ilhas recebem os dados no HTML; tema e RUM são fixos.
 
@@ -243,7 +243,7 @@ Para cada página comum, comparar o conjunto completo de scripts carregados: nom
 | Dado | Origem | Observação |
 | --- | --- | --- |
 | Artigos, revisões, slugs, SEO, categorias, tags | Scriptum | `getPublished`, `listPublished`, `listTerms` com `scope: "public"` |
-| Tipo do artigo | `metadata.type` do Scriptum | O Scriptum não tem tipo. O host valida `{ type: PostType }` ao gravar e ao ler |
+| Tipo e imagem social do artigo | Revisão do Scriptum no idioma | O host valida `Content.metadata` como `{ type: PostType; socialImageAlt?: string }` e o par `seo.imageMediaKey` + `metadata.socialImageAlt` ao gravar, publicar e ler. Ver [porta](#portas-editoriais) e [Markdown](#arquivo-do-artigo) |
 | Perfil, experiência, projetos, canais | `apps/web/content/*.json` | Sem tabela na P4. A P5 decide se vão para o banco, junto da tela que os edita |
 | Dimensão da imagem | Chave do objeto | O Scriptum guarda a dimensão, mas não a devolve na leitura pública |
 
@@ -408,6 +408,8 @@ type Equivalents = Partial<Record<Locale, string>> // só caminhos publicados
 alternates(equivalents: Equivalents, site: URL): ReadonlyArray<Alternate>
 ```
 
+P4a migra `SeoHead` e os testes de `alternates(id, site)` para a nova assinatura. Cabeçalho, alternador, SEO e sitemaps usam a mesma disponibilidade por ID e idioma. Registrar um caminho não publica a página. O destino de saída de RG3 não cria um equivalente. Manter o primeiro foco no link para o conteúdo e posicionar o alternador antes dos links variáveis na ordem natural, sem `tabindex` positivo ou links fictícios.
+
 ### Conteúdo versionado
 
 ```ts
@@ -431,11 +433,13 @@ type Site = {
   channels: { kind: "email" | "linkedin" | "github"; url: string }[]
   blogInNavigation: Record<Locale, boolean>
   privacyNotice: Localized<{ stored: string; purpose: string; retention: string; erasure: string }>
-  shareImage?: MediaRef // og:image, com alt
+  shareImage?: Localized<MediaRef> // imagem do site e alt próprios por idioma
 }
 ```
 
-O repositório responde publicamente no GitHub. Só entra nesses arquivos o que pode ser público. O Tailwind não varre `content/`, para o texto não alterar o CSS.
+Cada `Localized` declara `en` e `pt-BR`. `null` representa ausência; um objeto presente precisa cumprir o contrato inteiro. `photo` e `shareImage` exigem chave e `alt` não vazio no idioma, mesmo que a chave seja a mesma. Sem imagem autorizada naquele idioma, omitir a referência. Não usar título, nome do arquivo ou texto do outro idioma como descrição.
+
+O repositório é público: aplicar os [critérios editoriais](#insumos-para-publicação) antes de versionar, inclusive para campos compartilhados. O Tailwind não varre `content/`, para o texto não alterar o CSS.
 
 ### Portas editoriais
 
@@ -450,9 +454,10 @@ interface PostRepository {
 interface TermRepository { listTerms(): Promise<Term[]> } // só termos usados em publicação do idioma
 type Term = { id: string; kind: "category" | "tag"; name: string; slug: string }
 type PostSummary = { id: string; slug: string; title: string; excerpt: string; noindex: boolean; publishedAt: Date; updatedAt: Date }
+type SocialImage = { imageKey: string; imageAlt: string } | { imageKey?: never; imageAlt?: never }
 type Post = PostSummary & {
   type: PostType; locale: Locale; document: PostDocument
-  seo: { title?: string; description?: string; imageKey?: string }
+  seo: { title?: string; description?: string } & SocialImage
   terms: Term[]
   equivalents: { locale: Locale; slug: string }[]
 }
@@ -462,6 +467,8 @@ class PostUnavailableError extends Error {} // fonte fora do ar; pode repetir
 interface PostRendererAdapter { type: PostType; render(post: Post): React.ReactNode }
 ```
 
+- `getPostBySlug` projeta de `getPublished` apenas os campos de `Post`. Da **mesma revisão publicada no idioma**, extrai `type` e projeta `seo.imageMediaKey` → `seo.imageKey` e `metadata.socialImageAlt` → `seo.imageAlt`. Nunca enviar `metadata` genérico pelo canal. `listPublished` não traz `metadata`: o resumo não fornece o par. Não buscar rascunho nem combinar revisões para completá-lo.
+- Validar o par na API e na web. Ausência de ambos é válida. Recusar par incompleto ou descrição em branco; na leitura, não expor a imagem nem o valor inválido. Nenhuma descrição implícita ou decorativa para imagem social. A tag [v0.7.0, tipos](https://github.com/alfredo-petri/scriptum/blob/5ec84a539b52f32fd2a9fe02c033b7c06e6f4247/src/core/types.ts#L266-L285) e a [leitura publicada](https://github.com/alfredo-petri/scriptum/blob/5ec84a539b52f32fd2a9fe02c033b7c06e6f4247/src/core/service.ts#L2083-L2105) já atendem ao contrato; mudar de versão exige revisão de compatibilidade.
 - `listPosts` devolve as publicações do idioma, da mais nova à mais antiga, até 300. O teto é garantido na publicação. Se algo o ultrapassar, a API devolve as 300 mais novas com `complete: false` e gera evento: as outras somem de lista, busca, feed e sitemap, mas abrem pelo endereço (RB11).
 - O resumo não traz termos porque o `listPublished` da v0.7.0 não os devolve; ele aceita filtro por ID, e `listTerms` com `scope: "public"` dá nome, slug e ID.
 - `publishedAt` é a primeira publicação e `updatedAt`, a atual.
@@ -493,8 +500,8 @@ Erros usam o envelope da P2: `400 validation_failed`, `404 not_found`, `503 unav
 | --- | --- | --- | --- |
 | `API_CONTENT_SOCKET_PATH` | API | `/run/portfolio/content/a.sock` ou `/run/portfolio/content/b.sock`, com a mesma letra de `API_SOCKET_PATH` | Opcional na P4g: sem ela, a API não abre o canal. A P4h a torna obrigatória com `PORTFOLIO_RUNTIME_ENV=production` |
 | `WEB_CONTENT_SOCKET_DIR` | web | Exatamente `/run/portfolio/content` | Criada na P4h, já com a infraestrutura e obrigatória em `production`. Fora dela, a ausência equivale a canal fora do ar |
-| `CONTACT_FORM_ENABLED` | web | `true` ou `false`; outro valor impede o início | Nunca; ausente equivale a `false` (P4l). `true` sem o aviso não impede o início (RC2) |
-| `R2_PUBLIC_URL` | web e job `content` | Origem HTTPS exata, sem barra final, diferente de `PUBLIC_ORIGIN` | Nunca na web (RM5); no job, com os outros `R2_*` |
+| `CONTACT_FORM_ENABLED` | web | `true` ou `false`; outro valor impede o início | Nunca; ausente equivale a `false` (P4l). Manter desligado em produção até D3. `true` sem o aviso não impede o início (RC2) |
+| `R2_PUBLIC_URL` | web e job `content` | Origem HTTPS exata, sem barra final, diferente de `PUBLIC_ORIGIN`; em produção, `https://media.alfredopetri.dev.br` (D2) | Nunca na web (RM5); no job, com os outros `R2_*` |
 | `R2_ENDPOINT`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Só o job `content` | Nomes do [guia de storage](../aicontext/integracoes/storage.md). Token de leitura e escrita de objetos, restrito ao bucket de mídia | Todos ou nenhum (P4m). Sem eles, `content-media` e artigo com imagem são recusados; artigo só com texto funciona |
 | `PORTFOLIO_EDITOR_PASSWORD` | Provisionamento | Como as demais senhas de papel | Em `db:provision-roles`, desde a P4n, que muda no mesmo PR o pacote `config/` e o roteiro de restauração |
 
@@ -553,7 +560,8 @@ excerpt: One sentence for lists and search.
 type: article
 categories: [architecture]
 tags: [queues]
-# opcionais: id, seoTitle, seoDescription, socialImage, noindex
+# opcionais: id, seoTitle, seoDescription, noindex
+# opcionais juntos na P4m: socialImage, socialImageAlt
 ---
 
 ## First heading
@@ -563,7 +571,9 @@ Text with **bold** and a [link](https://example.com).
 ![Description of the image](media:blog/<uuid>-1600x900.webp "Optional caption")
 ```
 
-Categorias e tags são slugs já criados nesse idioma. O corpo aceita CommonMark e tabelas do GitHub, limitados aos blocos de RB6. HTML, título de nível 1, 5 ou 6, imagem fora de `media:` e qualquer outro bloco são recusados com a linha. Imagem sem descrição é tratada como decorativa.
+Categorias e tags são slugs já criados nesse idioma. O corpo aceita CommonMark e tabelas do GitHub, limitados aos blocos de RB6. HTML, título de nível 1, 5 ou 6, imagem fora de `media:` e qualquer outro bloco são recusados com a linha. Só no corpo uma imagem sem descrição é decorativa.
+
+Na criação, edição ou tradução, `socialImage` é a chave registrada de RM3, gravada em `seo.imageMediaKey`; `socialImageAlt` é a descrição no idioma do arquivo, gravada em `metadata` junto de `type`. Exigir ambos ou nenhum (`invalid_file` com linha para par inválido). Cada revisão substitui o par inteiro: omitir ambos remove a imagem da nova revisão, sem afetar a publicada. `publish` revalida a revisão indicada e aplica RM6 antes de publicar. Só aceitar imagens a partir da P4m.
 
 ### Primeira promoção
 
@@ -618,7 +628,7 @@ A chave é a mesma ao corrigir o texto depois de uma falha: se o primeiro envio 
 
 ### RUM
 
-As rotas fechadas de `page.route` passam a incluir `about`, `experience`, `projects`, `blog`, `blog_post` e `contact`, cada uma com `_en` e `_pt_br`. Envelope, limites e campos não mudam. O gateway entra em produção antes do cliente; valor antigo continua aceito.
+P4e acrescenta a `page.route` os literais `about`, `experience`, `projects`, `blog`, `blog_post` e `contact`, cada um com `_en` e `_pt_br`. Preserva `home_en`, `home_pt_br` e `not_found` em `web_vitals` e `js_error`. Envelope, limites e campos não mudam. O gateway entra em produção antes de o cliente da P4i emitir os novos valores.
 
 ### Emendas propostas à spec 004
 
@@ -643,7 +653,7 @@ Nenhuma emenda publica porta TCP, dá rede à web, reduz verificação de backup
 
 A P2 e a P3 já entregam validação, idempotência, limites de envio, eliminação e logs sem dado pessoal. A P4 só cria a tela.
 
-**Lacuna confirmada:** ninguém recebe aviso de mensagem nova, e ela só é lida pela rota administrativa, que ainda não tem tela. Por isso o formulário nasce desligado (D3).
+**Ativação (D3):** a API já lista mensagens, mas ainda não há tela nem aviso de chegada. Manter o formulário desligado em produção até um usuário autorizado conseguir ler as mensagens no `/admin` e haver aviso completo validado nos idiomas de envio. A comprovação da leitura é prévia à ativação; a página pública não consulta o admin. Ensaiar RC2 com conteúdo fictício em ambiente isolado. A retenção descrita deve refletir a [eliminação manual](../aicontext/modulos/contato.md#envio-e-administração); as 24 h da idempotência não são prazo de guarda da mensagem.
 
 ## 7. Acessibilidade e desempenho
 
@@ -655,6 +665,7 @@ A P2 e a P3 já entregam validação, idempotência, limites de envio, eliminaç
 - **RA4.** Texto a 4,5:1, inclusive código e datas; links reconhecíveis sem depender de cor. *(navegador)*
 - **RA5.** Sem perda de conteúdo a 320 px de largura e a 200% de zoom. *(navegador)*
 - **RA6.** `prefers-reduced-motion` reduz animações e desliga rolagem suave. *(navegador)*
+- **RA7.** Na [direção alpina](../aicontext/design-system.md#direção-alpina-da-p4), a abertura da Home mostra uma trilha com marcos até o cume de uma montanha nevada junto à apresentação (RG7, RH1). Retomar o motivo discretamente em Experiência e Projetos e concluir em Contato. Animação breve e finita na abertura, independente da rolagem, sem adiar leitura ou interação. Com `reduce` ou animações desativadas, exibir a composição final desde o início. Reservar espaço; a decoração não exige JS, não recebe foco, não intercepta controles nem transmite informação exclusiva. *(navegador)*
 
 **Desempenho:**
 
@@ -678,34 +689,34 @@ Cada linha começa com um teste que falha. A natureza diz do que ele precisa; os
 
 **Node:** funções, HTML renderizado, builds e servidores em processo. **DOM:** componente React em DOM simulado. **banco:** PostgreSQL 18 real. **Docker:** imagens, topologia, MinIO e `pg_dump`. **navegador:** Playwright sobre as imagens de release, com a web real ou a de teste.
 
-Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no mesmo arquivo. Localmente, roda só o que a fatia tocou; a suíte completa roda no GitHub, e a CI decide a integração.
+Separar as naturezas por arquivo e distribuir a prova pelas fatias que entregam cada comportamento. Seguir os [projetos e a CI](../aicontext/testes.md#projetos-e-ci), inclusive a prova do navegador efetivo. Para a base normal da `main`, exigir inventário da base exata e última tentativa verde do evento de push mais recente para aquele SHA, conforme [releases](../aicontext/releases.md). A suíte completa roda no GitHub; `ci` decide a integração.
 
 | ID | Verificação | Cobre | Fatia | Natureza |
 | --- | --- | --- | --- | --- |
-| CA-01 | Caminhos, equivalentes e `alternates` por ID; página só em um idioma não gera par nem `x-default` indevido | RG1, RX1, RX2 | P4a | Node |
-| CA-02 | Navegação e alternador com página completa, sem tradução e sem JavaScript; ordem de foco igual | RG2, RG3 | P4a, P4b, P4c, P4j | navegador |
-| CA-03 | Conteúdo válido, ausente e inválido: ID ou slug repetido, `javascript:`, chave extra; período `2024`, `2024-03`, mês 13, fim antes do início, precisões diferentes no mesmo ano, futuro e `null` | RG4, RG5, RE2 | P4a | Node |
-| CA-04 | Build sem conteúdo é igual ao atual nas páginas existentes; catálogos com as mesmas chaves | RG6, RG7 | P4a | Node |
+| CA-01 | Caminhos e equivalentes por ID; simular ambos, só `en`, só `pt-BR` e nenhum. Canonical próprio, `alternates` absolutos só para versões publicadas, `x-default` só se houver inglês. Destino de saída não vira tradução | RG1, RG5, RX1, RX2 | P4a | Node |
+| CA-02 | Com e sem JS, `aria-current`, links publicados, destino e aviso de RG3. Nas Homes e depois com menus assimétricos, percorrer Tab e Shift+Tab: primeiro foco no salto para `main`, alternador no mesmo ordinal nativo nos dois idiomas, sem controles artificiais | RG2, RG3, RA2 | P4a, P4b, P4c, P4d, P4j, P4l | navegador |
+| CA-03 | Aceitar mínimos, opcionais ausentes e `null` localizado. Recusar com caminho do campo: idioma omitido, obrigatório ausente, ID ou slug duplicado no escopo, `javascript:`, chave extra, foto ou imagem social sem chave ou alt válido, aviso parcial ou em branco. Período `2024`, `2024-03`, mês 13, fim antes do início, precisões diferentes no mesmo ano, futuro e `null` | RG4, RG5, RE2, RC8, RX1 | P4a | Node |
+| CA-04 | Build sem material pessoal nem acesso às fontes da pesquisa: preservar Homes e 404, listar ausências sem publicar marcadores. Catálogos com chaves iguais e textos não vazios. Sem página local, nenhum link de menu, par de SEO ou entrada no sitemap para ela | RG5, RG6, RG7 | P4a | Node |
 | CA-05 | Build padrão sem variáveis: nenhuma rota sob demanda, formulário, CSP ou RUM; `/blog` é `404`; Home sem artigos | RN1, RH3, RC2 | P4a, P4i | Node |
-| CA-06 | Build Node: rotas sob demanda presentes; páginas estáticas comuns com HTML igual ao do build padrão, salvo metadados de versão e indexação | RN1 | P4i | Node |
+| CA-06 | Build Node: Home e Contato da P4d sob demanda, inclusive Contato sem canais nem formulário respondendo `404`; no padrão, Home estática e Contato apenas com canais. Páginas estáticas comuns com HTML igual, salvo metadados de versão e indexação | RN1, RC1, RH3 | P4i | Node |
 | CA-07 | Página sob demanda expõe versão, SHA e canonical do descritor, sem `noindex`, com o ambiente de execução limpo | RN2, RX1 | P4i | Docker |
-| CA-08 | Home com 0, 1 e 4 artigos; canal ausente, lento e com erro: `200` sem a seção, em até 2 s | RH1, RH2 | P4d, P4k | Node, navegador |
-| CA-09 | Sobre e Experiência: ordem, período aberto, só ano, `datetime` igual ao do arquivo, âncoras iguais nos dois idiomas, medida de leitura | RS1, RE1, RE2 | P4b | DOM, navegador |
-| CA-10 | Projetos: links ausentes, filtro com e sem resultado, tecnologia inválida, sem JavaScript, itens só no outro idioma com e sem página neste | RP1, RP2, RP3, RP4 | P4c | DOM, navegador |
-| CA-11 | **Rascunho nunca aparece.** Com sentinelas únicas em rascunho, revisão, aprovado, versão nova de artigo publicado e artigo retirado, nenhuma aparece em artigo, lista, busca, filtro, Home, feed, sitemap, alternates, erro, log ou resposta do canal | RB1, RB2, RB9, RD8, RX3, RX4 | P4g, P4j, P4k | banco, navegador |
+| CA-08 | P4d: título sem perfil, apresentação com percurso até o cume sem exigir biografia ou especialidades, ordem e limites de RH1 apenas com itens do idioma, contato ao final quando disponível. P4k: 0, 1 e 4 artigos exibem respectivamente 0, 1 e 3; canal ausente, lento e com erro: `200` sem a seção em até 2 s | RG7, RH1, RH2, RA7 | P4d, P4k | Node, navegador |
+| CA-09 | Sobre sem biografia: `404`; com biografia, funciona sem opcionais. Conferir alt local da foto e medida de leitura. Experiência: só itens do idioma, `404` sem nenhum, ordem, período aberto, só ano, `datetime` exato, âncoras iguais para o mesmo ID. Marcos não substituem datas ou resultados | RS1, RE1, RE2, RG5 | P4b | DOM, navegador |
+| CA-10 | Projetos: `links: {}` sem botões vazios, destaque conforme `featured`, filtro com e sem resultado, tecnologia inválida, sem JavaScript, itens só no outro idioma com e sem página neste. Arte não oculta filtros nem altera a grade | RP1, RP2, RP3, RP4 | P4c | DOM, navegador |
+| CA-11 | **Rascunho nunca aparece.** Usar sentinelas fictícias distintas em rascunho, revisão, aprovado, nova revisão ainda não publicada, tradução pendente e artigo retirado, inclusive em SEO e alt. Nenhuma aparece em artigo, lista, busca, filtro, Home, feed, sitemap, alternates, dados estruturados, erro, log ou resposta do canal. Conferir também a versão publicada esperada | RB1, RB2, RB9, RD8, RX1, RX3, RX4, RX5 | P4g, P4j, P4k, P4m | banco, navegador |
 | CA-12 | Publicar, atualizar e retirar com os processos no ar: visível em até 10 s, sem reinício; cabeçalho de cache de 60 s | RB8 | P4j | banco, navegador |
 | CA-13 | Lista vazia em um e nos dois idiomas, com status, cache, menu e sitemap; paginação, `page` inválida, busca com acento e com 101 caracteres; categoria, tag, as duas juntas e termo desconhecido, este sem chamada à API. Reter a resposta por mais de 200 ms. Com e sem JS, usar teclado e conferir `GET` de documento, título, acesso aos resultados, vazio e nova tentativa após erro (leitor de tela em CA-34). Se houver atualização sem navegar, conferir anúncio de espera e desfecho sem perda de foco | RB1, RB2, RB3, RB4, RX6 | P4j | Node, navegador |
 | CA-14 | Artigo com todos os blocos de RB6, sem imagem; tempo de leitura e sumário nos limites; bloco desconhecido afeta só aquele artigo. A imagem é testada em CA-33 | RB5, RB6, RB7, RB10 | P4j | Node, navegador |
-| CA-15 | Mesmo slug, IDs iguais ou distintos: `200` local; alternador e `hreflang` só pareiam IDs iguais, inclusive com slugs distintos. Ausente aqui e publicado lá: `404` com link neutro, título e `lang`; rascunho, retirado ou inexistente lá: sem link. Falha local sem prova de ausência: `503`; falha só na sugestão: `404`; canal fechado: `503` | RB9, RB9b, RG3 | P4j | banco, navegador |
-| CA-16 | Título, resumo, código, link e termo com HTML, aspas e `</script>` não executam nem quebram HTML, JSON-LD, feed ou sitemap | RB6, RX4, RX5 | P4j, P4k | Node, navegador |
-| CA-17 | Sitemaps e feeds válidos; pares `/about` e `/pt-br/sobre` nos dois builds; imagem sem `content/` com a lista correta; `noindex` fora; canal fora do ar dá `503` só nos artigos; fora de produção, sitemap `404` | RX3, RX4, RX6 | P4a, P4k | Node, Docker |
+| CA-15 | Mesmo slug, IDs iguais ou distintos: `200` local; só mesmo ID pareia, inclusive com slugs distintos. Publicado sem equivalente: avisar e apontar à lista do outro idioma, sem `hreflang` de tradução. Ausente aqui e publicado lá: `404` com sugestão neutra, título e `lang`; rascunho, retirado ou inexistente lá: sem sugestão. Falha local sem prova de ausência: `503`; falha só na sugestão: `404`; canal fechado: `503` | RB9, RB9b, RG3, RX1 | P4j | banco, navegador |
+| CA-16 | Título, resumo, código, link, termo e descrição de imagem com HTML, aspas e `</script>` não executam nem quebram HTML, tags sociais, JSON-LD, feed ou sitemap | RB6, RX1, RX4, RX5 | P4j, P4k, P4m | Node, navegador |
+| CA-17 | P4a: sitemap a partir do registro, imagem sem `content/` com lista correta, sitemap `404` fora de produção no contêiner. P4b: `/about` e `/pt-br/sobre` nos dois builds, com e sem par. P4i: manter no sitemap a Home e, conforme RC1, Contato após a conversão. P4k: validar feeds e sitemaps, excluir artigos `noindex`; canal indisponível dá `503` nas rotas de blog, feed e `sitemap-posts.xml`, preservando Home e sitemap das demais páginas | RX3, RX4, RX6, RG5 | P4a, P4b, P4i, P4k | Node, banco, Docker, navegador |
 | CA-18 | Cada linha da tabela de respostas; perda da resposta depois do commit, correção e reenvio geram uma única mensagem | RC3, RC4, RC5, RC7 | P4l | DOM, banco, navegador |
-| CA-19 | Formulário desligado, ligado e ligado sem aviso em um idioma, na mesma imagem; antes de hidratar e sem JavaScript, nenhum envio por URL; os quatro campos do aviso | RC1, RC2, RC6, RC8 | P4l | navegador |
+| CA-19 | P4d: canais diretos ou `404`. P4l: na mesma imagem de teste, chave ausente, desligada e ligada com aviso completo em um idioma e `null` no outro. Conferir os quatro textos localizados junto ao botão; ligado sem aviso, evento e só canais ou `404`. Repetir sem canais e conferir sitemap. Antes de hidratar e sem JS, nenhum envio por URL. Conferir no roteiro de ativação que a API sozinha não satisfaz D3 | RC1, RC2, RC6, RC8, RX3 | P4d, P4l | Node, navegador |
 | CA-20 | Sentinelas do contato e da busca ausentes de URL (só o contato), armazenamento, RUM, logs, spans e métricas | RN6, RN8, RC6 | P4j, P4l | navegador |
 | CA-21 | Pacote do Contato sem módulos de Node, banco ou acesso | RC3, RF2 | P4l | Node |
 | CA-22 | CSP sem violação em todas as páginas, temas, ilhas, formulário e RUM; script injetado é bloqueado; demais cabeçalhos presentes | RN4 | P4i, P4l | navegador |
 | CA-23 | Cookie, `Authorization`, `Host` e IP forjados não mudam o HTML; `POST` em página dá `405`; nenhum `Set-Cookie`; quatro modos iguais | RN3, RN7 | P4i | Docker |
-| CA-24 | RUM em página estática e sob demanda; gateway aceita rotas novas e antigas e recusa slug; build sem `client/index.html` | RN5, RN6 | P4e, P4i | Node, navegador |
+| CA-24 | P4e: em `web_vitals` e `js_error`, aceitar os 3 literais antigos e os 12 novos; caminho, slug, busca, filtro e valor desconhecido dão `400` sem eco, registro ou exportação. P4i: comprovar RUM em página estática e sob demanda, inclusive sem `client/index.html`; P4j: conferir lista e artigo sem dados da URL | RN5, RN6, RN8 | P4e, P4i, P4j | Node, navegador |
 | CA-25 | Migração em banco vazio, sobre a versão atual, repetida, simultânea e interrompida; sem as tabelas, API em `503` e worker em `200`; imagem anterior funciona no banco novo | RD1 | P4f | banco |
 | CA-26 | Catálogo igual à seção 4 por tabela, coluna e verbo, para mais e para menos. Cada comando com login real, inclusive rascunho com proposta pendente. Conferir `RETURNING last_position` no contador e `INSERT` puro em `events`. Em eventos, transições e histórico, somente `INSERT`, inclusive identidades; negar leitura até de `id` e `position` dos eventos. Negar ao editorial `UPDATE` de `revoked_at`, contato, sessões, filas e DDL; à API e ao worker, escrita de conteúdo. Contagens e `pg_dump` pelo backup, incluindo `app.content_release` | RD2 | P4f, P4g, P4n, P4p, P4m | banco |
 | CA-27 | Backup e restauração com artigos nos dois idiomas; backup pré-migration com a imagem nova e banco ainda sem `scriptum`; baseline versões 1 e 2; alvo com `scriptum` não é vazio; contagem divergente falha | RD3 | P4f | banco, Docker |
@@ -713,17 +724,17 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 | CA-29 | Conexões derrubadas durante o `BEGIN`, uma a uma, em número maior que o dobro do pool: depois, 4 leituras simultâneas ainda são atendidas. Com o pool preso, contato e prontidão respondem | RD5 | P4g | banco |
 | CA-30 | Com a web real: promoção, drenagem, rollback e queda da API sob leitura contínua, sem erro enquanto houver slot pronto; um slot que responde `503` ou trava leva ao outro dentro dos 2 s da página, mesmo com o cache vazio; web nova com API antiga e o inverso | RD6 | P4i | Docker |
 | CA-31 | Canal nos dois slots: só o UID da web conecta; sem contato, autenticação, administração ou TCP; validador recusa variável, montagem ou slot errado. Promoção: sem contrato de manutenção, ensaio ou digest correto, bloquear. Simular troca efetiva com saída `3` por outro serviço e provar que não se promove o próximo nem se repete a troca | RD6, RD8 | P4h | Node, Docker |
-| CA-32 | Artigos e termos: saída, códigos, auditoria, sem `owner`, código vencido, slug alterado, revisão antiga, tradução, 301ª publicação e falha entre aprovar e publicar. Markdown: blocos, linha da recusa e campo extra. Revogar entre autorização e transação do Scriptum impede escrita; repetir após falha no avanço da política | RD7, RD8, RD11, RB11 | P4n | Node, banco |
-| CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Remoção em uso recusada; sem uso, marcada antes de apagar. Com revisão corrente aprovada e apta a publicar, apagar a imagem ainda registrada e em cache: exigir `image_missing` e nenhuma publicação. Em controle idêntico com imagem presente e sem marca, publicar. Repetir com referência só no corpo e só na imagem social, inclusive em CA-47. Página sem objeto ou sem `R2_PUBLIC_URL`: sem deslocamento. Marca vazia, sem listagem pública; credencial ausente dos demais serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
-| CA-34 | axe, teclado, foco, alvos, 320 px, zoom, movimento reduzido e contraste em todas as páginas e estados. Leitor de tela por roteiro humano no PR | RA1, RA2, RA3, RA4, RA5, RA6 | Cada fatia com página | navegador |
-| CA-35 | RF1 e RF2 conforme seção 7 desde cada entrega, incluindo build estático em RF1. Relatório com ausências na real e todas as amostras. Página de erro rápida ou `200` sem o conteúdo esperado reprova | RF1, RF2 | P4r, cada fatia com página, P4o | navegador |
+| CA-32 | Artigos e termos: saída, códigos, auditoria, sem `owner`, código vencido, slug alterado, revisão antiga, tradução, 301ª publicação e falha entre aprovar e publicar. Markdown: blocos, linha da recusa e campo extra. Revogar entre autorização e transação do Scriptum impede escrita; repetir após falha no avanço da política. Na P4m, criar, editar, traduzir e remover o par social; rejeitar campo isolado, texto em branco e chave não registrada. Uma revisão não muda a imagem pública antes de publicada | RD7, RD8, RD11, RB11, RX1 | P4n, P4m | Node, banco |
+| CA-33 | Upload: tipo falso, EXIF, limites, colisão, falha do R2 e sem `R2_*`. Conferir origem, isolamento da credencial e acesso público de leitura. Remoção em uso recusada; sem uso, marcada antes de apagar. Com revisão corrente aprovada e apta a publicar, apagar a imagem ainda registrada e em cache: exigir `image_missing` e nenhuma publicação. Em controle idêntico com imagem presente e sem marca, publicar. Repetir com referência só no corpo e só na imagem social, inclusive em CA-47. Figura informativa com alt local, decorativa com alt vazio; sem objeto ou sem `R2_PUBLIC_URL`, sem deslocamento. Marca vazia, sem listagem pública; credencial ausente dos demais serviços | RM1, RM2, RM3, RM4, RM5, RM6 | P4m | banco, Docker, navegador |
+| CA-34 | Em todas as páginas e estados, aplicar o [roteiro de acessibilidade e movimento](#roteiro-de-acessibilidade-e-movimento) nos dois temas e idiomas. Conferir a composição alpina desde a fatia que entrega cada superfície | RA1, RA2, RA3, RA4, RA5, RA6, RA7 | Cada fatia com página | navegador |
+| CA-35 | RF1 e RF2 conforme seção 7 desde cada entrega, incluindo build estático em RF1. Medir também com a composição alpina presente. Relatório com ausências na real e todas as amostras. Página de erro rápida ou `200` sem o conteúdo esperado reprova | RF1, RF2 | P4r, cada fatia com página, P4o | Node, navegador |
 | CA-36 | Sem linha, `closed`, `restored`, outro cluster ou OID: `409`; ilegível: `503`. Primeira abertura sem origem; linha sumida, conflito de criação ou código vencido recusam. `merge` mesmo sem linha no backup ou no mesmo banco exige conferência. Cópia física aberta, IDs iguais: `close --restored`, depois `close` comum, ainda `restored`; `open` sem conferência ou com opção indevida falha. `close` e `export` sem `owner`. Pausar `open`, `publish` ou `remove`: `close` termina em até 10 s e invalida `open`; após a trava de linha, fecha em seguida | RD9 | P4g, P4p, P4m | banco, Docker |
 | CA-37 | Cliente com sockets falsos: ausente, recusado, cortado, `503` e travado levam ao outro slot; `409` e `404` não. Cache: prazo contado do início de uma busca lenta; renovação antecipada; busca que passa dos 2 s da página e atende o visitante seguinte; 8 MiB respeitados com artigos no tamanho máximo; uma só tentativa em 2 s após falha; buscas simultâneas viram uma | RN9, RB8, RD6 | P4q | Node |
 | CA-38 | `SIGTERM` com os dois pools presos e uma lista em montagem: saída `0` em até 4 s, sem erro não tratado | RD10 | P4g | banco |
 | CA-39 | 300 artigos: listas completas em cache, slug desconhecido sem busca direta. Com 301 por fixture: `complete: false`, evento e o mais antigo acessível. Cruzar listas completas, incompletas, lentas e indisponíveis: artigo local `200`; repetir slug ausente em paralelo e antes dos 10 s dá no máximo uma busca direta por idioma em cache frio, sem expulsão. Conferir pausa após falha, limite simultâneo, cancelamento na página seguinte e duas conexões livres durante a montagem | RB9, RB9b, RB11, RD5 | P4g, P4j, P4q | Node, banco |
-| CA-40 | Imagem de teste recusada em `production`, descritor, manifesto, OCI e Vercel; real sem marca nem texto fictício. Mutar um script em uma imagem reprova a comparação por página. `ci` exige o job de medição e recusa resultado ausente, pulado ou falho | RG8 | P4r | Node, Docker |
+| CA-40 | Imagem de teste recusada em `production`, descritor, manifesto, OCI e Vercel; real sem marca nem texto fictício. Mutar um script em uma imagem reprova a comparação por página. `ci` exige o job de medição e recusa resultado ausente, pulado, cancelado ou falho, sem dispensar o inventário e as provas do #41 | RG8 | P4r | Node, Docker |
 | CA-41 | RF3 com 300 artigos por idioma no digest real. Conferir prontidão a cada reinício, resposta e amostras; Home com artigos desde a P4k | RF3 | P4g, P4j, P4k, P4o | banco, Docker |
-| CA-42 | Dados estruturados: `WebSite` na Home; `Person` em Sobre; `BlogPosting` no artigo, com datas, idioma e imagem quando houver. Campo ausente no conteúdo não aparece no JSON, e JSON-LD válido nos dois idiomas | RX5 | P4b, P4j, P4k | Node |
+| CA-42 | JSON-LD válido nos dois idiomas: `WebSite` na Home, `Person` em Sobre, `BlogPosting` no artigo com datas e idioma. Omitir campos ausentes, inclusive autoria não informada. Conferir imagem social conforme RX1 e imagem no JSON quando disponível. Mesma chave, descrições distintas; ausência em um idioma não herda a outra. Na P4m, conferir o par da revisão publicada, recusar par inválido na leitura e provar que o canal não entrega `metadata` genérico | RX1, RX5 | P4a, P4b, P4d, P4g, P4j, P4k, P4m | Node, banco, Docker, navegador |
 | CA-43 | Pausar `open` antes da transação final e no bucket: revogar termina antes de soltar a espera; mesmo com novo `owner`, a confirmação falha e o canal fica fechado. Inverter: com a concessão já travada, a escrita confirma antes da revogação, sem deadlock. Repetir nas etapas de publicação e mídia. Para cada `PUT` (imagem e marca) e `DELETE`, testar as duas ordens e as falhas abaixo | RD11 | P4n, P4p, P4m | Node, banco, Docker |
 | CA-44 | Conferir montagens reais do job e do roteiro. Recusar gate ausente, arquivo extra, link, entrada gravável, troca de UID e montagem de `$WORK`; o job não lê outros arquivos da restauração. Na P4m, provar exclusão entre os dois jobs e recusar trava ausente, trocada ou gravável | RD7 | P4n, P4p, P4m | Docker |
 | CA-45 | T41 no Compose anterior e com slot promovido pela CLI, outro drenando, órfão e reinício. Disputar a manutenção com CLI e timers; simular inspeção falha, queda e reboot. Sem prova, nenhuma exportação final. Com prova, tentar confirmar eliminação nos dois slots após o lote e até o isolamento: nada confirma, o worker não volta e nenhuma mensagem eliminada reaparece. Conferir cobertura, backup final e restauração | RD4, RD9 | P4p | banco, Docker |
@@ -741,7 +752,15 @@ Uma linha com várias naturezas vira um teste em cada uma, sem misturá-las no m
 - Entregar primeiro: a revogação termina com a resposta ainda retida. Só a chamada entregue pode concluir depois; nem próximo despacho nem registro da imagem. Injetar redirecionamento, erro e timeout: nenhum reenvio.
 - Pausar entre a última leitura e a entrega e derrubar a sessão no servidor. Mesmo sem notificação ao job, a revogação não confirma dentro da seção. Com perda detectada ou prazo de validade vencido antes de entregar, zero chamadas. Falha do commit após entrega: intenção preservada, efeito incerto informado e nenhuma continuação.
 
-**Primeiro teste a falhar (P4a):** em `routes.test.ts`, "omits the Portuguese alternate when a page exists only in English". Ele falha pela asserção, porque o registro atual sempre emite os dois idiomas.
+### Roteiro de acessibilidade e movimento
+
+- **CA-34:** axe, teclado, foco não encoberto, alvos e contraste medidos no navegador em celular, tablet e desktop. Incluir 320 px, textos longos e ausência de rolagem horizontal da página. Registrar no PR o roteiro humano de leitor de tela e zoom de 200%. Conferir `colorScheme` antes da hidratação e na troca de tema, abertura por teclado do menu com foco no primeiro item habilitado e retorno por Escape. Manter a regressão de hidratação do #44.
+- **RA7:** verificar percurso até o cume, referências discretas nas demais superfícies e leitura sem sobreposição. Conferir o término da animação, sem repetição ao rolar; com `reduce` desde a carga e com animações desativadas, conferir a cena final imediata. Sem JS, preservar composição e navegação. Sem decoração, preservar todas as informações e ações. Incluir as páginas com arte nas medições de CA-35.
+
+### Primeiros testes a falhar
+
+- **P4a:** em `routes.test.ts`, "omits the Portuguese alternate when a page exists only in English". O registro atual sempre emite os dois idiomas; comprovar a divergência por asserção antes de migrar os consumidores.
+- **P4e:** em `apps/rum-gateway/src/rum/contract.test.ts`, um evento válido com `blog_post_pt_br` deve passar. Hoje a lista fechada só admite Home e 404. Manter a recusa de um caminho bruto no mesmo campo.
 
 ## 9. Plano em fatias
 
@@ -750,33 +769,33 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 | Fatia | Entrega | Depende de | Arquivos principais | Produção |
 | --- | --- | --- | --- | --- |
 | **P4a** Rotas e conteúdo | Registro, equivalentes, navegação, schemas, arquivos vazios; lista de páginas gerada no build | — | `apps/web/src/{i18n,content,components,layouts,server}`, `apps/web/content` | Sem mudança visível |
-| **P4r** Imagem de teste | Conteúdo fictício, segunda imagem, barreiras, job próprio da CI e Lighthouse nela | P4a, PR #41 | `apps/web/test/content`, `docker`, `.github/workflows/ci.yml`, `scripts/release-*` | Nunca vai ao ar |
+| **P4r** Imagem de teste | Conteúdo fictício, segunda imagem, barreiras, job próprio da CI e Lighthouse nela | P4a | `apps/web/test/content`, `docker`, `.github/workflows/ci.yml`, `scripts/release-*` | Nunca vai ao ar |
 | **P4b** Sobre e Experiência | RS e RE | P4r | `apps/web/src/{pages,features/profile}` | Vercel, com o texto aprovado |
 | **P4c** Projetos | RP | P4r | `apps/web/src/features/projects` | Vercel, com o texto aprovado |
-| **P4d** Home e Contato estáticos | Seções da Home, canais diretos | P4b, P4c | `apps/web/src/{pages,features}` | Vercel, com o texto aprovado |
+| **P4d** Home e Contato estáticos | Seções da Home, abertura alpina e canais diretos | P4b, P4c | `apps/web/src/{pages,features}` | Vercel, com o conteúdo autorizado |
 | **P4e** Rotas de RUM no gateway | Lista fechada ampliada | — | `apps/rum-gateway/src/rum` | Depois do corte |
 | **P4f** Scriptum no banco | Schema, migração, privilégios dos papéis atuais, prontidão da API, backup e restauração | PR #36 | `packages/{db,operations}`, `apps/api/src/health` | Depois do corte |
 | **P4g** Leitura editorial | Política, registro de blocos, canal opcional na API, trava com privilégios de API e backup, encerramento, medição da lista | P4f | `packages/{content,access,db}`, `apps/api` | Canal desligado |
-| **P4h** Canal na infraestrutura | Diretório, ACL, Compose, validador, ambientes da CI e as duas variáveis no mesmo PR; ordem de promoção | P4g, PR #41; ativação sujeita à seção 5 | `infra/{compose,tmpfiles.d,deploy}`, `scripts/release-e2e*`, configuração de `apps/{api,web}` | Depois do corte |
+| **P4h** Canal na infraestrutura | Diretório, ACL, Compose, validador, ambientes da CI e as duas variáveis no mesmo PR; ordem de promoção | P4g; ativação sujeita à seção 5 | `infra/{compose,tmpfiles.d,deploy}`, `scripts/release-e2e*`, configuração de `apps/{api,web}` | Depois do corte |
 | **P4q** Cliente do canal | Cliente, troca de slot, cache e pausa, sem nenhuma rota | P4g | `apps/web/src/server/content` | Sem mudança visível |
-| **P4i** Web sob demanda | Rotas só no Node, `build-info`, cabeçalhos, RUM | P4r, P4e, P4h, P4q | `apps/web/src/{server,site,rum}`, `astro.config.ts`, `docker` | Depois do corte |
+| **P4i** Web sob demanda | Converter Home e Contato da P4d só no Node, `build-info`, cabeçalhos, RUM | P4d, P4r, P4e, P4h, P4q | `apps/web/src/{server,site,rum}`, `astro.config.ts`, `docker` | Depois do corte |
 | **P4j** Blog | Lista, busca, filtros, artigo, estados, medição de tempo e memória | P4i | `apps/web/src/features/blog` | Depois da P4p |
 | **P4k** Descoberta | Feed, sitemap de artigos, JSON-LD, artigos na Home | P4j, P4d | `apps/web/src/{server,components,features}` | Depois da P4p |
 | **P4l** Formulário | Tela, chave, estados, aviso e `CONTACT_FORM_ENABLED` | P4d, P4i | `apps/web/src/features/contact`, `packages/contact`, `infra/compose` | Depois do corte e de D3 |
 | **P4n** Comando editorial | `content-post`, login `portfolio_editor`, job, trava e consulta do bloqueio, revalidação e revogação; senha nova em `config/` e no roteiro | P4h | `packages/{content,db,operations}`, `infra/compose`, guia de infraestrutura | Depois do corte |
 | **P4p** Abertura do canal | `content-channel`, barreira, lista isolada, `restored` no `merge`, `verify`, retomada e abandono no roteiro | P4k, P4n, contrato de manutenção integrado da P3 | `packages/{content,operations}`, `infra/compose`, guia de infraestrutura | Permite abrir o blog após o corte autorizado |
-| **P4m** Mídia | `MediaStorage`, bloco de imagem, `content-media`, trava comum com `revoke-grant`, marca permanente e conferência na publicação e no restauro | P4j, P4n, P4p | `packages/{media,content,db}`, `apps/web/src/features/blog`, `infra/{env,compose}`, guia de infraestrutura | Depois de D2 |
+| **P4m** Mídia | `MediaStorage`, bloco de imagem, imagem social do artigo, `content-media`, trava comum com `revoke-grant`, marca permanente e conferência na publicação e no restauro | P4j, P4n, P4p | `packages/{media,content,db}`, `apps/web/src/features/blog`, `infra/{env,compose}`, guia de infraestrutura | Após os pré-requisitos de D2 |
 | **P4o** Fechamento | E2E completo, repetição das medições, roteiro humano, guias | Todas | `apps/web/e2e`, `scripts`, guias | — |
 
 As naturezas de teste de cada fatia são as das linhas dela na matriz.
 
-**Começam logo após a D1:** P4a e P4e. As outras esperam a fatia ou o PR indicado.
+**Após revisão e aprovação final da spec e do plano:** P4a e P4e podem começar em paralelo. A estrutura das páginas e os ensaios com dados fictícios independem da autorização dos textos reais. P4f aguarda a integração do PR #36; conferir o roteiro integrado antes de estendê-lo. O #41 já integra a base de P4r e P4h.
 
-**Em paralelo:** (1) P4a → P4r → P4b e P4c → P4d; (2) P4f → P4g → P4h e P4q; (3) P4e. Depois da P4h, P4n corre junto com a P4i; depois da P4i, P4l corre junto com a P4j.
+**Em paralelo:** (1) P4a → P4r → P4b e P4c → P4d; (2) P4f → P4g → P4h e P4q; (3) P4e. P4n pode começar após P4h. P4i espera a estrutura da P4d, inclusive Contato, e a conclusão de P4e, P4h e P4q. Depois de P4i, P4l e P4j podem avançar juntas.
 
 **Canal aberto só em teste:** da P4i à P4k ainda não existe comando de abertura. Uma fixture em `packages/content/src/testing`, fora do pacote de produção, grava a trava. Ela recusa banco que não seja `portfolio_test_*` nem o do E2E, reconhecido por um comentário que só o harness grava.
 
-**Compatibilidade:** o canal é opcional até a P4h, e entre a P4i e a P4p o contêiner responde `503` no blog, sem link para ele. Se D4 for "esperar a P5", P4n, P4p e P4m passam para ela.
+**Compatibilidade:** o canal é opcional até a P4h. Da P4i até a abertura explícita do canal na P4p, o contêiner responde `503` no blog, sem link para ele. P4n permite preparar artigos antes da abertura.
 
 **Dependência da P3:** desenvolvimento e ensaios isolados não exigem corte real. Integrar código não autoriza ativação. Entre a release candidata da P3 e o fim da contingência, só entra fatia da P4 com liberação da sessão principal, para não mudar o digest ensaiado. P4o confere a regra de [congelamento e reativação](#o-que-muda-com-o-corte).
 
@@ -819,7 +838,7 @@ Experiência em página própria e perfil, experiência e projetos em arquivos a
 | Arquivos gerados pelo worker a cada publicação | Mais resistente a quedas, mas exige consumidor de eventos, cursor, volume e regra própria na restauração. Reavaliar se o blog precisar funcionar com a API parada |
 | Comando editorial com o login de migração | Daria DDL e o banco inteiro a quem só precisa publicar |
 | Cache com dado vencido durante falhas | Um artigo retirado poderia continuar no ar |
-| Medir com o conteúdo real | A CI dependeria de textos que Alfredo ainda não forneceu |
+| Medir só com o conteúdo real | A cobertura dependeria dos textos autorizados em cada idioma |
 
 ### Migração e reversão
 
@@ -836,55 +855,36 @@ Experiência em página própria e perfil, experiência e projetos em arquivos a
 | [Guia do Morpheus](../aicontext/integracoes/morpheus.md) | v0.6.0; editor, renderers e prévia planejados | A v0.9.0 entrega os três | Atualizar na P5 |
 | [Design system](../aicontext/design-system.md) | Marca cyan-500 | O Morpheus v0.9.0 recusa `#06b6d4`: 2,37:1 contra o mínimo de 3:1. Ele também usa uma só cor de marca nos dois temas | D5 |
 | [Guia de storage](../aicontext/integracoes/storage.md) | Chave `blog/example/diagram.webp`; cliente S3 instalado | O Scriptum pede chave por UUID, porque ela aparece em eventos. O SDK saiu na P1; há um cliente próprio em `packages/operations` | RM3; extrair o cliente na P4m; os nomes `R2_*` do guia são mantidos |
-| [Spec 002](002-web-astro.md) e spec 004 | Repositório privado | O repositório responde sem login no GitHub | Informar Alfredo; não muda a P4 |
+| [Spec 002](002-web-astro.md) e spec 004 | Repositório privado | O repositório responde sem login no GitHub | Validar antes de versionar qualquer material público |
 
-## Decisões para Alfredo
+## Decisões da P4
 
-### Bloqueiam alguma fatia
+**D1. Blog dinâmico.** O proprietário escolheu o blog sem novo build e incluiu as [emendas à P3](#emendas-propostas-à-spec-004) na revisão final. A implementação aguarda a aprovação da spec e do plano. A web só lê publicações pelo canal interno; os logins da API e do backup podem ler rascunhos no banco. A P4 acrescenta um quinto login para edição. Guardar os originais: publicações posteriores ao backup podem se perder e o blog fica fechado até a [conferência](#conferência-depois-de-restaurar).
 
-**D1. Aprovar esta spec e as mudanças que ela faz na P3.** Bloqueia toda a implementação. O site passa a ler os artigos por um canal interno do servidor, sem abrir porta para a internet. O que você precisa saber:
-- *Rascunhos:* o visitante nunca os vê. No banco, os logins da API e do backup conseguem lê-los; o do backup já lê tudo hoje.
-- *Restauração de backup:* os artigos publicados depois do último backup se perdem. Guarde os originais. O blog também fica fora do ar até alguém conferir a lista de artigos; sem isso, um artigo retirado voltaria.
-- *Banco:* surge um quinto login, só para publicar artigos.
+**D2. Mídia.** Usar `media.alfredopetri.dev.br`. Antes de ativar P4m, concluir o provisionamento autorizado do bucket público separado do backup, credencial exclusiva e DNS; verificar HTTPS, leitura, CORS, cache e isolamento das escritas conforme RM1–6. O upload já torna o arquivo público. Retirar o artigo não o apaga; após a remoção, o cache pode servi-lo por até 24 h.
 
-Opções:
-- *Aprovar (recomendado):* um artigo aparece em segundos, sem deploy (instalar uma versão nova do site).
-- *Recusar:* o blog fica fixo em cada versão, e todo artigo exige um deploy.
+**D3. Contato.** Ativar o formulário somente após comprovar a [leitura no admin](#6-contato-o-que-é-reaproveitado) e validar o aviso completo por idioma (RC8). Até lá, apenas canais autorizados.
 
-**D2. Onde ficam as imagens dos artigos.** Bloqueia só as imagens. Elas ficariam em um bucket, uma pasta de arquivos na Cloudflare. A imagem é pública desde o envio, para quem tiver o endereço. Retirar o artigo não a apaga; depois de apagada, ela ainda pode aparecer por até 24 h.
-- *`media.alfredopetri.dev.br` (recomendado):* endereço seu e estável. Você autoriza criar o bucket, uma credencial só para ele e um registro de DNS, que liga o endereço ao bucket.
-- *Endereço `r2.dev`:* não mexe no DNS, mas a Cloudflare o destina a testes e limita o uso.
-- *Sem imagens por enquanto:* nada a configurar; os artigos saem com texto, código e tabelas.
+**D4. Publicação.** Antes da tela administrativa, o operador usa os [comandos editoriais](#comandos-do-operador) com Markdown por idioma. Criar rascunho, confirmar publicação de uma revisão e abrir o canal são ações distintas.
 
-### Podem seguir com o padrão indicado
+**D5. Identidade.** Manter as cores atuais do Hybrid na [direção alpina](../aicontext/design-system.md#direção-alpina-da-p4). A integração do Morpheus fica na P5.
 
-**D3. Quando ligar o formulário de contato.** Hoje nada avisa você de uma mensagem nova, e não há tela para lê-la. Em qualquer opção, ele só aparece com o aviso de privacidade escrito.
-- *Ligar quando o `/admin` puder mostrar as mensagens (padrão, recomendado):* até lá, a página mostra e-mail e redes.
-- *Ligar antes, com aviso por e-mail sem o conteúdo:* exige uma fatia extra, e a leitura seria por comando.
-- *Ligar já, sem aviso por e-mail:* mensagens podem ficar esquecidas.
+## Insumos para publicação
 
-**D4. Como publicar antes do `/admin`.**
-- *Comando no servidor (padrão, recomendado):* você escreve em Markdown, um texto simples com marcas para título, link e negrito, e o blog pode ser lançado na P4.
-- *Esperar a P5:* menos trabalho agora, mas o blog fica fechado e as imagens dos artigos também são adiadas.
+Pesquisa autorizada pode embasar propostas e traduções em ambiente privado. Preparar primeiro em inglês, com versão `pt-BR` explícita. Não inferir fatos, resultados, vínculos ou autoria. Antes de versionar, enviar mídia pública ou publicar, o proprietário valida o conteúdo e a anonimização e autoriza **cada item e versão em cada idioma**. Experiência exige sua revisão, inclusive nos resumos da Home. Uma autorização não se estende à tradução ou a uma edição posterior.
 
-**D5. Cor da marca.** O Morpheus, a biblioteca de aparência, recusa o ciano atual por contraste baixo no tema claro.
-- *Manter as cores e adotar o Morpheus na P5 (padrão, recomendado):* nada muda no visual.
-- *Trocar agora para um ciano mais escuro (`#0891b2`, que ele aceita):* antecipa a integração e muda a identidade.
+Manter fontes, rascunhos de pesquisa e evidências privadas fora do Git e dos artefatos públicos. Conferir também campos compartilhados, IDs, slugs, links, imagens, descrições e SEO. Se faltar validação, omitir o item ou a versão, sem inventar substitutos. Essa revisão é editorial; build, testes e execução não consultam as fontes. Exercitar os casos abaixo com dados fictícios.
 
-## Conteúdo que Alfredo precisa fornecer
-
-Nada disso é inferido nem preenchido por agente. Tudo em inglês e português; se vier em um idioma só, a página existe só nele.
-
-| Conteúdo | Sem ele |
-| --- | --- |
-| Título profissional, apresentação curta e especialidades | A Home mantém o título atual |
-| Biografia, credenciais e links profissionais | Sobre não existe |
-| Experiências: organização, cargo, período, resumo, resultados e tecnologias que podem ser públicos | Experiência não existe |
-| Projetos: nome, descrição, tecnologias, tipo, links e quais destacar | Projetos não existe |
-| E-mail público e redes para contato | Contato não existe enquanto o formulário estiver desligado |
-| Texto do aviso de privacidade: prazo de guarda e canal para pedir eliminação | O formulário não é ligado |
-| Primeiros artigos | O blog fica fora do menu |
-| Foto (com descrição) e imagem de compartilhamento (com descrição) | Sobre sem foto e cartão sem imagem |
+| Superfície | Mínimo por idioma | Opcionais e ausência |
+| --- | --- | --- |
+| Abertura da Home | `headline` e `introduction` | Especialidades opcionais. Perfil `null` mantém o título atual |
+| Sobre | Perfil com `biography` | Foto, especialidades, credenciais e links profissionais opcionais. Sem biografia, `404` |
+| Experiência | Ao menos um item com ID, período, tecnologias, organização, cargo, resumo e resultados | Fim `null` indica atividade atual. Sem item local, `404` |
+| Projetos | Ao menos um item com ID, slug, título, descrição, tecnologias, tipo, `featured` e `links` | `featured: false` e `links: {}` são válidos. Sem item local, `404` |
+| Contato | Algum canal direto autorizado ou formulário disponível | Nenhum canal específico obrigatório. Sem ambos, `404` |
+| Formulário | Dados guardados, finalidade, retenção e canal de eliminação (RC8), além de D3 | Aviso `null` impede o formulário nesse idioma |
+| Blog | Artigos publicados para iniciar a divulgação, canal aberto e contingência aposentada | Sem artigos, seguir os [estados da lista](#estados) |
+| Foto e imagem social | Se presentes, chave e descrição explícita no idioma | Ambas opcionais. A ausência de uma não impede a outra |
 
 ## Referências
 

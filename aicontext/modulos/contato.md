@@ -22,6 +22,8 @@ Limites inclusivos. Campos desconhecidos são recusados. O schema é compartilha
 
 ## Interface
 
+**Formulário da P4:** manter desligado em produção até comprovar leitura das mensagens na tela administrativa e validar o aviso completo no idioma. A rota de listagem sozinha não basta. O aviso informa dados guardados, finalidade, retenção e como pedir eliminação. Sem aviso local, mostrar só canais autorizados; sem canais nem formulário, omitir a página. Ver [RC1–RC8](../../specs/005-site-publico.md#contato).
+
 Durante envio, desabilitar submissão repetida e mostrar progresso. Associar erros a campos; falha de rede ou entrega deve permitir correção ou nova tentativa sem perda do texto, reutilizando a mesma `Idempotency-Key`. Só confirmar o estado efetivamente alcançado. Localizar todas as mensagens. Credenciais e envio pertencem ao servidor. Não registrar dados do remetente nem conteúdo da mensagem na telemetria.
 
 Verificar limites inclusivos, formato inválido, campo extra, erro do adapter, envio repetido, navegação por teclado e confirmação acessível em ambos os idiomas.

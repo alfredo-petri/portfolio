@@ -1,8 +1,11 @@
 # Portfólio público
 
-**Objetivo:** ajudar engenheiros e gestores a avaliar trajetória, resultados e decisões técnicas. Existe uma Home inicial. Apresentação, Sobre, Projetos e Blog são planejados. Proposta na [Spec 005](../../specs/005-site-publico.md), com aprovação pendente.
+**Objetivo:** ajudar engenheiros e gestores a avaliar trajetória, resultados e decisões técnicas. Existe uma Home inicial. Apresentação, Sobre, Experiência, Projetos e Blog são planejados na [Spec 005](../../specs/005-site-publico.md), com aprovação pendente.
+
+Na P4, a [direção alpina](../design-system.md#direção-alpina-da-p4) acompanha a composição sem mudar o percurso por teclado. Antes de incluir conteúdo público, conferir os [insumos e a autorização por item e idioma](../../specs/005-site-publico.md#insumos-para-publicação). A estrutura das páginas pode ser verificada com dados fictícios.
 
 - Home: apresentação profissional, especialidades, projetos em destaque, experiência resumida, últimos artigos e contato. Sobre aprofunda histórico, credenciais relevantes e links profissionais.
+- Experiência: itens revisados pelo proprietário, do mais recente ao mais antigo, com âncora estável por ID. Mostrar na Home somente resumos autorizados no idioma.
 - Projetos: showcase filtrável por tecnologia, com links opcionais e destaque. Modelo planejado: `slug`, `title`, `description`, `stack: string[]`, `links: {github?, live?}`, `featured: boolean`, `type: web | mobile | api | library | other`. Conteúdo por idioma, stack compartilhada. Grid inicial 1/2/3 colunas com cards flat e `gap-4`, respeitando a variante selecionada.
 - Blog: consultar [Scriptum](../integracoes/scriptum.md). Mostrar apenas publicações do idioma solicitado. Prever sumário, data, tempo de leitura, categorias e exemplos acessíveis. Estados de lista, tipografia e contraste seguem o [design system](../design-system.md).
 - Contato segue o [fluxo de mensagem](contato.md). Comentários serão autenticados e moderáveis; critérios de abertura do cadastro ficam para a spec de comunidade.
