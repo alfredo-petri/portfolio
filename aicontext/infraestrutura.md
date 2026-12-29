@@ -547,7 +547,7 @@ As migrações `0002` e `0003` escrevem o registro. O preenchimento inicial da `
 
 | Código | Causa | Efeito |
 | --- | --- | --- |
-| `erasure-registry-missing` | A linha do registro sumiu | O pedido entra pelas outras testemunhas, com `sequence` 0. A fusão lhe dá um número novo |
+| `erasure-registry-missing` | A linha do registro sumiu | O pedido entra pelas outras testemunhas, com `sequence` 0. A fusão usa a maior `sequence` que outra fonte tenha para ele. Se nenhuma tiver, ele fica com 0, a não ser que outro pedido já o ocupe ou que a própria fusão conclua um pedido aberto: aí recebe um número novo |
 | `erasure-registry-contradiction` | O registro diz algo mais fraco que as outras | Vale a eliminação |
 | `erasure-conflict` | Dois estados terminais para um pedido | Vale `done` |
 | `erasure-witness-missing` | A tabela de mensagens não existe | O export segue com as outras. Só um banco que não é o do Portfolio chega aqui |
