@@ -873,8 +873,14 @@ const compareRun = (actual: Run, expected: Run): string[] =>
       (field) => `${field} ${JSON.stringify(actual[field])}, not ${JSON.stringify(expected[field])}`
     )
 
+// Something ended the block from outside: the deadline, too much output or another signal, and nothing
+// here says which. What it did until then proves nothing, so this comes first and as a problem of its
+// own, never as a part of a text that the block could print.
+export const UNFINISHED = "did not end"
+const unfinished = ({ status }: Outcome): string[] => (status === null ? [UNFINISHED] : [])
+
 export const compareStep = (outcome: Outcome, expected: Expectation): string[] => {
-  const problems: string[] = [...shellErrors(outcome), ...outcome.records]
+  const problems: string[] = [...unfinished(outcome), ...shellErrors(outcome), ...outcome.records]
   const spoken = spokenIn(outcome)
   if (outcome.status === 0 && spoken.length > 0) problems.push(`says ${spoken[0]}`)
   if (outcome.status !== 0) problems.push(`exit ${outcome.status}: ${outcome.stderr.slice(0, 200)}`)
@@ -930,7 +936,7 @@ const shellErrors = (outcome: Outcome): string[] => {
 const STOPPED = "bloco interrompido"
 
 const compareHazard = (outcome: Outcome, hazard: Hazard): string[] => {
-  const problems: string[] = shellErrors(outcome)
+  const problems: string[] = [...unfinished(outcome), ...shellErrors(outcome)]
   // Whoever pastes the block sees that it stopped, whatever the reason.
   if (hazard.step !== "script" && outcome.stderr.includes(STOPPED) === hazard.succeeds) {
     problems.push(`${hazard.succeeds ? "says" : "does not say"} that it stopped`)
@@ -957,7 +963,6 @@ const compareHazard = (outcome: Outcome, hazard: Hazard): string[] => {
   const said = `${outcome.stdout}${outcome.stderr}`
   if (said.includes("SENTINEL")) problems.push("repeats a secret")
   const calls = outcome.calls.map(textOf)
-  if (outcome.status === null) problems.push("did not end")
   if ((outcome.status === 0) !== hazard.succeeds) problems.push(`exit ${outcome.status}`)
   if (hazard.prints && !said.includes(hazard.prints)) problems.push(`does not say ${hazard.prints}`)
   if (hazard.lacks && outcome.stdout.includes(hazard.lacks)) problems.push(`says ${hazard.lacks}`)
@@ -1055,11 +1060,25 @@ export type Rehearsal = {
 // Another text for the block itself, or for the script that every block loads.
 export type Change = { block?: string; script?: string }
 
+// The hosts, the uses of the tools and the trace of the right text are what everything else is compared
+// with. There is no second time for them, and nothing goes on from a part of one.
+const requireEnd = ({ status }: Outcome, what: string): void => {
+  if (status === null) throw new Error(`${what} ${UNFINISHED}`)
+}
+
 export const rehearse = async (guide: string): Promise<Rehearsal> => {
+  const hosts: Host[] = []
+  try {
+    return await rehearseOn(guide, hosts)
+  } catch (error) {
+    hosts.forEach(dropHost)
+    throw error
+  }
+}
+const rehearseOn = async (guide: string, hosts: Host[]): Promise<Rehearsal> => {
   const original = readRunbook(guide)
   const problems = inspectNames(original)
   const calls: Call[] = []
-  const hosts: Host[] = []
   const keep = (host: Host): Host => {
     hosts.push(host)
     return host
@@ -1103,6 +1122,7 @@ export const rehearse = async (guide: string): Promise<Rehearsal> => {
       expectations.set(keyOf(cycle, step.id), expectation)
       const done = keep(copyHost(host))
       const outcome = await runScript(done, runbook.sh[index] ?? "exit 1", { block: index, cycle })
+      requireEnd(outcome, `the rehearsal of ${keyOf(cycle, step.id)}`)
       if (at === 0) calls.push(...outcome.calls)
       problems.push(
         ...compareStep(outcome, expectation).map((text) => `${keyOf(cycle, step.id)}: ${text}`)
@@ -1168,10 +1188,12 @@ export const rehearse = async (guide: string): Promise<Rehearsal> => {
     const made = outcome.calls.map(textOf)
     const effect = made.slice(failAt).find((text) => EFFECT.test(text))
     if (effect !== undefined) found.push(`goes on with ${effect}`)
-    if (outcome.status === null) found.push("did not end")
     if (outcome.status === 0) found.push("ends well")
     if (!outcome.stderr.includes(STOPPED)) found.push("does not say that it stopped")
-    return found.map((text) => `${id}, after "${made[failAt - 1]}" failed: ${text}`)
+    return [
+      ...unfinished(outcome),
+      ...found.map((text) => `${id}, after "${made[failAt - 1]}" failed: ${text}`),
+    ]
   }
   const syncsOf = ({ tools }: Outcome): string[] =>
     tools.filter((text) => text.startsWith("sync ")).map((text) => text.trim())
@@ -1179,30 +1201,35 @@ export const rehearse = async (guide: string): Promise<Rehearsal> => {
     const cycle = CYCLES[0]!
     const outcome = await runStep(id, cycle, { change, failTool })
     const found = [...shellErrors(outcome), ...outcome.records]
+    const ending = unfinished(outcome)
     if (failTool === 0) {
       const { syncs = [] } = expectedRunbook(cycle).find((step) => step.id === id)!
       if (!isDeepStrictEqual(syncsOf(outcome), syncs)) {
         found.push(`sends to the disk ${JSON.stringify(syncsOf(outcome))}`)
       }
-      return found
+      return [...ending, ...found]
     }
-    if (outcome.status === null) found.push("did not end")
     if (outcome.status === 0) found.push("ends well")
     if (id !== "script" && !outcome.stderr.includes(STOPPED)) {
       found.push("does not say that it stopped")
     }
-    return found.map((text) => `${id}, after "${outcome.tools[failTool - 1]}" failed: ${text}`)
+    return [
+      ...ending,
+      ...found.map((text) => `${id}, after "${outcome.tools[failTool - 1]}" failed: ${text}`),
+    ]
   }
   const tools = new Map<string, readonly string[]>()
   for (const { id } of expectedRunbook(CYCLES[0]!)) {
-    tools.set(id, (await runStep(id, CYCLES[0]!, { failTool: 0 })).tools)
+    const outcome = await runStep(id, CYCLES[0]!, { failTool: 0 })
+    requireEnd(outcome, `the count of the tools of ${id}`)
+    tools.set(id, outcome.tools)
   }
   const trace: Rehearsal["trace"] = async (id, hazard, cycle = CYCLES[0]!, failAt = 0) => {
     const { sh } = original
     const script = sh[0]!.slice(sh[0]!.indexOf("<<'VARS'\n") + 9, sh[0]!.indexOf("\nVARS") + 1)
     const record = `set -T; trap '[ -z "\${FUNCNAME-}" ] || echo "$FUNCNAME" >> "$RUNBOOK_ROOT/functions"' DEBUG\n`
     const found = new Set<string>()
-    await runStep(
+    const outcome = await runStep(
       id,
       cycle,
       { change: { script: record + script }, hazard, failAt },
@@ -1212,6 +1239,7 @@ export const rehearse = async (guide: string): Promise<Rehearsal> => {
         for (const name of names) if (name !== "") found.add(name)
       }
     )
+    requireEnd(outcome, `the trace of ${id}`)
     return [...found]
   }
   for (const cycle of CYCLES) {

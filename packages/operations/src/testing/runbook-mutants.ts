@@ -2,7 +2,14 @@ import { createHash } from "node:crypto"
 
 import { CYCLES, expectedRunbook, hazardsOf, type Cycle, type Hazard } from "./runbook-expected.ts"
 import { GUARDS, rejectionsOf, statementsOf, type Guards } from "./runbook-guards.ts"
-import { blockOf, readRunbook, type Change, type Rehearsal, type Step } from "./runbook.ts"
+import {
+  blockOf,
+  readRunbook,
+  UNFINISHED,
+  type Change,
+  type Rehearsal,
+  type Step,
+} from "./runbook.ts"
 
 // Wrong versions of the restoration runbook, one mistake at a time, and the scenarios that must tell
 // each one from the right version.
@@ -674,7 +681,8 @@ export type Verdict = {
   // How many of them ran again because they did not end. The second time is not another scenario.
   repeated: number
   witness: { scenario: Scenario; problem: string } | null
-  // Even the second time, the block did not end: this may be the machine and not the mistake.
+  // Even the second time, the block did not end: this may be the machine and not the mistake. The name
+  // is the one of the evidence, but the deadline is only one of the causes (UNFINISHED in runbook.ts).
   byDeadline: boolean
 }
 export const scenarioNameOf = ({ cycle, id, hazard, failAt, failTool }: Scenario): string =>
@@ -755,10 +763,10 @@ export const runMutants = async (
       let found = await runScenario(rehearsal, one, change)
       let byDeadline = false
       // A machine without time to spare is not a mistake of the guide.
-      if (found.some((text) => text.includes("did not end"))) {
+      if (found.includes(UNFINISHED)) {
         repeated += 1
         found = await runScenario(rehearsal, one, change)
-        byDeadline = found.some((text) => text.includes("did not end"))
+        byDeadline = found.includes(UNFINISHED)
       }
       if (found.length === 0) continue
       const others = (useful.get(place) ?? []).filter((other) => other !== one)

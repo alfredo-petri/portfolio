@@ -1,17 +1,28 @@
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { afterAll, beforeAll, describe, expect, it } from "vitest"
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 
 import { discardConfirmationSchema } from "./origin-isolation.ts"
 import { configInventorySchema, restorationAuthorizationSchema } from "./restoration-files.ts"
 import { refusalsThatGoOn, variablesOf } from "./testing/runbook-guards.ts"
 import { CYCLES, hazardsOf } from "./testing/runbook-expected.ts"
-import { classifiedOf, runScenario, STEPS } from "./testing/runbook-mutants.ts"
+import { evidenceOf } from "./testing/runbook-evidence.ts"
 import {
+  classifiedOf,
+  FAILURES,
+  jobsOf,
+  runMutants,
+  runScenario,
+  STEPS,
+  toolScenariosOf,
+  type Scenario,
+} from "./testing/runbook-mutants.ts"
+import {
+  blockOf,
   createHost,
   dropHost,
   readRunbook,
@@ -169,6 +180,110 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       for (const scenario of [...lost, last]) {
         expect(await runScenario(rehearsal, scenario)).toEqual([])
       }
+    },
+    TIMEOUT
+  )
+
+  // No status means that something ended the block from outside, and never says what.
+  it.each([
+    ["a signal", "kill -KILL $$", 10_000],
+    ["too much output", "head -c 20000000 /dev/zero", 10_000],
+    ["the deadline", "/usr/bin/sleep 5", 200],
+  ])("knows only that a block did not end after %s", async (_name, script, timeout) => {
+    const host = createHost()
+    try {
+      expect((await runScript(host, script, { timeout })).status).toBeNull()
+    } finally {
+      dropHost(host)
+    }
+  })
+
+  // One step that has every kind of scenario.
+  const kinds = (): Array<[string, Scenario]> => {
+    const tools = toolScenariosOf(rehearsal)
+    for (const step of STEPS) {
+      const own = (one: Scenario): boolean => one.id === step.id && one.cycle === step.cycle
+      const found: Array<[string, Scenario | undefined]> = [
+        ["step", step],
+        ["hazard", STEPS.find((one) => own(one) && one.hazard)],
+        ["failAt", FAILURES.find(own)],
+        ["failTool", tools.find((one) => own(one) && one.failTool === 1)],
+        ["failTool 0", tools.find((one) => own(one) && one.failTool === 0)],
+      ]
+      if (found.every(([, one]) => one !== undefined)) return found as Array<[string, Scenario]>
+    }
+    throw new Error("no step has every kind of scenario")
+  }
+
+  it(
+    "keeps a block that did not end apart from what it did, in every kind of scenario",
+    async () => {
+      const directory = mkdtempSync(join(tmpdir(), "portfolio-unfinished-"))
+      const some = jobsOf(guide, rehearsal).find((one) => one.class === "harmful")!
+      try {
+        for (const [at, [kind, scenario]] of kinds().entries()) {
+          const right = readRunbook(guide).sh[blockOf(scenario.id)]!
+          const once = (name: string): string =>
+            `if mkdir "${join(directory, `${name}-${at}`)}" 2>/dev/null; then kill -KILL $$; fi\n`
+          const verdictOf = async (block: string) => {
+            const job = { ...some, change: { block }, scenarios: [scenario] }
+            const [verdict] = await runMutants(rehearsal, [job])
+            const line = evidenceOf(verdict!, "sweep", { index: 1, total: 1 })
+            return [
+              verdict!.witness === null ? "survived" : "told",
+              /repeated=.*?(?= witness| set)/.exec(line)![0],
+            ]
+          }
+          // Twice without an end: told, and somebody has to look at it.
+          expect([kind, ...(await verdictOf("kill -KILL $$\n"))]).toEqual([
+            ...[kind, "told", "repeated=1 deadline=yes"],
+          ])
+          // The second time decides, whatever it says.
+          expect([kind, ...(await verdictOf(once("right") + right))]).toEqual([
+            ...[kind, "survived", "repeated=1 deadline=no"],
+          ])
+          const wrong = 'echo "did not end"; echo "bash: did not end" >&2; exit 1\n'
+          expect([kind, ...(await verdictOf(once("wrong") + wrong))]).toEqual([
+            ...[kind, "told", "repeated=1 deadline=no"],
+          ])
+          // The words of a block that ended are not an interruption.
+          expect([kind, ...(await verdictOf(wrong))]).toEqual([
+            ...[kind, "told", "repeated=0 deadline=no"],
+          ])
+        }
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
+      }
+    },
+    TIMEOUT
+  )
+
+  it(
+    "takes nothing from a right text that did not end",
+    async () => {
+      const directory = mkdtempSync(join(tmpdir(), "portfolio-incomplete-"))
+      vi.stubEnv("TMPDIR", directory)
+      try {
+        const [first] = readRunbook(guide).sh
+        const starting = (line: string): string => guide.replace(first!, () => `${line}\n${first}`)
+        await expect(rehearse(starting("kill -KILL $$"))).rejects.toThrow(
+          "the rehearsal of 2026-12-25 script did not end"
+        )
+        // Only when the uses of the tools are counted: fewer uses would be fewer scenarios.
+        const watched = '[ ! -e "$RUNBOOK_ROOT/tools" ] || kill -KILL $$'
+        await expect(rehearse(starting(watched))).rejects.toThrow(
+          "the count of the tools of script did not end"
+        )
+        expect(readdirSync(directory)).toEqual([])
+      } finally {
+        vi.unstubAllEnvs()
+        rmSync(directory, { recursive: true, force: true })
+      }
+      const [, scenario] = kinds().find(([kind]) => kind === "hazard")!
+      const typed = ["set -eu", "kill -KILL $$$$; set -eu"] as const
+      await expect(
+        rehearsal.trace(scenario.id, { ...scenario.hazard!, typed }, scenario.cycle)
+      ).rejects.toThrow(`the trace of ${scenario.id} did not end`)
     },
     TIMEOUT
   )

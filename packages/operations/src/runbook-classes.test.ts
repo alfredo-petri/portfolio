@@ -411,6 +411,12 @@ describe("verdict of a mutant", () => {
     expect(times).toBe(2)
     expect(verdict).toMatchObject({ repeated: 1, witness: null, byDeadline: false })
   })
+
+  it("takes the words of a scenario for what they are", async () => {
+    const said = "prints did not end"
+    const [verdict] = await runMutants(rehearsalOf({ check: [said] }), [jobOf("harmful")])
+    expect(verdict).toMatchObject({ repeated: 0, byDeadline: false, witness: { problem: said } })
+  })
 })
 
 // The lines that the CI writes, checked by something that is not the test that wrote them.
@@ -593,6 +599,26 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
     expect(found).toEqual([])
     expect(deadlines).toHaveLength(1)
     expect(deadlines[0]).toMatch(/^[0-9a-f]{12} sweep, part \d\/8: /)
+  })
+
+  it("ends with 2 when all is proved and something did not end", () => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-evidence-"))
+    try {
+      const path = join(directory, "ci.log")
+      const told = changed(harmful, /repeated=0 deadline=no/, "repeated=1 deadline=yes")
+      const exits = [log, told, told.slice(1)].map((lines) => {
+        writeFileSync(path, lines.join("\n"))
+        return spawnSync(
+          process.execPath,
+          ["--conditions=development", fileURLToPath(EVIDENCE), path],
+          { encoding: "utf8", timeout: 25_000, killSignal: "SIGKILL" }
+        )
+      })
+      expect(exits.map(({ status }) => status)).toEqual([0, 2, 1])
+      expect(exits[1]!.stdout.match(/^ONLY BY THE DEADLINE /gm)).toHaveLength(1)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 
   // In a process of its own: a loop until the number of the log would never give the test back.
