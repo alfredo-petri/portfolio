@@ -19,7 +19,7 @@ import {
   writeClearConfig,
   type RestorationAuthorizationFile,
 } from "../restoration-files.ts"
-import type { RestorationBundleOptions, RestorationSource } from "../restoration.ts"
+import type { PersistedFinalExport, RestorationInspectionOptions } from "../restoration.ts"
 import { readSigningPublicKeys } from "../signing-keys.ts"
 import { isMemoryBacked } from "../tmpfs.ts"
 import {
@@ -164,7 +164,7 @@ const HINTS: ReadonlyArray<readonly [string, string]> = [
   ["pg_restore ", "Discard this database and repeat load in a new empty one."],
 ]
 
-const erasureSources = (directory: string): RestorationBundleOptions["erasureSources"] => {
+const erasureSources = (directory: string): RestorationInspectionOptions["erasureSources"] => {
   const paths = restorationPaths(directory)
   requireComparedBatches(directory)
   return [
@@ -179,12 +179,12 @@ const authorizationFrom = ({
   backupId,
   confirmedAt,
   window,
-}: RestorationAuthorizationFile): RestorationBundleOptions["authorization"] => ({
+}: RestorationAuthorizationFile): RestorationInspectionOptions["authorization"] => ({
   ownerConfirmation: { kind: "restoration", owner, backupId, confirmedAt },
   window,
 })
 
-const reportAlert: NonNullable<RestorationBundleOptions["alert"]> = (alert) => {
+const reportAlert: NonNullable<RestorationInspectionOptions["alert"]> = (alert) => {
   const subject =
     alert.code === "erasure-conflict"
       ? `${alert.conflict.kind} operation=${alert.conflict.operationId}`
@@ -193,30 +193,25 @@ const reportAlert: NonNullable<RestorationBundleOptions["alert"]> = (alert) => {
 }
 
 // The final export ran where the signing key lives (erasure-export) and was already verified in
-// the storage. Here it is only read back, so this process never needs that key.
-const availableSource = (
-  { stoppedAt, finalBatch }: { stoppedAt: string; finalBatch: string },
-  directory: string
-): Extract<RestorationSource, { kind: "available" }> => {
-  const erasures = createLocalErasureDestination(restorationPaths(directory).erasures)
-  const read = async () => {
-    const { envelope, ciphertext } = await erasures.read(finalBatch)
-    return { envelope: envelope as never, ciphertext }
-  }
-  return {
-    kind: "available",
-    stoppedAt: new Date(stoppedAt),
-    exportFinal: read,
-    destination: { write: async () => ({ key: finalBatch }), read },
-  }
-}
+// the storage. Here it is only read, so this process never needs that key.
+const persistedSource = ({
+  stoppedAt,
+  finalBatch,
+}: {
+  stoppedAt: string
+  finalBatch: string
+}): PersistedFinalExport => ({
+  kind: "persisted",
+  stoppedAt: new Date(stoppedAt),
+  key: finalBatch,
+})
 
 const sourceFrom = (
   { source, owner }: RestorationAuthorizationFile,
   directory: string
-): RestorationSource =>
+): RestorationInspectionOptions["source"] =>
   source.kind === "available"
-    ? availableSource(source, directory)
+    ? persistedSource(source)
     : {
         kind: "total-loss",
         ...(source.lossAt === undefined ? {} : { lossAt: new Date(source.lossAt) }),
@@ -245,7 +240,7 @@ const recompose = async ({
 }: {
   env: NodeJS.ProcessEnv
   directory: string
-  signingPublicKeys: RestorationBundleOptions["signingPublicKeys"]
+  signingPublicKeys: RestorationInspectionOptions["signingPublicKeys"]
   ageIdentity: string
   confirm: string | undefined
 }): Promise<RecompositionStep> => {
@@ -265,7 +260,7 @@ const recompose = async ({
         clock,
         erasureSources: erasureSources(directory),
         authorization: authorizationFrom(authorization),
-        source: availableSource(source, directory),
+        source: persistedSource(source),
         alert: reportAlert,
       },
       ...(confirm === undefined ? {} : { confirmationCode: confirm }),
@@ -385,7 +380,7 @@ const main = async (): Promise<void> => {
       "PORTFOLIO_MAX_COVERAGE_GAP_SECONDS"
     )
     const result = await withClock(connectionString, (clock) => {
-      const bundle: RestorationBundleOptions = {
+      const bundle: RestorationInspectionOptions = {
         backupDirectory: paths.backup,
         signingPublicKeys,
         ageIdentity,

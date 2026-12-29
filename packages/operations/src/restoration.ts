@@ -91,6 +91,10 @@ export type RestorationSource =
       confirmation?: TotalLossConfirmation
     }
 
+// A final export that its own job already wrote and verified in the storage, and that is among the
+// batches of erasures/. It is only read: there is nothing here to export, write, recompose or audit.
+export type PersistedFinalExport = { kind: "persisted"; stoppedAt: Date; key: string }
+
 export type TotalLossAuditRecord = {
   kind: "total-loss"
   owner: string
@@ -183,10 +187,15 @@ export type RestorationBundleOptions = {
   authorization: RestorationAuthorization
   preserveCurrentState?: () => Promise<void>
   alert?: (alert: RestorationAlert) => void
-  // The simulation checks everything and changes nothing: auditing the total-loss exception and
-  // preserving the current state belong to the execution.
-  performEffects?: boolean
 }
+
+type TotalLossSource = Extract<RestorationSource, { kind: "total-loss" }>
+// What a simulation, or a stage before its confirmation, may ask for: it checks everything and has no
+// effect. The final export must be persisted already, because making it is an effect.
+export type RestorationInspectionOptions = Omit<
+  RestorationBundleOptions,
+  "source" | "preserveCurrentState"
+> & { source: PersistedFinalExport | TotalLossSource }
 
 // What the database must contain after the merge, proved again before any traffic.
 export type ExpectedErasures = Pick<KnownErasures, "entries" | "erasedMessages">
@@ -475,7 +484,7 @@ const validateCoverage = async ({
   manifest: BackupManifest
   clock: Clock
   maxCoverageGapMs: number
-  source: RestorationSource
+  source: RestorationSource | PersistedFinalExport
   latest: ErasureEnvelope | null
   // Made from the original database after its writes stopped, and not behind any valid evidence.
   finalExport: ErasureEnvelope | null
@@ -487,7 +496,7 @@ const validateCoverage = async ({
   const snapshotAt = parseInstant(manifest.snapshotAt, "backup snapshot instant")
   const now = await clock.now()
   let endpoint: Date
-  if (source.kind === "available") {
+  if (source.kind !== "total-loss") {
     endpoint = source.stoppedAt
     if (Number.isNaN(endpoint.getTime())) throw new Error("write stop instant is invalid")
   } else {
@@ -521,7 +530,7 @@ const validateCoverage = async ({
   if (failures.length === 0 && residualWindowMs > maxCoverageGapMs) {
     failures.push("erasure coverage gap exceeds the configured limit")
   }
-  if (source.kind === "available" && failures.length > 0) {
+  if (source.kind !== "total-loss" && failures.length > 0) {
     // With the original database accessible there is no exception: even an owner confirmation
     // cannot bypass missing/older coverage or a failed final export.
     throw new Error(`restoration coverage is invalid: ${failures.join("; ")}`)
@@ -740,7 +749,7 @@ export type FinalRecompositionOptions = Pick<
   "backupDirectory" | "signingPublicKeys" | "ageIdentity" | "clock" | "erasureSources" | "alert"
 > & {
   authorization: RestorationAuthorization
-  source: Pick<Extract<RestorationSource, { kind: "available" }>, "stoppedAt" | "exportFinal">
+  source: PersistedFinalExport
 }
 
 export type FinalRecompositionPlan = {
@@ -762,11 +771,16 @@ const minimumFinalSequence = (existing: ExistingBatches, manifest: BackupManifes
   return batches > backup ? batches : backup
 }
 
+const FINAL_EXPORT_FAILED = "final erasure export from the original database failed"
 const readFinalExport = async ({
   source,
   signingPublicKeys,
   ageIdentity,
-}: Pick<FinalRecompositionOptions, "source" | "signingPublicKeys" | "ageIdentity">): Promise<{
+}: {
+  source: Pick<Extract<RestorationSource, { kind: "available" }>, "stoppedAt" | "exportFinal">
+  signingPublicKeys: SigningPublicKeys
+  ageIdentity: string
+}): Promise<{
   batch: ErasureBatch
   envelope: ErasureEnvelope
   entries: ErasureEntry[]
@@ -775,7 +789,7 @@ const readFinalExport = async ({
   try {
     batch = await source.exportFinal()
   } catch (error) {
-    throw new Error("final erasure export from the original database failed", { cause: error })
+    throw new Error(FINAL_EXPORT_FAILED, { cause: error })
   }
   const parsed = await parseStoredBatch({
     stored: { envelope: batch.envelope, ciphertext: batch.ciphertext },
@@ -787,6 +801,37 @@ const readFinalExport = async ({
     throw new Error("final erasure export coverage precedes the write stop")
   }
   return { batch, ...parsed }
+}
+
+// The final export as the union of the batches already read it, without a second way to the storage.
+const readPersistedExport = async (
+  {
+    source,
+    erasureSources,
+    signingPublicKeys,
+    ageIdentity,
+  }: Pick<FinalRecompositionOptions, "source" | "erasureSources" | "signingPublicKeys"> & {
+    ageIdentity: string
+  },
+  existing: ExistingBatches
+): Promise<FinalErasureBatch> => {
+  const { key, stoppedAt } = source
+  const known = existing.references.find((one) => one.source === "erasures" && one.key === key)
+  const erasures = erasureSources.find(({ kind }) => kind === "erasures")
+  if (!known || !erasures) throw new Error(FINAL_EXPORT_FAILED)
+  const parsed = await parseStoredBatch({
+    stored: await erasures.destination.read(key),
+    signingPublicKeys,
+    ageIdentity,
+    label: "final erasure batch",
+  })
+  if (canonicalJson(parsed.envelope) !== canonicalJson(known.envelope)) {
+    throw new Error("persisted final erasure batch differs from the one of the union")
+  }
+  if (Date.parse(parsed.envelope.coverageAt) < stoppedAt.getTime()) {
+    throw new Error("final erasure export coverage precedes the write stop")
+  }
+  return { source: "final", key, ...parsed }
 }
 
 // The same union that `recomposeFinal` receives, for a restoration whose signing key lives in
@@ -808,14 +853,8 @@ export const planFinalRecomposition = async (
     ...(options.alert ? { alert: options.alert } : {}),
   })
   const minimumSequence = minimumFinalSequence(existing, manifest)
-  const { envelope, entries } = await readFinalExport(options)
+  const { envelope } = await readPersistedExport(options, existing)
   if (BigInt(envelope.sequence) >= minimumSequence) return null
-  union.add({
-    entries,
-    sequence: envelope.sequence,
-    coverageAt: envelope.coverageAt,
-    label: "the final export",
-  })
   const united = union.result()
   if (BigInt(united.maxSequence) < minimumSequence) {
     throw new Error("final erasure export sequence regressed")
@@ -838,6 +877,39 @@ export const planFinalRecomposition = async (
 // authorization. It does not touch the restore target (Spec 004, 8.1/8.2, T31/T41).
 export const validateRestorationBundle = async (
   options: RestorationBundleOptions
+): Promise<ValidatedRestorationBundle> => {
+  assertExecution(options)
+  return validateBundle(options, true)
+}
+
+// The same checks without any effect: nothing is exported, written, recomposed, preserved or audited.
+// The exception of a total loss comes in the answer, for whoever executes the plan to audit it.
+export const inspectRestorationBundle = async (
+  options: RestorationInspectionOptions
+): Promise<ValidatedRestorationBundle> => {
+  if (options.source.kind !== "persisted" && options.source.kind !== "total-loss") {
+    throw new Error("restoration inspection needs a final export that is already persisted")
+  }
+  return validateBundle(options, false)
+}
+
+// The types already say it, and a caller without them must not restore anything without the audit or
+// without the export of the original database.
+const assertExecution = (options: RestorationBundleOptions): void => {
+  const { performEffects } = options as { performEffects?: unknown }
+  if (performEffects !== undefined && performEffects !== true) {
+    throw new Error("restoration effects cannot be left out of its execution")
+  }
+  if (options.source.kind !== "available" && options.source.kind !== "total-loss") {
+    throw new Error("restoration source must be the accessible original database or its total loss")
+  }
+}
+
+const validateBundle = async (
+  options: Omit<RestorationBundleOptions, "source"> & {
+    source: RestorationSource | PersistedFinalExport
+  },
+  isExecution: boolean
 ): Promise<ValidatedRestorationBundle> => {
   const manifest = await verifyLocalBackup({
     directory: options.backupDirectory,
@@ -868,9 +940,13 @@ export const validateRestorationBundle = async (
     ...(options.rejectedBatches ?? []),
   ]
   let finalBatch: FinalErasureBatch | null = null
-  const effects = options.performEffects !== false
-  if (options.source.kind === "available") {
-    if (effects && options.preserveCurrentState) await options.preserveCurrentState()
+  if (options.source.kind === "persisted") {
+    finalBatch = await readPersistedExport({ ...options, source: options.source }, existing)
+    if (BigInt(finalBatch.envelope.sequence) < minimumFinalSequence(existing, manifest)) {
+      throw new Error("final erasure export sequence regressed")
+    }
+  } else if (options.source.kind === "available") {
+    if (options.preserveCurrentState) await options.preserveCurrentState()
     finalBatch = await persistFinalExport({
       source: options.source,
       signingPublicKeys: options.signingPublicKeys,
@@ -900,7 +976,7 @@ export const validateRestorationBundle = async (
     finalExport: finalBatch?.envelope ?? null,
     residues,
   })
-  if (effects && totalLossAudit !== null && options.source.kind === "total-loss") {
+  if (isExecution && totalLossAudit !== null && options.source.kind === "total-loss") {
     // Audited before any change; a failure here stops the restoration.
     await options.source.confirmation!.audit(totalLossAudit)
   }
@@ -1418,7 +1494,7 @@ const REVOCATION_REQUIRED =
 
 export const assertIncident = (
   incident: GithubRevocationEvidence | undefined,
-  source: RestorationSource
+  source: Pick<RestorationSource | PersistedFinalExport, "kind">
 ): void => {
   if (!incident) {
     if (source.kind !== "total-loss") return
@@ -1541,9 +1617,6 @@ export const restoreIsolatedDatabase = async (
   return withRestorationLock(
     { lockDirectory: tempRoot, tempRoot, signal: target.signal },
     async (operation) => {
-      if (options.bundle.performEffects === false) {
-        throw new Error("restoration effects cannot be left out of its execution")
-      }
       if (target.sanitize === false) {
         throw new Error("restorations always sanitize restored authentication")
       }

@@ -25,14 +25,14 @@ import {
   assertRestoreTargetIsEmpty,
   closePending,
   expectedErasures,
+  inspectRestorationBundle,
   loadBackup,
   mergeErasures,
-  validateRestorationBundle,
   withDatabase,
   withRestorationLock,
   type ExpectedErasures,
   type GithubRevocationEvidence,
-  type RestorationBundleOptions,
+  type RestorationInspectionOptions,
   type RestorationCoverage,
   type RestorationMergeReport,
   type SanitizedAuthResult,
@@ -99,7 +99,7 @@ export type RestorationStage = "load" | "merge" | "verify"
 export type StagedRestorationOptions = {
   // Working directory. Only its state directory, with the lock and the audit, is written here.
   directory: string
-  bundle: RestorationBundleOptions
+  bundle: RestorationInspectionOptions & { preserveCurrentState?: () => Promise<void> }
   incident: GithubRevocationEvidence
   connectionString: string
   expectedMigrationsHash: string
@@ -383,8 +383,8 @@ const proveRestoredDatabase = async (
   }
 }
 
-const sourceDescriptor = (bundle: RestorationBundleOptions) =>
-  bundle.source.kind === "available"
+const sourceDescriptor = (bundle: StagedRestorationOptions["bundle"]) =>
+  bundle.source.kind === "persisted"
     ? {
         kind: "available" as const,
         stoppedAt: toUtcTimestamp(bundle.source.stoppedAt),
@@ -463,9 +463,9 @@ const buildPlan = (
 }
 
 const withKnownEnd = (
-  bundle: RestorationBundleOptions,
+  bundle: StagedRestorationOptions["bundle"],
   startedAt: string
-): RestorationBundleOptions =>
+): StagedRestorationOptions["bundle"] =>
   bundle.source.kind === "total-loss" && bundle.source.lossAt === undefined
     ? { ...bundle, source: { ...bundle.source, lossAt: new Date(startedAt) } }
     : bundle
@@ -506,7 +506,7 @@ export const runRestorationStage = async (
     const requested = withKnownEnd(options.bundle, startedAt)
     // The audit of the total-loss exception and the preservation of the current state only happen
     // after the code is checked.
-    const bundle = await validateRestorationBundle({ ...requested, performEffects: false })
+    const bundle = await inspectRestorationBundle(requested)
     operation.abortIfRequested()
     const { united, effect } =
       stage === "load"
@@ -578,7 +578,7 @@ export const runRestorationStage = async (
     if (requested.source.kind === "total-loss" && bundle.totalLossAudit !== null) {
       await requested.source.confirmation!.audit(bundle.totalLossAudit)
     }
-    if (requested.source.kind === "available" && requested.preserveCurrentState) {
+    if (requested.source.kind === "persisted" && requested.preserveCurrentState) {
       await requested.preserveCurrentState()
     }
     const audit = async (result: "started" | "completed"): Promise<void> => {

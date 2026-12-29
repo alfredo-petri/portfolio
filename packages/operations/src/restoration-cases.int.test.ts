@@ -42,9 +42,12 @@ import { createLocalBackup } from "./local-backup.ts"
 import { parseErasureEnvelope, type ErasureEntry } from "./formats.ts"
 import { listRejectedBatches } from "./rejected-batches.ts"
 import {
+  inspectRestorationBundle,
   restoreIsolatedDatabase,
   validateRestorationBundle,
+  type PersistedFinalExport,
   type RestorationBundleOptions,
+  type RestorationInspectionOptions,
   type RestorationSource,
   type RestorationTargetOptions,
   type RestorationAlert,
@@ -2957,6 +2960,102 @@ describe("effects of a restoration belong to its execution (Spec 004, 8.1/8.2, T
     expect(validated.finalBatch!.envelope).toEqual(batch.envelope)
   })
 
+  it("reads a final batch that is already persisted, and asks nothing of anybody", async () => {
+    const { world, bundle, source, batch, events } = await observed()
+    const { key } = await world.destination.write(batch)
+    const { source: _source, preserveCurrentState: _preserve, ...rest } = bundle
+    const before = await world.destination.list!()
+    const reads: string[] = []
+    const inspect = (change: Partial<PersistedFinalExport> = {}) =>
+      inspectRestorationBundle({
+        ...rest,
+        erasureSources: [
+          {
+            kind: "erasures",
+            destination: {
+              ...source.destination,
+              read: (one) => {
+                reads.push(one)
+                return world.destination.read(one)
+              },
+            },
+          },
+        ],
+        source: { kind: "persisted", stoppedAt: source.stoppedAt, key, ...change },
+      })
+    const inspected = await inspect()
+    expect(inspected.finalBatch).toMatchObject({ source: "final", key, envelope: batch.envelope })
+    expect(inspected.coverage.totalLossException).toBe(false)
+    expect(reads).toContain(key)
+    // The same as the execution finds, once the batch is where it belongs.
+    const executed = await validateRestorationBundle({
+      ...bundle,
+      source: { ...source, destination: { ...source.destination, write: async () => ({ key }) } },
+    })
+    expect(inspected.erasures).toEqual(executed.erasures)
+    expect(inspected.coverage).toEqual(executed.coverage)
+    events.length = 0
+
+    // Every refusal of the final export stays, and none of them leaves anything behind.
+    await expect(inspect({ key: "20261224T101100000Z-unknown" })).rejects.toThrow(
+      "final erasure export from the original database failed"
+    )
+    await expect(inspect({ stoppedAt: new Date("2026-12-24T10:12:00.000Z") })).rejects.toThrow(
+      "final erasure export coverage precedes the write stop"
+    )
+    // Another batch under the same key, between the union and the export, is not the same evidence.
+    const other = await makeCraftedBatch(world, [], "0", "2026-12-24T10:13:00.000Z")
+    let times = 0
+    const { erasureSources: _sources, ...unchanged } = rest
+    await expect(
+      inspectRestorationBundle({
+        ...unchanged,
+        erasureSources: [
+          {
+            kind: "erasures",
+            destination: {
+              ...world.destination,
+              read: async (one) =>
+                one === key && (times += 1) > 1 ? other : world.destination.read(one),
+            },
+          },
+        ],
+        source: { kind: "persisted", stoppedAt: source.stoppedAt, key },
+      })
+    ).rejects.toThrow("persisted final erasure batch differs from the one of the union")
+    const ahead = await writeCraftedBatch(
+      world,
+      world.destination,
+      [
+        {
+          ...{ organizationId: randomUUID(), operationId: randomUUID(), messageId: randomUUID() },
+          ...{ occurredAt: "2026-12-24T09:00:00.000Z", state: "done", stateVersion: 2 },
+          ...{ reason: null, sequence: "999999" },
+        },
+      ],
+      "999999",
+      "2026-12-24T10:05:00.000Z"
+    )
+    await expect(inspect()).rejects.toThrow("final erasure export sequence regressed")
+    rmSync(join(world.erasures, ahead.key), { recursive: true })
+    expect(await world.destination.list!()).toEqual(before)
+    expect(events).toEqual([])
+  })
+
+  it("does not simulate with a source that has effects", async () => {
+    const { bundle, events, world } = await observed()
+    const before = await world.destination.list!()
+    const simulated = { ...bundle, performEffects: false } as RestorationBundleOptions
+    await expect(validateRestorationBundle(simulated)).rejects.toThrow(
+      "restoration effects cannot be left out of its execution"
+    )
+    await expect(
+      inspectRestorationBundle(bundle as unknown as RestorationInspectionOptions)
+    ).rejects.toThrow("restoration inspection needs a final export that is already persisted")
+    expect(events).toEqual([])
+    expect(await world.destination.list!()).toEqual(before)
+  })
+
   // Without the batches, only the audited exception of the owner accepts the loss.
   const uncoveredLoss = (
     world: World,
@@ -3036,6 +3135,27 @@ describe("effects of a restoration belong to its execution (Spec 004, 8.1/8.2, T
     } finally {
       await nobody.close()
     }
+  })
+
+  it("does not run with an export that is only read", async () => {
+    const all = await observed()
+    const { key } = await all.world.destination.write(all.batch)
+    const source: PersistedFinalExport = { kind: "persisted", key, stoppedAt: all.source.stoppedAt }
+    await refusesToRun(
+      all,
+      { ...all.bundle, source },
+      "restoration source must be the accessible original database or its total loss"
+    )
+  })
+
+  it("shows the exception of a total loss, and leaves its audit to the execution", async () => {
+    const { world, backup } = await observed()
+    const audit: TotalLossAuditRecord[] = []
+    const uncovered = uncoveredLoss(world, backup, totalLossConfirmation(audit))
+    const { totalLossAudit, coverage } = await inspectRestorationBundle(uncovered)
+    expect(totalLossAudit).toMatchObject({ kind: "total-loss", owner: "Synthetic Owner" })
+    expect(coverage.totalLossException).toBe(true)
+    expect(audit).toEqual([])
   })
 })
 
