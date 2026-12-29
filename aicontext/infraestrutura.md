@@ -978,7 +978,7 @@ remove_volume() { # o único comando que remove um volume
   active=$(active_volume) || return 1
   [ "$1" != "$active" ] || refuse "$1 é o volume ativo" || return 1
   case $1 in
-    "$OLD") after_switch && origin_empty && origin status ;;
+    "$OLD") after_switch && origin_empty && discard_proved ;;
     "$NEW") unreleased && mine volume ;;
     *) refuse "$1 não é desta restauração" ;;
   esac || return 1
@@ -1314,6 +1314,12 @@ origin_empty() { # só o diretório 18, vazio, e o arquivo da trava podem ter so
   left=$(in_origin ro find /origin -mindepth 1 -not '(' -path /origin/18 -type d ')' \
     -not '(' -path /origin/.portfolio-database.lock -type f ')') || return 1
   [ -z "$left" ] || refuse "sobrou na origem: $left"
+}
+discard_proved() { # o registro e a auditoria dizem que esta origem foi descartada; vazia não basta
+  local said
+  said=$(origin status --discarded) || { echo "$said"; return 1; }
+  echo "$said"
+  grep -qxF "discard proved: $ORIGIN_ID" <<<"$said" || refuse "nada prova o descarte de $ORIGIN_ID"
 }
 own() { [ "$JOB_USER" = 0:0 ] || chown "$JOB_USER" "$@"; }
 VARS
@@ -1858,7 +1864,7 @@ echo "volume da origem removido"
 )
 ```
 
-`remove_volume` é o único comando do roteiro que remove um volume. Sem `volume da origem removido`, ele continua lá: se a mensagem for `sobrou na origem`, descubra com o proprietário o que é cada arquivo antes de repetir. Antes de remover, o bloco mostra o `status`: `origin discarded at <instante>` e `discard audited: action=origin.discard origin=<id> target=<caminho> at=<instante> result=removed`. É a entrada da auditoria com a mesma ação, origem, alvo e instante do estado, e não a última linha, que pode ser a recusa de uma tentativa posterior. Com `discard audited: no`, guarde a saída e `$ORIGIN` e procure o proprietário: a origem saiu, mas a prova se perdeu. Backups locais e cópias no R2 têm prazos próprios ([Spec 004, 8.1](../specs/004-infraestrutura.md)).
+`remove_volume` é o único comando do roteiro que remove um volume. Sem `volume da origem removido`, ele continua lá: se a mensagem for `sobrou na origem`, descubra com o proprietário o que é cada arquivo antes de repetir. Antes de remover, o bloco pergunta `status --discarded`, que só sai com 0 e a linha `discard proved: <id>` se `origin.json` registra o descarte **e** a auditoria tem a entrada dele: mesma ação, origem, alvo e instante, com resultado `removed`. Um volume vazio, a última linha ou o `status` comum não bastam. Sem essa prova, o volume e `SEAL` ficam: se a mensagem for `origin was not discarded`, repita o descarte, que conclui o que uma queda interrompeu; se for `origin discard is not proved by its audit`, guarde `$ORIGIN` e procure o proprietário. Backups locais e cópias no R2 têm prazos próprios ([Spec 004, 8.1](../specs/004-infraestrutura.md)).
 
 #### Exportação final que regrediu
 
@@ -2074,6 +2080,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `PORTFOLIO_... is not readable by the job user` | O arquivo não pertence a `JOB_USER`. Repita o `chmod` e o `own` do passo 6 |
 | `clock_unavailable` no descarte ou na recuperação | O banco ativo não respondeu, e só ele dá o instante. Nada mudou. Com `--confirm`, a recusa fica na auditoria, sem horário. Traga o banco de volta e simule de novo |
 | `refusal_not_audited` | A tentativa foi recusada, nada mudou, e a recusa não pôde ser gravada. Confira espaço, dono e permissão de `$ORIGIN` antes de tentar outra vez |
+| `origin was not discarded`, `origin discard is not proved by its audit` ou `nada prova o descarte` | O volume e `SEAL` ficam. Veja o fim do passo 10 |
 | `target_in_use` ou `origin target is in use` | Veja abaixo |
 | `target_identity_mismatch` depois de reiniciar o host | O número do disco pode ter mudado. Veja "Retomar" |
 | `origin deadline is more than 366 days after the switch` | O registro é anterior ao limite. A origem continua protegida até o prazo gravado. Para corrigi-lo, guarde `origin.json` com a evidência, tire-o de `ORIGIN` e registre de novo com o mesmo `PORTFOLIO_ORIGIN_SWITCHED_AT` |

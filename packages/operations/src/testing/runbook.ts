@@ -233,8 +233,22 @@ case $name in
         [[ $line != *"merge --confirm"* ]] || : > "$state/merged-$(filter '--network ')" ;;
       *"restore-backup.js verify"*)
         has "merged-$(filter '--network ')" || { echo "the erasures were not merged yet; run merge first" >&2; exit 1; } ;;
-      *"isolated-origin.js status"*) ! has status-fails ;;
-      *"isolated-origin.js discard --confirm"*) rm -r "$data/data/18/docker" ;;
+      # The tree of the origin, its state and the audit of its discard are three facts.
+      *"isolated-origin.js register --confirm"*) echo isolated > "$state/origin-$last" ;;
+      *"isolated-origin.js discard --confirm"*)
+        rm -r "$data/data/18/docker"; echo discarded > "$state/origin-$last"; : > "$state/audited-$last" ;;
+      *"isolated-origin.js status"*)
+        ! has status-says || get status-says
+        ! has status-fails || exit 1
+        ! has status-says || exit 0
+        echo "origin: id=$last path="'"/origin/18/docker"'
+        case "$(get "origin-$last")$line" in
+          discarded*" --discarded "*)
+            has "audited-$last" || { echo "origin discard is not proved by its audit" >&2; exit 1; }
+            echo "discard proved: $last" ;;
+          isolated*" --discarded "*) echo "origin was not discarded" >&2; exit 1 ;;
+          *) echo "origin $(get "origin-$last")" ;;
+        esac ;;
     esac ;;
   systemctl)
     case $1 in

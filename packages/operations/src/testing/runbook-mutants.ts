@@ -461,7 +461,7 @@ export const EXCUSES: readonly Excuse[] = [
       'remove_new: after the next: 0-container) dk stop "$NEW" && dk rm "$NEW" ;; ↓ 0-network) dk network rm "$NEW" ;;',
       'remove_new: after the next: 0-network) dk network rm "$NEW" ;; ↓ 0-volume) remove_volume "$NEW" ;;',
       'remove_new: after the next: 0-volume) remove_volume "$NEW" ;; ↓ 1-*) echo "$1 $NEW não existe" ;;',
-      'remove_volume: after the next: "$OLD") after_switch && origin_empty && origin status ;; ↓ "$NEW") unreleased && mine volume ;;',
+      'remove_volume: after the next: "$OLD") after_switch && origin_empty && discard_proved ;; ↓ "$NEW") unreleased && mine volume ;;',
       'seal_origin: after the next: before_switch || return 1 ↓ [ "$LOST" = no ] || return 0',
       "values: after the next: OPS_IMAGE='<imagem operations por digest>' ↓ API_IMAGE='<imagem api por digest>'",
     ],

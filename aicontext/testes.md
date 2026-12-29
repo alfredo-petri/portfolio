@@ -15,7 +15,7 @@ Todo arquivo de teste pertence a exatamente um projeto e é executado por exatam
 | `process` | Vitest | `node:child_process` ou build da web | 19 | 403 | 1 | instalação |
 | `tooling` | `node --test` | `scripts/*.test.mts` | 21 | 239 | 1 | instalação |
 | `infra` | `node --test` | `infra/*/test/unit/*.test.mts` | 33 | 1613 | 2 | instalação |
-| `db` | Vitest | `*.int.test.ts` (exceto o runbook) | 70 | 570 | 1 | PostgreSQL 18 e Docker |
+| `db` | Vitest | `*.int.test.ts` (exceto o runbook) | 70 | 583 | 1 | PostgreSQL 18 e Docker |
 | `runbook` | Vitest | `packages/operations/src/runbook.int.test.ts` | 1 | 49 (7 + 7 × 6) | 8 fatias | instalação |
 | `nginx` | `node --test` | `infra/nginx/test/integration/*.test.mts`, nas duas imagens | 7 | 118 (59 por imagem) | 1.28.3, 1.29 | Docker |
 | `compose` | `node --test` | `infra/compose/test/integration/*.test.mts` | 12 | 29 | 5 | Docker |
@@ -23,7 +23,7 @@ Todo arquivo de teste pertence a exatamente um projeto e é executado por exatam
 | `images` | `node --test` | imagens de release, SBOM, OCI, varredura e runtime | 2 | 6 | 1 | Docker, instalação |
 | `e2e` | Playwright | `apps/web/e2e/*.spec.ts` no mesmo job de `images` | 9 | 121 (+36 declarados) | 1 | navegadores, imagens |
 
-O inventário da `main` em `61d4b95` (#41) tem 3659 execuções aprovadas (2108 Node, 1430 Vitest e 121 Playwright), em 229 arquivos, e os 36 pulados do Playwright declarados em `skips` de [`suite-exceptions.json`](../scripts/suite-exceptions.json). O #36 mantém todas essas identidades e acrescenta 22 arquivos e 1141 execuções: 777 em `functional`, 180 em `process`, 134 em `db`, 49 nas fatias de `runbook` e 1 em `tooling`. O total coletado, 4800 em 251 arquivos, ainda precisa ser reconciliado na CI; a contagem não é contrato nem trava a entrega. O `plan`, o `verify` e o `job` do runner carregam sem `node_modules`; as guardas AST e o resto do `tooling` rodam no projeto que instala dependências, preservando os jobs sem instalação.
+O inventário da `main` em `61d4b95` (#41) tem 3659 execuções aprovadas (2108 Node, 1430 Vitest e 121 Playwright), em 229 arquivos, e os 36 pulados do Playwright declarados em `skips` de [`suite-exceptions.json`](../scripts/suite-exceptions.json). O #36 mantém todas essas identidades e acrescenta 22 arquivos e 1154 execuções: 777 em `functional`, 180 em `process`, 147 em `db`, 49 nas fatias de `runbook` e 1 em `tooling`. O total coletado, 4813 em 251 arquivos, ainda precisa ser reconciliado na CI; a contagem não é contrato nem trava a entrega. O `plan`, o `verify` e o `job` do runner carregam sem `node_modules`; as guardas AST e o resto do `tooling` rodam no projeto que instala dependências, preservando os jobs sem instalação.
 
 `functional`, `dom` e `process` dividem o job `fast`; as duas versões do Nginx dividem `nginx`; `images` e `e2e` dividem `images`. Os outros projetos têm um job por parte. O `tooling` tem o seu porque, somado aos outros três, ficaria perto dos 10 minutos do `fast`. O plano atual tem 24 jobs de matriz, 8 deles do `runbook`; somados a `static` e `images`, são até 26 jobs do produto ao mesmo tempo, mais o documental em PRs e pushes (27 no total). O `plan` termina antes da matriz e o `ci` só começa depois de todos os outros: eles não competem com a matriz. O limite do plano gratuito é de 20 jobs simultâneos. Em teoria, se todos ficarem prontos juntos, até sete esperam uma vaga; essa fila ainda não foi observada nem medida. Só o `runbook` tem prazo de 60 minutos por job, provisório; nenhum outro teto mudou, e os testes não têm retentativa; só os cinco casos que chamam o `pnpm lint` real têm prazo próprio.
 
@@ -61,8 +61,8 @@ Cada mutante tem uma classe, decidida **antes** de rodar, em [`runbook-mutants.t
 
 | Classe | Mutantes | Prova exigida |
 | --- | ---: | --- |
-| `structural` | 300 | Uma guarda de `runbook.test.ts` ([`runbook-guards.ts`](../packages/operations/src/testing/runbook-guards.ts)) rejeita o texto modificado. Não roda cenário |
-| `harmful` | 4092 | Pelo menos um cenário o denuncia. É a classe de tudo o que nenhuma lista cita |
+| `structural` | 303 | Uma guarda de `runbook.test.ts` ([`runbook-guards.ts`](../packages/operations/src/testing/runbook-guards.ts)) rejeita o texto modificado. Não roda cenário |
+| `harmful` | 4123 | Pelo menos um cenário o denuncia. É a classe de tudo o que nenhuma lista cita |
 | `equivalent` | 194 | Está em `EXCUSES`, com motivo, e sobrevive a todos os cenários que alcançam a mudança, cada um uma vez e pelo menos um |
 
 - **A lista só propõe.** Uma entrada com `proof: "guard"` que a guarda não rejeita volta a ser `harmful`. Com `proof: "survival"`, a CI percorre todos os pares e confere a conta. Se a guarda também rejeita o texto de uma entrada `survival`, a classe é `structural`.

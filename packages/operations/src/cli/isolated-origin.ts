@@ -33,11 +33,12 @@ import {
   write,
 } from "./support.ts"
 
-const USAGE = `Usage: isolated-origin <register | status | discard | recover> --origin-id <id> [--dry-run | --confirm <code>]
+const USAGE = `Usage: isolated-origin <register | status | discard | recover> --origin-id <id> [--dry-run | --confirm <code> | --discarded]
   register  records the stopped origin and its discard deadline, from the switch instant
   status    exits with 1 while the deadline is over and the origin was not discarded, or when the
             recorded deadline is longer than the maximum; after a discard, shows the entry of the
-            audit that proves it
+            audit that proves it. With --discarded, exits with 0 only when the state records the
+            discard and the audit has its own entry, and says "discard proved: <id>" in a line
   discard   removes the registered origin
   recover   records the identity of the origin: after a reboot changed the device number
             (origin-identity-change) or when the state has none (origin-identity)
@@ -162,6 +163,7 @@ const main = async (): Promise<void> => {
           "origin-id": { type: "string" },
           "dry-run": { type: "boolean" },
           confirm: { type: "string" },
+          discarded: { type: "boolean" },
         },
       })
     } catch {
@@ -171,10 +173,12 @@ const main = async (): Promise<void> => {
     const originId = parsed.values["origin-id"]
     const dryRun = parsed.values["dry-run"] === true
     const confirm = parsed.values.confirm
+    const mustBeDiscarded = parsed.values.discarded === true
     if (
       !["register", "status", "discard", "recover"].includes(command ?? "") ||
       rest.length > 0 ||
       originId === undefined ||
+      (mustBeDiscarded && command !== "status") ||
       (command === "status" ? dryRun || confirm !== undefined : dryRun === (confirm !== undefined))
     ) {
       throw new UsageError()
@@ -241,6 +245,7 @@ const main = async (): Promise<void> => {
       }
       if (!discarded) {
         await write(process.stdout, "origin isolated\n")
+        if (mustBeDiscarded) throw new Error("origin was not discarded")
         return
       }
       const proof = provenDiscard(directory)
@@ -252,6 +257,10 @@ const main = async (): Promise<void> => {
         process.stdout,
         `origin discarded at ${state.discardedAt}\ndiscard audited: ${audited}\n`
       )
+      if (mustBeDiscarded) {
+        if (proof === null) throw new Error("origin discard is not proved by its audit")
+        await write(process.stdout, `discard proved: ${state.originId}\n`)
+      }
       return
     }
 

@@ -93,12 +93,12 @@ describe("refused attempts on an isolated origin (Spec 004, 8.2, T41)", () => {
     ...change,
   })
   const cli = async (
-    verb: Verb,
+    verb: Verb | "status",
     args: string[],
     {
       database = inject("adminDatabaseUrl"),
       originId = ORIGIN_ID,
-      confirmation = confirmationOf(verb) as object | string | null,
+      confirmation = (verb === "status" ? null : confirmationOf(verb)) as object | string | null,
     } = {}
   ) => {
     const path = join(root, "confirmation.json")
@@ -248,6 +248,94 @@ describe("refused attempts on an isolated origin (Spec 004, 8.2, T41)", () => {
       { action: ACTION[verb], target: targetPath, reason: "origin_inspection_failed" },
     ])
     expect(untouched()).toEqual(before)
+  })
+
+  // What the guide asks before it removes the volume: the state and the audit, each by itself.
+  describe("the proof that the origin was discarded", () => {
+    const AT = "2026-12-20T10:00:00.000Z"
+    const PROVED = `discard proved: ${ORIGIN_ID}`
+    const removed = (change: object = {}) => ({
+      ...{ action: "origin.discard", originId: ORIGIN_ID, target: join(root, "origin") },
+      ...{ decision: "allowed", confirmedAt: AT, occurredAt: AT, result: "removed", ...change },
+    })
+    const write = (change: object, lines: object[]): void => {
+      const path = join(state, "origin.json")
+      const recorded = JSON.parse(readFileSync(path, "utf8")) as object
+      writeFileSync(path, JSON.stringify({ ...recorded, ...change }))
+      rmSync(auditPath(), { force: true })
+      const text = lines.map((line) => `${JSON.stringify(line)}\n`).join("")
+      if (lines.length > 0) writeFileSync(auditPath(), text, { mode: 0o600 })
+    }
+    const prove = async () => {
+      const before = [untouched(), existsSync(auditPath()) && readFileSync(auditPath(), "utf8")]
+      const { status, stdout, stderr } = await cli("status", ["--discarded"])
+      expect([untouched(), existsSync(auditPath()) && readFileSync(auditPath(), "utf8")]).toEqual(
+        before
+      )
+      expect(stdout.split("\n").includes(PROVED)).toBe(status === 0)
+      return { status, stderr }
+    }
+
+    it("needs the state and its own entry, whatever comes after it", async () => {
+      write({ discardedAt: AT }, [removed()])
+      expect(await prove()).toEqual({ status: 0, stderr: "" })
+      const later = { occurredAt: "2026-12-21T10:00:00.000Z" }
+      write({ discardedAt: AT }, [
+        removed({ ...later, decision: "denied", reason: "target_in_use", result: undefined }),
+        removed(),
+        removed({ ...later, decision: "denied", reason: "already_discarded", result: undefined }),
+        undated("discard"),
+      ])
+      expect(await prove()).toEqual({ status: 0, stderr: "" })
+      // Following an origin does not change: it is shown, and its audit with it.
+      expect(await cli("status", [])).toMatchObject({ status: 0, stderr: "" })
+    })
+
+    it("is not there while the origin waits, or when the state was not written", async () => {
+      const reason = "origin was not discarded"
+      for (const lines of [[], [removed()]]) {
+        write({ discardedAt: null }, lines)
+        expect(await prove()).toEqual({ status: 1, stderr: expect.stringContaining(reason) })
+        expect(await cli("status", [])).toMatchObject({ status: 0, stderr: "" })
+      }
+      write({ discardedAt: null, discardAfter: AT, switchedAt: AT }, [removed()])
+      expect((await prove()).status).toBe(1)
+    })
+
+    it.each<readonly [string, () => object[]]>([
+      ["there is no audit", () => []],
+      ["another origin", () => [removed({ originId: "origin-other" })]],
+      ["another target", () => [removed({ target: "/elsewhere" })]],
+      ["another instant", () => [removed({ occurredAt: "2026-12-20T10:00:00.001Z" })]],
+      ["another action", () => [removed({ action: "origin.identity" })]],
+      ["a refusal", () => [removed({ decision: "denied" })]],
+      ["a failure", () => [removed({ result: "failed" })]],
+      ["an attempt without a clock", () => [undated("discard")]],
+      ["the words in another field", () => [removed({ result: "failed", reason: PROVED })]],
+    ])("is not there with a state that the audit does not confirm: %s", async (_, lines) => {
+      write({ discardedAt: AT }, lines())
+      expect(await prove()).toEqual({
+        status: 1,
+        stderr: expect.stringContaining("origin discard is not proved by its audit"),
+      })
+      const shown = await cli("status", [])
+      expect([shown.status, shown.stdout]).toEqual([
+        0,
+        expect.stringContaining("discard audited: no\n"),
+      ])
+    })
+
+    it("does not come from the words of a path", async () => {
+      write({ targetPath: join(root, `x\n${PROVED}\n`) }, [])
+      expect((await prove()).status).toBe(1)
+    })
+
+    it("is only a question of the status", async () => {
+      for (const verb of VERBS) {
+        const refused = await cli(verb, ["--dry-run", "--discarded"])
+        expect([refused.status, refused.stderr]).toEqual([1, expect.stringContaining("Usage:")])
+      }
+    })
   })
 
   it("records nothing without the lock, or without a state that it can trust", async () => {

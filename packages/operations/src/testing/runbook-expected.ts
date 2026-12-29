@@ -307,7 +307,9 @@ const stepsOf = (cycle: Cycle) => {
 
 export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
   const use = stepsOf(cycle)
+  const { id } = cycle
   const { OLD, NEW, ORIGIN, SEAL, reserved, found, mine, allMine } = use
+  const originIs = `origin: id=origin-${id} path="/origin/18/docker"`
   const isFirst = cycle === FIRST_CYCLE
   const earlier = isFirst ? [] : [FIRST_CYCLE.id]
   // Only of the database that is in service, which is the new one.
@@ -557,7 +559,7 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
       calls: use.origin("register", "--dry-run"),
     },
     { id: "register", calls: use.origin("register", "--confirm", CODE) },
-    { id: "deadline", calls: use.origin("status") },
+    { id: "deadline", calls: use.origin("status"), prints: [originIs, "origin isolated"] },
     { id: "simulate the discard", calls: use.origin("discard", "--dry-run") },
     {
       id: "discard",
@@ -573,10 +575,10 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
           ...["-not", "(", "-path", "/origin/18", "-type", "d", ")"],
           ...["-not", "(", "-path", "/origin/.portfolio-database.lock", "-type", "f", ")"]
         ),
-        ...use.origin("status"),
+        ...use.origin("status", "--discarded"),
         call(`docker volume rm ${OLD}`),
       ],
-      prints: ["volume da origem removido"],
+      prints: [originIs, `discard proved: origin-${id}`, "volume da origem removido"],
       files: { [SEAL]: null },
       volumes: { [OLD]: null },
     },
@@ -1964,6 +1966,60 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ...{ after: "discard", step: "remove the volume of the origin", succeeds: false },
       ...{ host: [{ mark: "status-fails" }], lacks: "removido", without: /volume rm/ },
     },
+    // An empty tree, a state and an audit: each one alone proves nothing.
+    ...(
+      [
+        [
+          "the origin is empty and still waits",
+          "register",
+          [{ clear: `volume/${OLD}/data/18/docker` }],
+          "origin was not discarded",
+        ],
+        [
+          "the audit was written and the state was not",
+          "discard",
+          [{ mark: `origin-origin-${id}`, value: "isolated" }],
+          "origin was not discarded",
+        ],
+        [
+          "the audit has no entry of the discard",
+          "discard",
+          [{ clear: `audited-origin-${id}` }],
+          "is not proved by its audit",
+        ],
+        ["the answer is empty", "discard", [{ mark: "status-says" }], "nada prova o descarte"],
+        [
+          "the answer is right and the job fails",
+          "discard",
+          [
+            { mark: "status-says", value: `discard proved: origin-${id}` },
+            { mark: "status-fails" },
+          ],
+          `discard proved: origin-${id}`,
+        ],
+        ...[
+          `origin: id=origin-${id} path="/origin/discard proved: origin-${id}"`,
+          `discard proved: origin-${id}0`,
+          "discard proved: origin-other",
+          `origin discarded at 2026-12-20T10:00:00.000Z`,
+        ].map(
+          (value) =>
+            [
+              `it only says ${value}`,
+              "discard",
+              [{ mark: "status-says", value }],
+              "nada prova o descarte",
+            ] as const
+        ),
+      ] as const
+    ).map(
+      ([what, after, host, prints]): Hazard => ({
+        id: `the volume of the origin and its seal stay when ${what}`,
+        ...{ after, step: "remove the volume of the origin", succeeds: false, host, prints },
+        ...{ lacks: "removido", without: /volume rm/ },
+        files: { [`ORIGINS/.seal-${OLD}`]: undefined },
+      })
+    ),
   ]
   if (isFirst) return hazards
   // The script of the first restoration, still in the home of the operator.

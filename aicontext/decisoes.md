@@ -74,6 +74,7 @@
 | Job de descarte como root do contêiner, só com `DAC_OVERRIDE` e `SYS_PTRACE` | UID do servidor (70 ou 999) | No layout do PostgreSQL 18 o diretório pai é do root: o UID do servidor esvazia a origem e não conclui |
 | Sem o banco ativo, a tentativa de descarte é recusada e auditada sem horário | Usar a hora do host; ou não gravar nada | O prazo e a auditoria têm um só relógio, e outra hora pareceria comparável. Sem entrada, a tentativa sumia |
 | `status` mostra a entrada que prova o descarte, por ação, origem, alvo e instante | Mostrar a última linha da auditoria | Uma tentativa repetida depois do sucesso grava uma recusa no fim |
+| Só `status --discarded`, com saída 0 e a linha exata, deixa remover o volume da origem | Bastar o volume vazio e a saída 0 do `status` | O `status` sai com 0 também enquanto a origem espera o prazo, e um volume esvaziado por outro motivo perderia a prova e o registro de quem o fechou |
 | Exigir que o PostgreSQL ativo esteja visível ao job | Documentar `--pid host` | Quem não vê o ativo também não veria um servidor usando a origem |
 | Instante de criação mais impressão do conteúdo | Só o instante de criação | Há filesystem sem ele, e o inode é reaproveitado |
 | Não publicar cópia sem as datas dos objetos | Publicar e avisar | A perda posterior dentro do lock viraria só um aviso; a tentativa seguinte completa a cópia |

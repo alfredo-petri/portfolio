@@ -508,7 +508,15 @@ print(json.dumps({"origins": len(origins), "before": sorted(before.problems["era
       `discard audited: action=origin.discard origin=${ORIGIN_ID} target="/origin/18/docker" at=${success.occurredAt} result=removed`,
       "",
     ])
+    expect(cli(["status", "--discarded"])).toMatchObject({
+      code: 0,
+      stdout: expect.stringContaining(`\ndiscard proved: ${ORIGIN_ID}\n`) as string,
+    })
     inVolume(names.state, `sed -i '/"result":"removed"/d' /data/audit.jsonl`)
+    expect(cli(["status", "--discarded"])).toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("origin discard is not proved by its audit") as string,
+    })
     expect(cli(["status"])).toMatchObject({
       code: 0,
       stdout: expect.stringContaining("discard audited: no\n") as string,
