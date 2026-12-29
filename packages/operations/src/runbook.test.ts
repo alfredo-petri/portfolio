@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { discardConfirmationSchema } from "./origin-isolation.ts"
 import { configInventorySchema, restorationAuthorizationSchema } from "./restoration-files.ts"
 import { refusalsThatGoOn, variablesOf } from "./testing/runbook-guards.ts"
-import { CYCLES, hazardsOf } from "./testing/runbook-expected.ts"
+import { CYCLES, hazardsOf, type Hazard } from "./testing/runbook-expected.ts"
 import { evidenceOf } from "./testing/runbook-evidence.ts"
 import {
   classifiedOf,
@@ -18,7 +18,9 @@ import {
   jobsOf,
   runMutants,
   runScenario,
+  scriptOf,
   STEPS,
+  textOf,
   toolScenariosOf,
   type Scenario,
 } from "./testing/runbook-mutants.ts"
@@ -101,6 +103,43 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
         if (found.every((problems) => problems.length > 0)) told += 1
       }
       expect(told).toBe(cycles)
+    },
+    TIMEOUT
+  )
+
+  // Docker tells the creation in seconds, and here it is always the same one. The block calls more
+  // functions than the one of the guide, so this is not a scenario of the sweep.
+  it(
+    "asks for another check of a database that the guide created again in the same second",
+    async () => {
+      const again = [
+        ...["before=$(new_instance)", "drop_restored", "create_restored"],
+        '[ "$(new_instance)" = "$before" ]',
+        'echo "same reservation, same instant"',
+        ...["free_restored", ""],
+      ].join("\n")
+      const right = scriptOf(textOf(readRunbook(guide).sh[0]!))
+      const keepsTheProof = right.replaceAll("none_foreign && unverify", "none_foreign")
+      expect(right.split("none_foreign && unverify")).toHaveLength(3)
+      for (const cycle of CYCLES) {
+        const step = "free the new volume"
+        const check = (hazard: Partial<Hazard>, script = right) =>
+          rehearsal.check(
+            { script },
+            step,
+            {
+              ...{ id: "created again", after: "verify", step, host: [], succeeds: false },
+              ...{ typed: ["free_restored\n", again], ...hazard },
+            },
+            cycle
+          )
+        const files = { "WORK.verified": null }
+        const refused = { lacks: "volume livre", files }
+        expect(await check({ ...refused, prints: "same reservation, same instant" })).toEqual([])
+        expect(await check({ ...refused, prints: "nada prova o verify deste" })).toEqual([])
+        // What stops it is that the proof was removed, and not anything that Docker says.
+        expect(await check({ succeeds: true, prints: "volume livre" }, keepsTheProof)).toEqual([])
+      }
     },
     TIMEOUT
   )

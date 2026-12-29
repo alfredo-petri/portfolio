@@ -1570,29 +1570,6 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
         ...{ unitFile: "masked", files: { "WORK.released": undefined } },
       },
     ]),
-    // Dropped and created again by the guide itself, in the same second: nothing that Docker says of
-    // the volume changed, and the proof is gone all the same.
-    ...(
-      [
-        ["is the same for Docker", "same reservation, same instant"],
-        ["needs another check", `nada prova o verify deste ${NEW}`],
-      ] as const
-    ).map(
-      ([what, prints]): Hazard => ({
-        id: `a new database created again in the same second ${what}`,
-        ...{ after: "verify", step: "free the new volume", host: [], succeeds: false, prints },
-        typed: [
-          "free_restored\n",
-          [
-            ...["before=$(new_instance)", "drop_restored", "create_restored"],
-            '[ "$(new_instance)" = "$before" ]',
-            'echo "same reservation, same instant"',
-            ...["free_restored", ""],
-          ].join("\n"),
-        ],
-        ...{ lacks: "volume livre", files: { [VERIFIED]: null } },
-      })
-    ),
     // --- the answer was right and the reading failed: it is a doubt, and a doubt changes nothing
     ...(
       [
