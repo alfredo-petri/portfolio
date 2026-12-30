@@ -16,7 +16,15 @@ const copied = (t: TestContext) => {
   for (const name of readdirSync(SCRIPTS).filter((file) => /^(?!.*\.test\.).*\.mts$/.test(file))) {
     cpSync(join(SCRIPTS, name), join(root, "scripts", name))
   }
-  cpSync(join(SCRIPTS, "../infra"), join(root, "infra"), { recursive: true })
+  for (const path of [
+    "infra",
+    "apps/web/package.json",
+    "apps/web/measure",
+    "apps/web/src",
+    "apps/web/e2e",
+  ]) {
+    cpSync(join(SCRIPTS, "..", path), join(root, path), { recursive: true })
+  }
   cpSync(join(SCRIPTS, "../package.json"), join(root, "package.json"))
   return (script: string, args: readonly string[]) =>
     spawnSync(process.execPath, [join(root, "scripts", script), ...args], {
@@ -54,6 +62,20 @@ const COMMANDS: Record<string, readonly (readonly [readonly string[], RegExp])[]
     [["--check", "extra"], /unknown option extra/],
   ],
   "release-e2e.mts": [[["--mode", "production"], /unknown option --mode/]],
+  "release-measure.mts": [
+    [["real", "--content", "test"], /unknown option --content/],
+    [["test", "--out", "a", "--out", "b"], /option --out is repeated/],
+    [["production", "--out", "a"], /unknown option production/],
+  ],
+  "release-test-image.mts": [
+    [["prepare", "--content", "test"], /unknown option --content/],
+    [["prepare", "--state", "a", "--state", "b"], /option --state is repeated/],
+    [["--mode"], /unknown option --mode/],
+  ],
+  "release-transfer.mts": [
+    [["pack", "--content", "test"], /unknown option --content/],
+    [["pack", "--out", "a", "--out", "b"], /option --out is repeated/],
+  ],
 }
 
 describe("options of the release commands (CA-40)", () => {
@@ -75,6 +97,9 @@ describe("options of the release commands (CA-40)", () => {
     "release-manifest.mts": [[["verify"], ["manifest", "descriptor", "intermediate"]]],
     "release-oci.mts": [[["verify"], ["layout", "manifest", "descriptor"]]],
     "release-runtime.mts": [[[], ["package", "target"]]],
+    "release-measure.mts": [[["static"], ["out"]]],
+    "release-test-image.mts": [[["prepare"], ["transfer", "sha256", "attempt", "state"]]],
+    "release-transfer.mts": [[["pack"], ["measurement", "out"]]],
   }
 
   it("never take another option, or nothing, as a value", (t) => {

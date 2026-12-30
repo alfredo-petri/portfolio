@@ -268,6 +268,9 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
       "coverage",
       "playwright-report",
       "test-results",
+      // Downloaded into the checkout before the image with test content is built from it.
+      "measurements",
+      "image-transfer",
       "dist",
       ".astro",
       ".tmp",

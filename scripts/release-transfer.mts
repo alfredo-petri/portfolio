@@ -1,0 +1,178 @@
+// Hands the images that the stack needs, and the measurement of the real web, from the job that built
+// them to the one of the image with test content. Never part of a release: the files live as long as
+// the run, and the second job takes them by the ID of the artifact and by the hash of their list,
+// which the first one publishes as an output (Spec 005, CA-40).
+import { createHash } from "node:crypto"
+import { createReadStream } from "node:fs"
+import {
+  copyFileSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from "node:fs"
+import { join, resolve } from "node:path"
+import { pathToFileURL } from "node:url"
+
+import { docker } from "../infra/docker/test/helpers/containers.mts"
+import { type Producer, readProducer } from "./measurement.mts"
+import {
+  parseOptions,
+  parseReleaseDescriptor,
+  serializeReleaseDescriptor,
+  sha256Digest,
+  SHA256_PATTERN,
+} from "./release-descriptor.mts"
+import { type ImageState, readImageState } from "./release-e2e-stack.mts"
+
+// What the stack runs beside the web.
+const AUXILIARIES = ["api", "worker", "rum-gateway"] as const
+const LIST = "transfer.json"
+const FILES = ["images.tar", "real.json", "release-descriptor.json"] as const
+
+type Transfer = {
+  version: 1
+  producer: Producer
+  descriptorSha256: string
+  webDigest: string
+  images: Record<string, { id: string; digest: string }>
+  files: Record<string, { size: number; sha256: string }>
+}
+
+// The images are too big to be read at once.
+const describeFile = async (path: string): Promise<{ size: number; sha256: string }> => {
+  const hash = createHash("sha256")
+  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer)
+  return { size: statSync(path).size, sha256: `sha256:${hash.digest("hex")}` }
+}
+
+export const packTransfer = async ({
+  state,
+  measurement,
+  out,
+  producer,
+}: {
+  state: ImageState
+  measurement: string
+  out: string
+  producer: Producer
+}): Promise<{ sha256: string }> => {
+  mkdirSync(out, { recursive: true })
+  if (readdirSync(out).length > 0) throw new Error(`${out} is not empty`)
+  const webDigest = state.digests?.web
+  if (!webDigest) throw new Error("the state has no digest of the web image")
+  const images: Transfer["images"] = {}
+  for (const service of AUXILIARIES) {
+    const id = state.images[service]
+    const digest = state.digests?.[service]
+    if (!id || !digest) throw new Error(`the state has no ${service} image`)
+    images[service] = { id, digest }
+  }
+  const descriptorText = serializeReleaseDescriptor(state.descriptor)
+  writeFileSync(join(out, "release-descriptor.json"), descriptorText)
+  copyFileSync(measurement, join(out, "real.json"))
+  // Together, the layers that they share are there once.
+  const ids = [...new Set(Object.values(images).map(({ id }) => id))]
+  docker(["image", "save", "--output", join(out, "images.tar"), ...ids], { timeout: 300_000 })
+  const files: Transfer["files"] = {}
+  for (const name of FILES) files[name] = await describeFile(join(out, name))
+  const transfer: Transfer = {
+    version: 1,
+    producer,
+    descriptorSha256: sha256Digest(descriptorText),
+    webDigest,
+    images,
+    files,
+  }
+  const text = `${JSON.stringify(transfer, null, 2)}\n`
+  writeFileSync(join(out, LIST), text)
+  return { sha256: sha256Digest(text) }
+}
+
+export type Received = { state: ImageState; descriptorText: string; realSha256: string }
+
+export const receiveTransfer = async ({
+  directory,
+  sha256,
+  attempt,
+  current,
+}: {
+  directory: string
+  // What the job that made it published.
+  sha256: string
+  attempt: string
+  current: Producer
+}): Promise<Received> => {
+  const names = readdirSync(directory).sort()
+  if (JSON.stringify(names) !== JSON.stringify([...FILES, LIST].sort())) {
+    throw new Error(`the transfer has other files: ${names.join(", ")}`)
+  }
+  const text = readFileSync(join(directory, LIST), "utf8")
+  if (!SHA256_PATTERN.test(sha256) || sha256Digest(text) !== sha256) {
+    throw new Error("the transfer is not the one that the images job made")
+  }
+  const { producer, descriptorSha256, images, files } = JSON.parse(text) as Transfer
+  for (const key of ["repository", "runId", "commit", "tree"] as const) {
+    if (producer[key] !== current[key]) throw new Error(`the transfer is of another ${key}`)
+  }
+  // This job may run again alone, and then the images are of an older attempt, never of a newer one.
+  if (String(producer.attempt) !== attempt || producer.attempt > current.attempt) {
+    throw new Error("the transfer is of another attempt")
+  }
+  for (const name of FILES) {
+    const found = await describeFile(join(directory, name))
+    if (found.size !== files[name]?.size || found.sha256 !== files[name]?.sha256) {
+      throw new Error(`the file ${name} of the transfer changed`)
+    }
+  }
+  const descriptorText = readFileSync(join(directory, "release-descriptor.json"), "utf8")
+  if (sha256Digest(descriptorText) !== descriptorSha256) {
+    throw new Error("the transfer has another descriptor")
+  }
+  docker(["image", "load", "--input", join(directory, "images.tar")], { timeout: 300_000 })
+  const ids: ImageState["images"] = {}
+  for (const service of AUXILIARIES) {
+    const id = images[service]?.id ?? ""
+    // Loading does not bring the reference back, so the ID is what ties it to the producer.
+    const loaded = docker(["image", "inspect", "--format", "{{.Id}}", id], { allowFailure: true })
+    if (!SHA256_PATTERN.test(id) || loaded.status !== 0 || loaded.stdout.trim() !== id) {
+      throw new Error(`the ${service} image is not the one that the images job built`)
+    }
+    ids[service] = id
+  }
+  return {
+    state: { descriptor: parseReleaseDescriptor(descriptorText), images: ids },
+    descriptorText,
+    realSha256: files["real.json"]?.sha256 ?? "",
+  }
+}
+
+const CLI = async () => {
+  const [command, ...rest] = process.argv.slice(2)
+  if (command !== "pack") {
+    throw new Error("usage: release-transfer.mts pack --measurement <file> --out <directory>")
+  }
+  const args = parseOptions(rest, ["measurement", "out"])
+  const required = (name: string): string => {
+    const value = args.get(name)
+    if (value === undefined) throw new Error(`--${name} is required`)
+    return value
+  }
+  const { sha256 } = await packTransfer({
+    state: readImageState(),
+    measurement: resolve(required("measurement")),
+    out: resolve(required("out")),
+    producer: readProducer(),
+  })
+  process.stdout.write(`transfer-sha256=${sha256}\n`)
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  try {
+    await CLI()
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    process.exit(1)
+  }
+}

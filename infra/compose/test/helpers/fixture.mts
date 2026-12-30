@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
+import { readReleaseDescriptor } from "../../../../scripts/release-descriptor.mts"
 import { checkoutContentSha256 } from "../../../../scripts/release-content.mts"
 import { TEST_CONTENT_IMAGE } from "../../../deploy/image-content.mts"
 
@@ -155,38 +156,39 @@ const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt
 
 // Builds targets of the versioned Dockerfile with a fixture descriptor, by target and tag; the
 // descriptor file is restored/removed after the build. Only the target with test content takes the
-// context of its files, and none does without `testContent`.
+// context of its files, and none does without `testContent`. `descriptorText` gives them the descriptor
+// of other images, so that all of them say the same release.
 export const buildReleaseImages = (
   images: Record<string, string>,
-  { testContent }: { testContent?: string } = {}
+  { testContent, descriptorText: given }: { testContent?: string; descriptorText?: string } = {}
 ): void => {
   const temporary = sandbox("descriptor")
   const descriptorPath = join(temporary, "release-descriptor.json")
   const buildDescriptorPath = join(ROOT, "release-descriptor.json")
   const previous = existsSync(buildDescriptorPath) ? readFileSync(buildDescriptorPath) : undefined
   try {
-    const generate = spawnSync(
-      process.execPath,
-      [
-        join(ROOT, "scripts/release-descriptor.mts"),
-        "generate",
-        "--out",
-        descriptorPath,
-        "--version",
-        JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version as string,
-        "--commit",
-        FIXTURE_COMMIT,
-        "--created-at",
-        FIXTURE_CREATED_AT,
-        "--ci-run-ref",
-        FIXTURE_CI_RUN_REF,
-      ],
-      { cwd: ROOT, encoding: "utf8", env: cleanEnv() }
-    )
-    if (generate.status !== 0) throw new Error(`descriptor generate failed: ${generate.stderr}`)
-    const descriptorText = readFileSync(descriptorPath, "utf8")
-    const descriptor = JSON.parse(descriptorText) as Record<string, string>
-    const digest = generate.stdout.trim()
+    if (given === undefined) {
+      const generate = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "scripts/release-descriptor.mts"),
+          "generate",
+          "--out",
+          descriptorPath,
+          "--version",
+          JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version as string,
+          "--commit",
+          FIXTURE_COMMIT,
+          "--created-at",
+          FIXTURE_CREATED_AT,
+          "--ci-run-ref",
+          FIXTURE_CI_RUN_REF,
+        ],
+        { cwd: ROOT, encoding: "utf8", env: cleanEnv() }
+      )
+      if (generate.status !== 0) throw new Error(`descriptor generate failed: ${generate.stderr}`)
+    } else writeFileSync(descriptorPath, given)
+    const { descriptor, text: descriptorText, digest } = readReleaseDescriptor(descriptorPath)
     writeFileSync(buildDescriptorPath, descriptorText)
     // One build of all targets, so that they share the common stages and run side by side.
     const target = (name: string, tag: string) => ({

@@ -31,6 +31,7 @@ import {
   testedCommit,
   type BaseRef,
 } from "./suite-baseline.mts"
+import { type Needs, readProducer, verifyMeasurements } from "./measurement.mts"
 import { affectedTests, changedFiles, verifyPushCheckout } from "./suite-changes.mts"
 import {
   classify,
@@ -80,13 +81,17 @@ const USAGE = `Usage: node scripts/suite-run.mts <command>
   list                                        Projects, parts and files.
   plan                                        Checks the division and prints the CI matrices.
   job <name>                                  One job of the CI, with its report.
-  verify <directory>                          All the reports of the CI against the plan.
+  verify <directory> <measurements>           All the reports of the CI against the plan, and the
+                                              measurements of the images against theirs.
   durations <directory>                       Updates ${DURATIONS_FILE} from the reports.`
 
 const REPORTS = "test-reports"
 const INVENTORY = "test-inventory"
-// The images need steps of their own in the workflow, so they stay out of the matrices.
-const IMAGES_JOB = "images"
+// The jobs of the images need steps of their own in the workflow, so they stay out of the matrices.
+const OWN_JOBS: ReadonlySet<string> = new Set(["images", "test-image"])
+// Every job of the workflow, besides the one that decides. The list does not come from `needs`: one
+// that was taken out of it would disappear without a failure.
+export const REQUIRED_JOBS = ["plan", "static", "test", "db", "images", "test-image"] as const
 // Before a push: only what is fast, by the durations measured in the CI.
 const QUICK_LIMIT_SECONDS = 10
 
@@ -330,7 +335,8 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
       throwIfInterrupted()
       outputs.push(existsSync(destination) ? readFileSync(destination, "utf8") : "")
     } else {
-      exitCode = await execute(["scripts/release-e2e.mts"], {
+      if (!project.playwright) throw new Error(`${project.name} does not say what starts it`)
+      exitCode = await execute([project.playwright.entry], {
         ...env,
         PORTFOLIO_E2E_REPORT_DIR: directory,
       })
@@ -356,7 +362,8 @@ const runUnit = async (unit: Unit): Promise<UnitReport> => {
         evidence: evidenceJson(join(directory, `${mode}.evidence`)),
       }))
       evidence = { playwright: { documents: playwrightEvidence } }
-      files = parsePlaywright(documents, "apps/web/e2e", context, playwrightEvidence)
+      const { directory: specs = "", modes: declared } = project.playwright ?? {}
+      files = parsePlaywright(documents, specs, context, playwrightEvidence, declared)
     } else if (project.runner === "vitest") {
       const vitestEvidence = {
         setup: evidenceLines(join(directory, "vitest-setup.jsonl")),
@@ -725,11 +732,22 @@ const readReports = (directory: string): JobReport[] =>
         .map((name) => JSON.parse(readFileSync(join(directory, name), "utf8")) as JobReport)
     : []
 
-// `needs` of the final job: anything but success, a skipped job included, is a failure.
-export const jobProblems = (needs: Record<string, { result: string }>): string[] =>
-  Object.entries(needs)
+// `needs` of the final job: exactly the required ones, and anything but success, a skipped job
+// included, is a failure.
+export const jobProblems = (
+  needs: Record<string, { result: string }>,
+  required: readonly string[] = REQUIRED_JOBS
+): string[] => [
+  ...required
+    .filter((name) => !Object.hasOwn(needs, name))
+    .map((name) => `the job ${name} is not among the ones that the final job needs`),
+  ...Object.keys(needs)
+    .filter((name) => !required.includes(name))
+    .map((name) => `the job ${name} is not a known one`),
+  ...Object.entries(needs)
     .filter(([, { result }]) => result !== "success")
-    .map(([name, { result }]) => `the job ${name} ended as ${result}`)
+    .map(([name, { result }]) => `the job ${name} ended as ${result}`),
+]
 
 export const contextRuleFor = (context: {
   runner?: string
@@ -813,7 +831,7 @@ const printPlan = (jobs: readonly Job[]): void => {
   const matrix = (postgres: boolean): string =>
     JSON.stringify(
       jobs
-        .filter((job) => job.name !== IMAGES_JOB && job.postgres === postgres)
+        .filter((job) => !OWN_JOBS.has(job.name) && job.postgres === postgres)
         .map(({ name, install, timeout }) => ({ name, slug: slug(name), install, timeout }))
     )
   console.log(`tests=${matrix(false)}\ndb=${matrix(true)}`)
@@ -856,13 +874,27 @@ const main = async (args: string[]): Promise<boolean> => {
       return runJob(plan(), target)
     case "verify": {
       const reports = readReports(resolve(target))
-      const needs = JSON.parse(process.env.NEEDS ?? "{}") as Record<string, { result: string }>
+      const needs = JSON.parse(process.env.NEEDS ?? "{}") as Needs
       if (Object.keys(needs).length === 0) throw new Error("NEEDS has no job")
       const exceptions = readExceptions()
       const problems: string[] = [
         ...jobProblems(needs),
         ...planProblems(plan(), reports, exceptions),
       ]
+      let measured = ""
+      try {
+        const [, directory] = targets
+        if (!directory) throw new Error("verify needs the directory of the measurements")
+        const { problems: own, report } = verifyMeasurements({
+          directory: resolve(directory),
+          needs,
+          current: readProducer(),
+        })
+        problems.push(...own)
+        measured = report
+      } catch (error) {
+        problems.push(`the measurements cannot be verified: ${errorText(error)}`)
+      }
       const dispatch = process.env.GITHUB_EVENT_NAME === "workflow_dispatch"
       let baseRef: BaseRef | undefined
       let recovery: RecoveryDispatch | undefined
@@ -986,7 +1018,7 @@ const main = async (args: string[]): Promise<boolean> => {
         mkdirSync(join(ROOT, INVENTORY), { recursive: true })
         writeFileSync(join(ROOT, INVENTORY, "inventory.json"), `${JSON.stringify(inventory)}\n`)
       }
-      const text = renderReport(reports, problems)
+      const text = [renderReport(reports, problems), measured].filter(Boolean).join("\n\n")
       console.log(text)
       summarize(text)
       annotate(problems)

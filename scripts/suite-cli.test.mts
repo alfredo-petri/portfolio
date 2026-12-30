@@ -16,6 +16,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
 
+import { goodParts, handOver } from "./measurement-fixture.mts"
 import { ADOPTION_GUARD_FILES, ADOPTION_REFERENCE, BOOTSTRAP_BASE_SHA } from "./suite-baseline.mts"
 import { compileInventory, type JobReport } from "./suite-report.mts"
 import { ROOT } from "./suite-projects.mts"
@@ -28,6 +29,7 @@ for (const key of Object.keys(process.env)) {
 
 const REPO = "alfredo-petri/portfolio"
 const REPO_ID = 1157846958
+const MEASUREMENTS = ".git/measurements"
 
 const git = (root: string, ...args: string[]): string => {
   const result = spawnSync("git", args, {
@@ -85,7 +87,8 @@ const reportsScript = [
   "import { writeFileSync, mkdirSync } from 'node:fs'",
   "import { join, resolve } from 'node:path'",
   "import { planJobs, readSources, readDurations, PROJECTS, readExceptions } from './scripts/suite-projects.mts'",
-  "import { makeContext, unitContext, PLAYWRIGHT_MODES } from './scripts/suite-report.mts'",
+  "import { makeContext, unitContext } from './scripts/suite-report.mts'",
+  "import { REQUIRED_JOBS } from './scripts/suite-run.mts'",
   "const root = process.cwd()",
   "const plan = planJobs(readSources(), readDurations())",
   "const declarations = readExceptions().skips",
@@ -115,8 +118,9 @@ const reportsScript = [
   "    units.push({ ...common, files, evidence: { vitest: { setup, reporter, cases } } })",
   "  } else if (project.runner === 'playwright') {",
   "    const allOutcomes = []",
+  "    const { modes } = project.playwright",
   "    for (const file of unique) {",
-  "      const outcomes = PLAYWRIGHT_MODES.map((mode) => ({ file, groups: [], title: distributedTitle, context: makeContext('playwright', context.environment, { ...context, mode, project: 'desktop', browser: 'chromium' }), status: 'passed' }))",
+  "      const outcomes = modes.map((mode) => ({ file, groups: [], title: distributedTitle, context: makeContext('playwright', context.environment, { ...context, mode, project: 'desktop', browser: 'chromium' }), status: 'passed' }))",
   "      for (const declaration of declarations.filter((item) => item.file === file)) {",
   "        const rule = declaration.context",
   "        if (!rule) continue",
@@ -125,7 +129,7 @@ const reportsScript = [
   "      allOutcomes.push(...outcomes)",
   "      files.push({ file, durationMs: 1, outcomes, failures: [] })",
   "    }",
-  "    const documents = PLAYWRIGHT_MODES.map((mode) => ({ mode, evidence: { mode, occurrences: allOutcomes.filter((entry) => entry.context.mode === mode).map((entry) => ({ file: entry.file, groups: [...entry.groups], title: entry.title, project: entry.context.project, browser: entry.context.browser })) } }))",
+  "    const documents = modes.map((mode) => ({ mode, evidence: { mode, occurrences: allOutcomes.filter((entry) => entry.context.mode === mode).map((entry) => ({ file: entry.file, groups: [...entry.groups], title: entry.title, project: entry.context.project, browser: entry.context.browser })) } }))",
   "    units.push({ ...common, files, evidence: { playwright: { documents } } })",
   "  } else {",
   "    for (const file of unique) files.push({ file, durationMs: 1, outcomes: [{ file, groups: [], title: distributedTitle, context, status: 'passed' }, ...exclusiveOutcomes(file, context)], failures: [] })",
@@ -134,8 +138,7 @@ const reportsScript = [
   "}",
   "mkdirSync(join(root, 'reports'), { recursive: true })",
   "writeFileSync(join(root, 'reports', 'synthetic.json'), JSON.stringify({ job: 'synthetic', units }, null, 2) + '\\n')",
-  "const names = [...new Set(['plan', 'static', 'test', 'db', 'images', 'ci', ...plan.map((job) => job.name)])]",
-  "writeFileSync(join(root, 'needs.json'), JSON.stringify(Object.fromEntries(names.map((name) => [name, { result: 'success' }]))) + '\\n')",
+  "writeFileSync(join(root, 'needs.json'), JSON.stringify(Object.fromEntries(REQUIRED_JOBS.map((name) => [name, { result: 'success' }]))) + '\\n')",
 ].join("\n")
 
 const generateReports = (root: string): JobReport[] => {
@@ -393,24 +396,51 @@ const mainAt = (fake: { dir: string }, sha: string): void =>
     JSON.stringify({ ref: "refs/heads/main", object: { type: "commit", sha } })
   )
 
+// The measurements of the run that asks, as its jobs would hand them over.
+const measure = (root: string): { needs: string; commit: string; env: Record<string, string> } => {
+  const run = { repository: REPO, runId: "900", attempt: 1 }
+  // Beside what Git tracks, so that no commit of a fixture takes them.
+  const directory = join(root, MEASUREMENTS)
+  rmSync(directory, { recursive: true, force: true })
+  const commit = git(root, "rev-parse", "HEAD").trim()
+  const tree = git(root, "rev-parse", "HEAD^{tree}").trim()
+  const handed = handOver(directory, goodParts({ ...run, commit, tree }, join(root, "apps/web")))
+  const needs = JSON.parse(readFileSync(join(root, "needs.json"), "utf8")) as Record<string, object>
+  for (const [name, { outputs }] of Object.entries(handed)) {
+    if (needs[name]) needs[name] = { outputs, ...needs[name] }
+  }
+  return {
+    needs: JSON.stringify(needs),
+    commit,
+    env: { GITHUB_RUN_ID: run.runId, GITHUB_RUN_ATTEMPT: "1" },
+  }
+}
+
 const runVerify = (
   root: string,
   fake: { dir: string; bin: string },
-  extraEnv: Record<string, string> = {}
+  extraEnv: Record<string, string> = {},
+  // What happens to the files on their way to the last job.
+  onTheWay: () => void = () => {}
 ) => {
+  const measured = measure(root)
+  onTheWay()
   const env: NodeJS.ProcessEnv = {
     ...cleanGitEnvironment(),
     PATH: `${fake.bin}:${process.env.PATH ?? ""}`,
     FAKE_GH_DIR: fake.dir,
     GITHUB_REPOSITORY: REPO,
     ASTRO_TELEMETRY_DISABLED: "1",
-    NEEDS: readFileSync(join(root, "needs.json"), "utf8"),
+    NEEDS: measured.needs,
+    ...measured.env,
+    // An event of a test says by itself which commit it checked out.
+    ...(extraEnv.GITHUB_EVENT_NAME === undefined ? { GITHUB_SHA: measured.commit } : {}),
     ...extraEnv,
   }
   for (const name of [
     "GITHUB_EVENT_NAME",
     "GITHUB_HEAD_SHA",
-    "GITHUB_SHA",
+    ...(extraEnv.GITHUB_EVENT_NAME === undefined ? [] : ["GITHUB_SHA"]),
     "GITHUB_EVENT_BEFORE",
     "GITHUB_REF",
     "GITHUB_REF_NAME",
@@ -421,15 +451,99 @@ const runVerify = (
   ]) {
     if (!(name in extraEnv)) Reflect.deleteProperty(env, name)
   }
-  const result = spawnSync(process.execPath, ["scripts/suite-run.mts", "verify", "reports"], {
-    cwd: root,
-    env,
-    encoding: "utf8",
-  })
+  const result = spawnSync(
+    process.execPath,
+    ["scripts/suite-run.mts", "verify", "reports", MEASUREMENTS],
+    {
+      cwd: root,
+      env,
+      encoding: "utf8",
+    }
+  )
   return { ...result, combined: `${result.stdout}\n${result.stderr}` }
 }
 
 describe("CLI verify inventory provenance and recovery flows", () => {
+  it("publishes no inventory without every job and every measurement of the images", () => {
+    const root = copyRepository()
+    try {
+      const base = commit(root, "base")
+      const tree = git(root, "rev-parse", "HEAD^{tree}").trim()
+      const inventory = compileInventory(generateReports(root), {
+        repository: REPO,
+        commit: base,
+        tree,
+      })
+      const fake = fakeGh(root)
+      installArtifact(fake, { artifactId: 10, runId: 20, sha: base, inventory })
+      git(root, "commit", "--allow-empty", "--quiet", "-m", "successor")
+      const published = join(root, "test-inventory/inventory.json")
+      const needs = JSON.parse(readFileSync(join(root, "needs.json"), "utf8")) as Record<
+        string,
+        object
+      >
+      const verify = (
+        changed: Record<string, object>,
+        after: (directory: string) => void = () => {}
+      ) => {
+        rmSync(join(root, "test-inventory"), { recursive: true, force: true })
+        writeFileSync(join(root, "needs.json"), JSON.stringify(changed))
+        return runVerify(root, fake, {}, () => after(join(root, MEASUREMENTS)))
+      }
+      const complete = verify(needs)
+      assert.equal(complete.status, 0, complete.combined)
+      assert.equal(existsSync(published), true)
+      assert.match(complete.stdout, /## RF1: 18 samples/)
+
+      const without = (name: string) =>
+        Object.fromEntries(Object.entries(needs).filter(([job]) => job !== name))
+      const cases: [string, ReturnType<typeof verify>, RegExp][] = [
+        // All the reports are complete, and only the list of the jobs is shorter.
+        ...["plan", "static", "test", "db", "images", "test-image"].map(
+          (name): [string, ReturnType<typeof verify>, RegExp] => [
+            `without ${name}`,
+            verify(without(name)),
+            new RegExp(`the job ${name} is not among the ones that the final job needs`),
+          ]
+        ),
+        ...["failure", "cancelled", "skipped"].map(
+          (result): [string, ReturnType<typeof verify>, RegExp] => [
+            result,
+            verify({ ...needs, "test-image": { result } }),
+            new RegExp(`the job test-image ended as ${result}`),
+          ]
+        ),
+        [
+          "one more job",
+          verify({ ...needs, other: { result: "success" } }),
+          /the job other is not a known one/,
+        ],
+        [
+          "no measurement",
+          verify(needs, (directory) => rmSync(directory, { recursive: true })),
+          /measurement of the test pages is missing/,
+        ],
+        [
+          "a changed measurement",
+          verify(needs, (directory) =>
+            writeFileSync(
+              join(directory, "real.json"),
+              readFileSync(join(directory, "real.json"), "utf8").replace("0.95", "1")
+            )
+          ),
+          /measurement of the real pages is not the one that the job images made/,
+        ],
+      ]
+      for (const [name, result, problem] of cases) {
+        assert.notEqual(result.status, 0, name)
+        assert.match(result.combined, problem, name)
+      }
+      assert.equal(existsSync(published), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("passes equal and added successors, publishes a reusable next base and rejects unauthorized removal", () => {
     const root = copyRepository()
     try {
@@ -565,6 +679,7 @@ describe("CLI verify inventory provenance and recovery flows", () => {
         GITHUB_EVENT_NAME: "pull_request",
         GITHUB_HEAD_SHA: feature,
         GITHUB_BASE_SHA: main,
+        GITHUB_SHA: git(root, "rev-parse", "HEAD").trim(),
       })
       assert.equal(result.status, 1, result.combined)
       assert.match(result.combined, /tested head cannot be certified/)
@@ -651,6 +766,7 @@ describe("CLI verify inventory provenance and recovery flows", () => {
         GITHUB_EVENT_NAME: "pull_request",
         GITHUB_HEAD_SHA: feature,
         GITHUB_REPOSITORY: REPO,
+        GITHUB_SHA: git(root, "rev-parse", "HEAD").trim(),
       }
       const exceptionsFile = join(root, "scripts/suite-exceptions.json")
       const originalExceptions = readFileSync(exceptionsFile, "utf8")

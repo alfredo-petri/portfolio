@@ -604,15 +604,21 @@ describe(
               {
                 name: "write image state",
                 run: () => {
-                  const images = Object.fromEntries(
-                    SERVICES.map((service) => {
-                      const inspect = first(
-                        dockerJson<{ Id: string }[]>(["image", "inspect", built[service].ref])
-                      )
-                      return [service, inspect.Id]
-                    })
-                  )
-                  writeFileSync(statePath, `${JSON.stringify({ descriptor, images }, null, 2)}\n`)
+                  // From the layout that was built to the image that Docker runs, by the reference
+                  // that it pulled: whoever receives an ID also knows its digest.
+                  const images: Record<string, string> = {}
+                  const digests: Record<string, string> = {}
+                  for (const service of SERVICES) {
+                    const { ref, digest } = built[service]
+                    const inspect = first(
+                      dockerJson<{ Id: string; RepoDigests: string[] }[]>(["image", "inspect", ref])
+                    )
+                    assert.ok(ref.endsWith(`@${digest}`) && inspect.RepoDigests.includes(ref), ref)
+                    images[service] = inspect.Id
+                    digests[service] = digest
+                  }
+                  const state = { descriptor, images, digests }
+                  writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`)
                 },
               },
             ]

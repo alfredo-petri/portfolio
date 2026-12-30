@@ -1,0 +1,124 @@
+// Measurements that pass, for the tests of the last job of the CI: the samples that the plan of a
+// checkout asks for, each at its limit.
+import { mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+
+import { currentPlan } from "../apps/web/measure/current-plan.ts"
+import type { PageState } from "../apps/web/measure/page-state.ts"
+import { RUNS, type Scenario, type Surface } from "../apps/web/measure/plan.ts"
+import {
+  type MeasurementPart,
+  type Needs,
+  type Producer,
+  serializePart,
+  type Subject,
+} from "./measurement.mts"
+import { sha256Digest } from "./release-descriptor.mts"
+
+const BASES = {
+  static: "http://127.0.0.1:4321",
+  real: "https://127.0.0.1:8443",
+  test: "https://127.0.0.1:9443",
+} as const
+const bytes = (fill: string) => ({ bytes: 9, gzip: 3, sha256: fill.repeat(64) })
+const digest = (fill: string) => `sha256:${fill.repeat(64)}`
+
+const pageOf = ({ surface, path, theme, expected }: Scenario): PageState => ({
+  url: BASES[surface] + path,
+  status: 200,
+  redirects: 0,
+  lang: expected.lang,
+  title: expected.title,
+  description: expected.description,
+  canonical: expected.canonical,
+  headings: [expected.heading],
+  theme,
+  islands: expected.islands.map((name) => ({ name, hydrated: true })),
+  contentSource: expected.contentSource,
+  rum: 1,
+})
+
+export type Handed = { parts: Record<Surface, MeasurementPart>; needs: Needs }
+
+export const goodParts = (
+  producer: Producer,
+  app?: string,
+  attempts: Partial<Record<Surface, number>> = {}
+): Record<Surface, MeasurementPart> => {
+  const plan = currentPlan(app)
+  const part = (surface: Surface, subject: Subject): MeasurementPart => ({
+    version: 1,
+    subject,
+    producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
+    base: BASES[surface],
+    environment: { Lighthouse: "12.8.2" },
+    rf1: plan.rf1
+      .filter((scenario) => scenario.surface === surface)
+      .flatMap((scenario) =>
+        Array.from({ length: RUNS }, (_, index) => ({
+          id: scenario.id,
+          run: index + 1,
+          lighthouse: "12.8.2",
+          browser: "HeadlessChrome/161.0.0.0",
+          formFactor: "mobile",
+          requestedUrl: BASES[surface] + scenario.path,
+          finalUrl: BASES[surface] + scenario.path,
+          error: null,
+          performance: 0.95,
+          accessibility: 0.95,
+          cls: 0,
+          page: pageOf(scenario),
+        }))
+      ),
+    rf2: plan.rf2
+      .filter((scenario) => scenario.surface === surface)
+      .map((scenario) => ({
+        id: scenario.id,
+        requestedUrl: BASES[surface] + scenario.path,
+        external: [{ name: "/_astro/rum-client.0123456789.js", ...bytes("a") }],
+        inline: [{ position: 0, type: "classic", ...bytes("b") }],
+        inert: [],
+        missing: [],
+        page: pageOf(scenario),
+      })),
+  })
+  return {
+    static: part("static", { kind: "static" }),
+    real: part("real", { kind: "real", descriptorSha256: digest("d"), webDigest: digest("e") }),
+    test: part("test", {
+      kind: "test",
+      descriptorSha256: digest("d"),
+      imageId: digest("f"),
+      transferSha256: digest("c"),
+      // Written by handOver, from the file of the real image.
+      realSha256: digest("0"),
+    }),
+  }
+}
+
+// Writes the files as the last job receives them and says of each job what it published.
+export const handOver = (directory: string, parts: Record<Surface, MeasurementPart>): Needs => {
+  mkdirSync(directory, { recursive: true })
+  const write = (surface: Surface, part: MeasurementPart) => {
+    const text = serializePart(part)
+    writeFileSync(join(directory, `${surface}.json`), text)
+    return {
+      result: "success",
+      outputs: {
+        "measurement-sha256": sha256Digest(text),
+        attempt: String(part.producer.attempt),
+      } as Record<string, string>,
+    }
+  }
+  const real = write("real", parts.real)
+  real.outputs["transfer-sha256"] = digest("c")
+  const { subject } = parts.test
+  if (subject.kind === "test" && subject.realSha256 === digest("0")) {
+    subject.realSha256 = real.outputs["measurement-sha256"] ?? ""
+  }
+  return {
+    static: write("static", parts.static),
+    images: real,
+    "test-image": write("test", parts.test),
+  }
+}

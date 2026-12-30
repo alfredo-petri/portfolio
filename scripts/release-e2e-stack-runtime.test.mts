@@ -460,6 +460,50 @@ process.exit(0)
     })
   }
 
+  // The image with test content refuses to start in production, even for the moment of a restart.
+  it("starts isolated from the first container, and in production by default", async () => {
+    for (const [mode, args] of [
+      ["isolated", 'undefined, "isolated"'],
+      ["production", ""],
+    ] as const) {
+      const fake = setupFake()
+      try {
+        const childSource = `
+import { readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { createReleaseStack } from ${JSON.stringify(stackUrl)}
+const stack = await createReleaseStack(${args})
+const map = readFileSync(join(stack.confDir, "snippets/http-common.conf"), "utf8")
+writeFileSync(join(process.env.TEST_BASE, "started"), JSON.stringify({ mode: stack.mode, map }))
+await stack.stop()
+process.exit(0)
+`
+        const child = spawn(process.execPath, ["--input-type=module", "-e", childSource], {
+          env: childEnv(fake, { TEST_BASE: fake.base }),
+          stdio: "pipe",
+        })
+        const exit = await stopChild(child)
+        assert.equal(exit.code, 0, exit.stderr)
+        const started = JSON.parse(readFileSync(join(fake.base, "started"), "utf8")) as {
+          mode: string
+          map: string
+        }
+        assert.equal(started.mode, mode)
+        assert.equal(started.map.includes("https://isolated.example.test"), mode === "isolated")
+        const events = readFileSync(join(fake.state, "events.log"), "utf8").split("\n")
+        for (const stage of ["web", "gateway"]) {
+          const runs = events.filter((line) => line.startsWith(`run:${stage}:`))
+          assert.equal(runs.length, 1, stage)
+          assert.ok(runs[0]?.includes(`PORTFOLIO_RUNTIME_ENV=${mode}`), stage)
+        }
+        assertNoFakeResidues(fake)
+      } finally {
+        killLeftoverTls(fake.state)
+        rmSync(fake.base, { recursive: true, force: true })
+      }
+    }
+  })
+
   it("retries nginx startup only once when the port collision persists", async () => {
     const fake = setupFake()
     try {

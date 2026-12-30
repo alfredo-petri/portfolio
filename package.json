@@ -32,6 +32,7 @@
     "test:deploy": "node scripts/suite-run.mts run deploy",
     "test:images": "node scripts/suite-run.mts run images",
     "test:e2e": "node scripts/suite-run.mts run e2e",
+    "test:test-image": "node scripts/suite-run.mts run test-image",
     "test:integration": "node scripts/suite-run.mts run db",
     "test:coverage": "NODE_OPTIONS=--conditions=development node apps/api/node_modules/vitest/vitest.mjs run --config vitest.config.mts --coverage",
     "db:migrate": "pnpm --filter @portfolio/db db:migrate",

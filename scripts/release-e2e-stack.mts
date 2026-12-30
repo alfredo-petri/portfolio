@@ -50,7 +50,10 @@ export type ReleaseMode = keyof typeof PAGE_ORIGINS
 
 export type ImageState = {
   descriptor: ReleaseDescriptor
-  images: Record<ReleaseService, string>
+  // The local ID of each one. The job of the image with test content has only the ones that it uses.
+  images: Partial<Record<ReleaseService, string>>
+  // What the registry calls the release images, which Docker found for those IDs.
+  digests?: Partial<Record<ReleaseService, string>>
 }
 
 export const readImageState = (path = process.env.PORTFOLIO_RELEASE_IMAGE_STATE): ImageState => {
@@ -934,7 +937,8 @@ ${extra}}`
     )
   }
 
-  async start(): Promise<void> {
+  // The image with test content only starts isolated, so the stack may begin in that mode.
+  async start(mode: ReleaseMode = "production"): Promise<void> {
     this.assertActive()
     this.prepareDirectories()
     assert.ok(this.containerUser)
@@ -950,17 +954,22 @@ ${extra}}`
     this.assertActive()
     await this.startWorker()
     this.assertActive()
-    this.startWeb("production")
+    this.startWeb(mode)
     await this.waitServiceReady(this.currentWeb, "/run/portfolio/web/a.sock")
     this.assertActive()
-    this.startGateway("production")
+    this.startGateway(mode)
     await this.waitServiceReady(this.currentGateway, "/run/portfolio/rum/a.sock")
     this.assertActive()
     await this.startNginx()
     this.assertActive()
+    if (mode !== "production") {
+      this.updateOriginMap(mode)
+      await this.waitNginxServing()
+      this.assertActive()
+    }
     await waitForQuietState()
     this.assertActive()
-    this.mode = "production"
+    this.mode = mode
   }
 
   async setMode(mode: ReleaseMode): Promise<void> {
@@ -1117,14 +1126,15 @@ ${extra}}`
 }
 
 export const createReleaseStack = async (
-  onCreate?: (stack: ReleaseStack) => void
+  onCreate?: (stack: ReleaseStack) => void,
+  mode: ReleaseMode = "production"
 ): Promise<ReleaseStack> => {
   const state = readImageState()
   const root = mkdtempSync(join(tmpdir(), "portfolio-release-e2e-"))
   const stack = new ReleaseStack(state, root, containerUser())
   try {
     onCreate?.(stack)
-    await stack.start()
+    await stack.start(mode)
     return stack
   } catch (error) {
     await stack.stop()

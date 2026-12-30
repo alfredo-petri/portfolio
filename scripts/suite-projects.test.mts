@@ -6,7 +6,7 @@ import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
 import * as ts from "typescript"
 
-import { childEnv, jobProblems } from "./suite-run.mts"
+import { childEnv, jobProblems, REQUIRED_JOBS } from "./suite-run.mts"
 import { Repository } from "./suite-files.mts"
 import {
   classify,
@@ -189,7 +189,7 @@ describe("test projects of the repository", () => {
     const repository = new Repository(ROOT)
     const actual = new Map(
       [...repository.files]
-        .filter((file) => file.startsWith("apps/web/e2e/") && file.endsWith(".ts"))
+        .filter((file) => /^apps\/web\/e2e(?:-content)?\//.test(file) && file.endsWith(".ts"))
         .map((file) => [file, repository.source(file)])
     )
     assert.equal(actual.has(PLAYWRIGHT_TEST_HELPER), true)
@@ -227,6 +227,11 @@ describe("test projects of the repository", () => {
         "apps/web/e2e/namespace.spec.ts",
         `import * as pw from "@playwright/test"`,
         /namespace\.spec\.ts/,
+      ],
+      [
+        "apps/web/e2e-content/direct.spec.ts",
+        `import { test } from "@playwright/test"`,
+        /e2e-content\/direct\.spec\.ts/,
       ],
       ["apps/web/e2e/side-effect.spec.ts", `import "@playwright/test"`, /side-effect\.spec\.ts/],
       ["apps/web/e2e/dynamic.spec.ts", `await import("@playwright/test")`, /dynamic\.spec\.ts/],
@@ -666,6 +671,7 @@ describe("workflow of the product CI", () => {
     const others = jobs.map(({ name }) => name).filter((name) => name !== "ci")
     assert.ok(others.length > 0)
     assert.deepEqual(/^ {4}needs: \[(.+)\]$/m.exec(final)?.[1]?.split(", "), others)
+    assert.deepEqual(others, [...REQUIRED_JOBS])
     assert.match(final, /^ {4}if: always\(\)$/m)
     assert.match(final, /NEEDS: \$\{\{ toJSON\(needs\) \}\}/)
   })
@@ -720,6 +726,92 @@ describe("workflow of the product CI", () => {
     assert.match(workflow, /if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/)
   })
 
+  // Two attempts of a run may leave two artifacts with the same name, so nothing is taken by its name.
+  it("hands the images and the measurements over by the ID and the hash that their job published", () => {
+    const body = (name: string) => jobs.find((job) => job.name === name)?.body ?? ""
+    const output = (job: string, name: string) =>
+      new RegExp(`^ {6}${name}: \\$\\{\\{ steps\\.([\\w-]+)\\.outputs\\.([\\w-]+) \\}\\}$`, "m")
+        .exec(body(job))
+        ?.slice(1)
+    for (const job of ["static", "images", "test-image"]) {
+      const [step, field] = output(job, "measurement-id") ?? []
+      assert.equal(field, "artifact-id", job)
+      assert.match(
+        body(job),
+        new RegExp(`id: ${step}\\n(?: {8}.*\\n)*? {8}uses: actions/upload-artifact@v4`),
+        job
+      )
+      assert.deepEqual(output(job, "measurement-sha256"), ["measure", "measurement-sha256"], job)
+      assert.deepEqual(output(job, "attempt"), ["measure", "attempt"], job)
+      const surface = { static: "static", images: "real", "test-image": "test" }[job]
+      assert.match(
+        body(job),
+        new RegExp(
+          `id: measure\\n(?: {8}.*\\n)*? {8}run: node scripts/release-measure\\.mts ${surface} --out measurements/${surface}\\.json\\n`
+        )
+      )
+    }
+    assert.deepEqual(output("images", "transfer-id"), ["upload-transfer", "artifact-id"])
+    assert.deepEqual(output("images", "transfer-sha256"), ["transfer", "transfer-sha256"])
+
+    const test = body("test-image")
+    assert.match(test, /^ {4}needs: images$/m)
+    assert.doesNotMatch(test, /^ {4}if:/m, "it runs in every event")
+    assert.match(test, /artifact-ids: \$\{\{ needs\.images\.outputs\.transfer-id \}\}/)
+    assert.match(test, /SHA256: \$\{\{ needs\.images\.outputs\.transfer-sha256 \}\}/)
+    assert.match(test, /ATTEMPT: \$\{\{ needs\.images\.outputs\.attempt \}\}/)
+    const final = body("ci")
+    assert.match(
+      final,
+      /artifact-ids: \$\{\{ needs\.static\.outputs\.measurement-id \}\},\$\{\{ needs\.images\.outputs\.measurement-id \}\},\$\{\{ needs\.test-image\.outputs\.measurement-id \}\}/
+    )
+    assert.match(final, /suite-run\.mts verify reports measurements$/m)
+    // What is taken by a name is only the reports, which replace each other, never a measurement.
+    for (const { name, body: text } of jobs) {
+      for (const step of text
+        .split(/^(?= {6}- )/m)
+        .filter((part) => part.includes("download-artifact"))) {
+        assert.ok(
+          /artifact-ids: /.test(step) || /pattern: test-report-\*/.test(step),
+          `${name}: ${step}`
+        )
+        if (/artifact-ids: /.test(step)) assert.match(step, /merge-multiple: true/, name)
+      }
+      for (const [, artifact = ""] of text.matchAll(
+        /^ {10}name: ((?:measurement|image-transfer).*)$/gm
+      )) {
+        assert.doesNotMatch(artifact, /^test-report-/)
+        assert.match(artifact, /\$\{\{ github\.run_attempt \}\}$/)
+      }
+    }
+  })
+
+  it("keeps the images job in its order, and measures the real image after the tests", () => {
+    const body = jobs.find(({ name }) => name === "images")?.body ?? ""
+    const order = [
+      "pnpm test:images --report",
+      "pnpm test:e2e --report",
+      "release-measure.mts real",
+      "release-transfer.mts pack",
+      "name: image-transfer",
+      "name: release-oci-layout",
+      "release-manifest.mts verify",
+      "release-oci.mts verify",
+    ].map((text) => body.indexOf(text))
+    assert.ok(
+      order.every((index) => index > 0),
+      order.join()
+    )
+    assert.deepEqual(
+      order,
+      order.toSorted((left, right) => left - right)
+    )
+    // The image with test content never becomes part of a release, nor is anything pushed.
+    const test = jobs.find(({ name }) => name === "test-image")?.body ?? ""
+    assert.doesNotMatch(test, /release-oci-layout|release-artifacts|docker push|login/)
+    assert.match(test, /pnpm test:test-image --report/)
+  })
+
   it("pre-push delegates refs to the runner instead of testing HEAD and worktree", () => {
     const hook = readFileSync(join(ROOT, ".husky/pre-push"), "utf8")
     assert.match(hook, /suite-run\.mts push/)
@@ -730,8 +822,14 @@ describe("workflow of the product CI", () => {
   it("keeps errors visible and lines as a direct command", () => {
     const fast = jobs.find(({ name }) => name === "test")
     assert.ok(fast)
-    assert.deepEqual(jobProblems({ a: { result: "success" }, b: { result: "skipped" } }), [
-      "the job b ended as skipped",
+    const [a, b] = [{ result: "success" }, { result: "skipped" }]
+    assert.deepEqual(jobProblems({ a, b }, ["a", "b"]), ["the job b ended as skipped"])
+    assert.deepEqual(jobProblems({ a }, ["a"]), [])
+    // One that was taken out of the list did not succeed, and neither did an unknown one.
+    assert.deepEqual(jobProblems({ a }, ["a", "b"]), [
+      "the job b is not among the ones that the final job needs",
     ])
+    assert.deepEqual(jobProblems({ a, c: a }, ["a"]), ["the job c is not a known one"])
+    assert.equal(jobProblems({}).length, REQUIRED_JOBS.length)
   })
 })

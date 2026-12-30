@@ -146,7 +146,7 @@ const abortError = (signal?: AbortSignal): Error => {
   )
 }
 
-const runStage = <T,>(signal: AbortSignal, stage: () => Promise<T> | T): Promise<T> => {
+export const runStage = <T,>(signal: AbortSignal, stage: () => Promise<T> | T): Promise<T> => {
   if (signal.aborted) return Promise.reject(abortError(signal))
   return new Promise<T>((resolveStage, rejectStage) => {
     let settled = false
@@ -172,7 +172,7 @@ const runStage = <T,>(signal: AbortSignal, stage: () => Promise<T> | T): Promise
   })
 }
 
-const runPlaywright = (
+export const runPlaywright = (
   stack: ReleaseStack,
   mode: ReleaseMode,
   referencePath: string,
