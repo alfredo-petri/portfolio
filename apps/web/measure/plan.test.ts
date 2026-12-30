@@ -5,7 +5,8 @@ import { parseContent } from "../src/content/schema.ts"
 import { ROUTE_IDS, type SitePages } from "../src/i18n/routes.ts"
 import { emptyContent, profileText } from "../src/test/content.ts"
 import { readTestContent } from "../src/test/test-content.ts"
-import { EXPECTATIONS, planOf, RUNS } from "./plan.ts"
+import { currentPlan } from "./current-plan.ts"
+import { EXPECTATIONS, planOf, RUNS, surfacePlan } from "./plan.ts"
 
 const NOW = new Date("2026-12-29T12:00:00Z")
 const REAL = sitePages(parseContent(emptyContent(), NOW))
@@ -34,6 +35,18 @@ describe("plan of the measurements (CA-35, CA-40)", () => {
       )
     )
     expect(absences).toEqual([])
+  })
+
+  it("reads the pages of this checkout, and each job measures its own surface", () => {
+    const plan = currentPlan()
+    expect(plan.rf1).toHaveLength(6)
+    const parts = (["static", "real", "test"] as const).map((surface) => surfacePlan(plan, surface))
+    expect(parts.map(({ rf1, rf2 }) => [rf1.length, rf2.length])).toEqual([
+      [2, 0],
+      [2, 4],
+      [2, 4],
+    ])
+    expect(parts.flatMap(({ rf1 }) => rf1)).toEqual(plan.rf1)
   })
 
   it("says what each page must show, and only the image with test content has the mark", () => {

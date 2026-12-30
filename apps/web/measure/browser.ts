@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { chromium } from "@playwright/test"
+import { chromium, type Browser as PlaywrightBrowser } from "@playwright/test"
 
 // Nothing but the measured server answers: neither the page nor the browser may reach the network.
-export const LOOPBACK_ONLY = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
+const LOOPBACK_ONLY = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
 
 const START_TIMEOUT_MS = 30_000
 const STOP_TIMEOUT_MS = 10_000
@@ -15,6 +15,10 @@ export interface Browser {
   readonly port: number
   readonly close: () => Promise<void>
 }
+
+/** The browser of RF2, which gives each page a context of its own. */
+export const launchBrowser = (): Promise<PlaywrightBrowser> =>
+  chromium.launch({ args: [LOOPBACK_ONLY] })
 
 /** The Chromium of Playwright with a new profile, for Lighthouse to control by its port. */
 export const openBrowser = async (): Promise<Browser> => {

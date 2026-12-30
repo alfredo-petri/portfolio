@@ -35,6 +35,8 @@ export interface Rf2Sample {
   readonly inline: readonly InlineScript[]
   /** JSON-LD and other data blocks, which never run. */
   readonly inert: readonly InlineScript[]
+  /** Scripts that the page or another script needs, and that did not arrive as JavaScript. */
+  readonly missing: readonly string[]
   readonly page: PageState | null
 }
 

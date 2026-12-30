@@ -68,6 +68,7 @@ const rf2Of = (scenario: Scenario): Rf2Sample => ({
   inert: [
     { position: 1, type: "application/ld+json", bytes: 90, gzip: 80, sha256: "c".repeat(64) },
   ],
+  missing: [],
   page: pageOf(scenario),
 })
 
@@ -290,6 +291,18 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       expect(problems).toHaveLength(plan.rf2.length)
       expect(problems[0]).toMatch(/^RF2 real home en light: the RUM was loaded [02] times/)
     }
+  })
+
+  it("fails when the application did not load, even if both images agree", () => {
+    const missing = ["/_astro/theme.Cd34.js"]
+    const samples = everyRf2().map((sample) => ({
+      ...sample,
+      missing,
+      external: sample.external.filter(({ name }) => !missing.includes(name)),
+    }))
+    const problems = judge(everyRf1(), samples)
+    expect(problems).toHaveLength(plan.rf2.length)
+    expect(problems[0]).toBe("RF2 real home en light: /_astro/theme.Cd34.js did not load")
   })
 
   it("fails with another state or page", () => {

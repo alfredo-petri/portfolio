@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 
-import { CANONICAL_ORIGIN } from "@portfolio/runtime-config"
-
+// The final job of the CI reads this without installed packages.
+import { CANONICAL_ORIGIN } from "../../../scripts/release-descriptor.mts"
 import {
   LOCALES,
   type Locale,
@@ -147,3 +147,10 @@ export const planOf = (
     absences,
   }
 }
+
+/** The part of a plan that one job measures. */
+export const surfacePlan = (plan: Plan, surface: Surface): Plan => ({
+  rf1: plan.rf1.filter((scenario) => scenario.surface === surface),
+  rf2: plan.rf2.filter((scenario) => scenario.surface === surface),
+  absences: plan.absences.filter((absence) => absence.surface === surface),
+})

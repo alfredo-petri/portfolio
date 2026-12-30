@@ -84,6 +84,7 @@ const rf2Problems = (sample: Rf2Sample, scenario: Scenario, bases: Bases): strin
     ...(sample.requestedUrl === url
       ? []
       : [`it measured ${sample.requestedUrl} instead of ${url}`]),
+    ...sample.missing.map((name) => `${name} did not load`),
     ...(rum === 1 ? [] : [`the RUM was loaded ${rum} times instead of 1`]),
     ...(total <= budget ? [] : [`${total} bytes of JavaScript, above the budget of ${budget}`]),
     ...pageProblems(sample.page, scenario, url),

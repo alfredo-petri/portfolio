@@ -24,6 +24,7 @@ const rf2: Rf2Sample = {
   external: [{ name: "/_astro/a.js", ...bytes(100) }],
   inline: [{ position: 0, type: "classic", ...bytes(20) }],
   inert: [{ position: 1, type: "application/ld+json", ...bytes(7) }],
+  missing: [],
   page: null,
 }
 const scenario = {

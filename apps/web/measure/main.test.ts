@@ -10,7 +10,7 @@ const APP = resolve(import.meta.dirname, "..")
 const LOCAL = "http://127.0.0.1:1"
 
 const run = (args: readonly string[]) =>
-  spawnSync(process.execPath, ["--conditions=development", "measure/main.ts", ...args], {
+  spawnSync(process.execPath, ["measure/main.ts", ...args], {
     cwd: APP,
     encoding: "utf8",
     timeout: 60_000,
