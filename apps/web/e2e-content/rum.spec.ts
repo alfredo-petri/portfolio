@@ -130,3 +130,114 @@ test("takes only the messages that the endpoint of the RUM accepts", async ({ br
     server.close()
   }
 })
+
+test("takes only what the page of the visit sends", async ({ browser }) => {
+  test.slow()
+  const build = `1.2.3+${COMMIT}`
+  let script = ""
+  let client = false
+  const received: string[] = []
+  const valid = `
+    import { buildOtlpPayload } from "/contract.ts"
+    const resource = { serviceVersion: "1.2.3", vcsRevision: "${COMMIT}", instanceId: "b".repeat(32) }
+    const body = JSON.stringify(buildOtlpPayload(resource, [{ kind: "js_error", route: "home_en", errorType: "error", startMs: Date.now(), endMs: Date.now() }]))
+    const send = (text = body) => fetch("/rum/v1/traces", { method: "POST", headers: { "content-type": "application/json" }, body: text })`
+  const server = createServer((request, response) => {
+    received.push(`${request.method} ${request.url}`)
+    const [path = "", query = ""] = (request.url ?? "").split("?")
+    if (path.endsWith(".ts")) {
+      response.writeHead(200, { "content-type": "text/javascript" }).end(compiled(path.slice(1)))
+      return
+    }
+    if (path === "/worker.js") {
+      response
+        .writeHead(200, { "content-type": "text/javascript" })
+        .end(`${valid}; await send(); globalThis.onconnect = () => {}`)
+      return
+    }
+    // The other documents say the same build, and send as the page would.
+    const own =
+      path === "/"
+        ? script
+        : `${valid}; ${query === "always" ? "setInterval(send, 20);" : ""} await send(${query === "bad" ? '"x"' : ""}); (opener ?? parent).sent = true`
+    response
+      .writeHead(200, { "content-type": "text/html" })
+      .end(
+        `<!doctype html><title>x</title><meta name="version" content="${build}">${client && path === "/" ? '<script type="module" src="/rum-client.ts"></script>' : ""}<h1>Page</h1><script type="module">${own}</script>`
+      )
+  }).listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const told = "while (!window.sent) await new Promise((resolve) => setTimeout(resolve, 10))"
+  const frame = (query = "") =>
+    `document.body.append(Object.assign(document.createElement("iframe"), { src: "/other${query}" })); ${told}`
+  try {
+    for (const [name, code, own, sent, refused] of [
+      ["the page alone", "", true, 1, 0],
+      ["only a frame", frame(), false, 0, 0],
+      ["both", frame(), true, 1, 0],
+      ["only another window", `open("/other"); ${told}`, false, 0, 0],
+      ["a frame that breaks the contract", frame("?bad"), true, 1, 1],
+    ] as const) {
+      ;[script, client] = [code, own]
+      const proof = await collectRum(browser, "page", `${origin}/`, undefined, 2_000)
+      expect(proof, name).toMatchObject({ sent, refused, route: sent ? "home_en" : "" })
+    }
+    // Nobody can say who sent it, so nothing is proven.
+    for (const [name, code, message] of [
+      [
+        "a worker",
+        'new Worker("/worker.js", { type: "module" }); await new Promise((resolve) => setTimeout(resolve, 300))',
+        "a worker started",
+      ],
+      [
+        "a shared worker",
+        'new SharedWorker("/worker.js", { type: "module" }); await new Promise((resolve) => setTimeout(resolve, 300))',
+        "a worker started",
+      ],
+      [
+        "another document",
+        'addEventListener("pagehide", () => setTimeout(() => { location.href = "/other" }), { once: true })',
+        "the page tried to go to another document",
+      ],
+    ] as const) {
+      ;[script, client] = [code, true]
+      await expect(
+        collectRum(browser, "page", `${origin}/`, undefined, 2_000),
+        name
+      ).rejects.toThrow(message)
+    }
+    // Only a shared worker is out of reach, and its page is refused.
+    const reached = () => received.filter((entry) => entry.includes("/rum/v1/traces")).length
+    expect(reached()).toBeLessThanOrEqual(1)
+
+    // The visit ends while the page, a frame and another window still send, and none of it gets out.
+    const before = reached()
+    ;[script, client] = [
+      `${valid}
+      setInterval(send, 20)
+      open("/other?always")
+      document.body.append(Object.assign(document.createElement("iframe"), { src: "/other?always" }))`,
+      false,
+    ]
+    for (let turn = 0; turn < 5; turn++) {
+      const { sent } = await collectRum(browser, "page", `${origin}/`, undefined, 700)
+      expect(sent).toBeGreaterThan(0)
+    }
+    expect(reached()).toBe(before)
+
+    // A page that never answers ends too, and lets the browser go.
+    ;[script, client] = [
+      'addEventListener("pagehide", () => { const end = performance.now() + 4_000; while (performance.now() < end); })',
+      false,
+    ]
+    const contexts = browser.contexts().length
+    await expect(collectRum(browser, "page", `${origin}/`, undefined, 2_000, 500)).rejects.toThrow(
+      "the page did not answer in time"
+    )
+    expect(browser.contexts()).toHaveLength(contexts)
+  } finally {
+    server.closeAllConnections()
+    server.close()
+  }
+})

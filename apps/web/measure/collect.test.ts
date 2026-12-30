@@ -1,3 +1,5 @@
+import { EventEmitter } from "node:events"
+
 import type { Browser } from "@playwright/test"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
@@ -13,7 +15,7 @@ const url = "http://127.0.0.1:1/"
 const sample = {
   ...{ run: 1, lighthouse: "12.8.2", requestedUrl: url, page: null, sent: 1, refused: 0 },
   ...{ external: [], inline: [], inert: [], missing: [], unmeasured: [], declared: [] },
-  documents: [{ frame: null, files: [], added: [] }],
+  documents: [{ frame: null, files: [], moved: [], added: [] }],
 }
 
 /** Collectors without a browser, which stop the measurement in the middle of the `stopAt`th read. */
@@ -180,39 +182,68 @@ describe("wait for what the RUM sends", () => {
     readonly method?: string
     readonly headers?: Record<string, string>
     readonly body?: string | null
+    /** Who sends it: the page, one of its frames, a worker or the browser for a new document. */
+    readonly from?: "frame" | "worker" | "document"
   }
 
   /** A browser that opens nothing: its page only says when it was left, and which build it is of. */
   const page = (left: () => Promise<void>, version: string | null = said) => {
+    const main = {}
+    const targets = new EventEmitter()
+    const goOn = vi.fn(() => Promise.resolve())
+    const abort = vi.fn(() => Promise.resolve())
     let answer: ((sent: Sent) => Promise<void>) | undefined
     const close = vi.fn(() => Promise.resolve())
     const fulfill = vi.fn(() => Promise.resolve())
-    const browser = {
-      newContext: () =>
+    const context = {
+      route: (_: string, handle: (value: unknown) => Promise<void>) => {
+        answer = (sent) => {
+          const { body = JSON.stringify(payload()), headers } = sent
+          const request = {
+            url: () => sent.url ?? "http://127.0.0.1:1/rum/v1/traces",
+            method: () => sent.method ?? "POST",
+            allHeaders: () => Promise.resolve({ "content-type": "application/json", ...headers }),
+            postDataBuffer: () => (body === null ? null : Buffer.from(body)),
+            serviceWorker: () => null,
+            frame: () => {
+              if (sent.from === "worker") throw new Error("no frame")
+              return sent.from === "frame" ? {} : main
+            },
+            isNavigationRequest: () => sent.from === "document",
+            redirectedFrom: () => null,
+          }
+          return handle({ request: () => request, fulfill, continue: goOn, abort })
+        }
+        return Promise.resolve()
+      },
+      newPage: () =>
         Promise.resolve({
-          route: (_: string, handle: (value: unknown) => Promise<void>) => {
-            answer = (sent) => {
-              const { body = JSON.stringify(payload()), headers } = sent
-              const request = {
-                url: () => sent.url ?? "http://127.0.0.1:1/rum/v1/traces",
-                method: () => sent.method ?? "POST",
-                allHeaders: () =>
-                  Promise.resolve({ "content-type": "application/json", ...headers }),
-                postDataBuffer: () => (body === null ? null : Buffer.from(body)),
-              }
-              return handle({ request: () => request, fulfill })
-            }
-            return Promise.resolve()
-          },
-          newPage: () =>
-            Promise.resolve({
-              goto: () => Promise.resolve(null),
-              evaluate: () => left().then(() => version),
-            }),
-          close,
+          mainFrame: () => main,
+          context: () => context,
+          goto: () => answer?.({ url: "http://127.0.0.1:1/", from: "document" }),
+          evaluate: () => left().then(() => ({ version })),
         }),
+      newCDPSession: () =>
+        Promise.resolve({
+          send: () => Promise.resolve({ targetInfo: { browserContextId: "own" } }),
+        }),
+      browser: () => browser,
+      once: () => undefined,
+      close,
+    }
+    const browser = {
+      newContext: () => Promise.resolve(context),
+      newBrowserCDPSession: () =>
+        Promise.resolve(
+          Object.assign(targets, {
+            send: () => Promise.resolve({}),
+            detach: () => Promise.resolve(),
+          })
+        ),
     } as unknown as Browser
-    return { browser, close, fulfill, send: (sent: Sent = {}) => answer?.(sent) }
+    const work = (type: string) =>
+      targets.emit("Target.targetCreated", { targetInfo: { type, browserContextId: "own" } })
+    return { browser, close, fulfill, abort, goOn, work, send: (sent: Sent = {}) => answer?.(sent) }
   }
   const tick = async () => {
     for (let turn = 0; turn < 20; turn++) await Promise.resolve()
@@ -310,6 +341,68 @@ describe("wait for what the RUM sends", () => {
     }
   })
 
+  it("proves nothing with what another document or a worker sends", async () => {
+    const [good, bad] = [{}, { body: "x" }]
+    for (const from of ["frame", "worker"] as const) {
+      const other = { ...good, from }
+      expect(await proofOf([other]), from).toEqual(none)
+      expect(await proofOf([other, good]), from).toEqual(one)
+      expect(await proofOf([good, other]), from).toEqual(one)
+      // One that breaks the contract refuses the page all the same.
+      expect(await proofOf([{ ...bad, from }, good]), from).toEqual({ ...one, refused: 1 })
+      expect(await proofOf([good, { ...bad, from }]), from).toEqual({ ...one, refused: 1 })
+    }
+    vi.useFakeTimers()
+    for (const kind of ["worker", "shared_worker", "service_worker", "page"]) {
+      const visited = page(async () => {
+        visited.work(kind)
+        await visited.send()
+      })
+      const proving = collectRum(visited.browser, "x", urlOf(), undefined, 2_000)
+      proving.catch(() => undefined)
+      await vi.advanceTimersByTimeAsync(2_000)
+      if (kind === "page") expect(await proving).toEqual(one)
+      else await expect(proving, kind).rejects.toThrow("a worker started, and may send too")
+      expect(visited.close).toHaveBeenCalledOnce()
+    }
+    const gone = page(async () => {
+      await gone.send()
+      await gone.send({ url: "http://127.0.0.1:1/other", from: "document" })
+    })
+    const proving = collectRum(gone.browser, "x", urlOf(), undefined, 2_000)
+    proving.catch(() => undefined)
+    await vi.advanceTimersByTimeAsync(2_000)
+    await expect(proving).rejects.toThrow("the page tried to go to another document")
+    // The first one goes on, and the other never leaves the page.
+    expect([gone.goOn.mock.calls.length, gone.abort.mock.calls.length]).toEqual([1, 1])
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it("does not wait for ever for a page that does not answer", async () => {
+    vi.useFakeTimers()
+    const mute = page(() => new Promise<void>(() => {}))
+    const waiting = collectRum(mute.browser, "x", urlOf(), undefined, 60_000, 700)
+    waiting.catch(() => undefined)
+    let over = false
+    waiting.catch(() => undefined).finally(() => (over = true))
+    await vi.advanceTimersByTimeAsync(699)
+    expect(over).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    await expect(waiting).rejects.toThrow("the page did not answer in time")
+    expect(mute.close).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+
+    const control = new AbortController()
+    const stopped = page(() => new Promise<void>(() => {}))
+    const interrupted = collectRum(stopped.browser, "x", urlOf(), control.signal)
+    interrupted.catch(() => undefined)
+    await tick()
+    control.abort("SIGTERM")
+    await expect(interrupted).rejects.toThrow("the measurement was interrupted")
+    await tick()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it("goes on for a while after a good one, and never longer than its limit", async () => {
     vi.useFakeTimers()
     const visited = page(() => Promise.resolve())
@@ -325,6 +418,14 @@ describe("wait for what the RUM sends", () => {
     expect(proof).toBeUndefined()
     await vi.advanceTimersByTimeAsync(1)
     expect(proof).toEqual({ ...one, refused: 1 })
+
+    // The good one of a frame is not the one that it waits for.
+    const framed = page(() => framed.send({ from: "frame" }) ?? Promise.resolve())
+    const later = collectRum(framed.browser, "x", urlOf(), undefined, 5_000)
+    await vi.advanceTimersByTimeAsync(2_000)
+    await framed.send()
+    await vi.advanceTimersByTimeAsync(500)
+    expect(await later).toEqual(one)
 
     const endless = page(() => Promise.resolve())
     const waiting = collectRum(endless.browser, "x", urlOf(), undefined, 1_000)
