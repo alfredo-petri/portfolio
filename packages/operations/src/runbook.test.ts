@@ -235,15 +235,15 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       })
       const files = { "RESTORATIONS/.current": `600 ${[cycle.id, ...earlier].join(" ")}` }
       const prints = `não deu para confirmar em disco que a restauração vigente é ${cycle.id}`
-      // The first is the one of the reservation, and the second publishes who has the host.
+      // The first two are the ones of the reservation, and the third publishes who has the host.
       expect(
-        await run(cycle, start([2, 3, 4]), [AGAIN, AGAIN], {
+        await run(cycle, start([3, 4, 5]), [AGAIN, AGAIN], {
           ...{ without: /^(?:u?mount|chown)\b/, files, prints },
         })
       ).toEqual([])
       for (const shown of [prints, "the same records"]) {
         expect(
-          await run(cycle, start([2, 3]), [KEEP, AGAIN, AGAIN, AGAIN, SAME], {
+          await run(cycle, start([3, 4]), [KEEP, AGAIN, AGAIN, AGAIN, SAME], {
             ...{ succeeds: true, files, prints: shown, calls: /^mount / },
           })
         ).toEqual(STOPPED_BEFORE)
@@ -408,11 +408,11 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       expect(step).toEqual({ cycle: CYCLES[0], id: "final export" })
       const options = String.raw`docker compose --project-name \S+ [^"]* --profile jobs`
 
-      // The third command fails, so both texts end by themselves: it is the export, and never a second
-      // validation of the files.
+      // The third command of its own fails, after the two that every block asks first, so both texts end
+      // by themselves: it is the export, and never a second validation of the files.
       const third = {
         ...{ id: "the third command fails", after: "close the stack", step: step!.id },
-        ...{ host: [{ mark: "fail-at", value: "3" }], succeeds: false },
+        ...{ host: [{ mark: "fail-at", value: "5" }], succeeds: false },
         calls: new RegExp(`^${options} run --rm --no-deps erasure-export$`),
       }
       expect(await rehearsal.check({}, third.step, third)).toEqual([])
@@ -427,7 +427,7 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       expect(found).toContainEqual(expect.stringMatching(/^exit 1: /))
       expect(found.find((text) => text.startsWith("call "))).toMatch(
         new RegExp(
-          `^call 2: \\{"call":"${options} config --quiet"\\}, not \\{"call":"${options} run --rm --no-deps erasure-export"\\}$`
+          `^call 4: \\{"call":"${options} config --quiet"\\}, not \\{"call":"${options} run --rm --no-deps erasure-export"\\}$`
         )
       )
       const [verdict] = await runMutants(rehearsal, [{ ...job!, scenarios: [step!] }])

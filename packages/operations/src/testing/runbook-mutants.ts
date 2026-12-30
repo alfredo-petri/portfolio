@@ -176,19 +176,51 @@ export const toolScenariosOf = ({ tools }: Pick<Rehearsal, "tools">): Scenario[]
   ])
 }
 
-// Which functions of the script a block can get to, by the text alone.
-export const reachOf = (guide: string) => {
-  const { sh } = readRunbook(guide)
-  const lines = statementsOf(sh[0]!)
-  const functions = new Map<string, { from: number; to: number; body: string }>()
+// Some functions of the script, for a test that runs them alone against real tools. What they call, and
+// neither the test gives nor the list has, stops here: in the middle of a test it would look like a refusal.
+export const functionsOf = (
+  guide: string,
+  names: readonly string[],
+  given: readonly string[] = []
+): string => {
+  const { bodies } = functionsIn(statementsOf(readRunbook(guide).sh[0]!))
+  // Only where a command begins: a path or a message may have the same word.
+  const callsOf = (text: string): string[] =>
+    [...bodies.keys()].filter((name) =>
+      new RegExp(
+        `(?:^|[;&|(){!]|\\b(?:if|then|else|do|while))\\s*${name}(?=[\\s;)]|$)(?!\\(\\))`,
+        "m"
+      ).test(text)
+    )
+  return names
+    .map((name) => {
+      const body = bodies.get(name)?.body
+      if (body === undefined) throw new Error(`the script has no function ${name}`)
+      const missing = callsOf(body).filter((one) => ![...names, ...given].includes(one))
+      if (missing.length > 0) throw new Error(`${name} also calls ${missing.join(", ")}`)
+      return body
+    })
+    .join("\n")
+}
+
+const functionsIn = (lines: readonly string[]) => {
+  const bodies = new Map<string, { from: number; to: number; body: string }>()
   lines.forEach((line, from) => {
     const name = /^(\w+)\(\) \{/.exec(line)?.[1]
     if (name === undefined) return
     const to = line.endsWith("}") ? from : lines.indexOf("}", from)
-    functions.set(name, { from, to, body: lines.slice(from, to + 1).join("\n") })
+    bodies.set(name, { from, to, body: lines.slice(from, to + 1).join("\n") })
   })
   const callsOf = (text: string): string[] =>
-    [...functions.keys()].filter((name) => new RegExp(`(?<![\\w$-])${name}(?![\\w-])`).test(text))
+    [...bodies.keys()].filter((name) => new RegExp(`(?<![\\w$-])${name}(?![\\w-])`).test(text))
+  return { bodies, callsOf }
+}
+
+// Which functions of the script a block can get to, by the text alone.
+export const reachOf = (guide: string) => {
+  const { sh } = readRunbook(guide)
+  const lines = statementsOf(sh[0]!)
+  const { bodies: functions, callsOf } = functionsIn(lines)
   // What every block runs when it loads the script.
   const loaded = callsOf(
     lines
@@ -394,9 +426,9 @@ export const EXCUSES: readonly Excuse[] = [
     ...{ why: "no scenario reads this word of the refusal", proof: "survival" },
     labels: [
       'origin_identity: $NEW for: refuse "não há volume «$OLD», ou o Docker não respondeu: confira OLD; LOST=yes é só para perda total"',
-      'origin_is_active: $OLD for: refuse "portfolio.env já aponta para «$NEW»: desfaça as duas linhas do passo 8" || return 1',
+      'origin_is_active: $OLD for: refuse "portfolio.env já aponta para «$NEW»: desfaça antes o que o passo 8 mudou nele" || return 1',
       'origin_is_active: $NEW for: [ "$active" = "$OLD" ] || refuse "o volume ativo é $active, e OLD é «$OLD»"',
-      'origin_place: $NEW for: [ -n "$host" ] && [ -n "$at" ] || refuse "o Docker não disse onde guarda «$OLD»" || return 1',
+      'origin_place: $NEW for: [ -n "$at" ] || refuse "o Docker não disse onde guarda «$OLD»" || return 1',
       'claim: $NEW for: absent "$SEAL" || refuse "«$OLD» foi fechado por outra restauração: conclua ou abandone aquela" || return 1',
       'claimed: $NEW for: refuse "«$OLD» não é a origem que a restauração $ID reservou"',
       'reserved_here: $NEW for: refuse "«$OLD» não é a origem que a restauração $ID reservou"',
@@ -432,15 +464,15 @@ export const EXCUSES: readonly Excuse[] = [
       'after_switch: after the next: [ "$LOST" = no ] || refuse "em perda total não há origem para registrar" || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
       'after_switch: after the next: [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1 ↓ claimed && sealed_here && ACTIVE_VOLUME=$(active_volume) || return 1',
       'backup_restored: after the next: is_current || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
-      'claim: after the next: absent "$MARK" || { bound >/dev/null && unreleased && take_host; return; } ↓ origin_is_active && identity=$(origin_identity) || return 1',
+      'claim: after the next: absent "$MARK" || { chosen manifest >/dev/null && unreleased && take_host; return; } ↓ origin_is_active && identity=$(origin_identity) || return 1',
       'claim: after the next: absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1 ↓ host_free || return 1',
       'claim: after the next: host_free || return 1 ↓ for path in "$WORK" "$DONE" "$LOSS" "$VERIFIED" "$KEYS" "$ORIGIN"; do',
       'loss_plan: after the next: [ "$LOST" = yes ] || refuse "para declarar a perda, ponha antes LOST=yes no script" || return 1 ↓ absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1',
       'loss_plan: after the next: absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1 ↓ is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1',
       'origin_gone: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
-      'origin_gone: after the next: [ -n "$at" ] || refuse "$MARK não diz onde a origem ficava" || return 1 ↓ now=$(docker_endpoint) || return 1',
+      'origin_gone: after the next: [ "$ENDPOINT" = "$host" ] || refuse "$CTX é outro Docker, e não o da reserva, $host: confira CTX" || return 1 ↓ now=$(dk ps -aq --filter "volume=$OLD") || return 1',
       'loss_plan: after the next: origin_is_active && disk=$(origin_gone) || return 1 ↓ read -r host _ at <<<"$at"',
-      'release: after the next: is_current && reserved_here && bound >/dev/null || return 1 ↓ exists "$DONE" || state=$?',
+      'release: after the next: is_current && reserved_here && chosen manifest >/dev/null || return 1 ↓ exists "$DONE" || state=$?',
       'release: after the next: [ "$state" != 2 ] || return 1 ↓ mine volume || refuse "não há volume $NEW desta restauração" || return 1',
       'origin_gone: after the next: absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1 ↓ now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1',
       'declare_loss: after the next: if [ "$reserved" = "$OLD yes lost" ]; then ↓ is_current || return 1',
@@ -450,13 +482,14 @@ export const EXCUSES: readonly Excuse[] = [
       'claim: after the next: origin_is_active && identity=$(origin_identity) || return 1 ↓ absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1',
       'host_free: after the next: [ -n "$first" ] || return 0 ↓ first=${first%% *}',
       'create_missing: after the next: shift ↓ [ "$state" = 1 ] || return "$state"',
-      'in_origin: after the next: shift 2 ↓ after_switch && fixed=$(bound) && image=$(chosen "$fixed" operations) || return 1',
+      "in_origin: after the next: shift 2 ↓ after_switch && image=$(chosen operations) || return 1",
       'job: after the next: keys_in_ram && unverify || return 1 ↓ set -- "$image" "$@"',
+      `read_release: after the next: done ↓ layout=$'^[{]\\n  "schemaVersion": 1,\\n  "kind": "final",\\n  "sealed": true,\\n  "descriptorSha256": '$digest`,
       "job: after the next: shift 4 ↓ keys_in_ram && unverify || return 1",
       'job: after the next: work) set -- --mount "type=bind,src=$WORK,dst=/restore" "$@" ;; ↓ state | recompose) set -- --mount "type=bind,src=$WORK/$name,dst=/restore/$name" "$@" ;;',
       'origin: after the next: [ "$verb" != discard ] || access=rw ↓ set -- "$image" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"',
       'origin: after the next: dk volume inspect "$OLD" "$ACTIVE_VOLUME" >/dev/null && env_ok "$ORIGIN/origin.env" || return 1 ↓ [ "$verb" != discard ] || access=rw',
-      'origin: after the next: shift ↓ after_switch && fixed=$(bound) && image=$(chosen "$fixed" operations) || return 1',
+      "origin: after the next: shift ↓ after_switch && image=$(chosen operations) || return 1",
       'remove_new: after the next: 0-container) dk stop "$NEW" && dk rm "$NEW" ;; ↓ 0-network) dk network rm "$NEW" ;;',
       'remove_new: after the next: 0-network) dk network rm "$NEW" ;; ↓ 0-volume) remove_volume "$NEW" ;;',
       'remove_new: after the next: 0-volume) remove_volume "$NEW" ;; ↓ 1-*) echo "$1 $NEW não existe" ;;',
@@ -482,8 +515,11 @@ export const EXCUSES: readonly Excuse[] = [
       "take_host: without the word: first=$(current) «&&» own=$(signature) || return 1",
       // A proof without the secret is not the one of this restoration, and whoever asks for the
       // instance looks at the status or compares it with the one that has an instant.
-      "new_instance: without the word: secret=$(token) «&&» fixed=$(bound) && created=$(dk volume inspect --format '{{.CreatedAt}}' \"$NEW\") || return 1",
-      'new_instance: after the next: [ -n "$created" ] || refuse "o Docker não disse quando criou $NEW" || return 1 ↓ echo "$secret $created ${fixed%%$\'\\n\'*}"',
+      "new_instance: without the word: secret=$(token) && fixed=$(chosen manifest) «&&» created=$(dk volume inspect --format '{{.CreatedAt}}' \"$NEW\") || return 1",
+      // Without a release, no part of it answers.
+      'job: without the word: image=$(chosen "$2") «&&» hash=$(chosen migrations) || return 1',
+      "new_instance: without the word: secret=$(token) «&&» fixed=$(chosen manifest) && created=$(dk volume inspect --format '{{.CreatedAt}}' \"$NEW\") || return 1",
+      'new_instance: after the next: [ -n "$created" ] || refuse "o Docker não disse quando criou $NEW" || return 1 ↓ echo "$secret $created $fixed"',
       // The volume of someone else is never equal to an empty name.
       'mine: after the next: [ -n "$any" ] || return 1 ↓ [ "$any" = "$own" ] || { refuse "$1 $NEW não é desta restauração"; return 2; }',
       "stack_uses: without the word: active=$(active_volume) «&&» config=$(compose config) || return 1",
@@ -499,6 +535,7 @@ export const EXCUSES: readonly Excuse[] = [
       "declare_loss: without the word: is_current «||» return 1",
       'backup_restored: without the word: stack_uses "$NEW" «||» return 1',
       "claim: without the word: host_free «||» return 1",
+      'claim: without the word: read_release "$RELEASE" >/dev/null «||» return 1',
       'release: without the word: stack_uses "$NEW" «||» return 1',
       'values: without the word: { refuse "confira ID, OLD e LOST: OLD é o volume ativo, e ID nunca foi usado"; «return;» }',
     ],
@@ -529,12 +566,14 @@ export const EXCUSES: readonly Excuse[] = [
       "active_volume: without the word: PORTFOLIO_POSTGRES_VOLUME=*) name=${name#*=} «;;»",
       // The older way of asking for the same lines.
       'leave_host: without the word: tail «-n» +2 "$CURRENT" > "$CURRENT.new" && sync "$CURRENT.new" || return 1',
+      'load_choice: without the word: FIXED=$(tail «-n» +4 "$MARK") || refuse "não deu para ler $MARK" || return 1',
       // No first word begins with a dash.
       'job: without the word: set «--» "$image" "$@"',
       'origin: without the word: set «--» "$image" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"',
       // Without a terminal, mv does not ask.
       'open_stack: without the word: absent "$UNIT.closed" || mv «-f» "$UNIT.closed" "$UNIT" || return 1',
       // Only prints what the operator does not need.
+      'claim: without the word: absent "$MARK" || { chosen manifest «>/dev/null» && unreleased && take_host; return; }',
       'origin: without the word: dk volume inspect "$OLD" "$ACTIVE_VOLUME" «>/dev/null» && env_ok "$ORIGIN/origin.env" || return 1',
       'place_backup: without the word: cmp «-s» "$1/backup-manifest.json" "$WORK/backup/backup-manifest.json" ||',
       // The status is the one of the command in the assignment before it.

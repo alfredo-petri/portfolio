@@ -57,14 +57,13 @@ export const releaseOf = (name: ReleaseName) => {
 }
 
 // What the operator may bring in the place of the manifest that was chosen.
-export type ManifestName =
-  | ReleaseName
-  | "intermediate"
-  | "not sealed"
-  | "of staging"
-  | "without migrations"
-  | `without ${ReleaseService}`
-  | `tag of ${ReleaseService}`
+export const WRONG_MANIFESTS = [
+  ...(["not sealed", "of staging", "without migrations", "without the worker"] as const),
+  ...(["with a tag for the api", "with two answers for the api"] as const),
+  ...(["with two answers for the hash", "with the images again at the end"] as const),
+  ...(["in another form", "with lines left over"] as const),
+] as const
+export type ManifestName = ReleaseName | "intermediate" | (typeof WRONG_MANIFESTS)[number]
 export const manifestOf = (name: ManifestName): { manifest: string; digest: string } => {
   const right = releaseOf(name === "other" ? "other" : "chosen")
   const changed = (from: string | RegExp, to: string): string => {
@@ -79,10 +78,22 @@ export const manifestOf = (name: ManifestName): { manifest: string; digest: stri
     if (name === "of staging")
       return changed('Environment": "production"', 'Environment": "staging"')
     if (name === "without migrations") return changed(MIGRATIONS_HASH, "unknown")
-    const service = name.slice(name.lastIndexOf(" ") + 1) as ReleaseService
-    return name.startsWith("without ")
-      ? changed(`    "${service}": {`, `    "${service}-old": {`)
-      : changed(new RegExp(`("${service}": \\{\\n.*\\n      "digest": ")[^"]+`), "$1latest")
+    if (name === "without the worker") return changed('    "worker": {', '    "worker-old": {')
+    if (name === "in another form") return `${JSON.stringify(JSON.parse(right.manifest))}\n`
+    if (name === "with lines left over") return `${right.manifest}\n\n`
+    // JSON.parse keeps the last answer, which is the right one, and a search by line finds the first.
+    if (name === "with two answers for the hash")
+      return changed(
+        '  "migrationsHash"',
+        `  "migrationsHash": "${"0".repeat(32)}",\n  "migrationsHash"`
+      )
+    if (name === "with the images again at the end")
+      return changed(/\n\}\n$/, ',\n  "images": {}\n}\n')
+    const [api, digest] = / {4}"api": \{\n[^}]*?(sha256:[0-9a-f]{64})[^}]*\},\n/.exec(
+      right.manifest
+    )!
+    if (name === "with a tag for the api") return changed(api, api.replace(digest!, "latest"))
+    return changed(api, api.replace(digest!, digestOf("other", "api")) + api)
   }
   const manifest = manifestFor()
   return { manifest, digest: sha256(manifest) }
@@ -97,3 +108,34 @@ export const boundLines = (): string =>
     ...SERVICES.map((service) => `${service} ${imageOf("chosen", service)}`),
     "",
   ].join("\n")
+
+// What may have happened to a reservation: an earlier guide made it, or one of its parts was changed.
+export type ReservationName =
+  | "of an earlier guide"
+  | "with the api of another release"
+  | "with the hash of another release"
+  | "cut after the Docker"
+  | "without its lines"
+  | "without its manifest"
+  | "with another manifest"
+export const reservationOf = (
+  name: ReservationName
+): { lines: string; manifest: string | null } => {
+  const [lines, { manifest }] = [boundLines(), releaseOf("chosen")]
+  switch (name) {
+    case "of an earlier guide":
+      return { lines: "", manifest: null }
+    case "with the api of another release":
+      return { lines: lines.replace(imageOf("chosen", "api"), imageOf("other", "api")), manifest }
+    case "with the hash of another release":
+      return { lines: lines.replace(MIGRATIONS_HASH, "0".repeat(32)), manifest }
+    case "cut after the Docker":
+      return { lines: `${lines.split("\n").slice(0, 2).join("\n")}\n`, manifest }
+    case "without its lines":
+      return { lines: "", manifest }
+    case "without its manifest":
+      return { lines, manifest: null }
+    case "with another manifest":
+      return { lines, manifest: releaseOf("other").manifest }
+  }
+}

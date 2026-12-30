@@ -16,6 +16,7 @@ import {
   type InputOf,
 } from "./testing/command-inputs.ts"
 import { DOCKER_DEADLINE, removeContainers, runGroup } from "./testing/processes.ts"
+import { functionsOf } from "./testing/runbook-mutants.ts"
 
 const POSTGRES =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
@@ -247,22 +248,24 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
       ...[JOB, "-c", "cd /data && find . -type f -exec sha256sum {} + | sort | sha256sum"]
     )
 
-  // The functions of the guide, as the operator has them. That it is the origin of this restoration
-  // is proved by runbook.test.ts.
+  // The functions of the guide, as the operator has them, with the Docker and the image where the script
+  // leaves them. That it is the origin of this restoration, and that its reservation is whole, is proved
+  // by runbook.test.ts.
   const originEmpty = () => {
     const guide = readFileSync(join(ROOT, "aicontext/infraestrutura.md"), "utf8")
-    const definitions = ["refuse", "in_origin", "origin_empty"].map(
-      (name) => new RegExp(`^${name}\\(\\) \\{(?:.*\\}|[^]*?\\n\\})$`, "m").exec(guide)![0]
-    )
-    const given = `dk() { docker --context "$CTX" "$@"; }\nafter_switch() { :; }`
-    return runGroup("bash", ["-euc", `${given}\n${definitions.join("\n")}\norigin_empty`], {
+    const called = ["refuse", "dk", "chosen", "in_origin", "origin_empty"]
+    const definitions = functionsOf(guide, called, ["after_switch"])
+    const given = `after_switch() { :; }
+      ENDPOINT=$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$CTX")`
+    return runGroup("bash", ["-euc", `${definitions}\n${given}\norigin_empty`], {
       timeout: 60_000,
       env: {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
         CTX: process.env.PORTFOLIO_DOCKER_CONTEXT,
         OLD: names.origin,
-        OPS_IMAGE: JOB,
+        ID: TEST,
+        FIXED: `manifest sha256:${"0".repeat(64)}\napi none.invalid/api\noperations ${JOB}`,
       },
     })
   }

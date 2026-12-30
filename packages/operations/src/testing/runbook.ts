@@ -21,7 +21,7 @@ import { isDeepStrictEqual } from "node:util"
 import { ALREADY_MERGED } from "../staged-restoration.ts"
 import { COMMANDS, commandOf, type CommandInputs } from "./command-inputs.ts"
 import { runGroup } from "./processes.ts"
-import { boundLines, imageOf, manifestOf, releaseOf } from "./runbook-release.ts"
+import { boundLines, imageOf, manifestOf, releaseOf, reservationOf } from "./runbook-release.ts"
 import {
   CYCLES,
   EFFECT,
@@ -148,13 +148,13 @@ list() { # the resource of a kind with this name and, if asked, this label
   esac
   [[ $line != *" label="* ]] || [ "$found" = "portfolio.restoration=$label" ] || return 0
   echo "id-$1-$name"; }
-[ "$name $1" != "docker --context" ] || name="docker $3"
+[[ "$name $1" != "docker --"[ch]o* ]] || name="docker $3"
 case $name in
   "docker context") if has silent-context; then :; elif has other-engine; then echo unix:///other.sock; else echo unix:///run/docker.sock; fi ;;
   sha256sum) # The plan of a declared loss: the secret of the reservation, and then what proves it.
+    # A file has its real one.
+    [ "$#" = 0 ] || exec /usr/bin/sha256sum "$@"
     said=$(cat)
-    # Any other text has its real one.
-    [[ $said != "{"* ]] || { /usr/bin/sha256sum <<<"$said"; exit; }
     if ! has other-plan && [[ $said =~ ^[0-9a-f-]{36}$'\\n' && $said == *$'\\n'*$'\\n'*$'\\n'* ]]; then echo "0123456789ab0000  -"
     else echo "ffffffffffff0000  -"; fi ;;
   "docker compose")
@@ -714,7 +714,7 @@ export const runScript = async (
       ...(proved === null ||
       (existsSync(instance) &&
         proved ===
-          `${token} ${readFileSync(instance, "utf8").trim()} manifest ${releaseOf("chosen").digest}\n`)
+          `${token} ${readFileSync(instance, "utf8").trim()} ${releaseOf("chosen").digest}\n`)
         ? []
         : [`proof ${JSON.stringify(proved)}`]),
     ],
@@ -737,12 +737,15 @@ export type Run = {
 export type Step = { run: Run } | { call: string }
 
 const FLAGS = new Set(["--rm", "--init", "--read-only", "-d"])
+// The Docker that the block asked for once, and nothing else, by its name or by where it answers.
+const DAEMON =
+  /^docker (?:--context default (?=context inspect )|--host unix:\/\/\/run\/docker\.sock )/
 const textOf = ({ name, args }: Call): string =>
-  [name, ...args].join(" ").replace("docker --context default ", "docker ")
+  [name, ...args].join(" ").replace(DAEMON, "docker ")
 export const stepOf = (one: Call): Step => {
   const { name, args } = one
   const [context, value, verb] = args
-  if (name !== "docker" || context !== "--context" || value !== "default" || verb !== "run") {
+  if (name !== "docker" || !DAEMON.test(`docker ${context} ${value} `) || verb !== "run") {
     return { call: textOf(one) }
   }
   const run: Run = {
@@ -1114,7 +1117,10 @@ const applyDifference = (
     const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
     const file = at(`restoration/${id}.id`)
     const kept = readFileSync(file, "utf8").split("\n").slice(0, 3)
-    write(file, `${kept.join("\n")}\n`)
+    const { lines, manifest } = reservationOf(difference.reservation)
+    write(file, `${kept.join("\n")}\n${lines}`)
+    if (manifest === null) rmSync(at(`restoration/${id}.manifest`))
+    else write(at(`restoration/${id}.manifest`), manifest)
   } else if ("manifest" in difference) {
     if (difference.manifest === "missing") rmSync(at(MANIFEST))
     else {

@@ -1,4 +1,9 @@
-import { MIGRATIONS_HASH, type ManifestName } from "./runbook-release.ts"
+import {
+  boundLines,
+  MIGRATIONS_HASH,
+  type ManifestName,
+  type ReservationName,
+} from "./runbook-release.ts"
 import type { Run, Step } from "./runbook.ts"
 
 // The restoration runbook as data, written from what each step must achieve and not from the text of
@@ -149,6 +154,8 @@ const sign = (...command: string[]): Step[] =>
   job(R2, OPS, ["signing"], work("rw", "recompose"), ["dist/cli/erasure-recompose.js", ...command])
 
 const CLOSED = "origem protegida"
+const NOT_CONFIRMED = "não é o manifesto que o proprietário confirmou"
+const NOT_FINAL = "não é um manifesto final de produção"
 // Which instance of the new database the last check finished on.
 const VERIFIED = "WORK.verified"
 // The directory of every record, as the last argument of a command.
@@ -314,7 +321,26 @@ const stepsOf = (cycle: Cycle) => {
   }
 }
 
-export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
+// What every block asks before anything else: which Docker it is, and whether the reservation is whole.
+const FIRST_OF_ALL = [
+  call("docker context inspect --format {{.Endpoints.docker.Host}} default"),
+  call("sha256sum WORK.manifest"),
+]
+export const expectedRunbook = (cycle: Cycle): ExpectedStep[] =>
+  stepsOfRunbook(cycle).map((step) => ({
+    ...step,
+    calls: [
+      // The first block of all has no script yet, and the second makes the reservation.
+      ...(step.id === "script" ? [] : FIRST_OF_ALL.slice(0, step.id === "keys in memory" ? 1 : 2)),
+      ...step.calls,
+    ],
+  }))
+// A command that fails, counted from the first one that the block has of its own.
+const failsAt = (own: number) => ({
+  mark: "fail-at",
+  value: String(FIRST_OF_ALL.length + own),
+})
+const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
   const use = stepsOf(cycle)
   const { id } = cycle
   const { OLD, NEW, ORIGIN, SEAL, reserved, found, mine, allMine } = use
@@ -328,16 +354,14 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
     call(`docker ps -q ${service("postgres")} --filter health=healthy --filter volume=${NEW}`),
     ...composed(`run --rm --no-deps ${name}`),
   ]
-  // Which Docker, disk and path had the origin when it was reserved.
+  // Which disk and path had the origin when it was reserved.
   const placed = [
-    call(`docker context inspect --format {{.Endpoints.docker.Host}} default`),
     call(`docker volume inspect --format {{.Mountpoint}} ${OLD}`),
     call(`findmnt -n -o UUID -T state/volumes/${OLD}/_data`),
   ]
   // Every question that proves that the origin does not exist any more.
   const gone = [
     call("docker volume ls --quiet"),
-    call(`docker context inspect --format {{.Endpoints.docker.Host}} default`),
     call(`docker ps -aq --filter volume=${OLD}`),
     call("findmnt -n -o UUID -T state"),
   ]
@@ -359,8 +383,10 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
       id: "keys in memory",
       calls: [
         ...[reserved, found("container"), found("network"), found("volume")],
+        call("sha256sum home/release-manifest.json"),
         // Which Docker it is goes with the release, and again with the place of the origin.
-        ...[call("sha256sum"), placed[0]!, ...placed],
+        // The copy is what the reservation keeps, so it is read again before anything comes from it.
+        ...[...placed, call("sha256sum WORK.manifest.new")],
         call("stat -c %m KEYS"),
         call("mount -t ramfs -o mode=0700 portfolio-keys KEYS"),
         call("findmnt -n -o FSTYPE,OPTIONS -T KEYS"),
@@ -375,11 +401,12 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
           ...["WORK/local", "WORK/rejected", "KEYS", "KEYS/clear"],
           ...(isFirst ? ["RESTORATIONS", "ORIGINS"] : [])
         ),
-        ...{ "WORK.id": "600", "KEYS/.mounted": "600" },
+        ...{ "WORK.id": "600", "WORK.manifest": "600", "KEYS/.mounted": "600" },
         // From here on, the script of an earlier restoration changes nothing.
         ...holders(cycle.id, ...earlier),
       },
       syncs: [
+        ...["sync WORK.manifest.new", "sync RESTORATIONS"],
         ...["sync WORK.id.new", "sync RESTORATIONS"],
         ...[`sync ${CURRENT}.new`, "sync RESTORATIONS"],
       ],
@@ -720,7 +747,7 @@ type Difference =
   // Where the reservation says that the origin was; <path> is what it already says.
   | { place: string }
   // The reservation of a guide that did not keep the release in it.
-  | { reservation: "without a release" }
+  | { reservation: ReservationName }
   // What is in the place of the manifest, and whether the script was changed to confirm it.
   | { manifest: ManifestName | "missing"; isConfirmed?: boolean }
   // Somebody else created it, in another second. With the label "own", it has the one of this
@@ -963,10 +990,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
         ["the origin is there", []],
         ["the origin is lost", [{ clear: `volume/${OLD}` }, { clear: `volumes/${OLD}` }]],
         ["somebody created the origin again", [{ clear: `volume/${OLD}` }, { volume: OLD }]],
-        [
-          "Docker says nothing of the origin",
-          [{ mark: "silent-mountpoint" }, { mark: "silent-context" }],
-        ],
+        ["Docker says nothing of the origin", [{ mark: "silent-mountpoint" }]],
         ["the proof of the check is gone", [{ clear: `../restoration/${id}.verified` }]],
       ] as const
     ).map(
@@ -1005,7 +1029,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
           [{ mark: "blind", value: `${id}.released` }],
           "não deu para conferir",
         ],
-        ["Docker does not answer", [{ mark: "fail-at", value: "1" }], ""],
+        ["Docker does not answer", [failsAt(1)], ""],
       ] as const
     ).map(
       ([what, differences, prints]): Hazard => ({
@@ -1084,7 +1108,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       (failed): Hazard => ({
         id: `the loss is not declared when the question ${failed} has no answer`,
         ...{ after: "simulate the declared loss", step: "declare the loss", ...refused },
-        host: [{ mark: "fail-at", value: String(failed) }],
+        host: [failsAt(failed)],
       })
     ),
     {
@@ -1165,7 +1189,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     {
       id: "a declared loss is not declared again",
       ...{ after: "declare the loss", step: "declare the loss", host: [], succeeds: true },
-      ...{ prints: `a perda de ${OLD} já foi declarada`, without: /sha256sum/ },
+      ...{ prints: `a perda de ${OLD} já foi declarada`, without: /sha256sum$/ },
     },
     ...["origin still closed", "abandon", "keys in memory", "close the stack"].map(
       (step): Hazard => ({
@@ -1715,7 +1739,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       id: "a declared loss is not simulated again, only confirmed on the disk",
       ...{ after: "declare the loss", step: "simulate the declared loss", host: [] },
       ...{ succeeds: true, prints: `a perda de ${OLD} já foi declarada`, lacks: "nada mudou" },
-      ...{ without: /sha256sum|^date/, files: { "WORK.loss": undefined, "WORK.id": undefined } },
+      ...{ without: /sha256sum$|^date/, files: { "WORK.loss": undefined, "WORK.id": undefined } },
     },
     {
       id: "a check whose proof did not reach the disk does not end well",
@@ -1821,55 +1845,69 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     {
       id: "nothing is reserved when asking where the origin is fails after the right answer",
       ...{ after: "script", step: "keys in memory", ...refused, prints: afterAnswer("docker") },
-      host: [{ late: "docker", args: "context inspect", use: 2 }],
+      host: [{ late: "docker", args: "volume inspect --format {{.Mountpoint}}", use: 1 }],
     },
     // --- which release: one choice, before the first job, that nothing changes later
     ...(
       [
-        ["missing", false, "não deu para ler SCRIPT_HOME/release-manifest.json"],
-        ["other", false, "não é o manifesto que o proprietário confirmou"],
-        ["intermediate", true, "não é um manifesto final de produção"],
-        ["not sealed", true, "não é um manifesto final de produção"],
-        ["of staging", true, "não é um manifesto final de produção"],
-        ["without migrations", true, "não diz o hash das migrações"],
-        ...(["web", "api", "worker", "rum-gateway", "operations"] as const).flatMap(
-          (service) =>
-            [
-              [
-                service === "worker"
-                  ? (`tag of ${service}` as const)
-                  : (`without ${service}` as const),
-                true,
-                `não diz a imagem de ${service}`,
-              ],
-            ] as const
-        ),
+        ["missing", false, "não deu para ler home/release-manifest.json"],
+        ["other", false, NOT_CONFIRMED],
+        ["with lines left over", false, NOT_CONFIRMED],
+        ["with lines left over", true, NOT_FINAL],
+        ["in another form", true, NOT_FINAL],
+        ["with two answers for the api", true, NOT_FINAL],
+        ["with two answers for the hash", true, NOT_FINAL],
+        ["with the images again at the end", true, NOT_FINAL],
+        ["intermediate", true, NOT_FINAL],
+        ["not sealed", true, NOT_FINAL],
+        ["of staging", true, NOT_FINAL],
+        ["without migrations", true, NOT_FINAL],
+        ["without the worker", true, NOT_FINAL],
+        ["with a tag for the api", true, NOT_FINAL],
       ] as const
     ).map(
       ([manifest, isConfirmed, prints]): Hazard => ({
-        id: `nothing is reserved with a manifest that is ${manifest}`,
+        id: `nothing is reserved with a manifest that is ${manifest}${isConfirmed ? ", even if confirmed" : ""}`,
         ...{ after: "script", step: "keys in memory", ...refused },
-        ...{ host: [{ manifest, isConfirmed }], prints: prints.replace("SCRIPT_HOME/", "home/") },
+        ...{ host: [{ manifest, isConfirmed }], prints },
       })
     ),
-    ...(["cat", "sha256sum"] as const).map(
-      (late): Hazard => ({
-        id: `nothing is reserved when ${late} fails after the right answer about the manifest`,
-        ...{ after: "script", step: "keys in memory", ...refused, prints: "não deu para ler" },
-        host: [{ late, args: late === "cat" ? "release-manifest.json" : "", use: 1 }],
-      })
+    ...(["cat", "sha256sum"] as const).flatMap((late) =>
+      (
+        [
+          ["the manifest", "script", "keys in memory", "home/release-manifest.json"],
+          ["the reservation", "close the origin", "list the sets", ".manifest"],
+        ] as const
+      ).map(
+        ([what, after, step, args]): Hazard => ({
+          id: `"${step}" is refused when ${late} fails after the right answer about ${what}`,
+          ...{ after, step, ...refused, prints: "não deu para ler" },
+          host: [{ late, args, use: 1 }],
+        })
+      )
     ),
     {
-      id: "nothing is reserved in a total loss without knowing which Docker it is, with the manifest",
-      ...{ after: "script", step: "keys in memory", ...refused },
-      ...{ host: [...lost, { mark: "silent-context" }], prints: "não disse onde atende" },
+      id: "a reservation whose copy of the manifest is not the confirmed one is not made",
+      ...{ after: "script", step: "keys in memory", succeeds: false, without: /^mount/ },
+      host: [{ late: "sha256sum", args: ".manifest.new", use: 1 }],
+      ...{
+        prints: "não deu para ler",
+        files: { "WORK.id": undefined, "WORK.manifest": undefined },
+      },
+    },
+    {
+      id: "a copy of the manifest left by a claim that stopped does not get in the way of the next one",
+      ...{ after: "script", step: "keys in memory", succeeds: true },
+      host: ["manifest", "manifest.new"].map((name) => ({
+        ...{ mark: `../restoration/${id}.${name}`, value: "x" },
+      })),
+      files: { "WORK.id": "600", "WORK.manifest.new": null },
     },
     // Another release with the same migrations would be as healthy, and nothing else would tell it.
     ...(
       [
         ["files of the owner", "keys in memory", undefined],
         ["load", "migrate and simulate the merge", /api-image .*migrate\.js/],
-        ["simulate the load", "load", /ops-image .*load --confirm/],
         ["owner", "verify", /ops-image .*verify/],
         ["simulate the registration", "register", /ops-image .*register/],
       ] as const
@@ -1883,47 +1921,153 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     ...(
       [
         ["files of the owner", "keys in memory", []],
-        ["simulate the load", "load", []],
-        ["load", "migrate and simulate the merge", []],
-        ["verify", "free the new volume", []],
-        ["free the new volume", "release", [{ env: envOf(NEW) }]],
+        ["close the origin", "list the sets", []],
         ["release", "release", []],
-        ["directory of the origin", "register", []],
         ["register", "stale process file", []],
+      ] as const
+    ).map(
+      ([after, step, host]): Hazard => ({
+        id: `"${step}" after "${after}" is refused when the script confirms another release`,
+        ...{ after, step, ...refused, prints: "danificada, ou é de outra versão" },
+        host: [...host, { manifest: "other", isConfirmed: true }],
+      })
+    ),
+    // A part of the reservation that is not like the rest is damage, and never an earlier guide: every
+    // block stops before it does anything, also the ones that give up.
+    ...(
+      [
+        ...(
+          [
+            "with the api of another release",
+            "with the hash of another release",
+            "cut after the Docker",
+            "without its lines",
+            "without its manifest",
+            "with another manifest",
+          ] as const
+        ).map((reservation) => [reservation, "close the origin", "list the sets", []] as const),
+        ...(
+          [
+            ["files of the owner", "keys in memory", []],
+            ["files of the owner", "close the stack", []],
+            ["load", "back to the origin", []],
+            ["load", "abandon", []],
+            [
+              "free the new volume",
+              "release",
+              [{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
+            ],
+          ] as const
+        ).map(
+          ([after, step, host]) => ["with the api of another release", after, step, host] as const
+        ),
+      ] as const
+    ).map(
+      ([reservation, after, step, host]): Hazard => ({
+        id: `"${step}" after "${after}" does nothing with a reservation ${reservation}`,
+        ...{ after, step, host: [...host, { reservation }], ...refused },
+        ...{ prints: "danificada", lacks: "não fixou uma versão" },
+      })
+    ),
+    // The name of the context is not the Docker: what counts is where it answers, once for each block.
+    ...(
+      [
+        ["close the origin", "list the sets", []],
+        ["files of the owner", "keys in memory", []],
+        ["simulate the load", "load", []],
+        ["load", "abandon", []],
+        [
+          "free the new volume",
+          "release",
+          [{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
+        ],
+        ["declare the loss", "declare the loss", []],
       ] as const
     ).flatMap(([after, step, host]): Hazard[] =>
       (
         [
-          ["the script confirms another release", { manifest: "other", isConfirmed: true }],
-          ["the reservation has no release", { reservation: "without a release" }],
+          ["another Docker answers", "other-engine", "é outro Docker, e não o da reserva"],
+          ["nobody says which Docker it is", "silent-context", "não disse onde atende"],
         ] as const
-      ).map(([what, difference]) => ({
-        id: `"${step}" after "${after}" is refused when ${what}`,
-        ...{ after, step, host: [...host, difference], succeeds: false },
-        prints: "manifest" in difference ? "reservou outra versão" : "não fixou uma versão",
-        without: /(?:api|ops)-image|registry\.test|^docker (?:stop|rm)|^systemctl (?!show)|^mount/,
-        files: { "WORK.id": undefined, "WORK.released": undefined },
+      ).map(([what, mark, prints]) => ({
+        id: `"${step}" after "${after}" does nothing when ${what}`,
+        ...{ after, step, host: [...host, { mark }], ...refused, prints },
       }))
     ),
-    // Whoever began before the release was kept can still give up before the switch.
+    {
+      id: "a context that points to another Docker in the middle of a block changes nothing",
+      ...{ after: "simulate the load", step: "load", host: [], succeeds: true },
+      typed: ["stage load", ': > "$RUNBOOK_ROOT/state/other-engine"; stage load'],
+      ...{ calls: /ops-image .*load --confirm/, without: /unix:/ },
+    },
+    {
+      id: "the same Docker goes on under another name",
+      ...{ after: "close the origin", step: "list the sets", succeeds: true },
+      ...{ host: [{ edit: ["CTX=default", "CTX=other"] }], calls: /ops-image/ },
+    },
+    {
+      id: "a declared loss of an earlier guide is not told on another Docker",
+      ...{ after: "simulate the declared loss", step: "simulate the declared loss", ...refused },
+      host: [{ reservation: "of an earlier guide" }, { mark: "other-engine" }],
+      prints: "é outro Docker, e não o da reserva, unix:///run/docker.sock",
+    },
+    {
+      id: "no job runs without a reservation",
+      ...{ after: "close the origin", step: "list the sets", ...refused },
+      ...{
+        host: [{ clear: `../restoration/${id}.id` }],
+        prints: "não existe ou não fixou uma versão",
+      },
+    },
+    {
+      id: "nothing runs when reading what the reservation chose fails after the right answer",
+      ...{ after: "close the origin", step: "list the sets", ...refused },
+      ...{ host: [{ late: "tail", args: `${id}.id`, use: 1 }], prints: `não deu para ler WORK.id` },
+    },
+    {
+      id: "nothing is reserved in a total loss without knowing which Docker it is",
+      ...{ after: "script", step: "keys in memory", ...refused },
+      ...{ host: [...lost, { mark: "silent-context" }], prints: "não disse onde atende" },
+    },
+    // Whoever began before the release was kept can only give up, and only before the switch.
     ...(
       [
-        ["load", "back to the origin", []],
-        ["load", "abandon", []],
-        ["simulate the declared loss", "declare the loss", []],
+        ["files of the owner", "keys in memory", []],
+        ["close the origin", "list the sets", []],
+        ["simulate the load", "load", []],
+        ["verify", "free the new volume", []],
+        ["free the new volume", "release", [{ env: envOf(NEW) }]],
+        ["release", "release", []],
+        ["simulate the registration", "register", []],
+        ["register", "stale process file", []],
+      ] as const
+    ).map(
+      ([after, step, host]): Hazard => ({
+        id: `"${step}" after "${after}" is refused for a reservation of an earlier guide`,
+        ...{ after, step, host: [...host, { reservation: "of an earlier guide" }] },
+        ...{ succeeds: false, prints: "não fixou uma versão" },
+        without: /(?:api|ops)-image|registry\.test|^docker (?:stop|rm)|^systemctl (?!show)|^mount/,
+        files: { "WORK.id": undefined, "WORK.released": undefined },
+      })
+    ),
+    ...(
+      [
+        ["load", "back to the origin"],
+        ["load", "abandon"],
+        ["simulate the declared loss", "declare the loss"],
       ] as const
     ).map(
       ([after, step]): Hazard => ({
-        id: `"${step}" goes on for a reservation without a release`,
-        ...{ after, step, host: [{ reservation: "without a release" }], succeeds: true },
+        id: `"${step}" goes on for a reservation of an earlier guide`,
+        ...{ after, step, host: [{ reservation: "of an earlier guide" }], succeeds: true },
       })
     ),
     {
-      id: "after the switch, a reservation without a release keeps the new database and its instant",
+      id: "after the switch, a reservation of an earlier guide keeps the new database and its instant",
       ...{ after: "free the new volume", step: "release", ...refused, unitFile: "masked" },
       host: [
         ...[{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
-        { reservation: "without a release" },
+        { reservation: "of an earlier guide" },
       ],
       prints: "não fixou uma versão",
     },
@@ -2052,7 +2196,10 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     {
       id: "a volume that lost its proof waits until the active volume is the origin again",
       ...{ after: "free the new volume", step: "new database", ...refused },
-      ...{ host: [{ env: envOf(NEW) }, { clear: proof }], prints: "desfaça as duas linhas" },
+      ...{
+        host: [{ env: envOf(NEW) }, { clear: proof }],
+        prints: "desfaça antes o que o passo 8 mudou nele",
+      },
     },
     {
       id: "nothing runs on the new database while the proof cannot be taken away",
@@ -2232,13 +2379,13 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       host: [
         ...[{ volume: other }, { mark: "service-postgres", value: other }],
         // The second question: which container is the database.
-        { mark: "fail-at", value: "2" },
+        failsAt(2),
       ],
     },
     {
       id: "a loss is not taken for granted when Docker does not answer",
       ...{ after: "files of the owner", step: "close the stack", ...refused },
-      host: [...lostHost, { mark: "fail-at", value: "1" }],
+      host: [...lostHost, failsAt(1)],
     },
     {
       id: "a container on the origin stops every stage",
@@ -2296,7 +2443,13 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
     {
       id: "a reservation without its secret proves nothing",
       ...{ after: "new database", step: "new database", ...refused, prints: "não deu para ler" },
-      host: [...lostHost, { mark: `../restoration/${id}.id`, value: `\n${OLD} yes lost\n-` }],
+      host: [
+        ...lostHost,
+        {
+          mark: `../restoration/${id}.id`,
+          value: `\n${OLD} yes lost\n-\n${boundLines().trimEnd()}`,
+        },
+      ],
     },
     {
       id: "a new volume that is not there is not free",

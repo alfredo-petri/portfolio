@@ -15,6 +15,7 @@ import {
 } from "./testing/runbook-evidence.ts"
 import { GUARDS, rejectionsOf } from "./testing/runbook-guards.ts"
 import {
+  functionsOf,
   CLASSES,
   classifiedOf,
   countsOf,
@@ -121,7 +122,7 @@ describe(
       // Nothing sets these again, so the guard is blind and a scenario has to tell.
       ["harmful", "found: without the word: local «kind=$1»"],
       ["harmful", "service: without: local name=$1"],
-      ["harmful", "in_origin: without the word: local access=$1 «program=$2» fixed image"],
+      ["harmful", "in_origin: without the word: local access=$1 «program=$2» image"],
       [
         "harmful",
         "active_volume: without the word: local «file=/etc/portfolio/portfolio.env» name=",
@@ -228,6 +229,20 @@ const everyOf = (job: Job): readonly Scenario[] => everyScenarioOf(job, simulate
 const ids = (list: readonly Classified[]): string[] => list.map(({ id }) => id).sort()
 const jobsIn = (name: MutantClass): Job[] => jobs.filter((job) => job.class === name)
 const sampled = [...oneIn(20, jobsIn("harmful")), ...oneIn(20, jobsIn("equivalent"))]
+
+describe("functions of the script that a test runs alone", () => {
+  const names = ["refuse", "dk", "chosen", "in_origin", "origin_empty"]
+  it("gives them as the guide has them, and stops when one of their calls is missing", () => {
+    const text = functionsOf(guide, names, ["after_switch"])
+    for (const name of names) expect(text).toMatch(new RegExp(`^${name}\\(\\) \\{`, "m"))
+    expect(() => functionsOf(guide, names)).toThrow("in_origin also calls after_switch")
+    for (const left of ["refuse", "dk", "chosen", "in_origin"]) {
+      const others = names.filter((name) => name !== left)
+      expect(() => functionsOf(guide, others, ["after_switch"]), left).toThrow(`also calls ${left}`)
+    }
+    expect(() => functionsOf(guide, ["bound"])).toThrow("the script has no function bound")
+  })
+})
 
 describe("scenarios of a mutant", { timeout: 30_000 }, () => {
   it("has at least one for each mutant that runs, and never the same one twice", () => {

@@ -12,7 +12,7 @@ import {
   manifestOf,
   MIGRATIONS_HASH,
   releaseOf,
-  type ManifestName,
+  WRONG_MANIFESTS,
 } from "./testing/runbook-release.ts"
 
 // The runbook has no format of its own for a release: what the owner confirms is the digest that the
@@ -57,11 +57,7 @@ describe("release of the restoration runbook (Spec 004, 4.2 and 8.2)", () => {
   })
 
   it("has no wrong manifest that the validator would seal", () => {
-    const wrong: ManifestName[] = [
-      ...(["not sealed", "of staging", "without migrations"] as const),
-      ...(["without api", "tag of api", "without operations", "tag of operations"] as const),
-    ]
-    for (const name of wrong) {
+    for (const name of WRONG_MANIFESTS) {
       expect([name, verify(manifestOf(name).manifest, "chosen").status]).toEqual([name, 1])
     }
   })

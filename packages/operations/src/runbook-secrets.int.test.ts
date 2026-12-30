@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url"
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 
-import { readRunbook } from "./testing/runbook.ts"
+import { functionsOf } from "./testing/runbook-mutants.ts"
 
 const SENTINEL = "SENTINEL"
 const guide = readFileSync(
@@ -18,23 +18,15 @@ const guide = readFileSync(
 // When a version stops repeating a line, its control below fails, and the guide can be simpler.
 describe("secrets in what Docker says of the files of the host (Spec 004, 8.2)", () => {
   let root: string
-  const script = readRunbook(guide).sh[0]!
-  const functionOf = (name: string): string => {
-    const found = new RegExp(`^${name}\\(\\) \\{(?:.*\\}|[^]*?\\n\\})`, "m").exec(script)
-    if (!found) throw new Error(`the guide has no function ${name}`)
-    return found[0]
-  }
   const bash = (text: string, ...args: string[]) => {
-    const names = ["refuse", "exists", "absent", "compose", "compose_refused", "env_ok"]
-    const functions = names
-      .map(functionOf)
-      .join("\n")
+    const names = ["dk", "refuse", "exists", "absent", "compose", "compose_refused", "env_ok"]
+    const functions = functionsOf(guide, names)
       .replaceAll("/etc/portfolio", join(root, "etc"))
       .replaceAll("/opt/portfolio/infra/compose/compose.production.yml", join(root, "compose.yml"))
       .replaceAll("/opt/portfolio", root)
     const { status, stdout, stderr } = spawnSync(
       "bash",
-      ["-c", `STACK=p\ndk() { docker "$@"; }\n${functions}\n${text}`, "bash", ...args],
+      ["-c", `STACK=p\nENDPOINT=unix:///nonexistent.sock\n${functions}\n${text}`, "bash", ...args],
       {
         encoding: "utf8",
         timeout: 60_000,
