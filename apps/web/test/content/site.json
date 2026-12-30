@@ -7,7 +7,7 @@
       },
       {
         "kind": "linkedin",
-        "url": "https://example.com/fictional-profile"
+        "url": "https://example.com/fictional-profile-fixture-7c1e90-site"
       },
       {
         "kind": "github",
@@ -21,7 +21,7 @@
       },
       {
         "kind": "linkedin",
-        "url": "https://example.com/fictional-profile"
+        "url": "https://example.com/fictional-profile-fixture-7c1e90-site"
       },
       {
         "kind": "github",
@@ -35,13 +35,13 @@
   },
   "privacyNotice": {
     "en": {
-      "stored": "Fictional notice: name, address and message of a test.",
+      "stored": "Fictional notice: name, address and message of a test. (fixture-7c1e90-site)",
       "purpose": "Fictional purpose: to test this page.",
       "retention": "Fictional retention: until the test ends.",
       "erasure": "Fictional erasure: nobody has to be asked."
     },
     "pt-BR": {
-      "stored": "Aviso fictício: nome, endereço e mensagem de um teste.",
+      "stored": "Aviso fictício: nome, endereço e mensagem de um teste. (fixture-7c1e90-site)",
       "purpose": "Finalidade fictícia: testar esta página.",
       "retention": "Retenção fictícia: até o fim do teste.",
       "erasure": "Eliminação fictícia: não é preciso pedir a ninguém."

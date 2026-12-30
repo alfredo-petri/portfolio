@@ -18,7 +18,7 @@ import { PAGES_FILE, readPages } from "../server/pages.ts"
 import { sitemap } from "../server/sitemap.ts"
 import { addAboutPage, biography, copyApp, derive, writeContent } from "../test/app-copy.ts"
 import { type emptyContent, experienceItem, projectItem } from "../test/content.ts"
-import { INVENTED } from "../test/test-content.ts"
+import { digestsOf, serializeDigests, TEST_CONTENT_SENTINEL } from "../content/origin.ts"
 
 const TMP = mkdtempSync(join(tmpdir(), "web-content-"))
 const ORIGIN = "https://alfredopetri.dev.br"
@@ -247,6 +247,17 @@ const filesOf = (root: string): Map<string, Buffer> =>
       .map((path) => [relative(root, path), readFileSync(path)])
   )
 
+const FILES = ["profile", "experience", "projects", "site"] as const
+const checkedOut = (app: string) => {
+  const text = (file: string) => readFileSync(join(app, "content", `${file}.json`), "utf8")
+  return {
+    profile: text("profile"),
+    experience: text("experience"),
+    projects: text("projects"),
+    site: text("site"),
+  }
+}
+
 describe("builds with the test content (CA-40)", () => {
   it("only add one mark to each page, and leave nothing for the real build that follows", () => {
     const app = copyApp(join(TMP, "test-then-real"))
@@ -262,7 +273,7 @@ describe("builds with the test content (CA-40)", () => {
     expect(test.status, test.output).toBe(0)
     // The result of the validation tells the source: nothing is missing in this one.
     expect(test.output).not.toContain("no content in")
-    expect(test.output).not.toMatch(INVENTED)
+    expect(test.output).not.toContain(TEST_CONTENT_SENTINEL)
     const marked = filesOf(join(app, "dist"))
     expect(marked.has(`server/${TEST_CONTENT_MARK}`)).toBe(true)
     expect([...marked.keys()].filter((file) => file !== `server/${TEST_CONTENT_MARK}`)).toEqual([
@@ -288,7 +299,7 @@ describe("builds with the test content (CA-40)", () => {
     for (const [file, bytes] of after) {
       if (file.startsWith("client/")) expect(bytes.equals(before.get(file) ?? bytes)).toBe(true)
       const text = bytes.toString("utf8")
-      expect(text, file).not.toMatch(INVENTED)
+      expect(text, file).not.toContain(TEST_CONTENT_SENTINEL)
       expect(text, file).not.toContain(CONTENT_SOURCE)
       if (file.endsWith(".css")) expect(text, file).not.toContain(UTILITY_CLASS)
     }
@@ -302,6 +313,91 @@ describe("builds with the test content (CA-40)", () => {
       projects: [projectItem({ id, text: { en: text, "pt-BR": null } })],
     })
     expect(status, output).toBe(0)
+  }, 90_000)
+
+  it("show the mark of the four test files where a page has the content, and never in the real one", () => {
+    // No page has the whole content yet, so this one proves that the search would find it.
+    const showContent = (app: string) => {
+      const page = join(app, "src/pages/index.astro")
+      writeFileSync(
+        page,
+        `---\nimport { files } from "@/content"\n${readFileSync(page, "utf8").replace("---\n", "")}<pre>{Object.values(files)}</pre>`
+      )
+    }
+    const marksIn = (app: string) => {
+      const found = new Set<string>()
+      for (const bytes of filesOf(join(app, "dist")).values()) {
+        const marks = new RegExp(`${TEST_CONTENT_SENTINEL}\\w+`, "g")
+        for (const [mark] of bytes.toString("latin1").matchAll(marks)) found.add(mark)
+      }
+      return [...found].sort()
+    }
+    const app = copyApp(join(TMP, "shown-content"), {
+      projects: [projectItem({ links: { live: "https://example.com/fictional-atlas" } })],
+    })
+    showContent(app)
+    const real = runBuild(app)
+    expect(real.status, real.output).toBe(0)
+    expect(real.html("index.html")).toContain("https://example.com/fictional-atlas")
+    expect(marksIn(app)).toEqual([])
+
+    mountTestContent(app)
+    const test = runBuild(app, TEST_BUILD)
+    expect(test.status, test.output).toBe(0)
+    expect(marksIn(app)).toEqual(
+      ["experience", "profile", "projects", "site"].map((file) => TEST_CONTENT_SENTINEL + file)
+    )
+  }, 180_000)
+
+  it("take the content of the checkout, and stop when a file changes on the way", () => {
+    const own = biography(["en"])
+    const app = copyApp(join(TMP, "transport"), own)
+    const files = checkedOut(app)
+    const extra = { WEB_CONTENT_SHA256: serializeDigests(digestsOf(files)) }
+    const control = runBuild(app, { extra })
+    expect(control.status, control.output).toBe(0)
+    rmSync(join(app, "dist"), { recursive: true })
+    for (const file of FILES) {
+      const path = join(app, "content", `${file}.json`)
+      const texts = [
+        readFileSync(join(app, `test/content/${file}.json`), "utf8"),
+        `${files[file]} `,
+      ]
+      for (const text of texts) {
+        writeFileSync(path, text)
+        const { status, output } = runBuild(app, { extra })
+        expect(status, file).not.toBe(0)
+        expect(output).toMatch(
+          new RegExp(`(?:Test content was read|not the one of the checkout).*: ${file}\\.json`)
+        )
+        expect(existsSync(join(app, "dist/client/index.html"))).toBe(false)
+      }
+      writeFileSync(path, files[file])
+    }
+  }, 180_000)
+
+  it("stop when the pages are built from another file than the one that was checked", () => {
+    const app = copyApp(join(TMP, "exchanged-later"))
+    // Whatever serves it: here, a plugin that reads one of the test files in its place.
+    const config = join(app, "astro.config.ts")
+    derive(
+      config,
+      config,
+      "plugins: [tailwindcss()",
+      `plugins: [{
+        name: "exchange",
+        enforce: "pre",
+        load: (id) =>
+          id.endsWith("/content/profile.json?raw")
+            ? \`export default \${JSON.stringify(readFileSync("test/content/profile.json", "utf8"))}\`
+            : undefined,
+      }, tailwindcss()`
+    )
+    const { status, output } = runBuild(app)
+    expect(status).not.toBe(0)
+    expect(output).toContain("The pages were built from other content: profile.json")
+    expect(output).not.toContain(TEST_CONTENT_SENTINEL)
+    expect(existsSync(join(app, "dist/client/index.html"))).toBe(false)
   }, 90_000)
 
   it("read one source only: a defect in the other one changes nothing", () => {
@@ -372,7 +468,7 @@ describe("builds with the test content (CA-40)", () => {
       expect(status).not.toBe(0)
       expect(output).toContain(problem)
       expect(output).not.toMatch(/SENTINEL/)
-      expect(output).not.toMatch(INVENTED)
+      expect(output).not.toContain(TEST_CONTENT_SENTINEL)
       expect(existsSync(join(app, "dist/client/index.html"))).toBe(false)
     },
     90_000

@@ -8,13 +8,13 @@
       "en": {
         "organization": "Fictional Harbor Company",
         "role": "Senior engineer in a fictional team",
-        "summary": "Invented work for the fictional Harbor product.",
+        "summary": "Invented work for the fictional Harbor product. (fixture-7c1e90-experience)",
         "results": ["Fictional result that no company measured.", "Second fictional result."]
       },
       "pt-BR": {
         "organization": "Empresa Fictícia Harbor",
         "role": "Engenheiro sênior de um time fictício",
-        "summary": "Trabalho inventado para o produto fictício Harbor.",
+        "summary": "Trabalho inventado para o produto fictício Harbor. (fixture-7c1e90-experience)",
         "results": ["Resultado fictício que nenhuma empresa mediu.", "Segundo resultado fictício."]
       }
     }
@@ -28,13 +28,13 @@
       "en": {
         "organization": "Fictional Orchard Company",
         "role": "Engineer in a fictional team",
-        "summary": "Invented work for the fictional Orchard product.",
+        "summary": "Invented work for the fictional Orchard product. (fixture-7c1e90-experience)",
         "results": ["Fictional result that no company measured.", "Second fictional result."]
       },
       "pt-BR": {
         "organization": "Empresa Fictícia Orchard",
         "role": "Engenheiro de um time fictício",
-        "summary": "Trabalho inventado para o produto fictício Orchard.",
+        "summary": "Trabalho inventado para o produto fictício Orchard. (fixture-7c1e90-experience)",
         "results": ["Resultado fictício que nenhuma empresa mediu.", "Segundo resultado fictício."]
       }
     }
@@ -48,13 +48,13 @@
       "en": {
         "organization": "Fictional Lantern Company",
         "role": "Junior engineer in a fictional team",
-        "summary": "Invented work for the fictional Lantern product.",
+        "summary": "Invented work for the fictional Lantern product. (fixture-7c1e90-experience)",
         "results": ["Fictional result that no company measured.", "Second fictional result."]
       },
       "pt-BR": {
         "organization": "Empresa Fictícia Lantern",
         "role": "Engenheiro júnior de um time fictício",
-        "summary": "Trabalho inventado para o produto fictício Lantern.",
+        "summary": "Trabalho inventado para o produto fictício Lantern. (fixture-7c1e90-experience)",
         "results": ["Resultado fictício que nenhuma empresa mediu.", "Segundo resultado fictício."]
       }
     }

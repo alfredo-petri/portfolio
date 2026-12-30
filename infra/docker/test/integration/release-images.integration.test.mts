@@ -40,8 +40,9 @@ import {
   type ReleaseImages,
   type ReleaseService,
 } from "../../../../scripts/release-manifest.mts"
-import { distinctiveTextsOf } from "../../../../apps/web/src/content/origin.ts"
+import { TEST_CONTENT_SENTINEL } from "../../../../apps/web/src/content/origin.ts"
 import { TEST_CONTENT_MARK } from "../../../../apps/web/src/server/content-mark.ts"
+import { checkoutContentSha256 } from "../../../../scripts/release-content.mts"
 import { releaseImageProblem } from "../../../deploy/image-content.mts"
 import { runReleaseCleanup } from "../../../../scripts/release-cleanup.mts"
 import { scanImage } from "../../../../scripts/release-scan.mts"
@@ -73,6 +74,7 @@ import {
   waitFor,
   type Registry,
 } from "../helpers/containers.mts"
+import { blobsWithText } from "../helpers/layers.mts"
 
 const SERVICES: readonly ReleaseService[] = ["web", "api", "worker", "rum-gateway", "operations"]
 const TARGETS: Record<ReleaseService, string> = {
@@ -89,15 +91,6 @@ const UIDS: Record<ReleaseService, number> = {
   "rum-gateway": 10004,
   operations: 10005,
 }
-// What a page of the image with test content could show, and no other one.
-const TEST_TEXTS = [
-  '<meta name="content-source"',
-  ...["profile", "experience", "projects", "site"].flatMap((file) =>
-    distinctiveTextsOf(
-      JSON.parse(readFileSync(join(ROOT, `apps/web/test/content/${file}.json`), "utf8"))
-    )
-  ),
-]
 const FIXTURE_COMMIT = "a".repeat(40)
 const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
 const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
@@ -448,11 +441,20 @@ describe(
             `CI_RUN_REF=${buildArgs.ciRunRef}`,
             "--build-arg",
             `DESCRIPTOR_SHA256=${releaseDescriptorSha256}`,
+            "--build-arg",
+            `WEB_CONTENT_SHA256=${checkoutContentSha256(ROOT)}`,
             "-f",
             join(ROOT, "docker/Dockerfile"),
             ROOT,
           ])
           extractOciArchive(ociArchive, layout)
+          // CA-40: the mark of the test files is in no layer, not even hidden by a later one.
+          assert.deepEqual(blobsWithText(layout, TEST_CONTENT_SENTINEL), [], service)
+          assert.notDeepEqual(
+            blobsWithText(layout, "etc/debian_version"),
+            [],
+            "it reads the layers"
+          )
           const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as Record<string, unknown>
           const digest = String(metadata["containerimage.digest"] ?? "")
           assert.match(digest, /^sha256:[0-9a-f]{64}$/)
@@ -899,8 +901,8 @@ describe(
           "run",
           "--rm",
           "--read-only",
-          "-e",
-          `TEST_TEXTS=${TEST_TEXTS.join("\n")}`,
+          // The same search finds them where they are.
+          ...["-v", `${join(ROOT, "apps/web/test/content")}:/control:ro`],
           "--entrypoint",
           "sh",
           ref,
@@ -915,10 +917,9 @@ describe(
             service === "web"
               ? "test -f /app/dist/client/index.html && test -f /app/dist/server/main.js && test -f /app/dist/server/entry.mjs && echo web-build"
               : "echo web-build-na",
-            // CA-40: neither the marks nor a text of the test files, in any file of the web.
-            service === "web"
-              ? `if test -e /app/dist/server/${TEST_CONTENT_MARK} || printf '%s\\n' "$TEST_TEXTS" | grep -RlaF -f - /app/dist; then echo test-content; else echo own-content; fi`
-              : "echo content-na",
+            // CA-40: no mark of the test content in any file of the image.
+            `if test -e /app/dist/server/${TEST_CONTENT_MARK} || grep -RlaF -e '${TEST_CONTENT_SENTINEL}' -e '<meta name="content-source"' /app; then echo test-content; else echo own-content; fi`,
+            `test "$(grep -lF '${TEST_CONTENT_SENTINEL}' /control/*.json | wc -l)" -eq 4 && echo control-found`,
           ].join("; "),
         ]).stdout
         assert.match(listing, /no-src/)
@@ -929,7 +930,8 @@ describe(
         assert.match(listing, /no-typescript/)
         assert.match(listing, /no-seam/)
         assert.match(listing, service === "web" ? /web-build/ : /web-build-na/)
-        assert.match(listing, service === "web" ? /own-content/ : /content-na/)
+        assert.match(listing, /own-content/)
+        assert.match(listing, /control-found/)
         if (service === "api" || service === "worker") {
           assert.match(listing, /migrations/)
         }

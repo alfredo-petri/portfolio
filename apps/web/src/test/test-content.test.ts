@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest"
 
 import { missingContent, navigationLinks, sitePages } from "../content/pages.ts"
 import { LOCALES, ROUTE_IDS } from "../i18n/routes.ts"
-import { INVENTED, readTestContent, TEST_CONTENT } from "./test-content.ts"
+import { TEST_CONTENT_SENTINEL } from "../content/origin.ts"
+import { INVENTED, readTestContent, TEST_CONTENT, testContentFiles } from "./test-content.ts"
 
 // The files never change by themselves, so neither does the month that validates them.
 const content = readTestContent(new Date("2026-12-29T12:00:00Z"))
@@ -45,6 +46,25 @@ describe("test content (RG8)", () => {
     expect(new Set(projects.map(({ featured }) => featured))).toEqual(new Set([true, false]))
     expect(experience.length).toBeGreaterThan(2)
     expect(experience.filter(({ end }) => end === null)).toHaveLength(1)
+  })
+
+  it("has the mark of its file in every item and language, so that no part goes unnoticed", () => {
+    const { profile, experience, projects, site } = content
+    for (const [file, parts] of Object.entries({
+      profile: Object.values(profile),
+      experience: experience.flatMap(({ text }) => Object.values(text)),
+      projects: projects.flatMap(({ text }) => Object.values(text)),
+      site: [...Object.values(site.channels), ...Object.values(site.privacyNotice)],
+    })) {
+      expect(parts.length, file).toBeGreaterThan(1)
+      for (const part of parts) {
+        expect(JSON.stringify(part), file).toContain(`${TEST_CONTENT_SENTINEL}${file}`)
+      }
+    }
+    for (const [file, text] of Object.entries(testContentFiles())) {
+      const marks = text.match(new RegExp(`${TEST_CONTENT_SENTINEL}\\w+`, "g")) ?? []
+      expect(new Set(marks), file).toEqual(new Set([`${TEST_CONTENT_SENTINEL}${file}`]))
+    }
   })
 
   it("is visibly invented in every text and only leads to reserved addresses", () => {

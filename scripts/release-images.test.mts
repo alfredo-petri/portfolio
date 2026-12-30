@@ -151,7 +151,13 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.deepEqual(stage("web-test-content"), { from: "scratch", body: "" })
     const mount =
       "RUN --mount=type=bind,from=web-test-content,target=/src/apps/web/content \\\n    WEB_CONTENT=test \\\n    "
-    const real = stage("build").body
+    // The real one also says which files the checkout has, and refuses any other.
+    const checkout = 'ARG WEB_CONTENT_SHA256\nRUN test -n "$WEB_CONTENT_SHA256"\n'
+    const reference = '    WEB_CONTENT_SHA256="$WEB_CONTENT_SHA256" \\\n'
+    const whole = stage("build").body
+    assert.ok(whole.startsWith(checkout), whole)
+    assert.ok(whole.includes(reference), whole)
+    const real = whole.replace(checkout, "").replace(reference, "")
     const test = stage("build-web-test-content").body
     assert.ok(test.startsWith(mount), test)
     assert.equal(
@@ -159,7 +165,15 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
       real,
       "both builds differ only in the source of the content and in the packages"
     )
-    assert.equal(dockerfile.match(/WEB_CONTENT/g)?.length, 1)
+    assert.equal(dockerfile.match(/WEB_CONTENT=/g)?.length, 1)
+    assert.doesNotMatch(test, /WEB_CONTENT_SHA256/)
+    // Every build of the release gives them, from the commit.
+    for (const path of [
+      "infra/docker/test/integration/release-images.integration.test.mts",
+      "infra/compose/test/helpers/fixture.mts",
+    ]) {
+      assert.match(read(path), /WEB_CONTENT_SHA256(?:: |=\$\{)checkoutContentSha256\(ROOT\)/, path)
+    }
 
     const packaging =
       "RUN node scripts/release-runtime.mts --package @portfolio/web --target /runtime/app"

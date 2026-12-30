@@ -8,7 +8,7 @@ import type { SiteContent } from "../content/schema.ts"
 /** The files that only the image with test content is built from. */
 export const TEST_CONTENT = resolve(import.meta.dirname, "../../test/content")
 
-/** Every text of those files has one of these words, so that finding none proves their absence. */
+/** Every text of those files has one of these words, for the people who read the pages. */
 export const INVENTED = /fictional|fict[ií]ci/i
 
 export const testContentFiles = (): ContentFiles => {

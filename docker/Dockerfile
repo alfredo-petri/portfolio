@@ -72,9 +72,13 @@ RUN node scripts/release-descriptor.mts verify-build \
     --descriptor-sha256 "$DESCRIPTOR_SHA256"
 
 FROM verified AS build
+# The content of the commit, taken before the context was copied: the web build refuses any other.
+ARG WEB_CONTENT_SHA256
+RUN test -n "$WEB_CONTENT_SHA256"
 # Vercel variables are deliberately absent; only descriptor metadata reaches the web build.
 RUN WEB_ADAPTER=node \
     WEB_RUM=true \
+    WEB_CONTENT_SHA256="$WEB_CONTENT_SHA256" \
     PUBLIC_ORIGIN="$PUBLIC_ORIGIN" \
     SERVICE_VERSION="$SERVICE_VERSION" \
     SERVICE_COMMIT_SHA="$SERVICE_COMMIT_SHA" \

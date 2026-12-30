@@ -13,7 +13,12 @@ import { defineConfig } from "astro/config"
 import ts from "typescript"
 
 import { content, files, pages } from "./src/content/index.ts"
-import { assertContentSource } from "./src/content/origin.ts"
+import {
+  assertContentSource,
+  checkoutDigests,
+  consumedContent,
+  digestsOf,
+} from "./src/content/origin.ts"
 import { builtPagesProblems, missingContent } from "./src/content/pages.ts"
 import { contentSource } from "./src/content/source.ts"
 import testContent from "./src/content/test-content-digests.json"
@@ -29,7 +34,11 @@ if (adapter !== undefined && adapter !== "node") {
 const nodeAdapter = adapter === "node"
 const rumEnabled = isRumEnabled(process.env)
 const source = contentSource(process.env)
-assertContentSource(source, files, content, testContent)
+assertContentSource(source, files, {
+  test: testContent,
+  checkout: checkoutDigests(process.env),
+})
+const consumed = consumedContent(digestsOf(files))
 
 const injectBrowserRum = (dir: URL): void => {
   if (!rumEnabled) return
@@ -100,6 +109,7 @@ const publishedPages = (): AstroIntegration => {
         if (nodeAdapter) serverDir = config.build.server
       },
       "astro:build:done": ({ pages: built, logger }) => {
+        consumed.assertComplete()
         const problems = builtPagesProblems(
           pages,
           built.map(({ pathname }) => pathname)
@@ -165,5 +175,5 @@ export default defineConfig({
       filter: (page) => !page.endsWith("/404") && !page.endsWith("/404/"),
     }),
   ],
-  vite: { plugins: [tailwindcss()] },
+  vite: { plugins: [tailwindcss(), consumed.plugin] },
 })

@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
+import { checkoutContentSha256 } from "../../../../scripts/release-content.mts"
 import { TEST_CONTENT_IMAGE } from "../../../deploy/image-content.mts"
 
 export const dockerContext = (): string => {
@@ -205,6 +206,8 @@ export const buildReleaseImages = (
         MIGRATIONS_HASH: descriptor.migrationsHash,
         CI_RUN_REF: descriptor.ciRunRef,
         DESCRIPTOR_SHA256: digest,
+        // The target with test content has no use for it, and Docker would warn.
+        ...(name === TEST_CONTENT_IMAGE ? {} : { WEB_CONTENT_SHA256: checkoutContentSha256(ROOT) }),
       },
     })
     const targets = Object.entries(images).map(([name, tag]) => [name, target(name, tag)] as const)

@@ -1,5 +1,5 @@
-// Writes what the build compares to tell the test content from the one of the site (Spec 005, CA-40).
-// A unit test fails when the test files and the versioned hashes diverge.
+// Writes the hashes by which the isolated build knows the test content (Spec 005, CA-40). A unit test
+// fails when the test files and the versioned hashes diverge.
 import { writeFileSync } from "node:fs"
 import { resolve } from "node:path"
 

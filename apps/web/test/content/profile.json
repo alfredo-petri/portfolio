@@ -1,11 +1,11 @@
 {
   "en": {
     "headline": "Fictional engineer of invented systems",
-    "introduction": "This fictional introduction only exists to test the pages.",
+    "introduction": "This fictional introduction only exists to test the pages. (fixture-7c1e90-profile)",
     "professionalLinks": [
       {
         "kind": "linkedin",
-        "url": "https://example.com/fictional-profile"
+        "url": "https://example.com/fictional-profile-fixture-7c1e90-profile"
       },
       {
         "kind": "github",
@@ -13,7 +13,7 @@
       }
     ],
     "biography": [
-      "This fictional biography describes nobody. It has enough words to fill a paragraph and to wrap in a narrow window.",
+      "This fictional biography describes nobody. It has enough words to fill a paragraph and to wrap in a narrow window. (fixture-7c1e90-profile)",
       "A second fictional paragraph keeps the page close to its real size."
     ],
     "specialties": ["Fictional interfaces", "Fictional services", "Fictional delivery"],
@@ -21,11 +21,11 @@
   },
   "pt-BR": {
     "headline": "Engenheiro fictício de sistemas inventados",
-    "introduction": "Esta introdução fictícia só existe para testar as páginas.",
+    "introduction": "Esta introdução fictícia só existe para testar as páginas. (fixture-7c1e90-profile)",
     "professionalLinks": [
       {
         "kind": "linkedin",
-        "url": "https://example.com/fictional-profile"
+        "url": "https://example.com/fictional-profile-fixture-7c1e90-profile"
       },
       {
         "kind": "github",
@@ -33,7 +33,7 @@
       }
     ],
     "biography": [
-      "Esta biografia fictícia não descreve ninguém. Ela tem palavras suficientes para um parágrafo que quebra numa janela estreita.",
+      "Esta biografia fictícia não descreve ninguém. Ela tem palavras suficientes para um parágrafo que quebra numa janela estreita. (fixture-7c1e90-profile)",
       "Um segundo parágrafo fictício mantém a página perto do tamanho real."
     ],
     "specialties": ["Interfaces fictícias", "Serviços fictícios", "Entrega fictícia"],
