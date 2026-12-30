@@ -800,6 +800,7 @@ export const EFFECT =
   /^docker (?:stop|rm|start|run|volume (?:create|rm)|network (?:create|rm)|compose .* run)\b|^systemctl (?!show)|^u?mount\b|^chown/
 
 const NOT_THIS = "é outro Docker, e não o da reserva"
+const ONLY_BY = "o stack só abre por release"
 const WENT_ON = "the block went on"
 const LOADED = ". ~/portfolio-restore.sh"
 
@@ -2231,6 +2232,186 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
             typed: [
               `${LOADED}${way}`,
               `${LOADED}${way}\n: > "$RUNBOOK_ROOT/state/other-engine"\n${LOADED}${way} || :`,
+            ],
+          })
+        )
+      : []),
+    // Bash compares with [[ and case as the shell of the operator was told to, and what says which one it
+    // is counts letter by letter: with that option, without it, and with other separators.
+    ...(isFirst
+      ? (
+          [
+            [
+              "a place with other capitals and no other proof",
+              ["load", "abandon"],
+              [
+                ...[...lostHost, { daemon: "" }, ...nothingNew],
+                { place: "unix:///run/Docker.sock disk-1 <path>" },
+              ],
+              NOT_THIS,
+            ],
+            [
+              "an origin with other capitals after the switch",
+              ["release", "release"],
+              [{ reserved: `${OLD.toUpperCase()} no created` }],
+              "não é a origem",
+            ],
+            [
+              "a lost origin with other capitals",
+              ["simulate the declared loss", "declare the loss"],
+              [{ reserved: `${OLD.toUpperCase()} no created` }],
+              "não reservou",
+            ],
+            [
+              "an ID with capitals",
+              ["files of the owner", "files of the owner"],
+              [{ edit: [`ID=${id} `, "ID=2026-A "] }],
+              "confira ID: ",
+            ],
+            [
+              "an origin with capitals in the script",
+              ["files of the owner", "files of the owner"],
+              [{ edit: [`OLD=${OLD} `, `OLD=${OLD.toUpperCase()} `] }],
+              "confira ID, OLD e LOST",
+            ],
+            [
+              "a loss with capitals in the script",
+              ["files of the owner", "files of the owner"],
+              [{ edit: ["LOST=no ", "LOST=NO "] }],
+              "confira ID, OLD e LOST",
+            ],
+            [
+              "a manifest with other capitals",
+              ["script", "keys in memory"],
+              [{ manifest: "with other capitals", isConfirmed: true }],
+              NOT_FINAL,
+            ],
+          ] as const
+        ).flatMap(([what, [after, step], host, prints]): Hazard[] =>
+          (["nocasematch", "no option"] as const).map((option) => {
+            const load = GIVING_UP.some((one) => one === step) ? `${LOADED} abandon` : LOADED
+            return {
+              id: `${what} is not the same one with ${option}`,
+              ...{ after, step, host, ...refused, prints },
+              typed: [load, option === "nocasematch" ? `shopt -s nocasematch\n${load}` : load],
+            }
+          })
+        )
+      : []),
+    ...(isFirst
+      ? (
+          [
+            ["load", "back to the origin", []],
+            ["load", "abandon", []],
+            ["free the new volume", "release", [{ env: envOf(NEW) }]],
+            ["script", "keys in memory", []],
+          ] as const
+        ).map(([after, step, host]): Hazard => {
+          const load = GIVING_UP.some((one) => one === step) ? `${LOADED} abandon` : LOADED
+          return {
+            id: `"${step}" goes on, and the shell keeps its nocasematch`,
+            ...{ after, step, host, succeeds: true, prints: "still on" },
+            typed: [
+              load,
+              `shopt -s nocasematch\n${load}\nread_release "$CHOSEN" >/dev/null || :\nshopt -q nocasematch\necho "still on"`,
+            ],
+          }
+        })
+      : []),
+    ...(isFirst
+      ? [
+          {
+            id: "a volume with other capitals is not the one of this restoration",
+            ...{ after: "discard", step: "remove the volume of the origin", host: [], ...refused },
+            typed: ['remove_volume "$OLD"', 'shopt -s nocasematch\nremove_volume "${OLD^^}"'],
+            prints: "não é desta restauração",
+          } as const,
+          {
+            id: "a loss is not taken for granted with other separators, when there is another database",
+            ...{ after: "script", step: "keys in memory", ...refused },
+            host: [...lost, { volume: other }, { volume: "another" }],
+            typed: [LOADED, `IFS=:\n${LOADED}`],
+            prints: `LOST=yes, mas o volume ${other} existe`,
+          } as const,
+          {
+            id: "the proof of a loss leaves the separators of the shell as they were",
+            ...{ after: "script", step: "keys in memory", host: lost, succeeds: true },
+            typed: ["claim\n", 'IFS=:; claim; [ "$IFS" = : ]\n'],
+          } as const,
+          {
+            id: "a lost origin without its instant is not declared",
+            ...{ after: "simulate the declared loss", step: "declare the loss", ...refused },
+            ...{ host: [{ reserved: `${OLD} no ` }], prints: "não reservou" },
+          } as const,
+          {
+            id: "every container of a service stops, whatever the separators",
+            ...{ after: "files of the owner", step: "close the stack", succeeds: true },
+            host: [{ mark: "two-of-worker" }],
+            typed: [
+              "stop_services api-a api-b worker",
+              'IFS=-; stop_services api-a api-b worker; [ "$IFS" = - ]',
+            ],
+            calls: /^docker rm id-worker-2$/,
+          } as const,
+        ]
+      : []),
+    // Only the two functions that prove what they open may open the stack: a call of its own changes
+    // nothing, neither the place of the unit nor its state, whatever the shell has from before.
+    ...(isFirst
+      ? (
+          [
+            ["for the keys", `${LOADED} keys`],
+            ["to give up", `${LOADED} abandon`],
+            ["to go on", LOADED],
+            ["and then for the keys", `${LOADED}\n${LOADED} keys`],
+            [
+              "and then without success",
+              `${LOADED}\n: > "$RUNBOOK_ROOT/state/other-engine"\n${LOADED} || :`,
+            ],
+            ["with a value from before", `export opening=${NEW}\n${LOADED} abandon`],
+          ] as const
+        ).map(
+          ([what, load]): Hazard => ({
+            id: `the stack is not opened on the new database by a call of its own, loaded ${what}`,
+            ...{ after: "free the new volume", step: "release", ...refused, prints: ONLY_BY },
+            host: [{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
+            ...{ typed: [LOADED, `${load}\nopen_stack "$NEW"`], unitFile: "masked" },
+          })
+        )
+      : []),
+    ...(isFirst
+      ? (
+          [
+            ["for the keys", `${LOADED} keys`, "$OLD", []],
+            ["to give up", `${LOADED} abandon`, "$OLD", []],
+            ["to go on", LOADED, "$OLD", []],
+            ["without a volume", `${LOADED} abandon`, "", []],
+            [
+              "after the switch",
+              `${LOADED} abandon`,
+              "$OLD",
+              [{ file: `restoration/${id}.released` }],
+            ],
+          ] as const
+        ).map(
+          ([what, load, volume, host]): Hazard => ({
+            id: `the stack is not opened on the origin by a call of its own, loaded ${what}`,
+            ...{ after: "load", step: "back to the origin", host, ...refused, prints: ONLY_BY },
+            ...{ typed: [`${LOADED} abandon`, `${load}\nopen_stack "${volume}"`] },
+            unitFile: "masked",
+          })
+        )
+      : []),
+    ...(isFirst
+      ? (["abandon", "keys"] as const).map(
+          (way): Hazard => ({
+            id: `a return to the origin that stopped before the stack is finished after the script was loaded for "${way}"`,
+            ...{ after: "load", step: "back to the origin", succeeds: true, unitFile: "file" },
+            ...{ host: [], prints: "origem de volta", leaves: back },
+            // The first time stops right before the stack is opened.
+            typed: [
+              `${LOADED} abandon`,
+              `( ${LOADED} abandon; trap - EXIT; open_stack() { false; }; back_to_origin ) || :\n${LOADED} ${way}\n${LOADED} abandon`,
             ],
           })
         )

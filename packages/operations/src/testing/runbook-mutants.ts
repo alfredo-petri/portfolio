@@ -490,6 +490,7 @@ export const EXCUSES: readonly Excuse[] = [
       "in_origin: after the next: shift 2 ↓ after_switch && image=$(chosen operations) || return 1",
       'job: after the next: keys_in_ram && unverify || return 1 ↓ set -- "$image" "$@"',
       `read_release: after the next: done ↓ layout=$'^[{]\\n  "schemaVersion": 1,\\n  "kind": "final",\\n  "sealed": true,\\n  "descriptorSha256": '$digest`,
+      `read_release: after the next: layout+=$',\\n  "ciRunRef": "[^"]+",\\n  "images": [{]\\n'$images$'  },\\n  "evidence": [[]\\n(.+)\\n  []]\\n[}]\\n[.]$' ↓ (`,
       "job: after the next: shift 4 ↓ keys_in_ram && unverify || return 1",
       'job: after the next: work) set -- --mount "type=bind,src=$WORK,dst=/restore" "$@" ;; ↓ state | recompose) set -- --mount "type=bind,src=$WORK/$name,dst=/restore/$name" "$@" ;;',
       'origin: after the next: [ "$verb" != discard ] || access=rw ↓ set -- "$image" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"',
@@ -498,7 +499,6 @@ export const EXCUSES: readonly Excuse[] = [
       'remove_new: after the next: 0-container) dk stop "$NEW" && dk rm "$NEW" ;; ↓ 0-network) dk network rm "$NEW" ;;',
       'remove_new: after the next: 0-network) dk network rm "$NEW" ;; ↓ 0-volume) remove_volume "$NEW" ;;',
       'remove_new: after the next: 0-volume) remove_volume "$NEW" ;; ↓ 1-*) echo "$1 $NEW não existe" ;;',
-      'remove_volume: after the next: "$OLD") after_switch && origin_empty && discard_proved ;; ↓ "$NEW") unreleased && mine volume ;;',
       'seal_origin: after the next: before_switch || return 1 ↓ [ "$LOST" = no ] || return 0',
     ],
   },
@@ -520,6 +520,10 @@ export const EXCUSES: readonly Excuse[] = [
       // instance looks at the status or compares it with the one that has an instant.
       "new_instance: without the word: secret=$(token) && fixed=$(chosen manifest) «&&» created=$(dk volume inspect --format '{{.CreatedAt}}' \"$NEW\") || return 1",
       "after_switch: without the word: chosen manifest >/dev/null «||» return 1",
+      // Each branch asks again which volume is the active one.
+      'remove_volume: after the next: [ "$1" != "$active" ] || refuse "$1 é o volume ativo" || return 1 ↓ if [ "$1" = "$OLD" ]; then',
+      // exit alone answers the failure before it, as return does.
+      `read_release: without the word: [[ $text =~ $layout && \${BASH_REMATCH[12]} != *$'\\n  "'* ]] || exit «1»`,
       // Without a release, no part of it answers.
       'job: without the word: image=$(chosen "$2") «&&» hash=$(chosen migrations) || return 1',
       "new_instance: without the word: secret=$(token) «&&» fixed=$(chosen manifest) && created=$(dk volume inspect --format '{{.CreatedAt}}' \"$NEW\") || return 1",
@@ -535,13 +539,14 @@ export const EXCUSES: readonly Excuse[] = [
     ...{ why: "the function is called by itself, where set -e stops the block", proof: "survival" },
     labels: [
       "place_backup: without the word: before_switch «||» return 1",
+      'remove_volume: without the word: refuse "$1 não é desta restauração" «||» return 1',
       "stop_services: without the word: chosen manifest >/dev/null «||» return 1",
       "declare_loss: without the word: is_current «||» return 1",
       'backup_restored: without the word: stack_uses "$NEW" «||» return 1',
       "claim: without the word: host_free «||» return 1",
       'claim: without the word: read_release "$RELEASE" >/dev/null «||» return 1',
       'release: without the word: stack_uses "$NEW" «||» return 1',
-      'values: without the word: [[ $ID =~ ^[a-z0-9][a-z0-9-]{0,44}$ ]] || { refuse "confira ID: só a-z, 0-9 e -, até 45"; «return;» }',
+      'values: without the word: [[ $ID =~ ^[a-z0-9][a-z0-9-]{0,44}$ ]] && [ "$ID" = "${ID,,}" ] || { refuse "confira ID: só a-z, 0-9 e -, até 45"; «return;» }',
       'load_choice: without the word: *) refuse "carregue o script sem nada, com abandon ou com keys" «||» return 1 ;;',
       "load_choice: without the word: same_docker «||» return 1",
     ],
@@ -551,14 +556,6 @@ export const EXCUSES: readonly Excuse[] = [
     labels: [
       'mount_of_keys: without the word: stat -c %m "$KEYS" || refuse «"não deu para conferir a montagem de $KEYS"»',
       'disk_of: without the word: disk=$(findmnt -n -o UUID -T "$1") || refuse «"não deu para saber em que disco está $1"» || return 1',
-    ],
-  },
-  {
-    ...{ why: "no block asks for another volume", proof: "survival" },
-    labels: [
-      'remove_volume: without: *) refuse "$1 não é desta restauração" ;;',
-      'remove_volume: without the word: *) refuse «"$1 não é desta restauração"» ;;',
-      'remove_volume: without the word: *) «refuse» "$1 não é desta restauração" ;;',
     ],
   },
   {

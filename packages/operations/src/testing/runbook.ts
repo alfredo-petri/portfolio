@@ -177,13 +177,14 @@ case $name in
       has "service-$service" || exit 0
       [[ $line != *health=healthy* ]] || ! has "unhealthy-$service" || exit 0
       [ -z "$volume" ] || [ "$volume" = "$(get "service-$service")" ] || exit 0
-      echo "id-$service"
+      echo "id-$service"; ! has "two-of-$service" || echo "id-$service-2"
     else users "$volume"; fi ;;
   "docker container") list container ;;
   "docker start") [ -f "$state/container/$last" ] ;;
-  "docker stop") [ -e "$state/service-\${last#id-}" ] || [ -f "$state/container/$last" ] ;;
+  "docker stop") [[ $last == *-2 ]] || [ -e "$state/service-\${last#id-}" ] || [ -f "$state/container/$last" ] ;;
   "docker rm")
     case $last in
+      id-*-2) rm "$state/two-of-worker" ;;
       id-*) rm "$state/service-\${last#id-}" ;;
       *) rm "$state/container/$last" ;;
     esac ;;

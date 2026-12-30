@@ -61,7 +61,7 @@ export const WRONG_MANIFESTS = [
   ...(["not sealed", "of staging", "without migrations", "without the worker"] as const),
   ...(["with a tag for the api", "with two answers for the api"] as const),
   ...(["with two answers for the hash", "with the images again at the end"] as const),
-  ...(["in another form", "with lines left over"] as const),
+  ...(["in another form", "with lines left over", "with other capitals"] as const),
 ] as const
 export type ManifestName = ReleaseName | "intermediate" | (typeof WRONG_MANIFESTS)[number]
 export const manifestOf = (name: ManifestName): { manifest: string; digest: string } => {
@@ -80,6 +80,7 @@ export const manifestOf = (name: ManifestName): { manifest: string; digest: stri
     if (name === "without migrations") return changed(MIGRATIONS_HASH, "unknown")
     if (name === "without the worker") return changed('    "worker": {', '    "worker-old": {')
     if (name === "in another form") return `${JSON.stringify(JSON.parse(right.manifest))}\n`
+    if (name === "with other capitals") return changed('"kind": "final"', '"kind": "Final"')
     if (name === "with lines left over") return `${right.manifest}\n\n`
     // JSON.parse keeps the last answer, which is the right one, and a search by line finds the first.
     if (name === "with two answers for the hash")
