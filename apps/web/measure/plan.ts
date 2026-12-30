@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs"
-import { resolve } from "node:path"
 import { isDeepStrictEqual } from "node:util"
 
 // The final job of the CI reads this without installed packages.
@@ -21,7 +19,8 @@ export type Theme = "light" | "dark"
 export const RUNS = 3
 
 interface Expectation {
-  readonly heading: Readonly<Record<Locale, string>>
+  /** The name of its message. */
+  readonly heading: string
   readonly islands: readonly string[]
 }
 
@@ -56,31 +55,27 @@ export interface Plan {
   readonly absences: readonly Absence[]
 }
 
-// Read as text because Node, unlike Vite, needs an attribute to import JSON.
-const messagesOf = (locale: Locale): unknown =>
-  JSON.parse(
-    readFileSync(resolve(import.meta.dirname, `../src/i18n/messages/${locale}.json`), "utf8")
-  )
-const MESSAGES = { en: messagesOf("en"), "pt-BR": messagesOf("pt-BR") }
+/** The texts of the interface in each language, as they were read. Only the ones of the plan are looked at. */
+export type Messages = Readonly<Record<Locale, unknown>>
 
-const message = (locale: Locale, key: string): string => {
+const message = (messages: Messages, locale: Locale, key: string): string => {
   const text = key
     .split(".")
     .reduce<unknown>(
       (value, name) =>
         typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined,
-      MESSAGES[locale]
+      messages[locale]
     )
   if (typeof text !== "string") throw new MeasurementError(`no message ${key} in ${locale}`)
   return text
 }
 
-/** What a delivered page shows. A new page adds itself here, or the plan stops. */
+/**
+ * What a delivered page shows. A new page adds itself here, or the plan stops. Nothing is read here: the
+ * commands that only need the list of the tests load this file too.
+ */
 export const EXPECTATIONS: Readonly<Partial<Record<RouteId, Expectation>>> = {
-  home: {
-    heading: { en: message("en", "home.heading"), "pt-BR": message("pt-BR", "home.heading") },
-    islands: ["ThemeToggle"],
-  },
+  home: { heading: "home.heading", islands: ["ThemeToggle"] },
 }
 
 /**
@@ -90,6 +85,7 @@ export const EXPECTATIONS: Readonly<Partial<Record<RouteId, Expectation>>> = {
  */
 export const planOf = (
   pages: { readonly real: SitePages; readonly test: SitePages },
+  messages: Messages,
   expectations: Readonly<Partial<Record<RouteId, Expectation>>> = EXPECTATIONS
 ): Plan => {
   const delivered = ROUTE_IDS.filter(
@@ -115,10 +111,10 @@ export const planOf = (
           theme,
           expected: {
             lang: locale,
-            title: message(locale, "metadata.title"),
-            description: message(locale, "metadata.description"),
+            title: message(messages, locale, "metadata.title"),
+            description: message(messages, locale, "metadata.description"),
             canonical: new URL(path, CANONICAL_ORIGIN).href,
-            heading: expectation.heading[locale],
+            heading: message(messages, locale, expectation.heading),
             islands: expectation.islands,
             contentSource: surface === "test" ? ["test"] : [],
           },

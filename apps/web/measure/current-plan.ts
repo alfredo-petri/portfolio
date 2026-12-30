@@ -3,9 +3,9 @@ import { join, resolve } from "node:path"
 
 import { sitePages } from "../src/content/pages.ts"
 import type { SiteContent } from "../src/content/schema.ts"
-import type { SitePages } from "../src/i18n/routes.ts"
+import type { Locale, SitePages } from "../src/i18n/routes.ts"
 import { MeasurementError } from "./failures.ts"
-import { type Plan, planOf } from "./plan.ts"
+import { type Messages, type Plan, planOf } from "./plan.ts"
 
 const APP = resolve(import.meta.dirname, "..")
 
@@ -31,5 +31,20 @@ const pagesOf = (app: string, source: keyof typeof SOURCES): SitePages => {
   }
 }
 
+const messagesOf = (app: string, locale: Locale): unknown => {
+  try {
+    // Read as text because Node, unlike Vite, needs an attribute to import JSON.
+    return JSON.parse(readFileSync(join(app, "src/i18n/messages", `${locale}.json`), "utf8"))
+  } catch {
+    throw new MeasurementError(`the messages in ${locale} cannot be read to plan the pages`)
+  }
+}
+
+export const readMessages = (app = APP): Messages => ({
+  en: messagesOf(app, "en"),
+  "pt-BR": messagesOf(app, "pt-BR"),
+})
+
+/** Everything is read again each time, and from the same folder. */
 export const currentPlan = (app = APP): Plan =>
-  planOf({ real: pagesOf(app, "real"), test: pagesOf(app, "test") })
+  planOf({ real: pagesOf(app, "real"), test: pagesOf(app, "test") }, readMessages(app))

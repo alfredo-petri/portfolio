@@ -636,6 +636,163 @@ describe("CLI verify inventory provenance and recovery flows", () => {
     }
   })
 
+  it("needs the messages of the interface only to verify, and says only their language", () => {
+    const secret = "SENTINEL-9b27f0"
+    const root = copyRepository()
+    try {
+      const base = commit(root, "base")
+      const inventory = compileInventory(generateReports(root), {
+        repository: REPO,
+        commit: base,
+        tree: git(root, "rev-parse", "HEAD^{tree}").trim(),
+      })
+      const fake = fakeGh(root)
+      installArtifact(fake, { artifactId: 10, runId: 20, sha: base, inventory })
+      git(root, "commit", "--allow-empty", "--quiet", "-m", "successor")
+      const head = git(root, "rev-parse", "HEAD").trim()
+      assert.equal(existsSync(join(root, "node_modules")), false)
+      const needs = JSON.parse(readFileSync(join(root, "needs.json"), "utf8")) as object
+      writeFileSync(
+        join(root, "needs.json"),
+        JSON.stringify({ ...needs, static: { result: "failure" } })
+      )
+
+      // Only Git may start, and nothing may listen: no build, server or browser, even if this test fails.
+      const guard = join(root, ".git/guard.cjs")
+      const breach = join(root, ".git/breach")
+      writeFileSync(
+        guard,
+        `const [cp, net, fs, path] = ["child_process", "net", "fs", "path"].map((name) => require("node:" + name))
+const refuse = () => { fs.writeFileSync(${JSON.stringify(breach)}, ""); throw new Error("not in this test") }
+for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
+  const real = cp[name]
+  cp[name] = (file, ...rest) => path.basename(String(file)) === "git" ? real(file, ...rest) : refuse()
+}
+net.Server.prototype.listen = refuse
+net.Socket.prototype.connect = refuse
+require("node:module").syncBuiltinESMExports()
+`
+      )
+      const start = (args: readonly string[]) => {
+        const { status, stdout, stderr } = spawnSync(
+          process.execPath,
+          ["--require", guard, ...args],
+          {
+            cwd: root,
+            env: {
+              PATH: process.env.PATH ?? "",
+              GITHUB_ACTIONS: "true",
+              GITHUB_REPOSITORY: REPO,
+              GITHUB_RUN_ID: "900",
+              GITHUB_RUN_ATTEMPT: "1",
+              GITHUB_SHA: head,
+            },
+            encoding: "utf8",
+            timeout: 60_000,
+          }
+        )
+        const breached = existsSync(breach)
+        rmSync(breach, { force: true })
+        return { status, stdout, stderr, breached }
+      }
+      for (const body of [
+        'import { spawn } from "node:child_process"; spawn("astro", ["build"])',
+        'import { execFileSync } from "node:child_process"; execFileSync(process.execPath, ["-v"])',
+        'import { createServer } from "node:http"; createServer().listen(0, "127.0.0.1")',
+      ]) {
+        const { status, breached } = start(["--input-type=module", "-e", body])
+        assert.deepEqual([status, breached], [1, true])
+      }
+
+      const out = ".git/static.json"
+      const measureStatic = () => start(["scripts/release-measure.mts", "static", "--out", out])
+      const good = start(["scripts/suite-run.mts", "plan"])
+      assert.deepEqual([good.status, good.stderr, good.breached], [0, "", false])
+      assert.match(good.stdout, /^tests=.*\ndb=.*\n$/)
+      // With good messages it goes on until the packages, which this copy has not.
+      const further = measureStatic()
+      assert.deepEqual([further.status, further.breached], [1, false])
+      assert.equal(
+        further.stderr,
+        "measurement of the static pages: it failed for another reason\n"
+      )
+
+      const every = ["stdout", "stderr", "summary"]
+      for (const [locale, name, text, said] of [
+        ...(["en", "pt-BR"] as const).flatMap((one) => {
+          const unread = `the messages in ${one} cannot be read to plan the pages`
+          return [
+            [one, "another token", `{ "${secret}": ${secret} }`, unread],
+            [one, "truncated with a command", `{ "${secret}\n::notice::${secret}`, unread],
+            [one, "absent", undefined, unread],
+          ] as const
+        }),
+        ["en", "without a text", `{ "home": "${secret}" }`, "no message metadata.title in en"],
+        [
+          "pt-BR",
+          "with another value",
+          `{ "metadata": { "title": "x", "description": "x" }, "home": { "heading": ["${secret}"] } }`,
+          "no message home.heading in pt-BR",
+        ],
+      ] as const) {
+        const label = `${locale} ${name}`
+        const path = join(root, `apps/web/src/i18n/messages/${locale}.json`)
+        const before = readFileSync(path)
+        const spoil = () => {
+          if (text === undefined) rmSync(path)
+          else writeFileSync(path, text)
+        }
+        const summary = join(root, ".git/summary.md")
+        writeFileSync(summary, "")
+        const verified = runVerify(
+          root,
+          fake,
+          { GITHUB_ACTIONS: "true", GITHUB_STEP_SUMMARY: summary },
+          spoil
+        )
+        const planned = start(["scripts/suite-run.mts", "plan"])
+        const measured = measureStatic()
+        writeFileSync(path, before)
+
+        // Only whether each output has it, so that a failure here does not write it either.
+        const outputs: Record<string, string> = {
+          stdout: verified.stdout,
+          stderr: verified.stderr,
+          summary: readFileSync(summary, "utf8"),
+        }
+        const has = (part: string) =>
+          Object.keys(outputs).filter((key) => outputs[key]?.includes(part))
+        assert.equal(verified.status, 1, label)
+        const problem = `the measurements cannot be verified: ${said}`
+        assert.deepEqual(has(problem), every, label)
+        assert.deepEqual(has(`::error::${problem}`), ["stderr"], label)
+        assert.deepEqual(has("the job static ended as failure"), every, label)
+        // The jobs and their files do not depend on any text of the site.
+        assert.equal(planned.status, 0, label)
+        assert.ok(planned.stdout === good.stdout && planned.stderr === "", label)
+        assert.deepEqual(
+          [measured.status, measured.stdout, measured.breached],
+          [1, "", false],
+          label
+        )
+        assert.ok(measured.stderr === `measurement of the static pages: ${said}\n`, label)
+        assert.equal(existsSync(join(root, out)), false, label)
+        for (const part of [
+          secret.slice(0, 8),
+          `${locale}.json`,
+          "i18n",
+          "JSON",
+          "ENOENT",
+          "    at ",
+        ]) {
+          assert.deepEqual(has(part), [], `${label} repeats a part of it`)
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   it("passes equal and added successors, publishes a reusable next base and rejects unauthorized removal", () => {
     const root = copyRepository()
     try {

@@ -5,6 +5,7 @@ import { parseContent } from "../src/content/schema.ts"
 import { routeForPath } from "../src/rum/contract.ts"
 import { emptyContent } from "../src/test/content.ts"
 import { readTestContent } from "../src/test/test-content.ts"
+import { readMessages } from "./current-plan.ts"
 import { problemsOf } from "./judge.ts"
 import { OTHER } from "./evidence.ts"
 import type { PageState } from "./page-state.ts"
@@ -30,10 +31,13 @@ const BASES = {
 const IMAGES = `1.2.3+${"d".repeat(40)}`
 const BUILDS = { static: `1.2.3+${"a".repeat(40)}`, real: IMAGES, test: IMAGES }
 const NOW = new Date("2026-12-29T12:00:00Z")
-const plan = planOf({
-  real: sitePages(parseContent(emptyContent(), NOW)),
-  test: sitePages(readTestContent(NOW)),
-})
+const plan = planOf(
+  {
+    real: sitePages(parseContent(emptyContent(), NOW)),
+    test: sitePages(readTestContent(NOW)),
+  },
+  readMessages()
+)
 
 const pageOf = ({ surface, path, theme, expected }: Scenario): PageState => ({
   url: `${BASES[surface]}${path}`,
