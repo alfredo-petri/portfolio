@@ -18,11 +18,23 @@ export interface Rf1Sample {
   readonly page: PageState | null
 }
 
+/**
+ * Where a script is, told by its kind and by the digest of the whole address. A blob has an address made
+ * for each page, and code that another script only inserts has none: neither has a digest.
+ */
+export interface ScriptAddress {
+  /** `own` is a file of the measured server, whatever its port, and `foreign` one of any other. */
+  readonly kind: "own" | "foreign" | "data" | "blob" | "bare" | "other" | "none"
+  readonly sha256: string | null
+}
+
 /** How many times the browser began to evaluate a script. It may have failed after that. */
-export interface Runs {
+export interface Modes {
   readonly classic: number
   readonly module: number
 }
+/** In one document: the page, or a frame of it, told by its address. */
+export type Runs = Modes & { readonly frame: ScriptAddress | null }
 
 export interface ScriptBytes {
   readonly bytes: number
@@ -30,14 +42,15 @@ export interface ScriptBytes {
   readonly sha256: string
 }
 /**
- * `name` is the whole path, with the hash of the file. The budget counts each body that arrived, and not
- * one that the browser had kept. `runs` only counts in the comparison, and tells the two ways of running
- * a file apart: the browser runs it as a module once, and as a classic script each time.
+ * `from` has the addresses that led to it, when it moved. The budget counts each body that arrived, and
+ * not one that the browser had kept. `runs` only counts in the comparison, and tells apart the documents
+ * and the two ways of running a file: as a module once in each document, and as a classic script each time.
  */
 export type ExternalScript = ScriptBytes & {
-  readonly name: string
+  readonly address: ScriptAddress
+  readonly from: readonly ScriptAddress[]
   readonly received: number
-  readonly runs: Runs
+  readonly runs: readonly Runs[]
 }
 /** `position` counts every script of the page, so a change of order shows. */
 export type InlineScript = ScriptBytes & {
@@ -48,7 +61,12 @@ export type InlineScript = ScriptBytes & {
 }
 
 /** Code that ran without a file or a place in the document, such as a script that another one inserts. */
-export type AddedScript = ScriptBytes & { readonly type: "classic" | "module" }
+export type AddedScript = ScriptBytes & {
+  readonly type: "classic" | "module"
+  readonly address: ScriptAddress
+  /** The frame that ran it, or nothing for the page. */
+  readonly frame: ScriptAddress | null
+}
 
 /** What the measurement cannot tell, and how the report says it. */
 export const UNMEASURED = {
@@ -72,7 +90,7 @@ export interface Rf2Sample {
   /** JSON-LD and other data blocks, which never run. */
   readonly inert: readonly InlineScript[]
   /** Scripts that the page or another script needs, and that did not arrive as JavaScript or run. */
-  readonly missing: readonly string[]
+  readonly missing: readonly ScriptAddress[]
   /** What no list tells of the scripts of the page. Any of them refuses the sample. */
   readonly unmeasured: readonly Unmeasured[]
   readonly page: PageState | null

@@ -1,4 +1,4 @@
-import type { Runs } from "./samples.ts"
+import type { Modes } from "./samples.ts"
 import type { ExecutedScript } from "./watch-execution.ts"
 import type { ReceivedScript } from "./watch-scripts.ts"
 
@@ -29,20 +29,31 @@ export interface WrittenScript {
 /** A script that ran, with the one of the document that is in its place. */
 export type PlacedScript = ExecutedScript & { readonly place: number | undefined }
 
+/** What ran in one document. `frame` is the address of a frame, and nothing for the page itself. */
+type DocumentRuns = Modes & { readonly frame: string | null }
+
 export interface FileOrigin {
-  readonly url: string
-  readonly addresses: ReadonlySet<string>
+  /** The one that was asked for and the ones that it was sent to, ending in the one of the file. */
+  readonly addresses: readonly string[]
   readonly text: string
   readonly body: Buffer
   /** Bodies that came for it, and not the ones that the browser had kept. */
   received: number
-  runs: Runs
+  /** Whether the page itself asked for it, and not only a frame. */
+  inPage: boolean
+  /** By the document that ran it. */
+  readonly runs: Map<number, DocumentRuns>
 }
 
-export const runsOf = (module: boolean, times: number): Runs => ({
+export const runsOf = (module: boolean, times: number): Modes => ({
   classic: module ? 0 : times,
   module: module ? times : 0,
 })
+/** What the page itself ran of a file, without its frames. */
+export const pageRunsOf = ({ runs }: Pick<FileOrigin, "runs">): Modes =>
+  [...runs.values()].find(({ frame }) => frame === null) ?? runsOf(false, 0)
+
+const lastOf = ({ addresses }: FileOrigin): string => addresses.at(-1) ?? ""
 
 /**
  * Gives each script that ran to a single origin: a file, by its address and what was received there; a
@@ -63,25 +74,28 @@ export const originsOf = ({
 }) => {
   let untraced = 0
   let idle = 0
-  const files: (FileOrigin & { addresses: Set<string> })[] = []
-  for (const { url, addresses, text, body, kept } of received) {
-    let file = files.find((known) => known.url === withoutHash(url) && known.body.equals(body))
+  const files: FileOrigin[] = []
+  for (const { addresses: way, text, body, kept, inPage } of received) {
+    const addresses = way.map(withoutHash)
+    // Another way to the same file is another one.
+    let file = files.find(
+      (known) => known.addresses.join("\n") === addresses.join("\n") && known.body.equals(body)
+    )
     if (!file) {
-      file = {
-        url: withoutHash(url),
-        addresses: new Set(),
-        text,
-        body,
-        received: 0,
-        runs: runsOf(false, 0),
-      }
+      file = { addresses, text, body, received: 0, inPage: false, runs: new Map() }
       files.push(file)
     }
-    for (const address of addresses) file.addresses.add(withoutHash(address))
     if (!kept) file.received += 1
+    if (inPage) file.inPage = true
   }
   // A browser without a history cannot keep what it never received.
-  untraced += files.filter((file) => file.received === 0).length
+  untraced += files.filter(
+    (file) =>
+      !files.some(
+        (other) =>
+          other.received > 0 && lastOf(other) === lastOf(file) && other.body.equals(file.body)
+      )
+  ).length
 
   const runs = new Map(written.map(({ position }) => [position, 0]))
   const added: ExecutedScript[] = []
@@ -93,13 +107,20 @@ export const originsOf = ({
     } else if (script.text === undefined) {
       untraced += 1
     } else if (asked(address)) {
-      const found = files.filter((file) => file.addresses.has(address) && file.text === script.text)
+      const found = files.filter(
+        (file) => file.addresses.includes(address) && file.text === script.text
+      )
       const [file] = found
       if (file && found.length === 1) {
         const { classic, module: asModule } = runsOf(module, times)
-        file.runs = { classic: file.runs.classic + classic, module: file.runs.module + asModule }
+        const before = file.runs.get(script.context) ?? runsOf(false, 0)
+        file.runs.set(script.context, {
+          frame: script.frame,
+          classic: before.classic + classic,
+          module: before.module + asModule,
+        })
       } else untraced += 1
-    } else if (script.main && isFile(address)) {
+    } else if (script.frame === null && isFile(address)) {
       // The parser of the page ran it, whatever address the page has by then.
       const own = written.find(({ position }) => position === script.place)
       const first = own && runs.get(own.position) === 0 && times === 1

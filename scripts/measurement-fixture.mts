@@ -5,6 +5,7 @@ import { join } from "node:path"
 
 import { currentPlan } from "../apps/web/measure/current-plan.ts"
 import { METHOD } from "../apps/web/measure/evidence.ts"
+import { addressOf } from "../apps/web/measure/script-names.ts"
 import { routeForPath } from "../apps/web/src/rum/contract.ts"
 import type { PageState } from "../apps/web/measure/page-state.ts"
 import { RUNS, type Scenario, type Surface } from "../apps/web/measure/plan.ts"
@@ -24,6 +25,8 @@ const BASES = {
   test: "https://127.0.0.1:9443",
 } as const
 const bytes = (fill: string) => ({ bytes: 9, gzip: 3, sha256: fill.repeat(64) })
+/** A file of the measured server, whatever its port. */
+export const own = (path: string) => addressOf("http://own", `http://own${path}`)
 const digest = (fill: string) => `sha256:${fill.repeat(64)}`
 
 const IMAGES = `1.2.3+${"d".repeat(40)}`
@@ -55,7 +58,7 @@ export const goodParts = (
   const buildOf = (surface: Surface) =>
     surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 5,
+    version: 6,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],
@@ -90,9 +93,10 @@ export const goodParts = (
         requestedUrl: BASES[surface] + scenario.path,
         external: [
           {
-            name: "/_astro/rum-client.0123456789.js",
+            address: own(`/_astro/rum-client.${"a".repeat(10)}.js`),
+            from: [],
             received: 1,
-            runs: { classic: 0, module: 1 },
+            runs: [{ frame: null, classic: 0, module: 1 }],
             ...bytes("a"),
           },
         ],

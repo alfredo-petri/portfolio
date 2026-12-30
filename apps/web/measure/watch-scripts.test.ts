@@ -4,7 +4,14 @@ import type { BrowserContext, Request, Response } from "@playwright/test"
 import { describe, expect, it } from "vitest"
 
 import { deadlineIn, untilAborted } from "./deadline.ts"
-import { offsetOf, originsOf, parsedText, type PlacedScript, runsOf } from "./script-origins.ts"
+import {
+  offsetOf,
+  originsOf,
+  pageRunsOf,
+  parsedText,
+  type PlacedScript,
+  runsOf,
+} from "./script-origins.ts"
 import { missingOf, type ReceivedScript, watchScripts } from "./watch-scripts.ts"
 
 const NEVER = new Promise<never>(() => {})
@@ -13,7 +20,11 @@ const ORIGIN = "http://127.0.0.1:1"
 /** A context that says what a test wants, also what no current browser does. */
 const contextOf = () => {
   const events = new EventEmitter()
-  const scripts = watchScripts(events as unknown as Pick<BrowserContext, "on">)
+  const frames = new Set<Request>()
+  const scripts = watchScripts(
+    events as unknown as Pick<BrowserContext, "on">,
+    (request) => !frames.has(request)
+  )
   const ask = (path: string, from?: Request, address = ORIGIN + path) => {
     let next: Request | null = null
     const request = {
@@ -51,7 +62,7 @@ const contextOf = () => {
     return found && body ? { body, kept: found.kept } : undefined
   }
   const end = (request: Request) => events.emit("requestfinished", request)
-  return { scripts, ask, answer, end, read }
+  return { scripts, frames, ask, answer, end, read }
 }
 
 describe("limit of a measurement", () => {
@@ -95,12 +106,12 @@ describe("scripts that the page added", () => {
   const PAGE = `${ORIGIN}/`
   const FILE = `${ORIGIN}/a.js`
   const ran = (address: string, text: string | undefined, more: Partial<PlacedScript> = {}) => ({
-    ...{ address, text, main: true, module: false, line: 0, column: 0, place: undefined },
+    ...{ address, text, frame: null, module: false, line: 0, column: 0, place: undefined },
     ...{ times: 1, context: 1 },
     ...more,
   })
   const file = (text: string, more: Partial<ReceivedScript> = {}): ReceivedScript => ({
-    ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept: false },
+    ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept: false, inPage: true },
     ...more,
   })
   /** The scripts of the document are given by their text, at the even places from 2. */
@@ -119,7 +130,7 @@ describe("scripts that the page added", () => {
     return {
       added: added.map(({ text }) => text),
       runs: written.map((_, index) => runsAt(at(index))),
-      files: files.map(({ received: times, runs }) => [times, runs.classic]),
+      files: files.map((entry) => [entry.received, pageRunsOf(entry).classic]),
       untraced,
     }
   }
@@ -133,7 +144,9 @@ describe("scripts that the page added", () => {
     expect(run([ran(`${ORIGIN}/other`, "1", { place: 2 })], ["1"]).runs).toEqual([1])
     expect(run([ran("data:text/javascript,4", "4")], ["4"]).added).toEqual(["4"])
     // The script of a frame, even with the text and the place of one of the page.
-    expect(run([ran(`${ORIGIN}/frame`, "1", { main: false, place: 2 })], ["1"])).toMatchObject({
+    expect(
+      run([ran(`${ORIGIN}/frame`, "1", { frame: `${ORIGIN}/frame`, place: 2 })], ["1"])
+    ).toMatchObject({
       added: ["1"],
       runs: [0],
       untraced: 0,
@@ -167,11 +180,11 @@ describe("origin of a script", () => {
   const PAGE = `${ORIGIN}/`
   const FILE = `${ORIGIN}/a.js`
   const script = {
-    ...{ main: true, module: false, line: 0, column: 0, place: undefined },
+    ...{ frame: null, module: false, line: 0, column: 0, place: undefined },
     ...{ times: 1, context: 1 },
   }
   const body = (text: string, kept = false): ReceivedScript => ({
-    ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept },
+    ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept, inPage: true },
   })
   const origins = (
     executed: Partial<PlacedScript>[],
@@ -185,7 +198,7 @@ describe("origin of a script", () => {
       written,
     })
     return {
-      files: files.map(({ text, received: times, runs }) => [text, times, runs.classic]),
+      files: files.map((entry) => [entry.text, entry.received, pageRunsOf(entry).classic]),
       runs: written.map(({ position }) => runsAt(position)),
       untraced,
     }
@@ -235,10 +248,77 @@ describe("origin of a script", () => {
       asked: (address) => address === FILE,
       written: [],
     })
-    expect(files.map(({ received: times, runs }) => [times, runs])).toEqual([
-      [1, { classic: 3, module: 1 }],
+    expect(files.map((entry) => [entry.received, pageRunsOf(entry)])).toEqual([
+      [1, { frame: null, classic: 3, module: 1 }],
     ])
     expect(idle).toBe(2)
+  })
+
+  it("keeps apart each document that ran a file, and counts its bytes once", () => {
+    const frame = `${ORIGIN}/frame`
+    const { files, untraced } = originsOf({
+      executed: [
+        { ...script, address: FILE, text: "1" },
+        // Two frames with the same address are two documents.
+        { ...script, address: FILE, text: "1", frame, context: 2, times: 2 },
+        { ...script, address: FILE, text: "1", frame, context: 3, module: true },
+      ],
+      received: [body("1"), { ...body("1", true), inPage: false }],
+      asked: (address) => address === FILE,
+      written: [],
+    })
+    expect(untraced).toBe(0)
+    expect(files.map(({ received: times, inPage, runs }) => [times, inPage, [...runs]])).toEqual([
+      [
+        1,
+        true,
+        [
+          [1, { frame: null, classic: 1, module: 0 }],
+          [2, { frame, classic: 2, module: 0 }],
+          [3, { frame, classic: 0, module: 1 }],
+        ],
+      ],
+    ])
+    const [only] = originsOf({
+      executed: [{ ...script, address: FILE, text: "1", frame, context: 2 }],
+      received: [{ ...body("1"), inPage: false }],
+      asked: (address) => address === FILE,
+      written: [],
+    }).files
+    expect(only && [only.inPage, pageRunsOf(only)]).toEqual([false, { classic: 0, module: 0 }])
+  })
+
+  it("keeps apart the ways that led to a file, and does not guess between them", () => {
+    const by = (path: string, kept = false): ReceivedScript => ({
+      ...body("1", kept),
+      addresses: [`${ORIGIN}/${path}`, FILE],
+    })
+    const run = (address: string, received: ReceivedScript[]) => {
+      const { files, untraced } = originsOf({
+        executed: [{ ...script, address, text: "1" }],
+        received,
+        asked: () => true,
+        written: [],
+      })
+      return [files.map((entry) => [entry.received, pageRunsOf(entry).classic]), untraced]
+    }
+    // The second one was in the browser already, by the first way.
+    const two = [by("b.js"), by("c.js", true)]
+    expect(run(`${ORIGIN}/c.js`, two)).toEqual([
+      [
+        [1, 0],
+        [0, 1],
+      ],
+      0,
+    ])
+    expect(run(FILE, two)).toEqual([
+      [
+        [1, 0],
+        [0, 0],
+      ],
+      1,
+    ])
+    expect(run(FILE, [by("b.js"), by("b.js")])).toEqual([[[2, 1]], 0])
   })
 
   it("is not known when the browser had a body that never arrived", () => {
@@ -352,8 +432,33 @@ describe("scripts that the page asked for", () => {
     const deadline = deadlineIn(60_000)
     const { received, unfinished } = await scripts.collected(deadline, read)
     deadline.stop()
-    expect(received.map(({ url }) => url)).toEqual([`${ORIGIN}/a.js`])
+    expect(received.map(({ url, text, kept }) => [url, text, kept])).toEqual([
+      [`${ORIGIN}/a.js`, "1", false],
+      [`${ORIGIN}/a.js`, "1", true],
+    ])
     expect(unfinished).toEqual([`${ORIGIN}/b.js`])
+  })
+
+  it("say whether the page itself asked for them, or only a frame", async () => {
+    const { scripts, frames, ask, answer, end, read } = contextOf()
+    for (const [path, inFrame, status] of [
+      ["/a.js", true, 200],
+      ["/a.js", false, 304],
+      ["/b.js", true, 200],
+    ] as const) {
+      const request = ask(path)
+      if (inFrame) frames.add(request)
+      answer(request, Promise.resolve(Buffer.from("1")), status)
+      end(request)
+    }
+    const deadline = deadlineIn(60_000)
+    const { received } = await scripts.collected(deadline, read)
+    deadline.stop()
+    expect(received.map(({ url, kept, inPage }) => [url, kept, inPage])).toEqual([
+      [`${ORIGIN}/a.js`, false, false],
+      [`${ORIGIN}/a.js`, true, true],
+      [`${ORIGIN}/b.js`, false, false],
+    ])
   })
 
   it("say in their order whether the browser had already kept each body", async () => {

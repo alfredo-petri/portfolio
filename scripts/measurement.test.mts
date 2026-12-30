@@ -7,7 +7,7 @@ import { describe, it, type TestContext } from "node:test"
 
 import { OTHER } from "../apps/web/measure/evidence.ts"
 import type { Surface } from "../apps/web/measure/plan.ts"
-import { goodParts, handOver } from "./measurement-fixture.mts"
+import { goodParts, handOver, own } from "./measurement-fixture.mts"
 import {
   type MeasurementPart,
   type Producer,
@@ -179,6 +179,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
   })
 
+  const ran = (classic: number, module: unknown) => [{ frame: null, classic, module }]
   it("refuse a size or a place that cannot be, with the hash that its job published", (t) => {
     type Sample = MeasurementPart["rf2"][number]
     const change = (key: "external" | "inline" | "inert" | "added", values: object) =>
@@ -188,10 +189,15 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
             const sha256 = "a".repeat(64)
             const size = { bytes: 9, gzip: 3, sha256 }
             const entry = {
-              external: { name: "/x.js", received: 1, runs: { classic: 1, module: 0 }, ...size },
+              external: { address: own("/x.js"), from: [], received: 1, runs: ran(1, 0), ...size },
               inline: { position: 1, runs: 1, type: "classic", ...size },
               inert: { position: 1, runs: 0, type: "application/json", ...size },
-              added: { type: "classic", ...size },
+              added: {
+                type: "classic",
+                address: { kind: "none", sha256: null },
+                frame: null,
+                ...size,
+              },
             }[key]
             return { ...sample, [key]: [...sample[key], { ...entry, ...values }] }
           })
@@ -222,8 +228,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       }
     }
     for (const runs of [
-      ...[1, null, {}, { classic: 1 }, { classic: 1, module: 0, other: 1 }],
-      ...[-1, 0.5, "1", null].map((module) => ({ classic: 1, module })),
+      ...[1, null, {}, { classic: 1, module: 0 }, [{ classic: 1, module: 0 }], [null]],
+      ...[-1, 0.5, "1", null, undefined].map((module) => ran(1, module)),
+      ...[[...ran(1, 0), ...ran(1, 0)], ran(0, 0), [{ ...ran(1, 0)[0], other: 1 }]],
     ]) {
       assert.match(change("external", { runs })[0] ?? "", /has a sample that is not one/)
     }
@@ -253,24 +260,36 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
 
   it("refuse a name that a page could have written, without repeating it", (t) => {
     const secret = "SENTINEL-7c1e90"
-    const digest = `(sha256:${"a".repeat(64)})`
-    const renamed = (change: Partial<Record<"name" | "missing" | "unmeasured" | "type", string>>) =>
+    const sha256 = "a".repeat(64)
+    const renamed = (
+      change: Partial<Record<"address" | "missing" | "unmeasured" | "type", unknown>>
+    ) =>
       check(t, ({ real }) => {
         real.rf2 = real.rf2.map((sample) => ({
           ...sample,
-          ...(change.missing === undefined ? {} : { missing: [change.missing] }),
+          ...(change.missing === undefined ? {} : { missing: [change.missing as never] }),
           ...(change.unmeasured === undefined ? {} : { unmeasured: [change.unmeasured as never] }),
-          external: sample.external.map((entry) => ({ ...entry, name: change.name ?? entry.name })),
-          inline: sample.inline.map((entry) => ({ ...entry, type: change.type ?? entry.type })),
+          external: sample.external.map((entry) => ({
+            ...entry,
+            address: (change.address ?? entry.address) as never,
+          })),
+          inline: sample.inline.map((entry) => ({
+            ...entry,
+            type: (change.type ?? entry.type) as never,
+          })),
         }))
       })
     for (const change of [
-      { name: `data:text/javascript,${secret}` },
-      { name: `/x.js?key=${secret}` },
-      { name: `a data script ${digest}` },
-      { missing: `data:text/javascript,${secret}` },
-      { missing: secret },
-      { missing: `https://user:${secret}@example.com/x.js` },
+      { address: `/${secret}.js` },
+      { address: { kind: "own", sha256: secret } },
+      { address: { kind: secret, sha256 } },
+      { address: { kind: "own", sha256, name: secret } },
+      { address: { kind: "data", sha256 } },
+      { missing: `/${secret}.js` },
+      { missing: { kind: "own", sha256: `/${secret}.js` } },
+      { missing: { kind: "blob", sha256: secret } },
+      { missing: { kind: "own", sha256, name: secret } },
+      { missing: { kind: "none", sha256: null } },
       { unmeasured: secret },
       { type: secret },
     ]) {
@@ -279,15 +298,18 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       assert.doesNotMatch(problems.join() + report, /SENTINEL/)
     }
     // The closed forms are read, and judged.
-    for (const missing of [
-      "/x.js",
-      `/x.js ${digest}`,
-      `a data script ${digest}`,
-      "a blob script",
-    ]) {
+    for (const kind of ["own", "foreign", "data", "bare", "other", "blob"]) {
+      const missing = { kind, sha256: kind === "blob" ? null : sha256 }
+      const label = kind === "blob" ? kind : `${kind} sha256:${sha256}`
       const { problems } = renamed({ missing })
-      assert.equal(problems[0], `RF2 real home en light: ${missing} did not load or run`)
+      assert.equal(problems[0], `RF2 real home en light: script (${label}) did not load or run`)
     }
+    // A file with the name of the RUM and another code is not the RUM.
+    const other = renamed({ address: own("/_astro/rum-client.bbbbbbbbbb.js") })
+    assert.equal(
+      other.problems[0],
+      "RF2 real home en light: the RUM was loaded 0 times instead of 1"
+    )
   })
 
   it("refuse anything that is not public evidence, wherever it is, and repeat none of it", (t) => {
@@ -422,7 +444,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       for (const surface of ["real", "test"] as const) {
         parts[surface].rf2 = parts[surface].rf2.map((sample) => ({
           ...sample,
-          missing: ["/_astro/ThemeToggle.js"],
+          missing: [own("/_astro/ThemeToggle.js")],
           page: sample.page && {
             ...sample.page,
             islands: [{ name: "ThemeToggle", hydrated: false }],
@@ -431,7 +453,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       }
     })
     assert.equal(broken.problems.length, 16)
-    assert.match(broken.problems[0] ?? "", /ThemeToggle\.js did not load/)
+    assert.match(broken.problems[0] ?? "", /script \(own sha256:[0-9a-f]{64}\) did not load/)
   })
 
   it("takes who made them from the run and from the checkout", () => {

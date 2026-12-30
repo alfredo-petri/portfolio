@@ -128,7 +128,7 @@ describe("what comes out of the collection", () => {
     })
     const failed = await collect({
       collectRf1: () => Promise.reject(new Error(`page.goto: net::ERR_FAILED at ${text}`)),
-      collectRf2: () => Promise.resolve({ ...sample, missing: [`data:,${SECRET}`] }),
+      collectRf2: () => Promise.resolve({ ...sample, missing: [{ kind: "data", sha256: SECRET }] }),
       collectRum: () => Promise.reject(new SyntaxError(SECRET)),
     })
     const bases = { static: "", real: url.slice(0, -1), test: "" }

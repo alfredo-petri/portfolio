@@ -1,63 +1,74 @@
 import { describe, expect, it } from "vitest"
 
-import { inertType, isFileName, isScriptName, publicName } from "./script-names.ts"
+import { addressOf, inertType, isRumClient, labelOf } from "./script-names.ts"
 
 const ORIGIN = "http://127.0.0.1:1"
 const SECRET = "SENTINEL-7c1e90"
 
 describe("name of a script in the report", () => {
+  const all = (addresses: readonly string[]) =>
+    addresses.map((address) => labelOf(addressOf(ORIGIN, address)))
+
   it("is the whole path of a file, with the hash that it has", () => {
-    for (const [address, name] of [
-      [`${ORIGIN}/_astro/client.Ab12.js`, "/_astro/client.Ab12.js"],
-      [`${ORIGIN}/a.js#part`, "/a.js"],
-      ["http://127.0.0.1:2/a.js", "http://127.0.0.1:2/a.js"],
-      ["https://example.com/a.js", "https://example.com/a.js"],
-    ] as const) {
-      expect(publicName(ORIGIN, address)).toBe(name)
-      expect(isFileName(name)).toBe(true)
-    }
+    // Told by its digest: any change in it is another one.
+    const files = all([
+      `${ORIGIN}/_astro/client.Ab12.js`,
+      `${ORIGIN}/_astro/client.Ab13.js`,
+      `${ORIGIN}/client.Ab12.js`,
+      `${ORIGIN}/_astro/client.Ab12.js?x`,
+      "http://127.0.0.1:2/_astro/client.Ab12.js",
+      "https://example.com/_astro/client.Ab12.js",
+    ])
+    expect(new Set(files).size).toBe(files.length)
+    expect(files.map((name) => name.split(" ")[0])).toEqual([
+      ...Array<string>(4).fill("own"),
+      ...Array<string>(2).fill("foreign"),
+    ])
+    // The part after it is never asked for, and the port of each image is another one.
+    expect(all([`${ORIGIN}/a.js#part`])).toEqual(all([`${ORIGIN}/a.js`]))
+    expect(addressOf("http://127.0.0.1:2", "http://127.0.0.1:2/a.js")).toEqual(
+      addressOf(ORIGIN, `${ORIGIN}/a.js`)
+    )
   })
 
   it("tells what a page wrote only by a digest, which still compares", () => {
-    const names = [
+    const names = all([
+      `${ORIGIN}/${SECRET}.js`,
       `${ORIGIN}/a.js?key=${SECRET}`,
       `http://user:${SECRET}@127.0.0.1:1/a.js`,
+      `http://${SECRET}.example/a.js`,
       `data:text/javascript,${SECRET}`,
+      `data:application/javascript,${SECRET}`,
+      `data:text/javascript;charset=utf-8,${SECRET}`,
+      `data:text/javascript;base64,${SECRET}`,
       `DATA:text/javascript,${SECRET}`,
       SECRET,
       `http://[${SECRET}`,
       `javascript:${SECRET}`,
       "",
-    ].map((address) => publicName(ORIGIN, address))
+    ])
     expect(new Set(names).size).toBe(names.length)
     for (const name of names) {
-      expect(name).toMatch(/^(?:\/a\.js|a (?:data|bare|other) script) \(sha256:[0-9a-f]{64}\)$/)
+      expect(name).toMatch(/^(?:own|foreign|data|bare|other) sha256:[0-9a-f]{64}$/)
       expect(name).not.toContain(SECRET)
-      expect(isScriptName(name)).toBe(true)
     }
-    // The port of each image is another one, and the key is the same.
-    expect(publicName("http://127.0.0.1:2", `http://127.0.0.1:2/a.js?key=${SECRET}`)).toBe(names[0])
-    expect(publicName(ORIGIN, `blob:${ORIGIN}/${SECRET}`)).toBe("a blob script")
-    expect(isScriptName("a blob script")).toBe(true)
+    expect(all([`blob:${ORIGIN}/${SECRET}`, "blob:null/1"])).toEqual(["blob", "blob"])
   })
 
   it("has no other form", () => {
-    for (const name of [
-      `data:text/javascript,${SECRET}`,
-      `/a.js?key=${SECRET}`,
-      "/a.js#part",
-      "/a b.js",
-      "https://user@example.com/a.js",
-      "https://example.com",
-      `a ${SECRET} script (sha256:${"a".repeat(64)})`,
-      "a data script",
-      `a data script (sha256:${"a".repeat(63)})`,
-      "/a.js\n",
-      "",
-    ]) {
-      expect(isScriptName(name), name).toBe(false)
+    for (const address of [`${ORIGIN}/a.js`, "data:,1", "blob:x", "bare", "javascript:1", ""]) {
+      expect(Object.keys(addressOf(ORIGIN, address))).toEqual(["kind", "sha256"])
     }
-    expect(isFileName("a blob script")).toBe(false)
+  })
+
+  it("is the one of the RUM only with the digest of its code", () => {
+    const [code, other] = ["0123456789".padEnd(64, "a"), "0123456788".padEnd(64, "a")]
+    const file = `${ORIGIN}/_astro/rum-client.0123456789.js`
+    expect(isRumClient(addressOf(ORIGIN, file), code)).toBe(true)
+    expect(isRumClient(addressOf(ORIGIN, file), other)).toBe(false)
+    for (const address of [`${file}?x`, file.replace("_astro/", ""), file.replace(":1/", ":2/")]) {
+      expect(isRumClient(addressOf(ORIGIN, address), code), address).toBe(false)
+    }
   })
 })
 

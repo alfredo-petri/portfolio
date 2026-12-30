@@ -9,6 +9,7 @@ import { problemsOf } from "./judge.ts"
 import type { PageState } from "./page-state.ts"
 import { planOf, RUNS, type Scenario } from "./plan.ts"
 import type { AddedScript, ExternalScript, Rf1Sample, Rf2Sample, RumProof } from "./samples.ts"
+import { addressOf, NO_ADDRESS } from "./script-names.ts"
 
 const BASES = {
   static: "http://127.0.0.1:4321",
@@ -55,15 +56,18 @@ const rf1Of = (scenario: Scenario, run: number): Rf1Sample => ({
   page: pageOf(scenario),
 })
 
-const script = (name: string, gzip = 1000): ExternalScript => ({
-  name,
+const own = (path: string) => addressOf("http://own", `http://own${path}`)
+const inPage = (classic: number, module: number) => [{ frame: null, classic, module }]
+const script = (name: string, sha256 = name.padEnd(64, "0").slice(0, 64)): ExternalScript => ({
+  address: own(name),
+  from: [],
   received: 1,
-  runs: { classic: 0, module: 1 },
-  bytes: gzip * 3,
-  gzip,
-  sha256: name.padEnd(64, "0").slice(0, 64),
+  runs: inPage(0, 1),
+  bytes: 3000,
+  gzip: 1000,
+  sha256,
 })
-const RUM = script("/_astro/rum-client.0123456789.js")
+const RUM = script("/_astro/rum-client.0123456789.js", "0123456789".padEnd(64, "a"))
 const rf2Of = (scenario: Scenario): Rf2Sample => ({
   id: scenario.id,
   requestedUrl: `${BASES[scenario.surface]}${scenario.path}`,
@@ -270,7 +274,10 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       [
         "another hash in the name",
         ({ external: [first, ...rest] }) => ({
-          external: [...(first ? [{ ...first, name: "/_astro/client.Zz99.js" }] : []), ...rest],
+          external: [
+            ...(first ? [{ ...first, address: own("/_astro/client.Zz99.js") }] : []),
+            ...rest,
+          ],
         }),
       ],
       [
@@ -289,13 +296,41 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       [
         "a file that ran again",
         ({ external: [first, ...rest] }) => ({
-          external: [...(first ? [{ ...first, runs: { classic: 0, module: 2 } }] : []), ...rest],
+          external: [...(first ? [{ ...first, runs: inPage(0, 2) }] : []), ...rest],
         }),
       ],
       [
         "a file that ran the other way",
         ({ external: [first, ...rest] }) => ({
-          external: [...(first ? [{ ...first, runs: { classic: 1, module: 0 } }] : []), ...rest],
+          external: [...(first ? [{ ...first, runs: inPage(1, 0) }] : []), ...rest],
+        }),
+      ],
+      [
+        "a file that ran in a frame",
+        ({ external: [first, ...rest] }) => ({
+          external: [
+            ...(first
+              ? [{ ...first, runs: [{ frame: own("/frame"), classic: 0, module: 1 }] }]
+              : []),
+            ...rest,
+          ],
+        }),
+      ],
+      [
+        "a file that came by another way",
+        ({ external: [first, ...rest] }) => ({
+          external: [...(first ? [{ ...first, from: [own("/moved.js")] }] : []), ...rest],
+        }),
+      ],
+      [
+        "a file of another server",
+        ({ external: [first, ...rest] }) => ({
+          external: [
+            ...(first
+              ? [{ ...first, address: addressOf("http://own", "http://x/_astro/client.Ab12.js") }]
+              : []),
+            ...rest,
+          ],
         }),
       ],
       [
@@ -340,10 +375,19 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       external: sample.external.map((entry) => ({
         ...entry,
         gzip: 35_000,
-        runs: { classic: 9, module: 9 },
+        runs: inPage(9, 9),
       })),
     }))
     expect(judge(everyRf1(), again).filter((problem) => problem.includes("budget"))).toEqual([])
+    // One that the browser had kept, and that came by another way, costs nothing more.
+    const kept = again.map((sample) => ({
+      ...sample,
+      external: sample.external.flatMap((entry) => [
+        entry,
+        { ...entry, from: [own("/moved.js")], received: 0 },
+      ]),
+    }))
+    expect(judge(everyRf1(), kept).filter((problem) => problem.includes("budget"))).toEqual([])
     // Each time that it arrived is JavaScript that was delivered.
     const twice = again.map((sample) => ({
       ...sample,
@@ -380,12 +424,14 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
   it("counts and compares what the page added while it started", () => {
     const added = (gzip: number, digit = "5"): AddedScript => ({
       type: "classic",
+      address: NO_ADDRESS,
+      frame: null,
       bytes: gzip * 2,
       gzip,
       sha256: digit.repeat(64),
     })
     const name = (digit: string) =>
-      `script added by the page (classic, 1000 bytes, ${digit.repeat(64)})`
+      `script added by the page (classic, 1000 bytes, ${digit.repeat(64)}, address none, in the page)`
     // Only one of the images, another text and one time more.
     expect(withRf2("test home en light", () => ({ added: [added(500)] }))).toEqual([
       `RF2 home en light: ${name("5")} only in the test image`,
@@ -399,6 +445,25 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     expect(
       both((surface) => (surface === "real" ? [added(500)] : [added(500), added(500)]))
     ).toHaveLength(4)
+    // The same code from another address, or in a frame.
+    const [data, base64, blob, frame] = [
+      { address: addressOf("http://own", "data:text/javascript,1") },
+      { address: addressOf("http://own", "data:text/javascript;base64,MQ==") },
+      { address: addressOf("http://own", "blob:http://own/1") },
+      { frame: own("/frame") },
+    ]
+    for (const [left, right] of [
+      [{}, blob],
+      [{}, data],
+      [data, base64],
+      [data, blob],
+      [{}, frame],
+      [data, { ...data, ...frame }],
+    ]) {
+      expect(
+        both((surface) => [{ ...added(500), ...(surface === "real" ? left : right) }])
+      ).toHaveLength(8)
+    }
     // The same in both is not a difference, and still takes its part of the budget.
     expect(both(() => [added(500)])).toEqual([])
     const large = both(() => [added(105_624)])
@@ -440,16 +505,38 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     }
   })
 
+  it("takes for the RUM only the file that the build names by its code", () => {
+    const named = "/_astro/rum-client.0123456789.js"
+    for (const other of [
+      // Another code with its name, its code with another name, and its name in another server.
+      { ...RUM, sha256: "f".repeat(64) },
+      { ...RUM, address: own("/_astro/rum-client.0123456788.js") },
+      { ...RUM, address: own(`${named}?x`) },
+      { ...RUM, address: addressOf("http://own", `http://other${named}`) },
+      { ...RUM, address: { ...RUM.address, kind: "other" as const } },
+    ]) {
+      const samples = everyRf2().map((sample) => ({
+        ...sample,
+        external: sample.external.map((entry) => (entry === RUM ? other : entry)),
+      }))
+      const problems = judge(everyRf1(), samples)
+      expect(problems).toHaveLength(plan.rf2.length)
+      expect(problems[0]).toBe("RF2 real home en light: the RUM was loaded 0 times instead of 1")
+    }
+  })
+
   it("fails when the application did not load, even if both images agree", () => {
-    const missing = ["/_astro/theme.Cd34.js"]
+    const missing = [own("/_astro/theme.Cd34.js")]
     const samples = everyRf2().map((sample) => ({
       ...sample,
       missing,
-      external: sample.external.filter(({ name }) => !missing.includes(name)),
+      external: sample.external.filter(({ address }) => address.sha256 !== missing[0]?.sha256),
     }))
     const problems = judge(everyRf1(), samples)
     expect(problems).toHaveLength(plan.rf2.length)
-    expect(problems[0]).toBe("RF2 real home en light: /_astro/theme.Cd34.js did not load or run")
+    expect(problems[0]).toBe(
+      `RF2 real home en light: script (own sha256:${missing[0]?.sha256}) did not load or run`
+    )
   })
 
   it("fails with another state or page", () => {

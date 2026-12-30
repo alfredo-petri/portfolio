@@ -9,10 +9,12 @@ import {
   type Rf1Sample,
   type Rf2Sample,
   type RumProof,
+  type Runs,
+  type ScriptAddress,
   type ScriptBytes,
   UNMEASURED,
 } from "./samples.ts"
-import { INERT_TYPES, isFileName, isScriptName } from "./script-names.ts"
+import { INERT_TYPES } from "./script-names.ts"
 
 // The only way out of the measurement: what a page, a browser or the machine says is kept if the plan
 // expects it or if it has a known form, and is otherwise only told to be another one. The last job
@@ -98,30 +100,65 @@ export const publicRf1 = (sample: Rf1Sample, scenario: Scenario, url: string): R
 
 const RUNNABLE = ["classic", "module"]
 
+const SHA256 = /^[0-9a-f]{64}$/
+const wrongScript = () => new MeasurementError("a script has a form that is not one")
+
 /**
- * A script is told by its name, its size and its digest, which the comparison needs whole. One that has
- * another form is not a measurement, so it ends the sample instead of being told as another one.
+ * A script is told by its address, its size and its digest, which the comparison needs whole. One that
+ * has another form is not a measurement, so it ends the sample instead of being told as another one.
  */
 const script = <T extends ScriptBytes>(entry: T, valid: boolean): ScriptBytes => {
   const { bytes, gzip, sha256 } = entry
   // Nothing compresses to nothing: an empty script still has the frame of gzip. A negative size would
   // take from the total what another script adds to it.
   const sized = isCount(bytes) && isCount(gzip) && gzip > 0
-  if (!valid || !sized || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
-    throw new MeasurementError("a script has a form that is not one")
-  }
+  if (!valid || !sized || typeof sha256 !== "string" || !SHA256.test(sha256)) throw wrongScript()
   return { bytes, gzip, sha256 }
 }
-const externalOf = (entry: ExternalScript): ExternalScript => {
-  const { name, received, runs } = entry
-  const valid =
-    isFileName(name) &&
-    isCount(received) &&
-    received > 0 &&
-    isCount(runs.classic) &&
-    isCount(runs.module)
-  const size = script(entry, valid)
-  return { name, received, runs: { classic: runs.classic, module: runs.module }, ...size }
+
+const FILES = ["own", "foreign"] as const
+const DOCUMENTS = [...FILES, "data", "blob", "other"] as const
+/** Only a kind and a digest: whatever the address is, nothing of it is here. */
+const publicAddress = (
+  { kind, sha256 }: ScriptAddress,
+  kinds: readonly ScriptAddress["kind"][]
+): ScriptAddress => {
+  const known = kind === "blob" || kind === "none" ? sha256 === null : typeof sha256 === "string"
+  if (!kinds.includes(kind) || !known || (sha256 !== null && !SHA256.test(sha256))) {
+    throw wrongScript()
+  }
+  return { kind, sha256 }
+}
+const frameOf = (frame: ScriptAddress | null): ScriptAddress | null =>
+  frame === null ? null : publicAddress(frame, DOCUMENTS)
+const publicRuns = (runs: readonly Runs[]): Runs[] => {
+  const told = runs.map(({ frame, classic, module }) => {
+    if (!isCount(classic) || !isCount(module) || classic + module === 0) throw wrongScript()
+    return { frame: frameOf(frame), classic, module }
+  })
+  // There is a single page, and what a frame ran is never of it.
+  if (told.filter(({ frame }) => frame === null).length > 1) throw wrongScript()
+  return told
+}
+const externalOf = (
+  entry: ExternalScript,
+  _: number,
+  every: readonly ExternalScript[]
+): ExternalScript => {
+  const { received } = entry
+  const address = publicAddress(entry.address, FILES)
+  // One that the browser had kept came before, maybe by another way.
+  const came = every.some(
+    (other) =>
+      other.received > 0 && other.address.sha256 === address.sha256 && other.sha256 === entry.sha256
+  )
+  return {
+    address,
+    from: entry.from.map((before) => publicAddress(before, FILES)),
+    received,
+    runs: publicRuns(entry.runs),
+    ...script(entry, isCount(received) && came),
+  }
 }
 const writtenOf =
   (types: readonly string[], most: number) =>
@@ -133,16 +170,17 @@ const writtenOf =
   }
 const addedOf = (entry: AddedScript): AddedScript => {
   const { type } = entry
-  return { type, ...script(entry, RUNNABLE.includes(type)) }
+  const frame = frameOf(entry.frame)
+  // The page itself has a place for what is in its document. A frame has only its address.
+  const kinds = [...(frame ? FILES : []), "data", "blob", "other", "none"] as const
+  const address = publicAddress(entry.address, kinds)
+  return { type, address, frame, ...script(entry, RUNNABLE.includes(type)) }
 }
 
 export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): Rf2Sample => {
   const { missing, unmeasured } = sample
-  if (
-    !missing.every((name) => typeof name === "string" && isScriptName(name)) ||
-    !unmeasured.every((kind) => typeof kind === "string" && Object.hasOwn(UNMEASURED, kind))
-  ) {
-    throw new MeasurementError("a script has a form that is not one")
+  if (!unmeasured.every((kind) => typeof kind === "string" && Object.hasOwn(UNMEASURED, kind))) {
+    throw wrongScript()
   }
   return {
     id: scenario.id,
@@ -151,7 +189,7 @@ export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): R
     inline: sample.inline.map(writtenOf(RUNNABLE, 1)),
     added: sample.added.map(addedOf),
     inert: sample.inert.map(writtenOf(INERT_TYPES, 0)),
-    missing: [...missing],
+    missing: missing.map((address) => publicAddress(address, [...DOCUMENTS, "bare"])),
     unmeasured: [...unmeasured],
     page: sample.page ? publicPage(sample.page, scenario, url) : null,
   }

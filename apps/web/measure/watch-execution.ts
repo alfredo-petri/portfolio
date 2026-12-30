@@ -9,20 +9,17 @@ import type { ReceivedBody } from "./watch-scripts.ts"
 export interface ExecutedScript {
   /** The file or the document that it came from. Empty for one that another script made. */
   readonly address: string
-  /** In the page itself, and not in a frame of it. */
-  readonly main: boolean
+  /** The address of the frame that ran it, or nothing for the page itself. */
+  readonly frame: string | null
   /** Where it starts in its document, from 0. */
   readonly line: number
   readonly column: number
   readonly module: boolean
   /** Nothing when the browser did not give it back. */
   readonly text: string | undefined
-  /**
-   * How many times the engine entered it: 0 for one that the browser only read. It enters a module when
-   * it links it, so for a module this is not yet its evaluation.
-   */
+  /** How many times the engine began to evaluate it: 0 for one that the browser only read. */
   readonly times: number
-  /** The world of the page or of the frame that it ran in. */
+  /** The document that it ran in. Two frames may have the same address. */
   readonly context: number
 }
 
@@ -37,26 +34,47 @@ const WORKERS: Readonly<Record<string, Unmeasured>> = {
 }
 
 /**
- * What the page ran: the debugger of the browser tells each script that it read, even if it left the
- * document at once, and the engine counts how many times it entered each one. The measurement reads the
- * page from a world of its own, so none of its code is taken for code of the page.
+ * What the page ran, told by the debugger of the browser and by nothing that runs in the page. It tells
+ * each script that it read, even if it left the document at once, and stops right before the engine
+ * begins to evaluate one: also each module of a graph, and one without any code. It goes on at once. A
+ * script that failed after that counts all the same. The measurement reads the page from a world of its
+ * own, so none of its code is taken for code of the page.
  */
 export const watchExecution = async (page: Page) => {
   const session = await page.context().newCDPSession(page)
-  const scripts: {
-    id: string
-    frame: string | undefined
-    script: Omit<ExecutedScript, "main" | "text" | "times">
-    text: Promise<string | undefined>
-  }[] = []
+  const { frameTree } = await session.send("Page.getFrameTree")
+  const main = frameTree.frame.id
+  /** The address of the document of each frame, and the world of its scripts. */
+  const addresses = new Map<string, string>()
+  const documents = new Map<string, number>()
+  session.on("Page.frameNavigated", ({ frame }) => addresses.set(frame.id, frame.url))
+  await session.send("Page.enable")
+
+  const scripts = new Map<
+    string,
+    {
+      readonly owner: string
+      readonly document: string
+      readonly script: Omit<ExecutedScript, "frame" | "text" | "times">
+      readonly text: Promise<string | undefined>
+      times: number
+    }
+  >()
+  /** The ones of other worlds, as the ones of the measurement. */
+  const others = new Set<string>()
+  let unclear = false
   session.on("Debugger.scriptParsed", (event) => {
     const world = event.executionContextAuxData as
       | { isDefault?: boolean; frameId?: string }
       | undefined
-    if (world?.isDefault !== true || event.scriptLanguage === "WebAssembly") return
-    scripts.push({
-      id: event.scriptId,
-      frame: world.frameId,
+    if (world?.isDefault !== true || event.scriptLanguage === "WebAssembly") {
+      others.add(event.scriptId)
+      return
+    }
+    const owner = world.frameId ?? ""
+    scripts.set(event.scriptId, {
+      owner,
+      document: addresses.get(owner) ?? "about:blank",
       script: {
         // Not `url`, which a comment inside the script may change.
         address: event.embedderName ?? "",
@@ -69,7 +87,22 @@ export const watchExecution = async (page: Page) => {
         ({ scriptSource }) => scriptSource,
         () => undefined
       ),
+      times: 0,
     })
+  })
+  session.on("Debugger.paused", ({ reason, data, callFrames }) => {
+    // Before anything else, whatever the reason: a page may have a `debugger` too. It only fails when
+    // the page is already closing, or else leaves it to the limit of the measurement.
+    session.send("Debugger.resume").catch(() => (unclear = true))
+    if (reason !== "instrumentation") {
+      // More than one reason at once, which may hide the beginning of a script.
+      if (reason === "ambiguous") unclear = true
+      return
+    }
+    const id = data?.scriptId ?? callFrames[0]?.location.scriptId ?? ""
+    const began = scripts.get(id)
+    if (began) began.times += 1
+    else if (!others.has(id)) unclear = true
   })
   // Any kind of worker, even one that has already ended: the browser tells of the shared ones too.
   const workers = new Set<Unmeasured>()
@@ -87,8 +120,10 @@ export const watchExecution = async (page: Page) => {
   const worlds = new Set<number>()
   const errors = new Set<number>()
   session.on("Runtime.executionContextCreated", ({ context }) => {
-    const world = context.auxData as { isDefault?: boolean } | undefined
-    if (world?.isDefault === true) worlds.add(context.id)
+    const world = context.auxData as { isDefault?: boolean; frameId?: string } | undefined
+    if (world?.isDefault !== true) return
+    worlds.add(context.id)
+    documents.set(world.frameId ?? "", context.id)
   })
   session.on("Runtime.exceptionThrown", ({ exceptionDetails }) => {
     const { exceptionId, executionContextId } = exceptionDetails
@@ -120,7 +155,10 @@ export const watchExecution = async (page: Page) => {
   session.on("Network.dataReceived", ({ requestId, dataLength }) => {
     sizes.set(requestId, (sizes.get(requestId) ?? 0) + dataLength)
   })
-  session.on("Network.loadingFinished", ({ requestId }) => {
+  session.on("Network.loadingFinished", ({ requestId, encodedDataLength }) => {
+    // Not even its headers came. The browser does not always say that one came from its disk, as when it
+    // was asked for while the first one was still on its way.
+    if (encodedDataLength === 0) kept.add(requestId)
     if (requests.some(({ id }) => id === requestId)) {
       bodies.set(
         requestId,
@@ -136,21 +174,20 @@ export const watchExecution = async (page: Page) => {
   })
   // Requests answered by one would not be seen. Playwright blocks them with a script in the page.
   await session.send("Network.setBypassServiceWorker", { bypass: true })
-  await session.send("Profiler.enable")
-  await session.send("Profiler.startPreciseCoverage", { callCount: true, detailed: false })
   await session.send("Debugger.enable")
-  await session.send("Debugger.setSkipAllPauses", { skip: true })
+  await session.send("Debugger.setInstrumentationBreakpoint", {
+    instrumentation: "beforeScriptExecution",
+  })
 
   return {
-    count: () => scripts.length,
+    count: () => scripts.size,
     /** Runs in the page, serialized, so it must not reference anything outside its own body. */
     evaluate: async <T, A extends readonly unknown[]>(
       run: (...values: A) => T | Promise<T>,
       ...values: A
     ): Promise<T> => {
-      const { frameTree } = await session.send("Page.getFrameTree")
       const { executionContextId } = await session.send("Page.createIsolatedWorld", {
-        frameId: frameTree.frame.id,
+        frameId: main,
         worldName: "measurement",
       })
       const { result, exceptionDetails } = await session.send("Runtime.callFunctionOn", {
@@ -177,41 +214,19 @@ export const watchExecution = async (page: Page) => {
       const body = id === undefined ? undefined : await bodies.get(id)
       return id === undefined || !body ? undefined : { body, kept: kept.has(id) }
     },
-    /**
-     * Whether a module that the page already has ended well. The page has a single one for each address,
-     * so this asks for nothing and runs nothing again. Only for the end, when all the rest is read.
-     */
-    ended: async (context: number, address: string, deadline: Deadline): Promise<boolean> => {
-      const asking = session.send("Runtime.callFunctionOn", {
-        functionDeclaration:
-          "async (address) => { try { await import(address); return true } catch { return false } }",
-        arguments: [{ value: address }],
-        executionContextId: context,
-        awaitPromise: true,
-        returnByValue: true,
-      })
-      const answer = await deadline.within(asking.catch(() => undefined))
-      return answer?.result.value === true
-    },
     /** Whether something of the page failed and nothing handled it, without what it said. */
     failed: (): boolean => errors.size > 0,
-    executed: async (deadline: Deadline): Promise<ExecutedScript[]> => {
-      const { frameTree } = await session.send("Page.getFrameTree")
-      // One that the browser reads after this has no count, and is as late as one after the visit.
-      const read = [...scripts]
-      const { result } = await session.send("Profiler.takePreciseCoverage")
-      // The first function of a script is the script itself, from its start.
-      const times = new Map(
-        result.map(({ scriptId, functions }) => [scriptId, functions[0]?.ranges[0]?.count ?? 0])
-      )
-      return Promise.all(
-        read.map(async ({ id, frame, script, text }) => ({
+    /** Whether the debugger said something that this does not know how to count. */
+    unclear: (): boolean => unclear,
+    executed: (deadline: Deadline): Promise<ExecutedScript[]> =>
+      Promise.all(
+        [...scripts.values()].map(async ({ owner, document, script, text, times }) => ({
           ...script,
-          main: frame === frameTree.frame.id,
-          times: times.get(id) ?? 0,
+          // A document that the page left behind is not the page either.
+          frame: owner === main && script.context === documents.get(main) ? null : document,
+          times,
           text: await deadline.within(text),
         }))
-      )
-    },
+      ),
   }
 }

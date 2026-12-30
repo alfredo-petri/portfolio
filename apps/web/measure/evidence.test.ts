@@ -13,7 +13,8 @@ import {
 import { problemsOf } from "./judge.ts"
 import type { PageState } from "./page-state.ts"
 import type { Scenario } from "./plan.ts"
-import type { Rf1Sample, Rf2Sample, RumProof } from "./samples.ts"
+import type { Rf1Sample, Rf2Sample, RumProof, ScriptAddress } from "./samples.ts"
+import { addressOf, NO_ADDRESS } from "./script-names.ts"
 
 const SECRET = "SENTINEL-7c1e90"
 const BUILD = `1.2.3+${"d".repeat(40)}`
@@ -57,14 +58,29 @@ const rf1: Rf1Sample = {
   page,
 }
 const size = { bytes: 9, gzip: 3, sha256: "a".repeat(64) }
+const told = (address: string) => addressOf("http://own", address)
+const own = (path: string) => told(`http://own${path}`)
+const runs = [
+  { frame: null, classic: 1, module: 1 },
+  { frame: own("/frame"), classic: 0, module: 1 },
+]
 const rf2: Rf2Sample = {
   id: scenario.id,
   requestedUrl: URL_OF,
-  external: [{ name: "/_astro/a.js", received: 1, runs: { classic: 0, module: 1 }, ...size }],
+  external: [
+    { ...{ address: own("/a.js"), from: [], received: 1, ...size }, runs },
+    // The browser had kept it, and it came by another way.
+    { ...{ address: own("/a.js"), from: [own("/b.js")], received: 0, ...size }, runs: [] },
+  ],
   inline: [{ position: 0, type: "classic", runs: 1, ...size }],
-  added: [{ type: "module", ...size }],
+  added: [
+    { type: "module", address: NO_ADDRESS, frame: null, ...size },
+    { type: "classic", address: told("data:,1"), frame: own("/frame"), ...size },
+    { type: "classic", address: own("/frame"), frame: own("/frame"), ...size },
+    { type: "classic", address: told("blob:http://x/1"), frame: told("about:srcdoc"), ...size },
+  ],
   inert: [{ position: 1, type: "application/ld+json", runs: 0, ...size }],
-  missing: ["/_astro/b.js"],
+  missing: ["http://x/a.js", "bare", "data:,1", "blob:http://x/1", "about:x"].map(told),
   unmeasured: ["idle"],
   page,
 }
@@ -137,16 +153,62 @@ describe("evidence that leaves the measurement", () => {
     }
     // A script that has another form ends the sample, with an error that does not say it.
     for (const change of [
-      { external: rf2.external.map((entry) => ({ ...entry, name: `data:,${SECRET}` })) },
+      ...[
+        { kind: "own", sha256: SECRET },
+        { kind: SECRET, sha256: "a".repeat(64) },
+        { kind: "own", sha256: `${"a".repeat(64)}\n${SECRET}` },
+        { kind: "own", sha256: null },
+        { kind: "none", sha256: null },
+        { kind: "blob", sha256: SECRET },
+        { kind: "data", sha256: "a".repeat(64) },
+        SECRET,
+        null,
+      ].map((value) => {
+        const address = value as unknown as ScriptAddress
+        return [
+          { external: rf2.external.map((entry) => ({ ...entry, address })) },
+          { external: rf2.external.map((entry) => ({ ...entry, from: [address] })) },
+        ]
+      }),
+      ...[SECRET, { kind: "blob", sha256: SECRET }, { kind: "none", sha256: null }].map((value) => {
+        const address = value as unknown as ScriptAddress
+        return [
+          { missing: [address] },
+          {
+            external: rf2.external.map((entry) => ({
+              ...entry,
+              runs: [{ frame: address, classic: 1, module: 0 }],
+            })),
+          },
+          { added: rf2.added.map((entry) => ({ ...entry, frame: address })) },
+        ]
+      }),
+      // A file is never code that the page itself added, and there is a single page.
+      { added: [{ type: "classic", address: own("/a.js"), frame: null, ...size }] },
+      { external: rf2.external.map((entry) => ({ ...entry, runs: [...runs, ...runs] })) },
+      {
+        external: rf2.external.map((entry) => ({
+          ...entry,
+          runs: [{ frame: null, classic: 0, module: 0 }],
+        })),
+      },
+      { external: rf2.external.map((entry) => ({ ...entry, received: 0 })) },
       { external: rf2.external.map((entry) => ({ ...entry, sha256: SECRET })) },
-      { missing: [SECRET] },
       { unmeasured: [SECRET as never] },
       { inert: rf2.inert.map((entry) => ({ ...entry, type: SECRET })) },
-    ]) {
-      const act = () => publicRf2({ ...rf2, ...change }, scenario, URL_OF)
-      expect(act).toThrow("a script has a form that is not one")
+    ].flat(2)) {
+      const act = () => publicRf2({ ...rf2, ...(change as Partial<Rf2Sample>) }, scenario, URL_OF)
+      expect(act, JSON.stringify(change)).toThrow()
       expect(act).not.toThrow(SECRET)
     }
+    // Neither what somebody adds to an address, nor to what ran.
+    const more = rf2.external.map((entry) => ({
+      ...entry,
+      [SECRET]: SECRET,
+      address: { ...entry.address, name: SECRET },
+      runs: entry.runs.map((each) => ({ ...each, name: SECRET })),
+    }))
+    expect(publicRf2({ ...rf2, external: more }, scenario, URL_OF)).toEqual(rf2)
   })
 
   it("does not take a refused value for an expected one that looks like it", () => {

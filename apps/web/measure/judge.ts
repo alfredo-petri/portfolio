@@ -3,13 +3,16 @@ import type { PageState } from "./page-state.ts"
 import { type Plan, RUNS, type Scenario, type Surface } from "./plan.ts"
 import {
   type AddedScript,
+  type ExternalScript,
   type InlineScript,
   RF2_BUDGETS,
   type Rf1Sample,
   type Rf2Sample,
   type RumProof,
+  type ScriptAddress,
   UNMEASURED,
 } from "./samples.ts"
+import { isRumClient, labelOf } from "./script-names.ts"
 
 export const LIGHTHOUSE_VERSION = "12.8.2"
 export const BROWSER = "HeadlessChrome/161."
@@ -117,8 +120,6 @@ export const gzipTotal = ({ external, inline, added }: Rf2Sample): number =>
     external.reduce((total, { gzip, received }) => total + gzip * received, 0)
   )
 
-const RUM_CLIENT = /^\/_astro\/rum-client\.[0-9a-f]{10}\.js$/
-
 const rf2Problems = (
   sample: Rf2Sample,
   scenario: Scenario,
@@ -129,11 +130,11 @@ const rf2Problems = (
   const total = gzipTotal(sample)
   const budget = RF2_BUDGETS[scenario.route]
   const rum = sample.external
-    .filter(({ name }) => RUM_CLIENT.test(name))
+    .filter(({ address, sha256 }) => isRumClient(address, sha256))
     .reduce((times, { received }) => times + received, 0)
   return [
     ...(sample.requestedUrl === url ? [] : ["it measured another address"]),
-    ...sample.missing.map((name) => `${name} did not load or run`),
+    ...sample.missing.map((address) => `script (${labelOf(address)}) did not load or run`),
     ...sample.unmeasured.map((kind) => UNMEASURED[kind]),
     ...(rum === 1 ? [] : [`the RUM was loaded ${rum} times instead of 1`]),
     ...(total <= budget ? [] : [`${total} bytes of JavaScript, above the budget of ${budget}`]),
@@ -144,13 +145,20 @@ const rf2Problems = (
 // With the whole digest, because these are compared and not only shown.
 const inlineKey = ({ position, type, bytes, sha256, runs }: InlineScript): string =>
   `inline script ${position} (${type}, ${bytes} bytes, ${sha256}, ran ${runs} times)`
-const addedKey = ({ type, bytes, sha256 }: AddedScript): string =>
-  `script added by the page (${type}, ${bytes} bytes, ${sha256})`
+const placeOf = (frame: ScriptAddress | null): string =>
+  frame ? `in the frame (${labelOf(frame)})` : "in the page"
+const addedKey = ({ type, address, frame, bytes, sha256 }: AddedScript): string =>
+  `script added by the page (${type}, ${bytes} bytes, ${sha256}, address ${labelOf(address)}, ${placeOf(frame)})`
+const externalKey = ({ address, from, bytes, sha256, received, runs }: ExternalScript): string => {
+  const way = from.map((before) => `moved from ${labelOf(before)}, `).join("")
+  const ran = runs.map(
+    ({ frame, classic, module }) =>
+      `ran ${placeOf(frame)} ${classic} times and ${module} as a module`
+  )
+  return `file (${labelOf(address)}, ${way}${bytes} bytes, ${sha256}, received ${received} times, ${ran.join(", ") || "never ran"})`
+}
 const scriptKeys = ({ external, inline, added }: Rf2Sample): string[] => [
-  ...external.map(
-    ({ name, bytes, sha256, received, runs }) =>
-      `${name} (${bytes} bytes, ${sha256}, received ${received} times, ran ${runs.classic} times and ${runs.module} as a module)`
-  ),
+  ...external.map(externalKey),
   ...inline.map(inlineKey),
   ...added.map(addedKey),
 ]

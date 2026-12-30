@@ -7,9 +7,18 @@ import { deadlineIn, untilAborted } from "./deadline.ts"
 import { MeasurementError } from "./failures.ts"
 import { readPageState } from "./page-state.ts"
 import type { Theme } from "./plan.ts"
-import type { AddedScript, InlineScript, Rf2Sample, ScriptBytes, Unmeasured } from "./samples.ts"
-import { inertType, publicName } from "./script-names.ts"
-import { isFile, offsetOf, originsOf, parsedText, runsOf } from "./script-origins.ts"
+import type {
+  AddedScript,
+  ExternalScript,
+  InlineScript,
+  Rf2Sample,
+  Runs,
+  ScriptAddress,
+  ScriptBytes,
+  Unmeasured,
+} from "./samples.ts"
+import { addressOf, inertType, labelOf, NO_ADDRESS } from "./script-names.ts"
+import { isFile, offsetOf, originsOf, pageRunsOf, parsedText, runsOf } from "./script-origins.ts"
 import { runsAs, type ScriptTag, staticImportsOf } from "./scripts.ts"
 import { watchExecution } from "./watch-execution.ts"
 import { missingOf, watchScripts } from "./watch-scripts.ts"
@@ -21,6 +30,13 @@ const measured = (body: Buffer): ScriptBytes => ({
   gzip: gzipSync(body).byteLength,
   sha256: createHash("sha256").update(body).digest("hex"),
 })
+
+/** The order of the network and of the frames is not a difference. */
+const sorted = <T>(values: readonly T[]): T[] =>
+  values
+    .map((value) => [JSON.stringify(value), value] as const)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([, value]) => value)
 
 interface Declared {
   /** The scripts inside the document, by their place among all of them. */
@@ -126,7 +142,11 @@ export const collectRf2 = async (
   const context = await browser.newContext({ colorScheme: theme, ignoreHTTPSErrors: true })
   const load = async (): Promise<Rf2Sample> => {
     const page = await context.newPage()
-    const scripts = watchScripts(context)
+    const scripts = watchScripts(
+      context,
+      // The one of a service worker has no frame.
+      (request) => !request.serviceWorker() && request.frame() === page.mainFrame()
+    )
     const execution = await watchExecution(page)
     const response = await page.goto(requestedUrl, { waitUntil: "load", timeout: deadline.left() })
     const text = response && (await deadline.within(response.text()))
@@ -162,43 +182,41 @@ export const collectRf2 = async (
     const workers = (await deadline.within(execution.workers())) ?? (["process"] as const)
     const failed = execution.failed()
     const entered = await execution.executed(deadline)
-    const offsets = entered.map(({ main, address, line, column }) =>
-      main && isFile(address) && !scripts.has(address) ? (offsetOf(html, line, column) ?? 0) : 0
+    const offsets = entered.map(({ frame, address, line, column }) =>
+      frame === null && isFile(address) && !scripts.has(address)
+        ? (offsetOf(html, line, column) ?? 0)
+        : 0
     )
     const places = (await deadline.within(execution.evaluate(scriptsAt, html, offsets))) ?? []
     const written = declared.inline.filter((tag) => runsAs(tag) !== null)
-    // The browser begins a module only once everything that it imports has ended well.
-    const started = await Promise.all(
-      entered.map(async ({ module, main, times, text: source, address, context: world }) => {
-        if (!module || times === 0 || source === undefined) return true
-        const file = received.find(({ addresses }) => addresses.includes(address))
-        const base =
-          file?.url ?? (main && !/^(?:data|blob):/i.test(address) ? declared.base : address)
-        const ended = await Promise.all(
-          staticImportsOf(source, base).map((needed) => execution.ended(world, needed, deadline))
-        )
-        return ended.every(Boolean)
-      })
-    )
     const { files, added, untraced, idle, runsAt } = originsOf({
-      executed: entered.map((script, index) => ({
-        ...script,
-        times: started[index] ? script.times : 0,
-        place: places[index],
-      })),
+      executed: entered.map((script, index) => ({ ...script, place: places[index] })),
       received,
       asked: scripts.has,
       written,
     })
     const missing = missingOf(tags, modules, [
-      ...files,
-      ...added.map(({ address, module, text: source = "" }) => ({
-        addresses: [address],
-        url: address,
-        text: source,
-        runs: runsOf(module, 1),
-      })),
+      ...files
+        .filter(
+          (file) => file.inPage || [...file.runs.values()].some(({ frame }) => frame === null)
+        )
+        .map((file) => ({
+          addresses: file.addresses,
+          url: file.addresses.at(-1) ?? "",
+          text: file.text,
+          runs: pageRunsOf(file),
+        })),
+      ...added
+        .filter(({ frame }) => frame === null)
+        .map(({ address, module, text: source = "" }) => ({
+          addresses: [address],
+          url: address,
+          text: source,
+          runs: runsOf(module, 1),
+        })),
     ])
+    const told = (address: string): ScriptAddress => addressOf(origin, address)
+    const frameOf = (frame: string | null) => (frame === null ? null : told(frame))
     const inlineOf = ({
       position,
       text: source,
@@ -212,33 +230,44 @@ export const collectRf2 = async (
     return {
       id,
       requestedUrl,
-      external: files
-        .map(({ url, received: times, runs, body }) => ({
-          name: publicName(origin, url),
-          received: times,
-          runs,
-          ...measured(body),
-        }))
-        .sort(
-          (left, right) =>
-            left.name.localeCompare(right.name) || left.sha256.localeCompare(right.sha256)
-        ),
+      external: sorted(
+        files.map(
+          ({ addresses, received: times, runs, body }): ExternalScript => ({
+            address: told(addresses.at(-1) ?? ""),
+            from: addresses.slice(0, -1).map(told),
+            received: times,
+            runs: sorted(
+              [...runs.values()].map(
+                ({ frame, classic, module }): Runs => ({ frame: frameOf(frame), classic, module })
+              )
+            ),
+            ...measured(body),
+          })
+        )
+      ),
       inline: written.map(inlineOf),
-      added: added
-        .map(
-          ({ module, text: source = "" }): AddedScript => ({
+      added: sorted(
+        added.map(
+          ({ module, address, frame, text: source = "" }): AddedScript => ({
             type: module ? "module" : "classic",
+            address: address === "" ? NO_ADDRESS : told(address),
+            frame: frameOf(frame),
             ...measured(Buffer.from(source)),
           })
         )
-        .sort((left, right) => left.sha256.localeCompare(right.sha256)),
+      ),
       inert: declared.inline.filter((tag) => runsAs(tag) === null).map(inlineOf),
-      missing: [
-        ...new Set([...missing, ...unfinished].map((address) => publicName(origin, address))),
-      ].sort(),
+      missing: sorted(
+        // Two that are told alike, as the ones of two blobs, are told once.
+        [
+          ...new Map(
+            [...missing, ...unfinished].map(told).map((address) => [labelOf(address), address])
+          ).values(),
+        ]
+      ),
       unmeasured: [
         ...workers,
-        ...(untraced > 0 ? (["untraced"] as const) : []),
+        ...(untraced > 0 || execution.unclear() ? (["untraced"] as const) : []),
         ...(idle > 0 ? (["idle"] as const) : []),
         ...(failed ? (["error"] as const) : []),
       ] satisfies Unmeasured[],

@@ -1,7 +1,7 @@
 import type { BrowserContext, Request, Response } from "@playwright/test"
 
 import type { Deadline } from "./deadline.ts"
-import type { Runs } from "./samples.ts"
+import type { Modes } from "./samples.ts"
 import { isFile, withoutHash } from "./script-origins.ts"
 import { runsAs, staticImportsOf } from "./scripts.ts"
 
@@ -17,6 +17,8 @@ export interface ReceivedScript extends ReceivedBody {
   readonly addresses: readonly string[]
   /** The body as the browser reads it. */
   readonly text: string
+  /** Whether the page itself asked for it, and not a frame. */
+  readonly inPage: boolean
 }
 
 const isJavaScript = (response: Response): boolean =>
@@ -41,8 +43,11 @@ const textOf = (response: Response, body: Buffer): string => {
   }
 }
 
-/** The scripts of a context, since before its first page. */
-export const watchScripts = (context: Pick<BrowserContext, "on">) => {
+/** The scripts of a context, since before its first page. `inPage` tells who asked for one. */
+export const watchScripts = (
+  context: Pick<BrowserContext, "on">,
+  inPage: (request: Request) => boolean
+) => {
   const asked = new Set<Request>()
   const pending = new Set<Request>()
   const answers = new Map<Request, Response>()
@@ -96,16 +101,18 @@ export const watchScripts = (context: Pick<BrowserContext, "on">) => {
         turns.set(address, turn + 1)
         // Its own answer was only the way to the next one.
         if (request.redirectedTo()) continue
-        const before = received.some(({ addresses }) =>
-          addresses.map(withoutHash).includes(address)
-        )
-        if (unchanged.has(request) && before) continue
+        const own = { url: request.url(), addresses: addressesOf(request), inPage: inPage(request) }
+        const before = received.findLast(({ url }) => withoutHash(url) === address)
+        if (unchanged.has(request) && before) {
+          received.push({ ...before, ...own, kept: true })
+          continue
+        }
         const answer = answers.get(request)
         const found = answer && (await deadline.within(read(address, turn)))
         if (!answer || !found) unfinished.push(request.url())
         else {
           const text = textOf(answer, found.body)
-          received.push({ url: request.url(), addresses: addressesOf(request), text, ...found })
+          received.push({ ...own, text, ...found })
         }
       }
       return { received, unfinished }
@@ -123,7 +130,7 @@ export interface DeclaredScript {
  * What has to be there and is not: the needed modules, what each one imports, and the declared scripts
  * that did not run as the document has them: a classic one for each of its tags, and a module once
  * however many it has. One way of running does not prove the other, whatever their order. `sources` has
- * what was found by address.
+ * what the page itself asked for or ran, by address: what only a frame has proves nothing of the page.
  */
 export const missingOf = (
   declared: readonly DeclaredScript[],
@@ -133,7 +140,7 @@ export const missingOf = (
     /** Where its own imports start. */
     readonly url: string
     readonly text: string
-    readonly runs: Runs
+    readonly runs: Modes
   }[]
 ): string[] => {
   const found = new Map<string, (typeof sources)[number][]>()
@@ -153,7 +160,7 @@ export const missingOf = (
   for (const { address } of declared) visit(address)
   modules.forEach(visit)
 
-  const ran = (address: string, mode: keyof Runs) =>
+  const ran = (address: string, mode: keyof Modes) =>
     (found.get(address) ?? []).reduce((total, { runs }) => total + runs[mode], 0)
   const wanted = (address: string, module: boolean) =>
     declared.filter((tag) => tag.module === module && withoutHash(tag.address) === address).length
