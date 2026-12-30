@@ -4,6 +4,7 @@ import type { PageState } from "./page-state.ts"
 import { type Plan, rumScenarios, RUNS, type Scenario, type Surface } from "./plan.ts"
 import {
   type AddedScript,
+  type ArrivedFile,
   type AskedFile,
   type DeclaredTag,
   type DocumentScripts,
@@ -162,16 +163,18 @@ const inlineKey = ({ position, type, bytes, sha256, runs }: InlineScript): strin
   `inline script ${position} (${type}, ${bytes} bytes, ${sha256}, ran ${runs} times)`
 const wayOf = (from: readonly ScriptAddress[]): string =>
   from.map((before) => `moved from ${labelOf(before)}, `).join("")
-const externalKey = ({ address, from, bytes, sha256, received }: ExternalScript): string =>
-  `file (${labelOf(address)}, ${wayOf(from)}${bytes} bytes, ${sha256}, received ${received} times)`
+/** The bytes that came, and the code that the browser reads in them. */
+const bodyOf = ({ sha256, textSha256 }: ArrivedFile): string => `${sha256}, read as ${textSha256}`
+const externalKey = ({ bytes, received, ...file }: ExternalScript): string =>
+  `file (${labelOf(file.address)}, ${wayOf(file.from)}${bytes} bytes, ${bodyOf(file)}, received ${received} times)`
 const declaredKey = ({ position, type, address }: DeclaredTag): string =>
   `script tag ${position} (${type}, ${labelOf(address)})`
 const addedKey = ({ type, address, bytes, sha256 }: AddedScript): string =>
   `script added by the page (${type}, ${bytes} bytes, ${sha256}, address ${labelOf(address)})`
-const runKey = ({ address, file, classic, module }: FileRun): string =>
-  `run of a file (${labelOf(file.address)}, ${wayOf(file.from)}${file.sha256}, as ${labelOf(address)}, ran ${classic} times and ${module} as a module)`
+const runKey = ({ address, file, textSha256, classic, module }: FileRun): string =>
+  `run of a file (${labelOf(file.address)}, ${wayOf(file.from)}${bodyOf(file)}, as ${labelOf(address)}, with the code ${textSha256}, ran ${classic} times and ${module} as a module)`
 const movedKey = ({ way, file, times, ahead }: AskedFile): string =>
-  `way to a file (${way.map(labelOf).join(", then ")}, ${file.sha256}, asked ${times + ahead} times)`
+  `way to a file (${way.map(labelOf).join(", then ")}, ${bodyOf(file)}, asked ${times + ahead} times)`
 /** A frame is compared whole: another one may have its address, and what each one ran together counts. */
 const documentKeys = ({ frame, files, asked, added }: DocumentScripts): string[] => {
   // The ones that did not move are only there to know who could have run a file.

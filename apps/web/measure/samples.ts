@@ -53,6 +53,11 @@ export type ExternalScript = ScriptBytes & {
   readonly address: ScriptAddress
   readonly from: readonly ScriptAddress[]
   readonly received: number
+  /**
+   * The digest of the code as the browser reads it, in UTF-8. `sha256` is of the bytes: the same code may
+   * come in other bytes, as with a mark at its start, and the same bytes be another code in another encoding.
+   */
+  readonly textSha256: string
 }
 /** A script tag of the page with an address, in its place and as it is written, whether it ran or not. */
 export interface DeclaredTag {
@@ -60,8 +65,8 @@ export interface DeclaredTag {
   readonly type: "classic" | "module"
   readonly address: ScriptAddress
 }
-/** One of the files of `external`: what arrived there, by which way. */
-export type ArrivedFile = Pick<ExternalScript, "address" | "from" | "sha256">
+/** One of the files of `external`: what arrived there, by which way, and how the browser reads it. */
+export type ArrivedFile = Pick<ExternalScript, "address" | "from" | "sha256" | "textSha256">
 /**
  * How a document asked for one of the files of `external`: each address of the way with its fragment, which
  * only the document has, ending in the one of the file. One that did not move has a single address. It is
@@ -79,6 +84,8 @@ export type FileRun = Modes & {
   /** The address that the browser gave it, with the fragment when that is known for certain. */
   readonly address: ScriptAddress
   readonly file: ArrivedFile
+  /** The digest of the code that the browser said it ran, and not the one that the file has. */
+  readonly textSha256: string
 }
 /**
  * All that one document ran, and how it asked for each file: the page, or a frame of it, told by its address. Two frames may have the same one, so each document is compared whole.

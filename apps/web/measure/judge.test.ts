@@ -67,20 +67,29 @@ const rf1Of = (scenario: Scenario, run: number): Rf1Sample => ({
 })
 
 const own = (path: string) => addressOf("http://own", `http://own${path}`)
-const script = (name: string, sha256 = name.padEnd(64, "0").slice(0, 64)): ExternalScript => ({
+const script = (
+  name: string,
+  sha256 = name.padEnd(64, "0").slice(0, 64),
+  textSha256 = sha256
+): ExternalScript => ({
   address: own(name),
   from: [],
   received: 1,
   bytes: 3000,
   gzip: 1000,
   sha256,
+  textSha256,
 })
-const runOf = ({ address, from, sha256 }: ExternalScript, classic = 0, module = 1): FileRun => ({
-  ...{ address, file: { address, from, sha256 }, classic, module },
+const refOf = ({ address, from, sha256, textSha256 }: ExternalScript) => ({
+  ...{ address, from, sha256, textSha256 },
+})
+const runOf = (script: ExternalScript, classic = 0, module = 1): FileRun => ({
+  ...{ address: script.address, file: refOf(script), textSha256: script.textSha256 },
+  ...{ classic, module },
 })
 /** The request of a file that did not move, once. */
-const askOf = ({ address, from, sha256 }: ExternalScript): AskedFile => ({
-  ...{ way: [address], file: { address, from, sha256 }, times: 1, ahead: 0 },
+const askOf = (script: ExternalScript): AskedFile => ({
+  ...{ way: [script.address], file: refOf(script), times: 1, ahead: 0 },
 })
 /** Without the runs, and the tag, of a file that only changed in what arrived: each is a problem of its own. */
 const withoutRuns = (problems: readonly string[]) =>
@@ -655,6 +664,55 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       }))
       expect(both(left ?? [], other)).toEqual([])
     }
+  })
+
+  it("compares what the browser read of the same bytes, and the bytes of the same code", () => {
+    const name = "/_astro/theme.Cd34.js"
+    const plain = script(name)
+    for (const [change, other] of [
+      ["text", script(name, plain.sha256, "9".repeat(64))],
+      ["bytes", script(name, "9".repeat(64), plain.textSha256)],
+    ] as const) {
+      const files = FILES.map((file) =>
+        file.address.sha256 === plain.address.sha256 ? other : file
+      )
+      const own = (sample: Rf2Sample) => ({
+        external: files,
+        ...documentsOf(sample, () => ({
+          files: files.map((file) => runOf(file)),
+          asked: files.map(askOf),
+        })),
+      })
+      const problems = withRf2("test home en light", own)
+      // The file and its run, in each of the two images.
+      expect(problems, change).toHaveLength(4)
+      expect(problems.filter((problem) => problem.endsWith("only in the real image"))).toHaveLength(
+        2
+      )
+      // The same one in both is no difference.
+      expect(
+        judge(
+          everyRf1(),
+          everyRf2().map((sample) => ({ ...sample, ...own(sample) }))
+        ),
+        change
+      ).toEqual([])
+    }
+  })
+
+  it("looks for a run by the code that ran, and not by the file that it was given to", () => {
+    // Both images say the same, and what ran is not the code of the file, nor of any other.
+    const problems = judge(
+      everyRf1(),
+      everyRf2().map((sample) => ({
+        ...sample,
+        ...documentsOf(sample, ({ files: [first, ...files] }) => ({
+          files: first ? [{ ...first, textSha256: "9".repeat(64) }, ...files] : [],
+        })),
+      }))
+    )
+    expect(problems).toHaveLength(plan.rf2.length)
+    for (const problem of problems) expect(problem).toMatch(/: the way of a run .* is not known/)
   })
 
   it("compares the whole digest of each script, not only its start", () => {

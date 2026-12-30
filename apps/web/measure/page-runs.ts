@@ -6,8 +6,8 @@ import { labelOf, transportOf } from "./script-names.ts"
 // word of the collector that nothing is missing, nor the file that it gave to each run. It compares what
 // was told, and does not prove that what was told is what happened.
 
-const keyOf = ({ address, from, sha256 }: ArrivedFile): string =>
-  [...from, address].map(labelOf).concat(sha256).join(" ")
+const keyOf = ({ address, from, sha256, textSha256 }: ArrivedFile): string =>
+  [...from, address].map(labelOf).concat(sha256, textSha256).join(" ")
 
 interface Told extends Arrival {
   readonly key: string
@@ -18,7 +18,8 @@ const readDocuments = ({ external, declared, documents }: Rf2Sample) => {
     (file): Told => ({
       key: keyOf(file),
       addresses: [...file.from, file.address].map(labelOf),
-      body: file.sha256,
+      // By the code, as the browser tells what ran: its bytes only say which file it is.
+      body: file.textSha256,
     })
   )
   const fragments = new Set(
@@ -38,14 +39,14 @@ const readDocuments = ({ external, declared, documents }: Rf2Sample) => {
   return documents.map((document) => {
     const { frame, files: ran, asked, added } = document
     const runs = new Map<string, { run: Run; address: ScriptAddress; keys: Set<string> }>()
-    for (const { address, file, classic, module } of ran) {
+    for (const { address, file, textSha256, classic, module } of ran) {
       for (const [times, isModule] of [
         [classic, false],
         [module, true],
       ] as const) {
         if (times === 0) continue
         const name = labelOf(address)
-        const id = JSON.stringify([name, isModule, file.sha256])
+        const id = JSON.stringify([name, isModule, textSha256])
         const known = runs.get(id)
         // Whatever file each of them says.
         runs.set(id, {
@@ -53,7 +54,7 @@ const readDocuments = ({ external, declared, documents }: Rf2Sample) => {
           keys: new Set([...(known?.keys ?? []), keyOf(file)]),
           run: {
             ...{ address: name, transport: labelOf(transportOf(address)), module: isModule },
-            ...{ body: file.sha256, times: (known?.run.times ?? 0) + times },
+            ...{ body: textSha256, times: (known?.run.times ?? 0) + times },
           },
         })
       }

@@ -202,8 +202,8 @@ export const unprovenOf = (
   ]
 }
 
-/** A file that ran in one document, by the address that it had there. */
-export type AddressRuns = Modes & { readonly address: string }
+/** A file that ran in one document, by the address that it had there, with the code that ran. */
+export type AddressRuns = Modes & { readonly address: string; readonly text: string }
 /** How a document asked for a file, and whether it only had it ready. */
 interface WayToFile {
   readonly way: readonly string[]
@@ -273,9 +273,12 @@ export const originsOf = ({
   const files: FileOrigin[] = []
   for (const { addresses: way, text, body, kept, inPage } of received) {
     const addresses = way.map(withoutHash)
-    // Another way to the same file is another one.
+    // Another way to the same file is another one, and so is another code of the same bytes.
     let file = files.find(
-      (known) => known.addresses.join("\n") === addresses.join("\n") && known.body.equals(body)
+      (known) =>
+        known.addresses.join("\n") === addresses.join("\n") &&
+        known.text === text &&
+        known.body.equals(body)
     )
     if (!file) {
       file = { addresses, text, body, received: 0, inPage: false }
@@ -289,7 +292,10 @@ export const originsOf = ({
     (file) =>
       !files.some(
         (other) =>
-          other.received > 0 && lastOf(other) === lastOf(file) && other.body.equals(file.body)
+          other.received > 0 &&
+          lastOf(other) === lastOf(file) &&
+          other.text === file.text &&
+          other.body.equals(file.body)
       )
   ).length
 
@@ -306,12 +312,12 @@ export const originsOf = ({
     documents.set(document, known)
     return known
   }
-  for (const { way, body, failed, ahead, ...request } of requested) {
+  for (const { way, body, text, failed, ahead, ...request } of requested) {
     if (failed || !isFile(way[0] ?? "")) continue
     const addresses = way.map(withoutHash).join("\n")
     const same = files.filter((file) => file.addresses.join("\n") === addresses)
     // The browser may only say that what it had before is still good.
-    const found = body ? same.filter((file) => file.body.equals(body)) : same
+    const found = body ? same.filter((file) => file.text === text && file.body.equals(body)) : same
     const [file] = found
     if (file && found.length === 1) documentOf(request).asked.push({ way, ahead, file })
     // One that did not move and that nothing arrived for is already missing.
@@ -389,6 +395,7 @@ export const originsOf = ({
       const { classic, module } = runsOf(run.module, run.times)
       ran.set(run.address, {
         address: run.address,
+        text: run.body,
         classic: before.classic + classic,
         module: before.module + module,
       })

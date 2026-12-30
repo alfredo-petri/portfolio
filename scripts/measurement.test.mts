@@ -193,7 +193,13 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
             const sha256 = "a".repeat(64)
             const size = { bytes: 9, gzip: 3, sha256 }
             const entry = {
-              external: { address: own("/x.js"), from: [], received: 1, ...size },
+              external: {
+                address: own("/x.js"),
+                from: [],
+                received: 1,
+                textSha256: sha256,
+                ...size,
+              },
               inline: { position: 7, runs: 1, type: "classic", ...size },
               inert: { position: 7, runs: 0, type: "application/json", ...size },
               added: { type: "classic", address: { kind: "none", sha256: null }, ...size },
@@ -207,10 +213,11 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
             }
             const one = { ...entry, ...values }
             // Somebody asked for it.
-            const { address, from, sha256: body } = one as Sample["external"][number]
+            const { address, from, ...more } = one as unknown as Sample["external"][number]
+            const { sha256: body, textSha256 } = more
             const asked = {
               way: [address],
-              file: { address, from, sha256: body },
+              file: { address, from, sha256: body, textSha256 },
               times: 9,
               ahead: 0,
             }
@@ -240,6 +247,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         )
       }
     }
+    for (const textSha256 of [undefined, null, "", "x", "A".repeat(64), ["a".repeat(64)]]) {
+      assert.match(change("external", { textSha256 })[0] ?? "", /has a sample that is not one/)
+    }
     for (const key of ["inline", "inert"] as const) {
       for (const runs of [-1, 0.5, "1", null]) {
         assert.match(change(key, { runs })[0] ?? "", /has a sample that is not one/)
@@ -262,7 +272,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         }))
       )
     assert.deepEqual(run({}), [])
-    const file = { address: own("/x.js"), from: [], sha256: "a".repeat(64) }
+    const file = {
+      ...{ address: own("/x.js"), from: [] },
+      ...{ sha256: "a".repeat(64), textSha256: "a".repeat(64) },
+    }
     for (const problems of [
       ...[-1, 0.5, "1", null, undefined, 0].map((module) => run({ module })),
       ...[file, { ...file, from: [file.address] }, null, {}].map((other) => run({ file: other })),
@@ -658,22 +671,36 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     frame?: Partial<Page>
   }
   const SHA = "7".repeat(64)
+  const OTHER_SHA = "8".repeat(64)
   const told = (address: string) =>
     address.startsWith("/") ? own(address) : addressOf("http://own", address)
   const tag = (position: number, type: "classic" | "module", address: string) => ({
     ...{ position, type, address: told(address) },
   })
   /** Written short: the addresses on the network until the one of the file. */
-  const fileOf = (short: string, sha256 = SHA) => {
+  const fileOf = (short: string, sha256 = SHA, textSha256 = sha256) => {
     const addresses = short.split(" ").map(told)
-    return { address: addresses.at(-1) ?? told(""), from: addresses.slice(0, -1), sha256 }
+    const from = addresses.slice(0, -1)
+    return { address: addresses.at(-1) ?? told(""), from, sha256, textSha256 }
   }
-  const ran = (short: string, address: string, classic: number, module = 0, sha256 = SHA) => ({
-    ...{ address: told(address), file: fileOf(short, sha256), classic, module },
-  })
-  const moved = (short: string, way: string, times = 1, sha256 = SHA, ahead = 0) => ({
-    ...{ way: way.split(" ").map(told), file: fileOf(short, sha256), times, ahead },
-  })
+  /** `!` has another body, `~` the same code in other bytes and `?` other code in the same bytes. */
+  const kindOf = (short: string) => {
+    const [name = "", mark] = short.split(/([!~?])$/)
+    const [body, text] = {
+      "!": [OTHER_SHA, OTHER_SHA],
+      "~": [OTHER_SHA, SHA],
+      "?": [SHA, OTHER_SHA],
+    }[mark ?? ""] ?? [SHA, SHA]
+    return fileOf(name, body, text)
+  }
+  const ran = (short: string, address: string, classic: number, module = 0, sha256 = SHA) => {
+    const file = sha256 === SHA ? kindOf(short) : fileOf(short, sha256)
+    return { address: told(address), file, textSha256: file.textSha256, classic, module }
+  }
+  const moved = (short: string, way: string, times = 1, sha256 = SHA, ahead = 0) => {
+    const file = sha256 === SHA ? kindOf(short) : fileOf(short, sha256)
+    return { way: way.split(" ").map(told), file, times, ahead }
+  }
   const code = (type: "classic" | "module", address: string) => ({
     ...{ type, address: told(address), bytes: 9, gzip: 3, sha256: SHA },
   })
@@ -693,21 +720,18 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           assert.ok(first)
           const none = { frame: own("/frame"), files: [], added: [] }
           const arrived = files.map((short) => ({
-            ...fileOf(short.replace("!", ""), short.endsWith("!") ? "8".repeat(64) : SHA),
+            ...kindOf(short),
             ...{ received: 1, bytes: 9, gzip: 3 },
           }))
           const said = [...askedBy(page), ...(frame ? askedBy(frame) : [])]
           // One that nobody ran was asked for by the page all the same.
           const others = arrived
-            .filter(({ address, from, sha256 }) => {
-              const same = said.filter(({ file }) =>
-                isDeepStrictEqual(file, { address, from, sha256 })
-              )
-              return from.length === 0 && same.length === 0
+            .map(({ address, from, sha256, textSha256 }) => ({ address, from, sha256, textSha256 }))
+            .filter((file) => {
+              const same = said.filter((asked) => isDeepStrictEqual(asked.file, file))
+              return file.from.length === 0 && same.length === 0
             })
-            .map(({ address, from, sha256 }) => ({
-              ...{ way: [address], file: { address, from, sha256 }, times: 1, ahead: 0 },
-            }))
+            .map((file) => ({ way: [file.address], file, times: 1, ahead: 0 }))
           return {
             ...sample,
             external: [...sample.external, ...arrived],
@@ -940,7 +964,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
 
   it("take what the browser had only for what it received before", (t) => {
     // Once, it is all that is left of the budget.
-    const size = { bytes: 200_000, gzip: RF2_BUDGETS.home - 6, sha256: SHA }
+    const size = { bytes: 200_000, gzip: RF2_BUDGETS.home - 6, sha256: SHA, textSha256: SHA }
     const came = { address: told("/a.js"), from: [], received: 1, ...size }
     const kept = { ...came, from: [told("/b.js")], received: 0 }
     const cached = (second: object, first: object = came, ways: Page["asked"] = []) =>
@@ -963,7 +987,8 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     for (const [name, change, first] of [
       ["another kind of address", { address: { ...came.address, kind: "foreign" } }, came],
       ["another address", { address: told("/z.js") }, came],
-      ["another body", { sha256: "8".repeat(64) }, came],
+      ["another body", { sha256: OTHER_SHA }, came],
+      ["another text of the same body", { textSha256: OTHER_SHA }, came],
       ["another size", { bytes: size.bytes - 1 }, came],
       ["another compressed size", { gzip: 3 }, came],
       ["nothing received", {}, { ...came, from: [told("/c.js")], received: 0 }],
@@ -1272,6 +1297,103 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       }))
     }).problems
     assert.match(few[0] ?? "", /has a sample that is not one/)
+  })
+
+  it("take every file with the code that ran for one that could be it, whatever its bytes are", (t) => {
+    const [a, b, end] = ["/a.js /end.js", "/b.js /end.js", "/end.js"]
+    const module = (short: string) => ran(short, "/end.js", 0, 1)
+    const asked = (short: string, times = 1, ahead = 0) =>
+      moved(short, short.replace(/[!~?]$/, ""), times, SHA, ahead)
+    const ready = (short: string) => asked(short, 0, 1)
+    // No tag says anything here, and neither does the collector, so only the doubt can refuse them.
+    const marked = [a, `${b}~`]
+    const unknown: [string, Told][] = [
+      ...marked.map((short): [string, Told] => [
+        `one that was only made ready, by ${short}`,
+        { files: marked, page: { files: [module(short)], asked: [asked(a), ready(`${b}~`)] } },
+      ]),
+      ...marked.map((short): [string, Told] => [
+        `two ways in a frame, by ${short}`,
+        {
+          files: marked,
+          frame: { files: [module(short)], asked: marked.map((one) => asked(one)) },
+        },
+      ]),
+      ...[end, `${end}~`].map((short): [string, Told] => [
+        `two bodies of one address, by ${short}`,
+        {
+          files: [end, `${end}~`],
+          page: { files: [module(short)], asked: [asked(end), asked(`${end}~`)] },
+        },
+      ]),
+    ]
+    for (const [name, values] of unknown) {
+      const problems = both(t, values)
+      assert.equal(problems.length, goodParts(RUN).real.rf2.length * 2, `${name}: ${problems[0]}`)
+      for (const problem of problems) {
+        assert.match(
+          problem,
+          /: the way of a run \(own sha256:[0-9a-f]{64}\) is not known for certain$/
+        )
+      }
+    }
+    for (const [name, values] of [
+      [
+        "another code",
+        { files: [a, `${b}!`], page: { files: [module(a)], asked: [asked(a), ready(`${b}!`)] } },
+      ],
+      [
+        "another code of the same bytes",
+        { files: [a, `${b}?`], page: { files: [module(a)], asked: [asked(a), ready(`${b}?`)] } },
+      ],
+      [
+        "the same bytes read in two ways, each in its document",
+        {
+          files: [end, `${end}?`],
+          page: { files: [module(end)], asked: [asked(end)] },
+          frame: { files: [module(`${end}?`)], asked: [asked(`${end}?`)] },
+        },
+      ],
+      [
+        "each way in its document",
+        {
+          files: marked,
+          page: { files: [module(a)], asked: [asked(a)] },
+          frame: { files: [module(`${b}~`)], asked: [asked(`${b}~`)] },
+        },
+      ],
+      [
+        "a file with a mark, alone",
+        { files: [`${b}~`], page: { files: [module(`${b}~`)], asked: [asked(`${b}~`)] } },
+      ],
+    ] as [string, Told][]) {
+      assert.deepEqual(both(t, values), [], name)
+    }
+  })
+
+  it("refuse a run whose code is not the one of the file that it says", (t) => {
+    const files = ["/a.js", "/a.js?"]
+    const page = { files: [ran("/a.js", "/a.js", 0, 1), ran("/a.js?", "/a.js", 1)] }
+    assert.deepEqual(both(t, { files, page }), [])
+    const [module, classic] = page.files
+    assert.ok(module && classic)
+    // Each code that came needs its own requests, and the ones of the other do not count for it.
+    const asked = [moved("/a.js", "/a.js", 2)]
+    const unasked = both(t, { files, page: { files: [module], asked } })
+    assert.match(unasked[0] ?? "", /has a sample that is not one/)
+    for (const [name, wrong] of [
+      ["of the other file", [{ ...module, textSha256: OTHER_SHA }, classic]],
+      ["of none", [{ ...module, textSha256: "9".repeat(64) }, classic]],
+      ["absent", [{ ...module, textSha256: undefined }, classic]],
+      ["not a digest", [{ ...module, textSha256: "x" }, classic]],
+      [
+        "of a file that did not come",
+        [{ ...module, file: fileOf("/a.js", "9".repeat(64), SHA) }, classic],
+      ],
+    ] as [string, Page["files"]][]) {
+      const problems = both(t, { files, page: { files: wrong, asked: askedBy(page) } })
+      assert.match(problems[0] ?? "", /has a sample that is not one/, name)
+    }
   })
 
   it("refuse an address that its own file or its own place contradicts", (t) => {

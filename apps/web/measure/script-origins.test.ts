@@ -346,12 +346,12 @@ describe("ways that may explain a run", () => {
   const classic = (address: string, times = 1, document = "page") => ({
     ...{ ...ran("c", document, times), address: at(address) },
   })
-  const origins = (
+  const tracedOf = (
     arrived: readonly ReceivedScript[],
     requested: readonly RequestedScript[],
     executed: readonly ExecutedScript[]
-  ) => {
-    const { page, frames, untraced } = originsOf({
+  ) =>
+    originsOf({
       declared: [],
       executed: executed.map((script) => ({
         ...script,
@@ -362,6 +362,8 @@ describe("ways that may explain a run", () => {
       asked: () => true,
       written: [],
     })
+  const origins = (...values: Parameters<typeof tracedOf>) => {
+    const { page, frames, untraced } = tracedOf(...values)
     const shortOf = (addresses: readonly string[]) =>
       addresses.map((one) => one.replace(ORIGIN, "")).join(" ")
     return {
@@ -374,6 +376,89 @@ describe("ways that may explain a run", () => {
     }
   }
   const [a, b] = [`/a.js ${END}`, `/b.js ${END}`]
+  /** The same code for the browser, which does not run the mark that starts one of them. */
+  const marked = { body: Buffer.from("\uFEFF1"), text: "1" }
+
+  it("are all the files that the browser reads as the code that ran, whatever their bytes are", () => {
+    const two = [arrival(a), { ...arrival(b), ...marked }]
+    // Only made ready, one of them may still be what ran, and no order says it.
+    for (const requested of [
+      [request(a), request(`>${b}`, "page", marked)],
+      [request(`>${b}`, "page", marked), request(a)],
+      [request(`>${a}`), request(b, "page", marked)],
+    ]) {
+      expect(origins(two, requested, [module(END)])).toEqual({ untraced: 1, ran: [[]] })
+      expect(origins(two.toReversed(), requested, [module(END)]).untraced).toBe(1)
+    }
+    // In documents of their own, each has its request.
+    expect(
+      origins(
+        two,
+        [request(a, "one"), request(b, "two", marked)],
+        [module(END, "one"), module(END, "two")]
+      )
+    ).toEqual({ untraced: 0, ran: [[], [`${a}: 0 1`], [`${b}: 0 1`]] })
+    // Another code leaves no doubt.
+    const other = { body: Buffer.from("2"), text: "2" }
+    expect(
+      origins(
+        [arrival(a), { ...arrival(b), ...other }],
+        [request(a), request(`>${b}`, "page", other)],
+        [module(END)]
+      )
+    ).toEqual({ untraced: 0, ran: [[`${a}: 0 1`]] })
+  })
+
+  it("are of the text that each answer gave to the same bytes", () => {
+    // The bytes of one letter in UTF-8, which are two in another encoding.
+    const body = Buffer.from('"é"')
+    const [utf, latin] = [
+      { body, text: '"é"' },
+      { body, text: '"Ã©"' },
+    ]
+    const received = [
+      { ...arrival(END), ...utf },
+      { ...arrival(END), ...latin },
+    ]
+    const asking = [request(END, "one", utf), request(END, "two", latin)]
+    const runs = [
+      { ...module(END, "one"), text: utf.text },
+      { ...module(END, "two"), text: latin.text },
+    ]
+    for (const [arrived, executed] of [
+      [received, runs],
+      [received.toReversed(), runs.toReversed()],
+    ] as const) {
+      const { files, frames, untraced } = tracedOf(arrived, asking, executed)
+      expect(untraced).toBe(0)
+      expect(files.map((file) => [file.text, file.received])).toEqual(
+        arrived.map(({ text }) => [text, 1])
+      )
+      for (const { files: ran } of frames) {
+        for (const [file, byAddress] of ran) {
+          // The text of the run itself, which is also the one of its file.
+          expect([...byAddress.values()].map(({ text }) => text)).toEqual([file.text])
+        }
+      }
+      // Each document has its own, in whatever order they came and ran.
+      expect(frames.flatMap(({ files: ran }) => [...ran.keys()].map(({ text }) => text))).toEqual([
+        utf.text,
+        latin.text,
+      ])
+    }
+    // One that never came as it ran is of nobody, and what the browser had came as it had it.
+    expect(tracedOf(received.slice(0, 1), asking.slice(0, 1), runs.slice(1)).untraced).toBe(1)
+    expect(
+      tracedOf(
+        [
+          { ...arrival(END), ...utf },
+          { ...arrival(a), ...latin, kept: true },
+        ],
+        [],
+        []
+      ).untraced
+    ).toBe(2)
+  })
 
   it("are only the ones of its document, when they leave no doubt", () => {
     expect(

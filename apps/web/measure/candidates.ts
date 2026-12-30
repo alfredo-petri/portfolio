@@ -4,6 +4,7 @@
 /** A file that arrived, by the addresses that led to it on the network, ending in its own. */
 export interface Arrival {
   readonly addresses: readonly string[]
+  /** What the browser reads in it, as the text or as its digest, and never the bytes that came. */
   readonly body: string
 }
 /** How one document asked for a file: each address with its fragment, and how many times. */

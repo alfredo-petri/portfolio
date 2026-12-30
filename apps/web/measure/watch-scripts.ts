@@ -90,13 +90,16 @@ export const watchScripts = (
     /**
      * Of the ones asked for until now, the ones that arrived in full, and the addresses of all the others
      * that the page asked for. `read` gives the body of one of the requests that went the same way.
+     * `doubtful` counts the ones that the browser had when more than one had come from that address: it
+     * does not say which one it kept.
      */
     collected: async (
       deadline: Deadline,
       read: (way: WayOfScript, turn: number) => Promise<ReceivedBody | undefined>
-    ): Promise<{ received: ReceivedScript[]; unfinished: string[] }> => {
+    ): Promise<{ received: ReceivedScript[]; unfinished: string[]; doubtful: number }> => {
       const received: ReceivedScript[] = []
       const unfinished: string[] = []
+      let doubtful = 0
       const turns = new Map<string, number>()
       for (const request of [...asked]) {
         // Its own answer was only the way to the next one.
@@ -107,9 +110,13 @@ export const watchScripts = (
         const key = JSON.stringify([own.inPage, ...own.addresses.map(withoutHash)])
         const turn = turns.get(key) ?? 0
         turns.set(key, turn + 1)
-        const before = received.findLast(({ url }) => withoutHash(url) === address)
+        const [before, ...others] = received.filter(({ url }) => withoutHash(url) === address)
         if (unchanged.has(request) && before) {
-          received.push({ ...before, ...own, kept: true })
+          const isKnown = others.every(
+            ({ text, body }) => text === before.text && body.equals(before.body)
+          )
+          if (isKnown) received.push({ ...before, ...own, kept: true })
+          else doubtful += 1
           continue
         }
         const answer = answers.get(request)
@@ -120,7 +127,7 @@ export const watchScripts = (
           received.push({ ...own, text, ...found })
         }
       }
-      return { received, unfinished }
+      return { received, unfinished, doubtful }
     },
   }
 }

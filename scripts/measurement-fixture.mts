@@ -24,6 +24,8 @@ const BASES = {
   real: "https://127.0.0.1:8443",
   test: "https://127.0.0.1:9443",
 } as const
+/** A file whose code the browser reads as it came. */
+const file = (fill: string) => ({ sha256: fill.repeat(64), textSha256: fill.repeat(64) })
 const bytes = (fill: string) => ({ bytes: 9, gzip: 3, sha256: fill.repeat(64) })
 /** A file of the measured server, whatever its port. */
 export const own = (path: string) => addressOf("http://own", `http://own${path}`)
@@ -98,6 +100,7 @@ export const goodParts = (
             from: [],
             received: 1,
             ...bytes("a"),
+            ...file("a"),
           },
         ],
         inline: [{ position: 0, type: "classic", runs: 1, ...bytes("b") }],
@@ -108,7 +111,8 @@ export const goodParts = (
             files: [
               {
                 address: RUM,
-                file: { address: RUM, from: [], sha256: bytes("a").sha256 },
+                file: { address: RUM, from: [], ...file("a") },
+                textSha256: file("a").textSha256,
                 classic: 0,
                 module: 1,
               },
@@ -116,7 +120,7 @@ export const goodParts = (
             asked: [
               {
                 way: [RUM],
-                file: { address: RUM, from: [], sha256: bytes("a").sha256 },
+                file: { address: RUM, from: [], ...file("a") },
                 times: 1,
                 ahead: 0,
               },

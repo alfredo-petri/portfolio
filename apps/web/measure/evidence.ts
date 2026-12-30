@@ -149,6 +149,10 @@ const arrivalOf = (address: ScriptAddress): ScriptAddress => {
 /** Whether what goes to the network for the first one is the second one. */
 const isSentTo = (address: ScriptAddress, arrival: ScriptAddress | undefined): boolean =>
   isDeepStrictEqual(transportOf(address), arrival)
+const digest = (value: unknown): string => {
+  if (typeof value !== "string" || !SHA256.test(value)) throw wrongScript()
+  return value
+}
 const externalOf = (
   entry: ExternalScript,
   _: number,
@@ -162,6 +166,7 @@ const externalOf = (
       other.received > 0 &&
       isDeepStrictEqual(arrivalOf(other.address), address) &&
       other.sha256 === entry.sha256 &&
+      other.textSha256 === entry.textSha256 &&
       other.bytes === entry.bytes &&
       other.gzip === entry.gzip
   )
@@ -169,6 +174,7 @@ const externalOf = (
     address,
     from: entry.from.map(arrivalOf),
     received,
+    textSha256: digest(entry.textSha256),
     ...script(entry, isCount(received) && came),
   }
 }
@@ -176,29 +182,32 @@ const declaredOf = ({ position, type, address }: DeclaredTag): DeclaredTag => {
   if (!isCount(position) || !RUNNABLE.includes(type)) throw wrongScript()
   return { position, type, address: publicAddress(address, [...DOCUMENTS, "bare"]) }
 }
-/** One of the files that arrived, and a single one: by its address, its way and its body. */
+/** One of the files that arrived, and a single one: by its address, its way, its body and its code. */
 const arrivedOf = (external: readonly ExternalScript[], file: ArrivedFile): ArrivedFile => {
   const told = {
     address: arrivalOf(file.address),
     from: file.from.map(arrivalOf),
     sha256: file.sha256,
+    textSha256: file.textSha256,
   }
-  const same = external.filter(({ address, from, sha256 }) =>
-    isDeepStrictEqual({ address, from, sha256 }, told)
+  const same = external.filter(({ address, from, sha256, textSha256 }) =>
+    isDeepStrictEqual({ address, from, sha256, textSha256 }, told)
   )
   if (same.length !== 1) throw wrongScript()
   return told
 }
 const runOf =
   (external: readonly ExternalScript[]) =>
-  ({ address, file, classic, module }: FileRun): FileRun => {
+  ({ address, file, textSha256, classic, module }: FileRun): FileRun => {
     if (!isCount(classic) || !isCount(module) || classic + module === 0) throw wrongScript()
     const told = { address: publicAddress(address, FILES), file: arrivedOf(external, file) }
     // The browser names a classic script by where its way began, and a module by where it ended.
     const { address: end, from } = told.file
     if (classic > 0 && !isSentTo(told.address, from[0] ?? end)) throw wrongScript()
     if (module > 0 && !isSentTo(told.address, end)) throw wrongScript()
-    return { ...told, classic, module }
+    // What ran is told apart from the file, and has to be the code of that file.
+    if (digest(textSha256) !== told.file.textSha256) throw wrongScript()
+    return { ...told, textSha256, classic, module }
   }
 /** With the steps of the way of its file, in their order, each of them with what only the document knows. */
 const askedOf =
@@ -260,8 +269,8 @@ const documentsOf = (
         })
     ) ||
     // Somebody asked for each body that came, as many times as it did.
-    external.some(({ address, from, sha256, received }) => {
-      const own = requests.filter(isTold({ address, from, sha256 }))
+    external.some(({ address, from, sha256, textSha256, received }) => {
+      const own = requests.filter(isTold({ address, from, sha256, textSha256 }))
       return own.reduce((total, { times, ahead }) => total + times + ahead, 0) < received
     })
   ) {

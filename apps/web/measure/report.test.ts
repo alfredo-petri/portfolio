@@ -24,7 +24,7 @@ const rf2: Rf2Sample = {
   external: [
     {
       ...{ address: { kind: "own", sha256: "a".repeat(64) }, from: [], received: 1 },
-      ...bytes(100),
+      ...{ textSha256: "a".repeat(64), ...bytes(100) },
     },
   ],
   inline: [{ position: 0, type: "classic", runs: 1, ...bytes(20) }],

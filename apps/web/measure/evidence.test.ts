@@ -60,9 +60,16 @@ const rf1: Rf1Sample = {
 const size = { bytes: 9, gzip: 3, sha256: "a".repeat(64) }
 const told = (address: string) => addressOf("http://own", address)
 const own = (path: string) => told(`http://own${path}`)
-const arrived = { address: own("/a.js"), from: [], sha256: size.sha256 }
+const arrived = {
+  ...{ address: own("/a.js"), from: [], sha256: size.sha256 },
+  // Not the one of its bytes, as in a file that starts with a mark.
+  textSha256: "b".repeat(64),
+}
 const moved = { ...arrived, from: [own("/b.js")] }
-const run = { address: own("/a.js#x"), file: arrived, classic: 1, module: 1 }
+const run = {
+  ...{ address: own("/a.js#x"), file: arrived, textSha256: arrived.textSha256 },
+  ...{ classic: 1, module: 1 },
+}
 const way = { way: [own("/b.js#y"), own("/a.js#x")], file: moved, times: 2, ahead: 1 }
 const straight = { way: [own("/a.js#x")], file: arrived, times: 0, ahead: 1 }
 const rf2: Rf2Sample = {

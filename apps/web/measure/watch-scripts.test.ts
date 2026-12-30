@@ -311,13 +311,13 @@ describe("origin of a script", () => {
       [
         null,
         [
-          { address: FILE, classic: 1, module: 0 },
-          { address: `${FILE}#x`, classic: 0, module: 1 },
+          { address: FILE, text: "1", classic: 1, module: 0 },
+          { address: `${FILE}#x`, text: "1", classic: 0, module: 1 },
         ],
         [],
       ],
-      [frame, [{ address: FILE, classic: 2, module: 0 }], []],
-      [frame, [{ address: FILE, classic: 0, module: 1 }], ["added"]],
+      [frame, [{ address: FILE, text: "1", classic: 2, module: 0 }], []],
+      [frame, [{ address: FILE, text: "1", classic: 0, module: 1 }], ["added"]],
     ])
     const only = originsOf({
       declared: [],
@@ -426,6 +426,7 @@ describe("scripts that the page asked for", () => {
     expect(await scripts.collected(deadline, () => Promise.resolve(undefined))).toEqual({
       received: [],
       unfinished: [],
+      doubtful: 0,
     })
   })
 
@@ -515,6 +516,77 @@ describe("scripts that the page asked for", () => {
       [`${ORIGIN}/a.js`, "1", true],
     ])
     expect(unfinished).toEqual([`${ORIGIN}/b.js`])
+  })
+
+  it("do not say which one the browser had when more than one came before", async () => {
+    const collect = async (
+      replies: readonly (readonly [path: string, text: string, status?: number, type?: string])[]
+    ) => {
+      const { scripts, ask, answer, end, read } = contextOf()
+      for (const [path, text, status = 200, type] of replies) {
+        const request = ask(path)
+        answer(request, Promise.resolve(Buffer.from(text)), status, type)
+        end(request)
+      }
+      const deadline = deadlineIn(60_000)
+      const { received, unfinished, doubtful } = await scripts.collected(deadline, read)
+      deadline.stop()
+      return { received: received.map(({ text, kept }) => [text, kept]), unfinished, doubtful }
+    }
+    const [one, again]: [string, boolean][] = [
+      ["1", false],
+      ["1", true],
+    ]
+    const known = { unfinished: [], doubtful: 0 }
+    // The same one, however many times it came, and whatever another address has.
+    expect(
+      await collect([
+        ["/a.js", "1"],
+        ["/a.js", "1"],
+        ["/b.js", "2"],
+        ["/a.js", "", 304],
+        ["/a.js", "", 304],
+      ])
+    ).toEqual({ ...known, received: [one, one, ["2", false], again, again] })
+    // One that came later is not what the browser had.
+    expect(
+      await collect([
+        ["/a.js", "1"],
+        ["/a.js", "", 304],
+        ["/a.js", "2"],
+      ])
+    ).toEqual({ ...known, received: [one, again, ["2", false]] })
+    const doubt = { unfinished: [], doubtful: 1 }
+    expect(
+      await collect([
+        ["/a.js", "1"],
+        ["/a.js", "2"],
+        ["/a.js", "", 304],
+      ])
+    ).toEqual({ ...doubt, received: [one, ["2", false]] })
+    // Two with the same code, and the same bytes with two texts.
+    expect(
+      (
+        await collect([
+          ["/a.js", "1"],
+          ["/a.js", "\uFEFF1"],
+          ["/a.js", "", 304],
+        ])
+      ).doubtful
+    ).toBe(1)
+    expect(
+      await collect([
+        ["/a.js", "é"],
+        ["/a.js", "é", 200, "text/javascript; charset=windows-1252"],
+        ["/a.js", "", 304],
+      ])
+    ).toEqual({
+      ...doubt,
+      received: [
+        ["é", false],
+        ["Ã©", false],
+      ],
+    })
   })
 
   it("say whether the page itself asked for them, or only a frame", async () => {

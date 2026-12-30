@@ -39,10 +39,12 @@ import { missingOf, watchScripts } from "./watch-scripts.ts"
 
 const START_TIMEOUT_MS = 30_000
 
+const digestOf = (value: Buffer | string): string =>
+  createHash("sha256").update(value).digest("hex")
 const measured = (body: Buffer): ScriptBytes => ({
   bytes: body.byteLength,
   gzip: gzipSync(body).byteLength,
-  sha256: createHash("sha256").update(body).digest("hex"),
+  sha256: digestOf(body),
 })
 
 /** The order of the network and of the frames is not a difference. */
@@ -213,7 +215,7 @@ export const collectRf2 = async (
     // All of it at once: what the page does from now on is not part of its start.
     const failed = execution.failed()
     const refused = execution.refused()
-    const [requested, { received, unfinished }, entered] = await Promise.all([
+    const [requested, { received, unfinished, doubtful }, entered] = await Promise.all([
       execution.requested(deadline),
       scripts.collected(deadline, execution.received),
       execution.executed(deadline),
@@ -279,7 +281,9 @@ export const collectRf2 = async (
       address: told(addresses.at(-1) ?? ""),
       from: addresses.slice(0, -1).map(told),
     })
-    const refOf = (file: FileOrigin) => ({ ...fileOf(file), sha256: measured(file.body).sha256 })
+    const refOf = (file: FileOrigin) => ({
+      ...{ ...fileOf(file), sha256: digestOf(file.body), textSha256: digestOf(file.text) },
+    })
     /** Each way once, with how many times the document went by it. */
     const askedOf = (asked: DocumentRuns["asked"]): AskedFile[] => {
       const ways = new Map<string, AskedFile>()
@@ -300,9 +304,10 @@ export const collectRf2 = async (
       files: sorted(
         [...ran].flatMap(([file, runs]) =>
           [...runs.values()].map(
-            ({ address, classic, module }): FileRun => ({
+            ({ address, text: source, classic, module }): FileRun => ({
               address: told(address),
               file: refOf(file),
+              textSha256: digestOf(source),
               classic,
               module,
             })
@@ -336,7 +341,7 @@ export const collectRf2 = async (
       external: sorted(
         files.map(
           (file): ExternalScript => ({
-            ...fileOf(file),
+            ...refOf(file),
             received: file.received,
             ...measured(file.body),
           })
@@ -360,7 +365,7 @@ export const collectRf2 = async (
       ),
       unmeasured: [
         ...workers,
-        ...(untraced > 0 || execution.unclear() ? (["untraced"] as const) : []),
+        ...(untraced + doubtful > 0 || execution.unclear() ? (["untraced"] as const) : []),
         ...(idle > 0 ? (["idle"] as const) : []),
         ...(failed ? (["error"] as const) : []),
         ...(isReady ? [] : (["unready"] as const)),

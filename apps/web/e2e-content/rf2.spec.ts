@@ -549,15 +549,18 @@ const compare = async (
     measure("real home en light", sides[0], 0),
     measure("test home en light", sides[1], 1),
   ])
-  const every = problemsOf({
-    plan: { rf1: [], rf2, absences: [] },
-    bases: { static: "", real: real.origin, test: other.origin },
-    builds: { static: "", real: "", test: "" },
-    rf1: [],
-    rf2: [real.sample, other.sample],
-    rum: [],
-  })
+  const judge = (samples: readonly Rf2Sample[]) =>
+    problemsOf({
+      plan: { rf1: [], rf2, absences: [] },
+      bases: { static: "", real: real.origin, test: other.origin },
+      builds: { static: "", real: "", test: "" },
+      rf1: [],
+      rf2: samples,
+      rum: [],
+    })
+  const every = judge([real.sample, other.sample])
   return {
+    judge,
     samples: [real.sample, other.sample],
     /** What each server was asked for, in its order. */
     asked: [real.paths, other.paths],
@@ -2304,6 +2307,138 @@ test("does not guess which of two ways led to the only run", async ({ browser })
     const { problems, refused } = await compare(browser, documentOf, [same, same], files)
     expect([...problems, ...refused], same).toEqual([])
   }
+})
+
+test("does not guess which of two files with the same code ran", async ({ browser }) => {
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex")
+  // One is only made ready and the other one runs, and no tag has any of them.
+  const documentOf = (data: string) =>
+    application(
+      data,
+      "",
+      `const [ready_, run] = data.split(" ")
+      const link = document.createElement("link")
+      Object.assign(link, { rel: "modulepreload", href: ready_ })
+      const ended = new Promise((resolve) => (link.onload = link.onerror = resolve))
+      document.head.append(link)
+      await ended
+      await import(run)
+      ready()`
+    )
+  const measure = (first: string, second: string) => {
+    const turns = [first, second]
+    return compare(browser, documentOf, ["/a.js /b.js", "/a.js /b.js"], {
+      "/a.js": { moved: "/fresh-end.js" },
+      "/b.js": { moved: "/fresh-end.js" },
+      "/fresh-end.js": { turns: [turns, turns] },
+    })
+  }
+  const endsOf = ({ external }: Rf2Sample) => external.filter(is("/fresh-end.js"))
+  const marked = `\uFEFF${TOLD}`
+  for (const [first, second] of [
+    [TOLD, marked],
+    [marked, TOLD],
+  ] as const) {
+    const { samples, judge } = await measure(first, second)
+    for (const sample of samples) {
+      expect(sample.unmeasured).toEqual(["untraced"])
+      const ends = endsOf(sample)
+      expect(ends.map(({ sha256 }) => sha256).toSorted()).toEqual(
+        [digest(TOLD), digest(marked)].toSorted()
+      )
+      // The mark is not code, and the browser says that it ran the same.
+      expect(ends.map(({ textSha256 }) => textSha256)).toEqual([digest(TOLD), digest(TOLD)])
+      expect(ends.map(({ bytes }) => bytes).toSorted()).toEqual(
+        [Buffer.byteLength(TOLD), Buffer.byteLength(marked)].toSorted()
+      )
+    }
+    // If a collector had chosen any of them, in both images and without a word, the judge still asks.
+    for (const from of ["/a.js", "/b.js"]) {
+      const chosen = samples.map((sample): Rf2Sample => {
+        const end = endsOf(sample).find((one) => one.from.some((address) => is(from)({ address })))
+        const [page, ...frames] = sample.documents
+        if (!end || !page) throw new Error("no file")
+        const { address, sha256, textSha256 } = end
+        const file = { address, from: end.from, sha256, textSha256 }
+        const run = { address, file, textSha256, classic: 0, module: 1 }
+        const documents = [{ ...page, files: [...page.files, run] }, ...frames]
+        return { ...sample, documents, unmeasured: [] }
+      })
+      const problems = judge(chosen).filter((problem) => /not known|only in/.test(problem))
+      expect(problems, from).toHaveLength(2)
+      for (const problem of problems) expect(problem).toContain("the way of a run")
+    }
+  }
+  // With another code there is nothing to guess.
+  const other = await measure(`${TOLD} /*other*/`, TOLD)
+  expect([...other.problems, ...other.refused]).toEqual([])
+  expect(other.samples.map((sample) => endsOf(sample).length)).toEqual([2, 2])
+})
+
+test("tells what the browser read of each answer, and not only its bytes", async ({ browser }) => {
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex")
+  const measure = async (
+    start: string,
+    answer: (hit: number, etag: string | undefined) => [number, Record<string, string>, string]
+  ) => {
+    let hits = 0
+    const { origin, close } = await serve((request, response) => {
+      if (request.url === "/") response.writeHead(200, HTML).end(application("", "", start))
+      else if (request.url !== "/file.js") response.writeHead(200, JS).end("export {}")
+      else {
+        hits += 1
+        const [status, headers, body] = answer(hits, request.headers["if-none-match"])
+        response.writeHead(status, { ...JS, ...headers }).end(status === 304 ? undefined : body)
+      }
+    })
+    try {
+      const sample = await collectRf2(browser, "codes", `${origin}/`, "light", ["Late"], 5_000)
+      return { hits, sample, files: sample.external.filter(is("/file.js")) }
+    } finally {
+      close()
+    }
+  }
+  // One letter in UTF-8, and two in the other encoding.
+  const code = 'window.times = (window.times ?? 0) + "é".length'
+  const twice = await measure(
+    'await loaded("/file.js"); await loaded("/file.js"); ready()',
+    (hit) => [
+      200,
+      {
+        "content-type": `text/javascript; charset=${hit === 1 ? "utf-8" : "windows-1252"}`,
+        "cache-control": "no-store",
+      },
+      code,
+    ]
+  )
+  expect([twice.hits, twice.sample.page?.title]).toEqual([2, "3,true"])
+  expect(twice.sample.unmeasured).toEqual([])
+  expect(twice.files.map(({ sha256, received }) => [sha256, received])).toEqual([
+    [digest(code), 1],
+    [digest(code), 1],
+  ])
+  const read = [digest(code), digest(code.replace("é", "Ã©"))].toSorted()
+  expect(twice.files.map(({ textSha256 }) => textSha256).toSorted()).toEqual(read)
+  const ran = twice.sample.documents.flatMap(({ files }) =>
+    files.filter(({ file }) => is("/file.js")(file))
+  )
+  expect(ran.map(({ textSha256, classic }) => [textSha256, classic]).toSorted()).toEqual(
+    read.map((text) => [text, 1])
+  )
+  expect(ran.every(({ file, textSha256 }) => file.textSha256 === textSha256)).toBe(true)
+
+  // The third answer has no body, and two had come by then.
+  const doubt = await measure(
+    'for (const _ of [1, 2, 3]) await loaded("/file.js"); ready()',
+    (hit, etag) => [
+      etag === '"2"' ? 304 : 200,
+      { etag: `"${Math.min(hit, 2)}"`, "cache-control": "no-cache" },
+      `${COUNTER} /*${hit}*/`,
+    ]
+  )
+  expect([doubt.hits, doubt.sample.page?.title]).toEqual([3, "3,true"])
+  expect(doubt.files).toHaveLength(2)
+  expect(doubt.sample.unmeasured).toEqual(["untraced"])
 })
 
 test("knows the way of each document, and not only the one that it says", async ({ browser }) => {
