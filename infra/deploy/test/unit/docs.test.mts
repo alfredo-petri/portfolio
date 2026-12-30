@@ -137,7 +137,7 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       cell,
       /worker[^|]*`draining`[^|]*`promotion_blocked_by_draining`[^|]*`retire\(worker\)` até `retired: true`[^|]*`promote\(\)`/
     )
-    assert.doesNotMatch(cell, /aprovado\. `is not on this machine`/)
+    assert.doesNotMatch(cell, /Promova outro digest/)
     const [admitted = ""] =
       /^\*\*Imagem admitida \(CA-40\):\*\*.*$/m.exec(readFileSync(GUIDE, "utf8")) ?? []
     assert.match(admitted, /`rollback` da borda para slot em `draining`/)
