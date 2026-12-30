@@ -6,6 +6,7 @@ import { join } from "node:path"
 import { chromium, type Browser as PlaywrightBrowser } from "@playwright/test"
 
 import { untilAborted } from "./deadline.ts"
+import { MeasurementError } from "./failures.ts"
 
 // Nothing but the measured server answers: neither the page nor the browser may reach the network.
 const LOOPBACK_ONLY = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
@@ -63,7 +64,15 @@ export const openBrowser = async (
   try {
     const started = new Promise<number>((resolve, reject) => {
       let output = ""
-      const fail = (reason: string) => reject(new Error(`the browser ${reason}: ${output.trim()}`))
+      const fail = (reason: string) => {
+        // What it wrote may have anything. The one usual cause is worth telling.
+        const library = /error while loading shared libraries/.test(output)
+        reject(
+          new MeasurementError(
+            `the browser ${reason}${library ? ", because the system has no library that it needs" : ""}`
+          )
+        )
+      }
       limit = setTimeout(() => fail("did not start in time"), START_TIMEOUT_MS)
       child.once("error", reject)
       child.once("close", () => fail("exited before it was ready"))

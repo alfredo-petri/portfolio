@@ -1,20 +1,27 @@
 import type { RouteId } from "../src/i18n/routes.ts"
+import type { Text } from "./evidence.ts"
 import type { PageState } from "./page-state.ts"
 
 /** One Lighthouse run, with the page that it measured, read in the same navigation. */
 export interface Rf1Sample {
   readonly id: string
   readonly run: number
-  readonly lighthouse: string
-  readonly browser: string
-  readonly formFactor: string
-  readonly requestedUrl: string
-  readonly finalUrl: string
-  readonly error: string | null
+  readonly lighthouse: Text
+  readonly browser: Text
+  readonly formFactor: Text
+  readonly requestedUrl: Text
+  readonly finalUrl: Text
+  readonly error: Text | null
   readonly performance: number | null
   readonly accessibility: number | null
   readonly cls: number | null
   readonly page: PageState | null
+}
+
+/** How many times the browser began to evaluate a script. It may have failed after that. */
+export interface Runs {
+  readonly classic: number
+  readonly module: number
 }
 
 export interface ScriptBytes {
@@ -24,12 +31,13 @@ export interface ScriptBytes {
 }
 /**
  * `name` is the whole path, with the hash of the file. The budget counts each body that arrived, and not
- * one that the browser had kept. `runs` only counts in the comparison.
+ * one that the browser had kept. `runs` only counts in the comparison, and tells the two ways of running
+ * a file apart: the browser runs it as a module once, and as a classic script each time.
  */
 export type ExternalScript = ScriptBytes & {
   readonly name: string
   readonly received: number
-  readonly runs: number
+  readonly runs: Runs
 }
 /** `position` counts every script of the page, so a change of order shows. */
 export type InlineScript = ScriptBytes & {
@@ -49,13 +57,15 @@ export const UNMEASURED = {
   "service worker": "a service worker started, and what it ran was not measured",
   process: "the workers of the page are not known",
   untraced: "a script ran or arrived, and its origin is not known",
+  idle: "a script was read and did not run",
+  error: "the page did not handle an error while it started",
 } as const
 export type Unmeasured = keyof typeof UNMEASURED
 
 /** One load in a clean context: the bodies that the browser received, and no other request. */
 export interface Rf2Sample {
   readonly id: string
-  readonly requestedUrl: string
+  readonly requestedUrl: Text
   readonly external: readonly ExternalScript[]
   readonly inline: readonly InlineScript[]
   readonly added: readonly AddedScript[]
@@ -63,7 +73,7 @@ export interface Rf2Sample {
   readonly inert: readonly InlineScript[]
   /** Scripts that the page or another script needs, and that did not arrive as JavaScript or run. */
   readonly missing: readonly string[]
-  /** What ran and is in no list. Any of them refuses the sample. */
+  /** What no list tells of the scripts of the page. Any of them refuses the sample. */
   readonly unmeasured: readonly Unmeasured[]
   readonly page: PageState | null
 }
@@ -71,11 +81,11 @@ export interface Rf2Sample {
 /** What the RUM of a page sent when the page was left, in a visit apart from the samples. */
 export interface RumProof {
   readonly id: string
-  readonly requestedUrl: string
+  readonly requestedUrl: Text
   readonly sent: number
   /** The version and the commit that it says, as in the page. */
-  readonly build: string
-  readonly route: string
+  readonly build: Text
+  readonly route: Text
 }
 
 /** Compressed JavaScript of a page, with the RUM (RF2). */

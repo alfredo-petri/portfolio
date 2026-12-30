@@ -12,6 +12,7 @@ import { expect, test } from "../e2e/playwright-test"
 import { collectRf2 } from "../measure/collect-rf2"
 import { currentPlan } from "../measure/current-plan"
 import { gzipTotal, problemsOf } from "../measure/judge"
+import type { Rf2Sample } from "../measure/samples"
 import { runsAs } from "../measure/scripts"
 
 // A trace puts scripts of its own in the page, and the collector would tell of them.
@@ -442,7 +443,9 @@ test("tells each way of adding code from what never runs", async ({ browser }) =
       ].toSorted()
     )
     // Received once, and run by both tags.
-    expect(sample.external.map(({ name, runs }) => [name, runs])).toEqual([["/file.js", 2]])
+    expect(sample.external.map(({ name, runs }) => [name, runs])).toEqual([
+      ["/file.js", { classic: 2, module: 0 }],
+    ])
     expect(sample.inline.map(({ runs }) => runs)).toEqual([1, 1])
     expect(sample.missing).toEqual([])
     // The report has digests and sizes, and never what the scripts say.
@@ -611,17 +614,17 @@ test("tells how many times a file ran from how many it was received", async ({ b
       external.filter((entry) => entry.name === "/file.js")
     )
     expect(
-      file.map((entries) => entries.map(({ runs }) => runs)),
+      file.map((entries) => entries.map(({ runs }) => runs.classic)),
       name
     ).toEqual([[1], [2]])
     // The bytes are the ones that arrived, whatever the times that they ran.
-    expect(file[0]?.[0]).toEqual({ ...file[1]?.[0], runs: 1 })
+    expect(file[0]?.[0]).toEqual({ ...file[1]?.[0], runs: { classic: 1, module: 0 } })
     // A second tag also moves the scripts after it.
     const ofFile = problems.filter((problem) => problem.includes("/file.js"))
     expect(ofFile, name).toHaveLength(2)
     for (const [index, end] of [
-      "ran 1 times) only in the real",
-      "ran 2 times) only in the test",
+      "ran 1 times and 0 as a module) only in the real",
+      "ran 2 times and 0 as a module) only in the test",
     ].entries()) {
       expect(ofFile[index]).toMatch(/\/file\.js \(38 bytes, [0-9a-f]{64}, /)
       expect(ofFile[index]).toContain(end)
@@ -733,7 +736,10 @@ test("refuses a declared script that never ran, without showing what it is", asy
       name
     ).toEqual(["0,true", "0,true"])
     // The same in both images, and in both a refusal.
-    expect(refused, name).toHaveLength(2)
+    expect(
+      refused.filter((problem) => problem.endsWith(" did not load or run")),
+      name
+    ).toHaveLength(2)
     expect(JSON.stringify([samples, every]), name).not.toContain(SENTINEL)
   }
 })
@@ -894,8 +900,8 @@ test("counts each body that arrived, and not the ones that the browser kept", as
     }
   }
   const twice = 'await loaded("/file.js"); await loaded("/file.js"); ready()'
-  const counts = (files: readonly { received: number; runs: number }[]) =>
-    files.map(({ received, runs }) => [received, runs])
+  const counts = (files: Rf2Sample["external"]) =>
+    files.map(({ received, runs }) => [received, runs.classic + runs.module])
 
   const kept = await measure("kept", twice)
   expect([kept.hits, kept.title]).toEqual([1, "2,true"])
@@ -926,4 +932,203 @@ test("counts each body that arrived, and not the ones that the browser kept", as
   const both = await measure("kept", 'await loaded("/file.js"); await import("/file.js"); ready()')
   expect(both.title).toBe("2,true")
   expect(counts(both.files)).toEqual([[both.hits, 2]])
+})
+
+/** The scripts that wait for the whole document have had their turn. */
+const LOADED =
+  'if (document.readyState !== "complete") await new Promise((done) => addEventListener("load", done))'
+
+/** Its effect tells how it ran: a module has no `this`. */
+const MODE = "window.times = (window.times ?? 0) + (this === undefined ? 10 : 1)"
+
+test("proves the classic and the module script of one address apart", async ({ browser }) => {
+  // Only what has the nonce runs, and what a script with it asks for.
+  const policy = { "content-security-policy": "script-src 'nonce-own' 'strict-dynamic'" }
+  for (const address of ["/mode.js", inAddress(MODE)]) {
+    const tag = (kind: string, allowed: string) =>
+      `<script ${kind === "module" ? 'type="module" ' : ""}src="${address}" nonce="${allowed.includes(kind) ? "own" : "no"}"></script>`
+    for (const order of [
+      ["classic", "module"],
+      ["module", "classic"],
+      // A module runs once, however many tags it has.
+      ["module", "classic", "module"],
+    ]) {
+      const documentOf = (allowed: string) =>
+        application("", order.map((kind) => tag(kind, allowed)).join(""), `${LOADED}; ready()`)
+      for (const [allowed, title] of [
+        ["classic", "1,true"],
+        ["module", "10,true"],
+        ["none", "0,true"],
+        ["classic module", "11,true"],
+      ] as const) {
+        const label = `${address.slice(0, 5)} ${order.join()} allows ${allowed}`
+        const { samples, problems, refused } = await compare(
+          browser,
+          documentOf,
+          [allowed, allowed],
+          { "/mode.js": MODE },
+          policy
+        )
+        expect(
+          samples.map(({ page: state }) => state?.title),
+          label
+        ).toEqual([title, title])
+        expect(problems, label).toEqual([])
+        expect(refused, label).toHaveLength(allowed === "classic module" ? 0 : 2)
+      }
+    }
+  }
+})
+
+test("tells two classic runs of a file from a classic one and a module", async ({ browser }) => {
+  const documentOf = (data: string) =>
+    application(
+      data,
+      "",
+      `await loaded("/mode.js")
+      if (data === "module") await import("/mode.js")
+      else await loaded("/mode.js")
+      ready()`
+    )
+  const files = { "/mode.js": MODE }
+  const { samples, problems } = await compare(browser, documentOf, ["classic", "module"], files)
+  expect(samples.map(({ page: state }) => state?.title)).toEqual(["2,true", "11,true"])
+  expect(problems.filter((problem) => problem.includes("/mode.js"))).toHaveLength(2)
+  for (const same of ["classic", "module"]) {
+    const both = await compare(browser, documentOf, [same, same], files)
+    expect([...both.problems, ...both.refused], same).toEqual([])
+  }
+})
+
+test("does not take a script that was only read for one that ran", async ({ browser }) => {
+  const entry = 'import { present } from "./dependency.js"; window.times = present'
+  const dependencies = {
+    present: "export const present = 1",
+    absent: `export const other = "${SENTINEL}"`,
+    throws: `throw new Error("${SENTINEL}"); export const present = 1`,
+  }
+  const ways = {
+    tag: ['<script type="module" src="/entry.js"></script>', `${LOADED}; ready()`],
+    inline: [`<script type="module">${entry.replace("./", "/")}</script>`, `${LOADED}; ready()`],
+    // Nobody hears of its failure, and nothing else needs it.
+    caught: ["", 'await import("/entry.js").catch(() => {}); ready()'],
+  } as const
+  for (const [way, [before, start]] of Object.entries(ways)) {
+    for (const [kind, dependency] of Object.entries(dependencies)) {
+      const { samples, problems, refused, every } = await compare(
+        browser,
+        () => application("", before, start),
+        ["", ""],
+        { "/entry.js": entry, "/dependency.js": dependency }
+      )
+      const label = `${way} ${kind}`
+      const title = kind === "present" ? "1,true" : "0,true"
+      expect(
+        samples.map(({ page: state }) => state?.title),
+        label
+      ).toEqual([title, title])
+      // Everything arrived, and it is the same in both images.
+      expect(samples.flatMap(({ external }) => external.map(({ name }) => name))).toContain(
+        "/dependency.js"
+      )
+      expect(problems, label).toEqual([])
+      if (kind === "present") expect(refused, label).toEqual([])
+      else {
+        for (const surface of ["real", "test"]) {
+          const own = refused.filter((problem) => problem.startsWith(`RF2 ${surface} `))
+          expect(own.length, `${label} ${surface}`).toBeGreaterThan(0)
+        }
+      }
+      expect(JSON.stringify([samples, every]), label).not.toContain(SENTINEL)
+    }
+  }
+})
+
+test("counts a script without code, one that left and none that is only kept ready", async ({
+  browser,
+}) => {
+  const add = `
+    const script = document.createElement("script")
+    script.type = "module"
+    script.textContent = "window.left = 1"
+    document.head.append(script)
+    script.remove()
+    while (!window.left) await new Promise(requestAnimationFrame)
+    const made = URL.createObjectURL(new Blob(["export {}"], { type: "text/javascript" }))
+    await import(made)
+    URL.revokeObjectURL(made)
+    ready()`
+  const before = `<link rel="modulepreload" href="/unused.js">
+    <script src="/empty.js"></script><script type="module" src="/nothing.js"></script>
+    <script src="/comment.js"></script><script></script><script type="module"></script>`
+  const { samples, problems, refused } = await compare(
+    browser,
+    () => application("", before, add),
+    ["", ""],
+    {
+      "/empty.js": "/**/",
+      "/nothing.js": "export {}",
+      "/comment.js": "// Only words.",
+      "/unused.js": "window.times = 99; export {}",
+    }
+  )
+  expect(samples.map(({ page: state }) => state?.title)).toEqual(["0,true", "0,true"])
+  expect([...problems, ...refused]).toEqual([])
+  for (const { external, added } of samples) {
+    const runs = Object.fromEntries(external.map(({ name, runs: each }) => [name, each]))
+    const [once, module, none] = [
+      { classic: 1, module: 0 },
+      { classic: 0, module: 1 },
+      { classic: 0, module: 0 },
+    ]
+    expect(runs).toMatchObject({ "/empty.js": once, "/comment.js": once, "/nothing.js": module })
+    expect(runs["/unused.js"]).toEqual(none)
+    expect(added).toHaveLength(2)
+  }
+})
+
+test("refuses an uncaught error while the page starts, and says nothing of it", async ({
+  browser,
+}) => {
+  const code = `Object.assign(new Error("${SENTINEL}"), { name: "${SENTINEL}" })`
+  const starts = {
+    // The page is there and its island starts all the same.
+    thrown: [`<script>throw ${code}</script>`, "ready()", true],
+    text: [`<script>throw "${SENTINEL}"</script>`, "ready()", true],
+    rejected: ["", `Promise.reject(${code}); ready()`, true],
+    "in a file": ['<script src="/throws.js"></script>', "ready()", true],
+    "in a task": ["", `setTimeout(() => { throw ${code} }); ready()`, true],
+    caught: ["", `try { throw ${code} } catch {} ; ready()`, false],
+    "caught, of a module": ["", 'await import("/throws.js").catch(() => {}); ready()', false],
+    logged: ["", `console.error(${code}); ready()`, false],
+    "handled later": [
+      "",
+      `const late = Promise.reject(${code})
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      late.catch(() => {})
+      ready()`,
+      false,
+    ],
+  } as const
+  for (const [name, [before, start, wrong]] of Object.entries(starts)) {
+    const { samples, refused, every } = await compare(
+      browser,
+      () => application("", before, start),
+      ["", ""],
+      { "/throws.js": `throw ${code}` }
+    )
+    expect(
+      samples.map(({ page: state }) => state?.title),
+      name
+    ).toEqual(["0,true", "0,true"])
+    expect(refused, name).toEqual(
+      wrong
+        ? ["real", "test"].map(
+            (surface) =>
+              `RF2 ${surface} home en light: the page did not handle an error while it started`
+          )
+        : []
+    )
+    expect(JSON.stringify([samples, every]), name).not.toContain(SENTINEL)
+  }
 })

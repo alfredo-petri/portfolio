@@ -464,7 +464,7 @@ O T44 limpo executa dois reboots reais e coleta `systemctl is-enabled/is-active`
 
 ### Imagens antes de iniciar ou recarregar (P4r)
 
-`portfolio.service` não baixa imagem nenhuma. Em cada `start` e `reload`, um só processo, [`release-images.sh`](../infra/compose/release-images.sh) `up`, faz tudo em ordem e para na primeira recusa, antes de tocar no stack:
+`portfolio.service` não baixa imagem nenhuma. Em cada `start` e `reload`, um só processo, [`release-images.sh`](../infra/compose/release-images.sh) `up`, faz tudo em ordem e para na primeira recusa. As dos passos 1 a 3 vêm antes de tocar no stack:
 
 1. **Lê a configuração uma vez** (`portfolio.env`, `signoz.env`, o Compose e os `env_file` dos serviços) e guarda o projeto inteiro na memória do processo.
 2. Confere as imagens locais dos oito serviços do produto, inclusive `postgres`.
@@ -482,7 +482,11 @@ As etapas recebem o projeto pela entrada padrão. Mudar um arquivo no meio não 
 | `Compose did not name an image for each service` | Resposta incompleta do Compose: repita; se persistir, confira a versão dele |
 | `the Compose file did not render` | Falta uma variável em `portfolio.env` ou `signoz.env`; a mensagem do Compose vem antes |
 
-**Num `reload` recusado, nada muda:** os contêineres seguem os mesmos e a unidade continua ativa. **`restart` é diferente:** ele para tudo antes de conferir, e uma recusa deixa o produto fora do ar. Prefira `reload`, e só pare ou reinicie depois do preparo.
+**Num `reload` recusado antes do `up` (passos 1 a 3), nada muda:** os contêineres seguem os mesmos e a unidade continua ativa.
+
+**Uma falha no passo 4 é outra coisa:** o `up` pode já ter trocado ou parado parte dos contêineres, e a conferência final do volume para o contêiner alheio e, se não conseguir, também o PostgreSQL. **A unidade continua `active` mesmo assim**, porque o `reload` que falha não a derruba. Depois de todo `reload` com erro, leia a mensagem em `journalctl -u portfolio.service`, confira os contêineres com `docker ps -a --filter label=com.docker.compose.project=portfolio` e só então repita ou volte aos digests de retorno.
+
+**`restart` também é diferente:** ele para tudo antes de conferir, e uma recusa deixa o produto fora do ar. Prefira `reload`, e só pare ou reinicie depois do preparo.
 
 **Preparo, antes de `start`, `reload`, `stop` ou `restart`** (como root):
 
@@ -532,7 +536,7 @@ As etapas recebem o projeto pela entrada padrão. Mudar um arquivo no meio não 
   ```
 
   O arquivo da trava fica no volume depois do descarte da origem; o `find` final do roteiro precisa aceitar `/origin/.portfolio-database.lock` além de `/origin/18`.
-- **[`postgres-volume.sh`](../infra/compose/postgres-volume.sh) roda antes e depois de cada `start` e `reload` de `portfolio.service`,** chamado por [`release-images.sh`](#imagens-antes-de-iniciar-ou-recarregar-p4r) com o volume e a imagem do projeto que sobe. Antes, recusa sem alterar nada e a mensagem fica em `journalctl -u portfolio.service`. Depois, confere de novo que só o contêiner `portfolio/postgres` monta o volume; para e falha com o nome de qualquer outro, e para também o esperado se não conseguir pará-lo. Em um `reload` recusado, o banco no ar continua o mesmo:
+- **[`postgres-volume.sh`](../infra/compose/postgres-volume.sh) roda antes e depois de cada `start` e `reload` de `portfolio.service`,** chamado por [`release-images.sh`](#imagens-antes-de-iniciar-ou-recarregar-p4r) com o volume e a imagem do projeto que sobe. Antes, recusa sem alterar nada e a mensagem fica em `journalctl -u portfolio.service`. Depois, confere de novo que só o contêiner `portfolio/postgres` monta o volume; para e falha com o nome de qualquer outro, e para também o esperado se não conseguir pará-lo. Em um `reload` recusado **antes** do `up`, o banco no ar continua o mesmo; recusado depois, o PostgreSQL pode ter sido trocado ou parado com a unidade ainda `active`:
 
 | Recusa | Causa |
 | --- | --- |

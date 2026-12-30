@@ -4,7 +4,7 @@ import type { BrowserContext, Request, Response } from "@playwright/test"
 import { describe, expect, it } from "vitest"
 
 import { deadlineIn, untilAborted } from "./deadline.ts"
-import { offsetOf, originsOf, parsedText, type PlacedScript } from "./script-origins.ts"
+import { offsetOf, originsOf, parsedText, type PlacedScript, runsOf } from "./script-origins.ts"
 import { missingOf, type ReceivedScript, watchScripts } from "./watch-scripts.ts"
 
 const NEVER = new Promise<never>(() => {})
@@ -96,6 +96,7 @@ describe("scripts that the page added", () => {
   const FILE = `${ORIGIN}/a.js`
   const ran = (address: string, text: string | undefined, more: Partial<PlacedScript> = {}) => ({
     ...{ address, text, main: true, module: false, line: 0, column: 0, place: undefined },
+    ...{ times: 1, context: 1 },
     ...more,
   })
   const file = (text: string, more: Partial<ReceivedScript> = {}): ReceivedScript => ({
@@ -118,7 +119,7 @@ describe("scripts that the page added", () => {
     return {
       added: added.map(({ text }) => text),
       runs: written.map((_, index) => runsAt(at(index))),
-      files: files.map(({ received: times, runs }) => [times, runs]),
+      files: files.map(({ received: times, runs }) => [times, runs.classic]),
       untraced,
     }
   }
@@ -165,7 +166,10 @@ describe("scripts that the page added", () => {
 describe("origin of a script", () => {
   const PAGE = `${ORIGIN}/`
   const FILE = `${ORIGIN}/a.js`
-  const script = { main: true, module: false, line: 0, column: 0, place: undefined }
+  const script = {
+    ...{ main: true, module: false, line: 0, column: 0, place: undefined },
+    ...{ times: 1, context: 1 },
+  }
   const body = (text: string, kept = false): ReceivedScript => ({
     ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept },
   })
@@ -181,7 +185,7 @@ describe("origin of a script", () => {
       written,
     })
     return {
-      files: files.map(({ text, received: times, runs }) => [text, times, runs]),
+      files: files.map(({ text, received: times, runs }) => [text, times, runs.classic]),
       runs: written.map(({ position }) => runsAt(position)),
       untraced,
     }
@@ -216,6 +220,25 @@ describe("origin of a script", () => {
     expect(origins([one, one], [body("1"), body("1")]).files).toEqual([["1", 2, 2]])
     expect(origins([one, one], [body("1"), body("1", true)]).files).toEqual([["1", 1, 2]])
     expect(origins([{ text: "3" }], [body("1")])).toMatchObject({ untraced: 1 })
+  })
+
+  it("tells the two ways of running a file apart, and one that only was read", () => {
+    const { files, idle } = originsOf({
+      executed: [
+        { ...script, address: FILE, text: "1" },
+        { ...script, address: FILE, text: "1", module: true },
+        { ...script, address: FILE, text: "1", times: 2 },
+        { ...script, address: FILE, text: "1", module: true, times: 0 },
+        { ...script, address: "", text: "added", times: 0 },
+      ],
+      received: [body("1")],
+      asked: (address) => address === FILE,
+      written: [],
+    })
+    expect(files.map(({ received: times, runs }) => [times, runs])).toEqual([
+      [1, { classic: 3, module: 1 }],
+    ])
+    expect(idle).toBe(2)
   })
 
   it("is not known when the browser had a body that never arrived", () => {
@@ -287,8 +310,33 @@ describe("scripts that the page asked for", () => {
     const { received, unfinished } = await scripts.collected(deadline, read)
     deadline.stop()
     expect(unfinished).toEqual([])
-    const sources = received.map((script) => ({ ...script, runs: 1 }))
+    const sources = received.map((script) => ({ ...script, runs: runsOf(true, 1) }))
     expect(missingOf([], [`${ORIGIN}/moved.js`], sources)).toEqual([`${ORIGIN}/deep/near.js`])
+  })
+
+  it("are proven each in its own way, in any order", () => {
+    for (const address of ["data:text/javascript,1", `${ORIGIN}/a.js`]) {
+      const classic = { address, module: false }
+      const module = { address, module: true }
+      const source = (runs: { classic: number; module: number }) => ({
+        ...{ addresses: [address], url: address, text: "1", runs },
+      })
+      for (const declared of [
+        [classic, module],
+        [module, classic],
+        [module, classic, module],
+      ]) {
+        expect(missingOf(declared, [], [source({ classic: 1, module: 1 })])).toEqual([])
+        for (const runs of [
+          { classic: 1, module: 0 },
+          { classic: 2, module: 0 },
+          { classic: 0, module: 1 },
+          { classic: 0, module: 2 },
+        ]) {
+          expect(missingOf(declared, [], [source(runs)]), JSON.stringify(runs)).toEqual([address])
+        }
+      }
+    }
   })
 
   it("take an answer without a body for the one that came before, and only for that", async () => {
@@ -331,8 +379,8 @@ describe("scripts that the page asked for", () => {
 
   it("are absent when the document has them more times than they ran", () => {
     const own = "data:text/javascript,1"
-    const source = (address: string, runs: number, text = "1") => ({
-      ...{ addresses: [address], url: address, runs, text },
+    const source = (address: string, times: number, text = "1", module = false) => ({
+      ...{ addresses: [address], url: address, runs: runsOf(module, times), text },
     })
     const tag = (address: string, module = false) => ({ address, module })
     for (const address of [own, `${ORIGIN}/a.js`]) {
@@ -344,9 +392,8 @@ describe("scripts that the page asked for", () => {
         missingOf([tag(address), tag(address)], [], [source(address, 1), source(address, 1)])
       ).toEqual([])
       // The browser runs a module once, and one that is only imported may be there without a tag.
-      expect(missingOf([tag(address, true), tag(address, true)], [], [source(address, 1)])).toEqual(
-        []
-      )
+      const asModule = source(address, 1, "1", true)
+      expect(missingOf([tag(address, true), tag(address, true)], [], [asModule])).toEqual([])
       expect(missingOf([], [address], [source(address, 0)])).toEqual([])
     }
     // What a script in its own address needs is needed too.

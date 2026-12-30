@@ -1,6 +1,7 @@
 import type { BrowserContext, Request, Response } from "@playwright/test"
 
 import type { Deadline } from "./deadline.ts"
+import type { Runs } from "./samples.ts"
 import { isFile, withoutHash } from "./script-origins.ts"
 import { runsAs, staticImportsOf } from "./scripts.ts"
 
@@ -120,8 +121,9 @@ export interface DeclaredScript {
 
 /**
  * What has to be there and is not: the needed modules, what each one imports, and the declared scripts
- * that did not run as many times as the document has them. `sources` has what was found by address, and
- * a module runs once however many times it is declared.
+ * that did not run as the document has them: a classic one for each of its tags, and a module once
+ * however many it has. One way of running does not prove the other, whatever their order. `sources` has
+ * what was found by address.
  */
 export const missingOf = (
   declared: readonly DeclaredScript[],
@@ -131,7 +133,7 @@ export const missingOf = (
     /** Where its own imports start. */
     readonly url: string
     readonly text: string
-    readonly runs: number
+    readonly runs: Runs
   }[]
 ): string[] => {
   const found = new Map<string, (typeof sources)[number][]>()
@@ -151,17 +153,14 @@ export const missingOf = (
   for (const { address } of declared) visit(address)
   modules.forEach(visit)
 
-  const wanted = new Map<string, number>()
-  for (const { address: value, module } of declared) {
-    const address = withoutHash(value)
-    wanted.set(
-      address,
-      module ? Math.max(wanted.get(address) ?? 0, 1) : (wanted.get(address) ?? 0) + 1
-    )
-  }
-  const ran = (address: string) =>
-    (found.get(address) ?? []).reduce((total, { runs }) => total + runs, 0)
+  const ran = (address: string, mode: keyof Runs) =>
+    (found.get(address) ?? []).reduce((total, { runs }) => total + runs[mode], 0)
+  const wanted = (address: string, module: boolean) =>
+    declared.filter((tag) => tag.module === module && withoutHash(tag.address) === address).length
   return [...seen].filter(
-    (address) => !found.has(address) || ran(address) < (wanted.get(address) ?? 0)
+    (address) =>
+      !found.has(address) ||
+      ran(address, "classic") < wanted(address, false) ||
+      ran(address, "module") < Math.min(wanted(address, true), 1)
   )
 }

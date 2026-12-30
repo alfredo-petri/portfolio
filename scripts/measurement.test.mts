@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, it, type TestContext } from "node:test"
 
+import { OTHER } from "../apps/web/measure/evidence.ts"
 import type { Surface } from "../apps/web/measure/plan.ts"
 import { goodParts, handOver } from "./measurement-fixture.mts"
 import {
@@ -13,6 +14,7 @@ import {
   readProducer,
   verifyMeasurements,
 } from "./measurement.mts"
+import { sha256Digest } from "./release-descriptor.mts"
 
 const ROOT = resolve(import.meta.dirname, "..")
 const RUN: Producer = {
@@ -73,7 +75,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const extra = check(t, undefined, {
       after: (directory) => cpSync(join(directory, "real.json"), join(directory, "real-1.json")),
     })
-    assert.deepEqual(extra.problems, ["measurements: real-1.json is not expected"])
+    assert.deepEqual(extra.problems, ["measurements: 1 more than the expected files"])
     const none = check(t, undefined, {
       after: (directory) => rmSync(directory, { recursive: true }),
     })
@@ -186,7 +188,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
             const sha256 = "a".repeat(64)
             const size = { bytes: 9, gzip: 3, sha256 }
             const entry = {
-              external: { name: "/x.js", received: 1, runs: 1, ...size },
+              external: { name: "/x.js", received: 1, runs: { classic: 1, module: 0 }, ...size },
               inline: { position: 1, runs: 1, type: "classic", ...size },
               inert: { position: 1, runs: 0, type: "application/json", ...size },
               added: { type: "classic", ...size },
@@ -197,7 +199,8 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       }).problems
     // An empty script is a real one, and so is the first place of the document.
     for (const key of ["external", "inline", "inert", "added"] as const) {
-      assert.deepEqual(change(key, { bytes: 0, gzip: 20, position: 0 }), [], key)
+      const place = key === "inline" || key === "inert" ? { position: 0 } : {}
+      assert.deepEqual(change(key, { bytes: 0, gzip: 20, ...place }), [], key)
       for (const values of [
         ...[-1, 1.5, "9", null, 2 ** 53].map((bytes) => ({ bytes })),
         // It would hide what another script adds to the total.
@@ -213,10 +216,16 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         )
       }
     }
-    for (const key of ["external", "inline", "inert"] as const) {
+    for (const key of ["inline", "inert"] as const) {
       for (const runs of [-1, 0.5, "1", null]) {
         assert.match(change(key, { runs })[0] ?? "", /has a sample that is not one/)
       }
+    }
+    for (const runs of [
+      ...[1, null, {}, { classic: 1 }, { classic: 1, module: 0, other: 1 }],
+      ...[-1, 0.5, "1", null].map((module) => ({ classic: 1, module })),
+    ]) {
+      assert.match(change("external", { runs })[0] ?? "", /has a sample that is not one/)
     }
     for (const key of ["inline", "inert"] as const) {
       for (const position of [-1, 0.5, "0"]) {
@@ -281,18 +290,112 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
   })
 
+  it("refuse anything that is not public evidence, wherever it is, and repeat none of it", (t) => {
+    const secret = "SENTINEL-7c1e90"
+    type Part = MeasurementPart
+    type Page = NonNullable<Part["rf1"][number]["page"]>
+    const page = (change: Partial<Record<keyof Page, unknown>>) => (real: Part) => {
+      real.rf1 = real.rf1.map((sample) => ({
+        ...sample,
+        page: { ...sample.page, ...change } as Page,
+      }))
+    }
+    const changes: Record<string, (real: Part) => void> = {
+      ...Object.fromEntries(
+        ["url", "lang", "title", "description", "canonical", "theme", "build", "status"].map(
+          (name) => [`page ${name}`, page({ [name]: secret })]
+        )
+      ),
+      "page headings": page({ headings: [secret] }),
+      "page islands": page({ islands: [{ name: secret, hydrated: true }] }),
+      "page content-source": page({ contentSource: [secret] }),
+      "one more field of the page": page({ [secret]: secret } as never),
+      "the final address": (real) => {
+        real.rf1 = real.rf1.map((sample) => ({
+          ...sample,
+          finalUrl: `${sample.finalUrl}?k=${secret}`,
+        }))
+      },
+      "the browser": (real) => {
+        real.rf1 = real.rf1.map((sample) => ({
+          ...sample,
+          browser: `HeadlessChrome/161. ${secret}`,
+        }))
+      },
+      "the error of the run": (real) => {
+        real.rf1 = real.rf1.map((sample) => ({ ...sample, error: secret }))
+      },
+      "the ID of a sample": (real) => {
+        real.rf2 = real.rf2.map((sample) => ({ ...sample, id: `real ${secret}` }))
+      },
+      "the ID of a proof": (real) => {
+        real.rum = real.rum.map((proof) => ({ ...proof, id: secret }))
+      },
+      "the build of the RUM": (real) => {
+        real.rum = real.rum.map((proof) => ({ ...proof, build: secret }))
+      },
+      "the route of the RUM": (real) => {
+        real.rum = real.rum.map((proof) => ({ ...proof, route: secret }))
+      },
+      "the environment": (real) => {
+        real.environment = { ...real.environment, Machine: secret }
+      },
+      "one more line of the environment": (real) => {
+        real.environment = { ...real.environment, [secret]: secret }
+      },
+      "the build of the images": (real) => {
+        if (real.subject.kind === "real") real.subject.build = secret
+      },
+    }
+    for (const [name, change] of Object.entries(changes)) {
+      const { problems, report } = check(t, ({ real }) => change(real))
+      assert.match(problems[0] ?? "", /^measurement of the real pages has /, name)
+      assert.doesNotMatch(problems.join() + report, /SENTINEL/, name)
+    }
+
+    // A file that cannot be read, with the hash of what it is, and one with a name of its own.
+    const broken = check(t, undefined, {
+      after: (directory, needs) => {
+        const text = `{"version": ${secret}`
+        writeFileSync(join(directory, "real.json"), text)
+        const { images } = needs
+        if (images?.outputs) images.outputs["measurement-sha256"] = sha256Digest(text)
+        writeFileSync(join(directory, `${secret}.json`), secret)
+      },
+    })
+    assert.equal(broken.problems[0], "measurements: 1 more than the expected files")
+    assert.ok(broken.problems.includes("measurement of the real pages is not JSON"))
+    assert.doesNotMatch(broken.problems.join() + broken.report, /SENTINEL/)
+  })
+
+  it("judge what a producer only says to be another value", (t) => {
+    // What the measurement itself writes of a page that was not the planned one.
+    const other = check(t, ({ real }) => {
+      real.rf1 = real.rf1.map((sample) => ({
+        ...sample,
+        page: sample.page && { ...sample.page, title: OTHER },
+      }))
+      real.environment = { ...real.environment, Machine: OTHER }
+    })
+    assert.equal(other.problems.length, 6)
+    for (const problem of other.problems) {
+      assert.match(problem, /^RF1 real home \S+ light run \d: the title is not the expected one$/)
+    }
+    assert.match(other.report, /\| Machine \(real\) \| not a known one \|/)
+  })
+
   it("prove the RUM with the build of the checkout, or with the one of the images", (t) => {
     const local = check(t, ({ static: own }) => {
       own.rf1 = own.rf1.map((sample) => ({
         ...sample,
         page: sample.page && { ...sample.page, build: "0.4.2+local" },
       }))
-      own.rum = own.rum.map((proof) => ({ ...proof, sent: 0, build: "+", route: "" }))
+      own.rum = own.rum.map((proof) => ({ ...proof, sent: 0, build: OTHER, route: OTHER }))
     })
     assert.equal(local.problems.length, 8)
     assert.match(
       local.problems[0] ?? "",
-      /the build is "0\.4\.2\+local" instead of "[\d.]+\+a{40}"/
+      /^RF1 static home en light run 1: the build is not the expected one$/
     )
     assert.match(local.problems.at(-1) ?? "", /^RUM static home pt-BR light: it did not start$/)
     const none = check(t, ({ static: own }) => (own.rum = []))

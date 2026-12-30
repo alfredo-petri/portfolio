@@ -4,11 +4,12 @@ import { gzipSync } from "node:zlib"
 import type { Browser } from "@playwright/test"
 
 import { deadlineIn, untilAborted } from "./deadline.ts"
+import { MeasurementError } from "./failures.ts"
 import { readPageState } from "./page-state.ts"
 import type { Theme } from "./plan.ts"
 import type { AddedScript, InlineScript, Rf2Sample, ScriptBytes, Unmeasured } from "./samples.ts"
 import { inertType, publicName } from "./script-names.ts"
-import { isFile, offsetOf, originsOf, parsedText } from "./script-origins.ts"
+import { isFile, offsetOf, originsOf, parsedText, runsOf } from "./script-origins.ts"
 import { runsAs, type ScriptTag, staticImportsOf } from "./scripts.ts"
 import { watchExecution } from "./watch-execution.ts"
 import { missingOf, watchScripts } from "./watch-scripts.ts"
@@ -131,7 +132,7 @@ export const collectRf2 = async (
     const text = response && (await deadline.within(response.text()))
     const html = text && parsedText(text)
     const declared = html && (await deadline.within(execution.evaluate(declaredScriptsOf, html)))
-    if (!declared) throw new Error(`${requestedUrl} had no response in time`)
+    if (!declared) throw new MeasurementError("the page had no response in time")
     const tags = declared.tags.flatMap(({ url, ...tag }) => {
       const kind = runsAs(tag)
       return kind === null ? [] : [{ address: url, module: kind === "module" }]
@@ -159,25 +160,43 @@ export const collectRf2 = async (
     const state = (await deadline.within(execution.evaluate(readPageState))) ?? null
     const { origin } = new URL(requestedUrl)
     const workers = (await deadline.within(execution.workers())) ?? (["process"] as const)
-    const executed = await execution.executed(deadline)
-    const offsets = executed.map(({ main, address, line, column }) =>
+    const failed = execution.failed()
+    const entered = await execution.executed(deadline)
+    const offsets = entered.map(({ main, address, line, column }) =>
       main && isFile(address) && !scripts.has(address) ? (offsetOf(html, line, column) ?? 0) : 0
     )
     const places = (await deadline.within(execution.evaluate(scriptsAt, html, offsets))) ?? []
     const written = declared.inline.filter((tag) => runsAs(tag) !== null)
-    const { files, added, untraced, runsAt } = originsOf({
-      executed: executed.map((script, index) => ({ ...script, place: places[index] })),
+    // The browser begins a module only once everything that it imports has ended well.
+    const started = await Promise.all(
+      entered.map(async ({ module, main, times, text: source, address, context: world }) => {
+        if (!module || times === 0 || source === undefined) return true
+        const file = received.find(({ addresses }) => addresses.includes(address))
+        const base =
+          file?.url ?? (main && !/^(?:data|blob):/i.test(address) ? declared.base : address)
+        const ended = await Promise.all(
+          staticImportsOf(source, base).map((needed) => execution.ended(world, needed, deadline))
+        )
+        return ended.every(Boolean)
+      })
+    )
+    const { files, added, untraced, idle, runsAt } = originsOf({
+      executed: entered.map((script, index) => ({
+        ...script,
+        times: started[index] ? script.times : 0,
+        place: places[index],
+      })),
       received,
       asked: scripts.has,
       written,
     })
     const missing = missingOf(tags, modules, [
       ...files,
-      ...added.map(({ address, text: source = "" }) => ({
+      ...added.map(({ address, module, text: source = "" }) => ({
         addresses: [address],
         url: address,
         text: source,
-        runs: 1,
+        runs: runsOf(module, 1),
       })),
     ])
     const inlineOf = ({
@@ -220,6 +239,8 @@ export const collectRf2 = async (
       unmeasured: [
         ...workers,
         ...(untraced > 0 ? (["untraced"] as const) : []),
+        ...(idle > 0 ? (["idle"] as const) : []),
+        ...(failed ? (["error"] as const) : []),
       ] satisfies Unmeasured[],
       page: state,
     }

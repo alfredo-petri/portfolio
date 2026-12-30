@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
+import { PassThrough } from "node:stream"
 import { describe, it } from "node:test"
 
-import { serving, staticEnvironment } from "./release-measure.mts"
+import { previewAddress, serving, staticEnvironment } from "./release-measure.mts"
 
 const COMMIT = "a".repeat(40)
 
@@ -92,6 +93,42 @@ describe("measurement of a surface (CA-35, CA-40)", () => {
     await assert.rejects(
       serve(() => Promise.reject(new Error("no page"))),
       /no page/
+    )
+  })
+
+  it("says where the preview is, and nothing else that it writes", async () => {
+    const secret = "SENTINEL-7c1e90"
+    const start = () => {
+      const streams = { stdout: new PassThrough(), stderr: new PassThrough() }
+      const server = Object.assign(new EventEmitter(), streams)
+      return { server, address: previewAddress(server, 50) }
+    }
+    const ready = start()
+    ready.server.stderr.write(secret)
+    ready.server.stdout.write("Local http://127.0.0.1:45123/\n")
+    assert.equal(await ready.address, "http://127.0.0.1:45123")
+
+    const ended = start()
+    ended.server.stderr.write(secret)
+    ended.server.emit("close")
+    await assert.rejects(ended.address, { message: "the preview ended early" })
+
+    const silent = start()
+    silent.server.stdout.write(secret)
+    await assert.rejects(silent.address, { message: "the preview gave no address" })
+  })
+
+  it("says that the pages were not served without what the containers wrote", async () => {
+    const secret = "SENTINEL-7c1e90"
+    const proc = Object.assign(new EventEmitter(), { exit: () => undefined as never })
+    const failing = serving(
+      () => Promise.reject(new Error(secret)),
+      () => "",
+      proc
+    )
+    await assert.rejects(
+      failing(() => Promise.resolve(1)),
+      { message: "the pages were not served: it failed for another reason" }
     )
   })
 })

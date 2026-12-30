@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { currentPlan } from "../apps/web/measure/current-plan.ts"
+import { METHOD } from "../apps/web/measure/evidence.ts"
 import { routeForPath } from "../apps/web/src/rum/contract.ts"
 import type { PageState } from "../apps/web/measure/page-state.ts"
 import { RUNS, type Scenario, type Surface } from "../apps/web/measure/plan.ts"
@@ -54,11 +55,16 @@ export const goodParts = (
   const buildOf = (surface: Surface) =>
     surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 4,
+    version: 5,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],
-    environment: { Lighthouse: "12.8.2" },
+    environment: {
+      Lighthouse: "12.8.2",
+      Chromium: "161.0.0.0",
+      Method: METHOD,
+      Machine: "linux x64, 4 × AMD EPYC, 16 GiB, Node v26.15.1",
+    },
     rf1: plan.rf1
       .filter((scenario) => scenario.surface === surface)
       .flatMap((scenario) =>
@@ -83,7 +89,12 @@ export const goodParts = (
         id: scenario.id,
         requestedUrl: BASES[surface] + scenario.path,
         external: [
-          { name: "/_astro/rum-client.0123456789.js", received: 1, runs: 1, ...bytes("a") },
+          {
+            name: "/_astro/rum-client.0123456789.js",
+            received: 1,
+            runs: { classic: 0, module: 1 },
+            ...bytes("a"),
+          },
         ],
         inline: [{ position: 0, type: "classic", runs: 1, ...bytes("b") }],
         added: [],

@@ -1,3 +1,5 @@
+import { MeasurementError } from "./failures.ts"
+
 /** One limit for everything that a measurement waits for, however many waits there are. */
 export interface Deadline {
   readonly expired: () => boolean
@@ -50,7 +52,7 @@ export const deadlineIn = (milliseconds: number): Deadline => {
 /** The value, unless the measurement is interrupted first. The caller then frees what it opened. */
 export const untilAborted = <T>(signal: AbortSignal | undefined, value: Promise<T>): Promise<T> =>
   new Promise((resolve, reject) => {
-    const stop = () => reject(new Error("the measurement was interrupted"))
+    const stop = () => reject(new MeasurementError("the measurement was interrupted"))
     const settle = (end: () => void) => {
       signal?.removeEventListener("abort", stop)
       end()

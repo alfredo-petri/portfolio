@@ -1,3 +1,4 @@
+import type { Runs } from "./samples.ts"
 import type { ExecutedScript } from "./watch-execution.ts"
 import type { ReceivedScript } from "./watch-scripts.ts"
 
@@ -35,13 +36,19 @@ export interface FileOrigin {
   readonly body: Buffer
   /** Bodies that came for it, and not the ones that the browser had kept. */
   received: number
-  runs: number
+  runs: Runs
 }
 
+export const runsOf = (module: boolean, times: number): Runs => ({
+  classic: module ? 0 : times,
+  module: module ? times : 0,
+})
+
 /**
- * Gives each execution to a single origin: a file, by its address and what was received there; a script
- * written in the page, by its place; or the page itself, which added it. One that has none of the three
- * for certain is only counted in `untraced`, which refuses the sample.
+ * Gives each script that ran to a single origin: a file, by its address and what was received there; a
+ * script written in the page, by its place; or the page itself, which added it. One that has none of the
+ * three for certain is only counted in `untraced`, and one that was read and never evaluated in `idle`,
+ * as the modules of a graph that failed. Both refuse the sample.
  */
 export const originsOf = ({
   executed,
@@ -55,11 +62,19 @@ export const originsOf = ({
   readonly written: readonly WrittenScript[]
 }) => {
   let untraced = 0
+  let idle = 0
   const files: (FileOrigin & { addresses: Set<string> })[] = []
   for (const { url, addresses, text, body, kept } of received) {
     let file = files.find((known) => known.url === withoutHash(url) && known.body.equals(body))
     if (!file) {
-      file = { url: withoutHash(url), addresses: new Set(), text, body, received: 0, runs: 0 }
+      file = {
+        url: withoutHash(url),
+        addresses: new Set(),
+        text,
+        body,
+        received: 0,
+        runs: runsOf(false, 0),
+      }
       files.push(file)
     }
     for (const address of addresses) file.addresses.add(withoutHash(address))
@@ -72,19 +87,25 @@ export const originsOf = ({
   const added: ExecutedScript[] = []
   for (const script of executed) {
     const address = withoutHash(script.address)
-    if (script.text === undefined) {
+    const { module, times } = script
+    if (times === 0) {
+      idle += 1
+    } else if (script.text === undefined) {
       untraced += 1
     } else if (asked(address)) {
       const found = files.filter((file) => file.addresses.has(address) && file.text === script.text)
       const [file] = found
-      if (file && found.length === 1) file.runs += 1
-      else untraced += 1
+      if (file && found.length === 1) {
+        const { classic, module: asModule } = runsOf(module, times)
+        file.runs = { classic: file.runs.classic + classic, module: file.runs.module + asModule }
+      } else untraced += 1
     } else if (script.main && isFile(address)) {
       // The parser of the page ran it, whatever address the page has by then.
       const own = written.find(({ position }) => position === script.place)
-      if (own?.text === script.text && runs.get(own.position) === 0) runs.set(own.position, 1)
+      const first = own && runs.get(own.position) === 0 && times === 1
+      if (own?.text === script.text && first) runs.set(own.position, 1)
       else untraced += 1
-    } else added.push(script)
+    } else added.push(...Array.from({ length: times }, () => script))
   }
-  return { files, added, untraced, runsAt: (position: number) => runs.get(position) ?? 0 }
+  return { files, added, untraced, idle, runsAt: (position: number) => runs.get(position) ?? 0 }
 }

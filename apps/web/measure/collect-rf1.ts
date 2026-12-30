@@ -2,6 +2,7 @@ import lighthouse, { Audit, type Config, Gatherer } from "lighthouse"
 
 import { openBrowser } from "./browser.ts"
 import { untilAborted } from "./deadline.ts"
+import { failureOf, isClosed, MeasurementError } from "./failures.ts"
 import { type PageState, readPageState } from "./page-state.ts"
 import type { Rf1Sample } from "./samples.ts"
 
@@ -47,7 +48,7 @@ const CONFIG = {
 
 /** What Lighthouse was still waiting for when its browser was closed. Nobody else listens to it. */
 const ignoreClosed = (error: unknown): void => {
-  if (!/Protocol error|Target closed/.test(String(error))) throw error
+  if (!isClosed(error)) throw new MeasurementError(failureOf(error))
 }
 
 /** One run in a new browser. The default settings are the mobile ones, with a simulated network. */
@@ -63,11 +64,11 @@ export const collectRf1 = async (
       signal,
       lighthouse(
         requestedUrl,
-        { port: browser.port, output: "json", logLevel: "error" },
+        { port: browser.port, output: "json", logLevel: "silent" },
         CONFIG as Config
       )
     )
-    if (!result) throw new Error("Lighthouse returned nothing")
+    if (!result) throw new MeasurementError("Lighthouse returned nothing")
     const { lhr } = result
     const proof = lhr.audits[PROOF]?.details as { state?: PageState } | undefined
     return {

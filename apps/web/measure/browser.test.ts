@@ -69,8 +69,14 @@ while [ "$left" -gt 0 ]; do sleep 0.02; left=$((left - 1)); done
     await close()
     expect(vi.getTimerCount(), "closed").toBe(0)
 
-    await expect(openBrowser(undefined, program("early", "exit 3"))).rejects.toThrow(
-      "exited before it was ready"
+    // What it wrote is not said, except for the one usual cause.
+    const early = (line: string) =>
+      openBrowser(undefined, program("early", `echo "${line}" >&2\nexit 3`))
+    await expect(early("SENTINEL-7c1e90")).rejects.toThrow(
+      /^the browser exited before it was ready$/
+    )
+    await expect(early("error while loading shared libraries: SENTINEL.so")).rejects.toThrow(
+      /^the browser exited before it was ready, because the system has no library that it needs$/
     )
     expect(vi.getTimerCount(), "ended early").toBe(0)
 

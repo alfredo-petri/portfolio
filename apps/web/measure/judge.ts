@@ -35,27 +35,37 @@ const pageProblems = (
 ): string[] => {
   if (!page) return ["the page was not read"]
   const { expected } = scenario
-  const checks: [string, unknown, unknown][] = [
+  // What a page says is never repeated: only its counts and its states are.
+  const texts: [string, unknown, unknown][] = [
+    ["address is", page.url, url],
+    ["language is", page.lang, expected.lang],
+    ["title is", page.title, expected.title],
+    ["description is", page.description, expected.description],
+    ["canonical is", page.canonical, expected.canonical],
+    ["visible headings are", page.headings, [expected.heading]],
+    ["islands are", page.islands.map(({ name }) => name), expected.islands],
+    ["content-source is", page.contentSource, expected.contentSource],
+    ["build is", page.build, builds[scenario.surface]],
+    ["theme is", page.theme, scenario.theme],
+  ]
+  const states: [string, number, number][] = [
     ["status", page.status, 200],
     ["redirects", page.redirects, 0],
-    ["address", page.url, url],
-    ["language", page.lang, expected.lang],
-    ["title", page.title, expected.title],
-    ["description", page.description, expected.description],
-    ["canonical", page.canonical, expected.canonical],
-    ["visible headings", page.headings, [expected.heading]],
-    ["theme", page.theme, scenario.theme],
-    ["islands", page.islands, expected.islands.map((name) => ({ name, hydrated: true }))],
-    ["content-source", page.contentSource, expected.contentSource],
-    ["build", page.build, builds[scenario.surface]],
+    [
+      "number of islands that did not start",
+      page.islands.filter((island) => !island.hydrated).length,
+      0,
+    ],
     ["number of RUM clients", page.rum, 1],
   ]
-  return checks
-    .filter(([, actual, wanted]) => !same([actual], [wanted]))
-    .map(
-      ([name, actual, wanted]) =>
-        `the ${name} is ${JSON.stringify(actual)} instead of ${JSON.stringify(wanted)}`
-    )
+  return [
+    ...states
+      .filter(([, actual, wanted]) => actual !== wanted)
+      .map(([name, actual, wanted]) => `the ${name} is ${actual} instead of ${wanted}`),
+    ...texts
+      .filter(([, actual, wanted]) => !same([actual], [wanted]))
+      .map(([name]) => `the ${name} not the expected one${name.endsWith("are") ? "s" : ""}`),
+  ]
 }
 
 const scoreProblems = (name: string, score: number | null): string[] => {
@@ -74,13 +84,21 @@ const rf1Problems = (
   return [
     ...(sample.lighthouse === LIGHTHOUSE_VERSION
       ? []
-      : [`Lighthouse is ${sample.lighthouse} instead of ${LIGHTHOUSE_VERSION}`]),
-    ...(sample.browser.includes(BROWSER) ? [] : [`the browser is not ${BROWSER}`]),
+      : [`Lighthouse is not ${LIGHTHOUSE_VERSION}`]),
+    ...(typeof sample.browser === "string" && sample.browser.includes(BROWSER)
+      ? []
+      : [`the browser is not ${BROWSER}`]),
     ...(sample.formFactor === "mobile" ? [] : ["the form factor is not mobile"]),
-    ...(sample.error === null ? [] : [`the run failed (${sample.error})`]),
+    ...(sample.error === null
+      ? []
+      : [
+          typeof sample.error === "string"
+            ? `the run failed (${sample.error})`
+            : "the run failed for another reason",
+        ]),
     ...(sample.requestedUrl === url && sample.finalUrl === url
       ? []
-      : [`it measured ${sample.finalUrl} instead of ${url}`]),
+      : ["it measured another address"]),
     ...scoreProblems("performance", sample.performance),
     ...scoreProblems("accessibility", sample.accessibility),
     // The raw value: the report shows a small shift as 0.
@@ -114,9 +132,7 @@ const rf2Problems = (
     .filter(({ name }) => RUM_CLIENT.test(name))
     .reduce((times, { received }) => times + received, 0)
   return [
-    ...(sample.requestedUrl === url
-      ? []
-      : [`it measured ${sample.requestedUrl} instead of ${url}`]),
+    ...(sample.requestedUrl === url ? [] : ["it measured another address"]),
     ...sample.missing.map((name) => `${name} did not load or run`),
     ...sample.unmeasured.map((kind) => UNMEASURED[kind]),
     ...(rum === 1 ? [] : [`the RUM was loaded ${rum} times instead of 1`]),
@@ -133,7 +149,7 @@ const addedKey = ({ type, bytes, sha256 }: AddedScript): string =>
 const scriptKeys = ({ external, inline, added }: Rf2Sample): string[] => [
   ...external.map(
     ({ name, bytes, sha256, received, runs }) =>
-      `${name} (${bytes} bytes, ${sha256}, received ${received} times, ran ${runs} times)`
+      `${name} (${bytes} bytes, ${sha256}, received ${received} times, ran ${runs.classic} times and ${runs.module} as a module)`
   ),
   ...inline.map(inlineKey),
   ...added.map(addedKey),
@@ -183,7 +199,7 @@ const rumProblems = (
 ): string[] => [
   ...[...new Set(plan.rf1.map(({ surface }) => surface))]
     .filter((surface) => !parseBuildMeta(builds[surface]))
-    .map((surface) => `RUM ${surface}: it does not start with the build "${builds[surface]}"`),
+    .map((surface) => `RUM ${surface}: its build does not start it`),
   ...plan.rf1.flatMap((scenario) => {
     const found = proofs.filter(({ id }) => id === scenario.id)
     const [proof] = found
@@ -191,21 +207,18 @@ const rumProblems = (
       return [`RUM ${scenario.id}: ${found.length} proofs instead of 1`]
     }
     if (!(proof.sent >= 1)) return [`RUM ${scenario.id}: it did not start`]
-    const checks: [string, string, string][] = [
+    const checks: [string, unknown, string][] = [
       ["address", proof.requestedUrl, urlOf(bases, scenario)],
       ["build", proof.build, builds[scenario.surface]],
       ["route", proof.route, routeForPath(scenario.path)],
     ]
     return checks
       .filter(([, actual, wanted]) => actual !== wanted)
-      .map(
-        ([name, actual, wanted]) =>
-          `RUM ${scenario.id}: the ${name} is "${actual}" instead of "${wanted}"`
-      )
+      .map(([name]) => `RUM ${scenario.id}: the ${name} is not the expected one`)
   }),
   ...proofs
     .filter(({ id }) => !plan.rf1.some((scenario) => scenario.id === id))
-    .map(({ id }) => `RUM ${id}: was not planned`),
+    .map(() => "RUM: a proof was not planned"),
 ]
 
 /**
@@ -245,7 +258,11 @@ export const problemsOf = ({
     ),
     ...rf1
       .filter(({ id, run }) => !isPlanned(plan.rf1, id) || !runs.includes(run))
-      .map(({ id, run }) => `RF1 ${id} run ${run}: was not planned`),
+      .map(({ id }) =>
+        isPlanned(plan.rf1, id)
+          ? `RF1 ${id}: a run was not planned`
+          : "RF1: a sample was not planned"
+      ),
     ...plan.rf2.flatMap((scenario) => {
       const found = rf2.filter(({ id }) => id === scenario.id)
       if (found.length !== 1) return [`RF2 ${scenario.id}: ${found.length} samples instead of 1`]
@@ -253,9 +270,7 @@ export const problemsOf = ({
         .flatMap((sample) => rf2Problems(sample, scenario, bases, builds))
         .map((problem) => `RF2 ${scenario.id}: ${problem}`)
     }),
-    ...rf2
-      .filter(({ id }) => !isPlanned(plan.rf2, id))
-      .map(({ id }) => `RF2 ${id}: was not planned`),
+    ...rf2.filter(({ id }) => !isPlanned(plan.rf2, id)).map(() => "RF2: a sample was not planned"),
     ...comparisonProblems(plan, samples),
     ...rumProblems(plan, bases, builds, rum),
   ]

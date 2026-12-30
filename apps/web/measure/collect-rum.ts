@@ -1,7 +1,8 @@
-import type { Browser } from "@playwright/test"
+import type { Browser, Request } from "@playwright/test"
 
 import { RUM_ENDPOINT } from "../src/rum/contract.ts"
 import { type Deadline, deadlineIn, untilAborted } from "./deadline.ts"
+import { MeasurementError } from "./failures.ts"
 import type { RumProof } from "./samples.ts"
 
 const SEND_TIMEOUT_MS = 10_000
@@ -22,6 +23,15 @@ const attribute = (attributes: unknown, key: string): string => {
     "stringValue"
   )
   return typeof value === "string" ? value : ""
+}
+
+/** What was sent, or nothing when it is not JSON, which then has no build or route to say. */
+const sentBy = (request: Request): unknown => {
+  try {
+    return JSON.parse(request.postData() ?? "") as unknown
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -49,7 +59,7 @@ export const collectRum = async (
       const url = new URL(request.url())
       if (url.origin !== origin) return route.abort()
       if (url.pathname !== RUM_ENDPOINT) return route.continue()
-      if (request.method() === "POST") sent.push(request.postDataJSON())
+      if (request.method() === "POST") sent.push(sentBy(request))
       await route.fulfill({ status: 200, contentType: "application/json", body: "{}" })
       answered()
     })
@@ -57,7 +67,7 @@ export const collectRum = async (
     await page.goto(requestedUrl, { waitUntil: "load" })
     await page.evaluate(() => window.dispatchEvent(new Event("pagehide")))
     // The visit may still get here once it was interrupted, and nobody would end this wait.
-    if (ended) throw new Error("the measurement was interrupted")
+    if (ended) throw new MeasurementError("the measurement was interrupted")
     waiting = deadlineIn(timeout)
     await waiting.within(first)
     const resource = at(sent[0], "resourceSpans", 0)

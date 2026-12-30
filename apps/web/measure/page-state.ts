@@ -1,19 +1,21 @@
-/** What a page shows when it was measured. */
+import type { Text } from "./evidence.ts"
+
+/** What a page shows when it was measured. Outside the measurement, only as evidence.ts tells it. */
 export interface PageState {
-  readonly url: string
+  readonly url: Text
   readonly status: number
   readonly redirects: number
-  readonly lang: string
-  readonly title: string
-  readonly description: string | null
-  readonly canonical: string | null
+  readonly lang: Text
+  readonly title: Text
+  readonly description: Text | null
+  readonly canonical: Text | null
   /** Only the headings that a person would see. */
-  readonly headings: readonly string[]
-  readonly theme: "light" | "dark"
-  readonly islands: readonly { readonly name: string; readonly hydrated: boolean }[]
-  readonly contentSource: readonly string[]
+  readonly headings: readonly Text[]
+  readonly theme: Text
+  readonly islands: readonly { readonly name: Text; readonly hydrated: boolean }[]
+  readonly contentSource: readonly Text[]
   /** The version and the commit of the build, without which the RUM does not start. */
-  readonly build: string | null
+  readonly build: Text | null
   /** Tags of the RUM client, which the default build does not have. */
   readonly rum: number
 }

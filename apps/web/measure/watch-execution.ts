@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test"
 
 import type { Deadline } from "./deadline.ts"
+import { MeasurementError } from "./failures.ts"
 import type { Unmeasured } from "./samples.ts"
 import { withoutHash } from "./script-origins.ts"
 import type { ReceivedBody } from "./watch-scripts.ts"
@@ -16,6 +17,13 @@ export interface ExecutedScript {
   readonly module: boolean
   /** Nothing when the browser did not give it back. */
   readonly text: string | undefined
+  /**
+   * How many times the engine entered it: 0 for one that the browser only read. It enters a module when
+   * it links it, so for a module this is not yet its evaluation.
+   */
+  readonly times: number
+  /** The world of the page or of the frame that it ran in. */
+  readonly context: number
 }
 
 /** Far above every budget. A body that does not fit is not given back, and refuses the sample. */
@@ -29,15 +37,16 @@ const WORKERS: Readonly<Record<string, Unmeasured>> = {
 }
 
 /**
- * What the page ran, told by the debugger of the browser: a script counts even if it left the document
- * at once, one that ran twice counts twice, and one that never ran does not. The measurement reads the
+ * What the page ran: the debugger of the browser tells each script that it read, even if it left the
+ * document at once, and the engine counts how many times it entered each one. The measurement reads the
  * page from a world of its own, so none of its code is taken for code of the page.
  */
 export const watchExecution = async (page: Page) => {
   const session = await page.context().newCDPSession(page)
   const scripts: {
+    id: string
     frame: string | undefined
-    script: Omit<ExecutedScript, "main" | "text">
+    script: Omit<ExecutedScript, "main" | "text" | "times">
     text: Promise<string | undefined>
   }[] = []
   session.on("Debugger.scriptParsed", (event) => {
@@ -46,6 +55,7 @@ export const watchExecution = async (page: Page) => {
       | undefined
     if (world?.isDefault !== true || event.scriptLanguage === "WebAssembly") return
     scripts.push({
+      id: event.scriptId,
       frame: world.frameId,
       script: {
         // Not `url`, which a comment inside the script may change.
@@ -53,6 +63,7 @@ export const watchExecution = async (page: Page) => {
         line: event.startLine,
         column: event.startColumn,
         module: event.isModule ?? false,
+        context: event.executionContextId,
       },
       text: session.send("Debugger.getScriptSource", { scriptId: event.scriptId }).then(
         ({ scriptSource }) => scriptSource,
@@ -63,7 +74,7 @@ export const watchExecution = async (page: Page) => {
   // Any kind of worker, even one that has already ended: the browser tells of the shared ones too.
   const workers = new Set<Unmeasured>()
   const browser = await page.context().browser()?.newBrowserCDPSession()
-  if (!browser) throw new Error("the workers of the page cannot be seen")
+  if (!browser) throw new MeasurementError("the workers of the page cannot be seen")
   page.context().once("close", () => void browser.detach().catch(() => undefined))
   const { targetInfo: own } = await session.send("Target.getTargetInfo")
   browser.on("Target.targetCreated", ({ targetInfo }) => {
@@ -71,6 +82,20 @@ export const watchExecution = async (page: Page) => {
     if (kind && targetInfo.browserContextId === own.browserContextId) workers.add(kind)
   })
   await browser.send("Target.setDiscoverTargets", { discover: true })
+
+  // Only the worlds of the page, and not an error that it handled after all.
+  const worlds = new Set<number>()
+  const errors = new Set<number>()
+  session.on("Runtime.executionContextCreated", ({ context }) => {
+    const world = context.auxData as { isDefault?: boolean } | undefined
+    if (world?.isDefault === true) worlds.add(context.id)
+  })
+  session.on("Runtime.exceptionThrown", ({ exceptionDetails }) => {
+    const { exceptionId, executionContextId } = exceptionDetails
+    if (executionContextId === undefined || worlds.has(executionContextId)) errors.add(exceptionId)
+  })
+  session.on("Runtime.exceptionRevoked", ({ exceptionId }) => errors.delete(exceptionId))
+  await session.send("Runtime.enable")
 
   // Every request for a script, in the order of the page, with what arrived for it.
   const requests: { readonly id: string; readonly address: string }[] = []
@@ -111,6 +136,8 @@ export const watchExecution = async (page: Page) => {
   })
   // Requests answered by one would not be seen. Playwright blocks them with a script in the page.
   await session.send("Network.setBypassServiceWorker", { bypass: true })
+  await session.send("Profiler.enable")
+  await session.send("Profiler.startPreciseCoverage", { callCount: true, detailed: false })
   await session.send("Debugger.enable")
   await session.send("Debugger.setSkipAllPauses", { skip: true })
 
@@ -134,9 +161,8 @@ export const watchExecution = async (page: Page) => {
         returnByValue: true,
       })
       if (exceptionDetails) {
-        // Not its text, which may have something of the page.
-        const kind = exceptionDetails.exception?.className ?? "error"
-        throw new Error(`the page could not be read (${kind})`)
+        // Not what it says, which may have something of the page.
+        throw new MeasurementError("the page could not be read")
       }
       return result.value as T
     },
@@ -151,12 +177,38 @@ export const watchExecution = async (page: Page) => {
       const body = id === undefined ? undefined : await bodies.get(id)
       return id === undefined || !body ? undefined : { body, kept: kept.has(id) }
     },
+    /**
+     * Whether a module that the page already has ended well. The page has a single one for each address,
+     * so this asks for nothing and runs nothing again. Only for the end, when all the rest is read.
+     */
+    ended: async (context: number, address: string, deadline: Deadline): Promise<boolean> => {
+      const asking = session.send("Runtime.callFunctionOn", {
+        functionDeclaration:
+          "async (address) => { try { await import(address); return true } catch { return false } }",
+        arguments: [{ value: address }],
+        executionContextId: context,
+        awaitPromise: true,
+        returnByValue: true,
+      })
+      const answer = await deadline.within(asking.catch(() => undefined))
+      return answer?.result.value === true
+    },
+    /** Whether something of the page failed and nothing handled it, without what it said. */
+    failed: (): boolean => errors.size > 0,
     executed: async (deadline: Deadline): Promise<ExecutedScript[]> => {
       const { frameTree } = await session.send("Page.getFrameTree")
+      // One that the browser reads after this has no count, and is as late as one after the visit.
+      const read = [...scripts]
+      const { result } = await session.send("Profiler.takePreciseCoverage")
+      // The first function of a script is the script itself, from its start.
+      const times = new Map(
+        result.map(({ scriptId, functions }) => [scriptId, functions[0]?.ranges[0]?.count ?? 0])
+      )
       return Promise.all(
-        scripts.map(async ({ frame, script, text }) => ({
+        read.map(async ({ id, frame, script, text }) => ({
           ...script,
           main: frame === frameTree.frame.id,
+          times: times.get(id) ?? 0,
           text: await deadline.within(text),
         }))
       )

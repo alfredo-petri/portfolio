@@ -1,10 +1,11 @@
+import type { Text } from "./evidence.ts"
 import { type Bases, gzipTotal } from "./judge.ts"
 import type { Plan } from "./plan.ts"
 import { RF2_BUDGETS, type Rf1Sample, type Rf2Sample, type RumProof } from "./samples.ts"
 
 export interface Measurement {
   /** What was measured and where, without the name or the address of the machine. */
-  readonly context: Readonly<Record<string, string>>
+  readonly context: Readonly<Record<string, Text>>
   readonly plan: Plan
   readonly bases: Bases
   readonly rf1: readonly Rf1Sample[]
@@ -12,6 +13,8 @@ export interface Measurement {
   readonly rum: readonly RumProof[]
   readonly problems: readonly string[]
 }
+
+const shown = (text: Text): string => (typeof text === "string" ? text : "not a known one")
 
 const table = (head: readonly string[], rows: readonly (readonly unknown[])[]): string =>
   [head, head.map(() => "---"), ...rows].map((row) => `| ${row.join(" | ")} |`).join("\n")
@@ -26,7 +29,10 @@ export const reportOf = ({ context, plan, rf1, rf2, rum, problems }: Measurement
   return [
     `# Lighthouse and JavaScript: ${problems.length === 0 ? "approved" : "refused"}`,
     ...(problems.length === 0 ? [] : [problems.map((problem) => `- ${problem}`).join("\n")]),
-    table(["Context", ""], Object.entries(context)),
+    table(
+      ["Context", ""],
+      Object.entries(context).map(([name, text]) => [name, shown(text)])
+    ),
     `## RF1: ${rf1.length} samples`,
     table(
       ["Page", "Run", "Performance", "Accessibility", "CLS"],
@@ -54,7 +60,7 @@ export const reportOf = ({ context, plan, rf1, rf2, rum, problems }: Measurement
     `## RUM: ${rum.length} proofs`,
     table(
       ["Page", "Sent", "Build", "Route"],
-      rum.map(({ id, sent, build, route }) => [id, sent, build, route])
+      rum.map(({ id, sent, build, route }) => [id, sent, shown(build), shown(route)])
     ),
     "## Pages without a measurement",
     plan.absences.length === 0

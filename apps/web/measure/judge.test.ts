@@ -58,7 +58,7 @@ const rf1Of = (scenario: Scenario, run: number): Rf1Sample => ({
 const script = (name: string, gzip = 1000): ExternalScript => ({
   name,
   received: 1,
-  runs: 1,
+  runs: { classic: 0, module: 1 },
   bytes: gzip * 3,
   gzip,
   sha256: name.padEnd(64, "0").slice(0, 64),
@@ -166,10 +166,10 @@ describe("samples of RF1 (CA-35)", () => {
       )
     ).toHaveLength(18)
     expect(judge([...samples, { ...first, run: 4 }], everyRf2())).toEqual([
-      "RF1 static home en light run 4: was not planned",
+      "RF1 static home en light: a run was not planned",
     ])
     expect(judge([...samples, { ...first, id: "real blog en light" }], everyRf2())).toEqual([
-      "RF1 real blog en light run 1: was not planned",
+      "RF1: a sample was not planned",
     ])
   })
 
@@ -261,7 +261,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       `RF2 ${first.id}: 2 samples instead of 1`
     )
     expect(judge(everyRf1(), [...everyRf2(), { ...first, id: "real blog en light" }])).toContain(
-      "RF2 real blog en light: was not planned"
+      "RF2: a sample was not planned"
     )
   })
 
@@ -289,7 +289,13 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       [
         "a file that ran again",
         ({ external: [first, ...rest] }) => ({
-          external: [...(first ? [{ ...first, runs: 2 }] : []), ...rest],
+          external: [...(first ? [{ ...first, runs: { classic: 0, module: 2 } }] : []), ...rest],
+        }),
+      ],
+      [
+        "a file that ran the other way",
+        ({ external: [first, ...rest] }) => ({
+          external: [...(first ? [{ ...first, runs: { classic: 1, module: 0 } }] : []), ...rest],
         }),
       ],
       [
@@ -331,7 +337,11 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
   it("takes the bytes of a file once, however many times it ran", () => {
     const again = everyRf2().map((sample) => ({
       ...sample,
-      external: sample.external.map((entry) => ({ ...entry, gzip: 35_000, runs: 9 })),
+      external: sample.external.map((entry) => ({
+        ...entry,
+        gzip: 35_000,
+        runs: { classic: 9, module: 9 },
+      })),
     }))
     expect(judge(everyRf1(), again).filter((problem) => problem.includes("budget"))).toEqual([])
     // Each time that it arrived is JavaScript that was delivered.
@@ -467,12 +477,9 @@ describe("RUM of the measured pages (CA-35)", () => {
     expect(everyRum()).toHaveLength(6)
     for (const [change, problem] of [
       [{ sent: 0, build: "+", route: "" }, "it did not start"],
-      [{ build: IMAGES }, `the build is "${IMAGES}" instead of "${BUILDS.static}"`],
-      [{ route: "home_en" }, 'the route is "home_en" instead of "home_pt_br"'],
-      [
-        { requestedUrl: BASES.static },
-        `the address is "${BASES.static}" instead of "${BASES.static}/pt-br"`,
-      ],
+      [{ build: IMAGES }, "the build is not the expected one"],
+      [{ route: "home_en" }, "the route is not the expected one"],
+      [{ requestedUrl: BASES.static }, "the address is not the expected one"],
     ] as const) {
       expect(withRum(change)).toEqual([`RUM ${ID}: ${problem}`])
     }
@@ -481,7 +488,7 @@ describe("RUM of the measured pages (CA-35)", () => {
     expect(judge(everyRf1(), everyRf2(), rest)).toEqual([`RUM ${first.id}: 0 proofs instead of 1`])
     expect(judge(everyRf1(), everyRf2(), [first, first, ...rest])).toHaveLength(1)
     expect(judge(everyRf1(), everyRf2(), [...everyRum(), { ...first, id: "x" }])).toEqual([
-      "RUM x: was not planned",
+      "RUM: a proof was not planned",
     ])
   })
 
@@ -500,7 +507,7 @@ describe("RUM of the measured pages (CA-35)", () => {
         rf2: everyRf2(),
         rum: own(everyRum(), (proof) => ({ ...proof, build })),
       })
-      expect(problems).toEqual([`RUM static: it does not start with the build "${build}"`])
+      expect(problems).toEqual(["RUM static: its build does not start it"])
     }
   })
 })

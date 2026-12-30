@@ -4,7 +4,15 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { collectSamples, type COLLECTORS } from "./collect.ts"
 import { collectRum } from "./collect-rum.ts"
 import { currentPlan } from "./current-plan.ts"
+import { problemsOf } from "./judge.ts"
 import { surfacePlan } from "./plan.ts"
+import { reportOf } from "./report.ts"
+
+const url = "http://127.0.0.1:1/"
+const sample = {
+  ...{ run: 1, lighthouse: "12.8.2", requestedUrl: url, page: null, sent: 1 },
+  ...{ external: [], inline: [], added: [], inert: [], missing: [], unmeasured: [] },
+}
 
 /** Collectors without a browser, which stop the measurement in the middle of the `stopAt`th read. */
 const fakes = (control: AbortController, stopAt = Number.POSITIVE_INFINITY) => {
@@ -15,7 +23,7 @@ const fakes = (control: AbortController, stopAt = Number.POSITIVE_INFINITY) => {
     if (read.length === stopAt) control.abort("SIGTERM")
     await Promise.resolve()
     if (signal?.aborted) throw new Error("the measurement was interrupted")
-    return { lighthouse: "12.8.2" }
+    return sample
   }
   const collectors = {
     launchBrowser: () => Promise.resolve({ version: () => "161", close }),
@@ -29,7 +37,7 @@ const fakes = (control: AbortController, stopAt = Number.POSITIVE_INFINITY) => {
   return { read, close, collectors }
 }
 const plan = surfacePlan(currentPlan(), "real")
-const urlOf = () => "http://127.0.0.1:1/"
+const urlOf = () => url
 
 describe("collection of the samples", () => {
   it("proves the RUM after every sample, so that none sees it", async () => {
@@ -88,18 +96,86 @@ describe("collection of the samples", () => {
   })
 })
 
+describe("what comes out of the collection", () => {
+  afterEach(() => vi.restoreAllMocks())
+  const SECRET = "SENTINEL-7c1e90"
+
+  it("has nothing that a page or an error said, and every refusal", async () => {
+    const written: unknown[] = []
+    for (const name of ["log", "error", "warn"] as const) {
+      vi.spyOn(console, name).mockImplementation((...values) => void written.push(...values))
+    }
+    const text = `${url}?key=${SECRET}`
+    const page = {
+      ...{ url: text, status: 200, redirects: 0, lang: SECRET, title: SECRET, theme: "light" },
+      ...{ description: SECRET, canonical: text, headings: [SECRET], contentSource: [SECRET] },
+      ...{ islands: [{ name: SECRET, hydrated: true }], build: SECRET, rum: 1 },
+    }
+    const rf1 = {
+      ...{ id: SECRET, run: 1, lighthouse: SECRET, browser: SECRET, formFactor: SECRET, page },
+      ...{ requestedUrl: text, finalUrl: text, error: SECRET, performance: 1, accessibility: 1 },
+      cls: 0,
+    }
+    const { collectors } = fakes(new AbortController())
+    const collect = (
+      values: Partial<Record<keyof typeof COLLECTORS, (...values: never[]) => Promise<unknown>>>
+    ) => collectSamples(plan, urlOf, undefined, { ...collectors, ...values } as typeof COLLECTORS)
+    const said = await collect({
+      collectRf1: (_: string, run: number) => Promise.resolve({ ...rf1, run }),
+      collectRf2: () => Promise.resolve({ ...sample, requestedUrl: text, page }),
+      collectRum: () =>
+        Promise.resolve({ requestedUrl: text, sent: 1, build: SECRET, route: SECRET }),
+    })
+    const failed = await collect({
+      collectRf1: () => Promise.reject(new Error(`page.goto: net::ERR_FAILED at ${text}`)),
+      collectRf2: () => Promise.resolve({ ...sample, missing: [`data:,${SECRET}`] }),
+      collectRum: () => Promise.reject(new SyntaxError(SECRET)),
+    })
+    const bases = { static: "", real: url.slice(0, -1), test: "" }
+    const builds = { static: "", real: `1.2.3+${"d".repeat(40)}`, test: "" }
+    const problems = [said, failed].map((samples) =>
+      problemsOf({ plan, bases, builds, ...samples })
+    )
+    const reports = [said, failed].map((samples, index) =>
+      reportOf({
+        ...{ context: samples.environment, plan, bases, problems: problems[index] ?? [] },
+        ...samples,
+      })
+    )
+    expect(JSON.stringify([written, said, failed, problems, reports])).not.toContain("SENTINEL")
+
+    // Each field that was another one is still a refusal, and is named.
+    const [first = []] = problems
+    for (const name of ["address", "language", "title", "description", "canonical", "build"]) {
+      expect(first, name).toContain(`RF2 real home en light: the ${name} is not the expected one`)
+    }
+    for (const problem of [
+      "RF2 real home en light: the visible headings are not the expected ones",
+      "RF1 real home en light run 1: the run failed for another reason",
+      "RF1 real home en light run 1: it measured another address",
+      "RUM real home en light: the route is not the expected one",
+    ]) {
+      expect(first).toContain(problem)
+    }
+    // The samples that failed are missing, and the log says why in known words.
+    expect(problems[1]).toHaveLength(12)
+    expect(written).toContain("RF2 real home en light: a script has a form that is not one")
+    expect(written).toContain("RUM real home en light: it failed for another reason")
+  })
+})
+
 describe("wait for what the RUM sends", () => {
   afterEach(() => vi.useRealTimers())
 
   /** A browser that opens nothing: its page only says when it was left. */
-  const page = (left: () => Promise<void>) => {
+  const page = (left: () => Promise<void>, sent = "{}") => {
     let answer: (() => Promise<void>) | undefined
     const close = vi.fn(() => Promise.resolve())
     const route = {
       request: () => ({
         url: () => "http://127.0.0.1:1/rum/v1/traces",
         method: () => "POST",
-        postDataJSON: () => ({}),
+        postData: () => sent,
       }),
       fulfill: () => Promise.resolve(),
     }
@@ -120,6 +196,12 @@ describe("wait for what the RUM sends", () => {
   const tick = async () => {
     for (let turn = 0; turn < 20; turn++) await Promise.resolve()
   }
+
+  it("takes what is not JSON for something sent that says nothing", async () => {
+    const wrong = page(() => Promise.resolve(wrong.send()), "SENTINEL-7c1e90{")
+    const proof = await collectRum(wrong.browser, "x", urlOf())
+    expect(proof).toEqual({ id: "x", requestedUrl: url, sent: 1, build: "+", route: "" })
+  })
 
   it("ends with it, at its limit or with an interruption, and leaves no timer", async () => {
     vi.useFakeTimers()
