@@ -45,6 +45,9 @@ const bySha256 = (left: ScriptAddress, right: ScriptAddress) =>
 const filesOf = ({ external }: Rf2Sample) =>
   external.map(({ address }) => address).toSorted(bySha256)
 const missingOf = ({ missing }: Rf2Sample) => missing.toSorted(bySha256)
+/** How many times the page itself ran a file, by any of its addresses. */
+const timesOf = (sample: Rf2Sample, path: string) =>
+  runsOf(sample, path).reduce((total, { classic, module }) => total + classic + module, 0)
 /** What the page itself ran of a file, for each address that the file had there. */
 const runsOf = ({ documents }: Rf2Sample, path: string): Modes[] =>
   documents
@@ -467,7 +470,8 @@ test("tells each way of adding code from what never runs", async ({ browser }) =
     )
     // Received once, and run by both tags.
     expect(filesOf(sample)).toEqual(told(["/file.js"]))
-    expect(runsOf(sample, "/file.js")).toEqual([{ classic: 2, module: 0 }])
+    // Once by each of its two addresses.
+    expect(runsOf(sample, "/file.js")).toEqual([CLASSIC, CLASSIC])
     expect(sample.inline.map(({ runs }) => runs)).toEqual([1, 1])
     expect(sample.missing).toEqual([])
     // The report has digests and sizes, and never what the scripts say.
@@ -483,12 +487,18 @@ interface Late {
   readonly text: string
 }
 
+type Answer = string | { readonly moved: string } | Late
+/** One answer for each time that it is asked for, in each of the images. */
+interface Turns {
+  readonly turns: readonly [real: readonly Answer[], test: readonly Answer[]]
+}
+
 /** Both images with the same application and one datum of their own, judged as the CI does. */
 const compare = async (
   browser: Browser,
   documentOf: (data: string) => string,
   sides: readonly [real: string, test: string],
-  files: Readonly<Record<string, string | { readonly moved: string } | Late>> = {},
+  files: Readonly<Record<string, Answer | Turns>> = {},
   headers: Readonly<Record<string, string>> = {}
 ) => {
   const [scenario] = currentPlan().rf2
@@ -498,11 +508,14 @@ const compare = async (
     surface,
     id: `${surface} home en light`,
   }))
-  const measure = async (id: string, data: string) => {
+  const measure = async (id: string, data: string, side: 0 | 1) => {
     const paths: string[] = []
     const { origin, close } = await serve((request, response) => {
       paths.push(request.url ?? "")
-      const file = files[request.url ?? ""] ?? "export {}"
+      const known = files[request.url ?? ""] ?? "export {}"
+      const turn = paths.filter((path) => path === request.url).length - 1
+      const file =
+        typeof known === "object" && "turns" in known ? (known.turns[side][turn] ?? "") : known
       if (request.url === "/") {
         response.writeHead(200, { ...HTML, ...headers }).end(documentOf(data))
       } else {
@@ -528,8 +541,8 @@ const compare = async (
   }
   // Each one has a server and a context of its own, as two images do.
   const [real, other] = await Promise.all([
-    measure("real home en light", sides[0]),
-    measure("test home en light", sides[1]),
+    measure("real home en light", sides[0], 0),
+    measure("test home en light", sides[1], 1),
   ])
   const every = problemsOf({
     plan: { rf1: [], rf2, absences: [] },
@@ -545,7 +558,7 @@ const compare = async (
     asked: [real.paths, other.paths],
     problems: every.filter((problem) => /only in|budget|not measured/.test(problem)),
     // Without the ones of a page that is not the planned one, which these are not.
-    refused: every.filter((problem) => /did not|not known|not ready/.test(problem)),
+    refused: every.filter((problem) => /did not|not known|not ready|integrity/.test(problem)),
     every,
   }
 }
@@ -655,9 +668,9 @@ test("tells how many times a file ran from how many it was received", async ({ b
     ).toEqual(["1,true", "2,true"])
     const file = samples.map(({ external }) => external.filter(is("/file.js")))
     expect(
-      samples.map((sample) => runsOf(sample, "/file.js")),
+      samples.map((sample) => timesOf(sample, "/file.js")),
       name
-    ).toEqual([[CLASSIC], [{ classic: 2, module: 0 }]])
+    ).toEqual([1, 2])
     // The bytes are the ones that arrived, whatever the times that they ran.
     expect(file[0]).toHaveLength(1)
     expect(file[0]).toEqual(file[1])
@@ -665,13 +678,16 @@ test("tells how many times a file ran from how many it was received", async ({ b
     const ofFile = problems.filter((problem) =>
       problem.includes(`run of a file (own sha256:${own("/file.js").sha256},`)
     )
-    expect(ofFile, name).toHaveLength(2)
-    for (const [index, end] of [
-      "ran 1 times and 0 as a module) only in the real",
-      "ran 2 times and 0 as a module) only in the test",
-    ].entries()) {
-      expect(ofFile[index]).toContain(end)
-    }
+    // Another address is one more on that side, and the same one again is another number.
+    const ends =
+      name === "tags"
+        ? ["ran 1 times and 0 as a module) only in the test"]
+        : [
+            "ran 1 times and 0 as a module) only in the real",
+            "ran 2 times and 0 as a module) only in the test",
+          ]
+    expect(ofFile, name).toHaveLength(ends.length)
+    for (const [index, end] of ends.entries()) expect(ofFile[index]).toContain(end)
     // What arrived is the same, and is not told as a difference.
     expect(problems.filter((problem) => problem.includes("received"))).toEqual([])
     expect((await compare(browser, documentOf, ["2", "2"], files)).problems, name).toEqual([])
@@ -1383,9 +1399,9 @@ test("compares the way to a file that moved, and its bytes once", async ({ brows
     const documentOf = (data: string) =>
       application("", `<script${type} src="/${data}.js"></script>`, `${LOADED}; ready()`)
     for (const [left, right, count] of [
-      ["a", "b", 2],
-      ["a", "c", 2],
-      ["a", "long", 2],
+      ["a", "b", 8],
+      ["a", "c", 7],
+      ["a", "long", 8],
       ["long", "long", 0],
     ] as const) {
       const { samples, problems, refused, asked } = await compare(
@@ -1400,8 +1416,8 @@ test("compares the way to a file that moved, and its bytes once", async ({ brows
         label
       ).toEqual(["1,true", "1,true"])
       expect(refused, label).toEqual([])
-      // What arrived, what ran and its tag, on each side.
-      expect(problems, label).toHaveLength(count * 3)
+      // On each side what arrived, what ran, its tag and its way, which the one that did not move has not.
+      expect(problems, label).toHaveLength(count)
       // It arrived once, and costs the same by any way.
       expect(
         asked.map((paths) => paths.filter((path) => path === "/c.js").length),
@@ -1965,5 +1981,278 @@ test("tells which scripts ran together in each of two frames with one address", 
     const { problems, refused } = await compare(browser, documentOf, [left, right], files)
     // The data block says it in another order, and is no script.
     expect([...problems, ...refused], `${left} and ${right}`).toEqual([])
+  }
+})
+
+/** What a classic script says that it is and which address it had. */
+const named = (name: string) =>
+  `window.told = [...(window.told ?? []), "${name}" + (document.currentScript.src.split("#")[1] ?? "-")]
+  window.times = window.told.toSorted().join("")`
+const classicTag = (address: string, more = "") =>
+  `<script src="${address}" ${more.includes("nonce") ? "" : 'nonce="own"'} ${more}></script>`
+/** Adds classic scripts one after the other, as the page itself may do. */
+const adding = (...addresses: string[]) =>
+  `for (const address of ${JSON.stringify(addresses)}) await loaded(address)`
+const integrityOf = (text: string) => `sha256-${createHash("sha256").update(text).digest("base64")}`
+
+test("tells which body each address of a classic script had", async ({ browser }) => {
+  test.slow()
+  const [a, b] = [named("a"), named("b")]
+  // Only the data say the order, and the script of the page is the same.
+  const inserted = (data: string) =>
+    application(data, "", `for (const address of data.split(" ")) await loaded(address); ready()`)
+  const tags = (data: string) =>
+    application(
+      "",
+      fragmentsIn(data)
+        .map((address) => classicTag(address))
+        .join(""),
+      `${LOADED}; ready()`
+    )
+  const [first, second] = ["/fresh.js#one /fresh.js#two", "/fresh.js#two /fresh.js#one"]
+  const inTurn = {
+    "/fresh.js": {
+      turns: [
+        [a, b],
+        [a, b],
+      ],
+    },
+  } as const
+  const crossed = {
+    "/fresh.js": {
+      turns: [
+        [a, b],
+        [b, a],
+      ],
+    },
+  } as const
+  for (const [name, documentOf, left, right, files, titles] of [
+    // The same addresses and the same bodies, in other pairs.
+    ["added in another order", inserted, first, second, inTurn, ["aonebtwo", "atwobone"]],
+    ["added, answered in another order", inserted, first, first, crossed, ["aonebtwo", "atwobone"]],
+    ["tags, answered in another order", tags, first, first, crossed, ["aonebtwo", "atwobone"]],
+  ] as const) {
+    const { samples, problems, refused } = await compare(browser, documentOf, [left, right], files)
+    expect(
+      samples.map(({ page: state }) => state?.title),
+      name
+    ).toEqual(titles.map((title) => `${title},true`))
+    expect(refused, name).toEqual([])
+    expect(problems.length, name).toBeGreaterThan(0)
+    for (const { external } of samples) {
+      expect(external.filter(is("/fresh.js")).map(({ received }) => received)).toEqual([1, 1])
+    }
+  }
+  for (const documentOf of [inserted, tags]) {
+    for (const same of [first, second]) {
+      const { problems, refused } = await compare(browser, documentOf, [same, same], inTurn)
+      expect([...problems, ...refused], same).toEqual([])
+    }
+  }
+})
+
+test("does not take the run of one address for the tag of another", async ({ browser }) => {
+  test.slow()
+  const code = named("a")
+  const [good, bad] = [integrityOf(code), integrityOf("another")]
+  const files = { "/file.js": code, "/fresh.js": code }
+  const policy = { "content-security-policy": "script-src 'nonce-own' 'strict-dynamic'" }
+  const data = inAddress(code)
+  for (const [name, before, added, title, headers, ran] of [
+    [
+      "a policy, in its own address",
+      classicTag(`${data}#tag`, 'nonce="no"'),
+      [`${data}#in`],
+      "ain",
+      policy,
+      false,
+    ],
+    ["a policy", classicTag("/file.js#tag", 'nonce="no"'), ["/file.js#in"], "ain", policy, false],
+    [
+      "a policy, with a body that the page has",
+      classicTag("/file.js") + classicTag("/file.js#tag", 'nonce="no"'),
+      ["/file.js#in"],
+      "a-ain",
+      policy,
+      false,
+    ],
+    [
+      "its integrity",
+      classicTag("/file.js#tag", `integrity="${bad}"`),
+      ["/file.js#in"],
+      "ain",
+      {},
+      false,
+    ],
+    [
+      "its integrity, each with a body",
+      classicTag("/fresh.js#tag", `integrity="${bad}"`),
+      ["/fresh.js#in"],
+      "ain",
+      {},
+      false,
+    ],
+    [
+      "its integrity, with a body that the page has",
+      classicTag("/file.js") + classicTag("/file.js#tag", `integrity="${bad}"`),
+      ["/file.js#in"],
+      "a-ain",
+      {},
+      false,
+    ],
+    [
+      "its integrity, in its own address",
+      classicTag(`${data}#tag`, `integrity="${bad}"`),
+      [`${data}#in`],
+      "ain",
+      {},
+      false,
+    ],
+    [
+      "an event that never comes",
+      classicTag("/file.js#tag", 'for="window" event="onunload"'),
+      ["/file.js#in"],
+      "ain",
+      {},
+      false,
+    ],
+    // Not even the run of the same address, when the browser says that the tag did not run.
+    ...(
+      [
+        ["a policy", 'nonce="no"', policy],
+        ["its integrity", `integrity="${bad}"`, {}],
+        ["an event that never comes", 'for="window" event="onunload"', {}],
+      ] as const
+    ).flatMap(([why, attributes, headers]) =>
+      // The browser may ask ahead for one that never runs, or not, and only a kept file hides it.
+      ["/file.js#tag", `${data}#tag`, ...(attributes.startsWith("for") ? [] : ["/fresh.js"])].map(
+        (address) =>
+          [
+            `${why}, and the same address added: ${address.slice(0, 5)}`,
+            classicTag(address, attributes),
+            [address],
+            address === "/fresh.js" ? "a-" : "atag",
+            headers,
+            false,
+          ] as const
+      )
+    ),
+    // The same ones when nothing stops them.
+    ["a policy that allows it", classicTag(`${data}#tag`), [], "atag", policy, true],
+    [
+      "a policy that allows both",
+      classicTag(`${data}#tag`),
+      [`${data}#in`],
+      "ainatag",
+      policy,
+      true,
+    ],
+    [
+      "the right integrity",
+      classicTag("/file.js#tag", `integrity="${good}"`),
+      [],
+      "atag",
+      {},
+      true,
+    ],
+    [
+      "the right integrity, twice",
+      classicTag("/file.js") + classicTag("/file.js#tag", `integrity="${good}"`),
+      [],
+      "a-atag",
+      {},
+      true,
+    ],
+    [
+      "the event of the page",
+      classicTag("/file.js#tag", 'for="window" event="onload"'),
+      [],
+      "atag",
+      {},
+      true,
+    ],
+  ] as const) {
+    const { samples, problems, refused } = await compare(
+      browser,
+      () => application("", before, `${LOADED}; ${adding(...added)}; ready()`),
+      ["", ""],
+      files,
+      headers
+    )
+    expect(
+      samples.map(({ page: state }) => state?.title),
+      name
+    ).toEqual([`${title},true`, `${title},true`])
+    expect(problems, name).toEqual([])
+    for (const surface of ["real", "test"]) {
+      const own = refused.filter((problem) => problem.startsWith(`RF2 ${surface} `))
+      if (ran) expect(own, name).toEqual([])
+      else expect(own.length, name).toBeGreaterThan(0)
+    }
+  }
+})
+
+test("keeps the whole way of a script that no tag tells", async ({ browser }) => {
+  test.slow()
+  const step = (part: string) =>
+    ({ turns: [[{ moved: "/step.js#one" }], [{ moved: `/step.js#${part}` }]] }) as const
+  const files = {
+    "/mod.js": TOLD,
+    "/named.js": { moved: "/mod.js#place" },
+    "/step.js": { moved: "/mod.js#place" },
+    "/frame-way":
+      '<!doctype html><script type="module">await import(top.address); top.framed = true</script>',
+  }
+  const imports = (data: string) => application(data, "", "await import(data); ready()")
+  const classic = (data: string) => application(data, "", "await loaded(data); ready()")
+  const inFrame = (data: string) =>
+    application(
+      data,
+      "",
+      `window.address = data
+      const frame = document.createElement("iframe")
+      frame.src = "/frame-way"
+      document.body.append(frame)
+      while (!window.framed) await new Promise(requestAnimationFrame)
+      ready()`
+    )
+  for (const [name, documentOf, left, right, more] of [
+    ["the first address, of an import", imports, "/named.js#one", "/named.js#two", {}],
+    [
+      "the first address, of a classic script",
+      classic,
+      "/named.js#one",
+      "/named.js#two",
+      { "/mod.js": COUNTER },
+    ],
+    [
+      "the first address, in a frame",
+      inFrame,
+      "/named.js#one",
+      "/named.js#two",
+      { "/mod.js": "export {}" },
+    ],
+    ["one in the middle", imports, "/start.js", "/start.js", { "/start.js": step("two") }],
+  ] as const) {
+    const { samples, problems, refused, asked } = await compare(
+      browser,
+      documentOf,
+      [left, right],
+      { ...files, ...more }
+    )
+    const titles = samples.map(({ page: state }) => state?.title)
+    // The page itself cannot tell them apart.
+    expect(titles[0], name).toBe(titles[1])
+    expect(refused, name).toEqual([])
+    expect(problems.length, name).toBeGreaterThan(0)
+    expect(JSON.stringify([samples, problems]), name).not.toMatch(/named|step|start|mod\.js/)
+    // The way costs nothing: only the body does, once.
+    expect(samples.map(gzipTotal)[0], name).toBe(samples.map(gzipTotal)[1])
+    for (const paths of asked) {
+      expect(paths.filter((path) => path === "/mod.js").length, name).toBe(1)
+    }
+    const same = { ...files, ...more, ...("/start.js" in more ? { "/start.js": step("one") } : {}) }
+    const both = await compare(browser, documentOf, [left, left], same)
+    expect([...both.problems, ...both.refused], name).toEqual([])
   }
 })

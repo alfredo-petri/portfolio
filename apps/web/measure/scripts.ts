@@ -43,6 +43,16 @@ export const runsAs = ({ type, language, nomodule }: ScriptTag): "classic" | "mo
 }
 
 /**
+ * Whether the browser keeps a classic script for an event that it never tells, as the standard says of
+ * the old `for` and `event`. It may still ask for its file, and says nothing of it.
+ */
+export const waitsForever = (target: string | null, event: string | null): boolean => {
+  if (target === null || event === null) return false
+  const name = (value: string) => value.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase()
+  return name(target) !== "window" || !["onload", "onload()"].includes(name(event))
+}
+
+/**
  * The modules that have to arrive before this one runs. An `import()` may never happen. A bare name
  * is returned as it is: the browser finds nothing by it without an import map, which the site has not.
  */

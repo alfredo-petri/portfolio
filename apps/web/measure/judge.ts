@@ -8,6 +8,7 @@ import {
   type ExternalScript,
   type FileRun,
   type InlineScript,
+  type MovedFile,
   RF2_BUDGETS,
   type Rf1Sample,
   type Rf2Sample,
@@ -161,9 +162,11 @@ const addedKey = ({ type, address, bytes, sha256 }: AddedScript): string =>
   `script added by the page (${type}, ${bytes} bytes, ${sha256}, address ${labelOf(address)})`
 const runKey = ({ address, file, classic, module }: FileRun): string =>
   `run of a file (${labelOf(file.address)}, ${wayOf(file.from)}${file.sha256}, as ${labelOf(address)}, ran ${classic} times and ${module} as a module)`
+const movedKey = ({ way, file, times }: MovedFile): string =>
+  `way to a file (${way.map(labelOf).join(", then ")}, ${file.sha256}, asked ${times} times)`
 /** A frame is compared whole: another one may have its address, and what each one ran together counts. */
-const documentKeys = ({ frame, files, added }: DocumentScripts): string[] => {
-  const keys = [...files.map(runKey), ...added.map(addedKey)].sort()
+const documentKeys = ({ frame, files, moved, added }: DocumentScripts): string[] => {
+  const keys = [...files.map(runKey), ...moved.map(movedKey), ...added.map(addedKey)].sort()
   return frame ? [`frame (${labelOf(frame)}) with ${keys.join(" and ") || "nothing"}`] : keys
 }
 const scriptKeys = ({ external, inline, declared, documents }: Rf2Sample): string[] => [

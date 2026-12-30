@@ -12,10 +12,17 @@ import {
   runsIn,
   runsOf,
 } from "./script-origins.ts"
-import { missingOf, type ReceivedScript, watchScripts } from "./watch-scripts.ts"
+import type { RequestedScript } from "./watch-execution.ts"
+import { missingOf, type ReceivedScript, watchScripts, type WayOfScript } from "./watch-scripts.ts"
 
 const NEVER = new Promise<never>(() => {})
 const ORIGIN = "http://127.0.0.1:1"
+
+/** The page asked once for each of these, as the browser tells it. */
+const requestsOf = (received: readonly ReceivedScript[]): RequestedScript[] =>
+  received.map(({ addresses: way, body, text }) => ({
+    ...{ document: "page", frame: null, way, ahead: false, failed: false, body, text },
+  }))
 
 /** A context that says what a test wants, also what no current browser does. */
 const contextOf = () => {
@@ -39,6 +46,11 @@ const contextOf = () => {
     return request
   }
   const bodies = new Map<string, { body: Promise<Buffer>; kept: boolean }[]>()
+  const wayOf = (request: Request): string[] => {
+    const before = request.redirectedFrom()
+    return [...(before ? wayOf(before) : []), request.url()]
+  }
+  const keyOf = (way: readonly string[], inPage: boolean) => [inPage, ...way].join(" ")
   const answer = (
     request: Request,
     body: Promise<Buffer>,
@@ -46,8 +58,8 @@ const contextOf = () => {
     type = "text/javascript",
     kept = false
   ) => {
-    const address = request.url()
-    bodies.set(address, [...(bodies.get(address) ?? []), { body, kept }])
+    const key = keyOf(wayOf(request), !frames.has(request))
+    bodies.set(key, [...(bodies.get(key) ?? []), { body, kept }])
     events.emit("response", {
       request: () => request,
       ok: () => status === 200,
@@ -56,8 +68,8 @@ const contextOf = () => {
     } as unknown as Response)
   }
   /** As the debugger of the browser, which loses a body or never has all of it. */
-  const read = async (address: string, turn: number) => {
-    const found = bodies.get(address)?.[turn]
+  const read = async ({ way, inPage }: WayOfScript, turn: number) => {
+    const found = bodies.get(keyOf(way, inPage))?.[turn]
     const body = await found?.body.catch(() => undefined)
     return found && body ? { body, kept: found.kept } : undefined
   }
@@ -124,6 +136,7 @@ describe("scripts that the page added", () => {
     const at = (index: number) => 2 + index * 2
     const { files, page, frames, untraced, runsAt } = originsOf({
       executed,
+      requested: requestsOf(received),
       received,
       asked: (address) => received.some(({ addresses }) => addresses.includes(address)),
       written: written.map((text, index) => ({ position: at(index), text })),
@@ -197,6 +210,7 @@ describe("origin of a script", () => {
   ) => {
     const { files, page, untraced, runsAt } = originsOf({
       executed: executed.map((each) => ({ ...script, address: FILE, text: "", ...each })),
+      requested: requestsOf(received),
       received,
       asked: (address) => address === FILE,
       written,
@@ -248,7 +262,7 @@ describe("origin of a script", () => {
         { ...script, address: FILE, text: "1", module: true, times: 0 },
         { ...script, address: "", text: "added", times: 0 },
       ],
-      received: [body("1")],
+      ...{ requested: [], received: [body("1")] },
       asked: (address) => address === FILE,
       written: [],
     })
@@ -270,7 +284,7 @@ describe("origin of a script", () => {
         // The same file by another address is another module.
         { ...script, address: `${FILE}#x`, text: "1", module: true, had: [`${FILE}#x`] },
       ],
-      received: [body("1"), { ...body("1", true), inPage: false }],
+      ...{ requested: [], received: [body("1"), { ...body("1", true), inPage: false }] },
       asked: (address) => address === FILE,
       written: [],
     })
@@ -295,7 +309,7 @@ describe("origin of a script", () => {
     ])
     const only = originsOf({
       executed: [{ ...script, address: FILE, text: "1", frame, document: "2" }],
-      received: [{ ...body("1"), inPage: false }],
+      ...{ requested: [], received: [{ ...body("1"), inPage: false }] },
       asked: (address) => address === FILE,
       written: [],
     })
@@ -317,6 +331,7 @@ describe("origin of a script", () => {
     const run = (address: string, received: ReceivedScript[]) => {
       const { files, page, untraced } = originsOf({
         executed: [{ ...script, address, text: "1" }],
+        requested: requestsOf(received),
         received,
         asked: () => true,
         written: [],

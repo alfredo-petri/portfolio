@@ -54,20 +54,31 @@ export interface DeclaredTag {
   readonly type: "classic" | "module"
   readonly address: ScriptAddress
 }
+/** One of the files of `external`: what arrived there, by which way. */
+export type ArrivedFile = Pick<ExternalScript, "address" | "from" | "sha256">
+/**
+ * A file that a document asked for by another address, with each address that led to it and its fragment,
+ * which only the document has, and how many times it asked. It is not one more body.
+ */
+export interface MovedFile {
+  readonly way: readonly ScriptAddress[]
+  readonly file: ArrivedFile
+  readonly times: number
+}
 /** A file that a document ran: as a module once, and as a classic script each time. */
 export type FileRun = Modes & {
   /** The address that the browser gave it, with the fragment when that is known for certain. */
   readonly address: ScriptAddress
-  /** What arrived, in `external`. */
-  readonly file: Pick<ExternalScript, "address" | "from" | "sha256">
+  readonly file: ArrivedFile
 }
 /**
- * All that one document ran: the page, or a frame of it, told by its address. Two frames may have the
+ * All that one document ran, and how it got to the files that moved: the page, or a frame of it, told by its address. Two frames may have the
  * same one, so each document is compared whole.
  */
 export interface DocumentScripts {
   readonly frame: ScriptAddress | null
   readonly files: readonly FileRun[]
+  readonly moved: readonly MovedFile[]
   readonly added: readonly AddedScript[]
 }
 /** `position` counts every script of the page, so a change of order shows. */
@@ -94,6 +105,7 @@ export const UNMEASURED = {
   idle: "a script was read and did not run",
   error: "the page did not handle an error while it started",
   unready: "the page was not ready before its limit",
+  integrity: "the browser refused a file for its integrity",
 } as const
 export type Unmeasured = keyof typeof UNMEASURED
 
@@ -119,9 +131,9 @@ export interface Rf2Sample {
 export interface RumProof {
   readonly id: string
   readonly requestedUrl: Text
-  /** Messages that the endpoint of the RUM accepts, by its own contract. */
+  /** Messages of the page itself that the endpoint of the RUM accepts, by its own contract. */
   readonly sent: number
-  /** Messages to it that break that contract. */
+  /** Messages to it that break that contract, of any document of the visit. */
   readonly refused: number
   /** The version and the commit that it says, as in the page. */
   readonly build: Text

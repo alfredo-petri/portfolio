@@ -94,7 +94,7 @@ const rf2Of = (scenario: Scenario): Rf2Sample => ({
     { position: 2, type: "module", runs: 1, bytes: 90, gzip: 80, sha256: "b".repeat(64) },
   ],
   declared: [{ position: 3, type: "module", address: RUM.address }],
-  documents: [{ frame: null, files: FILES.map((file) => runOf(file)), added: [] }],
+  documents: [{ frame: null, files: FILES.map((file) => runOf(file)), moved: [], added: [] }],
   inert: [
     {
       position: 1,
@@ -335,8 +335,8 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
           const [first, ...rest] = sample.documents[0]?.files ?? []
           return {
             documents: [
-              { frame: null, files: rest, added: [] },
-              { frame: own("/frame"), files: first ? [first] : [], added: [] },
+              { frame: null, files: rest, moved: [], added: [] },
+              { frame: own("/frame"), files: first ? [first] : [], moved: [], added: [] },
             ],
           }
         },
@@ -519,6 +519,41 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     expect(large[0]).toMatch(/^RF2 real home en light: \d+ bytes of JavaScript, above the budget/)
   })
 
+  it("compares each way to a file, in its document and as many times as it was asked for", () => {
+    const [first] = FILES
+    if (!first) throw new Error("no files")
+    const file = { address: first.address, from: [own("/a.js")], sha256: first.sha256 }
+    const way = (part: string, times = 1) => ({
+      ...{ way: [own(`/a.js${part}`), own("/b.js#z")], file, times },
+    })
+    const both = (left: readonly object[], right: readonly object[]) =>
+      judge(
+        everyRf1(),
+        everyRf2().map((sample) => ({
+          ...sample,
+          ...documentsOf(sample, () => ({
+            moved: (sample.id.startsWith("real") ? left : right) as DocumentScripts["moved"],
+          })),
+        }))
+      )
+    for (const [left, right] of [
+      [[way("#x")], [way("#y")]],
+      [[way("#x")], []],
+      [[way("#x")], [way("#x", 2)]],
+      [[way("#x"), way("#y")], [way("#x")]],
+      [[way("#x")], [{ ...way("#x"), file: { ...file, sha256: "f".repeat(64) } }]],
+      [[way("#x")], [{ ...way("#x"), way: [own("/a.js#x"), own("/b.js#q")] }]],
+    ]) {
+      const problems = both(left ?? [], right ?? [])
+      expect(problems.length).toBeGreaterThan(0)
+      expect(problems[0]).toMatch(/way to a file \(own sha256:[0-9a-f]{64}, then own sha256:/)
+      expect(both(left ?? [], left ?? [])).toEqual([])
+    }
+    expect(both([way("#x"), way("#y")], [way("#y"), way("#x")])).toEqual([])
+    // It is no JavaScript of its own.
+    expect(both([way("#x", 9)], [way("#x", 9)])).toEqual([])
+  })
+
   it("compares each document whole, with how many there are of each", () => {
     const [a, b, c] = ["/a.js", "/b.js", "/c.js"].map((path) => script(path))
     if (!a || !b || !c) throw new Error("no scripts")
@@ -526,7 +561,12 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       ...{ type: "classic", address: NO_ADDRESS, bytes: 2, gzip: 1, sha256: "5".repeat(64) },
     }
     const frame = (files: readonly ExternalScript[], scripts: readonly AddedScript[] = []) => ({
-      ...{ frame: own("/frame"), files: files.map((file) => runOf(file, 1, 0)), added: scripts },
+      ...{
+        frame: own("/frame"),
+        files: files.map((file) => runOf(file, 1, 0)),
+        moved: [],
+        added: scripts,
+      },
     })
     const both = (left: readonly DocumentScripts[], right: readonly DocumentScripts[]) =>
       judge(

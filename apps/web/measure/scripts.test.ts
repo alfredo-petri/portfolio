@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { runsAs, staticImportsOf } from "./scripts.ts"
+import { runsAs, staticImportsOf, waitsForever } from "./scripts.ts"
 
 const tag = (type: string | null, language: string | null = null, nomodule = false) => ({
   type,
@@ -76,5 +76,22 @@ describe("imports that a module needs before it runs", () => {
       "http://[x",
     ])
     expect(staticImportsOf("void 0", "http://127.0.0.1:1/")).toEqual([])
+  })
+})
+
+describe("classic scripts that wait for an event", () => {
+  it("only run for the load of the page", () => {
+    for (const [target, event, waits] of [
+      [null, null, false],
+      ["window", null, false],
+      [null, "onload", false],
+      ["window", "onload", false],
+      [" Window\n", " OnLoad() ", false],
+      ["window", "onunload", true],
+      ["document", "onload", true],
+      ["", "", true],
+    ] as const) {
+      expect(waitsForever(target, event), `${target} ${event}`).toBe(waits)
+    }
   })
 })

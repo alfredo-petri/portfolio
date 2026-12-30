@@ -50,7 +50,7 @@ export type Subject =
     }
 
 export type MeasurementPart = {
-  version: 7
+  version: 8
   subject: Subject
   producer: Producer
   base: string
@@ -144,7 +144,7 @@ const parseJson = (text: string): unknown => {
 const parsePart = (text: string, surface: Surface, plan: Plan): MeasurementPart => {
   const value = parseJson(text)
   const keys = ["version", "subject", "producer", "base", "environment", "rf1", "rf2", "rum"]
-  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 7) {
+  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 8) {
     throw new MeasurementError("is not a measurement")
   }
   const { subject, producer, base, environment, rf1, rf2, rum } = value

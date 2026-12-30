@@ -17,6 +17,7 @@ const pageOf = (refuses?: string) => {
         frameTree: { frame: { id: "main" } },
         targetInfo: { browserContextId: "own" },
         scriptSource: "1",
+        ...{ body: Buffer.from([0xe9]).toString("base64"), base64Encoded: true },
       })
     },
   })
@@ -150,20 +151,51 @@ describe("what the engine says that began", () => {
     const loaderId = go("main", "/")
     const ask = (requestId: string, path: string, urlFragment?: string, type = "Script") =>
       events.emit("Network.requestWillBeSent", {
-        ...{ requestId, loaderId, type },
-        request: { url: `http://127.0.0.1:1${path}`, urlFragment },
+        ...{ requestId, loaderId, type, frameId: "main" },
+        request: {
+          ...{ url: `http://127.0.0.1:1${path}`, urlFragment },
+          isLinkPreload: path === "/d.js",
+        },
       })
     ask("1", "/a.js", "#x")
     ask("2", "/data", undefined, "Fetch")
     ask("1", "/b.js?", "#")
     ask("3", "/c.js")
-    expect(watched.requested()).toEqual([
+    ask("4", "/d.js")
+    events.emit("Network.responseReceived", {
+      ...{ requestId: "1", type: "Script" },
+      response: { status: 200, headers: { "Content-Type": "text/javascript; charset=latin1" } },
+    })
+    events.emit("Network.dataReceived", { requestId: "1", dataLength: 1 })
+    events.emit("Network.loadingFinished", { requestId: "1", encodedDataLength: 9 })
+    events.emit("Network.loadingFailed", { requestId: "3", blockedReason: "csp" })
+    const deadline = deadlineIn(1_000)
+    const told = await watched.requested(deadline)
+    deadline.stop()
+    const own = { document: loaderId, frame: null, ahead: false }
+    expect(told).toEqual([
       {
-        document: loaderId,
+        ...{ ...own, failed: false, body: Buffer.from([0xe9]), text: "é" },
         way: ["http://127.0.0.1:1/a.js#x", "http://127.0.0.1:1/b.js?#"],
       },
-      { document: loaderId, way: ["http://127.0.0.1:1/c.js"] },
+      {
+        ...{ ...own, failed: true, body: undefined, text: undefined },
+        way: ["http://127.0.0.1:1/c.js"],
+      },
+      // Asked for ahead, and without an end yet.
+      {
+        ...{ ...own, ahead: true, failed: false, body: undefined, text: undefined },
+        way: ["http://127.0.0.1:1/d.js"],
+      },
     ])
+    expect(watched.refused()).toBe(false)
+    const log = (source: string, text: string) =>
+      events.emit("Log.entryAdded", { entry: { source, text } })
+    log("network", "Failed to find a valid digest in the 'integrity' attribute for x")
+    log("security", "SENTINEL-7c1e90")
+    expect(watched.refused()).toBe(false)
+    log("security", "Failed to find a valid digest in the 'integrity' attribute for x")
+    expect(watched.refused()).toBe(true)
   })
 
   it("refuses what it cannot count, or a page that may still be stopped", async () => {

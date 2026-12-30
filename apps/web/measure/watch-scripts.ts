@@ -2,7 +2,7 @@ import type { BrowserContext, Request, Response } from "@playwright/test"
 
 import type { Deadline } from "./deadline.ts"
 import type { Modes } from "./samples.ts"
-import { isFile, withoutHash } from "./script-origins.ts"
+import { isFile, textOf, withoutHash } from "./script-origins.ts"
 import { runsAs, staticImportsOf } from "./scripts.ts"
 
 export interface ReceivedBody {
@@ -34,13 +34,10 @@ const addressesOf = (request: Request): string[] => {
   return [...(before ? addressesOf(before) : []), request.url()]
 }
 
-const textOf = (response: Response, body: Buffer): string => {
-  const charset = /;\s*charset="?([^\s;"]+)/i.exec(response.headers()["content-type"] ?? "")?.[1]
-  try {
-    return new TextDecoder(charset).decode(body)
-  } catch {
-    return new TextDecoder().decode(body)
-  }
+/** What tells the requests of the browser from each other: two that are equal here are the same thing. */
+export interface WayOfScript {
+  readonly way: readonly string[]
+  readonly inPage: boolean
 }
 
 /**
@@ -91,33 +88,35 @@ export const watchScripts = (
       return pending.size === 0
     },
     /**
-     * Of the ones asked for until now, the ones that arrived in full, and the addresses of all the others that the page asked for.
-     * `read` gives the body of one of the requests for an address, counted from 0.
+     * Of the ones asked for until now, the ones that arrived in full, and the addresses of all the others
+     * that the page asked for. `read` gives the body of one of the requests that went the same way.
      */
     collected: async (
       deadline: Deadline,
-      read: (address: string, turn: number) => Promise<ReceivedBody | undefined>
+      read: (way: WayOfScript, turn: number) => Promise<ReceivedBody | undefined>
     ): Promise<{ received: ReceivedScript[]; unfinished: string[] }> => {
       const received: ReceivedScript[] = []
       const unfinished: string[] = []
       const turns = new Map<string, number>()
       for (const request of [...asked]) {
-        const address = withoutHash(request.url())
-        const turn = turns.get(address) ?? 0
-        turns.set(address, turn + 1)
         // Its own answer was only the way to the next one.
         if (request.redirectedTo()) continue
         const own = { url: request.url(), addresses: addressesOf(request), inPage: inPage(request) }
+        const address = withoutHash(own.url)
+        const way = { way: own.addresses, inPage: own.inPage }
+        const key = JSON.stringify([own.inPage, ...own.addresses.map(withoutHash)])
+        const turn = turns.get(key) ?? 0
+        turns.set(key, turn + 1)
         const before = received.findLast(({ url }) => withoutHash(url) === address)
         if (unchanged.has(request) && before) {
           received.push({ ...before, ...own, kept: true })
           continue
         }
         const answer = answers.get(request)
-        const found = answer && (await deadline.within(read(address, turn)))
+        const found = answer && (await deadline.within(read(way, turn)))
         if (!answer || !found) unfinished.push(request.url())
         else {
-          const text = textOf(answer, found.body)
+          const text = textOf(answer.headers()["content-type"], found.body)
           received.push({ ...own, text, ...found })
         }
       }

@@ -251,10 +251,14 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       ...[file, { ...file, from: [file.address] }, null, {}].map((other) => run({ file: other })),
       ...[{ more: 1 }, { address: null }, { address: "/x.js" }].map(run),
       ...[1, null, {}, [], [null], [{ frame: null }]].map((all) => documents(() => all)),
+      ...[null, [{}], [{ way: [file.address, file.address], file, times: 1 }]].map((moved) =>
+        documents((all) => all.map((document) => ({ ...document, moved })))
+      ),
+      documents((all) => all.map(({ frame, files, added }) => ({ frame, files, added }))),
       documents((all) => [...all, ...all]),
       documents((all) => all.map((document) => ({ ...document, frame: own("/x") }))),
       documents((all) => all.map((document) => ({ ...document, name: "x" }))),
-      documents((all) => [...all, { frame: own("/x"), files: [], added: [] }]),
+      documents((all) => [...all, { frame: own("/x"), files: [], moved: [], added: [] }]),
     ]) {
       assert.match(problems[0] ?? "", /has a sample that is not one/)
     }

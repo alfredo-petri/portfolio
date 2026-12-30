@@ -3,8 +3,9 @@ import type { Page } from "@playwright/test"
 import type { Deadline } from "./deadline.ts"
 import { MeasurementError } from "./failures.ts"
 import type { Unmeasured } from "./samples.ts"
-import { withoutHash } from "./script-origins.ts"
-import type { ReceivedBody } from "./watch-scripts.ts"
+import { textOf, withoutHash } from "./script-origins.ts"
+import type { ReceivedBody, WayOfScript } from "./watch-scripts.ts"
+import { watchWorkers } from "./watch-workers.ts"
 
 export interface ExecutedScript {
   /** The file or the document that it came from. Empty for one that another script made. */
@@ -23,21 +24,29 @@ export interface ExecutedScript {
   readonly document: string
 }
 
-/** A request for a script: the document that asked, and each address that it went to, with its fragment. */
+/** A request for a script, known by the browser from its first address to its end. */
 export interface RequestedScript {
+  /** The document that asked for it, and its frame as in `ExecutedScript`. */
   readonly document: string
+  readonly frame: string | null
+  /** Each address that it went to, with its fragment. */
   readonly way: readonly string[]
+  /** Only asked for to have it ready, which does not say that anything ran it. */
+  readonly ahead: boolean
+  /** Whether the browser refused it or lost it. It then proves nothing. */
+  readonly failed: boolean
+  /** What came for it, or nothing when that is not known for certain. */
+  readonly body: Buffer | undefined
+  readonly text: string | undefined
 }
+
+/** How the browser says that it did not run a file because of its integrity, even one that it had. */
+const INTEGRITY = "Failed to find a valid digest in the 'integrity' attribute"
+
+const NOTHING = Promise.resolve(undefined)
 
 /** Far above every budget. A body that does not fit is not given back, and refuses the sample. */
 const BODIES_LIMIT = 64 * 1024 * 1024
-
-/** What runs apart from the page, where its debugger does not see. */
-const WORKERS: Readonly<Record<string, Unmeasured>> = {
-  worker: "worker",
-  shared_worker: "shared worker",
-  service_worker: "service worker",
-}
 
 /**
  * What the page ran, told by the debugger of the browser and by nothing that runs in the page. It tells
@@ -125,17 +134,12 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
       changed()
     } else if (!known.has(id)) unclear = true
   })
-  // Any kind of worker, even one that has already ended: the browser tells of the shared ones too.
-  const workers = new Set<Unmeasured>()
-  const browser = await page.context().browser()?.newBrowserCDPSession()
-  if (!browser) throw new MeasurementError("the workers of the page cannot be seen")
-  page.context().once("close", () => void browser.detach().catch(() => undefined))
-  const { targetInfo: own } = await session.send("Target.getTargetInfo")
-  browser.on("Target.targetCreated", ({ targetInfo }) => {
-    const kind = WORKERS[targetInfo.type]
-    if (kind && targetInfo.browserContextId === own.browserContextId) workers.add(kind)
+  const workers = await watchWorkers(page)
+  let refused = false
+  session.on("Log.entryAdded", ({ entry }) => {
+    if (entry.source === "security" && entry.text.startsWith(INTEGRITY)) refused = true
   })
-  await browser.send("Target.setDiscoverTargets", { discover: true })
+  await session.send("Log.enable")
 
   // Only the worlds of the page, and not an error that it handled after all. A page that goes to another
   // document may use the same identifiers again.
@@ -160,8 +164,17 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
   await session.send("Runtime.enable")
 
   // Every request for a script, in the order of the page, with what arrived for it.
-  const requests: { readonly id: string; readonly address: string }[] = []
-  const ways = new Map<string, { readonly document: string; readonly way: string[] }>()
+  interface Asked {
+    readonly owner: string
+    readonly document: string
+    readonly address: string
+    readonly way: string[]
+    readonly ahead: boolean
+    failed: boolean
+    status: number
+    type: string | undefined
+  }
+  const requests = new Map<string, Asked>()
   const kept = new Set<string>()
   const sizes = new Map<string, number>()
   const bodies = new Map<string, Promise<Buffer | undefined>>()
@@ -173,17 +186,30 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
       ? found
       : undefined
   }
-  session.on("Network.requestWillBeSent", ({ requestId, request, type, loaderId }) => {
+  session.on("Network.requestWillBeSent", ({ requestId, request, type, loaderId, frameId }) => {
     if (type !== "Script") return
-    requests.push({ id: requestId, address: withoutHash(request.url) })
+    const owner = frameId ?? ""
     // One that is sent to another address keeps its identifier.
-    const asked = ways.get(requestId) ?? { document: loaderId, way: [] }
+    const asked = requests.get(requestId) ?? {
+      ...{ owner, document: loaderId, address: documentOf(owner).address, way: [] },
+      ...{ ahead: request.isLinkPreload === true, failed: false, status: 0, type: undefined },
+    }
     asked.way.push(request.url + (request.urlFragment ?? ""))
-    ways.set(requestId, asked)
+    requests.set(requestId, asked)
+  })
+  session.on("Network.loadingFailed", ({ requestId }) => {
+    const asked = requests.get(requestId)
+    if (asked) asked.failed = true
   })
   session.on("Network.requestServedFromCache", ({ requestId }) => kept.add(requestId))
   session.on("Network.responseReceived", ({ requestId, response }) => {
     if (response.fromDiskCache || response.fromPrefetchCache) kept.add(requestId)
+    const asked = requests.get(requestId)
+    if (!asked) return
+    asked.status = response.status
+    asked.type = Object.entries(response.headers).find(
+      ([name]) => name.toLowerCase() === "content-type"
+    )?.[1]
   })
   session.on("Network.dataReceived", ({ requestId, dataLength }) => {
     sizes.set(requestId, (sizes.get(requestId) ?? 0) + dataLength)
@@ -192,7 +218,7 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
     // Not even its headers came. The browser does not always say that one came from its disk, as when it
     // was asked for while the first one was still on its way.
     if (encodedDataLength === 0) kept.add(requestId)
-    if (requests.some(({ id }) => id === requestId)) {
+    if (requests.has(requestId)) {
       bodies.set(
         requestId,
         read(requestId).catch(() => undefined)
@@ -235,23 +261,43 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
       }
       return result.value as T
     },
-    workers: async (): Promise<Unmeasured[]> => {
-      // Every one that was created before this question comes before its answer.
-      await browser.send("Target.getTargets")
-      return [...workers].sort()
-    },
-    /** What arrived in full for one of the requests for an address, counted from 0. */
-    received: async (address: string, turn: number): Promise<ReceivedBody | undefined> => {
-      const id = requests.filter((request) => request.address === withoutHash(address))[turn]?.id
+    workers: (): Promise<Unmeasured[]> => workers(),
+    /** What arrived in full for one of the requests that went the same way, counted from 0. */
+    received: async (
+      { way, inPage }: WayOfScript,
+      turn: number
+    ): Promise<ReceivedBody | undefined> => {
+      const same = [...requests].filter(
+        ([, asked]) =>
+          (asked.owner === main) === inPage &&
+          asked.way.map(withoutHash).join("\n") === way.map(withoutHash).join("\n")
+      )
+      const id = same[turn]?.[0]
       const body = id === undefined ? undefined : await bodies.get(id)
       return id === undefined || !body ? undefined : { body, kept: kept.has(id) }
     },
     /** Whether something of the page failed and nothing handled it, without what it said. */
     failed: (): boolean => before || errors.size > 0,
+    /** Whether the browser kept something from running, or from being used, for its integrity. */
+    refused: (): boolean => refused,
     /** Whether the debugger said something that this does not know how to count. */
     unclear: (): boolean => unclear,
-    requested: (): RequestedScript[] =>
-      [...ways.values()].map(({ document, way }) => ({ document, way: [...way] })),
+    /** The ones of now, each with its own end. */
+    requested: (deadline: Deadline): Promise<RequestedScript[]> => {
+      const page = documentOf(main).loader
+      return Promise.all(
+        [...requests].map(
+          async ([id, { owner, document, address, way: path, ahead, failed, status, type }]) => {
+            const way = [...path]
+            const frame = owner === main && document === page ? null : address
+            const answered = !failed && status >= 200 && status < 300
+            const found = answered ? await deadline.within(bodies.get(id) ?? NOTHING) : undefined
+            const text = found && textOf(type, found)
+            return { document, frame, way, ahead, failed, body: found, text }
+          }
+        )
+      )
+    },
     /** What there is now: what comes while the texts are read is not of this visit. */
     executed: (deadline: Deadline): Promise<ExecutedScript[]> => {
       const page = documentOf(main).loader

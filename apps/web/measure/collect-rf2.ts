@@ -14,6 +14,7 @@ import type {
   ExternalScript,
   FileRun,
   InlineScript,
+  MovedFile,
   Rf2Sample,
   ScriptAddress,
   ScriptBytes,
@@ -32,7 +33,7 @@ import {
   surelyHad,
   unprovenOf,
 } from "./script-origins.ts"
-import { runsAs, type ScriptTag, staticImportsOf } from "./scripts.ts"
+import { runsAs, type ScriptTag, staticImportsOf, waitsForever } from "./scripts.ts"
 import { watchExecution } from "./watch-execution.ts"
 import { missingOf, watchScripts } from "./watch-scripts.ts"
 
@@ -54,7 +55,12 @@ const sorted = <T>(values: readonly T[]): T[] =>
 interface Declared {
   /** The scripts inside the document, by their place among all of them. */
   readonly inline: readonly (ScriptTag & { readonly position: number; readonly text: string })[]
-  readonly tags: readonly (ScriptTag & { readonly position: number; readonly url: string })[]
+  readonly tags: readonly (ScriptTag & {
+    readonly position: number
+    readonly url: string
+    /** The old `for` and `event`. */
+    readonly waits: readonly [target: string | null, event: string | null]
+  })[]
   /** What the islands and the preloads name. */
   readonly modules: readonly string[]
   /** Where the relative addresses of the document start. */
@@ -68,7 +74,11 @@ function declaredScriptsOf(html: string): Declared {
   const addressOf = (value: string) =>
     URL.canParse(value, parsed.baseURI) ? new URL(value, parsed.baseURI).href : value
   const inline: (ScriptTag & { position: number; text: string })[] = []
-  const tags: (ScriptTag & { position: number; url: string })[] = []
+  const tags: (ScriptTag & {
+    position: number
+    url: string
+    waits: [string | null, string | null]
+  })[] = []
   // The browser that runs scripts does not read what is in a noscript.
   const scripts = [...parsed.querySelectorAll("script")].filter(
     (script) => script.closest("noscript") === null
@@ -81,7 +91,13 @@ function declaredScriptsOf(html: string): Declared {
     }
     const source = script.getAttribute("src")
     if (source === null) inline.push({ ...tag, position, text: script.textContent })
-    else tags.push({ ...tag, position, url: addressOf(source) })
+    else {
+      const waits: [string | null, string | null] = [
+        script.getAttribute("for"),
+        script.getAttribute("event"),
+      ]
+      tags.push({ ...tag, position, url: addressOf(source), waits })
+    }
   })
   const attributes = [
     ["astro-island", "component-url"],
@@ -172,9 +188,11 @@ export const collectRf2 = async (
     const html = text && parsedText(text)
     const declared = html && (await deadline.within(execution.evaluate(declaredScriptsOf, html)))
     if (!declared) throw new MeasurementError("the page had no response in time")
-    const tags = declared.tags.flatMap(({ url, position, ...tag }) => {
+    const tags = declared.tags.flatMap(({ url, position, waits, ...tag }) => {
       const kind = runsAs(tag)
-      return kind === null ? [] : [{ position, address: url, module: kind === "module" }]
+      const module = kind === "module"
+      const never = !module && waitsForever(...waits)
+      return kind === null ? [] : [{ position, address: url, module, never }]
     })
     const modules = [
       ...declared.modules,
@@ -194,8 +212,9 @@ export const collectRf2 = async (
 
     // All of it at once: what the page does from now on is not part of its start.
     const failed = execution.failed()
-    const requested = execution.requested()
-    const [{ received, unfinished }, entered] = await Promise.all([
+    const refused = execution.refused()
+    const [requested, { received, unfinished }, entered] = await Promise.all([
+      execution.requested(deadline),
       scripts.collected(deadline, execution.received),
       execution.executed(deadline),
     ])
@@ -227,7 +246,7 @@ export const collectRf2 = async (
       untraced,
       idle,
       runsAt,
-    } = originsOf({ executed, received, asked: scripts.has, written })
+    } = originsOf({ executed, requested, received, asked: scripts.has, written })
     const missing = [
       ...missingOf(tags, modules, [
         ...files
@@ -246,26 +265,43 @@ export const collectRf2 = async (
         })),
       ]),
       ...unprovenOf(tags, executed, requested),
+      ...tags.filter(({ never }) => never).map(({ address }) => address),
+      // Without a file, only the browser tells that it refused one.
+      ...requested.flatMap(({ way: [address = ""], failed }) =>
+        failed && !isFile(address) ? [address] : []
+      ),
     ]
     const told = (address: string): ScriptAddress => addressOf(origin, address)
     const fileOf = ({ addresses }: FileOrigin) => ({
       address: told(addresses.at(-1) ?? ""),
       from: addresses.slice(0, -1).map(told),
     })
-    const documentOf = ({ frame, files: ran, added }: DocumentRuns): DocumentScripts => ({
+    const refOf = (file: FileOrigin) => ({ ...fileOf(file), sha256: measured(file.body).sha256 })
+    /** Each way once, with how many times the document went by it. */
+    const movedOf = (moved: DocumentRuns["moved"]): MovedFile[] => {
+      const ways = new Map<string, MovedFile>()
+      for (const { way, file } of moved) {
+        const one = { way: way.map(told), file: refOf(file) }
+        const key = JSON.stringify(one)
+        ways.set(key, { ...one, times: (ways.get(key)?.times ?? 0) + 1 })
+      }
+      return sorted([...ways.values()])
+    }
+    const documentOf = ({ frame, files: ran, moved, added }: DocumentRuns): DocumentScripts => ({
       frame: frame === null ? null : told(frame),
       files: sorted(
         [...ran].flatMap(([file, runs]) =>
           [...runs.values()].map(
             ({ address, classic, module }): FileRun => ({
               address: told(address),
-              file: { ...fileOf(file), sha256: measured(file.body).sha256 },
+              file: refOf(file),
               classic,
               module,
             })
           )
         )
       ),
+      moved: movedOf(moved),
       added: sorted(
         added.map(
           ({ module, address, text: source }): AddedScript => ({
@@ -320,6 +356,7 @@ export const collectRf2 = async (
         ...(idle > 0 ? (["idle"] as const) : []),
         ...(failed ? (["error"] as const) : []),
         ...(isReady ? [] : (["unready"] as const)),
+        ...(refused ? (["integrity"] as const) : []),
       ] satisfies Unmeasured[],
       page: state,
     }

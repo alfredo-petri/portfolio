@@ -7,6 +7,16 @@ export const isFile = (address: string): boolean => /^https?:/i.test(address)
 export const withoutHash = (address: string): string =>
   /^(?:https?|data|blob):/i.test(address) ? address.replace(/#.*$/s, "") : address
 
+/** The body of a script as the browser reads it, which only its answer says how. */
+export const textOf = (type: string | undefined, body: Buffer): string => {
+  const charset = /;\s*charset="?([^\s;"]+)/i.exec(type ?? "")?.[1]
+  try {
+    return new TextDecoder(charset).decode(body)
+  } catch {
+    return new TextDecoder().decode(body)
+  }
+}
+
 /** The document as its parser reads it, which is how the browser counts lines and columns. */
 export const parsedText = (html: string): string =>
   html.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n")
@@ -38,15 +48,28 @@ export type PlacedScript = ExecutedScript & {
 const lastOfWay = ({ way }: RequestedScript): string => way.at(-1) ?? ""
 const firstOfWay = ({ way }: RequestedScript): string => way[0] ?? ""
 
+/** All that is the same in both lists, however many times each has it, leaves nothing here. */
+const without = (values: readonly string[], others: readonly string[]): string[] => {
+  const rest = [...values]
+  for (const other of others) {
+    const index = rest.indexOf(other)
+    if (index >= 0) rest.splice(index, 1)
+  }
+  return rest
+}
+
 /**
  * The addresses that each script surely had, one for each time that it ran, or nothing when the browser
  * does not tell. It gives the modules that share a body the fragment of the first one, even in another
  * document, and never gives one to a classic script. So:
  * - a module had the address that the browser says only if it is the single one with it in its document,
  *   which has a single module for each address, and, once any fragment is known for that file, if that
- *   document asked for that same address;
- * - a classic script of a file with a fragment had the ones that its document asked for, if there is one
- *   request for each time. The ones of the tags of the page are in `declared`, and here have none.
+ *   document got that same body from that same address;
+ * - a classic script of a file with a fragment had the ones of the tags of the page, if they are all that
+ *   ran and all of them have the same body, or else the ones that its document asked for, if there is one
+ *   request with the same body for each time that a body ran.
+ * No order says anything: scripts with the same body share the addresses of that body. A request that
+ * failed, or that only had the file ready, is of no script.
  */
 export const surelyHad = (
   executed: readonly ExecutedScript[],
@@ -64,70 +87,118 @@ export const surelyHad = (
     asked.has(withoutHash(address)) || /^(?:data|blob):/i.test(address)
   const timesOf = (scripts: readonly ExecutedScript[]) =>
     scripts.reduce((total, { times }) => total + times, 0)
+  // An address that is not of a file has a single body.
+  const sameBody = (request: RequestedScript, { address, text }: ExecutedScript) =>
+    !isFile(address) || (request.text !== undefined && request.text === text)
+  const arrived = requested.filter(({ ahead, failed }) => !ahead && !failed)
 
-  const same = (left: ExecutedScript, right: ExecutedScript) =>
-    left.document === right.document && left.module === right.module
   const isSure = (script: ExecutedScript): boolean => {
     const { address, document } = script
-    const twins = executed.filter((other) => same(script, other) && other.address === address)
+    const twins = executed.filter(
+      (other) => other.module && other.document === document && other.address === address
+    )
     return (
       timesOf(twins) === 1 &&
       (!withFragment.has(withoutHash(address)) ||
         requested.some(
-          (request) => request.document === document && lastOfWay(request) === address
+          (request) =>
+            !request.failed &&
+            request.document === document &&
+            lastOfWay(request) === address &&
+            sameBody(request, script)
         ))
     )
   }
-  const given = new Map<string, string[]>()
+
+  /** The addresses for all the classic scripts of a file in one document, by their body. */
+  const shared = new Map<string, Map<string, string[]> | undefined>()
+  const shareOut = ({ address, document, frame }: ExecutedScript) => {
+    const ran = executed.filter(
+      (other) =>
+        !other.module && other.times > 0 && other.document === document && other.address === address
+    )
+    const bodies = new Set(ran.map(({ text }) => text ?? ""))
+    // Each module that ran takes its own request, and one that could be of several takes none for certain.
+    let own = arrived.filter((request) => request.document === document)
+    for (const script of executed) {
+      if (!script.module || script.times === 0 || script.document !== document) continue
+      const its = own.filter(
+        (request) => lastOfWay(request) === script.address && sameBody(request, script)
+      )
+      if (new Set(its.map(firstOfWay)).size > 1) return undefined
+      own = own.filter((request) => request !== its[0])
+    }
+    own = own.filter((request) => withoutHash(firstOfWay(request)) === address)
+    const firsts = own.map(firstOfWay)
+
+    const tags = declared.filter((tag) => !tag.module && withoutHash(tag.address) === address)
+    const written = tags.map((tag) => tag.address)
+    const only = ran[0]
+    if (
+      frame === null &&
+      only &&
+      written.length === timesOf(ran) &&
+      bodies.size === 1 &&
+      without(firsts, written).length === 0 &&
+      own.every((request) => sameBody(request, only))
+    ) {
+      return new Map([[only.text ?? "", written.toSorted()]])
+    }
+    const pairs = new Map<string, string[]>()
+    for (const text of bodies) {
+      const scripts = ran.filter((script) => (script.text ?? "") === text)
+      const requests = own.filter((request) => scripts.some((script) => sameBody(request, script)))
+      if (requests.length !== timesOf(scripts)) return undefined
+      pairs.set(text, requests.map(firstOfWay).sort())
+    }
+    return own.length === timesOf(ran) ? pairs : undefined
+  }
+
   return executed.map((script) => {
-    const { address, document, frame, module, times } = script
+    const { address, document, module, times, text } = script
     const plain = Array.from({ length: times }, () => address)
     if (times === 0 || !hasAddress(script)) return plain
     if (module) return isSure(script) ? plain : undefined
     if (!withFragment.has(address)) return plain
-    const twins = executed.filter((other) => same(script, other) && other.address === address)
-    const tags = declared.filter((tag) => !tag.module && withoutHash(tag.address) === address)
-    if (frame === null && tags.length === timesOf(twins)) return plain
-    // The requests of its document for that address, without the ones of its modules.
-    const modules = executed.filter((other) => other.document === document && other.module)
-    const own = requested.filter(
-      (request) =>
-        request.document === document &&
-        withoutHash(firstOfWay(request)) === address &&
-        !modules.some((other) => other.times > 0 && other.address === lastOfWay(request))
-    )
-    if (own.length !== timesOf(twins)) return undefined
     const key = `${document} ${address}`
-    const left = given.get(key) ?? own.map(firstOfWay).sort()
-    given.set(key, left)
-    return left.splice(0, times)
+    if (!shared.has(key)) shared.set(key, shareOut(script))
+    return shared
+      .get(key)
+      ?.get(text ?? "")
+      ?.splice(0, times)
   })
 }
 
 /**
- * The declared modules that did not surely run. Each one needs a run of its own, with its address or with
- * the one that its request was sent to: what another address ran proves nothing of this one.
+ * The declared scripts that did not surely run. Each module needs a run of its own, with its address or
+ * with the one that its request was sent to, and each tag of a classic script one with its own address:
+ * what another address ran proves nothing of this one.
  */
 export const unprovenOf = (
   declared: readonly DeclaredScript[],
   executed: readonly PlacedScript[],
   requested: readonly RequestedScript[]
 ): string[] => {
-  const page = executed.filter(({ frame, module }) => frame === null && module)
-  const ran = new Set(page.flatMap(({ had }) => had ?? []))
-  const document = page[0]?.document
+  const page = executed.filter(({ frame }) => frame === null)
+  const hadBy = (module: boolean) =>
+    page.filter((script) => script.module === module).flatMap(({ had }) => had ?? [])
+  const ran = new Set(hadBy(true))
   const addresses = [...new Set(declared.filter(({ module }) => module).map((tag) => tag.address))]
   const proofs = addresses.map((address) => {
     const way = requested.find(
-      (request) => request.document === document && firstOfWay(request) === address
+      (request) => request.frame === null && !request.failed && firstOfWay(request) === address
     )
     const last = way ? lastOfWay(way) : address
     return ran.has(last) ? last : undefined
   })
-  return addresses.filter(
-    (_, index) =>
-      proofs[index] === undefined || proofs.filter((proof) => proof === proofs[index]).length > 1
-  )
+  const classic = declared.filter(({ module }) => !module).map((tag) => tag.address)
+  return [
+    ...addresses.filter(
+      (_, index) =>
+        proofs[index] === undefined || proofs.filter((proof) => proof === proofs[index]).length > 1
+    ),
+    ...without(classic, hadBy(false)),
+  ]
 }
 
 /** A file that ran in one document, by the address that it had there. */
@@ -136,6 +207,8 @@ export type AddressRuns = Modes & { readonly address: string }
 export interface DocumentRuns {
   readonly frame: string | null
   readonly files: Map<FileOrigin, Map<string, AddressRuns>>
+  /** How it got to the files that moved, once for each request. */
+  readonly moved: { readonly way: readonly string[]; readonly file: FileOrigin }[]
   readonly added: { readonly address: string; readonly module: boolean; readonly text: string }[]
 }
 
@@ -174,11 +247,13 @@ const lastOf = ({ addresses }: FileOrigin): string => addresses.at(-1) ?? ""
  */
 export const originsOf = ({
   executed,
+  requested,
   received,
   asked,
   written,
 }: {
   readonly executed: readonly PlacedScript[]
+  readonly requested: readonly RequestedScript[]
   readonly received: readonly ReceivedScript[]
   readonly asked: (address: string) => boolean
   readonly written: readonly WrittenScript[]
@@ -210,11 +285,14 @@ export const originsOf = ({
 
   const runs = new Map(written.map(({ position }) => [position, 0]))
   // The page is always there, even if it ran nothing.
-  const page: DocumentRuns = { frame: null, files: new Map(), added: [] }
+  const page: DocumentRuns = { frame: null, files: new Map(), moved: [], added: [] }
   const documents = new Map<string, DocumentRuns>()
-  const documentOf = ({ frame, document }: ExecutedScript): DocumentRuns => {
+  const documentOf = ({
+    frame,
+    document,
+  }: Pick<ExecutedScript, "frame" | "document">): DocumentRuns => {
     if (frame === null) return page
-    const known = documents.get(document) ?? { frame, files: new Map(), added: [] }
+    const known = documents.get(document) ?? { frame, files: new Map(), moved: [], added: [] }
     documents.set(document, known)
     return known
   }
@@ -249,6 +327,22 @@ export const originsOf = ({
       if (own?.text === text && first) runs.set(own.position, 1)
       else untraced += 1
     } else documentOf(script).added.push(...had.map((one) => ({ address: one, module, text })))
+  }
+  for (const { way, body, failed, ...request } of requested) {
+    if (failed || way.length < 2) continue
+    const addresses = way.map(withoutHash).join("\n")
+    const same = files.filter((file) => file.addresses.join("\n") === addresses)
+    // The browser may only say that what it had before is still good.
+    const found = body ? same.filter((file) => file.body.equals(body)) : same
+    const [file] = found
+    if (file && found.length === 1) documentOf(request).moved.push({ way, file })
+    else untraced += 1
+  }
+  // A file that moved is not known without the way of the document that ran it.
+  for (const { files: ran, moved } of [page, ...documents.values()]) {
+    for (const file of ran.keys()) {
+      if (file.addresses.length > 1 && !moved.some((one) => one.file === file)) untraced += 1
+    }
   }
   return {
     files,

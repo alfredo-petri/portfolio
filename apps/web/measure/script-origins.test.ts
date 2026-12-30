@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 
-import { surelyHad, unprovenOf } from "./script-origins.ts"
+import { originsOf, surelyHad, unprovenOf } from "./script-origins.ts"
 import type { ExecutedScript, RequestedScript } from "./watch-execution.ts"
-import type { DeclaredScript } from "./watch-scripts.ts"
+import type { DeclaredScript, ReceivedScript } from "./watch-scripts.ts"
 
 const ORIGIN = "http://127.0.0.1:1"
 const FILE = `${ORIGIN}/a.js`
@@ -13,9 +13,15 @@ const ran = (short: string, document = "page", times = 1): ExecutedScript => ({
   ...{ address: at(short.slice(1)), module: short.startsWith("m"), document, times },
   ...{ frame: document === "page" ? null : `${ORIGIN}/frame`, line: 0, column: 0, text: "1" },
 })
-const asked = (way: string, document = "page"): RequestedScript => ({
-  document,
+const asked = (
+  way: string,
+  document = "page",
+  more: Partial<RequestedScript> = {}
+): RequestedScript => ({
+  ...{ document, frame: document === "page" ? null : `${ORIGIN}/frame`, ahead: false },
   way: way.split(" ").map((part) => at(part === "-" ? "" : part)),
+  ...{ failed: false, body: Buffer.from("1"), text: "1" },
+  ...more,
 })
 const tag = (short: string): DeclaredScript => ({
   address: at(short.slice(1)),
@@ -73,9 +79,62 @@ describe("address that a script surely had", () => {
     expect(had([ran("c"), ran("m#y")], [asked("#x"), asked("#y")])).toEqual([["#x"], ["#y"]])
   })
 
+  it("is the one of the body that ran, whatever came first", () => {
+    const [a, b] = [{ text: "a" }, { text: "b" }]
+    const of = (short: string, text: string) => ({ ...ran(short), text })
+    for (const executed of [
+      [of("c", "a"), of("c", "b")],
+      [of("c", "b"), of("c", "a")],
+    ]) {
+      for (const [x, y] of [
+        ["#x", "#y"],
+        ["#y", "#x"],
+      ] as const) {
+        const pairs = Object.fromEntries(
+          had(executed, [asked(x, "page", a), asked(y, "page", b)]).map((addresses, index) => [
+            executed[index]?.text,
+            addresses,
+          ])
+        )
+        expect(pairs).toEqual({ a: [x], b: [y] })
+      }
+    }
+    // Not the ones of a body that did not run as many times as it came.
+    const two = [asked("#x", "page", a), asked("#y", "page", b)]
+    expect(had([of("c", "a"), of("c", "a")], two)).toEqual([undefined, undefined])
+    expect(had([of("c", "a")], two)).toEqual([undefined])
+    const unknown = { body: undefined, text: undefined }
+    expect(had([of("c", "a")], [asked("#x", "page", unknown)])).toEqual([undefined])
+    // Tags with bodies of their own are told by their requests, and not by their number.
+    const tags = [tag("c#x"), tag("c#y")]
+    expect(had([of("c", "a"), of("c", "b")], two, tags)).toEqual([["#x"], ["#y"]])
+    expect(had([of("c", "a"), of("c", "b")], [asked("#x", "page", a)], tags)).toEqual([
+      undefined,
+      undefined,
+    ])
+    // A module that got another body from there is not that one.
+    expect(had([of("m#x", "b")], [asked("#x", "page", a)])).toEqual([undefined])
+  })
+
+  it("is of no request that failed or that only had the file ready", () => {
+    for (const more of [{ failed: true }, { ahead: true }]) {
+      expect(had([ran("c")], [asked("#x", "page", more)])).toEqual([undefined])
+      expect(had([ran("c")], [asked("#x", "page", more), asked("#y")])).toEqual([["#y"]])
+      expect(had([ran("c")], [asked("#x", "page", more)], [tag("c#x")])).toEqual([["#x"]])
+    }
+    // The number is right, and what was asked for says that it was another one.
+    expect(had([ran("c")], [asked("#y")], [tag("c#x")])).toEqual([["#y"]])
+    // The request of a module that ran is only its own.
+    expect(had([ran("c"), ran("m#x")], [asked("#x"), asked("#x")], [])).toEqual([["#x"], ["#x"]])
+    expect(had([ran("c"), ran("m#x")], [asked("#x"), asked("/b.js #x")], [])).toEqual([
+      undefined,
+      ["#x"],
+    ])
+  })
+
   it("is told by the tags of the page when they are all that ran", () => {
     const tags = [tag("c"), tag("c#x")]
-    expect(had([ran("c"), ran("c")], [asked("-")], tags)).toEqual([[""], [""]])
+    expect(had([ran("c"), ran("c")], [asked("-")], tags)).toEqual([[""], ["#x"]])
     // One more than the tags, or in a frame, is not one of them.
     expect(had([ran("c"), ran("c"), ran("c")], [asked("-")], tags)).toEqual(
       Array(3).fill(undefined)
@@ -122,8 +181,15 @@ describe("declared module that did not surely run", () => {
     expect(unproven(["m#x", "m#y"], [ran("m#x"), ran("m#x")], [asked("#x")])).toEqual(["#x", "#y"])
     expect(unproven(["m"], [ran("m", "frame")], [asked("-", "frame")])).toEqual([""])
     expect(unproven(["m"], [ran("c")], [asked("-")])).toEqual([""])
-    // The classic ones are counted by missingOf.
-    expect(unproven(["c#x"], [], [])).toEqual([])
+    // Each tag of a classic script needs its own address, as many times as it is there.
+    expect(unproven(["c#x"], [], [])).toEqual(["#x"])
+    expect(unproven(["c#x"], [ran("c")], [asked("#x")])).toEqual([])
+    expect(unproven(["c#x"], [ran("c")], [asked("#y")])).toEqual(["#x"])
+    expect(
+      unproven(["c#x"], [ran("c")], [asked("#x", "page", { failed: true }), asked("#y")])
+    ).toEqual(["#x"])
+    expect(unproven(["c", "c"], [ran("c")], [asked("-")])).toEqual([""])
+    expect(unproven(["c"], [ran("c", "frame")], [asked("-", "frame")])).toEqual([""])
   })
 
   it("is not one that ran where it was sent to, unless another one was sent there too", () => {
@@ -139,5 +205,74 @@ describe("declared module that did not surely run", () => {
       `${ORIGIN}/b.js`,
       `${ORIGIN}/c.js`,
     ])
+  })
+})
+
+describe("way to a file that moved", () => {
+  const LAST = `${ORIGIN}/b.js`
+  const received = (text: string): ReceivedScript => ({
+    ...{
+      url: LAST,
+      addresses: [FILE, LAST],
+      text,
+      body: Buffer.from(text),
+      kept: false,
+      inPage: true,
+    },
+  })
+  const origins = (
+    requested: readonly RequestedScript[],
+    executed: readonly ExecutedScript[] = [{ ...ran("m"), address: `${LAST}#z` }],
+    bodies: readonly string[] = ["1"]
+  ) => {
+    const { page, frames, untraced } = originsOf({
+      executed: executed.map((script) => ({
+        ...script,
+        ...{ place: undefined, had: [script.address] },
+      })),
+      requested,
+      received: bodies.map(received),
+      asked: () => true,
+      written: [],
+    })
+    const waysOf = ({ moved }: typeof page) =>
+      moved.map(({ way, file }) => [way.map((one) => one.replace(ORIGIN, "")).join(" "), file.text])
+    return { page: waysOf(page), frames: frames.map(waysOf), untraced }
+  }
+
+  it("has every address, by its document and with its own body, once for each request", () => {
+    const [x, y] = [asked("#x /b.js#z"), asked("#y /b.js#z")]
+    expect(origins([x, y, y])).toEqual({
+      page: [
+        ["/a.js#x /b.js#z", "1"],
+        ["/a.js#y /b.js#z", "1"],
+        ["/a.js#y /b.js#z", "1"],
+      ],
+      ...{ frames: [], untraced: 0 },
+    })
+    const two = { body: Buffer.from("2"), text: "2" }
+    expect(origins([x, asked("#y /b.js#z", "page", two)], undefined, ["1", "2"]).page).toEqual([
+      ["/a.js#x /b.js#z", "1"],
+      ["/a.js#y /b.js#z", "2"],
+    ])
+    expect(origins([x, asked("#y /b.js", "frame")]).frames).toEqual([[["/a.js#y /b.js", "1"]]])
+    // Without a move there is no way to tell.
+    expect(origins([x, asked("#q")]).page).toHaveLength(1)
+  })
+
+  it("refuses one that is lost, or a run without any", () => {
+    expect(origins([]).untraced).toBe(1)
+    expect(origins([asked("#x /b.js#z", "page", { failed: true })]).untraced).toBe(1)
+    // The way of another document is not its own.
+    expect(origins([asked("#x /b.js#z", "frame")]).untraced).toBe(1)
+    const lost = { body: Buffer.from("3"), text: "3" }
+    expect(origins([asked("#x /b.js#z"), asked("#y /b.js#z", "page", lost)]).untraced).toBe(1)
+    // One whose body is not known is of the only one that came that way.
+    const unknown = { body: undefined, text: undefined }
+    expect(origins([asked("#x /b.js#z", "page", unknown)]).untraced).toBe(0)
+    expect(
+      origins([asked("#x /b.js#z"), asked("#y /b.js#z", "page", unknown)], undefined, ["1", "2"])
+        .untraced
+    ).toBe(1)
   })
 })

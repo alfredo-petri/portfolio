@@ -63,6 +63,7 @@ const own = (path: string) => told(`http://own${path}`)
 const arrived = { address: own("/a.js"), from: [], sha256: size.sha256 }
 const moved = { ...arrived, from: [own("/b.js")] }
 const run = { address: own("/a.js#x"), file: arrived, classic: 1, module: 1 }
+const way = { way: [own("/b.js#y"), own("/a.js#x")], file: moved, times: 2 }
 const rf2: Rf2Sample = {
   id: scenario.id,
   requestedUrl: URL_OF,
@@ -80,11 +81,13 @@ const rf2: Rf2Sample = {
     {
       frame: null,
       files: [run, { ...run, address: own("/a.js") }, { ...run, file: moved, classic: 0 }],
+      moved: [way, { ...way, way: [own("/b.js#q"), own("/a.js")] }],
       added: [{ type: "module", address: NO_ADDRESS, ...size }],
     },
     {
       frame: own("/frame#x"),
       files: [run],
+      moved: [],
       added: [
         { type: "classic", address: told("data:,1"), ...size },
         { type: "classic", address: own("/frame"), ...size },
@@ -93,6 +96,7 @@ const rf2: Rf2Sample = {
     {
       frame: told("about:srcdoc"),
       files: [],
+      moved: [way],
       added: [{ type: "classic", address: told("blob:http://x/1#y"), ...size }],
     },
   ],
@@ -217,11 +221,30 @@ describe("evidence that leaves the measurement", () => {
       ...[{ classic: 0, module: 0 }, { classic: -1 }, { module: 0.5 }, { module: SECRET }].map(
         (times) => inPage({ files: [{ ...run, ...times }] })
       ),
+      // Each way ends in a file that came by it, and a run of that file has one that ends where it ran.
+      inPage({ moved: [] }),
+      inPage({ moved: [], files: [{ ...run, file: moved, module: 0 }] }),
+      inPage({ moved: [{ ...way, way: [own("/b.js#y"), own("/a.js#z")] }] }),
+      inPage({ moved: [way, way] }),
+      inPage({ moved: [{ ...way, way: way.way.slice(1) }] }),
+      inPage({ moved: [{ ...way, way: [...way.way, own("/a.js")] }] }),
+      inPage({ moved: [way, { ...way, way: [own("/a.js")], file: arrived }] }),
+      inPage({ moved: [way, { ...way, file: { ...moved, from: [own("/c.js")] } }] }),
+      inPage({ moved: [{ ...way, file: { ...moved, sha256: "b".repeat(64) } }] }),
+      inPage({ moved: [{ ...way, way: [SECRET, own("/a.js#x")] }] }),
+      ...[0, -1, 0.5, SECRET, null].map((times) => inPage({ moved: [{ ...way, times }] })),
+      // A body that came by a way that nobody tells.
+      {
+        external: [...rf2.external, { ...moved, from: [own("/d.js")], received: 1, ...size }],
+      },
+      {
+        external: rf2.external.map((entry) => ({ ...entry, received: 9 })),
+      },
       // There is a single page, and a frame that ran nothing is not told.
       { documents: [] },
       { documents: rf2.documents.slice(1) },
       { documents: [...rf2.documents, ...rf2.documents.slice(0, 1)] },
-      { documents: [...rf2.documents, { frame: own("/frame"), files: [], added: [] }] },
+      { documents: [...rf2.documents, { frame: own("/frame"), files: [], moved: [], added: [] }] },
       { external: rf2.external.map((entry) => ({ ...entry, received: 0 })) },
       { external: rf2.external.map((entry) => ({ ...entry, sha256: SECRET })) },
       { unmeasured: [SECRET as never] },
@@ -240,6 +263,7 @@ describe("evidence that leaves the measurement", () => {
         named({
           ...each,
           files: each.files.map((one) => named({ ...one, file: named(one.file) })),
+          moved: each.moved.map((one) => named({ ...one, file: named(one.file) })),
           added: each.added.map((one) => named(one)),
         })
       ),

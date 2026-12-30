@@ -6,11 +6,13 @@ import type { PageState } from "./page-state.ts"
 import type { Scenario } from "./plan.ts"
 import {
   type AddedScript,
+  type ArrivedFile,
   type DeclaredTag,
   type DocumentScripts,
   type ExternalScript,
   type FileRun,
   type InlineScript,
+  type MovedFile,
   type Rf1Sample,
   type Rf2Sample,
   type RumProof,
@@ -156,21 +158,38 @@ const declaredOf = ({ position, type, address }: DeclaredTag): DeclaredTag => {
   if (!isCount(position) || !RUNNABLE.includes(type)) throw wrongScript()
   return { position, type, address: publicAddress(address, [...DOCUMENTS, "bare"]) }
 }
-/** A run of a file that arrived: of a single one of them, by its address, its way and its body. */
+/** One of the files that arrived, and a single one: by its address, its way and its body. */
+const arrivedOf = (external: readonly ExternalScript[], file: ArrivedFile): ArrivedFile => {
+  const told = {
+    address: publicAddress(file.address, FILES),
+    from: file.from.map((before) => publicAddress(before, FILES)),
+    sha256: file.sha256,
+  }
+  const same = external.filter(({ address, from, sha256 }) =>
+    isDeepStrictEqual({ address, from, sha256 }, told)
+  )
+  if (same.length !== 1) throw wrongScript()
+  return told
+}
 const runOf =
   (external: readonly ExternalScript[]) =>
   ({ address, file, classic, module }: FileRun): FileRun => {
-    const origin = {
-      address: publicAddress(file.address, FILES),
-      from: file.from.map((before) => publicAddress(before, FILES)),
-      sha256: file.sha256,
-    }
-    const arrived = external.filter((entry) =>
-      isDeepStrictEqual({ address: entry.address, from: entry.from, sha256: entry.sha256 }, origin)
-    )
-    if (arrived.length !== 1) throw wrongScript()
     if (!isCount(classic) || !isCount(module) || classic + module === 0) throw wrongScript()
-    return { address: publicAddress(address, FILES), file: origin, classic, module }
+    return {
+      address: publicAddress(address, FILES),
+      file: arrivedOf(external, file),
+      classic,
+      module,
+    }
+  }
+/** With as many addresses as the way of its file, each of them with what only the document knows. */
+const movedOf =
+  (external: readonly ExternalScript[]) =>
+  ({ way, file, times }: MovedFile): MovedFile => {
+    const told = arrivedOf(external, file)
+    if (way.length < 2 || way.length !== told.from.length + 1) throw wrongScript()
+    if (!isCount(times) || times === 0) throw wrongScript()
+    return { way: way.map((address) => publicAddress(address, FILES)), file: told, times }
   }
 const writtenOf =
   (types: readonly string[], most: number) =>
@@ -193,16 +212,37 @@ const documentsOf = (
   documents: readonly DocumentScripts[],
   external: readonly ExternalScript[]
 ): DocumentScripts[] => {
-  const told = documents.map(({ frame, files, added }) => ({
+  const told = documents.map(({ frame, files, moved, added }) => ({
     frame: frame === null ? null : publicAddress(frame, DOCUMENTS),
     files: files.map(runOf(external)),
+    moved: moved.map(movedOf(external)),
     added: added.map(addedOf(frame !== null)),
   }))
-  // There is a single page, and a frame is only here for what it ran.
+  const ways = told.flatMap(({ moved }) => moved)
+  const isTold = (file: ArrivedFile) => (one: MovedFile) => isDeepStrictEqual(one.file, file)
   if (
+    // There is a single page, and a frame is only here for what it has.
     told.filter(({ frame }) => frame === null).length !== 1 ||
-    told.some(({ frame, files, added }) => frame !== null && files.length + added.length === 0) ||
-    told.some(({ files }) => files.some((run, index) => files.slice(0, index).some(sameRun(run))))
+    told.some(
+      ({ frame, files, moved, added }) =>
+        frame !== null && files.length + moved.length + added.length === 0
+    ) ||
+    told.some(
+      ({ files, moved }) =>
+        files.some((run, index) => files.slice(0, index).some(sameRun(run))) ||
+        moved.some((one, index) => moved.slice(0, index).some(sameWay(one))) ||
+        // A document that ran a file that moved went there, and its modules say where they ended.
+        files.some(({ address, file, module }) => {
+          const own = moved.filter(isTold(file))
+          const ended = own.some(({ way }) => isDeepStrictEqual(way.at(-1), address))
+          return file.from.length > 0 && (own.length === 0 || (module > 0 && !ended))
+        })
+    ) ||
+    // Somebody asked for each body that came by another address.
+    external.some(({ address, from, sha256, received }) => {
+      const own = ways.filter(isTold({ address, from, sha256 }))
+      return from.length > 0 && own.reduce((total, { times }) => total + times, 0) < received
+    })
   ) {
     throw wrongScript()
   }
@@ -211,6 +251,8 @@ const documentsOf = (
 /** A document tells each file once for each address that it had there. */
 const sameRun = (left: FileRun) => (right: FileRun) =>
   isDeepStrictEqual([left.address, left.file], [right.address, right.file])
+const sameWay = (left: MovedFile) => (right: MovedFile) =>
+  isDeepStrictEqual([left.way, left.file], [right.way, right.file])
 
 export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): Rf2Sample => {
   const { missing, unmeasured } = sample
