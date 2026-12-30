@@ -173,6 +173,48 @@ describe("images handed to the job of the test image (CA-40)", () => {
     assert.equal(loaded(), "")
   })
 
+  it("say how many files are not theirs or are missing, and never the name of one", async (t) => {
+    const secret = "SENTINEL-3e81d5"
+    const { root, out, pack, receive, loaded } = setup(t)
+    const { sha256 } = await pack()
+    const one = join(root, "one")
+    const messageOf = async (change: (directory: string) => void) => {
+      rmSync(one, { recursive: true, force: true })
+      cpSync(out, one, { recursive: true })
+      change(one)
+      const error: unknown = await receive(sha256, { directory: one }).then(
+        () => undefined,
+        (reason: unknown) => reason
+      )
+      assert.ok(error instanceof Error)
+      assert.equal(error.cause, undefined)
+      return error.message
+    }
+    const said = (more: number, missing: number) =>
+      `the transfer has other files: ${more} more and ${missing} missing`
+    const add = (name: string) => (directory: string) =>
+      writeFileSync(join(directory, name), secret)
+    for (const [change, message] of [
+      [add(secret), said(1, 0)],
+      // A name may have what a log or an annotation would obey.
+      [add(`x\n::error::${secret}`), said(1, 0)],
+      [(directory: string) => mkdirSync(join(directory, secret)), said(1, 0)],
+      [(directory: string) => rmSync(join(directory, "real.json")), said(0, 1)],
+      [
+        (directory: string) => {
+          for (const name of ["images.tar", "transfer.json"]) rmSync(join(directory, name))
+          for (const name of [secret, `${secret}-2`, "Real.json"]) add(name)(directory)
+        },
+        said(3, 2),
+      ],
+    ] as const) {
+      assert.equal(await messageOf(change), message)
+    }
+    assert.equal(loaded(), "", "nothing was loaded")
+    await receive(sha256)
+    assert.notEqual(loaded(), "")
+  })
+
   it("are refused when Docker does not end with the same IDs", async (t) => {
     const { root, pack, receive } = setup(t)
     const { sha256 } = await pack()

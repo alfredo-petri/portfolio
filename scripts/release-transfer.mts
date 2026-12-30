@@ -104,9 +104,13 @@ export const receiveTransfer = async ({
   attempt: string
   current: Producer
 }): Promise<Received> => {
-  const names = readdirSync(directory).sort()
-  if (JSON.stringify(names) !== JSON.stringify([...FILES, LIST].sort())) {
-    throw new Error(`the transfer has other files: ${names.join(", ")}`)
+  const names = readdirSync(directory)
+  const own: readonly string[] = [...FILES, LIST]
+  const more = names.filter((name) => !own.includes(name)).length
+  const missing = own.filter((name) => !names.includes(name)).length
+  // Only how many: a name may be anything, and the job writes this error in its log.
+  if (more > 0 || missing > 0) {
+    throw new Error(`the transfer has other files: ${more} more and ${missing} missing`)
   }
   const text = readFileSync(join(directory, LIST), "utf8")
   if (!SHA256_PATTERN.test(sha256) || sha256Digest(text) !== sha256) {
