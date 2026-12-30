@@ -14,6 +14,7 @@
     "test:watch": "NODE_OPTIONS=--conditions=development vitest",
     "smoke:redirects": "node scripts/smoke-redirects.ts",
     "test:e2e": "playwright test",
+    "measure": "node --conditions=development measure/main.ts",
     "vercel:config": "node scripts/vercel-config.ts",
     "test-content:digests": "node scripts/test-content-digests.ts"
   },
@@ -47,6 +48,7 @@
     "ajv": "^8.20.0",
     "class-variance-authority": "^0.7.1",
     "happy-dom": "^21.0.4",
+    "lighthouse": "12.8.2",
     "lucide-react": "^1.17.0",
     "radix-ui": "^1.4.3",
     "react": "19.2.4",
