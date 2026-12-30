@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
-import { REQUIRED_UNITS } from "../../../systemd/validate.mts"
+import { PRODUCT_SERVICES, REQUIRED_UNITS } from "../../../systemd/validate.mts"
 import { productionSource, ROOT } from "../helpers/compose.mts"
 
 const GUIDE = readFileSync(join(ROOT, "aicontext/infraestrutura.md"), "utf8")
@@ -49,6 +49,24 @@ const inventoryErrors = (entries: Entry[]): string[] => {
       .map((path) => `${path} has no file in the repository`),
   ]
 }
+
+describe("preparation of the images in the infrastructure guide (CA-40)", () => {
+  it("checks the same Compose command and services as portfolio.service", () => {
+    const section = /^### Imagens antes de iniciar.*?(?=^### )/ms.exec(GUIDE)?.[0] ?? ""
+    const joined = section.replace(/\\\n\s*/g, "")
+    assert.ok(joined.includes(`services="${PRODUCT_SERVICES.join(" ")}"`))
+    const stack = units.find(([name]) => name === "portfolio.service")?.[1] ?? ""
+    const [, check = ""] = /^ExecStartPre=\/bin\/(sh \S*release-images\.sh .*)$/m.exec(stack) ?? []
+    // The unit has the second file in its environment, and the operator gives it to Compose.
+    const byHand = check
+      .replace("/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT}", "docker --context default")
+      .replace(" -f ", " --env-file /etc/portfolio/signoz.env -f ")
+      .replace(PRODUCT_SERVICES.join(" "), "$services")
+    assert.ok(byHand.startsWith("sh /opt/"), check)
+    assert.ok(joined.includes(byHand), byHand)
+    assert.ok(joined.indexOf("compose pull $services") < joined.indexOf(byHand))
+  })
+})
 
 describe("deployment inventory of the infrastructure guide (T44)", () => {
   const entries = readInventory(GUIDE)

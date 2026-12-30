@@ -332,7 +332,8 @@ describe("the files that the CLI and the units read", () => {
     const stack = unitsWithCompose.find(({ name }) => name === "portfolio.service")?.text ?? ""
     assert.deepEqual(environmentFiles(stack), ofTheCli)
     const commands = [...stack.matchAll(/^Exec\w+=.*\bcompose .*$/gm)].map(([line]) => line)
-    assert.equal(commands.length, 3)
+    // The start, the reload and the stop, and the check of the images before the first two.
+    assert.equal(commands.length, 5)
     for (const command of commands) {
       assert.deepEqual(
         [...command.matchAll(/--env-file (\S+)/g)].map(([, path]) => path),

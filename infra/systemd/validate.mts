@@ -101,7 +101,9 @@ const RECORDED_JOBS = new Set(["backup", "backup-verify", "erasure-export"])
 const EVALUATOR_SCRIPT = "/opt/portfolio/infra/alerting/evaluator.py"
 // Refuses to start the product on a volume without the existing database.
 const VOLUME_CHECK = "/bin/sh /opt/portfolio/infra/compose/postgres-volume.sh"
-const VOLUME_RELOAD = `${VOLUME_CHECK} reload /usr/bin/docker `
+const VOLUME_RELOAD = `${VOLUME_CHECK} reload `
+// Refuses to start an image that is absent or has test content.
+const IMAGES_CHECK = "/bin/sh /opt/portfolio/infra/compose/release-images.sh"
 const EVALUATOR = `/usr/bin/python3 ${EVALUATOR_SCRIPT}`
 
 export const REQUIRED_UNITS = [
@@ -143,18 +145,31 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
         add(`portfolio.service must wait for stack readiness (${token})`)
       }
     }
+    // The images are checked on the same Compose command that starts them.
+    const imagesCheck = `${IMAGES_CHECK} ${execStart.split(" up ")[0]} -- ${PRODUCT_SERVICES.join(" ")}`
     for (const command of ["ExecStart", "ExecReload"]) {
       const lines = values(stack, "[Service]", command)
+      const checks =
+        command === "ExecStart" ? values(stack, "[Service]", "ExecStartPre") : lines.splice(0, 1)
+      if (checks[0] !== imagesCheck) {
+        add(
+          `portfolio.service ${command} must check the images of the product first, on its own Compose command`
+        )
+      }
       const line = lines.join(" ")
+      const compose = command === "ExecStart" ? line : line.slice(VOLUME_RELOAD.length)
+      if (!compose.startsWith(`${execStart.split(" up ")[0]} up -d --pull never `)) {
+        add(`portfolio.service ${command} must not download images`)
+      }
       if (command === "ExecStart") {
-        if (values(stack, "[Service]", "ExecStartPre").join(" ") !== VOLUME_CHECK) {
-          add(`portfolio.service ${command} must check the PostgreSQL volume first`)
+        if (checks.slice(1).join(" ") !== VOLUME_CHECK) {
+          add(`portfolio.service ${command} must check the PostgreSQL volume before the stack`)
         }
         if (values(stack, "[Service]", "ExecStartPost").join(" ") !== `${VOLUME_CHECK} after`) {
           add(`portfolio.service ${command} must check the PostgreSQL volume again after`)
         }
       } else if (!line.startsWith(VOLUME_RELOAD)) {
-        add(`portfolio.service ${command} must check the PostgreSQL volume first`)
+        add(`portfolio.service ${command} must check the PostgreSQL volume before the stack`)
       }
       if (line.split(" --wait ")[1] !== PRODUCT_SERVICES.join(" ")) {
         add(`portfolio.service ${command} must start exactly the product services`)

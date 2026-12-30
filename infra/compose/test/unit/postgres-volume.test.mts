@@ -84,6 +84,10 @@ describe("name of the active PostgreSQL volume (T41)", () => {
       'case "$*" in *"volume ls"*) echo portfolio_postgres-data;; esac'
     )
     assert.equal(status, 0)
+    // The probe of the volume does not download the image of the server either.
+    const calls = readFileSync(join(directory, "calls"), "utf8")
+    assert.match(calls, / run --rm --pull never /)
+    assert.doesNotMatch(calls, / pull [^n]| create /)
   })
 
   it("stops an unexpected container after the start and fails naming it", async () => {

@@ -52,7 +52,7 @@ precheck() {
     --env-file /etc/portfolio/portfolio.env \
     -f /opt/portfolio/infra/compose/compose.production.yml config --images postgres) ||
     refuse "the Compose file did not render"
-  dk run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  dk run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     --user postgres --entrypoint grep \
     --mount "type=volume,src=$volume,dst=/var/lib/postgresql,readonly,volume-nocopy" \
     "$image" -qx 18 /var/lib/postgresql/18/docker/PG_VERSION || refuse \

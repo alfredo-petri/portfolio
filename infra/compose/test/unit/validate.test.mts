@@ -16,11 +16,9 @@ import {
 import {
   developmentComposeErrors,
   productionComposeErrors,
-  productionImageErrors,
   productionReferenceErrors,
   productionSourceErrors,
 } from "../../validate.mts"
-import type { InspectedImage } from "../../../deploy/image-content.mts"
 
 const clone = <T,>(value: T): T => structuredClone(value)
 
@@ -83,7 +81,7 @@ describe("production Compose validation (T02/T07/T44)", () => {
     assert.ok(productionComposeErrors(missing).some((error) => /local-retention/.test(error)))
   })
 
-  it("refuses the image with test content, by its name and by the image that it resolves to (CA-40)", () => {
+  it("refuses the image with test content, by its name and by a label of the service (CA-40)", () => {
     const pinned = (name: string, fill: string) =>
       `ghcr.io/alfredo-petri/${name}@sha256:${fill.repeat(64)}`
     const errorsWith = (image: string) =>
@@ -105,36 +103,7 @@ describe("production Compose validation (T02/T07/T44)", () => {
       "web-b": { labels: { "io.portfolio.content": "test" } },
     })
     assert.deepEqual(productionComposeErrors(labelled), ["service web-b must not set labels"])
-
-    // What the render cannot show is in the image that Docker finds for each reference.
-    const config = productionCompose()
-    const clean = Object.fromEntries(
-      Object.entries(config.services).map(([, { image = "" }]) => [
-        image,
-        { digests: [image], labels: { "org.opencontainers.image.title": "portfolio" } },
-      ])
-    )
-    const web = service(config, "web-a").image ?? ""
-    const errorsFor = (image: InspectedImage | undefined) =>
-      productionImageErrors(config, (reference) => (reference === web ? image : clean[reference]))
-    assert.deepEqual(errorsFor(clean[web]), [])
-    for (const [image, cause] of [
-      [undefined, "was not inspected"],
-      [
-        { digests: [web], labels: { "io.portfolio.content": "test" } },
-        "has test content (label io.portfolio.content)",
-      ],
-      // The labels of another image say nothing about the one that would run.
-      [
-        { digests: [pinned("portfolio-web", "b")], labels: {} },
-        "does not have the digest of its reference",
-      ],
-    ] as const) {
-      assert.deepEqual(errorsFor(image), [
-        `service web-a: image ${web} ${cause}`,
-        `service web-b: image ${web} ${cause}`,
-      ])
-    }
+    // What the render cannot show is checked by release-images.sh, on the images of the machine.
   })
 
   it("requires internal:true + gateway_mode_ipv4=isolated and the class labels on service networks", () => {

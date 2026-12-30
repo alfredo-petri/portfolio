@@ -1,20 +1,33 @@
 // The database that the host chose, after a restoration too (Spec 004, 8.2, T41, T44): the versioned
 // portfolio.service, Compose file and volume check under a real systemd and a Docker engine of their
 // own, with PostgreSQL 18, reboots and a power cut. API, worker, web and RUM gateway are stand-ins
-// that only answer their healthchecks.
+// that only answer their healthchecks, pulled by digest from a registry inside the machine that is gone
+// before the product starts: no start or reload may download anything (Spec 005, CA-40).
 import assert from "node:assert/strict"
 import { cpSync, mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
+import { REGISTRY_IMAGE } from "../../../docker/test/helpers/containers.mts"
 import { FIXTURE_ENV, productionCompose, ROOT } from "../helpers/compose.mts"
 import { docker } from "../helpers/fixture.mts"
 import { SystemdMachine } from "../helpers/systemd-machine.mts"
 
 const ORIGIN = "portfolio_postgres-data"
 const RESTORED = "portfolio-restored"
-const PRODUCT_IMAGE = "product-stand-in:test"
+const REGISTRY = "127.0.0.1:5000"
 const POSTGRES_IMAGE = "postgres-under-test:18"
+// The images that the operator may name, by repository, with the labels of each one.
+const PRODUCT_IMAGES = {
+  "portfolio-stand-in": ["org.opencontainers.image.title=portfolio"],
+  "portfolio-next": ["org.opencontainers.image.title=portfolio-next"],
+  "portfolio-marked": ["io.portfolio.content=test"],
+  "portfolio-empty-mark": ["io.portfolio.content="],
+  "portfolio-title": ["org.opencontainers.image.title=portfolio-web-test-content"],
+  "portfolio-web-test-content": ["note=only the name"],
+  "portfolio-absent": ["note=never pulled again"],
+} as const
+type ProductImage = keyof typeof PRODUCT_IMAGES
 
 const PRODUCT = `
 import { rmSync } from "node:fs"
@@ -31,13 +44,21 @@ const compose = `docker compose --project-name portfolio --project-directory /op
   -f /opt/portfolio/infra/compose/compose.production.yml`
 
 class DockerHost extends SystemdMachine {
+  // Each repository to its reference by digest, as Docker pulled it.
+  private readonly pulled = new Map<string, string>()
+
   constructor() {
     super("docker-host", "docker-host", ["--privileged"])
   }
 
   install(): void {
     const { tree } = this
-    for (const name of ["compose.production.yml", "postgres-volume.sh", "postgres-lock.sh"]) {
+    for (const name of [
+      "compose.production.yml",
+      "release-images.sh",
+      "postgres-volume.sh",
+      "postgres-lock.sh",
+    ]) {
       cpSync(join(ROOT, "infra/compose", name), join(tree, "opt/portfolio/infra/compose", name))
     }
     for (const name of ["portfolio.service", "portfolio-firewall.service"]) {
@@ -58,7 +79,6 @@ KillMode=process
 WantedBy=multi-user.target
 `
     )
-    this.configure({})
 
     const context = join(this.directory, "product")
     mkdirSync(context)
@@ -67,12 +87,20 @@ WantedBy=multi-user.target
       join(context, "Dockerfile"),
       `FROM ${NODE_IMAGE}\nCOPY product.mjs /product.mjs\nCMD ["node", "/product.mjs"]\n`
     )
-    docker(["build", "--quiet", "--tag", `${this.name}-product`, context], { timeout: 300_000 })
+    const tags = Object.entries(PRODUCT_IMAGES).map(([repository, labels]) => {
+      const tag = `${this.name}-${repository}`
+      const options = labels.flatMap((label) => ["--label", label])
+      docker(["build", "--quiet", "--tag", tag, ...options, context], { timeout: 300_000 })
+      return tag
+    })
+    docker(["pull", "--quiet", REGISTRY_IMAGE], { timeout: 300_000 })
+    docker(["tag", REGISTRY_IMAGE, `${this.name}-registry`])
     docker(["pull", "--quiet", POSTGRES_SOURCE], { timeout: 300_000 })
     docker(["tag", POSTGRES_SOURCE, `${this.name}-postgres`])
     const archive = join(this.tree, "root/images.tar")
     mkdirSync(join(archive, ".."), { recursive: true })
-    docker(["save", "--output", archive, `${this.name}-product`, `${this.name}-postgres`])
+    tags.push(`${this.name}-registry`, `${this.name}-postgres`)
+    docker(["save", "--output", archive, ...tags])
     this.copyTree()
     this.run(`
 chown -R root:root /etc/systemd /etc/portfolio /opt /usr/sbin/nft
@@ -81,21 +109,52 @@ systemctl daemon-reload
 systemctl enable docker.service portfolio-firewall.service
 systemctl start docker.service portfolio-firewall.service
 docker load --quiet --input /root/images.tar
-docker tag ${this.name}-product ${PRODUCT_IMAGE}
 docker tag ${this.name}-postgres ${POSTGRES_IMAGE}
-rm /root/images.tar`)
+rm /root/images.tar
+docker run --detach --name registry --network host ${this.name}-registry
+until docker pull ${REGISTRY}/none 2>&1 | grep -q 'not found\\|unknown'; do sleep 1; done`)
+    for (const repository of [...Object.keys(PRODUCT_IMAGES), "postgres"]) {
+      const reference = `${REGISTRY}/${repository}`
+      const { stdout } = this.run(`
+docker tag ${this.name}-${repository} ${reference}:pushed
+docker push ${reference}:pushed`)
+      const digest = /digest: (sha256:[0-9a-f]{64})/.exec(stdout)?.[1]
+      assert.ok(digest, stdout)
+      this.run(`docker rmi ${reference}:pushed ${this.name}-${repository}`)
+      this.pulled.set(repository, `${reference}@${digest}`)
+      this.pull(repository)
+    }
+    this.run(`docker rmi --force ${this.reference("portfolio-absent")}`)
+    this.configure({})
+  }
+
+  reference(repository: string): string {
+    const reference = this.pulled.get(repository)
+    assert.ok(reference, repository)
+    return reference
+  }
+
+  pull(repository: string): void {
+    this.run(`docker pull --quiet ${this.reference(repository)}`)
+  }
+
+  // Every container with its image and its start, so one that was replaced or restarted differs.
+  containers(): string {
+    return this.run(
+      "docker ps --all --quiet --no-trunc | xargs --no-run-if-empty docker inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}} {{.State.Status}}' | sort"
+    ).stdout
   }
 
   private environment(changes: Record<string, string>): string {
     const images = Object.fromEntries(
       Object.keys(FIXTURE_ENV)
         .filter((name) => /^PORTFOLIO_\w+_IMAGE$/.test(name))
-        .map((name) => [name, PRODUCT_IMAGE])
+        .map((name) => [name, this.reference("portfolio-stand-in")])
     )
     const values = {
       ...FIXTURE_ENV,
       ...images,
-      PORTFOLIO_POSTGRES_IMAGE: POSTGRES_IMAGE,
+      PORTFOLIO_POSTGRES_IMAGE: this.reference("postgres"),
       ...changes,
     }
     return Object.entries(values)
@@ -103,11 +162,10 @@ rm /root/images.tar`)
       .join("")
   }
 
-  // The file of the operator, in the machine or, before the installation, in its tree.
-  configure(changes: Record<string, string>, installed = false): void {
-    const text = this.environment(changes)
-    if (installed) this.run(`cat > /etc/portfolio/portfolio.env <<'FILE'\n${text}FILE`)
-    else this.write("etc/portfolio/portfolio.env", text, 0o600)
+  // The file of the operator.
+  configure(changes: Record<string, string>): void {
+    this.run(`umask 077
+cat > /etc/portfolio/portfolio.env <<'FILE'\n${this.environment(changes)}FILE`)
   }
 
   sql(statement: string, container = this.postgres()): string {
@@ -148,7 +206,8 @@ SQL`).stdout
 
   override remove(): void {
     super.remove()
-    docker(["rmi", "--force", `${this.name}-product`, `${this.name}-postgres`], {
+    const images = [...Object.keys(PRODUCT_IMAGES), "registry", "postgres"]
+    docker(["rmi", "--force", ...images.map((name) => `${this.name}-${name}`)], {
       allowFailure: true,
     })
   }
@@ -164,8 +223,19 @@ describe("active PostgreSQL volume (T41, T44)", { timeout: 1_200_000 }, () => {
     await host.start()
     host.install()
 
+    const problems: readonly (readonly [ProductImage, string])[] = [
+      ["portfolio-marked", "has test content (label io.portfolio.content)"],
+      ["portfolio-empty-mark", "has test content (label io.portfolio.content)"],
+      ["portfolio-title", "has test content (label org.opencontainers.image.title)"],
+      ["portfolio-web-test-content", "is the image with test content"],
+      ["portfolio-absent", "is not on this machine: download it first"],
+    ]
+    const literal = (text: string) => new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+
     const refused = (reason: RegExp, action = "start"): void => {
       const before = host.volumes()
+      // systemd would refuse the sixth start in ten seconds by itself.
+      host.run("systemctl reset-failed portfolio.service", true)
       host.run("journalctl --rotate --vacuum-time=1s >/dev/null 2>&1")
       assert.notEqual(host.run(`systemctl ${action} portfolio.service`, true).status, 0)
       const journal = host.run("journalctl --no-pager --output cat --unit portfolio.service").stdout
@@ -185,8 +255,51 @@ describe("active PostgreSQL volume (T41, T44)", { timeout: 1_200_000 }, () => {
 docker volume create ${ORIGIN}
 ${compose} up --detach --wait postgres`)
       host.sql("create table marker as select 'origin' as name;")
+
+      // Nothing starts with a refused image, and the registry still has the one that is absent.
+      const before = host.containers()
+      for (const [image, problem] of problems) {
+        host.configure({ PORTFOLIO_WEB_IMAGE: host.reference(image) })
+        refused(literal(`${host.reference(image)} ${problem}`))
+        assert.equal(host.containers(), before, image)
+      }
+      assert.equal(host.run("docker images --quiet 127.0.0.1:5000/portfolio-absent").stdout, "")
+      host.configure({})
+      host.run("docker rm --force --volumes registry")
+      host.run("systemctl reset-failed portfolio.service", true)
       host.run("systemctl enable --now portfolio.service")
       assert.equal(host.database(), "origin")
+    })
+
+    await t.test("keeps every running container when a reload names a refused image", () => {
+      const before = host.containers()
+      assert.equal(before.split("\n").length, 8)
+      for (const [image, problem] of problems) {
+        for (const variable of ["PORTFOLIO_WEB_IMAGE", "PORTFOLIO_WORKER_IMAGE"]) {
+          host.configure({ [variable]: host.reference(image) })
+          refused(literal(`${host.reference(image)} ${problem}`), "reload")
+          assert.equal(host.containers(), before, `${variable}: ${image}`)
+          assert.equal(host.run("systemctl is-active portfolio.service").stdout, "active")
+        }
+      }
+      // The volume is still checked after the images, before anything changes.
+      host.configure({ PORTFOLIO_POSTGRES_VOLUME: "portfolio-missing" })
+      refused(/portfolio-missing does not exist/, "reload")
+      assert.equal(host.containers(), before)
+
+      const running = () =>
+        host.run(
+          "docker inspect --format '{{.Config.Image}}' $(docker ps --quiet --filter label=com.docker.compose.service=web-a)"
+        ).stdout
+      const database = host.postgres()
+      const next = host.reference("portfolio-next")
+      host.configure({ PORTFOLIO_WEB_IMAGE: next })
+      host.run("systemctl reload portfolio.service")
+      assert.equal(running(), next)
+      host.configure({})
+      host.run("systemctl reload portfolio.service")
+      assert.equal(running(), host.reference("portfolio-stand-in"), "the return digest is there")
+      assert.equal(host.postgres(), database)
     })
 
     await t.test("starts the restored database after the steps of the restoration", async () => {
@@ -209,7 +322,7 @@ until docker exec ${RESTORED} pg_isready -q -h 127.0.0.1 -U postgres -d portfoli
         PORTFOLIO_POSTGRES_VOLUME: RESTORED,
         PORTFOLIO_POSTGRES_ADMIN_PASSWORD: "new-password",
       }
-      host.configure(restored, true)
+      host.configure(restored)
       refused(/portfolio-restored is also used by a container to remove first: portfolio-restored/)
       host.run(`docker stop ${RESTORED}`)
       refused(/portfolio-restored is also used by a container/)
@@ -243,13 +356,10 @@ docker run --rm --entrypoint sh -v portfolio-old-server:/data ${POSTGRES_IMAGE} 
         ["other-project", /PORTFOLIO_POSTGRES_VOLUME must be/],
         ["", /portfolio_postgres-data has no PostgreSQL 18 database/],
       ] as const) {
-        host.configure(
-          {
-            PORTFOLIO_POSTGRES_VOLUME: volume,
-            PORTFOLIO_POSTGRES_ADMIN_PASSWORD: "new-password",
-          },
-          true
-        )
+        host.configure({
+          PORTFOLIO_POSTGRES_VOLUME: volume,
+          PORTFOLIO_POSTGRES_ADMIN_PASSWORD: "new-password",
+        })
         refused(reason, "reload")
         assert.equal(host.postgres(), running, `${volume}: the container is the same`)
         assert.equal(host.database(), "restored")
@@ -268,19 +378,16 @@ docker run --rm --entrypoint sh -v portfolio-old-server:/data ${POSTGRES_IMAGE} 
       host.run(
         `docker run --rm --user 0:0 --entrypoint chmod -v ${ORIGIN}:/origin ${POSTGRES_IMAGE} 755 /origin`
       )
-      host.configure({}, true)
+      host.configure({})
       await host.powerCut()
       await host.settle()
       assert.equal(host.database(), "origin")
       assert.equal(host.usersOf(RESTORED), "")
 
-      host.configure(
-        {
-          PORTFOLIO_POSTGRES_VOLUME: RESTORED,
-          PORTFOLIO_POSTGRES_ADMIN_PASSWORD: "new-password",
-        },
-        true
-      )
+      host.configure({
+        PORTFOLIO_POSTGRES_VOLUME: RESTORED,
+        PORTFOLIO_POSTGRES_ADMIN_PASSWORD: "new-password",
+      })
       host.run("systemctl reload portfolio.service")
       assert.equal(host.database(), "restored")
       assert.equal(host.usersOf(ORIGIN), "")

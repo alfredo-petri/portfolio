@@ -56,7 +56,7 @@ describe("versioned systemd units and timers (T44)", () => {
     )
     assert.match(
       stack,
-      /ExecStart=.*docker --context \$\{PORTFOLIO_DOCKER_CONTEXT\} compose .* up -d --remove-orphans --wait postgres/
+      /ExecStart=.*docker --context \$\{PORTFOLIO_DOCKER_CONTEXT\} compose .* up -d --pull never --remove-orphans --wait postgres/
     )
     assert.doesNotMatch(must(files["nginx.service.d/portfolio.conf"]), /portfolio\.service/)
     assert.match(must(files["portfolio-firewall.service"]), /DefaultDependencies=no/)
@@ -429,8 +429,8 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
   it("checks the database volume before every start and reload of the product", () => {
     refused(
       "portfolio.service",
-      (text) => text.replace(/^ExecStartPre=.*\n/m, ""),
-      /ExecStart must check the PostgreSQL volume first/
+      (text) => text.replace(/^ExecStartPre=.*postgres-volume.*\n/m, ""),
+      /ExecStart must check the PostgreSQL volume before the stack/
     )
     refused(
       "portfolio.service",
@@ -439,24 +439,83 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
     )
     refused(
       "portfolio.service",
-      (text) => text.replace(/^ExecReload=.*\n/m, ""),
-      /ExecReload must check the PostgreSQL volume first/
+      (text) => text.replace(/^ExecReload=.*postgres-volume.*\n/m, ""),
+      /ExecReload must check the PostgreSQL volume before the stack/
     )
     refused(
       "portfolio.service",
-      (text) => text.replace(/^ExecStartPre=/m, "ExecStartPre=-"),
-      /ExecStart must check the PostgreSQL volume first/
+      (text) => text.replace(/^ExecStartPre=(.*postgres-volume)/m, "ExecStartPre=-$1"),
+      /ExecStart must check the PostgreSQL volume before the stack/
     )
     refused(
       "portfolio.service",
       (text) => text.replace("postgres-volume.sh reload ", ""),
-      /ExecReload must check the PostgreSQL volume first/
+      /ExecReload must check the PostgreSQL volume before the stack/
     )
     refused(
       "portfolio.service",
       (text) => text.replace("postgres-volume.sh after", "postgres-volume.sh"),
       /ExecStart must check the PostgreSQL volume again after/
     )
+  })
+
+  it("checks the images before the volume and the stack, on the command of the unit, and never downloads (CA-40)", () => {
+    const lines = must(files["portfolio.service"]).split("\n")
+    const commands = (key: string) =>
+      lines.flatMap((line) => (line.startsWith(`${key}=`) ? [line.slice(key.length + 1)] : []))
+    const [images = "", volume] = commands("ExecStartPre")
+    assert.match(images, /^\/bin\/sh \/opt\/portfolio\/infra\/compose\/release-images\.sh /)
+    assert.match(volume ?? "", /postgres-volume\.sh$/)
+    assert.equal(commands("ExecReload")[0], images)
+    const [start = ""] = commands("ExecStart")
+    assert.equal(
+      images
+        .replace(/^\/bin\/sh \S+ /, "")
+        .replace(" -- ", " up -d --pull never --remove-orphans --wait "),
+      start,
+      "the same context, files and services as the start"
+    )
+
+    const problem = /must check the images of the product first, on its own Compose command/
+    const image = /^(ExecStartPre|ExecReload)=.*release-images\.sh.*\n/m
+    for (const key of ["ExecStartPre", "ExecReload"]) {
+      const line = new RegExp(`^${key}=(.*release-images\\.sh .*)\\n`, "m")
+      const change = (from: string | RegExp, to: string) => (text: string) =>
+        text.replace(line, (found) => found.replace(from, to))
+      for (const [from, to] of [
+        [/^.*\n/, ""],
+        ["=/bin/sh", "=-/bin/sh"],
+        ["${PORTFOLIO_DOCKER_CONTEXT}", "default"],
+        ["compose.production.yml", "other.yml"],
+        [" worker", ""],
+        [" rum-b", " rum-b signoz-ui"],
+      ] as const) {
+        refused("portfolio.service", change(from, to), problem)
+      }
+      // After the volume check, or after the reload, it would be late.
+      refused(
+        "portfolio.service",
+        (text) => {
+          const [found = ""] = line.exec(text) ?? []
+          const rest = text.replace(found, "")
+          return rest.replace(new RegExp(`^${key}=.*\\n`, "m"), (next) => next + found)
+        },
+        problem
+      )
+    }
+    assert.match(must(files["portfolio.service"]), image)
+    for (const key of ["ExecStart", "ExecReload"]) {
+      for (const pull of ["", " --pull missing", " --pull always"]) {
+        refused(
+          "portfolio.service",
+          (text) =>
+            text.replace(new RegExp(`^${key}=.* up .*$`, "m"), (line) =>
+              line.replace(" --pull never", pull)
+            ),
+          new RegExp(`${key} must not download images`)
+        )
+      }
+    }
   })
 
   it("restarts the UI forwarder with the telemetry", () => {
