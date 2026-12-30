@@ -10,6 +10,7 @@ import {
   IMAGE_REFUSED,
   OrchestratorError,
   RECOVERY_REQUIRED,
+  RECOVERY_SLOT_NOT_READY,
   STATE_CORRUPT,
   parseActiveSlotFromUpstreams,
 } from "../../state.mts"
@@ -156,6 +157,37 @@ describe("the way out of image_refused in the guide (CA-40)", () => {
     assert.deepEqual([includeOf(f), model.routedTo("api")], ["a", "a"])
     await orchestrator.promote("api", "sha256:approved")
     assert.equal(model.routedTo("api"), "b")
+    assert.deepEqual(model.violations, [])
+  })
+
+  it("goes through the refusal of the other slot when it is alive and not ready", async (t) => {
+    const { f, model } = await divergent(t)
+    model.setHealth(B, "unready")
+    const { orchestrator } = withAdmission(f, model, [A])
+    const recover = () => orchestrator.recover()
+    await refusesUntouched(f, model, recover, IMAGE_REFUSED, A)
+    const cell = wayOut("image_refused", "`recover()`")
+    follow(model, cell, A)
+    // Nothing proves the route, so slot b, alive, may be the one that Nginx uses.
+    await refusesUntouched(f, model, recover, RECOVERY_SLOT_NOT_READY, B)
+    await refusesUntouched(f, model, () => orchestrator.promote("api", "sha256:x"), STATE_CORRUPT)
+    assert.match(cell, /`recovery_slot_not_ready`/)
+    // promote() refuses until recover() ends, so the guide says how to know that it did.
+    assert.match(cell, /`include_diverges_from_state`.*`loaded_include_unproven`/)
+
+    const next = wayOut("recovery_slot_not_ready")
+    // The usual advice is to start the recorded container, which here is the refused one.
+    assert.match(next, /`image_refused`[^.]*não use `docker start`/)
+    model.setHealth(B, "stopped")
+    const { unavailable } = await recover()
+    assert.deepEqual(
+      unavailable.map(({ service }) => service),
+      ["api"]
+    )
+    const active = (await f.api()).a.state === "active" ? "a" : "b"
+    assert.equal(includeOf(f), active, "the include and the state agree again")
+    await orchestrator.promote("api", "sha256:approved")
+    assert.notEqual(model.routedTo("api"), undefined)
     assert.deepEqual(model.violations, [])
   })
 
