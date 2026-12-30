@@ -1,10 +1,14 @@
 import { spawnSync } from "node:child_process"
-import { readFileSync } from "node:fs"
+import { EventEmitter } from "node:events"
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { type COLLECTORS, collectSamples } from "./collect.ts"
 import { LIGHTHOUSE_VERSION } from "./judge.ts"
+import { rehearse } from "./rehearsal.ts"
 
 const APP = resolve(import.meta.dirname, "..")
 const LOCAL = "http://127.0.0.1:1"
@@ -41,6 +45,170 @@ describe("command of the measurements (CA-35)", () => {
       expect(status, args.join(" ")).not.toBe(0)
       expect(stderr, args.join(" ")).toMatch(problem)
       expect(stdout).toBe("")
+    }
+  }, 120_000)
+})
+
+// The process is a stand-in: no signal is sent to anybody.
+describe("interruption of a rehearsal", () => {
+  const SIGNALS = [
+    ["SIGINT", 130],
+    ["SIGTERM", 143],
+    ["SIGHUP", 129],
+  ] as const
+  const BASES = { static: LOCAL, real: LOCAL, test: LOCAL }
+  const roots: string[] = []
+  const folder = () => {
+    const root = mkdtempSync(join(tmpdir(), "portfolio-rehearsal-"))
+    roots.push(root)
+    return root
+  }
+  afterEach(() => {
+    vi.restoreAllMocks()
+    process.exitCode = undefined
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  })
+
+  const start = (
+    out: string,
+    collectRf1: (events: string[], emitter: EventEmitter, signal?: AbortSignal) => Promise<unknown>
+  ) => {
+    const said = ["log", "error"].map((name) =>
+      vi.spyOn(console, name as "log").mockImplementation(() => {})
+    )
+    const events: string[] = []
+    const emitter = new EventEmitter()
+    const exited = new Promise<number>((done) => emitter.once("exited", done))
+    const proc = Object.assign(emitter, {
+      exit: (code: number) => {
+        events.push(`exit ${code}`)
+        emitter.emit("exited", code)
+        return undefined as never
+      },
+    })
+    const collectors = {
+      collectRf1: (...[, , , signal]: Parameters<(typeof COLLECTORS)["collectRf1"]>) =>
+        collectRf1(events, emitter, signal),
+      launchBrowser: () => {
+        events.push("another browser")
+        return Promise.reject(new Error("no browser"))
+      },
+    } as unknown as typeof COLLECTORS
+    const ended = rehearse({
+      ...{ bases: BASES, out, proc },
+      collect: (plan, urlOf, signal) => collectSamples(plan, urlOf, signal, collectors),
+    })
+    return { events, emitter, exited, ended, said }
+  }
+
+  it("ends the sample that is being read, writes nothing and gives the code of the signal", async () => {
+    for (const [signal, code] of SIGNALS) {
+      const out = join(folder(), "report")
+      const { events, emitter, exited, ended, said } = start(out, async (told, proc, given) => {
+        told.push("browser open")
+        try {
+          const aborted = new Promise((_, reject) => {
+            given?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })
+          })
+          proc.emit(signal)
+          // Once more, and another one, as an impatient person does.
+          proc.emit(signal)
+          proc.emit("SIGTERM")
+          await aborted
+        } finally {
+          await new Promise((done) => setImmediate(done))
+          told.push("browser closed")
+        }
+      })
+      expect(await exited).toBe(code)
+      await ended
+      // The first signal decides, and only once what was open is closed.
+      expect(events, signal).toEqual(["browser open", "browser closed", `exit ${code}`])
+      expect(existsSync(out), signal).toBe(false)
+      expect(said[0]).not.toHaveBeenCalled()
+      // They stay until the end, so that one more does not cut the cleanup.
+      expect(emitter.listenerCount(signal)).toBe(1)
+      vi.restoreAllMocks()
+    }
+  })
+
+  it("does not write a report of a collection that ended together with the signal", async () => {
+    const out = folder()
+    writeFileSync(join(out, "measurement.md"), "the one of before")
+    const events: string[] = []
+    const proc = Object.assign(new EventEmitter(), {
+      exit: (code: number) => events.push(`exit ${code}`) as never,
+    })
+    const none = { rf1: [], rf2: [], rum: [], environment: {} as never }
+    await rehearse({
+      ...{ bases: BASES, out, proc },
+      collect: () => {
+        proc.emit("SIGTERM")
+        return Promise.resolve(none)
+      },
+    })
+    await vi.waitFor(() => expect(events).toEqual(["exit 143"]))
+    expect(readdirSync(out)).toEqual(["measurement.md"])
+    expect(readFileSync(join(out, "measurement.md"), "utf8")).toBe("the one of before")
+  })
+
+  it("writes its report when nothing interrupts it, and leaves no listener", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {})
+    const error = vi.spyOn(console, "error").mockImplementation(() => {})
+    const out = join(folder(), "report")
+    const exit = vi.fn()
+    const proc = Object.assign(new EventEmitter(), { exit: exit as never })
+    await rehearse({
+      ...{ bases: BASES, out, proc },
+      collect: (_, __, signal) => {
+        expect(signal?.aborted).toBe(false)
+        return Promise.resolve({ rf1: [], rf2: [], rum: [], environment: {} as never })
+      },
+    })
+    expect(readdirSync(out).toSorted()).toEqual(["measurement.json", "measurement.md"])
+    expect(readFileSync(join(out, "measurement.md"), "utf8")).toMatch(/: refused\n/)
+    // Without samples, it is refused in the way it was before.
+    expect([process.exitCode, error.mock.calls.length > 0]).toEqual([1, true])
+    expect(exit).not.toHaveBeenCalled()
+    expect(SIGNALS.map(([signal]) => proc.listenerCount(signal))).toEqual([0, 0, 0])
+  })
+
+  it("still fails by itself, without a report", async () => {
+    const out = join(folder(), "report")
+    const proc = Object.assign(new EventEmitter(), { exit: vi.fn() as never })
+    const collect = () => Promise.reject(new Error("no browser"))
+    await expect(rehearse({ bases: BASES, out, proc, collect })).rejects.toThrow("no browser")
+    expect(existsSync(out)).toBe(false)
+    expect(proc.listenerCount("SIGTERM")).toBe(0)
+  })
+
+  // In a process of its own, which tells itself of the signal: none is sent.
+  it("is the code of the command, and not the one of a failure", () => {
+    for (const [signal, code] of SIGNALS) {
+      const out = join(folder(), "report")
+      const { status, stdout, stderr } = spawnSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import { runCommand } from "./measure/failures.ts"
+          import { rehearse } from "./measure/rehearsal.ts"
+          await runCommand("measurement", () => rehearse({
+            bases: ${JSON.stringify(BASES)},
+            out: ${JSON.stringify(out)},
+            collect: async (_, __, signal) => {
+              process.emit("${signal}")
+              await new Promise((done) => setImmediate(done))
+              console.log("closed", signal.aborted)
+              throw new Error("aborted")
+            },
+          }))
+          console.log("not reached")`,
+        ],
+        { cwd: APP, encoding: "utf8", timeout: 60_000 }
+      )
+      expect([status, stdout, stderr], signal).toEqual([code, "closed true\n", ""])
+      expect(existsSync(out)).toBe(false)
     }
   }, 120_000)
 })
