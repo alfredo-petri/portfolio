@@ -476,7 +476,7 @@ export const EXCUSES: readonly Excuse[] = [
       'loss_plan: after the next: [ "$LOST" = yes ] || refuse "para declarar a perda, ponha antes LOST=yes no script" || return 1 ↓ absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1',
       'loss_plan: after the next: absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1 ↓ is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1',
       'origin_gone: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
-      'loss_plan: after the next: origin_is_active && disk=$(origin_gone) || return 1 ↓ read -r host _ at <<<"$at"',
+      `loss_plan: after the next: origin_is_active && disk=$(origin_gone) || return 1 ↓ IFS=$' \\t\\n' read -r host _ at <<<"$at"`,
       'release: after the next: chosen manifest >/dev/null && is_current && reserved_here || return 1 ↓ exists "$DONE" || state=$?',
       'release: after the next: [ "$state" != 2 ] || return 1 ↓ mine volume || refuse "não há volume $NEW desta restauração" || return 1',
       'origin_gone: after the next: absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1 ↓ now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1',
@@ -584,7 +584,7 @@ export const EXCUSES: readonly Excuse[] = [
       "env_ok: without the word: bad=$(LC_ALL=C.UTF-8 grep -anvxE '([A-Za-z_][A-Za-z0-9_]*=.*|#.*|)' \"$1\") «||» state=$?",
       // None of them has a backslash.
       'origin_gone: without the word: read «-r» _ disk at <<<"$at"',
-      'loss_plan: without the word: read «-r» host _ at <<<"$at"',
+      `loss_plan: without the word: IFS=$' \\t\\n' read «-r» host _ at <<<"$at"`,
       // The message is the only one with these words.
       "compose_refused: without the word: ! [[ $1 =~ «^failed\\» to\\ read\\ (/etc/portfolio/[a-z0-9-]+\\.env):\\ line\\ ([0-9]+): ]] ||",
     ],

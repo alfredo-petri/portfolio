@@ -153,8 +153,8 @@ list() { # the resource of a kind with this name and, if asked, this label
 case $name in
   "docker context") if has silent-context; then :; elif has engine-says; then get engine-says; elif has other-engine; then echo unix:///other.sock; else echo unix:///run/docker.sock; fi ;;
   sha256sum) # The plan of a declared loss: the secret of the reservation, and then what proves it.
-    # A file has its real one.
-    [ "$#" = 0 ] || exec /usr/bin/sha256sum "$@"
+    # A file has its real one, and so has the plan when the test works its code out by itself.
+    { [ "$#" = 0 ] && ! has real-sums; } || exec /usr/bin/sha256sum "$@"
     said=$(cat)
     if ! has other-plan && [[ $said =~ ^[0-9a-f-]{36}$'\\n' && $said == *$'\\n'*$'\\n'*$'\\n'* ]]; then echo "0123456789ab0000  -"
     else echo "ffffffffffff0000  -"; fi ;;

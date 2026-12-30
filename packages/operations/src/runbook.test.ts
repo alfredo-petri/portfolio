@@ -118,6 +118,100 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
     TIMEOUT
   )
 
+  // What the owner is shown, the code and the record speak of the place that was checked, whatever the
+  // separators of each shell. The expected text comes from literals and awk, and not from the script.
+  const DEFAULT = String.raw`$' \t\n'`
+  it.each([
+    // The same wrong reading twice agrees with itself.
+    [":", ":"],
+    [":", "/"],
+    ["/", ":"],
+    [":", DEFAULT],
+    [DEFAULT, ":"],
+  ])(
+    "declares the loss that it showed, with %s and then %s as separators",
+    async (first, second) => {
+      const LOAD = ". ~/portfolio-restore.sh abandon"
+      for (const cycle of CYCLES) {
+        // The rehearsal writes the other ID in the place of this one, also in the name of an origin.
+        const { id } = CYCLES[0]!
+        // With && between the blocks, set -e would not stop inside them.
+        const block = (changed: string): string => `(
+set -eu
+IFS=${first}
+${LOAD}
+declare_loss > ~/shown
+[ "$IFS" = ${first} ]
+)
+[ $? = 0 ] || exit 1
+(
+set -eu
+mark=$RUNBOOK_ROOT/restoration/${id}.id
+old=$(cat "$RUNBOOK_ROOT/state/expected-origin")
+sed -n 3p "$mark" > ~/place
+[ "$(cat ~/place)" = "unix:///run/docker.sock disk-1 $RUNBOOK_ROOT/state/volumes/$old/_data" ]
+{
+  echo "origem reservada: $old, criada em $(awk 'NR == 2 { print $3 }' "$mark")"
+  echo "Docker: unix:///run/docker.sock, o mesmo da reserva"
+  echo "disco: disk-1, o mesmo da reserva"
+  echo "não existem: o volume $old, os arquivos dele em $RUNBOOK_ROOT/state/volumes/$old/_data, nem contêiner que o use"
+} > ~/plan
+{ awk 'NR == 1' "$mark"; cat ~/plan; } | sha256sum | cut -c 1-12 > ~/code
+{ cat ~/plan; echo "nada mudou; para declarar a perda: declare_loss $(cat ~/code) e o apelido do proprietário"; } > ~/expected
+diff ~/expected ~/shown
+echo "shown as checked"
+${changed}
+)
+[ $? = 0 ] || exit 1
+(
+set -eu
+IFS=${second}
+${LOAD}
+declare_loss "$(cat ~/code)" owner
+[ "$IFS" = ${second} ]
+)
+[ $? = 0 ] || exit 1
+(
+set -eu
+{ echo "proprietário: owner, código: $(cat ~/code)"; cat ~/plan; } > ~/expected
+tail -n +2 "$RUNBOOK_ROOT/restoration/${id}.loss" | diff ~/expected -
+sed -n 3p "$RUNBOOK_ROOT/restoration/${id}.id" | diff ~/place -
+echo "recorded as shown"
+)
+exit $?
+`
+        const step = "simulate the declared loss"
+        const start = {
+          id: "two shells",
+          after: step,
+          step,
+          host: [{ mark: "real-sums" }, { mark: "expected-origin", value: cycle.old }],
+        }
+        expect(
+          await rehearsal.check(
+            { block: block("") },
+            step,
+            { ...start, succeeds: true, prints: "recorded as shown" },
+            cycle
+          )
+        ).toEqual([])
+        // Another path that is not there either: what was shown is not what would be declared.
+        expect(
+          await rehearsal.check(
+            { block: block(`sed -i '3s#/_data$#/_other#' "$mark"`) },
+            step,
+            {
+              ...{ ...start, succeeds: false, prints: "o que foi mostrado mudou" },
+              files: { "WORK.loss": undefined },
+            },
+            cycle
+          )
+        ).toEqual([])
+      }
+    },
+    TIMEOUT
+  )
+
   // Every block that goes on, as the guide has it, in a shell that was already loaded to go on: loading
   // the script again for something else, or without success, takes that away before the first effect.
   // The sweep has the scenarios of each guard; this one has all the blocks.

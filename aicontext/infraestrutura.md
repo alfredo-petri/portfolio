@@ -1021,7 +1021,7 @@ loss_plan() { # o que prova que a origem não existe mais; qualquer dúvida recu
   [ "${reserved% *}" = "$OLD no" ] && [ -n "${reserved##* }" ] ||
     refuse "a restauração $ID não reservou $OLD como origem" || return 1
   origin_is_active && disk=$(origin_gone) || return 1
-  read -r host _ at <<<"$at"
+  IFS=$' \t\n' read -r host _ at <<<"$at" # o que se mostra e se grava é o que origin_gone conferiu
   printf '%s\n' "origem reservada: $OLD, criada em ${reserved#"$OLD no "}" \
     "Docker: $host, o mesmo da reserva" "$disk" \
     "não existem: o volume $OLD, os arquivos dele em $at, nem contêiner que o use"

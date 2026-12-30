@@ -348,6 +348,12 @@ const failsAt = (step: string, own: number) => ({
   mark: "fail-at",
   value: String(firstOf(step).length + own),
 })
+const lossPlanOf = (origin: string): string[] => [
+  `origem reservada: ${origin}, criada em <created>`,
+  "Docker: unix:///run/docker.sock, o mesmo da reserva",
+  "disco: disk-1, o mesmo da reserva",
+  `não existem: o volume ${origin}, os arquivos dele em state/volumes/${origin}/_data, nem contêiner que o use`,
+]
 const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
   const use = stepsOf(cycle)
   const { id } = cycle
@@ -378,12 +384,6 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
     { clear: `volume/${OLD}` },
     { clear: `volumes/${OLD}` },
     { edit: ["LOST=no", "LOST=yes"] },
-  ]
-  const lossPlan = [
-    `origem reservada: ${OLD}, criada em <created>`,
-    "Docker: unix:///run/docker.sock, o mesmo da reserva",
-    "disco: disk-1, o mesmo da reserva",
-    `não existem: o volume ${OLD}, os arquivos dele em state/volumes/${OLD}/_data, nem contêiner que o use`,
   ]
   return [
     { id: "script", calls: [], files: { SCRIPT: "600" } },
@@ -693,7 +693,7 @@ const stepsOfRunbook = (cycle: Cycle): ExpectedStep[] => {
       host: lostOrigin,
       calls: absence,
       prints: [
-        ...lossPlan,
+        ...lossPlanOf(OLD),
         "nada mudou; para declarar a perda: declare_loss 0123456789ab e o apelido do proprietário",
       ],
       syncs: [],
@@ -2338,6 +2338,15 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
             ...{ after: "script", step: "keys in memory", host: lost, succeeds: true },
             typed: ["claim\n", 'IFS=:; claim; [ "$IFS" = : ]\n'],
           } as const,
+          ...[lossPlanOf(OLD)[1]!, lossPlanOf(OLD)[3]!].map(
+            (line, at) =>
+              ({
+                id: `a loss is shown as it was checked, whatever the separators (${at + 1})`,
+                ...{ after: "simulate the declared loss", step: "simulate the declared loss" },
+                ...{ host: [], succeeds: true, prints: line },
+                typed: [LOADED, `IFS=:\n${LOADED}`],
+              }) as const
+          ),
           {
             id: "a lost origin without its instant is not declared",
             ...{ after: "simulate the declared loss", step: "declare the loss", ...refused },
