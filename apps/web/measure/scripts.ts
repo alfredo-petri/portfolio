@@ -42,15 +42,17 @@ export const runsAs = ({ type, language, nomodule }: ScriptTag): "classic" | "mo
   return JAVASCRIPT_TYPES.has(name.toLowerCase()) && !nomodule ? "classic" : null
 }
 
-/** The modules that have to arrive before this one runs. An `import()` may never happen. */
-export const staticImportsOf = (source: string, url: string): string[] =>
+/**
+ * The modules that have to arrive before this one runs. An `import()` may never happen. A bare name
+ * is returned as it is: the browser finds nothing by it without an import map, which the site has not.
+ */
+export const staticImportsOf = (source: string, base: string): string[] =>
   ts
     .createSourceFile("module.js", source, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS)
     .statements.flatMap((statement) => {
       if (!ts.isImportDeclaration(statement) && !ts.isExportDeclaration(statement)) return []
       const { moduleSpecifier } = statement
       if (!moduleSpecifier || !ts.isStringLiteral(moduleSpecifier)) return []
-      return /^(?:\.{0,2}\/|https?:)/.test(moduleSpecifier.text)
-        ? [new URL(moduleSpecifier.text, url).href]
-        : []
+      const { text } = moduleSpecifier
+      return [/^(?:\.{0,2}\/|[a-z][a-z0-9+.-]*:)/i.test(text) ? new URL(text, base).href : text]
     })

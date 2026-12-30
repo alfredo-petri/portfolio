@@ -64,8 +64,9 @@ describe("imports that a module needs before it runs", () => {
     expect(staticImportsOf(source, "http://127.0.0.1:1/_astro/x.js")).toEqual(
       ["a", "b", "c", "d", "g"].map((name) => `http://127.0.0.1:1/_astro/${name}.js`)
     )
+    // The browser does not find a bare name, so neither does the measurement.
     expect(staticImportsOf('import "bare"; import x from "./x.js"', "http://127.0.0.1:1/")).toEqual(
-      ["http://127.0.0.1:1/x.js"]
+      ["bare", "http://127.0.0.1:1/x.js"]
     )
     expect(staticImportsOf("void 0", "http://127.0.0.1:1/")).toEqual([])
   })

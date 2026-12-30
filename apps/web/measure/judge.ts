@@ -91,10 +91,11 @@ const rf2Problems = (sample: Rf2Sample, scenario: Scenario, bases: Bases): strin
   ]
 }
 
+// With the whole digest, because these are compared and not only shown.
 const inlineKey = ({ position, type, bytes, sha256 }: InlineScript): string =>
-  `inline script ${position} (${type}, ${bytes} bytes, ${sha256.slice(0, 12)})`
+  `inline script ${position} (${type}, ${bytes} bytes, ${sha256})`
 const scriptKeys = ({ external, inline }: Rf2Sample): string[] => [
-  ...external.map(({ name, bytes, sha256 }) => `${name} (${bytes} bytes, ${sha256.slice(0, 12)})`),
+  ...external.map(({ name, bytes, sha256 }) => `${name} (${bytes} bytes, ${sha256})`),
   ...inline.map(inlineKey),
 ]
 

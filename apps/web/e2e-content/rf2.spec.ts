@@ -210,3 +210,91 @@ test("says what did not load when the application does not start", async ({ brow
     close()
   }
 })
+
+test("needs what an inline module imports, from the base of the document", async ({ browser }) => {
+  const started =
+    '<astro-island component-export="Late" component-url="/late.js"></astro-island>' +
+    '<script>import("/late.js")</script>'
+  const sampleOf = async (present: readonly string[], inline: string, base = "") => {
+    const { origin, close } = await serve((request, response) => {
+      if (request.url === "/" || request.url === "/moved.js") {
+        if (request.url === "/")
+          response.writeHead(200, HTML).end(page(`${base}${started}${inline}`))
+        else response.writeHead(302, { location: "/deep/target.js" }).end()
+        return
+      }
+      // The import of a script that moved starts from the place where it was found.
+      const body = request.url === "/deep/target.js" ? 'import "./near.js"' : "export {}"
+      const found = present.includes(request.url ?? "")
+      response.writeHead(found ? 200 : 404, JS).end(found ? body : "")
+    })
+    try {
+      return await collectRf2(browser, "inline", `${origin}/`, "light", ["Late"], 5_000)
+    } finally {
+      close()
+    }
+  }
+  const initial = '<script type="module">import "/initial.js"</script>'
+  const absent = await sampleOf(["/late.js"], initial)
+  // The island is there and started: only the import tells that the page is broken.
+  expect(absent.page?.islands).toEqual([{ name: "Late", hydrated: true }])
+  expect(absent.missing).toEqual(["/initial.js"])
+  expect((await sampleOf(["/late.js", "/initial.js"], initial)).missing).toEqual([])
+
+  const relative = '<script type="module">import "./initial.js"; export * from "/moved.js"</script>'
+  const base = '<base href="/assets/">'
+  const all = ["/late.js", "/assets/initial.js", "/deep/target.js", "/deep/near.js"]
+  expect((await sampleOf(all, relative, base)).missing).toEqual([])
+  expect((await sampleOf(all.slice(0, 3), relative, base)).missing).toEqual(["/deep/near.js"])
+  // One import that fails may stop the others of the same graph, so this one goes alone.
+  const near = '<script type="module">import "./initial.js"</script>'
+  expect((await sampleOf(["/late.js", "/initial.js"], near, base)).missing).toEqual([
+    "/assets/initial.js",
+  ])
+  // Without an import map, the browser finds no module by a bare name.
+  const bare = await sampleOf(["/late.js"], '<script type="module">import "bare"</script>')
+  expect(bare.missing).toEqual(["bare"])
+  // Neither an import that may never happen nor the text of a data block is needed.
+  const optional =
+    '<script type="module">export const later = () => import("/never.js")</script>' +
+    '<script type="application/json">"import \'/data.js\'"</script>'
+  expect((await sampleOf(["/late.js"], optional)).missing).toEqual([])
+})
+
+test("ends at its limit when a script never ends, and lets the browser go", async ({ browser }) => {
+  const limit = 2_000
+  let cut = 0
+  const { origin, close } = await serve((request, response) => {
+    if (request.url === "/late.js") {
+      // The island starts, and what it asked for never arrives in full.
+      response
+        .writeHead(200, JS)
+        .end('document.querySelector("astro-island").removeAttribute("ssr"); import("/endless.js")')
+    } else if (request.url === "/endless.js") {
+      response.on("close", () => (cut += 1))
+      response.writeHead(200, JS).write(`/*${"x".repeat(64 * 1024)}*/`)
+    } else {
+      response
+        .writeHead(200, HTML)
+        .end(page(`${island}<script>addEventListener("load", () => import("/late.js"))</script>`))
+    }
+  })
+  try {
+    const contexts = browser.contexts().length
+    const started = Date.now()
+    const sample = await Promise.race([
+      collectRf2(browser, "endless", `${origin}/`, "light", ["Late"], limit),
+      new Promise<undefined>((resolve) => setTimeout(resolve, limit * 3)),
+    ])
+    const elapsed = Date.now() - started
+    expect(sample, "it ended by itself").toBeDefined()
+    expect(elapsed, "one limit for all the waits").toBeLessThan(limit * 1.1)
+    expect(sample?.page?.islands).toEqual([{ name: "Late", hydrated: true }])
+    expect(sample?.missing).toEqual(["/endless.js"])
+    expect(sample?.external.map(({ name }) => name)).toEqual(["/late.js"])
+    expect(browser.contexts()).toHaveLength(contexts)
+    await expect.poll(() => cut, { message: "the browser let the request go" }).toBe(1)
+  } finally {
+    close()
+  }
+})

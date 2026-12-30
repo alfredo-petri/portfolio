@@ -281,6 +281,28 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     expect(withRf2(ID, () => ({ inert: [] }))).toEqual([])
   })
 
+  it("compares the whole digest of each script, not only its start", () => {
+    // Synthetic records: the only difference is the last digit of the field.
+    const almost = (sha256: string) => sha256.slice(0, -1) + (sha256.endsWith("1") ? "2" : "1")
+    const changes: Record<"external" | "inline", (sample: Rf2Sample) => Partial<Rf2Sample>> = {
+      external: ({ external: [first, ...rest] }) => ({
+        external: [...(first ? [{ ...first, sha256: almost(first.sha256) }] : []), ...rest],
+      }),
+      inline: ({ inline: [first, ...rest] }) => ({
+        inline: [...(first ? [{ ...first, sha256: almost(first.sha256) }] : []), ...rest],
+      }),
+    }
+    for (const [name, change] of Object.entries(changes)) {
+      const problems = withRf2("test home en light", change)
+      expect(problems, name).toHaveLength(2)
+      expect(problems[0], name).toMatch(/^RF2 home en light: .* only in the real image$/)
+      expect(problems[1], name).toMatch(/^RF2 home en light: .* only in the test image$/)
+      // The same records on both sides are equal.
+      const both = everyRf2().map((sample) => ({ ...sample, ...change(sample) }))
+      expect(judge(everyRf1(), both), name).toEqual([])
+    }
+  })
+
   it("fails without the RUM, or with it twice, even when both images agree", () => {
     for (const change of [
       (sample: Rf2Sample) => ({ external: sample.external.filter((entry) => entry !== RUM) }),
