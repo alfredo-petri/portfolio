@@ -811,11 +811,19 @@ describe("scores of the categories of Lighthouse", () => {
   })
 
   it("keep the average that Lighthouse rounds, so that 0.946 does not pass for 0.95", () => {
+    // In floating point, the same 9,500 points may be below the limit or not.
+    const inFloat = (values: readonly number[]) =>
+      refsOf("performance").reduce(
+        (total, { weight }, index) => total + weight * (values[index] ?? 0),
+        0
+      ) / 100
+    expect(inFloat([0.99, 1, 0.96, 1, 0.63])).toBe(0.9499999999999998)
+    expect(inFloat([0.95, 0.95, 0.95, 0.95, 0.95])).toBe(0.95)
     for (const [values, points, shown, exact, passes] of [
       [[0.94, 0.94, 0.93, 1, 0.88], 9_460, 0.95, 0.946, false],
       [[1, 1, 0.82, 1, 1], 9_460, 0.95, 0.946, false],
-      // The average of these is 0.9499999999999998 in floating point, and it is 0.95.
       [[0.95, 0.95, 0.95, 0.95, 0.95], 9_500, 0.95, 0.95, true],
+      [[0.99, 1, 0.96, 1, 0.63], 9_500, 0.95, 0.95, true],
       [[1, 0.8, 1, 1, 1], 9_500, 0.95, 0.95, true],
       [[1, 1, 0.83, 1, 1], 9_490, 0.95, 0.949, false],
       [[1, 1, 0.8, 1, 1], 9_400, 0.94, 0.94, false],
