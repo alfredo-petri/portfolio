@@ -1,6 +1,9 @@
 // The image with test content behind the test Nginx (Spec 005, CA-40): the same application as the
 // release, marked in every page and never indexed.
 import { expect, test } from "../e2e/playwright-test"
+import { withIsolatedImage } from "./isolated-image"
+
+test.use({ baseURL: withIsolatedImage() })
 
 for (const { path, status, lang } of [
   { path: "/", status: 200, lang: "en" },

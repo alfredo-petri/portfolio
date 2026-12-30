@@ -185,6 +185,50 @@ describe("test projects of the repository", () => {
     )
   })
 
+  it("lets the tests of the image with test content go only to the address of its harness", () => {
+    const repository = new Repository(ROOT)
+    const folder = "apps/web/e2e-content/"
+    // No address of its own, nor the one that the other configuration has when nobody gives any.
+    const config = repository.source("apps/web/playwright.content.config.ts")
+    assert.match(config, /^ {2}use: \{ \.\.\.base\.use, baseURL: undefined \},$/m)
+    assert.equal(config.match(/baseURL/g)?.length, 1)
+    assert.doesNotMatch(config, /https?:|process\.env/)
+
+    const guard = "test.use({ baseURL: withIsolatedImage() })"
+    const specs = [...repository.files].filter(
+      (file) => file.startsWith(folder) && file.endsWith(".spec.ts")
+    )
+    const guarded = specs.filter((file) => {
+      const source = repository.source(file)
+      // Whoever takes a page, a context or a request from Playwright takes its address too.
+      const opens = /async \(\{[^}]*\b(?:page|context|request)\b/.test(source)
+      assert.equal(source.includes(guard), opens, file)
+      // The others have servers of their own, and ask for nothing.
+      if (!opens) assert.doesNotMatch(source, /PORTFOLIO_E2E_|isolated-image/, file)
+      assert.doesNotMatch(source, /\b(?:test|describe)\.(?:skip|fixme|only)\b/, file)
+      return opens
+    })
+    assert.deepEqual(guarded, [`${folder}image.spec.ts`])
+    const image = repository.source(`${folder}image.spec.ts`)
+    assert.ok(image.indexOf(guard) < image.search(/^(?:for|test\()/m), "before the first test")
+    assert.match(image, /^import \{ withIsolatedImage \} from "\.\/isolated-image"$/m)
+
+    // The harness gives the three values, and the product knows nothing about them.
+    const harness = repository.source("scripts/release-e2e.mts")
+    for (const [name, value] of [
+      ["PORTFOLIO_E2E_BASE_URL", "`https://127.0.0.1:${stack.httpsPort}`"],
+      ["PORTFOLIO_E2E_NGINX_PORT", "String(stack.httpsPort)"],
+      ["PORTFOLIO_E2E_MODE", "mode"],
+    ]) {
+      assert.ok(harness.includes(`${name}: ${value},`), name)
+      assert.ok(repository.source(`${folder}isolated-image.ts`).includes(`"${name}"`), name)
+    }
+    for (const file of repository.files) {
+      if (!file.startsWith("apps/web/src/") || !/\.(?:tsx?|astro)$/.test(file)) continue
+      assert.doesNotMatch(repository.source(file), /isolated-image/, file)
+    }
+  })
+
   it("rejects runtime @playwright/test imports outside the central evidence helper", () => {
     const repository = new Repository(ROOT)
     const actual = new Map(

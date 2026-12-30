@@ -10,6 +10,9 @@ import base from "./playwright.config"
 export default defineConfig({
   ...base,
   testDir: "e2e-content",
+  // The other configuration goes to a fixed address when nobody gives one, where any server may be.
+  // Here a test has an address only by isolated-image.ts.
+  use: { ...base.use, baseURL: undefined },
   // Lighthouse measures in some of them, and another test would take its processor.
   workers: 1,
   projects: [{ name: "desktop", use: { ...devices["Desktop Chrome"] } }],
