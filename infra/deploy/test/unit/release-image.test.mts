@@ -164,11 +164,13 @@ const installed = async (
     diverging?: boolean
     // The service whose retired slot still has its stopped container, as when its removal failed.
     leftover?: Service
+    // The worker moved to slot b too, and slot a, which runs PREVIOUS, still drains.
+    drainingWorker?: boolean
     // What happened to the images and containers after they were recorded.
     change?: (world: World) => void
   } = {}
 ) => {
-  const { draining = false, down = false, diverging = false } = options
+  const { draining = false, down = false, diverging = false, drainingWorker = false } = options
   const root = temporaryRoot(t)
   const stateDirectory = join(root, "state")
   mkdirSync(stateDirectory, { mode: 0o700 })
@@ -177,7 +179,8 @@ const installed = async (
     const status = service === "web" && down ? "exited" : "running"
     addContainer(world, `${service}-active`, addImage(world, service, ACTIVE), status)
     await store.ensureService(service, {
-      activeSlot: service === "web" && draining ? "b" : "a",
+      activeSlot:
+        (service === "web" && draining) || (service === "worker" && drainingWorker) ? "b" : "a",
       activeDigest: ACTIVE,
       activeContainerId: `${service}-active`,
       otherDigest: PREVIOUS,
@@ -192,18 +195,21 @@ const installed = async (
     const { b } = (await store.readService(service)).slots
     await store.saveSlot({ ...b, containerId: `${service}-retired` })
   }
-  if (draining) {
-    const { a } = (await store.readService("web")).slots
+  for (const service of [
+    ...(draining ? (["web"] as const) : []),
+    ...(drainingWorker ? (["worker"] as const) : []),
+  ]) {
+    const { a } = (await store.readService(service)).slots
     const drainingSince = new Date().toISOString()
     await store.saveSlot({
       ...a,
       state: "draining",
-      containerId: "web-previous",
+      containerId: `${service}-previous`,
       generation: 1,
       drainingSince,
       firstDeadlineAt: new Date(Date.now() + 60_000).toISOString(),
       secondDeadlineAt: new Date(Date.now() + 120_000).toISOString(),
-      retiringWorkerPids: [1],
+      ...(service === "web" ? { retiringWorkerPids: [1] } : {}),
     })
   }
   const portfolioDir = join(root, "nginx")
@@ -261,8 +267,11 @@ const installed = async (
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => (stderr += chunk))
     const [status] = (await once(child, "close")) as [number | null]
     assert.ok(stdout, stderr)
-    const { error } = JSON.parse(stdout) as { error?: { code: string; message: string } }
-    return { status, code: error?.code, message: error?.message ?? "" }
+    const { error } = JSON.parse(stdout) as {
+      error?: { code: string; message: string; details?: { stage?: string } }
+    }
+    const { code, message = "", details } = error ?? {}
+    return { status, code, message, stage: details?.stage }
   }
   return { run, calls, recorded, slotsOf }
 }
@@ -373,6 +382,79 @@ describe("the image that a promotion starts (CA-40)", () => {
       )
     }
     await Promise.all([rollback("web"), rollback("worker")])
+  })
+})
+
+describe("the previous digest that a rollback starts again (CA-40)", () => {
+  // The slot was retired, and its stopped container may still be there.
+  it("is refused after the cleanup, with the code of a start and not of a container that runs", async (t) => {
+    const rollback = async (service: "web" | "worker") => {
+      const world = newWorld()
+      const marked = (one: World) => void addImage(one, service, PREVIOUS, TEST_CONTENT)
+      const { run, calls, recorded, slotsOf } = await installed(t, world, {
+        leftover: service,
+        change: marked,
+      })
+      const before = await slotsOf(service)
+      const include = recorded().at(-1)
+      const { status, code, stage, message } = await run(["rollback", service])
+      assert.deepEqual([status, code, stage], [1, "deployment_failed", "startup"], message)
+      assert.match(message, /^(?:worker )?deploy failed at startup: .*has test content/)
+      const changes = calls().filter((call) => CHANGES.test(call))
+      assert.deepEqual([...new Set(changes)], [`rm -v ${service}-retired`])
+      const after = await slotsOf(service)
+      assert.deepEqual(after.a, before.a, "the active slot keeps its container and digest")
+      assert.deepEqual([after.b.state, after.b.digest], ["retired", PREVIOUS])
+      assert.equal(after.b.retirementBlockedAt, undefined, "no operation is left unfinished")
+      assert.equal(recorded().at(-1), include)
+    }
+    await Promise.all([rollback("web"), rollback("worker")])
+  })
+
+  it("is started by the worker even while the previous one drains, and never given back", async (t) => {
+    const rollback = async (labels: Readonly<Record<string, string>>) => {
+      const world = newWorld()
+      addContainer(world, "worker-previous", addImage(world, "worker", PREVIOUS, labels))
+      const { run, calls, slotsOf } = await installed(t, world, { drainingWorker: true })
+      const before = await slotsOf("worker")
+      const { status, code, stage, message } = await run(["rollback", "worker"])
+      assert.deepEqual([status, code, stage], [1, "deployment_failed", "startup"], message)
+      const changes = calls().filter((call) => CHANGES.test(call))
+      const after = await slotsOf("worker")
+      assert.deepEqual(after.b, before.b, "the active slot keeps its container and digest")
+      const { state, digest, containerId } = after.a
+      assert.deepEqual([state, digest, containerId], ["draining", PREVIOUS, "worker-previous"])
+      return { message, changes }
+    }
+    const [refused, clean] = await Promise.all([rollback(TEST_CONTENT), rollback({})])
+    assert.match(refused.message, /has test content/)
+    assert.deepEqual(refused.changes, [])
+    // The same code, for a reason that has nothing to do with the image.
+    assert.match(clean.message, FAILED_CREATE)
+    assert.match(clean.changes[0] ?? "", /^create /)
+    // What it cleans is what it tried to create, and nothing that runs.
+    for (const change of clean.changes) assert.doesNotMatch(change, /worker-(?:active|previous)/)
+  })
+
+  it("fails in the same stage for other reasons, which only the message tells", async (t) => {
+    const rollback = async (world: World) => {
+      const { run } = await installed(t, world)
+      const { code, stage, message } = await run(["rollback", "web"])
+      assert.deepEqual([code, stage], ["deployment_failed", "startup"], message)
+      return message
+    }
+    const clean = newWorld()
+    addImage(clean, "web", PREVIOUS)
+    const other = newWorld()
+    const image = addImage(other, "web", PREVIOUS)
+    other.images[`${imageOf("web")}@${PREVIOUS}`] = {
+      ...image,
+      RepoDigests: [`${imageOf("web")}@${ACTIVE}`],
+    }
+    const messages = await Promise.all([clean, newWorld(), other].map(rollback))
+    assert.match(messages[0] ?? "", FAILED_CREATE)
+    assert.match(messages[1] ?? "", /is not on this machine; pull it/)
+    assert.match(messages[2] ?? "", /does not have the digest of its reference/)
   })
 })
 

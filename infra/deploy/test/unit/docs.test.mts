@@ -101,6 +101,38 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     assert.deepEqual(dockerCommands(wayOut("image_refused", "`rollback`"), "web-x"), [])
   })
 
+  it("tells a rollback that gives the traffic back from one that starts a container (CA-40)", () => {
+    const rows = readFileSync(GUIDE, "utf8")
+      .split("\n")
+      .filter((line) => line.startsWith("| "))
+    const [reactivated = "", ...others] = rows.filter((line) =>
+      /^\| `image_refused` em `rollback`/.test(line)
+    )
+    assert.deepEqual(others, [])
+    // Only the edge gives it back, and only to a slot that is still draining.
+    assert.match(reactivated, /^\| [^|]*\bborda\b[^|]*`draining`[^|]*\|/)
+    assert.match(reactivated, /nada foi alterado/)
+
+    const [started = "", ...more] = rows.filter((line) =>
+      /^\| `deployment_failed`[^|]*`startup`/.test(line)
+    )
+    assert.deepEqual(more, [])
+    assert.match(started, /^\| [^|]*`promote`[^|]*`rollback`[^|]*\|/)
+    assert.match(started, /worker[^|]*sempre/)
+    assert.match(started, /contêiner \*\*parado\*\*[^|]*já pode ter sido removido/)
+    // The code has more than one cause, and each one its own way out, as the CLI says them.
+    const cell = wayOut("deployment_failed", "`startup`")
+    for (const cause of [
+      "has test content",
+      "does not have the digest",
+      "is not on this machine",
+    ]) {
+      assert.ok(cell.includes(cause), cause)
+    }
+    assert.match(cell, /`docker pull`/)
+    assert.deepEqual(dockerCommands(cell, "web-x"), [])
+  })
+
   it("uses in the example of deploy.json the Docker context of the units", () => {
     const guide = readFileSync(GUIDE, "utf8")
     const [, json = ""] =
