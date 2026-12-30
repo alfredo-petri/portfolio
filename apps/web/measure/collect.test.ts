@@ -1,6 +1,8 @@
 import { EventEmitter } from "node:events"
 
 import type { Browser } from "@playwright/test"
+import { ReportScoring } from "lighthouse/core/scoring.js"
+import defaultConfig from "lighthouse/core/config/default-config.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { buildOtlpPayload, type PageRoute } from "../src/rum/contract.ts"
@@ -10,12 +12,14 @@ import { currentPlan } from "./current-plan.ts"
 import { problemsOf } from "./judge.ts"
 import { surfacePlan } from "./plan.ts"
 import { reportOf } from "./report.ts"
+import { exactOf, reachesFloor, scoreOf } from "./scores.ts"
 
 const url = "http://127.0.0.1:1/"
 const sample = {
   ...{ run: 1, lighthouse: "12.8.2", requestedUrl: url, page: null, sent: 1, refused: 0 },
   ...{ external: [], inline: [], inert: [], missing: [], unmeasured: [], declared: [] },
   documents: [{ frame: null, files: [], asked: [], added: [] }],
+  ...{ performance: null, accessibility: null },
 }
 
 /** Collectors without a browser, which stop the measurement in the middle of the `stopAt`th read. */
@@ -124,7 +128,8 @@ describe("what comes out of the collection", () => {
     }
     const rf1 = {
       ...{ id: SECRET, run: 1, lighthouse: SECRET, browser: SECRET, formFactor: SECRET, page },
-      ...{ requestedUrl: text, finalUrl: text, error: SECRET, performance: 1, accessibility: 1 },
+      ...{ requestedUrl: text, finalUrl: text, error: SECRET },
+      ...{ performance: { score: 1, points: 10_000, weight: 100 }, accessibility: null },
       cls: 0,
     }
     const { collectors } = fakes(new AbortController())
@@ -732,5 +737,157 @@ describe("wait for what the RUM sends", () => {
     await tick()
     expect(vi.getTimerCount(), "after the end").toBe(0)
     for (const { close } of [sending, silent, stopped, slow]) expect(close).toHaveBeenCalledOnce()
+  })
+})
+
+// With the weights and the arithmetic of the installed Lighthouse, and not with ones made for a test.
+describe("scores of the categories of Lighthouse", () => {
+  type Name = "performance" | "accessibility"
+  type Scores = [Record<string, number | null>?, Record<string, string>?]
+  const refsOf = (name: Name) =>
+    (defaultConfig.categories?.[name]?.auditRefs ?? []).filter(({ weight }) => weight > 0)
+  /** What the report has once each audit gave its score, which is 1 if a test does not give another. */
+  const reportWith = (
+    name: Name,
+    scores: Readonly<Record<string, number | null>> = {},
+    modes: Readonly<Record<string, string>> = {}
+  ) => {
+    const { auditRefs = [], ...category } = defaultConfig.categories?.[name] ?? { title: name }
+    const audits = Object.fromEntries(
+      auditRefs.map(({ id }) => [
+        id,
+        {
+          ...{ id, title: id, description: "", score: id in scores ? (scores[id] ?? null) : 1 },
+          scoreDisplayMode: (modes[id] ?? "numeric") as "numeric",
+        },
+      ])
+    )
+    const scored = ReportScoring.scoreAllCategories({ [name]: { ...category, auditRefs } }, audits)
+    const { score = null, auditRefs: refs = [] } = scored[name] ?? {}
+    // The IDs have no translation, although the types of the raw report allow one.
+    const counted = refs.map(({ id, weight }) => ({ id: String(id), weight }))
+    return { category: { score, auditRefs: counted }, audits }
+  }
+  const read = (name: Name, ...values: Scores) => {
+    const { category, audits } = reportWith(name, ...values)
+    return scoreOf(name, category, audits)
+  }
+  /** The five metrics, in the order of their weights in Lighthouse: 10, 25, 30, 25 and 10. */
+  const metrics = (...values: (number | null)[]) =>
+    Object.fromEntries(refsOf("performance").map(({ id }, index) => [id, values[index] ?? null]))
+  /** Only so many audits of each weight apply, and the ones that are named fail. */
+  const applying = (counts: Readonly<Record<number, number>>, failed: readonly number[]) => {
+    const left: Record<number, number> = { ...counts }
+    const wrong = [...failed]
+    const own: Record<string, number | null> = {}
+    const modes: Record<string, string> = {}
+    for (const { id, weight } of refsOf("accessibility")) {
+      modes[id] = (left[weight] ?? 0) > 0 ? "binary" : "notApplicable"
+      if (modes[id] === "notApplicable") own[id] = null
+      else {
+        left[weight] = (left[weight] ?? 0) - 1
+        const index = wrong.indexOf(weight)
+        own[id] = index < 0 ? 1 : 0
+        if (index >= 0) wrong.splice(index, 1)
+      }
+    }
+    return [own, modes] as const
+  }
+
+  it("have the limits of the installed version", async () => {
+    const performance = refsOf("performance")
+    expect(performance.map(({ weight }) => weight)).toEqual([10, 25, 30, 25, 10])
+    const counted = await Promise.all(
+      refsOf("accessibility").map(async ({ id, weight }) => {
+        const path = `../node_modules/lighthouse/core/audits/accessibility/${id}.js`
+        const { default: audit } = (await import(/* @vite-ignore */ path)) as {
+          default: { meta: { scoreDisplayMode?: string } }
+        }
+        return audit.meta.scoreDisplayMode === "informative" ? 0 : weight
+      })
+    )
+    expect(counted.filter((weight) => weight > 0)).toHaveLength(52)
+    expect(counted.reduce((total, weight) => total + weight, 0)).toBe(367)
+  })
+
+  it("keep the average that Lighthouse rounds, so that 0.946 does not pass for 0.95", () => {
+    for (const [values, points, shown, exact, passes] of [
+      [[0.94, 0.94, 0.93, 1, 0.88], 9_460, 0.95, 0.946, false],
+      [[1, 1, 0.82, 1, 1], 9_460, 0.95, 0.946, false],
+      // The average of these is 0.9499999999999998 in floating point, and it is 0.95.
+      [[0.95, 0.95, 0.95, 0.95, 0.95], 9_500, 0.95, 0.95, true],
+      [[1, 0.8, 1, 1, 1], 9_500, 0.95, 0.95, true],
+      [[1, 1, 0.83, 1, 1], 9_490, 0.95, 0.949, false],
+      [[1, 1, 0.8, 1, 1], 9_400, 0.94, 0.94, false],
+      [[1, 1, 1, 1, 1], 10_000, 1, 1, true],
+      [[0, 0, 0, 0, 0], 0, 0, 0, false],
+    ] as const) {
+      const told = read("performance", metrics(...values))
+      expect(told, values.join()).toEqual({ score: shown, points, weight: 100 })
+      if (!told) throw new Error("not measured")
+      expect([exactOf(told), reachesFloor(told)], values.join()).toEqual([exact, passes])
+    }
+  })
+
+  it("only count the audits of accessibility that apply", () => {
+    // 175 of 185 is 0.9459, and 133 of 140 is 0.95.
+    const low = read("accessibility", ...applying({ 10: 13, 7: 7, 3: 2 }, [10]))
+    expect(low).toEqual({ score: 0.95, points: 17_500, weight: 185 })
+    expect(low && [exactOf(low), reachesFloor(low)]).toEqual([0.9459, false])
+    const exact = read("accessibility", ...applying({ 7: 20 }, [7]))
+    expect(exact).toEqual({ score: 0.95, points: 13_300, weight: 140 })
+    expect(exact && [exactOf(exact), reachesFloor(exact)]).toEqual([0.95, true])
+    // An audit without a weight says nothing, however low it is.
+    const [idle] = (defaultConfig.categories?.performance?.auditRefs ?? []).filter(
+      ({ weight }) => weight === 0
+    )
+    if (!idle) throw new Error("every audit has a weight")
+    expect(read("performance", { [idle.id]: 0 })).toEqual({ score: 1, points: 10_000, weight: 100 })
+  })
+
+  it("are not measured without a score of an audit that counts, or with none that applies", () => {
+    expect(read("performance", metrics(1, null, 1, 1, 1))).toBeNull()
+    expect(read("accessibility", ...applying({}, []))).toBeNull()
+    expect(scoreOf("performance", undefined, {})).toBeNull()
+  })
+
+  it("take either side of an exact half, as the arithmetic of Lighthouse does, and nothing else", () => {
+    const sides = new Set<number>()
+    for (let total = 0; total <= 100; total++) {
+      for (let blocking = 0; blocking <= 100; blocking++) {
+        const values = metrics(1, total / 100, blocking / 100, 0.93, 0.87)
+        const { category } = reportWith("performance", values)
+        // Reading refuses the ones that contradict their audits, so none of them does.
+        const told = read("performance", values)
+        expect(told?.score).toBe(category.score)
+        if (told && told.points % 100 === 50) {
+          sides.add(Math.round(told.score * 100) - Math.floor(told.points / 100))
+        }
+      }
+    }
+    expect([...sides].sort()).toEqual([0, 1])
+  })
+
+  it("are refused when the report contradicts its own audits", () => {
+    const { category, audits } = reportWith("performance", metrics(1, 1, 0.82, 1, 1))
+    const tbt = "total-blocking-time"
+    const contradiction = "a score contradicts its audits"
+    for (const [name, own, others] of [
+      ["another score", { ...category, score: 0.96 }, audits],
+      ["more than two places", { ...category, score: 0.946 }, audits],
+      ["an audit that is absent", category, { ...audits, [tbt]: undefined }],
+      ["an audit without a score", category, { ...audits, [tbt]: { score: null } }],
+      ["an audit with more places", category, { ...audits, [tbt]: { score: 0.8234 } }],
+      ["an audit above 1", category, { ...audits, [tbt]: { score: 1.82 } }],
+      [
+        "a metric that does not count",
+        { ...category, auditRefs: category.auditRefs.filter(({ id }) => id !== tbt), score: 1 },
+        audits,
+      ],
+    ] as const) {
+      expect(() => scoreOf("performance", own as never, others as never), name).toThrow(
+        contradiction
+      )
+    }
   })
 })

@@ -11,6 +11,7 @@ import { join, resolve } from "node:path"
 import { expect, test } from "../e2e/playwright-test"
 import { collectRf1 } from "../measure/collect-rf1"
 import { BROWSER, LIGHTHOUSE_VERSION } from "../measure/judge"
+import { reachesFloor } from "../measure/scores"
 
 test("measures a page and says which one it was, even when it is only a fast error", async () => {
   test.setTimeout(120_000)
@@ -37,7 +38,9 @@ test("measures a page and says which one it was, even when it is only a fast err
     })
     expect(fast.browser).toContain(BROWSER)
     // The numbers are good, and only the page tells that it is not the planned one.
-    expect(fast.performance).toBeGreaterThanOrEqual(0.95)
+    expect(fast.performance).toMatchObject({ weight: 100 })
+    expect(fast.performance && reachesFloor(fast.performance)).toBe(true)
+    expect(fast.accessibility?.points).toBe(100 * (fast.accessibility?.weight ?? 0))
     expect(fast.page).toMatchObject({
       status: 200,
       title: "Error",

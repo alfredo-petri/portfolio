@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest"
 import { reportOf } from "./report.ts"
 import type { Rf1Sample, Rf2Sample } from "./samples.ts"
 
-const rf1 = (run: number, performance: number | null): Rf1Sample => ({
+const rf1 = (run: number, performance: Rf1Sample["performance"]): Rf1Sample => ({
   id: "real home en light",
   run,
   lighthouse: "12.8.2",
@@ -13,7 +13,7 @@ const rf1 = (run: number, performance: number | null): Rf1Sample => ({
   finalUrl: "http://127.0.0.1:1/",
   error: null,
   performance,
-  accessibility: 1,
+  accessibility: { score: 1, points: 18_500, weight: 185 },
   cls: 0,
   page: null,
 })
@@ -60,7 +60,11 @@ const measurement = {
     ],
   },
   bases: { static: "", real: "", test: "" },
-  rf1: [rf1(1, 1), rf1(2, 0.9), rf1(3, null)],
+  rf1: [
+    rf1(1, { score: 1, points: 10_000, weight: 100 }),
+    rf1(2, { score: 0.95, points: 9_460, weight: 100 }),
+    rf1(3, null),
+  ],
   rf2: [rf2],
   rum: [
     {
@@ -73,16 +77,17 @@ const measurement = {
       route: "home_en",
     },
   ],
-  problems: ["RF1 real home en light run 2: performance is 0.9, below 0.95"],
+  problems: ["RF1 real home en light run 2: performance is 0.946 (0.95 in Lighthouse), below 0.95"],
 } as const
 
 describe("report of the measurements (CA-35)", () => {
   it("shows every sample, the failed ones too, and the absences of the plan", () => {
     const report = reportOf(measurement)
     expect(report).toMatch(/^# .*: refused\n\n- RF1 real home en light run 2: /)
-    expect(report).toContain("| real home en light | 1 | 1 | 1 | 0 |")
-    expect(report).toContain("| real home en light | 2 | 0.9 | 1 | 0 |")
-    expect(report).toContain("| real home en light | 3 | not measured | 1 | 0 |")
+    expect(report).toContain("| real home en light | 1 | 1 | 1 | 1 | 1 | 0 |")
+    // Both, so that a refused score is not only seen as the one that Lighthouse rounds up.
+    expect(report).toContain("| real home en light | 2 | 0.946 | 0.95 | 1 | 1 | 0 |")
+    expect(report).toContain("| real home en light | 3 | not measured | not measured | 1 | 1 | 0 |")
     // The data blocks are counted apart from what runs.
     expect(report).toContain("| real home en light | 1 | 1 | 1 | 1 | 123 | 105624 |")
     expect(report).toContain("| real home en light | light | 1 | 0 | 1.2.3+abc | home_en |")

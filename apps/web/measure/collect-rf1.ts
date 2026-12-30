@@ -5,6 +5,7 @@ import { untilAborted } from "./deadline.ts"
 import { failureOf, isClosed, MeasurementError } from "./failures.ts"
 import { type PageState, readPageState } from "./page-state.ts"
 import type { Rf1Sample } from "./samples.ts"
+import { scoreOf } from "./scores.ts"
 
 const PROOF = "page-state"
 
@@ -80,8 +81,8 @@ export const collectRf1 = async (
       requestedUrl: lhr.requestedUrl ?? "",
       finalUrl: lhr.finalDisplayedUrl,
       error: lhr.runtimeError?.code ?? null,
-      performance: lhr.categories.performance?.score ?? null,
-      accessibility: lhr.categories.accessibility?.score ?? null,
+      performance: scoreOf("performance", lhr.categories.performance, lhr.audits),
+      accessibility: scoreOf("accessibility", lhr.categories.accessibility, lhr.audits),
       cls: lhr.audits["cumulative-layout-shift"]?.numericValue ?? null,
       page: proof?.state ?? null,
     }

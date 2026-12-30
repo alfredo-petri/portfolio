@@ -60,8 +60,8 @@ const rf1Of = (scenario: Scenario, run: number): Rf1Sample => ({
   requestedUrl: `${BASES[scenario.surface]}${scenario.path}`,
   finalUrl: `${BASES[scenario.surface]}${scenario.path}`,
   error: null,
-  performance: 0.95,
-  accessibility: 0.95,
+  performance: { score: 0.95, points: 9_500, weight: 100 },
+  accessibility: { score: 0.95, points: 13_300, weight: 140 },
   cls: 0,
   page: pageOf(scenario),
 })
@@ -162,8 +162,28 @@ describe("samples of RF1 (CA-35)", () => {
 
   it("fails with a single sample below a limit, whatever the others are", () => {
     for (const [change, problem] of [
-      [{ performance: 0.9499 }, "performance is 0.9499, below 0.95"],
-      [{ accessibility: 0.94 }, "accessibility is 0.94, below 0.95"],
+      [
+        { performance: { score: 0.94, points: 9_400, weight: 100 } },
+        "performance is 0.94, below 0.95",
+      ],
+      // Lighthouse shows both as 0.95.
+      [
+        { performance: { score: 0.95, points: 9_460, weight: 100 } },
+        "performance is 0.946 (0.95 in Lighthouse), below 0.95",
+      ],
+      [
+        { accessibility: { score: 0.95, points: 17_500, weight: 185 } },
+        "accessibility is 0.9459 (0.95 in Lighthouse), below 0.95",
+      ],
+      // The nearest ones to the limit of each category, which no text rounds up to it.
+      [
+        { performance: { score: 0.95, points: 9_495, weight: 100 } },
+        "performance is 0.9495 (0.95 in Lighthouse), below 0.95",
+      ],
+      [
+        { accessibility: { score: 0.95, points: 34_100, weight: 359 } },
+        "accessibility is 0.9498 (0.95 in Lighthouse), below 0.95",
+      ],
       // Lighthouse shows it as 0, and it is not.
       [{ cls: 0.0001 }, "CLS is 0.0001, above 0"],
     ] as const) {
@@ -180,7 +200,20 @@ describe("samples of RF1 (CA-35)", () => {
         expect(withRf1({ [key]: value }), `${key} ${String(value)}`).toHaveLength(1)
       }
     }
-    expect(withRf1({ performance: 95 })).toHaveLength(1)
+    for (const key of ["performance", "accessibility"] as const) {
+      for (const [value, problem] of [
+        [null, "was not measured"],
+        [0.95, "contradicts its audits"],
+        [{ score: 95, points: 9_500, weight: 100 }, "contradicts its audits"],
+        [{ score: 0.96, points: 9_500, weight: 100 }, "contradicts its audits"],
+        // Good numbers do not make up for a score that Lighthouse shows below the limit.
+        [{ score: 0.94, points: 9_500, weight: 100 }, "contradicts its audits"],
+      ] as const) {
+        const found = withRf1({ [key]: value })
+        expect(found, JSON.stringify(value)).toHaveLength(1)
+        expect(found[0]).toContain(`: ${key} ${problem}`)
+      }
+    }
   })
 
   it("fails with a run that is missing, repeated or not planned", () => {

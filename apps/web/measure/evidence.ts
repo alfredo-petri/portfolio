@@ -20,6 +20,7 @@ import {
   type ScriptBytes,
   UNMEASURED,
 } from "./samples.ts"
+import { publicScore } from "./scores.ts"
 import { INERT_TYPES, labelOf, transportOf } from "./script-names.ts"
 
 // The only way out of the measurement: what a page, a browser or the machine says is kept if the plan
@@ -46,7 +47,7 @@ const whole = (value: unknown): number => {
   if (!isCount(value)) throw new MeasurementError("a count is not a number")
   return value
 }
-const score = (value: unknown): number | null =>
+const finite = (value: unknown): number | null =>
   typeof value === "number" && Number.isFinite(value) ? value : null
 
 const VERSION = /^\d{1,4}(?:\.\d{1,5}){2}$/
@@ -97,9 +98,9 @@ export const publicRf1 = (sample: Rf1Sample, scenario: Scenario, url: string): R
     requestedUrl: oneOf(sample.requestedUrl, [url]),
     finalUrl: oneOf(sample.finalUrl, [url]),
     error: orNull(sample.error, (code) => oneOf(code, RUN_ERRORS)),
-    performance: score(sample.performance),
-    accessibility: score(sample.accessibility),
-    cls: score(sample.cls),
+    performance: publicScore("performance", sample.performance),
+    accessibility: publicScore("accessibility", sample.accessibility),
+    cls: finite(sample.cls),
     page: sample.page ? publicPage(sample.page, scenario, url) : null,
   }
 }

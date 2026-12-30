@@ -2,6 +2,7 @@ import type { Text } from "./evidence.ts"
 import { addedIn, type Bases, gzipTotal } from "./judge.ts"
 import type { Plan } from "./plan.ts"
 import { RF2_BUDGETS, type Rf1Sample, type Rf2Sample, type RumProof } from "./samples.ts"
+import { type CategoryScore, exactOf } from "./scores.ts"
 
 export interface Measurement {
   /** What was measured and where, without the name or the address of the machine. */
@@ -19,6 +20,10 @@ const shown = (text: Text): string => (typeof text === "string" ? text : "not a 
 const table = (head: readonly string[], rows: readonly (readonly unknown[])[]): string =>
   [head, head.map(() => "---"), ...rows].map((row) => `| ${row.join(" | ")} |`).join("\n")
 
+/** The average that is judged, and the one that Lighthouse shows. */
+const bothOf = (value: CategoryScore | null): readonly unknown[] =>
+  value ? [exactOf(value), value.score] : ["not measured", "not measured"]
+
 /** The text for the pull request: every sample as it was read, also the ones that failed. */
 export const reportOf = ({ context, plan, rf1, rf2, rum, problems }: Measurement): string => {
   const routeOf = new Map(plan.rf2.map(({ id, route }) => [id, route]))
@@ -35,12 +40,12 @@ export const reportOf = ({ context, plan, rf1, rf2, rum, problems }: Measurement
     ),
     `## RF1: ${rf1.length} samples`,
     table(
-      ["Page", "Run", "Performance", "Accessibility", "CLS"],
+      ["Page", "Run", "Performance", "In Lighthouse", "Accessibility", "In Lighthouse", "CLS"],
       rf1.map(({ id, run, performance, accessibility, cls }) => [
         id,
         run,
-        performance ?? "not measured",
-        accessibility ?? "not measured",
+        ...bothOf(performance),
+        ...bothOf(accessibility),
         cls ?? "not measured",
       ])
     ),

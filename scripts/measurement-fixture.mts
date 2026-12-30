@@ -59,7 +59,7 @@ export const goodParts = (
   const buildOf = (surface: Surface) =>
     surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 10,
+    version: 11,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],
@@ -81,8 +81,8 @@ export const goodParts = (
           requestedUrl: BASES[surface] + scenario.path,
           finalUrl: BASES[surface] + scenario.path,
           error: null,
-          performance: 0.95,
-          accessibility: 0.95,
+          performance: { score: 0.95, points: 9_500, weight: 100 },
+          accessibility: { score: 0.95, points: 13_300, weight: 140 },
           cls: 0,
           page: pageOf(scenario, buildOf(surface)),
         }))

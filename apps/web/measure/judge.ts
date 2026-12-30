@@ -17,10 +17,12 @@ import {
   type ScriptAddress,
   UNMEASURED,
 } from "./samples.ts"
+import { type Category, type CategoryScore, exactOf, isScoreOf, reachesFloor } from "./scores.ts"
 import { isRumClient, labelOf } from "./script-names.ts"
 
 export const LIGHTHOUSE_VERSION = "12.8.2"
 export const BROWSER = "HeadlessChrome/161."
+/** For the score that Lighthouse shows and for the average that it rounds, which may be below it. */
 const SCORE = 0.95
 
 /** Where each surface is served, without the final slash. */
@@ -76,9 +78,13 @@ const pageProblems = (
   ]
 }
 
-const scoreProblems = (name: string, score: number | null): string[] => {
-  if (typeof score !== "number" || !(score >= 0 && score <= 1)) return [`${name} was not measured`]
-  return score < SCORE ? [`${name} is ${score}, below ${SCORE}`] : []
+const scoreProblems = (name: Category, value: CategoryScore | null): string[] => {
+  if (value === null) return [`${name} was not measured`]
+  if (!isScoreOf(name, value)) return [`${name} contradicts its audits`]
+  if (value.score >= SCORE && reachesFloor(value)) return []
+  const exact = exactOf(value)
+  const shown = value.score === exact ? "" : ` (${value.score} in Lighthouse)`
+  return [`${name} is ${exact}${shown}, below ${SCORE}`]
 }
 
 const rf1Problems = (

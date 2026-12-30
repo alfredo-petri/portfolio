@@ -161,6 +161,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const changes: [string, (parts: Record<Surface, MeasurementPart>) => void][] = [
       ["swapped", (parts) => ([parts.real, parts.test] = [parts.test, parts.real])],
       ["one more field", ({ real }) => Object.assign(real, { approved: true })],
+      ["the version of before", ({ real }) => Object.assign(real, { version: 10 })],
       ["no producer", ({ real }) => Object.assign(real, { producer: {} })],
       ["a server elsewhere", ({ real }) => Object.assign(real, { base: "https://example.com" })],
       ["an invalid digest", ({ real }) => Object.assign(real.subject, { webDigest: "latest" })],
@@ -576,14 +577,59 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
   })
 
+  it("refuse a score that its own numbers contradict, apart from one that is only low", (t) => {
+    const good = { score: 0.95, points: 9_500, weight: 100 }
+    const withScore = (performance: unknown) =>
+      check(t, ({ static: own }) => {
+        own.rf1[0] = { ...own.rf1[0], performance } as (typeof own.rf1)[number]
+      }).problems
+    // Either side of an exact half may be what Lighthouse said, and none of them is enough.
+    for (const score of [0.94, 0.95]) {
+      const [problem, ...more] = withScore({ score, points: 9_450, weight: 100 })
+      assert.match(
+        problem ?? "",
+        /run 1: performance is 0\.945 \(0\.9[45] in Lighthouse\), below 0\.95$/
+      )
+      assert.deepEqual(more, [])
+    }
+    assert.deepEqual(withScore(null), [
+      "RF1 static home en light run 1: performance was not measured",
+    ])
+    for (const value of [
+      0.95,
+      { score: 0.95 },
+      { ...good, score: 0.96 },
+      { ...good, points: 9_400 },
+      { ...good, points: 6_650, weight: 70 },
+      { ...good, exact: 0.95 },
+    ]) {
+      const [problem, ...more] = withScore(value)
+      assert.equal(
+        problem,
+        "measurement of the static pages has a sample that is not one",
+        JSON.stringify(value)
+      )
+      assert.ok(more.length > 5)
+    }
+  })
+
   it("judge the samples again: a job cannot approve itself", (t) => {
     const slow = check(t, ({ static: own }) => {
       const [first] = own.rf1
-      own.rf1[0] = { ...first, performance: 0.94 } as (typeof own.rf1)[number]
+      own.rf1[0] = {
+        ...first,
+        performance: { score: 0.95, points: 9_460, weight: 100 },
+        accessibility: { score: 0.95, points: 17_500, weight: 185 },
+      } as (typeof own.rf1)[number]
     })
     assert.deepEqual(slow.problems, [
-      "RF1 static home en light run 1: performance is 0.94, below 0.95",
+      "RF1 static home en light run 1: performance is 0.946 (0.95 in Lighthouse), below 0.95",
+      "RF1 static home en light run 1: accessibility is 0.9459 (0.95 in Lighthouse), below 0.95",
     ])
+    assert.match(
+      slow.report,
+      /\| static home en light \| 1 \| 0\.946 \| 0\.95 \| 0\.9459 \| 0\.95 \|/
+    )
     assert.match(slow.report, /^# .*: refused/)
     // The application that did not load, in both images alike.
     const broken = check(t, (parts) => {

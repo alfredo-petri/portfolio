@@ -52,8 +52,8 @@ const rf1: Rf1Sample = {
   requestedUrl: URL_OF,
   finalUrl: URL_OF,
   error: null,
-  performance: 1,
-  accessibility: 1,
+  performance: { score: 0.95, points: 9_460, weight: 100 },
+  accessibility: { score: 1, points: 18_500, weight: 185 },
   cls: 0,
   page,
 }
@@ -157,7 +157,8 @@ describe("evidence that leaves the measurement", () => {
         ]
       }),
       ...Object.keys(rf1)
-        .filter((name) => name !== "page" && name !== "run")
+        // These end the sample instead, with a text of their own.
+        .filter((name) => !["page", "run", "performance", "accessibility"].includes(name))
         .map((name): [string, unknown] => [
           `RF1 ${name}`,
           publicRf1({ ...rf1, [name]: SECRET }, scenario, URL_OF),
@@ -276,6 +277,51 @@ describe("evidence that leaves the measurement", () => {
       ),
     }
     expect(publicRf2({ ...rf2, ...more }, scenario, URL_OF)).toEqual(rf2)
+  })
+
+  it("has the integers of each score, and ends a sample whose score they contradict", () => {
+    const told = (name: "performance" | "accessibility", value: unknown) =>
+      publicRf1({ ...rf1, [name]: value } as Rf1Sample, scenario, URL_OF)[name]
+    for (const name of ["performance", "accessibility"] as const) {
+      expect(told(name, null)).toBeNull()
+      expect(told(name, { score: 1, points: 10_000, weight: 100, more: SECRET })).toEqual({
+        ...{ score: 1, points: 10_000, weight: 100 },
+      })
+    }
+    // Lighthouse rounds an exact half to either side, as its floating point says.
+    for (const score of [0.94, 0.95]) {
+      const half = { score, points: 9_450, weight: 100 }
+      expect(told("performance", half)).toEqual(half)
+      expect(told("accessibility", { ...half, points: 18_900, weight: 200 })).toBeTruthy()
+    }
+    for (const [name, value] of [
+      ["performance", 1],
+      ["performance", undefined],
+      ["performance", { score: 1 }],
+      ["performance", SECRET],
+      ["performance", { score: SECRET, points: SECRET, weight: SECRET }],
+      ["performance", { score: 0.95, points: 9_445, weight: 100 }],
+      ["performance", { score: 0.94, points: 9_455, weight: 100 }],
+      ["performance", { score: 0.93, points: 9_450, weight: 100 }],
+      ["performance", { score: 0.946, points: 9_460, weight: 100 }],
+      ["performance", { score: 0.95, points: 9_460.5, weight: 100 }],
+      // Every weight is a multiple of 5.
+      ["performance", { score: 0.95, points: 9_499, weight: 100 }],
+      ["performance", { score: 1.01, points: 10_100, weight: 100 }],
+      ["performance", { score: 0, points: -1, weight: 100 }],
+      ["performance", { score: 0, points: 0, weight: 0 }],
+      ["performance", { score: 1, points: 10_000, weight: "100" }],
+      // Without one of the five metrics, or with more audits than there are.
+      ["performance", { score: 1, points: 7_000, weight: 70 }],
+      ["accessibility", { score: 1, points: 36_800, weight: 368 }],
+      // An audit of accessibility passes or fails, and has nothing in between.
+      ["accessibility", { score: 0.95, points: 13_350, weight: 140 }],
+      ["accessibility", { score: 1, points: 0, weight: 0 }],
+    ] as const) {
+      expect(() => told(name, value), JSON.stringify([name, value])).toThrow(
+        /^a score contradicts its audits$/
+      )
+    }
   })
 
   it("does not take a refused value for an expected one that looks like it", () => {

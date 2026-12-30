@@ -1,6 +1,7 @@
 import type { RouteId } from "../src/i18n/routes.ts"
 import type { Text } from "./evidence.ts"
 import type { PageState } from "./page-state.ts"
+import type { CategoryScore } from "./scores.ts"
 
 /** One Lighthouse run, with the page that it measured, read in the same navigation. */
 export interface Rf1Sample {
@@ -12,8 +13,8 @@ export interface Rf1Sample {
   readonly requestedUrl: Text
   readonly finalUrl: Text
   readonly error: Text | null
-  readonly performance: number | null
-  readonly accessibility: number | null
+  readonly performance: CategoryScore | null
+  readonly accessibility: CategoryScore | null
   readonly cls: number | null
   readonly page: PageState | null
 }
