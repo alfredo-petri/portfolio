@@ -1,3 +1,4 @@
+import type { Page } from "@playwright/test"
 import { gzipSync } from "node:zlib"
 
 import { expect, test } from "./playwright-test"
@@ -27,6 +28,37 @@ test("switches language with a link and keeps the focus order (CA-10)", async ({
   await page.getByRole("link", { name: "English" }).click()
   await expect(page).toHaveURL(/\/$/)
   await expect(page.locator("html")).toHaveAttribute("lang", "en")
+})
+
+/** Names in focus order: the language switcher is the third stop in both languages. */
+const HOME_FOCUS_ORDER = [
+  ["/", ["Skip to content", "Home", "Português", "Theme"]],
+  ["/pt-br", ["Pular para o conteúdo", "Início", "English", "Tema"]],
+] as const
+
+const expectHomeFocusOrder = async (page: Page) => {
+  for (const [path, names] of HOME_FOCUS_ORDER) {
+    await page.goto(path)
+    const stops = names.map((name, index) =>
+      page.getByRole(index === names.length - 1 ? "button" : "link", { name, exact: true })
+    )
+    for (const stop of stops) {
+      await page.keyboard.press("Tab")
+      await expect(stop).toBeFocused()
+    }
+    for (const stop of stops.slice(0, -1).reverse()) {
+      await page.keyboard.press("Shift+Tab")
+      await expect(stop).toBeFocused()
+    }
+    await expect(page.locator("header [aria-current]")).toHaveText(names[1])
+    await expect(page.locator("[tabindex]:not(main)")).toHaveCount(0)
+  }
+}
+
+test("walks both homes forwards and backwards with the switcher in the same place (CA-02)", async ({
+  page,
+}) => {
+  await expectHomeFocusOrder(page)
 })
 
 test("reaches every control by keyboard with a visible focus (CA-11)", async ({ page }) => {
@@ -73,6 +105,10 @@ test.describe("without JavaScript", () => {
     await page.getByRole("link", { name: "Português" }).click()
     await expect(page).toHaveURL(/\/pt-br$/)
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Alfredo - Portfolio")
+  })
+
+  test("walks both homes in the same order (CA-02)", async ({ page }) => {
+    await expectHomeFocusOrder(page)
   })
 })
 

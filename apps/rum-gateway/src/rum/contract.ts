@@ -8,7 +8,23 @@ export const RUM_SCOPE = { name: "portfolio.web.rum", version: "1" } as const
 const RESERVED_ENV = "deployment.environment"
 
 const SERVICE_NAME = "portfolio-web"
-const ROUTES = new Set(["home_en", "home_pt_br", "not_found"])
+const ROUTES = new Set([
+  "home_en",
+  "home_pt_br",
+  "not_found",
+  "about_en",
+  "about_pt_br",
+  "experience_en",
+  "experience_pt_br",
+  "projects_en",
+  "projects_pt_br",
+  "blog_en",
+  "blog_pt_br",
+  "blog_post_en",
+  "blog_post_pt_br",
+  "contact_en",
+  "contact_pt_br",
+])
 const VITAL_NAMES = new Set(["LCP", "INP", "CLS"])
 const VITAL_RATINGS = new Set(["good", "needs-improvement", "poor"])
 const ERROR_TYPES = new Set(["error", "unhandledrejection", "resource"])

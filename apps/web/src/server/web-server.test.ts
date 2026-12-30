@@ -21,8 +21,10 @@ import { pathToFileURL } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
+import type { SitePages } from "../i18n/routes.ts"
 import { createWebHandler, type MiddlewareHandler } from "./app.ts"
 import { loadWebConfig, type WebConfig } from "./config.ts"
+import { readPages } from "./pages.ts"
 import { serveWeb } from "./process.ts"
 
 const APP = resolve(import.meta.dirname, "../..")
@@ -50,6 +52,7 @@ const SERVICE_KEYS = [
 
 let clientDir: string
 let entry: { handler: MiddlewareHandler }
+let pages: SitePages
 
 beforeAll(async () => {
   const outDir = join(OUT, "node")
@@ -69,6 +72,7 @@ beforeAll(async () => {
     stdio: "pipe",
   })
   clientDir = join(outDir, "client")
+  pages = readPages(join(outDir, "server"))
   const entryUrl = pathToFileURL(join(outDir, "server", "entry.mjs")).href
   entry = (await import(entryUrl)) as { handler: MiddlewareHandler }
 }, 180_000)
@@ -148,6 +152,7 @@ const withServer = async (
     config,
     clientDir,
     middlewareHandler: entry.handler,
+    pages,
     installSignals: false,
   })
   try {
@@ -249,6 +254,14 @@ describe("web server on a Unix socket", () => {
         expect(robots.headers["x-robots-tag"]).toBe("noindex")
       })
     }
+  })
+
+  it("answers the 404 for registered paths without a page and never serves the page list", async () => {
+    await withServer("production", async (socket) => {
+      for (const path of ["/about", "/pt-br/sobre", "/blog", "/contact", "/pages.json"]) {
+        expect((await request(socket, path)).status, path).toBe(404)
+      }
+    })
   })
 
   it("serves hashed assets with immutable caching and correct MIME types", async () => {
@@ -396,6 +409,7 @@ describe("web server on a Unix socket", () => {
         config,
         clientDir,
         middlewareHandler: entry.handler,
+        pages,
         isReady: () => false,
       })
     )
@@ -428,6 +442,7 @@ describe("web server on a Unix socket", () => {
       config,
       clientDir,
       middlewareHandler: entry.handler,
+      pages,
       installSignals: false,
     })
     try {
@@ -453,6 +468,7 @@ describe("web server on a Unix socket", () => {
         config,
         clientDir,
         middlewareHandler: entry.handler,
+        pages,
         installSignals: false,
       })
     ).rejects.toThrow("WEB_SOCKET_PATH is in use by another process")
@@ -485,6 +501,7 @@ describe("web server on a Unix socket", () => {
       config: { ...config, listen: { kind: "socket", path: stale } },
       clientDir,
       middlewareHandler: entry.handler,
+      pages,
       installSignals: false,
     })
     await closeHttpServer(restarted.server)
@@ -506,7 +523,7 @@ describe("web server on a Unix socket", () => {
     chmodSync(index, 0o000)
     const config = configFor("production", socket)
     const server = http.createServer(
-      createWebHandler({ config, clientDir: directory, middlewareHandler: entry.handler })
+      createWebHandler({ config, clientDir: directory, middlewareHandler: entry.handler, pages })
     )
     await new Promise<void>((resolveListen, rejectListen) => {
       server.once("error", rejectListen)
@@ -636,7 +653,7 @@ describe("web process shutdown", () => {
               return entry.handler(req, res)
             }
           : entry.handler
-      await serveWeb({ config: effective, clientDir: ${JSON.stringify(clientDirOverride)}, middlewareHandler: handler })
+      await serveWeb({ config: effective, clientDir: ${JSON.stringify(clientDirOverride)}, middlewareHandler: handler, pages: ${JSON.stringify(pages)} })
     `
     const nodeArgs = ["--input-type=module", "-e", code]
     const child = lowFdLimit
@@ -804,6 +821,7 @@ describe("web process shutdown", () => {
       config,
       clientDir,
       middlewareHandler: slowHandler,
+      pages,
       installSignals: false,
       processRef,
     })
@@ -856,6 +874,7 @@ describe("web process shutdown", () => {
       config,
       clientDir,
       middlewareHandler: entry.handler,
+      pages,
       installSignals: false,
       processRef,
     })

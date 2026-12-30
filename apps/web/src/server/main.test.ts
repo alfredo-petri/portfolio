@@ -7,6 +7,7 @@ import {
   readdirSync,
   readlinkSync,
   rmSync,
+  writeFileSync,
 } from "node:fs"
 import http from "node:http"
 import { tmpdir } from "node:os"
@@ -221,6 +222,26 @@ describe("web process entrypoint src/server/main.ts", () => {
       main.kill("SIGTERM")
       expect(await exited).toEqual({ code: 0, signal: null })
       expect(stderr()).toBe("")
+      expect(existsSync(socket)).toBe(false)
+    } finally {
+      if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+      rmSync(socket, { force: true })
+    }
+  }, 20_000)
+
+  it("exits 1 before listening when the page list does not match the registry", async () => {
+    const socket = join(SOCKETS, "pages.sock")
+    const serverDir = mkdtempSync(join(TMP, "server-"))
+    const pages = JSON.parse(readFileSync(join(OUT, "server", "pages.json"), "utf8")) as {
+      home: Record<string, string>
+    }
+    pages.home.en = "/pt-br/sobre"
+    writeFileSync(join(serverDir, "pages.json"), JSON.stringify(pages))
+    const { child: main, stderr } = launchMain(socket, { TEST_WEB_SERVER_DIR: serverDir })
+    try {
+      const code = await new Promise<number | null>((resolveExit) => main.once("exit", resolveExit))
+      expect(code).toBe(1)
+      expect(stderr()).toContain("Invalid dist/server/pages.json")
       expect(existsSync(socket)).toBe(false)
     } finally {
       if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")

@@ -899,6 +899,34 @@ describe(
         if (service === "api" || service === "worker") {
           assert.match(listing, /migrations/)
         }
+        if (service === "web") {
+          // CA-17/RX3: the server reads the list written by the build; the image has no content/.
+          // Without -L, find also reports a link with that name, even a broken one.
+          const pages = docker([
+            "run",
+            "--rm",
+            "--read-only",
+            "--entrypoint",
+            "sh",
+            ref,
+            "-ec",
+            [
+              "for root in /app /src; do if [ -e $root ]; then find $root -name node_modules -prune -o -name content -print; fi; done",
+              "test -f /app/dist/server/pages.json",
+              "test ! -L /app/dist/server/pages.json",
+              "cat /app/dist/server/pages.json",
+            ].join("; "),
+          ]).stdout
+          // Any path found above comes before the list and makes this parse fail.
+          assert.deepEqual(JSON.parse(pages), {
+            home: { en: "/", "pt-BR": "/pt-br" },
+            about: {},
+            experience: {},
+            projects: {},
+            blog: {},
+            contact: {},
+          })
+        }
         if (service === "operations") {
           const tools = docker([
             "run",

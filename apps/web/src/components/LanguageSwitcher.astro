@@ -1,21 +1,26 @@
 ---
+import type { LanguageTarget } from "@/i18n/language-target"
 import { t } from "@/i18n/messages"
-import { type Locale, localizePath, LOCALES, type RouteId } from "@/i18n/routes"
+import type { Locale } from "@/i18n/routes"
 
 interface Props {
   locale: Locale
-  routeId: RouteId
+  target: LanguageTarget
+  /** ID of the text that says that this page has no translation. */
+  describedBy?: string | undefined
 }
 
-const { locale, routeId } = Astro.props
-const target = LOCALES.find((other) => other !== locale) ?? locale
+const { locale, target, describedBy } = Astro.props
+const LABELS = { home: "language.switchToHome", blog: "language.switchToBlog" } as const
+const label = target.exit ? LABELS[target.exit] : "language.switchTo"
 ---
 
 <a
-  href={localizePath(routeId, target)}
-  hreflang={target}
-  lang={target}
+  href={target.href}
+  hreflang={target.locale}
+  lang={target.locale}
+  aria-describedby={describedBy}
   class="text-muted-foreground hover:text-foreground rounded-md px-2 py-1 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-foreground"
 >
-  {t(locale, "language.switchTo")}
+  {t(locale, label)}
 </a>

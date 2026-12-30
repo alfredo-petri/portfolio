@@ -5,8 +5,9 @@ import { pipeline } from "node:stream"
 
 import { CANONICAL_ORIGIN } from "@portfolio/runtime-config"
 
-import { LOCALES, localizePath } from "../i18n/routes.ts"
+import type { SitePages } from "../i18n/routes.ts"
 import type { WebConfig } from "./config.ts"
+import { sitemap, sitemapIndex } from "./sitemap.ts"
 
 export type MiddlewareHandler = (
   req: IncomingMessage,
@@ -18,19 +19,13 @@ export type WebHandlerOptions = {
   config: WebConfig
   clientDir: string
   middlewareHandler: MiddlewareHandler
+  pages: SitePages
   isReady?: () => boolean
 }
 
 const HTML_CACHE = "public, max-age=60"
 const ASSET_CACHE = "public, max-age=31536000, immutable"
 const SHORT_CACHE = "public, max-age=60"
-const XML_HEADER = '<?xml version="1.0" encoding="UTF-8"?>'
-const SITEMAP_NAMESPACES =
-  'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" ' +
-  'xmlns:news="http://www.google.com/schemas/sitemap-news/0.9" ' +
-  'xmlns:xhtml="http://www.w3.org/1999/xhtml" ' +
-  'xmlns:image="http://www.google.com/schemas/sitemap-image/1.1" ' +
-  'xmlns:video="http://www.google.com/schemas/sitemap-video/1.1"'
 
 const MIME_TYPES: Readonly<Record<string, string>> = {
   ".html": "text/html; charset=utf-8",
@@ -55,13 +50,6 @@ const MIME_TYPES: Readonly<Record<string, string>> = {
   ".map": "application/json; charset=utf-8",
 }
 
-const escapeXml = (value: string): string =>
-  value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-
 const isIndexable = (config: WebConfig): boolean =>
   config.runtimeEnv === "production" && config.deploymentEnvironment === "production"
 
@@ -71,23 +59,6 @@ const robotsTxt = (site: URL, indexable: boolean): string =>
   indexable
     ? `User-agent: *\nAllow: /\n\nSitemap: ${new URL("sitemap-index.xml", site).href}\n`
     : "User-agent: *\nDisallow: /\n"
-
-const sitemapIndex = (site: URL): string =>
-  `${XML_HEADER}<sitemapindex ${SITEMAP_NAMESPACES}><sitemap><loc>${escapeXml(
-    new URL("sitemap-0.xml", site).href
-  )}</loc></sitemap></sitemapindex>`
-
-const sitemap = (site: URL): string => {
-  const entries = LOCALES.map((locale) => {
-    const loc = new URL(localizePath("home", locale), site).href
-    const alternates = LOCALES.map((other) => {
-      const href = new URL(localizePath("home", other), site).href
-      return `<xhtml:link rel="alternate" hreflang="${other}" href="${escapeXml(href)}"/>`
-    }).join("")
-    return `<url><loc>${escapeXml(loc)}</loc>${alternates}</url>`
-  }).join("")
-  return `${XML_HEADER}<urlset ${SITEMAP_NAMESPACES}>${entries}</urlset>`
-}
 
 type ParsedPath = { pathname: string } | { malformed: true } | { traversal: true }
 
@@ -176,6 +147,7 @@ export const createWebHandler = ({
   config,
   clientDir,
   middlewareHandler,
+  pages,
   isReady = () => true,
 }: WebHandlerOptions): ((req: IncomingMessage, res: ServerResponse) => void) => {
   const root = resolve(clientDir)
@@ -295,7 +267,7 @@ export const createWebHandler = ({
         res,
         200,
         { "content-type": "application/xml; charset=utf-8", "cache-control": SHORT_CACHE },
-        pathname === "/sitemap-index.xml" ? sitemapIndex(site) : sitemap(site),
+        pathname === "/sitemap-index.xml" ? sitemapIndex(site) : sitemap(site, pages),
         method
       )
       return

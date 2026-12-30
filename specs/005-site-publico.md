@@ -1,10 +1,10 @@
 # 005 — Site público
 
-**Aprovação pendente de revisão final.** Etapa P4: Home, Sobre, Experiência, Projetos, Blog, Contato, mídia no R2, SEO e navegação por ID entre idiomas. Base: `main` em `61d4b95e`. Esta spec não autoriza implementação, merge, publicação de conteúdo, deploy, DNS, bucket nem credencial.
+**Aprovada em 2026-12-28**, com o plano em fatias e as emendas à spec 004 ([registro da revisão final](https://github.com/alfredo-petri/portfolio/pull/39#issuecomment-8172179436)). Etapa P4: Home, Sobre, Experiência, Projetos, Blog, Contato, mídia no R2, SEO e navegação por ID entre idiomas. Base: `main` em `61d4b95e`. A aprovação autoriza implementar as fatias. Não autoriza publicação de conteúdo, deploy, DNS, bucket nem credencial.
 
 **Bibliotecas lidas nas tags:** [Scriptum v0.7.0](https://github.com/alfredo-petri/scriptum/tree/v0.7.0/docs) e [Morpheus v0.9.0](https://github.com/alfredo-petri/morpheus/tree/v0.9.0/docs). Onde um guia interno discorda da tag, vale a tag ([divergências](#divergências-encontradas)).
 
-O proprietário definiu as [escolhas da P4](#decisões-da-p4). A aprovação final abrange a spec, o plano e as [emendas à spec 004](#emendas-propostas-à-spec-004), incluindo o canal local de leitura entre web e API e o quinto login no banco.
+O proprietário definiu as [escolhas da P4](#decisões-da-p4). A aprovação final abrangeu a spec, o plano e as [emendas à spec 004](#emendas-propostas-à-spec-004), incluindo o canal local de leitura entre web e API e o quinto login no banco.
 
 ## 1. Contexto, objetivos e limites
 
@@ -731,6 +731,8 @@ Na promoção e no rollback, observar o HTML efetivamente servido, inclusive SSR
 
 ### Emendas propostas à spec 004
 
+Aprovadas com esta spec ([registro](https://github.com/alfredo-petri/portfolio/pull/39#issuecomment-8172179436)). Cada fatia aplica as suas.
+
 | Seção | Texto vigente | Emenda |
 | --- | --- | --- |
 | 2 | Morpheus e Scriptum não entram nas imagens | O Scriptum passa a ser dependência de execução, fixada pela tag v0.7.0, em web (só blocos e renderer) e API. Fica instalado, sem uso, na imagem do worker, por `packages/db`. Operações e gateway não o recebem |
@@ -928,7 +930,7 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 
 As naturezas de teste de cada fatia são as das linhas dela na matriz.
 
-**Após revisão e aprovação final da spec e do plano:** P4a e P4e podem começar em paralelo. A estrutura das páginas e os ensaios com dados fictícios independem da autorização dos textos reais. P4f aguarda a integração do PR #36; conferir o roteiro integrado antes de estendê-lo. O #41 já integra a base de P4r e P4h.
+**Com a spec e o plano aprovados:** P4a e P4e podem começar em paralelo. A estrutura das páginas e os ensaios com dados fictícios independem da autorização dos textos reais. P4f aguarda a integração do PR #36; conferir o roteiro integrado antes de estendê-lo. O #41 já integra a base de P4r e P4h.
 
 **Em paralelo:** (1) P4a → P4r → P4b e P4c → P4d; (2) P4f → P4g → P4h e P4q; (3) P4e. P4n pode começar após P4h. P4i espera a estrutura da P4d, inclusive Contato, e a conclusão de P4e, P4h e P4q. Depois de P4i, P4l e P4j podem avançar juntas.
 
@@ -1001,7 +1003,7 @@ Experiência em página própria e perfil, experiência e projetos em arquivos a
 
 ## Decisões da P4
 
-**D1. Blog dinâmico.** O proprietário escolheu o blog sem novo build e incluiu as [emendas à P3](#emendas-propostas-à-spec-004) na revisão final. A implementação aguarda a aprovação da spec e do plano. A web só lê publicações pelo canal interno; os logins da API e do backup podem ler rascunhos no banco. A P4 acrescenta um quinto login para edição. Guardar os originais: publicações posteriores ao backup podem se perder e o blog fica fechado até a [conferência](#conferência-depois-de-restaurar).
+**D1. Blog dinâmico.** O proprietário escolheu o blog sem novo build e incluiu as [emendas à P3](#emendas-propostas-à-spec-004) na revisão final. A spec e o plano foram [aprovados](https://github.com/alfredo-petri/portfolio/pull/39#issuecomment-8172179436). A web só lê publicações pelo canal interno; os logins da API e do backup podem ler rascunhos no banco. A P4 acrescenta um quinto login para edição. Guardar os originais: publicações posteriores ao backup podem se perder e o blog fica fechado até a [conferência](#conferência-depois-de-restaurar).
 
 **D2. Mídia.** Usar `media.alfredopetri.dev.br`. Antes de ativar P4m, concluir o provisionamento autorizado do bucket público separado do backup, credencial exclusiva e DNS; verificar HTTPS, leitura, CORS, cache e isolamento das escritas conforme RM1–6. O upload já torna o arquivo público. Retirar o artigo não o apaga; após a remoção, o cache pode servi-lo por até 24 h.
 
