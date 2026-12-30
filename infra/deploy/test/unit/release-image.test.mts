@@ -162,6 +162,8 @@ const installed = async (
     draining?: boolean
     down?: boolean
     diverging?: boolean
+    // The service whose retired slot still has its stopped container, as when its removal failed.
+    leftover?: Service
     // What happened to the images and containers after they were recorded.
     change?: (world: World) => void
   } = {}
@@ -181,6 +183,14 @@ const installed = async (
       otherDigest: PREVIOUS,
       generation: 2,
     })
+  }
+  if (options.leftover) {
+    const service = options.leftover
+    addContainer(world, `${service}-retired`, addImage(world, service, PREVIOUS), "exited", {
+      "com.docker.compose.service": service,
+    })
+    const { b } = (await store.readService(service)).slots
+    await store.saveSlot({ ...b, containerId: `${service}-retired` })
   }
   if (draining) {
     const { a } = (await store.readService("web")).slots
@@ -291,6 +301,28 @@ describe("the image that a promotion starts (CA-40)", () => {
       assert.equal(after.b.state, "retired")
       assert.equal(after.b.retirementBlockedAt, undefined, "no operation is left unfinished")
       assert.equal(refused.recorded().at(-1), include)
+    }
+    await Promise.all([promote("web"), promote("worker")])
+  })
+
+  it("is refused after the cleanup that every promotion starts with, which keeps the way back", async (t) => {
+    const promote = async (service: "web" | "worker") => {
+      const world = newWorld()
+      addImage(world, service, REQUESTED, TEST_CONTENT)
+      const { run, calls, recorded, slotsOf } = await installed(t, world, { leftover: service })
+      const before = await slotsOf(service)
+      const include = recorded().at(-1)
+      const { status, message } = await run(["promote", service, REQUESTED])
+      assert.equal(status, 1)
+      assert.match(message, /has test content/)
+      // Only the stopped container of the retired slot goes away.
+      const changes = calls().filter((call) => CHANGES.test(call))
+      assert.deepEqual([...new Set(changes)], [`rm -v ${service}-retired`])
+      const after = await slotsOf(service)
+      assert.deepEqual(after.a, before.a, "the active slot keeps its container and digest")
+      assert.deepEqual([after.b.state, after.b.digest], ["retired", PREVIOUS])
+      assert.equal(after.b.retirementBlockedAt, undefined)
+      assert.equal(recorded().at(-1), include)
     }
     await Promise.all([promote("web"), promote("worker")])
   })
