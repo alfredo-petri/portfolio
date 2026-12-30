@@ -133,7 +133,7 @@ export interface RumProof {
   readonly requestedUrl: Text
   /** Messages of the page itself that the endpoint of the RUM accepts, by its own contract. */
   readonly sent: number
-  /** Messages to it that break that contract, of any document of the visit. */
+  /** Any other request that is not a read, of any document of the visit. */
   readonly refused: number
   /** The version and the commit that it says, as in the page. */
   readonly build: Text

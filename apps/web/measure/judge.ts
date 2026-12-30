@@ -231,7 +231,9 @@ const rumProblems = (
     const broken =
       proof.refused === 0
         ? []
-        : [`RUM ${scenario.id}: ${proof.refused} messages break the contract of its endpoint`]
+        : [
+            `RUM ${scenario.id}: ${proof.refused} requests are neither a read nor a message that its endpoint accepts`,
+          ]
     if (!(proof.sent >= 1)) return [...broken, `RUM ${scenario.id}: it did not start`]
     const checks: [string, unknown, string][] = [
       ["address", proof.requestedUrl, urlOf(bases, scenario)],

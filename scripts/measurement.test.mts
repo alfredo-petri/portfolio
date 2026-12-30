@@ -473,7 +473,8 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     assert.deepEqual(
       broken.problems,
       ["en", "pt-BR"].map(
-        (locale) => `RUM real home ${locale} light: 2 messages break the contract of its endpoint`
+        (locale) =>
+          `RUM real home ${locale} light: 2 requests are neither a read nor a message that its endpoint accepts`
       )
     )
     for (const refused of [undefined, null, -1, "0"]) {

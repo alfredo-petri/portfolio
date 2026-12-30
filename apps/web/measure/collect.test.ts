@@ -184,12 +184,31 @@ describe("wait for what the RUM sends", () => {
     readonly body?: string | null
     /** Who sends it: the page, one of its frames, a worker or the browser for a new document. */
     readonly from?: "frame" | "worker" | "document"
+    /** When its headers come, which are read apart from it. */
+    readonly read?: Promise<unknown>
+  }
+  /** What the browser says of the document of the visit, unless it is the planned one. */
+  interface Opened {
+    readonly status?: number
+    readonly url?: string
+    readonly redirectedFrom?: object
+    /** What happens to the document once it is there. */
+    readonly then?: (tell: (event: string, value: object) => void) => void
+    /** The question for the workers, which is the last one. */
+    readonly asked?: () => Promise<unknown>
   }
 
   /** A browser that opens nothing: its page only says when it was left, and which build it is of. */
-  const page = (left: () => Promise<void>, version: string | null = said) => {
+  const page = (
+    left: () => Promise<void>,
+    version: string | null = said,
+    opened: Opened | null = {}
+  ) => {
     const main = {}
     const targets = new EventEmitter()
+    const session = new EventEmitter()
+    const windows = new EventEmitter()
+    const shown = { id: "main", loaderId: "1", url: opened?.url ?? url }
     const goOn = vi.fn(() => Promise.resolve())
     const abort = vi.fn(() => Promise.resolve())
     let answer: ((sent: Sent) => Promise<void>) | undefined
@@ -202,7 +221,10 @@ describe("wait for what the RUM sends", () => {
           const request = {
             url: () => sent.url ?? "http://127.0.0.1:1/rum/v1/traces",
             method: () => sent.method ?? "POST",
-            allHeaders: () => Promise.resolve({ "content-type": "application/json", ...headers }),
+            allHeaders: async () => {
+              await sent.read
+              return { "content-type": "application/json", ...headers }
+            },
             postDataBuffer: () => (body === null ? null : Buffer.from(body)),
             serviceWorker: () => null,
             frame: () => {
@@ -220,13 +242,31 @@ describe("wait for what the RUM sends", () => {
         Promise.resolve({
           mainFrame: () => main,
           context: () => context,
-          goto: () => answer?.({ url: "http://127.0.0.1:1/", from: "document" }),
+          goto: async () => {
+            await answer?.({ url, method: "GET", from: "document" })
+            session.emit("Page.frameNavigated", { frame: shown })
+            opened?.then?.((event, value) => session.emit(event, value))
+            if (!opened) return null
+            const { status = 200, redirectedFrom = null } = opened
+            return {
+              status: () => status,
+              url: () => shown.url,
+              request: () => ({ redirectedFrom: () => redirectedFrom }),
+            }
+          },
           evaluate: () => left().then(() => ({ version })),
         }),
       newCDPSession: () =>
-        Promise.resolve({
-          send: () => Promise.resolve({ targetInfo: { browserContextId: "own" } }),
-        }),
+        Promise.resolve(
+          Object.assign(session, {
+            send: () =>
+              Promise.resolve({
+                targetInfo: { browserContextId: "own" },
+                frameTree: { frame: shown },
+              }),
+          })
+        ),
+      on: (name: string, listener: (value: unknown) => void) => windows.on(name, listener),
       browser: () => browser,
       once: () => undefined,
       close,
@@ -236,14 +276,18 @@ describe("wait for what the RUM sends", () => {
       newBrowserCDPSession: () =>
         Promise.resolve(
           Object.assign(targets, {
-            send: () => Promise.resolve({}),
+            send: (method: string) =>
+              method === "Target.getTargets"
+                ? (opened?.asked?.() ?? Promise.resolve({}))
+                : Promise.resolve({}),
             detach: () => Promise.resolve(),
           })
         ),
     } as unknown as Browser
     const work = (type: string) =>
       targets.emit("Target.targetCreated", { targetInfo: { type, browserContextId: "own" } })
-    return { browser, close, fulfill, abort, goOn, work, send: (sent: Sent = {}) => answer?.(sent) }
+    const send = (sent: Sent = {}) => answer?.(sent)
+    return { browser, close, fulfill, abort, goOn, work, windows, send }
   }
   const tick = async () => {
     for (let turn = 0; turn < 20; turn++) await Promise.resolve()
@@ -281,6 +325,8 @@ describe("wait for what the RUM sends", () => {
       "a query": { url: `${address}?key=SENTINEL-7c1e90` },
       "an empty query": { url: `${address}?` },
       "a fragment": { url: `${address}#x` },
+      "a type that only starts like it": { headers: { "content-type": "application/jsonx" } },
+      "a type after another": { headers: { "content-type": "text/plain; application/json" } },
       "no type": { headers: { "content-type": "" } },
       "another type": { headers: { "content-type": "text/plain" } },
       "another origin": { headers: { origin: "http://127.0.0.1:2" } },
@@ -325,6 +371,9 @@ describe("wait for what the RUM sends", () => {
     for (const messages of [
       [good],
       [{ headers: { origin: "http://127.0.0.1:1" } }],
+      // The gateway takes them for the same type.
+      [{ headers: { "content-type": "application/json; charset=utf-8" } }],
+      [{ headers: { "content-type": " Application/JSON ;charset=utf-8" } }],
       [{ method: "GET", body: null }, good],
       [{ method: "GET", url: `${address}?` }, good],
     ]) {
@@ -367,14 +416,159 @@ describe("wait for what the RUM sends", () => {
     }
     const gone = page(async () => {
       await gone.send()
-      await gone.send({ url: "http://127.0.0.1:1/other", from: "document" })
+      await gone.send({ url: "http://127.0.0.1:1/other", method: "GET", from: "document" })
     })
     const proving = collectRum(gone.browser, "x", urlOf(), undefined, 2_000)
     proving.catch(() => undefined)
     await vi.advanceTimersByTimeAsync(2_000)
     await expect(proving).rejects.toThrow("the page tried to go to another document")
     // The first one goes on, and the other never leaves the page.
-    expect([gone.goOn.mock.calls.length, gone.abort.mock.calls.length]).toEqual([1, 1])
+    expect(gone.goOn).toHaveBeenCalledOnce()
+    // With another code, the browser would leave it for a page of its own that tells the error.
+    expect(gone.abort).toHaveBeenCalledExactlyOnceWith("aborted")
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  /** How the visit ends when its page sends a good message, with another document or another event. */
+  const endOf = async (
+    opened: Opened | null,
+    left?: (visited: ReturnType<typeof page>) => void
+  ) => {
+    vi.useFakeTimers()
+    const visited: ReturnType<typeof page> = page(
+      async () => {
+        await visited.send()
+        left?.(visited)
+      },
+      said,
+      opened
+    )
+    const proving = collectRum(visited.browser, "x", urlOf(), undefined, 2_000).catch(
+      (error: unknown) => (error as Error).message
+    )
+    await vi.advanceTimersByTimeAsync(2_000)
+    const end = await proving
+    expect(visited.close).toHaveBeenCalledOnce()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.useRealTimers()
+    return end
+  }
+
+  it("gives credit only to the document that the address of the visit answers by itself", async () => {
+    const own = "the page did not answer 200 by itself at its address"
+    for (const opened of [
+      null,
+      ...[503, 404, 204, 304, 201].map((status) => ({ status })),
+      { url: `${url}?fallback=1` },
+      { url: `${url}?fallback=1`, redirectedFrom: {} },
+      // Sent to itself, where only the way is another one.
+      { redirectedFrom: {} },
+    ]) {
+      expect(await endOf(opened), JSON.stringify(opened)).toBe(own)
+    }
+    const changed = (address: string, frameId = "main"): Opened => ({
+      then: (tell) => tell("Page.navigatedWithinDocument", { frameId, url: address }),
+    })
+    for (const address of [`${url}?other`, `${url}#other`]) {
+      expect(await endOf(changed(address))).toBe("the page changed its address")
+    }
+    const another = (frame: object): Opened => ({
+      then: (tell) => tell("Page.frameNavigated", { frame: { url, loaderId: "2", ...frame } }),
+    })
+    // It says the same address, and needed no request.
+    expect(await endOf(another({ id: "main" }))).toBe("the page tried to go to another document")
+    expect(
+      await endOf({}, ({ windows }) => {
+        const other = new EventEmitter()
+        windows.emit("page", other)
+        other.emit("close")
+      })
+    ).toBe("a window closed, and may have sent something")
+    for (const opened of [
+      {},
+      changed(url),
+      changed(`${url}?other`, "frame"),
+      another({ id: "frame", parentId: "main" }),
+    ]) {
+      expect(await endOf(opened)).toEqual(one)
+    }
+    // A window that stays is only another document.
+    expect(await endOf({}, ({ windows }) => windows.emit("page", new EventEmitter()))).toEqual(one)
+  })
+
+  it("stops any request that is not a read, wherever it goes and whoever makes it", async () => {
+    vi.useFakeTimers()
+    const endpoint = "http://127.0.0.1:1/rum/v1/traces"
+    for (const sent of [
+      { url: `${url}hop` },
+      { url: `${url}/rum/v1/traces` },
+      { url: `${url}RUM/v1/traces` },
+      { url: "http://127.0.0.1:2/rum/v1/traces" },
+      { url: `${url}hop`, from: "frame" as const },
+      { url: `${url}hop`, from: "worker" as const },
+      { url: `${url}hop`, from: "document" as const },
+      ...["PUT", "PATCH", "DELETE", "OPTIONS"].map((method) => ({ url: endpoint, method })),
+    ]) {
+      for (const isFirst of [true, false]) {
+        const visited = page(async () => {
+          for (const message of isFirst ? [sent, {}] : [{}, sent]) await visited.send(message)
+        })
+        const proving = collectRum(visited.browser, "x", urlOf(), undefined, 2_000)
+        await vi.advanceTimersByTimeAsync(2_000)
+        const label = `${JSON.stringify(sent)} ${isFirst}`
+        expect(await proving, label).toEqual({ ...one, refused: 1 })
+        expect(visited.abort, label).toHaveBeenCalledExactlyOnceWith("aborted")
+        // Only the document of the visit went on.
+        expect(visited.goOn, label).toHaveBeenCalledOnce()
+        expect(visited.fulfill, label).toHaveBeenCalledOnce()
+      }
+    }
+    const reading = page(async () => {
+      for (const method of ["GET", "HEAD"]) await reading.send({ url: `${url}x.js`, method })
+      await reading.send()
+    })
+    const proving = collectRum(reading.browser, "x", urlOf(), undefined, 2_000)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(await proving).toEqual(one)
+    expect([reading.goOn.mock.calls.length, reading.abort.mock.calls.length]).toEqual([3, 0])
+  })
+
+  it("takes what was sent until the wait ended, and nothing after it", async () => {
+    vi.useFakeTimers()
+    // The question for the workers takes a while, in which the page still sends.
+    let reply: (value: unknown) => void = () => {}
+    const asked = vi.fn(() => new Promise((resolve) => (reply = resolve)))
+    const late = page(() => Promise.resolve(late.send()), said, { asked })
+    const proving = collectRum(late.browser, "x", urlOf(), undefined, 2_000)
+    await vi.advanceTimersByTimeAsync(500)
+    expect(asked).toHaveBeenCalledOnce()
+    for (const sent of [{}, { body: "x" }, { url: `${url}hop` }]) await late.send(sent)
+    reply({})
+    await tick()
+    expect(await proving).toEqual(one)
+
+    // One that started before the limit counts, also when it is read after it.
+    for (const [sent, wanted] of [
+      [{ body: "x" }, { ...one, refused: 1 }],
+      [{}, { ...one, sent: 2 }],
+    ] as const) {
+      let read: (value: unknown) => void = () => {}
+      const slow = page(() => Promise.resolve(slow.send()))
+      const waiting = collectRum(slow.browser, "x", urlOf(), undefined, 400)
+      await vi.advanceTimersByTimeAsync(399)
+      void slow.send({ ...sent, read: new Promise((resolve) => (read = resolve)) })
+      await vi.advanceTimersByTimeAsync(100)
+      read(undefined)
+      await tick()
+      expect(await waiting).toEqual(wanted)
+    }
+    // And one that never can be read is not a good one.
+    const lost = page(() => Promise.resolve(lost.send()))
+    const waiting = collectRum(lost.browser, "x", urlOf(), undefined, 400, 700)
+    await vi.advanceTimersByTimeAsync(399)
+    void lost.send({ read: new Promise(() => {}) })
+    await vi.advanceTimersByTimeAsync(701)
+    expect(await waiting).toEqual({ ...one, refused: 1 })
     expect(vi.getTimerCount()).toBe(0)
   })
 

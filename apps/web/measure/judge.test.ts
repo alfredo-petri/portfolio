@@ -702,7 +702,7 @@ describe("RUM of the measured pages (CA-35)", () => {
       [{ route: "home_en" }, "the route is not the expected one"],
       [{ requestedUrl: BASES.static }, "the address is not the expected one"],
       // Also with a good one beside it.
-      [{ refused: 1 }, "1 messages break the contract of its endpoint"],
+      [{ refused: 1 }, "1 requests are neither a read nor a message that its endpoint accepts"],
     ] as const) {
       expect(withRum(change)).toEqual([`RUM ${ID}: ${problem}`])
     }

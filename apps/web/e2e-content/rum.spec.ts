@@ -2,10 +2,11 @@
 // without a whole commit, sends nothing.
 import { once } from "node:events"
 import { readFileSync } from "node:fs"
-import { createServer } from "node:http"
+import { createServer, request as ask } from "node:http"
 import type { AddressInfo } from "node:net"
 import { resolve } from "node:path"
 
+import type { Browser } from "@playwright/test"
 import ts from "typescript"
 
 import { expect, test } from "../e2e/playwright-test"
@@ -94,6 +95,12 @@ test("takes only the messages that the endpoint of the RUM accepts", async ({ br
       ["the client alone", "", 1, 0],
       ["a valid one before it", "await send(payload())", 2, 0],
       ["a question before it", 'await fetch("/rum/v1/traces")', 1, 0],
+      [
+        "a type with its charset",
+        'await send(payload(), undefined, "application/json; charset=utf-8")',
+        2,
+        0,
+      ],
       ["a query", 'await send(payload(), "/rum/v1/traces?key=SENTINEL-7c1e90")', 1, 1],
       ["an empty query", 'await send(payload(), "/rum/v1/traces?")', 1, 1],
       ["another type", 'await send(payload(), undefined, "text/plain")', 1, 1],
@@ -239,5 +246,198 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
   } finally {
     server.closeAllConnections()
     server.close()
+  }
+})
+
+/**
+ * A page with the real client, and a barrier of its own between the browser and its server. The barrier
+ * lets through nothing but reads of this server, so a write that the visit fails to stop still arrives
+ * nowhere, and is counted.
+ */
+const guarded = async (browser: Browser) => {
+  const build = `1.2.3+${COMMIT}`
+  const state: {
+    script: string
+    answer: (address: string) => readonly [status: number, headers?: Record<string, string>]
+  } = { script: "", answer: () => [200] }
+  const arrived: string[] = []
+  const escaped: string[] = []
+  const listen = async (server: ReturnType<typeof createServer>) => {
+    server.listen(0, "127.0.0.1")
+    await once(server, "listening")
+    return (server.address() as AddressInfo).port
+  }
+  const server = createServer((request, response) => {
+    const address = request.url ?? ""
+    arrived.push(`${request.method} ${address}`)
+    if (address.endsWith(".ts")) {
+      response.writeHead(200, { "content-type": "text/javascript" }).end(compiled(address.slice(1)))
+      return
+    }
+    const [status, headers] = state.answer(address)
+    response
+      .writeHead(status, { "content-type": "text/html", ...headers })
+      .end(
+        address.startsWith("/frame")
+          ? "<!doctype html><title>frame</title>"
+          : `<!doctype html><title>x</title><meta name="version" content="${build}"><script type="module" src="/rum-client.ts"></script><h1>Page</h1><script type="module">${state.script}</script>`
+      )
+  })
+  const port = await listen(server)
+  const origin = `http://127.0.0.1:${port}`
+  const barrier = createServer((request, response) => {
+    const { origin: to, pathname, search } = new URL(request.url ?? "", "http://none")
+    if (request.method !== "GET" && request.method !== "HEAD") {
+      escaped.push(`${request.method} ${pathname}`)
+      request.resume()
+      const status = /^\/hop-(307|308)$/.exec(pathname)?.[1]
+      if (status) response.writeHead(Number(status), { location: `${origin}/rum/v1/traces` }).end()
+      else response.writeHead(204).end()
+      return
+    }
+    if (to !== origin) {
+      response.writeHead(403).end()
+      return
+    }
+    ask({ host: "127.0.0.1", port, path: pathname + search, method: request.method }, (answer) => {
+      response.writeHead(answer.statusCode ?? 502, answer.headers)
+      answer.pipe(response)
+    })
+      .on("error", () => response.destroy())
+      .end()
+  })
+  const proxy = { server: `http://127.0.0.1:${await listen(barrier)}`, bypass: "<-loopback>" }
+  const behind = {
+    newContext: (options: object) => browser.newContext({ ...options, proxy }),
+  } as unknown as Browser
+  return {
+    ...{ state, arrived, escaped, build, origin },
+    prove: () => collectRum(behind, "page", `${origin}/`, undefined, 2_000),
+    close: () => {
+      for (const one of [barrier, server]) {
+        one.closeAllConnections()
+        one.close()
+      }
+    },
+  }
+}
+
+test("gives no credit to a document that is not the one of the visit", async ({ browser }) => {
+  test.slow()
+  const { state, arrived, escaped, build, origin, prove, close } = await guarded(browser)
+  const own = { id: "page", requestedUrl: `${origin}/`, build, route: "home_en" }
+  const later = (code: string) =>
+    `addEventListener("pagehide", () => setTimeout(() => { ${code} }), { once: true })`
+  const frame = (address: string) =>
+    `const frame = document.createElement("iframe")
+    frame.src = "${address}"
+    document.body.append(frame)
+    await new Promise((resolve) => (frame.onload = resolve))`
+  try {
+    // The build and the route are the same in all of them.
+    const answers: [string, typeof state.answer][] = [
+      [
+        "sent to another address",
+        (address) => (address === "/" ? [302, { location: "/?fallback=1" }] : [200]),
+      ],
+      [
+        "sent to itself",
+        () => [
+          arrived.filter((entry) => entry === "GET /").length % 2 ? 302 : 200,
+          { location: "/" },
+        ],
+      ],
+      ["an error", () => [503]],
+      ["a page that is not there", () => [404]],
+      ["no document", () => [204]],
+    ]
+    for (const [name, answer] of answers) {
+      arrived.length = 0
+      state.answer = answer
+      await expect(prove(), name).rejects.toThrow()
+    }
+    state.answer = (address) => (address === "/frame-moved" ? [302, { location: "/frame" }] : [200])
+    for (const [name, script, message] of [
+      ["another address", 'history.pushState(null, "", "/?other")', "the page changed its address"],
+      [
+        "another address for a moment",
+        'history.replaceState(null, "", "/?other"); history.replaceState(null, "", "/")',
+        "the page changed its address",
+      ],
+      ["a fragment", 'location.hash = "other"', "the page changed its address"],
+      // Neither of them asks for anything.
+      [
+        "a document of its own",
+        later('location.href = URL.createObjectURL(new Blob(["y"], { type: "text/html" }))'),
+        "the page tried to go to another document",
+      ],
+      ["the one before it", later("history.back()"), "the page tried to go to another document"],
+    ] as const) {
+      state.script = script
+      await expect(prove(), name).rejects.toThrow(message)
+    }
+    // Nothing can stop what a window sends as it closes, so its page has no proof.
+    state.script = `const other = open("/frame")
+      await new Promise((resolve) => (other.onload = resolve))
+      other.close()`
+    await expect(prove()).rejects.toThrow("a window closed, and may have sent something")
+    // What is of the page, or of a frame of it, is no reason to refuse.
+    for (const [name, script] of [
+      ["the page alone", ""],
+      ["the same address again", 'history.replaceState(null, "", "/")'],
+      ["a frame", frame("/frame")],
+      ["a frame that is sent to another address", frame("/frame-moved")],
+    ] as const) {
+      state.script = script
+      expect(await prove(), name).toEqual({ ...own, sent: 1, refused: 0 })
+    }
+    expect(escaped).toEqual([])
+  } finally {
+    close()
+  }
+})
+
+test("lets only reads leave, and refuses any other request", async ({ browser }) => {
+  test.slow()
+  const { state, arrived, escaped, build, origin, prove, close } = await guarded(browser)
+  const own = { id: "page", requestedUrl: `${origin}/`, build, route: "home_en" }
+  const post = (address: string, method = "POST") =>
+    `await fetch(${JSON.stringify(address)}, { method: "${method}", body: "SENTINEL-7c1e90" }).catch(() => {})`
+  const form = (address: string, target: string) =>
+    `const form = document.createElement("form")
+    Object.assign(form, { method: "post", action: "${address}", target: "${target}" })
+    document.body.append(Object.assign(document.createElement("iframe"), { name: "inside" }), form)
+    form.submit()`
+  try {
+    for (const [name, script] of [
+      ["sent on with 307", post("/hop-307")],
+      ["sent on with 308", post("/hop-308")],
+      // After the good one of the client.
+      [
+        "sent on after it",
+        `addEventListener("pagehide", () => setTimeout(async () => { ${post("/hop-307")} }, 100), { once: true })`,
+      ],
+      ["the form of a frame, sent on", form("/hop-307", "inside")],
+      ["another path", post("/other")],
+      ["another way to write the endpoint", post(`${origin}//rum/v1/traces`)],
+      ["another server", post("http://127.0.0.1:1/rum/v1/traces")],
+      ["another method there", post("/rum/v1/traces", "PUT")],
+      ["another method", post("/other", "DELETE").replace(', body: "SENTINEL-7c1e90"', "")],
+    ] as const) {
+      state.script = script
+      const proof = await prove()
+      expect(escaped, name).toEqual([])
+      expect(proof, name).toEqual({ ...own, sent: 1, refused: 1 })
+    }
+    state.answer = (address) => (address === "/moved" ? [307, { location: "/read" }] : [200])
+    for (const method of ["GET", "HEAD"]) {
+      state.script = `await fetch("/moved", { method: "${method}" }); await fetch("/rum/v1/traces")`
+      arrived.length = 0
+      expect(await prove(), method).toEqual({ ...own, sent: 1, refused: 0 })
+      expect(arrived.filter((entry) => entry.endsWith("/read"))).toEqual([`${method} /read`])
+    }
+    expect(escaped).toEqual([])
+  } finally {
+    close()
   }
 })
