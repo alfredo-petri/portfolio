@@ -60,24 +60,41 @@ const rf1: Rf1Sample = {
 const size = { bytes: 9, gzip: 3, sha256: "a".repeat(64) }
 const told = (address: string) => addressOf("http://own", address)
 const own = (path: string) => told(`http://own${path}`)
-const runs = [
-  { frame: null, classic: 1, module: 1 },
-  { frame: own("/frame"), classic: 0, module: 1 },
-]
+const arrived = { address: own("/a.js"), from: [], sha256: size.sha256 }
+const moved = { ...arrived, from: [own("/b.js")] }
+const run = { address: own("/a.js#x"), file: arrived, classic: 1, module: 1 }
 const rf2: Rf2Sample = {
   id: scenario.id,
   requestedUrl: URL_OF,
   external: [
-    { ...{ address: own("/a.js"), from: [], received: 1, ...size }, runs },
+    { ...arrived, received: 1, ...size },
     // The browser had kept it, and it came by another way.
-    { ...{ address: own("/a.js"), from: [own("/b.js")], received: 0, ...size }, runs: [] },
+    { ...moved, received: 0, ...size },
   ],
   inline: [{ position: 0, type: "classic", runs: 1, ...size }],
-  added: [
-    { type: "module", address: NO_ADDRESS, frame: null, ...size },
-    { type: "classic", address: told("data:,1"), frame: own("/frame"), ...size },
-    { type: "classic", address: own("/frame"), frame: own("/frame"), ...size },
-    { type: "classic", address: told("blob:http://x/1"), frame: told("about:srcdoc"), ...size },
+  declared: [
+    { position: 2, type: "module", address: own("/a.js#x") },
+    { position: 3, type: "classic", address: told("bare") },
+  ],
+  documents: [
+    {
+      frame: null,
+      files: [run, { ...run, address: own("/a.js") }, { ...run, file: moved, classic: 0 }],
+      added: [{ type: "module", address: NO_ADDRESS, ...size }],
+    },
+    {
+      frame: own("/frame#x"),
+      files: [run],
+      added: [
+        { type: "classic", address: told("data:,1"), ...size },
+        { type: "classic", address: own("/frame"), ...size },
+      ],
+    },
+    {
+      frame: told("about:srcdoc"),
+      files: [],
+      added: [{ type: "classic", address: told("blob:http://x/1#y"), ...size }],
+    },
   ],
   inert: [{ position: 1, type: "application/ld+json", runs: 0, ...size }],
   missing: ["http://x/a.js", "bare", "data:,1", "blob:http://x/1", "about:x"].map(told),
@@ -152,6 +169,9 @@ describe("evidence that leaves the measurement", () => {
       const act = () => publicPage({ ...page, status: status as never }, scenario, URL_OF)
       expect(act).toThrow(/^a count is not a number$/)
     }
+    const inPage = (change: object) => ({
+      documents: rf2.documents.map((each, index) => (index === 0 ? { ...each, ...change } : each)),
+    })
     // A script that has another form ends the sample, with an error that does not say it.
     for (const change of [
       ...[
@@ -161,6 +181,7 @@ describe("evidence that leaves the measurement", () => {
         { kind: "own", sha256: null },
         { kind: "none", sha256: null },
         { kind: "blob", sha256: SECRET },
+        { kind: "blob", sha256: null },
         { kind: "data", sha256: "a".repeat(64) },
         SECRET,
         null,
@@ -175,24 +196,32 @@ describe("evidence that leaves the measurement", () => {
         const address = value as unknown as ScriptAddress
         return [
           { missing: [address] },
-          {
-            external: rf2.external.map((entry) => ({
-              ...entry,
-              runs: [{ frame: address, classic: 1, module: 0 }],
-            })),
-          },
-          { added: rf2.added.map((entry) => ({ ...entry, frame: address })) },
+          { declared: [{ position: 0, type: "module", address }] },
+          inPage({ files: [{ ...run, address }] }),
+          inPage({ files: [{ ...run, file: { ...arrived, address } }] }),
+          { documents: [...rf2.documents, { ...rf2.documents[1], frame: address }] },
         ]
       }),
-      // A file is never code that the page itself added, and there is a single page.
-      { added: [{ type: "classic", address: own("/a.js"), frame: null, ...size }] },
-      { external: rf2.external.map((entry) => ({ ...entry, runs: [...runs, ...runs] })) },
-      {
-        external: rf2.external.map((entry) => ({
-          ...entry,
-          runs: [{ frame: null, classic: 0, module: 0 }],
-        })),
-      },
+      // A file is never code that the page itself added.
+      inPage({ added: [{ type: "classic", address: own("/a.js"), ...size }] }),
+      inPage({ added: [{ type: SECRET, address: NO_ADDRESS, ...size }] }),
+      { declared: [{ position: 0, type: SECRET, address: own("/a.js") }] },
+      { declared: [{ position: SECRET, type: "module", address: own("/a.js") }] },
+      // Each run is of a single file that arrived.
+      inPage({ files: [{ ...run, file: { ...arrived, sha256: "b".repeat(64) } }] }),
+      inPage({ files: [{ ...run, file: { ...arrived, address: own("/c.js") } }] }),
+      inPage({ files: [{ ...run, file: { ...arrived, from: [own("/c.js")] } }] }),
+      inPage({ files: [{ ...run, file: { ...arrived, sha256: SECRET } }] }),
+      { external: [...rf2.external, ...rf2.external] },
+      inPage({ files: [run, run] }),
+      ...[{ classic: 0, module: 0 }, { classic: -1 }, { module: 0.5 }, { module: SECRET }].map(
+        (times) => inPage({ files: [{ ...run, ...times }] })
+      ),
+      // There is a single page, and a frame that ran nothing is not told.
+      { documents: [] },
+      { documents: rf2.documents.slice(1) },
+      { documents: [...rf2.documents, ...rf2.documents.slice(0, 1)] },
+      { documents: [...rf2.documents, { frame: own("/frame"), files: [], added: [] }] },
       { external: rf2.external.map((entry) => ({ ...entry, received: 0 })) },
       { external: rf2.external.map((entry) => ({ ...entry, sha256: SECRET })) },
       { unmeasured: [SECRET as never] },
@@ -203,13 +232,19 @@ describe("evidence that leaves the measurement", () => {
       expect(act).not.toThrow(SECRET)
     }
     // Neither what somebody adds to an address, nor to what ran.
-    const more = rf2.external.map((entry) => ({
-      ...entry,
-      [SECRET]: SECRET,
-      address: { ...entry.address, name: SECRET },
-      runs: entry.runs.map((each) => ({ ...each, name: SECRET })),
-    }))
-    expect(publicRf2({ ...rf2, external: more }, scenario, URL_OF)).toEqual(rf2)
+    const named = <T extends object>(value: T): T => ({ ...value, [SECRET]: SECRET })
+    const more = {
+      external: rf2.external.map((entry) => named({ ...entry, address: named(entry.address) })),
+      declared: rf2.declared.map((tag) => named({ ...tag, address: named(tag.address) })),
+      documents: rf2.documents.map((each) =>
+        named({
+          ...each,
+          files: each.files.map((one) => named({ ...one, file: named(one.file) })),
+          added: each.added.map((one) => named(one)),
+        })
+      ),
+    }
+    expect(publicRf2({ ...rf2, ...more }, scenario, URL_OF)).toEqual(rf2)
   })
 
   it("does not take a refused value for an expected one that looks like it", () => {

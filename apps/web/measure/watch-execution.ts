@@ -20,7 +20,13 @@ export interface ExecutedScript {
   /** How many times the engine began to evaluate it: 0 for one that the browser only read. */
   readonly times: number
   /** The document that it ran in. Two frames may have the same address. */
-  readonly context: number
+  readonly document: string
+}
+
+/** A request for a script: the document that asked, and each address that it went to, with its fragment. */
+export interface RequestedScript {
+  readonly document: string
+  readonly way: readonly string[]
 }
 
 /** Far above every budget. A body that does not fit is not given back, and refuses the sample. */
@@ -45,55 +51,63 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
   const session = await page.context().newCDPSession(page)
   const { frameTree } = await session.send("Page.getFrameTree")
   const main = frameTree.frame.id
-  /** The address of the document of each frame, and the world of its scripts. */
-  const addresses = new Map<string, string>()
-  const documents = new Map<string, number>()
+  /** The document that each frame has, by an identifier that the browser never uses again. */
+  const documents = new Map<string, { readonly loader: string; readonly address: string }>()
+  const documentOf = (frame: string) =>
+    documents.get(frame) ?? { loader: `none ${frame}`, address: "about:blank" }
   session.on("Page.frameNavigated", ({ frame }) => {
-    addresses.set(frame.id, frame.url)
+    documents.set(frame.id, {
+      loader: frame.loaderId,
+      address: frame.url + (frame.urlFragment ?? ""),
+    })
     changed()
   })
   await session.send("Page.enable")
 
-  const scripts = new Map<
-    string,
-    {
-      readonly owner: string
-      readonly document: string
-      readonly script: Omit<ExecutedScript, "frame" | "text" | "times">
-      readonly text: Promise<string | undefined>
-      times: number
-    }
-  >()
-  /** The ones of other worlds, as the ones of the measurement. */
-  const others = new Set<string>()
+  interface Script {
+    readonly owner: string
+    readonly address: string
+    readonly script: Omit<ExecutedScript, "frame" | "text" | "times">
+    readonly text: Promise<string | undefined>
+    times: number
+  }
+  const scripts: Script[] = []
+  /**
+   * By the identifier that the engine gives now, which another process may give again. The ones of other
+   * worlds, as the ones of the measurement, have nothing.
+   */
+  const known = new Map<string, Script | undefined>()
   let unclear = false
   session.on("Debugger.scriptParsed", (event) => {
     const world = event.executionContextAuxData as
       | { isDefault?: boolean; frameId?: string }
       | undefined
     if (world?.isDefault !== true || event.scriptLanguage === "WebAssembly") {
-      others.add(event.scriptId)
+      known.set(event.scriptId, undefined)
       return
     }
     changed()
     const owner = world.frameId ?? ""
-    scripts.set(event.scriptId, {
+    const { loader, address } = documentOf(owner)
+    const script: Script = {
       owner,
-      document: addresses.get(owner) ?? "about:blank",
+      address,
       script: {
         // Not `url`, which a comment inside the script may change.
         address: event.embedderName ?? "",
         line: event.startLine,
         column: event.startColumn,
         module: event.isModule ?? false,
-        context: event.executionContextId,
+        document: loader,
       },
       text: session.send("Debugger.getScriptSource", { scriptId: event.scriptId }).then(
         ({ scriptSource }) => scriptSource,
         () => undefined
       ),
       times: 0,
-    })
+    }
+    scripts.push(script)
+    known.set(event.scriptId, script)
   })
   session.on("Debugger.paused", ({ reason, data, callFrames }) => {
     // Before anything else, whatever the reason: a page may have a `debugger` too. It only fails when
@@ -105,11 +119,11 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
       return
     }
     const id = data?.scriptId ?? callFrames[0]?.location.scriptId ?? ""
-    const began = scripts.get(id)
+    const began = known.get(id)
     if (began) {
       began.times += 1
       changed()
-    } else if (!others.has(id)) unclear = true
+    } else if (!known.has(id)) unclear = true
   })
   // Any kind of worker, even one that has already ended: the browser tells of the shared ones too.
   const workers = new Set<Unmeasured>()
@@ -123,14 +137,20 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
   })
   await browser.send("Target.setDiscoverTargets", { discover: true })
 
-  // Only the worlds of the page, and not an error that it handled after all.
+  // Only the worlds of the page, and not an error that it handled after all. A page that goes to another
+  // document may use the same identifiers again.
   const worlds = new Set<number>()
   const errors = new Set<number>()
+  let before = false
+  session.on("Runtime.executionContextsCleared", () => {
+    before ||= errors.size > 0
+    worlds.clear()
+    errors.clear()
+  })
   session.on("Runtime.executionContextCreated", ({ context }) => {
-    const world = context.auxData as { isDefault?: boolean; frameId?: string } | undefined
-    if (world?.isDefault !== true) return
-    worlds.add(context.id)
-    documents.set(world.frameId ?? "", context.id)
+    const world = context.auxData as { isDefault?: boolean } | undefined
+    if (world?.isDefault === true) worlds.add(context.id)
+    else worlds.delete(context.id)
   })
   session.on("Runtime.exceptionThrown", ({ exceptionDetails }) => {
     const { exceptionId, executionContextId } = exceptionDetails
@@ -141,6 +161,7 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
 
   // Every request for a script, in the order of the page, with what arrived for it.
   const requests: { readonly id: string; readonly address: string }[] = []
+  const ways = new Map<string, { readonly document: string; readonly way: string[] }>()
   const kept = new Set<string>()
   const sizes = new Map<string, number>()
   const bodies = new Map<string, Promise<Buffer | undefined>>()
@@ -152,8 +173,13 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
       ? found
       : undefined
   }
-  session.on("Network.requestWillBeSent", ({ requestId, request, type }) => {
-    if (type === "Script") requests.push({ id: requestId, address: withoutHash(request.url) })
+  session.on("Network.requestWillBeSent", ({ requestId, request, type, loaderId }) => {
+    if (type !== "Script") return
+    requests.push({ id: requestId, address: withoutHash(request.url) })
+    // One that is sent to another address keeps its identifier.
+    const asked = ways.get(requestId) ?? { document: loaderId, way: [] }
+    asked.way.push(request.url + (request.urlFragment ?? ""))
+    ways.set(requestId, asked)
   })
   session.on("Network.requestServedFromCache", ({ requestId }) => kept.add(requestId))
   session.on("Network.responseReceived", ({ requestId, response }) => {
@@ -221,19 +247,23 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
       return id === undefined || !body ? undefined : { body, kept: kept.has(id) }
     },
     /** Whether something of the page failed and nothing handled it, without what it said. */
-    failed: (): boolean => errors.size > 0,
+    failed: (): boolean => before || errors.size > 0,
     /** Whether the debugger said something that this does not know how to count. */
     unclear: (): boolean => unclear,
+    requested: (): RequestedScript[] =>
+      [...ways.values()].map(({ document, way }) => ({ document, way: [...way] })),
     /** What there is now: what comes while the texts are read is not of this visit. */
-    executed: (deadline: Deadline): Promise<ExecutedScript[]> =>
-      Promise.all(
-        [...scripts.values()].map(async ({ owner, document, script, text, times }) => ({
+    executed: (deadline: Deadline): Promise<ExecutedScript[]> => {
+      const page = documentOf(main).loader
+      return Promise.all(
+        scripts.map(async ({ owner, address, script, text, times }) => ({
           ...script,
           // A document that the page left behind is not the page either.
-          frame: owner === main && script.context === documents.get(main) ? null : document,
+          frame: owner === main && script.document === page ? null : address,
           times,
           text: await deadline.within(text),
         }))
-      ),
+      )
+    },
   }
 }

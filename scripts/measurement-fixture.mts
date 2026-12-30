@@ -27,6 +27,7 @@ const BASES = {
 const bytes = (fill: string) => ({ bytes: 9, gzip: 3, sha256: fill.repeat(64) })
 /** A file of the measured server, whatever its port. */
 export const own = (path: string) => addressOf("http://own", `http://own${path}`)
+const RUM = own(`/_astro/rum-client.${"a".repeat(10)}.js`)
 const digest = (fill: string) => `sha256:${fill.repeat(64)}`
 
 const IMAGES = `1.2.3+${"d".repeat(40)}`
@@ -93,15 +94,28 @@ export const goodParts = (
         requestedUrl: BASES[surface] + scenario.path,
         external: [
           {
-            address: own(`/_astro/rum-client.${"a".repeat(10)}.js`),
+            address: RUM,
             from: [],
             received: 1,
-            runs: [{ frame: null, classic: 0, module: 1 }],
             ...bytes("a"),
           },
         ],
         inline: [{ position: 0, type: "classic", runs: 1, ...bytes("b") }],
-        added: [],
+        declared: [{ position: 1, type: "module", address: RUM }],
+        documents: [
+          {
+            frame: null,
+            files: [
+              {
+                address: RUM,
+                file: { address: RUM, from: [], sha256: bytes("a").sha256 },
+                classic: 0,
+                module: 1,
+              },
+            ],
+            added: [],
+          },
+        ],
         inert: [],
         missing: [],
         unmeasured: [],

@@ -10,18 +10,22 @@ const digest = (parts: readonly string[]): string =>
 
 /**
  * How the report tells an address: by its kind and by the digest of all of it, with the hash in the name
- * of a file, its query and, in a `data:` one, its type and its encoding. The port of each image is
- * another one, so the origin only counts in a file of another server.
+ * of a file, its query and its fragment, even if they are empty, and, in a `data:` one, its type and its
+ * encoding. The port of each image is another one, so the origin only counts in a file of another server.
  */
 export const addressOf = (origin: string, address: string): ScriptAddress => {
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(address)?.[1]?.toLowerCase()
   if ((scheme === "http" || scheme === "https") && URL.canParse(address)) {
-    const { origin: server, pathname, search, username, password } = new URL(address)
+    const { origin: server, href, username, password } = new URL(address)
     const kind = server === origin ? "own" : "foreign"
-    const place = kind === "own" ? "" : server
-    return { kind, sha256: digest([kind, place, pathname, search, username, password]) }
+    const rest = href.replace(/^[^/]*\/\/[^/?#]*/, "")
+    return { kind, sha256: digest([kind, kind === "own" ? "" : server, rest, username, password]) }
   }
-  if (scheme === "blob") return { kind: "blob", sha256: null }
+  if (scheme === "blob") {
+    // The identifier in the middle is made for each page.
+    const [, server = "", more = ""] = /^blob:(.*?)(?:\/[^/?#]*)?([?#].*)?$/i.exec(address) ?? []
+    return { kind: "blob", sha256: digest(["blob", server === origin ? "" : server, more]) }
+  }
   const kind = scheme === "data" ? "data" : scheme ? "other" : "bare"
   return { kind, sha256: digest([kind, address]) }
 }

@@ -8,7 +8,15 @@ import { readTestContent } from "../src/test/test-content.ts"
 import { problemsOf } from "./judge.ts"
 import type { PageState } from "./page-state.ts"
 import { planOf, RUNS, type Scenario } from "./plan.ts"
-import type { AddedScript, ExternalScript, Rf1Sample, Rf2Sample, RumProof } from "./samples.ts"
+import type {
+  AddedScript,
+  DocumentScripts,
+  ExternalScript,
+  FileRun,
+  Rf1Sample,
+  Rf2Sample,
+  RumProof,
+} from "./samples.ts"
 import { addressOf, NO_ADDRESS } from "./script-names.ts"
 
 const BASES = {
@@ -57,26 +65,36 @@ const rf1Of = (scenario: Scenario, run: number): Rf1Sample => ({
 })
 
 const own = (path: string) => addressOf("http://own", `http://own${path}`)
-const inPage = (classic: number, module: number) => [{ frame: null, classic, module }]
 const script = (name: string, sha256 = name.padEnd(64, "0").slice(0, 64)): ExternalScript => ({
   address: own(name),
   from: [],
   received: 1,
-  runs: inPage(0, 1),
   bytes: 3000,
   gzip: 1000,
   sha256,
 })
+const runOf = ({ address, from, sha256 }: ExternalScript, classic = 0, module = 1): FileRun => ({
+  ...{ address, file: { address, from, sha256 }, classic, module },
+})
+/** The page of a sample, with what a test changes in it, and the frames that it has. */
+const documentsOf = (
+  { documents: [page, ...frames] }: Pick<Rf2Sample, "documents">,
+  change: (page: DocumentScripts) => Partial<DocumentScripts>
+): Pick<Rf2Sample, "documents"> => ({
+  documents: page ? [{ ...page, ...change(page) }, ...frames] : [],
+})
 const RUM = script("/_astro/rum-client.0123456789.js", "0123456789".padEnd(64, "a"))
+const FILES = [script("/_astro/client.Ab12.js"), script("/_astro/theme.Cd34.js"), RUM]
 const rf2Of = (scenario: Scenario): Rf2Sample => ({
   id: scenario.id,
   requestedUrl: `${BASES[scenario.surface]}${scenario.path}`,
-  external: [script("/_astro/client.Ab12.js"), script("/_astro/theme.Cd34.js"), RUM],
+  external: FILES,
   inline: [
     { position: 0, type: "classic", runs: 1, bytes: 300, gzip: 200, sha256: "a".repeat(64) },
     { position: 2, type: "module", runs: 1, bytes: 90, gzip: 80, sha256: "b".repeat(64) },
   ],
-  added: [],
+  declared: [{ position: 3, type: "module", address: RUM.address }],
+  documents: [{ frame: null, files: FILES.map((file) => runOf(file)), added: [] }],
   inert: [
     {
       position: 1,
@@ -294,29 +312,50 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
         "an inline one changed",
         ({ inline }) => ({ inline: inline.map((entry) => ({ ...entry, sha256: "e".repeat(64) })) }),
       ],
-      [
-        "a file that ran again",
-        ({ external: [first, ...rest] }) => ({
-          external: [...(first ? [{ ...first, runs: inPage(0, 2) }] : []), ...rest],
-        }),
-      ],
-      [
-        "a file that ran the other way",
-        ({ external: [first, ...rest] }) => ({
-          external: [...(first ? [{ ...first, runs: inPage(1, 0) }] : []), ...rest],
-        }),
-      ],
+      ...(
+        [
+          ["a file that ran again", (file) => [runOf(file, 0, 2)]],
+          ["a file that ran the other way", (file) => [runOf(file, 1, 0)]],
+          ["a file that did not run", () => []],
+          [
+            "a file that had another address there",
+            (file) => [{ ...runOf(file), address: own("/_astro/client.Ab12.js#x") }],
+          ],
+        ] as const satisfies readonly [string, (file: ExternalScript) => FileRun[]][]
+      ).map(([name, change]): [string, (sample: Rf2Sample) => Partial<Rf2Sample>] => [
+        name,
+        (sample) =>
+          documentsOf(sample, ({ files }) => ({
+            files: [...sample.external.slice(0, 1).flatMap(change), ...files.slice(1)],
+          })),
+      ]),
       [
         "a file that ran in a frame",
-        ({ external: [first, ...rest] }) => ({
-          external: [
-            ...(first
-              ? [{ ...first, runs: [{ frame: own("/frame"), classic: 0, module: 1 }] }]
-              : []),
-            ...rest,
-          ],
+        (sample) => {
+          const [first, ...rest] = sample.documents[0]?.files ?? []
+          return {
+            documents: [
+              { frame: null, files: rest, added: [] },
+              { frame: own("/frame"), files: first ? [first] : [], added: [] },
+            ],
+          }
+        },
+      ],
+      [
+        "a tag of another address",
+        () => ({
+          declared: [{ position: 3, type: "module", address: own("/_astro/client.Ab12.js#x") }],
         }),
       ],
+      [
+        "a tag of another type",
+        ({ declared }) => ({ declared: declared.map((tag) => ({ ...tag, type: "classic" })) }),
+      ],
+      [
+        "a tag in another place",
+        ({ declared }) => ({ declared: declared.map((tag) => ({ ...tag, position: 4 })) }),
+      ],
+      ["a tag twice", ({ declared }) => ({ declared: [...declared, ...declared] })],
       [
         "a file that came by another way",
         ({ external: [first, ...rest] }) => ({
@@ -367,6 +406,9 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     // The order of the network is not a difference, and neither is what the data blocks say.
     const { external } = everyRf2()[0] ?? { external: [] }
     expect(withRf2(ID, () => ({ external: external.toReversed() }))).toEqual([])
+    expect(
+      withRf2(ID, (sample) => documentsOf(sample, ({ files }) => ({ files: files.toReversed() })))
+    ).toEqual([])
     expect(withRf2(ID, () => ({ inert: [] }))).toEqual([])
   })
 
@@ -376,7 +418,9 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       external: sample.external.map((entry) => ({
         ...entry,
         gzip: 35_000,
-        runs: inPage(9, 9),
+      })),
+      ...documentsOf(sample, ({ files }) => ({
+        files: files.map((run) => ({ ...run, classic: 9, module: 9 })),
       })),
     }))
     expect(judge(everyRf1(), again).filter((problem) => problem.includes("budget"))).toEqual([])
@@ -426,40 +470,43 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     const added = (gzip: number, digit = "5"): AddedScript => ({
       type: "classic",
       address: NO_ADDRESS,
-      frame: null,
       bytes: gzip * 2,
       gzip,
       sha256: digit.repeat(64),
     })
     const name = (digit: string) =>
-      `script added by the page (classic, 1000 bytes, ${digit.repeat(64)}, address none, in the page)`
+      `script added by the page (classic, 1000 bytes, ${digit.repeat(64)}, address none)`
+    const inPage = (scripts: readonly AddedScript[]) => (sample: Rf2Sample) =>
+      documentsOf(sample, () => ({ added: scripts }))
     // Only one of the images, another text and one time more.
-    expect(withRf2("test home en light", () => ({ added: [added(500)] }))).toEqual([
+    expect(withRf2("test home en light", inPage([added(500)]))).toEqual([
       `RF2 home en light: ${name("5")} only in the test image`,
     ])
     const both = (own: (surface: string) => AddedScript[]) =>
       judge(
         everyRf1(),
-        everyRf2().map((sample) => ({ ...sample, added: own(sample.id.split(" ")[0] ?? "") }))
+        everyRf2().map((sample) => ({
+          ...sample,
+          ...inPage(own(sample.id.split(" ")[0] ?? ""))(sample),
+        }))
       )
     expect(both((surface) => [added(500, surface === "real" ? "5" : "6")])).toHaveLength(8)
     expect(
       both((surface) => (surface === "real" ? [added(500)] : [added(500), added(500)]))
     ).toHaveLength(4)
-    // The same code from another address, or in a frame.
-    const [data, base64, blob, frame] = [
+    // The same code from another address.
+    const [data, base64, blob, named] = [
       { address: addressOf("http://own", "data:text/javascript,1") },
       { address: addressOf("http://own", "data:text/javascript;base64,MQ==") },
       { address: addressOf("http://own", "blob:http://own/1") },
-      { frame: own("/frame") },
+      { address: addressOf("http://own", "blob:http://own/2#x") },
     ]
     for (const [left, right] of [
       [{}, blob],
       [{}, data],
       [data, base64],
       [data, blob],
-      [{}, frame],
-      [data, { ...data, ...frame }],
+      [blob, named],
     ]) {
       expect(
         both((surface) => [{ ...added(500), ...(surface === "real" ? left : right) }])
@@ -470,6 +517,52 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     const large = both(() => [added(105_624)])
     expect(large).toHaveLength(plan.rf2.length)
     expect(large[0]).toMatch(/^RF2 real home en light: \d+ bytes of JavaScript, above the budget/)
+  })
+
+  it("compares each document whole, with how many there are of each", () => {
+    const [a, b, c] = ["/a.js", "/b.js", "/c.js"].map((path) => script(path))
+    if (!a || !b || !c) throw new Error("no scripts")
+    const added: AddedScript = {
+      ...{ type: "classic", address: NO_ADDRESS, bytes: 2, gzip: 1, sha256: "5".repeat(64) },
+    }
+    const frame = (files: readonly ExternalScript[], scripts: readonly AddedScript[] = []) => ({
+      ...{ frame: own("/frame"), files: files.map((file) => runOf(file, 1, 0)), added: scripts },
+    })
+    const both = (left: readonly DocumentScripts[], right: readonly DocumentScripts[]) =>
+      judge(
+        everyRf1(),
+        everyRf2().map((sample) => ({
+          ...sample,
+          external: [...sample.external, a, b, c],
+          documents: [...sample.documents, ...(sample.id.startsWith("real") ? left : right)],
+        }))
+      )
+    // The same files, as many times, of the same frames: only what ran together is not the same.
+    for (const [left, right] of [
+      [
+        [frame([a, b]), frame([c])],
+        [frame([a]), frame([b, c])],
+      ],
+      [
+        [frame([a, b]), frame([a, b]), frame([c]), frame([c])],
+        [frame([a, c]), frame([b, c]), frame([a, b])],
+      ],
+      [
+        [frame([a], [added]), frame([b])],
+        [frame([a]), frame([b], [added])],
+      ],
+      [[frame([], [added, added])], [frame([], [added]), frame([], [added])]],
+      [[frame([a])], [frame([a]), frame([a])]],
+    ]) {
+      expect(both(left ?? [], right ?? []).length).toBeGreaterThan(0)
+      expect(both(left ?? [], left ?? [])).toEqual([])
+      // Neither the order of the frames nor the one of what each one ran is a difference.
+      const other = (left ?? []).toReversed().map((each) => ({
+        ...each,
+        files: each.files.toReversed(),
+      }))
+      expect(both(left ?? [], other)).toEqual([])
+    }
   })
 
   it("compares the whole digest of each script, not only its start", () => {

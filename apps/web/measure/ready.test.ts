@@ -62,7 +62,11 @@ describe("a page that is ready", () => {
       expect(await run(() => ({ [step]: failing })), step).toEqual({ ready: false, after: LIMIT })
       // It asks again, and not without a pause.
       expect(failing.mock.calls.length, step).toBeGreaterThan(1)
-      expect(failing.mock.calls.length, step).toBeLessThanOrEqual(LIMIT / 500 + 1)
+      expect(failing.mock.calls.length, step).toBeLessThanOrEqual(LIMIT / 50 + 1)
+      const no = vi.fn(() => Promise.resolve(false))
+      if (step === "loaded") continue
+      expect(await run(() => ({ [step]: no })), step).toEqual({ ready: false, after: LIMIT })
+      expect(no.mock.calls.length, step).toBeLessThanOrEqual(LIMIT / 50 + 1)
     }
     for (const step of ["loaded", "started", "nextFrame"] as const) {
       expect(await run(() => ({ [step]: () => NEVER })), step).toEqual({
@@ -95,7 +99,7 @@ describe("a page that is ready", () => {
           return yes()
         },
       }))
-      expect(result, step).toEqual({ ready: true, after: 1_000 })
+      expect(result, step).toEqual({ ready: true, after: 1_050 })
     }
     expect(at).toHaveBeenCalledTimes(3)
     // A page that never stops is not ready.
@@ -112,6 +116,6 @@ describe("a page that is ready", () => {
     const result = await run(() => ({
       nextFrame: () => ((calls += 1) === 1 ? Promise.reject(new Error("another document")) : yes()),
     }))
-    expect(result).toEqual({ ready: true, after: 1_500 })
+    expect(result).toEqual({ ready: true, after: 1_050 })
   })
 })

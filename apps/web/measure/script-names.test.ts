@@ -24,8 +24,12 @@ describe("name of a script in the report", () => {
       ...Array<string>(4).fill("own"),
       ...Array<string>(2).fill("foreign"),
     ])
-    // The part after it is never asked for, and the port of each image is another one.
-    expect(all([`${ORIGIN}/a.js#part`])).toEqual(all([`${ORIGIN}/a.js`]))
+    // The part after it is never asked for, and still makes another module. An empty one counts too.
+    const parts = all(
+      ["", "#", "?", "?#", "#part", "?part", "#Part"].map((part) => `${ORIGIN}/a.js${part}`)
+    )
+    expect(new Set(parts).size).toBe(parts.length)
+    // The port of each image is another one.
     expect(addressOf("http://127.0.0.1:2", "http://127.0.0.1:2/a.js")).toEqual(
       addressOf(ORIGIN, `${ORIGIN}/a.js`)
     )
@@ -52,7 +56,20 @@ describe("name of a script in the report", () => {
       expect(name).toMatch(/^(?:own|foreign|data|bare|other) sha256:[0-9a-f]{64}$/)
       expect(name).not.toContain(SECRET)
     }
-    expect(all([`blob:${ORIGIN}/${SECRET}`, "blob:null/1"])).toEqual(["blob", "blob"])
+    // The identifier of a blob is another one in each page. Where it was made and its fragment are not.
+    const blobs = all([
+      `blob:${ORIGIN}/${SECRET}`,
+      `blob:${ORIGIN}/${SECRET}#one`,
+      `blob:${ORIGIN}/${SECRET}#two`,
+      `blob:null/${SECRET}`,
+      `blob:http://127.0.0.1:2/${SECRET}`,
+    ])
+    expect(new Set(blobs).size).toBe(blobs.length)
+    expect(blobs.join()).not.toContain(SECRET)
+    expect(all([`blob:${ORIGIN}/another#one`, "blob:null/another"])).toEqual([blobs[1], blobs[3]])
+    expect(addressOf("http://127.0.0.1:2", "blob:http://127.0.0.1:2/x")).toEqual(
+      addressOf(ORIGIN, `blob:${ORIGIN}/y`)
+    )
   })
 
   it("has no other form", () => {

@@ -19,8 +19,8 @@ export interface Rf1Sample {
 }
 
 /**
- * Where a script is, told by its kind and by the digest of the whole address. A blob has an address made
- * for each page, and code that another script only inserts has none: neither has a digest.
+ * Where a script is, told by its kind and by the digest of the whole address, with its fragment. Code that
+ * another script only inserts has none, and a blob has a part made for each page, which is left out.
  */
 export interface ScriptAddress {
   /** `own` is a file of the measured server, whatever its port, and `foreign` one of any other. */
@@ -33,8 +33,6 @@ export interface Modes {
   readonly classic: number
   readonly module: number
 }
-/** In one document: the page, or a frame of it, told by its address. */
-export type Runs = Modes & { readonly frame: ScriptAddress | null }
 
 export interface ScriptBytes {
   readonly bytes: number
@@ -42,15 +40,35 @@ export interface ScriptBytes {
   readonly sha256: string
 }
 /**
- * `from` has the addresses that led to it, when it moved. The budget counts each body that arrived, and
- * not one that the browser had kept. `runs` only counts in the comparison, and tells apart the documents
- * and the two ways of running a file: as a module once in each document, and as a classic script each time.
+ * What arrived for an address, which has no fragment on the network. `from` has the addresses that led to
+ * it, when it moved. The budget counts each body that arrived, and not one that the browser had kept.
  */
 export type ExternalScript = ScriptBytes & {
   readonly address: ScriptAddress
   readonly from: readonly ScriptAddress[]
   readonly received: number
-  readonly runs: readonly Runs[]
+}
+/** A script tag of the page with an address, in its place and as it is written, whether it ran or not. */
+export interface DeclaredTag {
+  readonly position: number
+  readonly type: "classic" | "module"
+  readonly address: ScriptAddress
+}
+/** A file that a document ran: as a module once, and as a classic script each time. */
+export type FileRun = Modes & {
+  /** The address that the browser gave it, with the fragment when that is known for certain. */
+  readonly address: ScriptAddress
+  /** What arrived, in `external`. */
+  readonly file: Pick<ExternalScript, "address" | "from" | "sha256">
+}
+/**
+ * All that one document ran: the page, or a frame of it, told by its address. Two frames may have the
+ * same one, so each document is compared whole.
+ */
+export interface DocumentScripts {
+  readonly frame: ScriptAddress | null
+  readonly files: readonly FileRun[]
+  readonly added: readonly AddedScript[]
 }
 /** `position` counts every script of the page, so a change of order shows. */
 export type InlineScript = ScriptBytes & {
@@ -64,8 +82,6 @@ export type InlineScript = ScriptBytes & {
 export type AddedScript = ScriptBytes & {
   readonly type: "classic" | "module"
   readonly address: ScriptAddress
-  /** The frame that ran it, or nothing for the page. */
-  readonly frame: ScriptAddress | null
 }
 
 /** What the measurement cannot tell, and how the report says it. */
@@ -87,7 +103,9 @@ export interface Rf2Sample {
   readonly requestedUrl: Text
   readonly external: readonly ExternalScript[]
   readonly inline: readonly InlineScript[]
-  readonly added: readonly AddedScript[]
+  readonly declared: readonly DeclaredTag[]
+  /** The page and each frame that ran something. */
+  readonly documents: readonly DocumentScripts[]
   /** JSON-LD and other data blocks, which never run. */
   readonly inert: readonly InlineScript[]
   /** Scripts that the page or another script needs, and that did not arrive as JavaScript or run. */

@@ -10,16 +10,28 @@ import type { Theme } from "./plan.ts"
 import { activityOf, untilReady } from "./ready.ts"
 import type {
   AddedScript,
+  DocumentScripts,
   ExternalScript,
+  FileRun,
   InlineScript,
   Rf2Sample,
-  Runs,
   ScriptAddress,
   ScriptBytes,
   Unmeasured,
 } from "./samples.ts"
 import { addressOf, inertType, labelOf, NO_ADDRESS } from "./script-names.ts"
-import { isFile, offsetOf, originsOf, pageRunsOf, parsedText, runsOf } from "./script-origins.ts"
+import {
+  type DocumentRuns,
+  type FileOrigin,
+  isFile,
+  offsetOf,
+  originsOf,
+  parsedText,
+  runsIn,
+  runsOf,
+  surelyHad,
+  unprovenOf,
+} from "./script-origins.ts"
 import { runsAs, type ScriptTag, staticImportsOf } from "./scripts.ts"
 import { watchExecution } from "./watch-execution.ts"
 import { missingOf, watchScripts } from "./watch-scripts.ts"
@@ -42,7 +54,7 @@ const sorted = <T>(values: readonly T[]): T[] =>
 interface Declared {
   /** The scripts inside the document, by their place among all of them. */
   readonly inline: readonly (ScriptTag & { readonly position: number; readonly text: string })[]
-  readonly tags: readonly (ScriptTag & { readonly url: string })[]
+  readonly tags: readonly (ScriptTag & { readonly position: number; readonly url: string })[]
   /** What the islands and the preloads name. */
   readonly modules: readonly string[]
   /** Where the relative addresses of the document start. */
@@ -56,7 +68,7 @@ function declaredScriptsOf(html: string): Declared {
   const addressOf = (value: string) =>
     URL.canParse(value, parsed.baseURI) ? new URL(value, parsed.baseURI).href : value
   const inline: (ScriptTag & { position: number; text: string })[] = []
-  const tags: (ScriptTag & { url: string })[] = []
+  const tags: (ScriptTag & { position: number; url: string })[] = []
   // The browser that runs scripts does not read what is in a noscript.
   const scripts = [...parsed.querySelectorAll("script")].filter(
     (script) => script.closest("noscript") === null
@@ -69,7 +81,7 @@ function declaredScriptsOf(html: string): Declared {
     }
     const source = script.getAttribute("src")
     if (source === null) inline.push({ ...tag, position, text: script.textContent })
-    else tags.push({ ...tag, url: addressOf(source) })
+    else tags.push({ ...tag, position, url: addressOf(source) })
   })
   const attributes = [
     ["astro-island", "component-url"],
@@ -160,9 +172,9 @@ export const collectRf2 = async (
     const html = text && parsedText(text)
     const declared = html && (await deadline.within(execution.evaluate(declaredScriptsOf, html)))
     if (!declared) throw new MeasurementError("the page had no response in time")
-    const tags = declared.tags.flatMap(({ url, ...tag }) => {
+    const tags = declared.tags.flatMap(({ url, position, ...tag }) => {
       const kind = runsAs(tag)
-      return kind === null ? [] : [{ address: url, module: kind === "module" }]
+      return kind === null ? [] : [{ position, address: url, module: kind === "module" }]
     })
     const modules = [
       ...declared.modules,
@@ -182,6 +194,7 @@ export const collectRf2 = async (
 
     // All of it at once: what the page does from now on is not part of its start.
     const failed = execution.failed()
+    const requested = execution.requested()
     const [{ received, unfinished }, entered] = await Promise.all([
       scripts.collected(deadline, execution.received),
       execution.executed(deadline),
@@ -201,34 +214,68 @@ export const collectRf2 = async (
         .within(execution.evaluate(scriptsAt, html, offsets))
         .catch(() => undefined)) ?? []
     const written = declared.inline.filter((tag) => runsAs(tag) !== null)
-    const { files, added, untraced, idle, runsAt } = originsOf({
-      executed: entered.map((script, index) => ({ ...script, place: places[index] })),
-      received,
-      asked: scripts.has,
-      written,
-    })
-    const missing = missingOf(tags, modules, [
-      ...files
-        .filter(
-          (file) => file.inPage || [...file.runs.values()].some(({ frame }) => frame === null)
-        )
-        .map((file) => ({
-          addresses: file.addresses,
-          url: file.addresses.at(-1) ?? "",
-          text: file.text,
-          runs: pageRunsOf(file),
-        })),
-      ...added
-        .filter(({ frame }) => frame === null)
-        .map(({ address, module, text: source = "" }) => ({
+    const had = surelyHad(entered, requested, tags)
+    const executed = entered.map((script, index) => ({
+      ...script,
+      place: places[index],
+      had: had[index],
+    }))
+    const {
+      files,
+      page: main,
+      frames,
+      untraced,
+      idle,
+      runsAt,
+    } = originsOf({ executed, received, asked: scripts.has, written })
+    const missing = [
+      ...missingOf(tags, modules, [
+        ...files
+          .filter((file) => file.inPage || main.files.has(file))
+          .map((file) => ({
+            addresses: file.addresses,
+            url: file.addresses.at(-1) ?? "",
+            text: file.text,
+            runs: runsIn(main, file),
+          })),
+        ...main.added.map(({ address, module, text: source }) => ({
           addresses: [address],
           url: address,
           text: source,
           runs: runsOf(module, 1),
         })),
-    ])
+      ]),
+      ...unprovenOf(tags, executed, requested),
+    ]
     const told = (address: string): ScriptAddress => addressOf(origin, address)
-    const frameOf = (frame: string | null) => (frame === null ? null : told(frame))
+    const fileOf = ({ addresses }: FileOrigin) => ({
+      address: told(addresses.at(-1) ?? ""),
+      from: addresses.slice(0, -1).map(told),
+    })
+    const documentOf = ({ frame, files: ran, added }: DocumentRuns): DocumentScripts => ({
+      frame: frame === null ? null : told(frame),
+      files: sorted(
+        [...ran].flatMap(([file, runs]) =>
+          [...runs.values()].map(
+            ({ address, classic, module }): FileRun => ({
+              address: told(address),
+              file: { ...fileOf(file), sha256: measured(file.body).sha256 },
+              classic,
+              module,
+            })
+          )
+        )
+      ),
+      added: sorted(
+        added.map(
+          ({ module, address, text: source }): AddedScript => ({
+            type: module ? "module" : "classic",
+            address: address === "" ? NO_ADDRESS : told(address),
+            ...measured(Buffer.from(source)),
+          })
+        )
+      ),
+    })
     const inlineOf = ({
       position,
       text: source,
@@ -244,30 +291,20 @@ export const collectRf2 = async (
       requestedUrl,
       external: sorted(
         files.map(
-          ({ addresses, received: times, runs, body }): ExternalScript => ({
-            address: told(addresses.at(-1) ?? ""),
-            from: addresses.slice(0, -1).map(told),
-            received: times,
-            runs: sorted(
-              [...runs.values()].map(
-                ({ frame, classic, module }): Runs => ({ frame: frameOf(frame), classic, module })
-              )
-            ),
-            ...measured(body),
+          (file): ExternalScript => ({
+            ...fileOf(file),
+            received: file.received,
+            ...measured(file.body),
           })
         )
       ),
       inline: written.map(inlineOf),
-      added: sorted(
-        added.map(
-          ({ module, address, frame, text: source = "" }): AddedScript => ({
-            type: module ? "module" : "classic",
-            address: address === "" ? NO_ADDRESS : told(address),
-            frame: frameOf(frame),
-            ...measured(Buffer.from(source)),
-          })
-        )
-      ),
+      declared: tags.map(({ position, address, module }) => ({
+        position,
+        type: module ? "module" : "classic",
+        address: told(address),
+      })),
+      documents: [documentOf(main), ...sorted(frames.map(documentOf))],
       inert: declared.inline.filter((tag) => runsAs(tag) === null).map(inlineOf),
       missing: sorted(
         // Two that are told alike, as the ones of two blobs, are told once.

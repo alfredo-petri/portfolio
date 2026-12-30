@@ -24,12 +24,19 @@ const rf2: Rf2Sample = {
   external: [
     {
       ...{ address: { kind: "own", sha256: "a".repeat(64) }, from: [], received: 1 },
-      runs: [{ frame: null, classic: 1, module: 0 }],
       ...bytes(100),
     },
   ],
   inline: [{ position: 0, type: "classic", runs: 1, ...bytes(20) }],
-  added: [{ type: "classic", address: { kind: "none", sha256: null }, frame: null, ...bytes(3) }],
+  declared: [],
+  documents: [
+    { frame: null, files: [], added: [] },
+    {
+      frame: { kind: "own", sha256: "c".repeat(64) },
+      files: [],
+      added: [{ type: "classic", address: { kind: "none", sha256: null }, ...bytes(3) }],
+    },
+  ],
   inert: [{ position: 1, type: "application/ld+json", runs: 0, ...bytes(7) }],
   missing: [],
   unmeasured: [],

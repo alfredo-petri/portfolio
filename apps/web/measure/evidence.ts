@@ -1,15 +1,19 @@
+import { isDeepStrictEqual } from "node:util"
+
 import { type PageRoute, routeForPath } from "../src/rum/contract.ts"
 import { MeasurementError } from "./failures.ts"
 import type { PageState } from "./page-state.ts"
 import type { Scenario } from "./plan.ts"
 import {
   type AddedScript,
+  type DeclaredTag,
+  type DocumentScripts,
   type ExternalScript,
+  type FileRun,
   type InlineScript,
   type Rf1Sample,
   type Rf2Sample,
   type RumProof,
-  type Runs,
   type ScriptAddress,
   type ScriptBytes,
   UNMEASURED,
@@ -123,22 +127,11 @@ const publicAddress = (
   { kind, sha256 }: ScriptAddress,
   kinds: readonly ScriptAddress["kind"][]
 ): ScriptAddress => {
-  const known = kind === "blob" || kind === "none" ? sha256 === null : typeof sha256 === "string"
+  const known = kind === "none" ? sha256 === null : typeof sha256 === "string"
   if (!kinds.includes(kind) || !known || (sha256 !== null && !SHA256.test(sha256))) {
     throw wrongScript()
   }
   return { kind, sha256 }
-}
-const frameOf = (frame: ScriptAddress | null): ScriptAddress | null =>
-  frame === null ? null : publicAddress(frame, DOCUMENTS)
-const publicRuns = (runs: readonly Runs[]): Runs[] => {
-  const told = runs.map(({ frame, classic, module }) => {
-    if (!isCount(classic) || !isCount(module) || classic + module === 0) throw wrongScript()
-    return { frame: frameOf(frame), classic, module }
-  })
-  // There is a single page, and what a frame ran is never of it.
-  if (told.filter(({ frame }) => frame === null).length > 1) throw wrongScript()
-  return told
 }
 const externalOf = (
   entry: ExternalScript,
@@ -156,10 +149,29 @@ const externalOf = (
     address,
     from: entry.from.map((before) => publicAddress(before, FILES)),
     received,
-    runs: publicRuns(entry.runs),
     ...script(entry, isCount(received) && came),
   }
 }
+const declaredOf = ({ position, type, address }: DeclaredTag): DeclaredTag => {
+  if (!isCount(position) || !RUNNABLE.includes(type)) throw wrongScript()
+  return { position, type, address: publicAddress(address, [...DOCUMENTS, "bare"]) }
+}
+/** A run of a file that arrived: of a single one of them, by its address, its way and its body. */
+const runOf =
+  (external: readonly ExternalScript[]) =>
+  ({ address, file, classic, module }: FileRun): FileRun => {
+    const origin = {
+      address: publicAddress(file.address, FILES),
+      from: file.from.map((before) => publicAddress(before, FILES)),
+      sha256: file.sha256,
+    }
+    const arrived = external.filter((entry) =>
+      isDeepStrictEqual({ address: entry.address, from: entry.from, sha256: entry.sha256 }, origin)
+    )
+    if (arrived.length !== 1) throw wrongScript()
+    if (!isCount(classic) || !isCount(module) || classic + module === 0) throw wrongScript()
+    return { address: publicAddress(address, FILES), file: origin, classic, module }
+  }
 const writtenOf =
   (types: readonly string[], most: number) =>
   (entry: InlineScript): InlineScript => {
@@ -168,26 +180,51 @@ const writtenOf =
     const valid = isCount(position) && types.includes(type) && isCount(runs) && runs <= most
     return { position, type, runs, ...script(entry, valid) }
   }
-const addedOf = (entry: AddedScript): AddedScript => {
-  const { type } = entry
-  const frame = frameOf(entry.frame)
-  // The page itself has a place for what is in its document. A frame has only its address.
-  const kinds = [...(frame ? FILES : []), "data", "blob", "other", "none"] as const
-  const address = publicAddress(entry.address, kinds)
-  return { type, address, frame, ...script(entry, RUNNABLE.includes(type)) }
+const addedOf =
+  (inFrame: boolean) =>
+  (entry: AddedScript): AddedScript => {
+    const { type } = entry
+    // The page itself has a place for what is in its document. A frame has only its address.
+    const kinds = [...(inFrame ? FILES : []), "data", "blob", "other", "none"] as const
+    const address = publicAddress(entry.address, kinds)
+    return { type, address, ...script(entry, RUNNABLE.includes(type)) }
+  }
+const documentsOf = (
+  documents: readonly DocumentScripts[],
+  external: readonly ExternalScript[]
+): DocumentScripts[] => {
+  const told = documents.map(({ frame, files, added }) => ({
+    frame: frame === null ? null : publicAddress(frame, DOCUMENTS),
+    files: files.map(runOf(external)),
+    added: added.map(addedOf(frame !== null)),
+  }))
+  // There is a single page, and a frame is only here for what it ran.
+  if (
+    told.filter(({ frame }) => frame === null).length !== 1 ||
+    told.some(({ frame, files, added }) => frame !== null && files.length + added.length === 0) ||
+    told.some(({ files }) => files.some((run, index) => files.slice(0, index).some(sameRun(run))))
+  ) {
+    throw wrongScript()
+  }
+  return told
 }
+/** A document tells each file once for each address that it had there. */
+const sameRun = (left: FileRun) => (right: FileRun) =>
+  isDeepStrictEqual([left.address, left.file], [right.address, right.file])
 
 export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): Rf2Sample => {
   const { missing, unmeasured } = sample
   if (!unmeasured.every((kind) => typeof kind === "string" && Object.hasOwn(UNMEASURED, kind))) {
     throw wrongScript()
   }
+  const external = sample.external.map(externalOf)
   return {
     id: scenario.id,
     requestedUrl: oneOf(sample.requestedUrl, [url]),
-    external: sample.external.map(externalOf),
+    external,
     inline: sample.inline.map(writtenOf(RUNNABLE, 1)),
-    added: sample.added.map(addedOf),
+    declared: sample.declared.map(declaredOf),
+    documents: documentsOf(sample.documents, external),
     inert: sample.inert.map(writtenOf(INERT_TYPES, 0)),
     missing: missing.map((address) => publicAddress(address, [...DOCUMENTS, "bare"])),
     unmeasured: [...unmeasured],

@@ -12,7 +12,8 @@ import { reportOf } from "./report.ts"
 const url = "http://127.0.0.1:1/"
 const sample = {
   ...{ run: 1, lighthouse: "12.8.2", requestedUrl: url, page: null, sent: 1, refused: 0 },
-  ...{ external: [], inline: [], added: [], inert: [], missing: [], unmeasured: [] },
+  ...{ external: [], inline: [], inert: [], missing: [], unmeasured: [], declared: [] },
+  documents: [{ frame: null, files: [], added: [] }],
 }
 
 /** Collectors without a browser, which stop the measurement in the middle of the `stopAt`th read. */

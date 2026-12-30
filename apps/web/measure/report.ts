@@ -1,5 +1,5 @@
 import type { Text } from "./evidence.ts"
-import { type Bases, gzipTotal } from "./judge.ts"
+import { addedIn, type Bases, gzipTotal } from "./judge.ts"
 import type { Plan } from "./plan.ts"
 import { RF2_BUDGETS, type Rf1Sample, type Rf2Sample, type RumProof } from "./samples.ts"
 
@@ -51,7 +51,7 @@ export const reportOf = ({ context, plan, rf1, rf2, rum, problems }: Measurement
         sample.id,
         sample.external.length,
         sample.inline.length,
-        sample.added.length,
+        addedIn(sample).length,
         sample.inert.length,
         gzipTotal(sample),
         budgetOf(sample.id),

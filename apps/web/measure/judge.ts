@@ -3,7 +3,10 @@ import type { PageState } from "./page-state.ts"
 import { type Plan, RUNS, type Scenario, type Surface } from "./plan.ts"
 import {
   type AddedScript,
+  type DeclaredTag,
+  type DocumentScripts,
   type ExternalScript,
+  type FileRun,
   type InlineScript,
   RF2_BUDGETS,
   type Rf1Sample,
@@ -114,8 +117,11 @@ const rf1Problems = (
   ]
 }
 
-export const gzipTotal = ({ external, inline, added }: Rf2Sample): number =>
-  [...inline, ...added].reduce(
+export const addedIn = ({ documents }: Rf2Sample): AddedScript[] =>
+  documents.flatMap(({ added }) => added)
+
+export const gzipTotal = ({ external, inline, ...sample }: Rf2Sample): number =>
+  [...inline, ...addedIn({ external, inline, ...sample })].reduce(
     (total, { gzip }) => total + gzip,
     external.reduce((total, { gzip, received }) => total + gzip * received, 0)
   )
@@ -145,22 +151,26 @@ const rf2Problems = (
 // With the whole digest, because these are compared and not only shown.
 const inlineKey = ({ position, type, bytes, sha256, runs }: InlineScript): string =>
   `inline script ${position} (${type}, ${bytes} bytes, ${sha256}, ran ${runs} times)`
-const placeOf = (frame: ScriptAddress | null): string =>
-  frame ? `in the frame (${labelOf(frame)})` : "in the page"
-const addedKey = ({ type, address, frame, bytes, sha256 }: AddedScript): string =>
-  `script added by the page (${type}, ${bytes} bytes, ${sha256}, address ${labelOf(address)}, ${placeOf(frame)})`
-const externalKey = ({ address, from, bytes, sha256, received, runs }: ExternalScript): string => {
-  const way = from.map((before) => `moved from ${labelOf(before)}, `).join("")
-  const ran = runs.map(
-    ({ frame, classic, module }) =>
-      `ran ${placeOf(frame)} ${classic} times and ${module} as a module`
-  )
-  return `file (${labelOf(address)}, ${way}${bytes} bytes, ${sha256}, received ${received} times, ${ran.join(", ") || "never ran"})`
+const wayOf = (from: readonly ScriptAddress[]): string =>
+  from.map((before) => `moved from ${labelOf(before)}, `).join("")
+const externalKey = ({ address, from, bytes, sha256, received }: ExternalScript): string =>
+  `file (${labelOf(address)}, ${wayOf(from)}${bytes} bytes, ${sha256}, received ${received} times)`
+const declaredKey = ({ position, type, address }: DeclaredTag): string =>
+  `script tag ${position} (${type}, ${labelOf(address)})`
+const addedKey = ({ type, address, bytes, sha256 }: AddedScript): string =>
+  `script added by the page (${type}, ${bytes} bytes, ${sha256}, address ${labelOf(address)})`
+const runKey = ({ address, file, classic, module }: FileRun): string =>
+  `run of a file (${labelOf(file.address)}, ${wayOf(file.from)}${file.sha256}, as ${labelOf(address)}, ran ${classic} times and ${module} as a module)`
+/** A frame is compared whole: another one may have its address, and what each one ran together counts. */
+const documentKeys = ({ frame, files, added }: DocumentScripts): string[] => {
+  const keys = [...files.map(runKey), ...added.map(addedKey)].sort()
+  return frame ? [`frame (${labelOf(frame)}) with ${keys.join(" and ") || "nothing"}`] : keys
 }
-const scriptKeys = ({ external, inline, added }: Rf2Sample): string[] => [
+const scriptKeys = ({ external, inline, declared, documents }: Rf2Sample): string[] => [
   ...external.map(externalKey),
   ...inline.map(inlineKey),
-  ...added.map(addedKey),
+  ...declared.map(declaredKey),
+  ...documents.flatMap(documentKeys),
 ]
 
 /** What `left` has and `right` does not, counting how many times. */

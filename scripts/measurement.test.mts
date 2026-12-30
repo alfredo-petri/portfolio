@@ -179,7 +179,6 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
   })
 
-  const ran = (classic: number, module: unknown) => [{ frame: null, classic, module }]
   it("refuse a size or a place that cannot be, with the hash that its job published", (t) => {
     type Sample = MeasurementPart["rf2"][number]
     const change = (key: "external" | "inline" | "inert" | "added", values: object) =>
@@ -189,16 +188,18 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
             const sha256 = "a".repeat(64)
             const size = { bytes: 9, gzip: 3, sha256 }
             const entry = {
-              external: { address: own("/x.js"), from: [], received: 1, runs: ran(1, 0), ...size },
+              external: { address: own("/x.js"), from: [], received: 1, ...size },
               inline: { position: 1, runs: 1, type: "classic", ...size },
               inert: { position: 1, runs: 0, type: "application/json", ...size },
-              added: {
-                type: "classic",
-                address: { kind: "none", sha256: null },
-                frame: null,
-                ...size,
-              },
+              added: { type: "classic", address: { kind: "none", sha256: null }, ...size },
             }[key]
+            if (key === "added") {
+              const documents = sample.documents.map((document) => ({
+                ...document,
+                added: [...document.added, { ...entry, ...values } as never],
+              }))
+              return { ...sample, documents }
+            }
             return { ...sample, [key]: [...sample[key], { ...entry, ...values }] }
           })
         }
@@ -227,12 +228,35 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         assert.match(change(key, { runs })[0] ?? "", /has a sample that is not one/)
       }
     }
-    for (const runs of [
-      ...[1, null, {}, { classic: 1, module: 0 }, [{ classic: 1, module: 0 }], [null]],
-      ...[-1, 0.5, "1", null, undefined].map((module) => ran(1, module)),
-      ...[[...ran(1, 0), ...ran(1, 0)], ran(0, 0), [{ ...ran(1, 0)[0], other: 1 }]],
+    // What a document ran: of a file that arrived, that many times and in a single page.
+    type Documents = Sample["documents"]
+    const documents = (values: (documents: Documents) => unknown) =>
+      check(t, ({ real }) => {
+        real.rf2 = real.rf2.map((sample) => ({
+          ...sample,
+          documents: values(sample.documents) as Documents,
+        }))
+      }).problems
+    const run = (values: object) =>
+      documents((all) =>
+        all.map((document) => ({
+          ...document,
+          files: document.files.map((file) => ({ ...file, ...values })),
+        }))
+      )
+    assert.deepEqual(run({}), [])
+    const file = { address: own("/x.js"), from: [], sha256: "a".repeat(64) }
+    for (const problems of [
+      ...[-1, 0.5, "1", null, undefined, 0].map((module) => run({ module })),
+      ...[file, { ...file, from: [file.address] }, null, {}].map((other) => run({ file: other })),
+      ...[{ more: 1 }, { address: null }, { address: "/x.js" }].map(run),
+      ...[1, null, {}, [], [null], [{ frame: null }]].map((all) => documents(() => all)),
+      documents((all) => [...all, ...all]),
+      documents((all) => all.map((document) => ({ ...document, frame: own("/x") }))),
+      documents((all) => all.map((document) => ({ ...document, name: "x" }))),
+      documents((all) => [...all, { frame: own("/x"), files: [], added: [] }]),
     ]) {
-      assert.match(change("external", { runs })[0] ?? "", /has a sample that is not one/)
+      assert.match(problems[0] ?? "", /has a sample that is not one/)
     }
     for (const key of ["inline", "inert"] as const) {
       for (const position of [-1, 0.5, "0"]) {
@@ -273,6 +297,14 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
             ...entry,
             address: (change.address ?? entry.address) as never,
           })),
+          // The runs are of the same file.
+          documents: sample.documents.map((document) => ({
+            ...document,
+            files: document.files.map((run) => ({
+              ...run,
+              file: { ...run.file, address: (change.address ?? run.file.address) as never },
+            })),
+          })),
           inline: sample.inline.map((entry) => ({
             ...entry,
             type: (change.type ?? entry.type) as never,
@@ -288,6 +320,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       { missing: `/${secret}.js` },
       { missing: { kind: "own", sha256: `/${secret}.js` } },
       { missing: { kind: "blob", sha256: secret } },
+      { missing: { kind: "blob", sha256: null } },
       { missing: { kind: "own", sha256, name: secret } },
       { missing: { kind: "none", sha256: null } },
       { unmeasured: secret },
@@ -299,10 +332,11 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
     // The closed forms are read, and judged.
     for (const kind of ["own", "foreign", "data", "bare", "other", "blob"]) {
-      const missing = { kind, sha256: kind === "blob" ? null : sha256 }
-      const label = kind === "blob" ? kind : `${kind} sha256:${sha256}`
-      const { problems } = renamed({ missing })
-      assert.equal(problems[0], `RF2 real home en light: script (${label}) did not load or run`)
+      const { problems } = renamed({ missing: { kind, sha256 } })
+      assert.equal(
+        problems[0],
+        `RF2 real home en light: script (${kind} sha256:${sha256}) did not load or run`
+      )
     }
     // A file with the name of the RUM and another code is not the RUM.
     const other = renamed({ address: own("/_astro/rum-client.bbbbbbbbbb.js") })

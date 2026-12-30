@@ -33,6 +33,14 @@ const pageOf = (refuses?: string) => {
     events.emit("Runtime.executionContextCreated", {
       context: { id, auxData: { isDefault, frameId } },
     })
+  let loads = 0
+  /** A frame that has a new document, whose identifier is never used again. */
+  const go = (id: string, path: string, urlFragment?: string) => {
+    const loaderId = `load ${(loads += 1)}`
+    const url = `http://127.0.0.1:1${path}`
+    events.emit("Page.frameNavigated", { frame: { id, loaderId, url, urlFragment } })
+    return loaderId
+  }
   const parse = (scriptId: string, contextId: number, frameId: string, isDefault = true) =>
     events.emit("Debugger.scriptParsed", {
       ...{
@@ -49,7 +57,7 @@ const pageOf = (refuses?: string) => {
       data: scriptId ? { scriptId } : undefined,
       callFrames: [],
     })
-  return { page, sent, events, world, parse, pause }
+  return { page, sent, events, go, world, parse, pause }
 }
 const timesOf = async (watched: Awaited<ReturnType<typeof watchExecution>>) => {
   const deadline = deadlineIn(1_000)
@@ -60,7 +68,7 @@ const timesOf = async (watched: Awaited<ReturnType<typeof watchExecution>>) => {
 
 describe("what the engine says that began", () => {
   it("is told by its pauses, and each one of them ends", async () => {
-    const { page, sent, events, world, parse, pause } = pageOf()
+    const { page, sent, go, world, parse, pause } = pageOf()
     let changes = 0
     const watched = await watchExecution(page, () => (changes += 1))
     // It watches before the page is asked for, and asks the page to run nothing.
@@ -70,7 +78,7 @@ describe("what the engine says that began", () => {
     ).toEqual([])
 
     world(1, "main")
-    events.emit("Page.frameNavigated", { frame: { id: "child", url: "http://127.0.0.1:1/frame" } })
+    go("child", "/frame", "#part")
     world(2, "child")
     parse("a", 1, "main")
     parse("read", 1, "main")
@@ -82,7 +90,7 @@ describe("what the engine says that began", () => {
     expect(await timesOf(watched)).toEqual([
       [null, 2],
       [null, 0],
-      ["http://127.0.0.1:1/frame", 1],
+      ["http://127.0.0.1:1/frame#part", 1],
     ])
     expect(watched.unclear()).toBe(false)
     // A document, three scripts that it read and three that began. Its own ones are not of the page.
@@ -90,13 +98,13 @@ describe("what the engine says that began", () => {
   })
 
   it("is not of the page when its document was left behind", async () => {
-    const { page, events, world, parse, pause } = pageOf()
+    const { page, go, world, parse, pause } = pageOf()
     const watched = await watchExecution(page)
     for (const [context, id] of [
       [1, "before"],
       [2, "after"],
     ] as const) {
-      events.emit("Page.frameNavigated", { frame: { id: "main", url: `http://127.0.0.1:1/${id}` } })
+      go("main", `/${id}`)
       world(context, "main")
       parse(id, context, "main")
       pause("instrumentation", id)
@@ -104,6 +112,57 @@ describe("what the engine says that began", () => {
     expect(await timesOf(watched)).toEqual([
       ["http://127.0.0.1:1/before", 1],
       [null, 1],
+    ])
+  })
+
+  it("does not take one document for another that uses the same identifiers", async () => {
+    const { page, events, go, world, parse, pause } = pageOf()
+    const watched = await watchExecution(page)
+    // As after a change of process: the same script, world and error, by their numbers.
+    for (const path of ["/before", "/after"]) {
+      events.emit("Runtime.executionContextsCleared")
+      go("main", path)
+      world(1, "main")
+      parse("1", 1, "main")
+      pause("instrumentation", "1")
+      if (path === "/before") {
+        events.emit("Runtime.exceptionThrown", {
+          exceptionDetails: { exceptionId: 1, executionContextId: 1 },
+        })
+      }
+    }
+    events.emit("Runtime.exceptionRevoked", { exceptionId: 1 })
+    expect(await timesOf(watched)).toEqual([
+      ["http://127.0.0.1:1/before", 1],
+      [null, 1],
+    ])
+    expect(watched.failed()).toBe(true)
+    // A number that was of the page and now is of the measurement is not of the page any more.
+    parse("1", 1, "main", false)
+    pause("instrumentation", "1")
+    expect(await timesOf(watched)).toHaveLength(2)
+    expect(watched.unclear()).toBe(false)
+  })
+
+  it("tells each request with its fragment, its document and where it was sent to", async () => {
+    const { page, events, go } = pageOf()
+    const watched = await watchExecution(page)
+    const loaderId = go("main", "/")
+    const ask = (requestId: string, path: string, urlFragment?: string, type = "Script") =>
+      events.emit("Network.requestWillBeSent", {
+        ...{ requestId, loaderId, type },
+        request: { url: `http://127.0.0.1:1${path}`, urlFragment },
+      })
+    ask("1", "/a.js", "#x")
+    ask("2", "/data", undefined, "Fetch")
+    ask("1", "/b.js?", "#")
+    ask("3", "/c.js")
+    expect(watched.requested()).toEqual([
+      {
+        document: loaderId,
+        way: ["http://127.0.0.1:1/a.js#x", "http://127.0.0.1:1/b.js?#"],
+      },
+      { document: loaderId, way: ["http://127.0.0.1:1/c.js"] },
     ])
   })
 

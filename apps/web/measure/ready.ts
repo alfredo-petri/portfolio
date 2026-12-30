@@ -2,6 +2,8 @@ import type { Deadline } from "./deadline.ts"
 
 /** How long nothing may happen before a page is taken for one that has nothing else to do. */
 export const STABLE_MS = 500
+/** What is left between a try that failed and the next one. */
+const RETRY_MS = 50
 
 /** Counts what happens in a page, for the waits that need to know that nothing did. */
 export const activityOf = () => {
@@ -67,12 +69,9 @@ export const untilReady = async ({
     return (await settled()) && activity.turn() === turn
   }
   while (!deadline.expired()) {
-    try {
-      if (await round()) return true
-    } catch {
-      // The page may be on its way to another document. It is not asked again at once.
-      await activity.quiet(deadline)
-    }
+    // One that fails may only say that the page is on its way to another document.
+    if (await round().catch(() => false)) return true
+    await activity.quiet(deadline, RETRY_MS)
   }
   return false
 }

@@ -7,9 +7,9 @@ import { deadlineIn, untilAborted } from "./deadline.ts"
 import {
   offsetOf,
   originsOf,
-  pageRunsOf,
   parsedText,
   type PlacedScript,
+  runsIn,
   runsOf,
 } from "./script-origins.ts"
 import { missingOf, type ReceivedScript, watchScripts } from "./watch-scripts.ts"
@@ -107,8 +107,9 @@ describe("scripts that the page added", () => {
   const FILE = `${ORIGIN}/a.js`
   const ran = (address: string, text: string | undefined, more: Partial<PlacedScript> = {}) => ({
     ...{ address, text, frame: null, module: false, line: 0, column: 0, place: undefined },
-    ...{ times: 1, context: 1 },
+    ...{ times: 1, document: "page" },
     ...more,
+    had: Array.from({ length: more.times ?? 1 }, () => address),
   })
   const file = (text: string, more: Partial<ReceivedScript> = {}): ReceivedScript => ({
     ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept: false, inPage: true },
@@ -121,16 +122,16 @@ describe("scripts that the page added", () => {
     received: ReceivedScript[] = [file("2")]
   ) => {
     const at = (index: number) => 2 + index * 2
-    const { files, added, untraced, runsAt } = originsOf({
+    const { files, page, frames, untraced, runsAt } = originsOf({
       executed,
       received,
       asked: (address) => received.some(({ addresses }) => addresses.includes(address)),
       written: written.map((text, index) => ({ position: at(index), text })),
     })
     return {
-      added: added.map(({ text }) => text),
+      added: [page, ...frames].flatMap(({ added }) => added).map(({ text }) => text),
       runs: written.map((_, index) => runsAt(at(index))),
-      files: files.map((entry) => [entry.received, pageRunsOf(entry).classic]),
+      files: files.map((entry) => [entry.received, runsIn(page, entry).classic]),
       untraced,
     }
   }
@@ -145,7 +146,10 @@ describe("scripts that the page added", () => {
     expect(run([ran("data:text/javascript,4", "4")], ["4"]).added).toEqual(["4"])
     // The script of a frame, even with the text and the place of one of the page.
     expect(
-      run([ran(`${ORIGIN}/frame`, "1", { frame: `${ORIGIN}/frame`, place: 2 })], ["1"])
+      run(
+        [ran(`${ORIGIN}/frame`, "1", { frame: `${ORIGIN}/frame`, document: "2", place: 2 })],
+        ["1"]
+      )
     ).toMatchObject({
       added: ["1"],
       runs: [0],
@@ -181,7 +185,7 @@ describe("origin of a script", () => {
   const FILE = `${ORIGIN}/a.js`
   const script = {
     ...{ frame: null, module: false, line: 0, column: 0, place: undefined },
-    ...{ times: 1, context: 1 },
+    ...{ times: 1, document: "page", had: [FILE] },
   }
   const body = (text: string, kept = false): ReceivedScript => ({
     ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept, inPage: true },
@@ -191,14 +195,14 @@ describe("origin of a script", () => {
     received: ReceivedScript[],
     written: { position: number; text: string }[] = []
   ) => {
-    const { files, untraced, runsAt } = originsOf({
+    const { files, page, untraced, runsAt } = originsOf({
       executed: executed.map((each) => ({ ...script, address: FILE, text: "", ...each })),
       received,
       asked: (address) => address === FILE,
       written,
     })
     return {
-      files: files.map((entry) => [entry.text, entry.received, pageRunsOf(entry).classic]),
+      files: files.map((entry) => [entry.text, entry.received, runsIn(page, entry).classic]),
       runs: written.map(({ position }) => runsAt(position)),
       untraced,
     }
@@ -236,11 +240,11 @@ describe("origin of a script", () => {
   })
 
   it("tells the two ways of running a file apart, and one that only was read", () => {
-    const { files, idle } = originsOf({
+    const { files, page, idle } = originsOf({
       executed: [
         { ...script, address: FILE, text: "1" },
         { ...script, address: FILE, text: "1", module: true },
-        { ...script, address: FILE, text: "1", times: 2 },
+        { ...script, address: FILE, text: "1", times: 2, had: [FILE, FILE] },
         { ...script, address: FILE, text: "1", module: true, times: 0 },
         { ...script, address: "", text: "added", times: 0 },
       ],
@@ -248,44 +252,61 @@ describe("origin of a script", () => {
       asked: (address) => address === FILE,
       written: [],
     })
-    expect(files.map((entry) => [entry.received, pageRunsOf(entry)])).toEqual([
-      [1, { frame: null, classic: 3, module: 1 }],
+    expect(files.map((entry) => [entry.received, runsIn(page, entry)])).toEqual([
+      [1, { classic: 3, module: 1 }],
     ])
     expect(idle).toBe(2)
   })
 
   it("keeps apart each document that ran a file, and counts its bytes once", () => {
     const frame = `${ORIGIN}/frame`
-    const { files, untraced } = originsOf({
+    const { files, page, frames, untraced } = originsOf({
       executed: [
         { ...script, address: FILE, text: "1" },
         // Two frames with the same address are two documents.
-        { ...script, address: FILE, text: "1", frame, context: 2, times: 2 },
-        { ...script, address: FILE, text: "1", frame, context: 3, module: true },
+        { ...script, address: FILE, text: "1", frame, document: "2", times: 2, had: [FILE, FILE] },
+        { ...script, address: FILE, text: "1", frame, document: "3", module: true },
+        { ...script, address: "", text: "added", frame, document: "3", had: [""] },
+        // The same file by another address is another module.
+        { ...script, address: `${FILE}#x`, text: "1", module: true, had: [`${FILE}#x`] },
       ],
       received: [body("1"), { ...body("1", true), inPage: false }],
       asked: (address) => address === FILE,
       written: [],
     })
     expect(untraced).toBe(0)
-    expect(files.map(({ received: times, inPage, runs }) => [times, inPage, [...runs]])).toEqual([
-      [
-        1,
-        true,
-        [
-          [1, { frame: null, classic: 1, module: 0 }],
-          [2, { frame, classic: 2, module: 0 }],
-          [3, { frame, classic: 0, module: 1 }],
-        ],
-      ],
+    expect(files.map(({ received: times, inPage }) => [times, inPage])).toEqual([[1, true]])
+    const told = [page, ...frames].map(({ frame: at, files: ran, added }) => [
+      at,
+      [...ran.values()].flatMap((runs) => [...runs.values()]),
+      added.map(({ text }) => text),
     ])
-    const [only] = originsOf({
-      executed: [{ ...script, address: FILE, text: "1", frame, context: 2 }],
+    expect(told).toEqual([
+      [
+        null,
+        [
+          { address: FILE, classic: 1, module: 0 },
+          { address: `${FILE}#x`, classic: 0, module: 1 },
+        ],
+        [],
+      ],
+      [frame, [{ address: FILE, classic: 2, module: 0 }], []],
+      [frame, [{ address: FILE, classic: 0, module: 1 }], ["added"]],
+    ])
+    const only = originsOf({
+      executed: [{ ...script, address: FILE, text: "1", frame, document: "2" }],
       received: [{ ...body("1"), inPage: false }],
       asked: (address) => address === FILE,
       written: [],
-    }).files
-    expect(only && [only.inPage, pageRunsOf(only)]).toEqual([false, { classic: 0, module: 0 }])
+    })
+    const [file] = only.files
+    expect(file && [file.inPage, runsIn(only.page, file)]).toEqual([
+      false,
+      { classic: 0, module: 0 },
+    ])
+    // The page is there even so, and a run whose address is not sure is of nobody.
+    expect(only.page.files.size).toBe(0)
+    expect(origins([{ had: undefined }], [body("")])).toMatchObject({ untraced: 1 })
   })
 
   it("keeps apart the ways that led to a file, and does not guess between them", () => {
@@ -294,13 +315,13 @@ describe("origin of a script", () => {
       addresses: [`${ORIGIN}/${path}`, FILE],
     })
     const run = (address: string, received: ReceivedScript[]) => {
-      const { files, untraced } = originsOf({
+      const { files, page, untraced } = originsOf({
         executed: [{ ...script, address, text: "1" }],
         received,
         asked: () => true,
         written: [],
       })
-      return [files.map((entry) => [entry.received, pageRunsOf(entry).classic]), untraced]
+      return [files.map((entry) => [entry.received, runsIn(page, entry).classic]), untraced]
     }
     // The second one was in the browser already, by the first way.
     const two = [by("b.js"), by("c.js", true)]
