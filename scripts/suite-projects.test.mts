@@ -812,6 +812,59 @@ describe("workflow of the product CI", () => {
     assert.match(test, /pnpm test:test-image --report/)
   })
 
+  // Spec 004, 10.2.
+  it("builds no release image before the static pages passed with the RUM", () => {
+    const body = (name: string) => jobs.find((job) => job.name === name)?.body ?? ""
+    const needsOf = (name: string) =>
+      /^ {4}needs: \[?([^\]\n]+)\]?$/m.exec(body(name))?.[1]?.split(", ") ?? []
+    assert.deepEqual(needsOf("static"), [], "nothing holds it back")
+    assert.deepEqual(needsOf("images"), ["static"])
+    assert.deepEqual(needsOf("test-image"), ["images"])
+    // With a condition of its own, a job could run after a failure.
+    for (const name of ["static", "images", "test-image"]) {
+      assert.doesNotMatch(body(name), /^ {4}(?:if|continue-on-error):/m, name)
+      assert.ok(needsOf("ci").includes(name), `ci needs ${name} itself`)
+    }
+    // GitHub skips what depends on a job that did not succeed, and the last one refuses that.
+    const good = Object.fromEntries(REQUIRED_JOBS.map((name) => [name, { result: "success" }]))
+    for (const result of ["failure", "cancelled", "skipped"]) {
+      const skipped = { result: "skipped" }
+      const needs = { ...good, static: { result }, images: skipped, "test-image": skipped }
+      assert.deepEqual(jobProblems(needs), [
+        `the job static ended as ${result}`,
+        "the job images ended as skipped",
+        "the job test-image ended as skipped",
+      ])
+    }
+
+    // The proof comes before anything else, and its absence stops the job.
+    const [first = ""] = (body("images").split("    steps:\n")[1] ?? "")
+      .split(/^(?= {6}- )/m)
+      .filter((step) => step.startsWith("      - "))
+    for (const [variable, output] of [
+      ["ID", "measurement-id"],
+      ["SHA256", "measurement-sha256"],
+      ["ATTEMPT", "attempt"],
+    ]) {
+      assert.ok(first.includes(`${variable}: \${{ needs.static.outputs.${output} }}`), output)
+    }
+    const script = first.split("run: |\n")[1]?.replace(/^ {10}/gm, "")
+    assert.ok(script)
+    const proof = { ID: "123", SHA256: `sha256:${"a".repeat(64)}`, ATTEMPT: "1" }
+    const check = (change: Partial<typeof proof>) =>
+      spawnSync("bash", ["-e", "-c", script], {
+        env: { PATH: process.env.PATH, ...proof, ...change },
+        encoding: "utf8",
+      })
+    // An older attempt of a job that did not run again is still its proof.
+    for (const change of [{}, { ATTEMPT: "3" }]) assert.equal(check(change).status, 0)
+    for (const change of [{ ID: "" }, { SHA256: "" }, { SHA256: "sha256:a" }, { ATTEMPT: "0" }]) {
+      const { status, stderr } = check(change)
+      assert.equal(status, 1, JSON.stringify(change))
+      assert.match(stderr, /no release image is built/)
+    }
+  })
+
   it("builds the image with test content once, only in its own job", () => {
     const body = (name: string) => jobs.find((job) => job.name === name)?.body ?? ""
     const steps = [

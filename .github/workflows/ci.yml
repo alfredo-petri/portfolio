@@ -213,7 +213,10 @@ jobs:
           overwrite: true
       - if: always()
         run: docker rm -f portfolio-postgres >/dev/null 2>&1 || true
+  # Spec 004, 10.2: no release image is built with the RUM before the static pages pass with it. When
+  # static fails, is cancelled or does not run, neither does this job, and ci refuses the run.
   images:
+    needs: static
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -227,6 +230,17 @@ jobs:
       # The runner's Docker daemon builds the five release images once and runs the loopback registry.
       PORTFOLIO_DOCKER_CONTEXT: default
     steps:
+      # A job that succeeded without its proof proves nothing.
+      - name: Require the measurement of the static pages
+        env:
+          ID: ${{ needs.static.outputs.measurement-id }}
+          SHA256: ${{ needs.static.outputs.measurement-sha256 }}
+          ATTEMPT: ${{ needs.static.outputs.attempt }}
+        run: |
+          if ! [[ "$ID" =~ ^[1-9][0-9]*$ && "$SHA256" =~ ^sha256:[0-9a-f]{64}$ && "$ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "The static pages were not measured with the RUM, so no release image is built." >&2
+            exit 1
+          fi
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
