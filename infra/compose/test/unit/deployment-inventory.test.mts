@@ -25,6 +25,8 @@ const units = REQUIRED_UNITS.map((name): [string, string] => [
 const required = [
   ...REQUIRED_UNITS.map((name) => `/etc/systemd/system/${name}`),
   "/etc/tmpfiles.d/portfolio.conf",
+  // Called by release-images.sh, which looks for it beside itself.
+  "/opt/portfolio/infra/compose/postgres-volume.sh",
   ...new Set(
     [productionSource(), ...units.map(([, text]) => text)]
       .join("\n")
@@ -56,9 +58,10 @@ describe("preparation of the images in the infrastructure guide (CA-40)", () => 
     const joined = section.replace(/\\\n\s*/g, "")
     assert.ok(joined.includes(`services="${PRODUCT_SERVICES.join(" ")}"`))
     const stack = units.find(([name]) => name === "portfolio.service")?.[1] ?? ""
-    const [, check = ""] = /^ExecStartPre=\/bin\/(sh \S*release-images\.sh .*)$/m.exec(stack) ?? []
+    const [, check = ""] = /^ExecStart=\/bin\/(sh \S*release-images\.sh .*)$/m.exec(stack) ?? []
     // The unit has the second file in its environment, and the operator gives it to Compose.
     const byHand = check
+      .replace("release-images.sh up ", "release-images.sh check ")
       .replace("/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT}", "docker --context default")
       .replace(" -f ", " --env-file /etc/portfolio/signoz.env -f ")
       .replace(PRODUCT_SERVICES.join(" "), "$services")

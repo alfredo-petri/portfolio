@@ -462,7 +462,14 @@ O T44 limpo executa dois reboots reais e coleta `systemctl is-enabled/is-active`
 
 ### Imagens antes de iniciar ou recarregar (P4r)
 
-`portfolio.service` não baixa imagem nenhuma. Em cada `start` e `reload`, antes de tocar no stack, [`release-images.sh`](../infra/compose/release-images.sh) confere as imagens locais dos oito serviços do produto, inclusive `postgres`, no mesmo contexto, arquivos e ambiente do `up` da unidade. SigNoz e jobs ficam de fora. O `up` usa `--pull never`, e a sonda de `postgres-volume.sh` também. A mensagem fica em `journalctl -u portfolio.service`:
+`portfolio.service` não baixa imagem nenhuma. Em cada `start` e `reload`, um só processo, [`release-images.sh`](../infra/compose/release-images.sh) `up`, faz tudo em ordem e para na primeira recusa, antes de tocar no stack:
+
+1. **Lê a configuração uma vez** (`portfolio.env`, `signoz.env`, o Compose e os `env_file` dos serviços) e guarda o projeto inteiro na memória do processo.
+2. Confere as imagens locais dos oito serviços do produto, inclusive `postgres`.
+3. Confere o [volume do banco](#volume-ativo-do-postgresql), com a imagem já conferida.
+4. Sobe **esse mesmo projeto**, com `up -d --pull never`, e depois confere o volume de novo.
+
+As etapas recebem o projeto pela entrada padrão. Mudar um arquivo no meio não altera o que sobe, e nenhum segredo vai a disco, argumento ou log. Antes eram comandos separados da unidade, e o systemd relia os arquivos a cada um: uma imagem podia ser conferida e outra subir. O validador recusa voltar a esse desenho. Toda conferência nova que dependa da configuração entra nesse script, nunca em `ExecStartPre`. SigNoz e jobs não são conferidos, mas continuam no projeto, para seus contêineres não virarem órfãos. A mensagem fica em `journalctl -u portfolio.service`:
 
 | Recusa (`release images: ...`) | Saída |
 | --- | --- |
@@ -470,6 +477,7 @@ O T44 limpo executa dois reboots reais e coleta `systemctl is-enabled/is-active`
 | `... could not be read` | O Docker não respondeu, ou a imagem está danificada: confira `docker info` e baixe de novo |
 | `... has test content (label ...)` ou `... is the image with test content` | A referência aponta para a imagem de teste (CA-40): corrija o digest em `portfolio.env` |
 | `... does not have the digest of its reference` ou `... is not pinned by digest` | Corrija a referência em `portfolio.env` |
+| `Compose did not name an image for each service` | Resposta incompleta do Compose: repita; se persistir, confira a versão dele |
 | `the Compose file did not render` | Falta uma variável em `portfolio.env` ou `signoz.env`; a mensagem do Compose vem antes |
 
 **Num `reload` recusado, nada muda:** os contêineres seguem os mesmos e a unidade continua ativa. **`restart` é diferente:** ele para tudo antes de conferir, e uma recusa deixa o produto fora do ar. Prefira `reload`, e só pare ou reinicie depois do preparo.
@@ -488,7 +496,7 @@ O T44 limpo executa dois reboots reais e coleta `systemctl is-enabled/is-active`
        -f /opt/portfolio/infra/compose/compose.production.yml "$@"
    }
    compose pull $services
-   sh /opt/portfolio/infra/compose/release-images.sh docker --context default compose \
+   sh /opt/portfolio/infra/compose/release-images.sh check docker --context default compose \
      --project-name portfolio --project-directory /opt/portfolio \
      --env-file /etc/portfolio/portfolio.env --env-file /etc/portfolio/signoz.env \
      -f /opt/portfolio/infra/compose/compose.production.yml -- $services && echo pronto
@@ -522,7 +530,7 @@ O T44 limpo executa dois reboots reais e coleta `systemctl is-enabled/is-active`
   ```
 
   O arquivo da trava fica no volume depois do descarte da origem; o `find` final do roteiro precisa aceitar `/origin/.portfolio-database.lock` além de `/origin/18`.
-- **[`postgres-volume.sh`](../infra/compose/postgres-volume.sh) roda antes e depois de cada `start` e `reload` de `portfolio.service`.** Antes, recusa sem alterar nada e a mensagem fica em `journalctl -u portfolio.service`. Depois, confere de novo que só o contêiner `portfolio/postgres` monta o volume; para e falha com o nome de qualquer outro, e para também o esperado se não conseguir pará-lo. Em um `reload` recusado, o banco no ar continua o mesmo:
+- **[`postgres-volume.sh`](../infra/compose/postgres-volume.sh) roda antes e depois de cada `start` e `reload` de `portfolio.service`,** chamado por [`release-images.sh`](#imagens-antes-de-iniciar-ou-recarregar-p4r) com o volume e a imagem do projeto que sobe. Antes, recusa sem alterar nada e a mensagem fica em `journalctl -u portfolio.service`. Depois, confere de novo que só o contêiner `portfolio/postgres` monta o volume; para e falha com o nome de qualquer outro, e para também o esperado se não conseguir pará-lo. Em um `reload` recusado, o banco no ar continua o mesmo:
 
 | Recusa | Causa |
 | --- | --- |

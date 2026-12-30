@@ -3,7 +3,7 @@
 // images are and records every request: nothing may be downloaded, created or stopped.
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer, type Server } from "node:http"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -75,7 +75,7 @@ describe("images that portfolio.service starts (CA-40)", { timeout: 120_000 }, (
   const check = (
     env: Record<string, string> = {},
     args: readonly string[] = [...compose, "-f", file, "--", ...PRODUCT_SERVICES]
-  ) => runProcess("sh", [SCRIPT, ...args], { ...environment, ...env })
+  ) => runProcess("sh", [SCRIPT, "check", ...args], { ...environment, ...env })
 
   // The eight services use five images; every one is a release here.
   const clean = () =>
@@ -214,6 +214,69 @@ describe("images that portfolio.service starts (CA-40)", { timeout: 120_000 }, (
       assert.match(silent.stderr, /could not be read/)
     } finally {
       await listen()
+    }
+  })
+
+  // Another program of the machine in the place of a tool, before the real ones in the PATH.
+  const withTools = (name: string, tools: Record<string, string>) => {
+    const directory = join(root, name)
+    mkdirSync(directory)
+    for (const [tool, body] of Object.entries(tools)) {
+      writeFileSync(join(directory, tool), `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    }
+    return { PATH: `${directory}:${process.env.PATH ?? ""}` }
+  }
+  const TOOLS = ["sort", "grep", "sed", "tr", "awk", "cut", "head", "uniq", "wc", "cat"]
+
+  it("never approves because a tool of the machine failed or gave only a part", async () => {
+    for (const [name, body] of [
+      ["silent", "exit 2"],
+      ["partial", "head -c 20 2>/dev/null; exit 2"],
+      ["empty", "exit 0"],
+      ["agreeing", "exit 1"],
+    ] as const) {
+      const env = withTools(name, Object.fromEntries(TOOLS.map((tool) => [tool, body])))
+      for (const reference of clean().keys()) {
+        images = clean()
+        images.set(reference, { digests: [reference], labels: { [CONTENT_LABEL]: "" } })
+        const { status, stderr } = await check(env)
+        assert.equal(status, 1, `${name}: ${reference}`)
+        assert.match(stderr, /has test content/, `${name}: ${reference}`)
+      }
+      // The check does not depend on them, so the releases still pass, after every question.
+      images = clean()
+      requests = []
+      const { status, stderr } = await check(env)
+      assert.equal(status, 0, `${name}: ${stderr}`)
+      assert.equal(requests.filter((entry) => /\/images\/.+\/json/.test(entry)).length, 5, name)
+    }
+  })
+
+  it("refuses an answer of Docker that failed or ended before its end", async () => {
+    const real = (process.env.PATH ?? "")
+      .split(":")
+      .map((path) => join(path, "docker"))
+      .find((path) => existsSync(path))
+    const reference = `ghcr.io/alfredo-petri/portfolio-web@${digest("3")}`
+    const cases = {
+      // Fewer images than services, with and without an error.
+      "one-image": [`*" config "*) echo ${reference};;`, /did not name an image for each service/],
+      "one-image-failed": [`*" config "*) echo ${reference}; exit 1;;`, /did not render/],
+      // The digest arrives, and the labels do not.
+      "no-labels": [`*" inspect "*) echo 'digest:"${reference}"';;`, /could not be read/],
+      "no-labels-failed": [
+        `*" inspect "*) echo 'digest:"${reference}"'; exit 1;;`,
+        /could not be read/,
+      ],
+      nothing: [`*" inspect "*) ;;`, /could not be read/],
+    } as const
+    for (const [name, [body, problem]] of Object.entries(cases)) {
+      const env = withTools(name, {
+        docker: `case " $* " in ${body} *) exec ${real} "$@";; esac`,
+      })
+      const { status, stderr } = await check(env)
+      assert.equal(status, 1, name)
+      assert.match(stderr, problem, name)
     }
   })
 

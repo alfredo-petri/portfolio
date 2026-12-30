@@ -36,11 +36,13 @@ if "compose" in arguments:
     elif action == "down":
         for path in ROOT.iterdir():
             path.unlink()
-    elif action == "config":
+    elif action == "config" and "--images" in options:
         for name in names:
             print(image_of(name))
+    elif action == "config":
+        print("name: portfolio\nvolumes:\n  postgres-data:\n    name: portfolio_postgres-data")
 elif "image" in arguments and "inspect" in arguments:
-    print(f"digest:{json.dumps(arguments[-1])}")
+    print(f"digest:{json.dumps(arguments[-1])}\nend")
 elif "volume" in arguments:
     print("portfolio_postgres-data")
 elif "ps" in arguments and "volume=portfolio_postgres-data" in arguments:

@@ -287,6 +287,24 @@ ${compose} up --detach --wait postgres`)
       refused(/portfolio-missing does not exist/, "reload")
       assert.equal(host.containers(), before)
 
+      // A digest that changes while the checks run is not the one that starts.
+      host.configure({})
+      const marked = host.reference("portfolio-marked")
+      host.run(`
+cp /usr/bin/docker /usr/bin/docker.real
+cat > /usr/bin/docker <<'FILE'
+#!/bin/sh
+case " $* " in
+  *" image inspect "*) sed -i 's|^PORTFOLIO_WEB_IMAGE=.*|PORTFOLIO_WEB_IMAGE=${marked}|' /etc/portfolio/portfolio.env ;;
+esac
+exec /usr/bin/docker.real "$@"
+FILE
+chmod 755 /usr/bin/docker
+systemctl reload portfolio.service
+mv /usr/bin/docker.real /usr/bin/docker
+grep -q '${marked}' /etc/portfolio/portfolio.env`)
+      assert.equal(host.containers(), before, "the same project, so nothing was created again")
+
       const running = () =>
         host.run(
           "docker inspect --format '{{.Config.Image}}' $(docker ps --quiet --filter label=com.docker.compose.service=web-a)"

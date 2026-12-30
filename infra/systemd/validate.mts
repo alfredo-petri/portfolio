@@ -99,11 +99,15 @@ export const TELEMETRY_SERVICES = [
 // Jobs whose outcome feeds the alerts and the heartbeat.
 const RECORDED_JOBS = new Set(["backup", "backup-verify", "erasure-export"])
 const EVALUATOR_SCRIPT = "/opt/portfolio/infra/alerting/evaluator.py"
-// Refuses to start the product on a volume without the existing database.
-const VOLUME_CHECK = "/bin/sh /opt/portfolio/infra/compose/postgres-volume.sh"
-const VOLUME_RELOAD = `${VOLUME_CHECK} reload `
-// Refuses to start an image that is absent or has test content.
-const IMAGES_CHECK = "/bin/sh /opt/portfolio/infra/compose/release-images.sh"
+// One process that checks the images and the volume and starts what it checked. Two commands would
+// read the configuration twice, and it may change between them.
+const PRODUCT_START = [
+  "/bin/sh /opt/portfolio/infra/compose/release-images.sh up",
+  "/usr/bin/docker --context ${PORTFOLIO_DOCKER_CONTEXT} compose --project-name portfolio",
+  "--project-directory /opt/portfolio --env-file /etc/portfolio/portfolio.env",
+  "-f /opt/portfolio/infra/compose/compose.production.yml --",
+  ...PRODUCT_SERVICES,
+].join(" ")
 const EVALUATOR = `/usr/bin/python3 ${EVALUATOR_SCRIPT}`
 
 export const REQUIRED_UNITS = [
@@ -136,43 +140,14 @@ export const systemdInventoryErrors = (files: Record<string, string>): string[] 
     if (!values(stack, "[Service]", "RemainAfterExit").includes("yes")) {
       add("portfolio.service must remain active after starting the stack")
     }
-    const execStart = values(stack, "[Service]", "ExecStart").join("\n")
-    if (!/compose[\s\S]*compose\.production\.yml/.test(execStart)) {
-      add("portfolio.service must invoke the production Compose stack")
-    }
-    for (const token of ["up", "-d", "--remove-orphans", "--wait"]) {
-      if (!execStart.split(/\s+/).includes(token)) {
-        add(`portfolio.service must wait for stack readiness (${token})`)
-      }
-    }
-    // The images are checked on the same Compose command that starts them.
-    const imagesCheck = `${IMAGES_CHECK} ${execStart.split(" up ")[0]} -- ${PRODUCT_SERVICES.join(" ")}`
     for (const command of ["ExecStart", "ExecReload"]) {
-      const lines = values(stack, "[Service]", command)
-      const checks =
-        command === "ExecStart" ? values(stack, "[Service]", "ExecStartPre") : lines.splice(0, 1)
-      if (checks[0] !== imagesCheck) {
-        add(
-          `portfolio.service ${command} must check the images of the product first, on its own Compose command`
-        )
+      if (values(stack, "[Service]", command).join("\n") !== PRODUCT_START) {
+        add(`portfolio.service ${command} must start only what release-images.sh checked`)
       }
-      const line = lines.join(" ")
-      const compose = command === "ExecStart" ? line : line.slice(VOLUME_RELOAD.length)
-      if (!compose.startsWith(`${execStart.split(" up ")[0]} up -d --pull never `)) {
-        add(`portfolio.service ${command} must not download images`)
-      }
-      if (command === "ExecStart") {
-        if (checks.slice(1).join(" ") !== VOLUME_CHECK) {
-          add(`portfolio.service ${command} must check the PostgreSQL volume before the stack`)
-        }
-        if (values(stack, "[Service]", "ExecStartPost").join(" ") !== `${VOLUME_CHECK} after`) {
-          add(`portfolio.service ${command} must check the PostgreSQL volume again after`)
-        }
-      } else if (!line.startsWith(VOLUME_RELOAD)) {
-        add(`portfolio.service ${command} must check the PostgreSQL volume before the stack`)
-      }
-      if (line.split(" --wait ")[1] !== PRODUCT_SERVICES.join(" ")) {
-        add(`portfolio.service ${command} must start exactly the product services`)
+    }
+    for (const command of ["ExecStartPre", "ExecStartPost", "ExecCondition"]) {
+      if (values(stack, "[Service]", command).length > 0) {
+        add(`portfolio.service must not have a second reading in ${command}`)
       }
     }
     for (const key of ["Requires", "Requisite", "BindsTo", "After"]) {
