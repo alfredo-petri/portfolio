@@ -21,6 +21,7 @@ import {
   UNMEASURED,
 } from "./samples.ts"
 import { publicScore } from "./scores.ts"
+import { bodiesIn, conflictsOf } from "./sizes.ts"
 import { INERT_TYPES, labelOf, transportOf } from "./script-names.ts"
 
 // The only way out of the measurement: what a page, a browser or the machine says is kept if the plan
@@ -110,15 +111,31 @@ const RUNNABLE = ["classic", "module"]
 const SHA256 = /^[0-9a-f]{64}$/
 const wrongScript = () => new MeasurementError("a script has a form that is not one")
 
+/** The digest of no byte at all. */
+const EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+/**
+ * Whether gzip can give this size for so many bytes. Its frame has 18 bytes. The empty script has 2 more, and
+ * any other one at least 3: its first code is of a letter, and with the start and the end of a block it has 18
+ * bits. After that a pair of codes gives 258 bytes at most and takes 2 bits at least, so a byte gives 1,032.
+ * This comes from the format, and not from a version of the compressor. There is no upper limit: Node promises
+ * none, and a size that is too large hides nothing from the budget.
+ */
+const canCompressTo = (bytes: number, gzip: number): boolean =>
+  bytes === 0 ? gzip === 20 : gzip >= Math.max(21, 18 + Math.ceil(bytes / 1_032))
+
 /**
  * A script is told by its address, its size and its digest, which the comparison needs whole. One that
  * has another form is not a measurement, so it ends the sample instead of being told as another one.
  */
 const script = <T extends ScriptBytes>(entry: T, valid: boolean): ScriptBytes => {
   const { bytes, gzip, sha256 } = entry
-  // Nothing compresses to nothing: an empty script still has the frame of gzip. A negative size would
-  // take from the total what another script adds to it.
-  const sized = isCount(bytes) && isCount(gzip) && gzip > 0
+  // A size that is too small would hide a part of the script from the budget, and a negative one a part of
+  // another script.
+  const sized =
+    isCount(bytes) &&
+    isCount(gzip) &&
+    canCompressTo(bytes, gzip) &&
+    (bytes === 0) === (sha256 === EMPTY)
   if (!valid || !sized || typeof sha256 !== "string" || !SHA256.test(sha256)) throw wrongScript()
   return { bytes, gzip, sha256 }
 }
@@ -333,6 +350,8 @@ export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): R
     ...absent,
   ]
   if (new Set(places).size !== places.length || !isCoherent(addresses)) throw wrongScript()
+  const bodies = bodiesIn({ external, inline, documents, inert })
+  if (conflictsOf(bodies).size > 0) throw wrongScript()
   return {
     id: scenario.id,
     requestedUrl: oneOf(sample.requestedUrl, [url]),

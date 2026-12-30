@@ -1,7 +1,9 @@
 // Measurements that pass, for the tests of the last job of the CI: the samples that the plan of a
 // checkout asks for, each at its limit.
+import { createHash } from "node:crypto"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
+import { gzipSync } from "node:zlib"
 
 import { currentPlan } from "../apps/web/measure/current-plan.ts"
 import { METHOD } from "../apps/web/measure/evidence.ts"
@@ -24,12 +26,18 @@ const BASES = {
   real: "https://127.0.0.1:8443",
   test: "https://127.0.0.1:9443",
 } as const
+/** What the collector would say of a body, with the sizes that it really has. */
+export const measured = (text: string) => {
+  const body = Buffer.from(text)
+  const sha256 = createHash("sha256").update(body).digest("hex")
+  return { bytes: body.byteLength, gzip: gzipSync(body).byteLength, sha256 }
+}
+const CLIENT = measured("the client")
 /** A file whose code the browser reads as it came. */
-const file = (fill: string) => ({ sha256: fill.repeat(64), textSha256: fill.repeat(64) })
-const bytes = (fill: string) => ({ bytes: 9, gzip: 3, sha256: fill.repeat(64) })
+const FILE = { sha256: CLIENT.sha256, textSha256: CLIENT.sha256 }
 /** A file of the measured server, whatever its port. */
 export const own = (path: string) => addressOf("http://own", `http://own${path}`)
-const RUM = own(`/_astro/rum-client.${"a".repeat(10)}.js`)
+const RUM = own(`/_astro/rum-client.${CLIENT.sha256.slice(0, 10)}.js`)
 const digest = (fill: string) => `sha256:${fill.repeat(64)}`
 
 const IMAGES = `1.2.3+${"d".repeat(40)}`
@@ -99,12 +107,10 @@ export const goodParts = (
             address: RUM,
             from: [],
             received: 1,
-            ...bytes("a"),
-            ...file("a"),
-            moduleTextSha256: file("a").textSha256,
+            ...{ ...CLIENT, ...FILE, moduleTextSha256: CLIENT.sha256 },
           },
         ],
-        inline: [{ position: 0, type: "classic", runs: 1, ...bytes("b") }],
+        inline: [{ position: 0, type: "classic", runs: 1, ...measured("the page") }],
         declared: [{ position: 1, type: "module", address: RUM }],
         documents: [
           {
@@ -112,8 +118,8 @@ export const goodParts = (
             files: [
               {
                 address: RUM,
-                file: { address: RUM, from: [], ...file("a") },
-                textSha256: file("a").textSha256,
+                file: { address: RUM, from: [], ...FILE },
+                textSha256: CLIENT.sha256,
                 classic: 0,
                 module: 1,
               },
@@ -121,7 +127,7 @@ export const goodParts = (
             asked: [
               {
                 way: [RUM],
-                file: { address: RUM, from: [], ...file("a") },
+                file: { address: RUM, from: [], ...FILE },
                 times: 1,
                 ahead: 0,
               },

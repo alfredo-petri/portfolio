@@ -17,7 +17,9 @@ const rf1 = (run: number, performance: Rf1Sample["performance"]): Rf1Sample => (
   cls: 0,
   page: null,
 })
-const bytes = (gzip: number) => ({ bytes: 1, gzip, sha256: "a".repeat(64) })
+const bytes = (gzip: number) => ({
+  ...{ bytes: gzip * 2, gzip, sha256: String(gzip).padStart(64, "0") },
+})
 const rf2: Rf2Sample = {
   id: "real home en light",
   requestedUrl: "http://127.0.0.1:1/",
@@ -35,10 +37,10 @@ const rf2: Rf2Sample = {
       frame: { kind: "own", sha256: "c".repeat(64) },
       files: [],
       asked: [],
-      added: [{ type: "classic", address: { kind: "none", sha256: null }, ...bytes(3) }],
+      added: [{ type: "classic", address: { kind: "none", sha256: null }, ...bytes(23) }],
     },
   ],
-  inert: [{ position: 1, type: "application/ld+json", runs: 0, ...bytes(7) }],
+  inert: [{ position: 1, type: "application/ld+json", runs: 0, ...bytes(27) }],
   missing: [],
   unmeasured: [],
   page: null,
@@ -90,7 +92,7 @@ describe("report of the measurements (CA-35)", () => {
     expect(report).toContain("| real home en light | 2 | 0.946 | 0.95 | 1 | 1 | 0 |")
     expect(report).toContain("| real home en light | 3 | not measured | not measured | 1 | 1 | 0 |")
     // The data blocks are counted apart from what runs.
-    expect(report).toContain("| real home en light | 1 | 1 | 1 | 1 | 123 | 105624 |")
+    expect(report).toContain("| real home en light | 1 | 1 | 1 | 1 | 143 | 105624 |")
     expect(report).toContain(
       "| real home en light mobile | mobile | light | 1 | 0 | 1.2.3+abc | home_en |"
     )

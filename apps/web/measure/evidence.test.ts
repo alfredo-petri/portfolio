@@ -1,3 +1,6 @@
+import { createHash, randomBytes } from "node:crypto"
+import { gzipSync } from "node:zlib"
+
 import { describe, expect, it } from "vitest"
 
 import { currentPlan } from "./current-plan.ts"
@@ -57,7 +60,7 @@ const rf1: Rf1Sample = {
   cls: 0,
   page,
 }
-const size = { bytes: 9, gzip: 3, sha256: "a".repeat(64) }
+const size = { bytes: 9, gzip: 29, sha256: "a".repeat(64) }
 const told = (address: string) => addressOf("http://own", address)
 const own = (path: string) => told(`http://own${path}`)
 const arrived = {
@@ -347,6 +350,145 @@ describe("evidence that leaves the measurement", () => {
     // Nothing else of what the browser says of itself goes out.
     const more = { ...rum, userAgent: SECRET, screen: [412, 823] } as RumProof
     expect(publicRum(more, scenario, URL_OF)).toEqual(rum)
+  })
+
+  const measured = (body: Buffer) => ({
+    ...{ bytes: body.byteLength, gzip: gzipSync(body).byteLength },
+    sha256: createHash("sha256").update(body).digest("hex"),
+  })
+  type Size = Partial<ReturnType<typeof measured>>
+  /** One more script in each of the places that a sample has for them. */
+  const PLACES: Record<string, (one: ReturnType<typeof measured>) => Rf2Sample> = {
+    external: (one) => {
+      const codes = { textSha256: one.sha256, moduleTextSha256: one.sha256 }
+      const file = { address: own("/new.js"), from: [], sha256: one.sha256, textSha256: one.sha256 }
+      const asked = { way: [file.address], file, times: 1, ahead: 0 }
+      const [first, ...frames] = rf2.documents
+      if (!first) throw new Error("no page")
+      return {
+        ...rf2,
+        external: [...rf2.external, { ...file, ...one, ...codes, received: 1 }],
+        documents: [{ ...first, asked: [...first.asked, asked] }, ...frames],
+      }
+    },
+    inline: (one) => ({
+      ...rf2,
+      inline: [...rf2.inline, { position: 9, type: "module", runs: 1, ...one }],
+    }),
+    inert: (one) => ({
+      ...rf2,
+      inert: [...rf2.inert, { position: 9, type: "importmap", runs: 0, ...one }],
+    }),
+    "added to the page": (one) => withAdded(0, one),
+    "added to a frame": (one) => withAdded(1, one),
+  }
+  const withAdded = (index: number, one: ReturnType<typeof measured>): Rf2Sample => ({
+    ...rf2,
+    documents: rf2.documents.map((document, at) =>
+      at === index
+        ? {
+            ...document,
+            added: [...document.added, { type: "classic", address: told("data:,9"), ...one }],
+          }
+        : document
+    ),
+  })
+  const tell = (sample: Rf2Sample) => publicRf2(sample, scenario, URL_OF)
+  const refusal = /^a script has a form that is not one$/
+
+  it("has only sizes that gzip can give, wherever a script is", () => {
+    const small = Array.from({ length: 40 }, (_, length) => Buffer.alloc(length, "abcdefghij"))
+    const bodies = [
+      ...small,
+      // Small ones grow, and one that repeats itself is as small as the format allows.
+      ...[1, 9, 300].map((length) => randomBytes(length)),
+      ...[1_031, 1_032, 1_033, 318_340, 5_000_000].map((length) => Buffer.alloc(length)),
+      Buffer.from("const a = 1;\n".repeat(20_000)),
+    ]
+    for (const [name, place] of Object.entries(PLACES)) {
+      for (const body of bodies) {
+        const one = measured(body)
+        const sample = place(one)
+        expect(tell(sample), `${name} ${one.bytes}`).toEqual(sample)
+      }
+      const nine = measured(Buffer.from("something"))
+      for (const change of [
+        ...[undefined, null, "29", 28.5, -1, 0, 3, 20].map((gzip) => ({ gzip })),
+        { bytes: undefined },
+      ] as Size[]) {
+        const sample = place({ ...nine, ...change } as typeof nine)
+        expect(() => tell(sample), `${name} ${JSON.stringify(change)}`).toThrow(refusal)
+      }
+    }
+  })
+
+  it("has the least size that the format allows for so many bytes, and not one less", () => {
+    const place = PLACES.inline
+    if (!place) throw new Error("no place")
+    // A pair of codes of two bits gives 258 bytes at most, so a byte gives 1,032, beside the 18 of the frame.
+    for (const [bytes, least] of [
+      [1, 21],
+      [1_032 * 3, 21],
+      [1_032 * 3 + 1, 22],
+      [1_032 * 4, 22],
+      [1_032 * 4 + 1, 23],
+      [318_340, 327],
+      // Far above 32 bits.
+      [1_032 * 2 ** 40, 2 ** 40 + 18],
+      [1_032 * 2 ** 40 + 1, 2 ** 40 + 19],
+    ] as const) {
+      const one = { bytes, sha256: "d".repeat(64) }
+      expect(tell(place({ ...one, gzip: least })).inline).toHaveLength(2)
+      expect(() => tell(place({ ...one, gzip: least - 1 })), String(bytes)).toThrow(refusal)
+    }
+    // More than it has takes from the budget and hides nothing, so there is no limit for it here.
+    expect(tell(place({ bytes: 9, gzip: 9_000, sha256: "d".repeat(64) })).inline).toHaveLength(2)
+  })
+
+  it("has the empty script only with its own digest, and with the size of nothing", () => {
+    const empty = measured(Buffer.alloc(0))
+    expect(empty).toMatchObject({ bytes: 0, gzip: 20 })
+    for (const [name, place] of Object.entries(PLACES)) {
+      expect(tell(place(empty)), name).toEqual(place(empty))
+      for (const change of [
+        ...[19, 21, 0].map((gzip) => ({ gzip })),
+        { sha256: "d".repeat(64) },
+        { bytes: 1, gzip: 21 },
+      ]) {
+        expect(
+          () => tell(place({ ...empty, ...change })),
+          `${name} ${JSON.stringify(change)}`
+        ).toThrow(refusal)
+      }
+    }
+  })
+
+  it("has a single pair of sizes for the same bytes, in whatever part each one is", () => {
+    // The digest that every script of the sample has already.
+    for (const [name, place] of Object.entries(PLACES)) {
+      if (name === "external") continue
+      expect(tell(place(size)), name).toEqual(place(size))
+      for (const change of [{ gzip: 30 }, { gzip: 28 }, { bytes: 8 }, { bytes: 10 }]) {
+        expect(
+          () => tell(place({ ...size, ...change })),
+          `${name} ${JSON.stringify(change)}`
+        ).toThrow(refusal)
+      }
+    }
+    // Received at another address, by another way and by the one that the browser had.
+    for (const index of rf2.external.keys()) {
+      for (const change of [{ gzip: 30 }, { bytes: 10 }]) {
+        const external = rf2.external.map((entry, at) =>
+          at === index ? { ...entry, ...change } : entry
+        )
+        expect(() => tell({ ...rf2, external }), `${index}`).toThrow(refusal)
+      }
+    }
+    // Another digest may have any other pair.
+    for (const place of Object.values(PLACES)) {
+      const other = { bytes: 9, gzip: 28, sha256: "d".repeat(64) }
+      expect(tell(place(other))).toEqual(place(other))
+    }
   })
 
   it("does not take a refused value for an expected one that looks like it", () => {

@@ -321,16 +321,21 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
   const ID = "real home en light"
 
   it("adds what runs and not the data blocks, up to the budget of the page", () => {
+    // The same file has the same sizes in every page.
     const fill = (total: number) =>
-      withRf2("real home en light", ({ external }) => ({
-        external: external.map((entry, index) =>
-          index === 0 ? { ...entry, gzip: total - 2000 - 280 } : entry
-        ),
-      })).filter((problem) => problem.includes("budget"))
+      judge(
+        everyRf1(),
+        everyRf2().map((sample) => ({
+          ...sample,
+          external: sample.external.map((entry, index) =>
+            index === 0 ? { ...entry, bytes: 300_000, gzip: total - 2000 - 280 } : entry
+          ),
+        }))
+      )
     expect(fill(105_624)).toEqual([])
-    expect(fill(105_625)).toEqual([
-      `RF2 ${ID}: 105625 bytes of JavaScript, above the budget of 105624`,
-    ])
+    expect(fill(105_625)).toEqual(
+      plan.rf2.map(({ id }) => `RF2 ${id}: 105625 bytes of JavaScript, above the budget of 105624`)
+    )
   })
 
   it("fails when a planned state is missing on both sides, or repeated", () => {
@@ -372,7 +377,9 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       ["one twice", ({ external }) => ({ external: [...external, ...external.slice(0, 1)] })],
       [
         "an inline one changed",
-        ({ inline }) => ({ inline: inline.map((entry) => ({ ...entry, sha256: "e".repeat(64) })) }),
+        ({ inline }) => ({
+          inline: inline.map((entry, index) => ({ ...entry, sha256: `${index}e`.repeat(32) })),
+        }),
       ],
       ...(
         [
@@ -483,7 +490,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       ...sample,
       external: sample.external.map((entry) => ({
         ...entry,
-        gzip: 35_000,
+        ...{ bytes: 90_000, gzip: 35_000 },
       })),
       ...documentsOf(sample, ({ files }) => ({
         files: files.map((run) => ({ ...run, classic: 9, module: 9 })),
@@ -541,7 +548,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       sha256: digit.repeat(64),
     })
     const name = (digit: string) =>
-      `script added by the page (classic, 1000 bytes, ${digit.repeat(64)}, address none)`
+      `script added by the page (classic, 1000 bytes, 500 with gzip, ${digit.repeat(64)}, address none)`
     const inPage = (scripts: readonly AddedScript[]) => (sample: Rf2Sample) =>
       documentsOf(sample, () => ({ added: scripts }))
     // Only one of the images, another text and one time more.
@@ -627,7 +634,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     const [a, b, c] = ["/a.js", "/b.js", "/c.js"].map((path) => script(path))
     if (!a || !b || !c) throw new Error("no scripts")
     const added: AddedScript = {
-      ...{ type: "classic", address: NO_ADDRESS, bytes: 2, gzip: 1, sha256: "5".repeat(64) },
+      ...{ type: "classic", address: NO_ADDRESS, bytes: 2, gzip: 22, sha256: "5".repeat(64) },
     }
     const frame = (files: readonly ExternalScript[], scripts: readonly AddedScript[] = []) => ({
       ...{
@@ -722,6 +729,67 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     )
     expect(problems).toHaveLength(plan.rf2.length)
     for (const problem of problems) expect(problem).toMatch(/: the way of a run .* is not known/)
+  })
+
+  it("has a single pair of sizes for the same bytes in every page of both images", () => {
+    const [inline, other] = ["a".repeat(64), "b".repeat(64)]
+    const same = (digest: string, sizes: number) =>
+      `RF2: the same bytes (sha256:${digest}) have ${sizes} pairs of sizes, so both images have to be measured again`
+    /** Each sample with another gzip for the first inline script, which a compressor could well have given. */
+    const withGzip = (gzipOf: (id: string) => number, key: "inline" | "inert" = "inline") =>
+      judge(
+        everyRf1(),
+        everyRf2().map((sample) => ({
+          ...sample,
+          [key]: sample[key].map((script, index) =>
+            index === 0 ? { ...script, gzip: gzipOf(sample.id) } : script
+          ),
+        }))
+      )
+    const global = (problems: readonly string[]) =>
+      problems.filter((problem) => problem.startsWith("RF2: "))
+
+    expect(withGzip(() => 200)).toEqual([])
+    // Alike in the two images, and not in every page of one of them.
+    expect(withGzip((id) => (id.endsWith(" dark") ? 199 : 200))).toEqual([same(inline, 2)])
+    expect(withGzip((id) => (id.includes(" en ") ? 199 : 200))).toEqual([same(inline, 2)])
+    // Between the images, where it is also told by its place.
+    const between = withGzip((id) => (id.startsWith("real") ? 199 : 200))
+    expect(global(between)).toEqual([same(inline, 2)])
+    expect(between).toHaveLength(1 + plan.rf2.length)
+    expect(between.at(0)).toMatch(/inline script 0 \(classic, 300 bytes, 199 with gzip, /)
+    let turn = 0
+    expect(global(withGzip(() => 200 + turn++))).toEqual([same(inline, plan.rf2.length)])
+    // The data blocks are not compared by their place, and one digest is still of the same bytes.
+    expect(withGzip((id) => (id.startsWith("real") ? 79 : 80), "inert")).toEqual([
+      same("c".repeat(64), 2),
+    ])
+
+    // One part and another one, in pages that are apart.
+    const across = everyRf2().map((sample, index) => ({
+      ...sample,
+      ...(index === 0
+        ? {
+            inert: sample.inert.map((script) => ({
+              ...script,
+              bytes: 90,
+              gzip: 81,
+              sha256: other,
+            })),
+          }
+        : {}),
+    }))
+    expect(judge(everyRf1(), across)).toEqual([same(other, 2)])
+    // Another number of bytes for a digest is as impossible.
+    const files = everyRf2().map((sample, index) => ({
+      ...sample,
+      external: sample.external.map((entry) =>
+        index === 0 && entry === RUM ? { ...entry, bytes: entry.bytes + 1 } : entry
+      ),
+    }))
+    expect(global(judge(everyRf1(), files))).toEqual([same(RUM.sha256, 2)])
+    // What nobody can see from here: the same wrong number everywhere, which gzip could give.
+    expect(withGzip(() => 199)).toEqual([])
   })
 
   it("compares the whole digest of each script, not only its start", () => {

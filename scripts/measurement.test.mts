@@ -7,10 +7,11 @@ import { describe, it, type TestContext } from "node:test"
 import { isDeepStrictEqual } from "node:util"
 
 import { OTHER } from "../apps/web/measure/evidence.ts"
+import { gzipTotal } from "../apps/web/measure/judge.ts"
 import type { Surface } from "../apps/web/measure/plan.ts"
 import { RF2_BUDGETS } from "../apps/web/measure/samples.ts"
 import { addressOf } from "../apps/web/measure/script-names.ts"
-import { goodParts, handOver, own } from "./measurement-fixture.mts"
+import { goodParts, handOver, measured, own } from "./measurement-fixture.mts"
 import {
   type MeasurementPart,
   type Producer,
@@ -190,8 +191,8 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       check(t, (parts) => {
         for (const surface of ["real", "test"] as const) {
           parts[surface].rf2 = parts[surface].rf2.map((sample): Sample => {
-            const sha256 = "a".repeat(64)
-            const size = { bytes: 9, gzip: 3, sha256 }
+            const size = measured("something")
+            const { sha256 } = size
             const entry = {
               external: {
                 address: own("/x.js"),
@@ -231,7 +232,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       }).problems
     // An empty script is a real one. The first place of the document is one too, and is already taken.
     for (const key of ["external", "inline", "inert", "added"] as const) {
-      assert.deepEqual(change(key, { bytes: 0, gzip: 20 }), [], key)
+      const empty = measured("")
+      assert.deepEqual([empty.bytes, empty.gzip], [0, 20])
+      const codes = { textSha256: empty.sha256, moduleTextSha256: empty.sha256 }
+      assert.deepEqual(change(key, key === "external" ? { ...empty, ...codes } : empty), [], key)
       for (const values of [
         ...[-1, 1.5, "9", null, 2 ** 53].map((bytes) => ({ bytes })),
         // It would hide what another script adds to the total.
@@ -786,6 +790,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
   }
   const SHA = "7".repeat(64)
   const OTHER_SHA = "8".repeat(64)
+  /** The digests are only names here, and the sizes are the ones that nine letters have. */
+  const { bytes, gzip } = measured("something")
+  const SIZE = { bytes, gzip }
   const told = (address: string) =>
     address.startsWith("/") ? own(address) : addressOf("http://own", address)
   const tag = (position: number, type: "classic" | "module", address: string) => ({
@@ -823,7 +830,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     return { way: way.split(" ").map(told), file, times, ahead }
   }
   const code = (type: "classic" | "module", address: string) => ({
-    ...{ type, address: told(address), bytes: 9, gzip: 3, sha256: SHA },
+    ...{ type, address: told(address), ...SIZE, sha256: SHA },
   })
   /** The requests that a document says, or else one for each time that it ran a file that did not move. */
   const askedBy = ({ files = [], asked }: Partial<Page>): Page["asked"] =>
@@ -843,7 +850,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           const arrived = files.map((short) => ({
             ...kindOf(short),
             moduleTextSha256: moduleTextOf(short),
-            ...{ received: 1, bytes: 9, gzip: 3 },
+            ...{ received: 1, ...SIZE },
           }))
           const said = [...askedBy(page), ...(frame ? askedBy(frame) : [])]
           // One that nobody ran was asked for by the page all the same.
@@ -1087,7 +1094,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
   it("take what the browser had only for what it received before", (t) => {
     // Once, it is all that is left of the budget.
     const codes = { textSha256: SHA, moduleTextSha256: SHA }
-    const size = { bytes: 200_000, gzip: RF2_BUDGETS.home - 6, sha256: SHA, ...codes }
+    const [sample] = goodParts(RUN).real.rf2
+    assert.ok(sample)
+    const left = RF2_BUDGETS.home - gzipTotal(sample)
+    const size = { bytes: 200_000, gzip: left, sha256: SHA, ...codes }
     const came = { address: told("/a.js"), from: [], received: 1, ...size }
     const kept = { ...came, from: [told("/b.js")], received: 0 }
     const cached = (second: object, first: object = came, ways: Page["asked"] = []) =>
@@ -1114,7 +1124,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       ["another text of the same body", { textSha256: OTHER_SHA }, came],
       ["another code of a module in the same body", { moduleTextSha256: OTHER_SHA }, came],
       ["another size", { bytes: size.bytes - 1 }, came],
-      ["another compressed size", { gzip: 3 }, came],
+      ["another compressed size", { gzip: size.gzip - 1 }, came],
       ["nothing received", {}, { ...came, from: [told("/c.js")], received: 0 }],
     ] as const) {
       const problems = cached(change, first)
@@ -1561,6 +1571,83 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
   })
 
+  it("refuse a size that gzip cannot give or that is not always the same, with its hashes made again", (t) => {
+    /** The size of one script of each sample, as the job would have written and published it. */
+    const withGzip = (
+      key: "external" | "inline",
+      gzipOf: (gzip: number, id: string) => number
+    ): string[] =>
+      check(t, (parts) => {
+        for (const surface of ["real", "test"] as const) {
+          parts[surface].rf2 = parts[surface].rf2.map((sample) => ({
+            ...sample,
+            [key]: sample[key].map((one) => ({ ...one, gzip: gzipOf(one.gzip, sample.id) })),
+          }))
+        }
+      }).problems
+    const states = goodParts(RUN).real.rf2.length
+    for (const key of ["external", "inline"] as const) {
+      assert.deepEqual(
+        withGzip(key, (gzip) => gzip),
+        []
+      )
+      for (const gzip of [0, 3, 20]) {
+        const problems = withGzip(key, () => gzip)
+        // Each job published the hash of what it wrote, so only the size is wrong.
+        for (const [index, surface] of ["real", "test"].entries()) {
+          assert.equal(
+            problems[index],
+            `measurement of the ${surface} pages has a sample that is not one`,
+            `${key} ${gzip}`
+          )
+        }
+      }
+      // Sizes that gzip could give, and that are not the same everywhere.
+      const again =
+        /^RF2: the same bytes \(sha256:[0-9a-f]{64}\) have 2 pairs of sizes, so both images /
+      const between = withGzip(key, (gzip, id) => (id.startsWith("test") ? gzip - 1 : gzip))
+      assert.equal(between.filter((problem) => again.test(problem)).length, 1)
+      assert.equal(
+        between.filter((problem) => / only in the (?:real|test) image$/.test(problem)).length,
+        states * 2
+      )
+      const [problem, ...more] = withGzip(key, (gzip, id) =>
+        id.includes("dark") ? gzip - 1 : gzip
+      )
+      assert.match(problem ?? "", again)
+      assert.deepEqual(more, [])
+      // The limit of this job, which never has the bytes: one that is wrong everywhere in the same way.
+      assert.deepEqual(
+        withGzip(key, (gzip) => gzip - 1),
+        []
+      )
+    }
+  })
+
+  it("take the budget of a page to its last byte, and not one more", (t) => {
+    const [first] = goodParts(RUN).real.rf2
+    assert.ok(first)
+    const left = RF2_BUDGETS.home - gzipTotal(first)
+    const withLast = (gzip: number) =>
+      check(t, (parts) => {
+        for (const surface of ["real", "test"] as const) {
+          parts[surface].rf2 = parts[surface].rf2.map((sample) => ({
+            ...sample,
+            inline: [
+              ...sample.inline,
+              { position: 9, type: "classic", runs: 1, bytes: 300_000, gzip, sha256: SHA },
+            ],
+          }))
+        }
+      }).problems
+    assert.deepEqual(withLast(left), [])
+    const over = withLast(left + 1)
+    assert.equal(over.length, goodParts(RUN).real.rf2.length * 2)
+    for (const problem of over) {
+      assert.match(problem, /: 105625 bytes of JavaScript, above the budget of 105624$/)
+    }
+  })
+
   it("refuse an address that its own file or its own place contradicts", (t) => {
     const direct = ran("/a.js", "/a.js#x", 1)
     const chain = "/b.js /c.js?k /a.js"
@@ -1651,7 +1738,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       check(t, ({ real }) => {
         real.rf2 = real.rf2.map((sample) => ({
           ...sample,
-          inert: [{ position, type: "importmap", runs: 0, bytes: 9, gzip: 3, sha256: SHA }],
+          inert: [{ position, type: "importmap", runs: 0, ...SIZE, sha256: SHA }],
         }))
       }).problems
     assert.deepEqual(placed(2), [])
@@ -1670,7 +1757,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           ...sample.external,
           {
             ...{ ...fileOf("/a.js"), moduleTextSha256: SHA, address: told("/a.js#x") },
-            ...{ received: 1, bytes: 9, gzip: 3 },
+            ...{ received: 1, ...SIZE },
           },
         ],
       }))

@@ -16,9 +16,11 @@ import {
   type Rf2Sample,
   type RumProof,
   type ScriptAddress,
+  type ScriptBytes,
   UNMEASURED,
 } from "./samples.ts"
 import { type Category, type CategoryScore, exactOf, isScoreOf, reachesFloor } from "./scores.ts"
+import { bodiesIn, conflictsOf } from "./sizes.ts"
 import { isRumClient, labelOf } from "./script-names.ts"
 
 export const LIGHTHOUSE_VERSION = "12.8.2"
@@ -159,18 +161,19 @@ const rf2Problems = (
 }
 
 // With the whole digest, because these are compared and not only shown.
-const inlineKey = ({ position, type, bytes, sha256, runs }: InlineScript): string =>
-  `inline script ${position} (${type}, ${bytes} bytes, ${sha256}, ran ${runs} times)`
+const sizeOf = ({ bytes, gzip }: ScriptBytes): string => `${bytes} bytes, ${gzip} with gzip`
+const inlineKey = ({ position, type, runs, ...script }: InlineScript): string =>
+  `inline script ${position} (${type}, ${sizeOf(script)}, ${script.sha256}, ran ${runs} times)`
 const wayOf = (from: readonly ScriptAddress[]): string =>
   from.map((before) => `moved from ${labelOf(before)}, `).join("")
 /** The bytes that came, and the code that the browser reads in them, in a classic script and in a module. */
 const bodyOf = ({ sha256, textSha256 }: ArrivedFile): string => `${sha256}, read as ${textSha256}`
-const externalKey = ({ bytes, received, ...file }: ExternalScript): string =>
-  `file (${labelOf(file.address)}, ${wayOf(file.from)}${bytes} bytes, ${bodyOf(file)} and in a module as ${file.moduleTextSha256}, received ${received} times)`
+const externalKey = ({ received, ...file }: ExternalScript): string =>
+  `file (${labelOf(file.address)}, ${wayOf(file.from)}${sizeOf(file)}, ${bodyOf(file)} and in a module as ${file.moduleTextSha256}, received ${received} times)`
 const declaredKey = ({ position, type, address }: DeclaredTag): string =>
   `script tag ${position} (${type}, ${labelOf(address)})`
-const addedKey = ({ type, address, bytes, sha256 }: AddedScript): string =>
-  `script added by the page (${type}, ${bytes} bytes, ${sha256}, address ${labelOf(address)})`
+const addedKey = ({ type, address, ...script }: AddedScript): string =>
+  `script added by the page (${type}, ${sizeOf(script)}, ${script.sha256}, address ${labelOf(address)})`
 const runKey = ({ address, file, textSha256, classic, module }: FileRun): string =>
   `run of a file (${labelOf(file.address)}, ${wayOf(file.from)}${bodyOf(file)}, as ${labelOf(address)}, with the code ${textSha256}, ran ${classic} times and ${module} as a module)`
 const movedKey = ({ way, file, times, ahead }: AskedFile): string =>
@@ -325,6 +328,10 @@ export const problemsOf = ({
     }),
     ...rf2.filter(({ id }) => !isPlanned(plan.rf2, id)).map(() => "RF2: a sample was not planned"),
     ...comparisonProblems(plan, samples),
+    ...[...conflictsOf(rf2.flatMap(bodiesIn))].map(
+      ([digest, sizes]) =>
+        `RF2: the same bytes (sha256:${digest}) have ${sizes} pairs of sizes, so both images have to be measured again`
+    ),
     ...rumProblems(plan, bases, builds, rum),
   ]
 }
