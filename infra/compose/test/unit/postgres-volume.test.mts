@@ -14,6 +14,8 @@ import { after, describe, it } from "node:test"
 
 import { POSTGRES_VOLUME } from "../../validate.mts"
 import { runProcess } from "../helpers/alerting.mts"
+import { FIXTURE_ENV } from "../helpers/compose.mts"
+import { install, start } from "../helpers/product.mts"
 
 const SCRIPT = resolve(import.meta.dirname, "../../postgres-volume.sh")
 
@@ -71,6 +73,29 @@ describe("name of the active PostgreSQL volume (T41)", () => {
       const reason = valid ? /does not exist/ : /PORTFOLIO_POSTGRES_VOLUME must be/
       assert.match(stderr, reason, JSON.stringify(name))
       assert.equal(existsSync(join(directory, "calls")), valid, JSON.stringify(name))
+    }
+  })
+
+  it("uses the current volume without the variable or with an empty one", async (t) => {
+    const host = install(t)
+    for (const value of [undefined, ""]) {
+      host.environment = { ...FIXTURE_ENV }
+      if (value === undefined) delete host.environment.PORTFOLIO_POSTGRES_VOLUME
+      else host.environment.PORTFOLIO_POSTGRES_VOLUME = value
+      for (const key of ["start", "reload"] as const) {
+        const label = `${key} with ${JSON.stringify(value)}`
+        const absent = await start(host, key, { volumes: ["portfolio-other"] })
+        assert.equal(absent.status, 1, label)
+        assert.match(absent.stderr, /: portfolio_postgres-data does not exist/, label)
+        assert.equal(absent.used, undefined, `${label}: nothing started`)
+
+        const { status, stderr, used, calls } = await start(host, key)
+        assert.equal(status, 0, `${label}: ${stderr}`)
+        // The one that was checked is the one that PostgreSQL mounts.
+        assert.match(calls, /volume=portfolio_postgres-data /, label)
+        assert.match(calls, /type=volume,src=portfolio_postgres-data,/, label)
+        assert.equal(used?.volumes["postgres-data"]?.name, "portfolio_postgres-data", label)
+      }
     }
   })
 
@@ -195,6 +220,40 @@ describe("name of the active PostgreSQL volume (T41)", () => {
     const calls = readFileSync(join(directory, "calls"), "utf8")
     assert.match(calls, /stop id-bad/)
     assert.match(calls, /stop id-pg/)
+  })
+
+  it("says that the database stopped only when Docker confirms it", async () => {
+    const expected = "id-pg|portfolio-postgres-1|portfolio/postgres/False"
+    const foreign = "id-bad|intruder|//"
+    const confirmed = /; the expected container was stopped too\n$/
+    const unknown =
+      /; the stop of the expected container was not confirmed, so PostgreSQL may still be running\n$/
+    const done = join(directory, "asked")
+    const before = `printf '%s\\n' "${expected}" "${foreign}"`
+    // `stop` answers the stop of the database, and `list` the list that comes after it.
+    for (const [name, stop, list, message] of [
+      ["it stopped", "exit 0", `echo "${foreign}"`, confirmed],
+      ["it was already stopped", "exit 1", `echo "${foreign}"`, confirmed],
+      ["the stop failed", "exit 1", before, unknown],
+      ["the stop says yes and it still runs", "exit 0", before, unknown],
+      ["the list did not come", "exit 0", "exit 1", unknown],
+      ["the list was cut", "exit 0", `echo "${expected}"; exit 1`, unknown],
+    ] as const) {
+      rmSync(done, { force: true })
+      const result = await run(
+        directory,
+        `case "$*" in
+          *"stop id-bad"*) exit 1;;
+          *"stop id-pg"*) : > ${done}; ${stop};;
+          *"ps "*) if [ -e ${done} ]; then ${list}; else ${before}; fi;;
+        esac`,
+        "after"
+      )
+      assert.equal(result.status, 1, name)
+      assert.match(result.stderr, /could not stop the unexpected container/, name)
+      assert.match(result.stderr, message, name)
+      assert.match(readFileSync(join(directory, "calls"), "utf8"), /stop id-pg/, name)
+    }
   })
 
   it("refuses after the start when the expected container is not unique", async () => {

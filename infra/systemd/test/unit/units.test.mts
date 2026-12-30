@@ -6,6 +6,7 @@ import { join, relative, resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { productionCompose, productionSource } from "../../../compose/test/helpers/compose.mts"
+import { install, start } from "../../../compose/test/helpers/product.mts"
 import {
   PRODUCT_SERVICES,
   REQUIRED_UNITS,
@@ -424,6 +425,49 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
       (text) => text.replace("TimeoutStartSec=600", "TimeoutStartSec=300"),
       /migrator limit/
     )
+  })
+
+  it("checks the database volume before every start and reload of the product", async (t) => {
+    // Both checks are inside release-images.sh, so no command may start the product without it or go on
+    // after its refusal.
+    for (const key of ["ExecStart", "ExecReload"]) {
+      const problem = new RegExp(`${key} must start only what release-images\\.sh checked`)
+      const change = (from: string | RegExp, to: string) => (text: string) =>
+        text.replace(new RegExp(`^${key}=.*\\n`, "m"), (found) => found.replace(from, to))
+      refused("portfolio.service", change(/^.*\n/, ""), problem)
+      refused("portfolio.service", change("=/bin/sh", "=-/bin/sh"), problem)
+      refused(
+        "portfolio.service",
+        change(/\/bin\/sh \S*release-images\.sh up (.*) -- (.*)/, "$1 up -d --wait $2"),
+        problem
+      )
+    }
+    // What the commands of the unit do, in order, for each state of the volume.
+    const host = install(t)
+    const steps = (calls: string) =>
+      calls.split("\n").flatMap((line) => {
+        const step = / (volume ls|ps --all|run --rm|up -d|stop) /.exec(line)?.[1]
+        return step ? [step] : []
+      })
+    for (const key of ["start", "reload"] as const) {
+      const good = await start(host, key)
+      assert.equal(good.status, 0, good.stderr)
+      assert.deepEqual(steps(good.calls), [
+        ...["volume ls", "ps --all", "run --rm"],
+        "up -d",
+        "ps --all",
+      ])
+      const missing = await start(host, key, { volumes: ["portfolio-other"] })
+      assert.match(missing.stderr, /portfolio_postgres-data does not exist/)
+      assert.deepEqual([missing.status, steps(missing.calls)], [1, ["volume ls"]])
+      const busy = await start(host, key, { foreign: "before" })
+      assert.match(busy.stderr, /is also used by a container to remove first: intruder/)
+      assert.deepEqual([busy.status, steps(busy.calls)], [1, ["volume ls", "ps --all"]])
+      const late = await start(host, key, { foreign: "after" })
+      assert.match(late.stderr, /unexpected container\(s\) mount .* were stopped: intruder/)
+      assert.equal(late.status, 1)
+      assert.deepEqual(steps(late.calls).slice(-3), ["up -d", "ps --all", "stop"])
+    }
   })
 
   it("starts and reloads the product only by what release-images.sh checked (CA-40, T41)", () => {

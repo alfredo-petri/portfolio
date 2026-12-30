@@ -109,7 +109,13 @@ postcheck() {
   fi
   if [ "$failed" -ne 0 ] || [ -n "$still" ]; then
     dk stop "$expected" >/dev/null 2>&1 || true
-    refuse "could not stop the unexpected container(s) on $volume; the expected container was stopped too"
+    # Only the list after it says whether the database stopped.
+    outcome="the stop of the expected container was not confirmed, so PostgreSQL may still be running"
+    if running=$(running_volume); then
+      divide "$running"
+      [ "$count" -ne 0 ] || outcome="the expected container was stopped too"
+    fi
+    refuse "could not stop the unexpected container(s) on $volume; $outcome"
   fi
   refuse "unexpected container(s) mount $volume and were stopped: $foreign"
 }
