@@ -7,6 +7,7 @@ import { describe, it, type TestContext } from "node:test"
 
 import { OTHER } from "../apps/web/measure/evidence.ts"
 import type { Surface } from "../apps/web/measure/plan.ts"
+import { RF2_BUDGETS } from "../apps/web/measure/samples.ts"
 import { addressOf } from "../apps/web/measure/script-names.ts"
 import { goodParts, handOver, own } from "./measurement-fixture.mts"
 import {
@@ -753,6 +754,61 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           ),
           name
         )
+      }
+    }
+  })
+
+  it("count the runs of a tag however many they are", (t) => {
+    const declared = [tag(5, "classic", "/a.js#x"), tag(6, "classic", "/a.js#x")]
+    // More than a list can have, and more than a number tells one by one when two of them are together.
+    for (const times of [2 ** 32, Number.MAX_SAFE_INTEGER]) {
+      const files = [
+        ran("/a.js", "/a.js#x", times),
+        ran("/a.js", "/a.js#x", times, 0, "8".repeat(64)),
+      ]
+      const one = { files: ["/a.js"], declared, page: { files: files.slice(0, 1) } }
+      assert.deepEqual(both(t, one), [])
+      assert.deepEqual(both(t, { files: ["/a.js", "/a.js!"], declared, page: { files } }), [])
+      // None of them is of another tag.
+      const other = both(t, { ...one, declared: [...declared, tag(7, "classic", "/a.js#y")] })
+      assert.equal(other.length, goodParts(RUN).real.rf2.length * 2)
+      for (const problem of other) {
+        assert.match(problem, /: script tag 7 .* did not run in the page by its own address$/)
+        assert.ok(!problem.includes(String(times)))
+      }
+    }
+  })
+
+  it("take what the browser had only for what it received before", (t) => {
+    // Once, it is all that is left of the budget.
+    const size = { bytes: 200_000, gzip: RF2_BUDGETS.home - 6, sha256: SHA }
+    const came = { address: told("/a.js"), from: [], received: 1, ...size }
+    const kept = { ...came, from: [told("/b.js")], received: 0 }
+    const cached = (second: object, first: object = came, ways: Page["moved"] = []) =>
+      check(t, (parts) => {
+        for (const surface of ["real", "test"] as const) {
+          parts[surface].rf2 = parts[surface].rf2.map((sample) => ({
+            ...sample,
+            external: [...sample.external, first, { ...kept, ...second }] as Sample["external"],
+            documents: sample.documents.map((document) => ({ ...document, moved: ways })),
+          }))
+        }
+      }).problems
+    // Also by another way, and it costs nothing more.
+    assert.deepEqual(cached({}), [])
+    const twice = cached({ received: 1 }, came, [moved("/b.js /a.js", "/b.js /a.js")])
+    assert.match(twice[0] ?? "", /bytes of JavaScript, above the budget/)
+    for (const [name, change, first] of [
+      ["another kind of address", { address: { ...came.address, kind: "foreign" } }, came],
+      ["another address", { address: told("/z.js") }, came],
+      ["another body", { sha256: "8".repeat(64) }, came],
+      ["another size", { bytes: size.bytes - 1 }, came],
+      ["another compressed size", { gzip: 3 }, came],
+      ["nothing received", {}, { ...came, from: [told("/c.js")], received: 0 }],
+    ] as const) {
+      const problems = cached(change, first)
+      for (const index of [0, 1]) {
+        assert.match(problems[index] ?? "", /has a sample that is not one/, name)
       }
     }
   })

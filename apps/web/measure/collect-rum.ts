@@ -135,9 +135,11 @@ const routeOf = (
  * a frame or of another window is answered and says nothing. With a worker, with a window that closed or
  * once the page tried to go to another document, nobody can say who sent what, so there is no proof.
  *
- * Nobody uses the page in this visit, so it has nothing to do but read. Any other request is stopped
- * before it leaves, because nothing would stop it again where the server sends it on, and refuses the page,
- * whoever makes it.
+ * Nobody uses the page in this visit, so it has nothing to do but read. Any other request that the visit
+ * intercepts is stopped before it leaves, because nothing would stop it again where the server sends it on,
+ * and refuses the page, whoever makes it. It does not intercept all of them: what a shared worker, a window
+ * that closes or a document that really leaves sends may arrive, and what a frame sends as it leaves may be
+ * lost and not counted.
  */
 export const collectRum = async (
   browser: Browser,

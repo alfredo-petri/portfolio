@@ -155,10 +155,14 @@ const externalOf = (
 ): ExternalScript => {
   const { received } = entry
   const address = arrivalOf(entry.address)
-  // One that the browser had kept came before, maybe by another way.
+  // One that the browser had kept came before, maybe by another way: the same body at the same end.
   const came = every.some(
     (other) =>
-      other.received > 0 && other.address.sha256 === address.sha256 && other.sha256 === entry.sha256
+      other.received > 0 &&
+      isDeepStrictEqual(arrivalOf(other.address), address) &&
+      other.sha256 === entry.sha256 &&
+      other.bytes === entry.bytes &&
+      other.gzip === entry.gzip
   )
   return {
     address,

@@ -50,32 +50,36 @@ const isClassicKnown = (
   return document.frame === null && isTag && ways.length === 1
 }
 
-/** Each tag needs a run of the page, in its own way and by its own address, and no run is of two tags. */
+/**
+ * Each tag of a classic script needs a run of the page of its own, and each different address of a module
+ * needs one, which all its tags share. The run is in the way and by the address that the tag says.
+ */
 const unrunTags = ({ declared, documents }: Rf2Sample): Rf2Sample["declared"] => {
   const page = documents.find(({ frame }) => frame === null)
   if (!page) return declared
-  const added = (type: string) =>
-    page.added.filter((entry) => entry.type === type).map(({ address }) => labelOf(address))
-  // One for each time that it ran.
-  const classic = [
-    ...page.files.flatMap(({ address, classic: times }) =>
-      Array<string>(times).fill(labelOf(address))
-    ),
-    ...added("classic"),
-  ]
-  // One for each module, however many tags it has.
+  const added = (type: string) => page.added.filter((entry) => entry.type === type)
+  // How many times each address ran, which may be more than a list can have.
+  const classic = new Map<string, number>()
+  for (const { address, times } of [
+    ...page.files.map((run) => ({ address: run.address, times: run.classic })),
+    ...added("classic").map(({ address }) => ({ address, times: 1 })),
+  ]) {
+    classic.set(labelOf(address), (classic.get(labelOf(address)) ?? 0) + times)
+  }
   const modules = new Set([
     ...page.files.flatMap((run) => {
       const start = run.module > 0 && startOf(page, run)
       return start ? [labelOf(start)] : []
     }),
-    ...added("module"),
+    ...added("module").map(({ address }) => labelOf(address)),
   ])
+  const used = new Map<string, number>()
   return declared.filter(({ type, address }) => {
-    if (type === "module") return !modules.has(labelOf(address))
-    const index = classic.indexOf(labelOf(address))
-    if (index >= 0) classic.splice(index, 1)
-    return index < 0
+    const label = labelOf(address)
+    if (type === "module") return !modules.has(label)
+    const needed = (used.get(label) ?? 0) + 1
+    used.set(label, needed)
+    return needed > (classic.get(label) ?? 0)
   })
 }
 
