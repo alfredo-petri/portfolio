@@ -214,15 +214,23 @@ const rumProblems = (
     if (!proof || found.length > 1) {
       return [`RUM ${scenario.id}: ${found.length} proofs instead of 1`]
     }
-    if (!(proof.sent >= 1)) return [`RUM ${scenario.id}: it did not start`]
+    // Any of them refuses it, also with a good one before or after.
+    const broken =
+      proof.refused === 0
+        ? []
+        : [`RUM ${scenario.id}: ${proof.refused} messages break the contract of its endpoint`]
+    if (!(proof.sent >= 1)) return [...broken, `RUM ${scenario.id}: it did not start`]
     const checks: [string, unknown, string][] = [
       ["address", proof.requestedUrl, urlOf(bases, scenario)],
       ["build", proof.build, builds[scenario.surface]],
       ["route", proof.route, routeForPath(scenario.path)],
     ]
-    return checks
-      .filter(([, actual, wanted]) => actual !== wanted)
-      .map(([name]) => `RUM ${scenario.id}: the ${name} is not the expected one`)
+    return [
+      ...broken,
+      ...checks
+        .filter(([, actual, wanted]) => actual !== wanted)
+        .map(([name]) => `RUM ${scenario.id}: the ${name} is not the expected one`),
+    ]
   }),
   ...proofs
     .filter(({ id }) => !plan.rf1.some((scenario) => scenario.id === id))

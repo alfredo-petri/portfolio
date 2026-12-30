@@ -61,7 +61,8 @@ const timesOf = async (watched: Awaited<ReturnType<typeof watchExecution>>) => {
 describe("what the engine says that began", () => {
   it("is told by its pauses, and each one of them ends", async () => {
     const { page, sent, events, world, parse, pause } = pageOf()
-    const watched = await watchExecution(page)
+    let changes = 0
+    const watched = await watchExecution(page, () => (changes += 1))
     // It watches before the page is asked for, and asks the page to run nothing.
     expect(sent).toContain("Debugger.setInstrumentationBreakpoint")
     expect(
@@ -84,6 +85,8 @@ describe("what the engine says that began", () => {
       ["http://127.0.0.1:1/frame", 1],
     ])
     expect(watched.unclear()).toBe(false)
+    // A document, three scripts that it read and three that began. Its own ones are not of the page.
+    expect(changes).toBe(7)
   })
 
   it("is not of the page when its document was left behind", async () => {

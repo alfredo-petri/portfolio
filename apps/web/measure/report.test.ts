@@ -59,6 +59,7 @@ const measurement = {
       id: "real home en light",
       requestedUrl: "http://127.0.0.1:1/",
       sent: 1,
+      refused: 0,
       build: "1.2.3+abc",
       route: "home_en",
     },
@@ -75,7 +76,7 @@ describe("report of the measurements (CA-35)", () => {
     expect(report).toContain("| real home en light | 3 | not measured | 1 | 0 |")
     // The data blocks are counted apart from what runs.
     expect(report).toContain("| real home en light | 1 | 1 | 1 | 1 | 123 | 105624 |")
-    expect(report).toContain("| real home en light | 1 | 1.2.3+abc | home_en |")
+    expect(report).toContain("| real home en light | 1 | 0 | 1.2.3+abc | home_en |")
     expect(report).toContain("| real | about | pt-BR | no content in this language |")
     expect(report).toContain(`| Commit | ${"a".repeat(40)} |`)
   })

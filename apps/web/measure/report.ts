@@ -59,8 +59,14 @@ export const reportOf = ({ context, plan, rf1, rf2, rum, problems }: Measurement
     ),
     `## RUM: ${rum.length} proofs`,
     table(
-      ["Page", "Sent", "Build", "Route"],
-      rum.map(({ id, sent, build, route }) => [id, sent, shown(build), shown(route)])
+      ["Page", "Sent", "Refused", "Build", "Route"],
+      rum.map(({ id, sent, refused, build, route }) => [
+        id,
+        sent,
+        refused,
+        shown(build),
+        shown(route),
+      ])
     ),
     "## Pages without a measurement",
     plan.absences.length === 0

@@ -58,7 +58,7 @@ export const goodParts = (
   const buildOf = (surface: Surface) =>
     surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 6,
+    version: 7,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],
@@ -113,6 +113,7 @@ export const goodParts = (
         id,
         requestedUrl: BASES[surface] + path,
         sent: 1,
+        refused: 0,
         build: buildOf(surface),
         route: routeForPath(path),
       })),

@@ -43,10 +43,14 @@ const textOf = (response: Response, body: Buffer): string => {
   }
 }
 
-/** The scripts of a context, since before its first page. `inPage` tells who asked for one. */
+/**
+ * The scripts of a context, since before its first page. `inPage` tells who asked for one, and `changed`
+ * hears of every request, of any kind: the page may only ask for a script once another one is answered.
+ */
 export const watchScripts = (
   context: Pick<BrowserContext, "on">,
-  inPage: (request: Request) => boolean
+  inPage: (request: Request) => boolean,
+  changed: () => void = () => {}
 ) => {
   const asked = new Set<Request>()
   const pending = new Set<Request>()
@@ -58,12 +62,13 @@ export const watchScripts = (
   const isScript = (request: Request) =>
     request.resourceType() === "script" && isFile(request.url())
   const finish = (request: Request) => {
+    changed()
     if (pending.delete(request)) wake()
   }
   context.on("request", (request) => {
-    if (!isScript(request)) return
-    asked.add(request)
+    changed()
     pending.add(request)
+    if (isScript(request)) asked.add(request)
   })
   context.on("response", (response) => {
     const request = response.request()
@@ -78,14 +83,15 @@ export const watchScripts = (
     asked: () => asked.size,
     has: (address: string): boolean =>
       [...asked].some((request) => withoutHash(request.url()) === withoutHash(address)),
-    /** Ends when no script is on its way, or at the limit. */
-    settled: async (deadline: Deadline): Promise<void> => {
+    /** Whether nothing that the page asked for is on its way, once it is so or at the limit. */
+    settled: async (deadline: Deadline): Promise<boolean> => {
       while (pending.size > 0 && !deadline.expired()) {
         await deadline.within(new Promise<void>((resolve) => (wake = resolve)))
       }
+      return pending.size === 0
     },
     /**
-     * The ones that arrived in full, and the addresses of all the others that the page asked for.
+     * Of the ones asked for until now, the ones that arrived in full, and the addresses of all the others that the page asked for.
      * `read` gives the body of one of the requests for an address, counted from 0.
      */
     collected: async (
@@ -95,7 +101,7 @@ export const watchScripts = (
       const received: ReceivedScript[] = []
       const unfinished: string[] = []
       const turns = new Map<string, number>()
-      for (const request of asked) {
+      for (const request of [...asked]) {
         const address = withoutHash(request.url())
         const turn = turns.get(address) ?? 0
         turns.set(address, turn + 1)

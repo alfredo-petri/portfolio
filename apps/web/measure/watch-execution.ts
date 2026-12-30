@@ -38,16 +38,20 @@ const WORKERS: Readonly<Record<string, Unmeasured>> = {
  * each script that it read, even if it left the document at once, and stops right before the engine
  * begins to evaluate one: also each module of a graph, and one without any code. It goes on at once. A
  * script that failed after that counts all the same. The measurement reads the page from a world of its
- * own, so none of its code is taken for code of the page.
+ * own, so none of its code is taken for code of the page. `changed` hears of each script that the page
+ * reads or begins, and of each document.
  */
-export const watchExecution = async (page: Page) => {
+export const watchExecution = async (page: Page, changed: () => void = () => {}) => {
   const session = await page.context().newCDPSession(page)
   const { frameTree } = await session.send("Page.getFrameTree")
   const main = frameTree.frame.id
   /** The address of the document of each frame, and the world of its scripts. */
   const addresses = new Map<string, string>()
   const documents = new Map<string, number>()
-  session.on("Page.frameNavigated", ({ frame }) => addresses.set(frame.id, frame.url))
+  session.on("Page.frameNavigated", ({ frame }) => {
+    addresses.set(frame.id, frame.url)
+    changed()
+  })
   await session.send("Page.enable")
 
   const scripts = new Map<
@@ -71,6 +75,7 @@ export const watchExecution = async (page: Page) => {
       others.add(event.scriptId)
       return
     }
+    changed()
     const owner = world.frameId ?? ""
     scripts.set(event.scriptId, {
       owner,
@@ -101,8 +106,10 @@ export const watchExecution = async (page: Page) => {
     }
     const id = data?.scriptId ?? callFrames[0]?.location.scriptId ?? ""
     const began = scripts.get(id)
-    if (began) began.times += 1
-    else if (!others.has(id)) unclear = true
+    if (began) {
+      began.times += 1
+      changed()
+    } else if (!others.has(id)) unclear = true
   })
   // Any kind of worker, even one that has already ended: the browser tells of the shared ones too.
   const workers = new Set<Unmeasured>()
@@ -180,7 +187,6 @@ export const watchExecution = async (page: Page) => {
   })
 
   return {
-    count: () => scripts.size,
     /** Runs in the page, serialized, so it must not reference anything outside its own body. */
     evaluate: async <T, A extends readonly unknown[]>(
       run: (...values: A) => T | Promise<T>,
@@ -218,6 +224,7 @@ export const watchExecution = async (page: Page) => {
     failed: (): boolean => errors.size > 0,
     /** Whether the debugger said something that this does not know how to count. */
     unclear: (): boolean => unclear,
+    /** What there is now: what comes while the texts are read is not of this visit. */
     executed: (deadline: Deadline): Promise<ExecutedScript[]> =>
       Promise.all(
         [...scripts.values()].map(async ({ owner, document, script, text, times }) => ({

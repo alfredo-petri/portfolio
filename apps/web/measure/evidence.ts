@@ -201,6 +201,7 @@ export const publicRum = (proof: RumProof, scenario: Scenario, url: string): Rum
   id: scenario.id,
   requestedUrl: oneOf(proof.requestedUrl, [url]),
   sent: whole(proof.sent),
+  refused: whole(proof.refused),
   build: shaped(proof.build, BUILD),
   route: oneOf(proof.route, [routeForPath(scenario.path), ...ROUTES]),
 })

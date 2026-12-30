@@ -77,6 +77,7 @@ export const UNMEASURED = {
   untraced: "a script ran or arrived, and its origin is not known",
   idle: "a script was read and did not run",
   error: "the page did not handle an error while it started",
+  unready: "the page was not ready before its limit",
 } as const
 export type Unmeasured = keyof typeof UNMEASURED
 
@@ -100,7 +101,10 @@ export interface Rf2Sample {
 export interface RumProof {
   readonly id: string
   readonly requestedUrl: Text
+  /** Messages that the endpoint of the RUM accepts, by its own contract. */
   readonly sent: number
+  /** Messages to it that break that contract. */
+  readonly refused: number
   /** The version and the commit that it says, as in the page. */
   readonly build: Text
   readonly route: Text

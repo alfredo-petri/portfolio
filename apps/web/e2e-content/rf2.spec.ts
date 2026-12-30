@@ -466,12 +466,18 @@ test("tells each way of adding code from what never runs", async ({ browser }) =
   }
 })
 
+/** An answer that takes its time, or that never comes. */
+interface Late {
+  readonly after: number
+  readonly text: string
+}
+
 /** Both images with the same application and one datum of their own, judged as the CI does. */
 const compare = async (
   browser: Browser,
   documentOf: (data: string) => string,
   sides: readonly [real: string, test: string],
-  files: Readonly<Record<string, string | { readonly moved: string }>> = {},
+  files: Readonly<Record<string, string | { readonly moved: string } | Late>> = {},
   headers: Readonly<Record<string, string>> = {}
 ) => {
   const [scenario] = currentPlan().rf2
@@ -498,7 +504,10 @@ const compare = async (
             ? { ...JS, "cache-control": "no-store" }
             : REUSED
         if (typeof file === "string") response.writeHead(200, type).end(file)
-        else response.writeHead(302, { location: file.moved }).end()
+        else if ("after" in file) {
+          const answer = () => response.writeHead(200, type).end(file.text)
+          if (file.after < Number.POSITIVE_INFINITY) setTimeout(answer, file.after)
+        } else response.writeHead(302, { location: file.moved }).end()
       }
     })
     try {
@@ -525,7 +534,7 @@ const compare = async (
     asked,
     problems: every.filter((problem) => /only in|budget|not measured/.test(problem)),
     // Without the ones of a page that is not the planned one, which these are not.
-    refused: every.filter((problem) => /did not|not known/.test(problem)),
+    refused: every.filter((problem) => /did not|not known|not ready/.test(problem)),
     every,
   }
 }
@@ -1596,4 +1605,75 @@ test("refuses a file that is valid in only one of the two ways that it is declar
       if (name === "both") expect(refused, label).toEqual([])
     }
   }
+})
+
+const NOT_READY = ["real", "test"].map(
+  (surface) => `RF2 ${surface} home en light: the page was not ready before its limit`
+)
+
+test("refuses a page that is still waiting for something at its limit", async ({ browser }) => {
+  test.slow()
+  // The island is there and started, and what it still waits for would ask for a script.
+  const waits = 'fetch("/data").then(() => import("/more.js")); ready()'
+  const never = { after: Number.POSITIVE_INFINITY, text: "" }
+  for (const [name, before, start] of [
+    ["an answer that never comes", "", waits],
+    // The network had been idle for long, which does not say that it still is.
+    ["one that is asked for later", "", `setTimeout(() => { ${waits} }, 900)`],
+    ["an answer without an end", "", 'new EventSource("/data"); ready()'],
+    ["the load of the page", '<img src="/data">', "ready()"],
+  ] as const) {
+    const { samples, problems, refused } = await compare(
+      browser,
+      () => application("", before, start),
+      ["", ""],
+      { "/data": never }
+    )
+    // The same in both images, so only this refuses it.
+    expect(problems, name).toEqual([])
+    expect(refused, name).toEqual(NOT_READY)
+    // What there was is still told.
+    for (const sample of samples) {
+      expect(sample.page?.islands, name).toEqual([{ name: "Late", hydrated: true }])
+      expect(sample.external.some(is("/late.js")), name).toBe(true)
+      expect(sample.external.some(is("/more.js")), name).toBe(false)
+      expect(sample.missing, name).toEqual([])
+    }
+  }
+})
+
+test("waits for the script that an answer asks for while the page starts", async ({ browser }) => {
+  test.slow()
+  const late = { after: 800, text: "{}" }
+  const more = 'fetch("/data").then((answer) => answer.json()).then(() => import("/more.js"))'
+  for (const [name, start, asks] of [
+    ["at once", `${more}; ready()`, true],
+    ["once the network had been idle", `setTimeout(() => { ${more}; ready() }, 900)`, true],
+    ["after the island started", `ready(); setTimeout(() => { ${more} }, 300)`, true],
+    ["for nothing", 'fetch("/data"); ready()', false],
+    ["and fails", 'fetch("http://127.0.0.1:1/").catch(() => {}); ready()', false],
+  ] as const) {
+    const { samples, problems, refused } = await compare(
+      browser,
+      () => application("", "", start),
+      ["", ""],
+      { "/data": late }
+    )
+    expect(
+      samples.map(({ external }) => external.some(is("/more.js"))),
+      name
+    ).toEqual([asks, asks])
+    expect([...problems, ...refused], name).toEqual([])
+  }
+  // A script that only one of the images asks for, and only after the answer.
+  const { problems } = await compare(
+    browser,
+    (data) =>
+      application(data, "", 'fetch("/data").then(() => { if (data) import("/more.js") }); ready()'),
+    ["", "more"],
+    { "/data": late }
+  )
+  expect(
+    problems.filter((problem) => problem.includes(String(own("/more.js").sha256)))
+  ).toHaveLength(1)
 })

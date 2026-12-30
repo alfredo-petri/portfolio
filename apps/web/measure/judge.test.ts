@@ -102,6 +102,7 @@ const everyRum = (): RumProof[] =>
     id,
     requestedUrl: `${BASES[surface]}${path}`,
     sent: 1,
+    refused: 0,
     build: BUILDS[surface],
     route: routeForPath(path),
   }))
@@ -567,6 +568,8 @@ describe("RUM of the measured pages (CA-35)", () => {
       [{ build: IMAGES }, "the build is not the expected one"],
       [{ route: "home_en" }, "the route is not the expected one"],
       [{ requestedUrl: BASES.static }, "the address is not the expected one"],
+      // Also with a good one beside it.
+      [{ refused: 1 }, "1 messages break the contract of its endpoint"],
     ] as const) {
       expect(withRum(change)).toEqual([`RUM ${ID}: ${problem}`])
     }

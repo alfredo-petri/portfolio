@@ -88,6 +88,7 @@ const rum: RumProof = {
   id: scenario.id,
   requestedUrl: URL_OF,
   sent: 1,
+  refused: 0,
   build: BUILD,
   route: "home_en",
 }

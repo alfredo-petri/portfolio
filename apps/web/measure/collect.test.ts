@@ -1,6 +1,7 @@
 import type { Browser } from "@playwright/test"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { buildOtlpPayload, type PageRoute } from "../src/rum/contract.ts"
 import { collectSamples, type COLLECTORS } from "./collect.ts"
 import { collectRum } from "./collect-rum.ts"
 import { currentPlan } from "./current-plan.ts"
@@ -10,7 +11,7 @@ import { reportOf } from "./report.ts"
 
 const url = "http://127.0.0.1:1/"
 const sample = {
-  ...{ run: 1, lighthouse: "12.8.2", requestedUrl: url, page: null, sent: 1 },
+  ...{ run: 1, lighthouse: "12.8.2", requestedUrl: url, page: null, sent: 1, refused: 0 },
   ...{ external: [], inline: [], added: [], inert: [], missing: [], unmeasured: [] },
 }
 
@@ -124,7 +125,7 @@ describe("what comes out of the collection", () => {
       collectRf1: (_: string, run: number) => Promise.resolve({ ...rf1, run }),
       collectRf2: () => Promise.resolve({ ...sample, requestedUrl: text, page }),
       collectRum: () =>
-        Promise.resolve({ requestedUrl: text, sent: 1, build: SECRET, route: SECRET }),
+        Promise.resolve({ requestedUrl: text, sent: 1, refused: 0, build: SECRET, route: SECRET }),
     })
     const failed = await collect({
       collectRf1: () => Promise.reject(new Error(`page.goto: net::ERR_FAILED at ${text}`)),
@@ -167,52 +168,186 @@ describe("what comes out of the collection", () => {
 describe("wait for what the RUM sends", () => {
   afterEach(() => vi.useRealTimers())
 
-  /** A browser that opens nothing: its page only says when it was left. */
-  const page = (left: () => Promise<void>, sent = "{}") => {
-    let answer: (() => Promise<void>) | undefined
+  const BUILD = { serviceVersion: "1.2.3", vcsRevision: "a".repeat(40) }
+  const said = `1.2.3+${BUILD.vcsRevision}`
+  const payload = (route: PageRoute = "home_en", build = BUILD) =>
+    buildOtlpPayload({ ...build, instanceId: "b".repeat(32) }, [
+      { kind: "js_error", route, errorType: "error", startMs: Date.now(), endMs: Date.now() },
+    ])
+  interface Sent {
+    readonly url?: string
+    readonly method?: string
+    readonly headers?: Record<string, string>
+    readonly body?: string | null
+  }
+
+  /** A browser that opens nothing: its page only says when it was left, and which build it is of. */
+  const page = (left: () => Promise<void>, version: string | null = said) => {
+    let answer: ((sent: Sent) => Promise<void>) | undefined
     const close = vi.fn(() => Promise.resolve())
-    const route = {
-      request: () => ({
-        url: () => "http://127.0.0.1:1/rum/v1/traces",
-        method: () => "POST",
-        postData: () => sent,
-      }),
-      fulfill: () => Promise.resolve(),
-    }
+    const fulfill = vi.fn(() => Promise.resolve())
     const browser = {
       newContext: () =>
         Promise.resolve({
-          route: (_: string, handle: (value: typeof route) => Promise<void>) => {
-            answer = () => handle(route)
+          route: (_: string, handle: (value: unknown) => Promise<void>) => {
+            answer = (sent) => {
+              const { body = JSON.stringify(payload()), headers } = sent
+              const request = {
+                url: () => sent.url ?? "http://127.0.0.1:1/rum/v1/traces",
+                method: () => sent.method ?? "POST",
+                allHeaders: () =>
+                  Promise.resolve({ "content-type": "application/json", ...headers }),
+                postDataBuffer: () => (body === null ? null : Buffer.from(body)),
+              }
+              return handle({ request: () => request, fulfill })
+            }
             return Promise.resolve()
           },
           newPage: () =>
-            Promise.resolve({ goto: () => Promise.resolve(null), evaluate: () => left() }),
+            Promise.resolve({
+              goto: () => Promise.resolve(null),
+              evaluate: () => left().then(() => version),
+            }),
           close,
         }),
     } as unknown as Browser
-    return { browser, close, send: () => answer?.() }
+    return { browser, close, fulfill, send: (sent: Sent = {}) => answer?.(sent) }
   }
   const tick = async () => {
     for (let turn = 0; turn < 20; turn++) await Promise.resolve()
   }
 
+  const none = { id: "x", requestedUrl: url, sent: 0, refused: 0, build: "", route: "" }
+  const one = { ...none, sent: 1, build: said, route: "home_en" }
+  /** What is proven when the page sends these ones as it is left. */
+  const proofOf = async (messages: readonly Sent[], version?: string | null) => {
+    vi.useFakeTimers()
+    const visited = page(async () => {
+      for (const message of messages) await visited.send(message)
+    }, version)
+    const proving = collectRum(visited.browser, "x", urlOf(), undefined, 2_000)
+    await vi.advanceTimersByTimeAsync(2_000)
+    const proof = await proving
+    expect(vi.getTimerCount()).toBe(0)
+    // Whatever it is, it is answered here and goes nowhere else.
+    expect(visited.fulfill).toHaveBeenCalledTimes(messages.length)
+    vi.useRealTimers()
+    return proof
+  }
+
   it("takes what is not JSON for something sent that says nothing", async () => {
-    const wrong = page(() => Promise.resolve(wrong.send()), "SENTINEL-7c1e90{")
-    const proof = await collectRum(wrong.browser, "x", urlOf())
-    expect(proof).toEqual({ id: "x", requestedUrl: url, sent: 1, build: "+", route: "" })
+    expect(await proofOf([{ body: "SENTINEL-7c1e90{" }])).toEqual({ ...none, refused: 1 })
+  })
+
+  it("takes only what the endpoint accepts, from this page and of its build", async () => {
+    const [good, address] = [{}, "http://127.0.0.1:1/rum/v1/traces"]
+    const other = { ...BUILD, vcsRevision: "c".repeat(40) }
+    const [resource] = payload().resourceSpans
+    const [scope] = resource?.scopeSpans ?? []
+    const [span] = scope?.spans ?? []
+    for (const [name, message] of Object.entries<Sent>({
+      "a query": { url: `${address}?key=SENTINEL-7c1e90` },
+      "an empty query": { url: `${address}?` },
+      "a fragment": { url: `${address}#x` },
+      "no type": { headers: { "content-type": "" } },
+      "another type": { headers: { "content-type": "text/plain" } },
+      "another origin": { headers: { origin: "http://127.0.0.1:2" } },
+      "no origin that has a name": { headers: { origin: "null" } },
+      "no body": { body: null },
+      "a body that is too large": { body: JSON.stringify(payload()) + " ".repeat(65_536) },
+      "another build": { body: JSON.stringify(payload("home_en", other)) },
+      "a field that is not of the contract": { body: JSON.stringify({ ...payload(), more: 1 }) },
+      "a key twice": { body: `{"resourceSpans":[],${JSON.stringify(payload()).slice(1)}` },
+      "the environment, which only the gateway says": {
+        body: JSON.stringify(payload()).replace(
+          '"attributes":[',
+          '"attributes":[{"key":"deployment.environment","value":{"stringValue":"production"}},'
+        ),
+      },
+      "another route in one span": {
+        body: JSON.stringify({
+          resourceSpans: [
+            {
+              ...resource,
+              scopeSpans: [scope, ...(payload("home_pt_br").resourceSpans[0]?.scopeSpans ?? [])],
+            },
+          ],
+        }),
+      },
+      "a span without a route": {
+        body: JSON.stringify({
+          resourceSpans: [
+            {
+              ...resource,
+              scopeSpans: [{ ...scope, spans: [span, { ...span, attributes: [] }] }],
+            },
+          ],
+        }),
+      },
+    })) {
+      expect(await proofOf([message]), name).toEqual({ ...none, refused: 1 })
+      // A good one, before or after it, does not make up for it.
+      expect(await proofOf([message, good]), name).toEqual({ ...one, refused: 1 })
+      expect(await proofOf([good, message]), name).toEqual({ ...one, refused: 1 })
+    }
+    for (const messages of [
+      [good],
+      [{ headers: { origin: "http://127.0.0.1:1" } }],
+      [{ method: "GET", body: null }, good],
+      [{ method: "GET", url: `${address}?` }, good],
+    ]) {
+      expect(await proofOf(messages)).toEqual(one)
+    }
+    expect(await proofOf([{ method: "GET", body: null }])).toEqual(none)
+    expect(await proofOf([good, good])).toEqual({ ...one, sent: 2 })
+    // Two good ones that say different pages prove none.
+    const two = [good, { body: JSON.stringify(payload("home_pt_br")) }]
+    expect(await proofOf(two)).toEqual({ ...one, sent: 2, route: "" })
+    // A page that says no build has no message of its own.
+    for (const version of [null, "", "1.2.3+local", "1.2.3"]) {
+      expect(await proofOf([good], version)).toEqual({ ...none, refused: 1 })
+    }
+  })
+
+  it("goes on for a while after a good one, and never longer than its limit", async () => {
+    vi.useFakeTimers()
+    const visited = page(() => Promise.resolve())
+    const proving = collectRum(visited.browser, "x", urlOf(), undefined, 5_000)
+    let proof: unknown
+    void proving.then((value) => (proof = value))
+    await vi.advanceTimersByTimeAsync(2_000)
+    await visited.send()
+    await vi.advanceTimersByTimeAsync(400)
+    expect(proof).toBeUndefined()
+    await visited.send({ body: "x" })
+    await vi.advanceTimersByTimeAsync(499)
+    expect(proof).toBeUndefined()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(proof).toEqual({ ...one, refused: 1 })
+
+    const endless = page(() => Promise.resolve())
+    const waiting = collectRum(endless.browser, "x", urlOf(), undefined, 1_000)
+    for (let turn = 0; turn < 10; turn++) {
+      await vi.advanceTimersByTimeAsync(100)
+      await endless.send()
+    }
+    expect(await waiting).toMatchObject({ refused: 0 })
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it("ends with it, at its limit or with an interruption, and leaves no timer", async () => {
     vi.useFakeTimers()
     const sending = page(() => Promise.resolve(sending.send()))
-    expect((await collectRum(sending.browser, "x", urlOf())).sent).toBe(1)
+    const sent = collectRum(sending.browser, "x", urlOf())
+    await vi.advanceTimersByTimeAsync(500)
+    expect((await sent).sent).toBe(1)
     expect(vi.getTimerCount(), "sent").toBe(0)
 
     const silent = page(() => Promise.resolve())
     const waiting = collectRum(silent.browser, "x", urlOf(), undefined, 1_000)
     await tick()
-    expect(vi.getTimerCount(), "waiting").toBe(1)
+    // The limit, and the while in which nothing happens.
+    expect(vi.getTimerCount(), "waiting").toBe(2)
     await vi.advanceTimersByTimeAsync(1_000)
     expect((await waiting).sent).toBe(0)
     expect(vi.getTimerCount(), "at the limit").toBe(0)
@@ -222,7 +357,7 @@ describe("wait for what the RUM sends", () => {
     const interrupted = collectRum(stopped.browser, "x", urlOf(), control.signal)
     interrupted.catch(() => undefined)
     await tick()
-    expect(vi.getTimerCount(), "waiting again").toBe(1)
+    expect(vi.getTimerCount(), "waiting again").toBe(2)
     control.abort("SIGTERM")
     await expect(interrupted).rejects.toThrow("the measurement was interrupted")
     expect(vi.getTimerCount(), "interrupted").toBe(0)

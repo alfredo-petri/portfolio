@@ -428,6 +428,22 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     assert.equal(other.problems[0], "the two images say different builds")
     const invalid = check(t, ({ real }) => (real.rum = [{ ...real.rum[0], sent: -1 } as never]))
     assert.match(invalid.problems[0] ?? "", /has a sample that is not one/)
+    // One that breaks the contract refuses the run, and a file that does not count them is not one.
+    const broken = check(t, ({ real }) => {
+      real.rum = real.rum.map((proof) => ({ ...proof, refused: 2 }))
+    })
+    assert.deepEqual(
+      broken.problems,
+      ["en", "pt-BR"].map(
+        (locale) => `RUM real home ${locale} light: 2 messages break the contract of its endpoint`
+      )
+    )
+    for (const refused of [undefined, null, -1, "0"]) {
+      const { problems } = check(t, ({ real }) => {
+        real.rum = real.rum.map((proof) => ({ ...proof, refused }) as never)
+      })
+      assert.match(problems[0] ?? "", /has a sample that is not one/)
+    }
   })
 
   it("judge the samples again: a job cannot approve itself", (t) => {

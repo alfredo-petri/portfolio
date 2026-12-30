@@ -7,6 +7,7 @@ import { deadlineIn, untilAborted } from "./deadline.ts"
 import { MeasurementError } from "./failures.ts"
 import { readPageState } from "./page-state.ts"
 import type { Theme } from "./plan.ts"
+import { activityOf, untilReady } from "./ready.ts"
 import type {
   AddedScript,
   ExternalScript,
@@ -99,15 +100,15 @@ function scriptsAt(html: string, offsets: readonly number[]): number[] {
   })
 }
 
-/** Ends when the planned islands started, or at the limit. Runs in the page. */
-function islandsStarted(names: readonly string[], limit: number): Promise<void> {
+/** Whether the planned islands started, once they did or at the limit. Runs in the page. */
+function islandsStarted(names: readonly string[], limit: number): Promise<boolean> {
   const end = performance.now() + limit
   return new Promise((resolve) => {
     const check = () => {
       const found = [...document.querySelectorAll("astro-island")]
       const started =
         found.length === names.length && found.every((island) => !island.hasAttribute("ssr"))
-      if (started || performance.now() > end) resolve()
+      if (started || performance.now() > end) resolve(started)
       else requestAnimationFrame(check)
     }
     check()
@@ -115,17 +116,17 @@ function islandsStarted(names: readonly string[], limit: number): Promise<void> 
 }
 
 /** One more frame and task, in which a component that has just started asks for more. */
-function nextFrame(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)))
+function nextFrame(): Promise<boolean> {
+  return new Promise((resolve) => requestAnimationFrame(() => setTimeout(() => resolve(true))))
 }
 
 /**
  * Loads the page once in a new context and keeps the bodies that the browser received since before
- * the navigation. It ends when the page is ready, which an idle network does not say: the planned
- * islands started, every declared script and import arrived, and a frame later the page had asked for
- * nothing else. What ran without a file or a place in the document is in `added`, also when it was
- * already gone by then. Otherwise, at the limit, the sample says what is missing: also a script that
- * nobody declared and that the page asked for in vain. Nothing is asked for again.
+ * the navigation. It ends when the page is ready (ready.ts), and then takes what there is at that moment.
+ * What ran without a file or a place in the document is in `added`, also when it was already gone by
+ * then. A page that is not ready at the limit is refused, and the sample still says what it had and what
+ * is missing: also a script that nobody declared and that the page asked for in vain. Nothing is asked
+ * for again.
  */
 export const collectRf2 = async (
   browser: Browser,
@@ -142,13 +143,19 @@ export const collectRf2 = async (
   const context = await browser.newContext({ colorScheme: theme, ignoreHTTPSErrors: true })
   const load = async (): Promise<Rf2Sample> => {
     const page = await context.newPage()
+    const activity = activityOf()
     const scripts = watchScripts(
       context,
       // The one of a service worker has no frame.
-      (request) => !request.serviceWorker() && request.frame() === page.mainFrame()
+      (request) => !request.serviceWorker() && request.frame() === page.mainFrame(),
+      activity.changed
     )
-    const execution = await watchExecution(page)
-    const response = await page.goto(requestedUrl, { waitUntil: "load", timeout: deadline.left() })
+    const execution = await watchExecution(page, activity.changed)
+    // A page that never loads is still described, so its load is one of the things that make it ready.
+    const response = await page.goto(requestedUrl, {
+      waitUntil: "commit",
+      timeout: deadline.left(),
+    })
     const text = response && (await deadline.within(response.text()))
     const html = text && parsedText(text)
     const declared = html && (await deadline.within(execution.evaluate(declaredScriptsOf, html)))
@@ -164,30 +171,35 @@ export const collectRf2 = async (
       ),
     ]
 
-    const seen = () => `${scripts.asked()} ${execution.count()}`
-    for (let before = ""; before !== seen() && !ready.expired(); ) {
-      before = seen()
-      await ready
-        .within(execution.evaluate(islandsStarted, islands, ready.left()))
-        .catch(() => undefined)
-      await scripts.settled(ready)
-      await ready.within(execution.evaluate(nextFrame))
-      await page.waitForLoadState("networkidle", { timeout: ready.left() }).catch(() => undefined)
-      await scripts.settled(ready)
-    }
+    const isReady = await untilReady({
+      deadline: ready,
+      activity,
+      loaded: () => page.waitForLoadState("load", { timeout: ready.left() }),
+      started: () => execution.evaluate(islandsStarted, islands, ready.left()),
+      settled: () => scripts.settled(ready),
+      nextFrame: () => execution.evaluate(nextFrame),
+    })
 
-    const { received, unfinished } = await scripts.collected(deadline, execution.received)
-    const state = (await deadline.within(execution.evaluate(readPageState))) ?? null
+    // All of it at once: what the page does from now on is not part of its start.
+    const failed = execution.failed()
+    const [{ received, unfinished }, entered] = await Promise.all([
+      scripts.collected(deadline, execution.received),
+      execution.executed(deadline),
+    ])
+    // A page that cannot be read any more has no state, which the judge refuses.
+    const state =
+      (await deadline.within(execution.evaluate(readPageState)).catch(() => undefined)) ?? null
     const { origin } = new URL(requestedUrl)
     const workers = (await deadline.within(execution.workers())) ?? (["process"] as const)
-    const failed = execution.failed()
-    const entered = await execution.executed(deadline)
     const offsets = entered.map(({ frame, address, line, column }) =>
       frame === null && isFile(address) && !scripts.has(address)
         ? (offsetOf(html, line, column) ?? 0)
         : 0
     )
-    const places = (await deadline.within(execution.evaluate(scriptsAt, html, offsets))) ?? []
+    const places =
+      (await deadline
+        .within(execution.evaluate(scriptsAt, html, offsets))
+        .catch(() => undefined)) ?? []
     const written = declared.inline.filter((tag) => runsAs(tag) !== null)
     const { files, added, untraced, idle, runsAt } = originsOf({
       executed: entered.map((script, index) => ({ ...script, place: places[index] })),
@@ -270,6 +282,7 @@ export const collectRf2 = async (
         ...(untraced > 0 || execution.unclear() ? (["untraced"] as const) : []),
         ...(idle > 0 ? (["idle"] as const) : []),
         ...(failed ? (["error"] as const) : []),
+        ...(isReady ? [] : (["unready"] as const)),
       ] satisfies Unmeasured[],
       page: state,
     }

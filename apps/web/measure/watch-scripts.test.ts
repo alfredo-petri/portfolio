@@ -351,6 +351,31 @@ describe("scripts that the page asked for", () => {
     expect(unfinished).toEqual([`${ORIGIN}/endless.js`, `${ORIGIN}/silent.js`])
   })
 
+  it("wait for every other request of the page, which may ask for one", async () => {
+    const events = new EventEmitter()
+    let changes = 0
+    const scripts = watchScripts(
+      events as unknown as Pick<BrowserContext, "on">,
+      () => true,
+      () => (changes += 1)
+    )
+    const data = { url: () => `${ORIGIN}/data`, resourceType: () => "fetch" }
+    events.emit("request", data)
+    expect([scripts.asked(), changes]).toEqual([0, 1])
+    const short = deadlineIn(50)
+    expect(await scripts.settled(short)).toBe(false)
+    const deadline = deadlineIn(60_000)
+    const settled = scripts.settled(deadline)
+    events.emit("requestfailed", data)
+    expect([await settled, changes]).toEqual([true, 2])
+    deadline.stop()
+    // It is not a script, so nothing is missing.
+    expect(await scripts.collected(deadline, () => Promise.resolve(undefined))).toEqual({
+      received: [],
+      unfinished: [],
+    })
+  })
+
   it("count as absent when they failed, are not JavaScript or lost their body", async () => {
     const { scripts, ask, answer, end, read } = contextOf()
     const cases: [string, Promise<Buffer>, number, string][] = [
