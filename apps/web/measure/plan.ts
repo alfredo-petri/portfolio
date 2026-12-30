@@ -1,0 +1,149 @@
+import { readFileSync } from "node:fs"
+import { resolve } from "node:path"
+
+import { CANONICAL_ORIGIN } from "@portfolio/runtime-config"
+
+import {
+  LOCALES,
+  type Locale,
+  ROUTE_IDS,
+  type RouteId,
+  type SitePages,
+} from "../src/i18n/routes.ts"
+
+/** The build without an adapter, and the two images. */
+export type Surface = "static" | "real" | "test"
+export type Theme = "light" | "dark"
+
+/** Every one has to pass: none is discarded, repeated or averaged. */
+export const RUNS = 3
+
+interface Expectation {
+  readonly heading: Readonly<Record<Locale, string>>
+  readonly islands: readonly string[]
+}
+
+export interface Scenario {
+  readonly id: string
+  readonly surface: Surface
+  readonly route: RouteId
+  readonly locale: Locale
+  readonly path: string
+  readonly theme: Theme
+  readonly expected: {
+    readonly lang: Locale
+    readonly title: string
+    readonly description: string
+    readonly canonical: string
+    readonly heading: string
+    readonly islands: readonly string[]
+    readonly contentSource: readonly string[]
+  }
+}
+
+export interface Absence {
+  readonly surface: Surface
+  readonly route: RouteId
+  readonly locale: Locale
+  readonly reason: string
+}
+
+export interface Plan {
+  readonly rf1: readonly Scenario[]
+  readonly rf2: readonly Scenario[]
+  readonly absences: readonly Absence[]
+}
+
+// Read as text because Node, unlike Vite, needs an attribute to import JSON.
+const messagesOf = (locale: Locale): unknown =>
+  JSON.parse(
+    readFileSync(resolve(import.meta.dirname, `../src/i18n/messages/${locale}.json`), "utf8")
+  )
+const MESSAGES = { en: messagesOf("en"), "pt-BR": messagesOf("pt-BR") }
+
+const message = (locale: Locale, key: string): string => {
+  const text = key
+    .split(".")
+    .reduce<unknown>(
+      (value, name) =>
+        typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined,
+      MESSAGES[locale]
+    )
+  if (typeof text !== "string") throw new Error(`no message ${key} in ${locale}`)
+  return text
+}
+
+/** What a delivered page shows. A new page adds itself here, or the plan stops. */
+export const EXPECTATIONS: Readonly<Partial<Record<RouteId, Expectation>>> = {
+  home: {
+    heading: { en: message("en", "home.heading"), "pt-BR": message("pt-BR", "home.heading") },
+    islands: ["ThemeToggle"],
+  },
+}
+
+/**
+ * Everything that has to be measured, from the content and before any response, so that a page that
+ * does not answer is a failure and never an absence. The test content has every delivered page in
+ * both languages; the site may not have one of them.
+ */
+export const planOf = (
+  pages: { readonly real: SitePages; readonly test: SitePages },
+  expectations: Readonly<Partial<Record<RouteId, Expectation>>> = EXPECTATIONS
+): Plan => {
+  const delivered = ROUTE_IDS.filter(
+    (route) => Object.keys({ ...pages.real[route], ...pages.test[route] }).length > 0
+  )
+  const pagesOf = { static: pages.real, real: pages.real, test: pages.test }
+  const absences: Absence[] = []
+
+  const scenarios = (surface: Surface, themes: readonly Theme[]): Scenario[] =>
+    delivered.flatMap((route) => {
+      const expectation = expectations[route]
+      if (!expectation) throw new Error(`the page ${route} has no expectation in the plan`)
+      return LOCALES.flatMap((locale) => {
+        const path = pagesOf[surface][route][locale]
+        if (path === undefined) return []
+        return themes.map((theme) => ({
+          id: `${surface} ${route} ${locale} ${theme}`,
+          surface,
+          route,
+          locale,
+          path,
+          theme,
+          expected: {
+            lang: locale,
+            title: message(locale, "metadata.title"),
+            description: message(locale, "metadata.description"),
+            canonical: new URL(path, CANONICAL_ORIGIN).href,
+            heading: expectation.heading[locale],
+            islands: expectation.islands,
+            contentSource: surface === "test" ? ["test"] : [],
+          },
+        }))
+      })
+    })
+
+  for (const locale of LOCALES) {
+    if (pages.real.home[locale] === undefined) throw new Error(`home ${locale} is missing`)
+  }
+  for (const route of delivered) {
+    for (const locale of LOCALES) {
+      if (pages.test[route][locale] === undefined) {
+        throw new Error(`the test content has no ${route} in ${locale}`)
+      }
+    }
+  }
+  for (const surface of ["static", "real"] as const) {
+    for (const route of delivered) {
+      for (const locale of LOCALES) {
+        if (pages.real[route][locale] !== undefined) continue
+        absences.push({ surface, route, locale, reason: "no content in this language" })
+      }
+    }
+  }
+  return {
+    rf1: (["static", "real", "test"] as const).flatMap((surface) => scenarios(surface, ["light"])),
+    rf2: (["real", "test"] as const).flatMap((surface) => scenarios(surface, ["light", "dark"])),
+    absences,
+  }
+}

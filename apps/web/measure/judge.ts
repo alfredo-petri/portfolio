@@ -1,0 +1,181 @@
+import type { PageState } from "./page-state.ts"
+import { type Plan, RUNS, type Scenario, type Surface } from "./plan.ts"
+import { type InlineScript, RF2_BUDGETS, type Rf1Sample, type Rf2Sample } from "./samples.ts"
+
+export const LIGHTHOUSE_VERSION = "12.8.2"
+export const BROWSER = "HeadlessChrome/161."
+const SCORE = 0.95
+
+/** Where each surface is served, without the final slash. */
+export type Bases = Readonly<Record<Surface, string>>
+
+const urlOf = (bases: Bases, { surface, path }: Scenario): string => `${bases[surface]}${path}`
+
+const same = (left: readonly unknown[], right: readonly unknown[]): boolean =>
+  JSON.stringify(left) === JSON.stringify(right)
+
+/** An answer of 200 proves nothing by itself: the page has to be the planned one, and ready. */
+const pageProblems = (page: PageState | null, scenario: Scenario, url: string): string[] => {
+  if (!page) return ["the page was not read"]
+  const { expected } = scenario
+  const checks: [string, unknown, unknown][] = [
+    ["status", page.status, 200],
+    ["redirects", page.redirects, 0],
+    ["address", page.url, url],
+    ["language", page.lang, expected.lang],
+    ["title", page.title, expected.title],
+    ["description", page.description, expected.description],
+    ["canonical", page.canonical, expected.canonical],
+    ["visible headings", page.headings, [expected.heading]],
+    ["theme", page.theme, scenario.theme],
+    ["islands", page.islands, expected.islands.map((name) => ({ name, hydrated: true }))],
+    ["content-source", page.contentSource, expected.contentSource],
+    ["number of RUM clients", page.rum, 1],
+  ]
+  return checks
+    .filter(([, actual, wanted]) => !same([actual], [wanted]))
+    .map(
+      ([name, actual, wanted]) =>
+        `the ${name} is ${JSON.stringify(actual)} instead of ${JSON.stringify(wanted)}`
+    )
+}
+
+const scoreProblems = (name: string, score: number | null): string[] => {
+  if (typeof score !== "number" || !(score >= 0 && score <= 1)) return [`${name} was not measured`]
+  return score < SCORE ? [`${name} is ${score}, below ${SCORE}`] : []
+}
+
+const rf1Problems = (sample: Rf1Sample, scenario: Scenario, bases: Bases): string[] => {
+  const url = urlOf(bases, scenario)
+  const { cls } = sample
+  return [
+    ...(sample.lighthouse === LIGHTHOUSE_VERSION
+      ? []
+      : [`Lighthouse is ${sample.lighthouse} instead of ${LIGHTHOUSE_VERSION}`]),
+    ...(sample.browser.includes(BROWSER) ? [] : [`the browser is not ${BROWSER}`]),
+    ...(sample.formFactor === "mobile" ? [] : ["the form factor is not mobile"]),
+    ...(sample.error === null ? [] : [`the run failed (${sample.error})`]),
+    ...(sample.requestedUrl === url && sample.finalUrl === url
+      ? []
+      : [`it measured ${sample.finalUrl} instead of ${url}`]),
+    ...scoreProblems("performance", sample.performance),
+    ...scoreProblems("accessibility", sample.accessibility),
+    // The raw value: the report shows a small shift as 0.
+    ...(typeof cls !== "number" || !Number.isFinite(cls) || cls < 0
+      ? ["CLS was not measured"]
+      : cls > 0
+        ? [`CLS is ${cls}, above 0`]
+        : []),
+    ...pageProblems(sample.page, scenario, url),
+  ]
+}
+
+export const gzipTotal = ({ external, inline }: Rf2Sample): number =>
+  [...external, ...inline].reduce((total, { gzip }) => total + gzip, 0)
+
+const RUM_CLIENT = /^\/_astro\/rum-client\.[0-9a-f]{10}\.js$/
+
+const rf2Problems = (sample: Rf2Sample, scenario: Scenario, bases: Bases): string[] => {
+  const url = urlOf(bases, scenario)
+  const total = gzipTotal(sample)
+  const budget = RF2_BUDGETS[scenario.route]
+  const rum = sample.external.filter(({ name }) => RUM_CLIENT.test(name)).length
+  return [
+    ...(sample.requestedUrl === url
+      ? []
+      : [`it measured ${sample.requestedUrl} instead of ${url}`]),
+    ...(rum === 1 ? [] : [`the RUM was loaded ${rum} times instead of 1`]),
+    ...(total <= budget ? [] : [`${total} bytes of JavaScript, above the budget of ${budget}`]),
+    ...pageProblems(sample.page, scenario, url),
+  ]
+}
+
+const inlineKey = ({ position, type, bytes, sha256 }: InlineScript): string =>
+  `inline script ${position} (${type}, ${bytes} bytes, ${sha256.slice(0, 12)})`
+const scriptKeys = ({ external, inline }: Rf2Sample): string[] => [
+  ...external.map(({ name, bytes, sha256 }) => `${name} (${bytes} bytes, ${sha256.slice(0, 12)})`),
+  ...inline.map(inlineKey),
+]
+
+/** What `left` has and `right` does not, counting how many times. */
+const difference = (left: readonly string[], right: readonly string[]): string[] => {
+  const rest = [...right]
+  return left.filter((key) => {
+    const index = rest.indexOf(key)
+    if (index >= 0) rest.splice(index, 1)
+    return index < 0
+  })
+}
+
+/** Page, language and theme, which are the same state in both images. */
+const stateOf = ({ route, locale, theme }: Scenario): string => `${route} ${locale} ${theme}`
+
+/** Every state planned for the two images has to load the same scripts in both. */
+const comparisonProblems = (plan: Plan, samples: ReadonlyMap<string, Rf2Sample>): string[] =>
+  plan.rf2
+    .filter(({ surface }) => surface === "real")
+    .flatMap((real) => {
+      const test = plan.rf2.find(
+        (scenario) => scenario.surface === "test" && stateOf(scenario) === stateOf(real)
+      )
+      const left = samples.get(real.id)
+      const right = test && samples.get(test.id)
+      // The missing sample was already reported, on its own side.
+      if (!left || !right) return []
+      return [
+        ...difference(scriptKeys(left), scriptKeys(right)).map(
+          (key) => `${key} only in the real image`
+        ),
+        ...difference(scriptKeys(right), scriptKeys(left)).map(
+          (key) => `${key} only in the test image`
+        ),
+      ].map((problem) => `RF2 ${stateOf(real)}: ${problem}`)
+    })
+
+/**
+ * Everything wrong with the samples; an empty list approves them. Each planned sample has to be there
+ * once and to pass alone: there is no average, and none is repeated or discarded.
+ */
+export const problemsOf = ({
+  plan,
+  bases,
+  rf1,
+  rf2,
+}: {
+  readonly plan: Plan
+  readonly bases: Bases
+  readonly rf1: readonly Rf1Sample[]
+  readonly rf2: readonly Rf2Sample[]
+}): string[] => {
+  const runs = Array.from({ length: RUNS }, (_, index) => index + 1)
+  const isPlanned = (scenarios: readonly Scenario[], id: string) =>
+    scenarios.some((scenario) => scenario.id === id)
+  const samples = new Map(rf2.map((sample) => [sample.id, sample]))
+  return [
+    ...plan.rf1.flatMap((scenario) =>
+      runs.flatMap((run) => {
+        const found = rf1.filter((sample) => sample.id === scenario.id && sample.run === run)
+        if (found.length !== 1) {
+          return [`RF1 ${scenario.id}: ${found.length} samples of run ${run} instead of 1`]
+        }
+        return found
+          .flatMap((sample) => rf1Problems(sample, scenario, bases))
+          .map((problem) => `RF1 ${scenario.id} run ${run}: ${problem}`)
+      })
+    ),
+    ...rf1
+      .filter(({ id, run }) => !isPlanned(plan.rf1, id) || !runs.includes(run))
+      .map(({ id, run }) => `RF1 ${id} run ${run}: was not planned`),
+    ...plan.rf2.flatMap((scenario) => {
+      const found = rf2.filter(({ id }) => id === scenario.id)
+      if (found.length !== 1) return [`RF2 ${scenario.id}: ${found.length} samples instead of 1`]
+      return found
+        .flatMap((sample) => rf2Problems(sample, scenario, bases))
+        .map((problem) => `RF2 ${scenario.id}: ${problem}`)
+    }),
+    ...rf2
+      .filter(({ id }) => !isPlanned(plan.rf2, id))
+      .map(({ id }) => `RF2 ${id}: was not planned`),
+    ...comparisonProblems(plan, samples),
+  ]
+}

@@ -434,5 +434,14 @@
     }
   ],
   "removals": [],
-  "support": []
+  "support": [
+    {
+      "file": "apps/web/measure/browser.ts",
+      "reason": "Starts the browser of the RF1 and RF2 measurements, which are a command with a verdict of its own and not a test"
+    },
+    {
+      "file": "apps/web/measure/main.ts",
+      "reason": "Starts the browser of the RF1 and RF2 measurements, which are a command with a verdict of its own and not a test"
+    }
+  ]
 }

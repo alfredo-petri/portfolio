@@ -1,0 +1,70 @@
+import { spawn } from "node:child_process"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+
+import { chromium } from "@playwright/test"
+
+// Nothing but the measured server answers: neither the page nor the browser may reach the network.
+export const LOOPBACK_ONLY = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
+
+const START_TIMEOUT_MS = 30_000
+const STOP_TIMEOUT_MS = 10_000
+
+export interface Browser {
+  readonly port: number
+  readonly close: () => Promise<void>
+}
+
+/** The Chromium of Playwright with a new profile, for Lighthouse to control by its port. */
+export const openBrowser = async (): Promise<Browser> => {
+  const profile = mkdtempSync(join(tmpdir(), "portfolio-measure-"))
+  const child = spawn(
+    chromium.executablePath(),
+    [
+      "--headless",
+      "--no-sandbox",
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--disable-extensions",
+      "--disable-sync",
+      // The test Nginx has a certificate of its own.
+      "--ignore-certificate-errors",
+      LOOPBACK_ONLY,
+      `--user-data-dir=${profile}`,
+      "--remote-debugging-port=0",
+      "about:blank",
+    ],
+    { stdio: ["ignore", "ignore", "pipe"] }
+  )
+  const exited = new Promise<void>((resolve) => child.once("close", () => resolve()))
+  const close = async () => {
+    child.kill("SIGTERM")
+    const timer = setTimeout(() => child.kill("SIGKILL"), STOP_TIMEOUT_MS)
+    await exited
+    clearTimeout(timer)
+    rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  }
+  try {
+    const port = await new Promise<number>((resolve, reject) => {
+      let output = ""
+      const fail = (reason: string) => reject(new Error(`the browser ${reason}: ${output.trim()}`))
+      const timer = setTimeout(() => fail("did not start in time"), START_TIMEOUT_MS)
+      child.once("error", reject)
+      child.once("close", () => fail("exited before it was ready"))
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        output = (output + chunk).slice(-4000)
+        const found = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(output)?.[1]
+        if (!found) return
+        clearTimeout(timer)
+        resolve(Number(found))
+      })
+    })
+    return { port, close }
+  } catch (error) {
+    await close()
+    throw error
+  }
+}
