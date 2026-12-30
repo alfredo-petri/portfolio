@@ -1991,14 +1991,14 @@ const sumOutcomes = (
 const HEAVY = new Set(PROJECTS.filter(({ needs }) => needs.docker).map(({ name }) => name))
 
 export const localCommand = ({ project, part }: UnitReport, file: string): string => {
-  const { needs, division } = PROJECTS.find(({ name }) => name === project) ?? {}
+  const { needs, division, job } = PROJECTS.find(({ name }) => name === project) ?? {}
   const env = [
     ...(HEAVY.has(project) ? ["PORTFOLIO_DOCKER_CONTEXT=<context>"] : []),
     ...(needs?.postgres ? ["TEST_DATABASE_URL=<url>"] : []),
-    ...(needs?.browsers ? ["PORTFOLIO_RELEASE_IMAGE_STATE=<file>"] : []),
+    ...(needs?.browsers || job === "test-image" ? ["PORTFOLIO_RELEASE_IMAGE_STATE=<file>"] : []),
   ]
   const partOption = division && division.kind !== "shards" ? [`--part ${part}`] : []
-  const target = needs?.browsers ? "test:e2e" : `test ${[...partOption, file].join(" ")}`
+  const target = needs?.browsers ? `test:${project}` : `test ${[...partOption, file].join(" ")}`
   return [...env, "pnpm", target].join(" ")
 }
 

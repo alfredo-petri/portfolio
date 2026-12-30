@@ -1,5 +1,6 @@
 // The image with test content (Spec 005, CA-40): built from the same code as the release one, marked in
-// every place where a barrier looks for it, and refused by its own process in production.
+// every place where a barrier looks for it, and refused by its own process in production. The image is
+// the one that release-test-image.mts prepared, the only build of it in the CI.
 import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -7,6 +8,8 @@ import { join } from "node:path"
 import { after, before, describe, it } from "node:test"
 
 import { TEST_CONTENT_MARK } from "../../../../apps/web/src/server/content-mark.ts"
+import { serializeReleaseDescriptor } from "../../../../scripts/release-descriptor.mts"
+import { readImageState } from "../../../../scripts/release-e2e-stack.mts"
 import { buildReleaseImages } from "../../../compose/test/helpers/fixture.mts"
 import {
   CONTENT_LABEL,
@@ -17,7 +20,6 @@ import {
   docker,
   dockerJson,
   fatalProbeError,
-  ROOT,
   uniqueName,
   unixRequestScript,
   waitFor,
@@ -29,7 +31,8 @@ const HARDENED = [
 ]
 
 describe("web image with test content (CA-40)", { timeout: 600_000 }, () => {
-  const image = `${TEST_CONTENT_IMAGE}:${uniqueName("content")}`
+  let image = ""
+  let descriptorText = ""
   // What somebody could do by mistake: the name of a release on the same image.
   const renamed = `portfolio-web:${uniqueName("renamed")}`
   const containers: string[] = []
@@ -46,15 +49,16 @@ describe("web image with test content (CA-40)", { timeout: 600_000 }, () => {
     }).flatMap(([key, value]) => ["-e", `${key}=${value ?? ""}`])
 
   before(() => {
-    buildReleaseImages(
-      { [TEST_CONTENT_IMAGE]: image },
-      { testContent: join(ROOT, "apps/web/test/content") }
-    )
+    const { descriptor, images } = readImageState()
+    assert.ok(images.web)
+    image = images.web
+    descriptorText = serializeReleaseDescriptor(descriptor)
     docker(["tag", image, renamed])
   })
   after(() => {
     for (const name of containers) docker(["rm", "-f", "-v", name], { allowFailure: true })
-    for (const name of [image, renamed]) docker(["rmi", "-f", name], { allowFailure: true })
+    // Only the name of this test: the image is measured afterwards.
+    docker(["rmi", "-f", renamed], { allowFailure: true })
   })
 
   it("has its own title and label, and the user and entry point of the release", () => {
@@ -138,7 +142,8 @@ describe("web image with test content (CA-40)", { timeout: 600_000 }, () => {
       for (const options of [{}, { testContent: empty }]) {
         const target = `${TEST_CONTENT_IMAGE}:${uniqueName("absent")}`
         assert.throws(
-          () => buildReleaseImages({ [TEST_CONTENT_IMAGE]: target }, options),
+          () =>
+            buildReleaseImages({ [TEST_CONTENT_IMAGE]: target }, { ...options, descriptorText }),
           /content\/\w+\.json/
         )
         assert.notEqual(docker(["image", "inspect", target], { allowFailure: true }).status, 0)

@@ -1167,6 +1167,25 @@ describe("removals, skips, todos and transitions", () => {
     assert.match(text, /\| ❌ compose \| 1\/5 \| 1\/5 \| 1 \| 1 \| 0 \| 1 \|/)
     assert.match(text, /\*\*group > keeps \\\| the volume\*\*/)
     assert.ok(text.includes(`pnpm test ${file}`))
+    // Each project of the images names its own command and the state that it reads.
+    for (const [project, spec, command] of [
+      ["e2e", "apps/web/e2e/x.spec.ts", "pnpm test:e2e"],
+      ["test-image", "apps/web/e2e-content/x.spec.ts", "pnpm test:test-image"],
+      [
+        "test-image-runtime",
+        "infra/docker/test/test-image/x.test.mts",
+        "pnpm test infra/docker/test/test-image/x.test.mts",
+      ],
+    ] as const) {
+      const failed = reportsOf(
+        [outcome(spec, "fails", "failed", ["group"], ctx("node"))],
+        project,
+        "1/1",
+        ctx("node")
+      )
+      const needed = `PORTFOLIO_RELEASE_IMAGE_STATE=<file> ${command}`
+      assert.ok(renderReport(failed).includes(needed), project)
+    }
   })
 })
 

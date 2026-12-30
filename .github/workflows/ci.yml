@@ -358,6 +358,10 @@ jobs:
           SHA256: ${{ needs.images.outputs.transfer-sha256 }}
           ATTEMPT: ${{ needs.images.outputs.attempt }}
           STATE: ${{ runner.temp }}/test-image.json
+      # On the image that was just prepared: nothing builds it again.
+      - run: pnpm test:test-image-runtime --report
+        env:
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/test-image.json
       - id: playwright
         run: echo "version=$(pnpm --filter @portfolio/web exec playwright --version | tr -dc '0-9.')" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4

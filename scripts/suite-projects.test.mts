@@ -812,6 +812,43 @@ describe("workflow of the product CI", () => {
     assert.match(test, /pnpm test:test-image --report/)
   })
 
+  it("builds the image with test content once, only in its own job", () => {
+    const body = (name: string) => jobs.find((job) => job.name === name)?.body ?? ""
+    const steps = [
+      "release-test-image.mts prepare",
+      "pnpm test:test-image-runtime --report",
+      "pnpm test:test-image --report",
+      "release-measure.mts test",
+    ]
+    const order = steps.map((text) => body("test-image").indexOf(text))
+    assert.ok(
+      order.every((index, at) => index > (order[at - 1] ?? 0)),
+      order.join()
+    )
+    for (const text of steps) assert.equal(workflow.split(text).length, 2, text)
+
+    // The tests of the other jobs do not build it, and the ones of its job use what was prepared.
+    const repository = new Repository(ROOT)
+    const assignments = classify(readSources())
+    const builds = /TEST_CONTENT_IMAGE\]|testContent:|release-test-image/
+    for (const { name, job } of PROJECTS) {
+      if (job === "test-image") continue
+      for (const file of assignments.get(name) ?? []) {
+        if (file.startsWith("scripts/")) continue
+        assert.doesNotMatch(repository.source(file), builds, `${name}: ${file}`)
+      }
+    }
+    const runtime = assignments.get("test-image-runtime") ?? []
+    assert.deepEqual(runtime, ["infra/docker/test/test-image/web-test-content.test.mts"])
+    for (const file of runtime) {
+      const source = repository.source(file)
+      assert.match(source, /readImageState\(\)/)
+      // The build without the files is refused, so it leaves no other image.
+      assert.equal(source.split("buildReleaseImages(").length, 2)
+      assert.match(source, /assert\.throws\(\s*\(\) =>\s*buildReleaseImages\(/)
+    }
+  })
+
   it("pre-push delegates refs to the runner instead of testing HEAD and worktree", () => {
     const hook = readFileSync(join(ROOT, ".husky/pre-push"), "utf8")
     assert.match(hook, /suite-run\.mts push/)

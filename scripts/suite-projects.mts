@@ -306,6 +306,17 @@ const METADATA_PROJECTS: readonly Project[] = [
     timeout: 20,
   },
   {
+    name: "test-image-runtime",
+    runner: "node",
+    summary: "The image with test content: marks, refusal in production and no source files",
+    include: ["infra/docker/test/test-image/*.test.mts"],
+    division: { kind: "shards", total: 1 },
+    concurrency: 1,
+    job: "test-image",
+    needs: { install: true, docker: true },
+    timeout: 20,
+  },
+  {
     name: "test-image",
     runner: "playwright",
     summary: "Browser against the image with test content, which only runs isolated",
