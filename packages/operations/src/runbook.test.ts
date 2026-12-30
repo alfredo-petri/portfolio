@@ -9,7 +9,15 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest"
 import { discardConfirmationSchema } from "./origin-isolation.ts"
 import { configInventorySchema, restorationAuthorizationSchema } from "./restoration-files.ts"
 import { refusalsThatGoOn, variablesOf } from "./testing/runbook-guards.ts"
-import { CYCLES, hazardsOf, RECORDS, type Cycle, type Hazard } from "./testing/runbook-expected.ts"
+import {
+  CYCLES,
+  GIVING_UP,
+  hazardsOf,
+  ONLY_KEYS,
+  RECORDS,
+  type Cycle,
+  type Hazard,
+} from "./testing/runbook-expected.ts"
 import { evidenceOf } from "./testing/runbook-evidence.ts"
 import {
   classifiedOf,
@@ -352,7 +360,7 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
       expect(mutants.length).toBeGreaterThan(5)
       // The steps of a total loss, and the last command of its declaration when it fails.
       const lost = STEPS.filter(({ id, hazard }) => !hazard && /\bloss$/.test(id))
-      const last = { cycle: CYCLES[1]!, id: "declare the loss", failAt: 10 }
+      const last = { cycle: CYCLES[1]!, id: "declare the loss", failAt: 9 }
       const told = new Set<string>()
       for (const { label, change } of mutants) {
         for (const scenario of [...lost, last]) {
@@ -589,9 +597,15 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
     ])
     expect(first!.slice(-3)).toEqual(["VARS", ")", ""])
     expect(first!.filter((line) => line === "VARS")).toHaveLength(1)
-    for (const lines of rest) {
+    // Only these load the script without the proof of the release, and they never go on.
+    const waysOf = new Map([
+      ...GIVING_UP.map((step) => [blockOf(step) - 1, " abandon"] as const),
+      [blockOf(ONLY_KEYS) - 1, " keys"] as const,
+    ])
+    expect(waysOf.size).toBe(5)
+    for (const [at, lines] of rest.entries()) {
       expect(lines.slice(0, 3), lines.join("\n")).toEqual([
-        ...["(", "set -eu", ". ~/portfolio-restore.sh"],
+        ...["(", "set -eu", `. ~/portfolio-restore.sh${waysOf.get(at) ?? ""}`],
       ])
       expect(lines.slice(-2), lines.join("\n")).toEqual([")", ""])
       expect(

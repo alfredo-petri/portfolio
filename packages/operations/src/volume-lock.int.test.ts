@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 
 import { DOCKER_DEADLINE, runGroup } from "./testing/processes.ts"
+import { boundLines, releaseOf } from "./testing/runbook-release.ts"
 import { readRunbook } from "./testing/runbook.ts"
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url))
@@ -79,6 +80,7 @@ describe("lock of the restored volume (Spec 004, 8.2, T41)", () => {
       [/^WORK=\S+/m, `WORK=${join(root, "work")}`],
       [/^KEYS=\S+/m, `KEYS=${join(root, "keys")}`],
       [/^NEW=\S+/m, `NEW=${restored}`],
+      [/^RELEASE_SHA256=.*/m, `RELEASE_SHA256=${releaseOf("chosen").digest}`],
       ["src=/opt/portfolio/", `src=${ROOT}`],
       // Only what this machine lends to a test.
       ["  dk run -d --name", "  dk run -d --memory 512m --name"],
@@ -87,7 +89,17 @@ describe("lock of the restored volume (Spec 004, 8.2, T41)", () => {
       script = script.replace(from, to)
     }
     writeFileSync(join(root, "script.sh"), `${script}\n`)
-    writeFileSync(join(root, "work.id"), `${id}\n`)
+    // A whole reservation, or the script would not go on.
+    const endpoint = dockerOk(
+      "context",
+      "inspect",
+      "--format",
+      "{{.Endpoints.docker.Host}}",
+      CONTEXT
+    )
+    const lines = [id, "portfolio_postgres-data no created", `${endpoint} - /none`]
+    writeFileSync(join(root, "work.id"), `${lines.join("\n")}\n${boundLines(endpoint)}`)
+    writeFileSync(join(root, "work.manifest"), releaseOf("chosen").manifest)
     const compose = readFileSync(join(ROOT, "infra/compose/compose.production.yml"), "utf8")
     const service = /^ {2}postgres:\n(?: {4}.*\n|\n)+/m.exec(compose)![0]
     expect(service).toContain(`entrypoint:\n      - /bin/sh\n      - ${LOCK}\n`)

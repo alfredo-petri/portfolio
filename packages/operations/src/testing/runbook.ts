@@ -10,6 +10,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import { spawnSync } from "node:child_process"
@@ -285,6 +286,7 @@ case $name in
   findmnt)
     case $line in
       *" UUID "*) has no-uuid || { [ -e "$last" ] && if has other-disk; then echo disk-2; else echo disk-1; fi; } ;;
+      *" FSTYPE "*) if has keys-mounted-from; then get keys-mounted-from; else echo ramfs; fi ;;
       *) if has keys-on-disk; then echo "tmpfs rw,mode=0700"; else echo "ramfs rw,mode=0700"; fi ;;
     esac ;;
   "docker exec") ! has never-ready && has "ready-$4" || { : > "$state/ready-$4"; exit 1; } ;;
@@ -1087,7 +1089,10 @@ const applyDifference = (
   else if ("clear" in difference) {
     rmSync(join(at("state"), difference.clear), { recursive: true, force: true })
   } else if ("move" in difference) renameSync(at(difference.move[0]), at(difference.move[1]))
-  else if ("env" in difference) write(at("etc/portfolio.env"), difference.env)
+  else if ("link" in difference) {
+    renameSync(at(difference.link), at(`${difference.link}.real`))
+    symlinkSync(at(`${difference.link}.real`), at(difference.link))
+  } else if ("env" in difference) write(at("etc/portfolio.env"), difference.env)
   else if ("file" in difference) write(at(difference.file), "")
   else if ("late" in difference) {
     const { late: tool, args, use } = difference

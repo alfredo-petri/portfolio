@@ -734,7 +734,8 @@ KEYS=/run/portfolio-restore-$ID
 NEW=portfolio-restored-$ID        # contêiner, volume e rede do banco novo
 RELEASE=~/release-manifest.json   # manifesto final da release de destino; só a reserva o lê
 CHOSEN=$WORK.manifest             # a cópia dele que vale: a reserva é conferida contra ela a cada bloco
-FIXED=                            # o que a reserva fixou, lido por load_choice
+FIXED=                            # o que a reserva fixou, só depois de load_choice a conferir inteira
+ENDPOINT=                         # onde o Docker atende, perguntado uma vez por load_choice
 RELEASE_SHA256='<sha256 do manifesto final>' # o que o proprietário confirmou por outro canal
 PG_IMAGE='postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5'
 R2_NET=portfolio-net-egress-r2    # sem o stack do portfolio no host, bridge
@@ -749,9 +750,11 @@ MEMORY=1g                         # memória de cada job
 TMP_SIZE=256m                     # parte dela que pode guardar o dump em claro
 refuse() { echo "$*" >&2; return 1; }
 name_ok() { [[ $1 =~ ^(portfolio_postgres-data|portfolio-[a-z0-9-]{1,54})$ ]]; } # como postgres-volume.sh
-[[ $ID =~ ^[a-z0-9][a-z0-9-]{0,44}$ && $LOST =~ ^(yes|no)$ && $OLD != "$NEW" ]] && name_ok "$OLD" ||
-  { refuse "confira ID, OLD e LOST: OLD é o volume ativo, e ID nunca foi usado"; return; }
-dk() { docker --host "$ENDPOINT" "$@"; } # o endereço já conferido: trocar o contexto no meio não muda nada
+[[ $ID =~ ^[a-z0-9][a-z0-9-]{0,44}$ ]] || { refuse "confira ID: só a-z, 0-9 e -, até 45"; return; }
+dk() { # o endereço já conferido: trocar o contexto no meio não muda nada
+  [ -n "$ENDPOINT" ] || refuse "este bloco não escolheu um Docker" || return 1
+  docker --host "$ENDPOINT" "$@"
+}
 exists() { # 0: existe; 1: não existe; 2: não deu para saber, o que [ -e ] não distingue
   local said
   ! said=$(LC_ALL=C stat -c %F "$1" 2>&1) || return 0
@@ -797,7 +800,7 @@ origin_is_active() { # antes da troca: a origem é o volume ativo; em perda tota
   origin_gone >/dev/null
 }
 origin_gone() { # LOST=yes ainda é verdade: a origem não está neste host. Mostra o disco dela
-  local names name host disk at now
+  local names name disk at now
   names=$(dk volume ls --quiet) || return 1
   for name in $names; do
     ! name_ok "$name" || [ "$name" = "$NEW" ] || retired "$name" ||
@@ -806,9 +809,8 @@ origin_gone() { # LOST=yes ainda é verdade: a origem não está neste host. Mos
   ! absent "$MARK" || return 0
   at=$(sed -n 3p "$MARK") || return 1
   [ "$at" != - ] || return 0 # perda total desde a reserva: não houve origem para procurar
-  read -r host disk at <<<"$at"
+  read -r _ disk at <<<"$at" # load_choice já conferiu o Docker
   [ -n "$at" ] || refuse "$MARK não diz onde a origem ficava" || return 1
-  [ "$ENDPOINT" = "$host" ] || refuse "$CTX é outro Docker, e não o da reserva, $host: confira CTX" || return 1
   now=$(dk ps -aq --filter "volume=$OLD") || return 1
   [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1
   absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1
@@ -862,22 +864,46 @@ read_release() { # read_release <arquivo>: o que fixar da release, só da forma 
     "worker ${BASH_REMATCH[6]}@${BASH_REMATCH[7]}" "rum-gateway ${BASH_REMATCH[8]}@${BASH_REMATCH[9]}" \
     "operations ${BASH_REMATCH[10]}@${BASH_REMATCH[11]}"
 }
-load_choice() { # a cada bloco, antes de tudo: em que Docker ele roda, e se a reserva está inteira
-  local lines
+load_choice() { # load_choice [abandon|keys]: o que o bloco precisa provar, antes de tudo
+  local lines fixed
+  case ${1:-} in
+    keys) return ;; # só close_keys: não depende do Docker, da reserva nem da release
+    '' | abandon) ;;
+    *) refuse "carregue o script sem nada, com abandon ou com keys" || return 1 ;;
+  esac
+  [[ $LOST =~ ^(yes|no)$ && $OLD != "$NEW" ]] && name_ok "$OLD" ||
+    refuse "confira ID, OLD e LOST: OLD é o volume ativo, e ID nunca foi usado" || return 1
   ENDPOINT=$(docker --context "$CTX" context inspect --format '{{.Endpoints.docker.Host}}' "$CTX") &&
     [ -n "$ENDPOINT" ] || refuse "o Docker não disse onde atende: confira CTX" || return 1
-  ! absent "$MARK" || return 0
-  FIXED=$(tail -n +4 "$MARK") || refuse "não deu para ler $MARK" || return 1
+  if [ "${1:-}" = abandon ]; then same_docker; return; fi # as funções de abandono conferem o resto
+  ! absent "$MARK" || return 0 # claim ainda vai reservar; as outras funções recusam sem ela
+  lines=$(tail -n +4 "$MARK") || refuse "não deu para ler $MARK" || return 1
   # Um roteiro anterior não deixava nem as linhas nem o manifesto: faltar só um dos dois é dano.
-  [ -n "$FIXED" ] || ! absent "$CHOSEN" || return 0
-  [[ $FIXED != *$'\ndaemon '* || $FIXED == *$'\n'"daemon $ENDPOINT"* ]] ||
-    refuse "$CTX é outro Docker, e não o da reserva de $ID: confira CTX" || return 1
-  lines=$(read_release "$CHOSEN") && [ "$FIXED" = "$lines" ] ||
-    refuse "a reserva de $ID está danificada, ou é de outra versão, e não $RELEASE_SHA256: nada foi feito"
+  [ -n "$lines" ] || ! absent "$CHOSEN" ||
+    refuse "a reserva de $ID não fixou uma versão: antes da troca, abandone-a; depois, leve ao proprietário" || return 1
+  same_docker || return 1
+  fixed=$(read_release "$CHOSEN") && [ "$lines" = "$fixed" ] ||
+    refuse "a reserva de $ID está danificada, ou é de outra versão, e não $RELEASE_SHA256: nada foi feito" || return 1
+  FIXED=$fixed
+}
+same_docker() { # o Docker é o da reserva; ela o guarda junto da release e junto do lugar da origem
+  local place noted host
+  place=$(sed -n 3p "$MARK") && noted=$(sed -n 's/^daemon //p' "$MARK") || refuse "não deu para ler $MARK" || return 1
+  [ -n "$place" ] || refuse "$MARK não diz onde a origem ficava" || return 1
+  for host in "${place%% *}" $noted; do
+    [ "$host" = - ] || [ "$host" = "$ENDPOINT" ] ||
+      refuse "$CTX é outro Docker, e não o da reserva, $host: confira CTX" || return 1
+  done
+  [ "$place$noted" != - ] || owned ||
+    refuse "nada prova em que Docker a restauração $ID ficou: leve ao proprietário"
+}
+owned() { # neste Docker há algo com o rótulo secreto desta reserva
+  local kind
+  for kind in container network volume; do ! mine "$kind" || return 0; done
+  return 1
 }
 chosen() { # chosen <manifest|migrations|serviço>: da reserva que load_choice conferiu
-  [ -n "$FIXED" ] ||
-    refuse "a reserva de $ID não existe ou não fixou uma versão: antes da troca, abandone-a; depois, leve ao proprietário" || return 1
+  [ -n "$FIXED" ] || refuse "não há reserva de $ID, ou este bloco não conferiu a versão dela" || return 1
   [[ $'\n'$FIXED$'\n' =~ $'\n'"$1 "([^$'\n']+) ]] && echo "${BASH_REMATCH[1]}"
 }
 claim() { # reserva o ID e a release, sem mudar mais nada; repetir continua a mesma restauração
@@ -972,8 +998,8 @@ unreleased() { # a origem ainda é o banco ativo, e é a que esta restauração 
   absent "$DONE" || refuse "a restauração $ID já foi liberada: para outra, use outro ID" || return 1
   origin_is_active && claimed
 }
-before_switch() { # passos 2 a 8, até a troca, só na restauração vigente
-  unreleased && is_current
+before_switch() { # passos 2 a 8, até a troca, só na restauração vigente e com a versão conferida
+  chosen manifest >/dev/null && unreleased && is_current
 }
 loss_plan() { # o que prova que a origem não existe mais; qualquer dúvida recusa
   local reserved host at disk
@@ -989,8 +1015,9 @@ loss_plan() { # o que prova que a origem não existe mais; qualquer dúvida recu
     "não existem: o volume $OLD, os arquivos dele em $at, nem contêiner que o use"
 }
 declare_loss() { # declare_loss [código apelido]: a reserva passa a ser de perda total; pode repetir
-  local plan code secret at reserved
+  local plan code secret at reserved kept
   secret=$(token) && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1
+  kept=$(tail -n +4 "$MARK") || return 1 # a versão, mesmo danificada, fica como está
   if [ "$reserved" = "$OLD yes lost" ]; then
     is_current || return 1
     # A execução que mudou a reserva pode ter parado antes de ela chegar ao disco.
@@ -1009,7 +1036,7 @@ declare_loss() { # declare_loss [código apelido]: a reserva passa a ser de perd
   [[ ${2:-} =~ ^[A-Za-z0-9._-]{1,64}$ ]] || refuse "falta o apelido do proprietário, sem nome nem e-mail" || return 1
   # A declaração fica em disco antes de valer.
   { date -u +%FT%TZ && printf '%s\n' "proprietário: $2, código: $code" "$plan"; } >> "$LOSS" || return 1
-  sync "$LOSS" && sync "${LOSS%/*}" && write_mark "$secret" "$OLD yes lost" "$at" ${FIXED:+"$FIXED"} &&
+  sync "$LOSS" && sync "${LOSS%/*}" && write_mark "$secret" "$OLD yes lost" "$at" ${kept:+"$kept"} &&
     echo "perda de $OLD declarada: siga como perda total"
 }
 after_switch() { # passos 9 e 10: OLD é a origem desta restauração, e não é o banco ativo
@@ -1164,7 +1191,7 @@ seal_origin() { # o PostgreSQL não consegue mais ler o volume, suba quem subir;
 }
 unseal_origin() { # só a origem desta restauração, e só antes da troca; pode repetir
   local mode now
-  before_switch && mode=$(origin_mode) || return 1
+  unreleased && is_current && mode=$(origin_mode) || return 1
   if [ "$mode" = 0 ]; then
     sealed_here && mode=$(cut -d ' ' -f 1 "$SEAL") || return 1
     now=$(origin_mode "$mode") || refuse "não deu para confirmar a permissão de $OLD" || return 1
@@ -1228,11 +1255,16 @@ open_keys() {
   [ "$at" = "$KEYS" ] || mount -t ramfs -o mode=0700 portfolio-keys "$KEYS" || return 1
   keys_in_ram
 }
-close_keys() { # um diretório que sobra com arquivos nunca foi ramfs: não some em silêncio
-  local at
+close_keys() { # só desmonta memória; um diretório que sobra com arquivos nunca foi ramfs: não some em silêncio
+  local at kind
+  [ ! -L "$KEYS" ] || refuse "$KEYS é um link: nada foi desmontado" || return 1
   ! absent "$KEYS" || return 0
   at=$(mount_of_keys) || return 1
-  [ "$at" != "$KEYS" ] || umount "$KEYS" || return 1
+  if [ "$at" = "$KEYS" ]; then
+    kind=$(findmnt -n -o FSTYPE -T "$KEYS") || refuse "não deu para conferir a montagem de $KEYS" || return 1
+    [[ $kind =~ ^(ramfs|tmpfs)$ ]] || refuse "$KEYS não é memória, e sim $kind: nada foi desmontado" || return 1
+    umount "$KEYS" || return 1
+  fi
   rmdir "$KEYS"
 }
 only_here() { # o hash das migrações vem só da reserva: de outra fonte, um dos dois venceria calado
@@ -1431,7 +1463,7 @@ discard_proved() { # o registro e a auditoria dizem que esta origem foi descarta
 }
 own() { [ "$JOB_USER" = 0:0 ] || chown "$JOB_USER" "$@"; }
 
-load_choice
+load_choice "$@"
 VARS
 )
 ```
@@ -1500,8 +1532,16 @@ own "$KEYS"/*.*
 A reserva tem duas partes, uma ao lado da outra. `CHOSEN` é a cópia do manifesto. `MARK` guarda, depois das três primeiras linhas, o SHA-256 dele, o Docker, o hash das migrações e as cinco imagens por digest. Para ver: `(. ~/portfolio-restore.sh; tail -n +4 "$MARK")`.
 
 - **O que já está garantido.** Todo job da restauração usa a imagem da reserva, e `load`, `merge` e `verify` recebem dela o hash das migrações. Trocar depois `~/release-manifest.json` não muda nada; trocar `RELEASE_SHA256` faz todos os blocos recusarem. Isso importa porque duas releases podem ter o mesmo hash de migrações e ficar igualmente saudáveis. A prova do `verify` também leva a release.
-- **Conferida a cada bloco.** Ao carregar o script, `load_choice` refaz as linhas a partir da cópia, cujo hash precisa ser o confirmado, e exige que todas sejam iguais às de `MARK`. Uma linha trocada, cortada ou a falta de uma das partes para o bloco antes de qualquer efeito, inclusive o de abandonar. Isso é **reserva danificada**: não edite nenhuma das duas partes, guarde as duas como estão e leve ao proprietário.
-- **Um só Docker.** O bloco pergunta uma vez onde `CTX` atende e usa esse endereço em todos os comandos. Se não for o da reserva, para; se o contexto mudar no meio, nada muda. O endereço não identifica o servidor: outro Docker no mesmo endereço só é percebido pelo volume de `OLD` e pelo rótulo de `NEW`.
+- **Conferida antes de prosseguir.** Ao carregar o script, `load_choice` refaz as linhas a partir da cópia, cujo hash precisa ser o confirmado, e exige que todas sejam iguais às de `MARK`. Uma linha trocada, cortada ou a falta de uma das partes para o bloco antes de qualquer efeito. Isso é **reserva danificada**: não edite nenhuma das duas partes e guarde as duas como estão. Antes de `DONE`, [abandone](#abandonar-a-restauração); depois, leve ao proprietário.
+- **Cada bloco prova só o que precisa.** O modo vai na linha que carrega o script. Copie os blocos como estão: as funções que prosseguem recusam nos outros dois modos, mesmo num bloco montado à mão.
+
+| Linha do bloco | O que confere ao carregar | Para quê |
+| --- | --- | --- |
+| `. ~/portfolio-restore.sh` | A reserva inteira, a release confirmada e o Docker | Prosseguir |
+| `. ~/portfolio-restore.sh abandon` | Só o Docker. As funções exigem ainda a origem da reserva, o rótulo de `NEW` e a falta de `DONE` | Abandonar, ou declarar a perda da origem |
+| `. ~/portfolio-restore.sh keys` | Só o `ID` | Tirar os segredos da memória |
+
+- **Um só Docker.** O bloco pergunta uma vez onde `CTX` atende e usa esse endereço em todos os comandos. Se não for o que a reserva guardou, junto da release ou junto do lugar da origem, para; se o contexto mudar no meio, nada muda. O endereço não identifica o servidor: outro Docker no mesmo endereço só é percebido pelo volume de `OLD` e pelo rótulo de `NEW`.
 - **O que não vem da reserva.** A exportação final do passo 2 e os backups depois da liberação rodam pelo Compose, com as imagens de `portfolio.env`. No passo 2, são de propósito as da origem, que ainda é o banco em uso.
 - **O que ainda falta.** `release` **não confere** se o stack que sobe usa as imagens da reserva, e `portfolio.service` também não. Até lá, compare à mão as linhas da reserva com `/etc/portfolio/portfolio.env` antes do passo 8. São dois marcos, nesta ordem:
 
@@ -1523,11 +1563,11 @@ Na volta à origem, valem as imagens dela, e nunca as da reserva. Se a origem fo
 
 **Reserva feita por um roteiro anterior.** Ela não tem release, e nada a deduz depois. Instale este roteiro sem restauração em andamento. Se houver uma, o que fazer depende da troca:
 
-- **Antes de `DONE`:** [abandone](#abandonar-a-restauração) e comece outra, com outro `ID`. O abandono funciona sem a release.
+- **Antes de `DONE`:** [abandone](#abandonar-a-restauração) e comece outra, com outro `ID`. O abandono não depende da release. **Exceção:** se era perda total desde a reserva, um roteiro anterior não guardou em que Docker ela ficou, e só o rótulo de `NEW` o prova. Sem contêiner, rede nem volume com esse rótulo, o bloco recusa: leve ao proprietário.
 - **Depois de `DONE`:** nada é retomado sozinho. `NEW` e o instante ficam como estão. Leve ao proprietário uma evidência independente de qual release migrou aquele banco; a decisão é dele.
 - **Já no ar, à espera do descarte da origem:** o script que ficou guardado com ela serve só para os passos 9 e 10, registrar e descartar aquela origem com a autorização do proprietário. Não o use para `release`, jobs nem backups.
 
-Só é de um roteiro anterior a reserva sem as linhas **e** sem a cópia do manifesto. Se faltar uma das duas, é dano. Se as duas sumirem juntas, nada distingue os casos, e valem as regras acima, que não retomam nada.
+Só é de um roteiro anterior a reserva sem as linhas **e** sem a cópia do manifesto. Se faltar uma das duas, é dano, e as mesmas regras valem: antes de `DONE`, dá para abandonar; depois, nada é retomado sozinho. Se as duas sumirem juntas, nada distingue os casos.
 
 #### 2. Fechar a origem
 
@@ -1896,13 +1936,14 @@ backup_restored local-backup
 
 O conjunto fica em `/var/lib/portfolio/backups/<id>/` por 7 dias, no mesmo formato, e pode ser restaurado (passo 3). **Ele não sai do host:** até o externo seguinte, perder o host perde o que o banco novo recebeu desde a troca, menos as eliminações, que continuam indo ao R2 a cada 15 minutos. Para cobrir também esse intervalo, o proprietário copia o diretório para `hold/` com o token administrativo. Nenhum comando do produto faz essa cópia.
 
-Por fim, apague os segredos em claro:
+Por fim, tire os segredos da memória. Este bloco vale em qualquer momento em que não falte mais nenhum job, mesmo com o Docker parado ou a reserva danificada: ele só usa o `ID`. Ele confere que `KEYS` não é um link e que a montagem é de memória, e não desmonta outra coisa. Confira o caminho impresso: com outro `ID` no script, ele olha outro diretório. Se um contêiner de job ainda roda, ele pode manter a própria cópia da montagem até sair.
 
 ```sh
 (
 set -eu
-. ~/portfolio-restore.sh
+. ~/portfolio-restore.sh keys
 close_keys
+echo "segredos fora da memória: $KEYS"
 )
 ```
 
@@ -2114,12 +2155,12 @@ Depois, baixe de novo. O R2 continua a listar o que foi retirado, e o [passo 6](
 
 Vale até o bloco de `release` gravar a troca (`DONE`), mesmo que o stack não tenha ficado saudável. Depois dela, o banco novo pode ter eliminações que a origem não tem, e o roteiro recusa voltar.
 
-Se já tinha mudado `portfolio.env` no passo 8, desfaça antes tudo o que mudou: o volume, a senha administrativa e, se trocou de release, as cinco `PORTFOLIO_*_IMAGE`, `SERVICE_VERSION` e `SERVICE_COMMIT_SHA`. O bloco só confere o volume: com as imagens da outra release, a origem subiria na versão errada sem aviso. Se a origem ainda serve, traga o stack de volta com o volume antigo, que não foi alterado. O bloco confere tudo, apaga o banco novo e só então devolve a leitura ao volume. O banco novo não pode ficar: ele não teria as eliminações que a origem fizer daqui em diante. O bloco pode ser repetido, mesmo depois de uma queda. Ele também devolve o host: a restauração anterior, se houver, volta a ser a vigente, e outra pode começar, mesmo que a origem não suba:
+Se já tinha mudado `portfolio.env` no passo 8, desfaça antes tudo o que mudou: o volume, a senha administrativa e, se trocou de release, as cinco `PORTFOLIO_*_IMAGE`, `SERVICE_VERSION` e `SERVICE_COMMIT_SHA`. O bloco só confere o volume: com as imagens da outra release, a origem subiria na versão errada sem aviso. Se a origem ainda serve, traga o stack de volta com o volume antigo, que não foi alterado. O bloco não depende da release: funciona com a reserva danificada ou de um roteiro anterior. Ele exige o que o abandono usa, e recusa na dúvida: o Docker da reserva, a mesma origem, o rótulo de `NEW` e a falta de `DONE`. Só então apaga o banco novo e devolve a leitura ao volume. O banco novo não pode ficar: ele não teria as eliminações que a origem fizer daqui em diante. O bloco pode ser repetido, mesmo depois de uma queda. Ele também devolve o host: a restauração anterior, se houver, volta a ser a vigente, e outra pode começar, mesmo que a origem não suba:
 
 ```sh
 (
 set -eu
-. ~/portfolio-restore.sh
+. ~/portfolio-restore.sh abandon
 back_to_origin
 echo "origem de volta"
 )
@@ -2134,13 +2175,15 @@ O dump em claro já sumiu com o contêiner do `load`. Restam os segredos em `KEY
 ```sh
 (
 set -eu
-. ~/portfolio-restore.sh
+. ~/portfolio-restore.sh abandon
 drop_restored
 [ "$LOST" = no ] || leave_host # com origem, só back_to_origin devolve o host
 close_keys
 echo "restauração abandonada"
 )
 ```
+
+Se o bloco recusar, os segredos continuam em memória: tire-os com o [último bloco do passo 8](#8-conferir-e-liberar), que não depende dele.
 
 `WORK` só tem arquivos cifrados, identificadores e a auditoria: depois disso, guarde `state/audit.jsonl` e apague o resto, menos `MARK` e `CHOSEN`. Uma nova tentativa com o mesmo `ID` continua esta restauração; para recomeçar do zero, use outro `ID`.
 
@@ -2155,7 +2198,7 @@ Ponha `LOST=yes` em `~/portfolio-restore.sh`, sem mudar mais nada nele, e veja o
 ```sh
 (
 set -eu
-. ~/portfolio-restore.sh
+. ~/portfolio-restore.sh abandon
 declare_loss
 )
 ```
@@ -2165,7 +2208,7 @@ Mostre ao proprietário a saída, sobretudo a linha `disco`: se ela diz que o di
 ```sh
 (
 set -eu
-. ~/portfolio-restore.sh
+. ~/portfolio-restore.sh abandon
 declare_loss <código> <apelido do proprietário>
 )
 ```
@@ -2188,9 +2231,12 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `another local backup operation is already running` | Outro processo usa `WORK` ou `ORIGIN`. Espere-o terminar |
 | `postgres volume: already in use by container <id>` em `dk logs "$NEW"` | Outro servidor tem a trava do volume novo. Veja quem é com `dk ps -a --filter "volume=$NEW"`; nada foi alterado. Nunca apague `.portfolio-database.lock` para passar: isso permitiria dois servidores sobre os mesmos arquivos |
 | `não é o manifesto que o proprietário confirmou` ou `não é um manifesto final de produção` sobre `~/release-manifest.json` | O arquivo não é o que foi conferido, ou a cópia mudou um byte. Nada foi reservado. Confira de novo com `release-manifest.mts verify` e repita |
-| `a reserva de ... está danificada, ou é de outra versão` | Veja primeiro se `RELEASE_SHA256` mudou depois da reserva, e volte ao valor dela: outra release exige outra restauração. Se não mudou, `MARK` ou `CHOSEN` foi alterado. Nada foi feito: não edite nenhum dos dois e leve ao proprietário |
-| `é outro Docker, e não o da reserva de ...` ou `não disse onde atende` | `CTX` aponta para outro Docker, ou ele não respondeu. Nada foi feito. Volte ao contexto do passo 1 |
-| `a reserva de ... não existe ou não fixou uma versão` | Falta o passo 1, ou a reserva é de um roteiro anterior. Veja [Qual release volta ao ar](#qual-release-volta-ao-ar) |
+| `a reserva de ... está danificada, ou é de outra versão` | Veja primeiro se `RELEASE_SHA256` mudou depois da reserva, e volte ao valor dela: outra release exige outra restauração. Se não mudou, `MARK` ou `CHOSEN` foi alterado ou sumiu. Nada foi feito: não edite nenhum dos dois. Antes de `DONE`, abandone; depois, leve ao proprietário |
+| `é outro Docker, e não o da reserva` ou `não disse onde atende` | `CTX` aponta para outro Docker, ou ele não respondeu. Nada foi feito. Volte ao contexto do passo 1 |
+| `nada prova em que Docker a restauração ... ficou` | Perda total reservada por um roteiro anterior, sem nada com o rótulo dela neste Docker. Nada foi feito. Leve ao proprietário |
+| `não há reserva de ..., ou este bloco não conferiu a versão dela` | Falta o passo 1, ou o bloco foi carregado com `abandon` ou `keys` e tentou prosseguir. Use o bloco como está no guia |
+| `... é um link` ou `não é memória` | `KEYS` não é a montagem que o passo 1 fez, e nada foi desmontado. Descubra o que é antes de mexer |
+| `a reserva de ... não fixou uma versão` | A reserva é de um roteiro anterior. Veja [Qual release volta ao ar](#qual-release-volta-ao-ar) |
 | `tire PORTFOLIO_EXPECTED_MIGRATIONS_HASH de ...` | O hash vem só da reserva. Apague a linha e repita |
 | `confira ID, OLD e LOST` | Os valores do início do script não valem. `OLD` igual a `NEW` é o sinal de um `ID` já usado |
 | `o volume ativo é ..., e OLD é ...` | O script tem valores de outra restauração, ou `portfolio.env` mudou. Nada foi feito. Descubra qual volume tem o banco de verdade antes de corrigir um dos dois |
@@ -2203,7 +2249,7 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `não é desta restauração` ou `já existe: use outro ID` | Há um contêiner, rede ou volume com o nome de `NEW` sem o rótulo desta reserva. Não o apague sem saber o que é; use outro `ID` |
 | `LOST=yes, mas o volume ... existe neste host` | Há um banco do Portfolio no host: não é perda total. Use `LOST=no` com o volume ativo em `OLD` |
 | `não há volume ..., ou o Docker não respondeu` depois da reserva | Confira o Docker, `CTX` e os discos. Se o volume não existe mais, siga "A origem sumiu no meio" |
-| `ainda existe`, `monte-o`, ou `é outro Docker` ao declarar a perda | Os dados da origem podem estar no host. Ao declarar a perda, nada foi declarado. Depois de declarada, a origem reapareceu antes da troca: veja "A origem sumiu no meio" |
+| `ainda existe` ou `monte-o` | Os dados da origem podem estar no host. Ao declarar a perda, nada foi declarado. Depois de declarada, a origem reapareceu antes da troca: veja "A origem sumiu no meio" |
 | `o Compose não entende ...`, `tem um valor com $` ou `linha ...: use NOME=valor` | Um arquivo de ambiente tem uma linha errada, e nada foi feito. A mensagem original foi omitida porque pode conter o segredo. Não rode o comando à mão em um terminal gravado |
 | `host erasure directory has something that is not a batch` | Há um arquivo ou nome estranho em `/var/lib/portfolio/erasures`. Descubra o que é antes de tirá-lo de lá: pode ser um lote que alguém renomeou |
 | `config package v<N> of the owner inventory is not the one of the backup` | O inventário tem outro pacote para a versão gravada no backup. Confira com o proprietário qual dos dois mudou |

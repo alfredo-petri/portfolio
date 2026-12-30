@@ -132,7 +132,7 @@ describe(
         'compose: without the word: local «options=(--project-name» "$STACK" --project-directory /opt/portfolio',
       ],
       // `read` sets them, and whoever calls the function sets its own again.
-      ["equivalent", "origin_gone: without the word: local names name «host» disk at now"],
+      ["equivalent", "origin_gone: without the word: local names name «disk» at now"],
       ["equivalent", "loss_plan: without the word: local reserved «host» at disk"],
       // A refusal that goes on.
       [
@@ -509,7 +509,7 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
   })
 
   it("is short and has nothing of what a scenario said", () => {
-    expect(log.length).toBeLessThan(6_000)
+    expect(log.length).toBeLessThan(6_500)
     for (const line of log) {
       expect(line.length).toBeLessThan(230)
       expect(line).toMatch(/^\S+ runbook-evidence(?: [a-z]+=[\w:./,-]+)+$/)

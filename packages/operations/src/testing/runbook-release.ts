@@ -100,10 +100,10 @@ export const manifestOf = (name: ManifestName): { manifest: string; digest: stri
 }
 
 // What the reservation keeps of the release, after its first three lines.
-export const boundLines = (): string =>
+export const boundLines = (endpoint = "unix:///run/docker.sock"): string =>
   [
     `manifest ${releaseOf("chosen").digest}`,
-    "daemon unix:///run/docker.sock",
+    `daemon ${endpoint}`,
     `migrations ${MIGRATIONS_HASH}`,
     ...SERVICES.map((service) => `${service} ${imageOf("chosen", service)}`),
     "",
@@ -118,6 +118,7 @@ export type ReservationName =
   | "without its lines"
   | "without its manifest"
   | "with another manifest"
+  | "with another Docker"
 export const reservationOf = (
   name: ReservationName
 ): { lines: string; manifest: string | null } => {
@@ -135,6 +136,8 @@ export const reservationOf = (
       return { lines: "", manifest }
     case "without its manifest":
       return { lines, manifest: null }
+    case "with another Docker":
+      return { lines: lines.replace("daemon unix:///run/", "daemon unix:///elsewhere/"), manifest }
     case "with another manifest":
       return { lines, manifest: releaseOf("other").manifest }
   }

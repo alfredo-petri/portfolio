@@ -413,8 +413,7 @@ export const EXCUSES: readonly Excuse[] = [
   {
     ...{ why: "read sets it, and the caller sets its own again", proof: "survival" },
     labels: [
-      "origin_gone: without the word: local names name «host» disk at now",
-      "origin_gone: without the word: local names name host «disk» at now",
+      "origin_gone: without the word: local names name «disk» at now",
       "loss_plan: without the word: local reserved «host» at disk",
     ],
   },
@@ -467,10 +466,16 @@ export const EXCUSES: readonly Excuse[] = [
       'claim: after the next: absent "$MARK" || { chosen manifest >/dev/null && unreleased && take_host; return; } ↓ origin_is_active && identity=$(origin_identity) || return 1',
       'claim: after the next: absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1 ↓ host_free || return 1',
       'claim: after the next: host_free || return 1 ↓ for path in "$WORK" "$DONE" "$LOSS" "$VERIFIED" "$KEYS" "$ORIGIN"; do',
+      'origin_gone: after the next: [ -n "$at" ] || refuse "$MARK não diz onde a origem ficava" || return 1 ↓ now=$(dk ps -aq --filter "volume=$OLD") || return 1',
+      "load_choice: after the next: keys) return ;; ↓ '' | abandon) ;;",
+      'same_docker: after the next: [ -n "$place" ] || refuse "$MARK não diz onde a origem ficava" || return 1 ↓ for host in "${place%% *}" $noted; do',
+      'declare_loss: after the next: secret=$(token) && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1 ↓ kept=$(tail -n +4 "$MARK") || return 1',
+      'close_keys: after the next: [ ! -L "$KEYS" ] || refuse "$KEYS é um link: nada foi desmontado" || return 1 ↓ ! absent "$KEYS" || return 0',
+      'close_keys: after the next: if [ "$at" = "$KEYS" ]; then ↓ kind=$(findmnt -n -o FSTYPE -T "$KEYS") || refuse "não deu para conferir a montagem de $KEYS" || return 1',
+      `chosen: after the next: [ -n "$FIXED" ] || refuse "não há reserva de $ID, ou este bloco não conferiu a versão dela" || return 1 ↓ [[ $'\\n'$FIXED$'\\n' =~ $'\\n'"$1 "([^$'\\n']+) ]] && echo "\${BASH_REMATCH[1]}"`,
       'loss_plan: after the next: [ "$LOST" = yes ] || refuse "para declarar a perda, ponha antes LOST=yes no script" || return 1 ↓ absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1',
       'loss_plan: after the next: absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1 ↓ is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1',
       'origin_gone: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
-      'origin_gone: after the next: [ "$ENDPOINT" = "$host" ] || refuse "$CTX é outro Docker, e não o da reserva, $host: confira CTX" || return 1 ↓ now=$(dk ps -aq --filter "volume=$OLD") || return 1',
       'loss_plan: after the next: origin_is_active && disk=$(origin_gone) || return 1 ↓ read -r host _ at <<<"$at"',
       'release: after the next: is_current && reserved_here && chosen manifest >/dev/null || return 1 ↓ exists "$DONE" || state=$?',
       'release: after the next: [ "$state" != 2 ] || return 1 ↓ mine volume || refuse "não há volume $NEW desta restauração" || return 1',
@@ -500,6 +505,8 @@ export const EXCUSES: readonly Excuse[] = [
   {
     ...{ why: "what follows refuses for the same reason", proof: "survival" },
     labels: [
+      // Without a reservation, whoever gives up cannot read it either.
+      'load_choice: after the next: if [ "${1:-}" = abandon ]; then same_docker; return; fi ↓ ! absent "$MARK" || return 0',
       // Docker does not start a container that was not created.
       'start_restored: return 0 for: secret=$(token) && env_ok "$KEYS/pg.env" || «return 1»',
       // Compose goes on only after a silent answer, and whoever called it finds nothing.
@@ -537,7 +544,9 @@ export const EXCUSES: readonly Excuse[] = [
       "claim: without the word: host_free «||» return 1",
       'claim: without the word: read_release "$RELEASE" >/dev/null «||» return 1',
       'release: without the word: stack_uses "$NEW" «||» return 1',
-      'values: without the word: { refuse "confira ID, OLD e LOST: OLD é o volume ativo, e ID nunca foi usado"; «return;» }',
+      'values: without the word: [[ $ID =~ ^[a-z0-9][a-z0-9-]{0,44}$ ]] || { refuse "confira ID: só a-z, 0-9 e -, até 45"; «return;» }',
+      'load_choice: without the word: *) refuse "carregue o script sem nada, com abandon ou com keys" «||» return 1 ;;',
+      "load_choice: without the word: same_docker «||» return 1",
     ],
   },
   {
@@ -566,7 +575,8 @@ export const EXCUSES: readonly Excuse[] = [
       "active_volume: without the word: PORTFOLIO_POSTGRES_VOLUME=*) name=${name#*=} «;;»",
       // The older way of asking for the same lines.
       'leave_host: without the word: tail «-n» +2 "$CURRENT" > "$CURRENT.new" && sync "$CURRENT.new" || return 1',
-      'load_choice: without the word: FIXED=$(tail «-n» +4 "$MARK") || refuse "não deu para ler $MARK" || return 1',
+      'load_choice: without the word: lines=$(tail «-n» +4 "$MARK") || refuse "não deu para ler $MARK" || return 1',
+      'declare_loss: without the word: kept=$(tail «-n» +4 "$MARK") || return 1',
       // No first word begins with a dash.
       'job: without the word: set «--» "$image" "$@"',
       'origin: without the word: set «--» "$image" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"',
@@ -579,7 +589,7 @@ export const EXCUSES: readonly Excuse[] = [
       // The status is the one of the command in the assignment before it.
       "env_ok: without the word: bad=$(LC_ALL=C.UTF-8 grep -anvxE '([A-Za-z_][A-Za-z0-9_]*=.*|#.*|)' \"$1\") «||» state=$?",
       // None of them has a backslash.
-      'origin_gone: without the word: read «-r» host disk at <<<"$at"',
+      'origin_gone: without the word: read «-r» _ disk at <<<"$at"',
       'loss_plan: without the word: read «-r» host _ at <<<"$at"',
       // The message is the only one with these words.
       "compose_refused: without the word: ! [[ $1 =~ «^failed\\» to\\ read\\ (/etc/portfolio/[a-z0-9-]+\\.env):\\ line\\ ([0-9]+): ]] ||",
