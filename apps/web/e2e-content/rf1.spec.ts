@@ -1,8 +1,12 @@
 // The RF1 collector on a page made for it: Lighthouse measures, and the page is read in that same
 // navigation. The limits are judged apart, without a browser.
+import { spawn } from "node:child_process"
 import { once } from "node:events"
+import { mkdtempSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
 
 import { expect, test } from "../e2e/playwright-test"
 import { collectRf1 } from "../measure/collect-rf1"
@@ -39,6 +43,7 @@ test("measures a page and says which one it was, even when it is only a fast err
       title: "Error",
       headings: ["Something went wrong"],
       islands: [],
+      build: null,
       rum: 0,
     })
     expect(asked, "one navigation, and none only to read the page").toBe(1)
@@ -49,5 +54,56 @@ test("measures a page and says which one it was, even when it is only a fast err
   } finally {
     server.closeAllConnections()
     server.close()
+  }
+})
+
+// In a process of its own, as the command of the CI: what is left of Lighthouse must not end it before
+// the cleanup. Only its own controller interrupts it, and no signal is sent.
+const STOPPED = `
+  import { collectRf1 } from ${JSON.stringify(resolve(import.meta.dirname, "../measure/collect-rf1.ts"))}
+  import { readdirSync } from "node:fs"
+  import { tmpdir } from "node:os"
+  const control = new AbortController()
+  process.stdin.once("data", () => control.abort("SIGTERM"))
+  const error = await collectRf1("stopped", 1, process.argv[1], control.signal).catch((e) => e)
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  const profiles = readdirSync(tmpdir()).filter((name) => name.startsWith("portfolio-measure-"))
+  process.stdout.write(JSON.stringify([error.message, profiles]), () => process.exit())
+`
+
+test("stops in the middle of a run, and cleans up before it ends", async () => {
+  test.setTimeout(60_000)
+  const profiles = mkdtempSync(join(tmpdir(), "portfolio-stopped-"))
+  let interrupt = () => {}
+  let left = 0
+  const server = createServer((_, response) => {
+    // The page never ends, so only the interruption does.
+    response.on("close", () => (left += 1))
+    interrupt()
+    response
+      .writeHead(200, { "content-type": "text/html" })
+      .write("<!doctype html><title>x</title>")
+  }).listen(0, "127.0.0.1")
+  await once(server, "listening")
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  const child = spawn(process.execPath, ["--input-type=module", "-e", STOPPED, `${origin}/`], {
+    env: { ...process.env, TMPDIR: profiles },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+  interrupt = () => child.stdin.write("now")
+  let output = ""
+  let errors = ""
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => (output += chunk))
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => (errors += chunk))
+  try {
+    const [code] = (await once(child, "close")) as [number | null]
+    expect(code, errors).toBe(0)
+    // The profile of its browser is gone too.
+    expect(JSON.parse(output)).toEqual(["the measurement was interrupted", []])
+    expect(left, "the browser let the request go").toBeGreaterThan(0)
+  } finally {
+    server.closeAllConnections()
+    server.close()
+    rmSync(profiles, { recursive: true, force: true })
   }
 })

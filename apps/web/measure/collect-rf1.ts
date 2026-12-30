@@ -1,6 +1,7 @@
 import lighthouse, { Audit, type Config, Gatherer } from "lighthouse"
 
 import { openBrowser } from "./browser.ts"
+import { untilAborted } from "./deadline.ts"
 import { type PageState, readPageState } from "./page-state.ts"
 import type { Rf1Sample } from "./samples.ts"
 
@@ -44,18 +45,27 @@ const CONFIG = {
   settings: { onlyCategories: ["performance", "accessibility", PROOF] },
 } satisfies Config
 
+/** What Lighthouse was still waiting for when its browser was closed. Nobody else listens to it. */
+const ignoreClosed = (error: unknown): void => {
+  if (!/Protocol error|Target closed/.test(String(error))) throw error
+}
+
 /** One run in a new browser. The default settings are the mobile ones, with a simulated network. */
 export const collectRf1 = async (
   id: string,
   run: number,
-  requestedUrl: string
+  requestedUrl: string,
+  signal?: AbortSignal
 ): Promise<Rf1Sample> => {
   const browser = await openBrowser()
   try {
-    const result = await lighthouse(
-      requestedUrl,
-      { port: browser.port, output: "json", logLevel: "error" },
-      CONFIG as Config
+    const result = await untilAborted(
+      signal,
+      lighthouse(
+        requestedUrl,
+        { port: browser.port, output: "json", logLevel: "error" },
+        CONFIG as Config
+      )
     )
     if (!result) throw new Error("Lighthouse returned nothing")
     const { lhr } = result
@@ -75,6 +85,8 @@ export const collectRf1 = async (
       page: proof?.state ?? null,
     }
   } finally {
+    // Otherwise it would end the process before everything that was started is stopped.
+    if (signal?.aborted) process.on("unhandledRejection", ignoreClosed)
     await browser.close()
   }
 }

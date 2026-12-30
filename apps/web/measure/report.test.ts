@@ -23,6 +23,7 @@ const rf2: Rf2Sample = {
   requestedUrl: "http://127.0.0.1:1/",
   external: [{ name: "/_astro/a.js", ...bytes(100) }],
   inline: [{ position: 0, type: "classic", ...bytes(20) }],
+  added: [{ type: "classic", ...bytes(3) }],
   inert: [{ position: 1, type: "application/ld+json", ...bytes(7) }],
   missing: [],
   page: null,
@@ -46,6 +47,15 @@ const measurement = {
   bases: { static: "", real: "", test: "" },
   rf1: [rf1(1, 1), rf1(2, 0.9), rf1(3, null)],
   rf2: [rf2],
+  rum: [
+    {
+      id: "real home en light",
+      requestedUrl: "http://127.0.0.1:1/",
+      sent: 1,
+      build: "1.2.3+abc",
+      route: "home_en",
+    },
+  ],
   problems: ["RF1 real home en light run 2: performance is 0.9, below 0.95"],
 } as const
 
@@ -57,7 +67,8 @@ describe("report of the measurements (CA-35)", () => {
     expect(report).toContain("| real home en light | 2 | 0.9 | 1 | 0 |")
     expect(report).toContain("| real home en light | 3 | not measured | 1 | 0 |")
     // The data blocks are counted apart from what runs.
-    expect(report).toContain("| real home en light | 1 | 1 | 1 | 120 | 105624 |")
+    expect(report).toContain("| real home en light | 1 | 1 | 1 | 1 | 123 | 105624 |")
+    expect(report).toContain("| real home en light | 1 | 1.2.3+abc | home_en |")
     expect(report).toContain("| real | about | pt-BR | no content in this language |")
     expect(report).toContain(`| Commit | ${"a".repeat(40)} |`)
   })

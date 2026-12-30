@@ -45,6 +45,7 @@ export const runsAs = ({ type, language, nomodule }: ScriptTag): "classic" | "mo
 /**
  * The modules that have to arrive before this one runs. An `import()` may never happen. A bare name
  * is returned as it is: the browser finds nothing by it without an import map, which the site has not.
+ * One written in its own address needs no request, and shows when it runs.
  */
 export const staticImportsOf = (source: string, base: string): string[] =>
   ts
@@ -54,5 +55,6 @@ export const staticImportsOf = (source: string, base: string): string[] =>
       const { moduleSpecifier } = statement
       if (!moduleSpecifier || !ts.isStringLiteral(moduleSpecifier)) return []
       const { text } = moduleSpecifier
+      if (/^(?:data|blob):/i.test(text)) return []
       return [/^(?:\.{0,2}\/|[a-z][a-z0-9+.-]*:)/i.test(text) ? new URL(text, base).href : text]
     })

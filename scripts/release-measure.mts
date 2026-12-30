@@ -12,9 +12,15 @@ import { pathToFileURL } from "node:url"
 import { currentPlan } from "../apps/web/measure/current-plan.ts"
 import { problemsOf } from "../apps/web/measure/judge.ts"
 import { surfacePlan, type Surface } from "../apps/web/measure/plan.ts"
-import { type MeasurementPart, readProducer, serializePart, type Subject } from "./measurement.mts"
+import {
+  type MeasurementPart,
+  readProducer,
+  serializePart,
+  staticBuild,
+  type Subject,
+} from "./measurement.mts"
 import { descriptorDigest, parseOptions, sha256Digest } from "./release-descriptor.mts"
-import { runReleaseLifecycle } from "./release-e2e-lifecycle.mts"
+import { runReleaseLifecycle, type StoppableStack } from "./release-e2e-lifecycle.mts"
 import {
   createReleaseStack,
   readImageState,
@@ -28,9 +34,12 @@ const ASTRO = join(APP, "node_modules/.bin/astro")
 const START_TIMEOUT_MS = 15_000
 
 // The variables that change the build are only the ones given here.
-const buildEnvironment = (extra: Record<string, string> = {}): NodeJS.ProcessEnv => ({
+const buildEnvironment = (
+  extra: Record<string, string> = {},
+  ambient: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv => ({
   ...Object.fromEntries(
-    Object.entries(process.env).filter(
+    Object.entries(ambient).filter(
       ([name]) => !/^(?:WEB_|VERCEL|SERVICE_)|^(?:PUBLIC_ORIGIN|GITHUB_SHA|NODE_ENV)$/.test(name)
     )
   ),
@@ -38,81 +47,102 @@ const buildEnvironment = (extra: Record<string, string> = {}): NodeJS.ProcessEnv
   ...extra,
 })
 
+// The RUM only starts in a page that says a whole commit, so the build gets the one of the checkout.
+export const staticEnvironment = (
+  commit: string,
+  ambient: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv => buildEnvironment({ WEB_RUM: "true", GITHUB_SHA: commit }, ambient)
+
+type Measured = StoppableStack & { readonly base: string }
+
 // The default build of the checkout has no RUM and stays as it is: this one has a folder of its own.
-const withStaticBuild = async <T,>(use: (base: string) => Promise<T>): Promise<T> => {
+const createStaticServer = async (
+  onCreate: (server: Measured) => void,
+  commit: string
+): Promise<Measured> => {
   // Below the app: Astro renames files, which it cannot do from another file system.
   const cache = join(APP, "node_modules/.cache")
   mkdirSync(cache, { recursive: true })
   const outDir = mkdtempSync(join(cache, "measure-static-"))
-  try {
-    execFileSync(ASTRO, ["build", "--outDir", outDir], {
-      cwd: APP,
-      env: buildEnvironment({ WEB_RUM: "true" }),
-      stdio: "inherit",
-    })
-    // Without --ignore-lock, Astro may leave the server behind as a process of its own.
-    const args = ["preview", "--ignore-lock", "--outDir", outDir, "--host", "127.0.0.1"]
-    const server = spawn(ASTRO, [...args, "--port", "0"], {
-      cwd: APP,
-      env: buildEnvironment({ NO_COLOR: "1" }),
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: true,
-    })
-    const closed = once(server, "close")
-    try {
-      const base = await new Promise<string>((resolveBase, reject) => {
-        let output = ""
-        const read = (chunk: string) => {
-          output += chunk
-          const [found] = /http:\/\/127\.0\.0\.1:\d+(?=\/)/.exec(output) ?? []
-          if (found) resolveBase(found)
-        }
-        server.stdout.setEncoding("utf8").on("data", read)
-        server.stderr.setEncoding("utf8").on("data", read)
-        server.once("error", reject)
-        server.once("close", () => reject(new Error(`the preview ended early: ${output}`)))
-        setTimeout(
-          () => reject(new Error(`the preview gave no address: ${output}`)),
-          START_TIMEOUT_MS
-        ).unref()
-      })
-      return await use(base)
-    } finally {
-      // The whole group: the command of the package is a shell that starts Node.
-      if (server.pid !== undefined && server.exitCode === null) process.kill(-server.pid, "SIGKILL")
-      await closed
-    }
-  } finally {
+  let end = async (): Promise<void> => {}
+  const stop = async () => {
+    await end()
     rmSync(outDir, { recursive: true, force: true })
   }
+  onCreate({ base: "", stop })
+  execFileSync(ASTRO, ["build", "--outDir", outDir], {
+    cwd: APP,
+    env: staticEnvironment(commit),
+    stdio: "inherit",
+  })
+  // Without --ignore-lock, Astro may leave the server behind as a process of its own.
+  const args = ["preview", "--ignore-lock", "--outDir", outDir, "--host", "127.0.0.1"]
+  const server = spawn(ASTRO, [...args, "--port", "0"], {
+    cwd: APP,
+    env: buildEnvironment({ NO_COLOR: "1" }),
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  })
+  const closed = once(server, "close")
+  end = async () => {
+    // The whole group: the command of the package is a shell that starts Node.
+    if (server.pid !== undefined && server.exitCode === null) process.kill(-server.pid, "SIGKILL")
+    await closed
+  }
+  const base = await new Promise<string>((resolveBase, reject) => {
+    let output = ""
+    const read = (chunk: string) => {
+      output += chunk
+      const [found] = /http:\/\/127\.0\.0\.1:\d+(?=\/)/.exec(output) ?? []
+      if (found) resolveBase(found)
+    }
+    server.stdout.setEncoding("utf8").on("data", read)
+    server.stderr.setEncoding("utf8").on("data", read)
+    server.once("error", reject)
+    server.once("close", () => reject(new Error(`the preview ended early: ${output}`)))
+    setTimeout(
+      () => reject(new Error(`the preview gave no address: ${output}`)),
+      START_TIMEOUT_MS
+    ).unref()
+  })
+  return { base, stop }
 }
 
-const withStack = async <T,>(
-  mode: "production" | "isolated",
-  use: (base: string) => Promise<T>
-): Promise<T> => {
-  const result = await runReleaseLifecycle<ReleaseStack, T>({
-    createStack: (onCreate) => createReleaseStack(onCreate, mode),
-    run: (stack) => use(`https://127.0.0.1:${stack.httpsPort}`),
-  })
-  if (result === undefined) throw new Error("the measurement was interrupted")
-  return result
-}
+type Serve = <T>(use: (base: string, signal: AbortSignal) => Promise<T>) => Promise<T>
+
+// A signal ends the sample that is being read, starts no other and then stops what was started.
+export const serving =
+  <Stack extends StoppableStack>(
+    createStack: (onCreate: (stack: Stack) => void) => Promise<Stack>,
+    baseOf: (stack: Stack) => string,
+    proc?: Parameters<typeof runReleaseLifecycle>[0]["proc"]
+  ): Serve =>
+  async <T,>(use: (base: string, signal: AbortSignal) => Promise<T>): Promise<T> => {
+    const result = await runReleaseLifecycle<Stack, { value: T }>({
+      createStack,
+      run: async (stack, signal) => ({ value: await use(baseOf(stack), signal) }),
+      ...(proc ? { proc } : {}),
+    })
+    if (result === undefined) throw new Error("the measurement was interrupted")
+    return result.value
+  }
 
 const subjectOf = (surface: Surface): Subject => {
   if (surface === "static") return { kind: "static" }
   const state = readImageState()
   const descriptorSha256 = descriptorDigest(state.descriptor)
+  const build = `${state.descriptor.version}+${state.descriptor.commit}`
   if (surface === "real") {
     const webDigest = state.digests?.web
     if (!webDigest) throw new Error("the state has no digest of the web image")
-    return { kind: "real", descriptorSha256, webDigest }
+    return { kind: "real", descriptorSha256, build, webDigest }
   }
   const { images, transfer } = state as TestImageState
   if (!images.web || !transfer) throw new Error("the state is not of the image with test content")
   return {
     kind: "test",
     descriptorSha256,
+    build,
     imageId: images.web,
     transferSha256: transfer.sha256,
     realSha256: transfer.realSha256,
@@ -120,30 +150,48 @@ const subjectOf = (surface: Surface): Subject => {
 }
 
 export const measureSurface = async (
-  surface: Surface,
-  serve: <T>(use: (base: string) => Promise<T>) => Promise<T> = surface === "static"
-    ? withStaticBuild
-    : (use) => withStack(surface === "real" ? "production" : "isolated", use)
+  surface: Surface
 ): Promise<{ part: MeasurementPart; problems: string[] }> => {
   const subject = subjectOf(surface)
   const producer = readProducer()
   const plan = surfacePlan(currentPlan(), surface)
   // Playwright and Lighthouse, only once the command is known to be right.
   const { collectSamples } = await import("../apps/web/measure/collect.ts")
-  return serve(async (base) => {
-    const { rf1, rf2, environment } = await collectSamples(plan, ({ path }) => base + path)
-    const bases = { static: "", real: "", test: "", [surface]: base }
+  const serve =
+    surface === "static"
+      ? serving<Measured>(
+          (onCreate) => createStaticServer(onCreate, producer.commit),
+          ({ base }) => base
+        )
+      : serving<ReleaseStack>(
+          (onCreate) =>
+            createReleaseStack(onCreate, surface === "real" ? "production" : "isolated"),
+          ({ httpsPort }) => `https://127.0.0.1:${httpsPort}`
+        )
+  return serve(async (base, signal) => {
+    const urlOf = ({ path }: { path: string }) => base + path
+    const { rf1, rf2, rum, environment } = await collectSamples(plan, urlOf, signal)
+    const only = { static: "", real: "", test: "" }
+    const build = subject.kind === "static" ? staticBuild(producer.commit) : subject.build
     return {
       part: {
-        version: 1,
+        version: 2,
         subject,
         producer,
         base,
         environment: { ...environment },
         rf1: [...rf1],
         rf2: [...rf2],
+        rum: [...rum],
       },
-      problems: problemsOf({ plan, bases, rf1, rf2 }),
+      problems: problemsOf({
+        plan,
+        bases: { ...only, [surface]: base },
+        builds: { ...only, [surface]: build },
+        rf1,
+        rf2,
+        rum,
+      }),
     }
   })
 }
@@ -166,7 +214,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     console.error(process.env.GITHUB_ACTIONS ? `::error::${problem}` : problem)
   }
   console.log(
-    `${part.rf1.length} samples of RF1 and ${part.rf2.length} of RF2, ${problems.length} problems`
+    `${part.rf1.length} samples of RF1 and ${part.rf2.length} of RF2, ${part.rum.length} proofs of the RUM, ${problems.length} problems`
   )
   process.exitCode = problems.length === 0 ? 0 : 1
 }

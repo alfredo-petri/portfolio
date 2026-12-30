@@ -27,17 +27,31 @@ export type ExternalScript = ScriptBytes & { readonly name: string }
 /** `position` counts every script of the page, so a change of order shows. */
 export type InlineScript = ScriptBytes & { readonly position: number; readonly type: string }
 
+/** Code that ran without a file or a place in the document, such as a script that another one inserts. */
+export type AddedScript = ScriptBytes & { readonly type: "classic" | "module" }
+
 /** One load in a clean context: the bodies that the browser received, and no other request. */
 export interface Rf2Sample {
   readonly id: string
   readonly requestedUrl: string
   readonly external: readonly ExternalScript[]
   readonly inline: readonly InlineScript[]
+  readonly added: readonly AddedScript[]
   /** JSON-LD and other data blocks, which never run. */
   readonly inert: readonly InlineScript[]
   /** Scripts that the page or another script needs, and that did not arrive as JavaScript. */
   readonly missing: readonly string[]
   readonly page: PageState | null
+}
+
+/** What the RUM of a page sent when the page was left, in a visit apart from the samples. */
+export interface RumProof {
+  readonly id: string
+  readonly requestedUrl: string
+  readonly sent: number
+  /** The version and the commit that it says, as in the page. */
+  readonly build: string
+  readonly route: string
 }
 
 /** Compressed JavaScript of a page, with the RUM (RF2). */

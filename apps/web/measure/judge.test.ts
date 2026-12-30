@@ -2,18 +2,22 @@ import { describe, expect, it } from "vitest"
 
 import { sitePages } from "../src/content/pages.ts"
 import { parseContent } from "../src/content/schema.ts"
+import { routeForPath } from "../src/rum/contract.ts"
 import { emptyContent } from "../src/test/content.ts"
 import { readTestContent } from "../src/test/test-content.ts"
 import { problemsOf } from "./judge.ts"
 import type { PageState } from "./page-state.ts"
 import { planOf, RUNS, type Scenario } from "./plan.ts"
-import type { ExternalScript, Rf1Sample, Rf2Sample } from "./samples.ts"
+import type { AddedScript, ExternalScript, Rf1Sample, Rf2Sample, RumProof } from "./samples.ts"
 
 const BASES = {
   static: "http://127.0.0.1:4321",
   real: "https://127.0.0.1:8443",
   test: "https://127.0.0.1:8444",
 }
+// The images are not of the commit of the checkout, as in a pull request.
+const IMAGES = `1.2.3+${"d".repeat(40)}`
+const BUILDS = { static: `1.2.3+${"a".repeat(40)}`, real: IMAGES, test: IMAGES }
 const NOW = new Date("2026-12-29T12:00:00Z")
 const plan = planOf({
   real: sitePages(parseContent(emptyContent(), NOW)),
@@ -32,6 +36,7 @@ const pageOf = ({ surface, path, theme, expected }: Scenario): PageState => ({
   theme,
   islands: expected.islands.map((name) => ({ name, hydrated: true })),
   contentSource: expected.contentSource,
+  build: BUILDS[surface],
   rum: 1,
 })
 
@@ -65,6 +70,7 @@ const rf2Of = (scenario: Scenario): Rf2Sample => ({
     { position: 0, type: "classic", bytes: 300, gzip: 200, sha256: "a".repeat(64) },
     { position: 2, type: "module", bytes: 90, gzip: 80, sha256: "b".repeat(64) },
   ],
+  added: [],
   inert: [
     { position: 1, type: "application/ld+json", bytes: 90, gzip: 80, sha256: "c".repeat(64) },
   ],
@@ -77,8 +83,19 @@ const everyRf1 = () =>
     Array.from({ length: RUNS }, (_, index) => rf1Of(scenario, index + 1))
   )
 const everyRf2 = () => plan.rf2.map(rf2Of)
-const judge = (rf1: readonly Rf1Sample[], rf2: readonly Rf2Sample[]) =>
-  problemsOf({ plan, bases: BASES, rf1, rf2 })
+const everyRum = (): RumProof[] =>
+  plan.rf1.map(({ id, surface, path }) => ({
+    id,
+    requestedUrl: `${BASES[surface]}${path}`,
+    sent: 1,
+    build: BUILDS[surface],
+    route: routeForPath(path),
+  }))
+const judge = (
+  rf1: readonly Rf1Sample[],
+  rf2: readonly Rf2Sample[],
+  rum: readonly RumProof[] = everyRum()
+) => problemsOf({ plan, bases: BASES, builds: BUILDS, rf1, rf2, rum })
 
 /** The same samples with one of them changed. */
 const withRf1 = (change: Partial<Rf1Sample>, index = 7) =>
@@ -182,6 +199,10 @@ describe("samples of RF1 (CA-35)", () => {
       ["the mark of the test content", { contentSource: ["test"] }],
       ["no RUM, as in the default build", { rum: 0 }],
       ["the RUM twice", { rum: 2 }],
+      // The tag is there, and with these the RUM does nothing.
+      ["a build without a commit", { build: "1.2.3+local" }],
+      ["no build", { build: null }],
+      ["the build of the static pages", { build: BUILDS.static }],
     ]
     for (const [name, change] of pages) {
       expect(withRf1({ page: { ...good, ...change } }), name).toHaveLength(1)
@@ -281,6 +302,35 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     expect(withRf2(ID, () => ({ inert: [] }))).toEqual([])
   })
 
+  it("counts and compares what the page added while it started", () => {
+    const added = (gzip: number, digit = "5"): AddedScript => ({
+      type: "classic",
+      bytes: gzip * 2,
+      gzip,
+      sha256: digit.repeat(64),
+    })
+    const name = (digit: string) =>
+      `script added by the page (classic, 1000 bytes, ${digit.repeat(64)})`
+    // Only one of the images, another text and one time more.
+    expect(withRf2("test home en light", () => ({ added: [added(500)] }))).toEqual([
+      `RF2 home en light: ${name("5")} only in the test image`,
+    ])
+    const both = (own: (surface: string) => AddedScript[]) =>
+      judge(
+        everyRf1(),
+        everyRf2().map((sample) => ({ ...sample, added: own(sample.id.split(" ")[0] ?? "") }))
+      )
+    expect(both((surface) => [added(500, surface === "real" ? "5" : "6")])).toHaveLength(8)
+    expect(
+      both((surface) => (surface === "real" ? [added(500)] : [added(500), added(500)]))
+    ).toHaveLength(4)
+    // The same in both is not a difference, and still takes its part of the budget.
+    expect(both(() => [added(500)])).toEqual([])
+    const large = both(() => [added(105_624)])
+    expect(large).toHaveLength(plan.rf2.length)
+    expect(large[0]).toMatch(/^RF2 real home en light: \d+ bytes of JavaScript, above the budget/)
+  })
+
   it("compares the whole digest of each script, not only its start", () => {
     // Synthetic records: the only difference is the last digit of the field.
     const almost = (sha256: string) => sha256.slice(0, -1) + (sha256.endsWith("1") ? "2" : "1")
@@ -336,5 +386,56 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     }
     expect(withRf2(scenario.id, () => ({ page: null }))).toHaveLength(1)
     expect(withRf2(scenario.id, () => ({ requestedUrl: BASES.test }))).toHaveLength(1)
+  })
+})
+
+describe("RUM of the measured pages (CA-35)", () => {
+  const ID = "static home pt-BR light"
+  const withRum = (change: Partial<RumProof>) =>
+    judge(
+      everyRf1(),
+      everyRf2(),
+      everyRum().map((proof) => (proof.id === ID ? { ...proof, ...change } : proof))
+    )
+
+  it("has to start in every page, with the build of its surface", () => {
+    expect(everyRum()).toHaveLength(6)
+    for (const [change, problem] of [
+      [{ sent: 0, build: "+", route: "" }, "it did not start"],
+      [{ build: IMAGES }, `the build is "${IMAGES}" instead of "${BUILDS.static}"`],
+      [{ route: "home_en" }, 'the route is "home_en" instead of "home_pt_br"'],
+      [
+        { requestedUrl: BASES.static },
+        `the address is "${BASES.static}" instead of "${BASES.static}/pt-br"`,
+      ],
+    ] as const) {
+      expect(withRum(change)).toEqual([`RUM ${ID}: ${problem}`])
+    }
+    const [first, ...rest] = everyRum()
+    if (!first) throw new Error("no proof")
+    expect(judge(everyRf1(), everyRf2(), rest)).toEqual([`RUM ${first.id}: 0 proofs instead of 1`])
+    expect(judge(everyRf1(), everyRf2(), [first, first, ...rest])).toHaveLength(1)
+    expect(judge(everyRf1(), everyRf2(), [...everyRum(), { ...first, id: "x" }])).toEqual([
+      "RUM x: was not planned",
+    ])
+  })
+
+  it("cannot start with a build that has no whole commit, even if everything agrees on it", () => {
+    for (const build of ["1.2.3+local", "1.2.3+a9ec26f", "1.2.3", ""]) {
+      const own = <T extends { id: string }>(samples: T[], change: (sample: T) => T) =>
+        samples.map((sample) => (sample.id.startsWith("static ") ? change(sample) : sample))
+      const problems = problemsOf({
+        plan,
+        bases: BASES,
+        builds: { ...BUILDS, static: build },
+        rf1: own(everyRf1(), (sample) => ({
+          ...sample,
+          page: sample.page && { ...sample.page, build },
+        })),
+        rf2: everyRf2(),
+        rum: own(everyRum(), (proof) => ({ ...proof, build })),
+      })
+      expect(problems).toEqual([`RUM static: it does not start with the build "${build}"`])
+    }
   })
 })

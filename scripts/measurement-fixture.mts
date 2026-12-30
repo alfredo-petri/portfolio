@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 
 import { currentPlan } from "../apps/web/measure/current-plan.ts"
+import { routeForPath } from "../apps/web/src/rum/contract.ts"
 import type { PageState } from "../apps/web/measure/page-state.ts"
 import { RUNS, type Scenario, type Surface } from "../apps/web/measure/plan.ts"
 import {
@@ -11,6 +12,7 @@ import {
   type Needs,
   type Producer,
   serializePart,
+  staticBuild,
   type Subject,
 } from "./measurement.mts"
 import { sha256Digest } from "./release-descriptor.mts"
@@ -23,7 +25,9 @@ const BASES = {
 const bytes = (fill: string) => ({ bytes: 9, gzip: 3, sha256: fill.repeat(64) })
 const digest = (fill: string) => `sha256:${fill.repeat(64)}`
 
-const pageOf = ({ surface, path, theme, expected }: Scenario): PageState => ({
+const IMAGES = `1.2.3+${"d".repeat(40)}`
+
+const pageOf = ({ surface, path, theme, expected }: Scenario, build: string): PageState => ({
   url: BASES[surface] + path,
   status: 200,
   redirects: 0,
@@ -35,6 +39,7 @@ const pageOf = ({ surface, path, theme, expected }: Scenario): PageState => ({
   theme,
   islands: expected.islands.map((name) => ({ name, hydrated: true })),
   contentSource: expected.contentSource,
+  build,
   rum: 1,
 })
 
@@ -46,8 +51,10 @@ export const goodParts = (
   attempts: Partial<Record<Surface, number>> = {}
 ): Record<Surface, MeasurementPart> => {
   const plan = currentPlan(app)
+  const buildOf = (surface: Surface) =>
+    surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 1,
+    version: 2,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],
@@ -67,7 +74,7 @@ export const goodParts = (
           performance: 0.95,
           accessibility: 0.95,
           cls: 0,
-          page: pageOf(scenario),
+          page: pageOf(scenario, buildOf(surface)),
         }))
       ),
     rf2: plan.rf2
@@ -77,17 +84,33 @@ export const goodParts = (
         requestedUrl: BASES[surface] + scenario.path,
         external: [{ name: "/_astro/rum-client.0123456789.js", ...bytes("a") }],
         inline: [{ position: 0, type: "classic", ...bytes("b") }],
+        added: [],
         inert: [],
         missing: [],
-        page: pageOf(scenario),
+        page: pageOf(scenario, buildOf(surface)),
+      })),
+    rum: plan.rf1
+      .filter((scenario) => scenario.surface === surface)
+      .map(({ id, path }) => ({
+        id,
+        requestedUrl: BASES[surface] + path,
+        sent: 1,
+        build: buildOf(surface),
+        route: routeForPath(path),
       })),
   })
   return {
     static: part("static", { kind: "static" }),
-    real: part("real", { kind: "real", descriptorSha256: digest("d"), webDigest: digest("e") }),
+    real: part("real", {
+      kind: "real",
+      descriptorSha256: digest("d"),
+      build: IMAGES,
+      webDigest: digest("e"),
+    }),
     test: part("test", {
       kind: "test",
       descriptorSha256: digest("d"),
+      build: IMAGES,
       imageId: digest("f"),
       transferSha256: digest("c"),
       // Written by handOver, from the file of the real image.

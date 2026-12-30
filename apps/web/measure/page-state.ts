@@ -12,6 +12,8 @@ export interface PageState {
   readonly theme: "light" | "dark"
   readonly islands: readonly { readonly name: string; readonly hydrated: boolean }[]
   readonly contentSource: readonly string[]
+  /** The version and the commit of the build, without which the RUM does not start. */
+  readonly build: string | null
   /** Tags of the RUM client, which the default build does not have. */
   readonly rum: number
 }
@@ -44,6 +46,7 @@ export function readPageState(): PageState {
       hydrated: !island.hasAttribute("ssr"),
     })),
     contentSource: meta("content-source"),
+    build: meta("version")[0] ?? null,
     rum: document.querySelectorAll('script[src^="/_astro/rum-client."]').length,
   }
 }

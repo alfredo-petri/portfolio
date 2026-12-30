@@ -177,6 +177,68 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
   })
 
+  it("refuse a size or a place that cannot be, with the hash that its job published", (t) => {
+    type Sample = MeasurementPart["rf2"][number]
+    const change = (key: "external" | "inline" | "inert" | "added", values: object) =>
+      check(t, (parts) => {
+        for (const surface of ["real", "test"] as const) {
+          parts[surface].rf2 = parts[surface].rf2.map((sample): Sample => {
+            const sha256 = "a".repeat(64)
+            const entry = { name: "/x.js", position: 1, type: "classic", bytes: 9, gzip: 3, sha256 }
+            return { ...sample, [key]: [...sample[key], { ...entry, ...values }] }
+          })
+        }
+      }).problems
+    // An empty script is a real one, and so is the first place of the document.
+    for (const key of ["external", "inline", "inert", "added"] as const) {
+      assert.deepEqual(change(key, { bytes: 0, gzip: 20, position: 0 }), [], key)
+      for (const values of [
+        ...[-1, 1.5, "9", null, 2 ** 53].map((bytes) => ({ bytes })),
+        // It would hide what another script adds to the total.
+        ...[-100_000, 0, 1.5, "3"].map((gzip) => ({ gzip })),
+        ...[["a".repeat(64)], "A".repeat(64), "a".repeat(63)].map((sha256) => ({ sha256 })),
+      ]) {
+        const problems = change(key, values)
+        const label = `${key} ${JSON.stringify(values)}`
+        assert.equal(
+          problems[0],
+          "measurement of the real pages has a sample that is not one",
+          label
+        )
+      }
+    }
+    for (const key of ["inline", "inert"] as const) {
+      for (const position of [-1, 0.5, "0"]) {
+        assert.match(change(key, { position })[0] ?? "", /has a sample that is not one/)
+      }
+    }
+    assert.match(change("added", { type: "text/plain" })[0] ?? "", /has a sample that is not one/)
+  })
+
+  it("prove the RUM with the build of the checkout, or with the one of the images", (t) => {
+    const local = check(t, ({ static: own }) => {
+      own.rf1 = own.rf1.map((sample) => ({
+        ...sample,
+        page: sample.page && { ...sample.page, build: "0.4.2+local" },
+      }))
+      own.rum = own.rum.map((proof) => ({ ...proof, sent: 0, build: "+", route: "" }))
+    })
+    assert.equal(local.problems.length, 8)
+    assert.match(
+      local.problems[0] ?? "",
+      /the build is "0\.4\.2\+local" instead of "[\d.]+\+a{40}"/
+    )
+    assert.match(local.problems.at(-1) ?? "", /^RUM static home pt-BR light: it did not start$/)
+    const none = check(t, ({ static: own }) => (own.rum = []))
+    assert.equal(none.problems.length, 2)
+    const other = check(t, ({ test }) => {
+      if (test.subject.kind === "test") test.subject.build = `1.2.3+${"e".repeat(40)}`
+    })
+    assert.equal(other.problems[0], "the two images say different builds")
+    const invalid = check(t, ({ real }) => (real.rum = [{ ...real.rum[0], sent: -1 } as never]))
+    assert.match(invalid.problems[0] ?? "", /has a sample that is not one/)
+  })
+
   it("judge the samples again: a job cannot approve itself", (t) => {
     const slow = check(t, ({ static: own }) => {
       const [first] = own.rf1

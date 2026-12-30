@@ -3,7 +3,8 @@ import { EventEmitter } from "node:events"
 import type { BrowserContext, Request, Response } from "@playwright/test"
 import { describe, expect, it } from "vitest"
 
-import { deadlineIn } from "./deadline.ts"
+import { deadlineIn, untilAborted } from "./deadline.ts"
+import { addedScripts, type ExecutedScript } from "./watch-execution.ts"
 import { missingOf, watchScripts } from "./watch-scripts.ts"
 
 const NEVER = new Promise<never>(() => {})
@@ -13,10 +14,10 @@ const ORIGIN = "http://127.0.0.1:1"
 const contextOf = () => {
   const events = new EventEmitter()
   const scripts = watchScripts(events as unknown as Pick<BrowserContext, "on">)
-  const ask = (path: string, from?: Request) => {
+  const ask = (path: string, from?: Request, address = ORIGIN + path) => {
     let next: Request | null = null
     const request = {
-      url: () => ORIGIN + path,
+      url: () => address,
       resourceType: () => "script",
       redirectedFrom: () => from ?? null,
       redirectedTo: () => next,
@@ -66,6 +67,46 @@ describe("limit of a measurement", () => {
   })
 })
 
+describe("interruption of a measurement", () => {
+  it("ends what is waiting, and leaves alone what ended before it", async () => {
+    const control = new AbortController()
+    expect(await untilAborted(control.signal, Promise.resolve(1))).toBe(1)
+    await expect(untilAborted(control.signal, Promise.reject(new Error("x")))).rejects.toThrow("x")
+    const waiting = untilAborted(control.signal, NEVER)
+    control.abort("SIGTERM")
+    await expect(waiting).rejects.toThrow("the measurement was interrupted")
+    await expect(untilAborted(control.signal, NEVER)).rejects.toThrow("interrupted")
+    expect(await untilAborted(undefined, Promise.resolve(2))).toBe(2)
+  })
+})
+
+describe("scripts that the page added", () => {
+  const PAGE = `${ORIGIN}/`
+  const FILE = `${ORIGIN}/a.js`
+  const ran = (address: string, text: string | undefined): ExecutedScript => ({
+    address,
+    module: false,
+    text,
+  })
+  const texts = (executed: ExecutedScript[], written: string[]) =>
+    addedScripts(executed, (address) => address === FILE, written).map(({ text }) => text)
+
+  it("are the ones that are neither a file nor written in the document", () => {
+    expect(texts([ran(PAGE, "1"), ran(FILE, "2"), ran(PAGE, "3")], ["1", "3"])).toEqual([])
+    expect(texts([ran(PAGE, "1"), ran("", "added")], ["1"])).toEqual(["added"])
+    // The address of the document may change before the next one, and its text does not.
+    expect(texts([ran(`${ORIGIN}/other`, "1")], ["1"])).toEqual([])
+    expect(texts([ran("data:text/javascript,4", "4")], [])).toEqual(["4"])
+  })
+
+  it("include a copy of one that is written, once for each time that it ran", () => {
+    expect(texts([ran("", "1"), ran(PAGE, "1"), ran("", "1")], ["1"])).toEqual(["1", "1"])
+    // One that the document has and that does not run does not hide a copy that does.
+    expect(texts([ran("", "1")], [])).toEqual(["1"])
+    expect(texts([ran("", undefined)], ["1"])).toEqual([undefined])
+  })
+})
+
 describe("scripts that the page asked for", () => {
   it("do not hold the measurement when the headers arrive and the body never ends", async () => {
     const { scripts, ask, answer, end } = contextOf()
@@ -100,6 +141,16 @@ describe("scripts that the page asked for", () => {
     deadline.stop()
     expect(received).toEqual([])
     expect(unfinished).toEqual(cases.map(([path]) => ORIGIN + path))
+  })
+
+  it("leaves the ones without a file to what the browser ran", async () => {
+    const { scripts, ask } = contextOf()
+    ask("/a.js")
+    const { asked, has, made } = scripts
+    expect([asked(), has(`${ORIGIN}/a.js#part`), has(`${ORIGIN}/b.js`)]).toEqual([1, true, false])
+    expect(made()).toEqual([])
+    ask("", undefined, "blob:http://127.0.0.1:1/x")
+    expect([asked(), made()]).toEqual([1, ["blob:http://127.0.0.1:1/x"]])
   })
 
   it("are known by every address of a redirect, and import from the last one", async () => {

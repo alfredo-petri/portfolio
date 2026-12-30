@@ -9,7 +9,7 @@ import { currentPlan } from "../apps/web/measure/current-plan.ts"
 import { problemsOf } from "../apps/web/measure/judge.ts"
 import type { Surface } from "../apps/web/measure/plan.ts"
 import { reportOf } from "../apps/web/measure/report.ts"
-import type { Rf1Sample, Rf2Sample } from "../apps/web/measure/samples.ts"
+import type { Rf1Sample, Rf2Sample, RumProof } from "../apps/web/measure/samples.ts"
 import { sha256Digest, SHA256_PATTERN } from "./release-descriptor.mts"
 
 const ROOT = resolve(import.meta.dirname, "..")
@@ -27,10 +27,12 @@ export type Producer = {
 
 export type Subject =
   | { kind: "static" }
-  | { kind: "real"; descriptorSha256: string; webDigest: string }
+  | { kind: "real"; descriptorSha256: string; build: string; webDigest: string }
   | {
       kind: "test"
       descriptorSha256: string
+      // The version and the commit of the descriptor, which the pages have to say.
+      build: string
       imageId: string
       // The files that the images job handed over, and among them the measurement of the real image.
       transferSha256: string
@@ -38,13 +40,22 @@ export type Subject =
     }
 
 export type MeasurementPart = {
-  version: 1
+  version: 2
   subject: Subject
   producer: Producer
   base: string
   environment: Record<string, string>
   rf1: Rf1Sample[]
   rf2: Rf2Sample[]
+  rum: RumProof[]
+}
+
+// The static pages are of the checkout itself, and never of the descriptor of the images.
+export const staticBuild = (commit: string): string => {
+  const { version } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")) as {
+    version: string
+  }
+  return `${version}+${commit}`
 }
 
 export const readProducer = (env: NodeJS.ProcessEnv = process.env, root = ROOT): Producer => {
@@ -81,22 +92,27 @@ const sameKeys = (value: Record<string, unknown>, keys: readonly string[]): bool
 
 const SUBJECT_KEYS = {
   static: ["kind"],
-  real: ["kind", "descriptorSha256", "webDigest"],
-  test: ["kind", "descriptorSha256", "imageId", "transferSha256", "realSha256"],
+  real: ["kind", "descriptorSha256", "build", "webDigest"],
+  test: ["kind", "descriptorSha256", "build", "imageId", "transferSha256", "realSha256"],
 } as const
 
+const isCount = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && Number(value) >= 0
+// Nothing compresses to nothing: an empty script still has the frame of gzip. A negative size would
+// take from the total what another script adds to it.
 const isBytes = (value: unknown): boolean =>
   isRecord(value) &&
-  Number.isSafeInteger(value.bytes) &&
-  Number.isSafeInteger(value.gzip) &&
-  /^[0-9a-f]{64}$/.test(String(value.sha256))
+  isCount(value.bytes) &&
+  isCount(value.gzip) &&
+  value.gzip > 0 &&
+  typeof value.sha256 === "string" &&
+  /^[0-9a-f]{64}$/.test(value.sha256)
 const isList = (value: unknown, item: (entry: unknown) => boolean): boolean =>
   Array.isArray(value) && value.every(item)
 const isInline = (value: unknown): boolean =>
-  isBytes(value) &&
-  isRecord(value) &&
-  Number.isSafeInteger(value.position) &&
-  typeof value.type === "string"
+  isBytes(value) && isRecord(value) && isCount(value.position) && typeof value.type === "string"
+const isAdded = (value: unknown): boolean =>
+  isBytes(value) && isRecord(value) && (value.type === "classic" || value.type === "module")
 
 // Only the form: the judge says if the values pass, and it can say so of any value that has it.
 const isRf1 = (value: unknown): boolean =>
@@ -112,21 +128,28 @@ const isRf2 = (value: unknown): boolean =>
     (entry) => isBytes(entry) && isRecord(entry) && typeof entry.name === "string"
   ) &&
   isList(value.inline, isInline) &&
+  isList(value.added, isAdded) &&
   isList(value.inert, isInline) &&
   isList(value.missing, (entry) => typeof entry === "string")
 
+const isRum = (value: unknown): boolean =>
+  isRecord(value) &&
+  isCount(value.sent) &&
+  ["id", "requestedUrl", "build", "route"].every((name) => typeof value[name] === "string")
+
 const parsePart = (text: string, surface: Surface): MeasurementPart => {
   const value = JSON.parse(text) as unknown
-  const keys = ["version", "subject", "producer", "base", "environment", "rf1", "rf2"]
-  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 1) {
+  const keys = ["version", "subject", "producer", "base", "environment", "rf1", "rf2", "rum"]
+  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 2) {
     throw new Error("is not a measurement")
   }
-  const { subject, producer, base, environment, rf1, rf2 } = value
+  const { subject, producer, base, environment, rf1, rf2, rum } = value
   if (!isRecord(subject) || subject.kind !== surface || !sameKeys(subject, SUBJECT_KEYS[surface])) {
     throw new Error(`is not of the ${surface} pages`)
   }
   for (const [name, digest] of Object.entries(subject)) {
-    if (name !== "kind" && !SHA256_PATTERN.test(String(digest))) {
+    const valid = name === "build" ? /^\S+$/ : SHA256_PATTERN
+    if (name !== "kind" && !(typeof digest === "string" && valid.test(digest))) {
       throw new Error(`has an invalid ${name}`)
     }
   }
@@ -139,10 +162,11 @@ const parsePart = (text: string, surface: Surface): MeasurementPart => {
   if (typeof base !== "string" || !/^https?:\/\/127\.0\.0\.1:\d+$/.test(base)) {
     throw new Error("has an invalid address")
   }
-  if (!isRecord(environment) || !isList(rf1, isRf1) || !isList(rf2, isRf2)) {
+  if (!isRecord(environment) || !isList(rf1, isRf1) || !isList(rf2, isRf2) || !isList(rum, isRum)) {
     throw new Error("has a sample that is not one")
   }
-  for (const { id } of [...(rf1 as Rf1Sample[]), ...(rf2 as Rf2Sample[])]) {
+  const samples = [rf1 as Rf1Sample[], rf2 as Rf2Sample[], rum as RumProof[]].flat()
+  for (const { id } of samples) {
     if (!id.startsWith(`${surface} `)) throw new Error("has a sample of other pages")
   }
   return value as MeasurementPart
@@ -206,6 +230,7 @@ export const verifyMeasurements = ({
     if (test.descriptorSha256 !== real.descriptorSha256) {
       problems.push("the two images have different descriptors")
     }
+    if (test.build !== real.build) problems.push("the two images say different builds")
   }
 
   const plan = currentPlan(app)
@@ -214,9 +239,15 @@ export const verifyMeasurements = ({
     real: parts.real?.base ?? "",
     test: parts.test?.base ?? "",
   }
+  const builds = {
+    static: staticBuild(current.commit),
+    real: real?.kind === "real" ? real.build : "",
+    test: test?.kind === "test" ? test.build : "",
+  }
   const rf1 = SURFACES.flatMap((surface) => parts[surface]?.rf1 ?? [])
   const rf2 = SURFACES.flatMap((surface) => parts[surface]?.rf2 ?? [])
-  problems.push(...problemsOf({ plan, bases, rf1, rf2 }))
+  const rum = SURFACES.flatMap((surface) => parts[surface]?.rum ?? [])
+  problems.push(...problemsOf({ plan, bases, builds, rf1, rf2, rum }))
   const context = {
     Commit: current.commit,
     Tree: current.tree,
@@ -233,5 +264,5 @@ export const verifyMeasurements = ({
       )
     ),
   }
-  return { problems, report: reportOf({ context, plan, bases, rf1, rf2, problems }) }
+  return { problems, report: reportOf({ context, plan, bases, rf1, rf2, rum, problems }) }
 }

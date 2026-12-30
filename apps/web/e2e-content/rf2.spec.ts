@@ -11,6 +11,9 @@ import { currentPlan } from "../measure/current-plan"
 import { problemsOf } from "../measure/judge"
 import { runsAs } from "../measure/scripts"
 
+// A trace puts scripts of its own in the page, and the collector would tell of them.
+test.use({ trace: "off" })
+
 const HTML = { "content-type": "text/html" }
 const JS = { "content-type": "text/javascript" }
 
@@ -122,8 +125,10 @@ test("refuses a script that runs only in one of the images, whatever its type", 
     return problemsOf({
       plan: { rf1: [], rf2, absences: [] },
       bases: { static: "", real: real.origin, test: test.origin },
+      builds: { static: "", real: "", test: "" },
       rf1: [],
       rf2: [real.sample, test.sample],
+      rum: [],
     }).filter((problem) => /only in|budget/.test(problem))
   }
   for (const type of ["application/ecmascript", "text/x-javascript", "module"]) {
@@ -294,6 +299,138 @@ test("ends at its limit when a script never ends, and lets the browser go", asyn
     expect(sample?.external.map(({ name }) => name)).toEqual(["/late.js"])
     expect(browser.contexts()).toHaveLength(contexts)
     await expect.poll(() => cut, { message: "the browser let the request go" }).toBe(1)
+  } finally {
+    close()
+  }
+})
+
+/** The same application in both images: only the data block of the page decides what it adds. */
+const starting = (data: { size: number; remove?: boolean }) =>
+  page(
+    `${island}<script type="application/json" id="data">${JSON.stringify(data)}</script>` +
+      `<script type="module" src="/_astro/rum-client.0123456789.js"></script>
+      <script>
+        debugger
+        const { size, remove } = JSON.parse(document.querySelector("#data").textContent)
+        const island = document.querySelector("astro-island")
+        if (size > 0) {
+          let state = 7
+          let text = ""
+          while (text.length < size) text += (state = (state * 48271) % 2147483647).toString(36)
+          const script = document.createElement("script")
+          script.textContent = "window.before = island.hasAttribute('ssr') /*" + text + "*/"
+          document.head.append(script)
+          if (remove) script.remove()
+          // Without a script left in the document, only the title tells that it ran.
+          if (window.before) document.title = "ran before the island started"
+        }
+        import("/late.js").then(() => island.removeAttribute("ssr"))
+      </script>`
+  )
+
+test("counts a script that the page adds while it starts, even if it leaves at once", async ({
+  browser,
+}) => {
+  const [scenario] = currentPlan().rf2
+  if (!scenario) throw new Error("no scenario")
+  const rf2 = (["real", "test"] as const).map((surface) => ({
+    ...scenario,
+    surface,
+    id: `${surface} home en light`,
+  }))
+  const measure = async (surface: "real" | "test", data: Parameters<typeof starting>[0]) => {
+    const { origin, close } = await serve((request, response) => {
+      if (request.url === "/") response.writeHead(200, HTML).end(starting(data))
+      else response.writeHead(200, JS).end("export {}")
+    })
+    try {
+      const id = `${surface} home en light`
+      const sample = await collectRf2(browser, id, `${origin}/`, "light", ["Late"], 5_000)
+      expect(sample.missing).toEqual([])
+      expect(sample.page?.title).toBe(data.size > 0 ? "ran before the island started" : "")
+      // Neither the data nor the code of the measurement is code of the page.
+      expect([sample.inline.length, sample.inert.length]).toEqual([1, 1])
+      return { origin, sample }
+    } finally {
+      close()
+    }
+  }
+  const problemsWith = async (
+    left: Parameters<typeof starting>[0],
+    right: Parameters<typeof starting>[0]
+  ) => {
+    const [real, other] = [await measure("real", left), await measure("test", right)]
+    return problemsOf({
+      plan: { rf1: [], rf2, absences: [] },
+      bases: { static: "", real: real.origin, test: other.origin },
+      builds: { static: "", real: "", test: "" },
+      rf1: [],
+      rf2: [real.sample, other.sample],
+      rum: [],
+    }).filter((problem) => /only in|budget/.test(problem))
+  }
+  expect(await problemsWith({ size: 0 }, { size: 0 })).toEqual([])
+  for (const remove of [false, true]) {
+    const small = await problemsWith({ size: 0 }, { size: 2_000, remove })
+    expect(small).toHaveLength(1)
+    expect(small[0]).toMatch(/script added by the page \(classic, .*\) only in the test image$/)
+    // In both images it is not a difference, and it counts as much as any other.
+    expect(await problemsWith({ size: 2_000, remove }, { size: 2_000, remove })).toEqual([])
+    const large = await problemsWith({ size: 200_000, remove }, { size: 200_000, remove })
+    expect(large).toHaveLength(2)
+    for (const problem of large) expect(problem).toMatch(/above the budget of 105624$/)
+  }
+})
+
+test("tells each way of adding code from what never runs", async ({ browser }) => {
+  const { origin, close } = await serve((request, response) => {
+    if (request.url === "/file.js") response.writeHead(200, JS).end("void 'file'")
+    else {
+      response.writeHead(200, HTML).end(
+        page(`<div id="target"></div><script>void 'copied'</script><script nomodule>void 'old'</script>
+        <script src="/file.js"></script><script src="/file.js#again"></script>
+        <script>
+          const add = (text, type) => {
+            const script = document.createElement("script")
+            if (type) script.type = type
+            script.textContent = text
+            document.head.append(script)
+            script.remove()
+          }
+          add("void 'classic'")
+          add("void 'module'", "module")
+          add("void 'copied'")
+          add("void 'named'\\n//# sourceURL=/file.js")
+          document.body.append(
+            document.createRange().createContextualFragment("<script>void 'fragment'<\\/script>")
+          )
+          import("data:text/javascript,void 'data'")
+          // None of these runs.
+          add('{"@context":"https://schema.org"}', "application/ld+json")
+          add("this is not JavaScript(")
+          document.querySelector("#target").innerHTML = "<script>void 'text'<\\/script>"
+          document.createElement("script").textContent = "void 'detached'"
+        </script>`)
+      )
+    }
+  })
+  try {
+    const sample = await collectRf2(browser, "ways", `${origin}/`, "light", [], 5_000)
+    const digest = (text: string) => createHash("sha256").update(text).digest("hex")
+    const named = "void 'named'\n//# sourceURL=/file.js"
+    expect(sample.added.map(({ sha256, type }) => `${type} ${sha256}`).toSorted()).toEqual(
+      [
+        ...["void 'classic'", "void 'copied'", named, "void 'fragment'"].map(
+          (text) => `classic ${digest(text)}`
+        ),
+        ...["void 'module'", "void 'data'"].map((text) => `module ${digest(text)}`),
+      ].toSorted()
+    )
+    expect(sample.external.map(({ name }) => name)).toEqual(["/file.js"])
+    expect(sample.inline).toHaveLength(2)
+    expect(sample.missing).toEqual([])
+    // The report has digests and sizes, and never what the scripts say.
+    expect(JSON.stringify(sample)).not.toContain("void")
   } finally {
     close()
   }

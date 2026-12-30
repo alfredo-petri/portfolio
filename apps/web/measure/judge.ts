@@ -1,6 +1,14 @@
+import { parseBuildMeta, routeForPath } from "../src/rum/contract.ts"
 import type { PageState } from "./page-state.ts"
 import { type Plan, RUNS, type Scenario, type Surface } from "./plan.ts"
-import { type InlineScript, RF2_BUDGETS, type Rf1Sample, type Rf2Sample } from "./samples.ts"
+import {
+  type AddedScript,
+  type InlineScript,
+  RF2_BUDGETS,
+  type Rf1Sample,
+  type Rf2Sample,
+  type RumProof,
+} from "./samples.ts"
 
 export const LIGHTHOUSE_VERSION = "12.8.2"
 export const BROWSER = "HeadlessChrome/161."
@@ -9,13 +17,21 @@ const SCORE = 0.95
 /** Where each surface is served, without the final slash. */
 export type Bases = Readonly<Record<Surface, string>>
 
+/** The version and the commit that each surface has to say, as `1.2.3+<commit>`. */
+export type Builds = Readonly<Record<Surface, string>>
+
 const urlOf = (bases: Bases, { surface, path }: Scenario): string => `${bases[surface]}${path}`
 
 const same = (left: readonly unknown[], right: readonly unknown[]): boolean =>
   JSON.stringify(left) === JSON.stringify(right)
 
 /** An answer of 200 proves nothing by itself: the page has to be the planned one, and ready. */
-const pageProblems = (page: PageState | null, scenario: Scenario, url: string): string[] => {
+const pageProblems = (
+  page: PageState | null,
+  scenario: Scenario,
+  url: string,
+  builds: Builds
+): string[] => {
   if (!page) return ["the page was not read"]
   const { expected } = scenario
   const checks: [string, unknown, unknown][] = [
@@ -30,6 +46,7 @@ const pageProblems = (page: PageState | null, scenario: Scenario, url: string): 
     ["theme", page.theme, scenario.theme],
     ["islands", page.islands, expected.islands.map((name) => ({ name, hydrated: true }))],
     ["content-source", page.contentSource, expected.contentSource],
+    ["build", page.build, builds[scenario.surface]],
     ["number of RUM clients", page.rum, 1],
   ]
   return checks
@@ -45,7 +62,12 @@ const scoreProblems = (name: string, score: number | null): string[] => {
   return score < SCORE ? [`${name} is ${score}, below ${SCORE}`] : []
 }
 
-const rf1Problems = (sample: Rf1Sample, scenario: Scenario, bases: Bases): string[] => {
+const rf1Problems = (
+  sample: Rf1Sample,
+  scenario: Scenario,
+  bases: Bases,
+  builds: Builds
+): string[] => {
   const url = urlOf(bases, scenario)
   const { cls } = sample
   return [
@@ -66,16 +88,21 @@ const rf1Problems = (sample: Rf1Sample, scenario: Scenario, bases: Bases): strin
       : cls > 0
         ? [`CLS is ${cls}, above 0`]
         : []),
-    ...pageProblems(sample.page, scenario, url),
+    ...pageProblems(sample.page, scenario, url, builds),
   ]
 }
 
-export const gzipTotal = ({ external, inline }: Rf2Sample): number =>
-  [...external, ...inline].reduce((total, { gzip }) => total + gzip, 0)
+export const gzipTotal = ({ external, inline, added }: Rf2Sample): number =>
+  [...external, ...inline, ...added].reduce((total, { gzip }) => total + gzip, 0)
 
 const RUM_CLIENT = /^\/_astro\/rum-client\.[0-9a-f]{10}\.js$/
 
-const rf2Problems = (sample: Rf2Sample, scenario: Scenario, bases: Bases): string[] => {
+const rf2Problems = (
+  sample: Rf2Sample,
+  scenario: Scenario,
+  bases: Bases,
+  builds: Builds
+): string[] => {
   const url = urlOf(bases, scenario)
   const total = gzipTotal(sample)
   const budget = RF2_BUDGETS[scenario.route]
@@ -87,16 +114,19 @@ const rf2Problems = (sample: Rf2Sample, scenario: Scenario, bases: Bases): strin
     ...sample.missing.map((name) => `${name} did not load`),
     ...(rum === 1 ? [] : [`the RUM was loaded ${rum} times instead of 1`]),
     ...(total <= budget ? [] : [`${total} bytes of JavaScript, above the budget of ${budget}`]),
-    ...pageProblems(sample.page, scenario, url),
+    ...pageProblems(sample.page, scenario, url, builds),
   ]
 }
 
 // With the whole digest, because these are compared and not only shown.
 const inlineKey = ({ position, type, bytes, sha256 }: InlineScript): string =>
   `inline script ${position} (${type}, ${bytes} bytes, ${sha256})`
-const scriptKeys = ({ external, inline }: Rf2Sample): string[] => [
+const addedKey = ({ type, bytes, sha256 }: AddedScript): string =>
+  `script added by the page (${type}, ${bytes} bytes, ${sha256})`
+const scriptKeys = ({ external, inline, added }: Rf2Sample): string[] => [
   ...external.map(({ name, bytes, sha256 }) => `${name} (${bytes} bytes, ${sha256})`),
   ...inline.map(inlineKey),
+  ...added.map(addedKey),
 ]
 
 /** What `left` has and `right` does not, counting how many times. */
@@ -134,6 +164,40 @@ const comparisonProblems = (plan: Plan, samples: ReadonlyMap<string, Rf2Sample>)
       ].map((problem) => `RF2 ${stateOf(real)}: ${problem}`)
     })
 
+/** The tag of the RUM says nothing about it: without a valid build it stays there and does nothing. */
+const rumProblems = (
+  plan: Plan,
+  bases: Bases,
+  builds: Builds,
+  proofs: readonly RumProof[]
+): string[] => [
+  ...[...new Set(plan.rf1.map(({ surface }) => surface))]
+    .filter((surface) => !parseBuildMeta(builds[surface]))
+    .map((surface) => `RUM ${surface}: it does not start with the build "${builds[surface]}"`),
+  ...plan.rf1.flatMap((scenario) => {
+    const found = proofs.filter(({ id }) => id === scenario.id)
+    const [proof] = found
+    if (!proof || found.length > 1) {
+      return [`RUM ${scenario.id}: ${found.length} proofs instead of 1`]
+    }
+    if (!(proof.sent >= 1)) return [`RUM ${scenario.id}: it did not start`]
+    const checks: [string, string, string][] = [
+      ["address", proof.requestedUrl, urlOf(bases, scenario)],
+      ["build", proof.build, builds[scenario.surface]],
+      ["route", proof.route, routeForPath(scenario.path)],
+    ]
+    return checks
+      .filter(([, actual, wanted]) => actual !== wanted)
+      .map(
+        ([name, actual, wanted]) =>
+          `RUM ${scenario.id}: the ${name} is "${actual}" instead of "${wanted}"`
+      )
+  }),
+  ...proofs
+    .filter(({ id }) => !plan.rf1.some((scenario) => scenario.id === id))
+    .map(({ id }) => `RUM ${id}: was not planned`),
+]
+
 /**
  * Everything wrong with the samples; an empty list approves them. Each planned sample has to be there
  * once and to pass alone: there is no average, and none is repeated or discarded.
@@ -141,13 +205,17 @@ const comparisonProblems = (plan: Plan, samples: ReadonlyMap<string, Rf2Sample>)
 export const problemsOf = ({
   plan,
   bases,
+  builds,
   rf1,
   rf2,
+  rum,
 }: {
   readonly plan: Plan
   readonly bases: Bases
+  readonly builds: Builds
   readonly rf1: readonly Rf1Sample[]
   readonly rf2: readonly Rf2Sample[]
+  readonly rum: readonly RumProof[]
 }): string[] => {
   const runs = Array.from({ length: RUNS }, (_, index) => index + 1)
   const isPlanned = (scenarios: readonly Scenario[], id: string) =>
@@ -161,7 +229,7 @@ export const problemsOf = ({
           return [`RF1 ${scenario.id}: ${found.length} samples of run ${run} instead of 1`]
         }
         return found
-          .flatMap((sample) => rf1Problems(sample, scenario, bases))
+          .flatMap((sample) => rf1Problems(sample, scenario, bases, builds))
           .map((problem) => `RF1 ${scenario.id} run ${run}: ${problem}`)
       })
     ),
@@ -172,12 +240,13 @@ export const problemsOf = ({
       const found = rf2.filter(({ id }) => id === scenario.id)
       if (found.length !== 1) return [`RF2 ${scenario.id}: ${found.length} samples instead of 1`]
       return found
-        .flatMap((sample) => rf2Problems(sample, scenario, bases))
+        .flatMap((sample) => rf2Problems(sample, scenario, bases, builds))
         .map((problem) => `RF2 ${scenario.id}: ${problem}`)
     }),
     ...rf2
       .filter(({ id }) => !isPlanned(plan.rf2, id))
       .map(({ id }) => `RF2 ${id}: was not planned`),
     ...comparisonProblems(plan, samples),
+    ...rumProblems(plan, bases, builds, rum),
   ]
 }

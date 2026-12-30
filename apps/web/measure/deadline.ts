@@ -46,3 +46,20 @@ export const deadlineIn = (milliseconds: number): Deadline => {
     stop,
   }
 }
+
+/** The value, unless the measurement is interrupted first. The caller then frees what it opened. */
+export const untilAborted = <T>(signal: AbortSignal | undefined, value: Promise<T>): Promise<T> =>
+  new Promise((resolve, reject) => {
+    const stop = () => reject(new Error("the measurement was interrupted"))
+    const settle = (end: () => void) => {
+      signal?.removeEventListener("abort", stop)
+      end()
+    }
+    value.then(
+      (result) => settle(() => resolve(result)),
+      (error: unknown) =>
+        settle(() => reject(error instanceof Error ? error : new Error(String(error))))
+    )
+    if (signal?.aborted) stop()
+    else signal?.addEventListener("abort", stop, { once: true })
+  })

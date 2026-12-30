@@ -1,6 +1,6 @@
 import { type Bases, gzipTotal } from "./judge.ts"
 import type { Plan } from "./plan.ts"
-import { RF2_BUDGETS, type Rf1Sample, type Rf2Sample } from "./samples.ts"
+import { RF2_BUDGETS, type Rf1Sample, type Rf2Sample, type RumProof } from "./samples.ts"
 
 export interface Measurement {
   /** What was measured and where, without the name or the address of the machine. */
@@ -9,6 +9,7 @@ export interface Measurement {
   readonly bases: Bases
   readonly rf1: readonly Rf1Sample[]
   readonly rf2: readonly Rf2Sample[]
+  readonly rum: readonly RumProof[]
   readonly problems: readonly string[]
 }
 
@@ -16,7 +17,7 @@ const table = (head: readonly string[], rows: readonly (readonly unknown[])[]): 
   [head, head.map(() => "---"), ...rows].map((row) => `| ${row.join(" | ")} |`).join("\n")
 
 /** The text for the pull request: every sample as it was read, also the ones that failed. */
-export const reportOf = ({ context, plan, rf1, rf2, problems }: Measurement): string => {
+export const reportOf = ({ context, plan, rf1, rf2, rum, problems }: Measurement): string => {
   const routeOf = new Map(plan.rf2.map(({ id, route }) => [id, route]))
   const budgetOf = (id: string) => {
     const route = routeOf.get(id)
@@ -39,15 +40,21 @@ export const reportOf = ({ context, plan, rf1, rf2, problems }: Measurement): st
     ),
     `## RF2: ${rf2.length} samples`,
     table(
-      ["Page", "Files", "Inline", "Data blocks", "gzip", "Budget"],
+      ["Page", "Files", "Inline", "Added", "Data blocks", "gzip", "Budget"],
       rf2.map((sample) => [
         sample.id,
         sample.external.length,
         sample.inline.length,
+        sample.added.length,
         sample.inert.length,
         gzipTotal(sample),
         budgetOf(sample.id),
       ])
+    ),
+    `## RUM: ${rum.length} proofs`,
+    table(
+      ["Page", "Sent", "Build", "Route"],
+      rum.map(({ id, sent, build, route }) => [id, sent, build, route])
     ),
     "## Pages without a measurement",
     plan.absences.length === 0

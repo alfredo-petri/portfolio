@@ -3,11 +3,12 @@ import { gzipSync } from "node:zlib"
 
 import type { Browser } from "@playwright/test"
 
-import { deadlineIn } from "./deadline.ts"
+import { deadlineIn, untilAborted } from "./deadline.ts"
 import { readPageState } from "./page-state.ts"
 import type { Theme } from "./plan.ts"
-import type { InlineScript, Rf2Sample, ScriptBytes } from "./samples.ts"
+import type { AddedScript, InlineScript, Rf2Sample, ScriptBytes } from "./samples.ts"
 import { runsAs, type ScriptTag, staticImportsOf } from "./scripts.ts"
+import { addedScripts, watchExecution } from "./watch-execution.ts"
 import { missingOf, watchScripts } from "./watch-scripts.ts"
 
 const START_TIMEOUT_MS = 30_000
@@ -62,11 +63,39 @@ function declaredScriptsOf(html: string): Declared {
   return { inline, tags, modules, base: parsed.baseURI }
 }
 
+/** Ends when the planned islands started, or at the limit. Runs in the page. */
+function islandsStarted(names: readonly string[], limit: number): Promise<void> {
+  const end = performance.now() + limit
+  return new Promise((resolve) => {
+    const check = () => {
+      const found = [...document.querySelectorAll("astro-island")]
+      const started =
+        found.length === names.length && found.every((island) => !island.hasAttribute("ssr"))
+      if (started || performance.now() > end) resolve()
+      else requestAnimationFrame(check)
+    }
+    check()
+  })
+}
+
+/** One more frame and task, in which a component that has just started asks for more. */
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)))
+}
+
+/** The names go to the report, which must not have what a page wrote in an address. */
+const nameOf = (origin: string, address: string): string => {
+  const made = /^(data|blob):/i.exec(address)?.[1]
+  if (made) return `a ${made} script`
+  return address.startsWith(`${origin}/`) ? address.slice(origin.length) : address
+}
+
 /**
  * Loads the page once in a new context and keeps the bodies that the browser received since before
  * the navigation. It ends when the page is ready, which an idle network does not say: the planned
  * islands started, every declared script and import arrived, and a frame later the page had asked for
- * nothing else. Otherwise, at the limit, the sample says what is missing: also a script that nobody
+ * nothing else. What ran without a file or a place in the document is in `added`, also when it was
+ * already gone by then. Otherwise, at the limit, the sample says what is missing: also a script that nobody
  * declared and that the page asked for in vain. Nothing is asked for again.
  */
 export const collectRf2 = async (
@@ -75,23 +104,20 @@ export const collectRf2 = async (
   requestedUrl: string,
   theme: Theme,
   islands: readonly string[],
-  timeout = START_TIMEOUT_MS
+  timeout = START_TIMEOUT_MS,
+  signal?: AbortSignal
 ): Promise<Rf2Sample> => {
   const deadline = deadlineIn(timeout)
   // The last tenth is left to read what there is, so that a page that is not ready can be described.
   const ready = deadlineIn(timeout * 0.9)
-  const context = await browser.newContext({
-    colorScheme: theme,
-    ignoreHTTPSErrors: true,
-    // Its requests would not be seen.
-    serviceWorkers: "block",
-  })
-  try {
+  const context = await browser.newContext({ colorScheme: theme, ignoreHTTPSErrors: true })
+  const load = async (): Promise<Rf2Sample> => {
     const page = await context.newPage()
     const scripts = watchScripts(context)
+    const execution = await watchExecution(page)
     const response = await page.goto(requestedUrl, { waitUntil: "load", timeout: deadline.left() })
     const html = response && (await deadline.within(response.text()))
-    const declared = html && (await deadline.within(page.evaluate(declaredScriptsOf, html)))
+    const declared = html && (await deadline.within(execution.evaluate(declaredScriptsOf, html)))
     if (!declared) throw new Error(`${requestedUrl} had no response in time`)
     const needed = [
       ...declared.tags.flatMap((tag) => (runsAs(tag) === null ? [] : [tag.url])),
@@ -101,35 +127,32 @@ export const collectRf2 = async (
       ),
     ]
 
-    for (let asked = -1; asked !== scripts.asked() && !ready.expired(); ) {
-      asked = scripts.asked()
-      await page
-        .waitForFunction(
-          (names) => {
-            const found = [...document.querySelectorAll("astro-island")]
-            return (
-              found.length === names.length && found.every((island) => !island.hasAttribute("ssr"))
-            )
-          },
-          islands,
-          { timeout: ready.left() }
-        )
+    const seen = () => `${scripts.asked()} ${execution.count()}`
+    for (let before = ""; before !== seen() && !ready.expired(); ) {
+      before = seen()
+      await ready
+        .within(execution.evaluate(islandsStarted, islands, ready.left()))
         .catch(() => undefined)
       await scripts.settled(ready)
-      // One more frame and task, in which a component that has just started asks for more.
-      await ready.within(
-        page.evaluate(
-          () => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve)))
-        )
-      )
+      await ready.within(execution.evaluate(nextFrame))
       await page.waitForLoadState("networkidle", { timeout: ready.left() }).catch(() => undefined)
       await scripts.settled(ready)
     }
 
     const { received, unfinished } = await scripts.collected(deadline)
-    const state = (await deadline.within(page.evaluate(readPageState))) ?? null
+    const state = (await deadline.within(execution.evaluate(readPageState))) ?? null
     const { origin } = new URL(requestedUrl)
-    const nameOf = (url: string) => (url.startsWith(`${origin}/`) ? url.slice(origin.length) : url)
+    const executed = await execution.executed(deadline)
+    const added = addedScripts(
+      executed,
+      scripts.has,
+      declared.inline.flatMap(({ text, ...tag }) => (runsAs(tag) === null ? [] : [text]))
+    )
+    // One that the page made and that ran elsewhere, as in a worker, or whose text did not come.
+    const unread = [
+      ...scripts.made().filter((made) => !executed.some(({ address }) => address === made)),
+      ...added.flatMap(({ address, text }) => (text === undefined ? [address] : [])),
+    ].map((address) => nameOf(origin, address) || "a script without an address")
     const inline = declared.inline.map(({ position, text, ...tag }) => ({
       runs: runsAs(tag),
       script: {
@@ -142,13 +165,28 @@ export const collectRf2 = async (
       id,
       requestedUrl,
       external: received
-        .map(({ url, body }) => ({ name: nameOf(url), ...measured(body) }))
+        .map(({ url, body }) => ({ name: nameOf(origin, url), ...measured(body) }))
         .sort((left, right) => left.name.localeCompare(right.name)),
       inline: inline.flatMap(({ runs, script }) => (runs === null ? [] : [script])),
+      added: added
+        .flatMap(({ module, text }): AddedScript[] =>
+          text === undefined
+            ? []
+            : [{ type: module ? "module" : "classic", ...measured(Buffer.from(text)) }]
+        )
+        .sort((left, right) => left.sha256.localeCompare(right.sha256)),
       inert: inline.flatMap(({ runs, script }) => (runs === null ? [script] : [])),
-      missing: [...new Set([...missingOf(needed, received), ...unfinished])].map(nameOf).sort(),
+      missing: [
+        ...new Set([
+          ...[...missingOf(needed, received), ...unfinished].map((url) => nameOf(origin, url)),
+          ...unread,
+        ]),
+      ].sort(),
       page: state,
     }
+  }
+  try {
+    return await untilAborted(signal, load())
   } finally {
     ready.stop()
     deadline.stop()

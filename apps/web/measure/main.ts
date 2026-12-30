@@ -8,7 +8,7 @@ import { parseArgs } from "node:util"
 
 import { collectSamples } from "./collect.ts"
 import { currentPlan } from "./current-plan.ts"
-import { type Bases, problemsOf } from "./judge.ts"
+import { type Bases, type Builds, problemsOf } from "./judge.ts"
 import { reportOf } from "./report.ts"
 
 const APP = resolve(import.meta.dirname, "..")
@@ -35,18 +35,26 @@ const out = resolve(required("out"))
 const git = (...args: string[]) => execFileSync("git", args, { cwd: APP, encoding: "utf8" }).trim()
 
 const plan = currentPlan()
-const { rf1, rf2, environment } = await collectSamples(
+const { rf1, rf2, rum, environment } = await collectSamples(
   plan,
   ({ surface, path }) => bases[surface] + path
 )
-const problems = problemsOf({ plan, bases, rf1, rf2 })
+// Any build that starts the RUM: here nothing says which one each server has.
+const buildOf = (surface: keyof Builds) =>
+  rf1.find(({ id }) => id.startsWith(`${surface} `))?.page?.build ?? ""
+const builds: Builds = {
+  static: buildOf("static"),
+  real: buildOf("real"),
+  test: buildOf("test"),
+}
+const problems = problemsOf({ plan, bases, builds, rf1, rf2, rum })
 const context = {
   Commit: git("rev-parse", "HEAD") + (git("status", "--porcelain") ? " with local changes" : ""),
   Images: "none: a rehearsal on local servers",
   ...environment,
   Date: new Date().toISOString(),
 }
-const measurement = { context, plan, bases, rf1, rf2, problems }
+const measurement = { context, plan, bases, rf1, rf2, rum, problems }
 mkdirSync(out, { recursive: true })
 writeFileSync(join(out, "measurement.json"), `${JSON.stringify(measurement, null, 2)}\n`)
 writeFileSync(join(out, "measurement.md"), reportOf(measurement))
