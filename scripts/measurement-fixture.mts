@@ -8,7 +8,7 @@ import { METHOD } from "../apps/web/measure/evidence.ts"
 import { addressOf } from "../apps/web/measure/script-names.ts"
 import { routeForPath } from "../apps/web/src/rum/contract.ts"
 import type { PageState } from "../apps/web/measure/page-state.ts"
-import { RUNS, type Scenario, type Surface } from "../apps/web/measure/plan.ts"
+import { rumScenarios, RUNS, type Scenario, type Surface } from "../apps/web/measure/plan.ts"
 import {
   type MeasurementPart,
   type Needs,
@@ -59,7 +59,7 @@ export const goodParts = (
   const buildOf = (surface: Surface) =>
     surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 9,
+    version: 10,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],
@@ -122,15 +122,16 @@ export const goodParts = (
         unmeasured: [],
         page: pageOf(scenario, buildOf(surface)),
       })),
-    rum: plan.rf1
+    rum: rumScenarios(plan)
       .filter((scenario) => scenario.surface === surface)
-      .map(({ id, path }) => ({
+      .map(({ id, path, theme }) => ({
         id,
         requestedUrl: BASES[surface] + path,
         sent: 1,
         refused: 0,
         build: buildOf(surface),
         route: routeForPath(path),
+        theme,
       })),
   })
   return {

@@ -59,9 +59,10 @@ export const reportOf = ({ context, plan, rf1, rf2, rum, problems }: Measurement
     ),
     `## RUM: ${rum.length} proofs`,
     table(
-      ["Page", "Sent", "Refused", "Build", "Route"],
-      rum.map(({ id, sent, refused, build, route }) => [
+      ["Page", "Theme", "Sent", "Refused", "Build", "Route"],
+      rum.map(({ id, theme, sent, refused, build, route }) => [
         id,
+        shown(theme),
         sent,
         refused,
         shown(build),

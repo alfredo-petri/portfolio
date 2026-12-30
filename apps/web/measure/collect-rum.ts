@@ -8,6 +8,7 @@ import {
 import { parseBuildMeta, RUM_ENDPOINT, type RumBuildMeta } from "../src/rum/contract.ts"
 import { type Deadline, deadlineIn, untilAborted } from "./deadline.ts"
 import { MeasurementError } from "./failures.ts"
+import type { Theme } from "./plan.ts"
 import { activityOf } from "./ready.ts"
 import type { RumProof } from "./samples.ts"
 import { watchWorkers } from "./watch-workers.ts"
@@ -135,6 +136,9 @@ const routeOf = (
  * a frame or of another window is answered and says nothing. With a worker, with a window that closed or
  * once the page tried to go to another document, nobody can say who sent what, so there is no proof.
  *
+ * The theme is asked for before the page opens, and the proof tells the one that the page had right before
+ * and right after it was told that it was left. What it had when the client started is not known.
+ *
  * Nobody uses the page in this visit, so it has nothing to do but read. Any other request that the visit
  * intercepts is stopped before it leaves, because nothing would stop it again where the server sends it on,
  * and refuses the page, whoever makes it. It does not intercept all of them: what a shared worker, a window
@@ -145,13 +149,18 @@ export const collectRum = async (
   browser: Browser,
   id: string,
   requestedUrl: string,
+  theme: Theme,
   signal?: AbortSignal,
   timeout = SEND_TIMEOUT_MS,
   answerTimeout = ANSWER_TIMEOUT_MS
 ): Promise<RumProof> => {
   const { origin } = new URL(requestedUrl)
   // A service worker could send by itself, out of reach.
-  const context = await browser.newContext({ ignoreHTTPSErrors: true, serviceWorkers: "block" })
+  const context = await browser.newContext({
+    colorScheme: theme,
+    ignoreHTTPSErrors: true,
+    serviceWorkers: "block",
+  })
   let ended = false
   let waiting: Deadline | undefined
   const visit = async (): Promise<RumProof> => {
@@ -213,13 +222,28 @@ export const collectRum = async (
     const answer = await waiting.within(
       page.evaluate(() => {
         const version = document.querySelector('meta[name="version"]')?.getAttribute("content")
+        const nameOf = (isDark: boolean) => (isDark ? "dark" : "light")
+        const preferred = () => nameOf(matchMedia("(prefers-color-scheme: dark)").matches)
+        // As in page-state.ts.
+        const shown = () => nameOf(document.documentElement.classList.contains("dark"))
+        const before = { prefers: preferred(), theme: shown() }
         window.dispatchEvent(new Event("pagehide"))
-        return { version }
+        return {
+          version,
+          prefers: [before.prefers, preferred()] as const,
+          themes: [before.theme, shown()] as const,
+        }
       })
     )
     waiting.stop()
     goOn()
     if (!answer) throw new MeasurementError("the page did not answer in time")
+    // The client may only start in one of them. The judge compares the one that the page had.
+    if (answer.prefers.some((one) => one !== theme)) {
+      throw new MeasurementError("the browser did not have the theme of the visit")
+    }
+    const [had, after] = answer.themes
+    if (had !== after) throw new MeasurementError("the page changed its theme")
     const build = parseBuildMeta(answer.version)
     const routed = (all: readonly Write[]) =>
       all.map(({ own, message }) => ({ own, route: routeOf(message, origin, build) }))
@@ -260,6 +284,7 @@ export const collectRum = async (
       refused: all.filter((one) => one.route === undefined).length,
       build: build && good.length > 0 ? `${build.serviceVersion}+${build.vcsRevision}` : "",
       route: others.length === 0 ? route : "",
+      theme: had,
     }
   }
   try {

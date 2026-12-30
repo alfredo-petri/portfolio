@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
+import { isDeepStrictEqual } from "node:util"
 
 // The final job of the CI reads this without installed packages.
 import { CANONICAL_ORIGIN } from "../../../scripts/release-descriptor.mts"
@@ -146,6 +147,22 @@ export const planOf = (
     rf2: (["real", "test"] as const).flatMap((surface) => scenarios(surface, ["light", "dark"])),
     absences,
   }
+}
+
+/**
+ * Each state that RF1 or RF2 measures, once. The RUM has to start in all of them, because the same file
+ * may be there and do nothing in one.
+ */
+export const rumScenarios = ({ rf1, rf2 }: Pick<Plan, "rf1" | "rf2">): readonly Scenario[] => {
+  const states = new Map<string, Scenario>()
+  for (const scenario of [...rf1, ...rf2]) {
+    const known = states.get(scenario.id) ?? scenario
+    if (!isDeepStrictEqual(known, scenario)) {
+      throw new Error(`the plan has another page with the name ${scenario.id}`)
+    }
+    states.set(scenario.id, scenario)
+  }
+  return [...states.values()]
 }
 
 /** The part of a plan that one job measures. */

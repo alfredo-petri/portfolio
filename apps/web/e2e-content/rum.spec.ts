@@ -38,10 +38,11 @@ test("tells a RUM that started from one that is only in the page", async ({ brow
   }).listen(0, "127.0.0.1")
   await once(server, "listening")
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  const prove = (path: string) => collectRum(browser, "page", origin + path, undefined, 1_500)
+  const prove = (path: string) =>
+    collectRum(browser, "page", origin + path, "light", undefined, 1_500)
   try {
     build = `1.2.3+${COMMIT}`
-    const common = { id: "page", sent: 1, refused: 0, build }
+    const common = { id: "page", theme: "light", sent: 1, refused: 0, build }
     expect(await prove("/")).toEqual({ ...common, requestedUrl: `${origin}/`, route: "home_en" })
     expect(await prove("/pt-br")).toEqual({
       ...common,
@@ -124,9 +125,9 @@ test("takes only the messages that the endpoint of the RUM accepts", async ({ br
       ],
     ] as const) {
       script = code
-      const proof = await collectRum(browser, "page", `${origin}/`, undefined, 3_000)
+      const proof = await collectRum(browser, "page", `${origin}/`, "light", undefined, 3_000)
       expect(proof, name).toEqual({
-        ...{ id: "page", requestedUrl: `${origin}/`, build, route: "home_en" },
+        ...{ id: "page", requestedUrl: `${origin}/`, theme: "light", build, route: "home_en" },
         ...{ sent, refused },
       })
     }
@@ -187,7 +188,7 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
       ["a frame that breaks the contract", frame("?bad"), true, 1, 1],
     ] as const) {
       ;[script, client] = [code, own]
-      const proof = await collectRum(browser, "page", `${origin}/`, undefined, 2_000)
+      const proof = await collectRum(browser, "page", `${origin}/`, "light", undefined, 2_000)
       expect(proof, name).toMatchObject({ sent, refused, route: sent ? "home_en" : "" })
     }
     // Nobody can say who sent it, so nothing is proven.
@@ -210,7 +211,7 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
     ] as const) {
       ;[script, client] = [code, true]
       await expect(
-        collectRum(browser, "page", `${origin}/`, undefined, 2_000),
+        collectRum(browser, "page", `${origin}/`, "light", undefined, 2_000),
         name
       ).rejects.toThrow(message)
     }
@@ -228,7 +229,7 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
       false,
     ]
     for (let turn = 0; turn < 5; turn++) {
-      const { sent } = await collectRum(browser, "page", `${origin}/`, undefined, 700)
+      const { sent } = await collectRum(browser, "page", `${origin}/`, "light", undefined, 700)
       expect(sent).toBeGreaterThan(0)
     }
     expect(reached()).toBe(before)
@@ -239,9 +240,9 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
       false,
     ]
     const contexts = browser.contexts().length
-    await expect(collectRum(browser, "page", `${origin}/`, undefined, 2_000, 500)).rejects.toThrow(
-      "the page did not answer in time"
-    )
+    await expect(
+      collectRum(browser, "page", `${origin}/`, "light", undefined, 2_000, 500)
+    ).rejects.toThrow("the page did not answer in time")
     expect(browser.contexts()).toHaveLength(contexts)
   } finally {
     server.closeAllConnections()
@@ -258,10 +259,15 @@ const guarded = async (browser: Browser) => {
   const build = `1.2.3+${COMMIT}`
   const state: {
     script: string
+    /** What the page does before anything else, as the one of the site does with its theme. */
+    first: string
+    /** When the client starts, in place of always. The file is the same whatever the page is. */
+    starts: string
     answer: (address: string) => readonly [status: number, headers?: Record<string, string>]
-  } = { script: "", answer: () => [200] }
+  } = { script: "", first: "", starts: "", answer: () => [200] }
   const arrived: string[] = []
   const escaped: string[] = []
+  const clients = new Set<string>()
   const listen = async (server: ReturnType<typeof createServer>) => {
     server.listen(0, "127.0.0.1")
     await once(server, "listening")
@@ -271,7 +277,13 @@ const guarded = async (browser: Browser) => {
     const address = request.url ?? ""
     arrived.push(`${request.method} ${address}`)
     if (address.endsWith(".ts")) {
-      response.writeHead(200, { "content-type": "text/javascript" }).end(compiled(address.slice(1)))
+      const code = compiled(address.slice(1))
+      const always = 'if (typeof document !== "undefined")'
+      const changed = state.starts && address === "/rum-client.ts"
+      if (changed && !code.includes(always)) throw new Error("the client starts in another way")
+      const file = changed ? code.replace(always, `if (${state.starts})`) : code
+      if (address === "/rum-client.ts") clients.add(file)
+      response.writeHead(200, { "content-type": "text/javascript" }).end(file)
       return
     }
     const [status, headers] = state.answer(address)
@@ -280,7 +292,7 @@ const guarded = async (browser: Browser) => {
       .end(
         address.startsWith("/frame")
           ? "<!doctype html><title>frame</title>"
-          : `<!doctype html><title>x</title><meta name="version" content="${build}"><script type="module" src="/rum-client.ts"></script><h1>Page</h1><script type="module">${state.script}</script>`
+          : `<!doctype html><script>${state.first}</script><title>x</title><meta name="version" content="${build}"><script type="module" src="/rum-client.ts"></script><h1>Page</h1><script type="module">${state.script}</script>`
       )
   })
   const port = await listen(server)
@@ -311,8 +323,9 @@ const guarded = async (browser: Browser) => {
     newContext: (options: object) => browser.newContext({ ...options, proxy }),
   } as unknown as Browser
   return {
-    ...{ state, arrived, escaped, build, origin },
-    prove: () => collectRum(behind, "page", `${origin}/`, undefined, 2_000),
+    ...{ state, arrived, escaped, clients, build, origin },
+    prove: (theme: "light" | "dark" = "light") =>
+      collectRum(behind, "page", `${origin}/`, theme, undefined, 2_000),
     close: () => {
       for (const one of [barrier, server]) {
         one.closeAllConnections()
@@ -325,7 +338,10 @@ const guarded = async (browser: Browser) => {
 test("gives no credit to a document that is not the one of the visit", async ({ browser }) => {
   test.slow()
   const { state, arrived, escaped, build, origin, prove, close } = await guarded(browser)
-  const own = { id: "page", requestedUrl: `${origin}/`, build, route: "home_en" }
+  const own = {
+    ...{ id: "page", requestedUrl: `${origin}/`, theme: "light" },
+    ...{ build, route: "home_en" },
+  }
   const later = (code: string) =>
     `addEventListener("pagehide", () => setTimeout(() => { ${code} }), { once: true })`
   const frame = (address: string) =>
@@ -365,13 +381,6 @@ test("gives no credit to a document that is not the one of the visit", async ({ 
         "the page changed its address",
       ],
       ["a fragment", 'location.hash = "other"', "the page changed its address"],
-      // Neither of them asks for anything.
-      [
-        "a document of its own",
-        later('location.href = URL.createObjectURL(new Blob(["y"], { type: "text/html" }))'),
-        "the page tried to go to another document",
-      ],
-      ["the one before it", later("history.back()"), "the page tried to go to another document"],
     ] as const) {
       state.script = script
       await expect(prove(), name).rejects.toThrow(message)
@@ -392,6 +401,17 @@ test("gives no credit to a document that is not the one of the visit", async ({ 
       expect(await prove(), name).toEqual({ ...own, sent: 1, refused: 0 })
     }
     expect(escaped).toEqual([])
+    // Neither of them asks for anything, so the page really leaves, and what it sends then may get out.
+    for (const [name, script] of [
+      [
+        "a document of its own",
+        later('location.href = URL.createObjectURL(new Blob(["y"], { type: "text/html" }))'),
+      ],
+      ["the one before it", later("history.back()")],
+    ] as const) {
+      state.script = script
+      await expect(prove(), name).rejects.toThrow("the page tried to go to another document")
+    }
   } finally {
     close()
   }
@@ -400,7 +420,10 @@ test("gives no credit to a document that is not the one of the visit", async ({ 
 test("lets only reads leave, and refuses any other request", async ({ browser }) => {
   test.slow()
   const { state, arrived, escaped, build, origin, prove, close } = await guarded(browser)
-  const own = { id: "page", requestedUrl: `${origin}/`, build, route: "home_en" }
+  const own = {
+    ...{ id: "page", requestedUrl: `${origin}/`, theme: "light" },
+    ...{ build, route: "home_en" },
+  }
   const post = (address: string, method = "POST") =>
     `await fetch(${JSON.stringify(address)}, { method: "${method}", body: "SENTINEL-7c1e90" }).catch(() => {})`
   const form = (address: string, target: string) =>
@@ -436,6 +459,45 @@ test("lets only reads leave, and refuses any other request", async ({ browser })
       expect(await prove(), method).toEqual({ ...own, sent: 1, refused: 0 })
       expect(arrived.filter((entry) => entry.endsWith("/read"))).toEqual([`${method} /read`])
     }
+    expect(escaped).toEqual([])
+  } finally {
+    close()
+  }
+})
+
+test("proves the RUM in the theme that the page has, and not in the other one", async ({
+  browser,
+}) => {
+  test.slow()
+  const { state, escaped, clients, build, origin, prove, close } = await guarded(browser)
+  const own = { id: "page", requestedUrl: `${origin}/` }
+  const none = { sent: 0, refused: 0, build: "", route: "" }
+  const one = { sent: 1, refused: 0, build, route: "home_en" }
+  const prefers = 'matchMedia("(prefers-color-scheme: dark)").matches'
+  const isDark = 'document.documentElement.classList.contains("dark")'
+  // As the first script of the site.
+  const follows = `document.documentElement.classList.toggle("dark", ${prefers})`
+  try {
+    // The same file is loaded and runs in both themes, and the page does not fail in any of them.
+    for (const [name, starts, light, dark] of [
+      ["always", "", one, one],
+      ["only in the light one, by the page", `!${isDark}`, one, none],
+      ["only in the dark one, by the page", isDark, none, one],
+      ["only in the light one, by the browser", `!${prefers}`, one, none],
+    ] as const) {
+      Object.assign(state, { first: follows, starts })
+      clients.clear()
+      expect(await prove("light"), name).toEqual({ ...own, ...light, theme: "light" })
+      expect(await prove("dark"), name).toEqual({ ...own, ...dark, theme: "dark" })
+      expect(clients.size, name).toBe(1)
+    }
+    // A page that does not follow the browser tells the theme that it has.
+    Object.assign(state, { first: "", starts: "" })
+    expect(await prove("dark")).toEqual({ ...own, ...one, theme: "light" })
+    state.first = 'document.documentElement.classList.add("dark")'
+    expect(await prove("light")).toEqual({ ...own, ...one, theme: "dark" })
+    state.first = `addEventListener("pagehide", () => document.documentElement.classList.toggle("dark"))`
+    await expect(prove("light")).rejects.toThrow("the page changed its theme")
     expect(escaped).toEqual([])
   } finally {
     close()

@@ -6,7 +6,7 @@ import { ROUTE_IDS, type SitePages } from "../src/i18n/routes.ts"
 import { emptyContent, profileText } from "../src/test/content.ts"
 import { readTestContent } from "../src/test/test-content.ts"
 import { currentPlan } from "./current-plan.ts"
-import { EXPECTATIONS, planOf, RUNS, surfacePlan } from "./plan.ts"
+import { EXPECTATIONS, planOf, rumScenarios, RUNS, surfacePlan } from "./plan.ts"
 
 const NOW = new Date("2026-12-29T12:00:00Z")
 const REAL = sitePages(parseContent(emptyContent(), NOW))
@@ -47,6 +47,30 @@ describe("plan of the measurements (CA-35, CA-40)", () => {
       [2, 4],
     ])
     expect(parts.flatMap(({ rf1 }) => rf1)).toEqual(plan.rf1)
+  })
+
+  it("proves the RUM once in each state that RF1 or RF2 measures", () => {
+    const plan = currentPlan()
+    const idsOf = (surface: "static" | "real" | "test") =>
+      rumScenarios(surfacePlan(plan, surface)).map(({ id }) => id)
+    expect(idsOf("static")).toEqual(["static home en light", "static home pt-BR light"])
+    for (const surface of ["real", "test"] as const) {
+      expect(idsOf(surface)).toEqual(
+        ["en light", "pt-BR light", "en dark", "pt-BR dark"].map(
+          (page) => `${surface} home ${page}`
+        )
+      )
+    }
+    expect(rumScenarios(plan)).toHaveLength(10)
+    // One name is of one state, whatever the part that it comes from.
+    const [first] = plan.rf1
+    if (!first) throw new Error("no scenario")
+    for (const change of [{ theme: "dark" }, { path: "/other" }, { surface: "test" }] as const) {
+      expect(() => rumScenarios({ rf1: [first], rf2: [{ ...first, ...change }] })).toThrow(
+        "the plan has another page with the name static home en light"
+      )
+    }
+    expect(rumScenarios({ rf1: [first, first], rf2: [{ ...first }] })).toEqual([first])
   })
 
   it("says what each page must show, and only the image with test content has the mark", () => {

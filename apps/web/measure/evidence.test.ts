@@ -112,6 +112,7 @@ const rum: RumProof = {
   refused: 0,
   build: BUILD,
   route: "home_en",
+  theme: "light",
 }
 
 describe("evidence that leaves the measurement", () => {
@@ -161,7 +162,7 @@ describe("evidence that leaves the measurement", () => {
           publicRf1({ ...rf1, [name]: SECRET }, scenario, URL_OF),
         ]),
       ["RF2 address", publicRf2({ ...rf2, requestedUrl: URL_OF + SECRET }, scenario, URL_OF)],
-      ...["id", "requestedUrl", "build", "route"].map((name): [string, unknown] => [
+      ...["id", "requestedUrl", "build", "route", "theme"].map((name): [string, unknown] => [
         `RUM ${name}`,
         publicRum({ ...rum, [name]: SECRET }, scenario, URL_OF),
       ]),

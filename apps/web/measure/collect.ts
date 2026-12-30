@@ -15,7 +15,7 @@ import {
   publicRum,
 } from "./evidence.ts"
 import { failureOf, MeasurementError } from "./failures.ts"
-import { type Plan, RUNS, type Scenario } from "./plan.ts"
+import { type Plan, rumScenarios, RUNS, type Scenario } from "./plan.ts"
 import type { Rf1Sample, Rf2Sample, RumProof } from "./samples.ts"
 
 export interface Samples {
@@ -86,11 +86,12 @@ export const collectSamples = async (
         )
       rf2.push(...(await attempt(`RF2 ${id}`, collect)))
     }
-    for (const scenario of plan.rf1) {
+    for (const scenario of rumScenarios(plan)) {
+      const { id, theme } = scenario
       const url = urlOf(scenario)
       const collect = async () =>
-        publicRum(await collectors.collectRum(browser, scenario.id, url, signal), scenario, url)
-      rum.push(...(await attempt(`RUM ${scenario.id}`, collect)))
+        publicRum(await collectors.collectRum(browser, id, url, theme, signal), scenario, url)
+      rum.push(...(await attempt(`RUM ${id}`, collect)))
     }
   } finally {
     await browser.close()

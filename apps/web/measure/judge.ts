@@ -1,7 +1,7 @@
 import { parseBuildMeta, routeForPath } from "../src/rum/contract.ts"
 import { runProblems } from "./page-runs.ts"
 import type { PageState } from "./page-state.ts"
-import { type Plan, RUNS, type Scenario, type Surface } from "./plan.ts"
+import { type Plan, rumScenarios, RUNS, type Scenario, type Surface } from "./plan.ts"
 import {
   type AddedScript,
   type DeclaredTag,
@@ -213,46 +213,53 @@ const comparisonProblems = (plan: Plan, samples: ReadonlyMap<string, Rf2Sample>)
       ].map((problem) => `RF2 ${stateOf(real)}: ${problem}`)
     })
 
-/** The tag of the RUM says nothing about it: without a valid build it stays there and does nothing. */
+/**
+ * The tag of the RUM says nothing about it: without a valid build, or in one of the themes, it may stay
+ * there and do nothing. So it is proven in each state that is measured.
+ */
 const rumProblems = (
   plan: Plan,
   bases: Bases,
   builds: Builds,
   proofs: readonly RumProof[]
-): string[] => [
-  ...[...new Set(plan.rf1.map(({ surface }) => surface))]
-    .filter((surface) => !parseBuildMeta(builds[surface]))
-    .map((surface) => `RUM ${surface}: its build does not start it`),
-  ...plan.rf1.flatMap((scenario) => {
-    const found = proofs.filter(({ id }) => id === scenario.id)
-    const [proof] = found
-    if (!proof || found.length > 1) {
-      return [`RUM ${scenario.id}: ${found.length} proofs instead of 1`]
-    }
-    // Any of them refuses it, also with a good one before or after.
-    const broken =
-      proof.refused === 0
-        ? []
-        : [
-            `RUM ${scenario.id}: ${proof.refused} requests are neither a read nor a message that its endpoint accepts`,
-          ]
-    if (!(proof.sent >= 1)) return [...broken, `RUM ${scenario.id}: it did not start`]
-    const checks: [string, unknown, string][] = [
-      ["address", proof.requestedUrl, urlOf(bases, scenario)],
-      ["build", proof.build, builds[scenario.surface]],
-      ["route", proof.route, routeForPath(scenario.path)],
-    ]
-    return [
-      ...broken,
-      ...checks
-        .filter(([, actual, wanted]) => actual !== wanted)
-        .map(([name]) => `RUM ${scenario.id}: the ${name} is not the expected one`),
-    ]
-  }),
-  ...proofs
-    .filter(({ id }) => !plan.rf1.some((scenario) => scenario.id === id))
-    .map(() => "RUM: a proof was not planned"),
-]
+): string[] => {
+  const scenarios = rumScenarios(plan)
+  return [
+    ...[...new Set(scenarios.map(({ surface }) => surface))]
+      .filter((surface) => !parseBuildMeta(builds[surface]))
+      .map((surface) => `RUM ${surface}: its build does not start it`),
+    ...scenarios.flatMap((scenario) => {
+      const found = proofs.filter(({ id }) => id === scenario.id)
+      const [proof] = found
+      if (!proof || found.length > 1) {
+        return [`RUM ${scenario.id}: ${found.length} proofs instead of 1`]
+      }
+      // Any of them refuses it, also with a good one before or after.
+      const broken =
+        proof.refused === 0
+          ? []
+          : [
+              `RUM ${scenario.id}: ${proof.refused} requests are neither a read nor a message that its endpoint accepts`,
+            ]
+      if (!(proof.sent >= 1)) return [...broken, `RUM ${scenario.id}: it did not start`]
+      const checks: [string, unknown, string][] = [
+        ["address", proof.requestedUrl, urlOf(bases, scenario)],
+        ["build", proof.build, builds[scenario.surface]],
+        ["route", proof.route, routeForPath(scenario.path)],
+        ["theme", proof.theme, scenario.theme],
+      ]
+      return [
+        ...broken,
+        ...checks
+          .filter(([, actual, wanted]) => actual !== wanted)
+          .map(([name]) => `RUM ${scenario.id}: the ${name} is not the expected one`),
+      ]
+    }),
+    ...proofs
+      .filter(({ id }) => !scenarios.some((scenario) => scenario.id === id))
+      .map(() => "RUM: a proof was not planned"),
+  ]
+}
 
 /**
  * Everything wrong with the samples; an empty list approves them. Each planned sample has to be there

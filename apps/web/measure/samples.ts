@@ -143,6 +143,8 @@ export interface RumProof {
   /** The version and the commit that it says, as in the page. */
   readonly build: Text
   readonly route: Text
+  /** The one that the page had when it was told that it was left, and not the one that was asked for. */
+  readonly theme: Text
 }
 
 /** Compressed JavaScript of a page, with the RUM (RF2). */

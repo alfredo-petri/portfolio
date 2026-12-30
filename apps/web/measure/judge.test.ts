@@ -6,8 +6,9 @@ import { routeForPath } from "../src/rum/contract.ts"
 import { emptyContent } from "../src/test/content.ts"
 import { readTestContent } from "../src/test/test-content.ts"
 import { problemsOf } from "./judge.ts"
+import { OTHER } from "./evidence.ts"
 import type { PageState } from "./page-state.ts"
-import { planOf, RUNS, type Scenario } from "./plan.ts"
+import { planOf, rumScenarios, RUNS, type Scenario } from "./plan.ts"
 import type {
   AddedScript,
   DocumentScripts,
@@ -116,8 +117,9 @@ const everyRf1 = () =>
   )
 const everyRf2 = () => plan.rf2.map(rf2Of)
 const everyRum = (): RumProof[] =>
-  plan.rf1.map(({ id, surface, path }) => ({
+  rumScenarios(plan).map(({ id, surface, path, theme }) => ({
     id,
+    theme,
     requestedUrl: `${BASES[surface]}${path}`,
     sent: 1,
     refused: 0,
@@ -699,12 +701,14 @@ describe("RUM of the measured pages (CA-35)", () => {
     )
 
   it("has to start in every page, with the build of its surface", () => {
-    expect(everyRum()).toHaveLength(6)
+    expect(everyRum()).toHaveLength(10)
     for (const [change, problem] of [
       [{ sent: 0, build: "+", route: "" }, "it did not start"],
       [{ build: IMAGES }, "the build is not the expected one"],
       [{ route: "home_en" }, "the route is not the expected one"],
       [{ requestedUrl: BASES.static }, "the address is not the expected one"],
+      [{ theme: "dark" }, "the theme is not the expected one"],
+      [{ theme: OTHER }, "the theme is not the expected one"],
       // Also with a good one beside it.
       [{ refused: 1 }, "1 requests are neither a read nor a message that its endpoint accepts"],
     ] as const) {

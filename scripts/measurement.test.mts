@@ -56,6 +56,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     assert.match(report, /^# .*: approved/)
     assert.match(report, /## RF1: 18 samples/)
     assert.match(report, /## RF2: 8 samples/)
+    assert.match(report, /## RUM: 10 proofs/)
     assert.match(report, /attempts static 1, real 1, test 1/)
   })
 
@@ -450,6 +451,71 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     assert.match(other.report, /\| Machine \(real\) \| not a known one \|/)
   })
 
+  // Each page of an image, as in RF2, with the light ones of RF1 first.
+  const THEMES = ["en light", "pt-BR light", "en dark", "pt-BR dark"]
+
+  it("prove the RUM in each theme that is measured, and by the theme that the page had", (t) => {
+    type Proof = MeasurementPart["rum"][number]
+    const both = (change: (proofs: Proof[]) => unknown[]) =>
+      check(t, (parts) => {
+        for (const surface of ["real", "test"] as const) {
+          parts[surface].rum = change(parts[surface].rum) as Proof[]
+        }
+      }).problems
+    const isDark = ({ id }: Proof) => id.endsWith(" dark")
+    const dark = ["real", "test"].flatMap((surface) =>
+      ["en", "pt-BR"].map((locale) => `RUM ${surface} home ${locale} dark`)
+    )
+    assert.deepEqual(
+      both((proofs) => proofs),
+      []
+    )
+    // The client is there in both themes, and only starts in the light one.
+    assert.deepEqual(
+      both((proofs) => proofs.filter((proof) => !isDark(proof))),
+      dark.map((name) => `${name}: 0 proofs instead of 1`)
+    )
+    assert.deepEqual(
+      both((proofs) =>
+        proofs.map((proof) =>
+          isDark(proof) ? { ...proof, sent: 0, build: OTHER, route: OTHER } : proof
+        )
+      ),
+      dark.map((name) => `${name}: it did not start`)
+    )
+    assert.deepEqual(
+      both((proofs) => [...proofs, ...proofs.filter(isDark)]),
+      dark.map((name) => `${name}: 2 proofs instead of 1`)
+    )
+    // The name of a proof does not say which theme its page had.
+    assert.deepEqual(
+      both((proofs) =>
+        proofs.map((proof) => (isDark(proof) ? { ...proof, theme: "light" } : proof))
+      ),
+      dark.map((name) => `${name}: the theme is not the expected one`)
+    )
+    const form = /has a sample that is not one/
+    for (const theme of ["DARK", "SENTINEL-7c1e90", "", null, undefined, 1, true]) {
+      const problems = both((proofs) => proofs.map((proof) => ({ ...proof, theme })))
+      assert.match(problems[0] ?? "", form)
+      assert.doesNotMatch(problems.join(), /SENTINEL/)
+    }
+    assert.match(
+      both((proofs) => proofs.map((proof) => ({ ...proof, theme: undefined })))[0] ?? "",
+      form
+    )
+    // The static pages are only measured in the light theme.
+    const more = check(t, ({ static: own, real }) => own.rum.push(...real.rum.filter(isDark)))
+    assert.match(
+      more.problems[0] ?? "",
+      /^measurement of the static pages has a sample of other pages/
+    )
+    const old = check(t, ({ real }) => {
+      real.version = 9 as typeof real.version
+    })
+    assert.match(old.problems[0] ?? "", /is not a measurement/)
+  })
+
   it("prove the RUM with the build of the checkout, or with the one of the images", (t) => {
     const local = check(t, ({ static: own }) => {
       own.rf1 = own.rf1.map((sample) => ({
@@ -478,9 +544,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     })
     assert.deepEqual(
       broken.problems,
-      ["en", "pt-BR"].map(
-        (locale) =>
-          `RUM real home ${locale} light: 2 requests are neither a read nor a message that its endpoint accepts`
+      THEMES.map(
+        (page) =>
+          `RUM real home ${page}: 2 requests are neither a read nor a message that its endpoint accepts`
       )
     )
     for (const refused of [undefined, null, -1, "0"]) {
@@ -1006,7 +1072,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
     // What arrives has no fragment, and the form of before is not read.
     const old = check(t, ({ real }) => {
-      real.version = 8 as typeof real.version
+      real.version = 9 as typeof real.version
     })
     assert.match(old.problems[0] ?? "", /is not a measurement/)
     const arrived = check(t, ({ real }) => {

@@ -17,7 +17,13 @@ import {
 } from "../apps/web/measure/evidence.ts"
 import { failureOf, MeasurementError } from "../apps/web/measure/failures.ts"
 import { problemsOf } from "../apps/web/measure/judge.ts"
-import { type Plan, type Scenario, type Surface, surfacePlan } from "../apps/web/measure/plan.ts"
+import {
+  type Plan,
+  rumScenarios,
+  type Scenario,
+  type Surface,
+  surfacePlan,
+} from "../apps/web/measure/plan.ts"
 import { reportOf } from "../apps/web/measure/report.ts"
 import type { Rf1Sample, Rf2Sample, RumProof } from "../apps/web/measure/samples.ts"
 import { sha256Digest, SHA256_PATTERN } from "./release-descriptor.mts"
@@ -50,7 +56,7 @@ export type Subject =
     }
 
 export type MeasurementPart = {
-  version: 9
+  version: 10
   subject: Subject
   producer: Producer
   base: string
@@ -144,7 +150,7 @@ const parseJson = (text: string): unknown => {
 const parsePart = (text: string, surface: Surface, plan: Plan): MeasurementPart => {
   const value = parseJson(text)
   const keys = ["version", "subject", "producer", "base", "environment", "rf1", "rf2", "rum"]
-  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 9) {
+  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 10) {
     throw new MeasurementError("is not a measurement")
   }
   const { subject, producer, base, environment, rf1, rf2, rum } = value
@@ -175,7 +181,7 @@ const parsePart = (text: string, surface: Surface, plan: Plan): MeasurementPart 
     ...(value as MeasurementPart),
     rf1: samplesOf<Rf1Sample>(rf1, own.rf1, base, publicRf1),
     rf2: samplesOf<Rf2Sample>(rf2, own.rf2, base, publicRf2),
-    rum: samplesOf<RumProof>(rum, own.rf1, base, publicRum),
+    rum: samplesOf<RumProof>(rum, rumScenarios(own), base, publicRum),
   }
 }
 
