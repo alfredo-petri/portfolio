@@ -259,6 +259,56 @@ describe("intermediate and sealed release manifests (T01)", () => {
     )
   })
 
+  // Whoever confirms the digest confirms these bytes, and another reader may not see in them what
+  // JSON.parse does: of a repeated key, it keeps the last one.
+  it("verifies only the bytes that the release writes", () => {
+    const base = intermediate()
+    const final = createFinalManifest({
+      descriptor: descriptor(),
+      intermediate: base,
+      evidence: evidence(),
+    })
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-manifest-form-"))
+    try {
+      const paths = {
+        manifestPath: join(directory, "release-manifest.json"),
+        descriptorPath: join(directory, "release-descriptor.json"),
+        intermediatePath: join(directory, "release-manifest.intermediate.json"),
+      }
+      writeFileSync(paths.descriptorPath, serializeReleaseDescriptor(descriptor()))
+      writeFileSync(paths.intermediatePath, serializeReleaseArtifact(base))
+      for (const manifest of [final, base]) {
+        const text = serializeReleaseArtifact(manifest)
+        const verify = (changed: string): string => {
+          writeFileSync(paths.manifestPath, changed)
+          return verifyReleaseManifestFile(paths)
+        }
+        assert.equal(verify(text), sha256Digest(text))
+        const api = / {4}"api": \{\n[^}]*\},\n/.exec(text)?.[0] ?? "missing"
+        const other = api.replace(
+          /"digest": "sha256:[0-9a-f]{64}"/,
+          `"digest": "sha256:${"e".repeat(64)}"`
+        )
+        const [first, ...rest] = text.split("\n")
+        for (const [name, changed] of [
+          ["a service twice", text.replace(api, other + api)],
+          ["a field twice", [first, '  "migrationsHash": "none",', ...rest].join("\n")],
+          ["another line at the end", `${text}\n`],
+          ["no line at the end", text.trimEnd()],
+          ["a byte order mark", `\uFEFF${text}`],
+          ["another indentation", `${JSON.stringify(manifest)}\n`],
+          ["another order", text.replace(/( {2}"version".*\n)( {2}"commit".*\n)/, "$2$1")],
+          ["CRLF", text.replaceAll("\n", "\r\n")],
+        ] as const) {
+          assert.notEqual(changed, text, name)
+          assert.throws(() => verify(changed), /not in the form|not valid JSON/, name)
+        }
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it("requires descriptor and intermediate files to verify a sealed final manifest", () => {
     const base = intermediate()
     const final = createFinalManifest({

@@ -422,22 +422,36 @@ export const verifyReleaseManifestFile = ({
   intermediatePath?: string
 }): string => {
   const text = readFileSync(manifestPath, "utf8")
-  const value: unknown = JSON.parse(text)
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    throw new Error("release manifest is not valid JSON")
+  }
   const kind = isRecord(value) ? value.kind : undefined
+  let manifest: IntermediateManifest | FinalManifest
   if (kind === "intermediate") {
     const descriptorText =
       descriptorPath === undefined ? undefined : readFileSync(descriptorPath, "utf8")
-    validateIntermediateManifest(value, descriptorText === undefined ? {} : { descriptorText })
+    manifest = validateIntermediateManifest(
+      value,
+      descriptorText === undefined ? {} : { descriptorText }
+    )
   } else if (kind === "final") {
     if (descriptorPath === undefined || intermediatePath === undefined) {
       throw new Error("final manifest verification requires --descriptor and --intermediate")
     }
-    validateFinalManifest(value, {
+    manifest = validateFinalManifest(value, {
       descriptorText: readFileSync(descriptorPath, "utf8"),
       intermediateText: readFileSync(intermediatePath, "utf8"),
     })
   } else {
     throw new Error("manifest kind must be intermediate or final")
+  }
+  // The digest is of the bytes, and the checks above are of what JSON.parse made of them. They only
+  // speak of the same thing when nothing is repeated, reordered or left over.
+  if (serializeReleaseArtifact(manifest) !== text) {
+    throw new Error("release manifest is not in the form that the release writes")
   }
   return sha256Digest(text)
 }
