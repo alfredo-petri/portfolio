@@ -197,7 +197,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
                 address: own("/x.js"),
                 from: [],
                 received: 1,
-                textSha256: sha256,
+                ...{ textSha256: sha256, moduleTextSha256: sha256 },
                 ...size,
               },
               inline: { position: 7, runs: 1, type: "classic", ...size },
@@ -248,7 +248,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       }
     }
     for (const textSha256 of [undefined, null, "", "x", "A".repeat(64), ["a".repeat(64)]]) {
-      assert.match(change("external", { textSha256 })[0] ?? "", /has a sample that is not one/)
+      for (const values of [{ textSha256 }, { moduleTextSha256: textSha256 }]) {
+        assert.match(change("external", values)[0] ?? "", /has a sample that is not one/)
+      }
     }
     for (const key of ["inline", "inert"] as const) {
       for (const runs of [-1, 0.5, "1", null]) {
@@ -683,7 +685,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const from = addresses.slice(0, -1)
     return { address: addresses.at(-1) ?? told(""), from, sha256, textSha256 }
   }
-  /** `!` has another body, `~` the same code in other bytes and `?` other code in the same bytes. */
+  /**
+   * `!` has another body, `~` the same code in other bytes and `?` the same bytes with another charset, which
+   * only a classic script obeys.
+   */
   const kindOf = (short: string) => {
     const [name = "", mark] = short.split(/([!~?])$/)
     const [body, text] = {
@@ -693,9 +698,13 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }[mark ?? ""] ?? [SHA, SHA]
     return fileOf(name, body, text)
   }
+  /** What a module reads, which only the bytes say. */
+  const moduleTextOf = (short: string) => (short.endsWith("!") ? OTHER_SHA : SHA)
   const ran = (short: string, address: string, classic: number, module = 0, sha256 = SHA) => {
     const file = sha256 === SHA ? kindOf(short) : fileOf(short, sha256)
-    return { address: told(address), file, textSha256: file.textSha256, classic, module }
+    const asModule = sha256 === SHA ? moduleTextOf(short) : sha256
+    const textSha256 = module > 0 ? asModule : file.textSha256
+    return { address: told(address), file, textSha256, classic, module }
   }
   const moved = (short: string, way: string, times = 1, sha256 = SHA, ahead = 0) => {
     const file = sha256 === SHA ? kindOf(short) : fileOf(short, sha256)
@@ -721,6 +730,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           const none = { frame: own("/frame"), files: [], added: [] }
           const arrived = files.map((short) => ({
             ...kindOf(short),
+            moduleTextSha256: moduleTextOf(short),
             ...{ received: 1, bytes: 9, gzip: 3 },
           }))
           const said = [...askedBy(page), ...(frame ? askedBy(frame) : [])]
@@ -964,7 +974,8 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
 
   it("take what the browser had only for what it received before", (t) => {
     // Once, it is all that is left of the budget.
-    const size = { bytes: 200_000, gzip: RF2_BUDGETS.home - 6, sha256: SHA, textSha256: SHA }
+    const codes = { textSha256: SHA, moduleTextSha256: SHA }
+    const size = { bytes: 200_000, gzip: RF2_BUDGETS.home - 6, sha256: SHA, ...codes }
     const came = { address: told("/a.js"), from: [], received: 1, ...size }
     const kept = { ...came, from: [told("/b.js")], received: 0 }
     const cached = (second: object, first: object = came, ways: Page["asked"] = []) =>
@@ -989,6 +1000,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       ["another address", { address: told("/z.js") }, came],
       ["another body", { sha256: OTHER_SHA }, came],
       ["another text of the same body", { textSha256: OTHER_SHA }, came],
+      ["another code of a module in the same body", { moduleTextSha256: OTHER_SHA }, came],
       ["another size", { bytes: size.bytes - 1 }, came],
       ["another compressed size", { gzip: 3 }, came],
       ["nothing received", {}, { ...came, from: [told("/c.js")], received: 0 }],
@@ -1307,6 +1319,12 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const ready = (short: string) => asked(short, 0, 1)
     // No tag says anything here, and neither does the collector, so only the doubt can refuse them.
     const marked = [a, `${b}~`]
+    // The same bytes, with another charset in the first one, in the second one and in both.
+    const encoded = [
+      [`${a}?`, b],
+      [a, `${b}?`],
+      [`${a}?`, `${b}?`],
+    ] as const
     const unknown: [string, Told][] = [
       ...marked.map((short): [string, Told] => [
         `one that was only made ready, by ${short}`,
@@ -1319,6 +1337,17 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           frame: { files: [module(short)], asked: marked.map((one) => asked(one)) },
         },
       ]),
+      ...encoded.flatMap(([first, second]) =>
+        [first, second].flatMap((short): [string, Told][] =>
+          [asked(first), ready(first)].map((one) => [
+            `a charset, ${first} and ${second}, by ${short}, made ready ${one.ahead} times`,
+            {
+              files: [first, second],
+              page: { files: [module(short)], asked: [one, asked(second)] },
+            },
+          ])
+        )
+      ),
       ...[end, `${end}~`].map((short): [string, Told] => [
         `two bodies of one address, by ${short}`,
         {
@@ -1343,8 +1372,24 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         { files: [a, `${b}!`], page: { files: [module(a)], asked: [asked(a), ready(`${b}!`)] } },
       ],
       [
-        "another code of the same bytes",
-        { files: [a, `${b}?`], page: { files: [module(a)], asked: [asked(a), ready(`${b}?`)] } },
+        "classic scripts with a charset each",
+        {
+          files: ["/a.js /c.js", "/a.js /d.js?"],
+          page: {
+            files: [ran("/a.js /c.js", "/a.js", 1), ran("/a.js /d.js?", "/a.js", 1)],
+            asked: [asked("/a.js /c.js"), asked("/a.js /d.js?")],
+          },
+        },
+      ],
+      [
+        "a module and a classic script that read one file in two ways",
+        {
+          files: [`${end}?`],
+          page: {
+            files: [module(`${end}?`), ran(`${end}?`, "/end.js", 1)],
+            asked: [asked(`${end}?`, 2)],
+          },
+        },
       ],
       [
         "the same bytes read in two ways, each in its document",
@@ -1372,26 +1417,34 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
   })
 
   it("refuse a run whose code is not the one of the file that it says", (t) => {
-    const files = ["/a.js", "/a.js?"]
-    const page = { files: [ran("/a.js", "/a.js", 0, 1), ran("/a.js?", "/a.js", 1)] }
+    // The bytes of the first one are read in two ways, and each mode has its own code.
+    const files = ["/a.js?", "/b.js"]
+    const [module, classic, plain] = [
+      ran("/a.js?", "/a.js", 0, 1),
+      ran("/a.js?", "/a.js", 1),
+      ran("/b.js", "/b.js", 1),
+    ]
+    const page = {
+      files: [module, classic, plain],
+      asked: [moved("/a.js?", "/a.js", 2), moved("/b.js", "/b.js")],
+    }
+    assert.notEqual(module.textSha256, classic.textSha256)
     assert.deepEqual(both(t, { files, page }), [])
-    const [module, classic] = page.files
-    assert.ok(module && classic)
     // Each code that came needs its own requests, and the ones of the other do not count for it.
-    const asked = [moved("/a.js", "/a.js", 2)]
-    const unasked = both(t, { files, page: { files: [module], asked } })
+    const asked = [moved("/a.js?", "/a.js", 2)]
+    const unasked = both(t, { files: ["/a.js", "/a.js?"], page: { files: [module], asked } })
     assert.match(unasked[0] ?? "", /has a sample that is not one/)
     for (const [name, wrong] of [
-      ["of the other file", [{ ...module, textSha256: OTHER_SHA }, classic]],
-      ["of none", [{ ...module, textSha256: "9".repeat(64) }, classic]],
-      ["absent", [{ ...module, textSha256: undefined }, classic]],
-      ["not a digest", [{ ...module, textSha256: "x" }, classic]],
-      [
-        "of a file that did not come",
-        [{ ...module, file: fileOf("/a.js", "9".repeat(64), SHA) }, classic],
-      ],
+      ["what a classic script reads, in a module", [{ ...module, textSha256: OTHER_SHA }]],
+      ["what a module reads, in a classic script", [{ ...classic, textSha256: SHA }]],
+      ["one code for both of them", [{ ...module, classic: 1 }]],
+      ["of none", [{ ...module, textSha256: "9".repeat(64) }]],
+      ["absent", [{ ...module, textSha256: undefined }]],
+      ["not a digest", [{ ...module, textSha256: "x" }]],
+      ["told twice", [module, module]],
+      ["of a file that did not come", [{ ...module, file: fileOf("/a.js", "9".repeat(64), SHA) }]],
     ] as [string, Page["files"]][]) {
-      const problems = both(t, { files, page: { files: wrong, asked: askedBy(page) } })
+      const problems = both(t, { files, page: { ...page, files: [...wrong, plain] } })
       assert.match(problems[0] ?? "", /has a sample that is not one/, name)
     }
   })
@@ -1503,7 +1556,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         ...sample,
         external: [
           ...sample.external,
-          { ...fileOf("/a.js"), address: told("/a.js#x"), received: 1, bytes: 9, gzip: 3 },
+          {
+            ...{ ...fileOf("/a.js"), moduleTextSha256: SHA, address: told("/a.js#x") },
+            ...{ received: 1, bytes: 9, gzip: 3 },
+          },
         ],
       }))
     })

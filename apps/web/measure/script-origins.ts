@@ -8,15 +8,26 @@ export const isFile = (address: string): boolean => /^https?:/i.test(address)
 export const withoutHash = (address: string): string =>
   /^(?:https?|data|blob):/i.test(address) ? address.replace(/#.*$/s, "") : address
 
-/** The body of a script as the browser reads it, which only its answer says how. */
+const MARKS = { "utf-8": [0xef, 0xbb, 0xbf], "utf-16be": [0xfe, 0xff], "utf-16le": [0xff, 0xfe] }
+
+/**
+ * The body of a classic script as the browser reads it: by its mark, or else as its answer says. Without
+ * any of them the browser takes the charset of the tag or of the document, and this one takes UTF-8.
+ */
 export const textOf = (type: string | undefined, body: Buffer): string => {
-  const charset = /;\s*charset="?([^\s;"]+)/i.exec(type ?? "")?.[1]
+  const marked = Object.entries(MARKS).find(([, mark]) =>
+    mark.every((byte, at) => body[at] === byte)
+  )
+  const charset = marked?.[0] ?? /;\s*charset="?([^\s;"]+)/i.exec(type ?? "")?.[1]
   try {
     return new TextDecoder(charset).decode(body)
   } catch {
     return new TextDecoder().decode(body)
   }
 }
+
+/** The same body as the browser reads it in a module, which is always UTF-8, whatever anything says. */
+export const moduleTextOf = (body: Buffer): string => new TextDecoder().decode(body)
 
 /** The document as its parser reads it, which is how the browser counts lines and columns. */
 export const parsedText = (html: string): string =>
@@ -88,9 +99,14 @@ export const surelyHad = (
     asked.has(withoutHash(address)) || /^(?:data|blob):/i.test(address)
   const timesOf = (scripts: readonly ExecutedScript[]) =>
     scripts.reduce((total, { times }) => total + times, 0)
+  const asModule = new Map(
+    requested.map((request) => [request, request.body && moduleTextOf(request.body)])
+  )
   // An address that is not of a file has a single body.
-  const sameBody = (request: RequestedScript, { address, text }: ExecutedScript) =>
-    !isFile(address) || (request.text !== undefined && request.text === text)
+  const sameBody = (request: RequestedScript, { address, module, text }: ExecutedScript) => {
+    const read = module ? asModule.get(request) : request.text
+    return !isFile(address) || (read !== undefined && read === text)
+  }
   const arrived = requested.filter(({ ahead, failed }) => !ahead && !failed)
 
   const isSure = (script: ExecutedScript): boolean => {
@@ -213,6 +229,7 @@ interface WayToFile {
 /** What one document ran. `frame` is the address of a frame, and nothing for the page itself. */
 export interface DocumentRuns {
   readonly frame: string | null
+  /** By the address and the code of the run: each mode may have read another one in the same file. */
   readonly files: Map<FileOrigin, Map<string, AddressRuns>>
   /** How it asked for each file, once for each request. */
   readonly asked: WayToFile[]
@@ -222,7 +239,9 @@ export interface DocumentRuns {
 export interface FileOrigin {
   /** The one that was asked for and the ones that it was sent to, ending in the one of the file. */
   readonly addresses: readonly string[]
+  /** As a classic script reads it, and as a module does. */
   readonly text: string
+  readonly moduleText: string
   readonly body: Buffer
   /** Bodies that came for it, and not the ones that the browser had kept. */
   received: number
@@ -281,7 +300,7 @@ export const originsOf = ({
         known.body.equals(body)
     )
     if (!file) {
-      file = { addresses, text, body, received: 0, inPage: false }
+      file = { addresses, text, moduleText: moduleTextOf(body), body, received: 0, inPage: false }
       files.push(file)
     }
     if (!kept) file.received += 1
@@ -360,7 +379,8 @@ export const originsOf = ({
   }
 
   const arrivals = files.map((origin) => ({
-    ...{ origin, addresses: origin.addresses, body: origin.text },
+    ...{ origin, addresses: origin.addresses },
+    code: { classic: origin.text, module: origin.moduleText },
   }))
   const arrivalOf = new Map(arrivals.map((arrival) => [arrival.origin, arrival]))
   const fragments = new Set(
@@ -391,9 +411,10 @@ export const originsOf = ({
       if (!file) continue
       const ran = document.files.get(file.origin) ?? new Map<string, AddressRuns>()
       document.files.set(file.origin, ran)
-      const before = ran.get(run.address) ?? runsOf(false, 0)
+      const key = JSON.stringify([run.address, run.body])
+      const before = ran.get(key) ?? runsOf(false, 0)
       const { classic, module } = runsOf(run.module, run.times)
-      ran.set(run.address, {
+      ran.set(key, {
         address: run.address,
         text: run.body,
         classic: before.classic + classic,

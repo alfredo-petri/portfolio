@@ -170,12 +170,17 @@ const externalOf = (
       other.bytes === entry.bytes &&
       other.gzip === entry.gzip
   )
+  // Nothing but the bytes says what a module reads.
+  const isRead = every.every(
+    (other) => other.sha256 !== entry.sha256 || other.moduleTextSha256 === entry.moduleTextSha256
+  )
   return {
     address,
     from: entry.from.map(arrivalOf),
     received,
     textSha256: digest(entry.textSha256),
-    ...script(entry, isCount(received) && came),
+    moduleTextSha256: digest(entry.moduleTextSha256),
+    ...script(entry, isCount(received) && came && isRead),
   }
 }
 const declaredOf = ({ position, type, address }: DeclaredTag): DeclaredTag => {
@@ -183,7 +188,10 @@ const declaredOf = ({ position, type, address }: DeclaredTag): DeclaredTag => {
   return { position, type, address: publicAddress(address, [...DOCUMENTS, "bare"]) }
 }
 /** One of the files that arrived, and a single one: by its address, its way, its body and its code. */
-const arrivedOf = (external: readonly ExternalScript[], file: ArrivedFile): ArrivedFile => {
+const arrivedOf = (
+  external: readonly ExternalScript[],
+  file: ArrivedFile
+): { readonly told: ArrivedFile; readonly arrival: ExternalScript } => {
   const told = {
     address: arrivalOf(file.address),
     from: file.from.map(arrivalOf),
@@ -193,27 +201,30 @@ const arrivedOf = (external: readonly ExternalScript[], file: ArrivedFile): Arri
   const same = external.filter(({ address, from, sha256, textSha256 }) =>
     isDeepStrictEqual({ address, from, sha256, textSha256 }, told)
   )
-  if (same.length !== 1) throw wrongScript()
-  return told
+  const [arrival] = same
+  if (!arrival || same.length !== 1) throw wrongScript()
+  return { told, arrival }
 }
 const runOf =
   (external: readonly ExternalScript[]) =>
   ({ address, file, textSha256, classic, module }: FileRun): FileRun => {
     if (!isCount(classic) || !isCount(module) || classic + module === 0) throw wrongScript()
-    const told = { address: publicAddress(address, FILES), file: arrivedOf(external, file) }
+    const { told: ran, arrival } = arrivedOf(external, file)
+    const told = { address: publicAddress(address, FILES), file: ran }
     // The browser names a classic script by where its way began, and a module by where it ended.
     const { address: end, from } = told.file
     if (classic > 0 && !isSentTo(told.address, from[0] ?? end)) throw wrongScript()
     if (module > 0 && !isSentTo(told.address, end)) throw wrongScript()
-    // What ran is told apart from the file, and has to be the code of that file.
-    if (digest(textSha256) !== told.file.textSha256) throw wrongScript()
+    // What ran is told apart from the file, and has to be the code of that file in each mode that it ran.
+    if (classic > 0 && textSha256 !== arrival.textSha256) throw wrongScript()
+    if (module > 0 && textSha256 !== arrival.moduleTextSha256) throw wrongScript()
     return { ...told, textSha256, classic, module }
   }
 /** With the steps of the way of its file, in their order, each of them with what only the document knows. */
 const askedOf =
   (external: readonly ExternalScript[]) =>
   ({ way, file, times, ahead }: AskedFile): AskedFile => {
-    const told = arrivedOf(external, file)
+    const { told } = arrivedOf(external, file)
     const arrivals = [...told.from, told.address]
     if (way.length !== arrivals.length) throw wrongScript()
     if (!isCount(times) || !isCount(ahead) || times + ahead === 0) throw wrongScript()
@@ -278,9 +289,12 @@ const documentsOf = (
   }
   return told
 }
-/** A document tells each file once for each address that it had there. */
+/** A document tells each file once for each address and code that it had there. */
 const sameRun = (left: FileRun) => (right: FileRun) =>
-  isDeepStrictEqual([left.address, left.file], [right.address, right.file])
+  isDeepStrictEqual(
+    [left.address, left.file, left.textSha256],
+    [right.address, right.file, right.textSha256]
+  )
 const sameWay = (left: AskedFile) => (right: AskedFile) =>
   isDeepStrictEqual([left.way, left.file], [right.way, right.file])
 

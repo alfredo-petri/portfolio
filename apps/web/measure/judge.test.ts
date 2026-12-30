@@ -70,7 +70,8 @@ const own = (path: string) => addressOf("http://own", `http://own${path}`)
 const script = (
   name: string,
   sha256 = name.padEnd(64, "0").slice(0, 64),
-  textSha256 = sha256
+  textSha256 = sha256,
+  moduleTextSha256 = sha256
 ): ExternalScript => ({
   address: own(name),
   from: [],
@@ -79,12 +80,14 @@ const script = (
   gzip: 1000,
   sha256,
   textSha256,
+  moduleTextSha256,
 })
 const refOf = ({ address, from, sha256, textSha256 }: ExternalScript) => ({
   ...{ address, from, sha256, textSha256 },
 })
 const runOf = (script: ExternalScript, classic = 0, module = 1): FileRun => ({
-  ...{ address: script.address, file: refOf(script), textSha256: script.textSha256 },
+  ...{ address: script.address, file: refOf(script) },
+  textSha256: module > 0 ? script.moduleTextSha256 : script.textSha256,
   ...{ classic, module },
 })
 /** The request of a file that did not move, once. */
@@ -671,7 +674,8 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     const plain = script(name)
     for (const [change, other] of [
       ["text", script(name, plain.sha256, "9".repeat(64))],
-      ["bytes", script(name, "9".repeat(64), plain.textSha256)],
+      ["module", script(name, plain.sha256, plain.textSha256, "9".repeat(64))],
+      ["bytes", script(name, "9".repeat(64), plain.textSha256, plain.moduleTextSha256)],
     ] as const) {
       const files = FILES.map((file) =>
         file.address.sha256 === plain.address.sha256 ? other : file

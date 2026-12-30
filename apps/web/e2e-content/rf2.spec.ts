@@ -488,7 +488,13 @@ interface Late {
   readonly text: string
 }
 
-type Answer = string | { readonly moved: string } | Late
+/** An answer that says how to read it, which not every script obeys. */
+interface Encoded {
+  readonly charset: string
+  readonly text: string
+}
+
+type Answer = string | { readonly moved: string } | Late | Encoded
 /** One answer for each time that it is asked for, in each of the images. */
 interface Turns {
   readonly turns: readonly [real: readonly Answer[], test: readonly Answer[]]
@@ -526,7 +532,10 @@ const compare = async (
             ? { ...JS, "cache-control": "no-store" }
             : REUSED
         if (typeof file === "string") response.writeHead(200, type).end(file)
-        else if ("after" in file) {
+        else if ("charset" in file) {
+          const read = { "content-type": `text/javascript; charset=${file.charset}` }
+          response.writeHead(200, { ...type, ...read }).end(file.text)
+        } else if ("after" in file) {
           const answer = () => response.writeHead(200, type).end(file.text)
           if (file.after < Number.POSITIVE_INFINITY) setTimeout(answer, file.after)
         } else response.writeHead(302, { location: file.moved }).end()
@@ -2325,7 +2334,7 @@ test("does not guess which of two files with the same code ran", async ({ browse
       await import(run)
       ready()`
     )
-  const measure = (first: string, second: string) => {
+  const measure = (first: Answer, second: Answer) => {
     const turns = [first, second]
     return compare(browser, documentOf, ["/a.js /b.js", "/a.js /b.js"], {
       "/a.js": { moved: "/fresh-end.js" },
@@ -2335,22 +2344,45 @@ test("does not guess which of two files with the same code ran", async ({ browse
   }
   const endsOf = ({ external }: Rf2Sample) => external.filter(is("/fresh-end.js"))
   const marked = `\uFEFF${TOLD}`
-  for (const [first, second] of [
-    [TOLD, marked],
-    [marked, TOLD],
+  const accent = `${TOLD} /*é*/`
+  const [utf, latin] = ["utf-8", "windows-1252"].map((charset) => (text: string) => ({
+    ...{ charset, text },
+  }))
+  if (!utf || !latin) throw new Error("no charset")
+  for (const [first, second, code] of [
+    [TOLD, marked, TOLD],
+    [marked, TOLD, TOLD],
+    // A module is read in UTF-8, whatever its answer says, so none of these tells them apart.
+    [utf(accent), latin(accent), accent],
+    [latin(accent), utf(accent), accent],
+    [latin(accent), latin(accent), accent],
+    [utf(accent), utf(accent), accent],
+    [utf(accent), latin(`\uFEFF${accent}`), accent],
+    [utf(TOLD), latin(TOLD), TOLD],
   ] as const) {
     const { samples, judge } = await measure(first, second)
+    const name = JSON.stringify([first, second])
+    const bytes = [first, second].map((one) => (typeof one === "string" ? one : one.text))
     for (const sample of samples) {
-      expect(sample.unmeasured).toEqual(["untraced"])
+      // Neither of them has the run, and nothing else has to say that something is wrong.
+      expect(sample.unmeasured, name).toContain("untraced")
+      const [page] = sample.documents
+      expect(
+        page?.files.filter(({ file }) => is("/fresh-end.js")(file)),
+        name
+      ).toEqual([])
       const ends = endsOf(sample)
-      expect(ends.map(({ sha256 }) => sha256).toSorted()).toEqual(
-        [digest(TOLD), digest(marked)].toSorted()
+      expect(ends.map(({ sha256 }) => sha256).toSorted(), name).toEqual(
+        bytes.map(digest).toSorted()
       )
-      // The mark is not code, and the browser says that it ran the same.
-      expect(ends.map(({ textSha256 }) => textSha256)).toEqual([digest(TOLD), digest(TOLD)])
-      expect(ends.map(({ bytes }) => bytes).toSorted()).toEqual(
-        [Buffer.byteLength(TOLD), Buffer.byteLength(marked)].toSorted()
+      expect(ends.map((end) => end.bytes).toSorted(), name).toEqual(
+        bytes.map((one) => Buffer.byteLength(one)).toSorted()
       )
+      // The mark is not code, and the browser would run the same.
+      expect(
+        ends.map(({ moduleTextSha256 }) => moduleTextSha256),
+        name
+      ).toEqual([digest(code), digest(code)])
     }
     // If a collector had chosen any of them, in both images and without a word, the judge still asks.
     for (const from of ["/a.js", "/b.js"]) {
@@ -2358,21 +2390,37 @@ test("does not guess which of two files with the same code ran", async ({ browse
         const end = endsOf(sample).find((one) => one.from.some((address) => is(from)({ address })))
         const [page, ...frames] = sample.documents
         if (!end || !page) throw new Error("no file")
-        const { address, sha256, textSha256 } = end
+        const { address, sha256, textSha256, moduleTextSha256 } = end
         const file = { address, from: end.from, sha256, textSha256 }
-        const run = { address, file, textSha256, classic: 0, module: 1 }
+        const run = { address, file, textSha256: moduleTextSha256, classic: 0, module: 1 }
         const documents = [{ ...page, files: [...page.files, run] }, ...frames]
         return { ...sample, documents, unmeasured: [] }
       })
       const problems = judge(chosen).filter((problem) => /not known|only in/.test(problem))
-      expect(problems, from).toHaveLength(2)
+      expect(problems, `${name} ${from}`).toHaveLength(2)
       for (const problem of problems) expect(problem).toContain("the way of a run")
     }
   }
-  // With another code there is nothing to guess.
-  const other = await measure(`${TOLD} /*other*/`, TOLD)
-  expect([...other.problems, ...other.refused]).toEqual([])
-  expect(other.samples.map((sample) => endsOf(sample).length)).toEqual([2, 2])
+  // With another code there is nothing to guess, also when each answer says another charset. The code is
+  // the one that the browser says it ran, and it is of the second answer.
+  for (const [first, second] of [
+    [`${TOLD} /*other*/`, TOLD],
+    [utf(accent), latin(`${TOLD} /*ê*/`)],
+    [latin(accent), utf(`${TOLD} /*ê*/`)],
+  ] as const) {
+    const other = await measure(first, second)
+    expect([...other.problems, ...other.refused]).toEqual([])
+    const text = typeof second === "string" ? second : second.text
+    for (const sample of other.samples) {
+      expect(endsOf(sample)).toHaveLength(2)
+      const ran = sample.documents.flatMap(({ files }) =>
+        files.filter(({ file }) => is("/fresh-end.js")(file))
+      )
+      expect(ran.map(({ textSha256, file }) => [textSha256, file.sha256, file.from])).toEqual([
+        [digest(text), digest(text), [own("/b.js")]],
+      ])
+    }
+  }
 })
 
 test("tells what the browser read of each answer, and not only its bytes", async ({ browser }) => {
@@ -2426,6 +2474,48 @@ test("tells what the browser read of each answer, and not only its bytes", async
     read.map((text) => [text, 1])
   )
   expect(ran.every(({ file, textSha256 }) => file.textSha256 === textSha256)).toBe(true)
+
+  // The same file in both modes, once with another charset and once with a mark above it. Each run has its
+  // own code, and the module is always read in UTF-8.
+  const latin = { "content-type": "text/javascript; charset=windows-1252" }
+  for (const [body, title, classicCode, control] of [
+    [code, "3,true", code.replace("é", "Ã©"), "no-store"],
+    [`\uFEFF${code}`, "2,true", code, "no-store"],
+    // The module has what the browser kept of the classic one, and reads it in its own way.
+    [code, "3,true", code.replace("é", "Ã©"), "max-age=600"],
+  ] as const) {
+    const modes = await measure(
+      'await loaded("/file.js"); await import("/file.js"); ready()',
+      () => [200, { ...latin, "cache-control": control }, body]
+    )
+    const received = modes.files.map((one) => one.received)
+    expect(received, control).toEqual([modes.hits])
+    expect([modes.sample.page?.title, modes.sample.unmeasured], title).toEqual([title, []])
+    expect(modes.files, title).toHaveLength(1)
+    const [file] = modes.files
+    expect([file?.sha256, file?.textSha256, file?.moduleTextSha256], title).toEqual(
+      [body, classicCode, code].map(digest)
+    )
+    const runs = modes.sample.documents.flatMap(({ files }) =>
+      files.filter(({ file: own }) => is("/file.js")(own))
+    )
+    const codeOf = (mode: keyof Modes) =>
+      runs.filter((run) => run[mode] === 1).map(({ textSha256 }) => textSha256)
+    expect([codeOf("classic"), codeOf("module")], title).toEqual([
+      [digest(classicCode)],
+      [digest(code)],
+    ])
+  }
+
+  // What a module imports is in its own code too, and not in what its answer says.
+  const importing = await compare(
+    browser,
+    () => application("", '<script type="module" src="/entry.js"></script>', "ready()"),
+    ["", ""],
+    { "/entry.js": { charset: "windows-1252", text: 'import "/caf\u00e9.js"' } }
+  )
+  expect([...importing.problems, ...importing.refused]).toEqual([])
+  expect(importing.asked.every((paths) => paths.includes("/caf%C3%A9.js"))).toBe(true)
 
   // The third answer has no body, and two had come by then.
   const doubt = await measure(

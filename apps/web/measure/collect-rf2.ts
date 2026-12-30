@@ -259,7 +259,8 @@ export const collectRf2 = async (
           .map((file) => ({
             addresses: file.addresses,
             url: file.addresses.at(-1) ?? "",
-            text: file.text,
+            // Only a module has imports of its own.
+            text: file.moduleText,
             runs: runsIn(main, file),
           })),
         ...main.added.map(({ address, module, text: source }) => ({
@@ -342,6 +343,7 @@ export const collectRf2 = async (
         files.map(
           (file): ExternalScript => ({
             ...refOf(file),
+            moduleTextSha256: digestOf(file.moduleText),
             received: file.received,
             ...measured(file.body),
           })

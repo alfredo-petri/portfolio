@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { originsOf, surelyHad, unprovenOf } from "./script-origins.ts"
+import { moduleTextOf, originsOf, surelyHad, textOf, unprovenOf } from "./script-origins.ts"
 import type { ExecutedScript, RequestedScript } from "./watch-execution.ts"
 import type { DeclaredScript, ReceivedScript } from "./watch-scripts.ts"
 
@@ -35,6 +35,34 @@ const had = (
   surelyHad(executed, requested, declared).map((addresses) =>
     addresses?.map((address) => address.replace(FILE, "").replace(ORIGIN, ""))
   )
+
+describe("code of a body", () => {
+  it("is read by its mark or by its answer in a classic script, and always in UTF-8 in a module", () => {
+    const code = '"é"'
+    const plain = Buffer.from(code)
+    const marked = Buffer.from(`\uFEFF${code}`)
+    const wide = (mark: number[], body: Buffer) => Buffer.concat([Buffer.from(mark), body])
+    const little = Buffer.from(code, "utf16le")
+    const latin = "text/javascript; charset=windows-1252"
+    for (const [name, type, body, classic] of [
+      ["no charset", "text/javascript", plain, code],
+      ["UTF-8", "text/javascript; charset=utf-8", plain, code],
+      ["another charset", latin, plain, '"Ã©"'],
+      ["another charset in quotes", 'text/javascript;Charset="windows-1252"', plain, '"Ã©"'],
+      ["no known charset", "text/javascript; charset=nope", plain, code],
+      ["no answer", undefined, plain, code],
+      // What the file itself says is above what its answer does.
+      ["a mark and another charset", latin, marked, code],
+      ["the mark of UTF-16", latin, wide([0xff, 0xfe], little), code],
+      ["the other mark of UTF-16", latin, wide([0xfe, 0xff], Buffer.from(little).swap16()), code],
+    ] as const) {
+      expect(textOf(type, body), name).toBe(classic)
+    }
+    expect([plain, marked].map(moduleTextOf)).toEqual([code, code])
+    // The browser does not read a module in any other way, so that is not its code.
+    expect(moduleTextOf(wide([0xff, 0xfe], little))).not.toBe(code)
+  })
+})
 
 describe("address that a script surely had", () => {
   it("is the one that the browser says of a module, if its document asked for it", () => {
@@ -112,6 +140,11 @@ describe("address that a script surely had", () => {
       undefined,
       undefined,
     ])
+    // Two modules of the same code share its address, and the charset of an answer says nothing of them.
+    const accent = { body: Buffer.from("é"), text: "Ã©" }
+    expect(had([of("m#x", "é")], [asked("#x", "page", accent)])).toEqual([["#x"]])
+    expect(had([of("m#x", "Ã©")], [asked("#x", "page", accent)])).toEqual([undefined])
+    expect(had([of("c", "Ã©")], [asked("#x", "page", accent)])).toEqual([["#x"]])
     // A module that got another body from there is not that one.
     expect(had([of("m#x", "b")], [asked("#x", "page", a)])).toEqual([undefined])
   })
@@ -421,9 +454,10 @@ describe("ways that may explain a run", () => {
       { ...arrival(END), ...latin },
     ]
     const asking = [request(END, "one", utf), request(END, "two", latin)]
+    // Only a classic script obeys the charset of its answer.
     const runs = [
-      { ...module(END, "one"), text: utf.text },
-      { ...module(END, "two"), text: latin.text },
+      { ...classic(END, 1, "one"), text: utf.text },
+      { ...classic(END, 1, "two"), text: latin.text },
     ]
     for (const [arrived, executed] of [
       [received, runs],
@@ -458,6 +492,95 @@ describe("ways that may explain a run", () => {
         []
       ).untraced
     ).toBe(2)
+  })
+
+  it("are all the ones that a module reads alike, whatever each answer says of the same bytes", () => {
+    const body = Buffer.from('"é"')
+    const [utf, latin] = [
+      { body, text: '"é"' },
+      { body, text: '"Ã©"' },
+    ]
+    const marked = { body: Buffer.from('\uFEFF"é"'), text: '"é"' }
+    const told = { ...module(END), text: '"é"' }
+    for (const [name, first, second] of [
+      ["the first one says another charset", latin, utf],
+      ["the second one does", utf, latin],
+      ["both do", latin, latin],
+      ["another charset and a mark", latin, marked],
+    ] as const) {
+      const arrived = [
+        { ...arrival(a), ...first },
+        { ...arrival(b), ...second },
+      ]
+      // Also when the browser does not say that one of them was only made ready.
+      for (const ready of [a, `>${a}`]) {
+        const asking = [request(ready, "page", first), request(b, "page", second)]
+        for (const requested of [asking, asking.toReversed()]) {
+          expect(origins(arrived, requested, [told]), name).toEqual({ untraced: 1, ran: [[]] })
+        }
+      }
+      // Each in its document, the module is of the only one that it could be.
+      const apart = [request(a, "one", first), request(b, "two", second)]
+      const runs = ["one", "two"].map((document) => ({ ...told, document, frame: `${ORIGIN}/f` }))
+      expect(origins(arrived, apart, runs), name).toEqual({
+        ...{ untraced: 0, ran: [[], [`${a}: 0 1`], [`${b}: 0 1`]] },
+      })
+    }
+    // Code that is really another one is told apart, and what the header says is never what a module ran.
+    const other = { body: Buffer.from('"ê"'), text: '"Ãª"' }
+    const both = [
+      { ...arrival(a), ...latin },
+      { ...arrival(b), ...other },
+    ]
+    const asked = [request(a, "page", latin), request(b, "page", other)]
+    expect(origins(both, asked, [{ ...told, text: '"ê"' }])).toEqual({
+      ...{ untraced: 0, ran: [[`${b}: 0 1`]] },
+    })
+    expect(origins(both, asked, [{ ...told, text: latin.text }]).untraced).toBe(1)
+  })
+
+  it("keep apart what each mode read in the same file, at the same address", () => {
+    const latin = { body: Buffer.from('"é"'), text: '"Ã©"' }
+    const [asModule, asClassic] = [
+      { ...module(END), text: '"é"' },
+      { ...classic(END), text: latin.text },
+    ]
+    const arrived = [{ ...arrival(END), ...latin }]
+    const twice = [request(END, "page", latin), request(END, "page", latin)]
+    for (const executed of [
+      [asModule, asClassic],
+      [asClassic, asModule],
+    ]) {
+      const { page, untraced } = tracedOf(arrived, twice, executed)
+      expect(untraced).toBe(0)
+      const runs = [...page.files.values()].flatMap((byCode) => [...byCode.values()])
+      expect(
+        runs.map(({ text, classic: one, module: two }) => [text, one, two]).toSorted()
+      ).toEqual(
+        [
+          ['"é"', 0, 1],
+          ['"Ã©"', 1, 0],
+        ].toSorted()
+      )
+    }
+    // What one of them read is not what the other one ran.
+    expect(tracedOf(arrived, twice, [{ ...asModule, text: latin.text }]).untraced).toBe(1)
+    expect(tracedOf(arrived, twice, [{ ...asClassic, text: '"é"' }]).untraced).toBe(1)
+    // The classic run may have used any of the two requests, by the code that it read there.
+    const utf = { body: latin.body, text: '"é"' }
+    const ways = [
+      { ...arrival("/a.js /c.js"), ...latin },
+      { ...arrival("/a.js /d.js"), ...utf },
+    ]
+    const asked = [request("/a.js /c.js", "page", latin), request("/a.js /d.js", "frame", utf)]
+    const runs = [
+      { ...module("/c.js"), text: '"é"' },
+      { ...classic("/a.js"), text: latin.text },
+    ]
+    expect(tracedOf(ways, asked, runs).untraced).toBe(0)
+    const more = [...ways, { ...arrival("/b.js /c.js"), ...latin }]
+    const others = [...asked, request("/b.js /c.js", "frame", latin)]
+    expect(tracedOf(more, others, runs).untraced).toBe(1)
   })
 
   it("are only the ones of its document, when they leave no doubt", () => {

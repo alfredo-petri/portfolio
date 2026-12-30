@@ -19,7 +19,7 @@ const readDocuments = ({ external, declared, documents }: Rf2Sample) => {
       key: keyOf(file),
       addresses: [...file.from, file.address].map(labelOf),
       // By the code, as the browser tells what ran: its bytes only say which file it is.
-      body: file.textSha256,
+      code: { classic: file.textSha256, module: file.moduleTextSha256 },
     })
   )
   const fragments = new Set(

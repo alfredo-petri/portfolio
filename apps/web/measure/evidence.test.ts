@@ -66,19 +66,22 @@ const arrived = {
   textSha256: "b".repeat(64),
 }
 const moved = { ...arrived, from: [own("/b.js")] }
+// A module reads the same bytes in another way.
+const read = { ...arrived, moduleTextSha256: "c".repeat(64) }
 const run = {
   ...{ address: own("/a.js#x"), file: arrived, textSha256: arrived.textSha256 },
-  ...{ classic: 1, module: 1 },
+  ...{ classic: 1, module: 0 },
 }
+const asModule = { ...run, textSha256: read.moduleTextSha256, classic: 0, module: 1 }
 const way = { way: [own("/b.js#y"), own("/a.js#x")], file: moved, times: 2, ahead: 1 }
 const straight = { way: [own("/a.js#x")], file: arrived, times: 0, ahead: 1 }
 const rf2: Rf2Sample = {
   id: scenario.id,
   requestedUrl: URL_OF,
   external: [
-    { ...arrived, received: 1, ...size },
+    { ...read, received: 1, ...size },
     // The browser had kept it, and it came by another way.
-    { ...moved, received: 0, ...size },
+    { ...read, ...moved, received: 0, ...size },
   ],
   inline: [{ position: 0, type: "classic", runs: 1, ...size }],
   declared: [
@@ -88,7 +91,7 @@ const rf2: Rf2Sample = {
   documents: [
     {
       frame: null,
-      files: [run, { ...run, address: own("/a.js") }, { ...run, file: moved, classic: 0 }],
+      files: [run, asModule, { ...run, address: own("/a.js") }, { ...asModule, file: moved }],
       asked: [straight, way, { ...way, way: [own("/b.js#q"), own("/a.js")] }],
       added: [{ type: "module", address: NO_ADDRESS, ...size }],
     },

@@ -4,8 +4,11 @@
 /** A file that arrived, by the addresses that led to it on the network, ending in its own. */
 export interface Arrival {
   readonly addresses: readonly string[]
-  /** What the browser reads in it, as the text or as its digest, and never the bytes that came. */
-  readonly body: string
+  /**
+   * What the browser reads in it, as the text or as its digest, and never the bytes that came. It may read
+   * another code in each mode: only a classic script obeys the charset of its answer.
+   */
+  readonly code: Readonly<Record<"classic" | "module", string>>
 }
 /** How one document asked for a file: each address with its fragment, and how many times. */
 export interface Request<F extends Arrival> {
@@ -37,6 +40,7 @@ export interface Origin<F> {
   readonly start?: string
 }
 
+const codeOf = ({ code }: Arrival, module: boolean): string => (module ? code.module : code.classic)
 const endOf = (addresses: readonly string[], module: boolean): string | undefined =>
   module ? addresses.at(-1) : addresses[0]
 const waysOf = (requests: readonly Request<Arrival>[]): number =>
@@ -63,7 +67,7 @@ export const originOf = <F extends Arrival>(
 ): Origin<F> => {
   const { address, transport, module, body, times } = run
   const possible = files.filter(
-    (file) => file.body === body && endOf(file.addresses, module) === transport
+    (file) => codeOf(file, module) === body && endOf(file.addresses, module) === transport
   )
   const single = possible.length === 1 ? possible[0] : undefined
   const unknown: Origin<F> = single ? { file: single } : {}
@@ -72,15 +76,17 @@ export const originOf = <F extends Arrival>(
   if (module && sumOf(twins) !== 1) return unknown
 
   const own = requests.filter(
-    ({ file, way }) => file.body === body && endOf(way, module) === address
+    ({ file, way }) => codeOf(file, module) === body && endOf(way, module) === address
   )
   const [first] = own
   const start = module ? first?.way[0] : address
   const isShared = runs.some(
     (other) =>
       other.module !== module &&
-      other.body === body &&
-      own.some(({ way }) => endOf(way, other.module) === other.address)
+      own.some(
+        ({ file, way }) =>
+          codeOf(file, other.module) === other.body && endOf(way, other.module) === other.address
+      )
   )
   const isProven =
     own.every(({ file, ahead }) => file === first?.file && ahead === 0) &&

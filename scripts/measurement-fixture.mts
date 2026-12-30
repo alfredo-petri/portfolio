@@ -101,6 +101,7 @@ export const goodParts = (
             received: 1,
             ...bytes("a"),
             ...file("a"),
+            moduleTextSha256: file("a").textSha256,
           },
         ],
         inline: [{ position: 0, type: "classic", runs: 1, ...bytes("b") }],

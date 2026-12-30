@@ -163,10 +163,10 @@ const inlineKey = ({ position, type, bytes, sha256, runs }: InlineScript): strin
   `inline script ${position} (${type}, ${bytes} bytes, ${sha256}, ran ${runs} times)`
 const wayOf = (from: readonly ScriptAddress[]): string =>
   from.map((before) => `moved from ${labelOf(before)}, `).join("")
-/** The bytes that came, and the code that the browser reads in them. */
+/** The bytes that came, and the code that the browser reads in them, in a classic script and in a module. */
 const bodyOf = ({ sha256, textSha256 }: ArrivedFile): string => `${sha256}, read as ${textSha256}`
 const externalKey = ({ bytes, received, ...file }: ExternalScript): string =>
-  `file (${labelOf(file.address)}, ${wayOf(file.from)}${bytes} bytes, ${bodyOf(file)}, received ${received} times)`
+  `file (${labelOf(file.address)}, ${wayOf(file.from)}${bytes} bytes, ${bodyOf(file)} and in a module as ${file.moduleTextSha256}, received ${received} times)`
 const declaredKey = ({ position, type, address }: DeclaredTag): string =>
   `script tag ${position} (${type}, ${labelOf(address)})`
 const addedKey = ({ type, address, bytes, sha256 }: AddedScript): string =>
