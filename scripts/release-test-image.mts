@@ -25,19 +25,7 @@ export type TestImageState = ImageState & {
   transfer: { sha256: string; realSha256: string }
 }
 
-const prepare = async (args: ReadonlyMap<string, string>): Promise<void> => {
-  const required = (name: string): string => {
-    const value = args.get(name)
-    if (value === undefined) throw new Error(`--${name} is required`)
-    return value
-  }
-  const sha256 = required("sha256")
-  const { state, descriptorText, realSha256 } = await receiveTransfer({
-    directory: resolve(required("transfer")),
-    sha256,
-    attempt: required("attempt"),
-    current: readProducer(),
-  })
+const buildImage = (descriptorText: string): string => {
   const tag = `${TEST_CONTENT_IMAGE}:${uniqueName("measure")}`
   buildReleaseImages(
     { [TEST_CONTENT_IMAGE]: tag },
@@ -51,12 +39,41 @@ const prepare = async (args: ReadonlyMap<string, string>): Promise<void> => {
   if (!built || !testContentMark(built.Config.Labels ?? {})) {
     throw new Error("the built image does not have the mark of the test content")
   }
+  return built.Id
+}
+
+export const prepare = async (
+  args: ReadonlyMap<string, string>,
+  {
+    producer = readProducer,
+    receive = receiveTransfer,
+    build = buildImage,
+    write = writeFileSync,
+  } = {}
+): Promise<void> => {
+  const required = (name: string): string => {
+    const value = args.get(name)
+    if (!value) throw new Error(`--${name} is required`)
+    return value
+  }
+  // All of them before anything is loaded or built.
+  const sha256 = required("sha256")
+  const directory = resolve(required("transfer"))
+  const attempt = required("attempt")
+  const statePath = resolve(required("state"))
+  const { state, descriptorText, realSha256 } = await receive({
+    directory,
+    sha256,
+    attempt,
+    current: producer(),
+  })
+  const web = build(descriptorText)
   const prepared: TestImageState = {
     ...state,
-    images: { ...state.images, web: built.Id },
+    images: { ...state.images, web },
     transfer: { sha256, realSha256 },
   }
-  writeFileSync(resolve(required("state")), `${JSON.stringify(prepared, null, 2)}\n`)
+  write(statePath, `${JSON.stringify(prepared, null, 2)}\n`)
 }
 
 export const runTestImageE2E = async ({

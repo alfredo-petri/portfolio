@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { describe, it } from "node:test"
 
 import { withIsolatedImage } from "../apps/web/e2e-content/isolated-image.ts"
+import { prepare } from "./release-test-image.mts"
 
 const GIVEN = {
   PORTFOLIO_E2E_MODE: "isolated",
@@ -86,5 +87,49 @@ describe("address of the image with test content (CA-40)", () => {
       // What was given may have a password.
       assert.doesNotMatch(error.message, /secret|example\.com|45123/, name)
     }
+  })
+})
+
+describe("preparation of the image with test content (CA-40)", () => {
+  const ALL = { transfer: "/transfer", sha256: "sha256:a", attempt: "1", state: "/state.json" }
+  const prepareWith = async (args: Partial<Record<keyof typeof ALL, string>>) => {
+    const done: string[] = []
+    const does =
+      <T,>(name: string, value: T) =>
+      () => {
+        done.push(name)
+        return value
+      }
+    const given = new Map(Object.entries(args).filter(([, value]) => value !== undefined))
+    const error = await prepare(given, {
+      producer: does("producer", {} as never),
+      receive: does(
+        "receive",
+        Promise.resolve({ state: { images: {} }, descriptorText: "{}", realSha256: "b" } as never)
+      ),
+      build: does("build", "sha256:c"),
+      write: does("write", undefined),
+    }).then(
+      () => undefined,
+      (reason: unknown) => reason
+    )
+    return { done, error }
+  }
+
+  it("loads and builds nothing before every option is there", async () => {
+    for (const name of ["state", "transfer", "sha256", "attempt"] as const) {
+      for (const value of [undefined, ""]) {
+        const { done, error } = await prepareWith({ ...ALL, [name]: value })
+        assert.deepEqual(done, [], `${name} ${JSON.stringify(value)}`)
+        assert.ok(error instanceof Error)
+        assert.equal(error.message, `--${name} is required`)
+      }
+    }
+  })
+
+  it("receives, builds and only then writes, with all of them", async () => {
+    const { done, error } = await prepareWith(ALL)
+    assert.equal(error, undefined)
+    assert.deepEqual(done, ["producer", "receive", "build", "write"])
   })
 })
