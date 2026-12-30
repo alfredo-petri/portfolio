@@ -1,4 +1,8 @@
-import { describe, expect, it } from "vitest"
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { sitePages } from "../src/content/pages.ts"
 import { parseContent } from "../src/content/schema.ts"
@@ -6,6 +10,7 @@ import { ROUTE_IDS, type SitePages } from "../src/i18n/routes.ts"
 import { emptyContent, profileText } from "../src/test/content.ts"
 import { readTestContent } from "../src/test/test-content.ts"
 import { currentPlan } from "./current-plan.ts"
+import { failureOf, MeasurementError } from "./failures.ts"
 import { EXPECTATIONS, planOf, rumScenarios, RUNS, surfacePlan } from "./plan.ts"
 
 const NOW = new Date("2026-12-29T12:00:00Z")
@@ -126,5 +131,104 @@ describe("plan of the measurements (CA-35, CA-40)", () => {
     expect(() => planOf({ real: { ...REAL, contact: { en: "/contact" } }, test: TEST })).toThrow(
       /test content has no contact in en/
     )
+  })
+})
+
+describe("content that the plan cannot read", () => {
+  const SECRET = "SENTINEL-51d0aa"
+  const FILES = ["profile", "experience", "projects", "site"] as const
+  const SOURCES = [
+    ["real", "content"],
+    ["test", "test/content"],
+  ] as const
+  const roots: string[] = []
+  const copyOf = () => {
+    const app = mkdtempSync(join(tmpdir(), `portfolio-plan-${SECRET}-`))
+    roots.push(app)
+    for (const [, folder] of SOURCES) {
+      cpSync(resolve(import.meta.dirname, "..", folder), join(app, folder), { recursive: true })
+    }
+    return app
+  }
+  const caught = (run: () => unknown): unknown => {
+    try {
+      run()
+    } catch (error) {
+      return error
+    }
+    return undefined
+  }
+  const saidOf = (source: string) => `the ${source} content cannot be read to plan the pages`
+
+  afterEach(() => {
+    vi.doUnmock("../src/content/pages.ts")
+    vi.resetModules()
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+  })
+
+  it("is only told by where it is from, whatever the file and its failure are", () => {
+    for (const [source, folder] of SOURCES) {
+      for (const file of FILES) {
+        const app = copyOf()
+        const path = join(app, folder, `${file}.json`)
+        expect(currentPlan(app)).toEqual(currentPlan())
+        for (const [name, text] of [
+          ["another token", `{ "${SECRET}": ${SECRET} }`],
+          ["truncated", `{ "${SECRET}": "${SECRET}`],
+          ["empty", ""],
+          ["absent", undefined],
+        ] as const) {
+          if (text === undefined) rmSync(path)
+          else writeFileSync(path, text)
+          const error = caught(() => currentPlan(app))
+          expect(error, `${path} ${name}`).toBeInstanceOf(MeasurementError)
+          expect(failureOf(error), `${path} ${name}`).toBe(saidOf(source))
+          expect((error as Error).cause, `${path} ${name}`).toBeUndefined()
+        }
+      }
+    }
+  })
+
+  it("has only the pages that exist read, whatever else a valid file has", () => {
+    const app = copyOf()
+    for (const [, folder] of SOURCES) {
+      for (const file of FILES) writeFileSync(join(app, folder, `${file}.json`), `"${SECRET}"`)
+    }
+    // Only the home exists, and it needs no content. The builds validate the rest.
+    expect(currentPlan(app)).toEqual(currentPlan())
+  })
+
+  it("is told in the same way once a page reads a file of another form", async () => {
+    vi.resetModules()
+    vi.doMock("../src/content/pages.ts", async (original) => {
+      const pages = await original<{ sitePages: typeof sitePages }>()
+      return { ...pages, sitePages: (content: never) => pages.sitePages(content, ROUTE_IDS) }
+    })
+    const later = await import("./current-plan.ts")
+    const failures = await import("./failures.ts")
+    const shapes = {
+      profile: null,
+      experience: { some: SECRET },
+      projects: [{ [SECRET]: SECRET }],
+      site: { [SECRET]: SECRET },
+    }
+    for (const [source, folder] of SOURCES) {
+      const app = copyOf()
+      // The files are good, and what stops is that the plan does not know the other pages yet.
+      expect(() => later.currentPlan(app)).toThrow("has no expectation in the plan")
+      for (const file of FILES) {
+        const path = join(app, folder, `${file}.json`)
+        writeFileSync(path, JSON.stringify(shapes[file]))
+        const error = caught(() => later.currentPlan(app))
+        expect(failures.failureOf(error), `${source} ${file}`).toBe(saidOf(source))
+        expect((error as Error).cause).toBeUndefined()
+        cpSync(resolve(import.meta.dirname, "..", folder, `${file}.json`), path)
+      }
+    }
+  })
+
+  it("is not mixed with a plan that the pages themselves do not allow, which says what is missing", () => {
+    const error = caught(() => planOf({ real: { ...REAL, home: {} }, test: TEST }))
+    expect(failureOf(error)).toBe("home en is missing")
   })
 })

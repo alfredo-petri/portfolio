@@ -16,6 +16,7 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { parseArgs } from "node:util"
 
+import { failureOf, MeasurementError } from "../apps/web/measure/failures.ts"
 import {
   ADOPTION_REFERENCE,
   type RecoveryDispatch,
@@ -884,7 +885,7 @@ const main = async (args: string[]): Promise<boolean> => {
       let measured = ""
       try {
         const [, directory] = targets
-        if (!directory) throw new Error("verify needs the directory of the measurements")
+        if (!directory) throw new MeasurementError("verify needs the directory of the measurements")
         const { problems: own, report } = verifyMeasurements({
           directory: resolve(directory),
           needs,
@@ -893,7 +894,7 @@ const main = async (args: string[]): Promise<boolean> => {
         problems.push(...own)
         measured = report
       } catch (error) {
-        problems.push(`the measurements cannot be verified: ${errorText(error)}`)
+        problems.push(`the measurements cannot be verified: ${failureOf(error)}`)
       }
       const dispatch = process.env.GITHUB_EVENT_NAME === "workflow_dispatch"
       let baseRef: BaseRef | undefined

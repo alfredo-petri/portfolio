@@ -27,6 +27,12 @@ for (const key of Object.keys(process.env)) {
   if (key.startsWith("GIT_")) Reflect.deleteProperty(process.env, key)
 }
 
+// What a person or a runner may have, and that no fixture needs.
+const withoutSecrets = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
+  Object.fromEntries(
+    Object.entries(env).filter(([key]) => !/TOKEN|SECRET|PASSW|CREDENTIAL|_KEY$|_URL$/i.test(key))
+  )
+
 const REPO = "alfredo-petri/portfolio"
 const REPO_ID = 1157846958
 const MEASUREMENTS = ".git/measurements"
@@ -426,7 +432,7 @@ const runVerify = (
   const measured = measure(root)
   onTheWay()
   const env: NodeJS.ProcessEnv = {
-    ...cleanGitEnvironment(),
+    ...withoutSecrets(cleanGitEnvironment()),
     PATH: `${fake.bin}:${process.env.PATH ?? ""}`,
     FAKE_GH_DIR: fake.dir,
     GITHUB_REPOSITORY: REPO,
@@ -539,6 +545,92 @@ describe("CLI verify inventory provenance and recovery flows", () => {
         assert.match(result.combined, problem, name)
       }
       assert.equal(existsSync(published), false)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it("says only where a content that it cannot read is from, also after a job that failed", () => {
+    const secret = "SENTINEL-c4e7b2"
+    const root = copyRepository()
+    try {
+      const base = commit(root, "base")
+      const inventory = compileInventory(generateReports(root), {
+        repository: REPO,
+        commit: base,
+        tree: git(root, "rev-parse", "HEAD^{tree}").trim(),
+      })
+      const fake = fakeGh(root)
+      installArtifact(fake, { artifactId: 10, runId: 20, sha: base, inventory })
+      git(root, "commit", "--allow-empty", "--quiet", "-m", "successor")
+      assert.equal(existsSync(join(root, "node_modules")), false)
+      const needs = JSON.parse(readFileSync(join(root, "needs.json"), "utf8")) as object
+      writeFileSync(
+        join(root, "needs.json"),
+        JSON.stringify({ ...needs, static: { result: "failure" } })
+      )
+      const verify = (file?: string, text?: string, onTheWay: () => void = () => {}) => {
+        const summary = join(root, ".git/summary.md")
+        writeFileSync(summary, "")
+        const path = join(root, file ?? "apps/web/content/site.json")
+        const before = readFileSync(path)
+        const { status, stdout, stderr } = runVerify(
+          root,
+          fake,
+          { GITHUB_ACTIONS: "true", GITHUB_STEP_SUMMARY: summary },
+          () => {
+            onTheWay()
+            if (file === undefined) return
+            if (text === undefined) rmSync(path)
+            else writeFileSync(path, text)
+          }
+        )
+        writeFileSync(path, before)
+        const outputs = { stdout, stderr, summary: readFileSync(summary, "utf8") }
+        // Only whether each output has it, so that a failure here does not write it either.
+        const has = (part: string) =>
+          Object.entries(outputs).flatMap(([name, said]) => (said.includes(part) ? [name] : []))
+        return { status, has }
+      }
+      const every = ["stdout", "stderr", "summary"]
+      const good = verify()
+      assert.equal(good.status, 1)
+      assert.deepEqual(good.has("the job static ended as failure"), every)
+      assert.deepEqual(good.has("the measurements cannot be verified"), [])
+      assert.deepEqual(good.has("## RF1: 18 samples"), ["stdout", "summary"])
+
+      for (const [source, folder] of [
+        ["real", "apps/web/content"],
+        ["test", "apps/web/test/content"],
+      ] as const) {
+        for (const [name, text] of [
+          ["profile", `{ "${secret}": ${secret} }`],
+          ["experience", `[{ "${secret}": "${secret}`],
+          ["projects", undefined],
+          ["site", `${secret}\n::notice::${secret}`],
+        ] as const) {
+          const { status, has } = verify(`${folder}/${name}.json`, text)
+          const label = `${source} ${name}`
+          assert.equal(status, 1, label)
+          const said = `the measurements cannot be verified: the ${source} content cannot be read to plan the pages`
+          assert.deepEqual(has(said), every, label)
+          assert.deepEqual(has(`::error::${said}`), ["stderr"], label)
+          assert.deepEqual(has("the job static ended as failure"), every, label)
+          for (const part of [secret.slice(0, 8), `${name}.json`, folder, "JSON", "ENOENT"]) {
+            assert.deepEqual(has(part), [], `${label} repeats a part of it`)
+          }
+        }
+      }
+      // Any other error of the measurements, which the system tells with a path.
+      const other = verify(undefined, undefined, () => {
+        rmSync(join(root, MEASUREMENTS), { recursive: true })
+        writeFileSync(join(root, MEASUREMENTS), secret)
+      })
+      const unknown = "the measurements cannot be verified: it failed for another reason"
+      assert.deepEqual(other.has(unknown), every)
+      for (const part of [secret, "ENOTDIR", "scandir", MEASUREMENTS]) {
+        assert.deepEqual(other.has(part), [], "another error repeats a part of it")
+      }
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

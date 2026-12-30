@@ -11,6 +11,7 @@ import {
   type RouteId,
   type SitePages,
 } from "../src/i18n/routes.ts"
+import { MeasurementError } from "./failures.ts"
 
 /** The build without an adapter, and the two images. */
 export type Surface = "static" | "real" | "test"
@@ -70,7 +71,7 @@ const message = (locale: Locale, key: string): string => {
         typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined,
       MESSAGES[locale]
     )
-  if (typeof text !== "string") throw new Error(`no message ${key} in ${locale}`)
+  if (typeof text !== "string") throw new MeasurementError(`no message ${key} in ${locale}`)
   return text
 }
 
@@ -100,7 +101,8 @@ export const planOf = (
   const scenarios = (surface: Surface, themes: readonly Theme[]): Scenario[] =>
     delivered.flatMap((route) => {
       const expectation = expectations[route]
-      if (!expectation) throw new Error(`the page ${route} has no expectation in the plan`)
+      if (!expectation)
+        throw new MeasurementError(`the page ${route} has no expectation in the plan`)
       return LOCALES.flatMap((locale) => {
         const path = pagesOf[surface][route][locale]
         if (path === undefined) return []
@@ -125,12 +127,13 @@ export const planOf = (
     })
 
   for (const locale of LOCALES) {
-    if (pages.real.home[locale] === undefined) throw new Error(`home ${locale} is missing`)
+    if (pages.real.home[locale] === undefined)
+      throw new MeasurementError(`home ${locale} is missing`)
   }
   for (const route of delivered) {
     for (const locale of LOCALES) {
       if (pages.test[route][locale] === undefined) {
-        throw new Error(`the test content has no ${route} in ${locale}`)
+        throw new MeasurementError(`the test content has no ${route} in ${locale}`)
       }
     }
   }
@@ -158,7 +161,7 @@ export const rumScenarios = ({ rf1, rf2 }: Pick<Plan, "rf1" | "rf2">): readonly 
   for (const scenario of [...rf1, ...rf2]) {
     const known = states.get(scenario.id) ?? scenario
     if (!isDeepStrictEqual(known, scenario)) {
-      throw new Error(`the plan has another page with the name ${scenario.id}`)
+      throw new MeasurementError(`the plan has another page with the name ${scenario.id}`)
     }
     states.set(scenario.id, scenario)
   }
