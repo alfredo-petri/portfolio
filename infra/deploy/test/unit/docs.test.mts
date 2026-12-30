@@ -131,6 +131,17 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     }
     assert.match(cell, /`docker pull`/)
     assert.deepEqual(dockerCommands(cell, "web-x"), [])
+    // A refused rollback of the worker leaves the previous one draining, and nothing is promoted until
+    // all of them ended.
+    assert.match(
+      cell,
+      /worker[^|]*`draining`[^|]*`promotion_blocked_by_draining`[^|]*`retire\(worker\)` até `retired: true`[^|]*`promote\(\)`/
+    )
+    assert.doesNotMatch(cell, /aprovado\. `is not on this machine`/)
+    const [admitted = ""] =
+      /^\*\*Imagem admitida \(CA-40\):\*\*.*$/m.exec(readFileSync(GUIDE, "utf8")) ?? []
+    assert.match(admitted, /`rollback` da borda para slot em `draining`/)
+    assert.doesNotMatch(admitted, /`rollback` para slot em `draining`/)
   })
 
   it("uses in the example of deploy.json the Docker context of the units", () => {

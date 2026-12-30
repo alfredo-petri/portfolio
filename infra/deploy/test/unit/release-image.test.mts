@@ -278,6 +278,7 @@ const installed = async (
 
 const CHANGES = /^(create|start|stop|kill|rm|run) /
 const FAILED_CREATE = /this Docker creates nothing/
+const PROMOTION_BLOCKED = "promotion_blocked_by_draining"
 
 describe("the image that a promotion starts (CA-40)", () => {
   it("is refused by its own label, whatever the Compose file names, and a clean one goes on", async (t) => {
@@ -424,6 +425,15 @@ describe("the previous digest that a rollback starts again (CA-40)", () => {
       assert.deepEqual(after.b, before.b, "the active slot keeps its container and digest")
       const { state, digest, containerId } = after.a
       assert.deepEqual([state, digest, containerId], ["draining", PREVIOUS, "worker-previous"])
+
+      // Another digest does not go on either while it drains, whatever its image is.
+      const promoted = await run(["promote", "worker", REQUESTED])
+      assert.deepEqual([promoted.status, promoted.code], [1, PROMOTION_BLOCKED], promoted.message)
+      assert.deepEqual(await slotsOf("worker"), after)
+      assert.deepEqual(
+        calls().filter((call) => CHANGES.test(call)),
+        changes
+      )
       return { message, changes }
     }
     const [refused, clean] = await Promise.all([rollback(TEST_CONTENT), rollback({})])
@@ -434,6 +444,19 @@ describe("the previous digest that a rollback starts again (CA-40)", () => {
     assert.match(clean.changes[0] ?? "", /^create /)
     // What it cleans is what it tried to create, and nothing that runs.
     for (const change of clean.changes) assert.doesNotMatch(change, /worker-(?:active|previous)/)
+
+    // The way out of the guide: once the previous one ended, retire() lets the next one go on.
+    const world = newWorld()
+    addImage(world, "worker", REQUESTED)
+    const marked = addImage(world, "worker", PREVIOUS, TEST_CONTENT)
+    addContainer(world, "worker-previous", marked, "exited")
+    const ended = await installed(t, world, { drainingWorker: true })
+    assert.equal((await ended.run(["promote", "worker", REQUESTED])).code, PROMOTION_BLOCKED)
+    assert.equal((await ended.run(["retire", "worker"])).code, undefined)
+    assert.equal((await ended.slotsOf("worker")).a.state, "retired")
+    const next = await ended.run(["promote", "worker", REQUESTED])
+    assert.deepEqual([next.code, next.stage], ["deployment_failed", "startup"], next.message)
+    assert.match(next.message, FAILED_CREATE)
   })
 
   it("fails in the same stage for other reasons, which only the message tells", async (t) => {
