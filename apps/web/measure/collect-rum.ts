@@ -1,7 +1,7 @@
 import type { Browser } from "@playwright/test"
 
 import { RUM_ENDPOINT } from "../src/rum/contract.ts"
-import { untilAborted } from "./deadline.ts"
+import { type Deadline, deadlineIn, untilAborted } from "./deadline.ts"
 import type { RumProof } from "./samples.ts"
 
 const SEND_TIMEOUT_MS = 10_000
@@ -38,6 +38,8 @@ export const collectRum = async (
 ): Promise<RumProof> => {
   const { origin } = new URL(requestedUrl)
   const context = await browser.newContext({ ignoreHTTPSErrors: true })
+  let ended = false
+  let waiting: Deadline | undefined
   const visit = async (): Promise<RumProof> => {
     const sent: unknown[] = []
     let answered = () => {}
@@ -54,9 +56,10 @@ export const collectRum = async (
     const page = await context.newPage()
     await page.goto(requestedUrl, { waitUntil: "load" })
     await page.evaluate(() => window.dispatchEvent(new Event("pagehide")))
-    let timer: NodeJS.Timeout | undefined
-    await Promise.race([first, new Promise((resolve) => (timer = setTimeout(resolve, timeout)))])
-    clearTimeout(timer)
+    // The visit may still get here once it was interrupted, and nobody would end this wait.
+    if (ended) throw new Error("the measurement was interrupted")
+    waiting = deadlineIn(timeout)
+    await waiting.within(first)
     const resource = at(sent[0], "resourceSpans", 0)
     const about = at(resource, "resource", "attributes")
     const span = at(resource, "scopeSpans", 0, "spans", 0, "attributes")
@@ -71,6 +74,8 @@ export const collectRum = async (
   try {
     return await untilAborted(signal, visit())
   } finally {
+    ended = true
+    waiting?.stop()
     await context.close()
   }
 }

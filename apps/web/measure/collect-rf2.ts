@@ -6,9 +6,11 @@ import type { Browser } from "@playwright/test"
 import { deadlineIn, untilAborted } from "./deadline.ts"
 import { readPageState } from "./page-state.ts"
 import type { Theme } from "./plan.ts"
-import type { AddedScript, InlineScript, Rf2Sample, ScriptBytes } from "./samples.ts"
+import type { AddedScript, InlineScript, Rf2Sample, ScriptBytes, Unmeasured } from "./samples.ts"
+import { inertType, publicName } from "./script-names.ts"
+import { isFile, offsetOf, originsOf, parsedText } from "./script-origins.ts"
 import { runsAs, type ScriptTag, staticImportsOf } from "./scripts.ts"
-import { executionsOf, watchExecution } from "./watch-execution.ts"
+import { watchExecution } from "./watch-execution.ts"
 import { missingOf, watchScripts } from "./watch-scripts.ts"
 
 const START_TIMEOUT_MS = 30_000
@@ -32,6 +34,9 @@ interface Declared {
 /** What the received document asks for. Runs in the page, so it uses nothing outside its body. */
 function declaredScriptsOf(html: string): Declared {
   const parsed = new DOMParser().parseFromString(html, "text/html")
+  // One that is not valid stays as it is written, and is found nowhere.
+  const addressOf = (value: string) =>
+    URL.canParse(value, parsed.baseURI) ? new URL(value, parsed.baseURI).href : value
   const inline: (ScriptTag & { position: number; text: string })[] = []
   const tags: (ScriptTag & { url: string })[] = []
   // The browser that runs scripts does not read what is in a noscript.
@@ -46,7 +51,7 @@ function declaredScriptsOf(html: string): Declared {
     }
     const source = script.getAttribute("src")
     if (source === null) inline.push({ ...tag, position, text: script.textContent })
-    else tags.push({ ...tag, url: new URL(source, parsed.baseURI).href })
+    else tags.push({ ...tag, url: addressOf(source) })
   })
   const attributes = [
     ["astro-island", "component-url"],
@@ -57,10 +62,24 @@ function declaredScriptsOf(html: string): Declared {
   const modules = attributes.flatMap(([selector, name]) =>
     [...parsed.querySelectorAll(selector)].flatMap((element) => {
       const value = element.getAttribute(name)
-      return value ? [new URL(value, parsed.baseURI).href] : []
+      return value ? [addressOf(value)] : []
     })
   )
   return { inline, tags, modules, base: parsed.baseURI }
+}
+
+/**
+ * Which script of the document starts at each place, by its position among all of them, or -1. The
+ * browser reads the document only up to there: the last script is then the open one. Runs in the page.
+ */
+function scriptsAt(html: string, offsets: readonly number[]): number[] {
+  return offsets.map((offset) => {
+    const parsed = new DOMParser().parseFromString(html.slice(0, offset), "text/html")
+    const scripts = [...parsed.querySelectorAll("script")].filter(
+      (script) => script.closest("noscript") === null
+    )
+    return scripts.at(-1)?.textContent === "" ? scripts.length - 1 : -1
+  })
 }
 
 /** Ends when the planned islands started, or at the limit. Runs in the page. */
@@ -82,9 +101,6 @@ function islandsStarted(names: readonly string[], limit: number): Promise<void> 
 function nextFrame(): Promise<void> {
   return new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)))
 }
-
-const nameOf = (origin: string, address: string): string =>
-  address.startsWith(`${origin}/`) ? address.slice(origin.length) : address
 
 /**
  * Loads the page once in a new context and keeps the bodies that the browser received since before
@@ -112,14 +128,18 @@ export const collectRf2 = async (
     const scripts = watchScripts(context)
     const execution = await watchExecution(page)
     const response = await page.goto(requestedUrl, { waitUntil: "load", timeout: deadline.left() })
-    const html = response && (await deadline.within(response.text()))
+    const text = response && (await deadline.within(response.text()))
+    const html = text && parsedText(text)
     const declared = html && (await deadline.within(execution.evaluate(declaredScriptsOf, html)))
     if (!declared) throw new Error(`${requestedUrl} had no response in time`)
-    const needed = [
-      ...declared.tags.flatMap((tag) => (runsAs(tag) === null ? [] : [tag.url])),
+    const tags = declared.tags.flatMap(({ url, ...tag }) => {
+      const kind = runsAs(tag)
+      return kind === null ? [] : [{ address: url, module: kind === "module" }]
+    })
+    const modules = [
       ...declared.modules,
-      ...declared.inline.flatMap(({ text, ...tag }) =>
-        runsAs(tag) === "module" ? staticImportsOf(text, declared.base) : []
+      ...declared.inline.flatMap(({ text: source, ...tag }) =>
+        runsAs(tag) === "module" ? staticImportsOf(source, declared.base) : []
       ),
     ]
 
@@ -135,56 +155,72 @@ export const collectRf2 = async (
       await scripts.settled(ready)
     }
 
-    const { received, unfinished } = await scripts.collected(deadline)
+    const { received, unfinished } = await scripts.collected(deadline, execution.received)
     const state = (await deadline.within(execution.evaluate(readPageState))) ?? null
     const { origin } = new URL(requestedUrl)
+    const workers = (await deadline.within(execution.workers())) ?? (["process"] as const)
     const executed = await execution.executed(deadline)
-    const unmeasured = (await deadline.within(execution.workers())) ?? ["process"]
-    const written = declared.inline.flatMap(({ text, ...tag }, index) =>
-      runsAs(tag) === null ? [] : [{ text, index }]
+    const offsets = executed.map(({ main, address, line, column }) =>
+      main && isFile(address) && !scripts.has(address) ? (offsetOf(html, line, column) ?? 0) : 0
     )
-    const executions = executionsOf(
-      executed,
-      scripts.has,
-      written.map(({ text }) => text)
-    )
-    const inline = declared.inline.map(({ position, text, ...tag }, index) => ({
-      runs: runsAs(tag),
-      script: {
-        position,
-        type: runsAs(tag) ?? tag.type ?? "",
-        runs: executions.written[written.findIndex((entry) => entry.index === index)] ?? 0,
-        ...measured(Buffer.from(text)),
-      } satisfies InlineScript,
-    }))
-    // Its address may have what the page wrote in it, and the report must not.
-    const unread = executions.added.some(({ text }) => text === undefined)
+    const places = (await deadline.within(execution.evaluate(scriptsAt, html, offsets))) ?? []
+    const written = declared.inline.filter((tag) => runsAs(tag) !== null)
+    const { files, added, untraced, runsAt } = originsOf({
+      executed: executed.map((script, index) => ({ ...script, place: places[index] })),
+      received,
+      asked: scripts.has,
+      written,
+    })
+    const missing = missingOf(tags, modules, [
+      ...files,
+      ...added.map(({ address, text: source = "" }) => ({
+        addresses: [address],
+        url: address,
+        text: source,
+        runs: 1,
+      })),
+    ])
+    const inlineOf = ({
+      position,
+      text: source,
+      ...tag
+    }: Declared["inline"][number]): InlineScript => ({
+      position,
+      type: runsAs(tag) ?? inertType(tag.type),
+      runs: runsAt(position),
+      ...measured(Buffer.from(source)),
+    })
     return {
       id,
       requestedUrl,
-      external: received
-        .map(({ url, addresses, body }) => ({
-          name: nameOf(origin, url),
-          runs: executions.ofFile(addresses),
+      external: files
+        .map(({ url, received: times, runs, body }) => ({
+          name: publicName(origin, url),
+          received: times,
+          runs,
           ...measured(body),
         }))
-        .sort((left, right) => left.name.localeCompare(right.name)),
-      inline: inline.flatMap(({ runs, script }) => (runs === null ? [] : [script])),
-      added: executions.added
-        .flatMap(({ module, text }): AddedScript[] =>
-          text === undefined
-            ? []
-            : [{ type: module ? "module" : "classic", ...measured(Buffer.from(text)) }]
+        .sort(
+          (left, right) =>
+            left.name.localeCompare(right.name) || left.sha256.localeCompare(right.sha256)
+        ),
+      inline: written.map(inlineOf),
+      added: added
+        .map(
+          ({ module, text: source = "" }): AddedScript => ({
+            type: module ? "module" : "classic",
+            ...measured(Buffer.from(source)),
+          })
         )
         .sort((left, right) => left.sha256.localeCompare(right.sha256)),
-      inert: inline.flatMap(({ runs, script }) => (runs === null ? [script] : [])),
+      inert: declared.inline.filter((tag) => runsAs(tag) === null).map(inlineOf),
       missing: [
-        ...new Set([
-          ...[...missingOf(needed, received), ...unfinished].map((url) => nameOf(origin, url)),
-          ...(unread ? ["a script added by the page"] : []),
-        ]),
+        ...new Set([...missing, ...unfinished].map((address) => publicName(origin, address))),
       ].sort(),
-      unmeasured,
+      unmeasured: [
+        ...workers,
+        ...(untraced > 0 ? (["untraced"] as const) : []),
+      ] satisfies Unmeasured[],
       page: state,
     }
   }

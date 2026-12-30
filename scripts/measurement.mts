@@ -9,7 +9,13 @@ import { currentPlan } from "../apps/web/measure/current-plan.ts"
 import { problemsOf } from "../apps/web/measure/judge.ts"
 import type { Surface } from "../apps/web/measure/plan.ts"
 import { reportOf } from "../apps/web/measure/report.ts"
-import type { Rf1Sample, Rf2Sample, RumProof } from "../apps/web/measure/samples.ts"
+import {
+  type Rf1Sample,
+  type Rf2Sample,
+  type RumProof,
+  UNMEASURED,
+} from "../apps/web/measure/samples.ts"
+import { INERT_TYPES, isFileName, isScriptName } from "../apps/web/measure/script-names.ts"
 import { sha256Digest, SHA256_PATTERN } from "./release-descriptor.mts"
 
 const ROOT = resolve(import.meta.dirname, "..")
@@ -40,7 +46,7 @@ export type Subject =
     }
 
 export type MeasurementPart = {
-  version: 3
+  version: 4
   subject: Subject
   producer: Producer
   base: string
@@ -109,14 +115,33 @@ const isBytes = (value: unknown): boolean =>
   /^[0-9a-f]{64}$/.test(value.sha256)
 const isList = (value: unknown, item: (entry: unknown) => boolean): boolean =>
   Array.isArray(value) && value.every(item)
+const isOneOf = (value: unknown, known: readonly string[]): boolean =>
+  typeof value === "string" && known.includes(value)
+const RUNNABLE = ["classic", "module"]
+// Only names of the closed forms: what a page writes in an address must not reach the log.
+const isExternal = (value: unknown): boolean =>
+  isBytes(value) &&
+  isRecord(value) &&
+  isCount(value.received) &&
+  value.received > 0 &&
+  isCount(value.runs) &&
+  typeof value.name === "string" &&
+  isFileName(value.name)
+// A script of the document runs once, or not at all.
 const isInline = (value: unknown): boolean =>
   isBytes(value) &&
   isRecord(value) &&
   isCount(value.position) &&
-  isCount(value.runs) &&
-  typeof value.type === "string"
+  (value.runs === 0 || value.runs === 1) &&
+  isOneOf(value.type, RUNNABLE)
+const isInert = (value: unknown): boolean =>
+  isBytes(value) &&
+  isRecord(value) &&
+  isCount(value.position) &&
+  value.runs === 0 &&
+  isOneOf(value.type, INERT_TYPES)
 const isAdded = (value: unknown): boolean =>
-  isBytes(value) && isRecord(value) && (value.type === "classic" || value.type === "module")
+  isBytes(value) && isRecord(value) && isOneOf(value.type, RUNNABLE)
 
 // Only the form: the judge says if the values pass, and it can say so of any value that has it.
 const isRf1 = (value: unknown): boolean =>
@@ -127,16 +152,12 @@ const isRf1 = (value: unknown): boolean =>
 const isRf2 = (value: unknown): boolean =>
   isRecord(value) &&
   typeof value.id === "string" &&
-  isList(
-    value.external,
-    (entry) =>
-      isBytes(entry) && isRecord(entry) && isCount(entry.runs) && typeof entry.name === "string"
-  ) &&
+  isList(value.external, isExternal) &&
   isList(value.inline, isInline) &&
   isList(value.added, isAdded) &&
-  isList(value.inert, isInline) &&
-  isList(value.missing, (entry) => typeof entry === "string") &&
-  isList(value.unmeasured, (entry) => typeof entry === "string")
+  isList(value.inert, isInert) &&
+  isList(value.missing, (entry) => typeof entry === "string" && isScriptName(entry)) &&
+  isList(value.unmeasured, (entry) => isOneOf(entry, Object.keys(UNMEASURED)))
 
 const isRum = (value: unknown): boolean =>
   isRecord(value) &&
@@ -146,7 +167,7 @@ const isRum = (value: unknown): boolean =>
 const parsePart = (text: string, surface: Surface): MeasurementPart => {
   const value = JSON.parse(text) as unknown
   const keys = ["version", "subject", "producer", "base", "environment", "rf1", "rf2", "rum"]
-  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 3) {
+  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 4) {
     throw new Error("is not a measurement")
   }
   const { subject, producer, base, environment, rf1, rf2, rum } = value

@@ -1,13 +1,21 @@
 import type { BrowserContext, Request, Response } from "@playwright/test"
 
 import type { Deadline } from "./deadline.ts"
+import { isFile, withoutHash } from "./script-origins.ts"
 import { runsAs, staticImportsOf } from "./scripts.ts"
 
-export interface ReceivedScript {
+export interface ReceivedBody {
+  readonly body: Buffer
+  /** Whether the browser already had it, and nothing arrived. */
+  readonly kept: boolean
+}
+
+export interface ReceivedScript extends ReceivedBody {
   readonly url: string
   /** The address that was asked for and the ones that it was sent to, ending in `url`. */
   readonly addresses: readonly string[]
-  readonly body: Buffer
+  /** The body as the browser reads it. */
+  readonly text: string
 }
 
 const isJavaScript = (response: Response): boolean =>
@@ -23,14 +31,22 @@ const addressesOf = (request: Request): string[] => {
   return [...(before ? addressesOf(before) : []), request.url()]
 }
 
-const isFile = (address: string): boolean => /^https?:/i.test(address)
-const withoutHash = (address: string): string => address.replace(/#.*$/, "")
+const textOf = (response: Response, body: Buffer): string => {
+  const charset = /;\s*charset="?([^\s;"]+)/i.exec(response.headers()["content-type"] ?? "")?.[1]
+  try {
+    return new TextDecoder(charset).decode(body)
+  } catch {
+    return new TextDecoder().decode(body)
+  }
+}
 
 /** The scripts of a context, since before its first page. */
 export const watchScripts = (context: Pick<BrowserContext, "on">) => {
   const asked = new Set<Request>()
   const pending = new Set<Request>()
-  const bodies = new Map<Request, Promise<Buffer>>()
+  const answers = new Map<Request, Response>()
+  /** Answered without a body, because the browser has the one that came before. */
+  const unchanged = new Set<Request>()
   let wake = () => {}
   // One with a `data:` or `blob:` address has no file, and shows when it runs.
   const isScript = (request: Request) =>
@@ -45,11 +61,10 @@ export const watchScripts = (context: Pick<BrowserContext, "on">) => {
   })
   context.on("response", (response) => {
     const request = response.request()
-    if (!isScript(request) || !isJavaScript(response)) return
-    const body = response.body()
-    // Read later, and closing the page makes the ones that did not end fail.
-    body.catch(() => undefined)
-    bodies.set(request, body)
+    if (!isScript(request)) return
+    if (response.status() === 304) unchanged.add(request)
+    if (!isJavaScript(response)) return
+    answers.set(request, response)
   })
   context.on("requestfinished", finish)
   context.on("requestfailed", finish)
@@ -63,46 +78,90 @@ export const watchScripts = (context: Pick<BrowserContext, "on">) => {
         await deadline.within(new Promise<void>((resolve) => (wake = resolve)))
       }
     },
-    /** The ones that arrived in full, and the addresses of all the others that the page asked for. */
+    /**
+     * The ones that arrived in full, and the addresses of all the others that the page asked for.
+     * `read` gives the body of one of the requests for an address, counted from 0.
+     */
     collected: async (
-      deadline: Deadline
+      deadline: Deadline,
+      read: (address: string, turn: number) => Promise<ReceivedBody | undefined>
     ): Promise<{ received: ReceivedScript[]; unfinished: string[] }> => {
       const received: ReceivedScript[] = []
       const unfinished: string[] = []
+      const turns = new Map<string, number>()
       for (const request of asked) {
+        const address = withoutHash(request.url())
+        const turn = turns.get(address) ?? 0
+        turns.set(address, turn + 1)
         // Its own answer was only the way to the next one.
         if (request.redirectedTo()) continue
-        const body = await deadline.within(
-          (bodies.get(request) ?? Promise.resolve(undefined)).catch(() => undefined)
+        const before = received.some(({ addresses }) =>
+          addresses.map(withoutHash).includes(address)
         )
-        if (body === undefined) unfinished.push(request.url())
-        else received.push({ url: request.url(), addresses: addressesOf(request), body })
+        if (unchanged.has(request) && before) continue
+        const answer = answers.get(request)
+        const found = answer && (await deadline.within(read(address, turn)))
+        if (!answer || !found) unfinished.push(request.url())
+        else {
+          const text = textOf(answer, found.body)
+          received.push({ url: request.url(), addresses: addressesOf(request), text, ...found })
+        }
       }
       return { received, unfinished }
     },
   }
 }
 
-/** The scripts that have to be there: the needed ones and, for each one, what it imports. */
+/** A script tag of the document that the browser has to run. */
+export interface DeclaredScript {
+  readonly address: string
+  readonly module: boolean
+}
+
+/**
+ * What has to be there and is not: the needed modules, what each one imports, and the declared scripts
+ * that did not run as many times as the document has them. `sources` has what was found by address, and
+ * a module runs once however many times it is declared.
+ */
 export const missingOf = (
-  needed: readonly string[],
-  received: readonly ReceivedScript[]
+  declared: readonly DeclaredScript[],
+  modules: readonly string[],
+  sources: readonly {
+    readonly addresses: Iterable<string>
+    /** Where its own imports start. */
+    readonly url: string
+    readonly text: string
+    readonly runs: number
+  }[]
 ): string[] => {
-  const found = new Map(
-    received.flatMap((script) =>
-      script.addresses.map((address) => [withoutHash(address), script] as const)
-    )
-  )
-  const seen = new Set<string>()
-  const visit = (address: string) => {
-    // The part after it is never asked for.
-    const url = withoutHash(address)
-    if (seen.has(url)) return
-    seen.add(url)
-    const script = found.get(url)
-    // From where the script was found, which a redirect may have changed.
-    if (script) staticImportsOf(script.body.toString("utf8"), script.url).forEach(visit)
+  const found = new Map<string, (typeof sources)[number][]>()
+  for (const source of sources) {
+    for (const address of new Set([...source.addresses].map(withoutHash))) {
+      found.set(address, [...(found.get(address) ?? []), source])
+    }
   }
-  needed.forEach(visit)
-  return [...seen].filter((url) => !found.has(url))
+  const seen = new Set<string>()
+  const visit = (value: string) => {
+    const address = withoutHash(value)
+    if (seen.has(address)) return
+    seen.add(address)
+    // From where the script was found, which a redirect may have changed.
+    for (const { text, url } of found.get(address) ?? []) staticImportsOf(text, url).forEach(visit)
+  }
+  for (const { address } of declared) visit(address)
+  modules.forEach(visit)
+
+  const wanted = new Map<string, number>()
+  for (const { address: value, module } of declared) {
+    const address = withoutHash(value)
+    wanted.set(
+      address,
+      module ? Math.max(wanted.get(address) ?? 0, 1) : (wanted.get(address) ?? 0) + 1
+    )
+  }
+  const ran = (address: string) =>
+    (found.get(address) ?? []).reduce((total, { runs }) => total + runs, 0)
+  return [...seen].filter(
+    (address) => !found.has(address) || ran(address) < (wanted.get(address) ?? 0)
+  )
 }

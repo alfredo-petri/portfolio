@@ -8,6 +8,7 @@ import {
   type Rf1Sample,
   type Rf2Sample,
   type RumProof,
+  UNMEASURED,
 } from "./samples.ts"
 
 export const LIGHTHOUSE_VERSION = "12.8.2"
@@ -93,7 +94,10 @@ const rf1Problems = (
 }
 
 export const gzipTotal = ({ external, inline, added }: Rf2Sample): number =>
-  [...external, ...inline, ...added].reduce((total, { gzip }) => total + gzip, 0)
+  [...inline, ...added].reduce(
+    (total, { gzip }) => total + gzip,
+    external.reduce((total, { gzip, received }) => total + gzip * received, 0)
+  )
 
 const RUM_CLIENT = /^\/_astro\/rum-client\.[0-9a-f]{10}\.js$/
 
@@ -106,13 +110,15 @@ const rf2Problems = (
   const url = urlOf(bases, scenario)
   const total = gzipTotal(sample)
   const budget = RF2_BUDGETS[scenario.route]
-  const rum = sample.external.filter(({ name }) => RUM_CLIENT.test(name)).length
+  const rum = sample.external
+    .filter(({ name }) => RUM_CLIENT.test(name))
+    .reduce((times, { received }) => times + received, 0)
   return [
     ...(sample.requestedUrl === url
       ? []
       : [`it measured ${sample.requestedUrl} instead of ${url}`]),
-    ...sample.missing.map((name) => `${name} did not load`),
-    ...sample.unmeasured.map((kind) => `a ${kind} started, and what it ran was not measured`),
+    ...sample.missing.map((name) => `${name} did not load or run`),
+    ...sample.unmeasured.map((kind) => UNMEASURED[kind]),
     ...(rum === 1 ? [] : [`the RUM was loaded ${rum} times instead of 1`]),
     ...(total <= budget ? [] : [`${total} bytes of JavaScript, above the budget of ${budget}`]),
     ...pageProblems(sample.page, scenario, url, builds),
@@ -126,7 +132,8 @@ const addedKey = ({ type, bytes, sha256 }: AddedScript): string =>
   `script added by the page (${type}, ${bytes} bytes, ${sha256})`
 const scriptKeys = ({ external, inline, added }: Rf2Sample): string[] => [
   ...external.map(
-    ({ name, bytes, sha256, runs }) => `${name} (${bytes} bytes, ${sha256}, ran ${runs} times)`
+    ({ name, bytes, sha256, received, runs }) =>
+      `${name} (${bytes} bytes, ${sha256}, received ${received} times, ran ${runs} times)`
   ),
   ...inline.map(inlineKey),
   ...added.map(addedKey),

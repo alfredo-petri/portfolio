@@ -21,7 +21,7 @@ const bytes = (gzip: number) => ({ bytes: 1, gzip, sha256: "a".repeat(64) })
 const rf2: Rf2Sample = {
   id: "real home en light",
   requestedUrl: "http://127.0.0.1:1/",
-  external: [{ name: "/_astro/a.js", runs: 1, ...bytes(100) }],
+  external: [{ name: "/_astro/a.js", received: 1, runs: 1, ...bytes(100) }],
   inline: [{ position: 0, type: "classic", runs: 1, ...bytes(20) }],
   added: [{ type: "classic", ...bytes(3) }],
   inert: [{ position: 1, type: "application/ld+json", runs: 0, ...bytes(7) }],

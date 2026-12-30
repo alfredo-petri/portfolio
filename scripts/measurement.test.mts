@@ -184,15 +184,13 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         for (const surface of ["real", "test"] as const) {
           parts[surface].rf2 = parts[surface].rf2.map((sample): Sample => {
             const sha256 = "a".repeat(64)
+            const size = { bytes: 9, gzip: 3, sha256 }
             const entry = {
-              name: "/x.js",
-              position: 1,
-              runs: 1,
-              type: "classic",
-              bytes: 9,
-              gzip: 3,
-              sha256,
-            }
+              external: { name: "/x.js", received: 1, runs: 1, ...size },
+              inline: { position: 1, runs: 1, type: "classic", ...size },
+              inert: { position: 1, runs: 0, type: "application/json", ...size },
+              added: { type: "classic", ...size },
+            }[key]
             return { ...sample, [key]: [...sample[key], { ...entry, ...values }] }
           })
         }
@@ -225,7 +223,62 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         assert.match(change(key, { position })[0] ?? "", /has a sample that is not one/)
       }
     }
-    assert.match(change("added", { type: "text/plain" })[0] ?? "", /has a sample that is not one/)
+    const refused = /has a sample that is not one/
+    for (const received of [0, -1, 1.5, "1", null]) {
+      assert.match(change("external", { received })[0] ?? "", refused)
+    }
+    for (const [key, runs] of [
+      ["inline", 2],
+      ["inert", 1],
+    ] as const) {
+      assert.match(change(key, { runs })[0] ?? "", refused)
+    }
+    for (const [key, type] of [
+      ["added", "text/plain"],
+      ["inline", "application/json"],
+      ["inert", "classic"],
+    ] as const) {
+      assert.match(change(key, { type })[0] ?? "", refused)
+    }
+  })
+
+  it("refuse a name that a page could have written, without repeating it", (t) => {
+    const secret = "SENTINEL-7c1e90"
+    const digest = `(sha256:${"a".repeat(64)})`
+    const renamed = (change: Partial<Record<"name" | "missing" | "unmeasured" | "type", string>>) =>
+      check(t, ({ real }) => {
+        real.rf2 = real.rf2.map((sample) => ({
+          ...sample,
+          ...(change.missing === undefined ? {} : { missing: [change.missing] }),
+          ...(change.unmeasured === undefined ? {} : { unmeasured: [change.unmeasured as never] }),
+          external: sample.external.map((entry) => ({ ...entry, name: change.name ?? entry.name })),
+          inline: sample.inline.map((entry) => ({ ...entry, type: change.type ?? entry.type })),
+        }))
+      })
+    for (const change of [
+      { name: `data:text/javascript,${secret}` },
+      { name: `/x.js?key=${secret}` },
+      { name: `a data script ${digest}` },
+      { missing: `data:text/javascript,${secret}` },
+      { missing: secret },
+      { missing: `https://user:${secret}@example.com/x.js` },
+      { unmeasured: secret },
+      { type: secret },
+    ]) {
+      const { problems, report } = renamed(change)
+      assert.equal(problems[0], "measurement of the real pages has a sample that is not one")
+      assert.doesNotMatch(problems.join() + report, /SENTINEL/)
+    }
+    // The closed forms are read, and judged.
+    for (const missing of [
+      "/x.js",
+      `/x.js ${digest}`,
+      `a data script ${digest}`,
+      "a blob script",
+    ]) {
+      const { problems } = renamed({ missing })
+      assert.equal(problems[0], `RF2 real home en light: ${missing} did not load or run`)
+    }
   })
 
   it("prove the RUM with the build of the checkout, or with the one of the images", (t) => {

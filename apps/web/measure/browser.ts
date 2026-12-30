@@ -59,24 +59,25 @@ export const openBrowser = async (
     clearTimeout(timer)
     rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
+  let limit: NodeJS.Timeout | undefined
   try {
     const started = new Promise<number>((resolve, reject) => {
       let output = ""
       const fail = (reason: string) => reject(new Error(`the browser ${reason}: ${output.trim()}`))
-      const timer = setTimeout(() => fail("did not start in time"), START_TIMEOUT_MS)
+      limit = setTimeout(() => fail("did not start in time"), START_TIMEOUT_MS)
       child.once("error", reject)
       child.once("close", () => fail("exited before it was ready"))
       child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
         output = (output + chunk).slice(-4000)
         const found = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(output)?.[1]
-        if (!found) return
-        clearTimeout(timer)
-        resolve(Number(found))
+        if (found) resolve(Number(found))
       })
     })
     return { port: await untilAborted(signal, started), close }
   } catch (error) {
     await close()
     throw error
+  } finally {
+    clearTimeout(limit)
   }
 }

@@ -23,10 +23,14 @@ export interface ScriptBytes {
   readonly sha256: string
 }
 /**
- * `name` is the whole path, with the hash of the file. The browser may run several times what it
- * received once: only the bytes count in the budget, and `runs` in the comparison.
+ * `name` is the whole path, with the hash of the file. The budget counts each body that arrived, and not
+ * one that the browser had kept. `runs` only counts in the comparison.
  */
-export type ExternalScript = ScriptBytes & { readonly name: string; readonly runs: number }
+export type ExternalScript = ScriptBytes & {
+  readonly name: string
+  readonly received: number
+  readonly runs: number
+}
 /** `position` counts every script of the page, so a change of order shows. */
 export type InlineScript = ScriptBytes & {
   readonly position: number
@@ -38,6 +42,16 @@ export type InlineScript = ScriptBytes & {
 /** Code that ran without a file or a place in the document, such as a script that another one inserts. */
 export type AddedScript = ScriptBytes & { readonly type: "classic" | "module" }
 
+/** What the measurement cannot tell, and how the report says it. */
+export const UNMEASURED = {
+  worker: "a worker started, and what it ran was not measured",
+  "shared worker": "a shared worker started, and what it ran was not measured",
+  "service worker": "a service worker started, and what it ran was not measured",
+  process: "the workers of the page are not known",
+  untraced: "a script ran or arrived, and its origin is not known",
+} as const
+export type Unmeasured = keyof typeof UNMEASURED
+
 /** One load in a clean context: the bodies that the browser received, and no other request. */
 export interface Rf2Sample {
   readonly id: string
@@ -47,10 +61,10 @@ export interface Rf2Sample {
   readonly added: readonly AddedScript[]
   /** JSON-LD and other data blocks, which never run. */
   readonly inert: readonly InlineScript[]
-  /** Scripts that the page or another script needs, and that did not arrive as JavaScript. */
+  /** Scripts that the page or another script needs, and that did not arrive as JavaScript or run. */
   readonly missing: readonly string[]
-  /** Kinds of worker that started: what runs in them is not in any list. */
-  readonly unmeasured: readonly string[]
+  /** What ran and is in no list. Any of them refuses the sample. */
+  readonly unmeasured: readonly Unmeasured[]
   readonly page: PageState | null
 }
 

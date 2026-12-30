@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from "vitest"
+import type { Browser } from "@playwright/test"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { collectSamples, type COLLECTORS } from "./collect.ts"
+import { collectRum } from "./collect-rum.ts"
 import { currentPlan } from "./current-plan.ts"
 import { surfacePlan } from "./plan.ts"
 
@@ -83,5 +85,78 @@ describe("collection of the samples", () => {
     const { rf1, rf2, rum } = await collectSamples(plan, urlOf, control.signal, failing)
     expect([rf1.length, rf2.length, rum.length]).toEqual([6, 0, 2])
     expect(read).toHaveLength(8)
+  })
+})
+
+describe("wait for what the RUM sends", () => {
+  afterEach(() => vi.useRealTimers())
+
+  /** A browser that opens nothing: its page only says when it was left. */
+  const page = (left: () => Promise<void>) => {
+    let answer: (() => Promise<void>) | undefined
+    const close = vi.fn(() => Promise.resolve())
+    const route = {
+      request: () => ({
+        url: () => "http://127.0.0.1:1/rum/v1/traces",
+        method: () => "POST",
+        postDataJSON: () => ({}),
+      }),
+      fulfill: () => Promise.resolve(),
+    }
+    const browser = {
+      newContext: () =>
+        Promise.resolve({
+          route: (_: string, handle: (value: typeof route) => Promise<void>) => {
+            answer = () => handle(route)
+            return Promise.resolve()
+          },
+          newPage: () =>
+            Promise.resolve({ goto: () => Promise.resolve(null), evaluate: () => left() }),
+          close,
+        }),
+    } as unknown as Browser
+    return { browser, close, send: () => answer?.() }
+  }
+  const tick = async () => {
+    for (let turn = 0; turn < 20; turn++) await Promise.resolve()
+  }
+
+  it("ends with it, at its limit or with an interruption, and leaves no timer", async () => {
+    vi.useFakeTimers()
+    const sending = page(() => Promise.resolve(sending.send()))
+    expect((await collectRum(sending.browser, "x", urlOf())).sent).toBe(1)
+    expect(vi.getTimerCount(), "sent").toBe(0)
+
+    const silent = page(() => Promise.resolve())
+    const waiting = collectRum(silent.browser, "x", urlOf(), undefined, 1_000)
+    await tick()
+    expect(vi.getTimerCount(), "waiting").toBe(1)
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect((await waiting).sent).toBe(0)
+    expect(vi.getTimerCount(), "at the limit").toBe(0)
+
+    const control = new AbortController()
+    const stopped = page(() => Promise.resolve())
+    const interrupted = collectRum(stopped.browser, "x", urlOf(), control.signal)
+    interrupted.catch(() => undefined)
+    await tick()
+    expect(vi.getTimerCount(), "waiting again").toBe(1)
+    control.abort("SIGTERM")
+    await expect(interrupted).rejects.toThrow("the measurement was interrupted")
+    expect(vi.getTimerCount(), "interrupted").toBe(0)
+
+    // The page answers only after the interruption: no wait starts then.
+    const late = new AbortController()
+    let leave = () => {}
+    const slow = page(() => new Promise<void>((resolve) => (leave = resolve)))
+    const visiting = collectRum(slow.browser, "x", urlOf(), late.signal)
+    visiting.catch(() => undefined)
+    await tick()
+    late.abort("SIGTERM")
+    await expect(visiting).rejects.toThrow("the measurement was interrupted")
+    leave()
+    await tick()
+    expect(vi.getTimerCount(), "after the end").toBe(0)
+    for (const { close } of [sending, silent, stopped, slow]) expect(close).toHaveBeenCalledOnce()
   })
 })

@@ -57,6 +57,7 @@ const rf1Of = (scenario: Scenario, run: number): Rf1Sample => ({
 
 const script = (name: string, gzip = 1000): ExternalScript => ({
   name,
+  received: 1,
   runs: 1,
   bytes: gzip * 3,
   gzip,
@@ -292,6 +293,12 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
         }),
       ],
       [
+        "a file that arrived again",
+        ({ external: [first, ...rest] }) => ({
+          external: [...(first ? [{ ...first, received: 2 }] : []), ...rest],
+        }),
+      ],
+      [
         "an inline one that did not run",
         ({ inline }) => ({ inline: inline.map((entry) => ({ ...entry, runs: 0 })) }),
       ],
@@ -327,14 +334,36 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       external: sample.external.map((entry) => ({ ...entry, gzip: 35_000, runs: 9 })),
     }))
     expect(judge(everyRf1(), again).filter((problem) => problem.includes("budget"))).toEqual([])
+    // Each time that it arrived is JavaScript that was delivered.
+    const twice = again.map((sample) => ({
+      ...sample,
+      external: sample.external.map((entry, index) =>
+        index === 0 ? { ...entry, received: 2 } : entry
+      ),
+    }))
+    const problems = judge(everyRf1(), twice).filter((problem) => problem.includes("budget"))
+    expect(problems).toHaveLength(plan.rf2.length)
+    expect(problems[0]).toContain(`${35_000 * 4 + 280} bytes`)
   })
 
   it("fails with any worker, even when both images have the same one", () => {
-    const samples = everyRf2().map((sample) => ({ ...sample, unmeasured: ["shared worker"] }))
+    const samples = everyRf2().map((sample) => ({
+      ...sample,
+      unmeasured: ["shared worker" as const],
+    }))
     const problems = judge(everyRf1(), samples)
     expect(problems).toHaveLength(plan.rf2.length)
     expect(problems[0]).toBe(
       "RF2 real home en light: a shared worker started, and what it ran was not measured"
+    )
+  })
+
+  it("fails with a script whose origin is not known, even in both images", () => {
+    const samples = everyRf2().map((sample) => ({ ...sample, unmeasured: ["untraced" as const] }))
+    const problems = judge(everyRf1(), samples)
+    expect(problems).toHaveLength(plan.rf2.length)
+    expect(problems[0]).toBe(
+      "RF2 real home en light: a script ran or arrived, and its origin is not known"
     )
   })
 
@@ -410,7 +439,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     }))
     const problems = judge(everyRf1(), samples)
     expect(problems).toHaveLength(plan.rf2.length)
-    expect(problems[0]).toBe("RF2 real home en light: /_astro/theme.Cd34.js did not load")
+    expect(problems[0]).toBe("RF2 real home en light: /_astro/theme.Cd34.js did not load or run")
   })
 
   it("fails with another state or page", () => {

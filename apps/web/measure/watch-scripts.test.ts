@@ -4,8 +4,8 @@ import type { BrowserContext, Request, Response } from "@playwright/test"
 import { describe, expect, it } from "vitest"
 
 import { deadlineIn, untilAborted } from "./deadline.ts"
-import { type ExecutedScript, executionsOf } from "./watch-execution.ts"
-import { missingOf, watchScripts } from "./watch-scripts.ts"
+import { offsetOf, originsOf, parsedText, type PlacedScript } from "./script-origins.ts"
+import { missingOf, type ReceivedScript, watchScripts } from "./watch-scripts.ts"
 
 const NEVER = new Promise<never>(() => {})
 const ORIGIN = "http://127.0.0.1:1"
@@ -27,20 +27,31 @@ const contextOf = () => {
     events.emit("request", request)
     return request
   }
+  const bodies = new Map<string, { body: Promise<Buffer>; kept: boolean }[]>()
   const answer = (
     request: Request,
     body: Promise<Buffer>,
     status = 200,
-    type = "text/javascript"
-  ) =>
+    type = "text/javascript",
+    kept = false
+  ) => {
+    const address = request.url()
+    bodies.set(address, [...(bodies.get(address) ?? []), { body, kept }])
     events.emit("response", {
       request: () => request,
       ok: () => status === 200,
+      status: () => status,
       headers: () => ({ "content-type": type }),
-      body: () => body,
     } as unknown as Response)
+  }
+  /** As the debugger of the browser, which loses a body or never has all of it. */
+  const read = async (address: string, turn: number) => {
+    const found = bodies.get(address)?.[turn]
+    const body = await found?.body.catch(() => undefined)
+    return found && body ? { body, kept: found.kept } : undefined
+  }
   const end = (request: Request) => events.emit("requestfinished", request)
-  return { scripts, ask, answer, end }
+  return { scripts, ask, answer, end, read }
 }
 
 describe("limit of a measurement", () => {
@@ -83,59 +94,146 @@ describe("interruption of a measurement", () => {
 describe("scripts that the page added", () => {
   const PAGE = `${ORIGIN}/`
   const FILE = `${ORIGIN}/a.js`
-  const ran = (address: string, text: string | undefined): ExecutedScript => ({
-    address,
-    module: false,
-    text,
+  const ran = (address: string, text: string | undefined, more: Partial<PlacedScript> = {}) => ({
+    ...{ address, text, main: true, module: false, line: 0, column: 0, place: undefined },
+    ...more,
   })
-  const run = (executed: ExecutedScript[], written: string[]) => {
-    const {
-      added,
-      written: runs,
-      ofFile,
-    } = executionsOf(executed, (address) => address === FILE, written)
-    return { added: added.map(({ text }) => text), runs, file: ofFile([FILE]) }
+  const file = (text: string, more: Partial<ReceivedScript> = {}): ReceivedScript => ({
+    ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept: false },
+    ...more,
+  })
+  /** The scripts of the document are given by their text, at the even places from 2. */
+  const run = (
+    executed: PlacedScript[],
+    written: string[] = [],
+    received: ReceivedScript[] = [file("2")]
+  ) => {
+    const at = (index: number) => 2 + index * 2
+    const { files, added, untraced, runsAt } = originsOf({
+      executed,
+      received,
+      asked: (address) => received.some(({ addresses }) => addresses.includes(address)),
+      written: written.map((text, index) => ({ position: at(index), text })),
+    })
+    return {
+      added: added.map(({ text }) => text),
+      runs: written.map((_, index) => runsAt(at(index))),
+      files: files.map(({ received: times, runs }) => [times, runs]),
+      untraced,
+    }
   }
 
   it("are the ones that are neither a file nor written in the document", () => {
-    expect(run([ran(PAGE, "1"), ran(FILE, "2"), ran(PAGE, "3")], ["1", "3"])).toEqual({
-      added: [],
-      runs: [1, 1],
-      file: 1,
-    })
-    expect(run([ran(PAGE, "1"), ran("", "added")], ["1"]).added).toEqual(["added"])
-    // The address of the document may change before the next one, and its text does not.
-    expect(run([ran(`${ORIGIN}/other`, "1")], ["1"])).toEqual({ added: [], runs: [1], file: 0 })
+    expect(
+      run([ran(PAGE, "1", { place: 2 }), ran(FILE, "2"), ran(PAGE, "3", { place: 4 })], ["1", "3"])
+    ).toEqual({ added: [], runs: [1, 1], files: [[1, 1]], untraced: 0 })
+    expect(run([ran(PAGE, "1", { place: 2 }), ran("", "added")], ["1"]).added).toEqual(["added"])
+    // The address of the document may change before the next one, and its place does not.
+    expect(run([ran(`${ORIGIN}/other`, "1", { place: 2 })], ["1"]).runs).toEqual([1])
     expect(run([ran("data:text/javascript,4", "4")], ["4"]).added).toEqual(["4"])
-    // The script of a frame has the address of another document.
-    expect(run([ran(`${ORIGIN}/frame`, "5")], ["1"]).added).toEqual(["5"])
+    // The script of a frame, even with the text and the place of one of the page.
+    expect(run([ran(`${ORIGIN}/frame`, "1", { main: false, place: 2 })], ["1"])).toMatchObject({
+      added: ["1"],
+      runs: [0],
+      untraced: 0,
+    })
   })
 
   it("include a copy of one that is written, once for each time that it ran", () => {
-    expect(run([ran("", "1"), ran(PAGE, "1"), ran("", "1")], ["1"])).toEqual({
+    expect(run([ran("", "1"), ran(PAGE, "1", { place: 2 }), ran("", "1")], ["1"])).toMatchObject({
       added: ["1", "1"],
       runs: [1],
-      file: 0,
+      untraced: 0,
     })
     // The written one did not run, and does not hide the copy that did.
-    expect(run([ran("", "1")], ["1"])).toEqual({ added: ["1"], runs: [0], file: 0 })
-    expect(run([ran("", undefined)], ["1"]).added).toEqual([undefined])
+    expect(run([ran("", "1")], ["1"])).toMatchObject({ added: ["1"], runs: [0], untraced: 0 })
+    expect(run([ran("", undefined)], ["1"])).toMatchObject({ added: [], untraced: 1 })
   })
 
   it("are not the other times that a file ran, by any address that led to it", () => {
     const moved = `${ORIGIN}/moved.js`
-    const { added, ofFile } = executionsOf(
-      [ran(FILE, "2"), ran(`${FILE}#again`, "2"), ran(moved, "2")],
-      (address) => [FILE, moved].includes(address),
-      ["2"]
-    )
-    expect([added, ofFile([FILE]), ofFile([moved, FILE, `${FILE}#x`])]).toEqual([[], 2, 3])
+    expect(
+      run(
+        [ran(FILE, "2"), ran(`${FILE}#again`, "2"), ran(moved, "2")],
+        ["2"],
+        [file("2", { addresses: [moved, FILE] })]
+      )
+    ).toEqual({ added: [], runs: [0], files: [[1, 3]], untraced: 0 })
+  })
+})
+
+describe("origin of a script", () => {
+  const PAGE = `${ORIGIN}/`
+  const FILE = `${ORIGIN}/a.js`
+  const script = { main: true, module: false, line: 0, column: 0, place: undefined }
+  const body = (text: string, kept = false): ReceivedScript => ({
+    ...{ url: FILE, addresses: [FILE], text, body: Buffer.from(text), kept },
+  })
+  const origins = (
+    executed: Partial<PlacedScript>[],
+    received: ReceivedScript[],
+    written: { position: number; text: string }[] = []
+  ) => {
+    const { files, untraced, runsAt } = originsOf({
+      executed: executed.map((each) => ({ ...script, address: FILE, text: "", ...each })),
+      received,
+      asked: (address) => address === FILE,
+      written,
+    })
+    return {
+      files: files.map(({ text, received: times, runs }) => [text, times, runs]),
+      runs: written.map(({ position }) => runsAt(position)),
+      untraced,
+    }
+  }
+
+  it("is the one of two equal scripts that is in its place", () => {
+    const twins = [
+      { position: 0, text: "x" },
+      { position: 1, text: "x" },
+    ]
+    const at = (place: number | undefined, text = "x") => ({ address: PAGE, text, place })
+    expect(origins([at(0)], [], twins)).toEqual({ files: [], runs: [1, 0], untraced: 0 })
+    expect(origins([at(1)], [], twins)).toEqual({ files: [], runs: [0, 1], untraced: 0 })
+    // Without a place, with another text there or twice in the same one, nobody guesses.
+    for (const executed of [[at(undefined)], [at(-1)], [at(5)], [at(1, "y")]]) {
+      expect(origins(executed, [], twins)).toEqual({ files: [], runs: [0, 0], untraced: 1 })
+    }
+    expect(origins([at(1), at(1)], [], twins)).toEqual({ files: [], runs: [0, 1], untraced: 1 })
+  })
+
+  it("is the body that ran, when an address had more than one", () => {
+    const [one, two] = [{ text: "1" }, { text: "2" }]
+    expect(origins([one, two], [body("1"), body("2")]).files).toEqual([
+      ["1", 1, 1],
+      ["2", 1, 1],
+    ])
+    // The same total, and not the same thing.
+    expect(origins([one, one], [body("1"), body("2")]).files).toEqual([
+      ["1", 1, 2],
+      ["2", 1, 0],
+    ])
+    expect(origins([one, one], [body("1"), body("1")]).files).toEqual([["1", 2, 2]])
+    expect(origins([one, one], [body("1"), body("1", true)]).files).toEqual([["1", 1, 2]])
+    expect(origins([{ text: "3" }], [body("1")])).toMatchObject({ untraced: 1 })
+  })
+
+  it("is not known when the browser had a body that never arrived", () => {
+    expect(origins([], [body("1", true)])).toMatchObject({ untraced: 1 })
+  })
+
+  it("has its place counted as the parser of the browser does", () => {
+    const html = parsedText("\uFEFF<p>😀\r\n\r<b>\n")
+    expect(html).toBe("<p>😀\n\n<b>\n")
+    expect([offsetOf(html, 0, 3), offsetOf(html, 0, 5)]).toEqual([3, 5])
+    expect(offsetOf(html, 2, 3)).toBe(html.indexOf("<b>") + 3)
+    expect([offsetOf(html, 9, 0), offsetOf(html, 2, 99)]).toEqual([undefined, undefined])
   })
 })
 
 describe("scripts that the page asked for", () => {
   it("do not hold the measurement when the headers arrive and the body never ends", async () => {
-    const { scripts, ask, answer, end } = contextOf()
+    const { scripts, ask, answer, end, read } = contextOf()
     const [whole, endless, silent] = [ask("/whole.js"), ask("/endless.js"), ask("/silent.js")]
     answer(whole, Promise.resolve(Buffer.from("1")))
     end(whole)
@@ -144,14 +242,14 @@ describe("scripts that the page asked for", () => {
     const started = Date.now()
     const deadline = deadlineIn(100)
     await scripts.settled(deadline)
-    const { received, unfinished } = await scripts.collected(deadline)
+    const { received, unfinished } = await scripts.collected(deadline, read)
     expect(Date.now() - started).toBeLessThan(1_000)
     expect(received.map(({ url }) => url)).toEqual([`${ORIGIN}/whole.js`])
     expect(unfinished).toEqual([`${ORIGIN}/endless.js`, `${ORIGIN}/silent.js`])
   })
 
   it("count as absent when they failed, are not JavaScript or lost their body", async () => {
-    const { scripts, ask, answer, end } = contextOf()
+    const { scripts, ask, answer, end, read } = contextOf()
     const cases: [string, Promise<Buffer>, number, string][] = [
       ["/gone.js", Promise.resolve(Buffer.from("")), 404, "text/javascript"],
       ["/page.js", Promise.resolve(Buffer.from("<html>")), 200, "text/html"],
@@ -163,7 +261,7 @@ describe("scripts that the page asked for", () => {
       end(request)
     }
     const deadline = deadlineIn(60_000)
-    const { received, unfinished } = await scripts.collected(deadline)
+    const { received, unfinished } = await scripts.collected(deadline, read)
     deadline.stop()
     expect(received).toEqual([])
     expect(unfinished).toEqual(cases.map(([path]) => ORIGIN + path))
@@ -179,16 +277,82 @@ describe("scripts that the page asked for", () => {
   })
 
   it("are known by every address of a redirect, and import from the last one", async () => {
-    const { scripts, ask, answer, end } = contextOf()
+    const { scripts, ask, answer, end, read } = contextOf()
     const first = ask("/moved.js")
     const last = ask("/deep/target.js", first)
     end(first)
     answer(last, Promise.resolve(Buffer.from('import "./near.js"')))
     end(last)
     const deadline = deadlineIn(60_000)
-    const { received, unfinished } = await scripts.collected(deadline)
+    const { received, unfinished } = await scripts.collected(deadline, read)
     deadline.stop()
     expect(unfinished).toEqual([])
-    expect(missingOf([`${ORIGIN}/moved.js`], received)).toEqual([`${ORIGIN}/deep/near.js`])
+    const sources = received.map((script) => ({ ...script, runs: 1 }))
+    expect(missingOf([], [`${ORIGIN}/moved.js`], sources)).toEqual([`${ORIGIN}/deep/near.js`])
+  })
+
+  it("take an answer without a body for the one that came before, and only for that", async () => {
+    const { scripts, ask, answer, end, read } = contextOf()
+    const reply = (path: string, status: number) => {
+      const request = ask(path)
+      answer(request, Promise.resolve(Buffer.from(status === 304 ? "" : "1")), status)
+      end(request)
+    }
+    reply("/a.js", 200)
+    reply("/a.js", 304)
+    reply("/b.js", 304)
+    const deadline = deadlineIn(60_000)
+    const { received, unfinished } = await scripts.collected(deadline, read)
+    deadline.stop()
+    expect(received.map(({ url }) => url)).toEqual([`${ORIGIN}/a.js`])
+    expect(unfinished).toEqual([`${ORIGIN}/b.js`])
+  })
+
+  it("say in their order whether the browser had already kept each body", async () => {
+    const { scripts, ask, answer, end, read } = contextOf()
+    for (const [text, kept] of [
+      ["1", false],
+      ["1", true],
+      ["2", false],
+    ] as const) {
+      const request = ask("/a.js")
+      answer(request, Promise.resolve(Buffer.from(text)), 200, "text/javascript", kept)
+      end(request)
+    }
+    const deadline = deadlineIn(60_000)
+    const { received } = await scripts.collected(deadline, read)
+    deadline.stop()
+    expect(received.map(({ text, kept }) => [text, kept])).toEqual([
+      ["1", false],
+      ["1", true],
+      ["2", false],
+    ])
+  })
+
+  it("are absent when the document has them more times than they ran", () => {
+    const own = "data:text/javascript,1"
+    const source = (address: string, runs: number, text = "1") => ({
+      ...{ addresses: [address], url: address, runs, text },
+    })
+    const tag = (address: string, module = false) => ({ address, module })
+    for (const address of [own, `${ORIGIN}/a.js`]) {
+      expect(missingOf([tag(address)], [], [source(address, 1)])).toEqual([])
+      expect(missingOf([tag(address)], [], [])).toEqual([address])
+      expect(missingOf([tag(address)], [], [source(address, 0)])).toEqual([address])
+      expect(missingOf([tag(address), tag(address)], [], [source(address, 1)])).toEqual([address])
+      expect(
+        missingOf([tag(address), tag(address)], [], [source(address, 1), source(address, 1)])
+      ).toEqual([])
+      // The browser runs a module once, and one that is only imported may be there without a tag.
+      expect(missingOf([tag(address, true), tag(address, true)], [], [source(address, 1)])).toEqual(
+        []
+      )
+      expect(missingOf([], [address], [source(address, 0)])).toEqual([])
+    }
+    // What a script in its own address needs is needed too.
+    const nested = `data:text/javascript,import "${ORIGIN}/b.js"`
+    expect(missingOf([], [nested], [source(nested, 1, `import "${ORIGIN}/b.js"`)])).toEqual([
+      `${ORIGIN}/b.js`,
+    ])
   })
 })

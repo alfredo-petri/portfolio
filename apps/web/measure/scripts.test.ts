@@ -68,8 +68,13 @@ describe("imports that a module needs before it runs", () => {
     expect(staticImportsOf('import "bare"; import x from "./x.js"', "http://127.0.0.1:1/")).toEqual(
       ["bare", "http://127.0.0.1:1/x.js"]
     )
-    // One written in its own address needs no request.
-    expect(staticImportsOf('import "data:text/javascript,1"', "http://127.0.0.1:1/")).toEqual([])
+    // One written in its own address has to run too, and nothing relative starts from it.
+    const own = "data:text/javascript,1"
+    expect(staticImportsOf(`import "${own}"`, "http://127.0.0.1:1/")).toEqual([own])
+    expect(staticImportsOf('import "./a.js"; import "http://[x"', own)).toEqual([
+      "./a.js",
+      "http://[x",
+    ])
     expect(staticImportsOf("void 0", "http://127.0.0.1:1/")).toEqual([])
   })
 })

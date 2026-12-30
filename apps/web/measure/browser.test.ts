@@ -3,14 +3,16 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import { afterEach, describe, expect, it, vi } from "vitest"
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest"
 
 import { openBrowser } from "./browser.ts"
 
 const directory = mkdtempSync(join(tmpdir(), "portfolio-browser-"))
+afterAll(() => rmSync(directory, { recursive: true, force: true }))
 afterEach(() => {
+  vi.useRealTimers()
   vi.unstubAllEnvs()
-  rmSync(directory, { recursive: true, force: true })
+  for (const name of readdirSync(directory)) rmSync(join(directory, name), { recursive: true })
 })
 
 /** The processes of this test: the profile, which is in the arguments, is below its own folder. */
@@ -46,5 +48,41 @@ while [ "$left" -gt 0 ]; do sleep 0.02; left=$((left - 1)); done
     expect(readdirSync(directory).filter((name) => name.startsWith("portfolio-measure-"))).toEqual(
       []
     )
+  })
+
+  it("leaves no timer behind, however its start ends", async () => {
+    // Programs in its place. Each one ends by itself in a few seconds, whatever happens to the test.
+    const program = (name: string, body: string) => {
+      const path = join(directory, name)
+      writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+      return path
+    }
+    const wait = "exec sleep 5"
+    const listening = 'echo "DevTools listening on ws://127.0.0.1:45123/devtools" >&2'
+    vi.stubEnv("TMPDIR", directory)
+    // Only counted: none of them has to go off.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+    const { port, close } = await openBrowser(undefined, program("ready", `${listening}\n${wait}`))
+    expect(port).toBe(45123)
+    expect(vi.getTimerCount(), "ready").toBe(0)
+    await close()
+    expect(vi.getTimerCount(), "closed").toBe(0)
+
+    await expect(openBrowser(undefined, program("early", "exit 3"))).rejects.toThrow(
+      "exited before it was ready"
+    )
+    expect(vi.getTimerCount(), "ended early").toBe(0)
+
+    await expect(openBrowser(undefined, join(directory, "absent"))).rejects.toThrow("ENOENT")
+    expect(vi.getTimerCount(), "never started").toBe(0)
+
+    const control = new AbortController()
+    const opening = openBrowser(control.signal, program("slow", wait))
+    expect(vi.getTimerCount(), "still starting").toBe(1)
+    control.abort("SIGTERM")
+    await expect(opening).rejects.toThrow("the measurement was interrupted")
+    expect(vi.getTimerCount(), "interrupted").toBe(0)
+    expect(running()).toBe("")
   })
 })

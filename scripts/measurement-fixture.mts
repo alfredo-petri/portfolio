@@ -54,7 +54,7 @@ export const goodParts = (
   const buildOf = (surface: Surface) =>
     surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 3,
+    version: 4,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],
@@ -82,7 +82,9 @@ export const goodParts = (
       .map((scenario) => ({
         id: scenario.id,
         requestedUrl: BASES[surface] + scenario.path,
-        external: [{ name: "/_astro/rum-client.0123456789.js", runs: 1, ...bytes("a") }],
+        external: [
+          { name: "/_astro/rum-client.0123456789.js", received: 1, runs: 1, ...bytes("a") },
+        ],
         inline: [{ position: 0, type: "classic", runs: 1, ...bytes("b") }],
         added: [],
         inert: [],
