@@ -14,6 +14,7 @@ import {
   type ReleaseMode,
   type ReleaseStack,
 } from "./release-e2e-stack.mts"
+import { parseFlags } from "./release-descriptor.mts"
 import { runReleaseLifecycle } from "./release-e2e-lifecycle.mts"
 
 const PLAYWRIGHT_KILL_GRACE_MS = 5_000
@@ -329,5 +330,6 @@ export const runReleaseE2E = async ({
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  parseFlags(process.argv.slice(2), [])
   await runReleaseE2E()
 }

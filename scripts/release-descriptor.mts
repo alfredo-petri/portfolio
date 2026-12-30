@@ -246,6 +246,20 @@ export const parseOptions = (
   return options
 }
 
+// The same, for a command whose options have no value.
+export const parseFlags = (
+  args: readonly string[],
+  known: readonly string[]
+): ReadonlySet<string> => {
+  const flags = new Set<string>()
+  for (const flag of args) {
+    if (!known.includes(flag)) throw new Error(`unknown option ${flag}`)
+    if (flags.has(flag)) throw new Error(`option ${flag} is repeated`)
+    flags.add(flag)
+  }
+  return flags
+}
+
 export const migrationsHashOf = (migrationsFolder: string): string => {
   const journal = JSON.parse(
     readFileSync(join(migrationsFolder, "meta", "_journal.json"), "utf8")
