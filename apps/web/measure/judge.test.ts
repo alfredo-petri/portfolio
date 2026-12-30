@@ -143,9 +143,10 @@ const everyRf1 = () =>
   )
 const everyRf2 = () => plan.rf2.map(rf2Of)
 const everyRum = (): RumProof[] =>
-  rumScenarios(plan).map(({ id, surface, path, theme }) => ({
+  rumScenarios(plan).map(({ id, surface, path, theme, profile }) => ({
     id,
     theme,
+    profile,
     requestedUrl: `${BASES[surface]}${path}`,
     sent: 1,
     refused: 0,
@@ -804,7 +805,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
 })
 
 describe("RUM of the measured pages (CA-35)", () => {
-  const ID = "static home pt-BR light"
+  const ID = "static home pt-BR light mobile"
   const withRum = (change: Partial<RumProof>) =>
     judge(
       everyRf1(),
@@ -813,7 +814,7 @@ describe("RUM of the measured pages (CA-35)", () => {
     )
 
   it("has to start in every page, with the build of its surface", () => {
-    expect(everyRum()).toHaveLength(10)
+    expect(everyRum()).toHaveLength(16)
     for (const [change, problem] of [
       [{ sent: 0, build: "+", route: "" }, "it did not start"],
       [{ build: IMAGES }, "the build is not the expected one"],
@@ -821,6 +822,8 @@ describe("RUM of the measured pages (CA-35)", () => {
       [{ requestedUrl: BASES.static }, "the address is not the expected one"],
       [{ theme: "dark" }, "the theme is not the expected one"],
       [{ theme: OTHER }, "the theme is not the expected one"],
+      [{ profile: "desktop" }, "the profile is not the expected one"],
+      [{ profile: OTHER }, "the profile is not the expected one"],
       // Also with a good one beside it.
       [{ refused: 1 }, "1 requests are neither a read nor a message that its endpoint accepts"],
     ] as const) {
@@ -833,6 +836,35 @@ describe("RUM of the measured pages (CA-35)", () => {
     expect(judge(everyRf1(), everyRf2(), [...everyRum(), { ...first, id: "x" }])).toEqual([
       "RUM: a proof was not planned",
     ])
+  })
+
+  it("has to start on the phone of RF1 and on the screen of RF2, each by its own proof", () => {
+    const of = (profile: string) => everyRum().filter((proof) => proof.profile === profile)
+    expect([of("mobile").length, of("desktop").length]).toEqual([6, 10])
+    for (const [profile, other] of [
+      ["mobile", "desktop"],
+      ["desktop", "mobile"],
+    ] as const) {
+      const names = of(profile).map(({ id }) => id)
+      // The good ones of the other profile say nothing of these, also with their names.
+      expect(judge(everyRf1(), everyRf2(), of(other))).toEqual(
+        names.map((name) => `RUM ${name}: 0 proofs instead of 1`)
+      )
+      expect(
+        judge(
+          everyRf1(),
+          everyRf2(),
+          everyRum().map((proof) => ({ ...proof, profile: other }))
+        )
+      ).toEqual(names.map((name) => `RUM ${name}: the profile is not the expected one`))
+      expect(
+        judge(
+          everyRf1(),
+          everyRf2(),
+          everyRum().map((proof) => (proof.profile === profile ? { ...proof, sent: 0 } : proof))
+        )
+      ).toEqual(names.map((name) => `RUM ${name}: it did not start`))
+    }
   })
 
   it("cannot start with a build that has no whole commit, even if everything agrees on it", () => {

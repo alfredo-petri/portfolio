@@ -57,7 +57,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     assert.match(report, /^# .*: approved/)
     assert.match(report, /## RF1: 18 samples/)
     assert.match(report, /## RF2: 8 samples/)
-    assert.match(report, /## RUM: 10 proofs/)
+    assert.match(report, /## RUM: 16 proofs/)
     assert.match(report, /attempts static 1, real 1, test 1/)
   })
 
@@ -161,7 +161,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const changes: [string, (parts: Record<Surface, MeasurementPart>) => void][] = [
       ["swapped", (parts) => ([parts.real, parts.test] = [parts.test, parts.real])],
       ["one more field", ({ real }) => Object.assign(real, { approved: true })],
-      ["the version of before", ({ real }) => Object.assign(real, { version: 10 })],
+      ["the version of before", ({ real }) => Object.assign(real, { version: 11 })],
       ["no producer", ({ real }) => Object.assign(real, { producer: {} })],
       ["a server elsewhere", ({ real }) => Object.assign(real, { base: "https://example.com" })],
       ["an invalid digest", ({ real }) => Object.assign(real.subject, { webDigest: "latest" })],
@@ -497,9 +497,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           parts[surface].rum = change(parts[surface].rum) as Proof[]
         }
       }).problems
-    const isDark = ({ id }: Proof) => id.endsWith(" dark")
+    const isDark = ({ id }: Proof) => id.endsWith(" dark desktop")
     const dark = ["real", "test"].flatMap((surface) =>
-      ["en", "pt-BR"].map((locale) => `RUM ${surface} home ${locale} dark`)
+      ["en", "pt-BR"].map((locale) => `RUM ${surface} home ${locale} dark desktop`)
     )
     assert.deepEqual(
       both((proofs) => proofs),
@@ -551,6 +551,112 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     assert.match(old.problems[0] ?? "", /is not a measurement/)
   })
 
+  it("prove the RUM on the phone of RF1 and on the screen of RF2, by what the browser showed", (t) => {
+    type Proof = MeasurementPart["rum"][number]
+    const every = (change: (proofs: Proof[], surface: Surface) => unknown[]) =>
+      check(t, (parts) => {
+        for (const surface of ["static", "real", "test"] as const) {
+          parts[surface].rum = change(parts[surface].rum, surface) as Proof[]
+        }
+      }).problems
+    const is = (profile: string) => (proof: Proof) => proof.id.endsWith(` ${profile}`)
+    const namesOf = (profile: string) => {
+      const names: string[] = []
+      every((proofs) => {
+        names.push(...proofs.filter(is(profile)).map(({ id }) => `RUM ${id}`))
+        return proofs
+      })
+      return names
+    }
+    const [mobile, desktop] = [namesOf("mobile"), namesOf("desktop")]
+    assert.deepEqual([mobile.length, desktop.length], [6, 10])
+    // A client that only starts on a large screen, however the job tells it.
+    assert.deepEqual(
+      every((proofs) => proofs.filter(is("desktop"))),
+      mobile.map((name) => `${name}: 0 proofs instead of 1`)
+    )
+    assert.deepEqual(
+      every((proofs) =>
+        proofs.map((proof) =>
+          is("mobile")(proof) ? { ...proof, sent: 0, build: OTHER, route: OTHER } : proof
+        )
+      ),
+      mobile.map((name) => `${name}: it did not start`)
+    )
+    // And one that only starts on a phone.
+    assert.deepEqual(
+      every((proofs) => proofs.filter(is("mobile"))).toSorted(),
+      desktop.map((name) => `${name}: 0 proofs instead of 1`).toSorted()
+    )
+    // The name of a proof does not say which device its browser was.
+    for (const [profile, names] of [
+      ["desktop", mobile],
+      ["mobile", desktop],
+      [OTHER, [...mobile, ...desktop]],
+    ] as const) {
+      assert.deepEqual(
+        every((proofs) => proofs.map((proof) => ({ ...proof, profile }))).toSorted(),
+        names.map((name) => `${name}: the profile is not the expected one`).toSorted()
+      )
+    }
+    const swapped = every((proofs) =>
+      proofs.map((proof) => ({
+        ...proof,
+        profile: proof.profile === "mobile" ? "desktop" : "mobile",
+      }))
+    )
+    assert.equal(swapped.length, 16)
+    assert.deepEqual(
+      every((proofs) => [...proofs, ...proofs.filter(is("mobile"))]),
+      mobile.map((name) => `${name}: 2 proofs instead of 1`)
+    )
+    // RF1 has no dark page, so a dark phone is of no plan. Neither is a proof without a profile in its name.
+    for (const id of [
+      "real home en dark mobile",
+      "real home en light",
+      "real home en light tablet",
+    ]) {
+      const more = check(t, ({ real }) => real.rum.push({ ...real.rum[0], id } as Proof))
+      assert.match(
+        more.problems[0] ?? "",
+        /^measurement of the real pages has a sample of other pages/,
+        id
+      )
+    }
+    for (const profile of [
+      "Mobile",
+      "SENTINEL-7c1e90",
+      "",
+      null,
+      undefined,
+      412,
+      true,
+      ["mobile"],
+    ]) {
+      const problems = every((proofs) => proofs.map((proof) => ({ ...proof, profile })))
+      assert.match(problems[0] ?? "", /has a sample that is not one/)
+      assert.doesNotMatch(problems.join(), /SENTINEL|tablet/)
+    }
+    const loose = every((proofs) => proofs.map((proof) => ({ ...proof, userAgent: "SENTINEL" })))
+    assert.match(loose[0] ?? "", /has a sample that is not one/)
+    assert.doesNotMatch(loose.join(), /SENTINEL/)
+    // The form of before, whole: ten proofs that no profile tells.
+    const old = check(t, (parts) => {
+      for (const surface of ["static", "real", "test"] as const) {
+        Object.assign(parts[surface], {
+          version: 11,
+          rum: parts[surface].rum.filter(is("desktop")).map((proof) => {
+            const { profile, ...before } = proof
+            return { ...before, id: proof.id.replace(` ${String(profile)}`, "") }
+          }),
+        })
+      }
+    })
+    for (const index of [0, 1, 2]) {
+      assert.match(old.problems[index] ?? "", /^measurement of the \w+ pages is not a measurement$/)
+    }
+  })
+
   it("prove the RUM with the build of the checkout, or with the one of the images", (t) => {
     const local = check(t, ({ static: own }) => {
       own.rf1 = own.rf1.map((sample) => ({
@@ -559,14 +665,17 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       }))
       own.rum = own.rum.map((proof) => ({ ...proof, sent: 0, build: OTHER, route: OTHER }))
     })
-    assert.equal(local.problems.length, 8)
+    assert.equal(local.problems.length, 10)
     assert.match(
       local.problems[0] ?? "",
       /^RF1 static home en light run 1: the build is not the expected one$/
     )
-    assert.match(local.problems.at(-1) ?? "", /^RUM static home pt-BR light: it did not start$/)
+    assert.match(
+      local.problems.at(-1) ?? "",
+      /^RUM static home pt-BR light mobile: it did not start$/
+    )
     const none = check(t, ({ static: own }) => (own.rum = []))
-    assert.equal(none.problems.length, 2)
+    assert.equal(none.problems.length, 4)
     const other = check(t, ({ test }) => {
       if (test.subject.kind === "test") test.subject.build = `1.2.3+${"e".repeat(40)}`
     })
@@ -579,7 +688,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     })
     assert.deepEqual(
       broken.problems,
-      THEMES.map(
+      [
+        ...THEMES.map((page) => `${page} desktop`),
+        ...["en light mobile", "pt-BR light mobile"],
+      ].map(
         (page) =>
           `RUM real home ${page}: 2 requests are neither a read nor a message that its endpoint accepts`
       )

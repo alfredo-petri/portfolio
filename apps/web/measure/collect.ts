@@ -87,10 +87,14 @@ export const collectSamples = async (
       rf2.push(...(await attempt(`RF2 ${id}`, collect)))
     }
     for (const scenario of rumScenarios(plan)) {
-      const { id, theme } = scenario
+      const { id, theme, profile } = scenario
       const url = urlOf(scenario)
       const collect = async () =>
-        publicRum(await collectors.collectRum(browser, id, url, theme, signal), scenario, url)
+        publicRum(
+          await collectors.collectRum(browser, id, url, theme, profile, signal),
+          scenario,
+          url
+        )
       rum.push(...(await attempt(`RUM ${id}`, collect)))
     }
   } finally {

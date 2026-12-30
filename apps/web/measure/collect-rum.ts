@@ -7,8 +7,9 @@ import {
 } from "../../rum-gateway/src/rum/contract.ts"
 import { parseBuildMeta, RUM_ENDPOINT, type RumBuildMeta } from "../src/rum/contract.ts"
 import { type Deadline, deadlineIn, untilAborted } from "./deadline.ts"
+import { type Device, profileOf, screenOf, toBePhone } from "./device.ts"
 import { MeasurementError } from "./failures.ts"
-import type { Theme } from "./plan.ts"
+import type { Profile, Theme } from "./plan.ts"
 import { activityOf } from "./ready.ts"
 import type { RumProof } from "./samples.ts"
 import { watchWorkers } from "./watch-workers.ts"
@@ -139,6 +140,9 @@ const routeOf = (
  * The theme is asked for before the page opens, and the proof tells the one that the page had right before
  * and right after it was told that it was left. What it had when the client started is not known.
  *
+ * The phone is the one of RF1, set before anything is asked for. The proof tells the profile that the browser
+ * showed at those same two moments. This is a visit of its own, and not the navigation that Lighthouse measured.
+ *
  * Nobody uses the page in this visit, so it has nothing to do but read. Any other request that the visit
  * intercepts is stopped before it leaves, because nothing would stop it again where the server sends it on,
  * and refuses the page, whoever makes it. It does not intercept all of them: what a shared worker, a window
@@ -150,6 +154,7 @@ export const collectRum = async (
   id: string,
   requestedUrl: string,
   theme: Theme,
+  profile: Profile,
   signal?: AbortSignal,
   timeout = SEND_TIMEOUT_MS,
   answerTimeout = ANSWER_TIMEOUT_MS
@@ -157,6 +162,7 @@ export const collectRum = async (
   const { origin } = new URL(requestedUrl)
   // A service worker could send by itself, out of reach.
   const context = await browser.newContext({
+    ...screenOf(profile),
     colorScheme: theme,
     ignoreHTTPSErrors: true,
     serviceWorkers: "block",
@@ -169,6 +175,7 @@ export const collectRum = async (
     let closed = 0
     const activity = activityOf()
     const page = await context.newPage()
+    if (profile === "mobile") await toBePhone(await context.newCDPSession(page))
     // What a window sends as it closes has no window any more, and nothing stops it.
     context.on("page", (other) => other.on("close", () => (closed += 1)))
     const workers = await watchWorkers(page)
@@ -226,12 +233,25 @@ export const collectRum = async (
         const preferred = () => nameOf(matchMedia("(prefers-color-scheme: dark)").matches)
         // As in page-state.ts.
         const shown = () => nameOf(document.documentElement.classList.contains("dark"))
-        const before = { prefers: preferred(), theme: shown() }
+        // Of the screen, and not of the layout, which is wider in a page that is not made for a phone.
+        const device = (): Device => {
+          const { userAgentData: hints } = navigator as Navigator & {
+            readonly userAgentData?: { readonly mobile: boolean; readonly platform: string }
+          }
+          return {
+            ...{ width: screen.width, height: screen.height, scale: devicePixelRatio },
+            ...{ touch: navigator.maxTouchPoints > 0, agent: navigator.userAgent },
+            ...{ coarse: matchMedia("(pointer: coarse)").matches },
+            ...{ mobile: hints?.mobile, platform: hints?.platform },
+          }
+        }
+        const before = { prefers: preferred(), theme: shown(), device: device() }
         window.dispatchEvent(new Event("pagehide"))
         return {
           version,
           prefers: [before.prefers, preferred()] as const,
           themes: [before.theme, shown()] as const,
+          devices: [before.device, device()] as const,
         }
       })
     )
@@ -244,6 +264,10 @@ export const collectRum = async (
     }
     const [had, after] = answer.themes
     if (had !== after) throw new MeasurementError("the page changed its theme")
+    // As the theme, the judge compares the one that it had.
+    const [shownBefore, shownAfter] = answer.devices.map(profileOf)
+    if (!shownBefore || !shownAfter) throw new MeasurementError("the browser had no known profile")
+    if (shownBefore !== shownAfter) throw new MeasurementError("the browser changed its profile")
     const build = parseBuildMeta(answer.version)
     const routed = (all: readonly Write[]) =>
       all.map(({ own, message }) => ({ own, route: routeOf(message, origin, build) }))
@@ -285,6 +309,7 @@ export const collectRum = async (
       build: build && good.length > 0 ? `${build.serviceVersion}+${build.vcsRevision}` : "",
       route: others.length === 0 ? route : "",
       theme: had,
+      profile: shownBefore,
     }
   }
   try {

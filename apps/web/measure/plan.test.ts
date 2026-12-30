@@ -59,24 +59,49 @@ describe("plan of the measurements (CA-35, CA-40)", () => {
     const plan = currentPlan()
     const idsOf = (surface: "static" | "real" | "test") =>
       rumScenarios(surfacePlan(plan, surface)).map(({ id }) => id)
-    expect(idsOf("static")).toEqual(["static home en light", "static home pt-BR light"])
+    const mobile = ["en light mobile", "pt-BR light mobile"]
+    expect(idsOf("static")).toEqual(
+      ["en light desktop", "pt-BR light desktop", ...mobile].map((page) => `static home ${page}`)
+    )
     for (const surface of ["real", "test"] as const) {
       expect(idsOf(surface)).toEqual(
-        ["en light", "pt-BR light", "en dark", "pt-BR dark"].map(
-          (page) => `${surface} home ${page}`
-        )
+        [
+          ...["en light", "pt-BR light", "en dark", "pt-BR dark"].map((page) => `${page} desktop`),
+          ...mobile,
+        ].map((page) => `${surface} home ${page}`)
       )
     }
-    expect(rumScenarios(plan)).toHaveLength(10)
+    const visits = rumScenarios(plan)
+    expect(visits).toHaveLength(16)
+    expect(new Set(visits.map(({ id }) => id)).size).toBe(16)
+    // One for each page of RF1, and not for each of its runs.
+    expect(visits.filter(({ profile }) => profile === "mobile")).toHaveLength(plan.rf1.length)
+    for (const { id, profile, theme, ...visit } of visits) {
+      expect(id.endsWith(` ${theme} ${profile}`)).toBe(true)
+      const state = id.slice(0, -profile.length - 1)
+      expect([...plan.rf1, ...plan.rf2]).toContainEqual({ ...visit, theme, id: state })
+    }
     // One name is of one state, whatever the part that it comes from.
     const [first] = plan.rf1
     if (!first) throw new Error("no scenario")
     for (const change of [{ theme: "dark" }, { path: "/other" }, { surface: "test" }] as const) {
-      expect(() => rumScenarios({ rf1: [first], rf2: [{ ...first, ...change }] })).toThrow(
-        "the plan has another page with the name static home en light"
-      )
+      const other = { ...first, ...change }
+      for (const [rf1, rf2] of [
+        [[first], [other]],
+        [[first, other], []],
+        [[], [first, other]],
+      ] as const) {
+        expect(() => rumScenarios({ rf1, rf2 })).toThrow(
+          "the plan has another page with the name static home en light"
+        )
+      }
     }
-    expect(rumScenarios({ rf1: [first, first], rf2: [{ ...first }] })).toEqual([first])
+    const [desktop, mobile_] = ["desktop", "mobile"].map((profile) => ({
+      ...{ ...first, profile, id: `${first.id} ${profile}` },
+    }))
+    expect(rumScenarios({ rf1: [first, first], rf2: [{ ...first }] })).toEqual([desktop, mobile_])
+    // RF2 is never on a phone.
+    expect(rumScenarios({ rf1: [], rf2: [first] })).toEqual([desktop])
   })
 
   it("says what each page must show, and only the image with test content has the mark", () => {

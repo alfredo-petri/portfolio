@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events"
 
 import type { Browser } from "@playwright/test"
 import { ReportScoring } from "lighthouse/core/scoring.js"
+import { defaultSettings } from "lighthouse/core/config/constants.js"
 import defaultConfig from "lighthouse/core/config/default-config.js"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
@@ -39,8 +40,9 @@ const fakes = (control: AbortController, stopAt = Number.POSITIVE_INFINITY) => {
       collect(`RF1 ${id} ${run}`, signal),
     collectRf2: (...[, id, , , , , signal]: Parameters<(typeof COLLECTORS)["collectRf2"]>) =>
       collect(`RF2 ${id}`, signal),
-    collectRum: (...[, id, , theme, signal]: Parameters<(typeof COLLECTORS)["collectRum"]>) =>
-      collect(`RUM ${id} (${theme})`, signal),
+    collectRum: (
+      ...[, id, , theme, profile, signal]: Parameters<(typeof COLLECTORS)["collectRum"]>
+    ) => collect(`RUM ${id} (${theme} ${profile})`, signal),
   } as unknown as typeof COLLECTORS
   return { read, close, collectors }
 }
@@ -52,24 +54,26 @@ describe("collection of the samples", () => {
     const control = new AbortController()
     const { read, close, collectors } = fakes(control)
     const { rf1, rf2, rum } = await collectSamples(plan, urlOf, control.signal, collectors)
-    expect([rf1.length, rf2.length, rum.length]).toEqual([6, 4, 4])
+    expect([rf1.length, rf2.length, rum.length]).toEqual([6, 4, 6])
     expect(read.map((name) => name.slice(0, 3))).toEqual([
       ...Array.from({ length: 6 }, () => "RF1"),
       ...Array.from({ length: 4 }, () => "RF2"),
-      ...Array.from({ length: 4 }, () => "RUM"),
+      ...Array.from({ length: 6 }, () => "RUM"),
     ])
-    // Each in the theme of its page.
+    // Each in the theme and in the profile of its page.
     expect(read.slice(10)).toEqual([
-      "RUM real home en light (light)",
-      "RUM real home pt-BR light (light)",
-      "RUM real home en dark (dark)",
-      "RUM real home pt-BR dark (dark)",
+      "RUM real home en light desktop (light desktop)",
+      "RUM real home pt-BR light desktop (light desktop)",
+      "RUM real home en dark desktop (dark desktop)",
+      "RUM real home pt-BR dark desktop (dark desktop)",
+      "RUM real home en light mobile (light mobile)",
+      "RUM real home pt-BR light mobile (light mobile)",
     ])
     expect(close).toHaveBeenCalledOnce()
   })
 
   it("starts no other sample after an interruption, wherever it comes", async () => {
-    for (let stopAt = 1; stopAt <= 14; stopAt++) {
+    for (let stopAt = 1; stopAt <= 16; stopAt++) {
       const control = new AbortController()
       const { read, close, collectors } = fakes(control, stopAt)
       await expect(collectSamples(plan, urlOf, control.signal, collectors)).rejects.toThrow(
@@ -106,8 +110,8 @@ describe("collection of the samples", () => {
     const { read, collectors } = fakes(control)
     const failing = { ...collectors, collectRf2: () => Promise.reject(new Error("no page")) }
     const { rf1, rf2, rum } = await collectSamples(plan, urlOf, control.signal, failing)
-    expect([rf1.length, rf2.length, rum.length]).toEqual([6, 0, 4])
-    expect(read).toHaveLength(10)
+    expect([rf1.length, rf2.length, rum.length]).toEqual([6, 0, 6])
+    expect(read).toHaveLength(12)
   })
 })
 
@@ -169,14 +173,14 @@ describe("what comes out of the collection", () => {
       "RF2 real home en light: the visible headings are not the expected ones",
       "RF1 real home en light run 1: the run failed for another reason",
       "RF1 real home en light run 1: it measured another address",
-      "RUM real home en light: the route is not the expected one",
+      "RUM real home en light mobile: the route is not the expected one",
     ]) {
       expect(first).toContain(problem)
     }
     // The samples that failed are missing, and the log says why in known words.
-    expect(problems[1]).toHaveLength(14)
+    expect(problems[1]).toHaveLength(16)
     expect(written).toContain("RF2 real home en light: a script has a form that is not one")
-    expect(written).toContain("RUM real home en light: it failed for another reason")
+    expect(written).toContain("RUM real home en light mobile: it failed for another reason")
   })
 })
 
@@ -211,6 +215,19 @@ describe("wait for what the RUM sends", () => {
     /** What the browser prefers and what the page has, before and after it is told that it is left. */
     readonly prefers?: readonly [string, string]
     readonly themes?: readonly [string, string]
+    /** What the browser says of its device, also before and after. */
+    readonly devices?: readonly [object, object]
+    /** What the browser answers when it is told to be another device. */
+    readonly emulate?: () => Promise<unknown>
+  }
+  const DESKTOP = {
+    ...{ width: 1280, height: 720, scale: 1, touch: false, coarse: false },
+    ...{ agent: "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/161.0.0.0 Safari/537.36" },
+    ...{ mobile: false, platform: "Linux" },
+  }
+  const MOBILE = {
+    ...{ width: 412, height: 823, scale: 1.75, touch: true, coarse: true },
+    ...{ agent: defaultSettings.emulatedUserAgent, mobile: true, platform: "Android" },
   }
 
   /** A browser that opens nothing: its page only says when it was left, and which build it is of. */
@@ -227,6 +244,8 @@ describe("wait for what the RUM sends", () => {
     const goOn = vi.fn(() => Promise.resolve())
     const abort = vi.fn(() => Promise.resolve())
     let answer: ((sent: Sent) => Promise<void>) | undefined
+    /** What the browser is told, in its order. */
+    const told: [string, object?][] = []
     const close = vi.fn(() => Promise.resolve())
     const fulfill = vi.fn(() => Promise.resolve())
     const context = {
@@ -258,6 +277,7 @@ describe("wait for what the RUM sends", () => {
           mainFrame: () => main,
           context: () => context,
           goto: async () => {
+            told.push(["goto"])
             await answer?.({ url, method: "GET", from: "document" })
             session.emit("Page.frameNavigated", { frame: shown })
             opened?.then?.((event, value) => session.emit(event, value))
@@ -274,16 +294,22 @@ describe("wait for what the RUM sends", () => {
               version,
               prefers: opened?.prefers ?? ["light", "light"],
               themes: opened?.themes ?? ["light", "light"],
+              devices: opened?.devices ?? [DESKTOP, DESKTOP],
             })),
         }),
       newCDPSession: () =>
         Promise.resolve(
           Object.assign(session, {
-            send: () =>
-              Promise.resolve({
+            send: async (method: string, values?: object) => {
+              if (/^(?:Emulation|Network)\./.test(method)) {
+                told.push([method, values])
+                await opened?.emulate?.()
+              }
+              return {
                 targetInfo: { browserContextId: "own" },
                 frameTree: { frame: shown },
-              }),
+              }
+            },
           })
         ),
       on: (name: string, listener: (value: unknown) => void) => windows.on(name, listener),
@@ -310,14 +336,14 @@ describe("wait for what the RUM sends", () => {
     const work = (type: string) =>
       targets.emit("Target.targetCreated", { targetInfo: { type, browserContextId: "own" } })
     const send = (sent: Sent = {}) => answer?.(sent)
-    return { browser, close, fulfill, abort, goOn, newContext, work, windows, send }
+    return { browser, close, fulfill, abort, goOn, newContext, work, windows, send, told }
   }
   const tick = async () => {
     for (let turn = 0; turn < 20; turn++) await Promise.resolve()
   }
 
   const none = {
-    ...{ id: "x", requestedUrl: url, theme: "light" },
+    ...{ id: "x", requestedUrl: url, theme: "light", profile: "desktop" },
     ...{ sent: 0, refused: 0, build: "", route: "" },
   }
   const one = { ...none, sent: 1, build: said, route: "home_en" }
@@ -327,7 +353,7 @@ describe("wait for what the RUM sends", () => {
     const visited = page(async () => {
       for (const message of messages) await visited.send(message)
     }, version)
-    const proving = collectRum(visited.browser, "x", urlOf(), "light", undefined, 2_000)
+    const proving = collectRum(visited.browser, "x", urlOf(), "light", "desktop", undefined, 2_000)
     await vi.advanceTimersByTimeAsync(2_000)
     const proof = await proving
     expect(vi.getTimerCount()).toBe(0)
@@ -433,7 +459,15 @@ describe("wait for what the RUM sends", () => {
         visited.work(kind)
         await visited.send()
       })
-      const proving = collectRum(visited.browser, "x", urlOf(), "light", undefined, 2_000)
+      const proving = collectRum(
+        visited.browser,
+        "x",
+        urlOf(),
+        "light",
+        "desktop",
+        undefined,
+        2_000
+      )
       proving.catch(() => undefined)
       await vi.advanceTimersByTimeAsync(2_000)
       if (kind === "page") expect(await proving).toEqual(one)
@@ -444,7 +478,7 @@ describe("wait for what the RUM sends", () => {
       await gone.send()
       await gone.send({ url: "http://127.0.0.1:1/other", method: "GET", from: "document" })
     })
-    const proving = collectRum(gone.browser, "x", urlOf(), "light", undefined, 2_000)
+    const proving = collectRum(gone.browser, "x", urlOf(), "light", "desktop", undefined, 2_000)
     proving.catch(() => undefined)
     await vi.advanceTimersByTimeAsync(2_000)
     await expect(proving).rejects.toThrow("the page tried to go to another document")
@@ -469,9 +503,15 @@ describe("wait for what the RUM sends", () => {
       said,
       opened
     )
-    const proving = collectRum(visited.browser, "x", urlOf(), "light", undefined, 2_000).catch(
-      (error: unknown) => (error as Error).message
-    )
+    const proving = collectRum(
+      visited.browser,
+      "x",
+      urlOf(),
+      "light",
+      "desktop",
+      undefined,
+      2_000
+    ).catch((error: unknown) => (error as Error).message)
     await vi.advanceTimersByTimeAsync(2_000)
     const end = await proving
     expect(visited.close).toHaveBeenCalledOnce()
@@ -526,9 +566,15 @@ describe("wait for what the RUM sends", () => {
     const visit = async (theme: "light" | "dark", opened: Opened) => {
       vi.useFakeTimers()
       const visited = page(() => Promise.resolve(visited.send()), said, opened)
-      const proving = collectRum(visited.browser, "x", urlOf(), theme, undefined, 2_000).catch(
-        (error: unknown) => (error as Error).message
-      )
+      const proving = collectRum(
+        visited.browser,
+        "x",
+        urlOf(),
+        theme,
+        "desktop",
+        undefined,
+        2_000
+      ).catch((error: unknown) => (error as Error).message)
       await vi.advanceTimersByTimeAsync(2_000)
       const end = await proving
       // Before the page exists.
@@ -562,6 +608,75 @@ describe("wait for what the RUM sends", () => {
     }
   })
 
+  it("is of the device that the browser showed, and not of the one that was asked for", async () => {
+    const visit = async (profile: "mobile" | "desktop", opened: Opened = {}) => {
+      vi.useFakeTimers()
+      const visited = page(() => Promise.resolve(visited.send()), said, opened)
+      const end = collectRum(
+        ...([visited.browser, "x", urlOf(), "light", profile, undefined, 2_000] as const)
+      ).catch((error: unknown) => (error as Error).message)
+      await vi.advanceTimersByTimeAsync(2_000)
+      const proof = await end
+      expect(visited.close).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+      vi.useRealTimers()
+      return { proof, told: visited.told, options: visited.newContext.mock.calls[0]?.[0] }
+    }
+    const both = (device: object): Opened => ({ devices: [device, device] })
+
+    // The one of RF2 is the browser as it comes.
+    const desktop = await visit("desktop")
+    expect(desktop).toMatchObject({ proof: one, told: [["goto"]] })
+    expect(desktop.options).not.toHaveProperty("viewport")
+    // The one of RF1 is told by Lighthouse itself, and before anything of the page is asked for.
+    const mobile = await visit("mobile", both(MOBILE))
+    expect(mobile.proof).toEqual({ ...one, profile: "mobile" })
+    expect(mobile.options).toMatchObject({ viewport: null, colorScheme: "light" })
+    expect(mobile.told).toEqual([
+      [
+        "Network.setUserAgentOverride",
+        {
+          userAgent: defaultSettings.emulatedUserAgent,
+          userAgentMetadata: expect.objectContaining({ mobile: true, platform: "Android" }),
+        },
+      ],
+      [
+        "Emulation.setDeviceMetricsOverride",
+        { width: 412, height: 823, deviceScaleFactor: 1.75, mobile: true },
+      ],
+      ["Emulation.setTouchEmulationEnabled", { enabled: true }],
+      ["goto"],
+    ])
+
+    // The profile that it had is told, and the judge refuses it.
+    expect((await visit("mobile", both(DESKTOP))).proof).toEqual(one)
+    expect((await visit("desktop", both(MOBILE))).proof).toEqual({ ...one, profile: "mobile" })
+    // A part of one is none of them, and neither is one that the browser does not tell.
+    for (const [device, other] of [
+      [MOBILE, DESKTOP],
+      [DESKTOP, MOBILE],
+    ] as const) {
+      for (const key of Object.keys(device) as (keyof typeof device)[]) {
+        for (const value of key === "platform" && device === DESKTOP
+          ? ["Android"]
+          : [other[key], undefined]) {
+          const { proof } = await visit("mobile", both({ ...device, [key]: value }))
+          expect(proof, `${key} ${String(value)}`).toBe("the browser had no known profile")
+        }
+      }
+    }
+    for (const devices of [
+      [MOBILE, DESKTOP],
+      [DESKTOP, MOBILE],
+    ] as const) {
+      expect((await visit("mobile", { devices })).proof).toBe("the browser changed its profile")
+    }
+    // Without the device there is no visit.
+    const refused = await visit("mobile", { emulate: () => Promise.reject(new Error("SENTINEL")) })
+    expect(refused.proof).toBe("SENTINEL")
+    expect(refused.told.map(([method]) => method)).toEqual(["Network.setUserAgentOverride"])
+  })
+
   it("stops any request that is not a read, wherever it goes and whoever makes it", async () => {
     vi.useFakeTimers()
     const endpoint = "http://127.0.0.1:1/rum/v1/traces"
@@ -579,7 +694,15 @@ describe("wait for what the RUM sends", () => {
         const visited = page(async () => {
           for (const message of isFirst ? [sent, {}] : [{}, sent]) await visited.send(message)
         })
-        const proving = collectRum(visited.browser, "x", urlOf(), "light", undefined, 2_000)
+        const proving = collectRum(
+          visited.browser,
+          "x",
+          urlOf(),
+          "light",
+          "desktop",
+          undefined,
+          2_000
+        )
         await vi.advanceTimersByTimeAsync(2_000)
         const label = `${JSON.stringify(sent)} ${isFirst}`
         expect(await proving, label).toEqual({ ...one, refused: 1 })
@@ -593,7 +716,7 @@ describe("wait for what the RUM sends", () => {
       for (const method of ["GET", "HEAD"]) await reading.send({ url: `${url}x.js`, method })
       await reading.send()
     })
-    const proving = collectRum(reading.browser, "x", urlOf(), "light", undefined, 2_000)
+    const proving = collectRum(reading.browser, "x", urlOf(), "light", "desktop", undefined, 2_000)
     await vi.advanceTimersByTimeAsync(2_000)
     expect(await proving).toEqual(one)
     expect([reading.goOn.mock.calls.length, reading.abort.mock.calls.length]).toEqual([3, 0])
@@ -605,7 +728,7 @@ describe("wait for what the RUM sends", () => {
     let reply: (value: unknown) => void = () => {}
     const asked = vi.fn(() => new Promise((resolve) => (reply = resolve)))
     const late = page(() => Promise.resolve(late.send()), said, { asked })
-    const proving = collectRum(late.browser, "x", urlOf(), "light", undefined, 2_000)
+    const proving = collectRum(late.browser, "x", urlOf(), "light", "desktop", undefined, 2_000)
     await vi.advanceTimersByTimeAsync(500)
     expect(asked).toHaveBeenCalledOnce()
     for (const sent of [{}, { body: "x" }, { url: `${url}hop` }]) await late.send(sent)
@@ -620,7 +743,7 @@ describe("wait for what the RUM sends", () => {
     ] as const) {
       let read: (value: unknown) => void = () => {}
       const slow = page(() => Promise.resolve(slow.send()))
-      const waiting = collectRum(slow.browser, "x", urlOf(), "light", undefined, 400)
+      const waiting = collectRum(slow.browser, "x", urlOf(), "light", "desktop", undefined, 400)
       await vi.advanceTimersByTimeAsync(399)
       void slow.send({ ...sent, read: new Promise((resolve) => (read = resolve)) })
       await vi.advanceTimersByTimeAsync(100)
@@ -630,7 +753,7 @@ describe("wait for what the RUM sends", () => {
     }
     // And one that never can be read is not a good one.
     const lost = page(() => Promise.resolve(lost.send()))
-    const waiting = collectRum(lost.browser, "x", urlOf(), "light", undefined, 400, 700)
+    const waiting = collectRum(lost.browser, "x", urlOf(), "light", "desktop", undefined, 400, 700)
     await vi.advanceTimersByTimeAsync(399)
     void lost.send({ read: new Promise(() => {}) })
     await vi.advanceTimersByTimeAsync(701)
@@ -641,7 +764,16 @@ describe("wait for what the RUM sends", () => {
   it("does not wait for ever for a page that does not answer", async () => {
     vi.useFakeTimers()
     const mute = page(() => new Promise<void>(() => {}))
-    const waiting = collectRum(mute.browser, "x", urlOf(), "light", undefined, 60_000, 700)
+    const waiting = collectRum(
+      mute.browser,
+      "x",
+      urlOf(),
+      "light",
+      "desktop",
+      undefined,
+      60_000,
+      700
+    )
     waiting.catch(() => undefined)
     let over = false
     waiting.catch(() => undefined).finally(() => (over = true))
@@ -654,7 +786,14 @@ describe("wait for what the RUM sends", () => {
 
     const control = new AbortController()
     const stopped = page(() => new Promise<void>(() => {}))
-    const interrupted = collectRum(stopped.browser, "x", urlOf(), "light", control.signal)
+    const interrupted = collectRum(
+      stopped.browser,
+      "x",
+      urlOf(),
+      "light",
+      "desktop",
+      control.signal
+    )
     interrupted.catch(() => undefined)
     await tick()
     control.abort("SIGTERM")
@@ -666,7 +805,7 @@ describe("wait for what the RUM sends", () => {
   it("goes on for a while after a good one, and never longer than its limit", async () => {
     vi.useFakeTimers()
     const visited = page(() => Promise.resolve())
-    const proving = collectRum(visited.browser, "x", urlOf(), "light", undefined, 5_000)
+    const proving = collectRum(visited.browser, "x", urlOf(), "light", "desktop", undefined, 5_000)
     let proof: unknown
     void proving.then((value) => (proof = value))
     await vi.advanceTimersByTimeAsync(2_000)
@@ -681,14 +820,14 @@ describe("wait for what the RUM sends", () => {
 
     // The good one of a frame is not the one that it waits for.
     const framed = page(() => framed.send({ from: "frame" }) ?? Promise.resolve())
-    const later = collectRum(framed.browser, "x", urlOf(), "light", undefined, 5_000)
+    const later = collectRum(framed.browser, "x", urlOf(), "light", "desktop", undefined, 5_000)
     await vi.advanceTimersByTimeAsync(2_000)
     await framed.send()
     await vi.advanceTimersByTimeAsync(500)
     expect(await later).toEqual(one)
 
     const endless = page(() => Promise.resolve())
-    const waiting = collectRum(endless.browser, "x", urlOf(), "light", undefined, 1_000)
+    const waiting = collectRum(endless.browser, "x", urlOf(), "light", "desktop", undefined, 1_000)
     for (let turn = 0; turn < 10; turn++) {
       await vi.advanceTimersByTimeAsync(100)
       await endless.send()
@@ -700,13 +839,13 @@ describe("wait for what the RUM sends", () => {
   it("ends with it, at its limit or with an interruption, and leaves no timer", async () => {
     vi.useFakeTimers()
     const sending = page(() => Promise.resolve(sending.send()))
-    const sent = collectRum(sending.browser, "x", urlOf(), "light")
+    const sent = collectRum(sending.browser, "x", urlOf(), "light", "desktop")
     await vi.advanceTimersByTimeAsync(500)
     expect((await sent).sent).toBe(1)
     expect(vi.getTimerCount(), "sent").toBe(0)
 
     const silent = page(() => Promise.resolve())
-    const waiting = collectRum(silent.browser, "x", urlOf(), "light", undefined, 1_000)
+    const waiting = collectRum(silent.browser, "x", urlOf(), "light", "desktop", undefined, 1_000)
     await tick()
     // The limit, and the while in which nothing happens.
     expect(vi.getTimerCount(), "waiting").toBe(2)
@@ -716,7 +855,14 @@ describe("wait for what the RUM sends", () => {
 
     const control = new AbortController()
     const stopped = page(() => Promise.resolve())
-    const interrupted = collectRum(stopped.browser, "x", urlOf(), "light", control.signal)
+    const interrupted = collectRum(
+      stopped.browser,
+      "x",
+      urlOf(),
+      "light",
+      "desktop",
+      control.signal
+    )
     interrupted.catch(() => undefined)
     await tick()
     expect(vi.getTimerCount(), "waiting again").toBe(2)
@@ -728,7 +874,7 @@ describe("wait for what the RUM sends", () => {
     const late = new AbortController()
     let leave = () => {}
     const slow = page(() => new Promise<void>((resolve) => (leave = resolve)))
-    const visiting = collectRum(slow.browser, "x", urlOf(), "light", late.signal)
+    const visiting = collectRum(slow.browser, "x", urlOf(), "light", "desktop", late.signal)
     visiting.catch(() => undefined)
     await tick()
     late.abort("SIGTERM")

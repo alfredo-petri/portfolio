@@ -61,7 +61,7 @@ export const goodParts = (
   const buildOf = (surface: Surface) =>
     surface === "static" ? staticBuild(producer.commit) : IMAGES
   const part = (surface: Surface, subject: Subject): MeasurementPart => ({
-    version: 11,
+    version: 12,
     subject,
     producer: { ...producer, attempt: attempts[surface] ?? producer.attempt },
     base: BASES[surface],
@@ -136,7 +136,7 @@ export const goodParts = (
       })),
     rum: rumScenarios(plan)
       .filter((scenario) => scenario.surface === surface)
-      .map(({ id, path, theme }) => ({
+      .map(({ id, path, theme, profile }) => ({
         id,
         requestedUrl: BASES[surface] + path,
         sent: 1,
@@ -144,6 +144,7 @@ export const goodParts = (
         build: buildOf(surface),
         route: routeForPath(path),
         theme,
+        profile,
       })),
   })
   return {

@@ -158,6 +158,8 @@ export interface RumProof {
   readonly route: Text
   /** The one that the page had when it was told that it was left, and not the one that was asked for. */
   readonly theme: Text
+  /** What the browser of the visit showed to the page, and not what it was asked to be. */
+  readonly profile: Text
 }
 
 /** Compressed JavaScript of a page, with the RUM (RF2). */

@@ -7,10 +7,26 @@ import type { AddressInfo } from "node:net"
 import { resolve } from "node:path"
 
 import type { Browser } from "@playwright/test"
+import { defaultSettings } from "lighthouse/core/config/constants.js"
 import ts from "typescript"
 
 import { expect, test } from "../e2e/playwright-test"
 import { collectRum } from "../measure/collect-rum"
+
+// The browser as the measurement opens it: the configuration of these tests gives it another screen and
+// another agent, and the proof tells which device it really was. Only a function takes an option away.
+const unset = async (
+  { browserName }: { browserName: string },
+  use: (value: never) => Promise<void>
+) => {
+  // Playwright only takes a function that names what it is given.
+  void browserName
+  await use(undefined as never)
+}
+test.use({
+  ...{ screen: unset, userAgent: unset, viewport: unset },
+  ...{ deviceScaleFactor: unset, isMobile: unset, hasTouch: unset },
+})
 
 const COMMIT = "a".repeat(40)
 const compiled = (name: string) =>
@@ -39,10 +55,10 @@ test("tells a RUM that started from one that is only in the page", async ({ brow
   await once(server, "listening")
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   const prove = (path: string) =>
-    collectRum(browser, "page", origin + path, "light", undefined, 1_500)
+    collectRum(browser, "page", origin + path, "light", "desktop", undefined, 1_500)
   try {
     build = `1.2.3+${COMMIT}`
-    const common = { id: "page", theme: "light", sent: 1, refused: 0, build }
+    const common = { id: "page", theme: "light", profile: "desktop", sent: 1, refused: 0, build }
     expect(await prove("/")).toEqual({ ...common, requestedUrl: `${origin}/`, route: "home_en" })
     expect(await prove("/pt-br")).toEqual({
       ...common,
@@ -125,9 +141,18 @@ test("takes only the messages that the endpoint of the RUM accepts", async ({ br
       ],
     ] as const) {
       script = code
-      const proof = await collectRum(browser, "page", `${origin}/`, "light", undefined, 3_000)
+      const proof = await collectRum(
+        browser,
+        "page",
+        `${origin}/`,
+        "light",
+        "desktop",
+        undefined,
+        3_000
+      )
       expect(proof, name).toEqual({
-        ...{ id: "page", requestedUrl: `${origin}/`, theme: "light", build, route: "home_en" },
+        ...{ id: "page", requestedUrl: `${origin}/`, theme: "light", profile: "desktop" },
+        ...{ build, route: "home_en" },
         ...{ sent, refused },
       })
     }
@@ -188,7 +213,15 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
       ["a frame that breaks the contract", frame("?bad"), true, 1, 1],
     ] as const) {
       ;[script, client] = [code, own]
-      const proof = await collectRum(browser, "page", `${origin}/`, "light", undefined, 2_000)
+      const proof = await collectRum(
+        browser,
+        "page",
+        `${origin}/`,
+        "light",
+        "desktop",
+        undefined,
+        2_000
+      )
       expect(proof, name).toMatchObject({ sent, refused, route: sent ? "home_en" : "" })
     }
     // Nobody can say who sent it, so nothing is proven.
@@ -211,7 +244,7 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
     ] as const) {
       ;[script, client] = [code, true]
       await expect(
-        collectRum(browser, "page", `${origin}/`, "light", undefined, 2_000),
+        collectRum(browser, "page", `${origin}/`, "light", "desktop", undefined, 2_000),
         name
       ).rejects.toThrow(message)
     }
@@ -229,7 +262,15 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
       false,
     ]
     for (let turn = 0; turn < 5; turn++) {
-      const { sent } = await collectRum(browser, "page", `${origin}/`, "light", undefined, 700)
+      const { sent } = await collectRum(
+        browser,
+        "page",
+        `${origin}/`,
+        "light",
+        "desktop",
+        undefined,
+        700
+      )
       expect(sent).toBeGreaterThan(0)
     }
     expect(reached()).toBe(before)
@@ -241,7 +282,7 @@ test("takes only what the page of the visit sends", async ({ browser }) => {
     ]
     const contexts = browser.contexts().length
     await expect(
-      collectRum(browser, "page", `${origin}/`, "light", undefined, 2_000, 500)
+      collectRum(browser, "page", `${origin}/`, "light", "desktop", undefined, 2_000, 500)
     ).rejects.toThrow("the page did not answer in time")
     expect(browser.contexts()).toHaveLength(contexts)
   } finally {
@@ -268,6 +309,8 @@ const guarded = async (browser: Browser) => {
   const arrived: string[] = []
   const escaped: string[] = []
   const clients = new Set<string>()
+  /** What the browser said of its device when it asked for each page. */
+  const devices: (readonly unknown[])[] = []
   const listen = async (server: ReturnType<typeof createServer>) => {
     server.listen(0, "127.0.0.1")
     await once(server, "listening")
@@ -299,6 +342,10 @@ const guarded = async (browser: Browser) => {
   const origin = `http://127.0.0.1:${port}`
   const barrier = createServer((request, response) => {
     const { origin: to, pathname, search } = new URL(request.url ?? "", "http://none")
+    if (pathname === "/") {
+      const { "user-agent": agent, ...hints } = request.headers
+      devices.push([agent, hints["sec-ch-ua-mobile"], hints["sec-ch-ua-platform"]])
+    }
     if (request.method !== "GET" && request.method !== "HEAD") {
       escaped.push(`${request.method} ${pathname}`)
       request.resume()
@@ -323,9 +370,9 @@ const guarded = async (browser: Browser) => {
     newContext: (options: object) => browser.newContext({ ...options, proxy }),
   } as unknown as Browser
   return {
-    ...{ state, arrived, escaped, clients, build, origin },
-    prove: (theme: "light" | "dark" = "light") =>
-      collectRum(behind, "page", `${origin}/`, theme, undefined, 2_000),
+    ...{ state, arrived, escaped, clients, devices, build, origin },
+    prove: (theme: "light" | "dark" = "light", profile: "desktop" | "mobile" = "desktop") =>
+      collectRum(behind, "page", `${origin}/`, theme, profile, undefined, 2_000),
     close: () => {
       for (const one of [barrier, server]) {
         one.closeAllConnections()
@@ -340,7 +387,7 @@ test("gives no credit to a document that is not the one of the visit", async ({ 
   const { state, arrived, escaped, build, origin, prove, close } = await guarded(browser)
   const own = {
     ...{ id: "page", requestedUrl: `${origin}/`, theme: "light" },
-    ...{ build, route: "home_en" },
+    ...{ build, route: "home_en", profile: "desktop" },
   }
   const later = (code: string) =>
     `addEventListener("pagehide", () => setTimeout(() => { ${code} }), { once: true })`
@@ -422,7 +469,7 @@ test("lets only reads leave, and refuses any other request", async ({ browser })
   const { state, arrived, escaped, build, origin, prove, close } = await guarded(browser)
   const own = {
     ...{ id: "page", requestedUrl: `${origin}/`, theme: "light" },
-    ...{ build, route: "home_en" },
+    ...{ build, route: "home_en", profile: "desktop" },
   }
   const post = (address: string, method = "POST") =>
     `await fetch(${JSON.stringify(address)}, { method: "${method}", body: "SENTINEL-7c1e90" }).catch(() => {})`
@@ -470,7 +517,7 @@ test("proves the RUM in the theme that the page has, and not in the other one", 
 }) => {
   test.slow()
   const { state, escaped, clients, build, origin, prove, close } = await guarded(browser)
-  const own = { id: "page", requestedUrl: `${origin}/` }
+  const own = { id: "page", requestedUrl: `${origin}/`, profile: "desktop" }
   const none = { sent: 0, refused: 0, build: "", route: "" }
   const one = { sent: 1, refused: 0, build, route: "home_en" }
   const prefers = 'matchMedia("(prefers-color-scheme: dark)").matches'
@@ -498,6 +545,64 @@ test("proves the RUM in the theme that the page has, and not in the other one", 
     expect(await prove("light")).toEqual({ ...own, ...one, theme: "dark" })
     state.first = `addEventListener("pagehide", () => document.documentElement.classList.toggle("dark"))`
     await expect(prove("light")).rejects.toThrow("the page changed its theme")
+    expect(escaped).toEqual([])
+  } finally {
+    close()
+  }
+})
+
+test("proves the RUM on the phone of RF1, and not only on the screen of RF2", async ({
+  browser,
+}) => {
+  test.slow()
+  const { state, escaped, clients, devices, build, origin, prove, close } = await guarded(browser)
+  const own = { id: "page", requestedUrl: `${origin}/` }
+  const none = { sent: 0, refused: 0, build: "", route: "" }
+  const one = { sent: 1, refused: 0, build, route: "home_en" }
+  try {
+    // The same file is there on both, and the page does not fail on any of them.
+    for (const [name, starts, desktop, mobile] of [
+      ["always", "", one, one],
+      ["only on a large screen", "screen.width >= 1024", one, none],
+      ["only on a small screen", "screen.width < 1024", none, one],
+      ["only with a mouse", 'matchMedia("(pointer: fine)").matches', one, none],
+      ["only by touch", "navigator.maxTouchPoints > 0", none, one],
+      ["only on a dense screen", "devicePixelRatio === 1.75", none, one],
+      ["not for a phone, by its agent", "!/Mobile/.test(navigator.userAgent)", one, none],
+      ["only for a phone, by its hints", "navigator.userAgentData.mobile", none, one],
+    ] as const) {
+      state.starts = starts
+      clients.clear()
+      devices.splice(0)
+      expect(await prove("light", "desktop"), name).toEqual({
+        ...{ ...own, ...desktop, theme: "light", profile: "desktop" },
+      })
+      expect(await prove("light", "mobile"), name).toEqual({
+        ...{ ...own, ...mobile, theme: "light", profile: "mobile" },
+      })
+      expect(clients.size, name).toBe(1)
+      // The server is told before it answers, so the page never was on the other one.
+      expect(devices, name).toEqual([
+        [expect.not.stringContaining("Mobile"), "?0", expect.any(String)],
+        [defaultSettings.emulatedUserAgent, "?1", '"Android"'],
+      ])
+    }
+    // The phone is the same with a page that is not made for one, whose layout is wider than the screen.
+    state.starts = "innerWidth > 800"
+    expect(await prove("light", "mobile")).toEqual({
+      ...{ ...own, ...one, theme: "light", profile: "mobile" },
+    })
+    state.first = `document.write('<meta name="viewport" content="width=device-width">')`
+    expect(await prove("light", "mobile")).toEqual({
+      ...{ ...own, ...none, theme: "light", profile: "mobile" },
+    })
+    // The theme goes with it.
+    Object.assign(state, { first: "", starts: "" })
+    const prefers = 'matchMedia("(prefers-color-scheme: dark)").matches'
+    state.first = `document.documentElement.classList.toggle("dark", ${prefers})`
+    expect(await prove("dark", "mobile")).toEqual({
+      ...{ ...own, ...one, theme: "dark", profile: "mobile" },
+    })
     expect(escaped).toEqual([])
   } finally {
     close()

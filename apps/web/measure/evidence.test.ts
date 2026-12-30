@@ -124,6 +124,7 @@ const rum: RumProof = {
   build: BUILD,
   route: "home_en",
   theme: "light",
+  profile: "mobile",
 }
 
 describe("evidence that leaves the measurement", () => {
@@ -174,10 +175,12 @@ describe("evidence that leaves the measurement", () => {
           publicRf1({ ...rf1, [name]: SECRET }, scenario, URL_OF),
         ]),
       ["RF2 address", publicRf2({ ...rf2, requestedUrl: URL_OF + SECRET }, scenario, URL_OF)],
-      ...["id", "requestedUrl", "build", "route", "theme"].map((name): [string, unknown] => [
-        `RUM ${name}`,
-        publicRum({ ...rum, [name]: SECRET }, scenario, URL_OF),
-      ]),
+      ...["id", "requestedUrl", "build", "route", "theme", "profile"].map(
+        (name): [string, unknown] => [
+          `RUM ${name}`,
+          publicRum({ ...rum, [name]: SECRET }, scenario, URL_OF),
+        ]
+      ),
     ]
     for (const [name, sample] of samples) {
       expect(JSON.stringify(sample), name).not.toContain("SENTINEL")
@@ -332,6 +335,18 @@ describe("evidence that leaves the measurement", () => {
         /^a score contradicts its audits$/
       )
     }
+  })
+
+  it("says of the device of a proof only which of the two profiles it was", () => {
+    const told = (profile: unknown) =>
+      publicRum({ ...rum, profile } as RumProof, scenario, URL_OF).profile
+    expect(["mobile", "desktop"].map(told)).toEqual(["mobile", "desktop"])
+    for (const other of [undefined, null, "", "Mobile", "mobile ", true, 412, ["mobile"], SECRET]) {
+      expect(told(other), JSON.stringify(other)).toEqual(OTHER)
+    }
+    // Nothing else of what the browser says of itself goes out.
+    const more = { ...rum, userAgent: SECRET, screen: [412, 823] } as RumProof
+    expect(publicRum(more, scenario, URL_OF)).toEqual(rum)
   })
 
   it("does not take a refused value for an expected one that looks like it", () => {

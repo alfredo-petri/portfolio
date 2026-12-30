@@ -226,8 +226,8 @@ const comparisonProblems = (plan: Plan, samples: ReadonlyMap<string, Rf2Sample>)
     })
 
 /**
- * The tag of the RUM says nothing about it: without a valid build, or in one of the themes, it may stay
- * there and do nothing. So it is proven in each state that is measured.
+ * The tag of the RUM says nothing about it: without a valid build, in one of the themes or on one of
+ * the devices, it may stay there and do nothing. So it is proven in each state that is measured, as it is.
  */
 const rumProblems = (
   plan: Plan,
@@ -259,6 +259,7 @@ const rumProblems = (
         ["build", proof.build, builds[scenario.surface]],
         ["route", proof.route, routeForPath(scenario.path)],
         ["theme", proof.theme, scenario.theme],
+        ["profile", proof.profile, scenario.profile],
       ]
       return [
         ...broken,

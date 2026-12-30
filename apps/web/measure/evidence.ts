@@ -353,6 +353,7 @@ export const publicRum = (proof: RumProof, scenario: Scenario, url: string): Rum
   build: shaped(proof.build, BUILD),
   route: oneOf(proof.route, [routeForPath(scenario.path), ...ROUTES]),
   theme: oneOf(proof.theme, ["light", "dark"]),
+  profile: oneOf(proof.profile, ["mobile", "desktop"]),
 })
 
 export const METHOD = "mobile, simulated network, a new browser for each run"

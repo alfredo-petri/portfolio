@@ -14,6 +14,8 @@ import { MeasurementError } from "./failures.ts"
 /** The build without an adapter, and the two images. */
 export type Surface = "static" | "real" | "test"
 export type Theme = "light" | "dark"
+/** The phone of RF1, which Lighthouse emulates, and the screen that the browser of RF2 has by itself. */
+export type Profile = "mobile" | "desktop"
 
 /** Every one has to pass: none is discarded, repeated or averaged. */
 export const RUNS = 3
@@ -40,6 +42,11 @@ export interface Scenario {
     readonly islands: readonly string[]
     readonly contentSource: readonly string[]
   }
+}
+
+/** A visit that proves the RUM, with a name of its own. */
+export interface RumVisit extends Scenario {
+  readonly profile: Profile
 }
 
 export interface Absence {
@@ -149,10 +156,11 @@ export const planOf = (
 }
 
 /**
- * Each state that RF1 or RF2 measures, once. The RUM has to start in all of them, because the same file
- * may be there and do nothing in one.
+ * Each state that RF1 or RF2 measures, once on the screen of RF2, and the ones of RF1 once more on its phone,
+ * however many runs it has. The RUM has to start in all of them, because the same file may be there and do
+ * nothing in one.
  */
-export const rumScenarios = ({ rf1, rf2 }: Pick<Plan, "rf1" | "rf2">): readonly Scenario[] => {
+export const rumScenarios = ({ rf1, rf2 }: Pick<Plan, "rf1" | "rf2">): readonly RumVisit[] => {
   const states = new Map<string, Scenario>()
   for (const scenario of [...rf1, ...rf2]) {
     const known = states.get(scenario.id) ?? scenario
@@ -161,7 +169,15 @@ export const rumScenarios = ({ rf1, rf2 }: Pick<Plan, "rf1" | "rf2">): readonly 
     }
     states.set(scenario.id, scenario)
   }
-  return [...states.values()]
+  const visitOf = (profile: Profile) => (scenario: Scenario) => ({
+    ...{ ...scenario, id: `${scenario.id} ${profile}`, profile },
+  })
+  const measured = new Set(rf1.map(({ id }) => id))
+  const every = [...states.values()]
+  return [
+    ...every.map(visitOf("desktop")),
+    ...every.filter(({ id }) => measured.has(id)).map(visitOf("mobile")),
+  ]
 }
 
 /** The part of a plan that one job measures. */
