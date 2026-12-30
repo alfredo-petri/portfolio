@@ -2290,7 +2290,9 @@ test("does not guess which of two ways led to the only run", async ({ browser })
     ["/named.js#one /named.js#two", "/named.js#one /named.js#two"],
   ] as const) {
     const { samples, refused, every } = await compare(browser, documentOf, [left, right], files)
-    expect(samples.map(({ documents: [page] }) => page?.moved.length)).toEqual([2, 2])
+    expect(
+      samples.map(({ documents: [page] }) => page?.asked.filter(({ way }) => way.length > 1).length)
+    ).toEqual([2, 2])
     for (const surface of ["real", "test"]) {
       const own = refused.filter((problem) => problem.startsWith(`RF2 ${surface} `))
       expect(own.length, `${surface} ${right}`).toBeGreaterThan(0)
@@ -2301,5 +2303,79 @@ test("does not guess which of two ways led to the only run", async ({ browser })
   for (const same of ["/named.js#one /named.js#one", "none /named.js#one"]) {
     const { problems, refused } = await compare(browser, documentOf, [same, same], files)
     expect([...problems, ...refused], same).toEqual([])
+  }
+})
+
+test("knows the way of each document, and not only the one that it says", async ({ browser }) => {
+  test.slow()
+  const files = {
+    "/mod.js": "globalThis.ran = true",
+    "/a.js": { moved: "/mod.js" },
+    "/b.js": { moved: "/mod.js" },
+    "/c.js": { moved: "/b.js" },
+    ...Object.fromEntries(
+      ["a", "b", "c", "mod"].map((name) => [
+        `/frame-${name}`,
+        `<!doctype html><script type="module" src="/${name}.js"></script>`,
+      ])
+    ),
+  }
+  /** The data say what the page imports, after `>` what it only makes ready, and the frames that it has. */
+  const documentOf = (data: string) =>
+    application(
+      data,
+      "",
+      `for (const part of data.split(" ")) {
+        if (part.startsWith("/frame")) {
+          const frame = document.createElement("iframe")
+          frame.src = part
+          document.body.append(frame)
+          while (!frame.contentWindow?.ran) await new Promise(requestAnimationFrame)
+        } else if (part.startsWith(">")) {
+          const link = document.createElement("link")
+          Object.assign(link, { rel: "modulepreload", href: part.slice(1) })
+          const ended = new Promise((resolve) => (link.onload = link.onerror = resolve))
+          document.head.append(link)
+          await ended
+        } else await import(part)
+      }
+      ready()`
+    )
+  // The same file at the end of other ways, each of them the only one of its document.
+  for (const same of [
+    "/frame-a /frame-b",
+    "/mod.js /frame-a",
+    "/a.js /frame-mod",
+    "/a.js /frame-c",
+  ]) {
+    const { samples, problems, refused } = await compare(browser, documentOf, [same, same], files)
+    expect([...problems, ...refused], same).toEqual([])
+    const counts = samples.map(({ external }) =>
+      external.filter(is("/mod.js")).map(({ from }) => from.length)
+    )
+    expect(counts[0], same).toHaveLength(2)
+    expect(counts[1], same).toEqual(counts[0])
+  }
+  // Another way is a difference, although all of them end in the same code.
+  const other = await compare(
+    browser,
+    documentOf,
+    ["/frame-a /frame-b", "/frame-a /frame-c"],
+    files
+  )
+  expect(other.refused).toEqual([])
+  expect(other.problems.length).toBeGreaterThan(0)
+  // In one document, nobody can say which of them the run is of, whatever their order.
+  for (const [left, right] of [
+    [">/a.js /b.js", ">/b.js /a.js"],
+    [">/a.js /mod.js", ">/mod.js /a.js"],
+    [">/b.js /c.js", ">/c.js /b.js"],
+  ] as const) {
+    const { refused, samples, every } = await compare(browser, documentOf, [left, right], files)
+    for (const surface of ["real", "test"]) {
+      const own = refused.filter((problem) => problem.startsWith(`RF2 ${surface} `))
+      expect(own.length, `${surface} ${left}`).toBeGreaterThan(0)
+    }
+    expect(JSON.stringify([samples, every])).not.toMatch(/frame-|mod\.js/)
   }
 })

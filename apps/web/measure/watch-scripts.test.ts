@@ -135,6 +135,7 @@ describe("scripts that the page added", () => {
   ) => {
     const at = (index: number) => 2 + index * 2
     const { files, page, frames, untraced, runsAt } = originsOf({
+      declared: [],
       executed,
       requested: requestsOf(received),
       received,
@@ -211,6 +212,7 @@ describe("origin of a script", () => {
     written: { position: number; text: string }[] = []
   ) => {
     const { files, page, untraced, runsAt } = originsOf({
+      declared: [],
       executed: executed.map((each) => ({ ...script, address: FILE, text: "", ...each })),
       requested: requestsOf(received),
       received,
@@ -257,6 +259,7 @@ describe("origin of a script", () => {
 
   it("tells the two ways of running a file apart, and one that only was read", () => {
     const { files, page, idle } = originsOf({
+      declared: [],
       executed: [
         { ...script, address: FILE, text: "1" },
         { ...script, address: FILE, text: "1", module: true },
@@ -264,7 +267,7 @@ describe("origin of a script", () => {
         { ...script, address: FILE, text: "1", module: true, times: 0 },
         { ...script, address: "", text: "added", times: 0 },
       ],
-      ...{ requested: [], received: [body("1")] },
+      ...{ requested: requestsOf([body("1")]), received: [body("1")] },
       asked: (address) => address === FILE,
       written: [],
     })
@@ -277,6 +280,7 @@ describe("origin of a script", () => {
   it("keeps apart each document that ran a file, and counts its bytes once", () => {
     const frame = `${ORIGIN}/frame`
     const { files, page, frames, untraced } = originsOf({
+      declared: [],
       executed: [
         { ...script, address: FILE, text: "1" },
         // Two frames with the same address are two documents.
@@ -286,7 +290,13 @@ describe("origin of a script", () => {
         // The same file by another address is another module.
         { ...script, address: `${FILE}#x`, text: "1", module: true, had: [`${FILE}#x`] },
       ],
-      ...{ requested: [], received: [body("1"), { ...body("1", true), inPage: false }] },
+      requested: [
+        ...requestsOf([body("1"), { ...body("1"), addresses: [`${FILE}#x`] }]),
+        ...["2", "3"].flatMap((document) =>
+          requestsOf([body("1", true)]).map((one) => ({ ...one, document, frame }))
+        ),
+      ],
+      received: [body("1"), { ...body("1", true), inPage: false }],
       asked: (address) => address === FILE,
       written: [],
     })
@@ -310,8 +320,10 @@ describe("origin of a script", () => {
       [frame, [{ address: FILE, classic: 0, module: 1 }], ["added"]],
     ])
     const only = originsOf({
+      declared: [],
       executed: [{ ...script, address: FILE, text: "1", frame, document: "2" }],
-      ...{ requested: [], received: [{ ...body("1"), inPage: false }] },
+      requested: requestsOf([body("1")]).map((one) => ({ ...one, document: "2", frame })),
+      received: [{ ...body("1"), inPage: false }],
       asked: (address) => address === FILE,
       written: [],
     })
@@ -332,6 +344,7 @@ describe("origin of a script", () => {
     })
     const run = (address: string, received: ReceivedScript[]) => {
       const { files, page, untraced } = originsOf({
+        declared: [],
         executed: [{ ...script, address, text: "1" }],
         requested: requestsOf(received),
         received,

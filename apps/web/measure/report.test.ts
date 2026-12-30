@@ -30,11 +30,11 @@ const rf2: Rf2Sample = {
   inline: [{ position: 0, type: "classic", runs: 1, ...bytes(20) }],
   declared: [],
   documents: [
-    { frame: null, files: [], moved: [], added: [] },
+    { frame: null, files: [], asked: [], added: [] },
     {
       frame: { kind: "own", sha256: "c".repeat(64) },
       files: [],
-      moved: [],
+      asked: [],
       added: [{ type: "classic", address: { kind: "none", sha256: null }, ...bytes(3) }],
     },
   ],

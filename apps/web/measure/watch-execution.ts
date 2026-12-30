@@ -291,9 +291,11 @@ export const watchExecution = async (page: Page, changed: () => void = () => {})
             const way = [...path]
             const frame = owner === main && document === page ? null : address
             const answered = !failed && status >= 200 && status < 300
+            // Another answer than a file, or than the one that says that it has not changed, runs nothing.
+            const isLost = failed || (status >= 300 && status !== 304)
             const found = answered ? await deadline.within(bodies.get(id) ?? NOTHING) : undefined
             const text = found && textOf(type, found)
-            return { document, frame, way, ahead, failed, body: found, text }
+            return { document, frame, way, ahead, failed: isLost, body: found, text }
           }
         )
       )

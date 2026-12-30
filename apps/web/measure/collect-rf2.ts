@@ -10,11 +10,11 @@ import type { Theme } from "./plan.ts"
 import { activityOf, untilReady } from "./ready.ts"
 import type {
   AddedScript,
+  AskedFile,
   DocumentScripts,
   ExternalScript,
   FileRun,
   InlineScript,
-  MovedFile,
   Rf2Sample,
   ScriptAddress,
   ScriptBytes,
@@ -246,7 +246,10 @@ export const collectRf2 = async (
       untraced,
       idle,
       runsAt,
-    } = originsOf({ executed, requested, received, asked: scripts.has, written })
+    } = originsOf({
+      ...{ executed, requested, received, asked: scripts.has, written },
+      declared: tags,
+    })
     const missing = [
       ...missingOf(tags, modules, [
         ...files
@@ -278,16 +281,21 @@ export const collectRf2 = async (
     })
     const refOf = (file: FileOrigin) => ({ ...fileOf(file), sha256: measured(file.body).sha256 })
     /** Each way once, with how many times the document went by it. */
-    const movedOf = (moved: DocumentRuns["moved"]): MovedFile[] => {
-      const ways = new Map<string, MovedFile>()
-      for (const { way, file } of moved) {
+    const askedOf = (asked: DocumentRuns["asked"]): AskedFile[] => {
+      const ways = new Map<string, AskedFile>()
+      for (const { way, ahead, file } of asked) {
         const one = { way: way.map(told), file: refOf(file) }
         const key = JSON.stringify(one)
-        ways.set(key, { ...one, times: (ways.get(key)?.times ?? 0) + 1 })
+        const known = ways.get(key) ?? { times: 0, ahead: 0 }
+        ways.set(key, {
+          ...one,
+          times: known.times + (ahead ? 0 : 1),
+          ahead: known.ahead + (ahead ? 1 : 0),
+        })
       }
       return sorted([...ways.values()])
     }
-    const documentOf = ({ frame, files: ran, moved, added }: DocumentRuns): DocumentScripts => ({
+    const documentOf = ({ frame, files: ran, asked, added }: DocumentRuns): DocumentScripts => ({
       frame: frame === null ? null : told(frame),
       files: sorted(
         [...ran].flatMap(([file, runs]) =>
@@ -301,7 +309,7 @@ export const collectRf2 = async (
           )
         )
       ),
-      moved: movedOf(moved),
+      asked: askedOf(asked),
       added: sorted(
         added.map(
           ({ module, address, text: source }): AddedScript => ({

@@ -162,6 +162,8 @@ describe("what the engine says that began", () => {
     ask("1", "/b.js?", "#")
     ask("3", "/c.js")
     ask("4", "/d.js")
+    ask("5", "/e.js")
+    ask("6", "/f.js")
     events.emit("Network.responseReceived", {
       ...{ requestId: "1", type: "Script" },
       response: { status: 200, headers: { "Content-Type": "text/javascript; charset=latin1" } },
@@ -169,6 +171,13 @@ describe("what the engine says that began", () => {
     events.emit("Network.dataReceived", { requestId: "1", dataLength: 1 })
     events.emit("Network.loadingFinished", { requestId: "1", encodedDataLength: 9 })
     events.emit("Network.loadingFailed", { requestId: "3", blockedReason: "csp" })
+    for (const [requestId, status] of [
+      ["5", 404],
+      ["6", 304],
+    ] as const) {
+      const response = { status, headers: {} }
+      events.emit("Network.responseReceived", { requestId, type: "Script", response })
+    }
     const deadline = deadlineIn(1_000)
     const told = await watched.requested(deadline)
     deadline.stop()
@@ -187,6 +196,11 @@ describe("what the engine says that began", () => {
         ...{ ...own, ahead: true, failed: false, body: undefined, text: undefined },
         way: ["http://127.0.0.1:1/d.js"],
       },
+      // One that is not there runs nothing, and one that has not changed may.
+      ...[
+        { way: ["http://127.0.0.1:1/e.js"], failed: true },
+        { way: ["http://127.0.0.1:1/f.js"], failed: false },
+      ].map((one) => ({ ...own, body: undefined, text: undefined, ...one })),
     ])
     expect(watched.refused()).toBe(false)
     const log = (source: string, text: string) =>

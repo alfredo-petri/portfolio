@@ -62,13 +62,16 @@ export interface DeclaredTag {
 /** One of the files of `external`: what arrived there, by which way. */
 export type ArrivedFile = Pick<ExternalScript, "address" | "from" | "sha256">
 /**
- * A file that a document asked for by another address, with each address that led to it and its fragment,
- * which only the document has, and how many times it asked. It is not one more body.
+ * How a document asked for one of the files of `external`: each address of the way with its fragment, which
+ * only the document has, ending in the one of the file. One that did not move has a single address. It is
+ * not one more body.
  */
-export interface MovedFile {
+export interface AskedFile {
   readonly way: readonly ScriptAddress[]
   readonly file: ArrivedFile
+  /** The requests of something that runs it, and the ones that only had it ready. */
   readonly times: number
+  readonly ahead: number
 }
 /** A file that a document ran: as a module once, and as a classic script each time. */
 export type FileRun = Modes & {
@@ -77,13 +80,12 @@ export type FileRun = Modes & {
   readonly file: ArrivedFile
 }
 /**
- * All that one document ran, and how it got to the files that moved: the page, or a frame of it, told by
- * its address. Two frames may have the same one, so each document is compared whole.
+ * All that one document ran, and how it asked for each file: the page, or a frame of it, told by its address. Two frames may have the same one, so each document is compared whole.
  */
 export interface DocumentScripts {
   readonly frame: ScriptAddress | null
   readonly files: readonly FileRun[]
-  readonly moved: readonly MovedFile[]
+  readonly asked: readonly AskedFile[]
   readonly added: readonly AddedScript[]
 }
 /** `position` counts every script of the page, so a change of order shows. */

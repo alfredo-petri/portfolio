@@ -4,12 +4,12 @@ import type { PageState } from "./page-state.ts"
 import { type Plan, rumScenarios, RUNS, type Scenario, type Surface } from "./plan.ts"
 import {
   type AddedScript,
+  type AskedFile,
   type DeclaredTag,
   type DocumentScripts,
   type ExternalScript,
   type FileRun,
   type InlineScript,
-  type MovedFile,
   RF2_BUDGETS,
   type Rf1Sample,
   type Rf2Sample,
@@ -164,12 +164,15 @@ const addedKey = ({ type, address, bytes, sha256 }: AddedScript): string =>
   `script added by the page (${type}, ${bytes} bytes, ${sha256}, address ${labelOf(address)})`
 const runKey = ({ address, file, classic, module }: FileRun): string =>
   `run of a file (${labelOf(file.address)}, ${wayOf(file.from)}${file.sha256}, as ${labelOf(address)}, ran ${classic} times and ${module} as a module)`
-const movedKey = ({ way, file, times }: MovedFile): string =>
-  `way to a file (${way.map(labelOf).join(", then ")}, ${file.sha256}, asked ${times} times)`
+const movedKey = ({ way, file, times, ahead }: AskedFile): string =>
+  `way to a file (${way.map(labelOf).join(", then ")}, ${file.sha256}, asked ${times + ahead} times)`
 /** A frame is compared whole: another one may have its address, and what each one ran together counts. */
-const documentKeys = ({ frame, files, moved, added }: DocumentScripts): string[] => {
+const documentKeys = ({ frame, files, asked, added }: DocumentScripts): string[] => {
+  // The ones that did not move are only there to know who could have run a file.
+  const moved = asked.filter(({ way }) => way.length > 1)
   const keys = [...files.map(runKey), ...moved.map(movedKey), ...added.map(addedKey)].sort()
-  return frame ? [`frame (${labelOf(frame)}) with ${keys.join(" and ") || "nothing"}`] : keys
+  if (frame && keys.length === 0) return []
+  return frame ? [`frame (${labelOf(frame)}) with ${keys.join(" and ")}`] : keys
 }
 const scriptKeys = ({ external, inline, declared, documents }: Rf2Sample): string[] => [
   ...external.map(externalKey),

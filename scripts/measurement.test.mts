@@ -4,6 +4,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, it, type TestContext } from "node:test"
+import { isDeepStrictEqual } from "node:util"
 
 import { OTHER } from "../apps/web/measure/evidence.ts"
 import type { Surface } from "../apps/web/measure/plan.ts"
@@ -203,7 +204,20 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
               }))
               return { ...sample, documents }
             }
-            return { ...sample, [key]: [...sample[key], { ...entry, ...values }] }
+            const one = { ...entry, ...values }
+            // Somebody asked for it.
+            const { address, from, sha256: body } = one as Sample["external"][number]
+            const asked = {
+              way: [address],
+              file: { address, from, sha256: body },
+              times: 9,
+              ahead: 0,
+            }
+            const documents = sample.documents.map((document) => ({
+              ...document,
+              asked: [...document.asked, ...(key === "external" ? [asked] : [])],
+            }))
+            return { ...sample, documents, [key]: [...sample[key], one] }
           })
         }
       }).problems
@@ -253,14 +267,14 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       ...[file, { ...file, from: [file.address] }, null, {}].map((other) => run({ file: other })),
       ...[{ more: 1 }, { address: null }, { address: "/x.js" }].map(run),
       ...[1, null, {}, [], [null], [{ frame: null }]].map((all) => documents(() => all)),
-      ...[null, [{}], [{ way: [file.address, file.address], file, times: 1 }]].map((moved) =>
-        documents((all) => all.map((document) => ({ ...document, moved })))
+      ...[null, [{}], [{ way: [file.address], file, times: 1, ahead: 0 }]].map((asked) =>
+        documents((all) => all.map((document) => ({ ...document, asked })))
       ),
       documents((all) => all.map(({ frame, files, added }) => ({ frame, files, added }))),
       documents((all) => [...all, ...all]),
       documents((all) => all.map((document) => ({ ...document, frame: own("/x") }))),
       documents((all) => all.map((document) => ({ ...document, name: "x" }))),
-      documents((all) => [...all, { frame: own("/x"), files: [], moved: [], added: [] }]),
+      documents((all) => [...all, { frame: own("/x"), files: [], asked: [], added: [] }]),
     ]) {
       assert.match(problems[0] ?? "", /has a sample that is not one/)
     }
@@ -310,6 +324,11 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
               ...run,
               address: (change.address ?? run.address) as never,
               file: { ...run.file, address: (change.address ?? run.file.address) as never },
+            })),
+            asked: document.asked.map((one) => ({
+              ...one,
+              way: one.way.map((address) => (change.address ?? address) as never),
+              file: { ...one.file, address: (change.address ?? one.file.address) as never },
             })),
           })),
           declared: sample.declared.map((one) => ({
@@ -606,39 +625,55 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
   const ran = (short: string, address: string, classic: number, module = 0, sha256 = SHA) => ({
     ...{ address: told(address), file: fileOf(short, sha256), classic, module },
   })
-  const moved = (short: string, way: string, times = 1, sha256 = SHA) => ({
-    ...{ way: way.split(" ").map(told), file: fileOf(short, sha256), times },
+  const moved = (short: string, way: string, times = 1, sha256 = SHA, ahead = 0) => ({
+    ...{ way: way.split(" ").map(told), file: fileOf(short, sha256), times, ahead },
   })
   const code = (type: "classic" | "module", address: string) => ({
     ...{ type, address: told(address), bytes: 9, gzip: 3, sha256: SHA },
   })
+  /** The requests that a document says, or else one for each time that it ran a file that did not move. */
+  const askedBy = ({ files = [], asked }: Partial<Page>): Page["asked"] =>
+    asked ??
+    files
+      .filter(({ file }) => file.from.length === 0)
+      .map(({ address, file, classic, module }) => ({
+        ...{ way: [address], file, times: classic + module, ahead: 0 },
+      }))
   const both = (t: TestContext, { files = [], declared = [], page = {}, frame }: Told) =>
     check(t, (parts) => {
       for (const surface of ["real", "test"] as const) {
         parts[surface].rf2 = parts[surface].rf2.map((sample): Sample => {
           const [first] = sample.documents
           assert.ok(first)
-          const none = { frame: own("/frame"), files: [], moved: [], added: [] }
+          const none = { frame: own("/frame"), files: [], added: [] }
+          const arrived = files.map((short) => ({
+            ...fileOf(short.replace("!", ""), short.endsWith("!") ? "8".repeat(64) : SHA),
+            ...{ received: 1, bytes: 9, gzip: 3 },
+          }))
+          const said = [...askedBy(page), ...(frame ? askedBy(frame) : [])]
+          // One that nobody ran was asked for by the page all the same.
+          const others = arrived
+            .filter(({ address, from, sha256 }) => {
+              const same = said.filter(({ file }) =>
+                isDeepStrictEqual(file, { address, from, sha256 })
+              )
+              return from.length === 0 && same.length === 0
+            })
+            .map(({ address, from, sha256 }) => ({
+              ...{ way: [address], file: { address, from, sha256 }, times: 1, ahead: 0 },
+            }))
           return {
             ...sample,
-            external: [
-              ...sample.external,
-              ...files.map((short) => ({
-                ...{
-                  ...fileOf(short.replace("!", ""), short.endsWith("!") ? "8".repeat(64) : SHA),
-                },
-                ...{ received: 1, bytes: 9, gzip: 3 },
-              })),
-            ],
+            external: [...sample.external, ...arrived],
             declared: [...sample.declared, ...declared],
             documents: [
               {
                 ...first,
                 files: [...first.files, ...(page.files ?? [])],
-                moved: page.moved ?? [],
+                asked: [...first.asked, ...askedBy(page), ...(page.asked ? [] : others)],
                 added: page.added ?? [],
               },
-              ...(frame ? [{ ...none, ...frame }] : []),
+              ...(frame ? [{ ...none, ...frame, asked: askedBy(frame) }] : []),
             ],
           }
         })
@@ -713,7 +748,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           declared: [tag(5, "module", "/b.js#x")],
           page: {
             files: [ran("/b.js /c.js?k /a.js", "/a.js#z", 0, 1)],
-            moved: [moved("/b.js /c.js?k /a.js", "/b.js#x /c.js?k#y /a.js#z")],
+            asked: [moved("/b.js /c.js?k /a.js", "/b.js#x /c.js?k#y /a.js#z")],
           },
         },
       ],
@@ -724,7 +759,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           declared: [tag(5, "classic", "/b.js#x"), tag(6, "classic", "/b.js#y")],
           page: {
             files: [ran("/b.js /a.js", "/b.js#x", 1), ran("/b.js /a.js", "/b.js#y", 1)],
-            moved: [moved("/b.js /a.js", "/b.js#x /a.js#x")],
+            asked: [moved("/b.js /a.js", "/b.js#x /a.js#x")],
           },
         },
       ],
@@ -791,8 +826,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           declared: [tag(5, "module", "/a.js"), tag(6, "module", "/b.js")],
           page: {
             files: [ran("/a.js", "/a.js", 0, 1)],
-            moved: [moved("/b.js /a.js", "/b.js /a.js")],
+            // Only a frame went there by the other way.
+            asked: [moved("/a.js", "/a.js")],
           },
+          frame: { asked: [moved("/b.js /a.js", "/b.js /a.js")] },
         },
         [6],
       ],
@@ -803,7 +840,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           declared: [tag(5, "module", "/b.js#y")],
           page: {
             files: [ran("/b.js /a.js", "/a.js#z", 0, 1)],
-            moved: [moved("/b.js /a.js", "/b.js#x /a.js#z")],
+            asked: [moved("/b.js /a.js", "/b.js#x /a.js#z")],
           },
         },
         [5],
@@ -860,13 +897,16 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const size = { bytes: 200_000, gzip: RF2_BUDGETS.home - 6, sha256: SHA }
     const came = { address: told("/a.js"), from: [], received: 1, ...size }
     const kept = { ...came, from: [told("/b.js")], received: 0 }
-    const cached = (second: object, first: object = came, ways: Page["moved"] = []) =>
+    const cached = (second: object, first: object = came, ways: Page["asked"] = []) =>
       check(t, (parts) => {
         for (const surface of ["real", "test"] as const) {
           parts[surface].rf2 = parts[surface].rf2.map((sample) => ({
             ...sample,
             external: [...sample.external, first, { ...kept, ...second }] as Sample["external"],
-            documents: sample.documents.map((document) => ({ ...document, moved: ways })),
+            documents: sample.documents.map((document) => ({
+              ...document,
+              asked: [...document.asked, moved("/a.js", "/a.js"), ...ways],
+            })),
           }))
         }
       }).problems
@@ -897,17 +937,17 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const [one, two] = [moved(long, "/b.js /c.js#1 /a.js"), moved(long, "/b.js /c.js#2 /a.js")]
     const other = "8".repeat(64)
     for (const [name, values] of [
-      ["one way", { files: [chain], page: { files: [run], moved: [x] } }],
-      ["one way twice", { files: [chain], page: { files: [run], moved: [{ ...x, times: 2 }] } }],
+      ["one way", { files: [chain], page: { files: [run], asked: [x] } }],
+      ["one way twice", { files: [chain], page: { files: [run], asked: [{ ...x, times: 2 }] } }],
       [
         "another document",
-        { files: [chain], page: { files: [run], moved: [x] }, frame: { files: [run], moved: [y] } },
+        { files: [chain], page: { files: [run], asked: [x] }, frame: { files: [run], asked: [y] } },
       ],
       [
         "another body",
         {
           files: [chain, `${chain}!`],
-          page: { files: [run], moved: [x, moved(chain, "/b.js#y /a.js#z", 1, other)] },
+          page: { files: [run], asked: [x, moved(chain, "/b.js#y /a.js#z", 1, other)] },
         },
       ],
       [
@@ -916,38 +956,38 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           files: [chain],
           page: {
             files: [run, ran(chain, "/a.js#w", 0, 1)],
-            moved: [x, moved(chain, "/b.js#y /a.js#w")],
+            asked: [x, moved(chain, "/b.js#y /a.js#w")],
           },
         },
       ],
       [
         "a classic run for each way",
-        { files: [long], page: { files: [ran(long, "/b.js", 2)], moved: [one, two] } },
+        { files: [long], page: { files: [ran(long, "/b.js", 2)], asked: [one, two] } },
       ],
     ] as [string, Told][]) {
       assert.deepEqual(both(t, values), [], name)
     }
     for (const [name, values] of [
-      ["two starts", { files: [chain], page: { files: [run], moved: [x, y] } }],
-      ["two starts in a frame", { files: [chain], frame: { files: [run], moved: [x, y] } }],
+      ["two starts", { files: [chain], page: { files: [run], asked: [x, y] } }],
+      ["two starts in a frame", { files: [chain], frame: { files: [run], asked: [x, y] } }],
       [
         "two ways between the same ends",
         {
           files: [long],
-          page: { files: [ran(long, "/a.js", 0, 1)], moved: [one, two] },
+          page: { files: [ran(long, "/a.js", 0, 1)], asked: [one, two] },
         },
       ],
       [
         "a classic run for two ways",
-        { files: [long], page: { files: [ran(long, "/b.js", 1)], moved: [one, two] } },
+        { files: [long], page: { files: [ran(long, "/b.js", 1)], asked: [one, two] } },
       ],
       [
         "three classic runs for two ways",
-        { files: [long], page: { files: [ran(long, "/b.js", 3)], moved: [one, two] } },
+        { files: [long], page: { files: [ran(long, "/b.js", 3)], asked: [one, two] } },
       ],
       [
         "a classic run that no tag and no way tells",
-        { files: [chain], page: { files: [ran(chain, "/b.js#w", 1)], moved: [x] } },
+        { files: [chain], page: { files: [ran(chain, "/b.js#w", 1)], asked: [x] } },
       ],
       [
         "a module that ran twice",
@@ -957,7 +997,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         "the same end, straight and by a way",
         {
           files: ["/a.js", chain],
-          page: { files: [ran("/a.js", "/a.js#z", 0, 1), run], moved: [x] },
+          page: {
+            files: [ran("/a.js", "/a.js#z", 0, 1), run],
+            asked: [moved("/a.js", "/a.js#z"), x],
+          },
         },
       ],
     ] as [string, Told][]) {
@@ -973,6 +1016,218 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
   })
 
+  it("look for every way that may explain a run before the one that the run says", (t) => {
+    const [a, b, end] = ["/a.js /end.js", "/b.js /end.js", "/end.js"]
+    const [byA, byB] = [moved(a, a), moved(b, b)]
+    const straight = moved(end, end)
+    const ready = (short: string) => moved(short, short, 0, SHA, 1)
+    const module = (short: string) => ran(short, "/end.js", 0, 1)
+    const [one, two] = ["/a.js /m.js /end.js", "/a.js /n.js /end.js"]
+    const [toC, toD] = ["/a.js /c.js", "/a.js /d.js"]
+    const all = (...shorts: string[]) => shorts.map((short) => moved(short, short))
+    const good: [string, Told][] = [
+      // Each document has a single way, and the other one is of another document.
+      [
+        "a way for each frame",
+        {
+          files: [a, b],
+          page: { files: [module(a)], asked: [byA] },
+          frame: { files: [module(b)], asked: [byB] },
+        },
+      ],
+      [
+        "straight in the page, and by a way in a frame",
+        {
+          files: [end, a],
+          page: { files: [module(end)], asked: [straight] },
+          frame: { files: [module(a)], asked: [byA] },
+        },
+      ],
+      [
+        "by a way in the page, and only made ready in a frame",
+        {
+          files: [a, b],
+          page: { files: [module(a)], asked: [byA] },
+          frame: { asked: [ready(b)] },
+        },
+      ],
+      [
+        "classic scripts that end in the same file",
+        {
+          files: [end, a, b],
+          page: {
+            files: [ran(end, "/end.js", 1), ran(a, "/a.js", 1), ran(b, "/b.js", 2)],
+            asked: [straight, byA, moved(b, b, 2)],
+          },
+        },
+      ],
+      [
+        "ways to other bodies",
+        {
+          files: [a, `${b}!`],
+          page: { files: [module(a)], asked: [byA, moved(b, b, 1, "8".repeat(64))] },
+        },
+      ],
+      // Nothing else arrived that could be it, so it does not matter that it was asked for more or less.
+      [
+        "one that the browser had by then",
+        {
+          files: [end],
+          page: { files: [ran(end, "/end.js", 3)], asked: [straight] },
+          frame: { files: [module(end)], asked: [] },
+        },
+      ],
+      [
+        "one that was made ready before",
+        { files: [a], page: { files: [module(a)], asked: [moved(a, a, 1, SHA, 1)] } },
+      ],
+    ]
+    for (const [name, values] of good) assert.deepEqual(both(t, values), [], name)
+
+    const bad: [string, Told][] = [
+      // Whichever of them the run says.
+      ...[a, b].map((short): [string, Told] => [
+        `two ways, by ${short}`,
+        { files: [a, b], page: { files: [module(short)], asked: [byA, byB] } },
+      ]),
+      ...[a, b].map((short): [string, Told] => [
+        `two ways in a frame, by ${short}`,
+        { files: [a, b], frame: { files: [module(short)], asked: [byA, byB] } },
+      ]),
+      ...[a, end].map((short): [string, Told] => [
+        `straight and by a way, by ${short}`,
+        { files: [a, end], page: { files: [module(short)], asked: [byA, straight] } },
+      ]),
+      ...[one, two].flatMap((short): [string, Told][] => [
+        [
+          `a module by another step, ${short}`,
+          { files: [one, two], page: { files: [module(short)], asked: all(one, two) } },
+        ],
+        [
+          `a classic script by another step, ${short}`,
+          { files: [one, two], page: { files: [ran(short, "/a.js", 1)], asked: all(one, two) } },
+        ],
+      ]),
+      ...[toC, toD].map((short): [string, Told] => [
+        `a classic script to another end, ${short}`,
+        { files: [toC, toD], page: { files: [ran(short, "/a.js", 1)], asked: all(toC, toD) } },
+      ]),
+      [
+        "two ways, one of them only made ready",
+        { files: [a, b], page: { files: [module(a)], asked: [byA, ready(b)] } },
+      ],
+      [
+        "a single way that was only made ready, with another one in a frame",
+        { files: [a, b], page: { files: [module(a)], asked: [ready(a)] }, frame: { asked: [byB] } },
+      ],
+      [
+        "no request of its own, with two that could be it",
+        {
+          files: [a, end],
+          page: { files: [module(end)], asked: [] },
+          frame: { asked: [byA, straight] },
+        },
+      ],
+      [
+        "more requests than runs, with another way in a frame",
+        {
+          files: [a, b],
+          page: { files: [module(a)], asked: [moved(a, a, 2)] },
+          frame: { asked: [byB] },
+        },
+      ],
+      [
+        "fewer requests than runs, with another end in a frame",
+        {
+          files: [toC, toD],
+          page: { files: [ran(toC, "/a.js", 2)], asked: all(toC) },
+          frame: { asked: all(toD) },
+        },
+      ],
+      [
+        "two classic runs to two ends",
+        { files: [toC, toD], page: { files: [ran(toC, "/a.js", 2)], asked: all(toC, toD) } },
+      ],
+      [
+        "a classic run for two ways, one of them only made ready",
+        {
+          files: [a],
+          page: {
+            files: [ran(a, "/a.js", 1)],
+            asked: [moved(a, "/a.js /end.js#1"), moved(a, "/a.js /end.js#2", 0, SHA, 1)],
+          },
+        },
+      ],
+      // It went there by a single way, and it is not the one that the run says.
+      [
+        "another file than the one that it asked for",
+        {
+          files: [a, end],
+          page: { files: [module(end)], asked: [byA] },
+          frame: { asked: [straight] },
+        },
+      ],
+      // The tags of the page say nothing of a frame.
+      [
+        "a start in a frame that only a tag of the page has",
+        {
+          files: [a],
+          declared: [tag(5, "classic", "/a.js#x")],
+          page: { files: [ran(a, "/a.js#x", 1)], asked: [moved(a, "/a.js#x /end.js")] },
+          frame: { files: [ran(a, "/a.js#x", 1)], asked: [byA] },
+        },
+      ],
+      // The same request could be of the module or of the classic script.
+      [
+        "a module and a classic script for one request",
+        {
+          files: [a, b],
+          page: { files: [ran(a, "/a.js", 1), module(a)], asked: [byA] },
+          frame: { asked: [byB] },
+        },
+      ],
+    ]
+    for (const [name, values] of bad) {
+      const problems = both(t, values)
+      assert.ok(problems.length >= goodParts(RUN).real.rf2.length * 2, `${name}: ${problems[0]}`)
+      for (const problem of problems) {
+        assert.match(
+          problem,
+          /: the way of a run \(own sha256:[0-9a-f]{64}\) is not known for certain$/
+        )
+      }
+    }
+    // Somebody asked for whatever arrived, also straight, and each request is of something that arrived.
+    for (const [name, asked] of [
+      ["nobody", []],
+      ["another file", [moved("/z.js", "/z.js")]],
+      ["no request", [straight, moved(end, "/end.js#x", 0)]],
+      ["the same twice", [straight, straight]],
+      ["another address", [{ ...straight, way: [told("/a.js")] }]],
+      ["no address", [{ ...straight, way: [] }]],
+      ...[-1, 0.5, "1", null, undefined].map(
+        (ahead) => ["a count", [{ ...straight, ahead }]] as const
+      ),
+    ] as [string, Page["asked"]][]) {
+      const problems = both(t, { files: [end], page: { asked } })
+      assert.match(problems[0] ?? "", /has a sample that is not one/, name)
+    }
+    // The way of another document is not its own.
+    const borrowed = both(t, {
+      files: [a, b],
+      page: { files: [module(b)], asked: [byA] },
+      frame: { files: [module(b)], asked: [byB] },
+    })
+    assert.match(borrowed[0] ?? "", /has a sample that is not one/)
+    const few = check(t, ({ real }) => {
+      real.rf2 = real.rf2.map((sample) => ({
+        ...sample,
+        external: sample.external.map((entry) => ({ ...entry, received: 2 })),
+      }))
+    }).problems
+    assert.match(few[0] ?? "", /has a sample that is not one/)
+  })
+
   it("refuse an address that its own file or its own place contradicts", (t) => {
     const direct = ran("/a.js", "/a.js#x", 1)
     const chain = "/b.js /c.js?k /a.js"
@@ -980,7 +1235,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const run = ran(chain, "/a.js#z", 0, 1)
     const more = { files: ["/a.js"], page: { files: [direct] } }
     assert.deepEqual(both(t, more), [])
-    assert.deepEqual(both(t, { files: [chain], page: { files: [run], moved: [way] } }), [])
+    assert.deepEqual(both(t, { files: [chain], page: { files: [run], asked: [way] } }), [])
     const at = (value: object) =>
       ({ ...direct, address: { ...direct.address, ...value } }) as typeof direct
     const by = (address: string) => ({ ...direct, address: told(address) })
@@ -1017,15 +1272,15 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         [start, told("http://other/c.js?k#y"), end],
       ].map((addresses): [string, Told] => [
         "steps that are not the ones of the file",
-        { files: [chain], page: { files: [run], moved: [{ ...way, way: addresses }] } },
+        { files: [chain], page: { files: [run], asked: [{ ...way, way: addresses }] } },
       ]),
       [
         "a classic run where its file ended",
-        { files: [chain], page: { files: [ran(chain, "/a.js#z", 1)], moved: [way] } },
+        { files: [chain], page: { files: [ran(chain, "/a.js#z", 1)], asked: [way] } },
       ],
       [
         "a module where its file began",
-        { files: [chain], page: { files: [ran(chain, "/b.js#x", 0, 1)], moved: [way] } },
+        { files: [chain], page: { files: [ran(chain, "/b.js#x", 0, 1)], asked: [way] } },
       ],
       [
         "a tag that says another one for the same address",

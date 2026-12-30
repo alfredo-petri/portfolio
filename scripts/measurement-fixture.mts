@@ -113,7 +113,14 @@ export const goodParts = (
                 module: 1,
               },
             ],
-            moved: [],
+            asked: [
+              {
+                way: [RUM],
+                file: { address: RUM, from: [], sha256: bytes("a").sha256 },
+                times: 1,
+                ahead: 0,
+              },
+            ],
             added: [],
           },
         ],

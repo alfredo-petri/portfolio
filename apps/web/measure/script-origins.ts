@@ -1,3 +1,4 @@
+import { originOf, type Request, type Run } from "./candidates.ts"
 import type { Modes } from "./samples.ts"
 import type { ExecutedScript, RequestedScript } from "./watch-execution.ts"
 import type { DeclaredScript, ReceivedScript } from "./watch-scripts.ts"
@@ -203,7 +204,7 @@ export const unprovenOf = (
 
 /** A file that ran in one document, by the address that it had there. */
 export type AddressRuns = Modes & { readonly address: string }
-/** How a document got to a file that moved, and whether it only asked to have it ready. */
+/** How a document asked for a file, and whether it only had it ready. */
 interface WayToFile {
   readonly way: readonly string[]
   readonly ahead: boolean
@@ -213,8 +214,8 @@ interface WayToFile {
 export interface DocumentRuns {
   readonly frame: string | null
   readonly files: Map<FileOrigin, Map<string, AddressRuns>>
-  /** How it got to the files that moved, once for each request. */
-  readonly moved: WayToFile[]
+  /** How it asked for each file, once for each request. */
+  readonly asked: WayToFile[]
   readonly added: { readonly address: string; readonly module: boolean; readonly text: string }[]
 }
 
@@ -246,40 +247,21 @@ export const runsIn = ({ files }: DocumentRuns, file: FileOrigin): Modes =>
 const lastOf = ({ addresses }: FileOrigin): string => addresses.at(-1) ?? ""
 
 /**
- * Whether what a document ran of a file that moved came by a single way. A module is told by where it
- * ended, and a classic script by where it began: from there it has one way, however many times it was
- * asked for, or as many requests as runs. One that the browser had by then asks for nothing, and is only
- * known when the document has a single way to that file. A file that was only made ready may be the one
- * that ran.
- */
-const isWayKnown = (
-  ways: readonly WayToFile[],
-  { address, classic, module }: AddressRuns
-): boolean => {
-  const isSingle = (some: readonly WayToFile[]) =>
-    new Set(some.map(({ way }) => way.join("\n"))).size === 1
-  const own = ways.filter(({ way }) => way[0] === address)
-  return (
-    (module === 0 || isSingle(ways.filter(({ way }) => way.at(-1) === address))) &&
-    (classic === 0 ||
-      isSingle(own.length > 0 ? own : ways) ||
-      (own.length === classic && own.every(({ ahead }) => !ahead)))
-  )
-}
-
-/**
  * Gives each script that ran to a single origin: a file, by its address and what was received there; a
  * script written in the page, by its place; or the document itself, which added it. One that has none of
  * the three for certain, or whose address is not sure, is only counted in `untraced`, and one that was
  * read and never evaluated in `idle`, as the modules of a graph that failed. Both refuse the sample.
+ * A file is only known by all that could be it (candidates.ts), and one that arrived has its request.
  */
 export const originsOf = ({
+  declared,
   executed,
   requested,
   received,
   asked,
   written,
 }: {
+  readonly declared: readonly DeclaredScript[]
   readonly executed: readonly PlacedScript[]
   readonly requested: readonly RequestedScript[]
   readonly received: readonly ReceivedScript[]
@@ -313,17 +295,36 @@ export const originsOf = ({
 
   const runs = new Map(written.map(({ position }) => [position, 0]))
   // The page is always there, even if it ran nothing.
-  const page: DocumentRuns = { frame: null, files: new Map(), moved: [], added: [] }
+  const page: DocumentRuns = { frame: null, files: new Map(), asked: [], added: [] }
   const documents = new Map<string, DocumentRuns>()
   const documentOf = ({
     frame,
     document,
   }: Pick<ExecutedScript, "frame" | "document">): DocumentRuns => {
     if (frame === null) return page
-    const known = documents.get(document) ?? { frame, files: new Map(), moved: [], added: [] }
+    const known = documents.get(document) ?? { frame, files: new Map(), asked: [], added: [] }
     documents.set(document, known)
     return known
   }
+  for (const { way, body, failed, ahead, ...request } of requested) {
+    if (failed || !isFile(way[0] ?? "")) continue
+    const addresses = way.map(withoutHash).join("\n")
+    const same = files.filter((file) => file.addresses.join("\n") === addresses)
+    // The browser may only say that what it had before is still good.
+    const found = body ? same.filter((file) => file.body.equals(body)) : same
+    const [file] = found
+    if (file && found.length === 1) documentOf(request).asked.push({ way, ahead, file })
+    // One that did not move and that nothing arrived for is already missing.
+    else if (way.length > 1 || same.length > 0) untraced += 1
+  }
+  // Something arrived, and the browser did not say who asked for it.
+  const every = [page, ...documents.values()].flatMap(({ asked: own }) => own)
+  untraced += files.filter(
+    (file) => every.filter((request) => request.file === file).length < file.received
+  ).length
+
+  /** What ran of a file, by its document and by each address that it had there. */
+  const ofFiles = new Map<DocumentRuns, Map<string, Run>>()
   for (const script of executed) {
     const address = withoutHash(script.address)
     const { module, times, had, text } = script
@@ -332,24 +333,17 @@ export const originsOf = ({
     } else if (text === undefined || had === undefined) {
       untraced += 1
     } else if (asked(address)) {
-      const found = files.filter((file) => file.addresses.includes(address) && file.text === text)
-      const [file] = found
-      // The browser names a classic script by where its way began, and a module by where it ended.
-      const named = file && (module ? lastOf(file) : file.addresses[0])
-      if (file && found.length === 1 && named === address) {
-        const { files: ran } = documentOf(script)
-        const runs = ran.get(file) ?? new Map<string, AddressRuns>()
-        ran.set(file, runs)
-        for (const one of had) {
-          const before = runs.get(one) ?? runsOf(false, 0)
-          const { classic, module: asModule } = runsOf(module, 1)
-          runs.set(one, {
-            address: one,
-            classic: before.classic + classic,
-            module: before.module + asModule,
-          })
-        }
-      } else untraced += 1
+      const document = documentOf(script)
+      const runs = ofFiles.get(document) ?? new Map<string, Run>()
+      ofFiles.set(document, runs)
+      for (const one of had) {
+        const key = JSON.stringify([one, module, text])
+        const before = runs.get(key)?.times ?? 0
+        runs.set(key, {
+          ...{ address: one, transport: address, module, body: text },
+          times: before + 1,
+        })
+      }
     } else if (script.frame === null && isFile(address)) {
       // The parser of the page ran it, whatever address the page has by then.
       const own = written.find(({ position }) => position === script.place)
@@ -358,22 +352,46 @@ export const originsOf = ({
       else untraced += 1
     } else documentOf(script).added.push(...had.map((one) => ({ address: one, module, text })))
   }
-  for (const { way, body, failed, ahead, ...request } of requested) {
-    if (failed || way.length < 2) continue
-    const addresses = way.map(withoutHash).join("\n")
-    const same = files.filter((file) => file.addresses.join("\n") === addresses)
-    // The browser may only say that what it had before is still good.
-    const found = body ? same.filter((file) => file.body.equals(body)) : same
-    const [file] = found
-    if (file && found.length === 1) documentOf(request).moved.push({ way, ahead, file })
-    else untraced += 1
-  }
-  // A file that moved is not known without the one way of the document that ran it.
-  for (const { files: ran, moved } of [page, ...documents.values()]) {
-    for (const [file, runs] of ran) {
-      if (file.addresses.length < 2) continue
-      const ways = moved.filter((one) => one.file === file)
-      untraced += [...runs.values()].filter((run) => !isWayKnown(ways, run)).length
+
+  const arrivals = files.map((origin) => ({
+    ...{ origin, addresses: origin.addresses, body: origin.text },
+  }))
+  const arrivalOf = new Map(arrivals.map((arrival) => [arrival.origin, arrival]))
+  const fragments = new Set(
+    [
+      ...requested.flatMap(({ way }) => way),
+      ...declared.map((tag) => tag.address),
+      ...executed.map((script) => script.address),
+    ]
+      .filter((one) => one !== withoutHash(one))
+      .map(withoutHash)
+  )
+  const tags = new Set(declared.filter(({ module }) => !module).map((tag) => tag.address))
+  for (const [document, byAddress] of ofFiles) {
+    const requests = document.asked.flatMap(
+      ({ way, ahead, file }): Request<(typeof arrivals)[number]>[] => {
+        const arrival = arrivalOf.get(file)
+        return arrival ? [{ file: arrival, way, times: ahead ? 0 : 1, ahead: ahead ? 1 : 0 }] : []
+      }
+    )
+    const context = {
+      ...{ requests, runs: [...byAddress.values()] },
+      tags: document === page ? tags : new Set<string>(),
+    }
+    for (const run of byAddress.values()) {
+      const { file, start } = originOf(run, context, arrivals, fragments)
+      if (start === undefined) untraced += 1
+      // The only one that could be it is still told, although its way is not known.
+      if (!file) continue
+      const ran = document.files.get(file.origin) ?? new Map<string, AddressRuns>()
+      document.files.set(file.origin, ran)
+      const before = ran.get(run.address) ?? runsOf(false, 0)
+      const { classic, module } = runsOf(run.module, run.times)
+      ran.set(run.address, {
+        address: run.address,
+        classic: before.classic + classic,
+        module: before.module + module,
+      })
     }
   }
   return {

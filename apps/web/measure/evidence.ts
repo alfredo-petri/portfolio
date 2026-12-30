@@ -7,12 +7,12 @@ import type { Scenario } from "./plan.ts"
 import {
   type AddedScript,
   type ArrivedFile,
+  type AskedFile,
   type DeclaredTag,
   type DocumentScripts,
   type ExternalScript,
   type FileRun,
   type InlineScript,
-  type MovedFile,
   type Rf1Sample,
   type Rf2Sample,
   type RumProof,
@@ -200,16 +200,16 @@ const runOf =
     return { ...told, classic, module }
   }
 /** With the steps of the way of its file, in their order, each of them with what only the document knows. */
-const movedOf =
+const askedOf =
   (external: readonly ExternalScript[]) =>
-  ({ way, file, times }: MovedFile): MovedFile => {
+  ({ way, file, times, ahead }: AskedFile): AskedFile => {
     const told = arrivedOf(external, file)
-    if (way.length < 2 || way.length !== told.from.length + 1) throw wrongScript()
-    if (!isCount(times) || times === 0) throw wrongScript()
-    const steps = way.map((address) => publicAddress(address, FILES))
     const arrivals = [...told.from, told.address]
+    if (way.length !== arrivals.length) throw wrongScript()
+    if (!isCount(times) || !isCount(ahead) || times + ahead === 0) throw wrongScript()
+    const steps = way.map((address) => publicAddress(address, FILES))
     if (!steps.every((step, index) => isSentTo(step, arrivals[index]))) throw wrongScript()
-    return { way: steps, file: told, times }
+    return { way: steps, file: told, times, ahead }
   }
 const writtenOf =
   (types: readonly string[], most: number) =>
@@ -232,36 +232,36 @@ const documentsOf = (
   documents: readonly DocumentScripts[],
   external: readonly ExternalScript[]
 ): DocumentScripts[] => {
-  const told = documents.map(({ frame, files, moved, added }) => ({
+  const told = documents.map(({ frame, files, asked, added }) => ({
     frame: frame === null ? null : publicAddress(frame, DOCUMENTS),
     files: files.map(runOf(external)),
-    moved: moved.map(movedOf(external)),
+    asked: asked.map(askedOf(external)),
     added: added.map(addedOf(frame !== null)),
   }))
-  const ways = told.flatMap(({ moved }) => moved)
-  const isTold = (file: ArrivedFile) => (one: MovedFile) => isDeepStrictEqual(one.file, file)
+  const requests = told.flatMap(({ asked }) => asked)
+  const isTold = (file: ArrivedFile) => (one: AskedFile) => isDeepStrictEqual(one.file, file)
   if (
     // There is a single page, and a frame is only here for what it has.
     told.filter(({ frame }) => frame === null).length !== 1 ||
     told.some(
-      ({ frame, files, moved, added }) =>
-        frame !== null && files.length + moved.length + added.length === 0
+      ({ frame, files, asked, added }) =>
+        frame !== null && files.length + asked.length + added.length === 0
     ) ||
     told.some(
-      ({ files, moved }) =>
+      ({ files, asked }) =>
         files.some((run, index) => files.slice(0, index).some(sameRun(run))) ||
-        moved.some((one, index) => moved.slice(0, index).some(sameWay(one))) ||
+        asked.some((one, index) => asked.slice(0, index).some(sameWay(one))) ||
         // A document that ran a file that moved went there, and its modules say where they ended.
         files.some(({ address, file, module }) => {
-          const own = moved.filter(isTold(file))
+          const own = asked.filter(isTold(file))
           const ended = own.some(({ way }) => isDeepStrictEqual(way.at(-1), address))
           return file.from.length > 0 && (own.length === 0 || (module > 0 && !ended))
         })
     ) ||
-    // Somebody asked for each body that came by another address.
+    // Somebody asked for each body that came, as many times as it did.
     external.some(({ address, from, sha256, received }) => {
-      const own = ways.filter(isTold({ address, from, sha256 }))
-      return from.length > 0 && own.reduce((total, { times }) => total + times, 0) < received
+      const own = requests.filter(isTold({ address, from, sha256 }))
+      return own.reduce((total, { times, ahead }) => total + times + ahead, 0) < received
     })
   ) {
     throw wrongScript()
@@ -271,7 +271,7 @@ const documentsOf = (
 /** A document tells each file once for each address that it had there. */
 const sameRun = (left: FileRun) => (right: FileRun) =>
   isDeepStrictEqual([left.address, left.file], [right.address, right.file])
-const sameWay = (left: MovedFile) => (right: MovedFile) =>
+const sameWay = (left: AskedFile) => (right: AskedFile) =>
   isDeepStrictEqual([left.way, left.file], [right.way, right.file])
 
 /** An address goes to the network in a single way, and what goes there has no fragment of its own. */
@@ -301,10 +301,10 @@ export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): R
   const addresses = [
     ...external.flatMap(({ address, from }) => [address, ...from]),
     ...declared.map(({ address }) => address),
-    ...documents.flatMap(({ frame, files, moved, added }) => [
+    ...documents.flatMap(({ frame, files, asked, added }) => [
       ...(frame ? [frame] : []),
       ...[...files, ...added].map(({ address }) => address),
-      ...moved.flatMap(({ way }) => way),
+      ...asked.flatMap(({ way }) => way),
     ]),
     ...absent,
   ]

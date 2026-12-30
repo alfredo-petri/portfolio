@@ -11,6 +11,7 @@ import type { PageState } from "./page-state.ts"
 import { planOf, rumScenarios, RUNS, type Scenario } from "./plan.ts"
 import type {
   AddedScript,
+  AskedFile,
   DocumentScripts,
   ExternalScript,
   FileRun,
@@ -77,6 +78,13 @@ const script = (name: string, sha256 = name.padEnd(64, "0").slice(0, 64)): Exter
 const runOf = ({ address, from, sha256 }: ExternalScript, classic = 0, module = 1): FileRun => ({
   ...{ address, file: { address, from, sha256 }, classic, module },
 })
+/** The request of a file that did not move, once. */
+const askOf = ({ address, from, sha256 }: ExternalScript): AskedFile => ({
+  ...{ way: [address], file: { address, from, sha256 }, times: 1, ahead: 0 },
+})
+/** Without the runs, and the tag, of a file that only changed in what arrived: each is a problem of its own. */
+const withoutRuns = (problems: readonly string[]) =>
+  problems.filter((problem) => !/: (?:the way of a run|script tag \d+) \(/.test(problem))
 /** The page of a sample, with what a test changes in it, and the frames that it has. */
 const documentsOf = (
   { documents: [page, ...frames] }: Pick<Rf2Sample, "documents">,
@@ -95,7 +103,9 @@ const rf2Of = (scenario: Scenario): Rf2Sample => ({
     { position: 2, type: "module", runs: 1, bytes: 90, gzip: 80, sha256: "b".repeat(64) },
   ],
   declared: [{ position: 3, type: "module", address: RUM.address }],
-  documents: [{ frame: null, files: FILES.map((file) => runOf(file)), moved: [], added: [] }],
+  documents: [
+    { frame: null, files: FILES.map((file) => runOf(file)), asked: FILES.map(askOf), added: [] },
+  ],
   inert: [
     {
       position: 1,
@@ -337,8 +347,8 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
           const [first, ...rest] = sample.documents[0]?.files ?? []
           return {
             documents: [
-              { frame: null, files: rest, moved: [], added: [] },
-              { frame: own("/frame"), files: first ? [first] : [], moved: [], added: [] },
+              { frame: null, files: rest, asked: [], added: [] },
+              { frame: own("/frame"), files: first ? [first] : [], asked: [], added: [] },
             ],
           }
         },
@@ -530,7 +540,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     if (!first) throw new Error("no files")
     const file = { address: first.address, from: [own("/a.js")], sha256: first.sha256 }
     const way = (part: string, times = 1) => ({
-      ...{ way: [own(`/a.js${part}`), own("/b.js#z")], file, times },
+      ...{ way: [own(`/a.js${part}`), own("/b.js#z")], file, times, ahead: 0 },
     })
     const both = (left: readonly object[], right: readonly object[]) =>
       judge(
@@ -538,7 +548,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
         everyRf2().map((sample) => ({
           ...sample,
           ...documentsOf(sample, () => ({
-            moved: (sample.id.startsWith("real") ? left : right) as DocumentScripts["moved"],
+            asked: (sample.id.startsWith("real") ? left : right) as DocumentScripts["asked"],
           })),
         }))
       )
@@ -546,6 +556,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       [[way("#x")], [way("#y")]],
       [[way("#x")], []],
       [[way("#x")], [way("#x", 2)]],
+      [[way("#x")], [{ ...way("#x"), ahead: 1 }]],
       [[way("#x"), way("#y")], [way("#x")]],
       [[way("#x")], [{ ...way("#x"), file: { ...file, sha256: "f".repeat(64) } }]],
       [[way("#x")], [{ ...way("#x"), way: [own("/a.js#x"), own("/b.js#q")] }]],
@@ -558,6 +569,8 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     expect(both([way("#x"), way("#y")], [way("#y"), way("#x")])).toEqual([])
     // It is no JavaScript of its own.
     expect(both([way("#x", 9)], [way("#x", 9)])).toEqual([])
+    // One that did not move is only told to know who could have run it.
+    expect(both([way("#x"), askOf(first)], [way("#x")])).toEqual([])
   })
 
   it("compares each document whole, with how many there are of each", () => {
@@ -570,7 +583,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       ...{
         frame: own("/frame"),
         files: files.map((file) => runOf(file, 1, 0)),
-        moved: [],
+        asked: [],
         added: scripts,
       },
     })
@@ -623,13 +636,13 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       }),
     }
     for (const [name, change] of Object.entries(changes)) {
-      const problems = withRf2("test home en light", change)
+      const problems = withoutRuns(withRf2("test home en light", change))
       expect(problems, name).toHaveLength(2)
       expect(problems[0], name).toMatch(/^RF2 home en light: .* only in the real image$/)
       expect(problems[1], name).toMatch(/^RF2 home en light: .* only in the test image$/)
       // The same records on both sides are equal.
       const both = everyRf2().map((sample) => ({ ...sample, ...change(sample) }))
-      expect(judge(everyRf1(), both), name).toEqual([])
+      expect(withoutRuns(judge(everyRf1(), both)), name).toEqual([])
     }
   })
 
@@ -639,7 +652,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       (sample: Rf2Sample) => ({ external: [...sample.external, RUM] }),
     ]) {
       const samples = everyRf2().map((sample) => ({ ...sample, ...change(sample) }))
-      const problems = judge(everyRf1(), samples)
+      const problems = withoutRuns(judge(everyRf1(), samples))
       expect(problems).toHaveLength(plan.rf2.length)
       expect(problems[0]).toMatch(/^RF2 real home en light: the RUM was loaded [02] times/)
     }
@@ -659,7 +672,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
         ...sample,
         external: sample.external.map((entry) => (entry === RUM ? other : entry)),
       }))
-      const problems = judge(everyRf1(), samples)
+      const problems = withoutRuns(judge(everyRf1(), samples))
       expect(problems).toHaveLength(plan.rf2.length)
       expect(problems[0]).toBe("RF2 real home en light: the RUM was loaded 0 times instead of 1")
     }
@@ -672,7 +685,7 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       missing,
       external: sample.external.filter(({ address }) => address.sha256 !== missing[0]?.sha256),
     }))
-    const problems = judge(everyRf1(), samples)
+    const problems = withoutRuns(judge(everyRf1(), samples))
     expect(problems).toHaveLength(plan.rf2.length)
     expect(problems[0]).toBe(
       `RF2 real home en light: script (own sha256:${missing[0]?.sha256}) did not load or run`

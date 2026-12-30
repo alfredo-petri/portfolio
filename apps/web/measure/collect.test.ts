@@ -15,7 +15,7 @@ const url = "http://127.0.0.1:1/"
 const sample = {
   ...{ run: 1, lighthouse: "12.8.2", requestedUrl: url, page: null, sent: 1, refused: 0 },
   ...{ external: [], inline: [], inert: [], missing: [], unmeasured: [], declared: [] },
-  documents: [{ frame: null, files: [], moved: [], added: [] }],
+  documents: [{ frame: null, files: [], asked: [], added: [] }],
 }
 
 /** Collectors without a browser, which stop the measurement in the middle of the `stopAt`th read. */

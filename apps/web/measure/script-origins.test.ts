@@ -223,9 +223,11 @@ describe("way to a file that moved", () => {
   const origins = (
     requested: readonly RequestedScript[],
     executed: readonly ExecutedScript[] = [{ ...ran("m"), address: `${LAST}#z` }],
-    bodies: readonly string[] = ["1"]
+    bodies: readonly string[] = ["1"],
+    declared: readonly DeclaredScript[] = []
   ) => {
     const { page, frames, untraced } = originsOf({
+      declared,
       executed: executed.map((script) => ({
         ...script,
         ...{ place: undefined, had: Array<string>(script.times).fill(script.address) },
@@ -235,8 +237,8 @@ describe("way to a file that moved", () => {
       asked: () => true,
       written: [],
     })
-    const waysOf = ({ moved }: typeof page) =>
-      moved.map(({ way, file }) => [way.map((one) => one.replace(ORIGIN, "")).join(" "), file.text])
+    const waysOf = ({ asked: all }: typeof page) =>
+      all.map(({ way, file }) => [way.map((one) => one.replace(ORIGIN, "")).join(" "), file.text])
     return { page: waysOf(page), frames: frames.map(waysOf), untraced }
   }
 
@@ -258,24 +260,25 @@ describe("way to a file that moved", () => {
       ["/a.js#y /b.js#z", "2"],
     ])
     expect(origins([x, asked("#y /b.js", "frame")]).frames).toEqual([[["/a.js#y /b.js", "1"]]])
-    // Without a move there is no way to tell.
+    // One that nothing arrived for is said to be missing, and is of no file.
     expect(origins([x, asked("#q")]).page).toHaveLength(1)
   })
 
   it("refuses one that is lost, or a run without any", () => {
-    expect(origins([]).untraced).toBe(1)
-    expect(origins([asked("#x /b.js#z", "page", { failed: true })]).untraced).toBe(1)
+    // Nobody asked for what arrived either.
+    expect(origins([]).untraced).toBe(2)
+    expect(origins([asked("#x /b.js#z", "page", { failed: true })]).untraced).toBe(2)
     // The way of another document is not its own.
     expect(origins([asked("#x /b.js#z", "frame")]).untraced).toBe(1)
     const lost = { body: Buffer.from("3"), text: "3" }
     expect(origins([asked("#x /b.js#z"), asked("#y /b.js#z", "page", lost)]).untraced).toBe(1)
-    // One whose body is not known is of the only one that came that way.
+    // One whose body is not known is of the only one that came that way. With two, one of them has no request.
     const unknown = { body: undefined, text: undefined }
     expect(origins([asked("#x /b.js#z", "page", unknown)]).untraced).toBe(0)
     expect(
       origins([asked("#x /b.js#z"), asked("#y /b.js#z", "page", unknown)], undefined, ["1", "2"])
         .untraced
-    ).toBe(1)
+    ).toBe(2)
   })
 
   it("is a single one for each run, or as many as the runs", () => {
@@ -311,13 +314,199 @@ describe("way to a file that moved", () => {
       ["two classic runs, one ahead", [one, ahead("- /b.js#2")], [classic(2)], 1],
       ["more classic runs than requests", [one], [classic(3)], 0],
       // The browser had it by then, and asked for nothing.
-      ["another start of the single way", [x], [classic(1, "#x"), classic(1, "#y")], 0],
-      ["another start of two ways", [x, asked("#w /b.js#z")], [classic(1, "#y")], 1],
+      ["another start that nothing says", [x], [classic(1, "#x"), classic(1, "#y")], 1],
       // A classic script is where its way began, and a module where it ended.
       ["a classic script at the end", [x], [{ ...module("#z"), module: false }], 1],
       ["a module at the start", [x], [ran("m#x")], 1],
     ] as const) {
       expect(origins(requested, executed).untraced, name).toBe(untraced)
+    }
+    // The tags of the page say it.
+    const tags = ["#x", "#y"].map((part) => ({ address: FILE + part, module: false }))
+    const runs = [classic(1, "#x"), classic(1, "#y")]
+    expect(origins([x], runs, ["1"], tags).untraced).toBe(0)
+    expect(origins([x, asked("#w /b.js#z")], runs, ["1"], tags).untraced).toBe(1)
+  })
+})
+
+describe("ways that may explain a run", () => {
+  const END = "/end.js"
+  /** Written short: `/a.js /end.js` is a way, with `>` before it if it was only made ready. */
+  const request = (short: string, document = "page", more: Partial<RequestedScript> = {}) => ({
+    ...asked(short.replace(">", ""), document, { ahead: short.startsWith(">") }),
+    ...more,
+  })
+  const arrival = (short: string, text = "1", kept = false): ReceivedScript => ({
+    ...{ url: at(short.split(" ").at(-1) ?? ""), addresses: short.split(" ").map(at) },
+    ...{ text, body: Buffer.from(text), kept, inPage: true },
+  })
+  const module = (address: string, document = "page") => ({
+    ...{ ...ran("m", document), address: at(address) },
+  })
+  const classic = (address: string, times = 1, document = "page") => ({
+    ...{ ...ran("c", document, times), address: at(address) },
+  })
+  const origins = (
+    arrived: readonly ReceivedScript[],
+    requested: readonly RequestedScript[],
+    executed: readonly ExecutedScript[]
+  ) => {
+    const { page, frames, untraced } = originsOf({
+      declared: [],
+      executed: executed.map((script) => ({
+        ...script,
+        ...{ place: undefined, had: Array<string>(script.times).fill(script.address) },
+      })),
+      requested,
+      received: arrived,
+      asked: () => true,
+      written: [],
+    })
+    const shortOf = (addresses: readonly string[]) =>
+      addresses.map((one) => one.replace(ORIGIN, "")).join(" ")
+    return {
+      untraced,
+      ran: [page, ...frames].map(({ files }) =>
+        [...files].flatMap(([{ addresses }, runs]) =>
+          [...runs.values()].map((run) => `${shortOf(addresses)}: ${run.classic} ${run.module}`)
+        )
+      ),
+    }
+  }
+  const [a, b] = [`/a.js ${END}`, `/b.js ${END}`]
+
+  it("are only the ones of its document, when they leave no doubt", () => {
+    expect(
+      origins(
+        [arrival(a), arrival(b)],
+        [request(a, "one"), request(b, "two")],
+        [module(END, "one"), module(END, "two")]
+      )
+    ).toEqual({ untraced: 0, ran: [[], [`${a}: 0 1`], [`${b}: 0 1`]] })
+    expect(
+      origins(
+        [arrival(END), arrival(a)],
+        [request(END), request(a, "frame")],
+        [module(END), module(END, "frame")]
+      )
+    ).toEqual({ untraced: 0, ran: [[`${END}: 0 1`], [`${a}: 0 1`]] })
+    // A classic script is told by its start, so another one that ends there is not it.
+    expect(
+      origins(
+        [arrival(END), arrival(a)],
+        [request(END), request(a)],
+        [classic(END), classic("/a.js")]
+      )
+    ).toEqual({ untraced: 0, ran: [[`${END}: 1 0`, `${a}: 1 0`]] })
+    const [c, d] = ["/a.js /c.js", "/a.js /d.js"]
+    expect(
+      origins(
+        [arrival(c), arrival(d)],
+        [request(c, "one"), request(c, "one"), request(d, "two")],
+        [classic("/a.js", 2, "one"), classic("/a.js", 1, "two")]
+      )
+    ).toEqual({ untraced: 0, ran: [[], [`${c}: 2 0`], [`${d}: 1 0`]] })
+    // The browser had it by then, and nothing else could be it.
+    expect(origins([arrival(END)], [request(END)], [module(END), module(END, "frame")])).toEqual({
+      ...{ untraced: 0, ran: [[`${END}: 0 1`], [`${END}: 0 1`]] },
+    })
+  })
+
+  it("are not told apart by order, by what is not seen or by what was only made ready", () => {
+    const [one, two] = [`/a.js /m.js ${END}`, `/a.js /n.js ${END}`]
+    const unknown = { body: undefined, text: undefined }
+    const both = [arrival(a), arrival(b)]
+    for (const [name, arrived, requested, executed, untraced] of [
+      ["two ways", both, [request(a), request(b)], [module(END)], 1],
+      ["two ways, the other way round", both, [request(b), request(a)], [module(END)], 1],
+      [
+        "straight and by a way",
+        [arrival(a), arrival(END)],
+        [request(a), request(END)],
+        [module(END)],
+        1,
+      ],
+      [
+        "another step",
+        [arrival(one), arrival(two)],
+        [request(one), request(two)],
+        [module(END)],
+        1,
+      ],
+      [
+        "another step of a classic script",
+        [arrival(one), arrival(two)],
+        [request(one), request(two)],
+        [classic("/a.js")],
+        1,
+      ],
+      ["one only made ready", both, [request(a), request(`>${b}`)], [module(END)], 1],
+      // It may have run the one that the browser had, which it did not ask for.
+      ["only made ready", both, [request(`>${a}`), request(b, "frame")], [module(END)], 1],
+      ["not asked for", both, [request(a, "one"), request(b, "two")], [module(END)], 1],
+      ["asked for twice", both, [request(a), request(a), request(b, "frame")], [module(END)], 1],
+      [
+        "ran more than it was asked for",
+        [arrival("/a.js /c.js"), arrival("/a.js /d.js")],
+        [request("/a.js /c.js"), request("/a.js /d.js", "frame")],
+        [classic("/a.js", 2)],
+        1,
+      ],
+      [
+        "ran for two ends",
+        [arrival("/a.js /c.js"), arrival("/a.js /d.js")],
+        [request("/a.js /c.js"), request("/a.js /d.js")],
+        [classic("/a.js", 2)],
+        1,
+      ],
+      // A document has a single module for each address.
+      ["a module twice", [arrival(a)], [request(a)], [module(END), module(END)], 1],
+      // The only request may be of any of the two.
+      [
+        "a module and a classic script",
+        both,
+        [request(a), request(b, "frame")],
+        [module(END), classic("/a.js")],
+        1,
+      ],
+      [
+        "failed",
+        both,
+        [request(a, "page", { failed: true }), request(b, "frame")],
+        [module(END)],
+        2,
+      ],
+      [
+        "another body",
+        [arrival(a), arrival(b, "2")],
+        [request(a), request(b, "page", { body: Buffer.from("2"), text: "2" })],
+        [module(END)],
+        0,
+      ],
+      // Something arrived, and nobody asked for it.
+      ["nobody", [arrival(END)], [], [], 1],
+      ["fewer than arrived", [arrival(END), arrival(END)], [request(END)], [module(END)], 1],
+      [
+        "kept, asked once",
+        [arrival(END), arrival(END, "1", true)],
+        [request(END)],
+        [module(END)],
+        0,
+      ],
+      // Which of the two bodies it was is not known.
+      [
+        "a body that is not known",
+        [arrival(END), arrival(END, "2")],
+        [
+          request(END),
+          request(END, "page", { body: Buffer.from("2"), text: "2" }),
+          request(END, "page", unknown),
+        ],
+        [module(END)],
+        1,
+      ],
+    ] as const) {
+      expect(origins(arrived, requested, executed).untraced, name).toBe(untraced)
     }
   })
 })
