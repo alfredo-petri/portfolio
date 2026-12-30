@@ -228,7 +228,8 @@ export const resolveReleaseIdentity = ({
   artifactOutput ? releaseIdentityFromCi(env, now) : validateIdentity(fixture)
 
 // The options of a release command. One that the command does not know, or that is repeated, is
-// refused: ignoring it would look as if it had been obeyed.
+// refused: ignoring it would look as if it had been obeyed. So is one without a value, and no value
+// starts as an option does, because it would hide the option that it is.
 export const parseOptions = (
   args: readonly string[],
   known: readonly string[]
@@ -237,9 +238,10 @@ export const parseOptions = (
   for (let index = 0; index < args.length; index += 2) {
     const key = args[index]
     const value = args[index + 1]
-    if (!key?.startsWith("--") || value === undefined) throw new Error("invalid argument list")
+    if (!key?.startsWith("--")) throw new Error(`unexpected argument ${key ?? ""}`)
     const name = key.slice(2)
     if (!known.includes(name)) throw new Error(`unknown option ${key}`)
+    if (!value || value.startsWith("--")) throw new Error(`option ${key} needs a value`)
     if (options.has(name)) throw new Error(`option ${key} is repeated`)
     options.set(name, value)
   }

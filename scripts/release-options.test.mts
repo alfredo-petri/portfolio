@@ -66,6 +66,44 @@ describe("options of the release commands (CA-40)", () => {
     assert.deepEqual(commands.sort(), Object.keys(COMMANDS).sort())
   })
 
+  // Each command with its options and its required first word.
+  const VALUES: Record<string, readonly (readonly [readonly string[], readonly string[]])[]> = {
+    "release-descriptor.mts": [
+      [["generate"], ["out", "version", "commit", "created-at", "ci-run-ref"]],
+      [["verify-build"], ["root", "descriptor", "version", "origin", "descriptor-sha256"]],
+    ],
+    "release-manifest.mts": [[["verify"], ["manifest", "descriptor", "intermediate"]]],
+    "release-oci.mts": [[["verify"], ["layout", "manifest", "descriptor"]]],
+    "release-runtime.mts": [[[], ["package", "target"]]],
+  }
+
+  it("never take another option, or nothing, as a value", (t) => {
+    const run = copied(t)
+    for (const [script, commands] of Object.entries(VALUES)) {
+      for (const [first, names] of commands) {
+        for (const name of names) {
+          const own = `--${name}`
+          for (const [rest, refusal] of [
+            [["--content"], `option ${own} needs a value`],
+            [[own], `option ${own} needs a value`],
+            [["--content", "test"], `option ${own} needs a value`],
+            [[], `option ${own} needs a value`],
+            [[""], `option ${own} needs a value`],
+          ] as const) {
+            const args = [...first, own, ...rest]
+            const { status, stdout, stderr } = run(script, args)
+            assert.notEqual(status, 0, `${script} ${args.join(" ")}`)
+            assert.equal(stdout, "")
+            assert.ok(stderr.includes(refusal), `${script} ${args.join(" ")}: ${stderr}`)
+          }
+        }
+        const { status, stderr } = run(script, [...first, "value"])
+        assert.notEqual(status, 0)
+        assert.match(stderr, /unexpected argument value/)
+      }
+    }
+  })
+
   it("are refused when unknown or repeated, before anything is done", (t) => {
     const run = copied(t)
     for (const [script, cases] of Object.entries(COMMANDS)) {

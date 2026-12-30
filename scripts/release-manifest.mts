@@ -430,6 +430,9 @@ export const verifyReleaseManifestFile = ({
   const value: unknown = JSON.parse(text)
   const kind = isRecord(value) ? value.kind : undefined
   if (kind === "intermediate") {
+    if (intermediatePath !== undefined) {
+      throw new Error("--intermediate is only for a final manifest")
+    }
     const descriptorText =
       descriptorPath === undefined ? undefined : readFileSync(descriptorPath, "utf8")
     validateIntermediateManifest(value, descriptorText === undefined ? {} : { descriptorText })

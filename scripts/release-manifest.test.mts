@@ -397,6 +397,49 @@ describe("manifests never name the image with test content (CA-40)", () => {
     }
   })
 
+  it("takes nothing in silence when it verifies a valid intermediate manifest", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-manifest-options-"))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const manifest = join(directory, "intermediate.json")
+    const other = join(directory, "descriptor.json")
+    writeFileSync(manifest, serializeReleaseArtifact(intermediate()))
+    writeFileSync(other, serializeReleaseDescriptor(descriptor()))
+    const verify = (...extra: string[]) =>
+      spawnSync(
+        process.execPath,
+        [
+          join(import.meta.dirname, "release-manifest.mts"),
+          "verify",
+          "--manifest",
+          manifest,
+          ...extra,
+        ],
+        { encoding: "utf8" }
+      )
+    for (const extra of [[], ["--descriptor", other]]) {
+      const { status, stdout, stderr } = verify(...extra)
+      assert.equal(status, 0, stderr)
+      assert.equal(stdout, `${sha256Digest(serializeReleaseArtifact(intermediate()))}\n`)
+    }
+    for (const [extra, refusal] of [
+      [["--intermediate", "--content"], /option --intermediate needs a value/],
+      [["--intermediate", "--intermediate"], /option --intermediate needs a value/],
+      [["--intermediate"], /option --intermediate needs a value/],
+      [["--intermediate", ""], /option --intermediate needs a value/],
+      // An intermediate manifest has no other intermediate to be compared with.
+      [["--intermediate", manifest], /--intermediate is only for a final manifest/],
+      [
+        ["--intermediate", join(directory, "absent")],
+        /--intermediate is only for a final manifest/,
+      ],
+    ] as const) {
+      const { status, stdout, stderr } = verify(...extra)
+      assert.equal(status, 1, extra.join(" "))
+      assert.equal(stdout, "", extra.join(" "))
+      assert.match(stderr, refusal, extra.join(" "))
+    }
+  })
+
   it("refuses it, a field about the content and an unknown option in the command", (t) => {
     const directory = mkdtempSync(join(tmpdir(), "portfolio-manifest-content-"))
     t.after(() => rmSync(directory, { recursive: true, force: true }))
@@ -415,13 +458,13 @@ describe("manifests never name the image with test content (CA-40)", () => {
       ...["--descriptor", file("descriptor.json", serializeReleaseDescriptor(descriptor()))],
       ...["--intermediate", file("intermediate.json", serializeReleaseArtifact(base))],
     ]
-    const verify = (manifest: unknown, extra: readonly string[] = []) =>
+    const verify = (kind: string, manifest: unknown, extra: readonly string[] = []) =>
       spawnSync(
         process.execPath,
         [
           ...[join(import.meta.dirname, "release-manifest.mts"), "verify"],
           ...["--manifest", file("manifest.json", serializeReleaseArtifact(manifest))],
-          ...beside,
+          ...(kind === "final" ? beside : beside.slice(0, 2)),
           ...extra,
         ],
         { encoding: "utf8" }
@@ -435,11 +478,11 @@ describe("manifests never name the image with test content (CA-40)", () => {
         [manifest, ["--content", "test"], /unknown option --content/],
         [manifest, beside.slice(0, 2), /option --descriptor is repeated/],
       ] as const) {
-        const refused = verify(changed, extra)
+        const refused = verify(manifest.kind, changed, extra)
         assert.deepEqual([refused.status, refused.stdout], [1, ""], `${manifest.kind} ${cause}`)
         assert.match(refused.stderr, cause)
       }
-      const accepted = verify(manifest)
+      const accepted = verify(manifest.kind, manifest)
       assert.equal(accepted.status, 0, accepted.stderr)
     }
   })
