@@ -2,7 +2,7 @@
 import { runSpecFromCompose, type ComposeModel } from "./compose-spec.mts"
 import type { DeployConfig } from "./config.mts"
 import { readEnvFile } from "./env-files.mts"
-import { releaseImageProblem, type InspectedImage } from "./image-content.mts"
+import { digestOf, releaseImageProblem, type InspectedImage } from "./image-content.mts"
 import { runProcess } from "./process.mts"
 import { execDocker, type DockerEdgeSlotRunSpec } from "./runtime.mts"
 import type { Service, Slot } from "./state.mts"
@@ -177,7 +177,7 @@ export const assertReleaseContainer = async (
     { timeout: 10_000 }
   )
   const [id = "", reference = ""] = stdout.trim().split("|")
-  if (digest === "" || !reference.endsWith(`@${digest}`)) {
+  if (digestOf(reference) !== digest) {
     throw new Error(`it runs ${reference} instead of the recorded ${digest}`)
   }
   assertReleaseImage(reference, await inspectImage(context, id))

@@ -24,6 +24,9 @@ export type InspectedImage = {
   readonly labels: Readonly<Record<string, unknown>>
 }
 
+export const digestOf = (reference: string): string | undefined =>
+  /@(sha256:[0-9a-f]{64})$/.exec(reference)?.[1]
+
 // Why the image that Docker found for a pinned reference may not run, if there is a reason. Neither
 // the reference nor the service that uses it says what is inside, so both have to match the image.
 export const releaseImageProblem = (
@@ -31,9 +34,9 @@ export const releaseImageProblem = (
   image: InspectedImage
 ): string | undefined => {
   if (isTestContentReference(reference)) return "is the image with test content"
-  const digest = /@sha256:[0-9a-f]{64}$/.exec(reference)?.[0]
+  const digest = digestOf(reference)
   if (!digest) return "is not pinned by digest"
-  if (!image.digests.some((entry) => entry.endsWith(digest))) {
+  if (!image.digests.some((entry) => digestOf(entry) === digest)) {
     return "does not have the digest of its reference"
   }
   const mark = testContentMark(image.labels)
