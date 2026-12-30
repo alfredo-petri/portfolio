@@ -57,6 +57,7 @@ const rf1Of = (scenario: Scenario, run: number): Rf1Sample => ({
 
 const script = (name: string, gzip = 1000): ExternalScript => ({
   name,
+  runs: 1,
   bytes: gzip * 3,
   gzip,
   sha256: name.padEnd(64, "0").slice(0, 64),
@@ -67,14 +68,22 @@ const rf2Of = (scenario: Scenario): Rf2Sample => ({
   requestedUrl: `${BASES[scenario.surface]}${scenario.path}`,
   external: [script("/_astro/client.Ab12.js"), script("/_astro/theme.Cd34.js"), RUM],
   inline: [
-    { position: 0, type: "classic", bytes: 300, gzip: 200, sha256: "a".repeat(64) },
-    { position: 2, type: "module", bytes: 90, gzip: 80, sha256: "b".repeat(64) },
+    { position: 0, type: "classic", runs: 1, bytes: 300, gzip: 200, sha256: "a".repeat(64) },
+    { position: 2, type: "module", runs: 1, bytes: 90, gzip: 80, sha256: "b".repeat(64) },
   ],
   added: [],
   inert: [
-    { position: 1, type: "application/ld+json", bytes: 90, gzip: 80, sha256: "c".repeat(64) },
+    {
+      position: 1,
+      type: "application/ld+json",
+      runs: 0,
+      bytes: 90,
+      gzip: 80,
+      sha256: "c".repeat(64),
+    },
   ],
   missing: [],
+  unmeasured: [],
   page: pageOf(scenario),
 })
 
@@ -277,6 +286,16 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
         ({ inline }) => ({ inline: inline.map((entry) => ({ ...entry, sha256: "e".repeat(64) })) }),
       ],
       [
+        "a file that ran again",
+        ({ external: [first, ...rest] }) => ({
+          external: [...(first ? [{ ...first, runs: 2 }] : []), ...rest],
+        }),
+      ],
+      [
+        "an inline one that did not run",
+        ({ inline }) => ({ inline: inline.map((entry) => ({ ...entry, runs: 0 })) }),
+      ],
+      [
         "an inline one moved",
         ({ inline }) => ({
           inline: inline.map((entry) => ({ ...entry, position: entry.position + 1 })),
@@ -300,6 +319,23 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
     const { external } = everyRf2()[0] ?? { external: [] }
     expect(withRf2(ID, () => ({ external: external.toReversed() }))).toEqual([])
     expect(withRf2(ID, () => ({ inert: [] }))).toEqual([])
+  })
+
+  it("takes the bytes of a file once, however many times it ran", () => {
+    const again = everyRf2().map((sample) => ({
+      ...sample,
+      external: sample.external.map((entry) => ({ ...entry, gzip: 35_000, runs: 9 })),
+    }))
+    expect(judge(everyRf1(), again).filter((problem) => problem.includes("budget"))).toEqual([])
+  })
+
+  it("fails with any worker, even when both images have the same one", () => {
+    const samples = everyRf2().map((sample) => ({ ...sample, unmeasured: ["shared worker"] }))
+    const problems = judge(everyRf1(), samples)
+    expect(problems).toHaveLength(plan.rf2.length)
+    expect(problems[0]).toBe(
+      "RF2 real home en light: a shared worker started, and what it ran was not measured"
+    )
   })
 
   it("counts and compares what the page added while it started", () => {

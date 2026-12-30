@@ -8,7 +8,7 @@ import { readPageState } from "./page-state.ts"
 import type { Theme } from "./plan.ts"
 import type { AddedScript, InlineScript, Rf2Sample, ScriptBytes } from "./samples.ts"
 import { runsAs, type ScriptTag, staticImportsOf } from "./scripts.ts"
-import { addedScripts, watchExecution } from "./watch-execution.ts"
+import { executionsOf, watchExecution } from "./watch-execution.ts"
 import { missingOf, watchScripts } from "./watch-scripts.ts"
 
 const START_TIMEOUT_MS = 30_000
@@ -83,20 +83,16 @@ function nextFrame(): Promise<void> {
   return new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve)))
 }
 
-/** The names go to the report, which must not have what a page wrote in an address. */
-const nameOf = (origin: string, address: string): string => {
-  const made = /^(data|blob):/i.exec(address)?.[1]
-  if (made) return `a ${made} script`
-  return address.startsWith(`${origin}/`) ? address.slice(origin.length) : address
-}
+const nameOf = (origin: string, address: string): string =>
+  address.startsWith(`${origin}/`) ? address.slice(origin.length) : address
 
 /**
  * Loads the page once in a new context and keeps the bodies that the browser received since before
  * the navigation. It ends when the page is ready, which an idle network does not say: the planned
  * islands started, every declared script and import arrived, and a frame later the page had asked for
  * nothing else. What ran without a file or a place in the document is in `added`, also when it was
- * already gone by then. Otherwise, at the limit, the sample says what is missing: also a script that nobody
- * declared and that the page asked for in vain. Nothing is asked for again.
+ * already gone by then. Otherwise, at the limit, the sample says what is missing: also a script that
+ * nobody declared and that the page asked for in vain. Nothing is asked for again.
  */
 export const collectRf2 = async (
   browser: Browser,
@@ -143,32 +139,38 @@ export const collectRf2 = async (
     const state = (await deadline.within(execution.evaluate(readPageState))) ?? null
     const { origin } = new URL(requestedUrl)
     const executed = await execution.executed(deadline)
-    const added = addedScripts(
+    const unmeasured = (await deadline.within(execution.workers())) ?? ["process"]
+    const written = declared.inline.flatMap(({ text, ...tag }, index) =>
+      runsAs(tag) === null ? [] : [{ text, index }]
+    )
+    const executions = executionsOf(
       executed,
       scripts.has,
-      declared.inline.flatMap(({ text, ...tag }) => (runsAs(tag) === null ? [] : [text]))
+      written.map(({ text }) => text)
     )
-    // One that the page made and that ran elsewhere, as in a worker, or whose text did not come.
-    const unread = [
-      ...scripts.made().filter((made) => !executed.some(({ address }) => address === made)),
-      ...added.flatMap(({ address, text }) => (text === undefined ? [address] : [])),
-    ].map((address) => nameOf(origin, address) || "a script without an address")
-    const inline = declared.inline.map(({ position, text, ...tag }) => ({
+    const inline = declared.inline.map(({ position, text, ...tag }, index) => ({
       runs: runsAs(tag),
       script: {
         position,
         type: runsAs(tag) ?? tag.type ?? "",
+        runs: executions.written[written.findIndex((entry) => entry.index === index)] ?? 0,
         ...measured(Buffer.from(text)),
       } satisfies InlineScript,
     }))
+    // Its address may have what the page wrote in it, and the report must not.
+    const unread = executions.added.some(({ text }) => text === undefined)
     return {
       id,
       requestedUrl,
       external: received
-        .map(({ url, body }) => ({ name: nameOf(origin, url), ...measured(body) }))
+        .map(({ url, addresses, body }) => ({
+          name: nameOf(origin, url),
+          runs: executions.ofFile(addresses),
+          ...measured(body),
+        }))
         .sort((left, right) => left.name.localeCompare(right.name)),
       inline: inline.flatMap(({ runs, script }) => (runs === null ? [] : [script])),
-      added: added
+      added: executions.added
         .flatMap(({ module, text }): AddedScript[] =>
           text === undefined
             ? []
@@ -179,9 +181,10 @@ export const collectRf2 = async (
       missing: [
         ...new Set([
           ...[...missingOf(needed, received), ...unfinished].map((url) => nameOf(origin, url)),
-          ...unread,
+          ...(unread ? ["a script added by the page"] : []),
         ]),
       ].sort(),
+      unmeasured,
       page: state,
     }
   }

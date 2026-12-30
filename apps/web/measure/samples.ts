@@ -22,10 +22,18 @@ export interface ScriptBytes {
   readonly gzip: number
   readonly sha256: string
 }
-/** `name` is the whole path, with the hash of the file. */
-export type ExternalScript = ScriptBytes & { readonly name: string }
+/**
+ * `name` is the whole path, with the hash of the file. The browser may run several times what it
+ * received once: only the bytes count in the budget, and `runs` in the comparison.
+ */
+export type ExternalScript = ScriptBytes & { readonly name: string; readonly runs: number }
 /** `position` counts every script of the page, so a change of order shows. */
-export type InlineScript = ScriptBytes & { readonly position: number; readonly type: string }
+export type InlineScript = ScriptBytes & {
+  readonly position: number
+  readonly type: string
+  /** 0 when the browser refused it, as a content policy does. */
+  readonly runs: number
+}
 
 /** Code that ran without a file or a place in the document, such as a script that another one inserts. */
 export type AddedScript = ScriptBytes & { readonly type: "classic" | "module" }
@@ -41,6 +49,8 @@ export interface Rf2Sample {
   readonly inert: readonly InlineScript[]
   /** Scripts that the page or another script needs, and that did not arrive as JavaScript. */
   readonly missing: readonly string[]
+  /** Kinds of worker that started: what runs in them is not in any list. */
+  readonly unmeasured: readonly string[]
   readonly page: PageState | null
 }
 

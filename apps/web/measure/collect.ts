@@ -4,6 +4,7 @@ import { launchBrowser } from "./browser.ts"
 import { collectRf1 } from "./collect-rf1.ts"
 import { collectRf2 } from "./collect-rf2.ts"
 import { collectRum } from "./collect-rum.ts"
+import { untilAborted } from "./deadline.ts"
 import { type Plan, RUNS, type Scenario } from "./plan.ts"
 import type { Rf1Sample, Rf2Sample, RumProof } from "./samples.ts"
 
@@ -53,7 +54,12 @@ export const collectSamples = async (
   const rf2: Rf2Sample[] = []
   const rum: RumProof[] = []
   if (signal?.aborted) throw new Error("the measurement was interrupted")
-  const browser = await collectors.launchBrowser()
+  const launching = collectors.launchBrowser()
+  const browser = await untilAborted(signal, launching).catch(async (error: unknown) => {
+    // Playwright cannot give up a launch, which has a limit of its own, so it is closed once it ends.
+    await launching.then((late) => late.close()).catch(() => undefined)
+    throw error
+  })
   const version = browser.version()
   try {
     for (const scenario of plan.rf2) {

@@ -40,7 +40,7 @@ export type Subject =
     }
 
 export type MeasurementPart = {
-  version: 2
+  version: 3
   subject: Subject
   producer: Producer
   base: string
@@ -110,7 +110,11 @@ const isBytes = (value: unknown): boolean =>
 const isList = (value: unknown, item: (entry: unknown) => boolean): boolean =>
   Array.isArray(value) && value.every(item)
 const isInline = (value: unknown): boolean =>
-  isBytes(value) && isRecord(value) && isCount(value.position) && typeof value.type === "string"
+  isBytes(value) &&
+  isRecord(value) &&
+  isCount(value.position) &&
+  isCount(value.runs) &&
+  typeof value.type === "string"
 const isAdded = (value: unknown): boolean =>
   isBytes(value) && isRecord(value) && (value.type === "classic" || value.type === "module")
 
@@ -125,12 +129,14 @@ const isRf2 = (value: unknown): boolean =>
   typeof value.id === "string" &&
   isList(
     value.external,
-    (entry) => isBytes(entry) && isRecord(entry) && typeof entry.name === "string"
+    (entry) =>
+      isBytes(entry) && isRecord(entry) && isCount(entry.runs) && typeof entry.name === "string"
   ) &&
   isList(value.inline, isInline) &&
   isList(value.added, isAdded) &&
   isList(value.inert, isInline) &&
-  isList(value.missing, (entry) => typeof entry === "string")
+  isList(value.missing, (entry) => typeof entry === "string") &&
+  isList(value.unmeasured, (entry) => typeof entry === "string")
 
 const isRum = (value: unknown): boolean =>
   isRecord(value) &&
@@ -140,7 +146,7 @@ const isRum = (value: unknown): boolean =>
 const parsePart = (text: string, surface: Surface): MeasurementPart => {
   const value = JSON.parse(text) as unknown
   const keys = ["version", "subject", "producer", "base", "environment", "rf1", "rf2", "rum"]
-  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 2) {
+  if (!isRecord(value) || !sameKeys(value, keys) || value.version !== 3) {
     throw new Error("is not a measurement")
   }
   const { subject, producer, base, environment, rf1, rf2, rum } = value

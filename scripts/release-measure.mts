@@ -175,7 +175,7 @@ export const measureSurface = async (
     const build = subject.kind === "static" ? staticBuild(producer.commit) : subject.build
     return {
       part: {
-        version: 2,
+        version: 3,
         subject,
         producer,
         base,

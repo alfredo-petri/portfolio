@@ -57,7 +57,7 @@ export const collectRf1 = async (
   requestedUrl: string,
   signal?: AbortSignal
 ): Promise<Rf1Sample> => {
-  const browser = await openBrowser()
+  const browser = await openBrowser(signal)
   try {
     const result = await untilAborted(
       signal,

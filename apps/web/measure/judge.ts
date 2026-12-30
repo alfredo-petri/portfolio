@@ -112,6 +112,7 @@ const rf2Problems = (
       ? []
       : [`it measured ${sample.requestedUrl} instead of ${url}`]),
     ...sample.missing.map((name) => `${name} did not load`),
+    ...sample.unmeasured.map((kind) => `a ${kind} started, and what it ran was not measured`),
     ...(rum === 1 ? [] : [`the RUM was loaded ${rum} times instead of 1`]),
     ...(total <= budget ? [] : [`${total} bytes of JavaScript, above the budget of ${budget}`]),
     ...pageProblems(sample.page, scenario, url, builds),
@@ -119,12 +120,14 @@ const rf2Problems = (
 }
 
 // With the whole digest, because these are compared and not only shown.
-const inlineKey = ({ position, type, bytes, sha256 }: InlineScript): string =>
-  `inline script ${position} (${type}, ${bytes} bytes, ${sha256})`
+const inlineKey = ({ position, type, bytes, sha256, runs }: InlineScript): string =>
+  `inline script ${position} (${type}, ${bytes} bytes, ${sha256}, ran ${runs} times)`
 const addedKey = ({ type, bytes, sha256 }: AddedScript): string =>
   `script added by the page (${type}, ${bytes} bytes, ${sha256})`
 const scriptKeys = ({ external, inline, added }: Rf2Sample): string[] => [
-  ...external.map(({ name, bytes, sha256 }) => `${name} (${bytes} bytes, ${sha256})`),
+  ...external.map(
+    ({ name, bytes, sha256, runs }) => `${name} (${bytes} bytes, ${sha256}, ran ${runs} times)`
+  ),
   ...inline.map(inlineKey),
   ...added.map(addedKey),
 ]

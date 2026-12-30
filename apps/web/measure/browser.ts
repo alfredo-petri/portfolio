@@ -5,6 +5,8 @@ import { join } from "node:path"
 
 import { chromium, type Browser as PlaywrightBrowser } from "@playwright/test"
 
+import { untilAborted } from "./deadline.ts"
+
 // Nothing but the measured server answers: neither the page nor the browser may reach the network.
 const LOOPBACK_ONLY = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
 
@@ -20,11 +22,17 @@ export interface Browser {
 export const launchBrowser = (): Promise<PlaywrightBrowser> =>
   chromium.launch({ args: [LOOPBACK_ONLY] })
 
-/** The Chromium of Playwright with a new profile, for Lighthouse to control by its port. */
-export const openBrowser = async (): Promise<Browser> => {
+/**
+ * The Chromium of Playwright with a new profile, for Lighthouse to control by its port. An interruption
+ * does not wait for it to be ready: it is ended as it is, and its profile goes away.
+ */
+export const openBrowser = async (
+  signal?: AbortSignal,
+  executable = chromium.executablePath()
+): Promise<Browser> => {
   const profile = mkdtempSync(join(tmpdir(), "portfolio-measure-"))
   const child = spawn(
-    chromium.executablePath(),
+    executable,
     [
       "--headless",
       "--no-sandbox",
@@ -52,7 +60,7 @@ export const openBrowser = async (): Promise<Browser> => {
     rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   }
   try {
-    const port = await new Promise<number>((resolve, reject) => {
+    const started = new Promise<number>((resolve, reject) => {
       let output = ""
       const fail = (reason: string) => reject(new Error(`the browser ${reason}: ${output.trim()}`))
       const timer = setTimeout(() => fail("did not start in time"), START_TIMEOUT_MS)
@@ -66,7 +74,7 @@ export const openBrowser = async (): Promise<Browser> => {
         resolve(Number(found))
       })
     })
-    return { port, close }
+    return { port: await untilAborted(signal, started), close }
   } catch (error) {
     await close()
     throw error

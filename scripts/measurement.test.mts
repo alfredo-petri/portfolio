@@ -184,7 +184,15 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         for (const surface of ["real", "test"] as const) {
           parts[surface].rf2 = parts[surface].rf2.map((sample): Sample => {
             const sha256 = "a".repeat(64)
-            const entry = { name: "/x.js", position: 1, type: "classic", bytes: 9, gzip: 3, sha256 }
+            const entry = {
+              name: "/x.js",
+              position: 1,
+              runs: 1,
+              type: "classic",
+              bytes: 9,
+              gzip: 3,
+              sha256,
+            }
             return { ...sample, [key]: [...sample[key], { ...entry, ...values }] }
           })
         }
@@ -205,6 +213,11 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           "measurement of the real pages has a sample that is not one",
           label
         )
+      }
+    }
+    for (const key of ["external", "inline", "inert"] as const) {
+      for (const runs of [-1, 0.5, "1", null]) {
+        assert.match(change(key, { runs })[0] ?? "", /has a sample that is not one/)
       }
     }
     for (const key of ["inline", "inert"] as const) {

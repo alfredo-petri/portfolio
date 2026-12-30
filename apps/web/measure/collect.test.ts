@@ -56,6 +56,26 @@ describe("collection of the samples", () => {
     }
   })
 
+  it("closes a browser that was still starting when the interruption came", async () => {
+    const control = new AbortController()
+    const { read, close, collectors } = fakes(control)
+    let finish = () => {}
+    const starting = new Promise<void>((resolve) => (finish = resolve))
+    const slow = {
+      ...collectors,
+      launchBrowser: async () => {
+        control.abort("SIGTERM")
+        await starting
+        return collectors.launchBrowser()
+      },
+    }
+    const measuring = collectSamples(plan, urlOf, control.signal, slow)
+    finish()
+    await expect(measuring).rejects.toThrow("the measurement was interrupted")
+    expect(read).toHaveLength(6)
+    expect(close).toHaveBeenCalledOnce()
+  })
+
   it("goes on after a sample that failed by itself", async () => {
     const control = new AbortController()
     const { read, collectors } = fakes(control)

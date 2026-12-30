@@ -3,16 +3,23 @@ import type { Page } from "@playwright/test"
 import type { Deadline } from "./deadline.ts"
 
 export interface ExecutedScript {
-  /** The document or the file that it came from. Empty for one that another script made. */
+  /** The file or the document that it came from. Empty for one that another script made. */
   readonly address: string
   readonly module: boolean
   /** Nothing when the browser did not give it back. */
   readonly text: string | undefined
 }
 
+/** What runs apart from the page, where its debugger does not see. */
+const WORKERS: Readonly<Record<string, string>> = {
+  worker: "worker",
+  shared_worker: "shared worker",
+  service_worker: "service worker",
+}
+
 /**
  * What the page ran, told by the debugger of the browser: a script counts even if it left the document
- * at once, and one that never ran does not. The measurement reads the page from a world of its own, so
+ * at once, one that ran twice counts twice, and one that never ran does not. The measurement reads the page from a world of its own, so
  * none of its code is taken for code of the page.
  */
 export const watchExecution = async (page: Page) => {
@@ -31,6 +38,18 @@ export const watchExecution = async (page: Page) => {
       ),
     })
   })
+  // Any kind of worker, even one that has already ended: the browser tells of the shared ones too.
+  const workers = new Set<string>()
+  const browser = await page.context().browser()?.newBrowserCDPSession()
+  if (!browser) throw new Error("the workers of the page cannot be seen")
+  page.context().once("close", () => void browser.detach().catch(() => undefined))
+  const { targetInfo: own } = await session.send("Target.getTargetInfo")
+  browser.on("Target.targetCreated", ({ targetInfo }) => {
+    const kind = WORKERS[targetInfo.type]
+    if (kind && targetInfo.browserContextId === own.browserContextId) workers.add(kind)
+  })
+  await browser.send("Target.setDiscoverTargets", { discover: true })
+
   await session.send("Network.enable")
   // Requests answered by one would not be seen. Playwright blocks them with a script in the page.
   await session.send("Network.setBypassServiceWorker", { bypass: true })
@@ -61,6 +80,11 @@ export const watchExecution = async (page: Page) => {
       }
       return result.value as T
     },
+    workers: async (): Promise<string[]> => {
+      // Every one that was created before this question comes before its answer.
+      await browser.send("Target.getTargets")
+      return [...workers].sort()
+    },
     executed: (deadline: Deadline): Promise<ExecutedScript[]> =>
       Promise.all(
         scripts.map(async ({ address, module, text }) => ({
@@ -72,20 +96,43 @@ export const watchExecution = async (page: Page) => {
   }
 }
 
+const withoutHash = (address: string): string => address.replace(/#.*$/, "")
+
 /**
- * The scripts that no other list has: neither files, which the network tells, nor the ones written in
- * the document, each of which accounts for one with its text.
+ * Gives each execution to what it came from, by the address that the browser keeps for it: a file, or
+ * a script written in a document. One that another script made has none, so it is always an added one,
+ * even if its text is the one of a script that is written and that did not run.
  */
-export const addedScripts = (
+export const executionsOf = (
   executed: readonly ExecutedScript[],
   isFile: (address: string) => boolean,
   written: readonly string[]
-): ExecutedScript[] => {
-  const rest = [...written]
-  return executed.filter(({ address, text }) => {
-    if (isFile(address)) return false
-    const index = text === undefined ? -1 : rest.indexOf(text)
-    if (index >= 0) rest.splice(index, 1)
-    return index < 0
-  })
+) => {
+  const files = new Map<string, number>()
+  const runs = written.map(() => 0)
+  const added: ExecutedScript[] = []
+  for (const script of executed) {
+    const address = withoutHash(script.address)
+    if (isFile(address)) {
+      files.set(address, (files.get(address) ?? 0) + 1)
+      continue
+    }
+    // The document may change its address, and a frame has scripts that are not in it.
+    const index = /^https?:/i.test(address)
+      ? written.findIndex((text, at) => runs[at] === 0 && text === script.text)
+      : -1
+    if (index < 0) added.push(script)
+    else runs[index] = 1
+  }
+  return {
+    added,
+    /** For each written script, in its order: 0 or 1. */
+    written: runs,
+    /** Of a file, by every address that led to it. */
+    ofFile: (addresses: readonly string[]): number =>
+      [...new Set(addresses.map(withoutHash))].reduce(
+        (total, address) => total + (files.get(address) ?? 0),
+        0
+      ),
+  }
 }

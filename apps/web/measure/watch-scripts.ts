@@ -32,15 +32,13 @@ export const watchScripts = (context: Pick<BrowserContext, "on">) => {
   const pending = new Set<Request>()
   const bodies = new Map<Request, Promise<Buffer>>()
   let wake = () => {}
-  // The ones made in the page itself, by a `data:` or `blob:` address, which have no file to compare.
-  const made: string[] = []
+  // One with a `data:` or `blob:` address has no file, and shows when it runs.
   const isScript = (request: Request) =>
     request.resourceType() === "script" && isFile(request.url())
   const finish = (request: Request) => {
     if (pending.delete(request)) wake()
   }
   context.on("request", (request) => {
-    if (request.resourceType() === "script" && !isFile(request.url())) made.push(request.url())
     if (!isScript(request)) return
     asked.add(request)
     pending.add(request)
@@ -57,7 +55,6 @@ export const watchScripts = (context: Pick<BrowserContext, "on">) => {
   context.on("requestfailed", finish)
   return {
     asked: () => asked.size,
-    made: (): readonly string[] => made,
     has: (address: string): boolean =>
       [...asked].some((request) => withoutHash(request.url()) === withoutHash(address)),
     /** Ends when no script is on its way, or at the limit. */
