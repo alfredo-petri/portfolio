@@ -63,7 +63,7 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
     [
       "directories made before a refusal",
       'claim: after the next: at=$(origin_place) || return 1 ↓ secret=$(cat /proc/sys/kernel/random/uuid) && install -d -m 0700 "${MARK%/*}" "$ORIGIN_ROOT" || return 1',
-      "the origin is not reserved without knowing where it is",
+      "the origin is not reserved without knowing where it is, with silent-mountpoint",
       1,
     ],
     [

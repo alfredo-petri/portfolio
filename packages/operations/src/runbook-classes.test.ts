@@ -121,7 +121,7 @@ describe(
       // Nothing sets these again, so the guard is blind and a scenario has to tell.
       ["harmful", "found: without the word: local «kind=$1»"],
       ["harmful", "service: without: local name=$1"],
-      ["harmful", "in_origin: without the word: local access=$1 «program=$2»"],
+      ["harmful", "in_origin: without the word: local access=$1 «program=$2» fixed image"],
       [
         "harmful",
         "active_volume: without the word: local «file=/etc/portfolio/portfolio.env» name=",
@@ -494,7 +494,7 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
   })
 
   it("is short and has nothing of what a scenario said", () => {
-    expect(log.length).toBeLessThan(5_500)
+    expect(log.length).toBeLessThan(6_000)
     for (const line of log) {
       expect(line.length).toBeLessThan(230)
       expect(line).toMatch(/^\S+ runbook-evidence(?: [a-z]+=[\w:./,-]+)+$/)
@@ -518,6 +518,12 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
 
   const sweepOf = (name: string): RegExp => new RegExp(`pass=sweep .*class=${name}`)
   const [harmful, equivalent] = [sweepOf("harmful"), sweepOf("equivalent")]
+  // Only another one of the same place can say that its set of scenarios is a different one.
+  const accompanied = jobs.find(
+    (one, _, all) =>
+      one.class === "equivalent" &&
+      all.some((other) => other !== one && other.class === one.class && other.place === one.place)
+  )!
   // A mistake in the block of one step, and the same proof told by the first command of another one.
   const ofBlock = jobsIn("harmful").find(({ name, step }) => name === undefined && step === "load")!
   const block = new RegExp(`pass=sweep id=${ofBlock.id} `)
@@ -570,7 +576,12 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
     ["two sets", () => changed(equivalent, /set=\w+/, "set=0123456789ab"), /set/],
     [
       "another set in both places",
-      () => changed(equivalent, /set=\S+/, "set=0123456789ab/0123456789ab"),
+      () =>
+        changed(
+          new RegExp(`pass=sweep id=${accompanied.id} `),
+          /set=\S+/,
+          "set=0123456789ab/0123456789ab"
+        ),
       /others/,
     ],
     [

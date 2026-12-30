@@ -667,6 +667,8 @@ Siga na ordem. Cada bloco é um subshell que carrega `~/portfolio-restore.sh` e 
 7. O selo só sai da origem desta restauração, e só antes da troca, que é gravada antes de o banco novo receber a primeira conexão do stack. A origem de uma restauração já liberada nunca é reaberta, nem com `portfolio.env` apontando para ela.
 8. O host tem uma só restauração vigente, a última que o tomou, na primeira linha de `CURRENT`. Só ela mexe no stack, libera e faz backup. Quem reserva o `ID` toma o host no passo 1, antes de parar as escritas: dali em diante o script da anterior recusa `release` e os dois backups, e só ainda serve para descartar a própria origem. Uma restauração em andamento não perde o host para outra. Se a origem dela sumir, a [declaração da perda](#a-origem-sumiu-no-meio) a destrava.
 
+9. A release é escolhida uma vez, na reserva, antes do primeiro job. A imagem de cada job e o hash das migrações vêm só dela, nunca do script, do ambiente ou de um arquivo do operador. Trocar a escolha exige outra restauração.
+
 **O que é ativo em cada fase.** O volume ativo é sempre o de `PORTFOLIO_POSTGRES_VOLUME` em `portfolio.env`, com o padrão e as regras de [`postgres-volume.sh`](#volume-ativo-do-postgresql). As funções conferem a linha da fase antes de agir:
 
 | Fase | Volume ativo | `OLD` | `NEW` | Volume que se pode remover |
@@ -702,6 +704,14 @@ Antes de gravar o script, preencha as três primeiras linhas. `ID` nunca se repe
 
 Se `~/portfolio-restore.sh` já existe, é de outra restauração, e o bloco recusa sobrescrevê-lo. Ela pode ter uma origem à espera do descarte: guarde-o como `~/portfolio-restore-<ID>.sh` e troque os dois de lugar quando voltar a ela. Rode um bloco por vez, de um só script: nada coordena dois blocos simultâneos.
 
+**Escolha a release de destino antes de tudo.** É a versão que vai migrar o banco e voltar ao ar; numa volta de release, é a anterior. Fora da VPS, confira o manifesto final dela com o descritor e o intermediário:
+
+```console
+node scripts/release-manifest.mts verify --manifest <final> --descriptor <descritor> --intermediate <intermediário>
+```
+
+O comando imprime o SHA-256 do manifesto. O proprietário o confirma por um canal que não seja o do arquivo, e é ele que entra em `RELEASE_SHA256`. Copie para o host, em `~/release-manifest.json`, os mesmos bytes que foram conferidos. O passo 1 lê o arquivo uma só vez e grava na reserva o que os jobs usam: veja [Qual release volta ao ar](#qual-release-volta-ao-ar). **Sem manifesto final, a restauração em produção não começa.** Ele ainda não é gerado pela entrega.
+
 ```sh
 (
 set -euC # um script que já existe, de outra restauração, nunca é sobrescrito
@@ -722,8 +732,8 @@ VERIFIED=$WORK.verified           # em qual instância do banco novo o último v
 CURRENT=${WORK%/*}/.current       # quem tomou este host: a restauração vigente na primeira linha
 KEYS=/run/portfolio-restore-$ID
 NEW=portfolio-restored-$ID        # contêiner, volume e rede do banco novo
-OPS_IMAGE='<imagem operations por digest>'
-API_IMAGE='<imagem api por digest>'
+RELEASE=~/release-manifest.json   # manifesto final da release de destino; só a reserva o lê
+RELEASE_SHA256='<sha256 do manifesto final>' # o que o proprietário confirmou por outro canal
 PG_IMAGE='postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5'
 R2_NET=portfolio-net-egress-r2    # sem o stack do portfolio no host, bridge
 STACK=portfolio                   # projeto do Compose que usa a origem
@@ -830,9 +840,41 @@ origin_place() { # Docker, disco e caminho da origem, para provar depois que ela
   [ -n "$host" ] && [ -n "$at" ] || refuse "o Docker não disse onde guarda $OLD" || return 1
   disk=$(disk_of "$at") && echo "$host $disk $at"
 }
-claim() { # reserva o ID, sem mudar mais nada; repetir continua a mesma restauração
-  local identity kind path any secret at
-  absent "$MARK" || { unreleased && take_host; return; }
+read_release() { # o que a reserva fixa da release, do manifesto confirmado; só claim o lê, e uma vez
+  local text sum daemon service
+  text=$(cat "$RELEASE") && sum=$(sha256sum <<<"$text") || refuse "não deu para ler $RELEASE" || return 1
+  [ "sha256:${sum%% *}" = "$RELEASE_SHA256" ] ||
+    refuse "$RELEASE não é o manifesto que o proprietário confirmou" || return 1
+  [[ $text == *$'\n  "kind": "final",\n  "sealed": true,\n'* ]] &&
+    [[ $text == *$'\n  "deploymentEnvironment": "production",\n'* ]] ||
+    refuse "$RELEASE não é um manifesto final de produção" || return 1
+  daemon=$(docker_endpoint) || return 1
+  [ -n "$daemon" ] || refuse "o Docker não disse onde atende" || return 1
+  [[ $text =~ $'\n  "migrationsHash": "'([0-9a-f]{32})$'",\n' ]] ||
+    refuse "$RELEASE não diz o hash das migrações" || return 1
+  printf '%s\n' "manifest $RELEASE_SHA256" "daemon $daemon" "migrations ${BASH_REMATCH[1]}"
+  for service in web api worker rum-gateway operations; do
+    [[ $text =~ $'\n    "'"$service"$'": {\n      "repository": "'([^\"]+)$'",\n      "digest": "'(sha256:[0-9a-f]{64})\" ]] ||
+      refuse "$RELEASE não diz a imagem de $service" || return 1
+    echo "$service ${BASH_REMATCH[1]}@${BASH_REMATCH[2]}"
+  done
+}
+bound() { # o que a reserva fixou da release, lido de uma vez; nunca vem do ambiente
+  local lines
+  lines=$(tail -n +4 "$MARK") || refuse "não deu para ler $MARK" || return 1
+  [[ $lines == "manifest "* ]] ||
+    refuse "a reserva de $ID não fixou uma versão: antes da troca, abandone-a; depois, leve ao proprietário" || return 1
+  [[ $lines == "manifest $RELEASE_SHA256"$'\n'* ]] ||
+    refuse "a restauração $ID reservou outra versão, e não $RELEASE_SHA256" || return 1
+  echo "$lines"
+}
+chosen() { # chosen <linhas de bound> <migrations|serviço>
+  [[ $1$'\n' =~ $'\n'"$2 "([^[:space:]]+)$'\n' ]] || refuse "$MARK não diz $2" || return 1
+  echo "${BASH_REMATCH[1]}"
+}
+claim() { # reserva o ID e a release, sem mudar mais nada; repetir continua a mesma restauração
+  local identity kind path any secret at fixed
+  absent "$MARK" || { bound >/dev/null && unreleased && take_host; return; }
   origin_is_active && identity=$(origin_identity) || return 1
   absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1
   host_free || return 1
@@ -843,9 +885,10 @@ claim() { # reserva o ID, sem mudar mais nada; repetir continua a mesma restaura
     any=$(found "$kind") || return 1
     [ -z "$any" ] || refuse "$kind $NEW já existe: use outro ID" || return 1
   done
+  fixed=$(read_release) || return 1
   at=$(origin_place) || return 1
   secret=$(cat /proc/sys/kernel/random/uuid) && install -d -m 0700 "${MARK%/*}" "$ORIGIN_ROOT" || return 1
-  write_mark "$secret" "$OLD $LOST $identity" "$at" && take_host
+  write_mark "$secret" "$OLD $LOST $identity" "$at" "$fixed" && take_host
 }
 write_mark() { # de uma vez, e já em disco
   printf '%s\n' "$@" > "$MARK.new" && sync "$MARK.new" && mv "$MARK.new" "$MARK" && sync "${MARK%/*}"
@@ -935,8 +978,9 @@ loss_plan() { # o que prova que a origem não existe mais; qualquer dúvida recu
     "não existem: o volume $OLD, os arquivos dele em $at, nem contêiner que o use"
 }
 declare_loss() { # declare_loss [código apelido]: a reserva passa a ser de perda total; pode repetir
-  local plan code secret at reserved
+  local plan code secret at reserved fixed
   secret=$(token) && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1
+  fixed=$(tail -n +4 "$MARK") || return 1
   if [ "$reserved" = "$OLD yes lost" ]; then
     is_current || return 1
     # A execução que mudou a reserva pode ter parado antes de ela chegar ao disco.
@@ -955,7 +999,7 @@ declare_loss() { # declare_loss [código apelido]: a reserva passa a ser de perd
   [[ ${2:-} =~ ^[A-Za-z0-9._-]{1,64}$ ]] || refuse "falta o apelido do proprietário, sem nome nem e-mail" || return 1
   # A declaração fica em disco antes de valer.
   { date -u +%FT%TZ && printf '%s\n' "proprietário: $2, código: $code" "$plan"; } >> "$LOSS" || return 1
-  sync "$LOSS" && sync "${LOSS%/*}" && write_mark "$secret" "$OLD yes lost" "$at" &&
+  sync "$LOSS" && sync "${LOSS%/*}" && write_mark "$secret" "$OLD yes lost" "$at" ${fixed:+"$fixed"} &&
     echo "perda de $OLD declarada: siga como perda total"
 }
 after_switch() { # passos 9 e 10: OLD é a origem desta restauração, e não é o banco ativo
@@ -1181,14 +1225,21 @@ close_keys() { # um diretório que sobra com arquivos nunca foi ramfs: não some
   [ "$at" != "$KEYS" ] || umount "$KEYS" || return 1
   rmdir "$KEYS"
 }
-job() { # job <rede> <imagem> "<ambientes>" "<montagens>" <comando...>
-  local net=$1 image=$2 vars=$3 mounts=$4 name state=0
+only_here() { # o hash das migrações vem só da reserva: de outra fonte, um dos dois venceria calado
+  local other
+  other=$(grep '^PORTFOLIO_EXPECTED_MIGRATIONS_HASH=' "$1") || [ $? = 1 ] || refuse "não deu para ler $1" || return 1
+  [ -z "$other" ] || refuse "tire PORTFOLIO_EXPECTED_MIGRATIONS_HASH de $1: ela vem da reserva"
+}
+job() { # job <rede> <serviço> "<ambientes>" "<montagens>" <comando...>: a imagem é a da reserva
+  local net=$1 vars=$3 mounts=$4 name fixed image hash state=0
+  fixed=$(bound) && image=$(chosen "$fixed" "$2") && hash=$(chosen "$fixed" migrations) || return 1
   shift 4
   keys_in_ram && unverify || return 1
   set -- "$image" "$@"
   for name in $vars; do
-    env_ok "$KEYS/$name.env" || return 1
+    env_ok "$KEYS/$name.env" && only_here "$KEYS/$name.env" || return 1
     set -- --env-file "$KEYS/$name.env" "$@"
+    [ "$name" != restore ] || set -- --env "PORTFOLIO_EXPECTED_MIGRATIONS_HASH=$hash" "$@"
   done
   for name in $mounts; do
     case $name in
@@ -1213,15 +1264,15 @@ database_job() { # um job que grava no banco novo, com a origem fechada
   job "$NEW" "$@"
 }
 stage() { # restore-backup sobre o banco novo; só estado, trava e auditoria são graváveis
-  database_job "$OPS_IMAGE" "restore target" \
+  database_job operations "restore target" \
     "state backup config erasures hold local rejected identity.txt inventory.json authorization.json" \
     dist/cli/restore-backup.js "$@"
 }
-new_instance() { # a reserva e a data de $NEW, em segundos: não é um identificador único
-  local secret created
-  secret=$(token) && created=$(dk volume inspect --format '{{.CreatedAt}}' "$NEW") || return 1
+new_instance() { # a reserva, a data de $NEW, em segundos, e a release: não é um identificador único
+  local secret created fixed
+  secret=$(token) && fixed=$(bound) && created=$(dk volume inspect --format '{{.CreatedAt}}' "$NEW") || return 1
   [ -n "$created" ] || refuse "o Docker não disse quando criou $NEW" || return 1
-  echo "$secret $created"
+  echo "$secret $created ${fixed%%$'\n'*}"
 }
 unverify() { # antes de cada job e de criar ou apagar o banco: o verify anterior deixa de valer, já em disco
   rm -f "$VERIFIED" "$VERIFIED.new" && sync "${VERIFIED%/*}"
@@ -1244,7 +1295,7 @@ verified() { # nenhum bloco mexeu no banco novo depois do verify; uma leitura qu
   sync "${VERIFIED%/*}" || refuse "não deu para confirmar em disco a prova do verify"
 }
 recompose() { # restore-backup recompose; o banco novo só dá o relógio
-  database_job "$OPS_IMAGE" "restore target" \
+  database_job operations "restore target" \
     "state recompose backup erasures hold local identity.txt authorization.json" \
     dist/cli/restore-backup.js recompose "$@"
 }
@@ -1307,7 +1358,7 @@ free_restored() { # tira o avulso do volume novo, que fica
 }
 release() { # grava o instante da troca e sobe o stack sobre o banco novo; pode repetir
   local state=0
-  is_current && reserved_here || return 1
+  is_current && reserved_here && bound >/dev/null || return 1
   exists "$DONE" || state=$?
   [ "$state" != 2 ] || return 1
   mine volume || refuse "não há volume $NEW desta restauração" || return 1
@@ -1335,13 +1386,13 @@ backup_restored() { # backup_restored <serviço>: só do banco que esta restaura
 
 # --- a origem depois da troca
 origin() { # origin <verbo> [opções]; só discard grava no volume da origem
-  local verb=$1 access=ro
+  local verb=$1 access=ro fixed image
   shift
-  after_switch || return 1
+  after_switch && fixed=$(bound) && image=$(chosen "$fixed" operations) || return 1
   # O Docker criaria um volume vazio no lugar de um nome errado ou já removido.
   dk volume inspect "$OLD" "$ACTIVE_VOLUME" >/dev/null && env_ok "$ORIGIN/origin.env" || return 1
   [ "$verb" != discard ] || access=rw
-  set -- "$OPS_IMAGE" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"
+  set -- "$image" dist/cli/isolated-origin.js "$verb" "$@" --origin-id "$ORIGIN_ID"
   if [ "$verb" != status ]; then
     set -- --pid host --cap-add SYS_PTRACE \
       -v "$OLD:/origin:$access" -v "$ACTIVE_VOLUME:/active:ro" "$@"
@@ -1351,10 +1402,10 @@ origin() { # origin <verbo> [opções]; só discard grava no volume da origem
     --network "container:$ACTIVE" --env-file "$ORIGIN/origin.env" -v "$ORIGIN:/state" "$@"
 }
 in_origin() { # in_origin <ro|rw> <programa> [argumentos]: só no volume que esta restauração fechou
-  local access=$1 program=$2
+  local access=$1 program=$2 fixed image
   shift 2
-  after_switch || return 1
-  dk run --rm --user 0:0 --network none --entrypoint "$program" -v "$OLD:/origin:$access" "$OPS_IMAGE" "$@"
+  after_switch && fixed=$(bound) && image=$(chosen "$fixed" operations) || return 1
+  dk run --rm --user 0:0 --network none --entrypoint "$program" -v "$OLD:/origin:$access" "$image" "$@"
 }
 origin_empty() { # só o diretório 18, vazio, e o arquivo da trava podem ter sobrado
   local left
@@ -1419,7 +1470,6 @@ PORTFOLIO_HOST_ERASURE_DIRECTORY=/host-erasures
 PORTFOLIO_AGE_IDENTITY_FILE=/keys/identity.txt
 PORTFOLIO_RESTORATION_AUTHORIZATION_FILE=/keys/authorization.json
 PORTFOLIO_RESTORED_CONFIG_FILE=/clear/config.json
-PORTFOLIO_EXPECTED_MIGRATIONS_HASH=<migrationsHash do manifesto da release de destino>
 ```
 
 O inventário precisa listar a versão gravada no backup e a vigente. Se houve rotação ainda não publicada, publique-a antes: com `pendingPublication: true` a restauração recusa.
@@ -1432,6 +1482,26 @@ chmod 0600 "$KEYS"/*.*
 own "$KEYS"/*.*
 )
 ```
+
+##### Qual release volta ao ar
+
+A reserva (`MARK`) guarda, depois das três primeiras linhas, o SHA-256 do manifesto, o Docker, o hash das migrações e as cinco imagens por digest. Para ver: `(. ~/portfolio-restore.sh; tail -n +4 "$MARK")`.
+
+- **O que já está garantido.** `claim` só aceita um manifesto final, selado, de produção e com os bytes confirmados. Todo job usa a imagem da reserva, e `load`, `merge` e `verify` recebem dela o hash das migrações. Trocar depois o arquivo não muda nada; trocar `RELEASE_SHA256` faz todos os passos recusarem. Isso importa porque duas releases podem ter o mesmo hash de migrações e ficar igualmente saudáveis. A prova do `verify` também leva a release.
+- **O que ainda falta.** `release` **não confere** se o stack que sobe usa as imagens da reserva, e `portfolio.service` também não. Até lá, compare à mão as linhas da reserva com `/etc/portfolio/portfolio.env` antes do passo 8. São dois marcos, nesta ordem:
+
+| Marco | O que precisa garantir |
+| --- | --- |
+| Partida e recarga | Uma guarda comum ao script e à unidade confere, na mesma execução que sobe o stack, o Docker, o volume e a imagem de cada serviço, nos dois slots, contra a reserva vigente. Ela olha o Compose já resolvido, porque a unidade lê também `signoz.env` e o ambiente do processo, e nada pode ser relido entre a conferência e o uso. Vale antes de gravar `DONE`, no boot, no `reload` e ao retomar. Depois de `DONE`, só aceita `NEW` e nunca pergunta por `OLD`. Se a unidade instalada não tiver a guarda, o script recusa. Conferir se as imagens já estão no host é da própria partida e não prova a escolha |
+| Entrega | Com todos os serviços saudáveis e nas imagens da reserva, ela recebe a marca de entregue, gravada e confirmada em disco. Até a marca existir, mesmo depois de `DONE`, só a release escolhida pode subir. Com ela, repetir `release` apenas informa que a restauração terminou: não reinicia nada, não afirma que o serviço está saudável agora e não desfaz um deploy posterior |
+
+Na volta à origem, valem as imagens dela, e nunca as da reserva. Se a origem for o banco de uma restauração anterior ainda não entregue, valem as daquela.
+
+**Reserva feita por um roteiro anterior.** Ela não tem release, e nada a deduz depois. Instale este roteiro sem restauração em andamento. Se houver uma, o que fazer depende da troca:
+
+- **Antes de `DONE`:** [abandone](#abandonar-a-restauração) e comece outra, com outro `ID`. O abandono funciona sem a release.
+- **Depois de `DONE`:** nada é retomado sozinho. `NEW` e o instante ficam como estão. Leve ao proprietário uma evidência independente de qual release migrou aquele banco; a decisão é dele.
+- **Já no ar, à espera do descarte da origem:** use o script que ficou guardado com ela.
 
 #### 2. Fechar a origem
 
@@ -1485,7 +1555,7 @@ Só siga com `origem protegida`. Cada etapa do banco novo confere isso de novo. 
 (
 set -eu
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" r2 "" dist/cli/fetch-backup.js --list
+job "$R2_NET" operations r2 "" dist/cli/fetch-backup.js --list
 )
 ```
 
@@ -1503,7 +1573,7 @@ Para os dois primeiros:
 (
 set -eu
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work host inventory.json" \
+job "$R2_NET" operations "r2 restore" "work host inventory.json" \
   dist/cli/fetch-backup.js --set <conjunto>
 )
 ```
@@ -1515,7 +1585,7 @@ Para um backup deste host, `/var/lib/portfolio/backups/<id>`:
 set -eu
 . ~/portfolio-restore.sh
 place_backup <diretório do backup>
-job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work host inventory.json" \
+job "$R2_NET" operations "r2 restore" "work host inventory.json" \
   dist/cli/fetch-backup.js --set local/<id do backup>
 )
 ```
@@ -1544,7 +1614,7 @@ Copie os pacotes `config-v<N>.json.enc` para `$WORK/config` e os outros lotes qu
 (
 set -eu
 . ~/portfolio-restore.sh
-job none "$OPS_IMAGE" restore "work host inventory.json" \
+job none operations restore "work host inventory.json" \
   dist/cli/fetch-backup.js --set local/<id do backup> --offline
 )
 ```
@@ -1557,7 +1627,7 @@ Ele faz as mesmas conferências sobre o que está no host, e a saída avisa que 
 (
 set -eu
 . ~/portfolio-restore.sh
-job none "$OPS_IMAGE" restore "state backup config identity.txt inventory.json clear" \
+job none operations restore "state backup config identity.txt inventory.json clear" \
   dist/cli/restore-backup.js config
 )
 ```
@@ -1598,7 +1668,7 @@ PORTFOLIO_BACKUP_PASSWORD=<da configuração vigente>
 set -eu
 . ~/portfolio-restore.sh
 create_restored
-database_job "$API_IMAGE" provision "" node_modules/@portfolio/db/dist/cli/provision-roles.js
+database_job api provision "" node_modules/@portfolio/db/dist/cli/provision-roles.js
 )
 ```
 
@@ -1653,8 +1723,8 @@ Outras duas linhas dizem o que está em `WORK`, e a união de cada prefixo é a 
 (
 set -eu
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" r2 "" dist/cli/fetch-backup.js --list
-job "$R2_NET" "$OPS_IMAGE" "r2 restore" "work host inventory.json" \
+job "$R2_NET" operations r2 "" dist/cli/fetch-backup.js --list
+job "$R2_NET" operations "r2 restore" "work host inventory.json" \
   dist/cli/fetch-backup.js --set <conjunto>
 )
 ```
@@ -1687,7 +1757,7 @@ Cada etapa relê todos os lotes. Com 9.700 lotes de mil pedidos, cada etapa usa 
 (
 set -eu
 . ~/portfolio-restore.sh
-database_job "$API_IMAGE" migration "" node_modules/@portfolio/db/dist/cli/migrate.js
+database_job api migration "" node_modules/@portfolio/db/dist/cli/migrate.js
 stage merge --dry-run
 )
 ```
@@ -1723,7 +1793,7 @@ set -eu
 . ~/portfolio-restore.sh
 chmod 0600 "$KEYS"/*.*
 own "$KEYS"/*.*
-database_job "$API_IMAGE" "migration owner" owner.json \
+database_job api "migration owner" owner.json \
   node_modules/@portfolio/db/dist/cli/bootstrap-owner.js
 )
 ```
@@ -1750,6 +1820,8 @@ free_restored
 echo "volume livre"
 )
 ```
+
+Compare as imagens da reserva com as de `/etc/portfolio/portfolio.env`. Se forem outras, troque também, pelas do mesmo manifesto, as cinco `PORTFOLIO_*_IMAGE`, `SERVICE_VERSION` e `SERVICE_COMMIT_SHA`, e guarde as linhas antigas: voltar à origem exige desfazê-las. O roteiro ainda não confere isso, e a release errada pode subir saudável.
 
 Em `/etc/portfolio/portfolio.env`, mude as duas linhas, sem aspas nem espaços. O volume é o `NEW` do script, e a senha é a que você criou em `pg.env`:
 
@@ -1944,7 +2016,7 @@ set -eu
 grep -E '^PORTFOLIO_(AGE_RECIPIENT|SIGNING_PRIVATE_KEY|SIGNING_KEY_REF|R2_[A-Z_]+)=' \
   /etc/portfolio/erasure-export.env > "$KEYS/signing.env"
 echo PORTFOLIO_RECOMPOSITION_DIRECTORY=/restore/recompose >> "$KEYS/signing.env"
-job "$R2_NET" "$OPS_IMAGE" signing recompose dist/cli/erasure-recompose.js --dry-run
+job "$R2_NET" operations signing recompose dist/cli/erasure-recompose.js --dry-run
 )
 ```
 
@@ -1954,7 +2026,7 @@ O `sha256` da união e a `owner key` precisam ser iguais aos do primeiro job. Co
 (
 set -eu
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" signing recompose dist/cli/erasure-recompose.js --confirm <código>
+job "$R2_NET" operations signing recompose dist/cli/erasure-recompose.js --confirm <código>
 rm "$KEYS/signing.env"
 )
 ```
@@ -1985,7 +2057,7 @@ O comando precisa sempre das credenciais do R2 e não tem versão `--offline`: o
 (
 set -eu
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" "r2 restore" work \
+job "$R2_NET" operations "r2 restore" work \
   dist/cli/fetch-backup.js --set-aside <erasures/key, hold/key ou local/key> --dry-run
 )
 ```
@@ -2003,7 +2075,7 @@ Confirme:
 (
 set -eu
 . ~/portfolio-restore.sh
-job "$R2_NET" "$OPS_IMAGE" "r2 restore" work \
+job "$R2_NET" operations "r2 restore" work \
   dist/cli/fetch-backup.js --set-aside <erasures/key, hold/key ou local/key> --confirm <código>
 )
 ```
@@ -2089,6 +2161,10 @@ A mensagem do comando já diz o que conferir. Estas pedem mais que isso:
 | `confirmation code does not match` | Algo do plano mudou depois da simulação, e nada foi feito. Descubra o que mudou e simule de novo |
 | `another local backup operation is already running` | Outro processo usa `WORK` ou `ORIGIN`. Espere-o terminar |
 | `postgres volume: already in use by container <id>` em `dk logs "$NEW"` | Outro servidor tem a trava do volume novo. Veja quem é com `dk ps -a --filter "volume=$NEW"`; nada foi alterado. Nunca apague `.portfolio-database.lock` para passar: isso permitiria dois servidores sobre os mesmos arquivos |
+| `não é o manifesto que o proprietário confirmou`, `não é um manifesto final de produção` ou `não diz ...` | O arquivo não é o que foi conferido, ou a cópia mudou um byte. Nada foi reservado. Confira de novo com `release-manifest.mts verify` e repita |
+| `reservou outra versão` | `RELEASE_SHA256` mudou depois da reserva. Volte ao valor dela: outra release exige outra restauração |
+| `a reserva de ... não fixou uma versão` | A reserva é de um roteiro anterior. Veja [Qual release volta ao ar](#qual-release-volta-ao-ar) |
+| `tire PORTFOLIO_EXPECTED_MIGRATIONS_HASH de ...` | O hash vem só da reserva. Apague a linha e repita |
 | `confira ID, OLD e LOST` | Os valores do início do script não valem. `OLD` igual a `NEW` é o sinal de um `ID` já usado |
 | `o volume ativo é ..., e OLD é ...` | O script tem valores de outra restauração, ou `portfolio.env` mudou. Nada foi feito. Descubra qual volume tem o banco de verdade antes de corrigir um dos dois |
 | `portfolio.env já aponta para ...` | O passo 8 já mudou o volume ativo. Continue com `release`, ou desfaça as duas linhas para abandonar |

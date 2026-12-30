@@ -1,3 +1,4 @@
+import { MIGRATIONS_HASH, type ManifestName } from "./runbook-release.ts"
 import type { Run, Step } from "./runbook.ts"
 
 // The restoration runbook as data, written from what each step must achieve and not from the text of
@@ -75,7 +76,11 @@ const job = (
 ): Step[] => [
   call("findmnt -n -o FSTYPE,OPTIONS -T KEYS"),
   run({
-    ...{ network, image, command, mounts, user: "10005:10005", options: JOB_OPTIONS },
+    ...{ network, image, command, mounts, user: "10005:10005" },
+    // The hash comes from the reservation, and only to the commands of the restoration.
+    options: env.includes("restore")
+      ? [...JOB_OPTIONS, `--env PORTFOLIO_EXPECTED_MIGRATIONS_HASH=${MIGRATIONS_HASH}`].sort()
+      : JOB_OPTIONS,
     env: env.map((name) => `KEYS/${name}.env`).sort(),
   }),
 ]
@@ -353,7 +358,9 @@ export const expectedRunbook = (cycle: Cycle): ExpectedStep[] => {
     {
       id: "keys in memory",
       calls: [
-        ...[reserved, found("container"), found("network"), found("volume"), ...placed],
+        ...[reserved, found("container"), found("network"), found("volume")],
+        // Which Docker it is goes with the release, and again with the place of the origin.
+        ...[call("sha256sum"), placed[0]!, ...placed],
         call("stat -c %m KEYS"),
         call("mount -t ramfs -o mode=0700 portfolio-keys KEYS"),
         call("findmnt -n -o FSTYPE,OPTIONS -T KEYS"),
@@ -712,6 +719,10 @@ type Difference =
   | { reserved: string }
   // Where the reservation says that the origin was; <path> is what it already says.
   | { place: string }
+  // The reservation of a guide that did not keep the release in it.
+  | { reservation: "without a release" }
+  // What is in the place of the manifest, and whether the script was changed to confirm it.
+  | { manifest: ManifestName | "missing"; isConfirmed?: boolean }
   // Somebody else created it, in another second. With the label "own", it has the one of this
   // restoration.
   | { volume: string; label?: string; mode?: string }
@@ -1143,7 +1154,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       (mark): Hazard => ({
         id: `the origin is not reserved without knowing where it is, with ${mark}`,
         ...{ after: "script", step: "keys in memory", host: [{ mark }], ...refused },
-        prints: "não disse onde guarda",
+        prints: "o Docker não disse onde",
       })
     ),
     {
@@ -1807,6 +1818,128 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
       ...{ after: "script", step: "keys in memory", ...refused, prints: afterAnswer("docker") },
       host: [{ late: "docker", args: "context inspect", use: 1 }],
     },
+    {
+      id: "nothing is reserved when asking where the origin is fails after the right answer",
+      ...{ after: "script", step: "keys in memory", ...refused, prints: afterAnswer("docker") },
+      host: [{ late: "docker", args: "context inspect", use: 2 }],
+    },
+    // --- which release: one choice, before the first job, that nothing changes later
+    ...(
+      [
+        ["missing", false, "não deu para ler SCRIPT_HOME/release-manifest.json"],
+        ["other", false, "não é o manifesto que o proprietário confirmou"],
+        ["intermediate", true, "não é um manifesto final de produção"],
+        ["not sealed", true, "não é um manifesto final de produção"],
+        ["of staging", true, "não é um manifesto final de produção"],
+        ["without migrations", true, "não diz o hash das migrações"],
+        ...(["web", "api", "worker", "rum-gateway", "operations"] as const).flatMap(
+          (service) =>
+            [
+              [
+                service === "worker"
+                  ? (`tag of ${service}` as const)
+                  : (`without ${service}` as const),
+                true,
+                `não diz a imagem de ${service}`,
+              ],
+            ] as const
+        ),
+      ] as const
+    ).map(
+      ([manifest, isConfirmed, prints]): Hazard => ({
+        id: `nothing is reserved with a manifest that is ${manifest}`,
+        ...{ after: "script", step: "keys in memory", ...refused },
+        ...{ host: [{ manifest, isConfirmed }], prints: prints.replace("SCRIPT_HOME/", "home/") },
+      })
+    ),
+    ...(["cat", "sha256sum"] as const).map(
+      (late): Hazard => ({
+        id: `nothing is reserved when ${late} fails after the right answer about the manifest`,
+        ...{ after: "script", step: "keys in memory", ...refused, prints: "não deu para ler" },
+        host: [{ late, args: late === "cat" ? "release-manifest.json" : "", use: 1 }],
+      })
+    ),
+    {
+      id: "nothing is reserved in a total loss without knowing which Docker it is, with the manifest",
+      ...{ after: "script", step: "keys in memory", ...refused },
+      ...{ host: [...lost, { mark: "silent-context" }], prints: "não disse onde atende" },
+    },
+    // Another release with the same migrations would be as healthy, and nothing else would tell it.
+    ...(
+      [
+        ["files of the owner", "keys in memory", undefined],
+        ["load", "migrate and simulate the merge", /api-image .*migrate\.js/],
+        ["simulate the load", "load", /ops-image .*load --confirm/],
+        ["owner", "verify", /ops-image .*verify/],
+        ["simulate the registration", "register", /ops-image .*register/],
+      ] as const
+    ).map(
+      ([after, step, calls]): Hazard => ({
+        id: `"${step}" keeps the release of the reservation when the manifest is another one`,
+        ...{ after, step, host: [{ manifest: "other" }], succeeds: true },
+        ...{ calls, without: /registry\.test/, files: { "WORK.id": undefined } },
+      })
+    ),
+    ...(
+      [
+        ["files of the owner", "keys in memory", []],
+        ["simulate the load", "load", []],
+        ["load", "migrate and simulate the merge", []],
+        ["verify", "free the new volume", []],
+        ["free the new volume", "release", [{ env: envOf(NEW) }]],
+        ["release", "release", []],
+        ["directory of the origin", "register", []],
+        ["register", "stale process file", []],
+      ] as const
+    ).flatMap(([after, step, host]): Hazard[] =>
+      (
+        [
+          ["the script confirms another release", { manifest: "other", isConfirmed: true }],
+          ["the reservation has no release", { reservation: "without a release" }],
+        ] as const
+      ).map(([what, difference]) => ({
+        id: `"${step}" after "${after}" is refused when ${what}`,
+        ...{ after, step, host: [...host, difference], succeeds: false },
+        prints: "manifest" in difference ? "reservou outra versão" : "não fixou uma versão",
+        without: /(?:api|ops)-image|registry\.test|^docker (?:stop|rm)|^systemctl (?!show)|^mount/,
+        files: { "WORK.id": undefined, "WORK.released": undefined },
+      }))
+    ),
+    // Whoever began before the release was kept can still give up before the switch.
+    ...(
+      [
+        ["load", "back to the origin", []],
+        ["load", "abandon", []],
+        ["simulate the declared loss", "declare the loss", []],
+      ] as const
+    ).map(
+      ([after, step]): Hazard => ({
+        id: `"${step}" goes on for a reservation without a release`,
+        ...{ after, step, host: [{ reservation: "without a release" }], succeeds: true },
+      })
+    ),
+    {
+      id: "after the switch, a reservation without a release keeps the new database and its instant",
+      ...{ after: "free the new volume", step: "release", ...refused, unitFile: "masked" },
+      host: [
+        ...[{ env: envOf(NEW) }, { file: `restoration/${id}.released` }],
+        { reservation: "without a release" },
+      ],
+      prints: "não fixou uma versão",
+    },
+    ...["simulate the load", "load"].map(
+      (step): Hazard => ({
+        id: `"${step}" is refused when a file of the operator names another hash of the migrations`,
+        ...{ after: "simulate the load", step, succeeds: false, without: /restore-backup/ },
+        host: [
+          {
+            mark: `../keys-${id}/restore.env`,
+            value: `PORTFOLIO_EXPECTED_MIGRATIONS_HASH=${"0".repeat(32)}`,
+          },
+        ],
+        prints: "tire PORTFOLIO_EXPECTED_MIGRATIONS_HASH de KEYS/restore.env",
+      })
+    ),
     {
       id: "the loss is not simulated when reading the reservation fails after the right answer",
       ...{ after: "close the origin", step: "simulate the declared loss", ...refused },

@@ -21,6 +21,7 @@ import { isDeepStrictEqual } from "node:util"
 import { ALREADY_MERGED } from "../staged-restoration.ts"
 import { COMMANDS, commandOf, type CommandInputs } from "./command-inputs.ts"
 import { runGroup } from "./processes.ts"
+import { boundLines, imageOf, manifestOf, releaseOf } from "./runbook-release.ts"
 import {
   CYCLES,
   EFFECT,
@@ -66,8 +67,7 @@ export const ENV_FILES = [
 // What the operator fills in. A placeholder that is not here fails the check, so a new one is
 // noticed. The values only need the right shape.
 const PLACEHOLDERS: Record<string, string> = {
-  "<imagem operations por digest>": "ops-image",
-  "<imagem api por digest>": "api-image",
+  "<sha256 do manifesto final>": releaseOf("chosen").digest,
   "<conjunto>": "daily/2026-12-25",
   "<diretório do backup>": "$RUNBOOK_ROOT/backups/20261224T120000Z-local",
   "<id do backup>": "20261224T120000Z-local",
@@ -153,6 +153,8 @@ case $name in
   "docker context") if has silent-context; then :; elif has other-engine; then echo unix:///other.sock; else echo unix:///run/docker.sock; fi ;;
   sha256sum) # The plan of a declared loss: the secret of the reservation, and then what proves it.
     said=$(cat)
+    # Any other text has its real one.
+    [[ $said != "{"* ]] || { /usr/bin/sha256sum <<<"$said"; exit; }
     if ! has other-plan && [[ $said =~ ^[0-9a-f-]{36}$'\\n' && $said == *$'\\n'*$'\\n'*$'\\n'* ]]; then echo "0123456789ab0000  -"
     else echo "ffffffffffff0000  -"; fi ;;
   "docker compose")
@@ -400,6 +402,7 @@ const removed = (root: string): void => {
 
 const SERVICES = ["postgres", "api-a", "api-b", "worker", "web-a", "web-b", "rum-a", "rum-b"]
 const OLD_VOLUME = "portfolio_postgres-data"
+const MANIFEST = "home/release-manifest.json"
 const LOCAL_BACKUP = "backups/20261224T120000Z-local"
 
 export const createHost = (): Host => {
@@ -433,6 +436,7 @@ export const createHost = (): Host => {
     "state/enabled": "",
     "units/portfolio.service": "unit\n",
     "etc/portfolio.env": "",
+    [MANIFEST]: releaseOf("chosen").manifest,
     calls: "",
     // Everything that this job has on the host, to see what reaches the others.
     "etc/erasure-export.env": [
@@ -528,7 +532,12 @@ const placesOf = (root: string, { id }: Cycle): ReadonlyArray<readonly [string, 
   [`${root}/origins`, "ORIGINS"],
   [`${root}/restoration`, "RESTORATIONS"],
   [`${root}/home/portfolio-restore.sh`, "SCRIPT"],
+  // By their part in the release, so that another one never looks like them.
+  [imageOf("chosen", "operations"), "ops-image"],
+  [imageOf("chosen", "api"), "api-image"],
 ]
+const linesAfter = (value: string, count: number): string =>
+  value.split("\n").slice(count).join("\n")
 // Which restorations took the host, the current one first. Their secrets are different in each run.
 const holdersOf = (path: string): string =>
   readFileSync(path, "utf8")
@@ -644,7 +653,7 @@ export const runScript = async (
   const instance = join(root, "state/volume", newVolumeOf(cycle), "created")
   const isReserved =
     reserved === null ||
-    (/^[0-9a-f-]{36}\n\S+ (?:yes lost|no \S.*)\n(?:-|unix:\S+ \S+ \/\S+)\n$/.test(reserved) &&
+    (/^[0-9a-f-]{36}\n\S+ (?:yes lost|no \S.*)\n(?:-|unix:\S+ \S+ \/\S+)\n/.test(reserved) &&
       reserved.split("\n")[1]!.startsWith(`${cycle.old} `))
   const token = isReserved ? (reserved ?? "").split("\n")[0]! : ""
   const named = (value: string): string => {
@@ -696,12 +705,16 @@ export const runScript = async (
         : readFileSync(join(root, "tools"), "utf8").split("\n").slice(0, -1).map(named),
     unitFile,
     records: [
-      ...(isReserved ? [] : [`reservation ${JSON.stringify(reserved)}`]),
+      ...(isReserved && (reserved === null || linesAfter(reserved, 3) === boundLines())
+        ? []
+        : [`reservation ${JSON.stringify(reserved)}`]),
       ...(sealed === null || /^\d+ [0-9a-f-]{36}\n$/.test(sealed)
         ? []
         : [`seal ${JSON.stringify(sealed)}`]),
       ...(proved === null ||
-      (existsSync(instance) && proved === `${token} ${readFileSync(instance, "utf8")}`)
+      (existsSync(instance) &&
+        proved ===
+          `${token} ${readFileSync(instance, "utf8").trim()} manifest ${releaseOf("chosen").digest}\n`)
         ? []
         : [`proof ${JSON.stringify(proved)}`]),
     ],
@@ -871,7 +884,10 @@ export const inspectJobs = (calls: readonly Call[]): string[] => {
           fail(`no option ${flag}`)
       }
       const inputs: CommandInputs = COMMANDS[command]
-      const given = Object.keys(env)
+      const given = [
+        ...Object.keys(env),
+        ...options.flatMap((arg, at) => (arg === "--env" ? [options[at + 1]!.split("=")[0]!] : [])),
+      ]
       for (const [variable, { optional }] of Object.entries(inputs.env)) {
         if (!optional && !given.includes(variable)) fail(`${variable} is missing`)
       }
@@ -1086,14 +1102,31 @@ const applyDifference = (
   } else if ("reserved" in difference) {
     const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
     const file = at(`restoration/${id}.id`)
-    const [token, , place] = readFileSync(file, "utf8").split("\n")
-    write(file, `${token}\n${difference.reserved}\n${place}\n`)
+    const [token, , ...rest] = readFileSync(file, "utf8").split("\n")
+    write(file, [token, difference.reserved, ...rest].join("\n"))
   } else if ("place" in difference) {
     const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
     const file = at(`restoration/${id}.id`)
-    const [token, reserved, before = ""] = readFileSync(file, "utf8").split("\n")
+    const [token, reserved, before = "", ...rest] = readFileSync(file, "utf8").split("\n")
     const place = difference.place.replace("<path>", before.split(" ").at(-1)!)
-    write(file, `${token}\n${reserved}\n${place}\n`)
+    write(file, [token, reserved, place, ...rest].join("\n"))
+  } else if ("reservation" in difference) {
+    const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
+    const file = at(`restoration/${id}.id`)
+    const kept = readFileSync(file, "utf8").split("\n").slice(0, 3)
+    write(file, `${kept.join("\n")}\n`)
+  } else if ("manifest" in difference) {
+    if (difference.manifest === "missing") rmSync(at(MANIFEST))
+    else {
+      const { manifest, digest } = manifestOf(difference.manifest)
+      write(at(MANIFEST), manifest)
+      if (difference.isConfirmed) {
+        const script = readFileSync(at(SCRIPT), "utf8")
+        const right = releaseOf("chosen").digest
+        if (!script.includes(right)) throw new Error("the script confirms no release")
+        write(at(SCRIPT), script.replace(right, digest))
+      }
+    }
   } else if ("volume" in difference) {
     const { volume, label, mode } = difference
     const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
