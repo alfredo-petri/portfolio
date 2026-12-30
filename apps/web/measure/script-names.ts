@@ -12,6 +12,7 @@ const digest = (parts: readonly string[]): string =>
  * How the report tells an address: by its kind and by the digest of all of it, with the hash in the name
  * of a file, its query and its fragment, even if they are empty, and, in a `data:` one, its type and its
  * encoding. The port of each image is another one, so the origin only counts in a file of another server.
+ * The one of a file with a fragment also has the digest of what goes to the network (`transport`).
  */
 export const addressOf = (origin: string, address: string): ScriptAddress => {
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(address)?.[1]?.toLowerCase()
@@ -19,7 +20,13 @@ export const addressOf = (origin: string, address: string): ScriptAddress => {
     const { origin: server, href, username, password } = new URL(address)
     const kind = server === origin ? "own" : "foreign"
     const rest = href.replace(/^[^/]*\/\/[^/?#]*/, "")
-    return { kind, sha256: digest([kind, kind === "own" ? "" : server, rest, username, password]) }
+    const digestOf = (part: string) =>
+      digest([kind, kind === "own" ? "" : server, part, username, password])
+    const transport = rest.replace(/#.*$/s, "")
+    return {
+      ...{ kind, sha256: digestOf(rest) },
+      ...(transport === rest ? {} : { transport: digestOf(transport) }),
+    }
   }
   if (scheme === "blob") {
     // The identifier in the middle is made for each page.
@@ -29,6 +36,11 @@ export const addressOf = (origin: string, address: string): ScriptAddress => {
   const kind = scheme === "data" ? "data" : scheme ? "other" : "bare"
   return { kind, sha256: digest([kind, address]) }
 }
+/** The address as it goes to the network, which is the one that has what arrives. */
+export const transportOf = ({ kind, sha256, transport }: ScriptAddress): ScriptAddress => ({
+  kind,
+  sha256: transport ?? sha256,
+})
 /** Code that ran without any address. */
 export const NO_ADDRESS: ScriptAddress = { kind: "none", sha256: null }
 

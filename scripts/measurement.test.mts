@@ -7,6 +7,7 @@ import { describe, it, type TestContext } from "node:test"
 
 import { OTHER } from "../apps/web/measure/evidence.ts"
 import type { Surface } from "../apps/web/measure/plan.ts"
+import { addressOf } from "../apps/web/measure/script-names.ts"
 import { goodParts, handOver, own } from "./measurement-fixture.mts"
 import {
   type MeasurementPart,
@@ -189,8 +190,8 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
             const size = { bytes: 9, gzip: 3, sha256 }
             const entry = {
               external: { address: own("/x.js"), from: [], received: 1, ...size },
-              inline: { position: 1, runs: 1, type: "classic", ...size },
-              inert: { position: 1, runs: 0, type: "application/json", ...size },
+              inline: { position: 7, runs: 1, type: "classic", ...size },
+              inert: { position: 7, runs: 0, type: "application/json", ...size },
               added: { type: "classic", address: { kind: "none", sha256: null }, ...size },
             }[key]
             if (key === "added") {
@@ -204,10 +205,9 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
           })
         }
       }).problems
-    // An empty script is a real one, and so is the first place of the document.
+    // An empty script is a real one. The first place of the document is one too, and is already taken.
     for (const key of ["external", "inline", "inert", "added"] as const) {
-      const place = key === "inline" || key === "inert" ? { position: 0 } : {}
-      assert.deepEqual(change(key, { bytes: 0, gzip: 20, ...place }), [], key)
+      assert.deepEqual(change(key, { bytes: 0, gzip: 20 }), [], key)
       for (const values of [
         ...[-1, 1.5, "9", null, 2 ** 53].map((bytes) => ({ bytes })),
         // It would hide what another script adds to the total.
@@ -301,13 +301,18 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
             ...entry,
             address: (change.address ?? entry.address) as never,
           })),
-          // The runs are of the same file.
+          // The runs and the tag are of the same file.
           documents: sample.documents.map((document) => ({
             ...document,
             files: document.files.map((run) => ({
               ...run,
+              address: (change.address ?? run.address) as never,
               file: { ...run.file, address: (change.address ?? run.file.address) as never },
             })),
+          })),
+          declared: sample.declared.map((one) => ({
+            ...one,
+            address: (change.address ?? one.address) as never,
           })),
           inline: sample.inline.map((entry) => ({
             ...entry,
@@ -509,6 +514,445 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     })
     assert.equal(broken.problems.length, 16)
     assert.match(broken.problems[0] ?? "", /script \(own sha256:[0-9a-f]{64}\) did not load/)
+  })
+
+  // The two images say the same of their pages, with nothing missing, and the hash of each file is right.
+  type Sample = MeasurementPart["rf2"][number]
+  type Page = Sample["documents"][number]
+  type Told = {
+    files?: string[]
+    declared?: Sample["declared"]
+    page?: Partial<Page>
+    frame?: Partial<Page>
+  }
+  const SHA = "7".repeat(64)
+  const told = (address: string) =>
+    address.startsWith("/") ? own(address) : addressOf("http://own", address)
+  const tag = (position: number, type: "classic" | "module", address: string) => ({
+    ...{ position, type, address: told(address) },
+  })
+  /** Written short: the addresses on the network until the one of the file. */
+  const fileOf = (short: string, sha256 = SHA) => {
+    const addresses = short.split(" ").map(told)
+    return { address: addresses.at(-1) ?? told(""), from: addresses.slice(0, -1), sha256 }
+  }
+  const ran = (short: string, address: string, classic: number, module = 0, sha256 = SHA) => ({
+    ...{ address: told(address), file: fileOf(short, sha256), classic, module },
+  })
+  const moved = (short: string, way: string, times = 1, sha256 = SHA) => ({
+    ...{ way: way.split(" ").map(told), file: fileOf(short, sha256), times },
+  })
+  const code = (type: "classic" | "module", address: string) => ({
+    ...{ type, address: told(address), bytes: 9, gzip: 3, sha256: SHA },
+  })
+  const both = (t: TestContext, { files = [], declared = [], page = {}, frame }: Told) =>
+    check(t, (parts) => {
+      for (const surface of ["real", "test"] as const) {
+        parts[surface].rf2 = parts[surface].rf2.map((sample): Sample => {
+          const [first] = sample.documents
+          assert.ok(first)
+          const none = { frame: own("/frame"), files: [], moved: [], added: [] }
+          return {
+            ...sample,
+            external: [
+              ...sample.external,
+              ...files.map((short) => ({
+                ...{
+                  ...fileOf(short.replace("!", ""), short.endsWith("!") ? "8".repeat(64) : SHA),
+                },
+                ...{ received: 1, bytes: 9, gzip: 3 },
+              })),
+            ],
+            declared: [...sample.declared, ...declared],
+            documents: [
+              {
+                ...first,
+                files: [...first.files, ...(page.files ?? [])],
+                moved: page.moved ?? [],
+                added: page.added ?? [],
+              },
+              ...(frame ? [{ ...none, ...frame }] : []),
+            ],
+          }
+        })
+      }
+    }).problems
+  const DATA = "data:text/javascript,1"
+
+  it("refuse a tag without a run of its own, which no sample says to be missing", (t) => {
+    const [classic, module] = [tag(5, "classic", "/a.js#x"), tag(5, "module", "/a.js#x")]
+    const good: [string, Told][] = [
+      [
+        "a classic one",
+        { files: ["/a.js"], declared: [classic], page: { files: [ran("/a.js", "/a.js#x", 1)] } },
+      ],
+      [
+        "a module",
+        { files: ["/a.js"], declared: [module], page: { files: [ran("/a.js", "/a.js#x", 0, 1)] } },
+      ],
+      [
+        "an empty fragment, and none",
+        {
+          files: ["/a.js"],
+          declared: [tag(5, "classic", "/a.js#"), tag(6, "classic", "/a.js")],
+          page: { files: [ran("/a.js", "/a.js#", 1), ran("/a.js", "/a.js", 1)] },
+        },
+      ],
+      [
+        "a classic one twice",
+        {
+          files: ["/a.js"],
+          declared: [classic, { ...classic, position: 6 }],
+          page: { files: [ran("/a.js", "/a.js#x", 2)] },
+        },
+      ],
+      [
+        "a module twice, which runs once",
+        {
+          files: ["/a.js"],
+          declared: [module, { ...module, position: 6 }],
+          page: { files: [ran("/a.js", "/a.js#x", 0, 1)] },
+        },
+      ],
+      [
+        "one of each",
+        {
+          files: ["/a.js"],
+          declared: [classic, { ...module, position: 6 }],
+          page: { files: [ran("/a.js", "/a.js#x", 1, 1)] },
+        },
+      ],
+      [
+        "code in the address",
+        {
+          declared: [tag(5, "classic", DATA), tag(6, "module", `${DATA}#x`)],
+          page: { added: [code("classic", DATA), code("module", `${DATA}#x`)] },
+        },
+      ],
+      [
+        "a module that moved twice",
+        {
+          files: ["/b.js /c.js?k /a.js"],
+          declared: [tag(5, "module", "/b.js#x")],
+          page: {
+            files: [ran("/b.js /c.js?k /a.js", "/a.js#z", 0, 1)],
+            moved: [moved("/b.js /c.js?k /a.js", "/b.js#x /c.js?k#y /a.js#z")],
+          },
+        },
+      ],
+      [
+        "a classic one that moved, and one that the browser had by then",
+        {
+          files: ["/b.js /a.js"],
+          declared: [tag(5, "classic", "/b.js#x"), tag(6, "classic", "/b.js#y")],
+          page: {
+            files: [ran("/b.js /a.js", "/b.js#x", 1), ran("/b.js /a.js", "/b.js#y", 1)],
+            moved: [moved("/b.js /a.js", "/b.js#x /a.js#x")],
+          },
+        },
+      ],
+      [
+        "one that another script added too",
+        { files: ["/a.js"], declared: [classic], page: { files: [ran("/a.js", "/a.js#x", 3)] } },
+      ],
+    ]
+    for (const [name, values] of good) assert.deepEqual(both(t, values), [], name)
+
+    const bad: [string, Told, number[]][] = [
+      ["one that only arrived", { files: ["/a.js"], declared: [module] }, [5]],
+      [
+        "one that only a frame ran",
+        { files: ["/a.js"], declared: [module], frame: { files: [ran("/a.js", "/a.js#x", 0, 1)] } },
+        [5],
+      ],
+      [
+        "a module that ran as a classic one",
+        { files: ["/a.js"], declared: [module], page: { files: [ran("/a.js", "/a.js#x", 1)] } },
+        [5],
+      ],
+      [
+        "a classic one that ran as a module",
+        { files: ["/a.js"], declared: [classic], page: { files: [ran("/a.js", "/a.js#x", 0, 1)] } },
+        [5],
+      ],
+      [
+        "two with a single run",
+        {
+          files: ["/a.js"],
+          declared: [classic, { ...classic, position: 6 }],
+          page: { files: [ran("/a.js", "/a.js#x", 1)] },
+        },
+        [6],
+      ],
+      ...["/a.js#y", "/a.js#", "/a.js"].map((address): [string, Told, number[]] => [
+        `the run of ${address}`,
+        { files: ["/a.js"], declared: [classic], page: { files: [ran("/a.js", address, 1)] } },
+        [5],
+      ]),
+      [
+        "code in another address",
+        { declared: [tag(5, "classic", `${DATA}#x`)], page: { added: [code("classic", DATA)] } },
+        [5],
+      ],
+      [
+        "code that only a frame ran",
+        { declared: [tag(5, "classic", DATA)], frame: { added: [code("classic", DATA)] } },
+        [5],
+      ],
+      [
+        "code twice with a single run",
+        {
+          declared: [tag(5, "classic", DATA), tag(6, "classic", DATA)],
+          page: { added: [code("classic", DATA)] },
+        },
+        [6],
+      ],
+      [
+        "one address and another that was sent there",
+        {
+          files: ["/a.js", "/b.js /a.js"],
+          declared: [tag(5, "module", "/a.js"), tag(6, "module", "/b.js")],
+          page: {
+            files: [ran("/a.js", "/a.js", 0, 1)],
+            moved: [moved("/b.js /a.js", "/b.js /a.js")],
+          },
+        },
+        [6],
+      ],
+      [
+        "one that was sent there by another way",
+        {
+          files: ["/b.js /a.js"],
+          declared: [tag(5, "module", "/b.js#y")],
+          page: {
+            files: [ran("/b.js /a.js", "/a.js#z", 0, 1)],
+            moved: [moved("/b.js /a.js", "/b.js#x /a.js#z")],
+          },
+        },
+        [5],
+      ],
+      [
+        "code that ran in the other way",
+        {
+          declared: [tag(5, "classic", DATA), tag(6, "module", `${DATA}#x`)],
+          page: { added: [code("module", DATA), code("classic", `${DATA}#x`)] },
+        },
+        [5, 6],
+      ],
+      ["what is no address", { declared: [tag(5, "module", "bare")] }, [5]],
+    ]
+    const { length } = goodParts(RUN).real.rf2
+    for (const [name, values, positions] of bad) {
+      const problems = both(t, values)
+      assert.equal(problems.length, length * 2 * positions.length, `${name}: ${problems[0]}`)
+      for (const problem of problems) {
+        assert.match(
+          problem,
+          new RegExp(
+            `^RF2 (?:real|test) home .*: script tag (?:${positions.join("|")}) \\((?:classic|module), [a-z]+ sha256:[0-9a-f]{64}\\) did not run in the page by its own address$`
+          ),
+          name
+        )
+      }
+    }
+  })
+
+  it("refuse a run that may have come by more than one way", (t) => {
+    const chain = "/b.js /a.js"
+    const [x, y] = [moved(chain, "/b.js#x /a.js#z"), moved(chain, "/b.js#y /a.js#z")]
+    const run = ran(chain, "/a.js#z", 0, 1)
+    const long = "/b.js /c.js /a.js"
+    const [one, two] = [moved(long, "/b.js /c.js#1 /a.js"), moved(long, "/b.js /c.js#2 /a.js")]
+    const other = "8".repeat(64)
+    for (const [name, values] of [
+      ["one way", { files: [chain], page: { files: [run], moved: [x] } }],
+      ["one way twice", { files: [chain], page: { files: [run], moved: [{ ...x, times: 2 }] } }],
+      [
+        "another document",
+        { files: [chain], page: { files: [run], moved: [x] }, frame: { files: [run], moved: [y] } },
+      ],
+      [
+        "another body",
+        {
+          files: [chain, `${chain}!`],
+          page: { files: [run], moved: [x, moved(chain, "/b.js#y /a.js#z", 1, other)] },
+        },
+      ],
+      [
+        "another end",
+        {
+          files: [chain],
+          page: {
+            files: [run, ran(chain, "/a.js#w", 0, 1)],
+            moved: [x, moved(chain, "/b.js#y /a.js#w")],
+          },
+        },
+      ],
+      [
+        "a classic run for each way",
+        { files: [long], page: { files: [ran(long, "/b.js", 2)], moved: [one, two] } },
+      ],
+    ] as [string, Told][]) {
+      assert.deepEqual(both(t, values), [], name)
+    }
+    for (const [name, values] of [
+      ["two starts", { files: [chain], page: { files: [run], moved: [x, y] } }],
+      ["two starts in a frame", { files: [chain], frame: { files: [run], moved: [x, y] } }],
+      [
+        "two ways between the same ends",
+        {
+          files: [long],
+          page: { files: [ran(long, "/a.js", 0, 1)], moved: [one, two] },
+        },
+      ],
+      [
+        "a classic run for two ways",
+        { files: [long], page: { files: [ran(long, "/b.js", 1)], moved: [one, two] } },
+      ],
+      [
+        "three classic runs for two ways",
+        { files: [long], page: { files: [ran(long, "/b.js", 3)], moved: [one, two] } },
+      ],
+      [
+        "a classic run that no tag and no way tells",
+        { files: [chain], page: { files: [ran(chain, "/b.js#w", 1)], moved: [x] } },
+      ],
+      [
+        "a module that ran twice",
+        { files: ["/a.js"], page: { files: [ran("/a.js", "/a.js#z", 0, 2)] } },
+      ],
+      [
+        "the same end, straight and by a way",
+        {
+          files: ["/a.js", chain],
+          page: { files: [ran("/a.js", "/a.js#z", 0, 1), run], moved: [x] },
+        },
+      ],
+    ] as [string, Told][]) {
+      const problems = both(t, values)
+      assert.ok(problems.length >= goodParts(RUN).real.rf2.length * 2, `${name}: ${problems[0]}`)
+      for (const problem of problems) {
+        assert.match(
+          problem,
+          /^RF2 (?:real|test) home .*: the way of a run \((?:own|foreign) sha256:[0-9a-f]{64}\) is not known for certain$/,
+          name
+        )
+      }
+    }
+  })
+
+  it("refuse an address that its own file or its own place contradicts", (t) => {
+    const direct = ran("/a.js", "/a.js#x", 1)
+    const chain = "/b.js /c.js?k /a.js"
+    const way = moved(chain, "/b.js#x /c.js?k#y /a.js#z")
+    const run = ran(chain, "/a.js#z", 0, 1)
+    const more = { files: ["/a.js"], page: { files: [direct] } }
+    assert.deepEqual(both(t, more), [])
+    assert.deepEqual(both(t, { files: [chain], page: { files: [run], moved: [way] } }), [])
+    const at = (value: object) =>
+      ({ ...direct, address: { ...direct.address, ...value } }) as typeof direct
+    const by = (address: string) => ({ ...direct, address: told(address) })
+    const [start, middle, end] = way.way
+    assert.ok(start && middle && end)
+    const { kind, sha256 } = direct.address
+    const without = { kind, sha256 }
+    const bad: [string, Told][] = [
+      // The address of another file, of another query and of another server.
+      ...["/z.js#x", "/z.js", "/a.js?k#x", "http://other/a.js#x"].map((address): [string, Told] => [
+        address,
+        { files: ["/a.js"], page: { files: [by(address)] } },
+      ]),
+      [
+        "a module of another file",
+        { files: ["/a.js"], page: { files: [ran("/a.js", "/z.js#x", 0, 1)] } },
+      ],
+      [
+        "nothing of the network",
+        { files: ["/a.js"], page: { files: [{ ...direct, address: without }] } },
+      ],
+      ...[SHA, direct.address.sha256, "x", null, 1].map((transport): [string, Told] => [
+        `another address on the network: ${transport}`,
+        { files: ["/a.js"], page: { files: [at({ transport })] } },
+      ]),
+      [
+        "a fragment that is told apart",
+        { files: ["/a.js"], page: { files: [at({ fragment: SHA })] } },
+      ],
+      ...[
+        [end, middle, start],
+        [middle, start, end],
+        [start, told("/c.js#y"), end],
+        [start, told("http://other/c.js?k#y"), end],
+      ].map((addresses): [string, Told] => [
+        "steps that are not the ones of the file",
+        { files: [chain], page: { files: [run], moved: [{ ...way, way: addresses }] } },
+      ]),
+      [
+        "a classic run where its file ended",
+        { files: [chain], page: { files: [ran(chain, "/a.js#z", 1)], moved: [way] } },
+      ],
+      [
+        "a module where its file began",
+        { files: [chain], page: { files: [ran(chain, "/b.js#x", 0, 1)], moved: [way] } },
+      ],
+      [
+        "a tag that says another one for the same address",
+        {
+          ...more,
+          declared: [
+            { ...tag(5, "classic", "/a.js#x"), address: { ...direct.address, transport: SHA } },
+          ],
+        } as Told,
+      ],
+      [
+        "a tag of code with one",
+        {
+          declared: [{ ...tag(5, "classic", DATA), address: { ...told(DATA), transport: SHA } }],
+        } as Told,
+      ],
+      ...[0, 1].map((position): [string, Told] => [
+        `a place twice: ${position}`,
+        { ...more, declared: [tag(position, "classic", "/a.js#x")] },
+      ]),
+      [
+        "a place of two tags",
+        {
+          files: ["/a.js"],
+          declared: [tag(5, "classic", "/a.js#x"), tag(5, "classic", "/a.js#x")],
+          page: { files: [ran("/a.js", "/a.js#x", 2)] },
+        },
+      ],
+    ]
+    for (const [name, values] of bad) {
+      assert.match(both(t, values)[0] ?? "", /has a sample that is not one/, name)
+    }
+    // A data block has a place too.
+    const placed = (position: number) =>
+      check(t, ({ real }) => {
+        real.rf2 = real.rf2.map((sample) => ({
+          ...sample,
+          inert: [{ position, type: "importmap", runs: 0, bytes: 9, gzip: 3, sha256: SHA }],
+        }))
+      }).problems
+    assert.deepEqual(placed(2), [])
+    for (const position of [0, 1]) {
+      assert.match(placed(position)[0] ?? "", /has a sample that is not one/)
+    }
+    // What arrives has no fragment, and the form of before is not read.
+    const old = check(t, ({ real }) => {
+      real.version = 8 as typeof real.version
+    })
+    assert.match(old.problems[0] ?? "", /is not a measurement/)
+    const arrived = check(t, ({ real }) => {
+      real.rf2 = real.rf2.map((sample) => ({
+        ...sample,
+        external: [
+          ...sample.external,
+          { ...fileOf("/a.js"), address: told("/a.js#x"), received: 1, bytes: 9, gzip: 3 },
+        ],
+      }))
+    })
+    assert.match(arrived.problems[0] ?? "", /has a sample that is not one/)
   })
 
   it("takes who made them from the run and from the checkout", () => {

@@ -398,7 +398,11 @@ describe("samples of RF2 (CA-35, CA-40)", () => {
       for (const side of ["real", "test"]) {
         const problems = withRf2(`${side} home pt-BR dark`, change)
         expect(problems.length, `${name} in ${side}`).toBeGreaterThan(0)
-        for (const problem of problems) {
+        // A tag that no run is of any more, or a run that cannot be, is also a problem of its own sample.
+        const own = new RegExp(`^RF2 ${side} home pt-BR dark: (?:script tag|the way of a run) `)
+        const others = problems.filter((problem) => !own.test(problem))
+        expect(others.length, `${name} in ${side}`).toBeGreaterThan(0)
+        for (const problem of others) {
           expect(problem, name).toMatch(/^RF2 home pt-BR dark: .* only in the (?:real|test) image/)
         }
       }

@@ -183,13 +183,15 @@ describe("scripts that the page added", () => {
 
   it("are not the other times that a file ran, by any address that led to it", () => {
     const moved = `${ORIGIN}/moved.js`
-    expect(
-      run(
-        [ran(FILE, "2"), ran(`${FILE}#again`, "2"), ran(moved, "2")],
-        ["2"],
-        [file("2", { addresses: [moved, FILE] })]
-      )
-    ).toEqual({ added: [], runs: [0], files: [[1, 3]], untraced: 0 })
+    const received = [file("2", { addresses: [moved, FILE] })]
+    // The browser names a classic script by where its way began, and a module by where it ended.
+    const executed = [ran(moved, "2", { times: 2 }), ran(FILE, "2", { module: true })]
+    expect(run(executed, ["2"], received)).toEqual({
+      ...{ added: [], runs: [0], files: [[1, 2]], untraced: 0 },
+    })
+    for (const other of [ran(FILE, "2"), ran(moved, "2", { module: true })]) {
+      expect(run([other], ["2"], received)).toMatchObject({ files: [[1, 0]], untraced: 1 })
+    }
   })
 })
 
@@ -354,7 +356,9 @@ describe("origin of a script", () => {
       ],
       1,
     ])
-    expect(run(FILE, [by("b.js"), by("b.js")])).toEqual([[[2, 1]], 0])
+    expect(run(`${ORIGIN}/b.js`, [by("b.js"), by("b.js")])).toEqual([[[2, 1]], 0])
+    // The browser names a classic script by where its way began.
+    expect(run(FILE, [by("b.js"), by("b.js")])).toEqual([[[2, 0]], 1])
   })
 
   it("is not known when the browser had a body that never arrived", () => {

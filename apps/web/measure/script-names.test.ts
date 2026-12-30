@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { addressOf, inertType, isRumClient, labelOf } from "./script-names.ts"
+import { addressOf, inertType, isRumClient, labelOf, transportOf } from "./script-names.ts"
 
 const ORIGIN = "http://127.0.0.1:1"
 const SECRET = "SENTINEL-7c1e90"
@@ -75,6 +75,26 @@ describe("name of a script in the report", () => {
   it("has no other form", () => {
     for (const address of [`${ORIGIN}/a.js`, "data:,1", "blob:x", "bare", "javascript:1", ""]) {
       expect(Object.keys(addressOf(ORIGIN, address))).toEqual(["kind", "sha256"])
+    }
+    // The one of a file with a fragment also says what goes to the network, and never the fragment alone.
+    for (const [address, transport] of [
+      ["/a.js#x", "/a.js"],
+      ["/a.js#", "/a.js"],
+      ["/a.js?k#x#y", "/a.js?k"],
+      ["/a.js?#x", "/a.js?"],
+    ] as const) {
+      for (const server of [ORIGIN, "http://127.0.0.1:2", "https://user@example.com"]) {
+        const file = addressOf(ORIGIN, server + address)
+        const { kind, sha256 } = addressOf(ORIGIN, server + transport)
+        expect(file).toEqual({ kind, sha256: file.sha256, transport: sha256 })
+        expect(file.sha256).not.toBe(sha256)
+        expect(transportOf(file)).toEqual({ kind, sha256 })
+      }
+    }
+    for (const address of ["data:,1#x", "blob:x#y", "bare#x", `${ORIGIN}/a.js?x`]) {
+      const other = addressOf(ORIGIN, address)
+      expect(Object.keys(other)).toEqual(["kind", "sha256"])
+      expect(transportOf(other)).toEqual(other)
     }
   })
 

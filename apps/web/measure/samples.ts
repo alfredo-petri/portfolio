@@ -26,6 +26,11 @@ export interface ScriptAddress {
   /** `own` is a file of the measured server, whatever its port, and `foreign` one of any other. */
   readonly kind: "own" | "foreign" | "data" | "blob" | "bare" | "other" | "none"
   readonly sha256: string | null
+  /**
+   * Only for a file whose address has a fragment, even an empty one: the digest of the address that goes
+   * to the network, which has none. It is what ties a run or a step to what arrived.
+   */
+  readonly transport?: string
 }
 
 /** How many times the browser began to evaluate a script. It may have failed after that. */
@@ -72,8 +77,8 @@ export type FileRun = Modes & {
   readonly file: ArrivedFile
 }
 /**
- * All that one document ran, and how it got to the files that moved: the page, or a frame of it, told by its address. Two frames may have the
- * same one, so each document is compared whole.
+ * All that one document ran, and how it got to the files that moved: the page, or a frame of it, told by
+ * its address. Two frames may have the same one, so each document is compared whole.
  */
 export interface DocumentScripts {
   readonly frame: ScriptAddress | null

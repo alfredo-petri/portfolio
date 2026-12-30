@@ -20,7 +20,7 @@ import {
   type ScriptBytes,
   UNMEASURED,
 } from "./samples.ts"
-import { INERT_TYPES } from "./script-names.ts"
+import { INERT_TYPES, labelOf, transportOf } from "./script-names.ts"
 
 // The only way out of the measurement: what a page, a browser or the machine says is kept if the plan
 // expects it or if it has a known form, and is otherwise only told to be another one. The last job
@@ -124,24 +124,37 @@ const script = <T extends ScriptBytes>(entry: T, valid: boolean): ScriptBytes =>
 
 const FILES = ["own", "foreign"] as const
 const DOCUMENTS = [...FILES, "data", "blob", "other"] as const
-/** Only a kind and a digest: whatever the address is, nothing of it is here. */
+/** Only a kind and digests: whatever the address is, nothing of it is here. */
 const publicAddress = (
-  { kind, sha256 }: ScriptAddress,
+  { kind, sha256, transport }: ScriptAddress,
   kinds: readonly ScriptAddress["kind"][]
 ): ScriptAddress => {
   const known = kind === "none" ? sha256 === null : typeof sha256 === "string"
   if (!kinds.includes(kind) || !known || (sha256 !== null && !SHA256.test(sha256))) {
     throw wrongScript()
   }
-  return { kind, sha256 }
+  if (transport === undefined) return { kind, sha256 }
+  // Only a file goes to the network.
+  const isFile = FILES.some((one) => one === kind)
+  if (typeof transport !== "string" || !SHA256.test(transport)) throw wrongScript()
+  if (!isFile) throw wrongScript()
+  return { kind, sha256, transport }
 }
+/** The address of what arrived, which has no fragment. */
+const arrivalOf = (address: ScriptAddress): ScriptAddress => {
+  if (address.transport !== undefined) throw wrongScript()
+  return publicAddress(address, FILES)
+}
+/** Whether what goes to the network for the first one is the second one. */
+const isSentTo = (address: ScriptAddress, arrival: ScriptAddress | undefined): boolean =>
+  isDeepStrictEqual(transportOf(address), arrival)
 const externalOf = (
   entry: ExternalScript,
   _: number,
   every: readonly ExternalScript[]
 ): ExternalScript => {
   const { received } = entry
-  const address = publicAddress(entry.address, FILES)
+  const address = arrivalOf(entry.address)
   // One that the browser had kept came before, maybe by another way.
   const came = every.some(
     (other) =>
@@ -149,7 +162,7 @@ const externalOf = (
   )
   return {
     address,
-    from: entry.from.map((before) => publicAddress(before, FILES)),
+    from: entry.from.map(arrivalOf),
     received,
     ...script(entry, isCount(received) && came),
   }
@@ -161,8 +174,8 @@ const declaredOf = ({ position, type, address }: DeclaredTag): DeclaredTag => {
 /** One of the files that arrived, and a single one: by its address, its way and its body. */
 const arrivedOf = (external: readonly ExternalScript[], file: ArrivedFile): ArrivedFile => {
   const told = {
-    address: publicAddress(file.address, FILES),
-    from: file.from.map((before) => publicAddress(before, FILES)),
+    address: arrivalOf(file.address),
+    from: file.from.map(arrivalOf),
     sha256: file.sha256,
   }
   const same = external.filter(({ address, from, sha256 }) =>
@@ -175,21 +188,24 @@ const runOf =
   (external: readonly ExternalScript[]) =>
   ({ address, file, classic, module }: FileRun): FileRun => {
     if (!isCount(classic) || !isCount(module) || classic + module === 0) throw wrongScript()
-    return {
-      address: publicAddress(address, FILES),
-      file: arrivedOf(external, file),
-      classic,
-      module,
-    }
+    const told = { address: publicAddress(address, FILES), file: arrivedOf(external, file) }
+    // The browser names a classic script by where its way began, and a module by where it ended.
+    const { address: end, from } = told.file
+    if (classic > 0 && !isSentTo(told.address, from[0] ?? end)) throw wrongScript()
+    if (module > 0 && !isSentTo(told.address, end)) throw wrongScript()
+    return { ...told, classic, module }
   }
-/** With as many addresses as the way of its file, each of them with what only the document knows. */
+/** With the steps of the way of its file, in their order, each of them with what only the document knows. */
 const movedOf =
   (external: readonly ExternalScript[]) =>
   ({ way, file, times }: MovedFile): MovedFile => {
     const told = arrivedOf(external, file)
     if (way.length < 2 || way.length !== told.from.length + 1) throw wrongScript()
     if (!isCount(times) || times === 0) throw wrongScript()
-    return { way: way.map((address) => publicAddress(address, FILES)), file: told, times }
+    const steps = way.map((address) => publicAddress(address, FILES))
+    const arrivals = [...told.from, told.address]
+    if (!steps.every((step, index) => isSentTo(step, arrivals[index]))) throw wrongScript()
+    return { way: steps, file: told, times }
   }
 const writtenOf =
   (types: readonly string[], most: number) =>
@@ -254,21 +270,46 @@ const sameRun = (left: FileRun) => (right: FileRun) =>
 const sameWay = (left: MovedFile) => (right: MovedFile) =>
   isDeepStrictEqual([left.way, left.file], [right.way, right.file])
 
+/** An address goes to the network in a single way, and what goes there has no fragment of its own. */
+const isCoherent = (addresses: readonly ScriptAddress[]): boolean => {
+  const transports = new Map<string, string | undefined>()
+  for (const address of addresses) {
+    const key = labelOf(address)
+    if (transports.has(key) && transports.get(key) !== address.transport) return false
+    transports.set(key, address.transport)
+  }
+  return addresses.every((address) => transports.get(labelOf(transportOf(address))) === undefined)
+}
+
 export const publicRf2 = (sample: Rf2Sample, scenario: Scenario, url: string): Rf2Sample => {
   const { missing, unmeasured } = sample
   if (!unmeasured.every((kind) => typeof kind === "string" && Object.hasOwn(UNMEASURED, kind))) {
     throw wrongScript()
   }
   const external = sample.external.map(externalOf)
+  const inline = sample.inline.map(writtenOf(RUNNABLE, 1))
+  const declared = sample.declared.map(declaredOf)
+  const documents = documentsOf(sample.documents, external)
+  const inert = sample.inert.map(writtenOf(INERT_TYPES, 0))
+  const absent = missing.map((address) => publicAddress(address, [...DOCUMENTS, "bare"]))
+  // Every script of the document has a place of its own, whatever it is.
+  const places = [...inline, ...declared, ...inert].map(({ position }) => position)
+  const addresses = [
+    ...external.flatMap(({ address, from }) => [address, ...from]),
+    ...declared.map(({ address }) => address),
+    ...documents.flatMap(({ frame, files, moved, added }) => [
+      ...(frame ? [frame] : []),
+      ...[...files, ...added].map(({ address }) => address),
+      ...moved.flatMap(({ way }) => way),
+    ]),
+    ...absent,
+  ]
+  if (new Set(places).size !== places.length || !isCoherent(addresses)) throw wrongScript()
   return {
     id: scenario.id,
     requestedUrl: oneOf(sample.requestedUrl, [url]),
-    external,
-    inline: sample.inline.map(writtenOf(RUNNABLE, 1)),
-    declared: sample.declared.map(declaredOf),
-    documents: documentsOf(sample.documents, external),
-    inert: sample.inert.map(writtenOf(INERT_TYPES, 0)),
-    missing: missing.map((address) => publicAddress(address, [...DOCUMENTS, "bare"])),
+    ...{ external, inline, declared, documents, inert },
+    missing: absent,
     unmeasured: [...unmeasured],
     page: sample.page ? publicPage(sample.page, scenario, url) : null,
   }

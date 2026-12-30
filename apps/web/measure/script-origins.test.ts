@@ -228,7 +228,7 @@ describe("way to a file that moved", () => {
     const { page, frames, untraced } = originsOf({
       executed: executed.map((script) => ({
         ...script,
-        ...{ place: undefined, had: [script.address] },
+        ...{ place: undefined, had: Array<string>(script.times).fill(script.address) },
       })),
       requested,
       received: bodies.map(received),
@@ -242,14 +242,16 @@ describe("way to a file that moved", () => {
 
   it("has every address, by its document and with its own body, once for each request", () => {
     const [x, y] = [asked("#x /b.js#z"), asked("#y /b.js#z")]
+    // The run may be of any of the two starts, and all of them are told.
     expect(origins([x, y, y])).toEqual({
       page: [
         ["/a.js#x /b.js#z", "1"],
         ["/a.js#y /b.js#z", "1"],
         ["/a.js#y /b.js#z", "1"],
       ],
-      ...{ frames: [], untraced: 0 },
+      ...{ frames: [], untraced: 1 },
     })
+    expect(origins([y, y])).toMatchObject({ page: { length: 2 }, untraced: 0 })
     const two = { body: Buffer.from("2"), text: "2" }
     expect(origins([x, asked("#y /b.js#z", "page", two)], undefined, ["1", "2"]).page).toEqual([
       ["/a.js#x /b.js#z", "1"],
@@ -274,5 +276,48 @@ describe("way to a file that moved", () => {
       origins([asked("#x /b.js#z"), asked("#y /b.js#z", "page", unknown)], undefined, ["1", "2"])
         .untraced
     ).toBe(1)
+  })
+
+  it("is a single one for each run, or as many as the runs", () => {
+    const module = (part: string, document = "page") => ({
+      ...{ ...ran("m", document), address: `${LAST}${part}` },
+    })
+    const classic = (times: number, part = "") => ran(`c${part}`, "page", times)
+    const [x, y] = [asked("#x /b.js#z"), asked("#y /b.js#z")]
+    const [one, two] = [asked("- /b.js#1"), asked("- /b.js#2")]
+    const ahead = (way: string) => asked(way, "page", { ahead: true })
+    for (const [name, requested, executed, untraced] of [
+      ["one way", [x], [module("#z")], 0],
+      ["one way twice", [x, x], [module("#z")], 0],
+      ["two starts", [x, y], [module("#z")], 1],
+      // The one that was only made ready may be the one that ran.
+      ["two starts, one ahead", [x, ahead("#y /b.js#z")], [module("#z")], 1],
+      ["two ends", [x, asked("#y /b.js#w")], [module("#z"), module("#w")], 0],
+      [
+        "two starts, that failed",
+        [x, asked("#y /b.js#z", "page", { failed: true })],
+        [module("#z")],
+        0,
+      ],
+      [
+        "two starts, each in its document",
+        [x, asked("#y /b.js#z", "frame")],
+        [module("#z"), module("#z", "frame")],
+        0,
+      ],
+      ["a classic run for each way", [one, two], [classic(2)], 0],
+      ["a classic run for two ways", [one, two], [classic(1)], 1],
+      ["three classic runs for two ways", [one, two], [classic(3)], 1],
+      ["two classic runs, one ahead", [one, ahead("- /b.js#2")], [classic(2)], 1],
+      ["more classic runs than requests", [one], [classic(3)], 0],
+      // The browser had it by then, and asked for nothing.
+      ["another start of the single way", [x], [classic(1, "#x"), classic(1, "#y")], 0],
+      ["another start of two ways", [x, asked("#w /b.js#z")], [classic(1, "#y")], 1],
+      // A classic script is where its way began, and a module where it ended.
+      ["a classic script at the end", [x], [{ ...module("#z"), module: false }], 1],
+      ["a module at the start", [x], [ran("m#x")], 1],
+    ] as const) {
+      expect(origins(requested, executed).untraced, name).toBe(untraced)
+    }
   })
 })

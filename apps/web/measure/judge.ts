@@ -1,4 +1,5 @@
 import { parseBuildMeta, routeForPath } from "../src/rum/contract.ts"
+import { runProblems } from "./page-runs.ts"
 import type { PageState } from "./page-state.ts"
 import { type Plan, RUNS, type Scenario, type Surface } from "./plan.ts"
 import {
@@ -142,6 +143,7 @@ const rf2Problems = (
   return [
     ...(sample.requestedUrl === url ? [] : ["it measured another address"]),
     ...sample.missing.map((address) => `script (${labelOf(address)}) did not load or run`),
+    ...runProblems(sample),
     ...sample.unmeasured.map((kind) => UNMEASURED[kind]),
     ...(rum === 1 ? [] : [`the RUM was loaded ${rum} times instead of 1`]),
     ...(total <= budget ? [] : [`${total} bytes of JavaScript, above the budget of ${budget}`]),

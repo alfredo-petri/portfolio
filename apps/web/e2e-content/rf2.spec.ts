@@ -12,6 +12,7 @@ import { expect, test } from "../e2e/playwright-test"
 import { collectRf2 } from "../measure/collect-rf2"
 import { currentPlan } from "../measure/current-plan"
 import { addedIn, gzipTotal, problemsOf } from "../measure/judge"
+import { publicRf2 } from "../measure/evidence"
 import type { Modes, Rf2Sample, ScriptAddress } from "../measure/samples"
 import { addressOf } from "../measure/script-names"
 import { runsAs } from "../measure/scripts"
@@ -534,6 +535,10 @@ const compare = async (
     try {
       const sample = await collectRf2(browser, id, `${origin}/`, "light", ["Late"], 5_000)
       expect(sample.page?.islands).toEqual([{ name: "Late", hydrated: true }])
+      // What was told passes the last job as it is, unless nobody knows where something came from.
+      const scripts = { ...sample, page: null }
+      const form = () => publicRf2(scripts, rf2[side] ?? scenario, `${origin}/`)
+      if (!sample.unmeasured.includes("untraced")) expect(form()).toEqual(scripts)
       return { origin, sample, paths }
     } finally {
       close()
@@ -2254,5 +2259,47 @@ test("keeps the whole way of a script that no tag tells", async ({ browser }) =>
     const same = { ...files, ...more, ...("/start.js" in more ? { "/start.js": step("one") } : {}) }
     const both = await compare(browser, documentOf, [left, left], same)
     expect([...both.problems, ...both.refused], name).toEqual([])
+  }
+})
+
+test("does not guess which of two ways led to the only run", async ({ browser }) => {
+  test.slow()
+  // Both ways end in the same module, and only one of them runs it. The page cannot tell which.
+  const documentOf = (data: string) =>
+    application(
+      data,
+      "",
+      `const [ready_, run] = data.split(" ")
+      if (ready_ !== "none") {
+        const link = document.createElement("link")
+        Object.assign(link, { rel: "modulepreload", href: ready_ })
+        const ended = new Promise((resolve) => (link.onload = link.onerror = resolve))
+        document.head.append(link)
+        await ended
+      }
+      await import(run)
+      ready()`
+    )
+  const files = {
+    "/mod.js": TOLD,
+    "/named.js": { moved: "/mod.js#place" },
+    "/fresh-named.js": { moved: "/mod.js#place" },
+  }
+  for (const [left, right] of [
+    ["/named.js#one /named.js#two", "/named.js#two /named.js#one"],
+    ["/named.js#one /named.js#two", "/named.js#one /named.js#two"],
+  ] as const) {
+    const { samples, refused, every } = await compare(browser, documentOf, [left, right], files)
+    expect(samples.map(({ documents: [page] }) => page?.moved.length)).toEqual([2, 2])
+    for (const surface of ["real", "test"]) {
+      const own = refused.filter((problem) => problem.startsWith(`RF2 ${surface} `))
+      expect(own.length, `${surface} ${right}`).toBeGreaterThan(0)
+    }
+    expect(JSON.stringify([samples, every])).not.toMatch(/named|mod\.js/)
+  }
+  // The same way again, and a single one, leave nothing to guess.
+  for (const same of ["/named.js#one /named.js#one", "none /named.js#one"]) {
+    const { problems, refused } = await compare(browser, documentOf, [same, same], files)
+    expect([...problems, ...refused], same).toEqual([])
   }
 })
