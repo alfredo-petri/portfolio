@@ -231,12 +231,12 @@ const jobsIn = (name: MutantClass): Job[] => jobs.filter((job) => job.class === 
 const sampled = [...oneIn(20, jobsIn("harmful")), ...oneIn(20, jobsIn("equivalent"))]
 
 describe("functions of the script that a test runs alone", () => {
-  const names = ["refuse", "dk", "chosen", "in_origin", "origin_empty"]
+  const names = ["refuse", "docker_known", "dk", "chosen", "in_origin", "origin_empty"]
   it("gives them as the guide has them, and stops when one of their calls is missing", () => {
     const text = functionsOf(guide, names, ["after_switch"])
     for (const name of names) expect(text).toMatch(new RegExp(`^${name}\\(\\) \\{`, "m"))
     expect(() => functionsOf(guide, names)).toThrow("in_origin also calls after_switch")
-    for (const left of ["refuse", "dk", "chosen", "in_origin"]) {
+    for (const left of ["refuse", "docker_known", "dk", "chosen", "in_origin"]) {
       const others = names.filter((name) => name !== left)
       expect(() => functionsOf(guide, others, ["after_switch"]), left).toThrow(`also calls ${left}`)
     }

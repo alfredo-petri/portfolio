@@ -151,7 +151,7 @@ list() { # the resource of a kind with this name and, if asked, this label
   echo "id-$1-$name"; }
 [[ "$name $1" != "docker --"[ch]o* ]] || name="docker $3"
 case $name in
-  "docker context") if has silent-context; then :; elif has other-engine; then echo unix:///other.sock; else echo unix:///run/docker.sock; fi ;;
+  "docker context") if has silent-context; then :; elif has engine-says; then get engine-says; elif has other-engine; then echo unix:///other.sock; else echo unix:///run/docker.sock; fi ;;
   sha256sum) # The plan of a declared loss: the secret of the reservation, and then what proves it.
     # A file has its real one.
     [ "$#" = 0 ] || exec /usr/bin/sha256sum "$@"
@@ -1118,6 +1118,15 @@ const applyDifference = (
     const [token, reserved, before = "", ...rest] = readFileSync(file, "utf8").split("\n")
     const place = difference.place.replace("<path>", before.split(" ").at(-1)!)
     write(file, [token, reserved, place, ...rest].join("\n"))
+  } else if ("daemon" in difference) {
+    const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
+    const file = at(`restoration/${id}.id`)
+    const text = readFileSync(file, "utf8")
+    if (!/^daemon .*\n/m.test(text)) throw new Error("the reservation says no Docker")
+    write(
+      file,
+      text.replace(/^daemon .*\n/m, () => difference.daemon)
+    )
   } else if ("reservation" in difference) {
     const id = /^ID=(\S+)/m.exec(runbook.sh[0]!)![1]!
     const file = at(`restoration/${id}.id`)

@@ -253,7 +253,7 @@ describe("isolated-origin CLI (Spec 004, 8.2, T41)", () => {
   // by runbook.test.ts.
   const originEmpty = () => {
     const guide = readFileSync(join(ROOT, "aicontext/infraestrutura.md"), "utf8")
-    const called = ["refuse", "dk", "chosen", "in_origin", "origin_empty"]
+    const called = ["refuse", "docker_known", "dk", "chosen", "in_origin", "origin_empty"]
     const definitions = functionsOf(guide, called, ["after_switch"])
     const given = `after_switch() { :; }
       ENDPOINT=$(docker context inspect --format '{{.Endpoints.docker.Host}}' "$CTX")`

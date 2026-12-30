@@ -11,6 +11,8 @@ import { configInventorySchema, restorationAuthorizationSchema } from "./restora
 import { refusalsThatGoOn, variablesOf } from "./testing/runbook-guards.ts"
 import {
   CYCLES,
+  EFFECT,
+  expectedRunbook,
   GIVING_UP,
   hazardsOf,
   ONLY_KEYS,
@@ -112,6 +114,42 @@ describe("restoration runbook (Spec 004, 8.2)", () => {
         if (found.every((problems) => problems.length > 0)) told += 1
       }
       expect(told).toBe(cycles)
+    },
+    TIMEOUT
+  )
+
+  // Every block that goes on, as the guide has it, in a shell that was already loaded to go on: loading
+  // the script again for something else, or without success, takes that away before the first effect.
+  // The sweep has the scenarios of each guard; this one has all the blocks.
+  const LOAD = ". ~/portfolio-restore.sh"
+  it.each([
+    // Dropping the new database is a part of giving up.
+    ["to give up", `${LOAD}\n${LOAD} abandon`, ["drop a partial load"]],
+    ["only for the keys", `${LOAD}\n${LOAD} keys`, []],
+    ["and it fails", `${LOAD}\n: > "$RUNBOOK_ROOT/state/other-engine"\n${LOAD} || :`, []],
+  ])(
+    "changes nothing in any block that goes on when the script is loaded again %s",
+    async (_, loads, allowed) => {
+      // These only set who reads the files of the operator, or list what uses the origin.
+      const HARMLESS = ["files of the owner", "who uses the origin"]
+      const steps = expectedRunbook(CYCLES[0]!).filter(
+        ({ id }) => ![...["script", ONLY_KEYS], ...GIVING_UP, ...HARMLESS, ...allowed].includes(id)
+      )
+      expect(steps.length).toBeGreaterThan(30)
+      const problems = await Promise.all(
+        steps.map(async ({ id: step, host = [] }) => {
+          const { sh } = readRunbook(guide)
+          const text = sh[blockOf(step)]!
+          // Whoever pastes the files of the operator again changes only who reads them.
+          const own = text.replace(/^(?:chmod 0600|own) "\$KEYS"\/\*\.\*\n/gm, "")
+          const block = own.replace(`${LOAD}\n`, `${loads}\n`)
+          expect(block).not.toBe(own)
+          const hazard = { id: "loaded again", after: step, step, host, succeeds: false }
+          const found = await rehearsal.check({ block }, step, { ...hazard, without: EFFECT })
+          return found.map((text) => `${step}: ${text}`)
+        })
+      )
+      expect(problems.flat()).toEqual([])
     },
     TIMEOUT
   )

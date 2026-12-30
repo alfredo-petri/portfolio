@@ -19,7 +19,16 @@ const guide = readFileSync(
 describe("secrets in what Docker says of the files of the host (Spec 004, 8.2)", () => {
   let root: string
   const bash = (text: string, ...args: string[]) => {
-    const names = ["dk", "refuse", "exists", "absent", "compose", "compose_refused", "env_ok"]
+    const names = [
+      "docker_known",
+      "dk",
+      "refuse",
+      "exists",
+      "absent",
+      "compose",
+      "compose_refused",
+      "env_ok",
+    ]
     const functions = functionsOf(guide, names)
       .replaceAll("/etc/portfolio", join(root, "etc"))
       .replaceAll("/opt/portfolio/infra/compose/compose.production.yml", join(root, "compose.yml"))

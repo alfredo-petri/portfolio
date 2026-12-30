@@ -757,6 +757,8 @@ type Difference =
   | { reserved: string }
   // Where the reservation says that the origin was; <path> is what it already says.
   | { place: string }
+  // What is in the place of the line of the Docker, next to the release.
+  | { daemon: string }
   // The reservation of a guide that did not keep the release in it.
   | { reservation: ReservationName }
   // What is in the place of the manifest, and whether the script was changed to confirm it.
@@ -797,6 +799,8 @@ const CRASHED = [
 export const EFFECT =
   /^docker (?:stop|rm|start|run|volume (?:create|rm)|network (?:create|rm)|compose .* run)\b|^systemctl (?!show)|^u?mount\b|^chown/
 
+const NOT_THIS = "é outro Docker, e não o da reserva"
+const WENT_ON = "the block went on"
 const LOADED = ". ~/portfolio-restore.sh"
 
 export const hazardsOf = (cycle: Cycle): Hazard[] => {
@@ -823,6 +827,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
   }
   const isCurrent = "a restauração vigente deste host é"
   const proof = `../restoration/${id}.verified`
+  const nothingNew = ["container", "network", "volume"].map((kind) => ({ clear: `${kind}/${NEW}` }))
   // The new volume is gone, and the origin of another restoration stays as it was.
   const leftWith = (origin: Volumes[string]): Volumes => ({
     ...(isFirst ? {} : { [FIRST_CYCLE.old]: "0:database" }),
@@ -2037,11 +2042,7 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
           ["there is no place", [{ place: "" }], "não diz onde a origem ficava"],
           ["there is no reservation", [{ clear: `../restoration/${id}.id` }], unreadMark],
           ["the place cannot be read", [{ late: "sed", args: "-n 3p", use: 1 }], unreadMark],
-          [
-            "its Docker cannot be read",
-            [{ late: "sed", args: "s/^daemon //p", use: 1 }],
-            unreadMark,
-          ],
+          ["its Docker cannot be read", [{ late: "sed", args: "*daemon", use: 1 }], unreadMark],
           ["the origin is another", [{ reserved: "portfolio-other no created" }], "não é a origem"],
           ["the new database is of another", [strangers], "não é desta restauração"],
           ["the switch was recorded", [{ file: `restoration/${id}.released` }], "já foi liberada"],
@@ -2087,6 +2088,153 @@ export const hazardsOf = (cycle: Cycle): Hazard[] => {
         ...(succeeds ? {} : { without: EFFECT }),
       })
     ),
+    // Lost since the reservation, only the line of the release says which Docker it is. What is there and
+    // is not exactly its address is never taken for it, nor for a line that is missing.
+    ...(isFirst
+      ? (
+          [
+            ["is this one", "daemon unix:///run/docker.sock\n", true, "restauração abandonada"],
+            ["is a dash", "daemon -\n", false, NOT_THIS],
+            ["is empty", "daemon \n", false, NOT_THIS],
+            ["has only its name", "daemon\n", false, NOT_THIS],
+            ["is cut", "daemon unix:///run/docker\n", false, NOT_THIS],
+            ["is a pattern", "daemon unix:///*\n", false, NOT_THIS],
+            ["has a space before", " daemon unix:///run/docker.sock\n", false, NOT_THIS],
+            ["has a space after", "daemon unix:///run/docker.sock \n", false, NOT_THIS],
+            ["is there twice", "daemon unix:///run/docker.sock\n".repeat(2), false, NOT_THIS],
+            ["has a dash too", "daemon unix:///run/docker.sock\ndaemon -\n", false, NOT_THIS],
+            ["is not there", "", false, "nada prova em que Docker"],
+          ] as const
+        ).map(
+          ([what, daemon, succeeds, prints]): Hazard => ({
+            id: `a total loss without its database is ${succeeds ? "" : "not "}abandoned when the Docker of the reservation ${what}`,
+            ...{ after: "load", step: "abandon", succeeds, prints },
+            host: [...lostHost, { place: "-" }, ...nothingNew, { daemon }],
+            ...(succeeds
+              ? { files: holders(...earlier) }
+              : { without: EFFECT, files: { [CURRENT]: undefined, "KEYS/.mounted": undefined } }),
+          })
+        )
+      : []),
+    ...(isFirst
+      ? (
+          [
+            ["another Docker with nothing answers", [{ mark: "other-engine" }], NOT_THIS],
+            [
+              "another Docker with nothing answers a reservation with a dash",
+              [{ mark: "other-engine" }, { daemon: "daemon -\n" }],
+              NOT_THIS,
+            ],
+            [
+              "another Docker with nothing answers a reservation without a line",
+              [{ mark: "other-engine" }, { daemon: "" }],
+              "nada prova em que Docker",
+            ],
+            [
+              "Docker says a dash, like the reservation",
+              [{ mark: "engine-says", value: "-" }, { daemon: "daemon -\n" }],
+              "não disse onde atende",
+            ],
+            [
+              "Docker says two addresses",
+              [{ mark: "engine-says", value: "unix:///run/docker.sock\nunix:///x.sock" }],
+              "não disse onde atende",
+            ],
+          ] as const
+        ).map(
+          ([what, host, prints]): Hazard => ({
+            id: `a total loss without its database is not abandoned when ${what}`,
+            ...{ after: "load", step: "abandon", ...refused, prints },
+            host: [...lostHost, { place: "-" }, ...nothingNew, ...host],
+          })
+        )
+      : []),
+    // Who goes on compares the place too, and not only the line of the release.
+    ...(isFirst
+      ? (
+          [
+            ["another Docker", "unix:///x.sock - /x", NOT_THIS],
+            ["the beginning of this one", "unix:///run/docker - /x", NOT_THIS],
+            ["more than this one", "unix:///run/docker.sock2 - /x", NOT_THIS],
+            ["a pattern", "unix:///* - /x", NOT_THIS],
+            ["no path", "unix:///run/docker.sock -", "não diz onde a origem ficava"],
+          ] as const
+        ).map(
+          ([what, place, prints]): Hazard => ({
+            id: `nothing goes on when the place of the origin has ${what}`,
+            ...{ after: "close the origin", step: "list the sets", host: [{ place }] },
+            ...{ ...refused, prints },
+          })
+        )
+      : []),
+    // A refusal keeps the proof of the check that ended before, and runs nothing.
+    ...(isFirst
+      ? (
+          [
+            ["verify", "verify", "verify_restored", "abandon"],
+            ["verify", "verify", "verify_restored", "keys"],
+            ["release", "external backup", "backup_restored backup", "abandon"],
+            ["release", "external backup", "backup_restored backup", "keys"],
+            ["erase the keys", "directory of the origin", "after_switch", "abandon"],
+            ["files of the owner", "close the stack", "stop_services postgres", "abandon"],
+            ["load", "new database", "start_restored", "abandon"],
+            ["keys in memory", "keys in memory", "open_keys", "abandon"],
+            ["recompose", "simulate the signature", ":", "abandon"],
+          ] as const
+        ).map(
+          ([after, step, command, way]): Hazard => ({
+            id: `"${command}" does nothing in a block that was loaded before to go on, and now for "${way}"`,
+            ...{ after, step, ...refused, prints: "não conferiu a versão" },
+            host:
+              command === "verify_restored"
+                ? [{ mark: `${proof}.new`, value: "x" }]
+                : command === "start_restored"
+                  ? [{ clear: `container/${NEW}` }]
+                  : [],
+            lacks: WENT_ON,
+            typed: [
+              LOADED,
+              `${LOADED}\n${LOADED} ${way}\n${command}${command === ":" ? "" : `\necho "${WENT_ON}"`}`,
+            ],
+          })
+        )
+      : []),
+    ...(isFirst
+      ? (
+          [
+            ["keys in memory", "script", "claim", "keys", lost, "não foi carregado para reservar"],
+            ["keys in memory", "script", "claim", "abandon", [], unreadMark],
+            ["abandon", "load", "leave_host", "keys", [], "não escolheu um Docker"],
+          ] as const
+        ).map(
+          ([step, after, command, way, host, prints]): Hazard => ({
+            id: `"${command}" does nothing in a block that was loaded for "${way}"`,
+            ...{ after, step, host, ...refused, prints },
+            typed:
+              step === "abandon"
+                ? [`${LOADED} abandon`, `${LOADED} ${way}\n${command}`]
+                : [LOADED, `${LOADED} ${way}\n${command}`],
+          })
+        )
+      : []),
+    // The second time that the script is loaded in a shell fails, and nothing is left of the first one.
+    ...(isFirst
+      ? (
+          [
+            ["verify", "verify", "", "não conferiu a versão"],
+            ["load", "abandon", " abandon", "não escolheu um Docker"],
+          ] as const
+        ).map(
+          ([after, step, way, prints]): Hazard => ({
+            id: `"${step}" does nothing with what an earlier load left`,
+            ...{ after, step, host: [], ...refused, prints },
+            typed: [
+              `${LOADED}${way}`,
+              `${LOADED}${way}\n: > "$RUNBOOK_ROOT/state/other-engine"\n${LOADED}${way} || :`,
+            ],
+          })
+        )
+      : []),
     // A block of the operator that loads the script to give up, or only for the keys, does not go on.
     ...(
       [

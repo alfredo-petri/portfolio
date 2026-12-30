@@ -460,15 +460,15 @@ export const EXCUSES: readonly Excuse[] = [
       '"remove the volume of the origin": after the next: rm -f "$SEAL" ↓ echo "volume da origem removido"',
       "active_volume: after the next: name=$(grep -v '^[#;]' <<<\"$name\") || [ $? = 1 ] || return 1 ↓ fi",
       'after_switch: after the next: [ "$ACTIVE_VOLUME" != "$OLD" ] || refuse "$OLD é o volume ativo" || return 1 ↓ ACTIVE=$(service postgres --filter "volume=$ACTIVE_VOLUME") || return 1',
+      'stop_services: after the next: chosen manifest >/dev/null || return 1 ↓ for name in "$@"; do',
+      'after_switch: after the next: chosen manifest >/dev/null || return 1 ↓ [ "$LOST" = no ] || refuse "em perda total não há origem para registrar" || return 1',
       'after_switch: after the next: [ "$LOST" = no ] || refuse "em perda total não há origem para registrar" || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
       'after_switch: after the next: [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1 ↓ claimed && sealed_here && ACTIVE_VOLUME=$(active_volume) || return 1',
-      'backup_restored: after the next: is_current || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
-      'claim: after the next: absent "$MARK" || { chosen manifest >/dev/null && unreleased && take_host; return; } ↓ origin_is_active && identity=$(origin_identity) || return 1',
+      'backup_restored: after the next: chosen manifest >/dev/null && is_current || return 1 ↓ [ -e "$DONE" ] || refuse "a restauração $ID ainda não foi liberada" || return 1',
       'claim: after the next: absent "$SEAL" || refuse "$OLD foi fechado por outra restauração: conclua ou abandone aquela" || return 1 ↓ host_free || return 1',
       'claim: after the next: host_free || return 1 ↓ for path in "$WORK" "$DONE" "$LOSS" "$VERIFIED" "$KEYS" "$ORIGIN"; do',
       'origin_gone: after the next: [ -n "$at" ] || refuse "$MARK não diz onde a origem ficava" || return 1 ↓ now=$(dk ps -aq --filter "volume=$OLD") || return 1',
       "load_choice: after the next: keys) return ;; ↓ '' | abandon) ;;",
-      'same_docker: after the next: [ -n "$place" ] || refuse "$MARK não diz onde a origem ficava" || return 1 ↓ for host in "${place%% *}" $noted; do',
       'declare_loss: after the next: secret=$(token) && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1 ↓ kept=$(tail -n +4 "$MARK") || return 1',
       'close_keys: after the next: [ ! -L "$KEYS" ] || refuse "$KEYS é um link: nada foi desmontado" || return 1 ↓ ! absent "$KEYS" || return 0',
       'close_keys: after the next: if [ "$at" = "$KEYS" ]; then ↓ kind=$(findmnt -n -o FSTYPE -T "$KEYS") || refuse "não deu para conferir a montagem de $KEYS" || return 1',
@@ -477,7 +477,7 @@ export const EXCUSES: readonly Excuse[] = [
       'loss_plan: after the next: absent "$DONE" || refuse "a restauração $ID já foi liberada: não há perda a declarar" || return 1 ↓ is_current && reserved=$(sed -n 2p "$MARK") && at=$(sed -n 3p "$MARK") || return 1',
       'origin_gone: after the next: [ -z "$now" ] || refuse "um contêiner ainda usa a origem" || return 1 ↓ absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1',
       'loss_plan: after the next: origin_is_active && disk=$(origin_gone) || return 1 ↓ read -r host _ at <<<"$at"',
-      'release: after the next: is_current && reserved_here && chosen manifest >/dev/null || return 1 ↓ exists "$DONE" || state=$?',
+      'release: after the next: chosen manifest >/dev/null && is_current && reserved_here || return 1 ↓ exists "$DONE" || state=$?',
       'release: after the next: [ "$state" != 2 ] || return 1 ↓ mine volume || refuse "não há volume $NEW desta restauração" || return 1',
       'origin_gone: after the next: absent "$at" || refuse "$at ainda existe: os arquivos da origem não se perderam" || return 1 ↓ now=$(disk_of "${at%/volumes/"$OLD"/*}") || return 1',
       'declare_loss: after the next: if [ "$reserved" = "$OLD yes lost" ]; then ↓ is_current || return 1',
@@ -505,10 +505,6 @@ export const EXCUSES: readonly Excuse[] = [
   {
     ...{ why: "what follows refuses for the same reason", proof: "survival" },
     labels: [
-      // Without a reservation, whoever gives up cannot read it either.
-      'load_choice: after the next: if [ "${1:-}" = abandon ]; then same_docker; return; fi ↓ ! absent "$MARK" || return 0',
-      // Docker does not start a container that was not created.
-      'start_restored: return 0 for: secret=$(token) && env_ok "$KEYS/pg.env" || «return 1»',
       // Compose goes on only after a silent answer, and whoever called it finds nothing.
       'compose: return 0 for: { compose_refused "$said"; «return 1»; }',
       'compose_refused: return 0 for: { refuse "o Compose não entende ${BASH_REMATCH[1]}, perto da linha ${BASH_REMATCH[2]}: confira nomes e aspas"; «return 1»; }',
@@ -523,6 +519,7 @@ export const EXCUSES: readonly Excuse[] = [
       // A proof without the secret is not the one of this restoration, and whoever asks for the
       // instance looks at the status or compares it with the one that has an instant.
       "new_instance: without the word: secret=$(token) && fixed=$(chosen manifest) «&&» created=$(dk volume inspect --format '{{.CreatedAt}}' \"$NEW\") || return 1",
+      "after_switch: without the word: chosen manifest >/dev/null «||» return 1",
       // Without a release, no part of it answers.
       'job: without the word: image=$(chosen "$2") «&&» hash=$(chosen migrations) || return 1',
       "new_instance: without the word: secret=$(token) «&&» fixed=$(chosen manifest) && created=$(dk volume inspect --format '{{.CreatedAt}}' \"$NEW\") || return 1",
@@ -538,7 +535,7 @@ export const EXCUSES: readonly Excuse[] = [
     ...{ why: "the function is called by itself, where set -e stops the block", proof: "survival" },
     labels: [
       "place_backup: without the word: before_switch «||» return 1",
-      "backup_restored: without the word: is_current «||» return 1",
+      "stop_services: without the word: chosen manifest >/dev/null «||» return 1",
       "declare_loss: without the word: is_current «||» return 1",
       'backup_restored: without the word: stack_uses "$NEW" «||» return 1',
       "claim: without the word: host_free «||» return 1",
