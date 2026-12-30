@@ -8,6 +8,7 @@
 @source not "../../content";
 @source not "../../test/content";
 @source not "../../measure";
+@source not "../../e2e-content";
 
 @custom-variant dark (&:is(.dark *));
 

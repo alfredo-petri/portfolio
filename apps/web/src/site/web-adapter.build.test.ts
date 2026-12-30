@@ -297,7 +297,9 @@ describe("web build with WEB_ADAPTER=node", () => {
 
     const base = buildCssCopy("base")
     const withoutTests = buildCssCopy("without-tests", (app) => {
-      rmSync(join(app, "e2e"), { recursive: true, force: true })
+      for (const folder of ["e2e", "e2e-content", "measure"]) {
+        rmSync(join(app, folder), { recursive: true })
+      }
       const removeTestFiles = (directory: string): void => {
         for (const entry of readdirSync(directory, { withFileTypes: true })) {
           const path = join(directory, entry.name)
