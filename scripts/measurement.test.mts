@@ -608,6 +608,16 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
         },
       ],
       [
+        "a classic one twice, each with a body of its own",
+        {
+          files: ["/a.js", "/a.js!"],
+          declared: [classic, { ...classic, position: 6 }],
+          page: {
+            files: [ran("/a.js", "/a.js#x", 1), ran("/a.js", "/a.js#x", 1, 0, "8".repeat(64))],
+          },
+        },
+      ],
+      [
         "a module twice, which runs once",
         {
           files: ["/a.js"],
