@@ -182,6 +182,20 @@ describe("builds with invented content", () => {
       (text) => `{"en": null, "pt-BR": null, ${JSON.stringify(text)}: "SENTINEL"}`,
       "profile.json: has an unknown key (number 3 of 3)",
     ],
+    [
+      "a repeated key that forges a line and colors the terminal",
+      (text) => {
+        const key = JSON.stringify(text)
+        return `{\n  ${key}: "SENTINEL",\n  "en": null,\n  ${key}: "SENTINEL",\n  "pt-BR": null\n}\n`
+      },
+      "profile.json: has a repeated key at line 4, column 3",
+    ],
+    [
+      "a repeated language written with an escape",
+      (text) =>
+        `{\n  "en": {"headline": ${JSON.stringify(text)}},\n  "\\u0065n": null,\n  "pt-BR": null\n}\n`,
+      "profile.json: has a repeated key at line 3, column 3",
+    ],
   ])(
     "fails without printing any text of a file with %s",
     (_name, fileWith, problem) => {

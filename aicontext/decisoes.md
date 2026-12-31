@@ -1,3 +1,7 @@
+## 2026-12-31 — Propriedade repetida no conteúdo versionado (Spec 005, RG4, P4b)
+
+- **Repetição recusada (decisão do proprietário):** o `JSON.parse` fica com a última ocorrência e descarta as outras em silêncio, então um texto revisado podia sumir da página sem erro no build. A [regra e o diagnóstico](modulos/portfolio.md#conteúdo-versionado) ficam no guia. A mensagem aponta linha e coluna, e não o caminho do campo, porque o caminho pode conter uma chave livre, com texto privado, e o log do build é público.
+
 ## 2026-12-29 — Recusa da imagem com conteúdo de teste (Spec 005, CA-40, P4r)
 
 - **Formatos inalterados:** descritor e manifestos continuam fechados e na mesma versão, sem campo que diga a origem do conteúdo. A prova fica na imagem do digest exato, pelo rótulo dela no layout OCI ou no Docker depois do `pull`. Um campo no manifesto só repetiria o que quem o escreveu declarou.
