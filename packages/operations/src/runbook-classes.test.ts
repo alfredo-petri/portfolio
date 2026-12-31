@@ -274,7 +274,7 @@ describe("scenarios of a mutant", { timeout: 30_000 }, () => {
 // Each part of the CI runs its share, and the shares only depend on the guide.
 describe("shares of the sweep", { timeout: 30_000 }, () => {
   it("gives every proof to one part, whatever the number of parts", () => {
-    for (const total of [1, 3, 8, 16, 999]) {
+    for (const total of [1, 3, 8, 12, 16, 999]) {
       const shares = sharesOf(jobs, everyOf, total)
       expect(shares).toHaveLength(total)
       expect(ids(shares.flatMap(({ structural }) => structural))).toEqual(ids(jobsIn("structural")))
@@ -287,30 +287,32 @@ describe("shares of the sweep", { timeout: 30_000 }, () => {
   })
 
   it("balances the parts of the CI by what they run, with the trace in the first one", () => {
-    const shares = sharesOf(jobs, everyOf, 8)
-    const loads = shares.map(({ load }) => load)
-    expect(Math.max(...loads) - Math.min(...loads)).toBeLessThanOrEqual(HARMFUL_RUNS)
-    for (const { harmful, equivalent, sample } of shares) {
-      for (const list of [harmful, equivalent, sample]) expect(list.length).toBeGreaterThan(0)
+    for (const parts of [8, 12]) {
+      const shares = sharesOf(jobs, everyOf, parts)
+      const loads = shares.map(({ load }) => load)
+      expect(Math.max(...loads) - Math.min(...loads)).toBeLessThanOrEqual(HARMFUL_RUNS)
+      for (const { harmful, equivalent, sample } of shares) {
+        for (const list of [harmful, equivalent, sample]) expect(list.length).toBeGreaterThan(0)
+      }
+      // The cost of a survivor is known: every scenario that gets to it, and in the sample all of them.
+      const sum = (list: readonly number[]): number => list.reduce((total, one) => total + one, 0)
+      const known = sum([
+        TRACED,
+        ...jobsIn("equivalent").map(({ scenarios }) => scenarios.length),
+        ...oneIn(20, jobsIn("equivalent")).map((job) => job.scenarios.length + everyOf(job).length),
+      ])
+      const estimated = sum(loads) - known
+      expect(estimated).toBeGreaterThanOrEqual(jobsIn("harmful").length * HARMFUL_RUNS)
+      expect(sharesOf(jobs, everyOf, parts).map((share) => ids(share.harmful))).toEqual(
+        shares.map((share) => ids(share.harmful))
+      )
     }
-    // The cost of a survivor is known: every scenario that gets to it, and in the sample all of them.
-    const sum = (list: readonly number[]): number => list.reduce((total, one) => total + one, 0)
-    const known = sum([
-      TRACED,
-      ...jobsIn("equivalent").map(({ scenarios }) => scenarios.length),
-      ...oneIn(20, jobsIn("equivalent")).map((job) => job.scenarios.length + everyOf(job).length),
-    ])
-    const estimated = sum(loads) - known
-    expect(estimated).toBeGreaterThanOrEqual(jobsIn("harmful").length * HARMFUL_RUNS)
-    expect(sharesOf(jobs, everyOf, 8).map((share) => ids(share.harmful))).toEqual(
-      shares.map((share) => ids(share.harmful))
-    )
   })
 
   it("gives more time to the harmful ones only in the complete sweep of the CI", () => {
     const sharded = {
       PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "1",
-      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
     }
     expect(sweepTimeoutOf({ ...sharded, PORTFOLIO_RUNBOOK_MUTANTS: "all" })).toBe(COMPLETE_TIMEOUT)
     expect(sweepTimeoutOf({})).toBe(TIMEOUT)
@@ -472,7 +474,7 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
     witness:
       job.class === "equivalent" ? null : { scenario: planned[0]!, problem: "exit 1: SENTINEL" },
   })
-  const shares = sharesOf(jobs, everyOf, 8)
+  const shares = sharesOf(jobs, everyOf, 12)
   const linesOf = (share: Share, at: number): string[] => {
     const part = { index: at + 1, total: shares.length }
     return [
@@ -505,7 +507,7 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
     const { problems: found, deadlines, counts } = evidenceProblems(guide, log.join("\n"))
     expect(found).toEqual([])
     expect(deadlines).toEqual([])
-    expect(counts).toEqual({ ...countsOf(mutants), sample: sampled.length, parts: 8 })
+    expect(counts).toEqual({ ...countsOf(mutants), sample: sampled.length, parts: 12 })
   })
 
   it("is short and has nothing of what a scenario said", () => {
@@ -521,11 +523,11 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
     const [first] = log
     const plain = log.map((line) => line.slice(line.indexOf(" ") + 1))
     expect(problems(plain)).toEqual([])
-    const named = log.map((line) => `runbook 1/8\tRun node scripts/suite-run.mts job\t${line}\r`)
+    const named = log.map((line) => `runbook 1/12\tRun node scripts/suite-run.mts job\t${line}\r`)
     expect(problems([`\uFEFF${first}`, ...named.slice(1)])).toEqual([])
     const other = [
       "2026-12-28T10:00:00.0000000Z ##[group]Run node scripts/suite-run.mts job",
-      "2026-12-28T10:00:00.0000000Z runbook mutants, part 1 of 8: 4594 in all",
+      "2026-12-28T10:00:00.0000000Z runbook mutants, part 1 of 12: 4594 in all",
       "2026-12-28T10:00:00.0000000Z node src/testing/runbook-evidence.ts ci.log",
     ]
     expect(problems([...other, ...log])).toEqual([])
@@ -553,18 +555,42 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
     ["a missing pass", () => log.filter((_, one) => one !== at(/pass=every/)), /has 0 lines/],
     ["a mutant of no class", () => changed(harmful, /id=\w+/, "id=0123456789ab"), /nobody asked/],
     // The part of a line.
-    ["a missing part", () => log.filter((line) => !/part=7\/8/.test(line)), /part 7\/8 has 0/],
-    ["a second header", () => [...log, log[at(/part=4\/8 guide=/)]!], /part 4\/8 has 2/],
-    ["another division", () => changed(harmful, /\/8/, "/9"), /2 divisions/],
-    ["a part after the last", () => changed(harmful, /part=\d/, "part=9"), /part 9\/8/],
-    ["a part before the first", () => changed(harmful, /part=\d/, "part=0"), /malformed/],
+    ["a missing part", () => log.filter((line) => !/part=7\/12/.test(line)), /part 7\/12 has 0/],
+    [
+      "a missing part with two digits",
+      () => log.filter((line) => !/part=11\/12/.test(line)),
+      /part 11\/12 has 0/,
+    ],
+    ["a second header", () => [...log, log[at(/part=4\/12 guide=/)]!], /part 4\/12 has 2/],
+    [
+      "a second header with two digits",
+      () => [...log, log[at(/part=12\/12 guide=/)]!],
+      /part 12\/12 has 2/,
+    ],
+    ["another division", () => changed(harmful, /\/12/, "/13"), /2 divisions/],
+    ["a part after the last", () => changed(harmful, /part=\d+/, "part=13"), /part 13\/12/],
+    ["a part before the first", () => changed(harmful, /part=\d+/, "part=0"), /malformed/],
     ["a part with zeros before", () => changed(harmful, /part=/, "part=0"), /malformed/],
-    ["a part that is not whole", () => changed(harmful, /\/8/, "/8.0"), /malformed/],
-    ["a guard of another part", () => changed(/part=1\/8 pass=guard/, /=1\/8/, "=2/8"), /belongs/],
-    ["passes in two parts", () => changed(/part=1\/8 pass=near/, /=1\/8/, "=2/8"), /same part/],
+    ["a part that is not whole", () => changed(harmful, /\/12/, "/12.0"), /malformed/],
+    [
+      "a guard of another part",
+      () => changed(/part=1\/12 pass=guard/, /=1\/12/, "=2/12"),
+      /belongs to 1\/12/,
+    ],
+    [
+      "a guard of a part with two digits",
+      () => changed(/part=11\/12 pass=guard/, /=11\/12/, "=1/12"),
+      /belongs to 11\/12/,
+    ],
+    ["passes in two parts", () => changed(/part=1\/12 pass=near/, /=1\/12/, "=2/12"), /same part/],
+    [
+      "passes in the first part and in the eleventh",
+      () => changed(/part=1\/12 pass=near/, /=1\/12/, "=11/12"),
+      /same part/,
+    ],
     // The guide and the class.
-    ["another guide", () => changed(/=3\/8 guide=/, /guide=\w+/, "guide=0123456789ab"), /guide/],
-    ["fewer mutants", () => changed(/=3\/8 guide=/, /mutants=\d+/, "mutants=1"), /mutants/],
+    ["another guide", () => changed(/=3\/12 guide=/, /guide=\w+/, "guide=0123456789ab"), /guide/],
+    ["fewer mutants", () => changed(/=3\/12 guide=/, /mutants=\d+/, "mutants=1"), /mutants/],
     ["another class", () => changed(equivalent, /=equivalent/, "=harmful"), /class harmful/],
     ["a guard that ran", () => changed(/pass=guard/, /=structural/, "=harmful"), /malformed/],
     ["no guard", () => changed(/pass=guard/, /guards=\S+/, "guards="), /malformed/],
@@ -654,7 +680,7 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
     )
     expect(found).toEqual([])
     expect(deadlines).toHaveLength(1)
-    expect(deadlines[0]).toMatch(/^[0-9a-f]{12} sweep, part \d\/8: /)
+    expect(deadlines[0]).toMatch(/^[0-9a-f]{12} sweep, part \d+\/12: /)
   })
 
   it("ends with 2 when all is proved and something did not end", () => {
@@ -684,7 +710,7 @@ describe("evidence of the sweep in the log", { timeout: 30_000 }, () => {
       const path = join(directory, "ci.log")
       const [header] = log.map((line) => line.slice(line.indexOf(" ") + 1))
       const totals = ["9".repeat(15), "9".repeat(400), "1e999", "Infinity", "NaN", "-1", "999"]
-      writeFileSync(path, totals.map((total) => header!.replace("1/8", `1/${total}`)).join("\n"))
+      writeFileSync(path, totals.map((total) => header!.replace("1/12", `1/${total}`)).join("\n"))
       const { status, signal, stdout } = spawnSync(
         process.execPath,
         ["--conditions=development", fileURLToPath(EVIDENCE), path],

@@ -45,13 +45,19 @@
 
 # Decisões de engenharia
 
+## 2026-12-31 — Varredura do roteiro de restauração em 12 partes
+
+| Decisão | Alternativa avaliada | Motivo |
+| --- | --- | --- |
+| Varredura integral em cada PR e em cada push na `main`, agora em 12 partes por carga e com 75 minutos provisórios por job, só no `runbook` | Manter 8 partes e 60 minutos; amostra ou agenda; ou menos provas | O plano cresceu 48% por parte depois da [medição de referência](testes.md#varredura-dos-mutantes-do-roteiro), e no mesmo ritmo as 8 partes passariam dos 60 minutos. As provas, a segunda tentativa de um par que não terminou e o prazo de cada cenário não mudam. O custo é até dez jobs à espera de vaga, em teoria. Partes e prazo são estimativa: serão recalibrados com a medição das 12 partes e de novo depois das guardas que faltam ao roteiro |
+
 ## 2026-12-28 — Prova dos mutantes do roteiro de restauração
 
 | Decisão | Alternativa avaliada | Motivo |
 | --- | --- | --- |
 | Três classes, decididas antes de rodar: estrutural, com a guarda real sobre o texto modificado; nocivo, com testemunha; equivalente, com sobrevivência a todos os cenários | Uma lista de inofensivos por padrão de texto | Quatro das regras da lista estavam erradas, e uma delas escondia uma recusa que seguia adiante sem nenhum cenário que a visse. O que nenhuma lista cita precisa de testemunha |
 | Uma linha de evidência por prova no log da CI, conferida por um programa fora do Vitest | Confiar no resultado do teste | O teste que classifica e julga é o mesmo que diz que passou. O log mostra o que cada mutante exigiu e recebeu, inclusive o que só o prazo denunciou |
-| Varredura integral em cada PR e em cada push na `main`, em 8 partes por carga e com 60 minutos provisórios por job, em runners gratuitos | Varredura agendada ou só por amostra; ou 16 partes | Um erro do roteiro precisa aparecer antes da integração. Mais partes repetem a preparação e aumentam a fila. Partes e prazo serão recalibrados com a primeira medição |
+| Varredura integral em cada PR e em cada push na `main`, em 8 partes por carga e com 60 minutos provisórios por job, em runners gratuitos. As partes e o prazo foram substituídos pela [decisão de 2026-12-31](#2026-12-31--varredura-do-roteiro-de-restauração-em-12-partes) | Varredura agendada ou só por amostra; ou 16 partes | Um erro do roteiro precisa aparecer antes da integração. Mais partes repetem a preparação e aumentam a fila. Partes e prazo serão recalibrados com a primeira medição |
 
 ## 2026-12-25 — CLI de restauração e de descarte da origem (Spec 004, P3x)
 

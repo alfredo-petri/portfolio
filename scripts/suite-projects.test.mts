@@ -374,13 +374,13 @@ describe("test projects of the repository", () => {
       PROJECTS.some(({ name }) => name === "runbook"),
       existsSync(join(ROOT, RUNBOOK_FILE))
     )
-    assert.equal(RUNBOOK_PARTS, 8)
+    assert.equal(RUNBOOK_PARTS, 12)
     assert.deepEqual(
       runbookProject.exclusive?.map(({ parts }) => parts),
-      [["1/8"]]
+      [["1/12"]]
     )
     // The sweep is the only one that needs more than 20 minutes.
-    assert.equal(runbookProject.timeout, 60)
+    assert.equal(runbookProject.timeout, 75)
     assert.deepEqual(
       PROJECTS.filter(({ timeout }) => timeout > 20).map(({ name }) => name),
       ["runbook"]
@@ -390,11 +390,11 @@ describe("test projects of the repository", () => {
     assert.deepEqual(
       slices.map(({ part, env }) => [part, env]),
       indexes.map((index) => [
-        `${index}/8`,
+        `${index}/12`,
         {
           PORTFOLIO_RUNBOOK_MUTANTS: "all",
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
         },
       ])
     )
@@ -402,7 +402,7 @@ describe("test projects of the repository", () => {
       const environment = childEnv(runbookProject, slice)
       assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS, "all")
       assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, String(index + 1))
-      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "8")
+      assert.equal(environment.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "12")
     }
     const fixture =
       "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL"
@@ -410,14 +410,20 @@ describe("test projects of the repository", () => {
     assert.deepEqual(
       planned.map(({ name, units: [unit] }) => [name, unit?.env]),
       indexes.map((index) => [
-        `runbook ${index}/8`,
+        `runbook ${index}/12`,
         {
           PORTFOLIO_RUNBOOK_MUTANTS: "all",
           PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: String(index),
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
+          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
         },
       ])
     )
+    // With two digits, no part takes the report of another one.
+    assert.deepEqual(
+      planned.map(({ name }) => slug(name)),
+      indexes.map((index) => `runbook-${index}-12`)
+    )
+    assert.ok(planned.every(({ timeout, units }) => timeout === 75 && units.length === 1))
     const source =
       "process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX process.env.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL"
     classify(new Map([[RUNBOOK_FILE, source]]), [runbookProject])

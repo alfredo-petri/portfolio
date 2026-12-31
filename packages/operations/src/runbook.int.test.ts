@@ -148,7 +148,7 @@ describe("mistakes in the restoration runbook (Spec 004, 8.2)", () => {
     const ids = (list: readonly Job[]): string[] => list.map(({ id }) => id).sort()
     expect(new Set(ids(jobs)).size).toBe(jobs.length)
     expect(ids([...of("structural"), ...of("harmful"), ...of("equivalent")])).toEqual(ids(jobs))
-    for (const total of [1, 2, 3, 4, 7, 8, 16]) {
+    for (const total of [1, 2, 3, 4, 7, 8, 12, 16]) {
       const shares = sharesOf(jobs, everyOf, total)
       for (let index = 1; index <= total; index += 1) {
         const env = {

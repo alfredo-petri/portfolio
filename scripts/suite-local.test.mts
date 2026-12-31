@@ -241,8 +241,8 @@ describe("local selection", () => {
     const inherited = {
       ...process.env,
       PORTFOLIO_RUNBOOK_MUTANTS: "all",
-      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
-      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "11",
+      PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
       ASTRO_TELEMETRY_DISABLED: "0",
       DOCKER_HOST: "tcp://inherited.invalid:2375",
       DOCKER_CONTEXT: "inherited-context",
@@ -259,23 +259,25 @@ describe("local selection", () => {
       (unit) => unit
     )
     assert.ok(slice)
-    const fullEnv = childEnv(
-      runbookProject,
-      {
-        project: "runbook",
-        part: "2/8",
-        files: [RUNBOOK_FILE],
-        env: {
-          PORTFOLIO_RUNBOOK_MUTANTS: "all",
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: "2",
-          PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "8",
+    for (const index of ["2", "12"]) {
+      const fullEnv = childEnv(
+        runbookProject,
+        {
+          project: "runbook",
+          part: `${index}/12`,
+          files: [RUNBOOK_FILE],
+          env: {
+            PORTFOLIO_RUNBOOK_MUTANTS: "all",
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX: index,
+            PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL: "12",
+          },
         },
-      },
-      inherited
-    )
-    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS, "all")
-    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, "2")
-    assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "8")
+        inherited
+      )
+      assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS, "all")
+      assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_INDEX, index)
+      assert.equal(fullEnv.PORTFOLIO_RUNBOOK_MUTANTS_SHARD_TOTAL, "12")
+    }
   })
 
   it("refuses runbook full slices from local --report or job and allows them only in Product CI", () => {

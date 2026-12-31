@@ -134,7 +134,7 @@ const DATABASE = ["{apps,packages}/**/*.int.test.ts"]
 export const POSTGRES_IMAGE =
   "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 export const RUNBOOK_FILE = "packages/operations/src/runbook.int.test.ts"
-export const RUNBOOK_PARTS = 8
+export const RUNBOOK_PARTS = 12
 export const runbookProject: Project = {
   name: "runbook",
   runner: "vitest",
@@ -159,8 +159,8 @@ export const runbookProject: Project = {
     },
   ],
   needs: { install: true },
-  // Provisional, until the first complete sweep in the CI is measured.
-  timeout: 60,
+  // Provisional: an estimate until the CI measures these parts, and again when the runbook changes.
+  timeout: 75,
 }
 
 const usesDom = (source: string): boolean =>
