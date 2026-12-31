@@ -1,5 +1,5 @@
 import type { RouteId } from "../src/i18n/routes.ts"
-import type { Text } from "./evidence.ts"
+import type { PageEvidence, Text } from "./evidence.ts"
 import type { PageState } from "./page-state.ts"
 import type { CategoryScore } from "./scores.ts"
 
@@ -16,8 +16,10 @@ export interface Rf1Sample {
   readonly performance: CategoryScore | null
   readonly accessibility: CategoryScore | null
   readonly cls: number | null
-  readonly page: PageState | null
+  readonly page: PageEvidence | null
 }
+/** The same run before evidence.ts, with the page as the browser read it. */
+export type Rf1Capture = Omit<Rf1Sample, "page"> & { readonly page: PageState | null }
 
 /**
  * Where a script is, told by its kind and by the digest of the whole address, with its fragment. Code that
@@ -142,8 +144,12 @@ export interface Rf2Sample {
   readonly missing: readonly ScriptAddress[]
   /** What no list tells of the scripts of the page. Any of them refuses the sample. */
   readonly unmeasured: readonly Unmeasured[]
-  readonly page: PageState | null
+  readonly page: PageEvidence | null
 }
+/** Only what a load says of the scripts, which is the same before and after evidence.ts. */
+export type Rf2Scripts = Omit<Rf2Sample, "page">
+/** The same load before evidence.ts, with the page as the browser read it. */
+export type Rf2Capture = Rf2Scripts & { readonly page: PageState | null }
 
 /** What the RUM of a page sent when the page was left, in a visit apart from the samples. */
 export interface RumProof {

@@ -1,28 +1,51 @@
 import { createHash, randomBytes } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import { crc32, gunzipSync, gzipSync, inflateRawSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
-import { currentPlan } from "./current-plan.ts"
+import type { SitePages } from "../src/i18n/routes.ts"
 import {
+  knownPage,
+  knownRf1,
+  knownRf2,
   OTHER,
+  type PageEvidence,
   publicEnvironment,
   publicPage,
   publicRf1,
   publicRf2,
   publicRum,
-  type Text,
 } from "./evidence.ts"
 import { problemsOf } from "./judge.ts"
-import type { PageState } from "./page-state.ts"
-import type { Scenario } from "./plan.ts"
-import type { Rf1Sample, Rf2Sample, RumProof, ScriptAddress } from "./samples.ts"
+import type { PageBody, PageState } from "./page-state.ts"
+import { EXPECTATIONS, planOf, type Scenario } from "./plan.ts"
+import { HEADING_ONLY, proofOfBody, proofOfText } from "./proofs.ts"
+import type {
+  Rf1Capture,
+  Rf1Sample,
+  Rf2Capture,
+  Rf2Sample,
+  Rf2Scripts,
+  RumProof,
+  ScriptAddress,
+} from "./samples.ts"
 import { addressOf, NO_ADDRESS } from "./script-names.ts"
 
 const SECRET = "SENTINEL-7c1e90"
 const BUILD = `1.2.3+${"d".repeat(40)}`
 const URL_OF = "http://127.0.0.1:1/"
-const plan = currentPlan()
+/** What the browser reads in the right page. */
+const SHOWN = { title: "A title", description: "A description", heading: "A heading" }
+const messagesOf = ({ title, description, heading }: typeof SHOWN) => {
+  const messages = { metadata: { title, description }, home: { heading } }
+  return { en: messages, "pt-BR": messages }
+}
+const PAGES: SitePages = {
+  home: { en: "/", "pt-BR": "/pt-br" },
+  ...{ about: {}, experience: {}, projects: {}, blog: {}, contact: {} },
+}
+const plan = planOf({ real: PAGES, test: PAGES }, messagesOf(SHOWN))
 const scenarioOf = (id: string): Scenario => {
   const found = [...plan.rf1, ...plan.rf2].find((scenario) => scenario.id === id)
   if (!found) throw new Error("no scenario")
@@ -36,17 +59,26 @@ const page: PageState = {
   status: 200,
   redirects: 0,
   lang: expected.lang,
-  title: expected.title,
-  description: expected.description,
+  title: SHOWN.title,
+  description: SHOWN.description,
   canonical: expected.canonical,
-  headings: [expected.heading],
+  headings: [SHOWN.heading],
+  body: null,
   theme: "light",
   islands: expected.islands.map((name) => ({ name, hydrated: true })),
   contentSource: expected.contentSource,
   build: BUILD,
   rum: 1,
 }
-const rf1: Rf1Sample = {
+/** The same page once it left. */
+const proven: PageEvidence = {
+  ...page,
+  title: expected.title,
+  description: expected.description,
+  headings: [expected.heading],
+  body: expected.body,
+}
+const rf1: Rf1Capture = {
   id: scenario.id,
   run: 1,
   lighthouse: "12.8.2",
@@ -78,7 +110,7 @@ const run = {
 const asModule = { ...run, textSha256: read.moduleTextSha256, classic: 0, module: 1 }
 const way = { way: [own("/b.js#y"), own("/a.js#x")], file: moved, times: 2, ahead: 1 }
 const straight = { way: [own("/a.js#x")], file: arrived, times: 0, ahead: 1 }
-const rf2: Rf2Sample = {
+const rf2: Rf2Capture = {
   id: scenario.id,
   requestedUrl: URL_OF,
   external: [
@@ -119,6 +151,8 @@ const rf2: Rf2Sample = {
   unmeasured: ["idle"],
   page,
 }
+const toldRf1: Rf1Sample = { ...rf1, page: proven }
+const toldRf2: Rf2Sample = { ...rf2, page: proven }
 const rum: RumProof = {
   id: scenario.id,
   requestedUrl: URL_OF,
@@ -132,13 +166,16 @@ const rum: RumProof = {
 
 describe("evidence that leaves the measurement", () => {
   it("is what the plan expects, as it was read, and does not change a second time", () => {
-    expect(publicPage(page, scenario, URL_OF)).toEqual(page)
-    expect(publicRf1(rf1, scenario, URL_OF)).toEqual(rf1)
-    expect(publicRf2(rf2, scenario, URL_OF)).toEqual(rf2)
+    expect(publicPage(page, scenario, URL_OF)).toEqual(proven)
+    expect(publicRf1(rf1, scenario, URL_OF)).toEqual(toldRf1)
+    expect(publicRf2(rf2, scenario, URL_OF)).toEqual(toldRf2)
     expect(publicRum(rum, scenario, URL_OF)).toEqual(rum)
+    expect(knownPage(proven, scenario, URL_OF)).toEqual(proven)
+    expect(knownRf1(toldRf1, scenario, URL_OF)).toEqual(toldRf1)
+    expect(knownRf2(toldRf2, scenario, URL_OF)).toEqual(toldRf2)
     // The product and its version, and not the rest of what the browser says of the machine.
     const long = `Mozilla/5.0 (X11; ${SECRET}) HeadlessChrome/161.0.0.0 Safari/537.36`
-    expect(publicRf1({ ...rf1, browser: long }, scenario, URL_OF)).toEqual(rf1)
+    expect(publicRf1({ ...rf1, browser: long }, scenario, URL_OF)).toEqual(toldRf1)
     expect(publicRf1({ ...rf1, error: "NO_FCP" }, scenario, URL_OF).error).toBe("NO_FCP")
     for (const build of ["1.2.3+local", null]) {
       expect(publicPage({ ...page, build }, scenario, URL_OF).build).toBe(build)
@@ -150,10 +187,11 @@ describe("evidence that leaves the measurement", () => {
       { url: `${URL_OF}?key=${SECRET}` },
       { url: `${URL_OF}#${SECRET}` },
       { lang: SECRET },
-      { title: `${expected.title} ${SECRET}` },
+      { title: `${SHOWN.title} ${SECRET}` },
       { description: SECRET },
       { canonical: `${expected.canonical}?key=${SECRET}` },
-      { headings: [expected.heading, SECRET] },
+      { headings: [SHOWN.heading, SECRET] },
+      { body: [["paragraph", SECRET]] },
       { theme: SECRET as never },
       { islands: [{ name: SECRET, hydrated: true }] },
       { contentSource: [SECRET] },
@@ -168,6 +206,8 @@ describe("evidence that leaves the measurement", () => {
         return [
           [`RF1 ${name}`, publicRf1({ ...rf1, page: other }, scenario, URL_OF)],
           [`RF2 ${name}`, publicRf2({ ...rf2, page: other }, scenario, URL_OF)],
+          // Nor when somebody writes it in a file of the measurement.
+          [`told ${name}`, knownPage({ ...proven, ...change } as PageEvidence, scenario, URL_OF)],
         ]
       }),
       ...Object.keys(rf1)
@@ -274,7 +314,7 @@ describe("evidence that leaves the measurement", () => {
       { unmeasured: [SECRET as never] },
       { inert: rf2.inert.map((entry) => ({ ...entry, type: SECRET })) },
     ].flat(2)) {
-      const act = () => publicRf2({ ...rf2, ...(change as Partial<Rf2Sample>) }, scenario, URL_OF)
+      const act = () => publicRf2({ ...rf2, ...(change as Partial<Rf2Scripts>) }, scenario, URL_OF)
       expect(act, JSON.stringify(change)).toThrow()
       expect(act).not.toThrow(SECRET)
     }
@@ -292,12 +332,12 @@ describe("evidence that leaves the measurement", () => {
         })
       ),
     }
-    expect(publicRf2({ ...rf2, ...more }, scenario, URL_OF)).toEqual(rf2)
+    expect(publicRf2({ ...rf2, ...more }, scenario, URL_OF)).toEqual(toldRf2)
   })
 
   it("has the integers of each score, and ends a sample whose score they contradict", () => {
     const told = (name: "performance" | "accessibility", value: unknown) =>
-      publicRf1({ ...rf1, [name]: value } as Rf1Sample, scenario, URL_OF)[name]
+      publicRf1({ ...rf1, [name]: value } as Rf1Capture, scenario, URL_OF)[name]
     for (const name of ["performance", "accessibility"] as const) {
       expect(told(name, null)).toBeNull()
       expect(told(name, { score: 1, points: 10_000, weight: 100, more: SECRET })).toEqual({
@@ -366,24 +406,24 @@ describe("evidence that leaves the measurement", () => {
       const [first, ...frames] = rf2.documents
       if (!first) throw new Error("no page")
       return {
-        ...rf2,
+        ...toldRf2,
         external: [...rf2.external, { ...file, ...one, ...codes, received: 1 }],
         documents: [{ ...first, asked: [...first.asked, asked] }, ...frames],
       }
     },
     inline: (one) => ({
-      ...rf2,
+      ...toldRf2,
       inline: [...rf2.inline, { position: 9, type: "module", runs: 1, ...one }],
     }),
     inert: (one) => ({
-      ...rf2,
+      ...toldRf2,
       inert: [...rf2.inert, { position: 9, type: "importmap", runs: 0, ...one }],
     }),
     "added to the page": (one) => withAdded(0, one),
     "added to a frame": (one) => withAdded(1, one),
   }
   const withAdded = (index: number, one: ReturnType<typeof measured>): Rf2Sample => ({
-    ...rf2,
+    ...toldRf2,
     documents: rf2.documents.map((document, at) =>
       at === index
         ? {
@@ -393,7 +433,12 @@ describe("evidence that leaves the measurement", () => {
         : document
     ),
   })
-  const tell = (sample: Rf2Sample) => publicRf2(sample, scenario, URL_OF)
+  /** The scripts leave the measurement and pass the last job in the same way. */
+  const tell = (sample: Rf2Sample) => {
+    const again = knownRf2(sample, scenario, URL_OF)
+    expect(publicRf2({ ...sample, page }, scenario, URL_OF)).toEqual(again)
+    return again
+  }
   const refusal = /^a script has a form that is not one$/
 
   it("has only sizes that gzip can give, wherever a script is", () => {
@@ -590,7 +635,7 @@ describe("evidence that leaves the measurement", () => {
         const external = rf2.external.map((entry, at) =>
           at === index ? { ...entry, ...change } : entry
         )
-        expect(() => tell({ ...rf2, external }), `${index}`).toThrow(refusal)
+        expect(() => tell({ ...toldRf2, external }), `${index}`).toThrow(refusal)
       }
     }
     // Another digest may have any other pair.
@@ -602,8 +647,8 @@ describe("evidence that leaves the measurement", () => {
 
   it("does not take a refused value for an expected one that looks like it", () => {
     for (const title of ["other", "[object Object]", JSON.stringify(OTHER), ""]) {
-      const named = { ...scenario, expected: { ...expected, title } }
-      const judge = (shown: Text) =>
+      const named = { ...scenario, expected: { ...expected, title: proofOfText("title", title) } }
+      const judge = (shown: unknown) =>
         problemsOf({
           plan: { rf1: [], rf2: [named], absences: [] },
           bases: { static: "", real: "http://127.0.0.1:1", test: "" },
@@ -611,7 +656,7 @@ describe("evidence that leaves the measurement", () => {
           rf1: [],
           rf2: [
             publicRf2(
-              { ...rf2, missing: [], unmeasured: [], page: { ...page, title: shown } },
+              { ...rf2, missing: [], unmeasured: [], page: { ...page, title: shown as string } },
               named,
               URL_OF
             ),
@@ -638,5 +683,203 @@ describe("evidence that leaves the measurement", () => {
       expect(publicEnvironment({ ...known, [name]: SECRET })).toEqual({ ...known, [name]: OTHER })
     }
     expect(publicEnvironment({ ...known, [SECRET]: SECRET })).toEqual(known)
+  })
+})
+
+describe("texts that the plan expects, once they leave the measurement", () => {
+  const TEXTS = {
+    title: `${SECRET} title`,
+    description: `${SECRET} description`,
+    heading: `${SECRET} heading`,
+  }
+  const { title, description, heading } = TEXTS
+  const synthetic = planOf({ real: PAGES, test: PAGES }, messagesOf(TEXTS))
+  const own = synthetic.rf2.find(({ id }) => id === scenario.id)
+  if (!own) throw new Error("no scenario")
+  /** What a browser reads in the right page. */
+  const right: PageState = { ...page, title, description, headings: [heading] }
+  const problemsWith = (change: Partial<PageState> = {}) => {
+    const captured = { ...rf2, missing: [], unmeasured: [], page: { ...right, ...change } }
+    return problemsOf({
+      plan: { rf1: [], rf2: [own], absences: [] },
+      bases: { static: "", real: "http://127.0.0.1:1", test: "" },
+      builds: { static: "", real: BUILD, test: "" },
+      rf1: [],
+      rf2: [publicRf2(captured, own, URL_OF)],
+      rum: [],
+    }).filter((problem) => /title|description|heading/.test(problem))
+  }
+
+  it("are not in a sample that has the right ones", () => {
+    const samples = {
+      RF1: publicRf1({ ...rf1, page: right }, own, URL_OF),
+      RF2: publicRf2({ ...rf2, page: right }, own, URL_OF),
+    }
+    // Only whether each one has them, so that a failure here does not write them either.
+    const written = Object.entries(samples).filter(([, sample]) =>
+      JSON.stringify(sample).includes("SENTINEL")
+    )
+    expect(written.map(([name]) => name)).toEqual([])
+  })
+
+  it("are approved when they are right, and each other one is refused by its field", () => {
+    expect(problemsWith()).toEqual([])
+    const wrong: [Partial<PageState>, string][] = [
+      ...[description, heading, title.slice(0, -1), `${title} `, title.toLowerCase(), ""].map(
+        (other): [Partial<PageState>, string] => [{ title: other }, "title is"]
+      ),
+      ...[title, heading, description.slice(1), null].map((other): [Partial<PageState>, string] => [
+        { description: other },
+        "description is",
+      ]),
+      // The same text as one heading, as two of them and in other parts.
+      ...[
+        [],
+        [heading, heading],
+        [heading, ""],
+        [heading.slice(0, 9), heading.slice(9)],
+        [title],
+      ].map((headings): [Partial<PageState>, string] => [{ headings }, "visible headings are"]),
+    ]
+    for (const [change, field] of wrong) {
+      const end = field.endsWith("are") ? "ones" : "one"
+      expect(problemsWith(change), JSON.stringify(change)).toEqual([
+        `RF2 real home en light: the ${field} not the expected ${end}`,
+      ])
+    }
+  })
+
+  it("are not proven by a page that shows their digest, in any form", () => {
+    const planned = new Set(JSON.stringify(own.expected).match(/[0-9a-f]{64}/g))
+    const plain = Object.values(TEXTS).map((text) =>
+      createHash("sha256").update(text).digest("hex")
+    )
+    for (const sha256 of [...planned, ...plain]) {
+      for (const shown of [
+        sha256,
+        `sha256:${sha256}`,
+        JSON.stringify({ sha256 }),
+        JSON.stringify(OTHER),
+        // What only the measurement itself may write.
+        { sha256 } as never,
+      ]) {
+        const said = publicPage(
+          { ...right, title: shown, description: shown, headings: [shown] },
+          own,
+          URL_OF
+        )
+        expect([said.title, said.description, ...said.headings]).toEqual([OTHER, OTHER, OTHER])
+      }
+    }
+    // There is one of each text, so the ones of the plan were really shown.
+    expect(planned.size).toBeGreaterThanOrEqual(3)
+  })
+})
+
+describe("body of a page that has one", () => {
+  const RESULT = `${SECRET} result`
+  const BODY: PageBody = [
+    ["paragraph", "Summary."],
+    ["item", "one", "2024-03", "", RESULT],
+    ["item", "two", "2023", "2024", "Another result."],
+  ]
+  const [summary = [], one = [], two = []] = BODY
+  const about = { en: "/about", "pt-BR": "/pt-br/sobre" }
+  const pages: SitePages = { ...PAGES, about }
+  const { rf2: scenarios } = planOf({ real: pages, test: pages }, messagesOf(SHOWN), {
+    ...EXPECTATIONS,
+    about: { heading: "home.heading", islands: ["ThemeToggle"], body: () => BODY },
+  })
+  const own = scenarios.find(({ id }) => id === "real about en light")
+  if (!own) throw new Error("no scenario")
+  const url = "http://127.0.0.1:1/about"
+  /** The right page, with whatever a browser, or somebody else, gives as its body. */
+  const captured = (body: unknown): PageState => ({
+    ...{ ...page, url, canonical: own.expected.canonical, body: body as PageBody },
+  })
+  const problemsOfPage = (told: PageEvidence) =>
+    problemsOf({
+      plan: { rf1: [], rf2: [own], absences: [] },
+      bases: { static: "", real: "http://127.0.0.1:1", test: "" },
+      builds: { static: "", real: BUILD, test: "" },
+      rf1: [],
+      rf2: [{ ...toldRf2, id: own.id, missing: [], unmeasured: [], page: told }],
+      rum: [],
+    }).filter((problem) => /: the (?!RUM|way)/.test(problem))
+  const refused = ["RF2 real about en light: the body is not the expected one"]
+  const right = publicPage(captured(BODY), own, url)
+
+  it("is proven by what was read, and does not leave", () => {
+    expect(right.body).toEqual(proofOfBody(BODY))
+    expect(problemsOfPage(right)).toEqual([])
+    expect(JSON.stringify([own, right]).includes("SENTINEL")).toBe(false)
+    expect(knownPage(right, own, url)).toEqual(right)
+  })
+
+  it("is refused when it is absent or another one, however right the heading is", () => {
+    const { sha256 } = proofOfBody(BODY)
+    const wrong: Record<string, unknown> = {
+      "not read": null,
+      absent: undefined,
+      empty: [],
+      "an empty part": [...BODY, []],
+      blank: [["paragraph", " "]],
+      "without a part": [summary, one],
+      "with one more part": [...BODY, ["paragraph", "More."]],
+      "a part twice": [summary, one, one, two],
+      "in another order": [summary, two, one],
+      "with the texts in another order": [summary, one.toReversed(), two],
+      "cut short": [summary, [...one.slice(0, -1), RESULT.slice(0, -1)], two],
+      "with two texts in one": [summary, ["item", "one2024-03", "", RESULT], two],
+      "with a text in two": [["paragraph", "Sum", "mary."], one, two],
+      "with a text of another part": [["paragraph", "Summary.", "item"], one.slice(1), two],
+      "of another kind": [["quote", "Summary."], one, two],
+      "in a single part": [BODY.flat()],
+      "one text": JSON.stringify(BODY),
+      // What only the plan or the measurement may write, sent by the page.
+      "its proof": { sha256 },
+      "its digest": [["paragraph", sha256]],
+      "the word of the plan for the home": HEADING_ONLY,
+      "the mark of another value": OTHER,
+    }
+    for (const [name, body] of Object.entries(wrong)) {
+      const told = publicPage(captured(body), own, url)
+      expect(told.body, name).toEqual(body === null || body === undefined ? null : OTHER)
+      expect(told.headings, name).toEqual([own.expected.heading])
+      expect(problemsOfPage(told), name).toEqual(refused)
+      // The last job takes it as it is, and refuses it for the same reason.
+      expect(knownPage(told, own, url), name).toEqual(told)
+    }
+  })
+
+  it("is only taken by the last job with the proof of its own plan", () => {
+    const { title } = own.expected
+    const without = Object.fromEntries(Object.entries(right).filter(([name]) => name !== "body"))
+    const files: Record<string, unknown> = {
+      "the word of the plan for the home": { ...right, body: HEADING_ONLY },
+      "another digest": { ...right, body: { sha256: "0".repeat(64) } },
+      "the proof of another field": { ...right, body: title },
+      "the digest alone": { ...right, body: proofOfBody(BODY).sha256 },
+      "one more field": { ...right, body: { ...proofOfBody(BODY), more: SECRET } },
+      "the body itself": { ...right, body: BODY },
+      absent: without,
+    }
+    for (const [name, file] of Object.entries(files)) {
+      const again = knownPage(file as PageEvidence, own, url)
+      expect(again, name).not.toEqual(right)
+      expect(isDeepStrictEqual(again, file), name).toBe(false)
+      expect(problemsOfPage(file as PageEvidence), name).toEqual(refused)
+    }
+  })
+
+  it("is not asked of the home, whatever the page sends", () => {
+    for (const body of [null, BODY, HEADING_ONLY, { sha256: "0".repeat(64) }]) {
+      const told = publicPage({ ...page, body: body as PageBody }, scenario, URL_OF)
+      expect(told).toEqual(proven)
+    }
+    for (const body of [null, undefined, OTHER, { sha256: "0".repeat(64) }]) {
+      const file = { ...proven, body } as PageEvidence
+      expect(isDeepStrictEqual(knownPage(file, scenario, URL_OF), file)).toBe(false)
+    }
   })
 })

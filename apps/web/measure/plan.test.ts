@@ -11,7 +11,8 @@ import { emptyContent, profileText } from "../src/test/content.ts"
 import { readTestContent } from "../src/test/test-content.ts"
 import { currentPlan, readMessages } from "./current-plan.ts"
 import { failureOf, MeasurementError } from "./failures.ts"
-import { EXPECTATIONS, planOf, rumScenarios, RUNS, surfacePlan } from "./plan.ts"
+import { EXPECTATIONS, type Messages, planOf, rumScenarios, RUNS, surfacePlan } from "./plan.ts"
+import { HEADING_ONLY, proofOfText } from "./proofs.ts"
 
 const NOW = new Date("2026-12-29T12:00:00Z")
 const REAL = sitePages(parseContent(emptyContent(), NOW))
@@ -110,13 +111,14 @@ describe("plan of the measurements (CA-35, CA-40)", () => {
       expect(path).toBe(locale === "en" ? "/" : "/pt-br")
       expect(expected).toMatchObject({
         lang: locale,
-        heading: "Alfredo - Portfolio",
+        heading: proofOfText("heading", "Alfredo - Portfolio"),
+        body: HEADING_ONLY,
         canonical: `https://alfredopetri.dev.br${path}`,
         islands: ["ThemeToggle"],
         contentSource: surface === "test" ? ["test"] : [],
       })
     }
-    expect(new Set(rf1.map(({ expected }) => expected.description)).size).toBe(2)
+    expect(new Set(rf1.map(({ expected }) => expected.description.sha256)).size).toBe(2)
   })
 
   it("records an absence from the content, for each surface and language", () => {
@@ -133,7 +135,10 @@ describe("plan of the measurements (CA-35, CA-40)", () => {
     expect(() => planOf(pages, MESSAGES)).toThrow(/about has no expectation/)
     const { rf1, rf2, absences } = planOf(pages, MESSAGES, {
       ...EXPECTATIONS,
-      about: { heading: "nav.about", islands: ["ThemeToggle"] },
+      about: {
+        ...{ heading: "nav.about", islands: ["ThemeToggle"] },
+        body: () => [["paragraph", "A text."]],
+      },
     })
     const reason = "no content in this language"
     expect(absences).toEqual([
@@ -157,6 +162,132 @@ describe("plan of the measurements (CA-35, CA-40)", () => {
     expect(() =>
       planOf({ real: { ...REAL, contact: { en: "/contact" } }, test: TEST }, MESSAGES)
     ).toThrow(/test content has no contact in en/)
+  })
+})
+
+describe("texts that the plan expects", () => {
+  const SECRET = "SENTINEL-2f8c41"
+  const LOCALES = ["en", "pt-BR"] as const
+  const FIELDS = ["title", "description", "heading"] as const
+  type Texts = Record<(typeof FIELDS)[number], string>
+  const textsOf = (locale: string): Texts => ({
+    title: `${SECRET} title in ${locale}`,
+    description: `${SECRET} description in ${locale}`,
+    heading: `${SECRET} heading in ${locale}`,
+  })
+  const messagesOf = (texts: (locale: string) => Texts): Messages => {
+    const [en, ptBr] = LOCALES.map((locale) => {
+      const { title, description, heading } = texts(locale)
+      return { metadata: { title, description }, home: { heading } }
+    })
+    return { en, "pt-BR": ptBr }
+  }
+  const planWith = (texts: (locale: string) => Texts) =>
+    planOf({ real: REAL, test: TEST }, messagesOf(texts))
+  const scenariosWith = (texts: (locale: string) => Texts) => {
+    const { rf1, rf2 } = planWith(texts)
+    return [...rf1, ...rf2]
+  }
+
+  it("are not in it, because a rehearsal writes the whole plan", () => {
+    // Only whether it has them, so that a failure here does not write them either.
+    expect(JSON.stringify(planWith(textsOf)).includes(SECRET)).toBe(false)
+  })
+
+  it("are told by a digest of each one", () => {
+    const digests = scenariosWith(textsOf).map(
+      ({ expected }) => new Set(JSON.stringify(expected).match(/[0-9a-f]{64}/g)).size
+    )
+    expect(digests.filter((count) => count < FIELDS.length)).toEqual([])
+  })
+
+  it("change only the pages of their language, each of them", () => {
+    const before = scenariosWith(textsOf)
+    for (const locale of LOCALES) {
+      for (const field of FIELDS) {
+        const after = scenariosWith((own) =>
+          own === locale ? { ...textsOf(own), [field]: "Another" } : textsOf(own)
+        )
+        for (const [index, scenario] of before.entries()) {
+          if (scenario.locale === locale) expect(after[index]).not.toEqual(scenario)
+          else expect(after[index]).toEqual(scenario)
+        }
+      }
+    }
+  })
+
+  it("are told apart by their field, also when they are the same", () => {
+    const same = { title: "Same", description: "Same", heading: "Same" }
+    for (const { id, expected } of scenariosWith(() => same)) {
+      const told = FIELDS.map((field) => JSON.stringify(expected[field]))
+      expect(new Set(told).size, id).toBe(FIELDS.length)
+    }
+  })
+
+  it("cannot be blank, which would approve a page that shows nothing", () => {
+    const keys = {
+      title: "metadata.title",
+      description: "metadata.description",
+      heading: "home.heading",
+    }
+    const told = LOCALES.flatMap((locale) =>
+      FIELDS.flatMap((field) =>
+        ["", " ", "\n\t"].map((blank) => {
+          try {
+            planWith((own) => (own === locale ? { ...textsOf(own), [field]: blank } : textsOf(own)))
+          } catch (error) {
+            return failureOf(error)
+          }
+          return `planned with a blank ${keys[field]} in ${locale}`
+        })
+      )
+    )
+    expect(told).toEqual(
+      LOCALES.flatMap((locale) =>
+        FIELDS.flatMap((field) => Array(3).fill(`no message ${keys[field]} in ${locale}`))
+      )
+    )
+  })
+
+  const about = { en: "/about", "pt-BR": "/pt-br/sobre" }
+  const planWithBody = (body: unknown) =>
+    planOf({ real: { ...REAL, about }, test: { ...TEST, about } }, MESSAGES, {
+      ...EXPECTATIONS,
+      about: { heading: "nav.about", islands: ["ThemeToggle"], body: body as never },
+    })
+
+  it("are not enough for a page other than the home, which has to say its body too", () => {
+    // Also with what the plan of the home says, or with a proof that nobody made from a content.
+    for (const body of [undefined, HEADING_ONLY, { sha256: "0".repeat(64) }]) {
+      expect(() => planWithBody(body)).toThrow(MeasurementError)
+      expect(() => planWithBody(body)).toThrow(/^the page about has no body in the plan$/)
+    }
+    // One that shows nothing would be equal to the one of an empty page.
+    for (const body of [null, [], [[]], [["paragraph"]], [["paragraph", " "]], [["a", "b"], []]]) {
+      expect(() => planWithBody(() => body)).toThrow(/^the page about has no body in en$/)
+    }
+  })
+
+  it("come with the body of each source and language, only as a digest", () => {
+    const asked: string[] = []
+    const { rf1, rf2 } = planWithBody((source: string, locale: string) => {
+      asked.push(`${source} ${locale}`)
+      return [["paragraph", `${SECRET} of ${source} in ${locale}`]]
+    })
+    expect(new Set(asked)).toEqual(new Set(["real en", "real pt-BR", "test en", "test pt-BR"]))
+    expect(JSON.stringify([rf1, rf2]).includes(SECRET)).toBe(false)
+    const bodies = new Map(
+      [...rf1, ...rf2]
+        .filter(({ route }) => route === "about")
+        .map(({ surface, locale, expected }) => [`${surface} ${locale}`, expected.body])
+    )
+    expect(bodies.size).toBe(6)
+    // The static build has the content of the site.
+    for (const locale of LOCALES) {
+      expect(bodies.get(`static ${locale}`)).toEqual(bodies.get(`real ${locale}`))
+    }
+    const digests = [...bodies.values()].map((body) => JSON.stringify(body))
+    expect(new Set(digests).size).toBe(4)
   })
 })
 
@@ -391,23 +522,24 @@ describe("content that the plan cannot read", () => {
       Object.fromEntries(
         currentPlan(app).rf1.map(({ locale, expected }) => [locale, expected.heading])
       )
+    const headingOf = (text: string) => proofOfText("heading", text)
     const before = headingsOf()
     expect([headingsOf(one), headingsOf(two)]).toEqual([before, before])
     withText(one, "en", "home.heading", "One")
     withText(two, "pt-BR", "home.heading", "Dois")
     // In turns, so that what one of them read is not what the next one has.
     for (let turn = 0; turn < 2; turn++) {
-      expect(headingsOf(one)).toEqual({ ...before, en: "One" })
-      expect(headingsOf(two)).toEqual({ ...before, "pt-BR": "Dois" })
+      expect(headingsOf(one)).toEqual({ ...before, en: headingOf("One") })
+      expect(headingsOf(two)).toEqual({ ...before, "pt-BR": headingOf("Dois") })
       expect(headingsOf()).toEqual(before)
     }
     withText(one, "en", "home.heading", "Another")
-    expect(headingsOf(one)).toEqual({ ...before, en: "Another" })
+    expect(headingsOf(one)).toEqual({ ...before, en: headingOf("Another") })
     // A failure stays neither.
     withText(one, "en", "home.heading")
     expect(() => currentPlan(one)).toThrow("no message home.heading in en")
     withText(one, "en", "home.heading", "One")
-    expect(headingsOf(one)).toEqual({ ...before, en: "One" })
+    expect(headingsOf(one)).toEqual({ ...before, en: headingOf("One") })
   })
 
   it("is not mixed with a plan that the pages themselves do not allow, which says what is missing", () => {

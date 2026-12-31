@@ -1,21 +1,30 @@
-import type { Text } from "./evidence.ts"
+/**
+ * What a page shows besides its heading, as a person sees it: each part in its place, with its kind first and
+ * its texts after it, so that no two bodies are the same once they are written.
+ */
+export type PageBody = readonly (readonly string[])[]
 
-/** What a page shows when it was measured. Outside the measurement, only as evidence.ts tells it. */
+/**
+ * What a page shows when it was measured, as the browser read it: each text is only a text, whatever it looks
+ * like. Outside the measurement, only as evidence.ts tells it.
+ */
 export interface PageState {
-  readonly url: Text
+  readonly url: string
   readonly status: number
   readonly redirects: number
-  readonly lang: Text
-  readonly title: Text
-  readonly description: Text | null
-  readonly canonical: Text | null
+  readonly lang: string
+  readonly title: string
+  readonly description: string | null
+  readonly canonical: string | null
   /** Only the headings that a person would see. */
-  readonly headings: readonly Text[]
-  readonly theme: Text
-  readonly islands: readonly { readonly name: Text; readonly hydrated: boolean }[]
-  readonly contentSource: readonly Text[]
+  readonly headings: readonly string[]
+  /** `null` when nothing read it, which refuses any page that has to show one. */
+  readonly body: PageBody | null
+  readonly theme: string
+  readonly islands: readonly { readonly name: string; readonly hydrated: boolean }[]
+  readonly contentSource: readonly string[]
   /** The version and the commit of the build, without which the RUM does not start. */
-  readonly build: Text | null
+  readonly build: string | null
   /** Tags of the RUM client, which the default build does not have. */
   readonly rum: number
 }
@@ -42,6 +51,8 @@ export function readPageState(): PageState {
           heading.getBoundingClientRect().height > 0
       )
       .map((heading) => heading.innerText),
+    // The home has none yet. The first page with a body has to be read here, in this same visit.
+    body: null,
     theme: document.documentElement.classList.contains("dark") ? "dark" : "light",
     islands: [...document.querySelectorAll("astro-island")].map((island) => ({
       name: island.getAttribute("component-export") ?? "",

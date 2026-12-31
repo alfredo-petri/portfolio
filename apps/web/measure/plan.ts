@@ -10,6 +10,17 @@ import {
   type SitePages,
 } from "../src/i18n/routes.ts"
 import { MeasurementError } from "./failures.ts"
+import type { PageBody } from "./page-state.ts"
+import {
+  HEADING_ONLY,
+  type HeadingOnly,
+  isBlank,
+  isBody,
+  isProof,
+  type Proof,
+  proofOfBody,
+  proofOfText,
+} from "./proofs.ts"
 
 /** The build without an adapter, and the two images. */
 export type Surface = "static" | "real" | "test"
@@ -24,6 +35,8 @@ interface Expectation {
   /** The name of its message. */
   readonly heading: string
   readonly islands: readonly string[]
+  /** Only the home may have nothing but its heading. Any other page says what it shows of each content. */
+  readonly body: HeadingOnly | ((source: "real" | "test", locale: Locale) => PageBody)
 }
 
 export interface Scenario {
@@ -35,10 +48,11 @@ export interface Scenario {
   readonly theme: Theme
   readonly expected: {
     readonly lang: Locale
-    readonly title: string
-    readonly description: string
+    readonly title: Proof
+    readonly description: Proof
     readonly canonical: string
-    readonly heading: string
+    readonly heading: Proof
+    readonly body: Proof | HeadingOnly
     readonly islands: readonly string[]
     readonly contentSource: readonly string[]
   }
@@ -73,8 +87,25 @@ const message = (messages: Messages, locale: Locale, key: string): string => {
         typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined,
       messages[locale]
     )
-  if (typeof text !== "string") throw new MeasurementError(`no message ${key} in ${locale}`)
+  if (typeof text !== "string" || isBlank(text)) {
+    throw new MeasurementError(`no message ${key} in ${locale}`)
+  }
   return text
+}
+
+const bodyOf = (
+  route: RouteId,
+  { body }: Expectation,
+  surface: Surface,
+  locale: Locale
+): Proof | HeadingOnly => {
+  if (typeof body !== "function") {
+    if (route === "home" && !isProof(body)) return body
+    throw new MeasurementError(`the page ${route} has no body in the plan`)
+  }
+  const shown = body(surface === "test" ? "test" : "real", locale)
+  if (!isBody(shown)) throw new MeasurementError(`the page ${route} has no body in ${locale}`)
+  return proofOfBody(shown)
 }
 
 /**
@@ -82,7 +113,7 @@ const message = (messages: Messages, locale: Locale, key: string): string => {
  * commands that only need the list of the tests load this file too.
  */
 export const EXPECTATIONS: Readonly<Partial<Record<RouteId, Expectation>>> = {
-  home: { heading: "home.heading", islands: ["ThemeToggle"] },
+  home: { heading: "home.heading", islands: ["ThemeToggle"], body: HEADING_ONLY },
 }
 
 /**
@@ -118,10 +149,14 @@ export const planOf = (
           theme,
           expected: {
             lang: locale,
-            title: message(messages, locale, "metadata.title"),
-            description: message(messages, locale, "metadata.description"),
+            title: proofOfText("title", message(messages, locale, "metadata.title")),
+            description: proofOfText(
+              "description",
+              message(messages, locale, "metadata.description")
+            ),
             canonical: new URL(path, CANONICAL_ORIGIN).href,
-            heading: message(messages, locale, expectation.heading),
+            heading: proofOfText("heading", message(messages, locale, expectation.heading)),
+            body: bodyOf(route, expectation, surface, locale),
             islands: expectation.islands,
             contentSource: surface === "test" ? ["test"] : [],
           },
