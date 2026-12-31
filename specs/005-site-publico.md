@@ -63,7 +63,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RG3 | O alternador é um link com `lang` e `hreflang` na mesma posição ordinal do foco nativo nos dois idiomas, mesmo com menus de tamanhos diferentes (002, CA-10). Com equivalente, leva a ele. Sem equivalente, leva à lista do blog (artigo) ou à Home do outro idioma e diz o destino. Só avisa que falta tradução em página publicada sem equivalente. | banco, navegador |
 | RG4 | Perfil, experiência, projetos e configuração do site ficam em `apps/web/content/`, fora de `src/`, validados com Zod no build. Arquivo inválido, ID repetido, slug repetido no mesmo idioma, URL fora de `https:`/`mailto:` ou chave desconhecida falham o build com o caminho do campo. Chaves desconhecidas são contadas no caminho do objeto, sem o nome, e a posição delas é omitida se for incerta. Propriedade repetida no mesmo objeto JSON também falha, inclusive com nomes que só ficam iguais depois de decodificar os escapes: a mensagem traz arquivo, linha e coluna da aspa de abertura de cada ocorrência posterior à primeira, sem nome, valor ou ordem no objeto. A mesma chave em objetos distintos é válida. | Node |
 | RG5 | Ausência de conteúdo localizado não é erro. Sem os [insumos mínimos](#insumos-para-publicação), a página estática desse idioma não é gerada, fica fora da navegação, sitemap e `hreflang`, e responde `404`. A Home segue RG7, o blog segue a tabela de estados e Contato segue RC1. O build lista as ausências sem publicar texto provisório. | Node |
-| RG6 | Toda string de interface nova entra nos dois catálogos tipados. | Node |
+| RG6 | Toda string de interface nova entra nos dois catálogos tipados. O H1 da Home e os títulos, descrições e identidade usados em SEO ficam fora deles, nos [textos de SEO por origem](#textos-de-seo-por-origem) (P4b). | Node |
 | RG7 | As páginas atuais continuam iguais até haver conteúdo: sem ele, a Home mantém o título de hoje. | Node |
 | RG8 | A CI não depende de conteúdo pessoal. Uma segunda imagem da web, com conteúdo fictício e o mesmo código, serve aos testes e às medições, e não pode ser publicada ([imagens](#imagem-real-e-imagem-de-teste)). | Node, Docker |
 
@@ -227,6 +227,7 @@ O conteúdo de `content/` é compilado, e a imagem de release só inclui materia
 | | Imagem real | Imagem de teste |
 | --- | --- | --- |
 | Conteúdo estático | `content/` | `apps/web/test/content/`: fixo, inventado, nos dois idiomas, com 12 projetos |
+| [Textos de SEO](#textos-de-seo-por-origem) (P4b) | `apps/web/seo/` | `apps/web/test/seo/`: inventados, com o mesmo contrato |
 | O que prova | E2E da P3, rotas, sockets, cabeçalhos, encerramento, blog e Home com artigos no banco; RF1 e RF2 nas páginas existentes; RF3 | Páginas com conteúdo, formulário, acessibilidade, RF1 e RF2 em toda a matriz implementada |
 | Vai para release | Sim | Nunca |
 
@@ -245,6 +246,7 @@ Por rota, idioma e estado equivalente (mesmas ilhas, tema e RUM), comparar o con
 | Artigos, revisões, slugs, SEO, categorias, tags | Scriptum | `getPublished`, `listPublished`, `listTerms` com `scope: "public"` |
 | Tipo e imagem social do artigo | Revisão do Scriptum no idioma | O host valida `Content.metadata` como `{ type: PostType; socialImageAlt?: string }` e o par `seo.imageMediaKey` + `metadata.socialImageAlt` ao gravar, publicar e ler. Ver [porta](#portas-editoriais) e [Markdown](#arquivo-do-artigo) |
 | Perfil, experiência, projetos, canais | `apps/web/content/*.json` | Sem tabela na P4. A P5 decide se vão para o banco, junto da tela que os edita |
+| H1 da Home, títulos, descrições e identidade de SEO das páginas estáticas | `apps/web/seo/{en,pt-BR}.json` a partir da P4b; até a ativação, os catálogos de interface | Só do build, por origem e idioma. Ver [contrato](#textos-de-seo-por-origem) |
 | Dimensão da imagem | Chave do objeto | O Scriptum guarda a dimensão, mas não a devolve na leitura pública |
 | Prova editorial vigente | Equipamento do operador e [inventário independente](#cópia-pelo-operador) | O host guarda estado de trabalho; nem ele nem o backup do banco decidem a versão vigente |
 
@@ -521,6 +523,65 @@ Pré-renderizar as variantes estáticas necessárias no build Node e guardá-las
 Para foto e compartilhamento, validar caminhos canônicos sob `site/` desde P4a; recusar `blog/`, `retired/`, segmentos vazios ou relativos, escapes e aliases. Na P4m, `content-media`, corpo e par social do artigo só aceitam chaves estritas de RM3, mesmo se o registro do banco disser o contrário.
 
 O repositório é público: aplicar os [critérios editoriais](#insumos-para-publicação) antes de versionar, inclusive para campos compartilhados. O Tailwind não varre `content/`, para o texto não alterar o CSS.
+
+### Textos de SEO por origem
+
+**Aprovado para a P4b; ainda não implementado.** Hoje `home.heading`, `metadata.title` e `metadata.description` ficam nos catálogos de interface, iguais na imagem real e na de teste. Isso vale até a [ativação conjunta](#ativação-dos-textos-de-seo).
+
+**Motivo:** títulos, descrições e identidade são conteúdo do site, não interface. Nos catálogos, a imagem de teste levaria os textos reais, e a CI dependeria deles, contra RG8.
+
+```ts
+// Real: apps/web/seo/{en,pt-BR}.json. Teste: apps/web/test/seo/{en,pt-BR}.json.
+type SeoFile = {
+  locale: Locale // o idioma do nome do arquivo
+  home: { heading: string; title: string; description: string }
+}
+```
+
+- **Um arquivo por idioma, dois por origem.** Os quatro têm o mesmo contrato fechado. Não são um quinto arquivo de `content/`: `SiteContent`, os quatro JSON, seus hashes e a montagem deles não mudam.
+- **Sem mudança para o visitante:** a migração leva os três textos atuais de cada idioma sem alterar um byte. `home.title` continua sendo também o nome do site em `og:site_name`, no `WebSite` da Home e no rodapé. Nas próximas páginas, o título da página e o nome do site são valores separados.
+- **O que fica nos catálogos:** navegação, tema, idioma, acessibilidade, 404 e H1 genéricos, como "Experiência". As três chaves saem de lá na ativação, sem cópia nem valor de reserva.
+- **Sem empréstimo:** nada passa de um idioma, origem ou página para outro, nem do H1 para o título. Esses textos não publicam página: a disponibilidade continua só em RG5.
+- **Fora deste contrato:** título e descrição de Sobre e Experiência e a identidade de `Person`. Cada um entra com a sua página, por emenda aprovada que defina campos, obrigatoriedade e ausência. Até lá, chave desconhecida reprova.
+
+**Validação.** Os dois idiomas são obrigatórios. Recusar arquivo ausente ou ilegível, sintaxe inválida, tipo errado, campo ausente ou em branco, `locale` diferente do nome do arquivo, chave desconhecida e propriedade repetida no mesmo objeto, inclusive por escape, nos termos de RG4. A repetição é procurada no texto, logo depois da sintaxe e antes de usar qualquer valor. Texto aceito não é aparado nem normalizado: aspas, HTML e `</script>` são válidos e cabe a cada saída escapá-los.
+
+**Um leitor, duas mensagens.** Build e [plano das medições](#8-matriz-de-testes) usam a mesma função pura, sem pacotes instalados e sem Zod, porque o job `ci` julga sem instalar nada.
+
+| Quem lê | O que a recusa diz |
+| --- | --- |
+| Build | Arquivo do idioma e linha e coluna, na sintaxe e em cada repetição; ou o caminho de campos conhecidos. Chaves desconhecidas só em quantidade. Todos os problemas dos dois arquivos de uma vez |
+| Plano | Só origem, idioma e, no máximo, um campo do contrato |
+
+Nenhuma das duas repete valor, nome de chave desconhecida, caminho do sistema ou mensagem do parser, nem guarda a causa.
+
+**Procedência.** O build lê sempre `apps/web/seo/`, e `WEB_CONTENT=test` continua sendo a única declaração de massa de teste.
+
+| Build | Como a origem é provada |
+| --- | --- |
+| Real em cópia (Docker) | Novo argumento interno `WEB_SEO_SHA256`: SHA-256 dos dois arquivos no commit, em ordem fixa, calculados **antes** da cópia. Obrigatório nesse alvo |
+| Real no próprio checkout (Vercel, local) | Sem variável, como em `content/`. Recusa a sentinela da massa de teste |
+| Teste | Os dois arquivos iguais aos hashes versionados da massa fictícia, em manifesto separado do de `content/`. `WEB_SEO_SHA256` é proibido nesse alvo: presente, o build para |
+
+- **Contexto próprio:** o alvo de teste recebe `apps/web/test/seo/` por um segundo contexto nomeado, `web-test-seo`, montado somente leitura sobre `apps/web/seo/`. O `.dockerignore` exclui `apps/web/test/seo/` do contexto comum, e nunca `apps/web/seo/`, de que o build real precisa. No lugar do contexto há um estágio vazio: sem ele, o build para. O contexto `web-test-content` não é ampliado.
+- **Consumo conferido:** as páginas precisam ser geradas dos mesmos bytes que a configuração validou, arquivo por arquivo. Mistura, troca no caminho ou arquivo validado e não usado reprovam.
+- **Só na geração:** os textos saem apenas no HTML. Não entram em JavaScript de cliente ou servidor, CSS, mapas, `pages.json`, logs ou configuração em execução. O Tailwind não varre as duas pastas. Vale enquanto as páginas são estáticas: antes de a P4i gerar a Home sob demanda no Node, uma emenda define como esses textos chegam ao servidor, com a mesma prova de origem.
+- **Limite:** o contexto do build de teste ainda contém os arquivos versionados do site em etapas intermediárias, cobertos pela montagem. A garantia é sobre os artefatos e as camadas da imagem final.
+
+**Medições.** O plano lê páginas e textos em pares da mesma origem: estático e real usam a real; teste usa a de teste. O formato das partes não muda: títulos, descrições e H1 já saem só como resumo digital.
+
+- **O que o resumo prova:** que a página mostrou o texto esperado naquele campo. Ele não autentica a origem: dois textos iguais têm o mesmo resumo, e isso não é divergência.
+- **O que prova origem e idioma:** a [procedência](#textos-de-seo-por-origem) conferida no build, o cenário do plano, a marca de conteúdo, o idioma e o endereço da página. Uma amostra invertida reprova pelo texto quando os textos diferem, como nas sentinelas, e por esses metadados em qualquer caso.
+
+**Não mudam:** API, RUM, `SiteContent`, rotas, sitemap, orçamentos, descritor, manifestos, OCI, imagens publicadas e configuração em execução. `WEB_SEO_SHA256` é só do build e não leva texto nem segredo.
+
+#### Ativação dos textos de SEO
+
+1. **Leitor puro:** função, contrato e testes com textos inventados em memória. Nada o usa, e o site continua lendo os catálogos.
+2. **Ativação, em um só conjunto:** os quatro arquivos, a remoção das três chaves, as páginas, a prova de origem e consumo, o plano, o Dockerfile, o `.dockerignore`, os scripts de build (`docker buildx build` e Bake) e os testes que copiam o aplicativo. Metade disso deixaria textos em dois lugares ou uma imagem com origem misturada. No mesmo conjunto, a medição passa a ler o que o DOM guarda: `document.title` apara e junta espaços, então preferir o `textContent` de `<title>` e documentar a normalização do HTML que ainda for necessária. O leitor não muda por isso.
+3. **Sobre e Experiência:** só depois da ativação, com a emenda de cada página. Nenhum texto real novo é versionado antes de a prova bidirecional de CA-48 passar.
+
+A reversão é do conjunto inteiro, porque o passo 2 não muda dados persistidos, URLs nem formato de release.
 
 ### Portas editoriais
 
@@ -841,6 +902,7 @@ Separar as naturezas por arquivo e distribuir a prova pelas fatias que entregam 
 | CA-45 | T41 no Compose anterior e com slot promovido pela CLI, outro drenando, órfão e reinício. Disputar manutenção com CLI, timers e jobs; simular inspeção falha, queda e reboot. Sem prova, nenhuma exportação final. Com prova, testar as [duas ordens da retirada](#ciclos-de-ca-28-e-ca-46). Tentar confirmar eliminação nos dois slots após o lote e até o isolamento: nada confirma, o worker não volta e nenhuma mensagem eliminada reaparece. Conferir cobertura, backup final e restauração. Mesmo com origem perdida desde o início e sem exportação, barrar partida e exigir saída de job de mídia sem sessão; despachos anteriores seguem CA-47 | RD4, RD9, RD11 | P4p, P4m | banco, Docker |
 | CA-46 | Interromper abandono antes e depois de `leave_host`, na subida da origem e após limpar o bloqueio. Com origem que não sobe, encadear A → B → C, queda antes e depois de cada transferência e novo abandono. Reconciliar o ID efetivo sem intervalo livre, recusar roteiro antigo, bloqueio alheio e identidade trocada. Exercitar [perda da VPS e fronteira de `$DONE`](#ciclos-de-ca-28-e-ca-46) em T31/T41 e as duas topologias de CA-45 na parada | RD9 | P4p | Node, banco, Docker |
 | CA-47 | Recusar remoção de foto e imagem social `site/` antes de despachar. Reter `DELETE` após despacho, perder a sessão, restaurar backup anterior. Mesmo com `HEAD` positivo, `publish` e `open` recusam a referência e `review` aponta a pendência. Soltar `DELETE`: falta listada, abertura permitida, republicação recusada. Reter o `PUT` da marca: queda, revogação, conflito, erro e timeout; sem prova não há `DELETE`. Após leitura negativa, concluir o `PUT` antes e depois do commit de `publish` ou `open`: na retomada revalidar uso, zero `DELETE` com referência viva só no corpo ou só na imagem social. Repetir sem uso e com nova autorização não reutiliza a chave | RM3, RM6 | P4m | banco, Docker |
+| CA-48 | **Textos de SEO por origem.** Leitor: aceitar os dois idiomas sem alterar o texto, inclusive com aspas, HTML e `</script>`; recusar cada caso da [validação](#textos-de-seo-por-origem), com texto hostil e sem eco, `cause` ou caminho do sistema. Home: H1, título, descrição, Open Graph, Twitter, `WebSite` e rodapé iguais aos de antes da migração; 404 igual. Origem, **nos dois sentidos**: numa cópia com os dois lados inventados e sentinelas próprias por origem, idioma e campo, cada build só tem as suas, e onde são esperadas. Nas imagens da CI, a real não tem nada da massa de teste e a de teste não tem nada do site, em HTML, JSON-LD, scripts, CSS e camadas finais. Os arquivos do site nunca recebem sentinela. Recusar arquivo trocado, misto, alterado depois da conferência ou não consumido, contexto ausente ou vazio, hash ausente no real e presente no de teste. Real → teste → real na mesma cópia restaura os bytes. Trocar um texto muda só o destino dele. Build: a procedência reprova a origem errada mesmo com textos iguais. Medições, sem pacotes instalados: cada superfície com o esperado da sua origem e idioma; amostra trocada reprova quando os textos diferem, com sentinelas distintas; o mesmo texto nas duas origens é aceito (controle positivo) | RG6, RG7, RG8, RX1, RX5 | P4b | Node, Docker, navegador |
 
 ### Visibilidade de CA-12
 
@@ -911,7 +973,7 @@ Cada fatia é um PR com testes, guias e changeset próprios, e mantém verde o b
 | --- | --- | --- | --- | --- |
 | **P4a** Rotas e conteúdo | Registro, equivalentes, navegação, schemas, arquivos vazios; lista de páginas gerada no build | — | `apps/web/src/{i18n,content,components,layouts,server}`, `apps/web/content` | Sem mudança visível |
 | **P4r** Imagem de teste | Conteúdo fictício, segunda imagem, barreiras, job próprio da CI e Lighthouse nela | P4a | `apps/web/test/content`, `docker`, `.github/workflows/ci.yml`, `scripts/release-*` | Nunca vai ao ar |
-| **P4b** Sobre e Experiência | RS e RE | P4r | `apps/web/src/{pages,features/profile}` | Vercel, com o texto aprovado |
+| **P4b** Sobre e Experiência | [Textos de SEO por origem](#textos-de-seo-por-origem), antes das páginas; RS e RE | P4r | `apps/web/{seo,test/seo}`, `apps/web/src/{pages,features/profile,site}`, `apps/web/measure`, `docker`, `scripts/{release,measurement}*` | Vercel, com o texto aprovado |
 | **P4c** Projetos | RP | P4r | `apps/web/src/features/projects` | Vercel, com o texto aprovado |
 | **P4d** Home e Contato estáticos | Seções da Home, abertura alpina e canais diretos | P4b, P4c | `apps/web/src/{pages,features}` | Vercel, com o conteúdo autorizado |
 | **P4e** Rotas de RUM no gateway | Lista fechada ampliada | — | `apps/rum-gateway/src/rum` | Depois do corte |
@@ -953,6 +1015,7 @@ As naturezas de teste de cada fatia são as das linhas dela na matriz.
 | Realce de código e React no servidor não cabem em 128 MiB | Medir na P4j; reduzir idiomas antes de pedir mais memória |
 | Rota sob demanda exige React na imagem, hoje só dependência de desenvolvimento | Teste de imagem na P4i |
 | Conteúdo fictício publicado por engano | Cinco barreiras (CA-40) |
+| Texto real na imagem de teste, ou fictício na real, pelos títulos e descrições | Origem e consumo provados nos dois sentidos (CA-48); ativação em um só conjunto |
 | Novas páginas mudam as listas de T17, T28 e T33 da P3 | Atualizar na fatia que cria cada página, sem retirar as atuais |
 
 ### Dependências pedidas às bibliotecas
@@ -982,6 +1045,9 @@ Experiência em página própria e perfil, experiência e projetos em arquivos a
 | Comando editorial com o login de migração | Daria DDL e o banco inteiro a quem só precisa publicar |
 | Cache com dado vencido durante falhas | Um artigo retirado poderia continuar no ar |
 | Medir só com o conteúdo real | A cobertura dependeria dos textos autorizados em cada idioma |
+| Textos de SEO nos catálogos, trocados inteiros na imagem de teste | A interface deixaria de ser a mesma nas duas imagens |
+| Textos de SEO em um quinto arquivo de `content/` | Mudaria o contrato, os hashes e a montagem dos quatro arquivos sem necessidade |
+| Textos de SEO por variável de ambiente | Poria texto editorial em argumentos, camadas e logs do build |
 
 ### Migração e reversão
 
@@ -1014,6 +1080,8 @@ Experiência em página própria e perfil, experiência e projetos em arquivos a
 **D5. Identidade.** Manter as cores atuais do Hybrid na [direção alpina](../aicontext/design-system.md#direção-alpina-da-p4). A integração do Morpheus fica na P5.
 
 **D6. Cópia pelo operador.** A cada alteração protegida, o comando guarda e confere a [prova cumulativa fora da VPS](#cópia-pelo-operador) no equipamento do operador. Um inventário independente determina a versão vigente. Sem comprovação de atualidade, o blog aguarda conferência. A recuperação dos demais serviços segue a 004, com o mesmo contrato de backup no R2.
+
+**D7. Textos de SEO.** Separar por idioma e origem o H1 da Home e os títulos, descrições e identidade usados em SEO, com [contexto e prova próprios](#textos-de-seo-por-origem) no build de teste. A interface genérica continua nos catálogos comuns, e o visitante não percebe a migração.
 
 ## Insumos para publicação
 
