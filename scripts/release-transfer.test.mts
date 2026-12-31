@@ -1,18 +1,23 @@
 import assert from "node:assert/strict"
+import childProcess, {
+  spawnSync,
+  type SpawnSyncOptions,
+  type SpawnSyncReturns,
+} from "node:child_process"
 import {
   appendFileSync,
-  chmodSync,
   cpSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
+import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, it, type TestContext } from "node:test"
+import { isDeepStrictEqual } from "node:util"
 
 import type { Producer } from "./measurement.mts"
 import { createReleaseDescriptor, sha256Digest } from "./release-descriptor.mts"
@@ -53,52 +58,117 @@ const STATE: ImageState = {
   },
 }
 
-// Docker keeps the images as lines of a file: the archive is that list, and loading reads it.
+type Answer = Partial<SpawnSyncReturns<string>>
+type Command = "save" | "load" | "inspect"
+
+const LAUNCHERS = [
+  ...(["spawn", "spawnSync", "exec", "execSync"] as const),
+  ...(["execFile", "execFileSync", "fork"] as const),
+]
+/** The option and the limit of time that each command has. */
+const COMMANDS: Record<Command, readonly [option: string, timeout: number | undefined]> = {
+  save: ["--output", 300_000],
+  load: ["--input", 300_000],
+  inspect: ["--format", undefined],
+}
+/** The images that the second job needs, which are the only ones that a command may name. */
+const IDS = [digest("2"), digest("3"), digest("4")]
+const isCommand = (value: string): value is Command => Object.hasOwn(COMMANDS, value)
+
+// Docker is a function of this process, and keeps the images as a list: the archive is that list, and
+// loading reads it. No test here starts a program, not even one that stands for Docker.
 const setup = (t: TestContext) => {
   const root = mkdtempSync(join(tmpdir(), "portfolio-transfer-"))
-  const bin = join(root, "bin")
-  mkdirSync(bin)
-  writeFileSync(
-    join(bin, "docker"),
-    `#!/bin/sh
-PATH=/usr/bin:/bin
-shift 2
-echo "$*" >> ${root}/calls
-case "$1 $2" in
-  "image save") out=$4; shift 4; printf '%s\\n' "$@" > "$out" ;;
-  "image load") cat "$4" >> ${root}/loaded ;;
-  "image inspect") grep -xF "$5" ${root}/loaded ;;
-esac
-`
+  // There is no such folder, so nothing would be found there either.
+  const nowhere = join(root, "nowhere")
+  const out = join(root, "transfer")
+  const archive = join(out, "images.tar")
+  const images: string[] = []
+  const calls: string[][] = []
+  const unexpected: string[] = []
+  const isExpected: Record<Command, (values: readonly string[]) => boolean> = {
+    save: (values) => isDeepStrictEqual(values, [archive, ...IDS]),
+    load: (values) => isDeepStrictEqual(values, [archive]),
+    inspect: (values) => IDS.some((id) => isDeepStrictEqual(values, ["{{.Id}}", id])),
+  }
+  // Only after what is above, and never with a path that a call gave.
+  const docker: Record<Command, (values: readonly string[]) => Answer> = {
+    save: () => {
+      writeFileSync(archive, IDS.map((id) => `${id}\n`).join(""))
+      return {}
+    },
+    load: () => {
+      images.push(...readFileSync(archive, "utf8").trim().split("\n"))
+      return {}
+    },
+    inspect: ([, id = ""]) => (images.includes(id) ? { stdout: `${id}\n` } : { status: 1 }),
+  }
+  const refuse = (what: string): never => {
+    unexpected.push(what)
+    throw new Error("not in this test")
+  }
+  const answer = (
+    file: string,
+    args: readonly string[] = [],
+    { env, timeout }: SpawnSyncOptions = {}
+  ): SpawnSyncReturns<string> => {
+    const [flag, context, group, command = "", option, ...values] = args
+    const isKnown =
+      isCommand(command) &&
+      isDeepStrictEqual(
+        [file, flag, context, group, option, timeout],
+        ["docker", "--context", "stand-in", "image", ...COMMANDS[command]]
+      ) &&
+      env?.PATH === nowhere &&
+      !("DOCKER_HOST" in env) &&
+      !("DOCKER_CONTEXT" in env) &&
+      isExpected[command](values)
+    if (!isKnown) return refuse([file, ...args].join(" "))
+    calls.push(args.slice(2))
+    return {
+      ...{ pid: 0, output: [], stdout: "", stderr: "", status: 0, signal: null },
+      ...docker[command](values),
+    }
+  }
+
+  const real = Object.fromEntries(LAUNCHERS.map((name) => [name, childProcess[name]]))
+  const given = ["PATH", "PORTFOLIO_DOCKER_CONTEXT"].map(
+    (name) => [name, process.env[name]] as const
   )
-  chmodSync(join(bin, "docker"), 0o755)
-  writeFileSync(join(root, "loaded"), "")
-  const before = { PATH: process.env.PATH, context: process.env.PORTFOLIO_DOCKER_CONTEXT }
-  // Nothing else is there, so that a stand-in that does not start is not replaced by the real one.
-  process.env.PATH = bin
-  process.env.PORTFOLIO_DOCKER_CONTEXT = "stand-in"
   t.after(() => {
-    process.env.PATH = before.PATH
-    if (before.context === undefined) delete process.env.PORTFOLIO_DOCKER_CONTEXT
-    else process.env.PORTFOLIO_DOCKER_CONTEXT = before.context
+    Object.assign(childProcess, real)
+    syncBuiltinESMExports()
+    for (const [name, value] of given) {
+      if (value === undefined) Reflect.deleteProperty(process.env, name)
+      else process.env[name] = value
+    }
     rmSync(root, { recursive: true, force: true })
+    // The code that is tested may catch the refusal, so it is told here too.
+    assert.deepEqual(unexpected, [])
   })
+  process.env.PATH = nowhere
+  process.env.PORTFOLIO_DOCKER_CONTEXT = "stand-in"
+  for (const name of LAUNCHERS) {
+    Object.assign(childProcess, { [name]: (file: unknown) => refuse(`${name} ${String(file)}`) })
+  }
+  Object.assign(childProcess, { spawnSync: answer })
+  syncBuiltinESMExports()
+  // What an import of it calls, as the code that is tested has.
+  assert.equal(spawnSync, answer)
+
   const measurement = join(root, "measurement.json")
   writeFileSync(measurement, '{"real":true}\n')
-  const out = join(root, "transfer")
   return {
-    root,
-    out,
+    ...{ root, out, docker, images, calls },
     pack: (state = STATE, producer = RUN) => packTransfer({ state, measurement, out, producer }),
     receive: (sha256: string, { directory = out, attempt = "1", current = RUN } = {}) =>
       receiveTransfer({ directory, sha256, attempt, current }),
-    loaded: () => readFileSync(join(root, "loaded"), "utf8"),
   }
 }
 
 describe("images handed to the job of the test image (CA-40)", () => {
   it("arrive with their IDs, the descriptor and the measurement of the real web", async (t) => {
-    const { pack, receive, loaded } = setup(t)
+    const { out, pack, receive, images, calls } = setup(t)
     const { sha256 } = await pack()
     const { state, descriptorText, realSha256 } = await receive(sha256)
     assert.deepEqual(state, {
@@ -108,7 +178,13 @@ describe("images handed to the job of the test image (CA-40)", () => {
     })
     assert.deepEqual(JSON.parse(descriptorText), STATE.descriptor)
     assert.equal(realSha256, sha256Digest('{"real":true}\n'))
-    assert.doesNotMatch(loaded(), new RegExp(`${digest("1")}|${digest("5")}`))
+    assert.deepEqual(images, IDS)
+    const archive = join(out, "images.tar")
+    assert.deepEqual(calls, [
+      ["image", "save", "--output", archive, ...IDS],
+      ["image", "load", "--input", archive],
+      ...IDS.map((id) => ["image", "inspect", "--format", "{{.Id}}", id]),
+    ])
   })
 
   it("are taken from an older attempt when only this job runs again, and from no other", async (t) => {
@@ -122,7 +198,7 @@ describe("images handed to the job of the test image (CA-40)", () => {
   })
 
   it("are refused from another run, commit, tree, repository or a newer attempt", async (t) => {
-    const { pack, receive, loaded } = setup(t)
+    const { pack, receive, images } = setup(t)
     const { sha256 } = await pack(STATE, { ...RUN, attempt: 2 })
     await assert.rejects(receive(sha256, { attempt: "2" }), /another attempt/)
     for (const [key, value] of [
@@ -134,11 +210,11 @@ describe("images handed to the job of the test image (CA-40)", () => {
       const current = { ...RUN, attempt: 2, [key]: value }
       await assert.rejects(receive(sha256, { attempt: "2", current }), new RegExp(`another ${key}`))
     }
-    assert.equal(loaded(), "", "nothing was loaded")
+    assert.deepEqual(images, [], "nothing was loaded")
   })
 
   it("are refused when a file changed, is missing or is one more, before anything is loaded", async (t) => {
-    const { root, out, pack, receive, loaded } = setup(t)
+    const { root, out, pack, receive, images } = setup(t)
     const { sha256 } = await pack()
     const cases: [string, (directory: string) => void, RegExp][] = [
       [
@@ -173,12 +249,12 @@ describe("images handed to the job of the test image (CA-40)", () => {
     for (const wrong of ["", digest("0"), sha256.toUpperCase()]) {
       await assert.rejects(receive(wrong), /not the one that the images job made/)
     }
-    assert.equal(loaded(), "")
+    assert.deepEqual(images, [])
   })
 
   it("say how many files are not theirs or are missing, and never the name of one", async (t) => {
     const secret = "SENTINEL-3e81d5"
-    const { root, out, pack, receive, loaded } = setup(t)
+    const { root, out, pack, receive, images } = setup(t)
     const { sha256 } = await pack()
     const one = join(root, "one")
     const messageOf = async (change: (directory: string) => void) => {
@@ -213,9 +289,9 @@ describe("images handed to the job of the test image (CA-40)", () => {
     ] as const) {
       assert.equal(await messageOf(change), message)
     }
-    assert.equal(loaded(), "", "nothing was loaded")
+    assert.deepEqual(images, [], "nothing was loaded")
     await receive(sha256)
-    assert.notEqual(loaded(), "")
+    assert.equal(images.length, 3)
   })
 
   // A list with the hash that its job would have published for it, whatever it says.
@@ -224,8 +300,7 @@ describe("images handed to the job of the test image (CA-40)", () => {
     await own.pack()
     type Values = Record<string, unknown>
     const list = JSON.parse(readFileSync(join(own.out, "transfer.json"), "utf8")) as Values
-    const calls = join(own.root, "calls")
-    rmSync(calls)
+    own.calls.length = 0
     const receive = async (text: string, options: Parameters<typeof own.receive>[1] = {}) => {
       writeFileSync(join(own.out, "transfer.json"), text)
       return own.receive(sha256Digest(text), options)
@@ -240,7 +315,7 @@ describe("images handed to the job of the test image (CA-40)", () => {
         )
         assert.ok(error instanceof TransferError)
         assert.equal(error.cause, undefined)
-        assert.equal(existsSync(calls), false, "Docker was called")
+        assert.deepEqual(own.calls, [], "Docker was called")
         return error.message
       },
       /** The list with another value at a place of it, or without it. */
@@ -324,7 +399,7 @@ describe("images handed to the job of the test image (CA-40)", () => {
   })
 
   it("are only of this run, and of an attempt that there was by now", async (t) => {
-    const { root, receive, refusal, changed } = await relisted(t)
+    const { images, receive, refusal, changed } = await relisted(t)
     for (const key of ["repository", "runId", "commit", "tree"]) {
       assert.equal(
         await refusal(changed(`producer/${key}`, secret)),
@@ -338,7 +413,7 @@ describe("images handed to the job of the test image (CA-40)", () => {
     }
     const current = { ...RUN, attempt: 4 }
     for (const attempt of [1, 2, 4]) {
-      writeFileSync(join(root, "loaded"), "")
+      images.length = 0
       await receive(changed("producer/attempt", attempt), { attempt: String(attempt), current })
     }
   })
@@ -382,40 +457,41 @@ describe("images handed to the job of the test image (CA-40)", () => {
   })
 
   it("say that Docker did not take them, and not what Docker said", async (t) => {
-    const { root, list, receive } = await relisted(t)
+    const { list, receive, docker, images, calls } = await relisted(t)
     const text = JSON.stringify(list)
-    const program = readFileSync(join(root, "bin/docker"), "utf8")
-    const withDocker = async (body: string) => {
-      writeFileSync(join(root, "bin/docker"), body)
+    const withDocker = async (command: "load" | "inspect", answer: Answer) => {
+      const own = docker[command]
+      docker[command] = () => answer
       const error: unknown = await receive(text).then(
         () => undefined,
         (reason: unknown) => reason
       )
+      docker[command] = own
       assert.ok(error instanceof TransferError)
       assert.equal(error.cause, undefined)
       return error.message
     }
-    const says = `echo ${secret}; echo ${secret} >&2; exit 3`
+    const said = { status: 3, stdout: `${secret}\n`, stderr: `${secret}\n` }
+    assert.equal(await withDocker("load", said), "Docker did not load the images of the transfer")
     assert.equal(
-      await withDocker(`#!/bin/sh\n${says}\n`),
-      "Docker did not load the images of the transfer"
-    )
-    assert.equal(
-      await withDocker(program.replace(/grep -xF .*loaded/, says)),
+      await withDocker("inspect", said),
       "the api image is not the one that the images job built"
     )
-    // Not a program that the system has, so it never starts.
-    assert.equal(process.env.PATH, join(root, "bin"))
-    assert.equal(
-      await withDocker(`#!/nonexistent/${secret}\n`),
-      "Docker could not run for the images of the transfer"
-    )
+    // One that never starts has an error and no status.
+    const error = Object.assign(new Error(`spawnSync ${secret} ENOENT`), { code: "ENOENT" })
+    for (const command of ["load", "inspect"] as const) {
+      assert.equal(
+        await withDocker(command, { error, status: null }),
+        "Docker could not run for the images of the transfer"
+      )
+    }
     // What this job itself has wrong is still said as it is.
-    writeFileSync(join(root, "bin/docker"), program)
-    writeFileSync(join(root, "loaded"), "")
+    images.length = 0
     await receive(text)
     process.env.PORTFOLIO_DOCKER_CONTEXT = ""
+    calls.length = 0
     await assert.rejects(receive(text), /^Error: Set PORTFOLIO_DOCKER_CONTEXT to /)
+    assert.deepEqual(calls, [])
   })
 
   it("are told in the guide in the order in which they are checked", () => {
@@ -425,17 +501,19 @@ describe("images handed to the job of the test image (CA-40)", () => {
   })
 
   it("are refused when Docker does not end with the same IDs", async (t) => {
-    const { root, pack, receive } = setup(t)
+    const { pack, receive, docker, images } = setup(t)
     const { sha256 } = await pack()
     // As a Docker that gives another ID to what it loads.
-    const program = readFileSync(join(root, "bin/docker"), "utf8")
-    writeFileSync(join(root, "bin/docker"), program.replace('cat "$4"', 'sed s/3/9/g "$4"'))
+    const { load } = docker
+    docker.load = (values) => {
+      const answer = load(values)
+      images.splice(0, images.length, ...images.map((id) => id.replaceAll("3", "9")))
+      return answer
+    }
     await assert.rejects(receive(sha256), /worker image is not the one that the images job built/)
     // Nor is another image that answers in its place.
-    writeFileSync(
-      join(root, "bin/docker"),
-      program.replace(/grep -xF .*loaded/, `echo ${digest("9")}`)
-    )
+    docker.load = load
+    docker.inspect = () => ({ stdout: `${digest("9")}\n` })
     await assert.rejects(receive(sha256), /api image is not the one that the images job built/)
   })
 

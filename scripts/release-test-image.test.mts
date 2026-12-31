@@ -3,14 +3,16 @@ import { spawnSync } from "node:child_process"
 import {
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { join, resolve } from "node:path"
+import { basename, join, resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { withIsolatedImage } from "../apps/web/e2e-content/isolated-image.ts"
@@ -166,12 +168,20 @@ describe("preparation of the image with test content (CA-40)", () => {
     assert.equal(error, failure)
   })
 
-  // The real command, in a copy without packages where only Git may start and nothing may be connected.
+  // The real command, in a copy without packages. Git is two answers, and anything else that it would start
+  // or connect is refused and written down. Node refuses it too, as well as any file out of the folder of the
+  // test, so nothing starts even if the first refusal fails.
   it("ends with one fixed line when it refuses a transfer, and never reaches Docker", (t) => {
     const secret = "SENTINEL-b05c3e"
-    const root = mkdtempSync(join(tmpdir(), "portfolio-prepare-"))
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "portfolio-prepare-")))
     t.after(() => rmSync(root, { recursive: true, force: true }))
     const repository = join(root, "repository")
+    // Only what Node loads as code, and the manifests: no link, and nothing else that the folders may have.
+    const isSource = (path: string) => {
+      const found = lstatSync(path)
+      if (found.isDirectory()) return basename(path) !== "node_modules"
+      return found.isFile() && /^(?:package\.json|.+\.(?:ts|mts|mjs))$/.test(basename(path))
+    }
     for (const path of [
       "scripts",
       "infra",
@@ -180,70 +190,81 @@ describe("preparation of the image with test content (CA-40)", () => {
       "apps/web/package.json",
       "package.json",
     ]) {
-      cpSync(resolve(import.meta.dirname, "..", path), join(repository, path), { recursive: true })
-    }
-    const env = {
-      ...{ PATH: process.env.PATH ?? "", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null" },
-      ...{ GIT_CONFIG_NOSYSTEM: "1", PORTFOLIO_DOCKER_CONTEXT: "stand-in" },
-    }
-    const git = (...args: string[]) => {
-      const { status, stdout, stderr } = spawnSync("git", args, {
-        ...{ cwd: repository, env, encoding: "utf8" },
+      cpSync(resolve(import.meta.dirname, "..", path), join(repository, path), {
+        ...{ recursive: true, filter: isSource },
       })
-      assert.equal(status, 0, stderr)
-      return stdout.trim()
     }
-    git("init", "--quiet", "--initial-branch=main")
-    git("add", "package.json")
-    git(...["-c", "user.name=test", "-c", "user.email=test@example.test"], "commit", "-qm", "x")
-    const [commit, tree] = [git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")]
+    const [commit, tree] = ["a".repeat(40), "b".repeat(40)]
+    const env = {
+      // Without one, the system looks for a program in places of its own. This folder does not exist.
+      PATH: join(root, "nowhere"),
+      ...{ HOME: root, PORTFOLIO_DOCKER_CONTEXT: "stand-in" },
+      ...{ GITHUB_REPOSITORY: "owner/project", GITHUB_SHA: commit },
+      ...{ GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "2" },
+    }
 
     const [guard, breach] = [join(root, "guard.cjs"), join(root, "breach")]
+    const revisions = { HEAD: commit, "HEAD^{tree}": tree }
     writeFileSync(
       guard,
       `const [cp, net, fs, path] = ["child_process", "net", "fs", "path"].map((name) => require("node:" + name))
 const refuse = (what) => { fs.appendFileSync(${JSON.stringify(breach)}, what + "\\n"); throw new Error("not in this test") }
+const revisions = new Map(Object.entries(${JSON.stringify(revisions)}))
+const isGit = (name, file, args, options) =>
+  name === "execFileSync" && file === "git" && options?.cwd === ${JSON.stringify(repository)} &&
+  args.length === 2 && args[0] === "rev-parse" && revisions.has(args[1])
 for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
-  const real = cp[name]
-  cp[name] = (file, ...rest) => path.basename(String(file)) === "git" ? real(file, ...rest) : refuse(path.basename(String(file)))
+  cp[name] = (file, args, options) => {
+    if (!isGit(name, file, args, options)) return refuse(path.basename(String(file)))
+    const answer = revisions.get(args[1])
+    revisions.delete(args[1])
+    return answer + "\\n"
+  }
 }
 net.Server.prototype.listen = () => refuse("listen")
 net.Socket.prototype.connect = () => refuse("connect")
 require("node:module").syncBuiltinESMExports()
 `
     )
-    const start = (args: readonly string[]) => {
+    const start = (args: readonly string[], preload: readonly string[] = ["--require", guard]) => {
+      const limits = ["--permission", `--allow-fs-read=${root}/*`, `--allow-fs-write=${root}/*`]
       const { status, stdout, stderr } = spawnSync(
         process.execPath,
-        ["--require", guard, ...args],
-        {
-          cwd: repository,
-          env: {
-            ...env,
-            GITHUB_REPOSITORY: "owner/project",
-            GITHUB_RUN_ID: "42",
-            GITHUB_RUN_ATTEMPT: "2",
-            GITHUB_SHA: commit,
-          },
-          encoding: "utf8",
-          timeout: 60_000,
-        }
+        [...limits, ...preload, ...args],
+        { cwd: repository, env, encoding: "utf8", timeout: 60_000 }
       )
       const breached = existsSync(breach) ? readFileSync(breach, "utf8").trim() : ""
       rmSync(breach, { force: true })
       return { status, stdout, stderr, breached }
     }
-    for (const [body, what] of [
+    // Both refusals, each one by itself. Without any of them these would still start, make and reach nothing:
+    // the folder of the program and of the socket does not exist, and a device has no files in it. From the
+    // folder of the process, the path of the socket is short wherever the temporary folder is.
+    const absent = JSON.stringify("absent/one")
+    const outside = JSON.stringify("/dev/null/absent")
+    for (const [action, what] of [
+      [`end(cp.spawnSync(${absent}).error)`, "one"],
+      [`cp.spawn(${absent}).once("error", end)`, "one"],
       [
-        'import { spawnSync } from "node:child_process"; spawnSync("docker", ["version"])',
-        "docker",
+        `net.createServer().once("error", end).listen(${absent}, () => end({ code: "listening" }))`,
+        "listen",
       ],
-      ['import { spawn } from "node:child_process"; spawn("/usr/bin/docker", [])', "docker"],
-      ['import { createServer } from "node:http"; createServer().listen(0, "127.0.0.1")', "listen"],
-      ['import { connect } from "node:net"; connect(1, "127.0.0.1")', "connect"],
+      [`net.connect(${absent}).once("error", end)`, "connect"],
+      // Only Node refuses this one.
+      [`fs.readFileSync(${outside}); end({ code: "read" })`, undefined],
     ] as const) {
-      const { status, breached } = start(["--input-type=module", "-e", body])
-      assert.deepEqual([status, breached], [1, what])
+      const body = `import * as cp from "node:child_process"
+import * as fs from "node:fs"
+import * as net from "node:net"
+const end = (error) => { process.stdout.write(error.code ?? error.message); process.exit() }
+try { ${action} } catch (error) { end(error) }`
+      const args = ["--input-type=module", "-e", body]
+      const byNode = start(args, [])
+      assert.deepEqual([byNode.stdout, byNode.breached], ["ERR_ACCESS_DENIED", ""], action)
+      const { stdout, breached } = start(args)
+      const expected = what ? ["not in this test", what] : ["ERR_ACCESS_DENIED", ""]
+      assert.deepEqual([stdout, breached], expected, action)
+      assert.equal(existsSync(join(repository, "absent")), false, action)
     }
 
     const directory = join(root, "transfer")
