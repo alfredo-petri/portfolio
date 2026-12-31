@@ -18,7 +18,7 @@ import {
   type ReleaseStack,
   ROOT,
 } from "./release-e2e-stack.mts"
-import { receiveTransfer } from "./release-transfer.mts"
+import { receiveTransfer, TransferError } from "./release-transfer.mts"
 
 export type TestImageState = ImageState & {
   // Where the other images came from, for the measurement of this one.
@@ -97,6 +97,13 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const [command, ...rest] = process.argv.slice(2)
   if (command === undefined) await runTestImageE2E()
   else if (command === "prepare") {
-    await prepare(parseOptions(rest, ["transfer", "sha256", "attempt", "state"]))
+    try {
+      await prepare(parseOptions(rest, ["transfer", "sha256", "attempt", "state"]))
+    } catch (error) {
+      // Any other error is of this job, and is told whole.
+      if (!(error instanceof TransferError)) throw error
+      process.stderr.write(`${error.message}\n`)
+      process.exitCode = 1
+    }
   } else throw new Error(`unknown option ${command}`)
 }

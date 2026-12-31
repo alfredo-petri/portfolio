@@ -3,6 +3,7 @@ import {
   appendFileSync,
   chmodSync,
   cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,13 +11,13 @@ import {
   writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
-import { delimiter, join } from "node:path"
+import { join, resolve } from "node:path"
 import { describe, it, type TestContext } from "node:test"
 
 import type { Producer } from "./measurement.mts"
 import { createReleaseDescriptor, sha256Digest } from "./release-descriptor.mts"
 import type { ImageState } from "./release-e2e-stack.mts"
-import { packTransfer, receiveTransfer } from "./release-transfer.mts"
+import { packTransfer, receiveTransfer, TransferError } from "./release-transfer.mts"
 
 const digest = (fill: string) => `sha256:${fill.repeat(64)}`
 const RUN: Producer = {
@@ -60,6 +61,7 @@ const setup = (t: TestContext) => {
   writeFileSync(
     join(bin, "docker"),
     `#!/bin/sh
+PATH=/usr/bin:/bin
 shift 2
 echo "$*" >> ${root}/calls
 case "$1 $2" in
@@ -72,7 +74,8 @@ esac
   chmodSync(join(bin, "docker"), 0o755)
   writeFileSync(join(root, "loaded"), "")
   const before = { PATH: process.env.PATH, context: process.env.PORTFOLIO_DOCKER_CONTEXT }
-  process.env.PATH = `${bin}${delimiter}${before.PATH ?? ""}`
+  // Nothing else is there, so that a stand-in that does not start is not replaced by the real one.
+  process.env.PATH = bin
   process.env.PORTFOLIO_DOCKER_CONTEXT = "stand-in"
   t.after(() => {
     process.env.PATH = before.PATH
@@ -213,6 +216,212 @@ describe("images handed to the job of the test image (CA-40)", () => {
     assert.equal(loaded(), "", "nothing was loaded")
     await receive(sha256)
     assert.notEqual(loaded(), "")
+  })
+
+  // A list with the hash that its job would have published for it, whatever it says.
+  const relisted = async (t: TestContext) => {
+    const own = setup(t)
+    await own.pack()
+    type Values = Record<string, unknown>
+    const list = JSON.parse(readFileSync(join(own.out, "transfer.json"), "utf8")) as Values
+    const calls = join(own.root, "calls")
+    rmSync(calls)
+    const receive = async (text: string, options: Parameters<typeof own.receive>[1] = {}) => {
+      writeFileSync(join(own.out, "transfer.json"), text)
+      return own.receive(sha256Digest(text), options)
+    }
+    return {
+      ...{ ...own, list, receive, receiveOwn: own.receive },
+      /** What it says when it refuses, and only then, before any command of Docker. */
+      refusal: async (text: string, options: Parameters<typeof own.receive>[1] = {}) => {
+        const error: unknown = await receive(text, options).then(
+          () => undefined,
+          (reason: unknown) => reason
+        )
+        assert.ok(error instanceof TransferError)
+        assert.equal(error.cause, undefined)
+        assert.equal(existsSync(calls), false, "Docker was called")
+        return error.message
+      },
+      /** The list with another value at a place of it, or without it. */
+      changed: (place: string, value?: unknown) => {
+        const copy = structuredClone(list)
+        const names = place.split("/")
+        const last = names.pop() ?? ""
+        const parent = names.reduce<Values>((values, name) => values[name] as Values, copy)
+        if (value === undefined) Reflect.deleteProperty(parent, last)
+        else parent[last] = value
+        return JSON.stringify(copy)
+      },
+    }
+  }
+  const secret = "SENTINEL-6ad2f4"
+
+  it("are refused by a list that is not one, before Docker and without a part of it", async (t) => {
+    const { out, list, receive, receiveOwn, refusal, changed } = await relisted(t)
+    for (const text of [
+      `{ "${secret}": ${secret} }`,
+      `{ "producer": "${secret}\n::error::${secret}`,
+      secret,
+      "",
+    ]) {
+      assert.equal(await refusal(text), "the transfer is not JSON")
+    }
+    // Nothing of it is read before its hash is the one that was published.
+    writeFileSync(join(out, "transfer.json"), `{ ${secret}`)
+    const unknown = "the transfer is not the one that the images job made"
+    for (const sha256 of [digest("0"), "", secret]) {
+      await assert.rejects(receiveOwn(sha256), { message: unknown })
+    }
+    const form = "the transfer has a list of another form"
+    for (const text of ["null", "[]", "7", `"${secret}"`, "{}", JSON.stringify([list])]) {
+      assert.equal(await refusal(text), form)
+    }
+    const [text, digests] = [
+      [undefined, null, 7, "", {}, [secret]],
+      [undefined, null, 7, "", secret, "a".repeat(64), `sha256:${"A".repeat(64)}`, [digest("1")]],
+    ]
+    const counts = [undefined, null, -1, 1.5, "1", 2 ** 53, {}]
+    const records = [undefined, null, 7, secret, []]
+    const places: [string, readonly unknown[]][] = [
+      ["version", [undefined, null, 0, 2, "1", [1]]],
+      ["producer", records],
+      ...["repository", "runId", "commit", "tree"].map((name): [string, readonly unknown[]] => [
+        `producer/${name}`,
+        text ?? [],
+      ]),
+      ["producer/attempt", [...counts, 0]],
+      ["descriptorSha256", digests ?? []],
+      ["webDigest", digests ?? []],
+      ["images", records],
+      ...["api", "worker", "rum-gateway"].flatMap((name): [string, readonly unknown[]][] => [
+        [`images/${name}`, records],
+        // One that Docker would take for an option too.
+        [`images/${name}/id`, [...(digests ?? []), `--format=${secret}`]],
+        [`images/${name}/digest`, digests ?? []],
+      ]),
+      ["files", records],
+      ...["images.tar", "real.json", "release-descriptor.json"].flatMap(
+        (name): [string, readonly unknown[]][] => [
+          [`files/${name}`, records],
+          [`files/${name}/size`, counts],
+          [`files/${name}/sha256`, digests ?? []],
+        ]
+      ),
+      // Something more, wherever it is, is not of this form either.
+      ...["", "producer/", "images/", "images/api/", "files/", "files/real.json/"].map(
+        (place): [string, readonly unknown[]] => [`${place}${secret}`, [digest("1")]]
+      ),
+    ]
+    for (const [place, values] of places) {
+      for (const value of values) {
+        const label = `${place} ${JSON.stringify(value)}`
+        assert.equal(await refusal(changed(place, value)), form, label)
+      }
+    }
+    // The one that was written is good all the same.
+    await receive(JSON.stringify(list))
+  })
+
+  it("are only of this run, and of an attempt that there was by now", async (t) => {
+    const { root, receive, refusal, changed } = await relisted(t)
+    for (const key of ["repository", "runId", "commit", "tree"]) {
+      assert.equal(
+        await refusal(changed(`producer/${key}`, secret)),
+        `the transfer is of another ${key}`
+      )
+    }
+    const another = "the transfer is of another attempt"
+    assert.equal(await refusal(changed("producer/attempt", 2), { attempt: "2" }), another)
+    for (const attempt of ["2", "01", "1.0", " 1", "0", "", secret]) {
+      assert.equal(await refusal(changed("producer/attempt", 1), { attempt }), another)
+    }
+    const current = { ...RUN, attempt: 4 }
+    for (const attempt of [1, 2, 4]) {
+      writeFileSync(join(root, "loaded"), "")
+      await receive(changed("producer/attempt", attempt), { attempt: String(attempt), current })
+    }
+  })
+
+  it("are refused by a descriptor that is not one, and by a file that cannot be read", async (t) => {
+    const { out, list, refusal } = await relisted(t)
+    const path = join(out, "release-descriptor.json")
+    const good = readFileSync(path, "utf8")
+    // With its own hashes in the list, so that only what it says is wrong.
+    const withDescriptor = (text: string) => {
+      writeFileSync(path, text)
+      const sha256 = sha256Digest(text)
+      const files = {
+        ...(list.files as object),
+        "release-descriptor.json": { size: Buffer.byteLength(text), sha256 },
+      }
+      return JSON.stringify({ ...list, descriptorSha256: sha256, files })
+    }
+    for (const text of [
+      `{ "${secret}": ${secret} }`,
+      "null",
+      JSON.stringify({ ...STATE.descriptor, [secret]: secret }),
+      JSON.stringify({ ...STATE.descriptor, commit: secret }),
+      JSON.stringify({ ...STATE.descriptor, version: undefined }),
+    ]) {
+      assert.equal(
+        await refusal(withDescriptor(text)),
+        "the transfer has a descriptor that is not one"
+      )
+    }
+    const other = { ...list, descriptorSha256: digest("9") }
+    withDescriptor(good)
+    assert.equal(await refusal(JSON.stringify(other)), "the transfer has another descriptor")
+
+    const unread = "the files of the transfer cannot be read"
+    rmSync(path)
+    mkdirSync(path)
+    assert.equal(await refusal(JSON.stringify(list)), unread)
+    const missing = { directory: join(out, secret) }
+    assert.equal(await refusal(JSON.stringify(list), missing), unread)
+  })
+
+  it("say that Docker did not take them, and not what Docker said", async (t) => {
+    const { root, list, receive } = await relisted(t)
+    const text = JSON.stringify(list)
+    const program = readFileSync(join(root, "bin/docker"), "utf8")
+    const withDocker = async (body: string) => {
+      writeFileSync(join(root, "bin/docker"), body)
+      const error: unknown = await receive(text).then(
+        () => undefined,
+        (reason: unknown) => reason
+      )
+      assert.ok(error instanceof TransferError)
+      assert.equal(error.cause, undefined)
+      return error.message
+    }
+    const says = `echo ${secret}; echo ${secret} >&2; exit 3`
+    assert.equal(
+      await withDocker(`#!/bin/sh\n${says}\n`),
+      "Docker did not load the images of the transfer"
+    )
+    assert.equal(
+      await withDocker(program.replace(/grep -xF .*loaded/, says)),
+      "the api image is not the one that the images job built"
+    )
+    // Not a program that the system has, so it never starts.
+    assert.equal(process.env.PATH, join(root, "bin"))
+    assert.equal(
+      await withDocker(`#!/nonexistent/${secret}\n`),
+      "Docker could not run for the images of the transfer"
+    )
+    // What this job itself has wrong is still said as it is.
+    writeFileSync(join(root, "bin/docker"), program)
+    writeFileSync(join(root, "loaded"), "")
+    await receive(text)
+    process.env.PORTFOLIO_DOCKER_CONTEXT = ""
+    await assert.rejects(receive(text), /^Error: Set PORTFOLIO_DOCKER_CONTEXT to /)
+  })
+
+  it("are told in the guide in the order in which they are checked", () => {
+    const guide = readFileSync(resolve(import.meta.dirname, "../aicontext/testes.md"), "utf8")
+    const line = guide.split("\n").find((one) => one.includes("(../scripts/release-transfer.mts)"))
+    assert.match(line ?? "", /hashes[^.]*\*\*antes\*\* do `docker load`[^.]*IDs[^.]*\*\*depois\*\*/)
   })
 
   it("are refused when Docker does not end with the same IDs", async (t) => {

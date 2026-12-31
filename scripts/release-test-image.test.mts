@@ -1,7 +1,24 @@
 import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { withIsolatedImage } from "../apps/web/e2e-content/isolated-image.ts"
+import {
+  createReleaseDescriptor,
+  serializeReleaseDescriptor,
+  sha256Digest,
+} from "./release-descriptor.mts"
 import { prepare } from "./release-test-image.mts"
 
 const GIVEN = {
@@ -131,5 +148,213 @@ describe("preparation of the image with test content (CA-40)", () => {
     const { done, error } = await prepareWith(ALL)
     assert.equal(error, undefined)
     assert.deepEqual(done, ["producer", "receive", "build", "write"])
+  })
+
+  it("does not take the failure of the build for one of the transfer", async () => {
+    const failure = new Error("the build failed at its own step")
+    const error: unknown = await prepare(new Map(Object.entries(ALL)), {
+      producer: () => ({}) as never,
+      receive: () => Promise.resolve({ state: { images: {} }, descriptorText: "{}" } as never),
+      build: () => {
+        throw failure
+      },
+      write: () => {},
+    }).then(
+      () => undefined,
+      (reason: unknown) => reason
+    )
+    assert.equal(error, failure)
+  })
+
+  // The real command, in a copy without packages where only Git may start and nothing may be connected.
+  it("ends with one fixed line when it refuses a transfer, and never reaches Docker", (t) => {
+    const secret = "SENTINEL-b05c3e"
+    const root = mkdtempSync(join(tmpdir(), "portfolio-prepare-"))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const repository = join(root, "repository")
+    for (const path of [
+      "scripts",
+      "infra",
+      "apps/web/measure",
+      "apps/web/src",
+      "apps/web/package.json",
+      "package.json",
+    ]) {
+      cpSync(resolve(import.meta.dirname, "..", path), join(repository, path), { recursive: true })
+    }
+    const env = {
+      ...{ PATH: process.env.PATH ?? "", HOME: root, GIT_CONFIG_GLOBAL: "/dev/null" },
+      ...{ GIT_CONFIG_NOSYSTEM: "1", PORTFOLIO_DOCKER_CONTEXT: "stand-in" },
+    }
+    const git = (...args: string[]) => {
+      const { status, stdout, stderr } = spawnSync("git", args, {
+        ...{ cwd: repository, env, encoding: "utf8" },
+      })
+      assert.equal(status, 0, stderr)
+      return stdout.trim()
+    }
+    git("init", "--quiet", "--initial-branch=main")
+    git("add", "package.json")
+    git(...["-c", "user.name=test", "-c", "user.email=test@example.test"], "commit", "-qm", "x")
+    const [commit, tree] = [git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")]
+
+    const [guard, breach] = [join(root, "guard.cjs"), join(root, "breach")]
+    writeFileSync(
+      guard,
+      `const [cp, net, fs, path] = ["child_process", "net", "fs", "path"].map((name) => require("node:" + name))
+const refuse = (what) => { fs.appendFileSync(${JSON.stringify(breach)}, what + "\\n"); throw new Error("not in this test") }
+for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
+  const real = cp[name]
+  cp[name] = (file, ...rest) => path.basename(String(file)) === "git" ? real(file, ...rest) : refuse(path.basename(String(file)))
+}
+net.Server.prototype.listen = () => refuse("listen")
+net.Socket.prototype.connect = () => refuse("connect")
+require("node:module").syncBuiltinESMExports()
+`
+    )
+    const start = (args: readonly string[]) => {
+      const { status, stdout, stderr } = spawnSync(
+        process.execPath,
+        ["--require", guard, ...args],
+        {
+          cwd: repository,
+          env: {
+            ...env,
+            GITHUB_REPOSITORY: "owner/project",
+            GITHUB_RUN_ID: "42",
+            GITHUB_RUN_ATTEMPT: "2",
+            GITHUB_SHA: commit,
+          },
+          encoding: "utf8",
+          timeout: 60_000,
+        }
+      )
+      const breached = existsSync(breach) ? readFileSync(breach, "utf8").trim() : ""
+      rmSync(breach, { force: true })
+      return { status, stdout, stderr, breached }
+    }
+    for (const [body, what] of [
+      [
+        'import { spawnSync } from "node:child_process"; spawnSync("docker", ["version"])',
+        "docker",
+      ],
+      ['import { spawn } from "node:child_process"; spawn("/usr/bin/docker", [])', "docker"],
+      ['import { createServer } from "node:http"; createServer().listen(0, "127.0.0.1")', "listen"],
+      ['import { connect } from "node:net"; connect(1, "127.0.0.1")', "connect"],
+    ] as const) {
+      const { status, breached } = start(["--input-type=module", "-e", body])
+      assert.deepEqual([status, breached], [1, what])
+    }
+
+    const directory = join(root, "transfer")
+    mkdirSync(directory)
+    const descriptor = serializeReleaseDescriptor(
+      createReleaseDescriptor({
+        ...{
+          version: "0.4.2",
+          commit: "c".repeat(40),
+          publicOrigin: "https://alfredopetri.dev.br",
+        },
+        ...{ deploymentEnvironment: "production", createdAt: "2026-12-24T12:00:00Z" },
+        ...{ migrationsHash: "d".repeat(32), ciRunRef: "github-actions:42:attempt-1" },
+      })
+    )
+    /** The files of a transfer with the hash that its job would have published for the list. */
+    const hand = (own: { list?: (list: object) => string; descriptor?: string } = {}) => {
+      const texts = {
+        "images.tar": "images",
+        "real.json": "{}",
+        "release-descriptor.json": own.descriptor ?? descriptor,
+      }
+      const files = Object.fromEntries(
+        Object.entries(texts).map(([name, text]) => {
+          writeFileSync(join(directory, name), text)
+          return [name, { size: Buffer.byteLength(text), sha256: sha256Digest(text) }]
+        })
+      )
+      const image = (fill: string) => ({ id: sha256Digest(fill), digest: sha256Digest(`${fill}!`) })
+      const list = {
+        version: 1,
+        producer: { repository: "owner/project", runId: "42", attempt: 1, commit, tree },
+        descriptorSha256: sha256Digest(texts["release-descriptor.json"]),
+        webDigest: sha256Digest("web"),
+        images: { api: image("a"), worker: image("w"), "rum-gateway": image("r") },
+        files,
+      }
+      const text = own.list?.(list) ?? JSON.stringify(list)
+      writeFileSync(join(directory, "transfer.json"), text)
+      return sha256Digest(text)
+    }
+    const state = join(root, "state.json")
+    const run = (sha256: string, from = directory, attempt = "1") =>
+      start([
+        ...["scripts/release-test-image.mts", "prepare", "--transfer", from, "--sha256", sha256],
+        ...["--attempt", attempt, "--state", state],
+      ])
+
+    // A good one of an older attempt goes on until Docker, which is as far as this test lets it go.
+    const good = run(hand())
+    assert.deepEqual(good, {
+      ...{ status: 1, stdout: "", breached: "docker" },
+      stderr: "Docker could not run for the images of the transfer\n",
+    })
+    const form = "the transfer has a list of another form"
+    const read = "the files of the transfer cannot be read"
+    const cases: [name: string, () => ReturnType<typeof run>, said: string][] = [
+      [
+        "another token",
+        () => run(hand({ list: () => `{ "${secret}": ${secret} }` })),
+        "the transfer is not JSON",
+      ],
+      [
+        "truncated with a command",
+        () => run(hand({ list: () => `{ "${secret}\n::error::${secret}` })),
+        "the transfer is not JSON",
+      ],
+      ["nothing", () => run(hand({ list: () => "null" })), form],
+      [
+        "an option in the place of an ID",
+        () =>
+          run(
+            hand({
+              list: (list) => JSON.stringify(list).replace(sha256Digest("a"), `--format=${secret}`),
+            })
+          ),
+        form,
+      ],
+      ["another attempt", () => run(hand(), directory, "3"), "the transfer is of another attempt"],
+      [
+        "one more field of the descriptor",
+        () => run(hand({ descriptor: descriptor.replace("{", `{ "${secret}": 1,`) })),
+        "the transfer has a descriptor that is not one",
+      ],
+      [
+        "another hash",
+        () => run(sha256Digest(secret)),
+        "the transfer is not the one that the images job made",
+      ],
+      ["no folder", () => run(hand(), join(root, secret)), read],
+      [
+        "a folder in the place of a file",
+        () => {
+          const sha256 = hand()
+          rmSync(join(directory, "images.tar"))
+          mkdirSync(join(directory, "images.tar"))
+          return run(sha256)
+        },
+        read,
+      ],
+    ]
+    for (const [name, refuse, said] of cases) {
+      const { status, stdout, stderr, breached } = refuse()
+      assert.deepEqual([status, stdout, breached], [1, "", ""], name)
+      // Without writing here what it said, if it is not this.
+      assert.ok(stderr === `${said}\n`, `${name}: another text`)
+      assert.equal(existsSync(state), false, name)
+    }
+    // What is wrong with the command itself is still told as before.
+    const { status, stderr } = start(["scripts/release-test-image.mts", "prepare"])
+    assert.equal(status, 1)
+    assert.match(stderr, /Error: --sha256 is required\n/)
   })
 })

@@ -15,7 +15,7 @@ import {
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
-import { docker } from "../infra/docker/test/helpers/containers.mts"
+import { docker, dockerContext } from "../infra/docker/test/helpers/containers.mts"
 import { type Producer, readProducer } from "./measurement.mts"
 import {
   parseOptions,
@@ -92,64 +92,146 @@ export const packTransfer = async ({
 
 export type Received = { state: ImageState; descriptorText: string; realSha256: string }
 
-export const receiveTransfer = async ({
-  directory,
-  sha256,
-  attempt,
-  current,
-}: {
+// A transfer that is refused, told by a text that is all written here. What another job wrote, the system
+// or Docker says never is: the log of this job would repeat it.
+export class TransferError extends Error {}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value)
+const hasOnly = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>
+  isRecord(value) && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort())
+const isText = (value: unknown): value is string => typeof value === "string" && value !== ""
+const isDigest = (value: unknown): value is string =>
+  typeof value === "string" && SHA256_PATTERN.test(value)
+const isCount = (value: unknown, least: number): value is number =>
+  Number.isSafeInteger(value) && Number(value) >= least
+
+// Only what `packTransfer` writes, whole.
+const isTransfer = (value: unknown): value is Transfer => {
+  const keys = ["version", "producer", "descriptorSha256", "webDigest", "images", "files"]
+  if (!hasOnly(value, keys)) return false
+  const { version, producer, descriptorSha256, webDigest, images, files } = value
+  return (
+    version === 1 &&
+    hasOnly(producer, ["repository", "runId", "attempt", "commit", "tree"]) &&
+    [producer.repository, producer.runId, producer.commit, producer.tree].every(isText) &&
+    isCount(producer.attempt, 1) &&
+    isDigest(descriptorSha256) &&
+    isDigest(webDigest) &&
+    hasOnly(images, AUXILIARIES) &&
+    Object.values(images).every(
+      (image) => hasOnly(image, ["id", "digest"]) && isDigest(image.id) && isDigest(image.digest)
+    ) &&
+    hasOnly(files, FILES) &&
+    Object.values(files).every(
+      (file) => hasOnly(file, ["size", "sha256"]) && isCount(file.size, 0) && isDigest(file.sha256)
+    )
+  )
+}
+
+const parseTransfer = (text: string): Transfer => {
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    throw new TransferError("the transfer is not JSON")
+  }
+  if (!isTransfer(value)) throw new TransferError("the transfer has a list of another form")
+  return value
+}
+
+const parseDescriptor = (text: string): ImageState["descriptor"] => {
+  try {
+    return parseReleaseDescriptor(text)
+  } catch {
+    // It would name a field that is not one of its own.
+    throw new TransferError("the transfer has a descriptor that is not one")
+  }
+}
+
+type Receiving = {
   directory: string
   // What the job that made it published.
   sha256: string
   attempt: string
   current: Producer
-}): Promise<Received> => {
+}
+
+// Everything that can be known of a transfer without Docker.
+const checkTransfer = async ({ directory, sha256, attempt, current }: Receiving) => {
   const names = readdirSync(directory)
   const own: readonly string[] = [...FILES, LIST]
   const more = names.filter((name) => !own.includes(name)).length
   const missing = own.filter((name) => !names.includes(name)).length
   // Only how many: a name may be anything, and the job writes this error in its log.
   if (more > 0 || missing > 0) {
-    throw new Error(`the transfer has other files: ${more} more and ${missing} missing`)
+    throw new TransferError(`the transfer has other files: ${more} more and ${missing} missing`)
   }
   const text = readFileSync(join(directory, LIST), "utf8")
   if (!SHA256_PATTERN.test(sha256) || sha256Digest(text) !== sha256) {
-    throw new Error("the transfer is not the one that the images job made")
+    throw new TransferError("the transfer is not the one that the images job made")
   }
-  const { producer, descriptorSha256, images, files } = JSON.parse(text) as Transfer
+  const { producer, descriptorSha256, images, files } = parseTransfer(text)
   for (const key of ["repository", "runId", "commit", "tree"] as const) {
-    if (producer[key] !== current[key]) throw new Error(`the transfer is of another ${key}`)
+    if (producer[key] !== current[key]) {
+      throw new TransferError(`the transfer is of another ${key}`)
+    }
   }
   // This job may run again alone, and then the images are of an older attempt, never of a newer one.
   if (String(producer.attempt) !== attempt || producer.attempt > current.attempt) {
-    throw new Error("the transfer is of another attempt")
+    throw new TransferError("the transfer is of another attempt")
   }
   for (const name of FILES) {
     const found = await describeFile(join(directory, name))
     if (found.size !== files[name]?.size || found.sha256 !== files[name]?.sha256) {
-      throw new Error(`the file ${name} of the transfer changed`)
+      throw new TransferError(`the file ${name} of the transfer changed`)
     }
   }
   const descriptorText = readFileSync(join(directory, "release-descriptor.json"), "utf8")
   if (sha256Digest(descriptorText) !== descriptorSha256) {
-    throw new Error("the transfer has another descriptor")
+    throw new TransferError("the transfer has another descriptor")
   }
-  docker(["image", "load", "--input", join(directory, "images.tar")], { timeout: 300_000 })
+  return {
+    descriptor: parseDescriptor(descriptorText),
+    descriptorText,
+    images,
+    realSha256: files["real.json"]?.sha256 ?? "",
+  }
+}
+
+const runDocker = (args: readonly string[], timeout?: number) => {
+  try {
+    return docker(args, { allowFailure: true, ...(timeout ? { timeout } : {}) })
+  } catch {
+    throw new TransferError("Docker could not run for the images of the transfer")
+  }
+}
+
+export const receiveTransfer = async (given: Receiving): Promise<Received> => {
+  const { descriptor, descriptorText, images, realSha256 } = await checkTransfer(given).catch(
+    (error: unknown) => {
+      if (error instanceof TransferError) throw error
+      // The system would say its path.
+      throw new TransferError("the files of the transfer cannot be read")
+    }
+  )
+  // This one is about the job itself, and says what it needs.
+  dockerContext()
+  const archive = join(given.directory, "images.tar")
+  if (runDocker(["image", "load", "--input", archive], 300_000).status !== 0) {
+    throw new TransferError("Docker did not load the images of the transfer")
+  }
   const ids: ImageState["images"] = {}
   for (const service of AUXILIARIES) {
     const id = images[service]?.id ?? ""
     // Loading does not bring the reference back, so the ID is what ties it to the producer.
-    const loaded = docker(["image", "inspect", "--format", "{{.Id}}", id], { allowFailure: true })
-    if (!SHA256_PATTERN.test(id) || loaded.status !== 0 || loaded.stdout.trim() !== id) {
-      throw new Error(`the ${service} image is not the one that the images job built`)
+    const loaded = runDocker(["image", "inspect", "--format", "{{.Id}}", id])
+    if (loaded.status !== 0 || loaded.stdout.trim() !== id) {
+      throw new TransferError(`the ${service} image is not the one that the images job built`)
     }
     ids[service] = id
   }
-  return {
-    state: { descriptor: parseReleaseDescriptor(descriptorText), images: ids },
-    descriptorText,
-    realSha256: files["real.json"]?.sha256 ?? "",
-  }
+  return { state: { descriptor, images: ids }, descriptorText, realSha256 }
 }
 
 const CLI = async () => {
