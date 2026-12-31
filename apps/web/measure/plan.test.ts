@@ -230,6 +230,74 @@ describe("content that the plan cannot read", () => {
     }
   })
 
+  /** A field that each file knows, twice in one object: as it is, and then with an escape. */
+  const KNOWN = {
+    profile: [
+      `{ "en": null, "en": null, "pt-BR": null }`,
+      String.raw`{ "en": 1, "\u0065n": null }`,
+    ],
+    experience: [`[{ "id": "a", "id": "b" }]`, String.raw`[{ "id": "a", "\u0069d": "b" }]`],
+    projects: [
+      `[{ "links": { "live": "a", "live": "b" } }]`,
+      String.raw`[{ "links": { "live": "a", "liv\u0065": "b" } }]`,
+    ],
+    site: [
+      `{ "channels": { "en": null, "en": null } }`,
+      String.raw`{ "channels": { "en": null, "e\u006E": null } }`,
+    ],
+  } as const
+  const HOSTILE = JSON.stringify(`\u001b[31m${SECRET}\n::error::${SECRET}`)
+
+  it.each(
+    SOURCES.flatMap(([source, folder]) => FILES.map((file) => [source, file, folder] as const))
+  )(
+    "is refused when the %s %s has a key twice in one object, and told in the same way",
+    (source, file, folder) => {
+      const app = copyOf()
+      const path = join(app, folder, `${file}.json`)
+      const good = readFileSync(path, "utf8")
+      const [literal, escaped] = KNOWN[file]
+      const texts = {
+        "a known key": literal,
+        "a known key with an escape": escaped,
+        "an unknown key": `{ "${SECRET}": 1, "${SECRET}": 2 }`,
+        "a hostile key and value": `{ ${HOSTILE}: ${HOSTILE}, ${HOSTILE}: ${HOSTILE} }`,
+        "the prototype": String.raw`{ "__proto__": 1, "\u005f_proto__": 2 }`,
+        "a key of a nested object": `[[{ "a": [{ "b": {} }, { "b": { "c": 1, "d": [], "c": 2 } }] }]]`,
+        "a key after nested objects": `{ "a": { "b": [{ "a": 1 }] }, "b": "}", "a": 2 }`,
+      }
+      const told = Object.entries(texts).map(([name, text]) => {
+        writeFileSync(path, text)
+        const error = caught(() => currentPlan(app))
+        if (error === undefined) return [name, "planned in silence"]
+        return [name, failureOf(error), error instanceof MeasurementError, (error as Error).cause]
+      })
+      expect(told).toEqual(
+        Object.keys(texts).map((name) => [name, saidOf(source), true, undefined])
+      )
+      // A failure does not stay for the next plan.
+      writeFileSync(path, good)
+      expect(currentPlan(app)).toEqual(currentPlan())
+    }
+  )
+
+  it("can have the same key in objects apart, and values that look like keys", () => {
+    const app = copyOf()
+    const text = String.raw`{
+      "a": { "id": 1, "b": { "id": 1 } },
+      "b": [{ "id": 1 }, { "id": "id" }, "id", "id"],
+      "c": "{ \"id\": 1, \"id\": 2 }",
+      "id": "\\",
+      "ID": ":"
+    }`
+    for (const [, folder] of SOURCES) {
+      for (const file of FILES) {
+        writeFileSync(join(app, folder, `${file}.json`), text)
+        expect(currentPlan(app), `${folder} ${file}`).toEqual(currentPlan())
+      }
+    }
+  })
+
   it("has only the pages that exist read, whatever else a valid file has", () => {
     const app = copyOf()
     for (const [, folder] of SOURCES) {

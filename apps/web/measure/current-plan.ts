@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 
 import { sitePages } from "../src/content/pages.ts"
+import { repeatedKeyPositions } from "../src/content/repeated-keys.ts"
 import type { SiteContent } from "../src/content/schema.ts"
 import type { Locale, SitePages } from "../src/i18n/routes.ts"
 import { MeasurementError } from "./failures.ts"
@@ -17,8 +18,13 @@ const SOURCES = { real: "content", test: "test/content" } as const
  * which of the two contents it is of.
  */
 const pagesOf = (app: string, source: keyof typeof SOURCES): SitePages => {
-  const read = (file: string): unknown =>
-    JSON.parse(readFileSync(join(app, SOURCES[source], `${file}.json`), "utf8"))
+  const read = (file: string): unknown => {
+    const text = readFileSync(join(app, SOURCES[source], `${file}.json`), "utf8")
+    const value: unknown = JSON.parse(text)
+    // The last one would silently decide the pages, and the builds refuse the file.
+    if (repeatedKeyPositions(text).length > 0) throw new Error("a key is repeated")
+    return value
+  }
   try {
     return sitePages({
       profile: read("profile"),
