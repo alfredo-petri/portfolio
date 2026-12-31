@@ -15,6 +15,7 @@ import {
   publicRum,
 } from "./evidence.ts"
 import { failureOf, MeasurementError } from "./failures.ts"
+import { type Metrics, metricsLine } from "./metrics.ts"
 import { type Plan, rumScenarios, RUNS, type Scenario } from "./plan.ts"
 import type { Rf1Sample, Rf2Sample, RumProof } from "./samples.ts"
 
@@ -32,8 +33,8 @@ export const COLLECTORS = { launchBrowser, collectRf1, collectRf2, collectRum }
 /**
  * Every sample of the plan, one at a time, so that none competes for the processor. The RUM is proven
  * last, in visits of its own, which no sample sees. An interruption ends the sample that is being read
- * and starts no other. Whatever comes out of here, also of a failure, passes through evidence.ts or
- * failures.ts first.
+ * and starts no other. Whatever comes out of here, also of a failure, passes through evidence.ts,
+ * failures.ts or metrics.ts first.
  */
 export const collectSamples = async (
   plan: Plan,
@@ -59,9 +60,22 @@ export const collectSamples = async (
   for (let run = 1; run <= RUNS; run++) {
     for (const scenario of plan.rf1) {
       const url = urlOf(scenario)
+      const name = `RF1 ${scenario.id} run ${run}`
+      let metrics: Metrics | undefined
+      const tell = (found: Metrics) => {
+        metrics = found
+      }
       const collect = async () =>
-        publicRf1(await collectors.collectRf1(scenario.id, run, url, signal), scenario, url)
-      rf1.push(...(await attempt(`RF1 ${scenario.id} run ${run}`, collect)))
+        publicRf1(await collectors.collectRf1(scenario.id, run, url, signal, tell), scenario, url)
+      const samples = await attempt(name, collect)
+      rf1.push(...samples)
+      // Only for the log, also of a sample that was refused, and never of one that was interrupted.
+      try {
+        const line = metricsLine(name, metrics, samples[0]?.performance?.points)
+        if (!signal?.aborted) console.log(line)
+      } catch {
+        // What cannot be written changes nothing of the measurement.
+      }
     }
   }
   const rf2: Rf2Sample[] = []

@@ -168,6 +168,8 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       ["an invalid digest", ({ real }) => Object.assign(real.subject, { webDigest: "latest" })],
       ["samples of the static pages", ({ real, static: own }) => real.rf1.push(...own.rf1)],
       ["a sample that is not one", ({ real }) => real.rf2.push(null as never)],
+      // They are only for the log of the job that measured.
+      ["a sample with metrics", ({ real }) => Object.assign(real.rf1[0] ?? {}, { metrics: {} })],
       [
         "a sample without its scripts",
         ({ real }) => Object.assign(real.rf2[0] ?? {}, { external: null }),

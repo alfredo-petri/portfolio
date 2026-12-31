@@ -11,6 +11,7 @@ import { collectSamples, type COLLECTORS } from "./collect.ts"
 import { collectRum } from "./collect-rum.ts"
 import { currentPlan } from "./current-plan.ts"
 import { problemsOf } from "./judge.ts"
+import { METRICS, PERFORMANCE } from "./metrics-fixture.ts"
 import { surfacePlan } from "./plan.ts"
 import { reportOf } from "./report.ts"
 import { exactOf, reachesFloor, scoreOf } from "./scores.ts"
@@ -181,6 +182,171 @@ describe("what comes out of the collection", () => {
     expect(problems[1]).toHaveLength(16)
     expect(written).toContain("RF2 real home en light: a script has a form that is not one")
     expect(written).toContain("RUM real home en light mobile: it failed for another reason")
+  })
+})
+
+describe("metrics of each sample of RF1 in the log", () => {
+  afterEach(() => vi.restoreAllMocks())
+  const SECRET = "SENTINEL-4e92d7"
+  const FIVE =
+    "FCP 2000.5 ms, score 0.9, weight 10, points 900; LCP 3000.25 ms, score 0.8, weight 25, points 2000; TBT 150 ms, score 0.92, weight 30, points 2760; CLS 0, score 1, weight 25, points 2500; SI 3000 ms, score 1, weight 10, points 1000"
+  const WHOLE = `${FIVE}; total 9160 of 10000`
+  const NOTHING =
+    "FCP unavailable; LCP unavailable; TBT unavailable; CLS unavailable; SI unavailable; total unavailable"
+
+  type Tell = (metrics: typeof METRICS) => void
+  type Read = (tell: Tell, run: number) => Promise<unknown>
+  const rf1 = (run: number, performance = PERFORMANCE) => ({ ...sample, run, performance, cls: 0 })
+  const good: Read = (tell, run) => {
+    tell(METRICS)
+    return Promise.resolve(rf1(run))
+  }
+  /** Measures one surface with that reading, and keeps all that is written in its order. */
+  const start = (
+    read: Read,
+    {
+      surface = "real",
+      control = new AbortController(),
+      onWrite = () => {},
+    }: {
+      surface?: "static" | "real" | "test"
+      control?: AbortController
+      onWrite?: (text: string) => void
+    } = {}
+  ) => {
+    const written: string[] = []
+    for (const name of ["log", "error", "warn"] as const) {
+      vi.spyOn(console, name).mockImplementation((value: unknown) => {
+        onWrite(String(value))
+        written.push(String(value))
+      })
+    }
+    const own = surfacePlan(currentPlan(), surface)
+    const names = [1, 2, 3].flatMap((run) => own.rf1.map(({ id }) => `RF1 ${id} run ${run}`))
+    const collectors = {
+      ...fakes(control).collectors,
+      collectRf1: (_: string, run: number, __: string, ___: unknown, tell: Tell = () => {}) =>
+        read(tell, run),
+    } as unknown as typeof COLLECTORS
+    const lines = () => written.filter((text) => text.startsWith("metrics of "))
+    return {
+      ...{ own, names, written, lines },
+      measuring: collectSamples(own, urlOf, control.signal, collectors),
+    }
+  }
+
+  it("are one line for each, after it was read, on every surface and in the order of the plan", async () => {
+    for (const surface of ["static", "real", "test"] as const) {
+      const { names, written, lines, measuring } = start(good, { surface })
+      await measuring
+      expect(names).toHaveLength(6)
+      expect(lines()).toEqual(names.map((name) => `metrics of ${name}: ${WHOLE}`))
+      expect(written.slice(0, 12)).toEqual(
+        names.flatMap((name) => [`measured ${name}`, `metrics of ${name}: ${WHOLE}`])
+      )
+    }
+  })
+
+  it("are there for a refused sample, and never come from the one before", async () => {
+    const { names, written, lines, measuring } = start((tell, run) => {
+      // Without a result of Lighthouse there is nothing to tell.
+      if (run === 3) return Promise.reject(new Error(`net::ERR_FAILED at ${SECRET}`))
+      tell(METRICS)
+      if (run === 1) return Promise.reject(new SyntaxError(SECRET))
+      // This one is refused only once it is read again to be written.
+      return Promise.resolve(rf1(run, { ...PERFORMANCE, score: 0.5 }))
+    })
+    const samples = await measuring
+    expect(samples.rf1).toEqual([])
+    expect(lines()).toEqual(
+      names.map((name) => `metrics of ${name}: ${name.endsWith("3") ? NOTHING : WHOLE}`)
+    )
+    for (const reason of ["it failed for another reason", "a score contradicts its audits"]) {
+      expect(written.filter((text) => text.endsWith(`: ${reason}`)).length).toBeGreaterThan(0)
+    }
+    expect(written.join("\n")).not.toContain("SENTINEL")
+  })
+
+  it("have no total when it is not the one of the sample, which stays as it is", async () => {
+    const other = { score: 0.92, points: 9_165, weight: 100 }
+    const { names, lines, measuring } = start((tell, run) => {
+      tell(METRICS)
+      return Promise.resolve(rf1(run, other))
+    })
+    const samples = await measuring
+    expect(samples.rf1.map(({ performance }) => performance)).toEqual(names.map(() => other))
+    expect(lines()).toEqual(names.map((name) => `metrics of ${name}: ${FIVE}; total unavailable`))
+  })
+
+  it("change neither the samples nor the judgment, and are not in what is written of them", async () => {
+    const judged = async (read: Read) => {
+      const { own, lines, measuring } = start(read)
+      const samples = await measuring
+      const bases = { static: "", real: url.slice(0, -1), test: "" }
+      const builds = { static: "", real: `1.2.3+${"d".repeat(40)}`, test: "" }
+      const problems = problemsOf({ plan: own, bases, builds, ...samples })
+      const context = samples.environment
+      const report = reportOf({ ...samples, context, plan: own, bases, problems })
+      return { lines: lines(), text: JSON.stringify(samples), problems, report }
+    }
+    const told = await judged(good)
+    const silent = await judged((_, run) => Promise.resolve(rf1(run)))
+    expect([told.lines.length, silent.lines.length]).toEqual([6, 6])
+    expect(silent.lines.every((line) => line.endsWith(NOTHING))).toBe(true)
+    expect({ ...told, lines: [] }).toEqual({ ...silent, lines: [] })
+    // Below the limit as before, whatever its metrics say.
+    for (const run of [1, 2, 3]) {
+      expect(told.problems).toContain(
+        `RF1 real home en light run ${run}: performance is 0.916 (0.92 in Lighthouse), below 0.95`
+      )
+    }
+    expect(told.text + told.report).not.toMatch(/FCP|LCP|TBT|2000\.5/)
+  })
+
+  it("say nothing of a sample that was interrupted, although its data came, and keep the others", async () => {
+    // It ends by failing, by itself at the same time, or right before its line.
+    for (const end of ["failed", "ended", "written"] as const) {
+      const control = new AbortController()
+      let count = 0
+      const { names, lines, measuring } = start(
+        (tell, run) => {
+          count += 1
+          tell(METRICS)
+          if (count === 3 && end !== "written") control.abort("SIGTERM")
+          return count === 3 && end === "failed"
+            ? Promise.reject(new Error("aborted"))
+            : Promise.resolve(rf1(run))
+        },
+        {
+          control,
+          onWrite: (text) => {
+            if (end === "written" && count === 3 && text.startsWith("measured ")) {
+              control.abort("SIGTERM")
+            }
+          },
+        }
+      )
+      await expect(measuring, end).rejects.toThrow(
+        end === "failed" ? "aborted" : "the measurement was interrupted"
+      )
+      expect(count, end).toBe(3)
+      expect(lines(), end).toEqual(names.slice(0, 2).map((name) => `metrics of ${name}: ${WHOLE}`))
+    }
+  })
+
+  it("do not touch the samples when they cannot be written", async () => {
+    const expected = await start(good).measuring
+    let asked = 0
+    const { written, measuring } = start(good, {
+      onWrite: (text) => {
+        if (!text.startsWith("metrics of ")) return
+        asked += 1
+        throw new Error(SECRET)
+      },
+    })
+    expect(await measuring).toEqual(expected)
+    expect(asked).toBe(6)
+    expect(written.join("\n")).not.toContain("SENTINEL")
   })
 })
 

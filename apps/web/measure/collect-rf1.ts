@@ -3,6 +3,7 @@ import lighthouse, { Audit, type Config, Gatherer } from "lighthouse"
 import { openBrowser } from "./browser.ts"
 import { untilAborted } from "./deadline.ts"
 import { failureOf, isClosed, MeasurementError } from "./failures.ts"
+import { type Metrics, metricsOf } from "./metrics.ts"
 import { type PageState, readPageState } from "./page-state.ts"
 import type { Rf1Sample } from "./samples.ts"
 import { scoreOf } from "./scores.ts"
@@ -52,12 +53,16 @@ const ignoreClosed = (error: unknown): void => {
   if (!isClosed(error)) throw new MeasurementError(failureOf(error))
 }
 
-/** One run in a new browser. The default settings are the mobile ones, with a simulated network. */
+/**
+ * One run in a new browser. The default settings are the mobile ones, with a simulated network. `tell` has the
+ * metrics of the same report, also when the sample is refused after it. They are not a part of the sample.
+ */
 export const collectRf1 = async (
   id: string,
   run: number,
   requestedUrl: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  tell?: (metrics: Metrics) => void
 ): Promise<Rf1Sample> => {
   const browser = await openBrowser(signal)
   try {
@@ -71,6 +76,12 @@ export const collectRf1 = async (
     )
     if (!result) throw new MeasurementError("Lighthouse returned nothing")
     const { lhr } = result
+    try {
+      // Before the scores are read, because they may refuse the sample.
+      tell?.(metricsOf(lhr.categories.performance, lhr.audits))
+    } catch {
+      // They only describe the sample, which goes on as it is.
+    }
     const proof = lhr.audits[PROOF]?.details as { state?: PageState } | undefined
     return {
       id,

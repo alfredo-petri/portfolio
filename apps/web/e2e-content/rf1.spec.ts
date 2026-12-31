@@ -28,7 +28,18 @@ test("measures a page and says which one it was, even when it is only a fast err
   await once(server, "listening")
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
   try {
-    const fast = await collectRf1("fast", 1, `${origin}/`)
+    const told: object[] = []
+    const tell = (metrics: object) => void told.push(metrics)
+    const fast = await collectRf1("fast", 1, `${origin}/`, undefined, tell)
+    // The real report has the five metrics, with what the score of this same navigation is made of.
+    const metric = (weight: number) => ({ value: expect.any(Number), weight })
+    expect(told).toHaveLength(1)
+    expect(told[0]).toMatchObject({
+      ...{ FCP: metric(10), LCP: metric(25), TBT: metric(30), SI: metric(10) },
+      CLS: { value: 0, score: 1, weight: 25, points: 2_500 },
+      total: fast.performance?.points,
+    })
+    expect(fast).not.toHaveProperty("metrics")
     expect(fast).toMatchObject({
       lighthouse: LIGHTHOUSE_VERSION,
       formFactor: "mobile",
@@ -51,9 +62,11 @@ test("measures a page and says which one it was, even when it is only a fast err
     })
     expect(asked, "one navigation, and none only to read the page").toBe(1)
 
-    const gone = await collectRf1("gone", 1, `${origin}/gone`)
+    const gone = await collectRf1("gone", 1, `${origin}/gone`, undefined, tell)
     expect(gone.error).toBe("ERRORED_DOCUMENT_REQUEST")
     expect(gone.performance).toBeNull()
+    expect(told).toHaveLength(2)
+    expect(told[1]).toMatchObject({ total: null })
   } finally {
     server.closeAllConnections()
     server.close()

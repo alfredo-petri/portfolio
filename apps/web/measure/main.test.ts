@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { type COLLECTORS, collectSamples } from "./collect.ts"
 import { LIGHTHOUSE_VERSION } from "./judge.ts"
+import { METRICS, PERFORMANCE } from "./metrics-fixture.ts"
 import { rehearse } from "./rehearsal.ts"
 
 const APP = resolve(import.meta.dirname, "..")
@@ -171,6 +172,40 @@ describe("interruption of a rehearsal", () => {
     expect([process.exitCode, error.mock.calls.length > 0]).toEqual([1, true])
     expect(exit).not.toHaveBeenCalled()
     expect(SIGNALS.map(([signal]) => proc.listenerCount(signal))).toEqual([0, 0, 0])
+  })
+
+  it("tells the metrics of every sample of RF1 in the log, and not in its report", async () => {
+    const log = vi.spyOn(console, "log").mockImplementation(() => {})
+    vi.spyOn(console, "error").mockImplementation(() => {})
+    const out = join(folder(), "report")
+    const read: string[] = []
+    const collectors = {
+      collectRf1: (
+        ...[id, run, , , tell]: [string, number, string, unknown, ((told: object) => void)?]
+      ) => {
+        read.push(`metrics of RF1 ${id} run ${run}: `)
+        tell?.(METRICS)
+        const sample = { run, accessibility: null, cls: 0, page: null }
+        return Promise.resolve({ ...sample, performance: PERFORMANCE })
+      },
+      launchBrowser: () =>
+        Promise.resolve({ version: () => "161.0.0.0", close: () => Promise.resolve() }),
+      collectRf2: () => Promise.reject(new Error("no page")),
+      collectRum: () => Promise.reject(new Error("no page")),
+    } as unknown as typeof COLLECTORS
+    await rehearse({
+      ...{ bases: BASES, out, proc: Object.assign(new EventEmitter(), { exit: vi.fn() as never }) },
+      collect: (plan, urlOf, signal) => collectSamples(plan, urlOf, signal, collectors),
+    })
+    const lines = log.mock.calls
+      .map(([text]) => String(text))
+      .filter((text) => text.startsWith("metrics of "))
+    expect(read).toHaveLength(18)
+    expect(lines.map((line) => line.slice(0, line.indexOf(": ") + 2))).toEqual(read)
+    for (const line of lines) expect(line).toMatch(/; total 9160 of 10000$/)
+    for (const name of ["measurement.json", "measurement.md"]) {
+      expect(readFileSync(join(out, name), "utf8"), name).not.toMatch(/FCP|LCP|TBT|2000\.5/)
+    }
   })
 
   it("still fails by itself, without a report", async () => {
