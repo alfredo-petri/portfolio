@@ -1,0 +1,57 @@
+---
+import type { ProjectCardLabels } from "../labels"
+import type { ProjectView } from "../projects"
+
+interface Props {
+  project: ProjectView
+  labels: ProjectCardLabels
+  /** One below the heading that the list has on the page. */
+  headingLevel: 2 | 3
+}
+
+const { project, labels, headingLevel } = Astro.props
+const Heading = `h${headingLevel}` as const
+const titleId = `project-title-${project.id}`
+---
+
+<article class="border-border bg-card text-card-foreground flex h-full min-w-0 flex-col gap-4 rounded-lg border p-4 wrap-anywhere md:p-6">
+  <div class="grid gap-2">
+    <p class="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-xs">
+      <span>{labels.types[project.type]}</span>
+      {project.featured && (
+        <span class="text-foreground inline-flex items-center gap-1.5">
+          <span class="bg-primary size-2 rounded-full" aria-hidden="true" />
+          {labels.featured}
+        </span>
+      )}
+    </p>
+    <Heading id={titleId} class="text-lg leading-snug font-semibold tracking-tight">
+      {project.title}
+    </Heading>
+    <p class="text-muted-foreground text-sm leading-relaxed">{project.description}</p>
+  </div>
+  <ul role="list" aria-label={labels.stack} class="mt-auto flex flex-wrap gap-2">
+    {project.stack.map((tech) => (
+      <li
+        data-tech={tech}
+        class="border-border text-muted-foreground rounded-md border px-2 py-0.5 font-mono text-xs"
+      >
+        {tech}
+      </li>
+    ))}
+  </ul>
+  {project.links.length > 0 && (
+    <p data-project-links class="flex flex-wrap gap-x-4 gap-y-2 text-sm">
+      {project.links.map(({ kind, href, label }) => (
+        <a
+          id={`project-${kind}-${project.id}`}
+          href={href}
+          aria-labelledby={`project-${kind}-${project.id} ${titleId}`}
+          class="text-foreground decoration-primary focus-visible:outline-foreground inline-flex min-h-6 items-center rounded-md font-medium underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-offset-2"
+        >
+          {label}
+        </a>
+      ))}
+    </p>
+  )}
+</article>

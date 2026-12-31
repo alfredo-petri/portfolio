@@ -1,0 +1,21 @@
+---
+import type { ProjectCardLabels } from "../labels"
+import type { ProjectView } from "../projects"
+import ProjectCard from "./ProjectCard.astro"
+
+interface Props {
+  projects: readonly ProjectView[]
+  labels: ProjectCardLabels
+  headingLevel: 2 | 3
+}
+
+const { projects, labels, headingLevel } = Astro.props
+---
+
+<ul role="list" class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+  {projects.map((project) => (
+    <li data-project class="min-w-0">
+      <ProjectCard project={project} labels={labels} headingLevel={headingLevel} />
+    </li>
+  ))}
+</ul>
