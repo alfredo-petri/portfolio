@@ -37,6 +37,7 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
       "recovery_slot_not_ready",
       "slot_observation_failed",
       "rollback_slot_not_ready",
+      "image_refused",
       "recovery_required",
       "service-unavailable",
       "active_slot_not_ready",
@@ -90,6 +91,57 @@ describe("P3o infrastructure guide formatting (item 15)", () => {
     const guide = readFileSync(GUIDE, "utf8")
     assert.match(guide, /apenas se o estado ainda registra o contêiner ou se a intenção do slot/)
     assert.doesNotMatch(guide, /retomada pela operação seguinte sem pendência no estado/)
+  })
+
+  it("tells the way out of a refused image for each command that refuses it (CA-40)", () => {
+    const [stop, inspect, ...rest] = dockerCommands(wayOut("image_refused", "`recover()`"), "web-x")
+    assert.deepEqual(stop, ["stop", "web-x"])
+    assert.deepEqual(inspect, ["inspect", "--format", "{{.State.Status}}", "web-x"])
+    assert.deepEqual(rest, [])
+    assert.deepEqual(dockerCommands(wayOut("image_refused", "`rollback`"), "web-x"), [])
+  })
+
+  it("tells a rollback that gives the traffic back from one that starts a container (CA-40)", () => {
+    const rows = readFileSync(GUIDE, "utf8")
+      .split("\n")
+      .filter((line) => line.startsWith("| "))
+    const [reactivated = "", ...others] = rows.filter((line) =>
+      /^\| `image_refused` em `rollback`/.test(line)
+    )
+    assert.deepEqual(others, [])
+    // Only the edge gives it back, and only to a slot that is still draining.
+    assert.match(reactivated, /^\| [^|]*\bborda\b[^|]*`draining`[^|]*\|/)
+    assert.match(reactivated, /nada foi alterado/)
+
+    const [started = "", ...more] = rows.filter((line) =>
+      /^\| `deployment_failed`[^|]*`startup`/.test(line)
+    )
+    assert.deepEqual(more, [])
+    assert.match(started, /^\| [^|]*`promote`[^|]*`rollback`[^|]*\|/)
+    assert.match(started, /worker[^|]*sempre/)
+    assert.match(started, /contêiner \*\*parado\*\*[^|]*já pode ter sido removido/)
+    // The code has more than one cause, and each one its own way out, as the CLI says them.
+    const cell = wayOut("deployment_failed", "`startup`")
+    for (const cause of [
+      "has test content",
+      "does not have the digest",
+      "is not on this machine",
+    ]) {
+      assert.ok(cell.includes(cause), cause)
+    }
+    assert.match(cell, /`docker pull`/)
+    assert.deepEqual(dockerCommands(cell, "web-x"), [])
+    // A refused rollback of the worker leaves the previous one draining, and nothing is promoted until
+    // all of them ended.
+    assert.match(
+      cell,
+      /worker[^|]*`draining`[^|]*`promotion_blocked_by_draining`[^|]*`retire\(worker\)` até `retired: true`[^|]*`promote\(\)`/
+    )
+    assert.doesNotMatch(cell, /Promova outro digest/)
+    const [admitted = ""] =
+      /^\*\*Imagem admitida \(CA-40\):\*\*.*$/m.exec(readFileSync(GUIDE, "utf8")) ?? []
+    assert.match(admitted, /`rollback` da borda para slot em `draining`/)
+    assert.doesNotMatch(admitted, /`rollback` para slot em `draining`/)
   })
 
   it("uses in the example of deploy.json the Docker context of the units", () => {

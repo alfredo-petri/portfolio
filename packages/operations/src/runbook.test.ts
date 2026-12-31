@@ -771,13 +771,16 @@ exit $?
       spawnSync("bash", ["-c", `${functionOf("name_ok")}\nname_ok "$1"`, "bash", name], {
         timeout: 5_000,
       }).status === 0
-    // Without Docker in its path, the check of the unit stops at the name or right after it.
+    // Its Docker does not exist here, so the check of the unit stops at the name or right after it.
     const unitAccepts = (name: string): boolean => {
-      const { stderr } = spawnSync("/bin/sh", [join(repo, "infra/compose/postgres-volume.sh")], {
-        encoding: "utf8",
-        env: { PATH: "/nonexistent", PORTFOLIO_POSTGRES_VOLUME: name },
-        timeout: 5_000,
-      })
+      const { stderr } = spawnSync(
+        "/bin/sh",
+        [
+          ...[join(repo, "infra/compose/postgres-volume.sh"), "before"],
+          ...["/nonexistent/docker", "default", name, "image"],
+        ],
+        { encoding: "utf8", env: { PATH: "/nonexistent" }, timeout: 5_000 }
+      )
       expect(stderr).toMatch(/PORTFOLIO_POSTGRES_VOLUME must be|Docker did not list/)
       return !stderr.includes("must be")
     }

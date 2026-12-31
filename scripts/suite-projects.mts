@@ -10,6 +10,8 @@ export const ROOT = resolve(import.meta.dirname, "..")
 export const DURATIONS_FILE = "scripts/suite-durations.json"
 export const EXCEPTIONS_FILE = "scripts/suite-exceptions.json"
 
+export const PLAYWRIGHT_MODES = ["production", "preview", "isolated", "development"] as const
+export type PlaywrightMode = (typeof PLAYWRIGHT_MODES)[number]
 export type Runner = "vitest" | "node" | "playwright"
 export type OutcomeStatus = "passed" | "failed" | "skipped" | "todo"
 
@@ -106,6 +108,9 @@ export type Project = {
   division: Division
   // Tests that run only in declared parts of a sliced file.
   exclusive?: readonly ExclusiveRule[]
+  // Only for Playwright: what starts it, where its specs are and the modes in which it runs them. Each
+  // mode has to give a report, and no other may.
+  playwright?: { entry: string; directory: string; modes: readonly PlaywrightMode[] }
   // Files that the runner executes at the same time; Vitest and Playwright decide on their own.
   concurrency?: number
   // Projects, or parts of one, that share a job. By default each part has its own.
@@ -290,8 +295,39 @@ const METADATA_PROJECTS: readonly Project[] = [
     runner: "playwright",
     summary: "Browsers against the release images, in the job that built them",
     include: ["apps/web/e2e/*.spec.ts"],
+    playwright: {
+      entry: "scripts/release-e2e.mts",
+      directory: "apps/web/e2e",
+      modes: PLAYWRIGHT_MODES,
+    },
     division: { kind: "shards", total: 1 },
     job: "images",
+    needs: { install: true, docker: true, browsers: true },
+    timeout: 20,
+  },
+  {
+    name: "test-image-runtime",
+    runner: "node",
+    summary: "The image with test content: marks, refusal in production and no source files",
+    include: ["infra/docker/test/test-image/*.test.mts"],
+    division: { kind: "shards", total: 1 },
+    concurrency: 1,
+    job: "test-image",
+    needs: { install: true, docker: true },
+    timeout: 20,
+  },
+  {
+    name: "test-image",
+    runner: "playwright",
+    summary: "Browser against the image with test content, which only runs isolated",
+    include: ["apps/web/e2e-content/*.spec.ts"],
+    playwright: {
+      entry: "scripts/release-test-image.mts",
+      directory: "apps/web/e2e-content",
+      modes: ["isolated"],
+    },
+    division: { kind: "shards", total: 1 },
+    job: "test-image",
     needs: { install: true, docker: true, browsers: true },
     timeout: 20,
   },

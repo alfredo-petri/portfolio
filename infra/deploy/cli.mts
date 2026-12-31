@@ -39,6 +39,7 @@ import {
 import { inspectInstallation } from "./inspection.mts"
 import { NginxEdgeOrchestrator, type EdgeSlotInstance } from "./nginx.mts"
 import {
+  assertReleaseContainer,
   composeSecrets,
   envFileSecrets,
   loadComposeModel,
@@ -179,6 +180,7 @@ const assemble = ({ config, command, model, onLog, onAlert }: Context): Installa
   const edge = new NginxEdgeOrchestrator({
     store,
     runtime: edgeRuntime,
+    admit: (instance) => assertReleaseContainer(context, instance),
     controller,
     paths: {
       portfolioDir: nginx.portfolioDir,

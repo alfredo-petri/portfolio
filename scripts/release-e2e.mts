@@ -14,6 +14,7 @@ import {
   type ReleaseMode,
   type ReleaseStack,
 } from "./release-e2e-stack.mts"
+import { parseFlags } from "./release-descriptor.mts"
 import { runReleaseLifecycle } from "./release-e2e-lifecycle.mts"
 
 const PLAYWRIGHT_KILL_GRACE_MS = 5_000
@@ -145,7 +146,7 @@ const abortError = (signal?: AbortSignal): Error => {
   )
 }
 
-const runStage = <T,>(signal: AbortSignal, stage: () => Promise<T> | T): Promise<T> => {
+export const runStage = <T,>(signal: AbortSignal, stage: () => Promise<T> | T): Promise<T> => {
   if (signal.aborted) return Promise.reject(abortError(signal))
   return new Promise<T>((resolveStage, rejectStage) => {
     let settled = false
@@ -171,7 +172,7 @@ const runStage = <T,>(signal: AbortSignal, stage: () => Promise<T> | T): Promise
   })
 }
 
-const runPlaywright = (
+export const runPlaywright = (
   stack: ReleaseStack,
   mode: ReleaseMode,
   referencePath: string,
@@ -329,5 +330,6 @@ export const runReleaseE2E = async ({
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  parseFlags(process.argv.slice(2), [])
   await runReleaseE2E()
 }

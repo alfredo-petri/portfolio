@@ -1425,8 +1425,11 @@ export const inspectNames = (runbook: Runbook): string[] => {
   const compose = readSource("infra/compose/compose.production.yml") ?? ""
   const unit = readSource("infra/systemd/portfolio.service") ?? ""
   const text = runbook.sh.join("\n")
-  const started = /--wait (.+)$/m.exec(unit)?.[1]?.split(" ") ?? []
-  if (started.join() !== SERVICES.join()) problems.push(`the unit starts ${started.join(" ")}`)
+  for (const key of ["ExecStart", "ExecReload"]) {
+    const command = new RegExp(`^${key}=(.*)$`, "m").exec(unit)?.[1] ?? ""
+    const started = /\/release-images\.sh up .* -- (.+)$/.exec(command)?.[1] ?? "nothing"
+    if (started !== SERVICES.join(" ")) problems.push(`${key} of the unit starts ${started}`)
+  }
   for (const service of [...SERVICES, "erasure-export"]) {
     if (!new RegExp(`^  ${service}:$`, "m").test(compose)) problems.push(`no service ${service}`)
   }

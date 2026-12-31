@@ -129,6 +129,27 @@ describe.each([
   }
 )
 
+describe("mark of the test content (CA-40)", () => {
+  const marks = async (page: typeof HomeEn, path: string) =>
+    [...(await renderPage(page, path)).querySelectorAll('meta[name="content-source"]')].map(
+      (meta) => meta.getAttribute("content")
+    )
+
+  it.each([
+    ["the English home", HomeEn, "/"],
+    ["the Portuguese home", HomePtBr, "/pt-br"],
+    ["the not-found page", NotFound, "/missing"],
+  ])("is in %s once, only when the build was asked for it", async (_name, page, path) => {
+    expect(await marks(page, path)).toEqual([])
+    vi.stubEnv("WEB_ADAPTER", "node")
+    vi.stubEnv("SERVICE_VERSION", "1.2.3")
+    vi.stubEnv("SERVICE_COMMIT_SHA", "a".repeat(40))
+    expect(await marks(page, path)).toEqual([])
+    vi.stubEnv("WEB_CONTENT", "test")
+    expect(await marks(page, path)).toEqual(["test"])
+  })
+})
+
 describe("not found page", () => {
   it("exposes the deployed version in a single meta tag", async () => {
     vi.stubEnv("VERCEL_GIT_COMMIT_SHA", "4f2c9e1")

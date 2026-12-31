@@ -55,7 +55,11 @@ export type Releases = {
   readonly dispose: () => void
 }
 
-export const publishReleases = async (versions: readonly string[]): Promise<Releases> => {
+// `labels` adds to the image of a version, under the same repository as the others.
+export const publishReleases = async (
+  versions: readonly string[],
+  labels: Readonly<Record<string, Readonly<Record<string, string>>>> = {}
+): Promise<Releases> => {
   const registry = uniqueName("registry")
   const directory = mkdtempSync(join(tmpdir(), "portfolio-cli-image-"))
   const images: string[] = []
@@ -90,8 +94,11 @@ export const publishReleases = async (versions: readonly string[]): Promise<Rele
           ...['ENTRYPOINT ["node"]', 'CMD ["/server.js"]', "STOPSIGNAL SIGTERM"].flatMap(
             (change) => ["--change", change]
           ),
-          ...["--change", `LABEL org.opencontainers.image.version=${version}`],
-          ...["--change", `LABEL org.opencontainers.image.revision=${"c".repeat(40)}`],
+          ...Object.entries({
+            "org.opencontainers.image.version": version,
+            "org.opencontainers.image.revision": "c".repeat(40),
+            ...labels[version],
+          }).flatMap(([label, value]) => ["--change", `LABEL ${label}=${value}`]),
           ...[builder, tag],
         ])
       } finally {

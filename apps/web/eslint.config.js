@@ -16,7 +16,7 @@ export default defineConfig([
     languageOptions: { globals: { ...globals.browser, ...globals.node } },
   },
   {
-    files: ["e2e/**/*.ts"],
+    files: ["{e2e,e2e-content}/**/*.ts"],
     ignores: ["e2e/playwright-test.ts"],
     rules: {
       "@typescript-eslint/no-restricted-imports": [

@@ -44,6 +44,7 @@ import {
   OrchestratorError,
   parseActiveSlotFromUpstreams,
   renderUpstreams,
+  IMAGE_REFUSED,
   ORPHAN_SLOT_CONTAINER,
   RECOVERY_REQUIRED,
   RECOVERY_SLOT_NOT_READY,
@@ -248,6 +249,10 @@ export type NginxEdgeOptions = {
   readonly paths: NginxPaths
   readonly controller: NginxController
   readonly runtime: EdgeSlotRuntime
+  // Called with a container that may get traffic without being started now, before anything changes:
+  // the draining one that a rollback reactivates, or the one that a reload would send the traffic to
+  // when nothing proves that it already has it. It throws to refuse it.
+  readonly admit?: (instance: EdgeSlotInstance) => Promise<void>
   readonly timing: DeployTiming
   readonly pollIntervalMs?: number
   // For tests: what the deadlines of `timing` run on.
@@ -1007,6 +1012,7 @@ export class NginxEdgeOrchestrator {
   // 2. otherwise the other slot, when it is ready: nothing better is on the air;
   // 3. otherwise nothing serves. The recorded slot stays, unless a running container that is not
   //    ready may still be on the air: the operator decides about it.
+  // The rule never passes over a chosen container that admit() refuses: the operator decides about it.
   // It only reads. Being unable to observe a slot is a refusal, except when the reload is known not
   // to change this service, whose trouble must not stop the repair of another.
   private async planRoute(
@@ -1026,15 +1032,22 @@ export class NginxEdgeOrchestrator {
       const record = state.slots[slot]
       return record.containerId ? this.instanceFromRecord(service, record) : undefined
     }
-    const planned = (slot: Slot, observed: ObservedSlot): RoutePlan => ({
-      service,
-      includeSlot,
-      destination: slot,
-      instance: observed.instance,
-      health: observed.health,
-      certain,
-      orphan: slot === other.slot ? undefined : orphan,
-    })
+    const planned = async (slot: Slot, { instance, health }: ObservedSlot): Promise<RoutePlan> => {
+      // Only a proven route shows that the recorded slot has the traffic now. Without the proof, or in
+      // the other slot, the reload would give it back, so the image has to be admitted first. A
+      // container that stopped gets nothing, and refusing it would leave the operator no way out.
+      const inService = certain && slot === recorded.slot
+      if (instance && health !== "stopped" && !inService) await this.admit(instance)
+      return {
+        service,
+        includeSlot,
+        destination: slot,
+        instance,
+        health,
+        certain,
+        orphan: slot === other.slot ? undefined : orphan,
+      }
+    }
 
     const first = includeSlot ?? recorded.slot
     const observed = {} as Record<Slot, ObservedSlot>
@@ -1109,6 +1122,19 @@ export class NginxEdgeOrchestrator {
       )
     }
     return moved
+  }
+
+  private async admit(instance: EdgeSlotInstance): Promise<void> {
+    try {
+      await this.options.admit?.(instance)
+    } catch (error) {
+      const { service, slot, containerId } = instance
+      throw new OrchestratorError(
+        IMAGE_REFUSED,
+        `${service} slot ${slot} (${containerId}) must not receive traffic: ${messageOf(error)}`,
+        { service, slot, containerId }
+      )
+    }
   }
 
   private observationFailure(instance: EdgeSlotInstance, error: unknown): OrchestratorError {
@@ -1238,6 +1264,7 @@ export class NginxEdgeOrchestrator {
             { service, slot: target, containerId: instance.containerId }
           )
         }
+        await this.admit(instance)
         return this.swapTo(service, states, {
           mode: "rollback",
           targetSlot: target,

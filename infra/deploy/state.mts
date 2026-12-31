@@ -110,6 +110,7 @@ export const ORPHAN_SLOT_CONTAINER = "orphan_slot_container"
 export const RECOVERY_SLOT_NOT_READY = "recovery_slot_not_ready"
 export const SLOT_OBSERVATION_FAILED = "slot_observation_failed"
 export const RECOVERY_REQUIRED = "recovery_required"
+export const IMAGE_REFUSED = "image_refused"
 
 export class OrchestratorError extends Error {
   readonly code: string

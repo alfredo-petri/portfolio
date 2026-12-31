@@ -12,15 +12,25 @@ import {
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { describe, it } from "node:test"
+import { describe, it, type TestContext } from "node:test"
 
 import {
   createReleaseDescriptor,
   descriptorDigest,
   serializeReleaseDescriptor,
 } from "./release-descriptor.mts"
-import { createIntermediateManifest, serializeReleaseArtifact } from "./release-manifest.mts"
-import { inspectServiceFromLayout, mergeOciLayouts, validateOciLayout } from "./release-oci.mts"
+import {
+  RELEASE_SERVICES,
+  createIntermediateManifest,
+  serializeReleaseArtifact,
+  type ReleaseService,
+} from "./release-manifest.mts"
+import {
+  inspectServiceFromLayout,
+  manifestImagesFromLayouts,
+  mergeOciLayouts,
+  validateOciLayout,
+} from "./release-oci.mts"
 
 const descriptor = () =>
   createReleaseDescriptor({
@@ -43,32 +53,33 @@ const blob = (layout: string, bytes: string | Buffer): string => {
   return digest
 }
 
-const makeServiceLayout = (
-  root: string,
+type Entry = {
+  mediaType: string
+  digest: string
+  size: number
+  annotations?: Record<string, string>
+  platform?: { architecture: string; os: string }
+}
+
+// What varies before anything is serialized, so every size, digest and subject is recalculated.
+type LayoutChange = {
+  labels?: Record<string, string>
+  // More entries of the image index, made from an image of the same layout.
+  others?: { labels: Record<string, string>; entry?: Partial<Entry> }[]
+}
+
+const writeImageManifest = (
+  layout: string,
   service: string,
-  version: string,
-  commit: string,
-  descriptorSha256: string
-) => {
-  const layout = join(root, service)
-  mkdirSync(join(layout, "blobs", "sha256"), { recursive: true })
-  writeFileSync(join(layout, "oci-layout"), '{"imageLayoutVersion":"1.0.0"}')
+  labels: Record<string, string>
+): Entry => {
   const configBytes = Buffer.from(
     JSON.stringify({
       architecture: "amd64",
       os: "linux",
       config: {
         User: "10001:10001",
-        Labels: {
-          "org.opencontainers.image.source": "https://github.com/alfredo-petri/portfolio",
-          "org.opencontainers.image.title": `portfolio-${service}`,
-          "org.opencontainers.image.version": version,
-          "org.opencontainers.image.revision": commit,
-          "org.opencontainers.image.created": "2026-12-24T12:00:00Z",
-          "io.portfolio.descriptor.sha256": descriptorSha256,
-          "io.portfolio.public-origin": "https://alfredopetri.dev.br",
-          "io.portfolio.deployment.environment": "production",
-        },
+        Labels: labels,
       },
     })
   )
@@ -91,7 +102,41 @@ const makeServiceLayout = (
       },
     ],
   })
-  const imageManifestDigest = blob(layout, imageManifest)
+  return {
+    mediaType: "application/vnd.oci.image.manifest.v1+json",
+    digest: blob(layout, imageManifest),
+    size: Buffer.byteLength(imageManifest),
+    platform: { architecture: "amd64", os: "linux" },
+  }
+}
+
+const makeServiceLayout = (
+  root: string,
+  service: string,
+  version: string,
+  commit: string,
+  descriptorSha256: string,
+  change: LayoutChange = {}
+) => {
+  const layout = join(root, service)
+  mkdirSync(join(layout, "blobs", "sha256"), { recursive: true })
+  writeFileSync(join(layout, "oci-layout"), '{"imageLayoutVersion":"1.0.0"}')
+  const labels = {
+    "org.opencontainers.image.source": "https://github.com/alfredo-petri/portfolio",
+    "org.opencontainers.image.title": `portfolio-${service}`,
+    "org.opencontainers.image.version": version,
+    "org.opencontainers.image.revision": commit,
+    "org.opencontainers.image.created": "2026-12-24T12:00:00Z",
+    "io.portfolio.descriptor.sha256": descriptorSha256,
+    "io.portfolio.public-origin": "https://alfredopetri.dev.br",
+    "io.portfolio.deployment.environment": "production",
+    ...change.labels,
+  }
+  const image = writeImageManifest(layout, service, labels)
+  const others = (change.others ?? []).map((other) => ({
+    ...writeImageManifest(layout, service, { ...labels, ...other.labels }),
+    ...other.entry,
+  }))
   const sbomBytes = Buffer.from(`sbom-${service}`)
   const provenanceBytes = Buffer.from(`provenance-${service}`)
   const sbomDigest = blob(layout, sbomBytes)
@@ -122,8 +167,8 @@ const makeServiceLayout = (
     ],
     subject: {
       mediaType: "application/vnd.oci.image.manifest.v1+json",
-      digest: imageManifestDigest,
-      size: Buffer.byteLength(imageManifest),
+      digest: image.digest,
+      size: image.size,
     },
   })
   const attestationDigest = blob(layout, attestationManifest)
@@ -131,18 +176,14 @@ const makeServiceLayout = (
     schemaVersion: 2,
     mediaType: "application/vnd.oci.image.index.v1+json",
     manifests: [
-      {
-        mediaType: "application/vnd.oci.image.manifest.v1+json",
-        digest: imageManifestDigest,
-        size: Buffer.byteLength(imageManifest),
-        platform: { architecture: "amd64", os: "linux" },
-      },
+      image,
+      ...others,
       {
         mediaType: "application/vnd.oci.image.manifest.v1+json",
         digest: attestationDigest,
         size: Buffer.byteLength(attestationManifest),
         annotations: {
-          "vnd.docker.reference.digest": imageManifestDigest,
+          "vnd.docker.reference.digest": image.digest,
           "vnd.docker.reference.type": "attestation-manifest",
         },
         platform: { architecture: "unknown", os: "unknown" },
@@ -475,5 +516,201 @@ describe("OCI layout preserved with the same five digests (T01)", () => {
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
+  })
+})
+
+// The five layouts, the merged one and the manifest that names exactly what was built.
+const makeRelease = (root: string, changes: Partial<Record<ReleaseService, LayoutChange>> = {}) => {
+  const value = descriptor()
+  const descriptorSha256 = descriptorDigest(value)
+  const layouts = Object.fromEntries(
+    RELEASE_SERVICES.map((service) => [
+      service,
+      makeServiceLayout(
+        root,
+        service,
+        value.version,
+        value.commit,
+        descriptorSha256,
+        changes[service]
+      ),
+    ])
+  ) as Record<ReleaseService, ReturnType<typeof makeServiceLayout>>
+  const paths = Object.fromEntries(
+    RELEASE_SERVICES.map((service) => [service, layouts[service].layout])
+  ) as Record<ReleaseService, string>
+  const merged = join(root, "merged")
+  mergeOciLayouts(paths, merged)
+  const manifest = createIntermediateManifest({
+    descriptor: value,
+    descriptorSha256,
+    images: Object.fromEntries(
+      RELEASE_SERVICES.map((service) => [
+        service,
+        {
+          repository: `ghcr.io/alfredo-petri/portfolio-${service}`,
+          digest: layouts[service].digest,
+          sbom: layouts[service].sbom,
+          provenance: layouts[service].provenance,
+        },
+      ])
+    ),
+  })
+  return { value, layouts, paths, merged, manifest }
+}
+
+const temporaryRoot = (t: TestContext): string => {
+  const root = mkdtempSync(join(tmpdir(), "portfolio-oci-content-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return root
+}
+
+const verifyByCli = (
+  root: string,
+  { value, merged, manifest }: ReturnType<typeof makeRelease>,
+  extra: readonly string[] = []
+) => {
+  const manifestPath = join(root, "release-manifest.intermediate.json")
+  const descriptorPath = join(root, "release-descriptor.json")
+  writeFileSync(manifestPath, serializeReleaseArtifact(manifest))
+  writeFileSync(descriptorPath, serializeReleaseDescriptor(value))
+  return spawnSync(
+    process.execPath,
+    [
+      ...[join(import.meta.dirname, "release-oci.mts"), "verify", "--layout", merged],
+      ...["--manifest", manifestPath, "--descriptor", descriptorPath],
+      ...extra,
+    ],
+    { encoding: "utf8" }
+  )
+}
+
+describe("the image with test content is never a release image (CA-40)", () => {
+  it("refuses a web image whose only difference is the content label, in a sound layout", (t) => {
+    const clean = makeRelease(temporaryRoot(t))
+    assert.doesNotThrow(() => validateOciLayout(clean.merged, clean.manifest, clean.value))
+
+    const marked = makeRelease(temporaryRoot(t), {
+      web: { labels: { "io.portfolio.content": "test" } },
+    })
+    assert.notEqual(marked.layouts.web.digest, clean.layouts.web.digest)
+    assert.equal(marked.layouts.api.digest, clean.layouts.api.digest)
+    assert.throws(
+      () => validateOciLayout(marked.merged, marked.manifest, marked.value),
+      /web.*test content/
+    )
+  })
+
+  it("refuses it in the command that verifies the downloaded layout", (t) => {
+    const cleanRoot = temporaryRoot(t)
+    const clean = verifyByCli(cleanRoot, makeRelease(cleanRoot))
+    assert.deepEqual([clean.status, clean.stdout], [0, "OCI layout verified\n"], clean.stderr)
+    const root = temporaryRoot(t)
+    const marked = verifyByCli(
+      root,
+      makeRelease(root, { web: { labels: { "io.portfolio.content": "test" } } })
+    )
+    assert.deepEqual([marked.status, marked.stdout], [1, ""])
+    assert.match(marked.stderr, /web.*test content/)
+  })
+
+  it("refuses an option that the command would ignore", (t) => {
+    const root = temporaryRoot(t)
+    const release = makeRelease(root)
+    for (const [extra, refusal] of [
+      [["--content", "test"], /unknown option --content/],
+      [["--layout", release.merged], /option --layout is repeated/],
+    ] as const) {
+      const refused = verifyByCli(root, release, extra)
+      assert.deepEqual([refused.status, refused.stdout], [1, ""])
+      assert.match(refused.stderr, refusal)
+    }
+  })
+
+  it("finds the mark in any service, by its title too, whatever the manifest calls the image", (t) => {
+    const content = { "io.portfolio.content": "test" }
+    for (const [service, labels] of [
+      ["operations", content],
+      // Release images have no content label at all, so no value makes it acceptable.
+      ["web", { "io.portfolio.content": "real" }],
+      ["web", { "io.portfolio.content": "" }],
+      ["web", { "org.opencontainers.image.title": "portfolio-web-test-content" }],
+    ] as const) {
+      const { merged, manifest, value, layouts, paths } = makeRelease(temporaryRoot(t), {
+        [service]: { labels },
+      })
+      const refusal = new RegExp(`${service}.*test content`)
+      const { digest } = layouts[service]
+      assert.throws(() => validateOciLayout(merged, manifest, value), refusal)
+      // Also before anything keeps only the digests and drops the labels.
+      assert.throws(() => inspectServiceFromLayout(paths[service], service, digest), refusal)
+      assert.throws(
+        () => inspectServiceFromLayout(paths[service], undefined, digest),
+        /test content/
+      )
+      assert.throws(() => manifestImagesFromLayouts(paths), refusal)
+      const renamed = createIntermediateManifest({
+        descriptor: value,
+        images: {
+          ...manifest.images,
+          [service]: { ...manifest.images[service], repository: "ghcr.io/alfredo-petri/renamed" },
+        },
+      })
+      assert.throws(() => validateOciLayout(merged, renamed, value), refusal)
+    }
+  })
+
+  it("refuses the digest of a clean image beside the marked layout, and the reverse", (t) => {
+    const clean = makeRelease(temporaryRoot(t))
+    const marked = makeRelease(temporaryRoot(t), {
+      web: { labels: { "io.portfolio.content": "test" } },
+    })
+    const { value } = clean
+    assert.throws(() => validateOciLayout(marked.merged, clean.manifest, value), /digests diverge/)
+    assert.throws(() => validateOciLayout(clean.merged, marked.manifest, value), /digests diverge/)
+    assert.deepEqual(manifestImagesFromLayouts(clean.paths), clean.manifest.images)
+  })
+
+  it("accepts one executable image in each index, and nothing that hides another one", (t) => {
+    const labels = { "io.portfolio.content": "test" }
+    const attestation = { "vnd.docker.reference.type": "attestation-manifest" }
+    const unknown = { architecture: "unknown", os: "unknown" }
+    for (const [change, refusal] of [
+      [{ labels }, /exactly one executable image/],
+      [{ labels: {} }, /exactly one executable image/],
+      [{ labels, entry: { platform: unknown } }, /exactly one executable image/],
+      [{ labels, entry: { platform: { architecture: "arm64", os: "linux" } } }, /exactly one/],
+      [
+        { labels, entry: { mediaType: "application/vnd.oci.image.index.v1+json" } },
+        /exactly one executable image/,
+      ],
+      // An image is not an attestation because its entry says so.
+      [{ labels, entry: { platform: unknown, annotations: attestation } }, /attestation.*in-toto/],
+    ] as const) {
+      const { merged, manifest, value, paths } = makeRelease(temporaryRoot(t), {
+        web: { others: [change] },
+      })
+      const name = JSON.stringify(change)
+      assert.throws(() => validateOciLayout(merged, manifest, value), refusal, name)
+      assert.throws(() => manifestImagesFromLayouts(paths), refusal, name)
+    }
+  })
+
+  it("does not choose between two images in the output of one build", (t) => {
+    const clean = makeRelease(temporaryRoot(t))
+    const other = makeRelease(temporaryRoot(t), {
+      web: { labels: { "io.portfolio.content": "test" } },
+    })
+    const path = join(clean.paths.web, "index.json")
+    const index = JSON.parse(readFileSync(path, "utf8")) as { manifests: unknown[] }
+    const added = JSON.parse(readFileSync(join(other.paths.web, "index.json"), "utf8")) as {
+      manifests: unknown[]
+    }
+    cpSync(join(other.paths.web, "blobs"), join(clean.paths.web, "blobs"), { recursive: true })
+    writeFileSync(
+      path,
+      serializeReleaseArtifact({ ...index, manifests: [...index.manifests, ...added.manifests] })
+    )
+    assert.throws(() => manifestImagesFromLayouts(clean.paths), /web.*exactly one root/)
   })
 })

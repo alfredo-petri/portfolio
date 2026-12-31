@@ -1,18 +1,13 @@
 import assert from "node:assert/strict"
-import { spawnSync } from "node:child_process"
+import childProcess, { spawn, type SpawnOptions, spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs"
+import { EventEmitter } from "node:events"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { syncBuiltinESMExports } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
+import { isDeepStrictEqual } from "node:util"
 
 import {
   affectedTests,
@@ -306,38 +301,76 @@ describe("local selection", () => {
   })
 
   it("requires an explicit non-empty Docker context before pullPinned and strips inherited Docker selectors", async () => {
+    const image = "suite-image-explicit"
     const directory = mkdtempSync(join(tmpdir(), "suite-pull-"))
-    const bin = join(directory, "bin")
-    const log = join(directory, "docker.jsonl")
-    mkdirSync(bin, { recursive: true })
-    const fake = join(bin, "docker")
-    writeFileSync(
-      fake,
-      `#!/usr/bin/env node
-const fs = require("node:fs")
-const args = process.argv.slice(2)
-fs.appendFileSync(
-  process.env.FAKE_DOCKER_LOG,
-  JSON.stringify({
-    args,
-    host: process.env.DOCKER_HOST ?? null,
-    context: process.env.DOCKER_CONTEXT ?? null,
-  }) + "\\n"
-)
-process.exit(args.includes("inspect") ? 1 : 0)
-`
-    )
-    chmodSync(fake, 0o755)
-    const saved = { ...process.env }
+    // There is no such folder, so nothing would be found there even without the stand-in below.
+    const nowhere = join(directory, "nowhere")
+    const launchers = [
+      ...(["spawn", "spawnSync", "exec", "execSync"] as const),
+      ...(["execFile", "execFileSync", "fork"] as const),
+    ]
+    const real = Object.fromEntries(launchers.map((name) => [name, childProcess[name]]))
+    const names = ["PATH", "DOCKER_HOST", "DOCKER_CONTEXT", "PORTFOLIO_DOCKER_CONTEXT"]
+    const saved = names.map((name) => [name, process.env[name]] as const)
+
+    // Docker is a function of this process: it knows these two commands, in this order and once each.
+    const operations = [
+      { args: ["image", "inspect", image], status: 1 },
+      { args: ["pull", image], status: 0 },
+    ]
+    const calls: (readonly string[])[] = []
+    const unexpected: string[] = []
+    const refuse = (what: string): never => {
+      unexpected.push(what)
+      throw new Error("not in this test")
+    }
+    const fakeSpawn = (
+      file: string,
+      args: readonly string[] = [],
+      { cwd, env, stdio }: SpawnOptions = {}
+    ) => {
+      const operation = operations[calls.length]
+      const isKnown =
+        operation !== undefined &&
+        isDeepStrictEqual(
+          { file, args, cwd, stdio },
+          {
+            file: "docker",
+            args: ["--context", "explicit-context", ...operation.args],
+            cwd: ROOT,
+            stdio: ["ignore", "ignore", "pipe"],
+          }
+        )
+      if (!isKnown) return refuse(`spawn ${[file, ...args].join(" ")}`)
+      // Only the name of what is wrong: the environment itself is never told.
+      if (env?.PATH !== nowhere) return refuse("another PATH")
+      for (const name of ["DOCKER_HOST", "DOCKER_CONTEXT"]) {
+        if (name in env) return refuse(`an inherited ${name}`)
+      }
+      calls.push(args)
+      const child = Object.assign(new EventEmitter(), {
+        stderr: null,
+        kill: () => refuse("kill"),
+      })
+      setImmediate(() => child.emit("close", operation.status, null))
+      return child
+    }
+
     try {
-      const baseEnv = {
-        PATH: `${bin}:${process.env.PATH ?? ""}`,
-        FAKE_DOCKER_LOG: log,
+      Object.assign(process.env, {
+        PATH: nowhere,
         DOCKER_HOST: "tcp://secret-host.invalid:2375",
         DOCKER_CONTEXT: "secret-inherited-context",
+      })
+      for (const name of launchers) {
+        Object.assign(childProcess, { [name]: () => refuse(name) })
       }
+      Object.assign(childProcess, { spawn: fakeSpawn })
+      syncBuiltinESMExports()
+      // What an import of it calls, as the runner has. Nothing goes on without it.
+      assert.ok(Object.is(spawn, fakeSpawn), "the stand-in of spawn is not in place")
+
       for (const value of [undefined, "", "   "]) {
-        Object.assign(process.env, baseEnv)
         if (value === undefined) Reflect.deleteProperty(process.env, "PORTFOLIO_DOCKER_CONTEXT")
         else process.env.PORTFOLIO_DOCKER_CONTEXT = value
         await assert.rejects(pullPinned(`suite-image-missing-${String(value)}`), (error: Error) => {
@@ -345,41 +378,26 @@ process.exit(args.includes("inspect") ? 1 : 0)
           assert.doesNotMatch(error.message, /secret-host|secret-inherited-context/)
           return true
         })
-        assert.equal(existsSync(log), false)
+        assert.deepEqual([calls, unexpected], [[], []])
       }
-      Object.assign(process.env, baseEnv, {
-        PORTFOLIO_DOCKER_CONTEXT: "explicit-context",
-      })
-      await pullPinned("suite-image-explicit")
-      const calls = readFileSync(log, "utf8")
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { args: string[]; host: null; context: null })
-      assert.ok(calls.length >= 2)
-      for (const call of calls) {
-        assert.equal(call.args[0], "--context")
-        assert.equal(call.args[1], "explicit-context")
-        assert.equal(call.host, null)
-        assert.equal(call.context, null)
-      }
-      assert.ok(
-        calls.some(
-          ({ args }) =>
-            args.includes("image") &&
-            args.includes("inspect") &&
-            args.includes("suite-image-explicit")
-        )
-      )
-      assert.ok(
-        calls.some(({ args }) => args.includes("pull") && args.includes("suite-image-explicit"))
+      process.env.PORTFOLIO_DOCKER_CONTEXT = "explicit-context"
+      await pullPinned(image)
+      assert.deepEqual(
+        calls,
+        operations.map(({ args }) => ["--context", "explicit-context", ...args])
       )
     } finally {
-      for (const key of Object.keys(process.env)) {
-        if (!(key in saved)) Reflect.deleteProperty(process.env, key)
+      // The real ones come back only after the stand-in has no more use, and before any other test.
+      Object.assign(childProcess, real)
+      syncBuiltinESMExports()
+      for (const [name, value] of saved) {
+        if (value === undefined) Reflect.deleteProperty(process.env, name)
+        else process.env[name] = value
       }
-      Object.assign(process.env, saved)
       rmSync(directory, { recursive: true, force: true })
     }
+    // Also what the runner would have caught.
+    assert.deepEqual(unexpected, [])
   })
 
   it("keeps quick/pre-push conservative for unmeasured and rounded-zero files", () => {

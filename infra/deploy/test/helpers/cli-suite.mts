@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
+import { join } from "node:path"
 import { after, before } from "node:test"
+import { pathToFileURL } from "node:url"
 
 import { SERVICE_NAMES, publishReleases, type Installation, type Releases } from "./cli-env.mts"
 import { docker } from "./deploy-env.mts"
@@ -7,11 +9,25 @@ import { docker } from "./deploy-env.mts"
 export const RELOAD = "kill -HUP"
 export const SIGNAL = "kill --signal SIGTERM"
 
+// The CLI kills itself after saving that many states.
+export const dieAfterStates = (count: number) => ({
+  NODE_OPTIONS: `--import=${pathToFileURL(join(import.meta.dirname, "die-after-state.mts")).href}`,
+  DIE_AFTER_STATES: String(count),
+})
+// The first state that a promotion saves is its intent, and the second one is the switch.
+export const switched = dieAfterStates(2)
+
 // Shared per-file environment and assertions for the physical operator CLI integration files.
-export const cliSuite = () => {
+// `labels` publishes one more version for each entry, whose image has these labels too.
+export const cliSuite = (
+  labels: Readonly<Record<string, Readonly<Record<string, string>>>> = {}
+) => {
   let releases: Releases
   before(async () => {
-    releases = await publishReleases(["1.0.0", "1.1.0", "1.2.0", "9.0.0"])
+    releases = await publishReleases(
+      ["1.0.0", "1.1.0", "1.2.0", "9.0.0", ...Object.keys(labels)],
+      labels
+    )
   })
   after(() => releases?.dispose())
   const digest = (version: string) => releases.get(version).digest

@@ -12,10 +12,19 @@ import type { AstroIntegration } from "astro"
 import { defineConfig } from "astro/config"
 import ts from "typescript"
 
-import { content, pages } from "./src/content/index.ts"
+import { content, files, pages } from "./src/content/index.ts"
+import {
+  assertContentSource,
+  checkoutDigests,
+  consumedContent,
+  digestsOf,
+} from "./src/content/origin.ts"
 import { builtPagesProblems, missingContent } from "./src/content/pages.ts"
+import { contentSource } from "./src/content/source.ts"
+import testContent from "./src/content/test-content-digests.json"
 import { type Equivalents, LOCALES } from "./src/i18n/routes.ts"
 import { isRumEnabled } from "./src/rum/enabled.ts"
+import { TEST_CONTENT_MARK } from "./src/server/content-mark.ts"
 import { PAGES_FILE, serializePages } from "./src/server/pages.ts"
 
 const adapter = process.env.WEB_ADAPTER
@@ -24,6 +33,12 @@ if (adapter !== undefined && adapter !== "node") {
 }
 const nodeAdapter = adapter === "node"
 const rumEnabled = isRumEnabled(process.env)
+const source = contentSource(process.env)
+assertContentSource(source, files, {
+  test: testContent,
+  checkout: checkoutDigests(process.env),
+})
+const consumed = consumedContent(digestsOf(files))
 
 const injectBrowserRum = (dir: URL): void => {
   if (!rumEnabled) return
@@ -94,13 +109,16 @@ const publishedPages = (): AstroIntegration => {
         if (nodeAdapter) serverDir = config.build.server
       },
       "astro:build:done": ({ pages: built, logger }) => {
+        consumed.assertComplete()
         const problems = builtPagesProblems(
           pages,
           built.map(({ pathname }) => pathname)
         )
         if (problems.length > 0) throw new Error(`Unexpected pages: ${problems.join("; ")}`)
         for (const line of missingContent(content)) logger.info(`no content in ${line}`)
-        if (serverDir) writeFileSync(new URL(PAGES_FILE, serverDir), serializePages(pages))
+        if (!serverDir) return
+        writeFileSync(new URL(PAGES_FILE, serverDir), serializePages(pages))
+        if (source === "test") writeFileSync(new URL(TEST_CONTENT_MARK, serverDir), "")
       },
     },
   }
@@ -157,5 +175,5 @@ export default defineConfig({
       filter: (page) => !page.endsWith("/404") && !page.endsWith("/404/"),
     }),
   ],
-  vite: { plugins: [tailwindcss()] },
+  vite: { plugins: [tailwindcss(), consumed.plugin] },
 })

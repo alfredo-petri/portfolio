@@ -6,6 +6,7 @@ import { join, relative, resolve } from "node:path"
 import { describe, it } from "node:test"
 
 import { productionCompose, productionSource } from "../../../compose/test/helpers/compose.mts"
+import { install, start } from "../../../compose/test/helpers/product.mts"
 import {
   PRODUCT_SERVICES,
   REQUIRED_UNITS,
@@ -56,7 +57,7 @@ describe("versioned systemd units and timers (T44)", () => {
     )
     assert.match(
       stack,
-      /ExecStart=.*docker --context \$\{PORTFOLIO_DOCKER_CONTEXT\} compose .* up -d --remove-orphans --wait postgres/
+      /ExecStart=.*release-images\.sh up \/usr\/bin\/docker --context \$\{PORTFOLIO_DOCKER_CONTEXT\} compose .* -- postgres/
     )
     assert.doesNotMatch(must(files["nginx.service.d/portfolio.conf"]), /portfolio\.service/)
     assert.match(must(files["portfolio-firewall.service"]), /DefaultDependencies=no/)
@@ -411,8 +412,8 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
     )
     refused(
       "portfolio.service",
-      (text) => text.replaceAll(" --wait postgres", " --wait signoz-ui postgres"),
-      /exactly the product services/
+      (text) => text.replaceAll(" -- postgres", " -- signoz-ui postgres"),
+      /start only what release-images\.sh checked/
     )
     refused(
       "portfolio.service",
@@ -426,37 +427,79 @@ describe("systemd alerting, telemetry and heartbeat (P3s)", () => {
     )
   })
 
-  it("checks the database volume before every start and reload of the product", () => {
-    refused(
-      "portfolio.service",
-      (text) => text.replace(/^ExecStartPre=.*\n/m, ""),
-      /ExecStart must check the PostgreSQL volume first/
-    )
-    refused(
-      "portfolio.service",
-      (text) => text.replace(/^ExecStartPost=.*\n/m, ""),
-      /ExecStart must check the PostgreSQL volume again after/
-    )
-    refused(
-      "portfolio.service",
-      (text) => text.replace(/^ExecReload=.*\n/m, ""),
-      /ExecReload must check the PostgreSQL volume first/
-    )
-    refused(
-      "portfolio.service",
-      (text) => text.replace(/^ExecStartPre=/m, "ExecStartPre=-"),
-      /ExecStart must check the PostgreSQL volume first/
-    )
-    refused(
-      "portfolio.service",
-      (text) => text.replace("postgres-volume.sh reload ", ""),
-      /ExecReload must check the PostgreSQL volume first/
-    )
-    refused(
-      "portfolio.service",
-      (text) => text.replace("postgres-volume.sh after", "postgres-volume.sh"),
-      /ExecStart must check the PostgreSQL volume again after/
-    )
+  it("checks the database volume before every start and reload of the product", async (t) => {
+    // Both checks are inside release-images.sh, so no command may start the product without it or go on
+    // after its refusal.
+    for (const key of ["ExecStart", "ExecReload"]) {
+      const problem = new RegExp(`${key} must start only what release-images\\.sh checked`)
+      const change = (from: string | RegExp, to: string) => (text: string) =>
+        text.replace(new RegExp(`^${key}=.*\\n`, "m"), (found) => found.replace(from, to))
+      refused("portfolio.service", change(/^.*\n/, ""), problem)
+      refused("portfolio.service", change("=/bin/sh", "=-/bin/sh"), problem)
+      refused(
+        "portfolio.service",
+        change(/\/bin\/sh \S*release-images\.sh up (.*) -- (.*)/, "$1 up -d --wait $2"),
+        problem
+      )
+    }
+    // What the commands of the unit do, in order, for each state of the volume.
+    const host = install(t)
+    const steps = (calls: string) =>
+      calls.split("\n").flatMap((line) => {
+        const step = / (volume ls|ps --all|run --rm|up -d|stop) /.exec(line)?.[1]
+        return step ? [step] : []
+      })
+    for (const key of ["start", "reload"] as const) {
+      const good = await start(host, key)
+      assert.equal(good.status, 0, good.stderr)
+      assert.deepEqual(steps(good.calls), [
+        ...["volume ls", "ps --all", "run --rm"],
+        "up -d",
+        "ps --all",
+      ])
+      const missing = await start(host, key, { volumes: ["portfolio-other"] })
+      assert.match(missing.stderr, /portfolio_postgres-data does not exist/)
+      assert.deepEqual([missing.status, steps(missing.calls)], [1, ["volume ls"]])
+      const busy = await start(host, key, { foreign: "before" })
+      assert.match(busy.stderr, /is also used by a container to remove first: intruder/)
+      assert.deepEqual([busy.status, steps(busy.calls)], [1, ["volume ls", "ps --all"]])
+      const late = await start(host, key, { foreign: "after" })
+      assert.match(late.stderr, /unexpected container\(s\) mount .* were stopped: intruder/)
+      assert.equal(late.status, 1)
+      assert.deepEqual(steps(late.calls).slice(-3), ["up -d", "ps --all", "stop"])
+    }
+  })
+
+  it("starts and reloads the product only by what release-images.sh checked (CA-40, T41)", () => {
+    const stack = must(files["portfolio.service"])
+    const line = (key: string) => new RegExp(`^${key}=(.*)$`, "m").exec(stack)?.[1]
+    assert.equal(line("ExecStart"), line("ExecReload"))
+    for (const key of ["ExecStart", "ExecReload"]) {
+      const problem = new RegExp(`${key} must start only what release-images\\.sh checked`)
+      const change = (from: string | RegExp, to: string) => (text: string) =>
+        text.replace(new RegExp(`^${key}=.*\\n`, "m"), (found) => found.replace(from, to))
+      for (const [from, to] of [
+        [/^.*\n/, ""],
+        ["=/bin/sh", "=-/bin/sh"],
+        ["release-images.sh up", "release-images.sh check"],
+        [/release-images\.sh up (.*) -- (.*)/, "$1 up -d --wait $2"],
+        ["${PORTFOLIO_DOCKER_CONTEXT}", "default"],
+        ["compose.production.yml", "other.yml"],
+        [" worker", ""],
+        [" rum-b", " rum-b signoz-ui"],
+        [/^(.*)\n/, "$1\n$1\n"],
+      ] as const) {
+        refused("portfolio.service", change(from, to), problem)
+      }
+    }
+    // A check in a command of its own reads the configuration again.
+    for (const key of ["ExecStartPre", "ExecStartPost", "ExecCondition"]) {
+      refused(
+        "portfolio.service",
+        (text) => text.replace("ExecStart=", `${key}=/bin/true\nExecStart=`),
+        new RegExp(`must not have a second reading in ${key}`)
+      )
+    }
   })
 
   it("restarts the UI forwarder with the telemetry", () => {

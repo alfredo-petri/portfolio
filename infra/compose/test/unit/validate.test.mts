@@ -81,6 +81,31 @@ describe("production Compose validation (T02/T07/T44)", () => {
     assert.ok(productionComposeErrors(missing).some((error) => /local-retention/.test(error)))
   })
 
+  it("refuses the image with test content, by its name and by a label of the service (CA-40)", () => {
+    const pinned = (name: string, fill: string) =>
+      `ghcr.io/alfredo-petri/${name}@sha256:${fill.repeat(64)}`
+    const errorsWith = (image: string) =>
+      productionComposeErrors(productionCompose({}, { PORTFOLIO_WEB_IMAGE: image }))
+    assert.deepEqual(errorsWith(pinned("portfolio-web", "a")), [])
+    assert.deepEqual(errorsWith(pinned("portfolio-web-test-content", "a")), [
+      "service web-a must not run the image with test content",
+      "service web-b must not run the image with test content",
+    ])
+    // Only the host variable decides the image, so the file itself cannot name it either.
+    const named = productionSource().replace(
+      /\$\{PORTFOLIO_WEB_IMAGE:[^}]*\}/,
+      pinned("portfolio-web-test-content", "a")
+    )
+    assert.notEqual(named, productionSource())
+    assert.ok(productionReferenceErrors(productionReferences(named)).length > 0)
+    // A label of the service is not the label of the image, and production accepts none of them.
+    const labelled = productionCompose({
+      "web-b": { labels: { "io.portfolio.content": "test" } },
+    })
+    assert.deepEqual(productionComposeErrors(labelled), ["service web-b must not set labels"])
+    // What the render cannot show is checked by release-images.sh, on the images of the machine.
+  })
+
   it("requires internal:true + gateway_mode_ipv4=isolated and the class labels on service networks", () => {
     const internal = clone(productionCompose())
     network(internal, "net-api-pg").internal = false

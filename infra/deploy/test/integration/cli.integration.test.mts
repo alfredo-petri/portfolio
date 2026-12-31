@@ -11,11 +11,13 @@ import {
 } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
-import { cliSuite, RELOAD, SIGNAL } from "../helpers/cli-suite.mts"
+import { cliSuite, RELOAD, SIGNAL, switched } from "../helpers/cli-suite.mts"
 import { SECRET, SIGNOZ_SECRET, SERVICE_NAMES, installation } from "../helpers/cli-env.mts"
 import { docker, waitFor } from "../helpers/deploy-env.mts"
 
-const suite = cliSuite()
+// The only difference from the other releases is the label, under the same repository.
+const TEST_CONTENT = "1.3.0"
+const suite = cliSuite({ [TEST_CONTENT]: { "io.portfolio.content": "test" } })
 
 describe("operator CLI: the daily path", { timeout: 600_000 }, () => {
   it("installs, promotes, rolls back and retires with exit 0, beside another Nginx", async (t) => {
@@ -325,6 +327,72 @@ describe("operator CLI: the worker is asked where it answers", { timeout: 300_00
     }
     writeFileSync(d.composeFile, compose)
     await d.expectCode(0, ["status"])
+  })
+})
+describe("operator CLI: the image with test content (CA-40)", { timeout: 300_000 }, () => {
+  const marked = /has test content \(label io\.portfolio\.content\)/
+
+  it("is not started by its digest, and a clean one is still promoted and rolled back", async (t) => {
+    const d = await installation(t, suite.releases)
+    const include = () => readFileSync(join(d.nginx.portfolioDir, "upstreams.conf"), "utf8")
+    const before = [include(), ...d.stateBytes()]
+    const web = await d.expectCode(1, ["promote", "web", suite.digest(TEST_CONTENT)])
+    assert.match(web.out.error?.message ?? "", marked)
+    assert.deepEqual([include(), ...d.stateBytes()], before)
+    const worker = await d.expectCode(1, ["promote", "worker", suite.digest(TEST_CONTENT)])
+    assert.match(worker.out.error?.message ?? "", marked)
+    await suite.assertSettled(d, "1.0.0")
+
+    await d.expectCode(0, ["promote", "web", suite.digest("1.1.0")])
+    assert.equal(await d.route(), "web-b 1.1.0")
+    await d.expectCode(0, ["rollback", "web"])
+    await suite.assertSettled(d, "1.0.0")
+  })
+
+  it("is neither recorded, reactivated nor adopted when it already runs", async (t) => {
+    const d = await installation(t, suite.releases, { init: false })
+    const compose = readFileSync(d.composeFile, "utf8")
+    const { services, ...rest } = JSON.parse(compose) as {
+      services: Record<string, { image: string }>
+    }
+    const image = `${suite.releases.repository}@${suite.digest(TEST_CONTENT)}`
+    const changed = { ...services, "web-a": { ...services["web-a"], image } }
+    writeFileSync(d.composeFile, JSON.stringify({ ...rest, services: changed }))
+    d.composeUp(["web-a"])
+    writeFileSync(d.composeFile, compose)
+    const init = await d.expectCode(1, ["init"])
+    assert.equal(init.out.error?.code, "initial_container_refused")
+    assert.match(init.out.error?.message ?? "", marked)
+    assert.deepEqual(d.stateBytes(), ["", "", "", ""])
+
+    // As a CLI without this check would have left it: recorded and proven, and then draining.
+    await d.store.ensureService("web", {
+      activeSlot: "a",
+      activeDigest: suite.digest(TEST_CONTENT),
+      activeContainerId: d.composeId("web-a"),
+    })
+    await d.expectCode(0, ["init"])
+    const killed = await d.cli(["promote", "web", suite.digest("1.1.0")], { env: switched })
+    assert.equal(killed.signal, "SIGKILL")
+    const { a, b } = (await d.store.readService("web")).slots
+    assert.deepEqual([a.state, b.state], ["draining", "active"])
+    const before = d.stateBytes()
+    const rollback = await d.expectCode(1, ["rollback", "web"])
+    assert.equal(rollback.out.error?.code, "image_refused")
+    assert.match(rollback.out.error?.message ?? "", marked)
+    assert.deepEqual(d.stateBytes(), before)
+    assert.equal(await d.route(), "web-b 1.1.0")
+
+    // Not even as the only one that answers. The way out is the one of the guide.
+    suite.crash(b.containerId ?? "")
+    const recover = await d.expectCode(1, ["recover"])
+    assert.equal(recover.out.error?.code, "image_refused")
+    assert.deepEqual(d.stateBytes(), before)
+    assert.doesNotMatch(await d.route(), /^web-a/)
+    docker(["stop", a.containerId ?? ""])
+    await d.expectCode(3, ["recover"])
+    await d.expectCode(0, ["promote", "web", suite.digest("1.2.0")])
+    await suite.assertSettled(d, "1.2.0")
   })
 })
 describe("operator CLI: first installation", { timeout: 300_000 }, () => {

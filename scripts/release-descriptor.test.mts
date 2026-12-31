@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
@@ -380,6 +380,63 @@ describe("immutable release descriptor (T01/T33)", () => {
       }
     } finally {
       rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("has no way to select the test content, by a field or by an option of the commands (CA-40)", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-descriptor-content-"))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const migrationsFolder = new URL("../packages/db/migrations", import.meta.url).pathname
+    const value = createReleaseDescriptor({
+      ...descriptor(),
+      migrationsHash: migrationsHashOf(migrationsFolder),
+    })
+    const descriptorPath = join(directory, "release-descriptor.json")
+    const { digest } = writeReleaseDescriptor(descriptorPath, value)
+    const metadata = { ...buildArgsFromDescriptor(value), descriptorSha256: digest }
+    const options = { descriptorPath, migrationsFolder }
+    assert.doesNotThrow(() => validateBuildMetadata(metadata, PRODUCT_VERSION, options))
+    for (const extra of [{ content: "test" }, { "io.portfolio.content": "test" }]) {
+      const [name = ""] = Object.keys(extra)
+      const refusal = new RegExp(`unexpected field ${escapeRegExp(name)}`)
+      assert.throws(() => createReleaseDescriptor({ ...value, ...extra }), refusal)
+      // A field that nothing reads must not pass as if it had been obeyed.
+      assert.throws(
+        () => validateBuildMetadata({ ...metadata, ...extra }, PRODUCT_VERSION, options),
+        refusal
+      )
+    }
+
+    const cli = (args: readonly string[]) =>
+      spawnSync(process.execPath, [join(import.meta.dirname, "release-descriptor.mts"), ...args], {
+        encoding: "utf8",
+      })
+    const output = join(directory, "generated.json")
+    const commands = {
+      generate: ["--commit", COMMIT, "--ci-run-ref", value.ciRunRef, "--out", output],
+      "verify-build": [
+        ...["--descriptor", descriptorPath, "--version", value.version, "--commit", value.commit],
+        ...["--origin", value.publicOrigin, "--created-at", value.createdAt],
+        ...["--deployment-environment", value.deploymentEnvironment],
+        ...["--migrations-hash", value.migrationsHash, "--ci-run-ref", value.ciRunRef],
+        ...["--descriptor-sha256", digest],
+      ],
+    }
+    for (const [command, args] of Object.entries(commands)) {
+      for (const [extra, refusal] of [
+        [["--content", "test"], /unknown option --content/],
+        [["--target", "portfolio-web-test-content"], /unknown option --target/],
+        // The last one used to win in silence.
+        [["--commit", COMMIT], /option --commit is repeated/],
+      ] as const) {
+        const refused = cli([command, ...args, ...extra])
+        assert.deepEqual([refused.status, refused.stdout], [1, ""], `${command} ${extra.join(" ")}`)
+        assert.match(refused.stderr, refusal)
+        assert.equal(existsSync(output), false, "nothing is generated")
+      }
+      const accepted = cli([command, ...args])
+      assert.equal(accepted.status, 0, accepted.stderr)
+      rmSync(output, { force: true })
     }
   })
 

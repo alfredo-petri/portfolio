@@ -49,7 +49,11 @@ jobs:
           node scripts/suite-run.mts plan | tee -a "$GITHUB_OUTPUT"
   static:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    outputs:
+      measurement-id: ${{ steps.upload-measurement.outputs.artifact-id }}
+      measurement-sha256: ${{ steps.measure.outputs.measurement-sha256 }}
+      attempt: ${{ steps.measure.outputs.attempt }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -71,6 +75,27 @@ jobs:
       - run: pnpm format:check
       - run: pnpm type-check
       - run: pnpm -r --if-present build
+      - id: playwright
+        run: echo "version=$(pnpm --filter @portfolio/web exec playwright --version | tr -dc '0-9.')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - run: pnpm --filter @portfolio/web exec playwright install --with-deps chromium
+      # RF1 on the build without an adapter (CA-35), made apart with the RUM: the default build above
+      # stays without it.
+      - id: measure
+        run: node scripts/release-measure.mts static --out measurements/static.json
+      # Also when a sample did not pass. The last job takes it by its ID and hash, never by its name:
+      # two attempts of a run may leave two artifacts with the same one.
+      - id: upload-measurement
+        if: ${{ !cancelled() && steps.measure.outputs.measurement-sha256 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: measurement-static-${{ github.run_attempt }}
+          path: measurements
+          if-no-files-found: error
+          retention-days: 7
   test:
     name: ${{ matrix.name }}
     needs: plan
@@ -188,14 +213,34 @@ jobs:
           overwrite: true
       - if: always()
         run: docker rm -f portfolio-postgres >/dev/null 2>&1 || true
+  # Spec 004, 10.2: no release image is built with the RUM before the static pages pass with it. When
+  # static fails, is cancelled or does not run, neither does this job, and ci refuses the run.
   images:
+    needs: static
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      measurement-id: ${{ steps.upload-measurement.outputs.artifact-id }}
+      measurement-sha256: ${{ steps.measure.outputs.measurement-sha256 }}
+      attempt: ${{ steps.measure.outputs.attempt }}
+      transfer-id: ${{ steps.upload-transfer.outputs.artifact-id }}
+      transfer-sha256: ${{ steps.transfer.outputs.transfer-sha256 }}
     env:
       ASTRO_TELEMETRY_DISABLED: "1"
       # The runner's Docker daemon builds the five release images once and runs the loopback registry.
       PORTFOLIO_DOCKER_CONTEXT: default
     steps:
+      # A job that succeeded without its proof proves nothing.
+      - name: Require the measurement of the static pages
+        env:
+          ID: ${{ needs.static.outputs.measurement-id }}
+          SHA256: ${{ needs.static.outputs.measurement-sha256 }}
+          ATTEMPT: ${{ needs.static.outputs.attempt }}
+        run: |
+          if ! [[ "$ID" =~ ^[1-9][0-9]*$ && "$SHA256" =~ ^sha256:[0-9a-f]{64}$ && "$ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+            echo "The static pages were not measured with the RUM, so no release image is built." >&2
+            exit 1
+          fi
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -226,6 +271,34 @@ jobs:
       - run: pnpm test:e2e --report
         env:
           PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
+      # RF1 and RF2 on the real image (CA-35, CA-40), in a stack of its own: the tests above count what
+      # the RUM of theirs received.
+      - id: measure
+        run: node scripts/release-measure.mts real --out measurements/real.json
+        env:
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
+      - id: upload-measurement
+        if: ${{ !cancelled() && steps.measure.outputs.measurement-sha256 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: measurement-real-${{ github.run_attempt }}
+          path: measurements
+          if-no-files-found: error
+          retention-days: 7
+      # The images that run beside the web, for the job of the image with test content. Never a release.
+      - id: transfer
+        run: node scripts/release-transfer.mts pack --measurement measurements/real.json --out image-transfer >> "$GITHUB_OUTPUT"
+        env:
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/release-images.json
+      - id: upload-transfer
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-transfer-${{ github.run_attempt }}
+          path: image-transfer
+          if-no-files-found: error
+          # As long as the reports, so that the failed jobs can run again within the same time.
+          retention-days: 7
+          compression-level: 1
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -245,15 +318,18 @@ jobs:
       # a disposable fixture and never seals the final manifest. The artifact path is not hidden,
       # because upload-artifact@v4 skips hidden files unless include-hidden-files is enabled.
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: oci-layout
         uses: actions/upload-artifact@v4
         with:
           name: release-oci-layout
           path: release-artifacts
           if-no-files-found: error
+      # By its ID: an older attempt of this run may have left another one with this name.
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: actions/download-artifact@v4
         with:
-          name: release-oci-layout
+          artifact-ids: ${{ steps.oci-layout.outputs.artifact-id }}
+          merge-multiple: true
           path: downloaded-release-artifacts
       - if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
@@ -262,11 +338,86 @@ jobs:
           test -f downloaded-release-artifacts/release-manifest.intermediate.json
           node scripts/release-manifest.mts verify --manifest downloaded-release-artifacts/release-manifest.intermediate.json --descriptor downloaded-release-artifacts/release-descriptor.json
           node scripts/release-oci.mts verify --layout downloaded-release-artifacts/oci-layout --manifest downloaded-release-artifacts/release-manifest.intermediate.json --descriptor downloaded-release-artifacts/release-descriptor.json
-  # The only check that decides: every job succeeded and every test file ran in its part, and no
-  # test of the base disappeared.
+  # The image with test content (CA-40), built from the same checkout and measured beside the images
+  # that the job above built once. It is never published.
+  test-image:
+    needs: images
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      measurement-id: ${{ steps.upload-measurement.outputs.artifact-id }}
+      measurement-sha256: ${{ steps.measure.outputs.measurement-sha256 }}
+      attempt: ${{ steps.measure.outputs.attempt }}
+    env:
+      ASTRO_TELEMETRY_DISABLED: "1"
+      PORTFOLIO_DOCKER_CONTEXT: default
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6.1.1
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 26
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # When only this job runs again, these are the images of the older attempt, and it says so.
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.images.outputs.transfer-id }}
+          merge-multiple: true
+          path: image-transfer
+      - run: node scripts/release-test-image.mts prepare --transfer image-transfer --sha256 "$SHA256" --attempt "$ATTEMPT" --state "$STATE"
+        env:
+          SHA256: ${{ needs.images.outputs.transfer-sha256 }}
+          ATTEMPT: ${{ needs.images.outputs.attempt }}
+          STATE: ${{ runner.temp }}/test-image.json
+      # On the image that was just prepared: nothing builds it again.
+      - run: pnpm test:test-image-runtime --report
+        env:
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/test-image.json
+      - id: playwright
+        run: echo "version=$(pnpm --filter @portfolio/web exec playwright --version | tr -dc '0-9.')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - run: pnpm --filter @portfolio/web exec playwright install --with-deps chromium
+      - run: pnpm test:test-image --report
+        env:
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/test-image.json
+      - id: measure
+        run: node scripts/release-measure.mts test --out measurements/test.json
+        env:
+          PORTFOLIO_RELEASE_IMAGE_STATE: ${{ runner.temp }}/test-image.json
+      - id: upload-measurement
+        if: ${{ !cancelled() && steps.measure.outputs.measurement-sha256 }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: measurement-test-${{ github.run_attempt }}
+          path: measurements
+          if-no-files-found: error
+          retention-days: 7
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-test-image
+          path: apps/web/test-results
+          retention-days: 7
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-test-image
+          path: test-reports
+          if-no-files-found: error
+          retention-days: 7
+          # A job that runs again replaces its report.
+          overwrite: true
+  # The only check that decides: every job succeeded and every test file ran in its part, no test of
+  # the base disappeared and every measurement of the pages passes.
   ci:
     if: always()
-    needs: [plan, static, test, db, images]
+    needs: [plan, static, test, db, images, test-image]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -288,7 +439,15 @@ jobs:
         with:
           pattern: test-report-*
           path: reports
-      - run: node scripts/suite-run.mts verify reports
+      # By the IDs that the jobs published, whatever the attempt of each one. Without them the check
+      # below fails too.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          artifact-ids: ${{ needs.static.outputs.measurement-id }},${{ needs.images.outputs.measurement-id }},${{ needs.test-image.outputs.measurement-id }}
+          merge-multiple: true
+          path: measurements
+      - run: node scripts/suite-run.mts verify reports measurements
         env:
           NEEDS: ${{ toJSON(needs) }}
           GH_TOKEN: ${{ github.token }}
