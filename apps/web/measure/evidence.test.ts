@@ -425,16 +425,12 @@ describe("evidence that leaves the measurement", () => {
   it("has the least size that the format allows for so many bytes, and not one less", () => {
     const place = PLACES.inline
     if (!place) throw new Error("no place")
-    // Written here one by one, and not taken from the rule. A stream below has some of them exactly.
+    // Written here one by one, and not taken from the rule. The next test has a stream of each one.
     for (const [bytes, least] of [
-      ...[1, 2, 3, 4, 9, 258, 259].map((length, at) => [length, [21, 22, 23, 22, 22, 22, 22][at]]),
-      // One byte after the tenth copy needs another one, and with it another octet.
+      ...[1, 2, 3, 4, 9, 258, 259].map((length, at) => [length, [21, 22, 23, 22, 22, 23, 22][at]]),
+      // One byte after the tenth copy takes another octet, here as a letter.
       [2_581, 34],
-      ...[2_582, 3_096, 3_097].map((length) => [length, 35]),
-      [318_340, 340],
-      // Far above 32 bits, and the largest number that is still exact.
-      [1_032 * 2 ** 40, 2 ** 40 + 32],
-      [Number.MAX_SAFE_INTEGER, 8_727_906_254_626],
+      ...[2_582, 3_097].map((length) => [length, 35]),
     ] as [number, number][]) {
       const one = { bytes, sha256: "d".repeat(64) }
       expect(tell(place({ ...one, gzip: least })).inline, String(bytes)).toHaveLength(2)
@@ -451,21 +447,70 @@ describe("evidence that leaves the measurement", () => {
     expect(tell(place({ bytes: 9, gzip: 9_000, sha256: "d".repeat(64) })).inline).toHaveLength(2)
   })
 
+  it("has a floor for any other size, whether or not a stream reaches it", () => {
+    const place = PLACES.inline
+    if (!place) throw new Error("no place")
+    // Only the arithmetic of the rule: nothing here shows a stream of these sizes.
+    for (const [bytes, floor] of [
+      [3_096, 35],
+      [318_340, 340],
+      // Far above 32 bits, and the largest number that is still exact.
+      [1_032 * 2 ** 40, 2 ** 40 + 32],
+      [Number.MAX_SAFE_INTEGER, 8_727_906_254_626],
+    ] as [number, number][]) {
+      const one = { bytes, sha256: "d".repeat(64) }
+      expect(tell(place({ ...one, gzip: floor })).inline, String(bytes)).toHaveLength(2)
+      expect(() => tell(place({ ...one, gzip: floor - 1 })), String(bytes)).toThrow(refusal)
+    }
+  })
+
   it("takes the smallest streams that are known, made bit by bit without a compressor", () => {
     // The codes of RFC 1951: a letter, copies of the byte before, and the end of the block.
     const [letter, end] = ["10010001", "0000000"]
-    const [copy3, copy8, copy258] = ["0000001", "0000110", "11000101"].map((code) => `${code}00000`)
     const fixed = (...tokens: (string | undefined)[]) => `110${letter}${tokens.join("")}${end}`
     const number = (value: number, width: number) =>
       Array.from({ length: width }, (_, at) => (value >> at) & 1).join("")
+    // Up to 257 bytes, four codes in a row have the same number of bits of the length after them.
+    const copyOf = (length: number) => {
+      const more = Math.max(0, Math.floor(Math.log2(length - 3)) - 2)
+      const code = length === 258 ? 285 : 257 + 4 * more + ((length - 3) >> more)
+      const bits = code < 280 ? (code - 256).toString(2).padStart(7, "0") : (code - 88).toString(2)
+      return `${bits}${length === 258 ? "" : number(length - 3, more)}00000`
+    }
+    const copy258 = copyOf(258)
+    expect([copyOf(3), copyOf(8), copy258]).toEqual(
+      ["0000001", "0000110", "11000101"].map((code) => `${code}00000`)
+    )
+    // The two sides of each length where a copy takes one more bit, after as many whole copies as make of
+    // that bit one more octet, and the longest rest.
+    const rests = [
+      [2, 10, 25],
+      [2, 11, 26],
+      [5, 18, 30],
+      [5, 19, 31],
+      [0, 34, 22],
+      [0, 35, 23],
+      [3, 66, 27],
+      [3, 67, 28],
+      [6, 114, 32],
+      [6, 115, 33],
+      [1, 130, 24],
+      [1, 131, 25],
+      [0, 257, 23],
+    ].map(([whole = 0, rest = 0, least = 0]): [number, number, string] => [
+      1 + 258 * whole + rest,
+      least,
+      fixed(copy258.repeat(whole), copyOf(rest)),
+    ])
     // Its tables have only the letter 255, the end, the copy of 258 bytes and the distance of one.
-    const dynamic = (copies: number) =>
+    const dynamic = (copies: number, letters = 0) =>
       [
         ...["101", number(29, 5), number(0, 5), number(14, 4)],
         ...[0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2].map((width) => number(width, 3)),
         ...["0", number(127, 7), "0", number(106, 7), "11", "11", "0", number(17, 7), "10", "10"],
-        ...["10", "00".repeat(copies), "11"],
+        ...["10", "00".repeat(copies), "10".repeat(letters), "11"],
       ].join("")
+    expect([dynamic(10), dynamic(10, 1)].map((bits) => bits.length)).toEqual([127, 129])
     const gzipOf = (bits: string) => {
       const octets = bits.match(/.{1,8}/g) ?? []
       const deflate = Buffer.from(
@@ -482,15 +527,17 @@ describe("evidence that leaves the measurement", () => {
       [2, 22, fixed(letter)],
       [3, 23, fixed(letter, letter)],
       // Not in order: a copy of three bytes is smaller than two letters.
-      [4, 22, fixed(copy3)],
-      [9, 22, fixed(copy8)],
+      [4, 22, fixed(copyOf(3))],
+      [9, 22, fixed(copyOf(8))],
       [259, 22, fixed(copy258)],
+      ...rests,
       [1 + 258 * 6, 30, fixed(...Array<typeof copy258>(6).fill(copy258))],
       // From here on it pays to send the tables.
       [1 + 258 * 8, 34, fixed(...Array<typeof copy258>(8).fill(copy258))],
       [1 + 258 * 8, 34, dynamic(8)],
       [1 + 258 * 9, 34, dynamic(9)],
       [2_581, 34, dynamic(10)],
+      [2_582, 35, dynamic(10, 1)],
       [3_097, 35, dynamic(12)],
       [1 + 258 * 1_000, 282, dynamic(1_000)],
     ] as const) {

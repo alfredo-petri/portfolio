@@ -1652,12 +1652,17 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     const [first] = goodParts(RUN).real.rf2
     assert.ok(first)
     const small = measured("a".repeat(3_096))
-    // With its true size, every page of both images has one byte too many.
-    const rest = RF2_BUDGETS.home + 1 - gzipTotal(first) - small.gzip
-    const withSmall = (key: "external" | "inline", gzip: number) =>
+    // A copy of 257 bytes takes more than the shortest one, and with it another octet.
+    const single = measured("a".repeat(258))
+    // No letter comes twice, so there is nothing to copy: its 95 letters take 78 bytes or more in any gzip,
+    // far above the floor for so many.
+    const various = measured(String.fromCharCode(...Array.from({ length: 95 }, (_, at) => 32 + at)))
+    const withOne = (one: typeof small, key: "external" | "inline", gzip = one.gzip) =>
       check(t, (parts) => {
-        const codes = { textSha256: small.sha256, moduleTextSha256: small.sha256 }
-        const address = told("/small.js")
+        // With its true size, every page of both images has one byte too many.
+        const rest = RF2_BUDGETS.home + 1 - gzipTotal(first) - one.gzip
+        const codes = { textSha256: one.sha256, moduleTextSha256: one.sha256 }
+        const address = told("/one.js")
         for (const surface of ["real", "test"] as const) {
           parts[surface].rf2 = parts[surface].rf2.map((sample) => {
             const large = { bytes: 300_000, gzip: rest, sha256: SHA }
@@ -1666,10 +1671,10 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
               { position: 9, type: "classic", runs: 1, ...large } as const,
             ]
             if (key === "inline") {
-              const one = { position: 10, type: "classic", runs: 1, ...small, gzip } as const
-              return { ...sample, inline: [...inline, one] }
+              const last = { position: 10, type: "classic", runs: 1, ...one, gzip } as const
+              return { ...sample, inline: [...inline, last] }
             }
-            const file = { address, from: [], received: 1, ...small, ...codes, gzip }
+            const file = { address, from: [], received: 1, ...one, ...codes, gzip }
             return {
               ...sample,
               inline,
@@ -1680,7 +1685,7 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
                   ...document.asked,
                   {
                     way: [address],
-                    file: { address, from: [], sha256: small.sha256, textSha256: small.sha256 },
+                    file: { address, from: [], sha256: one.sha256, textSha256: one.sha256 },
                     ...{ times: 1, ahead: 0 },
                   },
                 ],
@@ -1691,20 +1696,25 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
       }).problems
     const pages = goodParts(RUN).real.rf2.length * 2
     for (const key of ["external", "inline"] as const) {
-      const honest = withSmall(key, small.gzip)
-      assert.equal(honest.length, pages, key)
-      for (const problem of honest) assert.match(problem, /: 105625 bytes of JavaScript, above /)
-      for (const gzip of [21, 26, 34]) {
+      for (const one of [small, single, various]) {
+        const honest = withOne(one, key)
+        assert.equal(honest.length, pages, key)
+        for (const problem of honest) assert.match(problem, /: 105625 bytes of JavaScript, above /)
+      }
+      for (const [one, gzip] of [
+        ...[21, 26, 34].map((size) => [small, size] as const),
+        [single, 22] as const,
+      ]) {
         assert.deepEqual(
-          withSmall(key, gzip).slice(0, 2),
+          withOne(one, key, gzip).slice(0, 2),
           ["real", "test"].map(
-            (one) => `measurement of the ${one} pages has a sample that is not one`
+            (surface) => `measurement of the ${surface} pages has a sample that is not one`
           ),
-          `${key} ${gzip}`
+          `${key} ${one.bytes} ${gzip}`
         )
       }
-      // The limit of this job again: a wrong size that gzip could give, the same everywhere.
-      assert.deepEqual(withSmall(key, small.gzip - 1), [])
+      // The limit of this job again: a wrong size that is not below the floor, the same everywhere.
+      assert.deepEqual(withOne(various, key, various.gzip - 1), [])
     }
   })
 

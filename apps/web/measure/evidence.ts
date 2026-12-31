@@ -113,19 +113,24 @@ const wrongScript = () => new MeasurementError("a script has a form that is not 
 
 /** The digest of no byte at all. */
 const EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+/** From how many bytes on a copy takes one more bit with the fixed codes, above the 12 of the shortest ones. */
+const LONGER_COPIES = [11, 19, 35, 67, 115, 131]
 /**
  * Whether a size is not below what any gzip can give for so many bytes: 18 of its frame, and then the fewest bits
  * of a first letter and of copies, which give 258 bytes each at most. With the fixed codes that is 18 bits, 13 for
- * each whole copy and at least 12 for a rest that is not a letter or two. With codes of its own, a block takes
- * 107 bits and 2 for each copy. The proof is in `aicontext/testes.md`. It comes from the format, and not from a
- * version of the compressor, but it is a floor: some sizes at it cannot be reached. There is no upper limit: Node
- * promises none, and a size that is too large hides nothing from the budget.
+ * each whole copy and what the rest takes, as one or two letters or as a copy: a stream can have just that. The
+ * other term, 107 bits and 2 for each copy, is not what every block with codes of its own takes: one with only
+ * short copies may start with less. Only the least of the two is a floor, for any blocks together, and where it is
+ * the second one some sizes at it may not be reached. The proof is in `aicontext/testes.md`. It comes from the
+ * format, and not from a version of the compressor. There is no upper limit: Node promises none, and a size that is
+ * too large hides nothing from the budget.
  */
 const canCompressTo = (bytes: number, gzip: number): boolean => {
   if (bytes === 0) return gzip === 20
   const rest = (bytes - 1) % 258
   const whole = (bytes - 1 - rest) / 258
-  const fixed = 18 + 13 * whole + (rest < 3 ? 8 * rest : 12)
+  const longer = LONGER_COPIES.filter((least) => rest >= least).length
+  const fixed = 18 + 13 * whole + (rest < 3 ? 8 * rest : 12 + longer)
   const dynamic = 107 + 2 * (whole + (rest > 0 ? 1 : 0))
   return gzip >= 18 + Math.ceil(Math.min(fixed, dynamic) / 8)
 }
