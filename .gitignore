@@ -44,4 +44,6 @@ test-results/
 
 # reports of the test projects
 /test-reports/
+/measurements/
+/image-transfer/
 /test-inventory/

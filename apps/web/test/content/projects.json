@@ -1,0 +1,251 @@
+[
+  {
+    "id": "fictional-atlas",
+    "stack": ["Fictional DB", "Fictional UI", "Fictional snap-mandatory"],
+    "links": {},
+    "featured": true,
+    "type": "web",
+    "text": {
+      "en": {
+        "slug": "fictional-atlas",
+        "title": "Fictional Atlas",
+        "description": "An invented project about a fictional atlas, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-atlas",
+        "title": "Atlas Fictício",
+        "description": "Um projeto inventado com o tema fictício atlas, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-beacon",
+    "stack": ["Fictional DB", "Fictional Queue"],
+    "links": {
+      "github": "https://example.com/fictional-beacon"
+    },
+    "featured": true,
+    "type": "api",
+    "text": {
+      "en": {
+        "slug": "fictional-beacon",
+        "title": "Fictional Beacon",
+        "description": "An invented project about a fictional beacon, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-farol",
+        "title": "Farol Fictício",
+        "description": "Um projeto inventado com o tema fictício farol, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-canvas",
+    "stack": ["Fictional DB", "Fictional Cache"],
+    "links": {
+      "live": "https://example.org/fictional-canvas"
+    },
+    "featured": true,
+    "type": "web",
+    "text": {
+      "en": {
+        "slug": "fictional-canvas",
+        "title": "Fictional Canvas",
+        "description": "An invented project about a fictional canvas, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-tela",
+        "title": "Tela Fictício",
+        "description": "Um projeto inventado com o tema fictício tela, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-dune",
+    "stack": ["Fictional DB", "Fictional UI"],
+    "links": {
+      "github": "https://example.com/fictional-dune",
+      "live": "https://example.org/fictional-dune"
+    },
+    "featured": false,
+    "type": "mobile",
+    "text": {
+      "en": {
+        "slug": "fictional-dune",
+        "title": "Fictional Dune",
+        "description": "An invented project about a fictional dune, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-duna",
+        "title": "Duna Fictício",
+        "description": "Um projeto inventado com o tema fictício duna, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-ember",
+    "stack": ["Fictional DB", "Fictional Queue"],
+    "links": {},
+    "featured": false,
+    "type": "library",
+    "text": {
+      "en": {
+        "slug": "fictional-ember",
+        "title": "Fictional Ember",
+        "description": "An invented project about a fictional ember, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-brasa",
+        "title": "Brasa Fictício",
+        "description": "Um projeto inventado com o tema fictício brasa, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-fjord",
+    "stack": ["Fictional DB", "Fictional Cache"],
+    "links": {
+      "github": "https://example.com/fictional-fjord"
+    },
+    "featured": false,
+    "type": "other",
+    "text": {
+      "en": {
+        "slug": "fictional-fjord",
+        "title": "Fictional Fjord",
+        "description": "An invented project about a fictional fjord, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-fiorde",
+        "title": "Fiorde Fictício",
+        "description": "Um projeto inventado com o tema fictício fiorde, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-glacier",
+    "stack": ["Fictional DB", "Fictional UI"],
+    "links": {
+      "live": "https://example.org/fictional-glacier"
+    },
+    "featured": false,
+    "type": "web",
+    "text": {
+      "en": {
+        "slug": "fictional-glacier",
+        "title": "Fictional Glacier",
+        "description": "An invented project about a fictional glacier, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-geleira",
+        "title": "Geleira Fictício",
+        "description": "Um projeto inventado com o tema fictício geleira, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-horizon",
+    "stack": ["Fictional DB", "Fictional Queue"],
+    "links": {
+      "github": "https://example.com/fictional-horizon",
+      "live": "https://example.org/fictional-horizon"
+    },
+    "featured": false,
+    "type": "mobile",
+    "text": {
+      "en": {
+        "slug": "fictional-horizon",
+        "title": "Fictional Horizon",
+        "description": "An invented project about a fictional horizon, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-horizonte",
+        "title": "Horizonte Fictício",
+        "description": "Um projeto inventado com o tema fictício horizonte, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-inlet",
+    "stack": ["Fictional DB", "Fictional Cache"],
+    "links": {},
+    "featured": false,
+    "type": "api",
+    "text": {
+      "en": {
+        "slug": "fictional-inlet",
+        "title": "Fictional Inlet",
+        "description": "An invented project about a fictional inlet, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-enseada",
+        "title": "Enseada Fictício",
+        "description": "Um projeto inventado com o tema fictício enseada, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-juniper",
+    "stack": ["Fictional DB", "Fictional UI"],
+    "links": {
+      "github": "https://example.com/fictional-juniper"
+    },
+    "featured": false,
+    "type": "library",
+    "text": {
+      "en": {
+        "slug": "fictional-juniper",
+        "title": "Fictional Juniper",
+        "description": "An invented project about a fictional juniper, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-zimbro",
+        "title": "Zimbro Fictício",
+        "description": "Um projeto inventado com o tema fictício zimbro, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-kestrel",
+    "stack": ["Fictional DB", "Fictional Queue"],
+    "links": {
+      "live": "https://example.org/fictional-kestrel"
+    },
+    "featured": false,
+    "type": "web",
+    "text": {
+      "en": {
+        "slug": "fictional-kestrel",
+        "title": "Fictional Kestrel",
+        "description": "An invented project about a fictional kestrel, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-falcao",
+        "title": "Falcão Fictício",
+        "description": "Um projeto inventado com o tema fictício falcão, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  },
+  {
+    "id": "fictional-lagoon",
+    "stack": ["Fictional DB", "Fictional Cache"],
+    "links": {
+      "github": "https://example.com/fictional-lagoon",
+      "live": "https://example.org/fictional-lagoon"
+    },
+    "featured": false,
+    "type": "other",
+    "text": {
+      "en": {
+        "slug": "fictional-lagoon",
+        "title": "Fictional Lagoon",
+        "description": "An invented project about a fictional lagoon, long enough to take more than one line on a card. (fixture-7c1e90-projects)"
+      },
+      "pt-BR": {
+        "slug": "ficticio-lagoa",
+        "title": "Lagoa Fictício",
+        "description": "Um projeto inventado com o tema fictício lagoa, longo o bastante para ocupar mais de uma linha no card. (fixture-7c1e90-projects)"
+      }
+    }
+  }
+]

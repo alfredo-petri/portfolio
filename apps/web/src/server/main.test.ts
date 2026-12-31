@@ -1,5 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,6 +16,8 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
+
+import { TEST_CONTENT_MARK } from "./content-mark.ts"
 
 const APP = resolve(import.meta.dirname, "../..")
 const ROOT = resolve(APP, "../..")
@@ -35,6 +38,7 @@ const ORIGIN = "https://alfredopetri.dev.br"
 const BUILD_KEYS = [
   "WEB_ADAPTER",
   "WEB_RUM",
+  "WEB_CONTENT",
   "VERCEL_ENV",
   "VERCEL_GIT_COMMIT_SHA",
   "GITHUB_SHA",
@@ -248,6 +252,60 @@ describe("web process entrypoint src/server/main.ts", () => {
       rmSync(socket, { force: true })
     }
   }, 20_000)
+
+  it("never serves test content in production, whatever else is valid (CA-40)", async () => {
+    const production = {
+      PORTFOLIO_RUNTIME_ENV: "production",
+      DEPLOYMENT_ENVIRONMENT: "production",
+      SERVICE_VERSION: VERSION,
+      SERVICE_COMMIT_SHA: COMMIT,
+    }
+    const marked = mkdtempSync(join(TMP, "server-"))
+    cpSync(join(OUT, "server", "pages.json"), join(marked, "pages.json"))
+    // Its name alone counts, also when nobody can read it.
+    mkdirSync(join(marked, TEST_CONTENT_MARK))
+    const start = async (name: string, env: Record<string, string>) => {
+      const socket = join(SOCKETS, `${name}.sock`)
+      const { child: main, stderr } = launchMain(socket, env)
+      const exited = new Promise<number | null>((resolveExit) => main.once("exit", resolveExit))
+      try {
+        const robots = await Promise.race([
+          exited.then(() => undefined),
+          waitForHealth(socket, main, stderr).then(
+            () => request(socket, "/"),
+            () => undefined
+          ),
+        ])
+        if (robots) {
+          main.kill("SIGTERM")
+          return { code: await exited, robots: robots.headers["x-robots-tag"], stderr: stderr() }
+        }
+        return { code: await exited, stderr: stderr(), socket: existsSync(socket) }
+      } finally {
+        if (main.exitCode === null && main.signalCode === null) main.kill("SIGKILL")
+        rmSync(socket, { force: true })
+      }
+    }
+    expect(await start("real", production)).toEqual({ code: 0, robots: undefined, stderr: "" })
+    // Neither the environment nor its absence changes what the build recorded.
+    const selectors: Record<string, string>[] = [{}, { WEB_CONTENT: "site" }]
+    for (const selector of selectors) {
+      const refused = await start("marked", {
+        ...production,
+        ...selector,
+        TEST_WEB_SERVER_DIR: marked,
+      })
+      expect(refused).toMatchObject({ code: 1, socket: false })
+      expect(refused.stderr).toContain("A build with test content must not run in production")
+    }
+    expect(
+      await start("isolated", {
+        ...production,
+        PORTFOLIO_RUNTIME_ENV: "isolated",
+        TEST_WEB_SERVER_DIR: marked,
+      })
+    ).toEqual({ code: 0, robots: "noindex", stderr: "" })
+  }, 40_000)
 
   it("exits 0 when SIGTERM arrives while the socket bind is still starting", async () => {
     const socket = join(SOCKETS, "starting.sock")

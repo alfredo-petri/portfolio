@@ -148,13 +148,9 @@ describe("exclusive lock of the PostgreSQL volume (T41/T44)", { timeout: 600_000
       ])
     }
     const after = () =>
-      spawnSync("sh", [VOLUME_SCRIPT, "after"], {
+      spawnSync("sh", [VOLUME_SCRIPT, "after", "docker", dockerContext(), volume], {
         encoding: "utf8",
-        env: {
-          ...cleanEnv(),
-          PORTFOLIO_DOCKER_CONTEXT: dockerContext(),
-          PORTFOLIO_POSTGRES_VOLUME: volume,
-        },
+        env: cleanEnv(),
       })
     const running = (name: string): string =>
       docker(["inspect", "--format", "{{.State.Running}}", name]).stdout.trim()

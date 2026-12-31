@@ -227,6 +227,41 @@ export const resolveReleaseIdentity = ({
 }): ReleaseIdentity =>
   artifactOutput ? releaseIdentityFromCi(env, now) : validateIdentity(fixture)
 
+// The options of a release command. One that the command does not know, or that is repeated, is
+// refused: ignoring it would look as if it had been obeyed. So is one without a value, and no value
+// starts as an option does, because it would hide the option that it is.
+export const parseOptions = (
+  args: readonly string[],
+  known: readonly string[]
+): ReadonlyMap<string, string> => {
+  const options = new Map<string, string>()
+  for (let index = 0; index < args.length; index += 2) {
+    const key = args[index]
+    const value = args[index + 1]
+    if (!key?.startsWith("--")) throw new Error(`unexpected argument ${key ?? ""}`)
+    const name = key.slice(2)
+    if (!known.includes(name)) throw new Error(`unknown option ${key}`)
+    if (!value || value.startsWith("--")) throw new Error(`option ${key} needs a value`)
+    if (options.has(name)) throw new Error(`option ${key} is repeated`)
+    options.set(name, value)
+  }
+  return options
+}
+
+// The same, for a command whose options have no value.
+export const parseFlags = (
+  args: readonly string[],
+  known: readonly string[]
+): ReadonlySet<string> => {
+  const flags = new Set<string>()
+  for (const flag of args) {
+    if (!known.includes(flag)) throw new Error(`unknown option ${flag}`)
+    if (flags.has(flag)) throw new Error(`option ${flag} is repeated`)
+    flags.add(flag)
+  }
+  return flags
+}
+
 export const migrationsHashOf = (migrationsFolder: string): string => {
   const journal = JSON.parse(
     readFileSync(join(migrationsFolder, "meta", "_journal.json"), "utf8")
@@ -278,6 +313,8 @@ export type ReleaseBuildMetadata = {
   descriptorSha256?: string
 }
 
+const BUILD_METADATA_KEYS: readonly string[] = [...DESCRIPTOR_KEYS, "descriptorSha256"]
+
 // Used inside the Docker build stage: every metadata argument and the migrations hash must match
 // the descriptor file present in the build context byte for byte, and the product version.
 export const validateBuildMetadata = (
@@ -285,6 +322,10 @@ export const validateBuildMetadata = (
   productVersion: string,
   options: { descriptorPath: string; migrationsFolder: string }
 ): void => {
+  const unexpected = Object.keys(metadata).filter((key) => !BUILD_METADATA_KEYS.includes(key))
+  if (unexpected.length > 0) {
+    throw new Error(`build metadata has unexpected field ${unexpected.join(", ")}`)
+  }
   assertReleaseVersion("SERVICE_VERSION", metadata.version)
   assertReleaseVersion("product version", productVersion)
   if (metadata.version !== productVersion) {
@@ -335,17 +376,36 @@ export const validateBuildMetadata = (
   }
 }
 
+const COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+  generate: [
+    "out",
+    "version",
+    "commit",
+    "public-origin",
+    "deployment-environment",
+    "created-at",
+    "migrations-hash",
+    "ci-run-ref",
+  ],
+  "verify-build": [
+    "root",
+    "descriptor",
+    "version",
+    "commit",
+    "origin",
+    "deployment-environment",
+    "created-at",
+    "migrations-hash",
+    "ci-run-ref",
+    "descriptor-sha256",
+  ],
+}
+
 const CLI = () => {
-  const [command, ...rest] = process.argv.slice(2)
-  const args = new Map<string, string>()
-  for (let index = 0; index < rest.length; index += 2) {
-    const key = rest[index]
-    const value = rest[index + 1]
-    if (!key?.startsWith("--") || value === undefined) {
-      throw new Error("invalid argument list")
-    }
-    args.set(key.slice(2), value)
-  }
+  const [command = "", ...rest] = process.argv.slice(2)
+  const known = COMMAND_OPTIONS[command]
+  if (!known) throw new Error("usage: release-descriptor.mts generate|verify-build ...")
+  const args = parseOptions(rest, known)
   const required = (name: string): string => {
     const value = args.get(name)
     if (value === undefined || value === "") throw new Error(`--${name} is required`)
@@ -371,32 +431,28 @@ const CLI = () => {
     process.stdout.write(`${written.digest}\n`)
     return
   }
-  if (command === "verify-build") {
-    const projectRoot = resolve(args.get("root") ?? root)
-    const product = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf8")) as {
-      version: string
-    }
-    validateBuildMetadata(
-      {
-        version: args.get("version"),
-        commit: args.get("commit"),
-        publicOrigin: args.get("origin"),
-        deploymentEnvironment: args.get("deployment-environment"),
-        createdAt: args.get("created-at"),
-        migrationsHash: args.get("migrations-hash"),
-        ciRunRef: args.get("ci-run-ref"),
-        descriptorSha256: args.get("descriptor-sha256"),
-      },
-      product.version,
-      {
-        descriptorPath: resolve(required("descriptor")),
-        migrationsFolder: join(projectRoot, "packages/db/migrations"),
-      }
-    )
-    process.stdout.write("release metadata verified\n")
-    return
+  const projectRoot = resolve(args.get("root") ?? root)
+  const product = JSON.parse(readFileSync(join(projectRoot, "package.json"), "utf8")) as {
+    version: string
   }
-  throw new Error("usage: release-descriptor.mts generate|verify-build ...")
+  validateBuildMetadata(
+    {
+      version: args.get("version"),
+      commit: args.get("commit"),
+      publicOrigin: args.get("origin"),
+      deploymentEnvironment: args.get("deployment-environment"),
+      createdAt: args.get("created-at"),
+      migrationsHash: args.get("migrations-hash"),
+      ciRunRef: args.get("ci-run-ref"),
+      descriptorSha256: args.get("descriptor-sha256"),
+    },
+    product.version,
+    {
+      descriptorPath: resolve(required("descriptor")),
+      migrationsFolder: join(projectRoot, "packages/db/migrations"),
+    }
+  )
+  process.stdout.write("release metadata verified\n")
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {

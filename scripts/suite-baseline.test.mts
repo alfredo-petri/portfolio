@@ -2811,7 +2811,7 @@ describe("exact revert of a failed squash", () => {
     const workflow = readFileSync(join(ROOT, ".github/workflows/ci.yml"), "utf8")
     assert.match(
       workflow,
-      /\n {2}ci:\n {4}if: always\(\)\n {4}needs: \[plan, static, test, db, images\]\n/
+      /\n {2}ci:\n {4}if: always\(\)\n {4}needs: \[plan, static, test, db, images, test-image\]\n/
     )
   })
 

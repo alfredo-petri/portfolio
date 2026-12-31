@@ -4,10 +4,12 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
+import { testContentMark } from "../infra/deploy/image-content.mts"
 import {
   COMMIT_PATTERN,
   PRODUCT_REPOSITORY,
   RELEASE_VERSION_PATTERN,
+  parseOptions,
   readReleaseDescriptor,
   type ReleaseDescriptor,
 } from "./release-descriptor.mts"
@@ -49,6 +51,7 @@ const OCI_INDEX = "application/vnd.oci.image.index.v1+json"
 const OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 const SPDX_PREDICATE = "https://spdx.dev/Document"
 const SLSA_PREDICATE = "https://slsa.dev/provenance/v1"
+const IN_TOTO_LAYER = "application/vnd.in-toto+json"
 const DESCRIPTION_LABEL = "io.portfolio.descriptor.sha256"
 
 const readJson = (path: string): unknown => JSON.parse(readFileSync(path, "utf8"))
@@ -180,14 +183,21 @@ export const inspectServiceFromLayout = (
     throw new Error(`OCI service annotation diverges for ${service}`)
   }
   const imageIndex = readLayoutDescriptor(layout, rootDescriptor)
-  const imageManifestDescriptor = imageIndex.manifests.find(
-    (descriptor) =>
-      descriptor.mediaType === OCI_MANIFEST &&
-      descriptor.annotations?.["vnd.docker.reference.type"] !== "attestation-manifest" &&
-      descriptor.platform?.os !== "unknown"
+  // Everything that does not say it is an attestation could run, so it counts as an image.
+  const isAttestation = (descriptor: OciDescriptor): boolean =>
+    descriptor.annotations?.["vnd.docker.reference.type"] === "attestation-manifest"
+  const [imageManifestDescriptor, ...others] = imageIndex.manifests.filter(
+    (descriptor) => !isAttestation(descriptor)
   )
-  if (!imageManifestDescriptor) {
-    throw new Error("OCI image manifest is missing from the image index")
+  if (
+    !imageManifestDescriptor ||
+    others.length > 0 ||
+    imageManifestDescriptor.mediaType !== OCI_MANIFEST ||
+    imageManifestDescriptor.platform?.os === "unknown"
+  ) {
+    throw new Error(
+      `OCI image index of ${service ?? expectedDigest} must have exactly one executable image`
+    )
   }
   const imageManifest = readJsonBlob<{
     config?: { digest?: string; size?: number; mediaType?: string }
@@ -203,18 +213,31 @@ export const inspectServiceFromLayout = (
     readBlob(layout, layer.digest, layer.size, `OCI image layer ${index}`)
   }
   const labels = config.config?.Labels ?? {}
+  const mark = testContentMark(labels)
+  if (mark) {
+    throw new Error(
+      `image ${service ?? expectedDigest} has test content (label ${mark}) and is never released`
+    )
+  }
 
-  const attestations = imageIndex.manifests.filter(
-    (descriptor) => descriptor.annotations?.["vnd.docker.reference.type"] === "attestation-manifest"
-  )
+  const attestations = imageIndex.manifests.filter(isAttestation)
   let sbom: string | undefined
   let provenance: string | undefined
   for (const descriptor of attestations) {
     const attestation = readJsonBlob<{
       config?: { digest?: string; size?: number; mediaType?: string }
       subject?: { digest?: string }
-      layers?: { digest?: string; size?: number; annotations?: Record<string, string> }[]
+      layers?: {
+        mediaType?: string
+        digest?: string
+        size?: number
+        annotations?: Record<string, string>
+      }[]
     }>(layout, descriptor, "OCI attestation manifest")
+    // An image with file system layers could still run, whatever its entry in the index says.
+    if ((attestation.layers ?? []).some((layer) => layer.mediaType !== IN_TOTO_LAYER)) {
+      throw new Error("OCI attestation manifest must have only in-toto layers")
+    }
     if (!attestation.config?.digest) {
       throw new Error("OCI attestation config is missing")
     }
@@ -345,8 +368,10 @@ export const manifestImagesFromLayouts = (layouts: Record<ReleaseService, string
   Object.fromEntries(
     RELEASE_SERVICES.map((service) => {
       const index = loadIndex(layouts[service])
-      const root = index.manifests[0]
-      if (!root) throw new Error(`OCI layout for ${service} has no root manifest`)
+      const [root, ...others] = index.manifests
+      if (!root || others.length > 0) {
+        throw new Error(`OCI layout for ${service} must have exactly one root manifest`)
+      }
       const inspected = inspectServiceFromLayout(layouts[service], service, root.digest)
       return [
         service,
@@ -362,22 +387,17 @@ export const manifestImagesFromLayouts = (layouts: Record<ReleaseService, string
 
 const CLI = () => {
   const [command, ...rest] = process.argv.slice(2)
-  const args = new Map<string, string>()
-  for (let index = 0; index < rest.length; index += 2) {
-    const key = rest[index]
-    const value = rest[index + 1]
-    if (!key?.startsWith("--") || value === undefined) throw new Error("invalid argument list")
-    args.set(key.slice(2), value)
+  if (command !== "verify") {
+    throw new Error(
+      "usage: release-oci.mts verify --layout <dir> --manifest <path> --descriptor <path>"
+    )
   }
+  const args = parseOptions(rest, ["layout", "manifest", "descriptor"])
   const required = (name: string): string => {
     const value = args.get(name)
     if (value === undefined || value === "") throw new Error(`--${name} is required`)
     return value
   }
-  if (command !== "verify")
-    throw new Error(
-      "usage: release-oci.mts verify --layout <dir> --manifest <path> --descriptor <path>"
-    )
   const descriptorFile = readReleaseDescriptor(resolve(required("descriptor")))
   const manifest = validateIntermediateManifest(
     JSON.parse(readFileSync(resolve(required("manifest")), "utf8")),

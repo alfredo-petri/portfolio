@@ -20,3 +20,27 @@ export const readyThemeToggle = (page: Page) =>
 export const waitForThemeToggle = async (page: Page) => {
   await expect(readyThemeToggle(page)).toBeAttached()
 }
+
+export type FocusStop = readonly [role: "link" | "button", name: string]
+
+/** Walks the whole header with Tab and back with Shift+Tab, from the start of the document. */
+export const walkFocus = async (page: Page, names: readonly FocusStop[]) => {
+  const stops = names.map(([role, name]) => page.getByRole(role, { name, exact: true }))
+  for (const stop of stops) {
+    await page.keyboard.press("Tab")
+    await expect(stop).toBeFocused()
+  }
+  for (const stop of stops.slice(0, -1).reverse()) {
+    await page.keyboard.press("Shift+Tab")
+    await expect(stop).toBeFocused()
+  }
+}
+
+/** Place of the language link in the focus order. The menus may differ, but not this (RG3). */
+export const languageStop = (page: Page) =>
+  page.evaluate(
+    () =>
+      [...document.querySelectorAll("a[href], button")].findIndex((element) =>
+        element.hasAttribute("hreflang")
+      ) + 1
+  )

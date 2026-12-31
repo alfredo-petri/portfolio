@@ -1167,6 +1167,25 @@ describe("removals, skips, todos and transitions", () => {
     assert.match(text, /\| ❌ compose \| 1\/5 \| 1\/5 \| 1 \| 1 \| 0 \| 1 \|/)
     assert.match(text, /\*\*group > keeps \\\| the volume\*\*/)
     assert.ok(text.includes(`pnpm test ${file}`))
+    // Each project of the images names its own command and the state that it reads.
+    for (const [project, spec, command] of [
+      ["e2e", "apps/web/e2e/x.spec.ts", "pnpm test:e2e"],
+      ["test-image", "apps/web/e2e-content/x.spec.ts", "pnpm test:test-image"],
+      [
+        "test-image-runtime",
+        "infra/docker/test/test-image/x.test.mts",
+        "pnpm test infra/docker/test/test-image/x.test.mts",
+      ],
+    ] as const) {
+      const failed = reportsOf(
+        [outcome(spec, "fails", "failed", ["group"], ctx("node"))],
+        project,
+        "1/1",
+        ctx("node")
+      )
+      const needed = `PORTFOLIO_RELEASE_IMAGE_STATE=<file> ${command}`
+      assert.ok(renderReport(failed).includes(needed), project)
+    }
   })
 })
 
@@ -2005,6 +2024,47 @@ describe("real runner evidence and stable context dimensions", () => {
     assert.deepEqual(
       files[0]?.outcomes.map(({ context }) => [context.mode, context.project, context.browser]),
       PLAYWRIGHT_MODES.map((mode) => [mode, "desktop", "firefox"])
+    )
+    // A project may declare fewer modes, and then the others are not only missing: they are refused.
+    const isolated: Project = {
+      ...project,
+      playwright: {
+        entry: "scripts/other.mts",
+        directory: "apps/web/e2e",
+        modes: ["isolated"],
+      },
+    }
+    const only = <T extends { mode: string }>(items: readonly T[]) =>
+      items.filter(({ mode }) => mode === "isolated")
+    const parseIsolated = (
+      own: typeof documents,
+      proof: PlaywrightEvidenceDocument[]
+    ): UnitReport["files"] =>
+      parsePlaywright(own, "apps/web/e2e", baseContext, proof, isolated.playwright?.modes)
+    const isolatedReport: UnitReport = {
+      project: "e2e",
+      part: "1/1",
+      exitCode: 0,
+      durationMs: 1,
+      context: baseContext,
+      files: parseIsolated(only(documents), only(evidenceDocuments)),
+      evidence: { playwright: { documents: only(evidenceDocuments) } },
+    }
+    assert.deepEqual(unitProblems(unit, isolatedReport, [], isolated, baseContext), [])
+    assert.throws(
+      () => parseIsolated(documents, evidenceDocuments),
+      /unexpected Playwright evidence mode/
+    )
+    assert.throws(
+      () => parseIsolated(documents, only(evidenceDocuments)),
+      /unexpected or malformed JSON mode/
+    )
+    assert.throws(() => parseIsolated([], only(evidenceDocuments)), /JSON is missing/)
+    // The project of the release keeps its four.
+    assert.ok(
+      unitProblems(unit, isolatedReport, [], project, baseContext).some((problem) =>
+        /mode production produced no results/.test(problem)
+      )
     )
     const report: UnitReport = {
       project: "e2e",

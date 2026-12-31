@@ -6,7 +6,7 @@ import { getViteConfig } from "astro/config"
 export default getViteConfig({
   test: {
     environment: "node",
-    include: ["src/**/*.test.{ts,tsx}"],
+    include: ["{src,measure}/**/*.test.{ts,tsx}"],
     setupFiles: [
       "./src/test/setup.ts",
       fileURLToPath(new URL("../../scripts/suite-vitest-evidence-setup.mts", import.meta.url)),

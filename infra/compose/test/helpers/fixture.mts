@@ -5,6 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 
+import { readReleaseDescriptor } from "../../../../scripts/release-descriptor.mts"
+import { checkoutContentSha256 } from "../../../../scripts/release-content.mts"
+import { TEST_CONTENT_IMAGE } from "../../../deploy/image-content.mts"
+
 export const dockerContext = (): string => {
   const context = process.env.PORTFOLIO_DOCKER_CONTEXT
   if (!context) {
@@ -150,36 +154,41 @@ const FIXTURE_COMMIT = "a".repeat(40)
 const FIXTURE_CREATED_AT = "2026-12-24T12:00:00Z"
 const FIXTURE_CI_RUN_REF = "github-actions:alfredo-petri/portfolio:local:attempt-1"
 
-// Builds release targets of the versioned Dockerfile with a fixture descriptor, by target and tag;
-// the descriptor file is restored/removed after the build.
-export const buildReleaseImages = (images: Record<string, string>): void => {
+// Builds targets of the versioned Dockerfile with a fixture descriptor, by target and tag; the
+// descriptor file is restored/removed after the build. Only the target with test content takes the
+// context of its files, and none does without `testContent`. `descriptorText` gives them the descriptor
+// of other images, so that all of them say the same release.
+export const buildReleaseImages = (
+  images: Record<string, string>,
+  { testContent, descriptorText: given }: { testContent?: string; descriptorText?: string } = {}
+): void => {
   const temporary = sandbox("descriptor")
   const descriptorPath = join(temporary, "release-descriptor.json")
   const buildDescriptorPath = join(ROOT, "release-descriptor.json")
   const previous = existsSync(buildDescriptorPath) ? readFileSync(buildDescriptorPath) : undefined
   try {
-    const generate = spawnSync(
-      process.execPath,
-      [
-        join(ROOT, "scripts/release-descriptor.mts"),
-        "generate",
-        "--out",
-        descriptorPath,
-        "--version",
-        JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version as string,
-        "--commit",
-        FIXTURE_COMMIT,
-        "--created-at",
-        FIXTURE_CREATED_AT,
-        "--ci-run-ref",
-        FIXTURE_CI_RUN_REF,
-      ],
-      { cwd: ROOT, encoding: "utf8", env: cleanEnv() }
-    )
-    if (generate.status !== 0) throw new Error(`descriptor generate failed: ${generate.stderr}`)
-    const descriptorText = readFileSync(descriptorPath, "utf8")
-    const descriptor = JSON.parse(descriptorText) as Record<string, string>
-    const digest = generate.stdout.trim()
+    if (given === undefined) {
+      const generate = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "scripts/release-descriptor.mts"),
+          "generate",
+          "--out",
+          descriptorPath,
+          "--version",
+          JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).version as string,
+          "--commit",
+          FIXTURE_COMMIT,
+          "--created-at",
+          FIXTURE_CREATED_AT,
+          "--ci-run-ref",
+          FIXTURE_CI_RUN_REF,
+        ],
+        { cwd: ROOT, encoding: "utf8", env: cleanEnv() }
+      )
+      if (generate.status !== 0) throw new Error(`descriptor generate failed: ${generate.stderr}`)
+    } else writeFileSync(descriptorPath, given)
+    const { descriptor, text: descriptorText, digest } = readReleaseDescriptor(descriptorPath)
     writeFileSync(buildDescriptorPath, descriptorText)
     // One build of all targets, so that they share the common stages and run side by side.
     const target = (name: string, tag: string) => ({
@@ -187,6 +196,9 @@ export const buildReleaseImages = (images: Record<string, string>): void => {
       dockerfile: join(ROOT, "docker/Dockerfile"),
       target: name,
       tags: [tag],
+      ...(name === TEST_CONTENT_IMAGE && testContent
+        ? { contexts: { "web-test-content": testContent } }
+        : {}),
       args: {
         SERVICE_VERSION: descriptor.version,
         SERVICE_COMMIT_SHA: descriptor.commit,
@@ -196,6 +208,8 @@ export const buildReleaseImages = (images: Record<string, string>): void => {
         MIGRATIONS_HASH: descriptor.migrationsHash,
         CI_RUN_REF: descriptor.ciRunRef,
         DESCRIPTOR_SHA256: digest,
+        // The target with test content has no use for it, and Docker would warn.
+        ...(name === TEST_CONTENT_IMAGE ? {} : { WEB_CONTENT_SHA256: checkoutContentSha256(ROOT) }),
       },
     })
     const targets = Object.entries(images).map(([name, tag]) => [name, target(name, tag)] as const)
@@ -204,6 +218,7 @@ export const buildReleaseImages = (images: Record<string, string>): void => {
     docker(
       [
         ...["buildx", "bake", "--allow", `fs.read=${ROOT}`, "--load", "--file", bakeFile],
+        ...(testContent ? ["--allow", `fs.read=${testContent}`] : []),
         ...Object.keys(images),
       ],
       { timeout: 900_000 }

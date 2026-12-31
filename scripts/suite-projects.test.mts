@@ -6,7 +6,7 @@ import { dirname, join } from "node:path"
 import { describe, it } from "node:test"
 import * as ts from "typescript"
 
-import { childEnv, jobProblems } from "./suite-run.mts"
+import { childEnv, jobProblems, REQUIRED_JOBS } from "./suite-run.mts"
 import { Repository } from "./suite-files.mts"
 import {
   classify,
@@ -185,11 +185,55 @@ describe("test projects of the repository", () => {
     )
   })
 
+  it("lets the tests of the image with test content go only to the address of its harness", () => {
+    const repository = new Repository(ROOT)
+    const folder = "apps/web/e2e-content/"
+    // No address of its own, nor the one that the other configuration has when nobody gives any.
+    const config = repository.source("apps/web/playwright.content.config.ts")
+    assert.match(config, /^ {2}use: \{ \.\.\.base\.use, baseURL: undefined \},$/m)
+    assert.equal(config.match(/baseURL/g)?.length, 1)
+    assert.doesNotMatch(config, /https?:|process\.env/)
+
+    const guard = "test.use({ baseURL: withIsolatedImage() })"
+    const specs = [...repository.files].filter(
+      (file) => file.startsWith(folder) && file.endsWith(".spec.ts")
+    )
+    const guarded = specs.filter((file) => {
+      const source = repository.source(file)
+      // Whoever takes a page, a context or a request from Playwright takes its address too.
+      const opens = /async \(\{[^}]*\b(?:page|context|request)\b/.test(source)
+      assert.equal(source.includes(guard), opens, file)
+      // The others have servers of their own, and ask for nothing.
+      if (!opens) assert.doesNotMatch(source, /PORTFOLIO_E2E_|isolated-image/, file)
+      assert.doesNotMatch(source, /\b(?:test|describe)\.(?:skip|fixme|only)\b/, file)
+      return opens
+    })
+    assert.deepEqual(guarded, [`${folder}image.spec.ts`])
+    const image = repository.source(`${folder}image.spec.ts`)
+    assert.ok(image.indexOf(guard) < image.search(/^(?:for|test\()/m), "before the first test")
+    assert.match(image, /^import \{ withIsolatedImage \} from "\.\/isolated-image"$/m)
+
+    // The harness gives the three values, and the product knows nothing about them.
+    const harness = repository.source("scripts/release-e2e.mts")
+    for (const [name, value] of [
+      ["PORTFOLIO_E2E_BASE_URL", "`https://127.0.0.1:${stack.httpsPort}`"],
+      ["PORTFOLIO_E2E_NGINX_PORT", "String(stack.httpsPort)"],
+      ["PORTFOLIO_E2E_MODE", "mode"],
+    ]) {
+      assert.ok(harness.includes(`${name}: ${value},`), name)
+      assert.ok(repository.source(`${folder}isolated-image.ts`).includes(`"${name}"`), name)
+    }
+    for (const file of repository.files) {
+      if (!file.startsWith("apps/web/src/") || !/\.(?:tsx?|astro)$/.test(file)) continue
+      assert.doesNotMatch(repository.source(file), /isolated-image/, file)
+    }
+  })
+
   it("rejects runtime @playwright/test imports outside the central evidence helper", () => {
     const repository = new Repository(ROOT)
     const actual = new Map(
       [...repository.files]
-        .filter((file) => file.startsWith("apps/web/e2e/") && file.endsWith(".ts"))
+        .filter((file) => /^apps\/web\/e2e(?:-content)?\//.test(file) && file.endsWith(".ts"))
         .map((file) => [file, repository.source(file)])
     )
     assert.equal(actual.has(PLAYWRIGHT_TEST_HELPER), true)
@@ -227,6 +271,11 @@ describe("test projects of the repository", () => {
         "apps/web/e2e/namespace.spec.ts",
         `import * as pw from "@playwright/test"`,
         /namespace\.spec\.ts/,
+      ],
+      [
+        "apps/web/e2e-content/direct.spec.ts",
+        `import { test } from "@playwright/test"`,
+        /e2e-content\/direct\.spec\.ts/,
       ],
       ["apps/web/e2e/side-effect.spec.ts", `import "@playwright/test"`, /side-effect\.spec\.ts/],
       ["apps/web/e2e/dynamic.spec.ts", `await import("@playwright/test")`, /dynamic\.spec\.ts/],
@@ -666,6 +715,7 @@ describe("workflow of the product CI", () => {
     const others = jobs.map(({ name }) => name).filter((name) => name !== "ci")
     assert.ok(others.length > 0)
     assert.deepEqual(/^ {4}needs: \[(.+)\]$/m.exec(final)?.[1]?.split(", "), others)
+    assert.deepEqual(others, [...REQUIRED_JOBS])
     assert.match(final, /^ {4}if: always\(\)$/m)
     assert.match(final, /NEEDS: \$\{\{ toJSON\(needs\) \}\}/)
   })
@@ -720,6 +770,182 @@ describe("workflow of the product CI", () => {
     assert.match(workflow, /if: github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/)
   })
 
+  // Two attempts of a run may leave two artifacts with the same name, so nothing is taken by its name.
+  it("hands the images and the measurements over by the ID and the hash that their job published", () => {
+    const body = (name: string) => jobs.find((job) => job.name === name)?.body ?? ""
+    const output = (job: string, name: string) =>
+      new RegExp(`^ {6}${name}: \\$\\{\\{ steps\\.([\\w-]+)\\.outputs\\.([\\w-]+) \\}\\}$`, "m")
+        .exec(body(job))
+        ?.slice(1)
+    for (const job of ["static", "images", "test-image"]) {
+      const [step, field] = output(job, "measurement-id") ?? []
+      assert.equal(field, "artifact-id", job)
+      assert.match(
+        body(job),
+        new RegExp(`id: ${step}\\n(?: {8}.*\\n)*? {8}uses: actions/upload-artifact@v4`),
+        job
+      )
+      assert.deepEqual(output(job, "measurement-sha256"), ["measure", "measurement-sha256"], job)
+      assert.deepEqual(output(job, "attempt"), ["measure", "attempt"], job)
+      const surface = { static: "static", images: "real", "test-image": "test" }[job]
+      assert.match(
+        body(job),
+        new RegExp(
+          `id: measure\\n(?: {8}.*\\n)*? {8}run: node scripts/release-measure\\.mts ${surface} --out measurements/${surface}\\.json\\n`
+        )
+      )
+    }
+    assert.deepEqual(output("images", "transfer-id"), ["upload-transfer", "artifact-id"])
+    assert.deepEqual(output("images", "transfer-sha256"), ["transfer", "transfer-sha256"])
+
+    const test = body("test-image")
+    assert.match(test, /^ {4}needs: images$/m)
+    assert.doesNotMatch(test, /^ {4}if:/m, "it runs in every event")
+    assert.match(test, /artifact-ids: \$\{\{ needs\.images\.outputs\.transfer-id \}\}/)
+    assert.match(test, /SHA256: \$\{\{ needs\.images\.outputs\.transfer-sha256 \}\}/)
+    assert.match(test, /ATTEMPT: \$\{\{ needs\.images\.outputs\.attempt \}\}/)
+    const final = body("ci")
+    assert.match(
+      final,
+      /artifact-ids: \$\{\{ needs\.static\.outputs\.measurement-id \}\},\$\{\{ needs\.images\.outputs\.measurement-id \}\},\$\{\{ needs\.test-image\.outputs\.measurement-id \}\}/
+    )
+    assert.match(final, /suite-run\.mts verify reports measurements$/m)
+    // What is taken by a name is only the reports, which replace each other, never a measurement.
+    for (const { name, body: text } of jobs) {
+      for (const step of text
+        .split(/^(?= {6}- )/m)
+        .filter((part) => part.includes("download-artifact"))) {
+        assert.ok(
+          /artifact-ids: /.test(step) || /pattern: test-report-\*/.test(step),
+          `${name}: ${step}`
+        )
+        if (/artifact-ids: /.test(step)) assert.match(step, /merge-multiple: true/, name)
+      }
+      for (const [, artifact = ""] of text.matchAll(
+        /^ {10}name: ((?:measurement|image-transfer).*)$/gm
+      )) {
+        assert.doesNotMatch(artifact, /^test-report-/)
+        assert.match(artifact, /\$\{\{ github\.run_attempt \}\}$/)
+      }
+    }
+  })
+
+  it("keeps the images job in its order, and measures the real image after the tests", () => {
+    const body = jobs.find(({ name }) => name === "images")?.body ?? ""
+    const order = [
+      "pnpm test:images --report",
+      "pnpm test:e2e --report",
+      "release-measure.mts real",
+      "release-transfer.mts pack",
+      "name: image-transfer",
+      "name: release-oci-layout",
+      "release-manifest.mts verify",
+      "release-oci.mts verify",
+    ].map((text) => body.indexOf(text))
+    assert.ok(
+      order.every((index) => index > 0),
+      order.join()
+    )
+    assert.deepEqual(
+      order,
+      order.toSorted((left, right) => left - right)
+    )
+    // The image with test content never becomes part of a release, nor is anything pushed.
+    const test = jobs.find(({ name }) => name === "test-image")?.body ?? ""
+    assert.doesNotMatch(test, /release-oci-layout|release-artifacts|docker push|login/)
+    assert.match(test, /pnpm test:test-image --report/)
+  })
+
+  // Spec 004, 10.2.
+  it("builds no release image before the static pages passed with the RUM", () => {
+    const body = (name: string) => jobs.find((job) => job.name === name)?.body ?? ""
+    const needsOf = (name: string) =>
+      /^ {4}needs: \[?([^\]\n]+)\]?$/m.exec(body(name))?.[1]?.split(", ") ?? []
+    assert.deepEqual(needsOf("static"), [], "nothing holds it back")
+    assert.deepEqual(needsOf("images"), ["static"])
+    assert.deepEqual(needsOf("test-image"), ["images"])
+    // With a condition of its own, a job could run after a failure.
+    for (const name of ["static", "images", "test-image"]) {
+      assert.doesNotMatch(body(name), /^ {4}(?:if|continue-on-error):/m, name)
+      assert.ok(needsOf("ci").includes(name), `ci needs ${name} itself`)
+    }
+    // GitHub skips what depends on a job that did not succeed, and the last one refuses that.
+    const good = Object.fromEntries(REQUIRED_JOBS.map((name) => [name, { result: "success" }]))
+    for (const result of ["failure", "cancelled", "skipped"]) {
+      const skipped = { result: "skipped" }
+      const needs = { ...good, static: { result }, images: skipped, "test-image": skipped }
+      assert.deepEqual(jobProblems(needs), [
+        `the job static ended as ${result}`,
+        "the job images ended as skipped",
+        "the job test-image ended as skipped",
+      ])
+    }
+
+    // The proof comes before anything else, and its absence stops the job.
+    const [first = ""] = (body("images").split("    steps:\n")[1] ?? "")
+      .split(/^(?= {6}- )/m)
+      .filter((step) => step.startsWith("      - "))
+    for (const [variable, output] of [
+      ["ID", "measurement-id"],
+      ["SHA256", "measurement-sha256"],
+      ["ATTEMPT", "attempt"],
+    ]) {
+      assert.ok(first.includes(`${variable}: \${{ needs.static.outputs.${output} }}`), output)
+    }
+    const script = first.split("run: |\n")[1]?.replace(/^ {10}/gm, "")
+    assert.ok(script)
+    const proof = { ID: "123", SHA256: `sha256:${"a".repeat(64)}`, ATTEMPT: "1" }
+    const check = (change: Partial<typeof proof>) =>
+      spawnSync("bash", ["-e", "-c", script], {
+        env: { PATH: process.env.PATH, ...proof, ...change },
+        encoding: "utf8",
+      })
+    // An older attempt of a job that did not run again is still its proof.
+    for (const change of [{}, { ATTEMPT: "3" }]) assert.equal(check(change).status, 0)
+    for (const change of [{ ID: "" }, { SHA256: "" }, { SHA256: "sha256:a" }, { ATTEMPT: "0" }]) {
+      const { status, stderr } = check(change)
+      assert.equal(status, 1, JSON.stringify(change))
+      assert.match(stderr, /no release image is built/)
+    }
+  })
+
+  it("builds the image with test content once, only in its own job", () => {
+    const body = (name: string) => jobs.find((job) => job.name === name)?.body ?? ""
+    const steps = [
+      "release-test-image.mts prepare",
+      "pnpm test:test-image-runtime --report",
+      "pnpm test:test-image --report",
+      "release-measure.mts test",
+    ]
+    const order = steps.map((text) => body("test-image").indexOf(text))
+    assert.ok(
+      order.every((index, at) => index > (order[at - 1] ?? 0)),
+      order.join()
+    )
+    for (const text of steps) assert.equal(workflow.split(text).length, 2, text)
+
+    // The tests of the other jobs do not build it, and the ones of its job use what was prepared.
+    const repository = new Repository(ROOT)
+    const assignments = classify(readSources())
+    const builds = /TEST_CONTENT_IMAGE\]|testContent:|release-test-image/
+    for (const { name, job } of PROJECTS) {
+      if (job === "test-image") continue
+      for (const file of assignments.get(name) ?? []) {
+        if (file.startsWith("scripts/")) continue
+        assert.doesNotMatch(repository.source(file), builds, `${name}: ${file}`)
+      }
+    }
+    const runtime = assignments.get("test-image-runtime") ?? []
+    assert.deepEqual(runtime, ["infra/docker/test/test-image/web-test-content.test.mts"])
+    for (const file of runtime) {
+      const source = repository.source(file)
+      assert.match(source, /readImageState\(\)/)
+      // The build without the files is refused, so it leaves no other image.
+      assert.equal(source.split("buildReleaseImages(").length, 2)
+      assert.match(source, /assert\.throws\(\s*\(\) =>\s*buildReleaseImages\(/)
+    }
+  })
+
   it("pre-push delegates refs to the runner instead of testing HEAD and worktree", () => {
     const hook = readFileSync(join(ROOT, ".husky/pre-push"), "utf8")
     assert.match(hook, /suite-run\.mts push/)
@@ -730,8 +956,14 @@ describe("workflow of the product CI", () => {
   it("keeps errors visible and lines as a direct command", () => {
     const fast = jobs.find(({ name }) => name === "test")
     assert.ok(fast)
-    assert.deepEqual(jobProblems({ a: { result: "success" }, b: { result: "skipped" } }), [
-      "the job b ended as skipped",
+    const [a, b] = [{ result: "success" }, { result: "skipped" }]
+    assert.deepEqual(jobProblems({ a, b }, ["a", "b"]), ["the job b ended as skipped"])
+    assert.deepEqual(jobProblems({ a }, ["a"]), [])
+    // One that was taken out of the list did not succeed, and neither did an unknown one.
+    assert.deepEqual(jobProblems({ a }, ["a", "b"]), [
+      "the job b is not among the ones that the final job needs",
     ])
+    assert.deepEqual(jobProblems({ a, c: a }, ["a"]), ["the job c is not a known one"])
+    assert.equal(jobProblems({}).length, REQUIRED_JOBS.length)
   })
 })

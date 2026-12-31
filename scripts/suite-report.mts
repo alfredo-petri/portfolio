@@ -3,6 +3,7 @@
 import { relative } from "node:path"
 
 import {
+  PLAYWRIGHT_MODES,
   ALLOWED_BROWSERS,
   ALLOWED_DATABASES,
   CONTEXT_ENVIRONMENT_ALLOWLIST,
@@ -70,7 +71,7 @@ export type UnitEvidence = {
   vitest?: VitestEvidence
   playwright?: { documents: PlaywrightEvidenceDocument[] }
 }
-export const PLAYWRIGHT_MODES = ["production", "preview", "isolated", "development"] as const
+export { PLAYWRIGHT_MODES }
 export const PLAYWRIGHT_EFFECTIVE_BROWSER_ANNOTATION = "portfolio.e2e.effective-browser"
 
 const MESSAGE_LIMIT = 1_500
@@ -668,7 +669,8 @@ const playwrightOccurrenceKey = (occurrence: {
   ])
 
 const validatePlaywrightEvidence = (
-  evidence: readonly PlaywrightEvidenceDocument[] | undefined
+  evidence: readonly PlaywrightEvidenceDocument[] | undefined,
+  modes: readonly string[]
 ): { problems: string[]; byMode: Map<string, PlaywrightOccurrenceEvidence[]> } => {
   const problems: string[] = []
   const byMode = new Map<string, PlaywrightOccurrenceEvidence[]>()
@@ -690,7 +692,7 @@ const validatePlaywrightEvidence = (
       problems.push(`duplicate Playwright evidence for mode ${document.mode}`)
     }
     seenModes.add(document.mode)
-    if (!(PLAYWRIGHT_MODES as readonly string[]).includes(document.mode)) {
+    if (!modes.includes(document.mode)) {
       problems.push(`unexpected Playwright evidence mode ${document.mode}`)
     }
     const raw = document.evidence
@@ -735,7 +737,7 @@ const validatePlaywrightEvidence = (
     }
     if (!byMode.has(document.mode)) byMode.set(document.mode, occurrences)
   }
-  for (const mode of PLAYWRIGHT_MODES) {
+  for (const mode of modes) {
     if (!seenModes.has(mode)) problems.push(`missing Playwright evidence for mode ${mode}`)
     if (!byMode.has(mode)) byMode.delete(mode)
   }
@@ -984,10 +986,11 @@ export const parsePlaywright = (
   documents: readonly PlaywrightDocument[],
   directory: string,
   context: ExecutionContext,
-  evidence?: readonly PlaywrightEvidenceDocument[]
+  evidence?: readonly PlaywrightEvidenceDocument[],
+  modes: readonly string[] = PLAYWRIGHT_MODES
 ): FileReport[] => {
   const collector = new Collector()
-  const validatedEvidence = validatePlaywrightEvidence(evidence)
+  const validatedEvidence = validatePlaywrightEvidence(evidence, modes)
   if (validatedEvidence.problems.length > 0) {
     throw new Error(`Playwright test evidence rejected: ${validatedEvidence.problems.join("; ")}`)
   }
@@ -997,7 +1000,7 @@ export const parsePlaywright = (
     if (
       typeof document.mode !== "string" ||
       document.mode.length === 0 ||
-      !(PLAYWRIGHT_MODES as readonly string[]).includes(document.mode)
+      !modes.includes(document.mode)
     ) {
       throw new Error(`Playwright unexpected or malformed JSON mode ${String(document.mode)}`)
     }
@@ -1006,7 +1009,7 @@ export const parsePlaywright = (
     }
     seenJsonModes.add(document.mode)
   }
-  for (const mode of PLAYWRIGHT_MODES) {
+  for (const mode of modes) {
     if (!seenJsonModes.has(mode)) throw new Error(`Playwright missing JSON for mode ${mode}`)
   }
   const occurrencesByMode = new Map<string, PlaywrightOccurrenceEvidence[]>()
@@ -1108,7 +1111,7 @@ export const parsePlaywright = (
     }
     occurrencesByMode.set(mode, occurrences)
   }
-  for (const mode of PLAYWRIGHT_MODES) {
+  for (const mode of modes) {
     const expected = occurrencesByMode.get(mode) ?? []
     const actual = validatedEvidence.byMode.get(mode) ?? []
     const problems = playwrightOccurrenceProblems(mode, expected, actual)
@@ -1849,9 +1852,10 @@ export const unitProblems = (
     problems.push(...validated.problems.map((problem) => `${label}: ${problem}`))
     vitestByFile = validated.byFile
   }
+  const modes: readonly string[] = configured.playwright?.modes ?? PLAYWRIGHT_MODES
   let playwrightByMode = new Map<string, PlaywrightOccurrenceEvidence[]>()
   if (configured.runner === "playwright") {
-    const validated = validatePlaywrightEvidence(report.evidence?.playwright?.documents)
+    const validated = validatePlaywrightEvidence(report.evidence?.playwright?.documents, modes)
     problems.push(...validated.problems.map((problem) => `${label}: ${problem}`))
     playwrightByMode = validated.byMode
   }
@@ -1863,7 +1867,7 @@ export const unitProblems = (
       const browser = outcome.context.browser
       matches =
         outcome.context.runner === "playwright" &&
-        (PLAYWRIGHT_MODES as readonly string[]).includes(mode) &&
+        modes.includes(mode) &&
         projectName.length > 0 &&
         browser !== undefined &&
         ALLOWED_BROWSERS.includes(browser) &&
@@ -1902,7 +1906,7 @@ export const unitProblems = (
       const browser = outcome.context.browser
       if (
         outcome.context.runner !== "playwright" ||
-        !(PLAYWRIGHT_MODES as readonly string[]).includes(mode) ||
+        !modes.includes(mode) ||
         projectName.length === 0 ||
         browser === undefined ||
         !ALLOWED_BROWSERS.includes(browser)
@@ -1919,7 +1923,7 @@ export const unitProblems = (
       })
       outcomesByMode.set(mode, list)
     }
-    for (const mode of PLAYWRIGHT_MODES) {
+    for (const mode of modes) {
       const rawModeOutcomes = allOutcomes.filter(
         (outcome) => outcome.context.runner === "playwright" && outcome.context.mode === mode
       )
@@ -1987,14 +1991,14 @@ const sumOutcomes = (
 const HEAVY = new Set(PROJECTS.filter(({ needs }) => needs.docker).map(({ name }) => name))
 
 export const localCommand = ({ project, part }: UnitReport, file: string): string => {
-  const { needs, division } = PROJECTS.find(({ name }) => name === project) ?? {}
+  const { needs, division, job } = PROJECTS.find(({ name }) => name === project) ?? {}
   const env = [
     ...(HEAVY.has(project) ? ["PORTFOLIO_DOCKER_CONTEXT=<context>"] : []),
     ...(needs?.postgres ? ["TEST_DATABASE_URL=<url>"] : []),
-    ...(needs?.browsers ? ["PORTFOLIO_RELEASE_IMAGE_STATE=<file>"] : []),
+    ...(needs?.browsers || job === "test-image" ? ["PORTFOLIO_RELEASE_IMAGE_STATE=<file>"] : []),
   ]
   const partOption = division && division.kind !== "shards" ? [`--part ${part}`] : []
-  const target = needs?.browsers ? "test:e2e" : `test ${[...partOption, file].join(" ")}`
+  const target = needs?.browsers ? `test:${project}` : `test ${[...partOption, file].join(" ")}`
   return [...env, "pnpm", target].join(" ")
 }
 

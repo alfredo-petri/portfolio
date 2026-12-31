@@ -16,10 +16,12 @@ import {
   createFinalManifest,
   createIntermediateManifest,
   parseImageReference,
+  promotionReferences,
   serializeReleaseArtifact,
   validateFinalManifest,
   validateIntermediateManifest,
   verifyReleaseManifestFile,
+  type ReleaseImages,
 } from "./release-manifest.mts"
 
 const COMMIT = "a".repeat(40)
@@ -329,6 +331,159 @@ describe("intermediate and sealed release manifests (T01)", () => {
       )
     } finally {
       rmSync(directory, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("manifests never name the image with test content (CA-40)", () => {
+  const forbidden = "ghcr.io/alfredo-petri/portfolio-web-test-content"
+  const refusal = /must not be the image with test content/
+  const intermediate = () =>
+    createIntermediateManifest({ descriptor: descriptor(), images: images() })
+  const renamed = <T extends { images: ReleaseImages }>(
+    manifest: T,
+    repository = forbidden
+  ): T => ({
+    ...manifest,
+    images: { ...manifest.images, web: { ...manifest.images.web, repository } },
+  })
+
+  it("refuses its reference even when it is pinned, and keeps the valid ones", () => {
+    const { digest: pinned } = images().web
+    for (const repository of [
+      forbidden,
+      "127.0.0.1:5000/portfolio-web-test-content",
+      "ghcr.io/portfolio-web-test-content/web",
+    ]) {
+      assert.throws(() => parseImageReference(`${repository}@${pinned}`), refusal, repository)
+    }
+    for (const repository of [
+      "ghcr.io/alfredo-petri/portfolio-web",
+      "127.0.0.1:5000/portfolio-web",
+      "ghcr.io/alfredo-petri/portfolio-web-test-contents",
+    ]) {
+      assert.equal(parseImageReference(`${repository}@${pinned}`), `${repository}@${pinned}`)
+    }
+  })
+
+  it("refuses it in both manifests and in the references that a promotion resolves", () => {
+    const base = intermediate()
+    const final = createFinalManifest({
+      descriptor: descriptor(),
+      intermediate: base,
+      evidence: evidence(),
+    })
+    assert.throws(() => validateIntermediateManifest(renamed(base)), refusal)
+    assert.throws(
+      () => createIntermediateManifest({ descriptor: descriptor(), images: renamed(base).images }),
+      refusal
+    )
+    assert.throws(() => validateFinalManifest(renamed(final)), refusal)
+    assert.throws(
+      () =>
+        createFinalManifest({
+          descriptor: descriptor(),
+          intermediate: renamed(base),
+          evidence: evidence(),
+        }),
+      refusal
+    )
+    for (const manifest of [base, final]) {
+      assert.throws(() => promotionReferences(renamed(manifest)), refusal)
+      assert.equal(
+        promotionReferences(manifest).web,
+        `${images().web.repository}@${images().web.digest}`
+      )
+    }
+  })
+
+  it("takes nothing in silence when it verifies a valid intermediate manifest", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-manifest-options-"))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const manifest = join(directory, "intermediate.json")
+    const other = join(directory, "descriptor.json")
+    writeFileSync(manifest, serializeReleaseArtifact(intermediate()))
+    writeFileSync(other, serializeReleaseDescriptor(descriptor()))
+    const verify = (...extra: string[]) =>
+      spawnSync(
+        process.execPath,
+        [
+          join(import.meta.dirname, "release-manifest.mts"),
+          "verify",
+          "--manifest",
+          manifest,
+          ...extra,
+        ],
+        { encoding: "utf8" }
+      )
+    for (const extra of [[], ["--descriptor", other]]) {
+      const { status, stdout, stderr } = verify(...extra)
+      assert.equal(status, 0, stderr)
+      assert.equal(stdout, `${sha256Digest(serializeReleaseArtifact(intermediate()))}\n`)
+    }
+    for (const [extra, refusal] of [
+      [["--intermediate", "--content"], /option --intermediate needs a value/],
+      [["--intermediate", "--intermediate"], /option --intermediate needs a value/],
+      [["--intermediate"], /option --intermediate needs a value/],
+      [["--intermediate", ""], /option --intermediate needs a value/],
+      // An intermediate manifest has no other intermediate to be compared with.
+      [["--intermediate", manifest], /--intermediate is only for a final manifest/],
+      [
+        ["--intermediate", join(directory, "absent")],
+        /--intermediate is only for a final manifest/,
+      ],
+    ] as const) {
+      const { status, stdout, stderr } = verify(...extra)
+      assert.equal(status, 1, extra.join(" "))
+      assert.equal(stdout, "", extra.join(" "))
+      assert.match(stderr, refusal, extra.join(" "))
+    }
+  })
+
+  it("refuses it, a field about the content and an unknown option in the command", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "portfolio-manifest-content-"))
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+    const file = (name: string, text: string) => {
+      const path = join(directory, name)
+      writeFileSync(path, text)
+      return path
+    }
+    const base = intermediate()
+    const final = createFinalManifest({
+      descriptor: descriptor(),
+      intermediate: base,
+      evidence: evidence(),
+    })
+    const beside = [
+      ...["--descriptor", file("descriptor.json", serializeReleaseDescriptor(descriptor()))],
+      ...["--intermediate", file("intermediate.json", serializeReleaseArtifact(base))],
+    ]
+    const verify = (kind: string, manifest: unknown, extra: readonly string[] = []) =>
+      spawnSync(
+        process.execPath,
+        [
+          ...[join(import.meta.dirname, "release-manifest.mts"), "verify"],
+          ...["--manifest", file("manifest.json", serializeReleaseArtifact(manifest))],
+          ...(kind === "final" ? beside : beside.slice(0, 2)),
+          ...extra,
+        ],
+        { encoding: "utf8" }
+      )
+    for (const manifest of [base, final]) {
+      const web = { ...manifest.images.web, content: "test" }
+      for (const [changed, extra, cause] of [
+        [renamed(manifest), [], refusal],
+        [{ ...manifest, content: "test" }, [], /unexpected field content/],
+        [{ ...manifest, images: { ...manifest.images, web } }, [], /unexpected field content/],
+        [manifest, ["--content", "test"], /unknown option --content/],
+        [manifest, beside.slice(0, 2), /option --descriptor is repeated/],
+      ] as const) {
+        const refused = verify(manifest.kind, changed, extra)
+        assert.deepEqual([refused.status, refused.stdout], [1, ""], `${manifest.kind} ${cause}`)
+        assert.match(refused.stderr, cause)
+      }
+      const accepted = verify(manifest.kind, manifest)
+      assert.equal(accepted.status, 0, accepted.stderr)
     }
   })
 })

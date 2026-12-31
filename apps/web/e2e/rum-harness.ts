@@ -28,6 +28,8 @@ const RUM_REDIRECT = pathToFileURL(join(RUM_APP, "test/fixtures/redirect-socket.
 const BUILD_KEYS = [
   "WEB_ADAPTER",
   "WEB_RUM",
+  "WEB_CONTENT",
+  "VERCEL",
   "VERCEL_ENV",
   "VERCEL_GIT_COMMIT_SHA",
   "GITHUB_SHA",
@@ -45,14 +47,17 @@ export type WebBuild = {
   cleanup: () => void
 }
 
-export const buildNodeWeb = (): WebBuild => {
-  mkdirSync(CACHE, { recursive: true })
-  const outDir = mkdtempSync(join(CACHE, "web-rum-e2e-"))
+/** `app` may be a disposable copy of the web, with other pages or content. */
+export const buildNodeWeb = (app = APP): WebBuild => {
+  // Always below the app, where the build finds its packages.
+  const cache = app === APP ? CACHE : app
+  mkdirSync(cache, { recursive: true })
+  const outDir = mkdtempSync(join(cache, "web-rum-e2e-"))
   const base = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !BUILD_KEYS.includes(key))
   )
-  execFileSync("pnpm", ["exec", "astro", "build", "--outDir", outDir], {
-    cwd: APP,
+  execFileSync(join(app, "node_modules/.bin/astro"), ["build", "--outDir", outDir], {
+    cwd: app,
     env: {
       ...base,
       ASTRO_TELEMETRY_DISABLED: "1",

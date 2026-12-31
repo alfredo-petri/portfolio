@@ -40,6 +40,10 @@ import {
   type ReleaseImages,
   type ReleaseService,
 } from "../../../../scripts/release-manifest.mts"
+import { TEST_CONTENT_SENTINEL } from "../../../../apps/web/src/content/origin.ts"
+import { TEST_CONTENT_MARK } from "../../../../apps/web/src/server/content-mark.ts"
+import { checkoutContentSha256 } from "../../../../scripts/release-content.mts"
+import { releaseImageProblem } from "../../../deploy/image-content.mts"
 import { runReleaseCleanup } from "../../../../scripts/release-cleanup.mts"
 import { scanImage } from "../../../../scripts/release-scan.mts"
 import {
@@ -70,6 +74,7 @@ import {
   waitFor,
   type Registry,
 } from "../helpers/containers.mts"
+import { blobsWithText } from "../helpers/layers.mts"
 
 const SERVICES: readonly ReleaseService[] = ["web", "api", "worker", "rum-gateway", "operations"]
 const TARGETS: Record<ReleaseService, string> = {
@@ -189,6 +194,16 @@ const must = <T,>(value: T | undefined, message = "missing item"): T => {
 }
 
 const first = <T,>(values: readonly T[]): T => must(values[0], "missing item")
+
+// The rule of the operator CLI on what Docker says about the pulled image: its digest and its labels.
+const admissionProblem = (
+  reference: string,
+  image: { RepoDigests: string[]; Config: { Labels?: Record<string, string> } }
+): string | undefined =>
+  releaseImageProblem(reference, {
+    digests: image.RepoDigests,
+    labels: image.Config.Labels ?? {},
+  })
 
 const fetchWebSocket = (
   container: string,
@@ -426,11 +441,20 @@ describe(
             `CI_RUN_REF=${buildArgs.ciRunRef}`,
             "--build-arg",
             `DESCRIPTOR_SHA256=${releaseDescriptorSha256}`,
+            "--build-arg",
+            `WEB_CONTENT_SHA256=${checkoutContentSha256(ROOT)}`,
             "-f",
             join(ROOT, "docker/Dockerfile"),
             ROOT,
           ])
           extractOciArchive(ociArchive, layout)
+          // CA-40: the mark of the test files is in no layer, not even hidden by a later one.
+          assert.deepEqual(blobsWithText(layout, TEST_CONTENT_SENTINEL), [], service)
+          assert.notDeepEqual(
+            blobsWithText(layout, "etc/debian_version"),
+            [],
+            "it reads the layers"
+          )
           const metadata = JSON.parse(readFileSync(metadataPath, "utf8")) as Record<string, unknown>
           const digest = String(metadata["containerimage.digest"] ?? "")
           assert.match(digest, /^sha256:[0-9a-f]{64}$/)
@@ -580,15 +604,21 @@ describe(
               {
                 name: "write image state",
                 run: () => {
-                  const images = Object.fromEntries(
-                    SERVICES.map((service) => {
-                      const inspect = first(
-                        dockerJson<{ Id: string }[]>(["image", "inspect", built[service].ref])
-                      )
-                      return [service, inspect.Id]
-                    })
-                  )
-                  writeFileSync(statePath, `${JSON.stringify({ descriptor, images }, null, 2)}\n`)
+                  // From the layout that was built to the image that Docker runs, by the reference
+                  // that it pulled: whoever receives an ID also knows its digest.
+                  const images: Record<string, string> = {}
+                  const digests: Record<string, string> = {}
+                  for (const service of SERVICES) {
+                    const { ref, digest } = built[service]
+                    const inspect = first(
+                      dockerJson<{ Id: string; RepoDigests: string[] }[]>(["image", "inspect", ref])
+                    )
+                    assert.ok(ref.endsWith(`@${digest}`) && inspect.RepoDigests.includes(ref), ref)
+                    images[service] = inspect.Id
+                    digests[service] = digest
+                  }
+                  const state = { descriptor, images, digests }
+                  writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`)
                 },
               },
             ]
@@ -671,7 +701,7 @@ describe(
           descriptor.commit
         )
         assert.equal(inspect.Config.Labels?.["io.portfolio.descriptor.sha256"], descriptorSha256)
-        assert.ok(inspect.RepoDigests.some((entry) => entry.endsWith(`@${image.digest}`)))
+        assert.equal(admissionProblem(image.ref, inspect), undefined)
       }
 
       // The previous release has genuinely different image digests and its own intermediate
@@ -682,6 +712,15 @@ describe(
         descriptorSha256: previousDescriptorSha256,
         images: previousImages,
       })
+      // Its references are only used after its own images were read, as the current ones were.
+      const previousLayout = join(sandbox, "previous-oci-layout")
+      mergeOciLayouts(
+        Object.fromEntries(
+          SERVICES.map((service) => [service, previousBuilt[service].layout])
+        ) as Record<ReleaseService, string>,
+        previousLayout
+      )
+      validateOciLayout(previousLayout, previousRelease, previousReleaseDescriptor)
       const previousText = serializeReleaseArtifact(previousRelease)
       const previousSha = manifestDigest(previousRelease)
       const currentSha = manifestDigest(intermediate)
@@ -760,11 +799,7 @@ describe(
           previousInspect.Config.Labels?.["org.opencontainers.image.created"],
           previousReleaseDescriptor.createdAt
         )
-        assert.ok(
-          previousInspect.RepoDigests.some((entry) =>
-            entry.endsWith(`@${previousBuilt[service].digest}`)
-          )
-        )
+        assert.equal(admissionProblem(previousBuilt[service].ref, previousInspect), undefined)
       }
       // A fixture final manifest binds the intermediate hash and every evidence kind to the digests;
       // it is a disposable test fixture, not a production seal.
@@ -872,6 +907,8 @@ describe(
           "run",
           "--rm",
           "--read-only",
+          // The same search finds them where they are.
+          ...["-v", `${join(ROOT, "apps/web/test/content")}:/control:ro`],
           "--entrypoint",
           "sh",
           ref,
@@ -886,6 +923,9 @@ describe(
             service === "web"
               ? "test -f /app/dist/client/index.html && test -f /app/dist/server/main.js && test -f /app/dist/server/entry.mjs && echo web-build"
               : "echo web-build-na",
+            // CA-40: no mark of the test content in any file of the image.
+            `if test -e /app/dist/server/${TEST_CONTENT_MARK} || grep -RlaF -e '${TEST_CONTENT_SENTINEL}' -e '<meta name="content-source"' /app; then echo test-content; else echo own-content; fi`,
+            `test "$(grep -lF '${TEST_CONTENT_SENTINEL}' /control/*.json | wc -l)" -eq 4 && echo control-found`,
           ].join("; "),
         ]).stdout
         assert.match(listing, /no-src/)
@@ -896,6 +936,8 @@ describe(
         assert.match(listing, /no-typescript/)
         assert.match(listing, /no-seam/)
         assert.match(listing, service === "web" ? /web-build/ : /web-build-na/)
+        assert.match(listing, /own-content/)
+        assert.match(listing, /control-found/)
         if (service === "api" || service === "worker") {
           assert.match(listing, /migrations/)
         }

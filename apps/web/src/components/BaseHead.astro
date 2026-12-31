@@ -1,4 +1,5 @@
 ---
+import { contentSource } from "@/content/source"
 import { FONT_FACES, PRELOADED_FONTS } from "@/styles/fonts"
 import { buildVersion } from "@/site/build-info"
 import { initTheme, THEME_STORAGE_KEY } from "@/theme/theme"
@@ -12,6 +13,7 @@ const themeScript = `(${initTheme.toString()})(${JSON.stringify(THEME_STORAGE_KE
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <link rel="icon" href="/favicon.ico" sizes="any" />
 <meta name="version" content={buildVersion()} />
+{contentSource() === "test" && <meta name="content-source" content="test" />}
 {PRELOADED_FONTS.map((href) => (
   <link rel="preload" href={href} as="font" type="font/woff2" crossorigin />
 ))}

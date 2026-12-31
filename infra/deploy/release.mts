@@ -2,6 +2,7 @@
 import { runSpecFromCompose, type ComposeModel } from "./compose-spec.mts"
 import type { DeployConfig } from "./config.mts"
 import { readEnvFile } from "./env-files.mts"
+import { digestOf, releaseImageProblem, type InspectedImage } from "./image-content.mts"
 import { runProcess } from "./process.mts"
 import { execDocker, type DockerEdgeSlotRunSpec } from "./runtime.mts"
 import type { Service, Slot } from "./state.mts"
@@ -123,30 +124,63 @@ export type ReleaseMetadata = { readonly version: string; readonly revision: str
 export const repositoryOf = (model: ComposeModel, service: Service, slot: Slot): string =>
   runSpecFromCompose(model, service, slot).image.replace(/@.*$/, "")
 
-// The version that a slot reports comes from its own image: a rollback runs an older one than the
-// release that the Compose file describes.
-export const releaseMetadataOf = async (
-  context: string,
-  image: string
-): Promise<ReleaseMetadata> => {
-  const result = await execDocker(
-    context,
-    ["image", "inspect", "--format", "{{json .Config.Labels}}", image],
-    { allowFailure: true, timeout: 10_000 }
-  )
+// `image` is a pinned reference or the ID that a container runs.
+const inspectImage = async (context: string, image: string): Promise<InspectedImage> => {
+  const format = '{"labels":{{json .Config.Labels}},"digests":{{json .RepoDigests}}}'
+  const result = await execDocker(context, ["image", "inspect", "--format", format, image], {
+    allowFailure: true,
+    timeout: 10_000,
+  })
   if (result.status !== 0) {
     if (/No such image/i.test(result.stderr)) {
       throw new Error(`image ${image} is not on this machine; pull it before the operation`)
     }
     throw new Error(`docker image inspect ${image} failed (${result.status})`)
   }
-  const labels = (JSON.parse(result.stdout) as Record<string, string> | null) ?? {}
-  const version = labels["org.opencontainers.image.version"] ?? ""
-  const revision = labels["org.opencontainers.image.revision"] ?? ""
+  const { labels, digests } = JSON.parse(result.stdout) as {
+    labels: Record<string, string> | null
+    digests: string[] | null
+  }
+  return { labels: labels ?? {}, digests: digests ?? [] }
+}
+
+const assertReleaseImage = (reference: string, image: InspectedImage): void => {
+  const problem = releaseImageProblem(reference, image)
+  if (problem) throw new Error(`image ${reference} ${problem}`)
+}
+
+// The version that a slot reports comes from its own image: a rollback runs an older one than the
+// release that the Compose file describes.
+export const releaseMetadataOf = async (
+  context: string,
+  image: string
+): Promise<ReleaseMetadata> => {
+  const inspected = await inspectImage(context, image)
+  assertReleaseImage(image, inspected)
+  const version = String(inspected.labels["org.opencontainers.image.version"] ?? "")
+  const revision = String(inspected.labels["org.opencontainers.image.revision"] ?? "")
   if (!/^\d+\.\d+\.\d+$/.test(version) || !/^[0-9a-f]{40}$/.test(revision)) {
     throw new Error(`image ${image} has no release version and revision labels`)
   }
   return { version, revision }
+}
+
+// For a container that gets traffic without being started now. It is judged by the image that it
+// runs, which the Compose file of today may no longer name, and must be the one of the record.
+export const assertReleaseContainer = async (
+  context: string,
+  { containerId, digest }: { readonly containerId: string; readonly digest: string }
+): Promise<void> => {
+  const { stdout } = await execDocker(
+    context,
+    ["inspect", "--format", "{{.Image}}|{{.Config.Image}}", containerId],
+    { timeout: 10_000 }
+  )
+  const [id = "", reference = ""] = stdout.trim().split("|")
+  if (digestOf(reference) !== digest) {
+    throw new Error(`it runs ${reference} instead of the recorded ${digest}`)
+  }
+  assertReleaseImage(reference, await inspectImage(context, id))
 }
 
 export const releaseSpec = (

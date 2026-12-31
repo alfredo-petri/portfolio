@@ -142,7 +142,7 @@ A coluna **Teste** traz a natureza da verificação, definida na [matriz](#8-mat
 | RX3 | O sitemap inclui as páginas estáticas, a Home e, quando disponível no idioma, Contato (RC1). No contêiner, `sitemap-posts.xml` inclui a lista do blog quando houver artigo e as publicações indexáveis com `lastmod`. O índice só cita esse arquivo com `blogInNavigation` ligado em algum idioma. O build Node grava a lista de páginas em `dist/server`; o wrapper lê esse arquivo e aplica RC2 em execução. `content/` não entra na imagem. Os alternates saem do registro de rotas, porque o plugin do Astro só pareia caminhos iguais. | Node, banco, Docker, navegador |
 | RX4 | Feed RSS 2.0 em XML 1.0 por idioma com as 50 publicações elegíveis mais recentes: título, resumo, link, data e identificador estável. Isolar [item legado inválido](#arquivo-do-artigo) com aviso. | Node, banco, Docker, navegador |
 | RX5 | JSON-LD: `WebSite` na Home, `Person` em Sobre, `BlogPosting` no artigo. Usar apenas dados públicos validados para essa versão, sem deduzir autoria, vínculos ou resultados. Escapar o JSON para não fechar a tag `<script>`. | Node, navegador |
-| RX6 | Busca, filtros e lista vazia têm `noindex` e canonical da lista. Artigo com `seo.noindex` no Scriptum (`PostSummary.noindex` na porta) fica fora de sitemap e feed. | Node, Docker, navegador |
+| RX6 | No blog, busca, filtros e lista vazia têm `noindex` e canonical da lista. Em Projetos, `?tech=` roda no navegador sobre uma página estática: o canonical é o da lista, sem `tech`, e o filtro não acrescenta `noindex`. Artigo com `seo.noindex` no Scriptum (`PostSummary.noindex` na porta) fica fora de sitemap e feed. | Node, Docker, navegador |
 
 ### Renderização, segurança e privacidade
 

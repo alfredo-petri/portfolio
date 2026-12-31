@@ -6,6 +6,8 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 
+import { parseFlags } from "./release-descriptor.mts"
+
 const defaultRoot = resolve(import.meta.dirname, "..")
 const readJson = (path: string) => JSON.parse(readFileSync(path, "utf8"))
 
@@ -91,7 +93,7 @@ export const syncRootRelease = (root: string, date = new Date().toISOString().sl
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  if (process.argv.includes("--check")) {
+  if (parseFlags(process.argv.slice(2), ["--check"]).has("--check")) {
     checkProductVersion(defaultRoot)
   } else {
     execFileSync("pnpm", ["exec", "changeset", "version"], { cwd: defaultRoot, stdio: "inherit" })

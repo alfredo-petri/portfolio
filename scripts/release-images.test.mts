@@ -13,6 +13,7 @@ import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { describe, it } from "node:test"
 
+import { CONTENT_LABEL, TEST_CONTENT_IMAGE } from "../infra/deploy/image-content.mts"
 import { pruneRuntime } from "./packaging-runtime.mts"
 import { escapeRegExp } from "./release-descriptor.mts"
 import { RELEASE_SERVICES } from "./release-manifest.mts"
@@ -33,6 +34,19 @@ const TRIVY_IMAGE =
 const POSTGRES_TOOLS_IMAGE =
   "postgres:18-bookworm@sha256:6cac465fdb2d06f43c6ea5460c735aeab0040349dde4999a13b5f50ac48cf774"
 
+// The instructions of one stage, without comments, and the stage that it starts from.
+const stageOf = (dockerfile: string, name: string): { from: string; body: string } => {
+  const stages = dockerfile
+    .replace(/^#.*\n/gm, "")
+    .split(/^(?=FROM )/m)
+    .flatMap((text) => {
+      const [, from = "", stage] = /^FROM (\S+) AS (\S+)\n/.exec(text) ?? []
+      return stage === name ? [{ from, body: text.slice(text.indexOf("\n") + 1).trim() }] : []
+    })
+  assert.equal(stages.length, 1, `one stage ${name}`)
+  return stages[0] ?? { from: "", body: "" }
+}
+
 describe("minimal release images (T02/T03/T26/T33/T39)", () => {
   it("declares four service targets with pinned Node and distinct non-root users", () => {
     const dockerfile = read("docker/Dockerfile")
@@ -45,11 +59,14 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
     assert.ok(froms.length >= 4)
     for (const source of froms) {
       if (source === "${NODE_IMAGE}" || source === "${POSTGRES_TOOLS_IMAGE}") continue
-      if (/^(?:base|deps|dev|build|runtime-base|export-[a-z-]+)$/.test(source)) continue
+      // The empty image: what the context with the test content replaces.
+      if (source === "scratch") continue
+      if (/^(?:base|deps|verified|build|build-web-test-content)$/.test(source)) continue
+      if (/^(?:runtime-base|runtime-web-base|export-[a-z-]+)$/.test(source)) continue
       assert.match(source, /@sha256:[0-9a-f]{64}$/, `unpinned FROM ${source}`)
     }
     for (const [target, uid] of [
-      ["web", 10001],
+      ["web-base", 10001],
       ["api", 10002],
       ["worker", 10003],
       ["rum-gateway", 10004],
@@ -105,17 +122,88 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
   it("links the Docker build to the exact descriptor file and its migration/CI metadata", () => {
     const dockerfile = read("docker/Dockerfile")
     assert.match(dockerfile, /COPY release-descriptor\.json/)
-    assert.match(dockerfile, /WEB_ADAPTER=node \\\n\s+WEB_RUM=true/)
-    assert.doesNotMatch(
-      dockerfile.replace(/WEB_ADAPTER=node \\\n\s+WEB_RUM=true/, ""),
-      /WEB_RUM=true/
-    )
+    // Both builds of the web, and no other stage, enable the browser RUM.
+    for (const stage of ["build", "build-web-test-content"]) {
+      assert.match(
+        stageOf(dockerfile, stage).body,
+        /WEB_ADAPTER=node \\\n\s+WEB_RUM=true/,
+        `RUM in ${stage}`
+      )
+    }
+    assert.equal(dockerfile.match(/WEB_RUM=true/g)?.length, 2)
     assert.match(dockerfile, /ARG MIGRATIONS_HASH/)
     assert.match(dockerfile, /ARG CI_RUN_REF/)
     assert.match(dockerfile, /--descriptor release-descriptor\.json/)
     assert.match(dockerfile, /--migrations-hash "\$MIGRATIONS_HASH"/)
     assert.match(dockerfile, /--ci-run-ref "\$CI_RUN_REF"/)
     assert.match(dockerfile, /--descriptor-sha256 "\$DESCRIPTOR_SHA256"/)
+  })
+
+  it("builds the web with test content apart, from the same code and into the same runtime (CA-40)", () => {
+    const dockerfile = read("docker/Dockerfile")
+    const stage = (name: string) => stageOf(dockerfile, name)
+    // The metadata is verified before the two builds divide, and the real one ends there.
+    assert.equal(stage("verified").from, "deps")
+    assert.match(stage("verified").body, /release-descriptor\.mts verify-build/)
+    assert.equal(stage("build").from, "verified")
+    assert.equal(stage("build-web-test-content").from, "verified")
+    // Without the named context the mount is empty and the build stops: no registry is asked for it.
+    assert.deepEqual(stage("web-test-content"), { from: "scratch", body: "" })
+    const mount =
+      "RUN --mount=type=bind,from=web-test-content,target=/src/apps/web/content \\\n    WEB_CONTENT=test \\\n    "
+    // The real one also says which files the checkout has, and refuses any other.
+    const checkout = 'ARG WEB_CONTENT_SHA256\nRUN test -n "$WEB_CONTENT_SHA256"\n'
+    const reference = '    WEB_CONTENT_SHA256="$WEB_CONTENT_SHA256" \\\n'
+    const whole = stage("build").body
+    assert.ok(whole.startsWith(checkout), whole)
+    assert.ok(whole.includes(reference), whole)
+    const real = whole.replace(checkout, "").replace(reference, "")
+    const test = stage("build-web-test-content").body
+    assert.ok(test.startsWith(mount), test)
+    assert.equal(
+      test.replace(mount, "RUN ").replace('--filter "@portfolio/web..."', "-r"),
+      real,
+      "both builds differ only in the source of the content and in the packages"
+    )
+    assert.equal(dockerfile.match(/WEB_CONTENT=/g)?.length, 1)
+    assert.doesNotMatch(test, /WEB_CONTENT_SHA256/)
+    // Every build of the release gives them, from the commit.
+    for (const path of [
+      "infra/docker/test/integration/release-images.integration.test.mts",
+      "infra/compose/test/helpers/fixture.mts",
+    ]) {
+      assert.match(read(path), /WEB_CONTENT_SHA256(?:: |=\$\{)checkoutContentSha256\(ROOT\)/, path)
+    }
+
+    const packaging =
+      "RUN node scripts/release-runtime.mts --package @portfolio/web --target /runtime/app"
+    assert.deepEqual(stage("export-web"), { from: "build", body: packaging })
+    assert.deepEqual(stage("export-web-test-content"), {
+      from: "build-web-test-content",
+      body: packaging,
+    })
+    const copy = (from: string) => `COPY --from=${from} /runtime/app /app`
+    assert.deepEqual(stage("runtime-web"), { from: "runtime-web-base", body: copy("export-web") })
+    assert.deepEqual(stage(TEST_CONTENT_IMAGE), {
+      from: "runtime-web-base",
+      body: [
+        `LABEL org.opencontainers.image.title="${TEST_CONTENT_IMAGE}" \\`,
+        `      ${CONTENT_LABEL}="test"`,
+        copy("export-web-test-content"),
+      ].join("\n"),
+    })
+    assert.match(stage("runtime-web-base").body, /image\.title="portfolio-web"/)
+    assert.equal(dockerfile.split(CONTENT_LABEL).length, 2, "only one image has the label")
+    // Neither the real build nor the shared layers ever see those files.
+    assert.ok(read(".dockerignore").split(/\r?\n/).includes("apps/web/test/content"))
+    // An unnamed target would be the last one.
+    assert.match(
+      dockerfile
+        .trimEnd()
+        .split(/^(?=FROM )/m)
+        .at(-1) ?? "",
+      /AS runtime-operations\n/
+    )
   })
 
   it("prunes .ts, .mts and .cts files and external links from the runtime", () => {
@@ -180,6 +268,9 @@ describe("minimal release images (T02/T03/T26/T33/T39)", () => {
       "coverage",
       "playwright-report",
       "test-results",
+      // Downloaded into the checkout before the image with test content is built from it.
+      "measurements",
+      "image-transfer",
       "dist",
       ".astro",
       ".tmp",

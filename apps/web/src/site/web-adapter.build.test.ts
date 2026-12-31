@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
+import { once } from "node:events"
 import {
   cpSync,
   mkdirSync,
@@ -37,6 +38,8 @@ const RUNTIME_GENERATED_FILES = ["robots.txt", "sitemap-0.xml", "sitemap-index.x
 const BUILD_KEYS = [
   "WEB_ADAPTER",
   "WEB_RUM",
+  "WEB_CONTENT",
+  "VERCEL",
   "VERCEL_ENV",
   "VERCEL_GIT_COMMIT_SHA",
   "GITHUB_SHA",
@@ -92,6 +95,73 @@ const walk = (root: string): string[] => {
   return files.sort()
 }
 
+const ADAPTERS: [string, Record<string, string>][] = [
+  ["without the adapter", {}],
+  ["with the adapter", { WEB_ADAPTER: "node", PUBLIC_ORIGIN: ORIGIN }],
+]
+
+/** Serves a static build over HTTP, on a loopback port that the system chooses, while `use` runs. */
+const withPreview = async <T>(outDir: string, use: (origin: string) => Promise<T>): Promise<T> => {
+  // Without --ignore-lock, Astro may leave the server behind as a process of its own.
+  const args = ["preview", "--ignore-lock", "--outDir", outDir, "--host", "127.0.0.1"]
+  const server = spawn(join(APP, "node_modules/.bin/astro"), [...args, "--port", "0"], {
+    cwd: APP,
+    env: buildEnv({ NO_COLOR: "1" }),
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  })
+  const closed = once(server, "close")
+  try {
+    const origin = await new Promise<string>((resolveOrigin, reject) => {
+      let output = ""
+      const read = (chunk: string) => {
+        output += chunk
+        const [found] = /http:\/\/127\.0\.0\.1:\d+(?=\/)/.exec(output) ?? []
+        if (found) resolveOrigin(found)
+      }
+      server.stdout.setEncoding("utf8").on("data", read)
+      server.stderr.setEncoding("utf8").on("data", read)
+      server.once("error", reject)
+      server.once("close", () => reject(new Error(`the preview ended early: ${output}`)))
+      setTimeout(() => reject(new Error(`the preview gave no address: ${output}`)), 15_000).unref()
+    })
+    return await use(origin)
+  } finally {
+    // The whole group: the command of the package is a shell that starts Node.
+    if (server.pid !== undefined && server.exitCode === null) process.kill(-server.pid, "SIGKILL")
+    await closed
+  }
+}
+
+const HTTP_PATHS = ["/", "/pt-br", "/blog", "/pt-br/blog"]
+
+/** What a visitor gets, without following a redirect that could hide the first answer. */
+const answersOf = (outDir: string) =>
+  withPreview(outDir, async (origin) => {
+    const answers: Record<string, unknown> = {}
+    for (const path of HTTP_PATHS) {
+      const response = await fetch(new URL(path, origin), {
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
+      })
+      const html = await response.text()
+      answers[path] = {
+        status: response.status,
+        lang: /<html lang="([^"]+)"/.exec(html)?.[1],
+        headings: [...html.matchAll(/<h1[^>]*>([^<]*)<\/h1>/g)].map(([, text]) => text?.trim()),
+      }
+    }
+    return answers
+  })
+
+const NOT_FOUND = { status: 404, lang: "en", headings: ["Page not found", "Página não encontrada"] }
+const STATIC_ANSWERS = {
+  "/": { status: 200, lang: "en", headings: ["Alfredo - Portfolio"] },
+  "/pt-br": { status: 200, lang: "pt-BR", headings: ["Alfredo - Portfolio"] },
+  "/blog": NOT_FOUND,
+  "/pt-br/blog": NOT_FOUND,
+}
+
 let nodeOut: string
 let staticOut: string
 
@@ -106,6 +176,7 @@ beforeAll(() => {
     PUBLIC_ORIGIN: ORIGIN,
     SERVICE_VERSION: VERSION,
     SERVICE_COMMIT_SHA: COMMIT,
+    VERCEL: "1",
     VERCEL_ENV: "preview",
     VERCEL_GIT_COMMIT_SHA: OTHER_COMMIT,
     GITHUB_SHA: OTHER_COMMIT,
@@ -154,6 +225,17 @@ describe("web build with WEB_ADAPTER=node", () => {
     const locations = readFileSync(join(staticOut, "sitemap-0.xml"), "utf8").match(/<loc>[^<]*/g)
     expect(locations).toEqual([`<loc>${ORIGIN}/`, `<loc>${ORIGIN}/pt-br`])
   })
+
+  it("answers over HTTP with both homes and a real 404 where the blog will be", async () => {
+    expect(await answersOf(staticOut)).toEqual(STATIC_ANSWERS)
+
+    // The control: the same build with a page that should not be there yet.
+    const early = join(OUT, "static-early-blog")
+    cpSync(staticOut, early, { recursive: true })
+    mkdirSync(join(early, "blog"))
+    cpSync(join(early, "index.html"), join(early, "blog/index.html"))
+    expect(await answersOf(early)).toEqual({ ...STATIC_ANSWERS, "/blog": STATIC_ANSWERS["/"] })
+  }, 60_000)
 
   it("records the published pages for the server, outside the public files (CA-17)", () => {
     expect(JSON.parse(readFileSync(join(nodeOut, "server", "pages.json"), "utf8"))).toEqual({
@@ -215,7 +297,9 @@ describe("web build with WEB_ADAPTER=node", () => {
 
     const base = buildCssCopy("base")
     const withoutTests = buildCssCopy("without-tests", (app) => {
-      rmSync(join(app, "e2e"), { recursive: true, force: true })
+      for (const folder of ["e2e", "e2e-content", "measure"]) {
+        rmSync(join(app, folder), { recursive: true })
+      }
       const removeTestFiles = (directory: string): void => {
         for (const entry of readdirSync(directory, { withFileTypes: true })) {
           const path = join(directory, entry.name)
@@ -358,6 +442,22 @@ describe("web build with WEB_ADAPTER=node", () => {
       },
       /Invalid PUBLIC_ORIGIN/,
     ],
+    ...["production", "preview"].flatMap((target) =>
+      ADAPTERS.map(([name, adapter]): [string, Record<string, string>, RegExp] => [
+        `test content on Vercel ${target} ${name}`,
+        {
+          ...adapter,
+          WEB_CONTENT: "test",
+          VERCEL: "1",
+          VERCEL_ENV: target,
+          VERCEL_GIT_COMMIT_SHA: COMMIT,
+          SERVICE_VERSION: VERSION,
+          SERVICE_COMMIT_SHA: COMMIT,
+        },
+        /test content is never built on Vercel/,
+      ])
+    ),
+    ["test content in the static mode", { WEB_CONTENT: "test" }, /needs WEB_ADAPTER=node/],
   ])(
     "refuses %s",
     (name, env, expected) => {

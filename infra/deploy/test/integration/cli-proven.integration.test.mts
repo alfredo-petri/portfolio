@@ -3,8 +3,7 @@ import { spawn } from "node:child_process"
 import { existsSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { describe, it } from "node:test"
-import { pathToFileURL } from "node:url"
-import { cliSuite, RELOAD, SIGNAL } from "../helpers/cli-suite.mts"
+import { cliSuite, dieAfterStates, RELOAD, SIGNAL, switched } from "../helpers/cli-suite.mts"
 import { installation, type Installation } from "../helpers/cli-env.mts"
 import { NODE_IMAGE, docker, uniqueName, waitFor } from "../helpers/deploy-env.mts"
 import { dockerCommands, wayOut } from "../helpers/guide.mts"
@@ -15,12 +14,6 @@ describe(
   "operator CLI: what is down or unproven at the end is never exit 0",
   { timeout: 900_000 },
   () => {
-    const dieAfterStates = (count: number) => ({
-      NODE_OPTIONS: `--import=${pathToFileURL(join(import.meta.dirname, "../helpers/die-after-state.mts")).href}`,
-      DIE_AFTER_STATES: String(count),
-    })
-    // The first state that a promotion saves is its intent, and the second one is the switch.
-    const switched = dieAfterStates(2)
     // recover() keeps a container that is not ours in a retired slot, and the row of the guide ends it.
     const followGuide = async (d: Installation, service: "web" | "api"): Promise<string> => {
       let left = ""

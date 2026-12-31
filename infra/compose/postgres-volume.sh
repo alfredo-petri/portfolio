@@ -1,19 +1,26 @@
 #!/bin/sh
-# Checks the database volume of portfolio.service and, after its start, that only the product container
-# mounts it. Refuses without changing the database: a name that is not one of a Portfolio database, a
+# Checks the database volume before portfolio.service starts and, after it, that only the product
+# container mounts it. release-images.sh gives it the volume and the image of the project that it starts:
+#   postgres-volume.sh before <docker> <context> <volume> <image>
+#   postgres-volume.sh after <docker> <context> <volume>
+# Refuses without changing the database: a name that is not one of a Portfolio database, a
 # volume that does not exist, one that another container uses and one without a PostgreSQL 18 database
 # that the server can read. PostgreSQL would create an empty database in the last case.
-set -eu
+# Only Docker decides, as in release-images.sh: a tool that failed would look like an empty list.
+set -euf
 export LC_ALL=C
-volume=${PORTFOLIO_POSTGRES_VOLUME:-portfolio_postgres-data}
+newline='
+'
 mode=${1:-}
-if [ "$#" -gt 0 ]; then shift; fi
+docker=${2:-}
+context=${3:-}
+volume=${4:-}
 
 refuse() {
   echo "postgres volume: $1" >&2
   exit 1
 }
-dk() { docker --context "${PORTFOLIO_DOCKER_CONTEXT:-default}" "$@"; }
+dk() { "$docker" --context "$context" "$@"; }
 
 LIST='{{.ID}}|{{.Names}}|{{.Label "com.docker.compose.project"}}/{{.Label "com.docker.compose.service"}}/{{.Label "com.docker.compose.oneoff"}}'
 list_volume() {
@@ -21,6 +28,29 @@ list_volume() {
 }
 running_volume() {
   dk ps --filter "volume=$volume" --format "$LIST"
+}
+
+# Divides the containers of the volume: the one that Compose keeps for the product, and the others.
+divide() {
+  count=0
+  expected_id=
+  others=
+  names=
+  IFS=$newline
+  for container in $1; do
+    case $container in
+      *'|portfolio/postgres/False')
+        count=$((count + 1))
+        expected_id=${container%%|*}
+        ;;
+      *)
+        others="$others${container%%|*}$newline"
+        name=${container#*|}
+        names="$names${name%%|*} "
+        ;;
+    esac
+  done
+  unset IFS
 }
 
 check_name() {
@@ -39,20 +69,17 @@ check_name() {
 precheck() {
   check_name
   volumes=$(dk volume ls --quiet) || refuse "Docker did not list the volumes"
-  printf '%s\n' "$volumes" | grep -qxF -e "$volume" || refuse \
-    "$volume does not exist, and an empty database is never created in its place"
+  case $newline$volumes$newline in
+    *"$newline$volume$newline"*) ;;
+    *) refuse "$volume does not exist, and an empty database is never created in its place" ;;
+  esac
 
   # Two servers on the same files corrupt them, and each one only sees its own processes.
   users=$(list_volume) || refuse "Docker did not list the containers"
-  others=$(printf '%s\n' "$users" | grep -v -e '|portfolio/postgres/False$' -e '^$' || true)
-  names=$(printf '%s\n' "$others" | cut -d '|' -f2 | tr '\n' ' ')
+  divide "$users"
   [ -z "$others" ] || refuse "$volume is also used by a container to remove first: $names"
 
-  image=$(dk compose --project-name portfolio --project-directory /opt/portfolio \
-    --env-file /etc/portfolio/portfolio.env \
-    -f /opt/portfolio/infra/compose/compose.production.yml config --images postgres) ||
-    refuse "the Compose file did not render"
-  dk run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  dk run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
     --user postgres --entrypoint grep \
     --mount "type=volume,src=$volume,dst=/var/lib/postgresql,readonly,volume-nocopy" \
     "$image" -qx 18 /var/lib/postgresql/18/docker/PG_VERSION || refuse \
@@ -63,32 +90,41 @@ postcheck() {
   # A container that appeared between the check and the start may mount the same files. Compose owns
   # only portfolio/postgres; stop any other container on the volume and fail the unit.
   containers=$(list_volume) || refuse "Docker did not list the containers"
-  expected=$(printf '%s\n' "$containers" | grep '|portfolio/postgres/False$' || true)
-  count=$(printf '%s\n' "$expected" | grep -c . || true)
+  divide "$containers"
   [ "$count" -eq 1 ] || refuse "expected one portfolio/postgres container on $volume, found $count"
-  expected_id=$(printf '%s\n' "$expected" | cut -d '|' -f1)
-  others=$(printf '%s\n' "$containers" | grep -v -e '|portfolio/postgres/False$' -e '^$' || true)
-  [ -z "$others" ] && return 0
-  names=$(printf '%s\n' "$others" | cut -d '|' -f2 | tr '\n' ' ')
+  [ -n "$others" ] || return 0
+  # The second list replaces these.
+  expected=$expected_id
+  foreign=$names
   failed=0
-  for id in $(printf '%s\n' "$others" | cut -d '|' -f1); do
+  for id in $others; do
     dk stop "$id" >/dev/null 2>&1 || failed=1
   done
-  still=$(running_volume | grep -v -e '|portfolio/postgres/False$' -e '^$' || true)
-  if [ "$failed" -ne 0 ] || [ -n "$still" ]; then
-    dk stop "$expected_id" >/dev/null 2>&1 || true
-    refuse "could not stop the unexpected container(s) on $volume; the expected container was stopped too"
+  still=
+  if running=$(running_volume); then
+    divide "$running"
+    still=$others
+  else
+    failed=1
   fi
-  refuse "unexpected container(s) mount $volume and were stopped: $names"
+  if [ "$failed" -ne 0 ] || [ -n "$still" ]; then
+    dk stop "$expected" >/dev/null 2>&1 || true
+    # Only the list after it says whether the database stopped.
+    outcome="the stop of the expected container was not confirmed, so PostgreSQL may still be running"
+    if running=$(running_volume); then
+      divide "$running"
+      [ "$count" -ne 0 ] || outcome="the expected container was stopped too"
+    fi
+    refuse "could not stop the unexpected container(s) on $volume; $outcome"
+  fi
+  refuse "unexpected container(s) mount $volume and were stopped: $foreign"
 }
 
-case $mode in
-  "") precheck ;;
-  after) postcheck ;;
-  reload)
+case $mode/$# in
+  before/5)
+    image=$5
     precheck
-    "$@"
-    postcheck
     ;;
-  *) refuse "unknown mode $mode" ;;
+  after/4) postcheck ;;
+  *) refuse "usage: before <docker> <context> <volume> <image> | after <docker> <context> <volume>" ;;
 esac

@@ -5,6 +5,7 @@
 import { isDeepStrictEqual } from "node:util"
 
 import { FIREWALL_SUBNETS } from "../firewall/validate.mts"
+import { isTestContentReference } from "../deploy/image-content.mts"
 import { composeTexts, hostVariables, literalSecrets } from "./literal-secrets.mts"
 
 type ComposeService = {
@@ -486,6 +487,9 @@ export const productionComposeErrors = (config: ComposeConfig): string[] => {
     if (service.build !== undefined) add(`service ${name} must not build images in production`)
     if (typeof service.image !== "string" || !DIGEST_IMAGE.test(service.image)) {
       add(`service ${name} image must be pinned by @sha256 digest`)
+    }
+    if (isTestContentReference(String(service.image))) {
+      add(`service ${name} must not run the image with test content`)
     }
     if (!securityOptions.includes("no-new-privileges:true")) {
       add(`service ${name} must set no-new-privileges`)

@@ -5,11 +5,11 @@ import { readFileSync } from "node:fs"
 
 import type { ComposeModel } from "./compose-spec.mts"
 import { isSameContainer } from "./container-identity.mts"
-import { repositoryOf } from "./release.mts"
+import { assertReleaseContainer, repositoryOf } from "./release.mts"
 import { observeNginx } from "./inspection.mts"
 import type { NginxWorkerGeneration } from "./nginx.mts"
 import { execDocker, occupantsOf, slotLabels } from "./runtime.mts"
-import type { SlotHealth } from "./health.mts"
+import { messageOf, type SlotHealth } from "./health.mts"
 import {
   OrchestratorError,
   SERVICES,
@@ -82,6 +82,9 @@ const identify = async (
       containerId,
     })
   }
+  await assertReleaseContainer(options.context, { containerId, digest }).catch((error: unknown) =>
+    refuse(service, `container ${containerId}: ${messageOf(error)}`, { containerId })
+  )
   return { service, slot, containerId, digest, generation: Number(generation) || 1 }
 }
 
