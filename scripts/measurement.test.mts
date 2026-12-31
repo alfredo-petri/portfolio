@@ -1648,6 +1648,66 @@ describe("measurements that the last job judges again (CA-35, CA-40)", () => {
     }
   })
 
+  it("do not let a page above the budget pass by a size that gzip cannot give", (t) => {
+    const [first] = goodParts(RUN).real.rf2
+    assert.ok(first)
+    const small = measured("a".repeat(3_096))
+    // With its true size, every page of both images has one byte too many.
+    const rest = RF2_BUDGETS.home + 1 - gzipTotal(first) - small.gzip
+    const withSmall = (key: "external" | "inline", gzip: number) =>
+      check(t, (parts) => {
+        const codes = { textSha256: small.sha256, moduleTextSha256: small.sha256 }
+        const address = told("/small.js")
+        for (const surface of ["real", "test"] as const) {
+          parts[surface].rf2 = parts[surface].rf2.map((sample) => {
+            const large = { bytes: 300_000, gzip: rest, sha256: SHA }
+            const inline = [
+              ...sample.inline,
+              { position: 9, type: "classic", runs: 1, ...large } as const,
+            ]
+            if (key === "inline") {
+              const one = { position: 10, type: "classic", runs: 1, ...small, gzip } as const
+              return { ...sample, inline: [...inline, one] }
+            }
+            const file = { address, from: [], received: 1, ...small, ...codes, gzip }
+            return {
+              ...sample,
+              inline,
+              external: [...sample.external, file] as Sample["external"],
+              documents: sample.documents.map((document) => ({
+                ...document,
+                asked: [
+                  ...document.asked,
+                  {
+                    way: [address],
+                    file: { address, from: [], sha256: small.sha256, textSha256: small.sha256 },
+                    ...{ times: 1, ahead: 0 },
+                  },
+                ],
+              })),
+            }
+          })
+        }
+      }).problems
+    const pages = goodParts(RUN).real.rf2.length * 2
+    for (const key of ["external", "inline"] as const) {
+      const honest = withSmall(key, small.gzip)
+      assert.equal(honest.length, pages, key)
+      for (const problem of honest) assert.match(problem, /: 105625 bytes of JavaScript, above /)
+      for (const gzip of [21, 26, 34]) {
+        assert.deepEqual(
+          withSmall(key, gzip).slice(0, 2),
+          ["real", "test"].map(
+            (one) => `measurement of the ${one} pages has a sample that is not one`
+          ),
+          `${key} ${gzip}`
+        )
+      }
+      // The limit of this job again: a wrong size that gzip could give, the same everywhere.
+      assert.deepEqual(withSmall(key, small.gzip - 1), [])
+    }
+  })
+
   it("refuse an address that its own file or its own place contradicts", (t) => {
     const direct = ran("/a.js", "/a.js#x", 1)
     const chain = "/b.js /c.js?k /a.js"

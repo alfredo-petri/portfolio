@@ -114,14 +114,21 @@ const wrongScript = () => new MeasurementError("a script has a form that is not 
 /** The digest of no byte at all. */
 const EMPTY = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 /**
- * Whether gzip can give this size for so many bytes. Its frame has 18 bytes. The empty script has 2 more, and
- * any other one at least 3: its first code is of a letter, and with the start and the end of a block it has 18
- * bits. After that a pair of codes gives 258 bytes at most and takes 2 bits at least, so a byte gives 1,032.
- * This comes from the format, and not from a version of the compressor. There is no upper limit: Node promises
- * none, and a size that is too large hides nothing from the budget.
+ * Whether a size is not below what any gzip can give for so many bytes: 18 of its frame, and then the fewest bits
+ * of a first letter and of copies, which give 258 bytes each at most. With the fixed codes that is 18 bits, 13 for
+ * each whole copy and at least 12 for a rest that is not a letter or two. With codes of its own, a block takes
+ * 107 bits and 2 for each copy. The proof is in `aicontext/testes.md`. It comes from the format, and not from a
+ * version of the compressor, but it is a floor: some sizes at it cannot be reached. There is no upper limit: Node
+ * promises none, and a size that is too large hides nothing from the budget.
  */
-const canCompressTo = (bytes: number, gzip: number): boolean =>
-  bytes === 0 ? gzip === 20 : gzip >= Math.max(21, 18 + Math.ceil(bytes / 1_032))
+const canCompressTo = (bytes: number, gzip: number): boolean => {
+  if (bytes === 0) return gzip === 20
+  const rest = (bytes - 1) % 258
+  const whole = (bytes - 1 - rest) / 258
+  const fixed = 18 + 13 * whole + (rest < 3 ? 8 * rest : 12)
+  const dynamic = 107 + 2 * (whole + (rest > 0 ? 1 : 0))
+  return gzip >= 18 + Math.ceil(Math.min(fixed, dynamic) / 8)
+}
 
 /**
  * A script is told by its address, its size and its digest, which the comparison needs whole. One that

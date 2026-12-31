@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto"
-import { gzipSync } from "node:zlib"
+import { crc32, gunzipSync, gzipSync, inflateRawSync } from "node:zlib"
 
 import { describe, expect, it } from "vitest"
 
@@ -400,9 +400,9 @@ describe("evidence that leaves the measurement", () => {
     const small = Array.from({ length: 40 }, (_, length) => Buffer.alloc(length, "abcdefghij"))
     const bodies = [
       ...small,
-      // Small ones grow, and one that repeats itself is as small as the format allows.
+      // Small ones grow, and one that repeats itself is close to the least size.
       ...[1, 9, 300].map((length) => randomBytes(length)),
-      ...[1_031, 1_032, 1_033, 318_340, 5_000_000].map((length) => Buffer.alloc(length)),
+      ...[258, 259, 3_095, 3_096, 3_097, 318_340, 5_000_000].map((length) => Buffer.alloc(length)),
       Buffer.from("const a = 1;\n".repeat(20_000)),
     ]
     for (const [name, place] of Object.entries(PLACES)) {
@@ -425,24 +425,86 @@ describe("evidence that leaves the measurement", () => {
   it("has the least size that the format allows for so many bytes, and not one less", () => {
     const place = PLACES.inline
     if (!place) throw new Error("no place")
-    // A pair of codes of two bits gives 258 bytes at most, so a byte gives 1,032, beside the 18 of the frame.
+    // Written here one by one, and not taken from the rule. A stream below has some of them exactly.
     for (const [bytes, least] of [
-      [1, 21],
-      [1_032 * 3, 21],
-      [1_032 * 3 + 1, 22],
-      [1_032 * 4, 22],
-      [1_032 * 4 + 1, 23],
-      [318_340, 327],
-      // Far above 32 bits.
-      [1_032 * 2 ** 40, 2 ** 40 + 18],
-      [1_032 * 2 ** 40 + 1, 2 ** 40 + 19],
-    ] as const) {
+      ...[1, 2, 3, 4, 9, 258, 259].map((length, at) => [length, [21, 22, 23, 22, 22, 22, 22][at]]),
+      // One byte after the tenth copy needs another one, and with it another octet.
+      [2_581, 34],
+      ...[2_582, 3_096, 3_097].map((length) => [length, 35]),
+      [318_340, 340],
+      // Far above 32 bits, and the largest number that is still exact.
+      [1_032 * 2 ** 40, 2 ** 40 + 32],
+      [Number.MAX_SAFE_INTEGER, 8_727_906_254_626],
+    ] as [number, number][]) {
       const one = { bytes, sha256: "d".repeat(64) }
-      expect(tell(place({ ...one, gzip: least })).inline).toHaveLength(2)
+      expect(tell(place({ ...one, gzip: least })).inline, String(bytes)).toHaveLength(2)
       expect(() => tell(place({ ...one, gzip: least - 1 })), String(bytes)).toThrow(refusal)
+    }
+    // What a rule that forgets the start of the block, the first letter and the end would take.
+    for (const [name, anywhere] of Object.entries(PLACES)) {
+      for (const gzip of [21, 26, 34]) {
+        const sample = anywhere({ bytes: 3_096, gzip, sha256: "d".repeat(64) })
+        expect(() => tell(sample), `${name} ${gzip}`).toThrow(refusal)
+      }
     }
     // More than it has takes from the budget and hides nothing, so there is no limit for it here.
     expect(tell(place({ bytes: 9, gzip: 9_000, sha256: "d".repeat(64) })).inline).toHaveLength(2)
+  })
+
+  it("takes the smallest streams that are known, made bit by bit without a compressor", () => {
+    // The codes of RFC 1951: a letter, copies of the byte before, and the end of the block.
+    const [letter, end] = ["10010001", "0000000"]
+    const [copy3, copy8, copy258] = ["0000001", "0000110", "11000101"].map((code) => `${code}00000`)
+    const fixed = (...tokens: (string | undefined)[]) => `110${letter}${tokens.join("")}${end}`
+    const number = (value: number, width: number) =>
+      Array.from({ length: width }, (_, at) => (value >> at) & 1).join("")
+    // Its tables have only the letter 255, the end, the copy of 258 bytes and the distance of one.
+    const dynamic = (copies: number) =>
+      [
+        ...["101", number(29, 5), number(0, 5), number(14, 4)],
+        ...[0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2].map((width) => number(width, 3)),
+        ...["0", number(127, 7), "0", number(106, 7), "11", "11", "0", number(17, 7), "10", "10"],
+        ...["10", "00".repeat(copies), "11"],
+      ].join("")
+    const gzipOf = (bits: string) => {
+      const octets = bits.match(/.{1,8}/g) ?? []
+      const deflate = Buffer.from(
+        octets.map((octet) => parseInt([...octet.padEnd(8, "0")].reverse().join(""), 2))
+      )
+      const body = inflateRawSync(deflate)
+      const trailer = Buffer.alloc(8)
+      trailer.writeUInt32LE(crc32(body), 0)
+      trailer.writeUInt32LE(body.byteLength, 4)
+      return Buffer.concat([Buffer.from("1f8b08000000000000ff", "hex"), deflate, trailer])
+    }
+    for (const [bytes, least, bits] of [
+      [1, 21, fixed()],
+      [2, 22, fixed(letter)],
+      [3, 23, fixed(letter, letter)],
+      // Not in order: a copy of three bytes is smaller than two letters.
+      [4, 22, fixed(copy3)],
+      [9, 22, fixed(copy8)],
+      [259, 22, fixed(copy258)],
+      [1 + 258 * 6, 30, fixed(...Array<typeof copy258>(6).fill(copy258))],
+      // From here on it pays to send the tables.
+      [1 + 258 * 8, 34, fixed(...Array<typeof copy258>(8).fill(copy258))],
+      [1 + 258 * 8, 34, dynamic(8)],
+      [1 + 258 * 9, 34, dynamic(9)],
+      [2_581, 34, dynamic(10)],
+      [3_097, 35, dynamic(12)],
+      [1 + 258 * 1_000, 282, dynamic(1_000)],
+    ] as const) {
+      const made = gzipOf(bits)
+      const body = gunzipSync(made)
+      expect([body.byteLength, made.byteLength]).toEqual([bytes, least])
+      const one = { bytes, sha256: createHash("sha256").update(body).digest("hex") }
+      for (const [name, place] of Object.entries(PLACES)) {
+        const sample = place({ ...one, gzip: least })
+        expect(tell(sample), `${name} ${bytes}`).toEqual(sample)
+        const less = place({ ...one, gzip: least - 1 })
+        expect(() => tell(less), `${name} ${bytes}`).toThrow(refusal)
+      }
+    }
   })
 
   it("has the empty script only with its own digest, and with the size of nothing", () => {
